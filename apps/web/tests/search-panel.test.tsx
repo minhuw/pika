@@ -184,14 +184,7 @@ describe("SearchPanel & Cursor-style CodeSidebar", () => {
 			capabilities: ["terminal", "files"],
 		});
 
-		render(
-			<SearchPanel
-				nodeView={oldNode}
-				files={makeFakeFiles({})}
-				root="/repo"
-				onOpenMatch={() => {}}
-			/>,
-		);
+		render(<SearchPanel nodeView={oldNode} files={makeFakeFiles({})} root="/repo" onOpenMatch={() => {}} />);
 		expect(screen.getByText(/Search unavailable/i)).toBeTruthy();
 	});
 
@@ -259,9 +252,7 @@ describe("SearchPanel & Cursor-style CodeSidebar", () => {
 		const tabId = Object.keys(ws0.tabs)[0]!;
 		const addedFromTab: Array<{ path: string }> = [];
 		const menu = tabMenuItems(ws0, tabId, {} as WorkspaceActions, undefined, (sel) => addedFromTab.push(sel));
-		const addItem = menu.find(
-			(entry) => typeof entry === "object" && "id" in entry && entry.id === "add-to-chat",
-		);
+		const addItem = menu.find((entry) => typeof entry === "object" && "id" in entry && entry.id === "add-to-chat");
 		expect(addItem && typeof addItem === "object" && "run" in addItem).toBe(true);
 		if (addItem && typeof addItem === "object" && "run" in addItem) addItem.run?.();
 		expect(addedFromTab).toEqual([{ path: "/repo/src/auth.ts" }]);
@@ -326,14 +317,7 @@ describe("SearchPanel & Cursor-style CodeSidebar", () => {
 				],
 			}),
 		});
-		render(
-			<SearchPanel
-				files={fakeFiles}
-				root="/repo"
-				onOpenMatch={() => {}}
-				onAddToChat={(sel) => searchAdded.push(sel)}
-			/>,
-		);
+		render(<SearchPanel files={fakeFiles} root="/repo" onOpenMatch={() => {}} onAddToChat={(sel) => searchAdded.push(sel)} />);
 		fireEvent.change(screen.getByLabelText("Search in files"), { target: { value: "token" } });
 		await waitFor(() => {
 			expect(document.querySelector("[data-search-add-match='src/auth.ts:42']")).toBeTruthy();

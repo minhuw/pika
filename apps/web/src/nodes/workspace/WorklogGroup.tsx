@@ -1,13 +1,14 @@
 import { GitBranch, GitFork } from "lucide-react";
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CliToolLogo, classifyCliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
 import { CodeBlock, OutputBlock } from "../../components/code";
-import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
 import { FileTypeIcon, formatFileLinkTitle } from "../../components/FileTypeIcon";
 import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Pressable } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
+import { parseEpochMs } from "../../lib/epoch";
 import { formatCount } from "../../lib/format";
 import { cliToneForCommand, extractBashCommands } from "../../lib/shell-commands";
 import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "../../lib/types";
@@ -15,16 +16,19 @@ import { asRecord } from "../../session/timeline";
 import { parseBashOutput } from "../../session/tools/bash";
 import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/tools/registry";
 import { argNumber, argString, Chevron } from "../../session/tools/shared";
-import { parseEpochMs } from "../../lib/epoch";
 import { AlignedSpan, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
 import { formatSpan } from "../../trace/format";
 import { firstStringArg } from "../../trace/kinds";
-import {
-	sanitize, type AgentAttachEntry, type AgentImage, type OversizedSessionEntryStub,
-	type PendingAgentUIRequest, type SessionEntryRecord,
-} from "../contract";
 import { tip } from "../chrome/Tooltips";
-import { StatusGlyph, type PaneMark } from "./status";
+import {
+	type AgentAttachEntry,
+	type AgentImage,
+	type OversizedSessionEntryStub,
+	type PendingAgentUIRequest,
+	type SessionEntryRecord,
+	sanitize,
+} from "../contract";
+import { type PaneMark, StatusGlyph } from "./status";
 
 export type WorklogStepKind = "thinking" | "tool";
 export type WorklogStepStatus = "running" | "done" | "error";
@@ -71,8 +75,18 @@ export interface WorklogBlock {
 	diffRemoved?: number;
 }
 
-export interface AssistantProseItem { kind: "assistant"; id: string; entry: SessionEntryRecord; text: string; images: AgentImage[] }
-export interface PassthroughEntryItem { kind: "entry"; id: string; entry: AgentAttachEntry }
+export interface AssistantProseItem {
+	kind: "assistant";
+	id: string;
+	entry: SessionEntryRecord;
+	text: string;
+	images: AgentImage[];
+}
+export interface PassthroughEntryItem {
+	kind: "entry";
+	id: string;
+	entry: AgentAttachEntry;
+}
 
 export interface ApprovalResolutionItem {
 	kind: "approval_resolution";
@@ -94,7 +108,14 @@ export interface ApprovalResolutionItem {
 export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem;
 
 const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> = new Set([
-	"select", "confirm", "input", "editor", "diff_review", "findings_picker", "herder_review", "ask_user",
+	"select",
+	"confirm",
+	"input",
+	"editor",
+	"diff_review",
+	"findings_picker",
+	"herder_review",
+	"ask_user",
 ]);
 const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set(["positive", "neutral", "negative"]);
 const SUMMARY_TRIGGER_CLASS =
@@ -105,7 +126,8 @@ const WORKLOG_PANEL_CLASS = "ml-[5px] border-l border-line py-1 pl-3.5";
 const FILE_TOOL_IDS = new Set(["read", "edit", "write"]);
 const READ_ONLY_TOOL_IDS = new Set(["read", "fff", "recall", "agents-md-lint"]);
 const MCP_RESOURCE_TOOLS = new Set(["list_mcp_resources", "read_mcp_resource"]);
-const READ_ONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|sed\s+-n\b|head\b|tail\b|cat\b|rg\b|grep\b|ls\b|find\b|wc\b|curl\s+-s\b)/;
+const READ_ONLY_BASH_RE =
+	/^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|sed\s+-n\b|head\b|tail\b|cat\b|rg\b|grep\b|ls\b|find\b|wc\b|curl\s+-s\b)/;
 
 function isMcpToolName(name: string | undefined): boolean {
 	if (!name) return false;
@@ -182,16 +204,13 @@ export function stripCwdFromBashCommand(command: string, cwd?: string): string {
 
 export function resolveWorklogFilePath(rawPath: string | undefined, cwd: string | undefined): string | undefined {
 	if (!rawPath) return undefined;
-	const cleaned = rawPath.replace(/:\d+(?:-\d+)?$/, "").replace(/\\/g, "/").trim();
+	const cleaned = rawPath
+		.replace(/:\d+(?:-\d+)?$/, "")
+		.replace(/\\/g, "/")
+		.trim();
 	if (!cleaned) return undefined;
 	const normCwd = normalizePosixDir(cwd);
-	const combined = cleaned.startsWith("/")
-		? cleaned
-		: normCwd
-			? normCwd === "/"
-				? `/${cleaned}`
-				: `${normCwd}/${cleaned}`
-			: "";
+	const combined = cleaned.startsWith("/") ? cleaned : normCwd ? (normCwd === "/" ? `/${cleaned}` : `${normCwd}/${cleaned}`) : "";
 	if (!combined.startsWith("/")) return undefined;
 	const parts: string[] = [];
 	for (const seg of combined.split("/")) {
@@ -228,11 +247,17 @@ const THINKING_FOLLOW_THRESHOLD_PX = 24;
 const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
 const finiteNonNegative = (value: unknown): number | undefined =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-const cleanString = (value: unknown): string | undefined =>
-	typeof value === "string" ? sanitize(value).trim() || undefined : undefined;
+const cleanString = (value: unknown): string | undefined => (typeof value === "string" ? sanitize(value).trim() || undefined : undefined);
 
 export function truncateLine(text: string, max = 88): string {
-	const collapsed = (text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "").replace(/\s+/g, " ").trim();
+	const collapsed = (
+		text
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find(Boolean) ?? ""
+	)
+		.replace(/\s+/g, " ")
+		.trim();
 	return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1)}…`;
 }
 
@@ -247,7 +272,11 @@ function firstStringField(record: Record<string, unknown> | undefined, keys: rea
 
 function parseArgsObject(args: unknown): Record<string, unknown> | undefined {
 	if (typeof args === "string") {
-		try { return asRecord(JSON.parse(args)); } catch { return undefined; }
+		try {
+			return asRecord(JSON.parse(args));
+		} catch {
+			return undefined;
+		}
 	}
 	return asRecord(args);
 }
@@ -274,9 +303,19 @@ export function parseApprovalResolutionEntry(rec: SessionEntryRecord): ApprovalR
 	const note = cleanString(outcome.note);
 
 	return {
-		kind: "approval_resolution", id: rec.id, entryId: rec.id, entry: rec, requestId, method,
-		title: cleanString(data.title) ?? "Approval request", outcomeTone: rawTone as ApprovalResolutionItem["outcomeTone"], decisionLabel,
-		...(summary ? { summary } : {}), ...(note ? { note } : {}), ...(path ? { path } : {}), ...(tool ? { tool } : {}),
+		kind: "approval_resolution",
+		id: rec.id,
+		entryId: rec.id,
+		entry: rec,
+		requestId,
+		method,
+		title: cleanString(data.title) ?? "Approval request",
+		outcomeTone: rawTone as ApprovalResolutionItem["outcomeTone"],
+		decisionLabel,
+		...(summary ? { summary } : {}),
+		...(note ? { note } : {}),
+		...(path ? { path } : {}),
+		...(tool ? { tool } : {}),
 		resolvedAt: finiteNonNegative(data.resolvedAt) ?? 0,
 	};
 }
@@ -322,7 +361,12 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: st
 		let target = path ?? "";
 		if (args && target) {
 			const start = typeof args.offset === "number" ? args.offset : typeof args.startLine === "number" ? args.startLine : undefined;
-			const end = typeof args.endLine === "number" ? args.endLine : start !== undefined && typeof args.limit === "number" ? start + args.limit - 1 : undefined;
+			const end =
+				typeof args.endLine === "number"
+					? args.endLine
+					: start !== undefined && typeof args.limit === "number"
+						? start + args.limit - 1
+						: undefined;
 			if (start !== undefined) target += end !== undefined ? `:${start}-${end}` : `:${start}`;
 		}
 		return { verb, summary: truncateLine(target) };
@@ -331,7 +375,10 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: st
 		const patterns = Array.isArray(args?.patterns) ? args.patterns.filter((p): p is string => typeof p === "string") : [];
 		const effectivePattern = pattern ?? (patterns.length > 0 ? patterns.join(" | ") : undefined);
 		const scope = path ?? firstStringField(args, ["constraints"]);
-		return { verb, summary: truncateLine(effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "")) };
+		return {
+			verb,
+			summary: truncateLine(effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "")),
+		};
 	}
 	if (verb === "Browser" || verb === "Desktop") {
 		const argv = Array.isArray(args?.argv) ? args.argv.filter((a): a is string => typeof a === "string").join(" ") : undefined;
@@ -339,7 +386,8 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: st
 	}
 
 	const renderer = findToolRenderer(name);
-	const rendererSummary = renderer.id !== "generic" && args ? renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args }) : undefined;
+	const rendererSummary =
+		renderer.id !== "generic" && args ? renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args }) : undefined;
 	if (!verb && rendererSummary !== undefined) {
 		return { verb: renderer.label ? renderer.label(parseToolName(name)) : name, summary: truncateLine(rendererSummary) };
 	}
@@ -372,11 +420,19 @@ function extractMessageContent(content: unknown) {
 		} else if (item.type === "thinking" && typeof item.thinking === "string" && item.thinking.trim()) {
 			const durationMs = finiteNonNegative(item.durationMs);
 			const tokens = finiteNonNegative(item.tokens) ?? finiteNonNegative(item.thinkingTokens);
-			thinkingBlocks.push({ thinking: item.thinking.trim(), ...(durationMs !== undefined ? { durationMs } : {}), ...(tokens !== undefined ? { tokens } : {}) });
+			thinkingBlocks.push({
+				thinking: item.thinking.trim(),
+				...(durationMs !== undefined ? { durationMs } : {}),
+				...(tokens !== undefined ? { tokens } : {}),
+			});
 		} else if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
 			images.push({ type: "image", data: item.data, mimeType: item.mimeType });
 		} else if (item.type === "toolCall" && typeof item.name === "string") {
-			toolCalls.push({ id: typeof item.id === "string" && item.id ? item.id : `tc-${toolCalls.length}`, name: sanitize(item.name), args: item.arguments ?? item.args });
+			toolCalls.push({
+				id: typeof item.id === "string" && item.id ? item.id : `tc-${toolCalls.length}`,
+				name: sanitize(item.name),
+				args: item.arguments ?? item.args,
+			});
 		}
 	}
 	return { text: textParts.join(""), thinkingBlocks, images, toolCalls };
@@ -403,7 +459,12 @@ function extractToolResultContent(content: unknown): { text: string; blocks: Arr
 /** Adapts a `WorklogStep` into the shared `session/tools/registry` `ToolCall` + `ToolResultMessage` shapes. */
 export function stepToToolRenderProps(step: WorklogStep): { call: ToolCall; result?: ToolResultMessage } {
 	const name = step.toolName || step.verb || "tool";
-	const call: ToolCall = { type: "toolCall", id: step.toolCallId || step.id, name, arguments: step.argsObject ?? parseArgsObject(step.argsText) ?? {} };
+	const call: ToolCall = {
+		type: "toolCall",
+		id: step.toolCallId || step.id,
+		name,
+		arguments: step.argsObject ?? parseArgsObject(step.argsText) ?? {},
+	};
 	const hasResult =
 		step.status !== "running" ||
 		step.resultEntryId !== undefined ||
@@ -422,9 +483,13 @@ export function stepToToolRenderProps(step: WorklogStep): { call: ToolCall; resu
 	return {
 		call,
 		result: {
-			role: "toolResult", toolCallId: call.id, toolName: name, content,
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: name,
+			content,
 			...(step.resultDetails !== undefined ? { details: step.resultDetails } : {}),
-			isError: step.status === "error", timestamp: step.finishedAt ?? 0,
+			isError: step.status === "error",
+			timestamp: step.finishedAt ?? 0,
 		},
 	};
 }
@@ -437,38 +502,69 @@ function computeStepDiffStats(name: string, argsObject: Record<string, unknown> 
 }
 
 function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
-	let thinkingCount = 0, toolCount = 0, mcpCount = 0, thinkingDurationTotal = 0, toolDurationTotal = 0, diffAdded = 0, diffRemoved = 0;
-	let hasThinkingDuration = false, hasToolDuration = false;
+	let thinkingCount = 0,
+		toolCount = 0,
+		mcpCount = 0,
+		thinkingDurationTotal = 0,
+		toolDurationTotal = 0,
+		diffAdded = 0,
+		diffRemoved = 0;
+	let hasThinkingDuration = false,
+		hasToolDuration = false;
 
 	for (const step of steps) {
 		if (step.kind === "thinking") {
 			thinkingCount += 1;
 			const dur = finiteNonNegative(step.thinkingDurationMs ?? step.durationMs);
-			if (dur !== undefined) { thinkingDurationTotal += dur; hasThinkingDuration = true; }
+			if (dur !== undefined) {
+				thinkingDurationTotal += dur;
+				hasThinkingDuration = true;
+			}
 		} else {
 			toolCount += 1;
 			if (isMcpToolName(step.toolName)) mcpCount += 1;
 			const dur = finiteNonNegative(step.durationMs);
-			if (dur !== undefined) { toolDurationTotal += dur; hasToolDuration = true; }
-			const diff = step.diffStats ?? (step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
-			if (diff) { diffAdded += diff.added; diffRemoved += diff.removed; }
+			if (dur !== undefined) {
+				toolDurationTotal += dur;
+				hasToolDuration = true;
+			}
+			const diff =
+				step.diffStats ??
+				(step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
+			if (diff) {
+				diffAdded += diff.added;
+				diffRemoved += diff.removed;
+			}
 		}
 	}
 
 	return {
-		thinkingCount, toolCount, mcpCount,
+		thinkingCount,
+		toolCount,
+		mcpCount,
 		thinkingDurationMs: hasThinkingDuration ? thinkingDurationTotal : undefined,
 		toolDurationMs: hasToolDuration ? toolDurationTotal : undefined,
-		diffAdded, diffRemoved,
+		diffAdded,
+		diffRemoved,
 	};
 }
 
 function resolveWorklogStats(block: WorklogBlock) {
-	if (block.thinkingCount !== undefined && block.toolCount !== undefined && block.mcpCount !== undefined && block.diffAdded !== undefined && block.diffRemoved !== undefined) {
+	if (
+		block.thinkingCount !== undefined &&
+		block.toolCount !== undefined &&
+		block.mcpCount !== undefined &&
+		block.diffAdded !== undefined &&
+		block.diffRemoved !== undefined
+	) {
 		return {
-			thinkingCount: block.thinkingCount, toolCount: block.toolCount, mcpCount: block.mcpCount,
-			thinkingDurationMs: block.thinkingDurationMs, toolDurationMs: block.toolDurationMs,
-			diffAdded: block.diffAdded, diffRemoved: block.diffRemoved,
+			thinkingCount: block.thinkingCount,
+			toolCount: block.toolCount,
+			mcpCount: block.mcpCount,
+			thinkingDurationMs: block.thinkingDurationMs,
+			toolDurationMs: block.toolDurationMs,
+			diffAdded: block.diffAdded,
+			diffRemoved: block.diffRemoved,
 		};
 	}
 	return summarizeWorklogSteps(block.steps);
@@ -485,11 +581,21 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 	const firstEntryId = draft.entryIds[0] ?? draft.steps[0]?.entryId ?? "worklog";
 	const lastEntryId = draft.entryIds[draft.entryIds.length - 1] ?? firstEntryId;
 	return {
-		kind: "worklog", id: `worklog:${firstEntryId}`, steps: draft.steps, entryIds: draft.entryIds, firstEntryId, lastEntryId,
-		errorCount, hasPending, thinkingCount: stats.thinkingCount, toolCount: stats.toolCount, mcpCount: stats.mcpCount,
+		kind: "worklog",
+		id: `worklog:${firstEntryId}`,
+		steps: draft.steps,
+		entryIds: draft.entryIds,
+		firstEntryId,
+		lastEntryId,
+		errorCount,
+		hasPending,
+		thinkingCount: stats.thinkingCount,
+		toolCount: stats.toolCount,
+		mcpCount: stats.mcpCount,
 		...(stats.thinkingDurationMs !== undefined ? { thinkingDurationMs: stats.thinkingDurationMs } : {}),
 		...(stats.toolDurationMs !== undefined ? { toolDurationMs: stats.toolDurationMs } : {}),
-		diffAdded: stats.diffAdded, diffRemoved: stats.diffRemoved,
+		diffAdded: stats.diffAdded,
+		diffRemoved: stats.diffRemoved,
 	};
 }
 
@@ -572,15 +678,21 @@ function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
 		const usage = asRecord(msg?.usage);
 		const msgThinkingDuration = finiteNonNegative(msg?.thinkingDurationMs) ?? finiteNonNegative(msg?.thinkingMs);
 		const msgThinkingTokens =
-			finiteNonNegative(usage?.thinking) ?? finiteNonNegative(usage?.thinkingTokens) ??
-			finiteNonNegative(usage?.reasoningTokens) ?? finiteNonNegative(msg?.thinkingTokens);
+			finiteNonNegative(usage?.thinking) ??
+			finiteNonNegative(usage?.thinkingTokens) ??
+			finiteNonNegative(usage?.reasoningTokens) ??
+			finiteNonNegative(msg?.thinkingTokens);
 
 		const thinkingTemplates: WorklogStep[] = thinkingBlocks.map((tb, idx) => {
 			const thinkingDurationMs = tb.durationMs ?? (idx === 0 ? msgThinkingDuration : undefined);
 			const thinkingTokens = tb.tokens ?? (idx === 0 ? msgThinkingTokens : undefined);
 			return {
-				id: `${rec.id}:thinking:${idx}`, kind: "thinking", entryId: rec.id, verb: "Thought",
-				summary: truncateLine(tb.thinking) || "Reasoning", thinkingText: tb.thinking,
+				id: `${rec.id}:thinking:${idx}`,
+				kind: "thinking",
+				entryId: rec.id,
+				verb: "Thought",
+				summary: truncateLine(tb.thinking) || "Reasoning",
+				thinkingText: tb.thinking,
 				...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
 				...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
 				status: "done",
@@ -588,9 +700,7 @@ function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
 		});
 
 		const proseItem: AssistantProseItem | undefined =
-			text.trim().length > 0 || images.length > 0
-				? { kind: "assistant", id: rec.id, entry: rec, text, images }
-				: undefined;
+			text.trim().length > 0 || images.length > 0 ? { kind: "assistant", id: rec.id, entry: rec, text, images } : undefined;
 
 		const toolTemplates: WorklogStep[] = toolCalls.map((tc, idx) => {
 			const { verb, summary } = summarizeToolCall(tc.name, tc.args);
@@ -598,9 +708,17 @@ function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
 			const rawArgsText = !argsObject && typeof tc.args === "string" ? tc.args.trim() || undefined : undefined;
 			const diffStats = computeStepDiffStats(tc.name, argsObject);
 			return {
-				id: `${rec.id}:tool:${tc.id || idx}`, kind: "tool", entryId: rec.id, toolCallId: tc.id, toolName: tc.name, verb, summary,
-				...(argsObject ? { argsObject } : {}), ...(rawArgsText ? { argsText: rawArgsText } : {}),
-				...(diffStats ? { diffStats } : {}), ...(callTime !== undefined ? { startedAt: callTime } : {}),
+				id: `${rec.id}:tool:${tc.id || idx}`,
+				kind: "tool",
+				entryId: rec.id,
+				toolCallId: tc.id,
+				toolName: tc.name,
+				verb,
+				summary,
+				...(argsObject ? { argsObject } : {}),
+				...(rawArgsText ? { argsText: rawArgsText } : {}),
+				...(diffStats ? { diffStats } : {}),
+				...(callTime !== undefined ? { startedAt: callTime } : {}),
 				status: "running",
 			};
 		});
@@ -616,19 +734,28 @@ function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
 		return parsed;
 	}
 	if (role === "toolResult") {
-		const toolCallId = typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
+		const toolCallId =
+			typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
 		const toolName = sanitize(typeof msg?.toolName === "string" ? msg.toolName : typeof msg?.name === "string" ? msg.name : "tool");
 		const isError = msg?.isError === true;
 		const { text: resultText, blocks: resultContent } = extractToolResultContent(msg?.content);
 		const resultDetails = msg?.details;
 		const resultTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
 		const explicitDuration =
-			finiteNonNegative(msg?.durationMs) ?? finiteNonNegative((rec as Record<string, unknown>).durationMs) ?? finiteNonNegative(asRecord(resultDetails)?.durationMs);
+			finiteNonNegative(msg?.durationMs) ??
+			finiteNonNegative((rec as Record<string, unknown>).durationMs) ??
+			finiteNonNegative(asRecord(resultDetails)?.durationMs);
 		const fallbackStepTemplate: WorklogStep = {
-			id: `${rec.id}:result`, kind: "tool", entryId: rec.id, resultEntryId: rec.id,
-			...(toolCallId ? { toolCallId } : {}), toolName, verb: summarizeToolCall(toolName, undefined).verb,
+			id: `${rec.id}:result`,
+			kind: "tool",
+			entryId: rec.id,
+			resultEntryId: rec.id,
+			...(toolCallId ? { toolCallId } : {}),
+			toolName,
+			verb: summarizeToolCall(toolName, undefined).verb,
 			summary: isError ? truncateLine(resultText) || "Error" : "",
-			...(resultText ? { resultText } : {}), ...(resultContent.length > 0 ? { resultContent } : {}),
+			...(resultText ? { resultText } : {}),
+			...(resultContent.length > 0 ? { resultContent } : {}),
 			...(resultDetails !== undefined ? { resultDetails } : {}),
 			...(explicitDuration !== undefined ? { durationMs: explicitDuration } : {}),
 			...(resultTime !== undefined ? { finishedAt: resultTime } : {}),
@@ -902,8 +1029,11 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 }
 
 function useControllableOpen(
-	controlled: boolean | undefined, defaultOpen: boolean, onOpenChange?: (open: boolean) => void,
-	turnKey?: string, onToggleExpanded?: (turnKey: string, expanded: boolean) => void,
+	controlled: boolean | undefined,
+	defaultOpen: boolean,
+	onOpenChange?: (open: boolean) => void,
+	turnKey?: string,
+	onToggleExpanded?: (turnKey: string, expanded: boolean) => void,
 ) {
 	const [uncontrolled, setUncontrolled] = useState(defaultOpen);
 	const isControlled = controlled !== undefined;
@@ -917,8 +1047,14 @@ function useControllableOpen(
 }
 
 export function WorklogThinkingRow({
-	step, isLive, defaultExpanded = false,
-}: { step: WorklogStep; isLive: boolean; defaultExpanded?: boolean }) {
+	step,
+	isLive,
+	defaultExpanded = false,
+}: {
+	step: WorklogStep;
+	isLive: boolean;
+	defaultExpanded?: boolean;
+}) {
 	const [open, setOpen] = useState(defaultExpanded);
 	const duration = step.thinkingDurationMs ?? step.durationMs;
 	const visibleDuration = duration !== undefined && duration > 0 ? duration : undefined;
@@ -952,7 +1088,12 @@ export function WorklogThinkingRow({
 				<span className="ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta text-subtle tnum">
 					<AlignedSpan ms={visibleDuration} dataAttr />
 					{hasDetail && (
-						<span className={cn("inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100", !open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100")}>
+						<span
+							className={cn(
+								"inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100",
+								!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100",
+							)}
+						>
 							<Chevron open={open} size={14} />
 						</span>
 					)}
@@ -975,13 +1116,7 @@ export function WorklogThinkingRow({
 	}
 
 	return (
-		<Collapsible
-			open={open}
-			onOpenChange={setOpen}
-			data-worklog-step={step.id}
-			data-step-kind="thinking"
-			data-step-status={step.status}
-		>
+		<Collapsible open={open} onOpenChange={setOpen} data-worklog-step={step.id} data-step-kind="thinking" data-step-status={step.status}>
 			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={cn(STEP_TRIGGER_CLASS, "text-muted hover:text-ink")}>
 				{rowContent}
 			</CollapsibleTrigger>
@@ -1041,7 +1176,7 @@ function WorklogFileTargetLabel({
 	const { dir, base } = splitDisplayPath(displayPath);
 	if (onOpenFile && fileTarget) {
 		return (
-			<button
+			<Pressable
 				type="button"
 				data-worklog-open-file={fileTarget.path}
 				{...(fileTarget.line !== undefined ? { "data-worklog-open-line": String(fileTarget.line) } : {})}
@@ -1051,7 +1186,7 @@ function WorklogFileTargetLabel({
 			>
 				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue/80">{dir}</span>}
 				<span className="font-medium text-ink transition-colors group-hover/file:text-blue">{base}</span>
-			</button>
+			</Pressable>
 		);
 	}
 	return (
@@ -1162,12 +1297,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 			triggerAriaLabel={display.triggerAriaLabel}
 			summaryClassName={cn(
 				display.isChips ? "inline-flex items-center" : "text-meta",
-				!display.isChips &&
-					(summaryTone === "blue"
-						? "text-blue"
-						: renderer.id === "bash"
-							? "text-ink"
-							: "text-muted"),
+				!display.isChips && (summaryTone === "blue" ? "text-blue" : renderer.id === "bash" ? "text-ink" : "text-muted"),
 			)}
 			inlineMetric={metric}
 			durationMs={visibleDuration}
@@ -1194,11 +1324,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 					<span
 						className={cn(
 							"shrink-0 font-medium transition-colors",
-							step.status === "error"
-								? "text-red"
-								: mcp || display.hasTarget
-									? "text-muted group-hover/step:text-ink"
-									: "text-ink",
+							step.status === "error" ? "text-red" : mcp || display.hasTarget ? "text-muted group-hover/step:text-ink" : "text-ink",
 						)}
 					>
 						{label}
@@ -1222,10 +1348,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 	);
 }
 
-type FlatStreamItem =
-	| { kind: "thinking"; step: WorklogStep; live: boolean }
-	| { kind: "single"; step: WorklogStep }
-	| BundledToolRun;
+type FlatStreamItem = { kind: "thinking"; step: WorklogStep; live: boolean } | { kind: "single"; step: WorklogStep } | BundledToolRun;
 
 /**
  * Builds a flat peer stream of thinking notes and tool steps (never nesting tools underneath thoughts).
@@ -1331,7 +1454,10 @@ function groupConsecutiveTools(tools: readonly WorklogStep[], cwd?: string): Gro
 	return out;
 }
 
-const BUNDLE_META: Record<Exclude<ToolBundleBucket, null>, { icon: "pencil" | "search" | "terminal" | "plug" | "sessions" | "agent"; noun: string }> = {
+const BUNDLE_META: Record<
+	Exclude<ToolBundleBucket, null>,
+	{ icon: "pencil" | "search" | "terminal" | "plug" | "sessions" | "agent"; noun: string }
+> = {
 	edit: { icon: "pencil", noun: "edits" },
 	check: { icon: "search", noun: "checks" },
 	bash: { icon: "terminal", noun: "commands" },
@@ -1345,7 +1471,18 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	const openFile = useContext(MarkdownFileOpenerContext);
 	const resolveFile = useContext(MarkdownFileResolverContext);
 	const meta = BUNDLE_META[bundle.bucket];
-	const { preview, singleFilePath, singleFileAbsPath, bashCommands, bashFullTitle, mcpServers, bashExitCode, totalDurationMs, diffAdded, diffRemoved } = useMemo(() => {
+	const {
+		preview,
+		singleFilePath,
+		singleFileAbsPath,
+		bashCommands,
+		bashFullTitle,
+		mcpServers,
+		bashExitCode,
+		totalDurationMs,
+		diffAdded,
+		diffRemoved,
+	} = useMemo(() => {
 		const labels: string[] = [];
 		const filePaths = new Map<string, string>();
 		const collectedBash: string[] = [];
@@ -1357,8 +1494,13 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 		let allBashExitZero = bundle.bucket === "bash" && bundle.steps.length > 0;
 		for (const step of bundle.steps) {
 			if (step.durationMs && step.durationMs > 0) dur += step.durationMs;
-			const diff = step.diffStats ?? (step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
-			if (diff) { added += diff.added; removed += diff.removed; }
+			const diff =
+				step.diffStats ??
+				(step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
+			if (diff) {
+				added += diff.added;
+				removed += diff.removed;
+			}
 			const { call, result } = stepToToolRenderProps(step);
 			const mcpCall = parseMcpCall(call);
 			if (mcpCall && bundle.bucket === "mcp") {
@@ -1427,11 +1569,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 				{singleFilePath ? (
 					<FileTypeIcon path={singleFilePath} size={14} />
 				) : (
-					<Icon
-						name={meta.icon}
-						{...uiIcon(14)}
-						className="text-subtle group-hover/step:text-muted"
-					/>
+					<Icon name={meta.icon} {...uiIcon(14)} className="text-subtle group-hover/step:text-muted" />
 				)}
 			</span>
 			<span className="shrink-0 font-medium tnum transition-colors text-muted group-hover/step:text-ink">
@@ -1476,12 +1614,18 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	);
 
 	const trailingContent = (
-		<span className={cn("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta tnum", interactive && "pointer-events-none relative z-10")}>
+		<span
+			className={cn(
+				"ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta tnum",
+				interactive && "pointer-events-none relative z-10",
+			)}
+		>
 			<AlignedSpan ms={totalDurationMs} />
 			<span
 				className={cn(
 					"inline-flex w-3 shrink-0 items-center justify-center text-subtle transition-opacity duration-100",
-					!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
+					!open &&
+						"opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
 				)}
 			>
 				<Chevron open={open} size={14} />
@@ -1490,7 +1634,12 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	);
 
 	return (
-		<Collapsible open={open} onOpenChange={setOpen} data-worklog-bundle={bundle.bucket} data-worklog-bundle-count={String(bundle.steps.length)}>
+		<Collapsible
+			open={open}
+			onOpenChange={setOpen}
+			data-worklog-bundle={bundle.bucket}
+			data-worklog-bundle-count={String(bundle.steps.length)}
+		>
 			{interactive ? (
 				<div className={cn(STEP_TRIGGER_CLASS, "relative")}>
 					<CollapsibleTrigger
@@ -1498,9 +1647,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 						aria-label={`Toggle ${bundle.steps.length} ${meta.noun} for ${singleFilePath}`}
 						className="absolute inset-0 cursor-pointer rounded-xs outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					/>
-					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">
-						{mainContent}
-					</span>
+					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">{mainContent}</span>
 					{trailingContent}
 				</div>
 			) : (
@@ -1553,10 +1700,28 @@ export interface WorklogGroupViewProps {
 }
 
 export const WorklogGroupView = memo(function WorklogGroupView({
-	block, isLive = false, liveActivity, cwd, layout = "grouped", defaultExpanded = false, expanded: controlledExpanded, onExpandedChange,
-	turnKey, onToggleExpanded, defaultThinkingExpanded = false, onFork, onNavigateTree, className,
+	block,
+	isLive = false,
+	liveActivity,
+	cwd,
+	layout = "grouped",
+	defaultExpanded = false,
+	expanded: controlledExpanded,
+	onExpandedChange,
+	turnKey,
+	onToggleExpanded,
+	defaultThinkingExpanded = false,
+	onFork,
+	onNavigateTree,
+	className,
 }: WorklogGroupViewProps) {
-	const [expanded, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey ?? block.id, onToggleExpanded);
+	const [expanded, handleOpenChange] = useControllableOpen(
+		controlledExpanded,
+		defaultExpanded,
+		onExpandedChange,
+		turnKey ?? block.id,
+		onToggleExpanded,
+	);
 	const [showActionsThinking, setShowActionsThinking] = useState(false);
 	const stats = useMemo(() => resolveWorklogStats(block), [block]);
 	const latestRunningStep = useMemo(() => {
@@ -1609,36 +1774,51 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				{isLive ? <StatusGlyph mark="working" size={14} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={14} /> : null}
 
 				{displayThinkingCount > 0 && (
-					<span className={cn("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
-						{!isThinkingLive && stats.thinkingDurationMs !== undefined && stats.thinkingDurationMs > 0 ? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}` : thinkingVerb}
+					<span
+						className={cn("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}
+						data-worklog-thinking-summary=""
+					>
+						{!isThinkingLive && stats.thinkingDurationMs !== undefined && stats.thinkingDurationMs > 0
+							? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}`
+							: thinkingVerb}
 					</span>
 				)}
 
-				{stats.toolCount > 0 && (() => {
-					const localToolCount = Math.max(0, stats.toolCount - stats.mcpCount);
-					const durSuffix = stats.toolDurationMs !== undefined && stats.toolDurationMs > 0 ? `(${formatSpan(stats.toolDurationMs)})` : "";
-					return (
-						<>
-							{localToolCount > 0 && (
-								<span className={cn("shrink-0 tnum transition-colors", displayThinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
-									{localToolCount} {localToolCount === 1 ? "tool" : "tools"}
-									{stats.mcpCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
-								</span>
-							)}
-							{stats.mcpCount > 0 && (
-								<span className="shrink-0 font-medium text-muted tnum transition-colors group-hover/wl:text-ink" data-worklog-mcp-summary="">
-									{stats.mcpCount} MCP
-									{localToolCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
-								</span>
-							)}
-							{localToolCount > 0 && stats.mcpCount > 0 && durSuffix && (
-								<span className="shrink-0 text-subtle tnum transition-colors group-hover/wl:text-muted">
-									{durSuffix}
-								</span>
-							)}
-						</>
-					);
-				})()}
+				{stats.toolCount > 0 &&
+					(() => {
+						const localToolCount = Math.max(0, stats.toolCount - stats.mcpCount);
+						const durSuffix = stats.toolDurationMs !== undefined && stats.toolDurationMs > 0 ? `(${formatSpan(stats.toolDurationMs)})` : "";
+						return (
+							<>
+								{localToolCount > 0 && (
+									<span
+										className={cn(
+											"shrink-0 tnum transition-colors",
+											displayThinkingCount === 0
+												? "font-medium text-muted group-hover/wl:text-ink"
+												: "text-subtle group-hover/wl:text-muted",
+										)}
+										data-worklog-tools-summary=""
+									>
+										{localToolCount} {localToolCount === 1 ? "tool" : "tools"}
+										{stats.mcpCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
+									</span>
+								)}
+								{stats.mcpCount > 0 && (
+									<span
+										className="shrink-0 font-medium text-muted tnum transition-colors group-hover/wl:text-ink"
+										data-worklog-mcp-summary=""
+									>
+										{stats.mcpCount} MCP
+										{localToolCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
+									</span>
+								)}
+								{localToolCount > 0 && stats.mcpCount > 0 && durSuffix && (
+									<span className="shrink-0 text-subtle tnum transition-colors group-hover/wl:text-muted">{durSuffix}</span>
+								)}
+							</>
+						);
+					})()}
 
 				{(stats.diffAdded > 0 || stats.diffRemoved > 0) && (
 					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum" data-worklog-diff="">
@@ -1659,7 +1839,10 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 					</span>
 				)}
 
-				<span className="shrink-0 text-meta text-subtle opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100" data-worklog-toggle-label="">
+				<span
+					className="shrink-0 text-meta text-subtle opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100"
+					data-worklog-toggle-label=""
+				>
 					{expanded ? "Collapse" : "Expand"}
 				</span>
 			</CollapsibleTrigger>
@@ -1670,14 +1853,16 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 						{layout === "actions" && displayThinkingCount > 0 && (
 							<div className="mb-1 flex items-center justify-between px-1.5 text-meta text-subtle">
 								<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
-								<button
+								<Button
 									type="button"
 									onClick={() => setShowActionsThinking((prev) => !prev)}
 									data-worklog-toggle-thoughts=""
 									className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+									variant="ghost"
+									size="xs"
 								>
 									{showActionsThinking ? `Hide thoughts (${displayThinkingCount})` : `Show thoughts (${displayThinkingCount})`}
-								</button>
+								</Button>
 							</div>
 						)}
 						<div>
@@ -1689,12 +1874,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 								liveThinkingActive: Boolean(isLive && liveActivity?.thinkingActive),
 							}).map((entry) =>
 								entry.kind === "thinking" ? (
-									<WorklogThinkingRow
-										key={entry.step.id}
-										step={entry.step}
-										isLive={entry.live}
-										defaultExpanded={defaultThinkingExpanded}
-									/>
+									<WorklogThinkingRow key={entry.step.id} step={entry.step} isLive={entry.live} defaultExpanded={defaultThinkingExpanded} />
 								) : entry.kind === "bundle" ? (
 									<WorklogBundleRow key={entry.id} bundle={entry} isLive={isLive} cwd={cwd} />
 								) : (
@@ -1716,28 +1896,28 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 						{(onFork || onNavigateTree) && (
 							<div className="mt-1.5 flex items-center justify-end gap-0.5 border-t border-line/60 px-1 pt-1 text-subtle">
 								{onFork && (
-									<button
+									<IconButton
 										type="button"
 										onClick={() => onFork(block.lastEntryId)}
-										aria-label="Fork from checkpoint"
 										{...tip("Fork from checkpoint")}
 										data-worklog-fork={block.lastEntryId}
 										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+										label="Fork from checkpoint"
 									>
 										<GitFork {...uiIcon(14)} />
-									</button>
+									</IconButton>
 								)}
 								{onNavigateTree && (
-									<button
+									<IconButton
 										type="button"
 										onClick={() => onNavigateTree(block.lastEntryId)}
-										aria-label="Navigate branch tree"
 										{...tip("Navigate branch tree")}
 										data-worklog-navigate={block.lastEntryId}
 										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+										label="Navigate branch tree"
 									>
 										<GitBranch {...uiIcon(14)} />
-									</button>
+									</IconButton>
 								)}
 							</div>
 						)}
@@ -1761,14 +1941,29 @@ export interface StreamingThinkingBlockProps {
 }
 
 export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
-	thinking, isLive = true, durationMs, tokens, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange, turnKey, onToggleExpanded,
+	thinking,
+	isLive = true,
+	durationMs,
+	tokens,
+	defaultExpanded = false,
+	expanded: controlledExpanded,
+	onExpandedChange,
+	turnKey,
+	onToggleExpanded,
 }: StreamingThinkingBlockProps) {
 	const [open, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey, onToggleExpanded);
 	const preview = truncateLine(thinking, 76);
 	const verb = isLive ? "Thinking" : "Thought";
 
 	return (
-		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-live={isLive ? "true" : "false"} data-thinking-expanded={open ? "true" : "false"}>
+		<Collapsible
+			open={open}
+			onOpenChange={handleOpenChange}
+			className="space-y-1"
+			data-thinking-block=""
+			data-thinking-live={isLive ? "true" : "false"}
+			data-thinking-expanded={open ? "true" : "false"}
+		>
 			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
 				<Chevron open={open} size={14} />
 				{isLive && <StatusGlyph mark="working" size={14} />}
@@ -1778,7 +1973,9 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 				{!open && isLive && preview && <span className="min-w-0 truncate text-meta text-subtle">{preview}</span>}
 				<span className="flex shrink-0 items-center gap-2 text-meta text-subtle tnum">
 					{tokens !== undefined && <span className="font-mono">{formatCount(tokens)} tok</span>}
-					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">{open ? "Collapse" : "Expand"}</span>
+					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">
+						{open ? "Collapse" : "Expand"}
+					</span>
 				</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
@@ -1793,12 +1990,28 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 });
 
 export const StreamingBashBlock = memo(function StreamingBashBlock({
-	id, command, stdout, stderr, defaultExpanded = false,
-}: { id: string; command?: string; stdout: string; stderr: string; defaultExpanded?: boolean }) {
+	id,
+	command,
+	stdout,
+	stderr,
+	defaultExpanded = false,
+}: {
+	id: string;
+	command?: string;
+	stdout: string;
+	stderr: string;
+	defaultExpanded?: boolean;
+}) {
 	const [open, setOpen] = useState(defaultExpanded);
 
 	return (
-		<Collapsible open={open} onOpenChange={setOpen} className="space-y-1" data-bash-stream={id} data-bash-expanded={open ? "true" : "false"}>
+		<Collapsible
+			open={open}
+			onOpenChange={setOpen}
+			className="space-y-1"
+			data-bash-stream={id}
+			data-bash-expanded={open ? "true" : "false"}
+		>
 			<CollapsibleTrigger
 				type="button"
 				data-bash-trigger=""
@@ -1815,7 +2028,11 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 					<div className={cn(WORKLOG_PANEL_CLASS, "space-y-2")}>
 						{command && <CodeBlock code={command} language="bash" wrap />}
 						{stdout && <OutputBlock text={stdout} />}
-						{stderr && <pre className="max-h-60 overflow-auto rounded-xs border border-red/25 bg-red-soft p-2 font-mono text-meta whitespace-pre-wrap text-red">{stderr}</pre>}
+						{stderr && (
+							<pre className="max-h-60 overflow-auto rounded-xs border border-red/25 bg-red-soft p-2 font-mono text-meta whitespace-pre-wrap text-red">
+								{stderr}
+							</pre>
+						)}
 					</div>
 				)}
 			</CollapsiblePanel>

@@ -270,12 +270,7 @@ export class NodeLspClient {
 		}
 	}
 
-	#refreshChannelState(
-		prevConnected = this.#connected,
-		prevSupported = this.#supported,
-		forceEmit = false,
-		channelSwapped = false,
-	): void {
+	#refreshChannelState(prevConnected = this.#connected, prevSupported = this.#supported, forceEmit = false, channelSwapped = false): void {
 		const ch = this.#channel;
 		const wasReady = prevConnected && prevSupported;
 		const isReady = ch?.state.kind === "ready";
@@ -397,11 +392,7 @@ export class NodeLspClient {
 		const expiryController = new AbortController();
 		let expired = false;
 
-		const { requestId, promise: transportPromise } = channel.requestCancelable(
-			type,
-			params,
-			expiryController.signal,
-		);
+		const { requestId, promise: transportPromise } = channel.requestCancelable(type, params, expiryController.signal);
 
 		const timer = setTimeout(() => {
 			expired = true;

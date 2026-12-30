@@ -8,7 +8,6 @@ import { homePath } from "../client";
 import { sanitize } from "../contract";
 import type { LspTargetTab } from "../editor";
 
-
 export interface LspTargetHeaderProps {
 	tab: LspTargetTab;
 	home: string;

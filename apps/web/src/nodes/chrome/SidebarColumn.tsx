@@ -7,7 +7,7 @@
 import { PanelLeft } from "lucide-react";
 import { createContext, type ReactNode, type RefObject, useContext, useLayoutEffect, useRef } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, IconButton } from "../../components/ui";
 import { useMediaQuery } from "../../lib/hooks";
 import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import { LAYOUT_BOUNDS, SIDEBAR_NARROW_PX, SIDEBAR_WIDE_PX, SIDEBAR_WIDTH } from "../layout";
@@ -34,7 +34,12 @@ interface SidebarFrame {
 	heldFocus: RefObject<boolean>;
 }
 
-const SidebarFrameContext = createContext<SidebarFrame>({ open: true, show: () => {}, darwinDesktop: false, heldFocus: { current: false } });
+const SidebarFrameContext = createContext<SidebarFrame>({
+	open: true,
+	show: () => {},
+	darwinDesktop: false,
+	heldFocus: { current: false },
+});
 const SidebarContentContext = createContext<ReactNode>(null);
 
 /** Room for the window buttons of the macOS app, at the left of whichever bar is under them. */
@@ -50,7 +55,17 @@ function useHeldFocus(element: RefObject<HTMLElement | null>, held: RefObject<bo
 	}, [element, held]);
 }
 
-export function SidebarFrameProvider({ column, darwinDesktop, root, children }: { column: SidebarColumnState; darwinDesktop: boolean; root: HTMLElement | null; children: ReactNode }) {
+export function SidebarFrameProvider({
+	column,
+	darwinDesktop,
+	root,
+	children,
+}: {
+	column: SidebarColumnState;
+	darwinDesktop: boolean;
+	root: HTMLElement | null;
+	children: ReactNode;
+}) {
 	const heldFocus = useRef(false);
 	const { open, onOpenChange, waiting } = column;
 	// Hiding and showing swap one button for the other, so the keyboard goes on from the one that is there now.
@@ -60,7 +75,9 @@ export function SidebarFrameProvider({ column, darwinDesktop, root, children }: 
 		root?.querySelector<HTMLElement>("[data-toggle-rail]")?.focus();
 	}, [open, root]);
 	return (
-		<SidebarFrameContext.Provider value={{ open, show: () => onOpenChange(true), darwinDesktop, heldFocus, ...(waiting ? { waiting } : {}) }}>
+		<SidebarFrameContext.Provider
+			value={{ open, show: () => onOpenChange(true), darwinDesktop, heldFocus, ...(waiting ? { waiting } : {}) }}
+		>
 			{children}
 		</SidebarFrameContext.Provider>
 	);
@@ -70,7 +87,10 @@ export function SidebarFrameProvider({ column, darwinDesktop, root, children }: 
 export function useTopBar(): { className: string | undefined; attrs: Record<string, string> } {
 	const { open, darwinDesktop } = useContext(SidebarFrameContext);
 	if (!darwinDesktop) return { className: undefined, attrs: {} };
-	return { className: open ? undefined : WINDOW_BUTTONS, attrs: { "data-electron-drag": "", ...(open ? {} : { "data-shell-titlebar": "true" }) } };
+	return {
+		className: open ? undefined : WINDOW_BUTTONS,
+		attrs: { "data-electron-drag": "", ...(open ? {} : { "data-shell-titlebar": "true" }) },
+	};
 }
 
 /** First in the bar of every view: brings the hidden sidebar back, and says when something in it waits. */
@@ -83,12 +103,13 @@ function ShowButton() {
 	const button = useRef<HTMLButtonElement>(null);
 	useHeldFocus(button, heldFocus);
 	return (
-		<button
+		<IconButton
 			ref={button}
 			type="button"
-			className="relative flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost max-sm:size-11"
+			variant="ghost"
+			label={waiting ? `Show sidebar (${waiting})` : "Show sidebar"}
+			className="relative max-sm:size-11"
 			aria-expanded={false}
-			aria-label={waiting ? `Show sidebar (${waiting})` : "Show sidebar"}
 			onClick={show}
 			{...tip(waiting ? `Show sidebar · ${waiting}` : "Show sidebar", "sidebar.left")}
 			data-toggle-rail=""
@@ -101,7 +122,7 @@ function ShowButton() {
 					aria-hidden="true"
 				/>
 			)}
-		</button>
+		</IconButton>
 	);
 }
 
@@ -119,7 +140,17 @@ export function SidebarContent() {
 	);
 }
 
-export function SidebarColumn({ column, darwinDesktop, content, children }: { column: SidebarColumnState; darwinDesktop: boolean; content: ReactNode; children: ReactNode }) {
+export function SidebarColumn({
+	column,
+	darwinDesktop,
+	content,
+	children,
+}: {
+	column: SidebarColumnState;
+	darwinDesktop: boolean;
+	content: ReactNode;
+	children: ReactNode;
+}) {
 	const { heldFocus } = useContext(SidebarFrameContext);
 	const phone = usePhoneViewport();
 	const narrow = useMediaQuery(`(max-width: ${SIDEBAR_NARROW_PX}px)`);
@@ -129,27 +160,25 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 	useHeldFocus(aside, heldFocus);
 	usePhoneBack(phone && column.open, () => column.onOpenChange(false));
 	const hideButton = (
-		<button
+		<IconButton
 			type="button"
-			className={cn("flex shrink-0 items-center justify-center rounded-sm ws-ghost", phone ? "size-11" : "size-7")}
+			variant="ghost"
+			label="Hide sidebar"
+			className={phone ? "max-sm:size-11" : undefined}
 			aria-expanded={true}
-			aria-label="Hide sidebar"
 			onClick={() => column.onOpenChange(false)}
 			{...tip("Hide sidebar", "sidebar.left")}
 			data-toggle-rail=""
 		>
 			<PanelLeft {...uiIcon()} />
-		</button>
+		</IconButton>
 	);
 	return (
 		<>
 			<aside
 				ref={aside}
 				aria-label="Sidebar"
-				className={cn(
-					"@container/sidebar flex min-h-0 flex-col bg-sidebar select-none",
-					phone ? "fixed inset-0 z-50 w-full" : "shrink-0",
-				)}
+				className={cn("@container/sidebar flex min-h-0 flex-col bg-sidebar select-none", phone ? "fixed inset-0 z-50 w-full" : "shrink-0")}
 				style={phone ? undefined : { width }}
 				data-activity-rail=""
 			>
@@ -161,7 +190,10 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 					{...(darwinDesktop && !phone ? { "data-electron-drag": "", "data-rail-drag": "" } : {})}
 				>
 					{phone && hideButton}
-					<span className="flex size-[18px] shrink-0 items-center justify-center rounded-xs bg-active text-meta font-semibold text-ink" aria-hidden="true">
+					<span
+						className="flex size-[18px] shrink-0 items-center justify-center rounded-xs bg-active text-meta font-semibold text-ink"
+						aria-hidden="true"
+					>
 						P
 					</span>
 					<span className="min-w-0 flex-1 truncate text-ui font-semibold text-ink">Pika</span>

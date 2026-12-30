@@ -19,7 +19,8 @@ export const WORKSPACE_TOKENS = {
 } as const satisfies Record<Theme, Record<string, string>>;
 
 /** The ground of selected text as a literal: `--selection` of `styles.css` over the page. */
-export const selectionGround = (theme: Theme): string => blend(WORKSPACE_TOKENS[theme].focus, WORKSPACE_TOKENS[theme].ground, theme === "dark" ? 0.22 : 0.14);
+export const selectionGround = (theme: Theme): string =>
+	blend(WORKSPACE_TOKENS[theme].focus, WORKSPACE_TOKENS[theme].ground, theme === "dark" ? 0.22 : 0.14);
 
 /** `hex` over `base` at `alpha`, as `#rrggbb`: the terminal's search decorations accept no transparency. */
 export function blend(hex: string, base: string, alpha: number): string {

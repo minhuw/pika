@@ -53,10 +53,7 @@ declare module "monaco-editor/editor/common/services/languageFeatures" {
 }
 
 declare module "monaco-editor/editor/common/services/resolverService" {
-	import type {
-		ITextModelServiceOverride,
-		ServiceIdentifier,
-	} from "monaco-editor/editor/standalone/browser/standaloneServices";
+	import type { ITextModelServiceOverride, ServiceIdentifier } from "monaco-editor/editor/standalone/browser/standaloneServices";
 
 	export const ITextModelService: ServiceIdentifier<ITextModelServiceOverride>;
 }

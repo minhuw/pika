@@ -1,8 +1,6 @@
 import type { AgentThinkingLevel, ServiceTier } from "../../contract";
 
 export {
-	isServiceTier,
-	SERVICE_TIERS,
 	type AgentChatroomSummary,
 	type AgentContextBreakdown,
 	type AgentContextCategory,
@@ -13,12 +11,20 @@ export {
 	type AgentToolStats as AgentToolStatsTelemetry,
 	type AgentTurnTelemetry,
 	type AgentUsageTelemetry,
+	isServiceTier,
+	SERVICE_TIERS,
 	type ServiceTier,
 } from "../../contract";
 
 export type ChartEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export const CHART_EFFORTS: readonly ChartEffort[] = ["low", "medium", "high", "xhigh", "max"] as const;
-export const EFFORT_LABELS: Readonly<Record<ChartEffort, string>> = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
+export const EFFORT_LABELS: Readonly<Record<ChartEffort, string>> = {
+	low: "Low",
+	medium: "Medium",
+	high: "High",
+	xhigh: "Extra High",
+	max: "Max",
+};
 export const EFFORT_BARS: Readonly<Record<ChartEffort, number>> = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 export const TIER_META: Readonly<Record<ServiceTier, { name: string; mult: number; tag: string }>> = {
 	flex: { name: "Flex", mult: 0.5, tag: "0.5×" },
@@ -34,13 +40,31 @@ export const TURN_WALL_PHASES = [
 	{ key: "toolMs", label: "Tools", color: "var(--color-signal)", opacity: 0.9 },
 ] as const;
 
-const THINKING_TO_EFFORT: Readonly<Record<AgentThinkingLevel, ChartEffort>> = { off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+const THINKING_TO_EFFORT: Readonly<Record<AgentThinkingLevel, ChartEffort>> = {
+	off: "low",
+	minimal: "low",
+	low: "low",
+	medium: "medium",
+	high: "high",
+	xhigh: "xhigh",
+	max: "max",
+};
 const THINKING_BARS: Readonly<Record<AgentThinkingLevel, number>> = { off: 0, minimal: 1, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
-const THINKING_LABELS: Readonly<Record<AgentThinkingLevel, string>> = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
+const THINKING_LABELS: Readonly<Record<AgentThinkingLevel, string>> = {
+	off: "Off",
+	minimal: "Minimal",
+	low: "Low",
+	medium: "Medium",
+	high: "High",
+	xhigh: "Extra High",
+	max: "Max",
+};
 
-export const thinkingToChartEffort = (level: AgentThinkingLevel | undefined): ChartEffort => (level ? THINKING_TO_EFFORT[level] ?? "high" : "high");
-export const thinkingBarCount = (level: AgentThinkingLevel | undefined): number => (level ? THINKING_BARS[level] ?? 2 : 2);
-export const thinkingDisplayLabel = (level: AgentThinkingLevel | undefined): string => (level ? THINKING_LABELS[level] ?? "Medium" : "Medium");
+export const thinkingToChartEffort = (level: AgentThinkingLevel | undefined): ChartEffort =>
+	level ? (THINKING_TO_EFFORT[level] ?? "high") : "high";
+export const thinkingBarCount = (level: AgentThinkingLevel | undefined): number => (level ? (THINKING_BARS[level] ?? 2) : 2);
+export const thinkingDisplayLabel = (level: AgentThinkingLevel | undefined): string =>
+	level ? (THINKING_LABELS[level] ?? "Medium") : "Medium";
 
 export function fmtPrice(v: number): string {
 	if (!Number.isFinite(v) || v < 0) return "$0";
@@ -62,7 +86,8 @@ export function fmtTok(n: number): string {
 	return `${Math.round(n)}`;
 }
 
-export const fmtSec = (s: number): string => (!Number.isFinite(s) || s < 0 ? "0s" : s >= 90 ? `${(s / 60).toFixed(1)}m` : `${Math.round(s)}s`);
+export const fmtSec = (s: number): string =>
+	!Number.isFinite(s) || s < 0 ? "0s" : s >= 90 ? `${(s / 60).toFixed(1)}m` : `${Math.round(s)}s`;
 
 export function fmtDurationMs(ms: number): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "0ms";

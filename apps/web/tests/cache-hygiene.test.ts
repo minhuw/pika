@@ -25,7 +25,7 @@ import {
 import { FileTree } from "../src/nodes/tree";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
-import { connectFakeClient, makeAgent as baseAgent, makeAgentEntries as makeEntries, reply } from "./support/workspace";
+import { makeAgent as baseAgent, connectFakeClient, makeAgentEntries as makeEntries, reply } from "./support/workspace";
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
@@ -45,7 +45,14 @@ afterEach(() => {
 });
 
 const makeAgent = (id: string, overrides: Partial<AgentInfo> = {}) =>
-	baseAgent(id, { name: `Agent ${id}`, cwd: "/home/me/pika", leafId: `${id}-e1`, provider: "anthropic", model: "claude-sonnet-4-5", ...overrides });
+	baseAgent(id, {
+		name: `Agent ${id}`,
+		cwd: "/home/me/pika",
+		leafId: `${id}-e1`,
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		...overrides,
+	});
 
 const attachPayload = (agentId: string, entries: AgentAttachEntry[], extra: Record<string, unknown> = {}) => ({
 	generation: 1,
@@ -69,11 +76,18 @@ async function createFakeFiles(id = "node-files") {
 	await channel.start();
 	await settle();
 	const files = new NodeFiles(channel);
-	disposers.push(() => { files.dispose(); channel.close("closed"); });
+	disposers.push(() => {
+		files.dispose();
+		channel.close("closed");
+	});
 	return { node, fs, files };
 }
 
-async function createConnectedClient(options: { agents: AgentInfo[]; onMessage?: (msg: ClientMessage, node: FakeNode) => boolean | void; slashStorage?: Storage }) {
+async function createConnectedClient(options: {
+	agents: AgentInfo[];
+	onMessage?: (msg: ClientMessage, node: FakeNode) => boolean | void;
+	slashStorage?: Storage;
+}) {
 	const res = await connectFakeClient({
 		nodeId: "node-1",
 		pairFlow: true,
@@ -102,17 +116,28 @@ describe("SWR FileListCache, QuickOpen, & retained FileTree dir cache", () => {
 			}),
 		} as unknown as NodeFiles;
 
-		expect(await cache.get(fakeFiles, "~/pika/", { home: "/home/me" })).toEqual({ root: "/home/me/pika", paths: ["src/a.ts", "README.md"], truncated: false, stale: false });
+		expect(await cache.get(fakeFiles, "~/pika/", { home: "/home/me" })).toEqual({
+			root: "/home/me/pika",
+			paths: ["src/a.ts", "README.md"],
+			truncated: false,
+			stale: false,
+		});
 		expect(listCalls).toBe(1);
 
 		now += FILE_LIST_FRESH_TTL_MS - 1_000;
-		expect(await cache.get(fakeFiles, "/home/me/pika", { home: "/home/me" })).toMatchObject({ stale: false, paths: ["src/a.ts", "README.md"] });
+		expect(await cache.get(fakeFiles, "/home/me/pika", { home: "/home/me" })).toMatchObject({
+			stale: false,
+			paths: ["src/a.ts", "README.md"],
+		});
 		expect(listCalls).toBe(1);
 
 		now += 5_000;
 		currentPaths = ["src/a.ts", "src/b.ts", "README.md"];
 		const updates: string[][] = [];
-		expect(await cache.get(fakeFiles, "/home/me/pika", { onUpdate: (res) => updates.push([...res.paths]) })).toMatchObject({ stale: true, paths: ["src/a.ts", "README.md"] });
+		expect(await cache.get(fakeFiles, "/home/me/pika", { onUpdate: (res) => updates.push([...res.paths]) })).toMatchObject({
+			stale: true,
+			paths: ["src/a.ts", "README.md"],
+		});
 		await cache.get(fakeFiles, "/home/me/pika");
 		expect(listCalls).toBe(2);
 		await new Promise((r) => setTimeout(r, 0));
@@ -165,7 +190,8 @@ describe("SWR FileListCache, QuickOpen, & retained FileTree dir cache", () => {
 		fs.put("/home/me/pika/src/index.ts", "export {};", { silent: true });
 		fs.put("/home/me/pika/src/app.tsx", "export {};", { silent: true });
 		const cache = new FileListCache();
-		const open = () => render(createElement(QuickOpen, { files, root: "/home/me/pika", home: "/home/me", cache, onPick: () => {}, onClose: () => {} }));
+		const open = () =>
+			render(createElement(QuickOpen, { files, root: "/home/me/pika", home: "/home/me", cache, onPick: () => {}, onClose: () => {} }));
 
 		const first = open();
 		await screen.findByText("app.tsx");
@@ -190,7 +216,12 @@ describe("SWR FileListCache, QuickOpen, & retained FileTree dir cache", () => {
 	it("marks sharedFileListCache stale on fs.changed, write/edit/bash tool_execution_end, and turn_end (not read)", async () => {
 		const { node, client } = await createConnectedClient({
 			agents: [makeAgent("ag-fs", { cwd: "/home/me/pika" })],
-			onMessage: (msg, fake) => { if (msg.type === "fs.list") { reply(fake, msg.id, { paths: ["a.ts"], truncated: false }); return true; } },
+			onMessage: (msg, fake) => {
+				if (msg.type === "fs.list") {
+					reply(fake, msg.id, { paths: ["a.ts"], truncated: false });
+					return true;
+				}
+			},
 		});
 		const files = client.files("node-1")!;
 		await sharedFileListCache.get(files, "/home/me/pika");
@@ -232,7 +263,11 @@ describe("SWR FileListCache, QuickOpen, & retained FileTree dir cache", () => {
 		disposers.push(() => tree.dispose());
 		await settle();
 
-		const dirNames = () => tree.getSnapshot().dirs.get("/repo/src")?.entries.map((e) => e.name);
+		const dirNames = () =>
+			tree
+				.getSnapshot()
+				.dirs.get("/repo/src")
+				?.entries.map((e) => e.name);
 		tree.expand("/repo/src");
 		await settle();
 		expect(dirNames()).toEqual(["a.ts"]);
@@ -275,10 +310,18 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 				if (msg.type === "agent.attach") {
 					attachLog.push({ agentId: msg.agentId, ...(msg.afterEntryId ? { afterEntryId: msg.afterEntryId } : {}) });
 					const entries = makeEntries(msg.agentId, 2);
-					reply(fake, msg.id, { ...attachPayload(msg.agentId, msg.afterEntryId ? [] : entries), leafId: entries.at(-1)!.id, agent: makeAgent(msg.agentId, { leafId: entries.at(-1)!.id }) });
+					reply(fake, msg.id, {
+						...attachPayload(msg.agentId, msg.afterEntryId ? [] : entries),
+						leafId: entries.at(-1)!.id,
+						agent: makeAgent(msg.agentId, { leafId: entries.at(-1)!.id }),
+					});
 					return true;
 				}
-				if (msg.type === "agent.detach") { detachLog.push(msg.agentId); reply(fake, msg.id, {}); return true; }
+				if (msg.type === "agent.detach") {
+					detachLog.push(msg.agentId);
+					reply(fake, msg.id, {});
+					return true;
+				}
 			},
 		});
 
@@ -329,16 +372,27 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 		const { client } = await createConnectedClient({
 			agents: Array.from({ length: total }, (_, i) => makeAgent(`lru-${i + 1}`)),
 			onMessage: (msg, fake) => {
-				if (msg.type === "agent.attach") { reply(fake, msg.id, attachPayload(msg.agentId, makeEntries(msg.agentId, 2))); return true; }
+				if (msg.type === "agent.attach") {
+					reply(fake, msg.id, attachPayload(msg.agentId, makeEntries(msg.agentId, 2)));
+					return true;
+				}
 				if (msg.type === "agent.entry_read") {
 					const take = Math.min(chunkText.length, msg.length, Math.max(0, totalBlobBytes - msg.offset));
-					reply(fake, msg.id, { encoding: "utf8", data: take === chunkText.length ? chunkText : chunkText.slice(0, take), byteLength: take, eof: msg.offset + take >= totalBlobBytes });
+					reply(fake, msg.id, {
+						encoding: "utf8",
+						data: take === chunkText.length ? chunkText : chunkText.slice(0, take),
+						byteLength: take,
+						eof: msg.offset + take >= totalBlobBytes,
+					});
 					return true;
 				}
 			},
 		});
 
-		const cycle = async (id: string) => { await client.attachAgent("node-1", id); await client.detachAgent("node-1", id, { immediate: true }); };
+		const cycle = async (id: string) => {
+			await client.attachAgent("node-1", id);
+			await client.detachAgent("node-1", id, { immediate: true });
+		};
 		for (let i = 1; i <= MAX_WARM_THREADS; i++) await cycle(`lru-${i}`);
 		await cycle("lru-1");
 		for (let i = MAX_WARM_THREADS + 1; i <= total; i++) await cycle(`lru-${i}`);
@@ -371,10 +425,18 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 			agents: [makeAgent("ag-hover"), makeAgent("ag-click")],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") {
-					attachCalls.push({ agentId: msg.agentId, limit: msg.limit, reply: () => reply(fake, msg.id, attachPayload(msg.agentId, makeEntries(msg.agentId, 2))) });
+					attachCalls.push({
+						agentId: msg.agentId,
+						limit: msg.limit,
+						reply: () => reply(fake, msg.id, attachPayload(msg.agentId, makeEntries(msg.agentId, 2))),
+					});
 					return true;
 				}
-				if (msg.type === "agent.detach") { detachLog.push(msg.agentId); reply(fake, msg.id, {}); return true; }
+				if (msg.type === "agent.detach") {
+					detachLog.push(msg.agentId);
+					reply(fake, msg.id, {});
+					return true;
+				}
 			},
 		});
 
@@ -421,7 +483,15 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 					attachCalls.push({
 						...(msg.afterEntryId ? { afterEntryId: msg.afterEntryId } : {}),
 						reply: (sessionId, entries) =>
-							reply(fake, msg.id, attachPayload("ag-rot", entries, { generation: 2, sessionId, agent: makeAgent("ag-rot", { sessionId, leafId: entries.at(-1)?.id ?? null, generation: 2 }) })),
+							reply(
+								fake,
+								msg.id,
+								attachPayload("ag-rot", entries, {
+									generation: 2,
+									sessionId,
+									agent: makeAgent("ag-rot", { sessionId, leafId: entries.at(-1)?.id ?? null, generation: 2 }),
+								}),
+							),
 					});
 					return true;
 				}
@@ -432,7 +502,12 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 		await settle();
 		attachCalls[0]!.reply("sess-old", makeEntries("old", 2));
 		await initialAttach;
-		expect(client.getSnapshot().nodes[0]?.agentThreads?.get("ag-rot")?.entries.map((e) => e.id)).toEqual(["old-e1", "old-e2"]);
+		expect(
+			client
+				.getSnapshot()
+				.nodes[0]?.agentThreads?.get("ag-rot")
+				?.entries.map((e) => e.id),
+		).toEqual(["old-e1", "old-e2"]);
 
 		await node.send({ type: "agent.status", agent: makeAgent("ag-rot", { sessionId: "sess-new", leafId: "new-e1", generation: 2 }) });
 		await settle();
@@ -453,19 +528,47 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 describe("3-Tier Instant Slash Commands", () => {
 	it("provides Tier 0 static catalogs partitioned by agent vs conversation aligned with manifest.ts", () => {
 		const agentNames = new Set(BUILTIN_AGENT_SLASH_COMMANDS.map((c) => c.name));
-		for (const required of ["compact", "new", "goal", "herder", "molt", "handoff", "agents", "ps", "scratch", "language", "memory", "relay", "fast", "commit", "review", "verify", "simplify", "recap", "deslop", "agents-md"]) {
+		for (const required of [
+			"compact",
+			"new",
+			"goal",
+			"herder",
+			"molt",
+			"handoff",
+			"agents",
+			"ps",
+			"scratch",
+			"language",
+			"memory",
+			"relay",
+			"fast",
+			"commit",
+			"review",
+			"verify",
+			"simplify",
+			"recap",
+			"deslop",
+			"agents-md",
+		]) {
 			expect(agentNames.has(required)).toBe(true);
 		}
 		expect(agentNames.has("selfdrive")).toBe(false);
 		expect(agentNames.has("workspace")).toBe(false);
 		const convNames = new Set(BUILTIN_CONVERSATION_SLASH_COMMANDS.map((c) => c.name));
 		for (const required of ["compact", "new", "molt", "handoff", "language"]) expect(convNames.has(required)).toBe(true);
-		for (const codingOnly of ["goal", "herder", "agents", "ps", "scratch", "commit", "review", "verify"]) expect(convNames.has(codingOnly)).toBe(false);
+		for (const codingOnly of ["goal", "herder", "agents", "ps", "scratch", "commit", "review", "verify"])
+			expect(convNames.has(codingOnly)).toBe(false);
 	});
 
 	it("resolves Tier 2 live -> Tier 1 learned (sanitized localStorage SWR) -> Tier 0 builtin seamlessly", async () => {
-		const learnedAgent: AgentSlashCommand[] = [{ name: "compact", description: "Compact", source: "builtin" }, { name: "council", description: "Opt-in council", source: "extension" }];
-		const liveAgent: AgentSlashCommand[] = [{ name: "compact", description: "Compact", source: "builtin" }, { name: "custom-live", description: "Live repo prompt", source: "prompt" }];
+		const learnedAgent: AgentSlashCommand[] = [
+			{ name: "compact", description: "Compact", source: "builtin" },
+			{ name: "council", description: "Opt-in council", source: "extension" },
+		];
+		const liveAgent: AgentSlashCommand[] = [
+			{ name: "compact", description: "Compact", source: "builtin" },
+			{ name: "custom-live", description: "Live repo prompt", source: "prompt" },
+		];
 
 		expect(resolveSlashCommands("agent", undefined, undefined)).toBe(BUILTIN_AGENT_SLASH_COMMANDS);
 		expect(resolveSlashCommands("agent", [], learnedAgent)).toBe(learnedAgent);
@@ -473,8 +576,13 @@ describe("3-Tier Instant Slash Commands", () => {
 		expect(resolveSlashCommands("conversation", undefined, undefined)).toBe(BUILTIN_CONVERSATION_SLASH_COMMANDS);
 
 		const store1 = new LearnedSlashCommandsStore();
-		store1.learn("node-1", "agent", [{ name: "/council", description: "Run\u001b[31m council", source: "extension" }, { name: "invalid name with spaces", description: "dropped", source: "extension" }]);
-		expect(new LearnedSlashCommandsStore().get("node-1", "agent")).toEqual([{ name: "council", description: "Run council", source: "extension" }]);
+		store1.learn("node-1", "agent", [
+			{ name: "/council", description: "Run\u001b[31m council", source: "extension" },
+			{ name: "invalid name with spaces", description: "dropped", source: "extension" },
+		]);
+		expect(new LearnedSlashCommandsStore().get("node-1", "agent")).toEqual([
+			{ name: "council", description: "Run council", source: "extension" },
+		]);
 		expect(localStorage.getItem(LEARNED_SLASH_COMMANDS_STORAGE_KEY)).toContain("council");
 
 		localStorage.clear();
@@ -482,9 +590,16 @@ describe("3-Tier Instant Slash Commands", () => {
 			agents: [makeAgent("ag-cmd", { kind: "agent" }), makeAgent("conv-cmd", { kind: "conversation" })],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") {
-					const availableCommands: AgentSlashCommand[] = msg.agentId === "conv-cmd"
-						? [{ name: "compact", source: "builtin" }, { name: "conv-special", description: "Conversation command", source: "extension" }]
-						: [{ name: "compact", source: "builtin" }, { name: "council", description: "Technical council", source: "extension" }];
+					const availableCommands: AgentSlashCommand[] =
+						msg.agentId === "conv-cmd"
+							? [
+									{ name: "compact", source: "builtin" },
+									{ name: "conv-special", description: "Conversation command", source: "extension" },
+								]
+							: [
+									{ name: "compact", source: "builtin" },
+									{ name: "council", description: "Technical council", source: "extension" },
+								];
 					const { agent: _omit, ...base } = attachPayload(msg.agentId, [], { availableCommands });
 					reply(fake, msg.id, base);
 					return true;
@@ -501,6 +616,11 @@ describe("3-Tier Instant Slash Commands", () => {
 		expect(client.learnedCommands("node-1", "conversation").map((c) => c.name)).toEqual(["compact", "conv-special"]);
 		expect(client.resolveCommands("node-1", undefined, "agent").map((c) => c.name)).toEqual(["compact", "council"]);
 		expect(client.resolveCommands("node-1", undefined, "conversation").map((c) => c.name)).toEqual(["compact", "conv-special"]);
-		expect(client.getSnapshot().nodes[0]?.agentThreads?.get("ag-cmd")?.lastKnownCommands?.map((c) => c.name)).toEqual(["compact", "council"]);
+		expect(
+			client
+				.getSnapshot()
+				.nodes[0]?.agentThreads?.get("ag-cmd")
+				?.lastKnownCommands?.map((c) => c.name),
+		).toEqual(["compact", "council"]);
 	});
 });

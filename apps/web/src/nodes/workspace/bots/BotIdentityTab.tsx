@@ -504,8 +504,7 @@ export function BotIdentityTab({
 	}, [grantedProjectIds, bot.projectIds]);
 
 	const effectivePauseStatus = localPauseStatus !== undefined ? localPauseStatus : (pauseStatus ?? null);
-	const effectiveBotEpoch =
-		localEpoch ?? (typeof bot.botEpoch === "number" ? bot.botEpoch : effectivePauseStatus?.botEpoch);
+	const effectiveBotEpoch = localEpoch ?? (typeof bot.botEpoch === "number" ? bot.botEpoch : effectivePauseStatus?.botEpoch);
 	const effectivePaused = localPaused ?? (effectivePauseStatus ? effectivePauseStatus.paused : Boolean(bot.paused));
 	const effectiveProjectIds = useMemo(
 		() => localProjectIds ?? grantedProjectIds ?? bot.projectIds ?? [],
@@ -518,11 +517,7 @@ export function BotIdentityTab({
 		if (effectivePauseStatus?.status !== "pause_committed" || !canPollPause) return;
 		let cancelled = false;
 		const timer = setInterval(() => {
-			const fetchStatus = onRefreshPauseStatus
-				? onRefreshPauseStatus()
-				: api
-					? api.botPauseStatus(bot.id)
-					: Promise.resolve(null);
+			const fetchStatus = onRefreshPauseStatus ? onRefreshPauseStatus() : api ? api.botPauseStatus(bot.id) : Promise.resolve(null);
 			void fetchStatus
 				.then((next) => {
 					if (cancelled || !next) return;
@@ -609,9 +604,7 @@ export function BotIdentityTab({
 		const previous = lastSettingsDefaults.current;
 		lastBotId.current = bot.id;
 		lastSettingsDefaults.current = settingsDefaults;
-		settingsForm.reset(
-			switched ? settingsDefaults : rebaseBotSettingsValues(settingsForm.state.values, previous, settingsDefaults),
-		);
+		settingsForm.reset(switched ? settingsDefaults : rebaseBotSettingsValues(settingsForm.state.values, previous, settingsDefaults));
 	}, [bot.id, settingsDefaults, settingsForm]);
 
 	const soulBytes = utf8Length(soul.text);
@@ -770,11 +763,7 @@ export function BotIdentityTab({
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-identity-tab="">
 			<div className="mx-auto max-w-[820px] space-y-7">
 				{feedback && (
-					<DismissibleNotice
-						tone={feedback.tone === "error" ? "red" : "green"}
-						text={feedback.text}
-						onDismiss={() => setFeedback(null)}
-					/>
+					<DismissibleNotice tone={feedback.tone === "error" ? "red" : "green"} text={feedback.text} onDismiss={() => setFeedback(null)} />
 				)}
 
 				{/* SOUL.md persona editor — one explicit Save model */}
@@ -787,10 +776,7 @@ export function BotIdentityTab({
 						</>
 					}
 					actions={
-						<span
-							className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
-							data-bot-soul-bytes=""
-						>
+						<span className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")} data-bot-soul-bytes="">
 							{formatSoulByteMeter(soulBytes)}
 						</span>
 					}
@@ -934,9 +920,7 @@ export function BotIdentityTab({
 										data-bot-granted-project={projectId}
 										title={label}
 										description={
-											proj && proj.name?.trim() && proj.name.trim() !== proj.key ? (
-												<span className="font-mono">{proj.key}</span>
-											) : undefined
+											proj && proj.name?.trim() && proj.name.trim() !== proj.key ? <span className="font-mono">{proj.key}</span> : undefined
 										}
 										right={
 											canManageProjects && (
@@ -1152,12 +1136,7 @@ export function BotIdentityTab({
 													value={field.state.value}
 													onValueChange={(next) => field.handleChange((next ?? "") as "" | AgentThinkingLevel)}
 												>
-													<SelectTrigger
-														id={thinkingId}
-														size="sm"
-														aria-label="Default effort"
-														data-bot-settings-thinking=""
-													>
+													<SelectTrigger id={thinkingId} size="sm" aria-label="Default effort" data-bot-settings-thinking="">
 														<SelectValue className="data-placeholder:text-ink" />
 													</SelectTrigger>
 													<SelectContent>

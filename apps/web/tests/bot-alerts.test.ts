@@ -26,7 +26,13 @@ const need = (id: string, count = 1, over: Partial<BotNeedRecord> = {}): BotNeed
 	...over,
 });
 const nodes = (...needs: BotNeedRecord[]) =>
-	[{ info: { id: "n1", name: "studio", online: true }, bots: [{ id: "b1", name: "Release Shepherd" }], botNeeds: new Map([["b1", needs]]) }] as unknown as NodeView[];
+	[
+		{
+			info: { id: "n1", name: "studio", online: true },
+			bots: [{ id: "b1", name: "Release Shepherd" }],
+			botNeeds: new Map([["b1", needs]]),
+		},
+	] as unknown as NodeView[];
 
 describe("BotAlerts", () => {
 	it("tells of an entry once: not for a further count, not after a reload", () => {
@@ -43,7 +49,9 @@ describe("BotAlerts", () => {
 
 	it("tells of a webhook's run that was cut off", () => {
 		const failure = { kind: "failed", task: "webhook:wh_1", triggerKind: "webhook", count: 1, lastAt: 1_000 };
-		expect(new BotAlerts().update(nodes(need("w", 1, { title: "Webhook failed", metadata: { failure } }))).map((a) => a.body)).toEqual(["Webhook failed. The model provider could not be reached."]);
+		expect(new BotAlerts().update(nodes(need("w", 1, { title: "Webhook failed", metadata: { failure } }))).map((a) => a.body)).toEqual([
+			"Webhook failed. The model provider could not be reached.",
+		]);
 	});
 
 	it("tells of an entry from before the page was opened, and not of closed ones or of what an older node has", () => {
@@ -63,7 +71,10 @@ describe("useBotAlerts", () => {
 			static permission = "granted";
 			onclick?: () => void;
 			body?: string;
-			constructor(readonly title: string, options?: NotificationOptions) {
+			constructor(
+				readonly title: string,
+				options?: NotificationOptions,
+			) {
 				this.body = options?.body;
 				shown.push(this);
 			}
@@ -75,14 +86,21 @@ describe("useBotAlerts", () => {
 		const view = renderHook(({ snap }) => useBotAlerts(snap, client, open), { initialProps: { snap: snapshot(1) } });
 		view.rerender({ snap: snapshot(1, need("x")) });
 		view.rerender({ snap: snapshot(1, need("x", 2)) });
-		expect(shown.map((n) => [n.title, n.body])).toEqual([["Release Shepherd", "Nightly sweep failed. The model provider could not be reached."]]);
+		expect(shown.map((n) => [n.title, n.body])).toEqual([
+			["Release Shepherd", "Nightly sweep failed. The model provider could not be reached."],
+		]);
 		shown[0]!.onclick!();
 		expect(open).toHaveBeenCalledWith("/workspace?bot=b1");
 	});
 
 	it("keeps an alert until the browser may show it", () => {
 		const shown: string[] = [];
-		const Fake = Object.assign(function (title: string) { shown.push(title); }, { permission: "default" });
+		class Fake {
+			static permission = "default";
+			constructor(readonly title: string) {
+				shown.push(title);
+			}
+		}
 		vi.stubGlobal("Notification", Fake);
 		const client = fakeClient();
 		const view = renderHook(({ snap }) => useBotAlerts(snap, client, vi.fn()), { initialProps: { snap: snapshot(1, need("x")) } });
@@ -94,11 +112,7 @@ describe("useBotAlerts", () => {
 });
 
 describe("AttentionAlerts & useAttentionAlerts", () => {
-	const attentionItem = (
-		itemId: string,
-		attentionSeq: number,
-		over: Partial<AttentionItem> = {},
-	): AttentionItem => ({
+	const attentionItem = (itemId: string, attentionSeq: number, over: Partial<AttentionItem> = {}): AttentionItem => ({
 		id: itemId,
 		itemId,
 		kind: "bot_failure",
@@ -156,7 +170,10 @@ describe("AttentionAlerts & useAttentionAlerts", () => {
 			onclick?: () => void;
 			body?: string;
 			tag?: string;
-			constructor(readonly title: string, options?: NotificationOptions) {
+			constructor(
+				readonly title: string,
+				options?: NotificationOptions,
+			) {
 				this.body = options?.body;
 				this.tag = options?.tag;
 				shown.push(this);

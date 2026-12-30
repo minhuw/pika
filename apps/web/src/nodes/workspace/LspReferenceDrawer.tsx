@@ -5,6 +5,7 @@
 import { FileCode2, Lock, X } from "lucide-react";
 import { useEffect, useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
+import { IconButton, Pressable } from "../../components/ui";
 import { homePath } from "../client";
 import { sanitize } from "../contract";
 import { baseName } from "../files";
@@ -26,10 +27,7 @@ export interface LspReferenceDrawerProps {
 
 export function LspReferenceDrawer({ home }: LspReferenceDrawerProps) {
 	const bridge = useSyncExternalStore(subscribeLspBridge, getLspBridge);
-	const state = useSyncExternalStore(
-		bridge?.subscribeDrawer ?? NOOP_UNSUB,
-		bridge?.getDrawerSnapshot ?? GET_EMPTY_DRAWER,
-	);
+	const state = useSyncExternalStore(bridge?.subscribeDrawer ?? NOOP_UNSUB, bridge?.getDrawerSnapshot ?? GET_EMPTY_DRAWER);
 
 	useEffect(() => {
 		if (!state.open || !bridge) return;
@@ -53,24 +51,20 @@ export function LspReferenceDrawer({ home }: LspReferenceDrawerProps) {
 			<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<span className="text-meta font-semibold text-ink">{drawerHeading(state.kind)}</span>
-					{state.symbolName && (
-						<span className="truncate font-mono text-meta text-muted">{sanitize(state.symbolName)}</span>
-					)}
+					{state.symbolName && <span className="truncate font-mono text-meta text-muted">{sanitize(state.symbolName)}</span>}
 					{!state.loading && (
-						<span className="tnum shrink-0 rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle">
-							{state.locations.length}
-						</span>
+						<span className="tnum shrink-0 rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle">{state.locations.length}</span>
 					)}
 				</div>
-				<button
+				<IconButton
 					type="button"
 					onClick={() => bridge.closeDrawer()}
-					aria-label="Close references drawer"
 					data-lsp-drawer-close=""
 					className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+					label="Close references drawer"
 				>
 					<X {...uiIcon(14)} />
-				</button>
+				</IconButton>
 			</div>
 
 			<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -94,11 +88,12 @@ export function LspReferenceDrawer({ home }: LspReferenceDrawerProps) {
 							const displayPath = homePath(cleanPath, home);
 							return (
 								<li key={`${loc.filePath}:${line}:${col}:${idx}`}>
-									<button
+									<Pressable
 										type="button"
 										onClick={() => bridge.openLocation(state.nodeId, loc)}
 										data-lsp-drawer-item=""
 										className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+										variant="row"
 									>
 										{loc.readOnlyTarget ? (
 											<Lock {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -107,30 +102,22 @@ export function LspReferenceDrawer({ home }: LspReferenceDrawerProps) {
 										)}
 										<span className="min-w-0 flex-1">
 											<span className="flex items-center gap-1.5">
-												<span className="truncate text-ui font-medium text-ink">
-													{sanitize(baseName(loc.filePath))}
-												</span>
+												<span className="truncate text-ui font-medium text-ink">{sanitize(baseName(loc.filePath))}</span>
 												<span className="tnum shrink-0 font-mono text-meta text-subtle">
 													:{line}:{col}
 												</span>
-												{loc.readOnlyTarget && (
-													<span className="shrink-0 rounded-xs bg-soft px-1 text-meta text-subtle">
-														Read-only
-													</span>
-												)}
+												{loc.readOnlyTarget && <span className="shrink-0 rounded-xs bg-soft px-1 text-meta text-subtle">Read-only</span>}
 											</span>
 											<span className="block truncate font-mono text-meta text-muted">{displayPath}</span>
 										</span>
-									</button>
+									</Pressable>
 								</li>
 							);
 						})}
 					</ul>
 				)}
 				{state.truncated && (
-					<p className="border-t border-line px-2 pt-2 pb-1 text-meta text-subtle">
-						Results capped to keep the workspace responsive.
-					</p>
+					<p className="border-t border-line px-2 pt-2 pb-1 text-meta text-subtle">Results capped to keep the workspace responsive.</p>
 				)}
 			</div>
 		</aside>

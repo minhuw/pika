@@ -3,7 +3,7 @@
 import { Image, Monitor } from "lucide-react";
 import { useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
 import { ModeSidebarSectionCard, SidebarHeader, SidebarRowRemoveButton } from "./sidebarShared";
@@ -100,17 +100,21 @@ export function DesktopModeSidebar({
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
 				<ModeSidebarSectionCard title="Nodes" sectionAttr="data-desktop-nodes-section" count={nodes.length}>
 					{nodes.length === 0 ? (
-						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-nodes-empty="">No nodes connected.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-nodes-empty="">
+							No nodes connected.
+						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">
 							{nodes.map((node) => {
 								const active = node.id === activeNodeId;
 								const cleanName = sanitize(node.name.trim()) || node.id;
 								const statusHint = !node.online ? "Offline" : !node.rtcCapable ? "No RTC" : undefined;
-								const tooltip = !node.online ? `${cleanName} · Offline` : `${cleanName} · Online (${node.rtcCapable ? "WebRTC ready" : "WebRTC disabled"})`;
+								const tooltip = !node.online
+									? `${cleanName} · Offline`
+									: `${cleanName} · Online (${node.rtcCapable ? "WebRTC ready" : "WebRTC disabled"})`;
 								return (
 									<li key={node.id}>
-										<button
+										<Pressable
 											type="button"
 											aria-current={active ? "page" : undefined}
 											data-active={active ? "true" : undefined}
@@ -120,11 +124,23 @@ export function DesktopModeSidebar({
 											onClick={() => onSelectNode?.(node.id)}
 											{...tip(tooltip)}
 											className={cn(ROW_CLS, !node.online && "opacity-65")}
+											variant="row"
 										>
-											<span className={cn("size-[6px] shrink-0 rounded-full", node.online ? "bg-green-glyph" : "bg-subtle/40")} data-node-status-dot={node.online ? "online" : "offline"} aria-hidden="true" />
-											<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanName}</span>
+											<span
+												className={cn("size-[6px] shrink-0 rounded-full", node.online ? "bg-green-glyph" : "bg-subtle/40")}
+												data-node-status-dot={node.online ? "online" : "offline"}
+												aria-hidden="true"
+											/>
+											<span
+												className={cn(
+													"min-w-0 flex-1 truncate text-ui",
+													active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
+												)}
+											>
+												{cleanName}
+											</span>
 											{statusHint && <span className="shrink-0 text-meta text-subtle">{statusHint}</span>}
-										</button>
+										</Pressable>
 									</li>
 								);
 							})}
@@ -136,14 +152,23 @@ export function DesktopModeSidebar({
 					title="Displays"
 					sectionAttr="data-desktop-displays-section"
 					right={
-						<span className={cn("inline-flex shrink-0 items-center gap-1.5 text-meta", interactive ? "font-medium text-ink" : "text-subtle")} data-desktop-lease-indicator={leaseMode} {...tip(leaseTip)}>
-							<span className={cn("size-[6px] shrink-0 rounded-full", interactive ? "bg-yellow-glyph" : "bg-subtle/40")} aria-hidden="true" />
+						<span
+							className={cn("inline-flex shrink-0 items-center gap-1.5 text-meta", interactive ? "font-medium text-ink" : "text-subtle")}
+							data-desktop-lease-indicator={leaseMode}
+							{...tip(leaseTip)}
+						>
+							<span
+								className={cn("size-[6px] shrink-0 rounded-full", interactive ? "bg-yellow-glyph" : "bg-subtle/40")}
+								aria-hidden="true"
+							/>
 							<span>{interactive ? "Interactive" : "View-only"}</span>
 						</span>
 					}
 				>
 					{displays.length === 0 ? (
-						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-displays-empty="">No displays detected.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-displays-empty="">
+							No displays detected.
+						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">
 							{displays.map((display) => {
@@ -152,7 +177,7 @@ export function DesktopModeSidebar({
 								const cleanResolution = display.resolution?.trim() ? sanitize(display.resolution.trim()) : undefined;
 								return (
 									<li key={display.id}>
-										<button
+										<Pressable
 											type="button"
 											aria-current={active ? "page" : undefined}
 											data-active={active ? "true" : undefined}
@@ -160,11 +185,25 @@ export function DesktopModeSidebar({
 											onClick={() => onSelectDisplay?.(display.id)}
 											{...tip(cleanResolution ? `${cleanLabel} (${cleanResolution})` : cleanLabel)}
 											className={ROW_CLS}
+											variant="row"
 										>
-											<Monitor {...uiIcon(14)} className={cn("shrink-0 transition-colors duration-[140ms]", active ? "text-ink" : "text-subtle group-hover:text-ink")} />
-											<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanLabel}</span>
+											<Monitor
+												{...uiIcon(14)}
+												className={cn(
+													"shrink-0 transition-colors duration-[140ms]",
+													active ? "text-ink" : "text-subtle group-hover:text-ink",
+												)}
+											/>
+											<span
+												className={cn(
+													"min-w-0 flex-1 truncate text-ui",
+													active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
+												)}
+											>
+												{cleanLabel}
+											</span>
 											{cleanResolution && <span className="shrink-0 text-meta text-subtle tnum">{cleanResolution}</span>}
-										</button>
+										</Pressable>
 									</li>
 								);
 							})}
@@ -174,7 +213,9 @@ export function DesktopModeSidebar({
 
 				<ModeSidebarSectionCard title="Snapshots" sectionAttr="data-desktop-snapshots-section" count={snapshots.length}>
 					{snapshots.length === 0 ? (
-						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-snapshots-empty="">No snapshots yet. Use Attach Frame or Crop Region.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-snapshots-empty="">
+							No snapshots yet. Use Attach Frame or Crop Region.
+						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">
 							{snapshots.map((snapshot) => {
@@ -182,21 +223,31 @@ export function DesktopModeSidebar({
 								const age = formatSnapshotAge(snapshot.timestamp, clockNow);
 								return (
 									<li key={snapshot.id} className="group relative" data-desktop-snapshot-item={snapshot.id}>
-										<button
+										<Pressable
 											type="button"
 											data-desktop-snapshot-row={snapshot.id}
 											onClick={() => onSelectSnapshot?.(snapshot)}
 											{...tip(`Attach ${cleanLabel} to Agent`)}
-											className={cn("flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7")}
+											className={cn(
+												"flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row",
+												onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7",
+											)}
+											variant="row"
 										>
 											<Image {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
 											<span className="min-w-0 flex-1 truncate text-ui text-muted group-hover:text-ink">{cleanLabel}</span>
 											{age && (
-												<span className={cn("shrink-0 text-meta text-subtle tnum", onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden")} data-snapshot-age="">
+												<span
+													className={cn(
+														"shrink-0 text-meta text-subtle tnum",
+														onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden",
+													)}
+													data-snapshot-age=""
+												>
 													{age}
 												</span>
 											)}
-										</button>
+										</Pressable>
 										{onRemoveSnapshot && (
 											<SidebarRowRemoveButton
 												ariaLabel={`Remove snapshot ${cleanLabel}`}

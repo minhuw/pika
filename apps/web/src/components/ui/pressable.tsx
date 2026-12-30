@@ -31,4 +31,4 @@ function Pressable({ className, variant, type = "button", ...props }: PressableP
 	return <ButtonPrimitive data-slot="pressable" type={type} className={cn(pressableVariants({ variant }), className)} {...props} />;
 }
 
-export { Pressable, pressableVariants, type PressableProps };
+export { Pressable, type PressableProps, pressableVariants };

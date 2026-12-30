@@ -94,7 +94,9 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		// Multi-byte UTF-8 string: 2,731 CJK chars = 8,193 UTF-8 bytes (exceeds 8,192 B cap despite < 8,192 chars)
 		const tooLarge = "漢".repeat(2_731);
 		fireEvent.change(soul(), { target: { value: tooLarge } });
-		expect(view.container.querySelector("[data-bot-soul-bytes]")?.textContent).toContain(`8,193 / ${BOT_SOUL_MD_MAX_BYTES.toLocaleString("en")} B`);
+		expect(view.container.querySelector("[data-bot-soul-bytes]")?.textContent).toContain(
+			`8,193 / ${BOT_SOUL_MD_MAX_BYTES.toLocaleString("en")} B`,
+		);
 		expect(view.container.querySelector("[data-bot-soul-error]")?.textContent).toContain("8,192");
 
 		await act(async () => {

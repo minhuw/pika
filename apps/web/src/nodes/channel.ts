@@ -1,28 +1,28 @@
 import {
+	type Body,
+	type ChannelBody,
 	ChannelError,
-	finishClientHandshake,
+	type ClientPairHandshake,
+	type ClientPending,
 	fingerprint,
+	finishClientHandshake,
 	fromBase64Url,
+	type Identity,
 	maxInnerJsonForFrame,
+	type NodeEvent,
+	type Notice,
 	parseChannelBody,
 	parseJson,
 	parseNodeMessage,
-	startHandshake,
-	timing,
-	utf8Length,
-	type Body,
-	type ChannelBody,
-	type ClientPairHandshake,
-	type ClientPending,
-	type Identity,
-	type NodeEvent,
-	type Notice,
 	type ReplyError,
 	type Requests,
 	type RequestType,
 	type Results,
 	type Session,
 	type Stat,
+	startHandshake,
+	timing,
+	utf8Length,
 	type Welcome,
 } from "./contract";
 import type { ChannelRoute } from "./socket";
@@ -136,7 +136,11 @@ export class NodeChannel {
 		this.#handshakeTimer = setTimeout(() => {
 			if (this.#state.kind === "handshaking") this.close("handshake_timeout");
 		}, timing.handshakeTimeoutMs);
-		const pending = await startHandshake(this.#options.identity, { channel: this.route.channel, node: this.route.node }, this.#options.label);
+		const pending = await startHandshake(
+			this.#options.identity,
+			{ channel: this.route.channel, node: this.route.node },
+			this.#options.label,
+		);
 		if (this.#state.kind !== "handshaking") return;
 		this.#pending = pending;
 		this.route.send(pending.hs1);

@@ -2,7 +2,17 @@ import { describe, expect, it } from "vitest";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { NodeEvent, Requests, RequestType, Results, TerminalInfo } from "../src/nodes/contract";
 import {
-	ClosedPanes, closePane, keepsPaneOnExit, paneEvent, removePane, rerunPane, shellPane, splitPane, splitSize, type PaneHost, type PaneTab,
+	ClosedPanes,
+	closePane,
+	keepsPaneOnExit,
+	type PaneHost,
+	type PaneTab,
+	paneEvent,
+	removePane,
+	rerunPane,
+	shellPane,
+	splitPane,
+	splitSize,
 } from "../src/nodes/panes/actions";
 import { leaf as L, leaves, type PaneTree } from "../src/nodes/panes/pane-tree";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
@@ -14,11 +24,26 @@ const C = (first: PaneTree, second: PaneTree): PaneTree => ({ type: "split", dir
 const T = (tree: PaneTree, focused: string): PaneTab => ({ tree, focused });
 const ab = R(L("a"), L("b"));
 const abc = R(L("a"), C(L("b"), L("c")));
-const killCall = (terminalId: string, signal?: "SIGHUP") => ({ type: "term.kill", params: signal ? { terminalId, signal } : { terminalId } });
-const evExit = (terminalId: string, code: number | null = 0, signal: string | null = null): NodeEvent => ({ type: "term.exit", terminalId, code, signal });
-const evRm = (terminalId: string, replacedBy?: string): NodeEvent => ({ type: "term.removed", terminalId, ...(replacedBy ? { replacedBy } : {}) });
+const killCall = (terminalId: string, signal?: "SIGHUP") => ({
+	type: "term.kill",
+	params: signal ? { terminalId, signal } : { terminalId },
+});
+const evExit = (terminalId: string, code: number | null = 0, signal: string | null = null): NodeEvent => ({
+	type: "term.exit",
+	terminalId,
+	code,
+	signal,
+});
+const evRm = (terminalId: string, replacedBy?: string): NodeEvent => ({
+	type: "term.removed",
+	terminalId,
+	...(replacedBy ? { replacedBy } : {}),
+});
 const err = (code: string, message: string) => new NodeRequestError({ code, message });
-const tick2 = async () => { await Promise.resolve(); await Promise.resolve(); };
+const tick2 = async () => {
+	await Promise.resolve();
+	await Promise.resolve();
+};
 
 function fakeNode(terminals: TerminalInfo[], live: Record<string, string> = {}) {
 	const calls: { type: RequestType; params: unknown }[] = [];
@@ -61,29 +86,52 @@ function fakeNode(terminals: TerminalInfo[], live: Record<string, string> = {}) 
 		throw new Error(`unexpected ${type}`);
 	};
 	return {
-		calls, channel: { request }, hold: (type: RequestType = "term.create") => (hold = type),
-		release: () => { hold = undefined; for (const g of gates.splice(0)) g(); },
-		forget: (id: string) => known.delete(id), exit: (id: string) => exited.add(id), listed: (id: string) => known.has(id),
+		calls,
+		channel: { request },
+		hold: (type: RequestType = "term.create") => (hold = type),
+		release: () => {
+			hold = undefined;
+			for (const g of gates.splice(0)) g();
+		},
+		forget: (id: string) => known.delete(id),
+		exit: (id: string) => exited.add(id),
+		listed: (id: string) => known.has(id),
 	};
 }
 
 function host(node: ReturnType<typeof fakeNode>, tab: PaneTab | undefined, terminals: TerminalInfo[] = [], connected = true) {
 	const state = { tab, closed: 0, errors: [] as unknown[] };
-	const [byId, client] = [new Map(terminals.map((t) => [t.terminalId, t])), { channel: (id: string) => (connected && id === "n1" ? node.channel : undefined) }];
+	const [byId, client] = [
+		new Map(terminals.map((t) => [t.terminalId, t])),
+		{ channel: (id: string) => (connected && id === "n1" ? node.channel : undefined) },
+	];
 	return {
 		state,
 		host: {
-			client, node: "n1", closed: new ClosedPanes(client, (e) => state.errors.push(e)),
-			read: () => state.tab, write: (next) => { state.tab = next; },
-			closeTab: () => { state.tab = undefined; state.closed++; }, terminal: (id) => byId.get(id),
+			client,
+			node: "n1",
+			closed: new ClosedPanes(client, (e) => state.errors.push(e)),
+			read: () => state.tab,
+			write: (next) => {
+				state.tab = next;
+			},
+			closeTab: () => {
+				state.tab = undefined;
+				state.closed++;
+			},
+			terminal: (id) => byId.get(id),
 		} satisfies PaneHost,
 	};
 }
 const mkSingle = (more: Partial<TerminalInfo> = {}, live: Record<string, string> = {}, connected = true) => {
-	const a = info("a", more); const node = fakeNode([a], live); return { node, live, ...host(node, T(L("a"), "a"), [a], connected) };
+	const a = info("a", more);
+	const node = fakeNode([a], live);
+	return { node, live, ...host(node, T(L("a"), "a"), [a], connected) };
 };
 const mkPair = (focused = "a", live: Record<string, string> = {}, listTerms = false) => {
-	const terms = [info("a"), info("b")]; const node = fakeNode(terms, live); return { node, ...host(node, T(ab, focused), listTerms ? terms : []) };
+	const terms = [info("a"), info("b")];
+	const node = fakeNode(terms, live);
+	return { node, ...host(node, T(ab, focused), listTerms ? terms : []) };
 };
 
 describe("splitting a pane", () => {
@@ -91,12 +139,15 @@ describe("splitting a pane", () => {
 		const { node, live, host: h, state } = mkSingle({}, { a: "/home/me/src/pika" });
 		expect((await splitPane(h, "row"))?.terminalId).toBe("new1");
 		expect([node.calls.map((c) => c.type), node.calls[1]!.params, state.tab]).toEqual([
-			["term.cwd", "term.create"], { cols: 59, rows: 40, cwd: "/home/me/src/pika" }, T(R(L("a"), L("new1")), "new1"),
+			["term.cwd", "term.create"],
+			{ cols: 59, rows: 40, cwd: "/home/me/src/pika" },
+			T(R(L("a"), L("new1")), "new1"),
 		]);
 		live.new1 = "/tmp/work";
 		await splitPane(h, "column");
 		expect([node.calls.at(-1)!.params, state.tab]).toEqual([
-			{ cols: 80, rows: 24, cwd: "/tmp/work" }, T(R(L("a"), C(L("new1"), L("new2"))), "new2"),
+			{ cols: 80, rows: 24, cwd: "/tmp/work" },
+			T(R(L("a"), C(L("new1"), L("new2"))), "new2"),
 		]);
 	});
 	it("falls back to where the terminal started when term.cwd has no answer", async () => {
@@ -107,16 +158,22 @@ describe("splitting a pane", () => {
 	});
 	it("goes next to the pane focused now when the source closed while the terminal started", async () => {
 		const { node, host: h, state } = mkPair("a", { a: "/x" }, true);
-		node.hold(); const pending = splitPane(h, "column"); await tick2();
+		node.hold();
+		const pending = splitPane(h, "column");
+		await tick2();
 		removePane(h, "a");
 		expect(state.tab).toEqual(T(L("b"), "b"));
-		node.release(); await pending;
+		node.release();
+		await pending;
 		expect(state.tab).toEqual(T(C(L("b"), L("new1")), "new1"));
 	});
 	it("kills the new terminal when the tab closed while it started", async () => {
 		const { node, host: h, state } = mkSingle({}, { a: "/x" });
-		node.hold(); const pending = splitPane(h, "row"); await tick2();
-		state.tab = undefined; node.release();
+		node.hold();
+		const pending = splitPane(h, "row");
+		await tick2();
+		state.tab = undefined;
+		node.release();
 		expect([await pending, node.calls.at(-1)]).toEqual([undefined, killCall("new1", "SIGHUP")]);
 	});
 	it("throws without a connection", async () => {
@@ -173,7 +230,16 @@ describe("closing a pane & node events", () => {
 
 describe("setup terminals", () => {
 	const setup = (id: string, more: Partial<TerminalInfo> = {}) =>
-		info(id, { argv: ["sh", "-c", "npm ci"], cwd: "/w/app-fix", worktreePath: "/w/app-fix", checkoutId: "c".repeat(32), role: "setup", cols: 100, rows: 30, ...more });
+		info(id, {
+			argv: ["sh", "-c", "npm ci"],
+			cwd: "/w/app-fix",
+			worktreePath: "/w/app-fix",
+			checkoutId: "c".repeat(32),
+			role: "setup",
+			cols: 100,
+			rows: 30,
+			...more,
+		});
 	const exitedSetup = (tree: PaneTree, focused: string, code = 1, extra: TerminalInfo[] = []) => {
 		const terms = [setup("s", { exited: { code, signal: null } }), ...extra];
 		const node = fakeNode(terms);
@@ -181,7 +247,12 @@ describe("setup terminals", () => {
 		return { node, ...host(node, T(tree, focused), terms) };
 	};
 	it("keep their pane when they exit; other terminals still lose theirs", () => {
-		expect([keepsPaneOnExit(setup("s")), keepsPaneOnExit(info("a")), keepsPaneOnExit(info("a", { role: "later" })), keepsPaneOnExit(undefined)]).toEqual([true, false, false, false]);
+		expect([
+			keepsPaneOnExit(setup("s")),
+			keepsPaneOnExit(info("a")),
+			keepsPaneOnExit(info("a", { role: "later" })),
+			keepsPaneOnExit(undefined),
+		]).toEqual([true, false, false, false]);
 		const { host: h, state } = host(fakeNode([]), T(R(L("s"), L("a")), "s"), [setup("s"), info("a")]);
 		paneEvent(h, evExit("s", 1));
 		expect(state.tab).toEqual(T(R(L("s"), L("a")), "s"));
@@ -196,7 +267,11 @@ describe("setup terminals", () => {
 			[T(R(L("s"), L("a")), "a"), [setup("s"), info("a")], T(R(L("s2"), L("a")), "a")],
 			[T(L("s"), "s"), [setup("s")], T(L("s2"), "s2")],
 			[T(R(L("s"), L("s2")), "s"), [], T(L("s2"), "s2")],
-		] as const) { const env = host(node, tab, [...terms]); paneEvent(env.host, evRm("s", "s2")); expect(env.state.tab).toEqual(want); }
+		] as const) {
+			const env = host(node, tab, [...terms]);
+			paneEvent(env.host, evRm("s", "s2"));
+			expect(env.state.tab).toEqual(want);
+		}
 	});
 	it("rerun in their pane through term.restart, with focus", async () => {
 		const { node, host: h, state } = exitedSetup(R(L("a"), L("s")), "a", 1, [info("a")]);
@@ -210,7 +285,11 @@ describe("setup terminals", () => {
 	it("open a shell in their worktree in their pane, then leave the node's list", async () => {
 		const { node, host: h, state } = exitedSetup(C(L("s"), L("a")), "a");
 		expect((await shellPane(h, "s"))?.terminalId).toBe("new1");
-		expect([node.calls, state.tab, node.listed("s")]).toEqual([[{ type: "term.create", params: { cols: 100, rows: 30, cwd: "/w/app-fix" } }, killCall("s")], T(C(L("new1"), L("a")), "new1"), false]);
+		expect([node.calls, state.tab, node.listed("s")]).toEqual([
+			[{ type: "term.create", params: { cols: 100, rows: 30, cwd: "/w/app-fix" } }, killCall("s")],
+			T(C(L("new1"), L("a")), "new1"),
+			false,
+		]);
 	});
 	it("keep the exited terminal and hang the shell up when the tab closed while it started", async () => {
 		const { node, host: h, state } = exitedSetup(L("s"), "s");
@@ -230,22 +309,40 @@ describe("setup terminals", () => {
 describe("a closed pane's terminal", () => {
 	const hupExit = (id: string) => evExit(id, null, "SIGHUP");
 	const settle = () => new Promise((r) => setTimeout(r, 0));
-	const feedSettle = async (h: PaneHost, ...evs: NodeEvent[]) => { for (const ev of evs) { h.closed.event("n1", ev); paneEvent(h, ev); } await settle(); };
+	const feedSettle = async (h: PaneHost, ...evs: NodeEvent[]) => {
+		for (const ev of evs) {
+			h.closed.event("n1", ev);
+			paneEvent(h, ev);
+		}
+		await settle();
+	};
 	it("leaves the node's list once it exits after the hang-up", async () => {
 		const { node, host: h, state } = mkPair();
 		await closePane(h, "a");
 		expect(node.listed("a")).toBe(true);
-		node.exit("a"); await feedSettle(h, hupExit("a"));
-		expect([node.calls, node.listed("a"), state.tab, state.errors]).toEqual([[killCall("a", "SIGHUP"), killCall("a")], false, T(L("b"), "b"), []]);
+		node.exit("a");
+		await feedSettle(h, hupExit("a"));
+		expect([node.calls, node.listed("a"), state.tab, state.errors]).toEqual([
+			[killCall("a", "SIGHUP"), killCall("a")],
+			false,
+			T(L("b"), "b"),
+			[],
+		]);
 		await feedSettle(h, hupExit("a"), evRm("a"));
 		expect(node.calls).toHaveLength(2);
 	});
 	it("leaves the list when its exit arrives before the hang-up's reply", async () => {
 		const { node, host: h, state } = mkPair();
-		node.hold("term.kill"); const closing = closePane(h, "a");
-		node.exit("a"); await feedSettle(h, hupExit("a"));
-		expect([node.calls.map((c) => c.params), node.listed("a")]).toEqual([[{ terminalId: "a", signal: "SIGHUP" }, { terminalId: "a" }], false]);
-		node.release(); await closing;
+		node.hold("term.kill");
+		const closing = closePane(h, "a");
+		node.exit("a");
+		await feedSettle(h, hupExit("a"));
+		expect([node.calls.map((c) => c.params), node.listed("a")]).toEqual([
+			[{ terminalId: "a", signal: "SIGHUP" }, { terminalId: "a" }],
+			false,
+		]);
+		node.release();
+		await closing;
 		expect([state.tab, state.errors]).toEqual([T(L("b"), "b"), []]);
 	});
 	it.each([
@@ -254,7 +351,8 @@ describe("a closed pane's terminal", () => {
 		["is not marked when the hang-up failed", "b", true, true, hupExit("b"), [1, false, T(L("a"), "a"), []]],
 	] as const)("%s", async (_, id, forget, doClose, ev, [callCount, listed, tab, errors]) => {
 		const { node, host: h, state } = mkPair();
-		if (forget) node.forget(id); else node.exit(id);
+		if (forget) node.forget(id);
+		else node.exit(id);
 		if (doClose) await closePane(h, id);
 		if (doClose && !forget) expect(node.listed(id)).toBe(false);
 		await feedSettle(h, ev);
@@ -264,7 +362,9 @@ describe("a closed pane's terminal", () => {
 	it("reports a removal that fails", async () => {
 		const { host: h, state } = mkPair();
 		await closePane(h, "a");
-		const failing = new ClosedPanes({ channel: () => ({ request: async () => Promise.reject(new Error("boom")) }) }, (e) => state.errors.push(e));
+		const failing = new ClosedPanes({ channel: () => ({ request: async () => Promise.reject(new Error("boom")) }) }, (e) =>
+			state.errors.push(e),
+		);
 		failing.mark("n1", "a");
 		failing.event("n1", hupExit("a"));
 		await settle();

@@ -15,16 +15,11 @@ import {
 } from "lucide-react";
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { tip } from "../chrome/Tooltips";
-import {
-	sanitize,
-	type AttentionItem,
-	type AttentionItemKind,
-	type AttentionResolveRequest,
-} from "../contract";
+import { type AttentionItem, type AttentionItemKind, type AttentionResolveRequest, sanitize } from "../contract";
 import { isOpenAttentionItem, sortAttentionItems } from "../useAttention";
 import { shortAgo } from "./inbox";
 
@@ -267,10 +262,7 @@ function AttentionItemBody({
 			<div className="space-y-1">
 				{toolName && (
 					<div className="flex flex-wrap items-center gap-1.5">
-						<code
-							className="rounded-xs bg-code px-1.5 py-px font-mono text-meta leading-none text-ink"
-							data-attention-tool={item.itemId}
-						>
+						<code className="rounded-xs bg-code px-1.5 py-px font-mono text-meta leading-none text-ink" data-attention-tool={item.itemId}>
 							{toolName}
 						</code>
 						{showSummary && <span className="text-meta text-muted">{targetSummary}</span>}
@@ -514,37 +506,43 @@ function AttentionItemBody({
 				{(hasBotJump || hasConvJump || hasDocJump) && (
 					<div className="flex flex-wrap items-center gap-2">
 						{hasBotJump && (
-							<button
+							<Button
 								type="button"
 								onClick={() => onOpenBot!(item.botId!)}
 								className="inline-flex h-6 items-center gap-1 rounded-xs px-1 text-meta font-medium text-blue hover:underline"
 								data-attention-jump="bot"
+								variant="ghost"
+								size="xs"
 							>
 								<Bot {...uiIcon(14)} />
 								Open bot
-							</button>
+							</Button>
 						)}
 						{hasConvJump && (
-							<button
+							<Button
 								type="button"
 								onClick={() => onOpenConversation!(item.convId!)}
 								className="inline-flex h-6 items-center gap-1 rounded-xs px-1 text-meta font-medium text-blue hover:underline"
 								data-attention-jump="conversation"
+								variant="ghost"
+								size="xs"
 							>
 								<MessageSquare {...uiIcon(14)} />
 								Open conversation
-							</button>
+							</Button>
 						)}
 						{hasDocJump && (
-							<button
+							<Button
 								type="button"
 								onClick={() => onOpenDocument!(item.docId!)}
 								className="inline-flex h-6 items-center gap-1 rounded-xs px-1 text-meta font-medium text-blue hover:underline"
 								data-attention-jump="document"
+								variant="ghost"
+								size="xs"
 							>
 								<FileText {...uiIcon(14)} />
 								Open document
-							</button>
+							</Button>
 						)}
 					</div>
 				)}
@@ -596,7 +594,7 @@ export function AttentionSidebarRow({
 
 	return (
 		<li className="ws-row group relative" data-attention-item={item.itemId} data-attention-kind={item.kind}>
-			<button
+			<Pressable
 				ref={button}
 				type="button"
 				aria-expanded={expanded}
@@ -607,6 +605,7 @@ export function AttentionSidebarRow({
 				data-sidebar-row={rowId}
 				data-sidebar-parent={parent}
 				data-pinned-attention-row={item.itemId}
+				variant="row"
 			>
 				<AttentionDot kind={item.kind} />
 				<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{title}</span>
@@ -623,12 +622,9 @@ export function AttentionSidebarRow({
 						expanded && "rotate-90",
 					)}
 				/>
-			</button>
+			</Pressable>
 			{expanded && (
-				<div
-					className="mt-1 mb-1 border-l-2 border-yellow-glyph pl-2.5 py-1 pr-1"
-					data-attention-inline-panel={item.itemId}
-				>
+				<div className="mt-1 mb-1 border-l-2 border-yellow-glyph pl-2.5 py-1 pr-1" data-attention-inline-panel={item.itemId}>
 					<AttentionItemBody
 						item={item}
 						compact
@@ -694,11 +690,7 @@ export function AttentionFeed({
 	}
 
 	return (
-		<ul
-			className={cn("divide-y divide-line", className)}
-			aria-label="Needs you"
-			data-attention-feed="cards"
-		>
+		<ul className={cn("divide-y divide-line", className)} aria-label="Needs you" data-attention-feed="cards">
 			{ordered.map((item) => {
 				const title = attentionItemLabel(item);
 				const kindLabel = attentionKindLabel(item.kind);
@@ -712,16 +704,11 @@ export function AttentionFeed({
 					>
 						<div className="flex items-start justify-between gap-2">
 							<div className="flex min-w-0 items-center gap-2">
-								<AttentionKindGlyph
-									kind={item.kind}
-									className={isFailure ? "text-red" : "text-yellow"}
-								/>
+								<AttentionKindGlyph kind={item.kind} className={isFailure ? "text-red" : "text-yellow"} />
 								<span className="min-w-0 truncate text-ui font-medium text-ink">{title}</span>
 							</div>
 							<div className="flex shrink-0 items-center gap-2 text-meta text-subtle tnum">
-								<span className={cn("font-medium", isFailure ? "text-red" : "text-yellow")}>
-									{kindLabel}
-								</span>
+								<span className={cn("font-medium", isFailure ? "text-red" : "text-yellow")}>{kindLabel}</span>
 								<span data-attention-age={item.itemId}>{shortAgo(item.createdAt, now)}</span>
 							</div>
 						</div>

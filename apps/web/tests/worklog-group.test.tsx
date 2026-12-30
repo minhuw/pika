@@ -11,8 +11,8 @@ import {
 	stripCwdFromBashCommand,
 	stripCwdPrefix,
 	summarizeToolCall,
-	WorklogGroupView,
 	type WorklogBlock,
+	WorklogGroupView,
 } from "../src/nodes/workspace/WorklogGroup";
 import { makeAgent as baseAgent, makeThread as baseThread } from "./support/workspace";
 
@@ -21,11 +21,20 @@ beforeAll(() => {
 });
 
 const makeTurnEntries = (): AgentAttachEntry[] => [
-	{ type: "message", id: "u-1", timestamp: "2026-12-05T10:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "Fix the refresh token race" }] } },
 	{
-		type: "message", id: "a-1", timestamp: "2026-12-05T10:00:01.000Z",
+		type: "message",
+		id: "u-1",
+		timestamp: "2026-12-05T10:00:00.000Z",
+		message: { role: "user", content: [{ type: "text", text: "Fix the refresh token race" }] },
+	},
+	{
+		type: "message",
+		id: "a-1",
+		timestamp: "2026-12-05T10:00:01.000Z",
 		message: {
-			role: "assistant", thinkingDurationMs: 3400, usage: { thinking: 1400 },
+			role: "assistant",
+			thinkingDurationMs: 3400,
+			usage: { thinking: 1400 },
 			content: [
 				{ type: "thinking", thinking: "Assign this.refreshing synchronously before await storage.read()." },
 				{ type: "toolCall", id: "tc-grep", name: "ffgrep", arguments: { pattern: "refreshing", path: "packages/protocol/src" } },
@@ -33,26 +42,102 @@ const makeTurnEntries = (): AgentAttachEntry[] => [
 		},
 	},
 	{
-		type: "message", id: "tr-grep", timestamp: "2026-12-05T10:00:01.018Z",
+		type: "message",
+		id: "tr-grep",
+		timestamp: "2026-12-05T10:00:01.018Z",
 		message: {
-			role: "toolResult", toolCallId: "tc-grep", toolName: "ffgrep", isError: false,
-			content: [{ type: "text", text: "packages/protocol/src/auth.ts:14: private refreshing = null;\npackages/protocol/src/auth.ts:28: if (this.refreshing) return;\npackages/protocol/src/auth.ts:44: this.refreshing = null;" }],
+			role: "toolResult",
+			toolCallId: "tc-grep",
+			toolName: "ffgrep",
+			isError: false,
+			content: [
+				{
+					type: "text",
+					text: "packages/protocol/src/auth.ts:14: private refreshing = null;\npackages/protocol/src/auth.ts:28: if (this.refreshing) return;\npackages/protocol/src/auth.ts:44: this.refreshing = null;",
+				},
+			],
 		},
 	},
-	{ type: "message", id: "a-2", timestamp: "2026-12-05T10:00:02.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-edit", name: "edit", arguments: { path: "packages/protocol/src/auth.ts", oldText: "const x = 1;", newText: "const x = 2;\nconst y = 3;" } }] } },
-	{ type: "message", id: "tr-edit", timestamp: "2026-12-05T10:00:02.062Z", message: { role: "toolResult", toolCallId: "tc-edit", toolName: "edit", isError: false, content: [{ type: "text", text: "Replaced 1 block" }] } },
-	{ type: "message", id: "a-3", timestamp: "2026-12-05T10:00:03.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "pnpm --filter @pika/protocol test" } }] } },
-	{ type: "message", id: "tr-bash", timestamp: "2026-12-05T10:00:05.200Z", message: { role: "toolResult", toolCallId: "tc-bash", toolName: "bash", isError: false, content: [{ type: "text", text: "46 passed" }] } },
-	{ type: "message", id: "a-4", timestamp: "2026-12-05T10:00:06.000Z", message: { role: "assistant", content: [{ type: "text", text: "Fixed the race condition." }] } },
+	{
+		type: "message",
+		id: "a-2",
+		timestamp: "2026-12-05T10:00:02.000Z",
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "tc-edit",
+					name: "edit",
+					arguments: { path: "packages/protocol/src/auth.ts", oldText: "const x = 1;", newText: "const x = 2;\nconst y = 3;" },
+				},
+			],
+		},
+	},
+	{
+		type: "message",
+		id: "tr-edit",
+		timestamp: "2026-12-05T10:00:02.062Z",
+		message: {
+			role: "toolResult",
+			toolCallId: "tc-edit",
+			toolName: "edit",
+			isError: false,
+			content: [{ type: "text", text: "Replaced 1 block" }],
+		},
+	},
+	{
+		type: "message",
+		id: "a-3",
+		timestamp: "2026-12-05T10:00:03.000Z",
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "pnpm --filter @pika/protocol test" } }],
+		},
+	},
+	{
+		type: "message",
+		id: "tr-bash",
+		timestamp: "2026-12-05T10:00:05.200Z",
+		message: {
+			role: "toolResult",
+			toolCallId: "tc-bash",
+			toolName: "bash",
+			isError: false,
+			content: [{ type: "text", text: "46 passed" }],
+		},
+	},
+	{
+		type: "message",
+		id: "a-4",
+		timestamp: "2026-12-05T10:00:06.000Z",
+		message: { role: "assistant", content: [{ type: "text", text: "Fixed the race condition." }] },
+	},
 ];
 
-const makeAgent = (overrides = {}) => baseAgent({ agentId: "ag-fold-1", sessionId: "sess-fold-1", rootSessionId: "sess-fold-1", name: "Worker", cwd: "/home/me/pika", runState: "running", ...overrides });
+const makeAgent = (overrides = {}) =>
+	baseAgent({
+		agentId: "ag-fold-1",
+		sessionId: "sess-fold-1",
+		rootSessionId: "sess-fold-1",
+		name: "Worker",
+		cwd: "/home/me/pika",
+		runState: "running",
+		...overrides,
+	});
 const makeThread = (overrides = {}) => baseThread({ agentId: "ag-fold-1", sessionId: "sess-fold-1", runState: "running", ...overrides });
 
 describe("WorklogGroupView default-folded thinking & tool calls", () => {
 	it("extracts thinking duration/tokens, tool execution latencies, and diff stats and stays folded by default both live and settled", () => {
 		const block = groupTranscriptEntries(makeTurnEntries()).find((item): item is WorklogBlock => item.kind === "worklog")!;
-		expect(block).toMatchObject({ thinkingCount: 1, toolCount: 3, thinkingDurationMs: 3400, toolDurationMs: 18 + 62 + 2200, diffAdded: 2, diffRemoved: 1 });
+		expect(block).toMatchObject({
+			thinkingCount: 1,
+			toolCount: 3,
+			thinkingDurationMs: 3400,
+			toolDurationMs: 18 + 62 + 2200,
+			diffAdded: 2,
+			diffRemoved: 1,
+		});
 
 		const { container, rerender } = render(<WorklogGroupView block={block} isLive />);
 		const group = container.querySelector<HTMLElement>("[data-worklog-group]")!;
@@ -72,12 +157,29 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		expect(thinkingStep.textContent).toContain("3.4s");
 		expect(thinkingStep.textContent).toContain("1.4k tok");
 		expect([...container.querySelectorAll("[data-step-duration]")].map((el) => el.textContent)).toEqual(["3.4s", "18ms", "62ms", "2.2s"]);
-		expect([...container.querySelectorAll("[data-step-duration] [data-duration-value]")].map((el) => el.textContent)).toEqual(["3.4", "18", "62", "2.2"]);
-		expect([...container.querySelectorAll("[data-step-duration] [data-duration-unit]")].map((el) => el.textContent)).toEqual(["s", "ms", "ms", "s"]);
-		expect([...container.querySelectorAll<HTMLElement>("[data-step-duration]")].map((el) => el.dataset.durationTier)).toEqual(["medium", "fast", "fast", "medium"]);
+		expect([...container.querySelectorAll("[data-step-duration] [data-duration-value]")].map((el) => el.textContent)).toEqual([
+			"3.4",
+			"18",
+			"62",
+			"2.2",
+		]);
+		expect([...container.querySelectorAll("[data-step-duration] [data-duration-unit]")].map((el) => el.textContent)).toEqual([
+			"s",
+			"ms",
+			"ms",
+			"s",
+		]);
+		expect([...container.querySelectorAll<HTMLElement>("[data-step-duration]")].map((el) => el.dataset.durationTier)).toEqual([
+			"medium",
+			"fast",
+			"fast",
+			"medium",
+		]);
 
 		fireEvent.click(thinkingStep.querySelector("[data-worklog-step-trigger]")!);
-		expect(thinkingStep.querySelector("[data-worklog-step-detail]")?.textContent).toContain("Assign this.refreshing synchronously before await storage.read().");
+		expect(thinkingStep.querySelector("[data-worklog-step-detail]")?.textContent).toContain(
+			"Assign this.refreshing synchronously before await storage.read().",
+		);
 
 		fireEvent.click(summary);
 		expect(group.dataset.worklogExpanded).toBe("false");
@@ -87,12 +189,30 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 	it("folds streaming thinking and streaming bash by default in AgentThreadView and expands in 1 click", () => {
 		const { container } = render(
 			<AgentThreadView
-				node="n1" nodeName="mac" home="/home/me" agent={makeAgent()} connected
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				agent={makeAgent()}
+				connected
 				thread={makeThread({
-					streamingMessages: [{ messageId: "m-stream-1", contentIndex: 0, kind: "thinking_delta", thinking: "Checking lock ordering across concurrent refresh callers.", text: "" }],
-					bashExecutions: [{ id: "b-1", command: "pnpm --filter @pika/protocol test", stdout: "PASS packages/protocol/tests/auth.test.ts", stderr: "" }],
+					streamingMessages: [
+						{
+							messageId: "m-stream-1",
+							contentIndex: 0,
+							kind: "thinking_delta",
+							thinking: "Checking lock ordering across concurrent refresh callers.",
+							text: "",
+						},
+					],
+					bashExecutions: [
+						{ id: "b-1", command: "pnpm --filter @pika/protocol test", stdout: "PASS packages/protocol/tests/auth.test.ts", stderr: "" },
+					],
 				})}
-				onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={async () => {}} onStop={async () => {}}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
 			/>,
 		);
 
@@ -101,7 +221,9 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		expect(thinkingBlock.querySelector("[data-thinking-body]")).toBeNull();
 		fireEvent.click(thinkingBlock.querySelector("[data-thinking-trigger]")!);
 		expect(thinkingBlock.dataset.thinkingExpanded).toBe("true");
-		expect(thinkingBlock.querySelector("[data-thinking-body]")?.textContent).toContain("Checking lock ordering across concurrent refresh callers.");
+		expect(thinkingBlock.querySelector("[data-thinking-body]")?.textContent).toContain(
+			"Checking lock ordering across concurrent refresh callers.",
+		);
 
 		const bashBlock = container.querySelector<HTMLElement>("[data-bash-stream='b-1']")!;
 		expect(bashBlock.dataset.bashExpanded).toBe("false");
@@ -148,7 +270,8 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 	});
 
 	it("renders Markdown (bold, lists, inline code, fenced code blocks) inside both streaming and settled thinking blocks", () => {
-		const mdThinking = "### Plan\n\nCheck **lock ordering** in `agent-telemetry.ts`:\n\n- Clamp `effectiveMs` to at least 250ms\n- Apply continuous-time EMA\n\n```ts\nconst alpha = 1 - Math.exp(-dt / 500);\n```";
+		const mdThinking =
+			"### Plan\n\nCheck **lock ordering** in `agent-telemetry.ts`:\n\n- Clamp `effectiveMs` to at least 250ms\n- Apply continuous-time EMA\n\n```ts\nconst alpha = 1 - Math.exp(-dt / 500);\n```";
 		const { container } = render(<StreamingThinkingBlock thinking={mdThinking} defaultExpanded />);
 		const body = container.querySelector<HTMLElement>("[data-thinking-body]")!;
 		expect(body.querySelector(".prose-thinking")).not.toBeNull();
@@ -158,7 +281,15 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		expect(body.querySelectorAll("ul li").length).toBe(2);
 		expect(body.querySelector("pre")?.textContent).toContain("const alpha = 1 - Math.exp(-dt / 500);");
 
-		const settledBlock = groupTranscriptEntries([{ id: "e-t1", type: "message", parentId: null, timestamp: "2026-12-07T00:00:00.000Z", message: { role: "assistant", content: [{ type: "thinking", thinking: mdThinking }] } }])[0];
+		const settledBlock = groupTranscriptEntries([
+			{
+				id: "e-t1",
+				type: "message",
+				parentId: null,
+				timestamp: "2026-12-07T00:00:00.000Z",
+				message: { role: "assistant", content: [{ type: "thinking", thinking: mdThinking }] },
+			},
+		])[0];
 		expect(settledBlock?.kind).toBe("worklog");
 		if (settledBlock?.kind === "worklog") {
 			const settled = render(<WorklogGroupView block={settledBlock} defaultExpanded defaultThinkingExpanded />);
@@ -173,9 +304,16 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 
 	it("folds follow-up live thinking into the trailing WorklogGroupView with a single spinner, hides 0ms tool durations, and settles once prose streams", () => {
 		const zeroMsEntries: AgentAttachEntry[] = [
-			{ type: "message", id: "u-z", timestamp: "2026-12-18T14:40:00.000Z", message: { role: "user", content: [{ type: "text", text: "Check workers" }] } },
 			{
-				type: "message", id: "a-z1", timestamp: "2026-12-18T14:40:01.000Z",
+				type: "message",
+				id: "u-z",
+				timestamp: "2026-12-18T14:40:00.000Z",
+				message: { role: "user", content: [{ type: "text", text: "Check workers" }] },
+			},
+			{
+				type: "message",
+				id: "a-z1",
+				timestamp: "2026-12-18T14:40:01.000Z",
 				message: {
 					role: "assistant",
 					content: [
@@ -185,19 +323,43 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 				},
 			},
 			{
-				type: "message", id: "tr-z1", timestamp: "2026-12-18T14:40:01.000Z",
-				message: { role: "toolResult", toolCallId: "tc-ws", toolName: "worker", isError: false, content: [{ type: "text", text: "4 running" }] },
+				type: "message",
+				id: "tr-z1",
+				timestamp: "2026-12-18T14:40:01.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "tc-ws",
+					toolName: "worker",
+					isError: false,
+					content: [{ type: "text", text: "4 running" }],
+				},
 			},
 		];
 
 		const { container, rerender } = render(
 			<AgentThreadView
-				node="n1" nodeName="mac" home="/home/me" agent={makeAgent()} connected
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				agent={makeAgent()}
+				connected
 				thread={makeThread({
 					entries: zeroMsEntries,
-					streamingMessages: [{ messageId: "m-z2", contentIndex: 0, kind: "thinking_delta", thinking: "I'm waiting on four reviews that are still running.", text: "" }],
+					streamingMessages: [
+						{
+							messageId: "m-z2",
+							contentIndex: 0,
+							kind: "thinking_delta",
+							thinking: "I'm waiting on four reviews that are still running.",
+							text: "",
+						},
+					],
 				})}
-				onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={async () => {}} onStop={async () => {}}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
 			/>,
 		);
 
@@ -215,12 +377,28 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		// Once final assistant prose starts streaming, the preceding worklog settles (no spinner) while prose streams below.
 		rerender(
 			<AgentThreadView
-				node="n1" nodeName="mac" home="/home/me" agent={makeAgent()} connected
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				agent={makeAgent()}
+				connected
 				thread={makeThread({
 					entries: zeroMsEntries,
-					streamingMessages: [{ messageId: "m-z2", contentIndex: 1, kind: "text_delta", thinking: "I'm waiting on four reviews that are still running.", text: "All four reviews are still running." }],
+					streamingMessages: [
+						{
+							messageId: "m-z2",
+							contentIndex: 1,
+							kind: "text_delta",
+							thinking: "I'm waiting on four reviews that are still running.",
+							text: "All four reviews are still running.",
+						},
+					],
 				})}
-				onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={async () => {}} onStop={async () => {}}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
 			/>,
 		);
 
@@ -237,7 +415,9 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 
 		const entries: AgentAttachEntry[] = [
 			{
-				type: "message", id: "a-w1", timestamp: "2026-12-18T15:30:00.000Z",
+				type: "message",
+				id: "a-w1",
+				timestamp: "2026-12-18T15:30:00.000Z",
 				message: {
 					role: "assistant",
 					content: [
@@ -245,14 +425,67 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 						{ type: "toolCall", id: "t-w", name: "worker", arguments: { action: "status" } },
 						{ type: "toolCall", id: "t-l", name: "agents_md_lint", arguments: {} },
 						{ type: "toolCall", id: "t-b", name: "bash", arguments: { command: `cd ${cwd} && git status --short` } },
-						{ type: "toolCall", id: "t-e", name: "edit", arguments: { path: `${cwd}/src/components/HomePage.astro`, oldText: "a", newText: "b" } },
+						{
+							type: "toolCall",
+							id: "t-e",
+							name: "edit",
+							arguments: { path: `${cwd}/src/components/HomePage.astro`, oldText: "a", newText: "b" },
+						},
 					],
 				},
 			},
-			{ type: "message", id: "r-w", timestamp: "2026-12-18T15:30:00.040Z", message: { role: "toolResult", toolCallId: "t-w", toolName: "worker", isError: false, durationMs: 40, content: [{ type: "text", text: "ok" }] } },
-			{ type: "message", id: "r-l", timestamp: "2026-12-18T15:30:00.090Z", message: { role: "toolResult", toolCallId: "t-l", toolName: "agents_md_lint", isError: false, durationMs: 50, content: [{ type: "text", text: "AGENTS.md: no findings" }] } },
-			{ type: "message", id: "r-b", timestamp: "2026-12-18T15:30:00.250Z", message: { role: "toolResult", toolCallId: "t-b", toolName: "bash", isError: false, durationMs: 160, content: [{ type: "text", text: "M src/styles/global.css\nexit 0" }] } },
-			{ type: "message", id: "r-e", timestamp: "2026-12-18T15:30:00.255Z", message: { role: "toolResult", toolCallId: "t-e", toolName: "edit", isError: false, durationMs: 5, content: [{ type: "text", text: "ok" }] } },
+			{
+				type: "message",
+				id: "r-w",
+				timestamp: "2026-12-18T15:30:00.040Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-w",
+					toolName: "worker",
+					isError: false,
+					durationMs: 40,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-l",
+				timestamp: "2026-12-18T15:30:00.090Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-l",
+					toolName: "agents_md_lint",
+					isError: false,
+					durationMs: 50,
+					content: [{ type: "text", text: "AGENTS.md: no findings" }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-b",
+				timestamp: "2026-12-18T15:30:00.250Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-b",
+					toolName: "bash",
+					isError: false,
+					durationMs: 160,
+					content: [{ type: "text", text: "M src/styles/global.css\nexit 0" }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-e",
+				timestamp: "2026-12-18T15:30:00.255Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-e",
+					toolName: "edit",
+					isError: false,
+					durationMs: 5,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
 		];
 		const block = groupTranscriptEntries(entries)[0] as WorklogBlock;
 
@@ -309,16 +542,81 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 						{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "AGENTS.md", oldText: "a", newText: "b" } },
 						{ type: "toolCall", id: "e2", name: "edit", arguments: { path: "AGENTS.md", oldText: "c", newText: "d" } },
 						{ type: "toolCall", id: "r1", name: "read", arguments: { path: `${cwd}/src/utils/author.ts`, offset: 12, limit: 8 } },
-						{ type: "toolCall", id: "b1", name: "bash", arguments: { command: `cd ${cwd} && git add src/utils/author.ts && rg -n author src/` } },
+						{
+							type: "toolCall",
+							id: "b1",
+							name: "bash",
+							arguments: { command: `cd ${cwd} && git add src/utils/author.ts && rg -n author src/` },
+						},
 						{ type: "toolCall", id: "b2", name: "bash", arguments: { command: `cd ${cwd} && git commit -q -m "fix: author"` } },
 					],
 				},
 			},
-			{ type: "message", id: "tr-e1", timestamp: "2026-12-18T16:00:00.004Z", message: { role: "toolResult", toolCallId: "e1", toolName: "edit", isError: false, durationMs: 4, content: [{ type: "text", text: "ok" }] } },
-			{ type: "message", id: "tr-e2", timestamp: "2026-12-18T16:00:00.007Z", message: { role: "toolResult", toolCallId: "e2", toolName: "edit", isError: false, durationMs: 3, content: [{ type: "text", text: "ok" }] } },
-			{ type: "message", id: "tr-r1", timestamp: "2026-12-18T16:00:00.010Z", message: { role: "toolResult", toolCallId: "r1", toolName: "read", isError: false, durationMs: 3, content: [{ type: "text", text: "line 12\nline 13" }] } },
-			{ type: "message", id: "tr-b1", timestamp: "2026-12-18T16:00:00.110Z", message: { role: "toolResult", toolCallId: "b1", toolName: "bash", isError: false, durationMs: 100, content: [{ type: "text", text: "exit 0" }] } },
-			{ type: "message", id: "tr-b2", timestamp: "2026-12-18T16:00:00.250Z", message: { role: "toolResult", toolCallId: "b2", toolName: "bash", isError: false, durationMs: 140, content: [{ type: "text", text: "exit 0" }] } },
+			{
+				type: "message",
+				id: "tr-e1",
+				timestamp: "2026-12-18T16:00:00.004Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "e1",
+					toolName: "edit",
+					isError: false,
+					durationMs: 4,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-e2",
+				timestamp: "2026-12-18T16:00:00.007Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "e2",
+					toolName: "edit",
+					isError: false,
+					durationMs: 3,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-r1",
+				timestamp: "2026-12-18T16:00:00.010Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "r1",
+					toolName: "read",
+					isError: false,
+					durationMs: 3,
+					content: [{ type: "text", text: "line 12\nline 13" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-b1",
+				timestamp: "2026-12-18T16:00:00.110Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "b1",
+					toolName: "bash",
+					isError: false,
+					durationMs: 100,
+					content: [{ type: "text", text: "exit 0" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-b2",
+				timestamp: "2026-12-18T16:00:00.250Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "b2",
+					toolName: "bash",
+					isError: false,
+					durationMs: 140,
+					content: [{ type: "text", text: "exit 0" }],
+				},
+			},
 		];
 		const block = groupTranscriptEntries(entries)[0] as WorklogBlock;
 
@@ -390,11 +688,71 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 					],
 				},
 			},
-			{ type: "message", id: "tr-m1", timestamp: "2026-12-18T17:00:00.180Z", message: { role: "toolResult", toolCallId: "m1", toolName: "mcp__github__list_prs", isError: false, durationMs: 180, content: [{ type: "text", text: "#42" }] } },
-			{ type: "message", id: "tr-m2", timestamp: "2026-12-18T17:00:00.420Z", message: { role: "toolResult", toolCallId: "m2", toolName: "mcp__linear__create_issue", isError: false, durationMs: 240, content: [{ type: "text", text: "WEB-108" }] } },
-			{ type: "message", id: "tr-r1", timestamp: "2026-12-18T17:00:00.425Z", message: { role: "toolResult", toolCallId: "r1", toolName: "read", isError: false, durationMs: 5, content: [{ type: "text", text: "# Pika" }] } },
-			{ type: "message", id: "tr-m3", timestamp: "2026-12-18T17:00:00.745Z", message: { role: "toolResult", toolCallId: "m3", toolName: "mcp__exa__web_search_exa", isError: false, durationMs: 320, content: [{ type: "text", text: "3 hits" }] } },
-			{ type: "message", id: "tr-m4", timestamp: "2026-12-18T17:00:00.845Z", message: { role: "toolResult", toolCallId: "m4", toolName: "mcp__custom_api__lookup", isError: false, durationMs: 100, content: [{ type: "text", text: "ok" }] } },
+			{
+				type: "message",
+				id: "tr-m1",
+				timestamp: "2026-12-18T17:00:00.180Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "m1",
+					toolName: "mcp__github__list_prs",
+					isError: false,
+					durationMs: 180,
+					content: [{ type: "text", text: "#42" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-m2",
+				timestamp: "2026-12-18T17:00:00.420Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "m2",
+					toolName: "mcp__linear__create_issue",
+					isError: false,
+					durationMs: 240,
+					content: [{ type: "text", text: "WEB-108" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-r1",
+				timestamp: "2026-12-18T17:00:00.425Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "r1",
+					toolName: "read",
+					isError: false,
+					durationMs: 5,
+					content: [{ type: "text", text: "# Pika" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-m3",
+				timestamp: "2026-12-18T17:00:00.745Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "m3",
+					toolName: "mcp__exa__web_search_exa",
+					isError: false,
+					durationMs: 320,
+					content: [{ type: "text", text: "3 hits" }],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-m4",
+				timestamp: "2026-12-18T17:00:00.845Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "m4",
+					toolName: "mcp__custom_api__lookup",
+					isError: false,
+					durationMs: 100,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
 		];
 		const block = groupTranscriptEntries(entries)[0] as WorklogBlock;
 		expect(block.mcpCount).toBe(4);
@@ -448,8 +806,14 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		const docId = "doc_cXfL1iNUSPXVh0001";
 		expect(summarizeToolCall("document_output", { documentId: docId })).toEqual({ verb: "Checked document output", summary: "" });
 		expect(summarizeToolCall("document_picture", { documentId: docId })).toEqual({ verb: "Viewed document", summary: "" });
-		expect(summarizeToolCall("document_picture", { documentId: docId, address: "slide-3" })).toEqual({ verb: "Viewed document", summary: "slide-3" });
-		expect(summarizeToolCall("document_script", { documentId: docId, script: "return 1;" })).toEqual({ verb: "Updated document", summary: "" });
+		expect(summarizeToolCall("document_picture", { documentId: docId, address: "slide-3" })).toEqual({
+			verb: "Viewed document",
+			summary: "slide-3",
+		});
+		expect(summarizeToolCall("document_script", { documentId: docId, script: "return 1;" })).toEqual({
+			verb: "Updated document",
+			summary: "",
+		});
 		expect(summarizeToolCall("document_script", { documentId: docId, script: "return 1;", summary: "Fix table column" })).toEqual({
 			verb: "Updated document",
 			summary: "Fix table column",
@@ -469,9 +833,45 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 					],
 				},
 			},
-			{ type: "message", id: "r-out", timestamp: "2026-12-30T10:00:00.050Z", message: { role: "toolResult", toolCallId: "t-out", toolName: "document_output", isError: false, durationMs: 50, content: [{ type: "text", text: "It compiled." }] } },
-			{ type: "message", id: "r-pic", timestamp: "2026-12-30T10:00:00.120Z", message: { role: "toolResult", toolCallId: "t-pic", toolName: "document_picture", isError: false, durationMs: 70, content: [{ type: "text", text: "Slide 1, 1280×720 pixels" }] } },
-			{ type: "message", id: "r-scr", timestamp: "2026-12-30T10:00:00.200Z", message: { role: "toolResult", toolCallId: "t-scr", toolName: "document_script", isError: false, durationMs: 80, content: [{ type: "text", text: "ok" }] } },
+			{
+				type: "message",
+				id: "r-out",
+				timestamp: "2026-12-30T10:00:00.050Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-out",
+					toolName: "document_output",
+					isError: false,
+					durationMs: 50,
+					content: [{ type: "text", text: "It compiled." }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-pic",
+				timestamp: "2026-12-30T10:00:00.120Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-pic",
+					toolName: "document_picture",
+					isError: false,
+					durationMs: 70,
+					content: [{ type: "text", text: "Slide 1, 1280×720 pixels" }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-scr",
+				timestamp: "2026-12-30T10:00:00.200Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "t-scr",
+					toolName: "document_script",
+					isError: false,
+					durationMs: 80,
+					content: [{ type: "text", text: "ok" }],
+				},
+			},
 		];
 		const block = groupTranscriptEntries(entries)[0] as WorklogBlock;
 		const { container } = render(<WorklogGroupView block={block} layout="flat" defaultExpanded />);

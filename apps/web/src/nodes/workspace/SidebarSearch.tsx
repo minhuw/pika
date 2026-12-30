@@ -1,7 +1,7 @@
 import { Search } from "lucide-react";
 import type { RefObject } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
+import { Input } from "../../components/ui";
 
 export interface SidebarSearchProps {
 	inputRef: RefObject<HTMLInputElement | null>;
@@ -36,11 +36,8 @@ export function SidebarSearch({
 	return (
 		<div className="shrink-0 px-2 pb-1.5">
 			<div className="relative flex items-center">
-				<Search
-					{...uiIcon(14)}
-					className="pointer-events-none absolute left-2.5 text-subtle"
-				/>
-				<PlainInput
+				<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
+				<Input
 					ref={inputRef}
 					type="search"
 					className="h-7 w-full rounded-xs border border-line-strong bg-page pr-2.5 pl-8 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph"

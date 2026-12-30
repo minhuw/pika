@@ -1,13 +1,19 @@
 import { AlertTriangle, Download, Ellipsis, Pin, RefreshCw, SquarePen } from "lucide-react";
-import { useMemo, useRef, useState, type MutableRefObject } from "react";
+import { type MutableRefObject, useMemo, useRef, useState } from "react";
 import { CloudDeleteConfirmDialog } from "../../cloud/CloudDeleteConfirmDialog";
 import { CloudStatusDot } from "../../cloud/CloudStatusDot";
 import { cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
+import { Button, cn, Pressable } from "../../components/ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../components/ui/dropdown-menu";
 import { CLOUD_NODE_ID, type CloudConversationSummary, type CloudVerifiedExportReceipt } from "../../lib/cloud";
-import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
+import { isMenuKey, type MenuAnchor, type MenuEntry, menuAtPointer, menuBelow, useMenu } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import type { PageCommands } from "../keys";
 import { shortAgo } from "./inbox";
@@ -84,9 +90,7 @@ export function ConversationsSidebar({
 			cloudEnabled
 				? needle
 					? conversations.filter(
-							(conv) =>
-								cloudConversationTitle(conv).toLowerCase().includes(needle) ||
-								conv.id.toLowerCase().includes(needle),
+							(conv) => cloudConversationTitle(conv).toLowerCase().includes(needle) || conv.id.toLowerCase().includes(needle),
 						)
 					: conversations
 				: [],
@@ -102,7 +106,9 @@ export function ConversationsSidebar({
 		const items: MenuEntry[] = [
 			{ id: "open", label: "Open", icon: "sparkle", run: () => onSelect(conv.id) },
 			...(onTogglePin ? [{ id: "pin", label: conv.pinned ? "Unpin" : "Pin", icon: "pin" as const, run: () => onTogglePin(conv) }] : []),
-			...(isDesynced && onRepairArchive ? [{ id: "repair", label: "Repair archive", icon: "sparkle" as const, run: () => onRepairArchive(conv) }] : []),
+			...(isDesynced && onRepairArchive
+				? [{ id: "repair", label: "Repair archive", icon: "sparkle" as const, run: () => onRepairArchive(conv) }]
+				: []),
 			...(onExport ? [{ id: "export", label: "Export NDJSON", icon: "copy" as const, run: () => onExport(conv) }] : []),
 			...((!isSealed && !cloudDrainMode && ((!conv.archived && onArchive) || (conv.archived && onUnarchive))) || onDelete
 				? ["separator" as const]
@@ -143,7 +149,7 @@ export function ConversationsSidebar({
 					openRowContextMenu(conv, menuAtPointer(event).anchor);
 				}}
 			>
-				<button
+				<Pressable
 					type="button"
 					aria-current={active ? "true" : undefined}
 					data-active={active ? "true" : undefined}
@@ -158,6 +164,7 @@ export function ConversationsSidebar({
 						openRowContextMenu(conv, menuBelow(event.currentTarget).anchor);
 					}}
 					className="flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left ws-nav-row"
+					variant="row"
 				>
 					<CloudStatusDot status={conv.status} lifecycleState={conv.lifecycleState} size={14} />
 					<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
@@ -183,7 +190,7 @@ export function ConversationsSidebar({
 					)}
 					<RowDraft node={CLOUD_NODE_ID} conversation={conv.id} />
 					{ts !== undefined && <span className={ROW_END}>{shortAgo(ts, now)}</span>}
-				</button>
+				</Pressable>
 				{(onTogglePin || onRepairArchive || onExport || onArchive || onUnarchive || onDelete) && (
 					<div className={cn("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)}>
 						<DropdownMenu modal={false}>
@@ -192,14 +199,12 @@ export function ConversationsSidebar({
 								aria-label={`Actions for ${title}`}
 								data-conversation-row-menu={conv.id}
 								data-cloud-row-menu={conv.id}
-								className="flex size-6 items-center justify-center rounded-xs ws-ghost"
+								className="flex size-6 items-center justify-center rounded-xs text-muted outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph"
 							>
 								<Ellipsis {...uiIcon(14)} />
 							</DropdownMenuTrigger>
 							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[164px]">
-								{onTogglePin && (
-									<DropdownMenuItem onClick={() => onTogglePin(conv)}>{conv.pinned ? "Unpin" : "Pin"}</DropdownMenuItem>
-								)}
+								{onTogglePin && <DropdownMenuItem onClick={() => onTogglePin(conv)}>{conv.pinned ? "Unpin" : "Pin"}</DropdownMenuItem>}
 								{isDesynced && onRepairArchive && (
 									<DropdownMenuItem onClick={() => onRepairArchive(conv)} data-cloud-row-repair={conv.id}>
 										<RefreshCw {...uiIcon(14)} className="mr-1.5 inline" />
@@ -240,7 +245,7 @@ export function ConversationsSidebar({
 	};
 
 	const archivedToggle = onToggleArchived ? (
-		<button
+		<Button
 			type="button"
 			aria-pressed={showArchived}
 			onClick={() => onToggleArchived(!showArchived)}
@@ -248,18 +253,16 @@ export function ConversationsSidebar({
 			{...tip(showArchived ? "Show active conversations" : "Show archived conversations")}
 			className={cn(
 				"inline-flex h-5 items-center rounded-xs px-1.5 text-meta transition-colors",
-				showArchived
-					? "bg-active font-medium text-ink"
-					: "text-subtle hover:bg-hover hover:text-ink",
+				showArchived ? "bg-active font-medium text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 			)}
+			variant="ghost"
+			size="xs"
 		>
 			Archived
-		</button>
+		</Button>
 	) : null;
 
-	const livePendingDelete = pendingDelete
-		? (conversations.find((c) => c.id === pendingDelete.id) ?? pendingDelete)
-		: null;
+	const livePendingDelete = pendingDelete ? (conversations.find((c) => c.id === pendingDelete.id) ?? pendingDelete) : null;
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-conversations-sidebar="">
@@ -278,17 +281,18 @@ export function ConversationsSidebar({
 			/>
 
 			<div className="shrink-0 space-y-1.5 px-2 pb-2">
-				<button
+				<Pressable
 					type="button"
 					disabled={!canCreate}
 					onClick={onNewConversation}
 					data-new-conversation=""
 					data-new-cloud-conversation=""
 					className="group flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
+					variant="row"
 				>
 					<SquarePen {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
-				</button>
+				</Pressable>
 
 				{cloudEnabled && cloudDrainMode && (
 					<p role="status" className="px-2 text-meta font-medium text-yellow">
@@ -324,23 +328,21 @@ export function ConversationsSidebar({
 								: "Failed to load conversations."}
 						</p>
 						{onRetryList && (
-							<button
+							<Button
 								type="button"
 								onClick={onRetryList}
 								data-cloud-conversations-retry=""
 								className="inline-flex h-6 items-center gap-1 rounded-xs border border-line px-2 text-ui font-medium text-ink transition-colors hover:bg-hover"
+								variant="outline"
+								size="xs"
 							>
 								<RefreshCw {...uiIcon(14)} />
 								<span>Retry</span>
-							</button>
+							</Button>
 						)}
 					</div>
 				) : loading ? (
-					<div
-						className="flex items-center gap-1.5 px-2 py-2 text-meta text-subtle"
-						role="status"
-						data-cloud-conversations-loading=""
-					>
+					<div className="flex items-center gap-1.5 px-2 py-2 text-meta text-subtle" role="status" data-cloud-conversations-loading="">
 						<WorkingRing size={14} />
 						<span>Loading conversations…</span>
 					</div>
@@ -382,15 +384,16 @@ export function ConversationsSidebar({
 							) : null}
 							{hasMore && onLoadMore && (
 								<div className="pb-1">
-									<button
+									<Pressable
 										type="button"
 										disabled={loadingMore}
 										onClick={onLoadMore}
 										data-cloud-load-more=""
 										className="flex h-7 w-full items-center justify-center rounded-xs text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+										variant="row"
 									>
 										{loadingMore ? "Loading more…" : "Load more"}
-									</button>
+									</Pressable>
 								</div>
 							)}
 						</section>
@@ -403,10 +406,7 @@ export function ConversationsSidebar({
 					conversation={livePendingDelete}
 					drainMode={cloudDrainMode}
 					verifiedReceipt={verifiedExports?.[livePendingDelete.id]}
-					hasVerifiedExport={Boolean(
-						livePendingDelete.lifecycleState === "sealed" &&
-							hasVerifiedExport?.(livePendingDelete),
-					)}
+					hasVerifiedExport={Boolean(livePendingDelete.lifecycleState === "sealed" && hasVerifiedExport?.(livePendingDelete))}
 					onConfirm={() => {
 						const target = livePendingDelete;
 						setPendingDelete(null);

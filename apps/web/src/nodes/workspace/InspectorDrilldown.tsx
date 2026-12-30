@@ -6,11 +6,11 @@ import { Markdown } from "../../components/Markdown";
 import { formatError, names, senderName, threadSelectionKey } from "../../components/messenger/helpers";
 import { RepBadge } from "../../components/messenger/primitives";
 import { useThreadDraft } from "../../components/messenger/useThreadDraft";
-import { PlainInput, PlainTextarea } from "../../components/PlainField";
-import { cn } from "../../components/ui";
+import { Button, ComposerSubmitButton, cn, IconButton, Input, Pressable, Textarea } from "../../components/ui";
+import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { ApiContext } from "../../lib/api";
-import { isComposing } from "../../lib/composition";
 import { useCopyFeedback } from "../../lib/clipboard";
+import { isComposing } from "../../lib/composition";
 import { formatDateTime } from "../../lib/format";
 import { plainLine, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayName, relayRoomKey } from "../../lib/relay";
 import { sendRelayIdempotent } from "../../lib/relaySend";
@@ -137,16 +137,17 @@ export function InspectorRoomDrilldown({
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-room-view={cleanRoom}>
 			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
 				<div className="flex min-w-0 items-center gap-1.5">
-					<button
+					<IconButton
+						label="Back to Inspector"
 						type="button"
 						onClick={onBack}
-						aria-label="Back to Inspector"
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
-						className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+						className="max-sm:size-11"
+						size="icon-xs"
 					>
 						<ArrowLeft {...uiIcon(14)} />
-					</button>
+					</IconButton>
 					<span className="truncate font-sans text-ui font-semibold text-ink">#{sanitize(cleanRoom)}</span>
 					{room && (
 						<span className="shrink-0 font-sans text-meta text-subtle tnum">
@@ -156,7 +157,9 @@ export function InspectorRoomDrilldown({
 				</div>
 				<div className="flex shrink-0 items-center gap-0.5">
 					{onOpenFullRoom && (
-						<button
+						<Button
+							variant="ghost"
+							size="xs"
 							type="button"
 							onClick={() => onOpenFullRoom(cleanRoom)}
 							aria-label={`Open #${cleanRoom} full view`}
@@ -166,18 +169,19 @@ export function InspectorRoomDrilldown({
 						>
 							<span>Full</span>
 							<ExternalLink {...uiIcon(14)} />
-						</button>
+						</Button>
 					)}
-					<button
+					<IconButton
+						label="Close inspector"
 						type="button"
 						onClick={onClose}
-						aria-label="Close inspector"
 						data-highlights-close=""
 						{...tip("Hide inspector")}
-						className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+						className="max-sm:size-11"
+						size="icon-xs"
 					>
 						<X {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				</div>
 			</div>
 
@@ -210,9 +214,7 @@ export function InspectorRoomDrilldown({
 								<div className="font-reading text-ui leading-[1.5] text-ink">
 									<Markdown text={msg.text} highlightMentions />
 								</div>
-								{msg.notified && msg.notified.length > 0 && (
-									<div className="text-meta text-subtle">Notified {names(msg.notified)}</div>
-								)}
+								{msg.notified && msg.notified.length > 0 && <div className="text-meta text-subtle">Notified {names(msg.notified)}</div>}
 							</div>
 						);
 					})
@@ -228,9 +230,13 @@ export function InspectorRoomDrilldown({
 					}}
 				>
 					{room && room.members.length > 0 && (
-						<div data-inspector-notify-bar="" className="flex flex-wrap items-center gap-1 text-meta max-sm:flex-nowrap max-sm:overflow-x-auto">
+						<div
+							data-inspector-notify-bar=""
+							className="flex flex-wrap items-center gap-1 text-meta max-sm:flex-nowrap max-sm:overflow-x-auto"
+						>
 							<span className="text-subtle max-sm:shrink-0">Notify</span>
-							<button
+							<Pressable
+								variant="chip"
 								type="button"
 								onClick={() => toggleMention("all")}
 								aria-pressed={selectedMentions.has("all")}
@@ -240,12 +246,13 @@ export function InspectorRoomDrilldown({
 								)}
 							>
 								@all
-							</button>
+							</Pressable>
 							{room.members.slice(0, 6).map((m) => {
 								const active = selectedMentions.has("all") || selectedMentions.has(m.sessionId);
 								const isRep = m.sessionId === room.representative;
 								return (
-									<button
+									<Pressable
+										variant="chip"
 										key={m.sessionId}
 										type="button"
 										onClick={() => toggleMention(m.sessionId)}
@@ -257,14 +264,13 @@ export function InspectorRoomDrilldown({
 									>
 										<span className="truncate">{relayName(m)}</span>
 										{isRep && <RepBadge inverted={active} />}
-									</button>
+									</Pressable>
 								);
 							})}
 						</div>
 					)}
-					<div className="flex items-center gap-1.5 rounded-sm border border-line bg-raised px-2 py-1 focus-within:border-blue-glyph">
-						{/* One line to look at. A draft from the full view can have more, which an <input> would join. */}
-						<PlainTextarea
+					<div className="flex min-h-7 items-center gap-1.5 rounded-sm border border-line bg-raised px-2 py-1 focus-within:border-blue-glyph">
+						<Textarea
 							{...fieldProps}
 							ref={inputRef}
 							rows={1}
@@ -283,17 +289,17 @@ export function InspectorRoomDrilldown({
 							placeholder={`Reply in #${cleanRoom}…`}
 							aria-label={`Reply in #${cleanRoom}`}
 							data-inspector-room-input=""
-							className="block min-w-0 flex-1 resize-none overflow-hidden bg-transparent font-reading text-ui text-ink outline-none placeholder:text-subtle"
+							className="max-h-24 min-h-0 flex-1 overflow-hidden border-0 bg-transparent px-0 py-0 font-reading text-ui shadow-none focus:border-transparent focus:shadow-none"
 						/>
-						<button
+						<ComposerSubmitButton
+							label="Send message"
 							type="submit"
 							disabled={sending || !text.trim()}
 							data-inspector-room-send=""
-							aria-label="Send message"
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-opacity duration-[120ms] hover:opacity-90 disabled:opacity-35 max-sm:size-11"
+							className="max-sm:size-11"
 						>
 							<ArrowUp {...uiIcon(14)} />
-						</button>
+						</ComposerSubmitButton>
 					</div>
 					{sendError && (
 						<p role="alert" className="text-meta text-red">
@@ -321,35 +327,24 @@ function MemoryNoteDrillCard({
 	const refTime = note.referredAt > 0 ? shortAgo(note.referredAt, now) : shortAgo(Date.parse(note.updatedAt) || now, now);
 	const scopeTag = note.scopeKind === "room" ? `#${note.scopeLabel}` : note.scopeLabel;
 	return (
-		<div
-			className="rounded-sm bg-soft/75 transition-colors duration-[120ms] hover:bg-soft"
-			data-inspector-memory-card={note.id}
-		>
-			<button
+		<div className="rounded-sm bg-soft/75 transition-colors duration-[120ms] hover:bg-soft" data-inspector-memory-card={note.id}>
+			<Pressable
 				type="button"
 				onClick={onToggle}
 				aria-expanded={expanded}
-				className="flex w-full flex-col gap-1 rounded-sm px-2.5 py-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
+				className="flex w-full flex-col gap-1 rounded-sm px-2.5 py-2 text-left max-sm:min-h-11 items-stretch"
 			>
 				<div className="flex items-start justify-between gap-2">
 					<span className="font-reading text-ui leading-[1.35] font-medium text-ink">{note.title}</span>
 					{note.sessionAction === "saved" ? (
-						<span className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">
-							saved
-						</span>
+						<span className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">saved</span>
 					) : note.sessionAction === "read" ? (
-						<span className="shrink-0 rounded-xs bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue">
-							read
-						</span>
+						<span className="shrink-0 rounded-xs bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue">read</span>
 					) : note.tier === "archival" ? (
-						<span className="shrink-0 rounded-xs bg-yellow-soft px-1.5 py-px font-sans text-meta font-medium text-yellow">
-							archival
-						</span>
+						<span className="shrink-0 rounded-xs bg-yellow-soft px-1.5 py-px font-sans text-meta font-medium text-yellow">archival</span>
 					) : null}
 				</div>
-				{note.hook && (
-					<p className={cn("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>
-				)}
+				{note.hook && <p className={cn("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>}
 				<div className="flex items-center justify-between gap-2 font-sans text-meta text-subtle tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
 						<span className="truncate">{scopeTag}</span>
@@ -357,7 +352,7 @@ function MemoryNoteDrillCard({
 					</span>
 					<span className="shrink-0">{note.lastUsedAt || note.sessionAction ? `used ${refTime}` : refTime}</span>
 				</div>
-			</button>
+			</Pressable>
 
 			{expanded && (
 				<div className="border-t border-line/70 px-2.5 pt-2 pb-2.5 select-text">
@@ -370,14 +365,16 @@ function MemoryNoteDrillCard({
 					)}
 					<div className="mt-2 flex items-center justify-between gap-2 font-sans text-meta text-subtle">
 						<span className="mono truncate">{note.id}</span>
-						<button
+						<Button
+							variant="ghost"
+							size="xs"
 							type="button"
 							onClick={() => void copy([note.title, note.hook, note.body].filter(Boolean).join("\n\n"))}
 							className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs px-1.5 font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
 						>
 							{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 							<span>{copied ? "Copied" : "Copy"}</span>
-						</button>
+						</Button>
 					</div>
 				</div>
 			)}
@@ -431,10 +428,7 @@ export function InspectorMemoryDrilldown({
 		() =>
 			needle
 				? rawList.filter(
-						(n) =>
-							n.title.toLowerCase().includes(needle)
-							|| n.hook.toLowerCase().includes(needle)
-							|| n.body.toLowerCase().includes(needle),
+						(n) => n.title.toLowerCase().includes(needle) || n.hook.toLowerCase().includes(needle) || n.body.toLowerCase().includes(needle),
 					)
 				: rawList,
 		[rawList, needle],
@@ -453,21 +447,24 @@ export function InspectorMemoryDrilldown({
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-memory-view="">
 			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
 				<div className="flex min-w-0 items-center gap-1.5">
-					<button
+					<IconButton
+						label="Back to Inspector"
 						type="button"
 						onClick={onBack}
-						aria-label="Back to Inspector"
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
-						className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+						className="max-sm:size-11"
+						size="icon-xs"
 					>
 						<ArrowLeft {...uiIcon(14)} />
-					</button>
+					</IconButton>
 					<span className="truncate font-sans text-ui font-semibold text-ink">Memory</span>
 				</div>
 				<div className="flex shrink-0 items-center gap-0.5">
 					{onOpenFullMemory && (
-						<button
+						<Button
+							variant="ghost"
+							size="xs"
 							type="button"
 							onClick={() => onOpenFullMemory(manageScopeKey)}
 							aria-label="Open Memory in Archive"
@@ -477,67 +474,57 @@ export function InspectorMemoryDrilldown({
 						>
 							<span>Manage</span>
 							<ExternalLink {...uiIcon(14)} />
-						</button>
+						</Button>
 					)}
-					<button
+					<IconButton
+						label="Close inspector"
 						type="button"
 						onClick={onClose}
-						aria-label="Close inspector"
 						data-highlights-close=""
 						{...tip("Hide inspector")}
-						className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+						className="max-sm:size-11"
+						size="icon-xs"
 					>
 						<X {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				</div>
 			</div>
 
-			<div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2.5 py-1.5">
-				<button
-					type="button"
-					onClick={() => setActiveTab("__recent__")}
-					data-memory-scope-tab="recent"
-					className={cn(
-						"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
-						activeTab === "__recent__" ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
-					)}
-				>
-					<span>Recent</span>
-					<span className="text-meta text-subtle tnum">{memory.recentlyReferred.length}</span>
-				</button>
-				{visibleScopes.map((scope) => {
-					const active = activeTab === scope.key;
-					const count = memory.notesByScope.get(scope.key)?.length ?? scope.noteCount;
-					return (
-						<button
-							key={scope.key}
-							type="button"
-							onClick={() => {
-								setActiveTab(scope.key);
-								if (!memory.notesByScope.has(scope.key)) memory.loadScope?.(scope.key);
-							}}
-							data-memory-scope-tab={scope.key}
-							className={cn(
-								"inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
-								active ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
-							)}
-						>
-							<span className="truncate">{scopeTabLabel(scope)}</span>
-							<span className="text-meta text-subtle tnum">{count}</span>
-						</button>
-					);
-				})}
-			</div>
+			<Tabs value={activeTab} onValueChange={setActiveTab} className="shrink-0 overflow-x-auto border-b border-line px-2.5 py-1.5">
+				<TabsList variant="pill" aria-label="Memory scopes" className="gap-1">
+					<TabsTab value="__recent__" data-memory-scope-tab="recent" className="h-6 shrink-0 px-2 text-meta max-sm:h-11">
+						<span>Recent</span>
+						<span className="text-meta text-subtle tnum">{memory.recentlyReferred.length}</span>
+					</TabsTab>
+					{visibleScopes.map((scope) => {
+						const count = memory.notesByScope.get(scope.key)?.length ?? scope.noteCount;
+						return (
+							<TabsTab
+								key={scope.key}
+								value={scope.key}
+								onClick={() => {
+									if (!memory.notesByScope.has(scope.key)) memory.loadScope?.(scope.key);
+								}}
+								data-memory-scope-tab={scope.key}
+								className="h-6 max-w-[140px] shrink-0 px-2 text-meta max-sm:h-11"
+							>
+								<span className="truncate">{scopeTabLabel(scope)}</span>
+								<span className="text-meta text-subtle tnum">{count}</span>
+							</TabsTab>
+						);
+					})}
+				</TabsList>
+			</Tabs>
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
 				{rawList.length > 4 && (
-					<PlainInput
+					<Input
 						type="search"
 						value={query}
 						onChange={(e) => setQuery(e.target.value)}
 						placeholder="Filter notes…"
 						aria-label="Filter memory notes"
-						className="h-7 w-full rounded-sm border border-line bg-raised px-2.5 font-sans text-meta text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph max-sm:h-11"
+						className="h-6 w-full text-meta max-sm:h-11"
 					/>
 				)}
 

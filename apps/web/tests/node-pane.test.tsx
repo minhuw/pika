@@ -15,13 +15,22 @@ describe("paneLabel", () => {
 			[{ ...shell, ...titled }, "π - pika"],
 			[{ ...shell, argv: ["/bin/bash", "-l"] }, "/bin/bash"],
 			[shell, "Shell"],
-		] as [TerminalInfo, string][]) expect(paneLabel(term)).toBe(want);
+		] as [TerminalInfo, string][])
+			expect(paneLabel(term)).toBe(want);
 	});
 });
 
 describe("homePath", () => {
 	it("writes the node's home as ~, only on a path boundary", () => {
-		for (const [p, h, want] of [["/home/me", "/home/me", "~"], ["/home/me/code/pika", "/home/me", "~/code/pika"], ["/home/merge", "/home/me", "/home/merge"], ["/srv/data", "/home/me", "/srv/data"], ["/etc", "/", "/etc"], ["/home/me", undefined, "/home/me"]] as [string, string | undefined, string][]) expect(homePath(p, h)).toBe(want);
+		for (const [p, h, want] of [
+			["/home/me", "/home/me", "~"],
+			["/home/me/code/pika", "/home/me", "~/code/pika"],
+			["/home/merge", "/home/me", "/home/merge"],
+			["/srv/data", "/home/me", "/srv/data"],
+			["/etc", "/", "/etc"],
+			["/home/me", undefined, "/home/me"],
+		] as [string, string | undefined, string][])
+			expect(homePath(p, h)).toBe(want);
 	});
 });
 

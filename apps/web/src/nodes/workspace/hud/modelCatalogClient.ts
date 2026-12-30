@@ -2,7 +2,7 @@ import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query
 import { useContext, useState } from "react";
 import { readBasePath, withBase } from "../../../lib/base";
 import { readLocal, writeLocal } from "../../../lib/storage";
-import { CHART_EFFORTS, TIER_META, type ChartEffort, type ServiceTier } from "./types";
+import { CHART_EFFORTS, type ChartEffort, type ServiceTier, TIER_META } from "./types";
 
 export interface ModelCatalogPricing {
 	input: number;
@@ -65,7 +65,7 @@ export const MODEL_CATALOG_SWR_MS = 6 * 60 * 60 * 1000;
 export const MODEL_CATALOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 type EffortTuple<T> = readonly [T, T, T, T, T];
-const byEffort = <T,>([low, medium, high, xhigh, max]: EffortTuple<T>): Record<ChartEffort, T> => ({ low, medium, high, xhigh, max });
+const byEffort = <T>([low, medium, high, xhigh, max]: EffortTuple<T>): Record<ChartEffort, T> => ({ low, medium, high, xhigh, max });
 const tierNums = ([standard, fast, flex]: readonly [number, number, number]): ModelCatalogTierNumbers => ({ standard, fast, flex });
 
 function seedModel(
@@ -116,15 +116,177 @@ export const SEED_MODEL_CATALOG: ModelCatalogResponse = {
 	indexVersion: "5.0.2",
 	sources: ["models.dev/api.json", "artificialanalysis.ai (Index v5.0.2)"],
 	models: [
-		seedModel("claude-fable-5-2", "Claude Fable 5.2", "Fable 5.2", "Anthropic", "Nov 2026", "anthropic", "claude", 1_000_000, "1M", ["standard", "fast"], [8.0, 40.0, 0.2, 10.0], [104, 185, 64], [1.45, 0.72, 2.6], [50, 58, 62, 62, 65], [2.1, 5.4, 9.8, 15.2, 26.54], [24_000, 62_000, 112_000, 168_000, 274_000], ["18k", "52k", "98k", "150k", "248k"]),
-		seedModel("gpt-6.2-astra", "GPT-6.2 Astra", "GPT-6.2 Astra", "OpenAI", "Nov 2026", "openai", "openai", 1_050_000, "1.05M", ["standard", "fast", "flex"], [8.0, 40.0, 0.4, 10.0], [56, 132, 36], [0.92, 0.44, 1.85], [46, 57, 60, 62, 62], [0.66, 1.18, 1.78, 2.52, 4.0], [6_800, 11_500, 16_800, 22_200, 41_000], ["4.8k", "9.2k", "14k", "19k", "36k"]),
-		seedModel("gemini-4-neon", "Gemini 4 Neon", "Gemini 4 Neon", "Google", "Nov 2026", "google", "gemini", 1_000_000, "1M", ["standard", "flex"], [3.0, 15.0, 0.15, null], [110, 175, 68], [0.68, 0.38, 1.4], [48, 55, 59, 61, 62], [1.15, 2.4, 4.1, 6.44, 8.2], [25_000, 54_000, 92_000, 142_000, 178_000], ["21k", "48k", "82k", "128k", "162k"]),
-		seedModel("claude-opus-5-5", "Claude Opus 5.5", "Opus 5.5", "Anthropic", "Sep 2026", "anthropic", "claude", 1_000_000, "1M", ["standard", "fast"], [4.0, 20.0, 0.2, 5.0], [84, 152, 52], [1.05, 0.52, 1.95], [44, 51, 55, 58, 59], [1.25, 2.85, 5.1, 7.6, 10.04], [22_000, 49_000, 88_000, 132_000, 173_000], ["17k", "41k", "76k", "118k", "156k"]),
-		seedModel("claude-sonnet-5-5", "Claude Sonnet 5.5", "Sonnet 5.5", "Anthropic", "Sep 2026", "anthropic", "claude", 1_000_000, "1M", ["standard", "fast"], [2.0, 10.0, 0.1, 2.5], [108, 192, 66], [0.76, 0.42, 1.55], [41, 48, 52, 54, 56], [0.32, 0.59, 1.95, 4.35, 7.6], [14_000, 32_000, 68_000, 118_000, 162_000], ["10k", "25k", "58k", "104k", "145k"]),
-		seedModel("gpt-6.2-sol", "GPT-6.2 Sol", "GPT-6.2 Sol", "OpenAI", "Nov 2026", "openai", "openai", 1_050_000, "1.05M", ["standard", "fast", "flex"], [2.0, 10.0, 0.1, 2.5], [94, 178, 56], [0.54, 0.28, 1.25], [42, 50, 54, 56, 57], [0.19, 0.34, 0.54, 0.76, 1.01], [7_600, 13_800, 21_500, 30_400, 40_400], ["5.4k", "11k", "18k", "26k", "35k"]),
-		seedModel("glm-5.4", "GLM-5.4", "GLM-5.4", "Z.ai", "Nov 2026", "zai", "zai", 1_000_000, "1M", ["standard"], [1.4, 4.4, 0.14, null], [94, 94, 94], [0.78, 0.78, 0.78], [29, 34, 37, 40, 42], [0.85, 1.65, 2.8, 3.9, 5.08], [14_000, 28_000, 46_000, 64_000, 80_000], ["10k", "22k", "38k", "55k", "70k"]),
-		seedModel("grok-4.7", "Grok 4.7", "Grok 4.7", "xAI", "Sep 2026", "xai", "grok", 500_000, "500k", ["standard", "fast"], [2.0, 6.0, 0.5, null], [96, 168, 60], [0.62, 0.34, 1.35], [31, 33, 35, 35, 36], [2.92, 4.2, 5.8, 7.77, 9.1], [48_000, 69_000, 95_000, 122_000, 142_000], ["41k", "60k", "84k", "109k", "128k"]),
-		seedModel("deepseek-flash", "DeepSeek V4.1 Flash", "DeepSeek V4.1", "DeepSeek", "Oct 2026", "deepseek", "deepseek", 1_000_000, "1M", ["standard"], [0.15, 0.6, 0.003, null], [128, 128, 128], [0.58, 0.58, 0.58], [22, 26, 29, 31, 32], [0.06, 0.11, 0.19, 0.28, 0.38], [12_000, 22_000, 38_000, 56_000, 76_000], ["9k", "18k", "32k", "49k", "67k"]),
+		seedModel(
+			"claude-fable-5-2",
+			"Claude Fable 5.2",
+			"Fable 5.2",
+			"Anthropic",
+			"Nov 2026",
+			"anthropic",
+			"claude",
+			1_000_000,
+			"1M",
+			["standard", "fast"],
+			[8.0, 40.0, 0.2, 10.0],
+			[104, 185, 64],
+			[1.45, 0.72, 2.6],
+			[50, 58, 62, 62, 65],
+			[2.1, 5.4, 9.8, 15.2, 26.54],
+			[24_000, 62_000, 112_000, 168_000, 274_000],
+			["18k", "52k", "98k", "150k", "248k"],
+		),
+		seedModel(
+			"gpt-6.2-astra",
+			"GPT-6.2 Astra",
+			"GPT-6.2 Astra",
+			"OpenAI",
+			"Nov 2026",
+			"openai",
+			"openai",
+			1_050_000,
+			"1.05M",
+			["standard", "fast", "flex"],
+			[8.0, 40.0, 0.4, 10.0],
+			[56, 132, 36],
+			[0.92, 0.44, 1.85],
+			[46, 57, 60, 62, 62],
+			[0.66, 1.18, 1.78, 2.52, 4.0],
+			[6_800, 11_500, 16_800, 22_200, 41_000],
+			["4.8k", "9.2k", "14k", "19k", "36k"],
+		),
+		seedModel(
+			"gemini-4-neon",
+			"Gemini 4 Neon",
+			"Gemini 4 Neon",
+			"Google",
+			"Nov 2026",
+			"google",
+			"gemini",
+			1_000_000,
+			"1M",
+			["standard", "flex"],
+			[3.0, 15.0, 0.15, null],
+			[110, 175, 68],
+			[0.68, 0.38, 1.4],
+			[48, 55, 59, 61, 62],
+			[1.15, 2.4, 4.1, 6.44, 8.2],
+			[25_000, 54_000, 92_000, 142_000, 178_000],
+			["21k", "48k", "82k", "128k", "162k"],
+		),
+		seedModel(
+			"claude-opus-5-5",
+			"Claude Opus 5.5",
+			"Opus 5.5",
+			"Anthropic",
+			"Sep 2026",
+			"anthropic",
+			"claude",
+			1_000_000,
+			"1M",
+			["standard", "fast"],
+			[4.0, 20.0, 0.2, 5.0],
+			[84, 152, 52],
+			[1.05, 0.52, 1.95],
+			[44, 51, 55, 58, 59],
+			[1.25, 2.85, 5.1, 7.6, 10.04],
+			[22_000, 49_000, 88_000, 132_000, 173_000],
+			["17k", "41k", "76k", "118k", "156k"],
+		),
+		seedModel(
+			"claude-sonnet-5-5",
+			"Claude Sonnet 5.5",
+			"Sonnet 5.5",
+			"Anthropic",
+			"Sep 2026",
+			"anthropic",
+			"claude",
+			1_000_000,
+			"1M",
+			["standard", "fast"],
+			[2.0, 10.0, 0.1, 2.5],
+			[108, 192, 66],
+			[0.76, 0.42, 1.55],
+			[41, 48, 52, 54, 56],
+			[0.32, 0.59, 1.95, 4.35, 7.6],
+			[14_000, 32_000, 68_000, 118_000, 162_000],
+			["10k", "25k", "58k", "104k", "145k"],
+		),
+		seedModel(
+			"gpt-6.2-sol",
+			"GPT-6.2 Sol",
+			"GPT-6.2 Sol",
+			"OpenAI",
+			"Nov 2026",
+			"openai",
+			"openai",
+			1_050_000,
+			"1.05M",
+			["standard", "fast", "flex"],
+			[2.0, 10.0, 0.1, 2.5],
+			[94, 178, 56],
+			[0.54, 0.28, 1.25],
+			[42, 50, 54, 56, 57],
+			[0.19, 0.34, 0.54, 0.76, 1.01],
+			[7_600, 13_800, 21_500, 30_400, 40_400],
+			["5.4k", "11k", "18k", "26k", "35k"],
+		),
+		seedModel(
+			"glm-5.4",
+			"GLM-5.4",
+			"GLM-5.4",
+			"Z.ai",
+			"Nov 2026",
+			"zai",
+			"zai",
+			1_000_000,
+			"1M",
+			["standard"],
+			[1.4, 4.4, 0.14, null],
+			[94, 94, 94],
+			[0.78, 0.78, 0.78],
+			[29, 34, 37, 40, 42],
+			[0.85, 1.65, 2.8, 3.9, 5.08],
+			[14_000, 28_000, 46_000, 64_000, 80_000],
+			["10k", "22k", "38k", "55k", "70k"],
+		),
+		seedModel(
+			"grok-4.7",
+			"Grok 4.7",
+			"Grok 4.7",
+			"xAI",
+			"Sep 2026",
+			"xai",
+			"grok",
+			500_000,
+			"500k",
+			["standard", "fast"],
+			[2.0, 6.0, 0.5, null],
+			[96, 168, 60],
+			[0.62, 0.34, 1.35],
+			[31, 33, 35, 35, 36],
+			[2.92, 4.2, 5.8, 7.77, 9.1],
+			[48_000, 69_000, 95_000, 122_000, 142_000],
+			["41k", "60k", "84k", "109k", "128k"],
+		),
+		seedModel(
+			"deepseek-flash",
+			"DeepSeek V4.1 Flash",
+			"DeepSeek V4.1",
+			"DeepSeek",
+			"Oct 2026",
+			"deepseek",
+			"deepseek",
+			1_000_000,
+			"1M",
+			["standard"],
+			[0.15, 0.6, 0.003, null],
+			[128, 128, 128],
+			[0.58, 0.58, 0.58],
+			[22, 26, 29, 31, 32],
+			[0.06, 0.11, 0.19, 0.28, 0.38],
+			[12_000, 22_000, 38_000, 56_000, 76_000],
+			["9k", "18k", "32k", "49k", "67k"],
+		),
 	],
 };
 
@@ -170,7 +332,13 @@ function isValidCatalogEntry(raw: unknown): raw is ModelCatalogEntry {
 }
 
 export function isValidCatalogResponse(raw: unknown): raw is ModelCatalogResponse {
-	return isObj(raw) && typeof raw.version === "number" && Array.isArray(raw.models) && raw.models.length > 0 && raw.models.every(isValidCatalogEntry);
+	return (
+		isObj(raw) &&
+		typeof raw.version === "number" &&
+		Array.isArray(raw.models) &&
+		raw.models.length > 0 &&
+		raw.models.every(isValidCatalogEntry)
+	);
 }
 
 function readPersistedCatalog(nowMs = Date.now()): CachedCatalogRecord | null {
@@ -332,7 +500,9 @@ export function matchCatalogEntry(
 			norm.startsWith(`${fam}-`) ||
 			norm.startsWith(`${fam}.`) ||
 			norm.startsWith(`${fam}:`) ||
-			(famCompact.length >= 6 && compact.startsWith(famCompact) && /^(?:fast|flex|pro|preview|latest|thinking|tee)$/.test(compact.slice(famCompact.length)))
+			(famCompact.length >= 6 &&
+				compact.startsWith(famCompact) &&
+				/^(?:fast|flex|pro|preview|latest|thinking|tee)$/.test(compact.slice(famCompact.length)))
 		) {
 			return entry;
 		}

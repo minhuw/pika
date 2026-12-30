@@ -4,11 +4,10 @@
  */
 
 import { Check, ChevronDown, PanelRightClose, Plus } from "lucide-react";
-import { type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type PointerEvent as ReactPointerEvent, useEffect, useRef } from "react";
 import { Avatar } from "../../components/Avatar";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
-import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
+import { cn, IconButton } from "../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -18,6 +17,7 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
+import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import { useTopBar } from "../chrome/SidebarColumn";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
@@ -87,8 +87,7 @@ export function CompanionAgentPane({
 	const activeDetail = activeSession?.detail?.trim() ? sanitize(activeSession.detail.trim()) : undefined;
 	// The machine detail only disambiguates the header when picking is possible and the detail varies across sessions;
 	// with one session (or one shared detail) it is redundant there - it stays in the dropdown rows, tooltip and aria-label.
-	const showHeaderDetail =
-		Boolean(activeDetail) && sessions.length > 1 && new Set(sessions.map((sess) => sess.detail?.trim())).size > 1;
+	const showHeaderDetail = Boolean(activeDetail) && sessions.length > 1 && new Set(sessions.map((sess) => sess.detail?.trim())).size > 1;
 	const clampedWidth = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
 	const working = activeSession?.mark === "working";
 	const hasMenuItems = sessions.length > 0 || Boolean(onNewSession);
@@ -156,21 +155,32 @@ export function CompanionAgentPane({
 						className={cn(
 							// As wide as its words where the rest of the header moves the window.
 							atWindowTop ? "shrink" : "flex-1",
-							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none ws-ghost",
+							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none hover:bg-hover",
 							"data-popup-open:bg-active data-popup-open:text-ink",
 							"focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph disabled:opacity-60",
 						)}
 					>
 						<Avatar kind="agent" working={working} />
 						<span className="min-w-0 truncate font-medium">{activeLabel}</span>
-						{showHeaderDetail && activeDetail && <>
-							<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
-							<span className="min-w-0 shrink-[100] truncate text-meta text-muted">{activeDetail}</span>
-						</>}
+						{showHeaderDetail && activeDetail && (
+							<>
+								<span className="shrink-0 text-subtle" aria-hidden="true">
+									·
+								</span>
+								<span className="min-w-0 shrink-[100] truncate text-meta text-muted">{activeDetail}</span>
+							</>
+						)}
 						{activeSession?.mark && !working && activeSession.mark !== "idle" && <StatusGlyph mark={activeSession.mark} size={14} />}
 						{hasMenuItems && <ChevronDown {...uiIcon(14)} className="shrink-0 text-muted" />}
 					</DropdownMenuTrigger>
-					<DropdownMenuContent side="bottom" align="start" sideOffset={4} aria-label="Bound agent sessions" data-companion-session-menu="" className="min-w-[232px] max-w-[320px]">
+					<DropdownMenuContent
+						side="bottom"
+						align="start"
+						sideOffset={4}
+						aria-label="Bound agent sessions"
+						data-companion-session-menu=""
+						className="min-w-[232px] max-w-[320px]"
+					>
 						{sessions.map((session) => {
 							const isSelected = session.id === activeSessionId;
 							const detail = session.detail?.trim() ? sanitize(session.detail.trim()) : undefined;
@@ -182,9 +192,15 @@ export function CompanionAgentPane({
 									data-active={isSelected ? "true" : undefined}
 								>
 									<DropdownMenuIcon>
-										{isSelected ? <Check {...uiIcon()} className="shrink-0" /> : session.mark ? <StatusGlyph mark={session.mark} size={14} /> : null}
+										{isSelected ? (
+											<Check {...uiIcon()} className="shrink-0" />
+										) : session.mark ? (
+											<StatusGlyph mark={session.mark} size={14} />
+										) : null}
 									</DropdownMenuIcon>
-									<span className={cn("min-w-0 truncate", isSelected && "font-medium")}>{sanitize(session.label.trim() || session.id)}</span>
+									<span className={cn("min-w-0 truncate", isSelected && "font-medium")}>
+										{sanitize(session.label.trim() || session.id)}
+									</span>
 									{detail && <DropdownMenuHint className="ml-auto">{detail}</DropdownMenuHint>}
 								</DropdownMenuItem>
 							);
@@ -205,32 +221,32 @@ export function CompanionAgentPane({
 
 				<div className="flex shrink-0 items-center gap-0.5">
 					{onNewSession && (
-						<button
+						<IconButton
 							type="button"
 							onClick={onNewSession}
-							aria-label="New thread"
 							data-companion-new=""
 							{...tip("New thread")}
-							className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph"
+							className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph"
+							label="New thread"
 						>
 							<Plus {...uiIcon()} className="shrink-0" />
-						</button>
+						</IconButton>
 					)}
 					{headerActions}
 					{onCollapse && (
-						<button
+						<IconButton
 							type="button"
 							onClick={onCollapse}
-							aria-label="Hide companion agent"
 							data-toggle-companion=""
 							{...tip("Hide companion agent", "companion.toggle")}
 							className={cn(
-								"inline-flex shrink-0 items-center justify-center rounded-sm outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph",
+								"inline-flex shrink-0 items-center justify-center rounded-sm outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph",
 								phone ? "size-11" : "size-7",
 							)}
+							label="Hide companion agent"
 						>
 							<PanelRightClose {...uiIcon()} className="shrink-0" />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			</div>

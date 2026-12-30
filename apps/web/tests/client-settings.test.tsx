@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppProviders, AppRoutes } from "../src/App";
+import { useToast } from "../src/components/ui";
 import { PikaApi } from "../src/lib/api";
 import {
 	type DesktopLocalNodePolicy,
@@ -12,23 +13,31 @@ import {
 	describeLocalNodeLinkIssue,
 	type PikaDesktopBridge,
 } from "../src/lib/desktop";
-import { useToast } from "../src/components/ui";
-import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
+import { type ClientSettingsSection, ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import { getDesktopNotificationsEnabled } from "../src/nodes/desktopNotificationPreferences";
-import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { loadDefaultLanguage, loadModelPreferences, saveLastSelection } from "../src/nodes/workspace/modelPreferences";
+import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { firstRender, preloadWorkspace, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
-import { jsonResponse, makeNodeView, MULTI_PROVIDER_CATALOG } from "./support/workspace";
+import { jsonResponse, MULTI_PROVIDER_CATALOG, makeNodeView } from "./support/workspace";
 
 const noop = () => {};
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
-const waitEl = <T extends Element = HTMLElement>(sel: string) => waitFor(() => { const el = document.querySelector<T>(sel); if (!el) throw new Error(`${sel} not ready`); return el; });
+const waitEl = <T extends Element = HTMLElement>(sel: string) =>
+	waitFor(() => {
+		const el = document.querySelector<T>(sel);
+		if (!el) throw new Error(`${sel} not ready`);
+		return el;
+	});
 
 function SettingsToastTrigger() {
 	const toast = useToast();
 	return (
-		<button type="button" data-emit-settings-toast onClick={() => toast.show("Settings saved", { timeout: 2200, data: { settingsToast: true } })}>
+		<button
+			type="button"
+			data-emit-settings-toast
+			onClick={() => toast.show("Settings saved", { timeout: 2200, data: { settingsToast: true } })}
+		>
 			Emit settings toast
 		</button>
 	);
@@ -37,17 +46,39 @@ function SettingsToastTrigger() {
 function renderWithDesktop(ui: ReactNode, fetchImpl: typeof fetch, desktop: DesktopState, path = "/workspace") {
 	const api = new PikaApi("/", fetchImpl);
 	const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
-	const wrap = (node: ReactNode) => <AppProviders api={api} queryClient={queryClient} desktop={desktop}><MemoryRouter initialEntries={[path]}>{node}</MemoryRouter></AppProviders>;
+	const wrap = (node: ReactNode) => (
+		<AppProviders api={api} queryClient={queryClient} desktop={desktop}>
+			<MemoryRouter initialEntries={[path]}>{node}</MemoryRouter>
+		</AppProviders>
+	);
 	const view = render(wrap(ui));
 	return { ...view, rerenderUi: (next: ReactNode) => view.rerender(wrap(next)) };
 }
 
-afterEach(() => { cleanup(); localStorage.clear(); });
+afterEach(() => {
+	cleanup();
+	localStorage.clear();
+});
 
 function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>) {
 	let currentStatus: DesktopLocalNodeStatus = {
-		installed: true, running: true, pid: 4242, nodeHome: "/Users/alice/.pika-node", platform: "darwin", stopLocalNodeOnQuit: false, desktopPolicy: "off", nodeFingerprint: "sha256:abcd1234",
-		rtcHelper: { supported: true, bundleId: "dev.minhuw.pika.rtc-helper", bundleName: "Pika RTC Helper.app", appPath: "/Applications/Pika RTC Helper.app", binaryPath: "/Applications/Pika RTC Helper.app/Contents/MacOS/pika-rtc-helper", installed: false, plistValid: false },
+		installed: true,
+		running: true,
+		pid: 4242,
+		nodeHome: "/Users/alice/.pika-node",
+		platform: "darwin",
+		stopLocalNodeOnQuit: false,
+		desktopPolicy: "off",
+		nodeFingerprint: "sha256:abcd1234",
+		rtcHelper: {
+			supported: true,
+			bundleId: "dev.minhuw.pika.rtc-helper",
+			bundleName: "Pika RTC Helper.app",
+			appPath: "/Applications/Pika RTC Helper.app",
+			binaryPath: "/Applications/Pika RTC Helper.app/Contents/MacOS/pika-rtc-helper",
+			installed: false,
+			plistValid: false,
+		},
 		...initialStatus,
 	};
 	const navigateListeners = new Set<(route: string) => void>();
@@ -56,14 +87,25 @@ function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>)
 		start: vi.fn(async () => ({ ok: true, status: (currentStatus = { ...currentStatus, running: true, pid: 5151 }) })),
 		stop: vi.fn(async () => ({ ok: true, status: (currentStatus = { ...currentStatus, running: false, pid: undefined }) })),
 		installService: vi.fn(
-			async (): Promise<{ ok: boolean; error?: string; deferredRestart?: boolean; deferredReason?: string; activeRuns?: number; status?: DesktopLocalNodeStatus }> => ({
+			async (): Promise<{
+				ok: boolean;
+				error?: string;
+				deferredRestart?: boolean;
+				deferredReason?: string;
+				activeRuns?: number;
+				status?: DesktopLocalNodeStatus;
+			}> => ({
 				ok: true,
 				status: (currentStatus = { ...currentStatus, installed: true }),
 			}),
 		),
-		setStopOnQuit: vi.fn(async (enabled: boolean) => { currentStatus = { ...currentStatus, stopLocalNodeOnQuit: enabled }; return enabled; }),
+		setStopOnQuit: vi.fn(async (enabled: boolean) => {
+			currentStatus = { ...currentStatus, stopLocalNodeOnQuit: enabled };
+			return enabled;
+		}),
 		setDesktopPolicy: vi.fn(async (policy: DesktopLocalNodePolicy, options?: { confirmed?: boolean }) => {
-			if (policy === "control" && !options?.confirmed) return { ok: false, policy: currentStatus.desktopPolicy ?? "off", error: "Confirmation required" };
+			if (policy === "control" && !options?.confirmed)
+				return { ok: false, policy: currentStatus.desktopPolicy ?? "off", error: "Confirmation required" };
 			currentStatus = { ...currentStatus, desktopPolicy: policy };
 			return { ok: true, policy, rtcHelper: currentStatus.rtcHelper };
 		}),
@@ -75,13 +117,24 @@ function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>)
 	};
 	const config = { origin: "https://pika.example", basePath: "/", paired: true, clientName: "Alice MacBook" };
 	const bridge: PikaDesktopBridge = {
-		platform: "darwin", getConfig: vi.fn(async () => config), onConfigChange: vi.fn(() => noop),
-		setServerUrl: vi.fn(async () => ({ ok: true })), startPairing: vi.fn(async () => ({ ok: true })), cancelPairing: vi.fn(async () => {}),
+		platform: "darwin",
+		getConfig: vi.fn(async () => config),
+		onConfigChange: vi.fn(() => noop),
+		setServerUrl: vi.fn(async () => ({ ok: true })),
+		startPairing: vi.fn(async () => ({ ok: true })),
+		cancelPairing: vi.fn(async () => {}),
 		signOut: vi.fn(async () => ({ origin: config.origin, basePath: "/", paired: false })),
 		createWebSocket: vi.fn() as unknown as PikaDesktopBridge["createWebSocket"],
-		setBadgeCount: vi.fn(), notify: vi.fn(), closeNotification: vi.fn(), openExternal: vi.fn(async () => {}),
-		onNavigate: vi.fn((fn: (route: string) => void) => { navigateListeners.add(fn); return () => navigateListeners.delete(fn); }),
-		onToggleWorkspace: vi.fn(() => noop), localNode,
+		setBadgeCount: vi.fn(),
+		notify: vi.fn(),
+		closeNotification: vi.fn(),
+		openExternal: vi.fn(async () => {}),
+		onNavigate: vi.fn((fn: (route: string) => void) => {
+			navigateListeners.add(fn);
+			return () => navigateListeners.delete(fn);
+		}),
+		onToggleWorkspace: vi.fn(() => noop),
+		localNode,
 	};
 	const desktop: DesktopState = { bridge, config, loading: false, setConfig: vi.fn(), markUnpaired: vi.fn() };
 	return { desktop, localNode, emitNavigate: (route: string) => navigateListeners.forEach((fn) => fn(route)) };
@@ -173,7 +226,9 @@ describe("ClientSettingsView", () => {
 
 	it("renders Desktop & Local Node controls and enforces explicit confirmation before enabling full remote desktop control", async () => {
 		const { desktop, localNode } = createMockDesktopState();
-		const viewFor = (section: ClientSettingsSection) => <ClientSettingsView section={section} onSelectSection={noop} onClose={vi.fn()} darwinDesktop version="0.9.0" />;
+		const viewFor = (section: ClientSettingsSection) => (
+			<ClientSettingsView section={section} onSelectSection={noop} onClose={vi.fn()} darwinDesktop version="0.9.0" />
+		);
 		const { rerenderUi } = renderWithDesktop(viewFor("desktop"), createFakeServer({ features: ["nodes"] }).fetch, desktop);
 
 		await waitFor(() => expect(q("[data-local-node-pill]")?.textContent).toBe("Running"));
@@ -200,8 +255,13 @@ describe("ClientSettingsView", () => {
 	});
 
 	it("hides Desktop & Local Node nav item on web clients without a Desktop bridge", () => {
-		renderWithApi(<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/workspace");
-		for (const nav of ["general", "appearance", "models", "nodes", "shortcuts", "about"]) expect(q(`[data-client-settings-nav='${nav}']`)).not.toBeNull();
+		renderWithApi(
+			<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			"/workspace",
+		);
+		for (const nav of ["general", "appearance", "models", "nodes", "shortcuts", "about"])
+			expect(q(`[data-client-settings-nav='${nav}']`)).not.toBeNull();
 		expect(q("[data-client-settings-nav='desktop']")).toBeNull();
 	});
 
@@ -228,8 +288,23 @@ describe("ClientSettingsView", () => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			return url.includes("/api/v1/nodes") ? jsonResponse({ error: "forbidden" }, 403) : server.fetch(input, init);
 		};
-		const localNodeView = makeNodeView("node-local-1", [], { name: "Alice Mini", host: "alice-mini.local", home: "/Users/alice", capabilities: ["terminal", "files", "agent"], fingerprint: "aa".repeat(32) });
-		renderWithDesktop(<ClientSettingsView section="nodes" onSelectSection={noop} onClose={noop} workspace={{ nodes: [{ ...localNodeView, info: { ...localNodeView.info, version: "0.1.0" } }], onAddNode: vi.fn() }} />, forbiddenFetch, desktop);
+		const localNodeView = makeNodeView("node-local-1", [], {
+			name: "Alice Mini",
+			host: "alice-mini.local",
+			home: "/Users/alice",
+			capabilities: ["terminal", "files", "agent"],
+			fingerprint: "aa".repeat(32),
+		});
+		renderWithDesktop(
+			<ClientSettingsView
+				section="nodes"
+				onSelectSection={noop}
+				onClose={noop}
+				workspace={{ nodes: [{ ...localNodeView, info: { ...localNodeView.info, version: "0.1.0" } }], onAddNode: vi.fn() }}
+			/>,
+			forbiddenFetch,
+			desktop,
+		);
 
 		await waitFor(() => expect(q("[data-nodes-fleet-token-notice]")).not.toBeNull());
 		expect(screen.queryByText("Something went wrong")).toBeNull();
@@ -245,7 +320,11 @@ describe("ClientSettingsView", () => {
 
 	it("filters settings via live sidebar Search and jumps directly to the matching section", async () => {
 		const onSelectSection = vi.fn();
-		renderWithApi(<ClientSettingsView section="general" onSelectSection={onSelectSection} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/settings");
+		renderWithApi(
+			<ClientSettingsView section="general" onSelectSection={onSelectSection} onClose={noop} />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			"/settings",
+		);
 		const searchInput = document.querySelector<HTMLInputElement>("[data-settings-search]")!;
 		fireEvent.keyDown(window, { key: "/" });
 		expect(document.activeElement).toBe(searchInput);
@@ -263,7 +342,11 @@ describe("ClientSettingsView", () => {
 	});
 
 	it("configures default response language presets, custom values, validation, and persists independently from model preferences", () => {
-		renderWithApi(<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/settings");
+		renderWithApi(
+			<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			"/settings",
+		);
 		expect(q("[data-client-language-section]")).not.toBeNull();
 		expect(q("[data-default-language-value]")?.textContent).toBe("Auto");
 		expect(loadDefaultLanguage()).toBeUndefined();
@@ -297,7 +380,11 @@ describe("ClientSettingsView", () => {
 	});
 
 	it("supports interactive Default Model selection and Favorites starring inside Models & Providers", async () => {
-		renderWithApi(<ClientSettingsView section="models" onSelectSection={noop} onClose={noop} workspace={{ providers: MULTI_PROVIDER_CATALOG }} />, createFakeServer({ features: ["nodes"] }).fetch, "/workspace");
+		renderWithApi(
+			<ClientSettingsView section="models" onSelectSection={noop} onClose={noop} workspace={{ providers: MULTI_PROVIDER_CATALOG }} />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			"/workspace",
+		);
 		fireEvent.click(q("[data-default-model-trigger]")!);
 		fireEvent.click(q("[data-toggle-favorite-model='anthropic/claude-sonnet-4-5']")!);
 		expect(loadModelPreferences().favorites).toEqual(["anthropic/claude-sonnet-4-5"]);
@@ -308,7 +395,13 @@ describe("ClientSettingsView", () => {
 	});
 
 	it("steps back from Node detail to Paired Fleet on first Esc, then closes Settings on second Esc", async () => {
-		const server = createFakeServer({ password: "secret", authenticated: true, nodes: [{ id: "node-1", name: "Studio Mac", online: true, readAccess: false, host: "studio.local", lastSeenAt: "2026-12-01T10:00:00Z" }] });
+		const server = createFakeServer({
+			password: "secret",
+			authenticated: true,
+			nodes: [
+				{ id: "node-1", name: "Studio Mac", online: true, readAccess: false, host: "studio.local", lastSeenAt: "2026-12-01T10:00:00Z" },
+			],
+		});
 		const onClose = vi.fn();
 		renderWithApi(<ClientSettingsView section="nodes" onSelectSection={noop} onClose={onClose} />, server.fetch, "/settings/nodes");
 		fireEvent.click(await waitEl<HTMLButtonElement>("[data-open-node='node-1']"));
@@ -323,7 +416,14 @@ describe("ClientSettingsView", () => {
 	it("surfaces actionable local pika-node link and version-mismatch diagnostics in NodeLinkState and Desktop settings", async () => {
 		expect(
 			describeLocalNodeLinkIssue(
-				{ running: true, daemonVersion: "0.3.0", serverUrl: "https://pika-dev.example", linkState: "offline", linkUrl: "wss://pika-dev.example/api/node/ws", linkError: "HTTP 404" },
+				{
+					running: true,
+					daemonVersion: "0.3.0",
+					serverUrl: "https://pika-dev.example",
+					linkState: "offline",
+					linkUrl: "wss://pika-dev.example/api/node/ws",
+					linkError: "HTTP 404",
+				},
 				{ serverVersion: "0.2.0", currentOrigin: "https://pika-dev.example", currentBasePath: "/" },
 			),
 		).toEqual({
@@ -412,7 +512,11 @@ describe("ClientSettingsView", () => {
 				},
 			});
 
-		renderWithDesktop(<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, desktop);
+		renderWithDesktop(
+			<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			desktop,
+		);
 		const callout = await waitEl("[data-local-node-bundled-update]");
 		expect(callout.textContent).toContain("A newer bundled pika-node is ready");
 		expect(callout.textContent).toContain("v0.9.0 (build 11)");

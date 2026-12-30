@@ -4,7 +4,7 @@ import type { AgentInfo, NodeMessage, TerminalInfo } from "../src/nodes/contract
 import { cid } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender } from "./support/render";
-import { jsonResponse, makeAgent as baseAgent, reply } from "./support/workspace";
+import { makeAgent as baseAgent, jsonResponse, reply } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 beforeAll(() => {
@@ -25,16 +25,29 @@ const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 		return el;
 	}, opts);
 const waitGone = (sel: string, root: ParentNode = document) => waitFor(() => expect(q(sel, root)).toBeNull());
-const expectAll = (sels: readonly string[], root: ParentNode = document) => { for (const s of sels) expect(q(s, root)).not.toBeNull(); };
-const expectNone = (sels: readonly string[], root: ParentNode = document) => { for (const s of sels) expect(q(s, root)).toBeNull(); };
+const expectAll = (sels: readonly string[], root: ParentNode = document) => {
+	for (const s of sels) expect(q(s, root)).not.toBeNull();
+};
+const expectNone = (sels: readonly string[], root: ParentNode = document) => {
+	for (const s of sels) expect(q(s, root)).toBeNull();
+};
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
 	baseAgent({
-		agentId: "ag-v2", sessionId: "sess-v2", rootSessionId: "sess-v2", name: "Refactor Shell",
-		cwd: REPO, checkoutId: CHECKOUT_ID, worktreePath: REPO,
-		provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium",
-		sessionModes: ["selfdrive"], contextUsage: { tokens: 42_000, contextWindow: 200_000, percent: 21 },
-		runState: "running", pid: 4242,
+		agentId: "ag-v2",
+		sessionId: "sess-v2",
+		rootSessionId: "sess-v2",
+		name: "Refactor Shell",
+		cwd: REPO,
+		checkoutId: CHECKOUT_ID,
+		worktreePath: REPO,
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		sessionModes: ["selfdrive"],
+		contextUsage: { tokens: 42_000, contextWindow: 200_000, percent: 21 },
+		runState: "running",
+		pid: 4242,
 		...overrides,
 	});
 
@@ -42,11 +55,18 @@ let activeCleanup: (() => Promise<void>) | undefined;
 
 async function mountWiredWorkspace(gitFiles: readonly { path: string; x?: string; y?: string }[] = []) {
 	const ctx = await mountWorkspacePage({
-		nodeId: "n1", nodeName: "mac", home: HOME, repoPath: REPO, repoLetter: "c", repoOptions: { source: "configured" },
+		nodeId: "n1",
+		nodeName: "mac",
+		home: HOME,
+		repoPath: REPO,
+		repoLetter: "c",
+		repoOptions: { source: "configured" },
 		capabilities: ["terminal", "files", "agent", "rtc"],
-		agents: [makeAgent()], initialPath: "/workspace/n1/agent:ag-v2",
+		agents: [makeAgent()],
+		initialPath: "/workspace/n1/agent:ag-v2",
 		fetchOverride: (url) => {
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
+			if (url.includes("/api/health"))
+				return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
 			if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
 			if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
 			if (url.includes("/api/v1/relay/events")) return jsonResponse({ items: [] });
@@ -58,12 +78,22 @@ async function mountWiredWorkspace(gitFiles: readonly { path: string; x?: string
 			const ok = (res: unknown) => (reply(node, msg.id, res), true);
 			switch (msg.type) {
 				case "git.status":
-					return ok({ top: REPO, branch: "main", entries: gitFiles.map((f) => ({ path: f.path, x: f.x ?? ".", y: f.y ?? "M", conflict: false })), truncated: false });
-				case "fs.read": return ok({ encoding: "utf8", data: "export const ok = true;\n", stat: { size: 24, mtimeMs: 1, mode: 0o644 } });
-				case "fs.gitShow": return ok({ encoding: "utf8", data: "export const ok = false;\n" });
-				case "fs.readDir": return ok({ entries: [{ name: "src", kind: "dir", size: 0, mtimeMs: 1 }], truncated: false });
-				case "fs.list": return ok({ paths: gitFiles.map((f) => f.path), truncated: false, source: "git" });
-				case "term.kill": return ok({});
+					return ok({
+						top: REPO,
+						branch: "main",
+						entries: gitFiles.map((f) => ({ path: f.path, x: f.x ?? ".", y: f.y ?? "M", conflict: false })),
+						truncated: false,
+					});
+				case "fs.read":
+					return ok({ encoding: "utf8", data: "export const ok = true;\n", stat: { size: 24, mtimeMs: 1, mode: 0o644 } });
+				case "fs.gitShow":
+					return ok({ encoding: "utf8", data: "export const ok = false;\n" });
+				case "fs.readDir":
+					return ok({ entries: [{ name: "src", kind: "dir", size: 0, mtimeMs: 1 }], truncated: false });
+				case "fs.list":
+					return ok({ paths: gitFiles.map((f) => f.path), truncated: false, source: "git" });
+				case "term.kill":
+					return ok({});
 			}
 		},
 	});
@@ -97,7 +127,10 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(topStrip.className).toContain("h-11");
 		expect(topStrip.className).toContain("border-line");
 		expect(q("[data-workspace-title]", topStrip)?.textContent).toBe("Refactor Shell");
-		expectAll(["[data-agent-header-status='running']", "[data-mode-switcher-trigger][data-current-mode='agent']", "[data-agent-overflow-menu]"], topStrip);
+		expectAll(
+			["[data-agent-header-status='running']", "[data-mode-switcher-trigger][data-current-mode='agent']", "[data-agent-overflow-menu]"],
+			topStrip,
+		);
 		expect(q("[data-major-mode-bar]", topStrip)).toBeNull();
 		await waitFor(() => expect(q("[data-workspace-place]", topStrip)?.textContent).toBe("main · repo"));
 		expect(q("[data-quick-open-bar]", topStrip)?.textContent?.trim()).toBe("");
@@ -281,19 +314,32 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		await act(async () => {
 			await ctx.fake.send({ type: "agent.status", agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["swarm"] }) } as NodeMessage);
 			await ctx.fake.send({
-				type: "agent.event", agentId: "ag-v2",
+				type: "agent.event",
+				agentId: "ag-v2",
 				event: {
 					type: "orchestration_state",
 					agentId: "ag-v2",
 					snapshot: {
-						version: 1, sessionId: "sess-v2", updatedAt: 1_765_152_000_000, swarmActive: true,
+						version: 1,
+						sessionId: "sess-v2",
+						updatedAt: 1_765_152_000_000,
+						swarmActive: true,
 						board: {
-							version: 1, sessionId: "sess-v2", updatedAt: 1_765_152_000_000,
+							version: 1,
+							sessionId: "sess-v2",
+							updatedAt: 1_765_152_000_000,
 							cards: [
 								{ id: "c-done", title: "Settled task", status: "done", agent: "worker-3", updatedAt: 100 },
 								{ id: "c-todo", title: "Queued task", status: "todo", updatedAt: 200 },
 								{ id: "c-doing", title: "Active task", status: "doing", agent: "worker-2", updatedAt: 300 },
-								{ id: "c-blocked", title: "Blocked decision", status: "blocked", agent: "worker-1", note: "Waiting on API contract", updatedAt: 400 },
+								{
+									id: "c-blocked",
+									title: "Blocked decision",
+									status: "blocked",
+									agent: "worker-1",
+									note: "Waiting on API contract",
+									updatedAt: 400,
+								},
 							],
 						},
 						workers: [],
@@ -316,15 +362,20 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 
 		fireEvent.click(swarmChip);
 		const swarmSection = await waitForEl("[data-floating-highlights] [data-highlights-section='orchestration']");
-		expect(Array.from(swarmSection.querySelectorAll<HTMLElement>("[data-highlights-swarm-card]")).map((el) => el.dataset.highlightsSwarmCard)).toEqual([
-			"c-blocked", "c-doing", "c-todo", "c-done",
-		]);
+		expect(
+			Array.from(swarmSection.querySelectorAll<HTMLElement>("[data-highlights-swarm-card]")).map((el) => el.dataset.highlightsSwarmCard),
+		).toEqual(["c-blocked", "c-doing", "c-todo", "c-done"]);
 		expect(q("[data-highlights-swarm-summary]", swarmSection)?.textContent).toContain("1 blocked");
 		expect(q("[data-swarm-card-note]", swarmSection)?.textContent).toContain("Waiting on API contract");
 
 		fireEvent.click(q<HTMLButtonElement>("[data-highlights-clear-swarm]", swarmSection)!);
 		await waitFor(() =>
-			expect(ctx.rpcCalls.some((m) => m.type === "agent.command" && m.agentId === "ag-v2" && m.command.type === "orchestration" && m.command.action === "board_clear")).toBe(true),
+			expect(
+				ctx.rpcCalls.some(
+					(m) =>
+						m.type === "agent.command" && m.agentId === "ag-v2" && m.command.type === "orchestration" && m.command.action === "board_clear",
+				),
+			).toBe(true),
 		);
 	});
 
@@ -332,17 +383,42 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		const ctx = await mountWiredWorkspace();
 		const otherCheckoutId = cid("d");
 		const liveTerm: TerminalInfo = {
-			terminalId: "t-proj-live", title: "pnpm dev", label: "Dev Server", cwd: REPO,
-			checkoutId: CHECKOUT_ID, worktreePath: REPO, cols: 80, rows: 24, pid: 2222, createdAt: Date.now() - 10_000, argv: ["zsh"],
+			terminalId: "t-proj-live",
+			title: "pnpm dev",
+			label: "Dev Server",
+			cwd: REPO,
+			checkoutId: CHECKOUT_ID,
+			worktreePath: REPO,
+			cols: 80,
+			rows: 24,
+			pid: 2222,
+			createdAt: Date.now() - 10_000,
+			argv: ["zsh"],
 		};
 		const exitedTerm: TerminalInfo = {
-			terminalId: "t-proj-exited", title: "vitest", cwd: `${REPO}/apps/web`,
-			checkoutId: CHECKOUT_ID, worktreePath: REPO, cols: 80, rows: 24, pid: 3333, createdAt: Date.now() - 60_000, argv: ["zsh"],
+			terminalId: "t-proj-exited",
+			title: "vitest",
+			cwd: `${REPO}/apps/web`,
+			checkoutId: CHECKOUT_ID,
+			worktreePath: REPO,
+			cols: 80,
+			rows: 24,
+			pid: 3333,
+			createdAt: Date.now() - 60_000,
+			argv: ["zsh"],
 			exited: { code: 0, signal: null },
 		};
 		const otherProjTerm: TerminalInfo = {
-			terminalId: "t-other-proj", title: "htop", cwd: `${HOME}/unrelated`,
-			checkoutId: otherCheckoutId, worktreePath: `${HOME}/unrelated`, cols: 80, rows: 24, pid: 4444, createdAt: Date.now(), argv: ["zsh"],
+			terminalId: "t-other-proj",
+			title: "htop",
+			cwd: `${HOME}/unrelated`,
+			checkoutId: otherCheckoutId,
+			worktreePath: `${HOME}/unrelated`,
+			cols: 80,
+			rows: 24,
+			pid: 4444,
+			createdAt: Date.now(),
+			argv: ["zsh"],
 		};
 
 		await act(async () => {
@@ -392,7 +468,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			agents: [makeAgent()],
 			initialPath: "/workspace",
 			fetchOverride: (url) => {
-				if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
+				if (url.includes("/api/health"))
+					return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
 				if (url.includes("/api/v1/bots")) return jsonResponse({ bots: [] });
 				if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
 				if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });

@@ -3,7 +3,16 @@ import { StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { AppToastProvider } from "../src/components/ui/toast";
 import { NodeRequestError } from "../src/nodes/channel";
-import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, settingsFrom, type UndoNotice, UndoToast } from "../src/nodes/chrome/RailDialogs";
+import {
+	AddCheckoutDialog,
+	CheckoutSettingsDialog,
+	ConfirmDialog,
+	NewWorktreeDialog,
+	RemoveWorktreeDialog,
+	settingsFrom,
+	type UndoNotice,
+	UndoToast,
+} from "../src/nodes/chrome/RailDialogs";
 import { gitCheckout } from "./support/checkouts";
 import { DEFAULT_HOME } from "./support/workspace";
 
@@ -16,12 +25,33 @@ const press = (el: Element, key: string) => fireEvent.keyDown(el, { key });
 const role = (r: string, name?: string) => screen.getByRole(r, name ? { name } : undefined);
 const clickBtn = (name: string) => fireEvent.click(role("button", name));
 const expectFocus = (el: Element) => waitFor(() => expect(document.activeElement).toBe(el));
-const waitErr = (text: string, exact = false) => waitFor(() => (exact ? expect(txt("[data-dialog-error]")).toBe(text) : expect(txt("[data-dialog-error]")).toContain(text)));
+const waitErr = (text: string, exact = false) =>
+	waitFor(() => (exact ? expect(txt("[data-dialog-error]")).toBe(text) : expect(txt("[data-dialog-error]")).toContain(text)));
 const refuse = (code: string, message: string) => new NodeRequestError({ code, message });
 const renderNewWt = (overrides?: Partial<Parameters<typeof NewWorktreeDialog>[0]>) =>
-	render(<NewWorktreeDialog projectName="atlas" checkout={ATLAS} home={DEFAULT_HOME} onCreate={async () => {}} onCancel={() => {}} {...overrides} />);
+	render(
+		<NewWorktreeDialog
+			projectName="atlas"
+			checkout={ATLAS}
+			home={DEFAULT_HOME}
+			onCreate={async () => {}}
+			onCancel={() => {}}
+			{...overrides}
+		/>,
+	);
 const renderRemoveWt = (overrides?: Partial<Parameters<typeof RemoveWorktreeDialog>[0]>) =>
-	render(<RemoveWorktreeDialog nodeName="mac" path={`${DEFAULT_HOME}/code/atlas-fix`} home={DEFAULT_HOME} prunable={false} liveTerminals={0} onRemove={async () => {}} onCancel={() => {}} {...overrides} />);
+	render(
+		<RemoveWorktreeDialog
+			nodeName="mac"
+			path={`${DEFAULT_HOME}/code/atlas-fix`}
+			home={DEFAULT_HOME}
+			prunable={false}
+			liveTerminals={0}
+			onRemove={async () => {}}
+			onCancel={() => {}}
+			{...overrides}
+		/>,
+	);
 
 function UndoOwner({ done, onShow }: { done: (id: number) => void; onShow: (fn: (notice: UndoNotice) => void) => void }) {
 	const [notice, setNotice] = useState<UndoNotice | null>({ id: 1, message: "Removed alpha from Workspace", undo: () => {} });
@@ -32,9 +62,17 @@ function UndoOwner({ done, onShow }: { done: (id: number) => void; onShow: (fn: 
 describe("Workspace's confirmations", () => {
 	it("are alert dialogs named by their title, with Cancel focused first; Escape cancels and a press beside does not", async () => {
 		const [onCancel, onConfirm] = [vi.fn(), vi.fn()];
-		render(<ConfirmDialog title="Kill this terminal?" confirmLabel="Kill" onCancel={onCancel} onConfirm={onConfirm} label="kill">Sends SIGTERM to pi.</ConfirmDialog>);
+		render(
+			<ConfirmDialog title="Kill this terminal?" confirmLabel="Kill" onCancel={onCancel} onConfirm={onConfirm} label="kill">
+				Sends SIGTERM to pi.
+			</ConfirmDialog>,
+		);
 		const dialog = role("alertdialog", "Kill this terminal?");
-		expect([dialog.getAttribute("data-dialog"), dialog.getAttribute("aria-modal"), document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent]).toEqual(["kill", "true", "Sends SIGTERM to pi."]);
+		expect([
+			dialog.getAttribute("data-dialog"),
+			dialog.getAttribute("aria-modal"),
+			document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent,
+		]).toEqual(["kill", "true", "Sends SIGTERM to pi."]);
 		await expectFocus(role("button", "Cancel"));
 		fireEvent.pointerDown(q("[data-slot='alert-dialog-overlay']")!);
 		click("[data-slot='alert-dialog-overlay']");
@@ -47,7 +85,11 @@ describe("Workspace's confirmations", () => {
 
 	it("hold still while locked: no Escape, no Cancel, no confirmation", () => {
 		const onCancel = vi.fn();
-		render(<ConfirmDialog title="Remove the worktree x?" confirmLabel="Remove Worktree" busy locked onCancel={onCancel} onConfirm={() => {}}>Deletes it.</ConfirmDialog>);
+		render(
+			<ConfirmDialog title="Remove the worktree x?" confirmLabel="Remove Worktree" busy locked onCancel={onCancel} onConfirm={() => {}}>
+				Deletes it.
+			</ConfirmDialog>,
+		);
 		press(role("alertdialog"), "Escape");
 		expect(onCancel).not.toHaveBeenCalled();
 		for (const name of ["Cancel", "Remove Worktree"]) expect(role("button", name).hasAttribute("disabled")).toBe(true);
@@ -57,7 +99,13 @@ describe("Workspace's confirmations", () => {
 describe("New Worktree", () => {
 	it("asks for a branch, shows the branch and folder it makes, creates with Enter, can leave pi out, and shows git's refusal in place", async () => {
 		const requests: unknown[] = [];
-		const [onCreate, onCancel] = [vi.fn(async (req: unknown) => { requests.push(req); if (requests.length === 1) throw new Error("exists: a branch named 'feature/a' already exists"); }), vi.fn()];
+		const [onCreate, onCancel] = [
+			vi.fn(async (req: unknown) => {
+				requests.push(req);
+				if (requests.length === 1) throw new Error("exists: a branch named 'feature/a' already exists");
+			}),
+			vi.fn(),
+		];
 		renderNewWt({ onCreate, onCancel });
 		expect(role("dialog", "New worktree of atlas").getAttribute("aria-modal")).toBe("true");
 		const name = q<HTMLInputElement>("[data-worktree-name]")!;
@@ -67,7 +115,10 @@ describe("New Worktree", () => {
 		expect(onCreate).not.toHaveBeenCalled();
 
 		typeIn("[data-worktree-name]", "feature/a");
-		expect([txt("[data-worktree-branch-preview]"), txt("[data-worktree-path-preview]")]).toEqual(["feature/a", "~/code/atlas/.git/pika/worktrees/user/feature-a"]);
+		expect([txt("[data-worktree-branch-preview]"), txt("[data-worktree-path-preview]")]).toEqual([
+			"feature/a",
+			"~/code/atlas/.git/pika/worktrees/user/feature-a",
+		]);
 		const start = role("checkbox", "Start pi in it");
 		expect(start.getAttribute("aria-checked")).toBe("true");
 		fireEvent.click(start);
@@ -78,7 +129,12 @@ describe("New Worktree", () => {
 
 		typeIn("[data-worktree-name]", "feature/b");
 		click("[data-worktree-submit]");
-		await waitFor(() => expect(requests).toEqual([{ name: "feature/a", base: "main", startAgent: false }, { name: "feature/b", base: "main", startAgent: false }]));
+		await waitFor(() =>
+			expect(requests).toEqual([
+				{ name: "feature/a", base: "main", startAgent: false },
+				{ name: "feature/b", base: "main", startAgent: false },
+			]),
+		);
 		expect([q("[data-dialog-error]"), txt("[data-worktree-submit]")]).toEqual([null, "Creating…"]);
 		press(role("dialog"), "Escape");
 		expect(onCancel).not.toHaveBeenCalled();
@@ -86,7 +142,10 @@ describe("New Worktree", () => {
 
 	it("starts from the checkout's settings: its base, canonical in-repo folder, and says the setup script runs", async () => {
 		const requests: unknown[] = [];
-		renderNewWt({ checkout: { ...ATLAS, settings: { worktreeBase: "origin/main", setupScript: "npm ci" } }, onCreate: async (r) => void requests.push(r) });
+		renderNewWt({
+			checkout: { ...ATLAS, settings: { worktreeBase: "origin/main", setupScript: "npm ci" } },
+			onCreate: async (r) => void requests.push(r),
+		});
 		expect([q<HTMLInputElement>("[data-worktree-base]")!.value, Boolean(q("[data-worktree-setup]"))]).toEqual(["origin/main", true]);
 		const name = q<HTMLInputElement>("[data-worktree-name]")!;
 		typeIn("[data-worktree-name]", "...");
@@ -111,8 +170,16 @@ describe("New Worktree", () => {
 describe("Remove Worktree", () => {
 	it("keeps the branch unless asked, offers to stop the terminals the node says use it, and shows git's refusal", async () => {
 		const requests: unknown[] = [];
-		const answers: (Error | undefined)[] = [refuse("busy", `2 terminals use ${DEFAULT_HOME}/code/atlas-fix`), refuse("conflict", `fatal: '${DEFAULT_HOME}/code/atlas-fix' contains modified or untracked files, use --force to delete it`), undefined];
-		const onRemove = vi.fn(async (req: unknown) => { requests.push(req); const next = answers.shift(); if (next) throw next; });
+		const answers: (Error | undefined)[] = [
+			refuse("busy", `2 terminals use ${DEFAULT_HOME}/code/atlas-fix`),
+			refuse("conflict", `fatal: '${DEFAULT_HOME}/code/atlas-fix' contains modified or untracked files, use --force to delete it`),
+			undefined,
+		];
+		const onRemove = vi.fn(async (req: unknown) => {
+			requests.push(req);
+			const next = answers.shift();
+			if (next) throw next;
+		});
 		renderRemoveWt({ branch: "fix", onRemove });
 		expect(role("alertdialog", "Remove the worktree fix?").textContent).toContain("~/code/atlas-fix");
 		const deleteBranch = role("checkbox", "Also delete branch fix");
@@ -125,11 +192,22 @@ describe("Remove Worktree", () => {
 		await waitErr("modified or untracked files");
 		clickBtn("Remove Worktree");
 		await waitFor(() => expect(onRemove).toHaveBeenCalledTimes(3));
-		expect(requests).toEqual([{ deleteBranch: false, force: false }, { deleteBranch: true, force: true }, { deleteBranch: true, force: false }]);
+		expect(requests).toEqual([
+			{ deleteBranch: false, force: false },
+			{ deleteBranch: true, force: true },
+			{ deleteBranch: true, force: false },
+		]);
 	});
 
 	it("counts the terminals it knows of, and says a prunable worktree's folder is gone; a detached one has no branch to delete", async () => {
-		renderRemoveWt({ path: `${DEFAULT_HOME}/code/atlas-old`, prunable: true, liveTerminals: 1, onRemove: vi.fn(async () => { throw refuse("busy", "terminals use it"); }) });
+		renderRemoveWt({
+			path: `${DEFAULT_HOME}/code/atlas-old`,
+			prunable: true,
+			liveTerminals: 1,
+			onRemove: vi.fn(async () => {
+				throw refuse("busy", "terminals use it");
+			}),
+		});
 		expect(role("alertdialog").textContent).toContain("is gone");
 		expect(screen.queryByRole("checkbox")).toBeNull();
 		clickBtn("Remove Worktree");
@@ -140,14 +218,32 @@ describe("Remove Worktree", () => {
 describe("Worktree settings", () => {
 	it("reads the fields: empty is the default, and each is checked", () => {
 		expect(settingsFrom({ base: "", script: "  " })).toEqual({});
-		expect(settingsFrom({ base: " origin/main ", script: "npm ci\nnpm run build" })).toEqual({ worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" });
-		for (const [input, re] of [[{ base: "a\tb", script: "" }, /one line/], [{ base: "", script: "echo \u0007" }, /control character/]] as const) expect(settingsFrom(input)).toMatch(re);
+		expect(settingsFrom({ base: " origin/main ", script: "npm ci\nnpm run build" })).toEqual({
+			worktreeBase: "origin/main",
+			setupScript: "npm ci\nnpm run build",
+		});
+		for (const [input, re] of [
+			[{ base: "a\tb", script: "" }, /one line/],
+			[{ base: "", script: "echo \u0007" }, /control character/],
+		] as const)
+			expect(settingsFrom(input)).toMatch(re);
 	});
 
 	it("saves the settings whole and shows the node's refusal", async () => {
 		const saved: unknown[] = [];
-		const onSave = vi.fn(async (s: unknown) => { saved.push(s); if (saved.length === 1) throw refuse("invalid", "bad ref origin/missing"); });
-		render(<CheckoutSettingsDialog checkoutName="atlas" checkout={{ ...ATLAS, settings: { worktreeBase: "origin/main" } }} home={DEFAULT_HOME} onSave={onSave} onCancel={() => {}} />);
+		const onSave = vi.fn(async (s: unknown) => {
+			saved.push(s);
+			if (saved.length === 1) throw refuse("invalid", "bad ref origin/missing");
+		});
+		render(
+			<CheckoutSettingsDialog
+				checkoutName="atlas"
+				checkout={{ ...ATLAS, settings: { worktreeBase: "origin/main" } }}
+				home={DEFAULT_HOME}
+				onSave={onSave}
+				onCancel={() => {}}
+			/>,
+		);
 		expect(role("dialog", "Worktree settings of atlas")).toBeTruthy();
 		expect(q("[data-settings-location]")).toBeNull();
 		expect(q<HTMLInputElement>("[data-settings-base]")!.value).toBe("origin/main");
@@ -157,7 +253,12 @@ describe("Worktree settings", () => {
 		await waitErr("invalid: bad ref origin/missing", true);
 		typeIn("[data-settings-base]", "origin/main");
 		click("[data-settings-save]");
-		await waitFor(() => expect(saved).toEqual([{ worktreeBase: "origin/missing", setupScript: "npm ci" }, { worktreeBase: "origin/main", setupScript: "npm ci" }]));
+		await waitFor(() =>
+			expect(saved).toEqual([
+				{ worktreeBase: "origin/missing", setupScript: "npm ci" },
+				{ worktreeBase: "origin/main", setupScript: "npm ci" },
+			]),
+		);
 	});
 });
 
@@ -183,7 +284,10 @@ describe("the undo notice", () => {
 		const done = vi.fn();
 		render(
 			<AppToastProvider>
-				<UndoToast notice={{ id: 3, message: "Removed repo from Workspace", undo: () => Promise.reject(new Error("node is offline")) }} onDone={done} />
+				<UndoToast
+					notice={{ id: 3, message: "Removed repo from Workspace", undo: () => Promise.reject(new Error("node is offline")) }}
+					onDone={done}
+				/>
 			</AppToastProvider>,
 		);
 		const toast = q("[data-undo-notice]")!;
@@ -199,7 +303,12 @@ describe("the undo notice", () => {
 		render(
 			<StrictMode>
 				<AppToastProvider>
-					<UndoOwner done={done} onShow={(fn) => { show = fn; }} />
+					<UndoOwner
+						done={done}
+						onShow={(fn) => {
+							show = fn;
+						}}
+					/>
 				</AppToastProvider>
 			</StrictMode>,
 		);
@@ -231,6 +340,8 @@ describe("the undo notice", () => {
 			expect(done).not.toHaveBeenCalled();
 			act(() => vi.advanceTimersByTime(200));
 			expect(done).toHaveBeenCalledTimes(1);
-		} finally { vi.useRealTimers(); }
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

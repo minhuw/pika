@@ -22,7 +22,8 @@ export interface FontSet {
 	removeEventListener(type: "loadingdone", listener: () => void): void;
 }
 
-export const documentFonts = (): FontSet | undefined => (typeof document !== "undefined" && "fonts" in document ? document.fonts : undefined);
+export const documentFonts = (): FontSet | undefined =>
+	typeof document !== "undefined" && "fonts" in document ? document.fonts : undefined;
 
 /**
  * Loads the terminal's fonts, then calls `ready` once, or after `waitMs` if they are slow or fail, so the terminal

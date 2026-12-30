@@ -5,8 +5,7 @@ import type { AgentThreadState } from "../src/nodes/client";
 import { reconcileOptimisticPromptsWithEntries } from "../src/nodes/client/normalize";
 import { AgentThreadTranscriptBody } from "../src/nodes/workspace/AgentThreadView";
 
-const TINY_PNG_B64 =
-	"iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFElEQVR42mNk+M9QzwAEjDAGNzYAAIoaB/5t9uQAAAAASUVORK5CYII=";
+const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFElEQVR42mNk+M9QzwAEjDAGNzYAAIoaB/5t9uQAAAAASUVORK5CYII=";
 
 const AGENT: AgentInfo = {
 	agentId: "a1",
@@ -183,7 +182,17 @@ describe("sent user messages with pictures > 256 KiB", () => {
 
 		// Reconciles optimistic prompt cleanly even against an old pika-node stub
 		const reconciled = reconcileOptimisticPromptsWithEntries(
-			[{ id: "opt-1", agentId: "a1", text: "Legacy large screenshot message", imageCount: 1, baselineLastEntryId: null, waking: false, settled: false }],
+			[
+				{
+					id: "opt-1",
+					agentId: "a1",
+					text: "Legacy large screenshot message",
+					imageCount: 1,
+					baselineLastEntryId: null,
+					waking: false,
+					settled: false,
+				},
+			],
 			"a1",
 			[legacyStub],
 		);
@@ -279,7 +288,8 @@ describe("sent user messages with pictures > 256 KiB", () => {
 			parentId: null,
 			oversized: true,
 			byteLength: 420_000,
-			preview: '{"type":"message","id":"u_img_first","parentId":null,"message":{"role":"user","content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUg…',
+			preview:
+				'{"type":"message","id":"u_img_first","parentId":null,"message":{"role":"user","content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUg…',
 		};
 		const { rerender, props } = renderTranscript({ entries: [stub], connected: false });
 		expect(screen.queryByText("Oversized entry")).toBeNull();

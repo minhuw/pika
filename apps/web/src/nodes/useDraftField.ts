@@ -56,7 +56,11 @@ export function useDraftField(options: {
 	/** Shows what another window wrote, or a message that came back, but never under the hands of somebody who writes here. */
 	const followStored = useCallback(() => {
 		// When the composer is empty or not focused, restore text and pictures together before scanning for late pictures.
-		if (field?.changed() && !composingRef.current && (!isWriting(area.current) || (textRef.current === "" && imagesRef.current.length === 0))) {
+		if (
+			field?.changed() &&
+			!composingRef.current &&
+			(!isWriting(area.current) || (textRef.current === "" && imagesRef.current.length === 0))
+		) {
 			showStored();
 			return;
 		}
@@ -100,5 +104,20 @@ export function useDraftField(options: {
 		};
 	}, [drafts, field, followStored, showStored, write]);
 
-	return { field, fieldRef, text, images, textRef, imagesRef, composingRef, loading, setLocalText, setLocalImages, followStored, write, keep, empty };
+	return {
+		field,
+		fieldRef,
+		text,
+		images,
+		textRef,
+		imagesRef,
+		composingRef,
+		loading,
+		setLocalText,
+		setLocalImages,
+		followStored,
+		write,
+		keep,
+		empty,
+	};
 }

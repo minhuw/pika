@@ -322,7 +322,8 @@ export function QuickOpen({
 		if (!showSectionHeaders) return null;
 		const groupOf = (kind: QuickOpenRow["kind"]): "thread" | "conversation" | "chatroom" | "file" =>
 			kind === "open-chatrooms" ? "chatroom" : kind;
-		const groups: Array<{ kind: "thread" | "conversation" | "chatroom" | "file"; entries: Array<{ row: QuickOpenRow; index: number }> }> = [];
+		const groups: Array<{ kind: "thread" | "conversation" | "chatroom" | "file"; entries: Array<{ row: QuickOpenRow; index: number }> }> =
+			[];
 		for (const [index, row] of rows.entries()) {
 			const groupKind = groupOf(row.kind);
 			const prev = groups[groups.length - 1];
@@ -551,9 +552,7 @@ export function QuickOpen({
 							Listing files…
 						</p>
 					)}
-					{filesSectionFailed && listing.status === "failed" && (
-						<p className="shrink-0 px-3 py-2 text-talk text-red">{listing.message}</p>
-					)}
+					{filesSectionFailed && listing.status === "failed" && <p className="shrink-0 px-3 py-2 text-talk text-red">{listing.message}</p>}
 					{emptyMessage && <p className="px-3 py-3 text-talk text-muted">{emptyMessage}</p>}
 
 					<ComboboxList key={effectiveScope} className="min-h-0 overflow-y-auto p-1.5" data-quick-open-results={rows.length}>
@@ -562,10 +561,7 @@ export function QuickOpen({
 									<ComboboxGroup key={group.kind}>
 										<ComboboxGroupLabel
 											data-quick-open-section={group.kind}
-											className={cn(
-												"px-2.5 pb-1 text-meta font-medium text-subtle select-none",
-												groupIdx > 0 ? "pt-2.5" : "pt-1",
-											)}
+											className={cn("px-2.5 pb-1 text-meta font-medium text-subtle select-none", groupIdx > 0 ? "pt-2.5" : "pt-1")}
 										>
 											{sectionLabels[group.kind]}
 										</ComboboxGroupLabel>

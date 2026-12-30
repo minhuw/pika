@@ -6,17 +6,10 @@ import {
 	PREWARM_COOLDOWN_MS,
 	PREWARM_DEBOUNCE_MS,
 	PREWARM_HEADROOM_COOLDOWN_MS,
-	stopTaskTargetKey,
 	type ResolvedApprovalRecord,
+	stopTaskTargetKey,
 } from "../src/nodes/client";
-import type {
-	AgentAttachEntry,
-	AgentCommand,
-	AgentInfo,
-	AgentPrewarmStatus,
-	ClientMessage,
-	TerminalInfo,
-} from "../src/nodes/contract";
+import type { AgentAttachEntry, AgentCommand, AgentInfo, AgentPrewarmStatus, ClientMessage, TerminalInfo } from "../src/nodes/contract";
 import { DevLatencyController } from "../src/nodes/dev-latency";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
@@ -25,10 +18,10 @@ import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferenc
 import { groupTranscriptEntries, hasVisibleTranscriptItems } from "../src/nodes/workspace/WorklogGroup";
 import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import {
-	connectFakeClient,
 	makeAgent as baseAgent,
-	makeDiffRequest,
 	makeTerminal as baseTerminal,
+	connectFakeClient,
+	makeDiffRequest,
 	reply,
 	replyError,
 } from "./support/workspace";
@@ -51,9 +44,28 @@ afterEach(() => {
 });
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
-	baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", name: "Worker One", cwd: "/home/me/pika", leafId: "e2", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard", sessionModes: [], ...overrides });
+	baseAgent({
+		agentId: "ag-1",
+		sessionId: "sess-1",
+		rootSessionId: "sess-1",
+		name: "Worker One",
+		cwd: "/home/me/pika",
+		leafId: "e2",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		serviceTier: "standard",
+		sessionModes: [],
+		...overrides,
+	});
 const makeTerminal = (overrides: Partial<TerminalInfo> = {}) => baseTerminal({ cwd: "/home/me/pika", createdAt: 1, ...overrides });
-const noopAgentProps = { onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
+const noopAgentProps = {
+	onAttach: () => {},
+	onDetach: () => {},
+	onCommand: async () => {},
+	onRespond: async () => {},
+	onStop: async () => {},
+};
 
 async function createConnectedHarness(
 	options: {
@@ -81,7 +93,17 @@ async function createConnectedHarness(
 }
 
 const attachOk = (fake: FakeNode, id: string, extra: Record<string, unknown> = {}) =>
-	reply(fake, id, { generation: 1, sessionId: "sess-1", leafId: "e2", entries: [], hasMoreBefore: false, resync: false, runState: "idle", pendingRequests: [], ...extra });
+	reply(fake, id, {
+		generation: 1,
+		sessionId: "sess-1",
+		leafId: "e2",
+		entries: [],
+		hasMoreBefore: false,
+		resync: false,
+		runState: "idle",
+		pendingRequests: [],
+		...extra,
+	});
 
 const sendAgentEvent = (node: FakeNode, seq: number, event: Record<string, unknown>) =>
 	node.send({ type: "agent.event", agentId: "ag-1", generation: 1, seq, event } as never);
@@ -127,7 +149,12 @@ describe("Unified OptimisticLedger & Mutations", () => {
 						agentState.provider = cmd.provider;
 						agentState.model = cmd.modelId;
 						if (cmd.serviceTier) agentState.serviceTier = cmd.serviceTier;
-						reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId, ...(cmd.serviceTier ? { serviceTier: cmd.serviceTier } : {}) } } });
+						reply(fake, msg.id, {
+							response: {
+								command: "set_model",
+								data: { provider: cmd.provider, model: cmd.modelId, ...(cmd.serviceTier ? { serviceTier: cmd.serviceTier } : {}) },
+							},
+						});
 						return true;
 					}
 					if (cmd.type === "set_thinking_level") {
@@ -146,7 +173,12 @@ describe("Unified OptimisticLedger & Mutations", () => {
 
 		latency.setPreset("300ms");
 		const t0 = performance.now();
-		const modelPromise = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "gpt-5.2", serviceTier: "fast" });
+		const modelPromise = client.commandAgent("node-1", "ag-1", {
+			type: "set_model",
+			provider: "openai",
+			modelId: "gpt-5.2",
+			serviceTier: "fast",
+		});
 		const thinkingPromise = client.commandAgent("node-1", "ag-1", { type: "set_thinking_level", level: "high" });
 
 		const expected = { provider: "openai", model: "gpt-5.2", serviceTier: "fast", thinking: "high" };
@@ -154,7 +186,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(agentOf()).toMatchObject(expected);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(3);
 
-		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard" }) });
+		await node.send({
+			type: "agent.status",
+			agent: makeAgent({ provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard" }),
+		});
 		expect(agentOf()).toMatchObject(expected);
 
 		await Promise.all([modelPromise, thinkingPromise]);
@@ -175,9 +210,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 				if (msg.type === "agent.command" && msg.command.type === "set_model") {
 					const cmd = msg.command;
 					pendingReplies.push({
-						resolve: (ok) => ok
-							? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
-							: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
+						resolve: (ok) =>
+							ok
+								? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
+								: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
 					});
 					return true;
 				}
@@ -191,7 +227,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await settle();
 		expect(pendingReplies).toHaveLength(2);
 
-		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "orig-model", thinking: "high", runState: "running" }) });
+		await node.send({
+			type: "agent.status",
+			agent: makeAgent({ provider: "anthropic", model: "orig-model", thinking: "high", runState: "running" }),
+		});
 		await settle();
 		expect(agentOf()).toMatchObject({ model: "model-B", thinking: "high", runState: "running" });
 
@@ -288,9 +327,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 			agents: ["1", "2", "3"].map((n) => makeAgent({ agentId: `ag-${n}`, sessionId: `s${n}`, rootSessionId: `s${n}` })),
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.delete") {
-					replyDelete = (ok) => ok
-						? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
-						: replyError(fake, msg.id, "forbidden", "admin required");
+					replyDelete = (ok) =>
+						ok
+							? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
+							: replyError(fake, msg.id, "forbidden", "admin required");
 					return true;
 				}
 			},
@@ -321,23 +361,30 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const { client, threadOf } = await createConnectedHarness({
 			agents: [makeAgent({ sessionModes: [] })],
 			onMessage: (msg, fake) => {
-				if (msg.type === "agent.attach") { attachOk(fake, msg.id); return true; }
+				if (msg.type === "agent.attach") {
+					attachOk(fake, msg.id);
+					return true;
+				}
 				if (msg.type === "agent.command") {
 					if (msg.command.type === "orchestration" && msg.command.action === "stop") {
 						const target = msg.command.target;
 						stopTaskCalls.push({
 							key: stopTaskTargetKey(target),
-							reply: (ok) => ok
-								? reply(fake, msg.id, { response: { command: "orchestration", data: { action: "stop", stopped: true, scope: target.kind } } })
-								: replyError(fake, msg.id, "internal", "stop failed"),
+							reply: (ok) =>
+								ok
+									? reply(fake, msg.id, {
+											response: { command: "orchestration", data: { action: "stop", stopped: true, scope: target.kind } },
+										})
+									: replyError(fake, msg.id, "internal", "stop failed"),
 						});
 						return true;
 					}
 					commandCalls.push({
 						type: msg.command.type,
-						reply: (ok, data = {}) => ok
-							? reply(fake, msg.id, { response: { command: msg.command.type, data } })
-							: replyError(fake, msg.id, "internal", `${msg.command.type} failed`),
+						reply: (ok, data = {}) =>
+							ok
+								? reply(fake, msg.id, { response: { command: msg.command.type, data } })
+								: replyError(fake, msg.id, "internal", `${msg.command.type} failed`),
 					});
 					return true;
 				}
@@ -395,7 +442,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 					attachOk(fake, msg.id, { entries: editEntries, runState: "waiting_approval", pendingRequests: [req1], agent: initialAgent });
 					return true;
 				}
-				if (msg.type === "agent.respond") { respondHandler?.(msg.id, msg.requestId, fake); return true; }
+				if (msg.type === "agent.respond") {
+					respondHandler?.(msg.id, msg.requestId, fake);
+					return true;
+				}
 			},
 		});
 
@@ -405,7 +455,9 @@ describe("Unified OptimisticLedger & Mutations", () => {
 
 		// Scenario 1: Happy path ACK -> permanent settled record + Phase 4 handoff dedup
 		let replyAck: (() => void) | undefined;
-		respondHandler = (id, _reqId, fake) => { replyAck = () => reply(fake, id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) }); };
+		respondHandler = (id, _reqId, fake) => {
+			replyAck = () => reply(fake, id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) });
+		};
 		const pRespond = client.respondAgent("node-1", "ag-1", "req-1", { choice: "apply", note: "looks great" });
 
 		expect(agentOf()?.pendingRequests).toEqual([]);
@@ -431,14 +483,24 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await pRespond;
 
 		const settledRec = threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-1");
-		expect(settledRec).toMatchObject({ requestId: "req-1", phase: "settled", outcomeTone: "positive", decisionLabel: "Applied", note: "looks great" });
+		expect(settledRec).toMatchObject({
+			requestId: "req-1",
+			phase: "settled",
+			outcomeTone: "positive",
+			decisionLabel: "Applied",
+			note: "looks great",
+		});
 		expect(settledRec?.pendingSnapshot).toBeUndefined();
 		expect(client.getAgentMutationMeta("node-1", "ag-1").inFlightRequestIds.size).toBe(0);
 
 		await new Promise((r) => setTimeout(r, 550));
 		expect(threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-1")?.phase).toBe("settled");
 
-		await sendAgentEvent(node, 10, { type: "entry_appended", agentId: "ag-1", entry: approvalResolutionEntry("e3-approval", "e2", "req-1") });
+		await sendAgentEvent(node, 10, {
+			type: "entry_appended",
+			agentId: "ag-1",
+			entry: approvalResolutionEntry("e3-approval", "e2", "req-1"),
+		});
 		await settle();
 		expect(client.getAgentStreamSnapshot("node-1", "ag-1").handoffKeys.get("e3-approval")).toBe("ag-1:req-1");
 		expect(threadOf()?.resolvedApprovals?.some((r) => r.requestId === "req-1")).toBe(false);
@@ -452,7 +514,13 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await expect(client.respondAgent("node-1", "ag-1", "req-2", { choice: "approve" })).rejects.toThrow("request already resolved");
 		expect(agentOf()?.pendingRequests).toEqual([]);
 		const neutralRec = threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-2");
-		expect(neutralRec).toMatchObject({ requestId: "req-2", phase: "settled", outcomeTone: "neutral", decisionLabel: "Handled elsewhere", summary: "Expired or already resolved" });
+		expect(neutralRec).toMatchObject({
+			requestId: "req-2",
+			phase: "settled",
+			outcomeTone: "neutral",
+			decisionLabel: "Handled elsewhere",
+			summary: "Expired or already resolved",
+		});
 		expect(neutralRec?.pendingSnapshot).toBeUndefined();
 
 		// Scenario 3: Transient error -> lossless rollback preserving concurrent agent.status
@@ -461,12 +529,17 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(agentOf()?.runState).toBe("waiting_approval");
 
 		let failTransient: (() => void) | undefined;
-		respondHandler = (id, _reqId, fake) => { failTransient = () => replyError(fake, id, "internal", "relay timeout"); };
+		respondHandler = (id, _reqId, fake) => {
+			failTransient = () => replyError(fake, id, "internal", "relay timeout");
+		};
 		const pFail = client.respondAgent("node-1", "ag-1", "req-3", { choice: "reject", note: "fix lint" });
 		expect(agentOf()?.pendingRequests).toEqual([]);
 		expect(agentOf()?.runState).toBe("running");
 
-		await node.send({ type: "agent.status", agent: makeAgent({ model: "gpt-5-concurrent", runState: "waiting_approval", pendingRequests: [req3] }) });
+		await node.send({
+			type: "agent.status",
+			agent: makeAgent({ model: "gpt-5-concurrent", runState: "waiting_approval", pendingRequests: [req3] }),
+		});
 		await settle();
 		expect(agentOf()?.model).toBe("gpt-5-concurrent");
 		expect(agentOf()?.pendingRequests).toEqual([]);
@@ -485,11 +558,15 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const { client, repo, agentOf } = await createConnectedHarness({
 			onMessage: (msg, fake) => {
 				if (msg.type === "term.rename") {
-					failNext ? replyError(fake, msg.id, "internal", "rename failed") : reply(fake, msg.id, { terminal: makeTerminal(msg.label ? { label: msg.label } : {}) });
+					failNext
+						? replyError(fake, msg.id, "internal", "rename failed")
+						: reply(fake, msg.id, { terminal: makeTerminal(msg.label ? { label: msg.label } : {}) });
 					return true;
 				}
 				if (msg.type === "checkout.update") {
-					failNext ? replyError(fake, msg.id, "internal", "checkout failed") : reply(fake, msg.id, { checkout: { ...repo, name: msg.name ?? "pika", named: true } });
+					failNext
+						? replyError(fake, msg.id, "internal", "checkout failed")
+						: reply(fake, msg.id, { checkout: { ...repo, name: msg.name ?? "pika", named: true } });
 					return true;
 				}
 			},
@@ -529,9 +606,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.delete") {
 					order.push("node.delete");
-					replyNodeDelete = (ok) => ok
-						? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
-						: replyError(fake, msg.id, "internal", "node delete failed");
+					replyNodeDelete = (ok) =>
+						ok
+							? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
+							: replyError(fake, msg.id, "internal", "node delete failed");
 					return true;
 				}
 			},
@@ -542,12 +620,19 @@ describe("Unified OptimisticLedger & Mutations", () => {
 
 		let rejectServerDelete!: (err: Error) => void;
 		const pServerFail = client.deleteAgent("node-1", "s2", {
-			beforeNodeDelete: () => new Promise<void>((_res, rej) => { order.push("server.delete"); rejectServerDelete = rej; }),
+			beforeNodeDelete: () =>
+				new Promise<void>((_res, rej) => {
+					order.push("server.delete");
+					rejectServerDelete = rej;
+				}),
 		});
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
 		expect(order).toEqual(["server.delete"]);
-		await node.send({ type: "agent.status", agent: makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2", runState: "running" }) });
+		await node.send({
+			type: "agent.status",
+			agent: makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2", runState: "running" }),
+		});
 		await settle();
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		expect(order).toEqual(["server.delete"]);
@@ -559,7 +644,11 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		order.length = 0;
 		let resolveServerDelete!: () => void;
 		const pNodeFail = client.deleteAgent("node-1", "s2", {
-			beforeNodeDelete: () => new Promise<void>((res) => { order.push("server.delete"); resolveServerDelete = res; }),
+			beforeNodeDelete: () =>
+				new Promise<void>((res) => {
+					order.push("server.delete");
+					resolveServerDelete = res;
+				}),
 		});
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		resolveServerDelete();
@@ -570,7 +659,11 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
 		order.length = 0;
-		const pOk = client.deleteAgent("node-1", "s2", { beforeNodeDelete: async () => { order.push("server.delete"); } });
+		const pOk = client.deleteAgent("node-1", "s2", {
+			beforeNodeDelete: async () => {
+				order.push("server.delete");
+			},
+		});
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
 		expect(order).toEqual(["server.delete", "node.delete"]);
@@ -588,9 +681,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 					const cmd = msg.command;
 					pendingReplies.push({
 						modelId: cmd.modelId,
-						resolve: (ok) => ok
-							? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
-							: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
+						resolve: (ok) =>
+							ok
+								? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
+								: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
 					});
 					return true;
 				}
@@ -711,7 +805,10 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			agents: [hibernated],
 			extraCapabilities: ["bots", "browser", "rtc"],
 			onMessage: (msg, fake) => {
-				if (msg.type === "agent.attach") { attachOk(fake, msg.id, { runState: "hibernated", agent: hibernated }); return true; }
+				if (msg.type === "agent.attach") {
+					attachOk(fake, msg.id, { runState: "hibernated", agent: hibernated });
+					return true;
+				}
 			},
 		});
 
@@ -738,7 +835,9 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		await settle();
 		expect(threadOf()?.availableCommands?.map((c) => c.name)).toEqual(["compact", "repo-release", "audit-pr"]);
 		expect(client.learnedCommands("node-1", "agent").map((c) => c.name)).toContain("repo-release");
-		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toEqual(expect.arrayContaining(["repo-release", "audit-pr"]));
+		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toEqual(
+			expect.arrayContaining(["repo-release", "audit-pr"]),
+		);
 	});
 
 	it("handles NodesClient.prewarmAgent: dedup, 30s normal / 60s headroom cooldowns, re-hibernate reset, and silent error handling", async () => {
@@ -754,9 +853,10 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 				if (msg.type === "agent.prewarm") {
 					prewarmCalls.push({
 						agentId: msg.agentId,
-						reply: (outcome) => outcome instanceof Error
-							? replyError(fake, msg.id, "io", outcome.message)
-							: reply(fake, msg.id, { status: outcome, agentId: msg.agentId }),
+						reply: (outcome) =>
+							outcome instanceof Error
+								? replyError(fake, msg.id, "io", outcome.message)
+								: reply(fake, msg.id, { status: outcome, agentId: msg.agentId }),
 					});
 					return true;
 				}
@@ -816,7 +916,10 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 
 	it("debounces silent typing pre-warm in ComposerDock (500ms, cancel on clear/submit/unmount/switch, image attach, 0 spinner)", async () => {
 		vi.useFakeTimers();
-		const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+		const tick = (ms: number) =>
+			act(() => {
+				vi.advanceTimersByTime(ms);
+			});
 		const onPrewarm = vi.fn();
 
 		const dockView = render(createElement(ComposerDock, { onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-1" }));
@@ -849,12 +952,22 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(onPrewarm).not.toHaveBeenCalled();
 
 		onPrewarm.mockClear();
-		dockView.rerender(createElement(ComposerDock, { images: [{ type: "image", data: "AA==", mimeType: "image/png" }], onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-1" }));
+		dockView.rerender(
+			createElement(ComposerDock, {
+				images: [{ type: "image", data: "AA==", mimeType: "image/png" }],
+				onSubmit: () => {},
+				onPrewarm,
+				canPrewarm: true,
+				prewarmScopeKey: "ag-hib-1",
+			}),
+		);
 		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).toHaveBeenCalledTimes(1);
 
 		onPrewarm.mockClear();
-		dockView.rerender(createElement(ComposerDock, { images: [], onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-2" }));
+		dockView.rerender(
+			createElement(ComposerDock, { images: [], onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-2" }),
+		);
 		fireEvent.change(textarea, { target: { value: "draft before unmount" } });
 		tick(250);
 		dockView.unmount();
@@ -893,11 +1006,20 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		});
 
 		const wantAstra = { provider: "openai", model: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" };
-		const pOk = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" });
+		const pOk = client.commandAgent("node-1", "ag-1", {
+			type: "set_model",
+			provider: "openai",
+			modelId: "gpt-6.2-astra",
+			thinking: "high",
+			serviceTier: "fast",
+		});
 		expect(agentOf()).toMatchObject(wantAstra);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(3);
 
-		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }) });
+		await node.send({
+			type: "agent.status",
+			agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }),
+		});
 		await settle();
 		expect(agentOf()).toMatchObject(wantAstra);
 		expect(receivedCmds).toHaveLength(1);
@@ -906,7 +1028,13 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(agentOf()).toMatchObject(wantAstra);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(0);
 
-		const pFail = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "google", modelId: "gemini-4-neon", thinking: "low", serviceTier: "flex" });
+		const pFail = client.commandAgent("node-1", "ag-1", {
+			type: "set_model",
+			provider: "google",
+			modelId: "gemini-4-neon",
+			thinking: "low",
+			serviceTier: "flex",
+		});
 		expect(agentOf()).toMatchObject({ provider: "google", model: "gemini-4-neon", thinking: "low", serviceTier: "flex" });
 		await settle();
 		receivedCmds[1]!.reply(false);
@@ -914,8 +1042,18 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(agentOf()).toMatchObject(wantAstra);
 
 		const providers: HarnessModelProvider[] = [
-			{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }] },
-			{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
+			{
+				providerId: "anthropic",
+				name: "Anthropic",
+				configured: true,
+				models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
+			},
+			{
+				providerId: "openai",
+				name: "OpenAI",
+				configured: true,
+				models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+			},
 		];
 		const sentCommands: AgentCommand[] = [];
 		const view = render(
@@ -927,7 +1065,9 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 				connected: true,
 				providers,
 				...noopAgentProps,
-				onCommand: async (_id, cmd) => { sentCommands.push(cmd); },
+				onCommand: async (_id, cmd) => {
+					sentCommands.push(cmd);
+				},
 			}),
 		);
 		fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!);
@@ -943,11 +1083,27 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 	it("renders persisted pika.approval_resolution entries (including mid-worklog ordering), preserves DOM identity via handoffKeys with 0 flicker/dedup, and renders identically across reload in Agent & Conversation views", async () => {
 		const midWorklogEntries: AgentAttachEntry[] = [
 			{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "Edit status.tsx" } },
-			{ id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "edit", arguments: { path: "status.tsx" } }] } },
+			{
+				id: "e2",
+				parentId: "e1",
+				type: "message",
+				message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "edit", arguments: { path: "status.tsx" } }] },
+			},
 			approvalResolutionEntry("e3-approval", "e2", "req-mid", diffApprovalData("looks clean", 1_700_000_000_123)),
-			{ id: "e4", parentId: "e3-approval", type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "edit", content: [{ type: "text", text: "updated" }], isError: false } },
+			{
+				id: "e4",
+				parentId: "e3-approval",
+				type: "message",
+				message: { role: "toolResult", toolCallId: "tc-1", toolName: "edit", content: [{ type: "text", text: "updated" }], isError: false },
+			},
 			{ id: "e5", parentId: "e4", type: "message", message: { role: "assistant", content: [{ type: "text", text: "All updated." }] } },
-			{ id: "e6-future", parentId: "e5", type: "custom", customType: "pika.approval_resolution", data: { v: 2, requestId: "req-future", outcome: { tone: "positive", decisionLabel: "Approved" } } },
+			{
+				id: "e6-future",
+				parentId: "e5",
+				type: "custom",
+				customType: "pika.approval_resolution",
+				data: { v: 2, requestId: "req-future", outcome: { tone: "positive", decisionLabel: "Approved" } },
+			},
 		];
 		const grouped = groupTranscriptEntries(midWorklogEntries);
 		expect(grouped.map((g) => g.kind)).toEqual(["entry", "worklog", "approval_resolution", "assistant", "entry"]);
@@ -979,14 +1135,25 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") {
 					attachOk(fake, msg.id, {
-						entries: [editEntries[0]!, { id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Ready to apply" }] } }],
+						entries: [
+							editEntries[0]!,
+							{
+								id: "e2",
+								parentId: "e1",
+								type: "message",
+								message: { role: "assistant", content: [{ type: "text", text: "Ready to apply" }] },
+							},
+						],
 						runState: "waiting_approval",
 						pendingRequests: [liveReq],
 						agent: initialAgent,
 					});
 					return true;
 				}
-				if (msg.type === "agent.respond") { reply(fake, msg.id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) }); return true; }
+				if (msg.type === "agent.respond") {
+					reply(fake, msg.id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) });
+					return true;
+				}
 			},
 		});
 		await client.attachAgent("node-1", "ag-1");
@@ -1003,7 +1170,9 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 				connected: true,
 				streamSource: client,
 				...noopAgentProps,
-				onRespond: async (agentId, requestId, response) => { await client.respondAgent("node-1", agentId, requestId, response); },
+				onRespond: async (agentId, requestId, response) => {
+					await client.respondAgent("node-1", agentId, requestId, response);
+				},
 			});
 		}
 
@@ -1023,7 +1192,11 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(cardSettled.querySelector("[data-approval-note]")?.textContent).toContain("ship it");
 
 		await act(async () => {
-			await sendAgentEvent(node, 20, { type: "entry_appended", agentId: "ag-1", entry: approvalResolutionEntry("e3-live-approval", "e2", "req-live-1", diffApprovalData("ship it", 1_700_000_000_999)) });
+			await sendAgentEvent(node, 20, {
+				type: "entry_appended",
+				agentId: "ag-1",
+				entry: approvalResolutionEntry("e3-live-approval", "e2", "req-live-1", diffApprovalData("ship it", 1_700_000_000_999)),
+			});
 			await settle();
 		});
 

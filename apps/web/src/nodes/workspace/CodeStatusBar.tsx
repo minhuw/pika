@@ -7,16 +7,11 @@
 import { AlertTriangle, CircleX, GitBranch, Lock } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import { type ClientRole, sanitize } from "../contract";
-import {
-	getActiveEditorStatus,
-	getDocumentProblems,
-	subscribeActiveEditorStatus,
-	subscribeDocumentProblems,
-} from "../editor-status";
+import { getActiveEditorStatus, getDocumentProblems, subscribeActiveEditorStatus, subscribeDocumentProblems } from "../editor-status";
 import { normalizePosixPath } from "../files";
 import { getLspBridge, subscribeLspBridge } from "../lsp-bridge-handle";
 import { LspStatusPill } from "./LspStatusPill";
@@ -61,8 +56,7 @@ export function CodeStatusBar({
 	const activeFilePath = activeTab?.kind === "file" ? activeTab.path : undefined;
 	const matchedDocProblems =
 		docProblems &&
-		(!docProblems.path ||
-			(activeFilePath !== undefined && normalizePosixPath(docProblems.path) === normalizePosixPath(activeFilePath)))
+		(!docProblems.path || (activeFilePath !== undefined && normalizePosixPath(docProblems.path) === normalizePosixPath(activeFilePath)))
 			? docProblems
 			: null;
 	const lspCounts = lspCapable && bridge ? bridge.getNodeMarkerCounts(nodeId) : { errors: 0, warnings: 0 };
@@ -91,7 +85,7 @@ export function CodeStatusBar({
 			<div className="flex min-w-0 items-center gap-1 overflow-hidden">
 				{branch &&
 					(onOpenPlaceMenu ? (
-						<button
+						<Pressable
 							type="button"
 							onClick={(event) => onOpenPlaceMenu(event.currentTarget)}
 							className={cn(ITEM_BTN, "max-w-[180px]")}
@@ -100,7 +94,7 @@ export function CodeStatusBar({
 						>
 							<GitBranch {...uiIcon(14)} className="shrink-0" />
 							<span className="truncate font-medium">{sanitize(branch)}</span>
-						</button>
+						</Pressable>
 					) : (
 						<span className={cn(ITEM_STATIC, "max-w-[180px]")} data-status-branch="">
 							<GitBranch {...uiIcon(14)} className="shrink-0" />
@@ -109,7 +103,7 @@ export function CodeStatusBar({
 					))}
 
 				{changedFileCount > 0 && onOpenChanges && (
-					<button
+					<Pressable
 						type="button"
 						onClick={onOpenChanges}
 						className={ITEM_BTN}
@@ -117,11 +111,11 @@ export function CodeStatusBar({
 						data-status-changes={changedFileCount}
 					>
 						<span className="tnum">{changedFileCount} changed</span>
-					</button>
+					</Pressable>
 				)}
 
 				{showProblems && (
-					<button
+					<Pressable
 						type="button"
 						disabled={(!bridge && !matchedDocProblems?.onJump) || (counts.errors === 0 && counts.warnings === 0)}
 						onClick={() => {
@@ -144,7 +138,7 @@ export function CodeStatusBar({
 							<AlertTriangle {...uiIcon(14)} className="shrink-0" />
 							<span data-status-warnings={counts.warnings}>{counts.warnings}</span>
 						</span>
-					</button>
+					</Pressable>
 				)}
 
 				{activeFilePath && (

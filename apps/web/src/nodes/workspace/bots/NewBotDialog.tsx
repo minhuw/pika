@@ -14,14 +14,7 @@ import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError } from "../../../lib/re
 import { BOT_SOUL_MD_MAX_BYTES, type BotPreset, type LogicalProject } from "../../../lib/types";
 import type { NodeView } from "../../client";
 import { utf8Length } from "../../contract";
-import {
-	BOT_PRESET_OPTIONS,
-	deriveBotSlug,
-	errorText,
-	formatSoulByteMeter,
-	validateBotSlug,
-	validateSoulMd,
-} from "./types";
+import { BOT_PRESET_OPTIONS, deriveBotSlug, errorText, formatSoulByteMeter, validateBotSlug, validateSoulMd } from "./types";
 
 const BOT_PRESET_SELECT_ITEMS: readonly { value: BotPreset; label: string }[] = BOT_PRESET_OPTIONS.map((opt) => ({
 	value: opt.preset,
@@ -172,9 +165,7 @@ export function NewBotDialog({
 	const error = submitError ?? validationError;
 
 	const toggleProject = (projectId: string) => {
-		setSelectedProjectIds((prev) =>
-			prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
-		);
+		setSelectedProjectIds((prev) => (prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId]));
 	};
 
 	return (
@@ -300,8 +291,7 @@ export function NewBotDialog({
 					<form.Field name="soulMd">
 						{(field) => {
 							const fieldErr =
-								firstFieldError(field.state.meta.errors) ??
-								(soulOverLimit ? validateSoulMd(field.state.value) ?? undefined : undefined);
+								firstFieldError(field.state.meta.errors) ?? (soulOverLimit ? (validateSoulMd(field.state.value) ?? undefined) : undefined);
 							return (
 								<Field label="SOUL.md persona & standing instructions" htmlFor={soulId}>
 									<div className="flex items-center justify-end">
@@ -360,7 +350,11 @@ export function NewBotDialog({
 													{displayName}
 												</span>
 												{showSecondaryKey && (
-													<span className="block truncate font-mono text-meta text-subtle" title={project.key} data-new-bot-project-key={project.id}>
+													<span
+														className="block truncate font-mono text-meta text-subtle"
+														title={project.key}
+														data-new-bot-project-key={project.id}
+													>
 														{project.key}
 													</span>
 												)}

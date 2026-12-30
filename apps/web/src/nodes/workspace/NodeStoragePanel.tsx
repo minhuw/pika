@@ -6,9 +6,10 @@
  * stale items require a single-item destructive confirmation; protected items never
  * carry a delete action. Switching nodes resets all state through a generation guard.
  */
+
+import { GC_LIMITS } from "@pika/protocol";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GC_LIMITS } from "@pika/protocol";
 import { uiIcon } from "../../components/icons";
 import {
 	Button,
@@ -24,14 +25,9 @@ import {
 	useToast,
 } from "../../components/ui";
 import { homePath, type NodesClient } from "../client";
-import {
-	type GcCandidate,
-	type NodeGcRunResult,
-	type NodeGcScanResult,
-	sanitize,
-} from "../contract";
-import { formatBytes } from "./MachineCanvas";
+import { type GcCandidate, type NodeGcRunResult, type NodeGcScanResult, sanitize } from "../contract";
 import { shortAgo } from "./inbox";
+import { formatBytes } from "./MachineCanvas";
 
 type StorageFilter = "clean" | "review" | "protected";
 
@@ -162,10 +158,7 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 			setLoading(true);
 			setError(null);
 			try {
-				const page = await client.gcScan(
-					nodeId,
-					cursor ? { cursor, limit: GC_LIMITS.maxScanLimit } : { limit: GC_LIMITS.maxScanLimit },
-				);
+				const page = await client.gcScan(nodeId, cursor ? { cursor, limit: GC_LIMITS.maxScanLimit } : { limit: GC_LIMITS.maxScanLimit });
 				if (scanGenRef.current !== generation) return null;
 				setScan(page);
 				setSelected(new Set());
@@ -435,11 +428,7 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 										const isClean = item.state === "clean_stale";
 										const isProtected = item.state === "active_protected";
 										return (
-											<li
-												key={item.candidateId}
-												className="flex items-center gap-3 px-3.5 py-2.5"
-												data-node-storage-row={item.candidateId}
-											>
+											<li key={item.candidateId} className="flex items-center gap-3 px-3.5 py-2.5" data-node-storage-row={item.candidateId}>
 												{isClean && (
 													<Checkbox
 														checked={selected.has(item.candidateId)}
@@ -471,7 +460,8 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 															<>
 																<span aria-hidden="true">·</span>
 																<span className="tabular-nums">
-																	last active {shortAgo(item.lastActivityMs, now) === "now" ? "just now" : `${shortAgo(item.lastActivityMs, now)} ago`}
+																	last active{" "}
+																	{shortAgo(item.lastActivityMs, now) === "now" ? "just now" : `${shortAgo(item.lastActivityMs, now)} ago`}
 																</span>
 															</>
 														)}
@@ -553,9 +543,7 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 					</p>
 					<p className="mt-2">
 						This permanently removes the local directory and its{" "}
-						{gitRiskLabels(discardTarget).length > 0
-							? `${gitRiskLabels(discardTarget).join(", ").toLowerCase()} work`
-							: "uncommitted work"}
+						{gitRiskLabels(discardTarget).length > 0 ? `${gitRiskLabels(discardTarget).join(", ").toLowerCase()} work` : "uncommitted work"}
 						. This cannot be undone.
 					</p>
 				</ConfirmDialog>

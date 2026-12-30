@@ -8,7 +8,7 @@
 import { Lock, RefreshCw, Shield, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { Button, IconButton } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Popover, PopoverContent } from "../../components/ui/popover";
@@ -202,7 +202,7 @@ export function SandboxStatusPill({
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
-			<button
+			<Pressable
 				ref={triggerRef}
 				type="button"
 				onClick={() => setOpen((prev) => !prev)}
@@ -227,7 +227,7 @@ export function SandboxStatusPill({
 					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
 				)}
 				<span className="whitespace-nowrap">{pillLabel}</span>
-			</button>
+			</Pressable>
 
 			<PopoverContent
 				anchor={triggerRef}
@@ -362,6 +362,7 @@ export function SandboxStatusPill({
 								value={pathDraft}
 								onChange={(event) => setPathDraft(event.target.value)}
 								onKeyDown={(event) => {
+									if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 									if (event.key === "Enter") {
 										event.preventDefault();
 										submitAllow();
@@ -377,12 +378,7 @@ export function SandboxStatusPill({
 								value={allowScope}
 								onValueChange={(next) => setAllowScope(next === "session" ? "session" : "project")}
 							>
-								<SelectTrigger
-									size="sm"
-									aria-label="Approval scope"
-									data-sandbox-allow-scope=""
-									className="w-auto shrink-0 gap-1 px-2"
-								>
+								<SelectTrigger size="sm" aria-label="Approval scope" data-sandbox-allow-scope="" className="w-auto shrink-0 gap-1 px-2">
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>

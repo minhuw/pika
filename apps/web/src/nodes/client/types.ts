@@ -24,12 +24,12 @@ import type {
 	TerminalInfo,
 } from "../contract";
 import type { NodeFiles } from "../files";
-import type { NodeLspClient } from "./lsp";
 import type { KeyStore, PinnedNode } from "../identity";
 import type { AgentMutationMeta, OptimisticLedger, ResolvedApprovalRecord } from "../optimistic-ledger";
 import type { SlashStorageLike } from "../slash-commands";
 import type { CloudNodePresence, NodeSocketOptions, SocketCloseInfo, SocketStatus } from "../socket";
 import type { StreamingBashState, StreamingMessageState } from "../stream-store";
+import type { NodeLspClient } from "./lsp";
 
 /** Grace period before sending wire `agent.detach` after tab switch so rapid A <-> B <-> C switching is 0 RTT. */
 export const DETACH_GRACE_MS = 15_000;

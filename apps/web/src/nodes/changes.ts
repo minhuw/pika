@@ -44,7 +44,8 @@ export function groupChanges(status: Pick<GitStatus, "top" | "entries">): Record
 		if (entry.conflict) groups.conflicts.push({ ...base, group: "conflicts", code: "U" });
 		else if (entry.x === "?") groups.untracked.push({ ...base, group: "untracked", code: "?" });
 		else {
-			if (entry.x !== ".") groups.staged.push({ ...base, group: "staged", code: entry.x, ...(entry.from ? { from: joinPath(status.top, entry.from) } : {}) });
+			if (entry.x !== ".")
+				groups.staged.push({ ...base, group: "staged", code: entry.x, ...(entry.from ? { from: joinPath(status.top, entry.from) } : {}) });
 			if (entry.y !== ".") groups.unstaged.push({ ...base, group: "unstaged", code: entry.y });
 		}
 	}
@@ -53,7 +54,13 @@ export function groupChanges(status: Pick<GitStatus, "top" | "entries">): Record
 
 /** The diff a change opens; a conflict opens no diff. */
 export function changeMode(change: Change): DiffMode | undefined {
-	return change.group === "staged" ? "staged" : change.group === "unstaged" ? "worktree" : change.group === "untracked" ? "untracked" : undefined;
+	return change.group === "staged"
+		? "staged"
+		: change.group === "unstaged"
+			? "worktree"
+			: change.group === "untracked"
+				? "untracked"
+				: undefined;
 }
 
 /** One side of a diff: a file's content at `HEAD`, in the index, on disk, or nothing. */
@@ -70,8 +77,10 @@ export interface DiffSpec {
  * against the file on disk. Untracked: nothing against the file, so every line reads as added.
  */
 export function diffSpec(mode: DiffMode, path: string, from?: string): DiffSpec {
-	if (mode === "staged") return { original: { ref: "HEAD", path: from ?? path }, modified: { ref: "index", path }, labels: ["HEAD", "Index"] };
-	if (mode === "worktree") return { original: { ref: "index", path }, modified: { ref: "working", path }, labels: ["Index", "Working tree"] };
+	if (mode === "staged")
+		return { original: { ref: "HEAD", path: from ?? path }, modified: { ref: "index", path }, labels: ["HEAD", "Index"] };
+	if (mode === "worktree")
+		return { original: { ref: "index", path }, modified: { ref: "working", path }, labels: ["Index", "Working tree"] };
 	return { original: { ref: "none" }, modified: { ref: "working", path }, labels: ["Nothing", "Working tree"] };
 }
 
@@ -181,9 +190,7 @@ export class ChangesStore {
 			const code = error instanceof NodeRequestError ? error.code : undefined;
 			this.#signatures = undefined;
 			const next: ChangesSnapshot =
-				code === "not_found"
-					? { status: "not_repo" }
-					: { status: "failed", error: error instanceof Error ? error.message : String(error) };
+				code === "not_found" ? { status: "not_repo" } : { status: "failed", error: error instanceof Error ? error.message : String(error) };
 			if (!snapshotsEqual(this.#snapshot, next)) this.#set(next);
 			return;
 		}

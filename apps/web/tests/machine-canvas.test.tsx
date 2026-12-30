@@ -41,7 +41,13 @@ function makeNodeView(overrides: Partial<NodeView> = {}): NodeView {
 			createdAt: Date.now() - 30_000,
 		}),
 	];
-	const base = makeBaseNodeView("homelab", agents, { name: "minhu-homelab", host: "192.168.0.1", home: "/home/minhu", terminals, checkouts });
+	const base = makeBaseNodeView("homelab", agents, {
+		name: "minhu-homelab",
+		host: "192.168.0.1",
+		home: "/home/minhu",
+		terminals,
+		checkouts,
+	});
 	return {
 		...base,
 		...overrides,
@@ -89,7 +95,9 @@ describe("MachineCanvas", () => {
 			lingerStatus: "enabled",
 		};
 		const nodeDiagnostics = vi.fn(async (_id: string, includeLogs?: boolean) => ({
-			diagnostics: includeLogs ? { ...diagnostics, logs: { daemonLog: "2026-12-23 server link: online\n", truncated: false, byteLength: 31 } } : diagnostics,
+			diagnostics: includeLogs
+				? { ...diagnostics, logs: { daemonLog: "2026-12-23 server link: online\n", truncated: false, byteLength: 31 } }
+				: diagnostics,
 			requestId: "req-1",
 		}));
 		const client = { nodeDiagnostics } as unknown as NodesClient;
@@ -115,7 +123,7 @@ describe("MachineCanvas", () => {
 			/>,
 		);
 
-		await waitFor(() => expect(container.querySelector("[data-metric='memory']")?.textContent).toContain("14.0 GiB / 32.0 GiB"));
+		await waitFor(() => expect(container.querySelector("[data-metric='memory']")?.textContent).toContain("of 32.0 GiB total"));
 		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("1.25 · 0.90 · 0.72");
 		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("8 cores");
 		expect(container.querySelector("[data-metric='disk']")?.textContent).toContain("180.0 GiB free");
@@ -222,14 +230,7 @@ describe("MachineCanvas", () => {
 		} as unknown as NodesClient;
 
 		const first = render(
-			<MachineCanvas
-				nodeView={makeNodeView()}
-				client={client1}
-				home="/home/minhu"
-				canAgent
-				pollIntervalMs={0}
-				onSelectAgent={vi.fn()}
-			/>,
+			<MachineCanvas nodeView={makeNodeView()} client={client1} home="/home/minhu" canAgent pollIntervalMs={0} onSelectAgent={vi.fn()} />,
 		);
 
 		await waitFor(() => expect(first.container.querySelector("[data-machine-agent-rss='ag-run']")?.textContent).toBe("—"));
@@ -253,14 +254,7 @@ describe("MachineCanvas", () => {
 		} as unknown as NodesClient;
 
 		const second = render(
-			<MachineCanvas
-				nodeView={makeNodeView()}
-				client={client2}
-				home="/home/minhu"
-				canAgent
-				pollIntervalMs={0}
-				onSelectAgent={vi.fn()}
-			/>,
+			<MachineCanvas nodeView={makeNodeView()} client={client2} home="/home/minhu" canAgent pollIntervalMs={0} onSelectAgent={vi.fn()} />,
 		);
 
 		await waitFor(() => expect(second.container.querySelector("[data-machine-agent-rss='ag-run']")?.textContent).toBe("160 MiB"));

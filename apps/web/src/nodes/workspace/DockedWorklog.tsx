@@ -7,11 +7,11 @@ import { memo, type ReactNode, useContext, useMemo, useState, useSyncExternalSto
 import { formatFileLinkTitle } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { cn } from "../../components/ui";
+import { cn, IconButton, Pressable } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { useNow } from "../../lib/hooks";
-import { argString, Chevron, parseToolName } from "../../session/tools/shared";
 import { findToolRenderer } from "../../session/tools/registry";
+import { argString, Chevron, parseToolName } from "../../session/tools/shared";
 import { TranscriptToolBody } from "../../session/transcript";
 import { formatSpan, splitSpanParts } from "../../trace/format";
 import { tip } from "../chrome/Tooltips";
@@ -142,21 +142,21 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 		</>
 	);
 	// The live link reads as plain blue text; a mention that cannot be jumped to stays muted ink, with no fill either way.
-	const look = cn(
-		"inline-flex h-6 min-w-0 items-center text-left font-medium",
-		open ? "text-blue" : "text-muted",
-	);
+	const look = cn("inline-flex h-6 min-w-0 items-center text-left font-medium", open ? "text-blue" : "text-muted");
 	return open ? (
-		<button
+		<Pressable
 			type="button"
 			onClick={open}
 			aria-label={`Show in document: ${full}`}
 			{...tip(full)}
-			className={cn(look, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
+			className={cn(
+				look,
+				"pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+			)}
 			data-document-link={documentId}
 		>
 			{inside}
-		</button>
+		</Pressable>
 	) : (
 		<span className={look} data-document-chip={documentId}>
 			{inside}
@@ -212,15 +212,18 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 		target = (
 			<>
 				{openFile && file ? (
-					<button
+					<Pressable
 						type="button"
 						onClick={() => openFile({ path: file, isDir: false, ...range })}
 						title={`Open ${formatFileLinkTitle({ path: file, ...range })}`}
-						className={cn(CODE, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
+						className={cn(
+							CODE,
+							"pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+						)}
 						data-worklog-open-file={file}
 					>
 						{base}
-					</button>
+					</Pressable>
 				) : (
 					<span className={CODE}>{base}</span>
 				)}
@@ -347,7 +350,7 @@ export const DockedWorklog = memo(function DockedWorklog({
 			data-worklog-expanded={expanded ? "true" : "false"}
 		>
 			{words.length > 0 && (
-				<button
+				<Pressable
 					type="button"
 					aria-expanded={expanded}
 					onClick={() => onToggleExpanded?.(turnKey ?? block.id, !expanded)}
@@ -360,7 +363,7 @@ export const DockedWorklog = memo(function DockedWorklog({
 					<span className="shrink-0 tnum">{words.join(" · ")}</span>
 					{failed > 0 && !expanded && <span className="shrink-0 text-red tnum">{failed} failed</span>}
 					{thinkingNow && !expanded && <span className="min-w-0 truncate">{truncateLine(liveActivity?.thinking ?? "", 76)}</span>}
-				</button>
+				</Pressable>
 			)}
 			<div className="flex flex-col gap-1" data-worklog-steps="">
 				{shown.map((step) =>
@@ -378,28 +381,28 @@ export const DockedWorklog = memo(function DockedWorklog({
 			{(onFork || onNavigateTree) && (
 				<div className={DOCKED_ACTIONS}>
 					{onFork && (
-						<button
+						<IconButton
 							type="button"
 							onClick={() => onFork(block.lastEntryId)}
-							aria-label="Fork from checkpoint"
 							{...tip("Fork from checkpoint")}
 							data-worklog-fork={block.lastEntryId}
 							className={DOCKED_ACTION}
+							label="Fork from checkpoint"
 						>
 							<GitFork {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					)}
 					{onNavigateTree && (
-						<button
+						<IconButton
 							type="button"
 							onClick={() => onNavigateTree(block.lastEntryId)}
-							aria-label="Navigate branch tree"
 							{...tip("Navigate branch tree")}
 							data-worklog-navigate={block.lastEntryId}
 							className={DOCKED_ACTION}
+							label="Navigate branch tree"
 						>
 							<GitBranch {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			)}
@@ -417,7 +420,9 @@ const DOCKED_ACTION =
 export function DockedPending({ id, label }: { id: string; label: string }) {
 	return (
 		<div className="flex h-5 items-center gap-2 text-meta text-muted" data-streaming-toolcall={id}>
-			<span className="flex w-5 shrink-0 items-center justify-center"><WorkingRing size={14} /></span>
+			<span className="flex w-5 shrink-0 items-center justify-center">
+				<WorkingRing size={14} />
+			</span>
 			<span className="truncate">{label}</span>
 		</div>
 	);

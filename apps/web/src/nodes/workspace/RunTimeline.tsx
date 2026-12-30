@@ -3,7 +3,7 @@ import { type ReactNode, useContext, useState } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext } from "../../components/Markdown";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Pressable } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 import { asRecord } from "../../session/timeline";
@@ -212,10 +212,7 @@ export function groupTranscriptIntoRuns(items: readonly TranscriptGroupItem[]): 
 	return runs.map((run, idx) => {
 		const toolCount = run.worklogs.reduce((sum, w) => sum + (w.toolCount ?? 0), 0);
 		const errorCount = run.worklogs.reduce((sum, w) => sum + w.errorCount, 0);
-		const totalDurationMs = run.worklogs.reduce(
-			(sum, w) => sum + (w.thinkingDurationMs ?? 0) + (w.toolDurationMs ?? 0),
-			0,
-		);
+		const totalDurationMs = run.worklogs.reduce((sum, w) => sum + (w.thinkingDurationMs ?? 0) + (w.toolDurationMs ?? 0), 0);
 		const copyText = run.assistants
 			.map((a) => a.text.trim())
 			.filter(Boolean)
@@ -269,20 +266,14 @@ export function RunDirectiveHeader({
 		<div
 			className={cn(
 				"group/directive relative flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
-				isLive
-					? "border-blue/35 bg-blue/[0.04]"
-					: railStyle === "spine"
-						? "border-line/80 bg-sidebar/65"
-						: "border-line bg-sidebar/55",
+				isLive ? "border-blue/35 bg-blue/[0.04]" : railStyle === "spine" ? "border-line/80 bg-sidebar/65" : "border-line bg-sidebar/55",
 			)}
 			data-run-directive={String(runIndex)}
 		>
 			<span
 				className={cn(
 					"mt-[3px] inline-flex h-[18px] shrink-0 items-center gap-1 rounded-xs border px-1.5 font-mono text-meta font-medium leading-none tnum",
-					isLive
-						? "border-blue/35 bg-blue/10 text-blue"
-						: "border-line/80 bg-page text-muted",
+					isLive ? "border-blue/35 bg-blue/10 text-blue" : "border-line/80 bg-page text-muted",
 				)}
 			>
 				{isLive && <StatusGlyph mark="working" size={14} />}
@@ -300,15 +291,21 @@ export function RunDirectiveHeader({
 				</p>
 				{(isLong || imageCount > 0) && (
 					<div className="mt-1 flex items-center gap-2.5 text-meta text-subtle">
-						{imageCount > 0 && <span>{imageCount} attachment{imageCount > 1 ? "s" : ""}</span>}
+						{imageCount > 0 && (
+							<span>
+								{imageCount} attachment{imageCount > 1 ? "s" : ""}
+							</span>
+						)}
 						{isLong && (
-							<button
+							<Button
 								type="button"
 								onClick={() => setExpanded((v) => !v)}
 								className="cursor-pointer font-medium text-muted hover:text-ink"
+								variant="ghost"
+								size="xs"
 							>
 								{expanded ? "Show less" : "Show full directive"}
-							</button>
+							</Button>
 						)}
 					</div>
 				)}
@@ -317,28 +314,28 @@ export function RunDirectiveHeader({
 			<div className="mt-0.5 flex shrink-0 items-center gap-1">
 				{timeLabel && <span className="font-mono text-meta text-subtle tnum">{timeLabel}</span>}
 				<div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-100 group-hover/directive:opacity-100 focus-within:opacity-100">
-					<button
+					<IconButton
 						type="button"
 						onClick={() => void copy(text)}
-						aria-label="Copy directive"
 						{...tip(copied ? "Copied" : "Copy directive")}
 						className={cn(
 							"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-subtle hover:text-ink",
 						)}
+						label="Copy directive"
 					>
 						<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
-					</button>
+					</IconButton>
 					{onFork && (
-						<button
+						<IconButton
 							type="button"
 							onClick={onFork}
-							aria-label="Fork from directive"
 							{...tip("Fork from directive")}
 							className="inline-flex size-5 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
+							label="Fork from directive"
 						>
 							<GitFork {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			</div>
@@ -373,10 +370,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 	const hiddenFileCount = Math.max(0, receipt.files.length - visibleFiles.length);
 
 	return (
-		<div
-			className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 py-1.5 text-meta"
-			data-run-receipt=""
-		>
+		<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 py-1.5 text-meta" data-run-receipt="">
 			{receipt.files.length > 0 && (
 				<div className="flex flex-wrap items-center gap-1.5">
 					{/* One file: its own chip already carries the path and its delta, so no count prefix and no repeated total. */}
@@ -392,7 +386,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 						</span>
 					)}
 					{visibleFiles.map((file) => (
-						<button
+						<Pressable
 							key={file.displayPath}
 							type="button"
 							disabled={!canOpenFile}
@@ -414,16 +408,20 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 									{file.removed > 0 ? ` −${file.removed}` : ""}
 								</span>
 							)}
-						</button>
+						</Pressable>
 					))}
 					{hiddenFileCount > 0 && (
-						<button
+						<Pressable
 							type="button"
 							onClick={() => setShowAllFiles(true)}
-							className={cn("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, "h-6")}
+							className={cn(
+								"inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink",
+								small,
+								"h-6",
+							)}
 						>
 							+{hiddenFileCount}
-						</button>
+						</Pressable>
 					)}
 				</div>
 			)}
@@ -433,14 +431,13 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 					{receipt.workerCount > 0 && (
 						<span className={cn("inline-flex items-center gap-1 font-sans text-muted tnum", small)} data-receipt-workers="">
 							<Users {...sign} className="text-subtle" />
-							<span>{receipt.workerCount} {receipt.workerCount === 1 ? "worker" : "workers"}</span>
+							<span>
+								{receipt.workerCount} {receipt.workerCount === 1 ? "worker" : "workers"}
+							</span>
 						</span>
 					)}
 					{receipt.errorCount > 0 && (
-						<span
-							className={cn("inline-flex items-center gap-1 font-sans font-medium text-red tnum", small)}
-							data-receipt-errors=""
-						>
+						<span className={cn("inline-flex items-center gap-1 font-sans font-medium text-red tnum", small)} data-receipt-errors="">
 							<AlertCircle {...sign} />
 							<span>{receipt.errorCount} failed</span>
 						</span>
@@ -490,10 +487,7 @@ export function RunCheckpointFooter({
 
 	return (
 		<div
-			className={cn(
-				"flex min-h-7 items-center justify-between gap-2 pt-1.5",
-				railStyle === "clean" && "border-t border-line/65",
-			)}
+			className={cn("flex min-h-7 items-center justify-between gap-2 pt-1.5", railStyle === "clean" && "border-t border-line/65")}
 			data-run-checkpoint={entryId}
 		>
 			<div className="flex min-w-0 items-center gap-2 font-mono text-meta text-subtle tnum">
@@ -508,7 +502,7 @@ export function RunCheckpointFooter({
 					</>
 				)}
 				{branchCount > 1 && onNavigateTree && (
-					<button
+					<Pressable
 						type="button"
 						disabled={!connected}
 						onClick={() => onNavigateTree(entryId)}
@@ -518,7 +512,7 @@ export function RunCheckpointFooter({
 					>
 						<GitBranch {...uiIcon(14)} />
 						<span>{branchCount} branches</span>
-					</button>
+					</Pressable>
 				)}
 			</div>
 
@@ -532,45 +526,45 @@ export function RunCheckpointFooter({
 				data-run-checkpoint-actions=""
 			>
 				{copyText && (
-					<button
+					<IconButton
 						type="button"
 						onClick={() => void copy(copyText)}
-						aria-label={copied ? "Copied briefing" : "Copy briefing"}
 						{...tip(copied ? "Copied" : "Copy response")}
 						data-entry-copy={entryId}
 						className={cn(
 							"inline-flex size-6 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-muted hover:text-ink",
 						)}
+						label={copied ? "Copied briefing" : "Copy briefing"}
 					>
 						<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				)}
 				{onFork && (
-					<button
+					<IconButton
 						type="button"
 						disabled={!connected}
 						onClick={() => onFork(entryId)}
-						aria-label="Fork from checkpoint"
 						{...tip("Fork from checkpoint")}
 						data-entry-fork={entryId}
 						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						label="Fork from checkpoint"
 					>
 						<GitFork {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				)}
 				{onNavigateTree && (
-					<button
+					<IconButton
 						type="button"
 						disabled={!connected}
 						onClick={() => onNavigateTree(entryId)}
-						aria-label="Navigate branch tree"
 						{...tip("Navigate branch tree")}
 						data-entry-navigate={entryId}
 						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						label="Navigate branch tree"
 					>
 						<GitBranch {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				)}
 			</div>
 		</div>
@@ -609,9 +603,7 @@ export function RunSection({
 			<div
 				className={cn(
 					"flex flex-col gap-2.5",
-					railStyle === "spine"
-						? cn("ml-[11px] border-l pl-4", isLive ? "border-blue/40" : "border-line/75")
-						: "px-0.5",
+					railStyle === "spine" ? cn("ml-[11px] border-l pl-4", isLive ? "border-blue/40" : "border-line/75") : "px-0.5",
 				)}
 			>
 				{trace}

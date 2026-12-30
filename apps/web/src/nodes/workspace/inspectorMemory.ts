@@ -62,17 +62,9 @@ function parseInlineNote(raw: unknown, fallbackAt: number): InspectorMemoryItem 
 	const scope = asRecord(rec.scope);
 	const scopeKind = scopeKindOf(scope?.kind);
 	const scopeLabel =
-		typeof scope?.label === "string" && scope.label.trim()
-			? sanitize(scope.label.trim())
-			: scopeKind === "user"
-				? "user"
-				: "project";
+		typeof scope?.label === "string" && scope.label.trim() ? sanitize(scope.label.trim()) : scopeKind === "user" ? "user" : "project";
 	const scopeKey =
-		typeof scope?.key === "string" && scope.key.trim()
-			? scope.key.trim()
-			: scopeKind === "user"
-				? "user"
-				: `${scopeKind}:${scopeLabel}`;
+		typeof scope?.key === "string" && scope.key.trim() ? scope.key.trim() : scopeKind === "user" ? "user" : `${scopeKind}:${scopeLabel}`;
 	const updatedAt = typeof rec.updatedAt === "string" && rec.updatedAt ? rec.updatedAt : new Date(fallbackAt || Date.now()).toISOString();
 	return {
 		id: rec.id.trim(),
@@ -183,12 +175,10 @@ export function selectRelevantMemoryScopes(
 			const scopeLabelLower = scope.label.trim().toLowerCase();
 			const scopeLabelTail = scopeLabelLower.split("/").filter(Boolean).at(-1) ?? scopeLabelLower;
 			const keyMatch = Boolean(
-				(cleanProjectKey && scopeKeyLower === cleanProjectKey)
-					|| (normProjectKey && normalizeProjectMatchKey(scope.key) === normProjectKey),
+				(cleanProjectKey && scopeKeyLower === cleanProjectKey) ||
+					(normProjectKey && normalizeProjectMatchKey(scope.key) === normProjectKey),
 			);
-			const labelMatch = Boolean(
-				cleanProjectName && (scopeLabelLower === cleanProjectName || scopeLabelTail === cleanProjectName),
-			);
+			const labelMatch = Boolean(cleanProjectName && (scopeLabelLower === cleanProjectName || scopeLabelTail === cleanProjectName));
 			if (keyMatch || labelMatch) matchedProject.push(scope);
 		} else if (scope.kind === "room") {
 			const labelNorm = normalizeRoom(scope.label);
@@ -257,13 +247,18 @@ export function useInspectorMemory(opts: {
 
 	const extracted = useMemo(() => extractSessionMemoryRefs(opts.entries), [opts.entries]);
 	const roomKeySig = useMemo(
-		() => (opts.chatrooms ?? []).map((r) => normalizeRoom(r.room)).sort().join(","),
+		() =>
+			(opts.chatrooms ?? [])
+				.map((r) => normalizeRoom(r.room))
+				.sort()
+				.join(","),
 		[opts.chatrooms],
 	);
 
 	// Re-fetch when the Inspector opens, scope identity changes, or a new save/read/forget lands in this session.
 	const refSig = useMemo(
-		() => `${extracted.refs.size}:${extracted.forgottenIds.size}:${[...extracted.refs.values()].map((r) => `${r.id}:${r.action}`).join(",")}`,
+		() =>
+			`${extracted.refs.size}:${extracted.forgottenIds.size}:${[...extracted.refs.values()].map((r) => `${r.id}:${r.action}`).join(",")}`,
 		[extracted],
 	);
 

@@ -1,12 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { ComposerDock, detectAutocompleteTrigger, type HarnessSlashCommand } from "../src/nodes/workspace/ComposerDock";
-import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
 import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
+import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
 import {
 	findModelMetadata,
 	formatContextWindow,
 	formatModelKey,
+	type HarnessModelProvider,
 	loadModelPreferences,
 	MAX_FAVORITE_MODELS,
 	MAX_RECENT_MODELS,
@@ -15,7 +16,6 @@ import {
 	recordRecentModel,
 	saveLastSelection,
 	toggleFavoriteModel,
-	type HarnessModelProvider,
 } from "../src/nodes/workspace/modelPreferences";
 import { buildLanguageSwitchCommand, resolveSessionLanguage } from "../src/nodes/workspace/sessionLanguage";
 import { cycleThinkingLevel, ThinkingEffortPicker } from "../src/nodes/workspace/ThinkingEffortPicker";
@@ -43,14 +43,27 @@ const SAMPLE_PROVIDERS: HarnessModelProvider[] = [
 			{ id: "gpt-4o-mini", name: "GPT-4o Mini", reasoning: false, contextWindow: 128_000 },
 		],
 	},
-	{ providerId: "google", name: "Google Gemini", configured: false, models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning: true, contextWindow: 1_000_000 }] },
+	{
+		providerId: "google",
+		name: "Google Gemini",
+		configured: false,
+		models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning: true, contextWindow: 1_000_000 }],
+	},
 ];
 
 const SAMPLE_FILES = [
-	"apps/web/src/nodes/workspace/ComposerDock.tsx", "apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
-	"apps/web/src/nodes/workspace/WorklogGroup.tsx", "apps/web/src/nodes/workspace/DraftThreadView.tsx",
-	"apps/web/src/styles.css", "packages/protocol/src/protocol.ts", "packages/pika-node/src/agent-host.ts",
-	"docs/specs/DESIGN_SYSTEM.md", "README.md", "AGENTS.md", "Cargo.toml", "package.json",
+	"apps/web/src/nodes/workspace/ComposerDock.tsx",
+	"apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
+	"apps/web/src/nodes/workspace/WorklogGroup.tsx",
+	"apps/web/src/nodes/workspace/DraftThreadView.tsx",
+	"apps/web/src/styles.css",
+	"packages/protocol/src/protocol.ts",
+	"packages/pika-node/src/agent-host.ts",
+	"docs/specs/DESIGN_SYSTEM.md",
+	"README.md",
+	"AGENTS.md",
+	"Cargo.toml",
+	"package.json",
 ];
 
 const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
@@ -77,7 +90,12 @@ describe("modelPreferences", () => {
 		expect(loadModelPreferences()).toEqual({ favorites: [], recents: [] });
 
 		saveLastSelection({ provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "high" });
-		expect(loadModelPreferences()).toEqual({ lastModel: { provider: "anthropic", modelId: "claude-sonnet-4-5" }, lastThinking: "high", favorites: [], recents: ["anthropic/claude-sonnet-4-5"] });
+		expect(loadModelPreferences()).toEqual({
+			lastModel: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+			lastThinking: "high",
+			favorites: [],
+			recents: ["anthropic/claude-sonnet-4-5"],
+		});
 
 		expect(toggleFavoriteModel("openai", "gpt-5").favorites).toEqual(["openai/gpt-5"]);
 		expect(toggleFavoriteModel("openai", "gpt-5").favorites).toEqual([]);
@@ -97,12 +115,22 @@ describe("modelPreferences", () => {
 
 	it("looks up rich catalog metadata and formats context windows", () => {
 		expect(findModelMetadata(SAMPLE_PROVIDERS, "anthropic", "claude-sonnet-4-5")).toEqual({
-			providerId: "anthropic", providerName: "Anthropic", modelId: "claude-sonnet-4-5",
-			modelName: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000, configured: true,
+			providerId: "anthropic",
+			providerName: "Anthropic",
+			modelId: "claude-sonnet-4-5",
+			modelName: "Claude Sonnet 4.5",
+			reasoning: true,
+			contextWindow: 200_000,
+			configured: true,
 		});
 		expect(findModelMetadata(SAMPLE_PROVIDERS, undefined, "gpt-4o-mini")?.reasoning).toBe(false);
 		expect(findModelMetadata(SAMPLE_PROVIDERS, "unknown", "missing")).toBeUndefined();
-		for (const [n, out] of [[200_000, "200k"], [1_000_000, "1M"], [1_500_000, "1.5M"], [0, undefined]] as const) {
+		for (const [n, out] of [
+			[200_000, "200k"],
+			[1_000_000, "1M"],
+			[1_500_000, "1.5M"],
+			[0, undefined],
+		] as const) {
 			expect(formatContextWindow(n)).toBe(out);
 		}
 	});
@@ -147,7 +175,9 @@ describe("ModelPickerPopover", () => {
 	it("handles unconfigured providers, Connect provider action, Escape dismissal, and Custom model ID fallback", () => {
 		const onSelect = vi.fn();
 		const onConnectProvider = vi.fn();
-		render(<ModelPickerPopover providers={SAMPLE_PROVIDERS} canManageProviders onConnectProvider={onConnectProvider} onSelect={onSelect} />);
+		render(
+			<ModelPickerPopover providers={SAMPLE_PROVIDERS} canManageProviders onConnectProvider={onConnectProvider} onSelect={onSelect} />,
+		);
 
 		const trigger = q<HTMLButtonElement>("[data-model-picker-trigger]")!;
 		expect(trigger.textContent).toContain("Select model");
@@ -183,7 +213,16 @@ describe("ModelPickerPopover", () => {
 
 describe("ThinkingEffortPicker", () => {
 	it("cycles thinking levels and renders dropdown selection for reasoning models", async () => {
-		for (const [inp, out] of [[undefined, "minimal"], ["off", "minimal"], ["minimal", "low"], ["low", "medium"], ["medium", "high"], ["high", "xhigh"], ["xhigh", "off"], ["max", "off"]] as const) {
+		for (const [inp, out] of [
+			[undefined, "minimal"],
+			["off", "minimal"],
+			["minimal", "low"],
+			["low", "medium"],
+			["medium", "high"],
+			["high", "xhigh"],
+			["xhigh", "off"],
+			["max", "off"],
+		] as const) {
 			expect(cycleThinkingLevel(inp)).toBe(out);
 		}
 		const onChange = vi.fn();
@@ -353,7 +392,16 @@ describe("ComposerDock", () => {
 
 	it("renders dismissible error banner, ContextUsageMeter, Send/Stop/Steer transitions, and keyboard shortcuts", async () => {
 		const [onSubmit, onAbort, onDismissError, onCompact, onThinkingChange] = [vi.fn(async () => {}), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
-		const baseProps = { providers: SAMPLE_PROVIDERS, provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "medium" as const, onSelectModel: () => {}, onThinkingChange, onSubmit, onAbort };
+		const baseProps = {
+			providers: SAMPLE_PROVIDERS,
+			provider: "anthropic",
+			modelId: "claude-sonnet-4-5",
+			thinking: "medium" as const,
+			onSelectModel: () => {},
+			onThinkingChange,
+			onSubmit,
+			onAbort,
+		};
 
 		const { rerender } = render(
 			<ComposerDock
@@ -409,7 +457,9 @@ describe("ComposerDock", () => {
 	});
 
 	it("respects IME composition and preserves draft if onSubmit rejects", async () => {
-		const onSubmit = vi.fn(async () => { throw new Error("Network failure"); });
+		const onSubmit = vi.fn(async () => {
+			throw new Error("Network failure");
+		});
 		render(<ComposerDock onSubmit={onSubmit} />);
 		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Keep my prompt" } });
@@ -427,29 +477,18 @@ describe("ComposerDock", () => {
 		await waitFor(() => expect(textarea.value).toBe("Keep my prompt"));
 	});
 
-	it("gives the selection back when a composition over it is cancelled, and leaves its Escape to the input method", async () => {
+	it("leaves Escape to the input method while a composition runs", () => {
 		const [onSubmit, onAbort] = [vi.fn(async () => {}), vi.fn()];
 		render(<ComposerDock onSubmit={onSubmit} running onAbort={onAbort} />);
 		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
-		const cancel = (keyAfter: boolean) => {
-			const text = textarea.value;
-			fireEvent.compositionStart(textarea, { data: text });
-			fireEvent.change(textarea, { target: { value: "dong" } });
-			if (!keyAfter) fireEvent.keyDown(textarea, { key: "Escape", isComposing: true, keyCode: 229 });
-			fireEvent.change(textarea, { target: { value: "" } });
-			fireEvent.compositionEnd(textarea, { data: "" });
-			// Safari's order.
-			if (keyAfter) fireEvent.keyDown(textarea, { key: "Escape", keyCode: 229 });
-		};
-		for (const keyAfter of [false, true]) {
-			fireEvent.change(textarea, { target: { value: "东门" } });
-			textarea.setSelectionRange(0, 2);
-			cancel(keyAfter);
-			expect([textarea.value, textarea.selectionStart, textarea.selectionEnd]).toEqual(["东门", 0, 2]);
-		}
-		fireEvent.change(textarea, { target: { value: "" } });
-		cancel(true);
+		fireEvent.change(textarea, { target: { value: "东门" } });
+		fireEvent.compositionStart(textarea, { data: "东门" });
+		fireEvent.keyDown(textarea, { key: "Escape", isComposing: true, keyCode: 229 });
+		fireEvent.compositionEnd(textarea, { data: "东门" });
+		// Safari reports the key that ends a composition only by its code.
+		fireEvent.keyDown(textarea, { key: "Escape", keyCode: 229 });
 		expect(onAbort).not.toHaveBeenCalled();
+		fireEvent.change(textarea, { target: { value: "" } });
 		fireEvent.keyDown(textarea, { key: "Escape", keyCode: 27 });
 		expect(onAbort).toHaveBeenCalledTimes(1);
 	});
@@ -457,7 +496,18 @@ describe("ComposerDock", () => {
 	it("renders controlled image attachments, removes chips, and disables thinking shortcut for non-reasoning models", async () => {
 		const [onSubmit, onThinkingChange, onImagesChange] = [vi.fn(async () => {}), vi.fn(), vi.fn()];
 		const sampleImg = { type: "image" as const, mimeType: "image/png", data: "iVBORw0KGgo=" };
-		render(<ComposerDock providers={SAMPLE_PROVIDERS} provider="anthropic" modelId="claude-haiku-3-5" thinking="medium" onThinkingChange={onThinkingChange} images={[sampleImg]} onImagesChange={onImagesChange} onSubmit={onSubmit} />);
+		render(
+			<ComposerDock
+				providers={SAMPLE_PROVIDERS}
+				provider="anthropic"
+				modelId="claude-haiku-3-5"
+				thinking="medium"
+				onThinkingChange={onThinkingChange}
+				images={[sampleImg]}
+				onImagesChange={onImagesChange}
+				onSubmit={onSubmit}
+			/>,
+		);
 
 		expect(q<HTMLButtonElement>("[data-thinking-picker]")!.disabled).toBe(true);
 		fireEvent.keyDown(q("[data-composer-dock]")!, { key: "E", metaKey: true, shiftKey: true });
@@ -545,9 +595,7 @@ describe("ComposerDock", () => {
 describe("sessionLanguage", () => {
 	it("resolves pinned base, fallback, mid-session switches, resets, and builds minimal slash commands", () => {
 		expect(resolveSessionLanguage([], "简体中文")).toEqual({ active: "简体中文", pinned: false, switched: false });
-		const pinnedEntries = [
-			{ id: "e1", parentId: null, type: "custom", customType: "language", data: { base: "简体中文" } },
-		];
+		const pinnedEntries = [{ id: "e1", parentId: null, type: "custom", customType: "language", data: { base: "简体中文" } }];
 		const pinned = resolveSessionLanguage(pinnedEntries);
 		expect(pinned).toEqual({ base: "简体中文", active: "简体中文", pinned: true, switched: false });
 		expect(buildLanguageSwitchCommand("简体中文", pinned)).toBeUndefined();

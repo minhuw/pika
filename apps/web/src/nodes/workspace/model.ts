@@ -2,8 +2,19 @@
 
 import type { DiffMode } from "../changes";
 import { normalizePosixPath } from "../files";
-import { leaf, leaves, parseTree, placeBeside, removeLeaf, setRatio, siblingOf, type GroupTree, type Side, type TreePath } from "./layout-tree";
-import { paneLeaf, paneLeaves, parsePanes, removePane, type PaneTree } from "./panes";
+import {
+	type GroupTree,
+	leaf,
+	leaves,
+	parseTree,
+	placeBeside,
+	removeLeaf,
+	type Side,
+	setRatio,
+	siblingOf,
+	type TreePath,
+} from "./layout-tree";
+import { type PaneTree, paneLeaf, paneLeaves, parsePanes, removePane } from "./panes";
 
 interface BaseTab {
 	id: string;
@@ -88,13 +99,15 @@ export interface StoredWorkspace {
 export const CLOSED_LIMIT = 20;
 
 let counter = 0;
-export const newId = (prefix: string): string => `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+export const newId = (prefix: string): string =>
+	`${prefix}${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 export const fileTabId = (path: string): string => `file:${normalizePosixPath(path)}`;
 export const diffTabId = (path: string, mode: DiffMode): string => `diff:${mode}:${normalizePosixPath(path)}`;
 export const lspTargetTabId = (path: string): string => `lsp-target:${normalizePosixPath(path)}`;
 export const agentTabId = (agentId: string): string => `agent:${agentId}`;
 export const browserTabId = (agentId: string): string => `browser:${agentId}`;
-export const desktopTabId = (nodeId: string, displayId?: string): string => (displayId ? `desktop:${nodeId}:${displayId}` : `desktop:${nodeId}`);
+export const desktopTabId = (nodeId: string, displayId?: string): string =>
+	displayId ? `desktop:${nodeId}:${displayId}` : `desktop:${nodeId}`;
 
 export const createWorkspace = (groupId = newId("g")): Workspace => ({
 	root: leaf(groupId),
@@ -169,7 +182,8 @@ export const draftTab = (initialCwd?: string, id = newId("draft:"), mountKey?: s
 });
 
 export const tabTerminals = (tab: WorkspaceTab): string[] => (tab.kind === "terminal" ? paneLeaves(tab.panes) : []);
-export const groupOf = (ws: Workspace, tabId: string): Group | undefined => Object.values(ws.groups).find((g) => g.tabOrder.includes(tabId));
+export const groupOf = (ws: Workspace, tabId: string): Group | undefined =>
+	Object.values(ws.groups).find((g) => g.tabOrder.includes(tabId));
 export const tabOfTerminal = (ws: Workspace, terminalId: string): TerminalTab | undefined =>
 	Object.values(ws.tabs).find((t): t is TerminalTab => t.kind === "terminal" && paneLeaves(t.panes).includes(terminalId));
 export const tabOfAgent = (ws: Workspace, agentId: string): AgentTab | undefined => {
@@ -177,7 +191,10 @@ export const tabOfAgent = (ws: Workspace, agentId: string): AgentTab | undefined
 	return tab?.kind === "agent" ? tab : undefined;
 };
 export const allTerminals = (ws: Workspace): string[] => Object.values(ws.tabs).flatMap(tabTerminals);
-export const allAgents = (ws: Workspace): string[] => Object.values(ws.tabs).filter((t): t is AgentTab => t.kind === "agent").map((t) => t.agentId);
+export const allAgents = (ws: Workspace): string[] =>
+	Object.values(ws.tabs)
+		.filter((t): t is AgentTab => t.kind === "agent")
+		.map((t) => t.agentId);
 export const groupOrder = (ws: Workspace): Group[] => leaves(ws.root).map((id) => ws.groups[id]!);
 export const activeTab = (ws: Workspace, groupId = ws.activeGroupId): WorkspaceTab | undefined => {
 	const id = ws.groups[groupId]?.activeTabId;
@@ -213,7 +230,11 @@ export function addTab(ws: Workspace, tab: WorkspaceTab, options: AddOptions = {
 		if (existing.kind === "lsp-target" && tab.kind === "lsp-target") {
 			next = withTab(next, { ...tab, pinned: existing.pinned });
 		}
-		if (((existing.kind === "agent" && tab.kind === "agent") || (existing.kind === "draft" && tab.kind === "draft")) && tab.mountKey && existing.mountKey !== tab.mountKey) {
+		if (
+			((existing.kind === "agent" && tab.kind === "agent") || (existing.kind === "draft" && tab.kind === "draft")) &&
+			tab.mountKey &&
+			existing.mountKey !== tab.mountKey
+		) {
 			next = withTab(next, { ...existing, mountKey: tab.mountKey });
 		}
 		return shouldActivate ? activate(next, tab.id) : next;
@@ -324,7 +345,10 @@ export function moveTab(ws: Workspace, tabId: string, toGroupId: string, index?:
 	const anchor = target.activeTabId ? target.tabOrder.indexOf(target.activeTabId) + 1 : target.tabOrder.length;
 	const order = [...target.tabOrder];
 	order.splice(clampIndex(next, target, tab.pinned, index ?? anchor), 0, tabId);
-	next = { ...withGroup(next, { ...target, tabOrder: order, activeTabId: tabId, mru: touch(target.mru, tabId) }), activeGroupId: toGroupId };
+	next = {
+		...withGroup(next, { ...target, tabOrder: order, activeTabId: tabId, mru: touch(target.mru, tabId) }),
+		activeGroupId: toGroupId,
+	};
 	return collapse(next, from.id);
 }
 
@@ -424,7 +448,8 @@ function parseTab(value: unknown): WorkspaceTab | undefined {
 		const focused = typeof tab.focused === "string" && ids.includes(tab.focused) ? tab.focused : ids[0]!;
 		return { kind: "terminal", id: tab.id, panes, focused, pinned };
 	}
-	if (tab.kind === "file" && typeof tab.path === "string" && tab.path.startsWith("/")) return { ...fileTab(tab.path, tab.preview === true), pinned };
+	if (tab.kind === "file" && typeof tab.path === "string" && tab.path.startsWith("/"))
+		return { ...fileTab(tab.path, tab.preview === true), pinned };
 	if (tab.kind === "agent" && typeof tab.agentId === "string" && tab.agentId.length > 0) return { ...agentTab(tab.agentId), pinned };
 	if (tab.kind === "browser" && typeof tab.agentId === "string" && tab.agentId.length > 0) return { ...browserTab(tab.agentId), pinned };
 	if (tab.kind === "desktop" && typeof tab.nodeId === "string" && tab.nodeId.length > 0) {

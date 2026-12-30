@@ -65,10 +65,16 @@ function myersDiff(a: readonly string[], b: readonly string[]): EditOp[] {
 		for (let k = -d; k <= d; k += 2) {
 			let x = k === -d || (k !== d && v[max + k - 1] < v[max + k + 1]) ? v[max + k + 1] : v[max + k - 1] + 1;
 			let y = x - k;
-			while (x < n && y < m && a[x] === b[y]) { x += 1; y += 1; }
+			while (x < n && y < m && a[x] === b[y]) {
+				x += 1;
+				y += 1;
+			}
 			v[max + k] = x;
 			snapshot[k + d] = x;
-			if (x === n && y === m) { foundD = d; break; }
+			if (x === n && y === m) {
+				foundD = d;
+				break;
+			}
 		}
 		trace.push(snapshot);
 		if (foundD >= 0) break;
@@ -126,17 +132,39 @@ export function computeDiffHunks(original: string, modified: string): DiffHunk[]
 		const oldCount = pendingOldLines.length;
 		const newStart = pendingNewStart + 1;
 		const newCount = pendingNewLines.length;
-		hunks.push({ id: `hunk-${index}-${oldStart}-${oldCount}-${newStart}-${newCount}`, index, oldStart, oldCount, newStart, newCount, oldLines: pendingOldLines, newLines: pendingNewLines });
+		hunks.push({
+			id: `hunk-${index}-${oldStart}-${oldCount}-${newStart}-${newCount}`,
+			index,
+			oldStart,
+			oldCount,
+			newStart,
+			newCount,
+			oldLines: pendingOldLines,
+			newLines: pendingNewLines,
+		});
 		pendingOldStart = pendingNewStart = -1;
 		pendingOldLines = [];
 		pendingNewLines = [];
 	};
 
 	for (const op of myersDiff(oldMid, newMid)) {
-		if (op.kind === "equal") { flush(); curOldPos += 1; curNewPos += 1; continue; }
-		if (pendingOldStart < 0) { pendingOldStart = curOldPos; pendingNewStart = curNewPos; }
-		if (op.kind === "delete") { pendingOldLines.push(oldMid[op.oldIdx]); curOldPos += 1; }
-		else { pendingNewLines.push(newMid[op.newIdx]); curNewPos += 1; }
+		if (op.kind === "equal") {
+			flush();
+			curOldPos += 1;
+			curNewPos += 1;
+			continue;
+		}
+		if (pendingOldStart < 0) {
+			pendingOldStart = curOldPos;
+			pendingNewStart = curNewPos;
+		}
+		if (op.kind === "delete") {
+			pendingOldLines.push(oldMid[op.oldIdx]);
+			curOldPos += 1;
+		} else {
+			pendingNewLines.push(newMid[op.newIdx]);
+			curNewPos += 1;
+		}
 	}
 	flush();
 	return hunks;

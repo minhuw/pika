@@ -4,7 +4,16 @@
  */
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { lookAtImage } from "../../lib/imageBytes";
-import { type DecodedImage, type EncodedImage, findStep, ImageEncoder, type ImageStep, imageSteps, type SentImageMime, type ShrinkDeps } from "../../lib/shrinkImage";
+import {
+	type DecodedImage,
+	type EncodedImage,
+	findStep,
+	ImageEncoder,
+	type ImageStep,
+	imageSteps,
+	type SentImageMime,
+	type ShrinkDeps,
+} from "../../lib/shrinkImage";
 import { type Theme, useAppliedTheme } from "../../lib/theme";
 import { type AgentImage, LIMITS, maxInnerJsonForFrame, utf8Length } from "../contract";
 
@@ -45,7 +54,15 @@ export interface PicturePlan {
 	textTooLong: boolean;
 	asks: readonly Ask[];
 }
-const NO_PICTURES: PicturePlan = { ready: true, images: [], bytes: 0, problems: new Map(), stills: new Set(), textTooLong: false, asks: [] };
+const NO_PICTURES: PicturePlan = {
+	ready: true,
+	images: [],
+	bytes: 0,
+	problems: new Map(),
+	stills: new Set(),
+	textTooLong: false,
+	asks: [],
+};
 
 /** An encoding that the plan needs to know. Without a step only the size of the picture is asked for. */
 interface Ask {
@@ -241,7 +258,9 @@ function divide(entries: readonly Entry[], room: number): { chosen: Map<Entry, E
 	const best = [({ original }: Entry) => original, ({ made }: Entry) => made.get(0)?.image];
 	for (;;) {
 		const equal = share(left, open.length);
-		const small = best.flatMap((of) => open.flatMap((entry) => ((of(entry)?.data.length ?? Number.POSITIVE_INFINITY) <= equal ? [[entry, of(entry)!] as const] : [])))[0];
+		const small = best.flatMap((of) =>
+			open.flatMap((entry) => ((of(entry)?.data.length ?? Number.POSITIVE_INFINITY) <= equal ? [[entry, of(entry)!] as const] : [])),
+		)[0];
 		if (!small) break;
 		chosen.set(small[0], small[1]);
 		left -= small[1].data.length + PICTURE_JSON_BYTES;
@@ -304,7 +323,10 @@ export function useMessagePictures(options: {
 	}, [some, text]);
 
 	const plan = useMemo(
-		() => (some ? planWithKnown(own, ofChips, roomForPictures(compose(settledText), frameBytes), roomForPictures("", frameBytes), theme) : NO_PICTURES),
+		() =>
+			some
+				? planWithKnown(own, ofChips, roomForPictures(compose(settledText), frameBytes), roomForPictures("", frameBytes), theme)
+				: NO_PICTURES,
 		[compose, frameBytes, ofChips, own, planWithKnown, settledText, some, theme],
 	);
 	useEffect(() => pictures.keep([...own, ...ofChips]), [ofChips, own, pictures]);

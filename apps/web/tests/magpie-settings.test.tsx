@@ -235,7 +235,14 @@ describe("ModelPickerPopover empty unconfigured CTA", () => {
 		const onConnectProvider = vi.fn();
 		render(
 			<ModelPickerPopover
-				providers={[{ providerId: "anthropic", name: "Anthropic", configured: false, models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }] }]}
+				providers={[
+					{
+						providerId: "anthropic",
+						name: "Anthropic",
+						configured: false,
+						models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+					},
+				]}
 				canManageProviders
 				onConnectProvider={onConnectProvider}
 				onSelect={vi.fn()}

@@ -1,4 +1,4 @@
-import { Ghostty, getGhostty, init, setGhosttyWasmUrl, type ITheme, type RGB, type Terminal } from "@gkoreli/ghostty-vt-js";
+import { Ghostty, getGhostty, type ITheme, init, type RGB, setGhosttyWasmUrl, type Terminal } from "@gkoreli/ghostty-vt-js";
 import ghosttyWasmUrl from "@gkoreli/ghostty-vt-js/wasm?url";
 
 let cachedGhostty: Ghostty | null = null;
@@ -130,8 +130,22 @@ interface GpuThemeRenderer {
 }
 
 const ANSI_KEYS = [
-	"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-	"brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+	"black",
+	"red",
+	"green",
+	"yellow",
+	"blue",
+	"magenta",
+	"cyan",
+	"white",
+	"brightBlack",
+	"brightRed",
+	"brightGreen",
+	"brightYellow",
+	"brightBlue",
+	"brightMagenta",
+	"brightCyan",
+	"brightWhite",
 ] as const;
 
 /**

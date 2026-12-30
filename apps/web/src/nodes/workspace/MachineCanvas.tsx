@@ -28,8 +28,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { SandboxDiagnosticRow } from "../../components/settings/NodeSandboxSettingsPanel";
-import { Callout, cn, RowList, Section, SegmentedControl, StatusLabel } from "../../components/ui";
+import { Callout, cn, Pressable, RowList, Section, SegmentedControl, StatusLabel } from "../../components/ui";
 import { Button } from "../../components/ui/button";
+import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, type NodesClient, type NodeView, paneLabel } from "../client";
 import {
 	type AgentInfo,
@@ -41,7 +42,6 @@ import {
 	sanitize,
 	type TerminalInfo,
 } from "../contract";
-import { tip } from "../chrome/Tooltips";
 import { agentInboxKey, cutOffByRestart, NODE_STATE_LABELS, nodeLinkState, shortAgo } from "./inbox";
 import { NodeStoragePanel } from "./NodeStoragePanel";
 import { StatusGlyph, WorkingRing } from "./status";
@@ -103,7 +103,12 @@ function MeterBar({ ratio, tone }: { ratio: number; tone?: "default" | "warn" | 
 }
 
 function isAgentActive(agent: AgentInfo): boolean {
-	return agent.runState === "running" || agent.runState === "queued" || agent.runState === "waiting_approval" || agent.runState === "waiting_input";
+	return (
+		agent.runState === "running" ||
+		agent.runState === "queued" ||
+		agent.runState === "waiting_approval" ||
+		agent.runState === "waiting_input"
+	);
 }
 
 function agentSortRank(agent: AgentInfo): number {
@@ -261,17 +266,17 @@ export function MachineCanvas({
 	}, [diagnostics?.workers]);
 
 	const activeAgentCount = useMemo(() => visibleAgents.filter(isAgentActive).length, [visibleAgents]);
-	const waitingAgentCount = useMemo(() => visibleAgents.filter((a) => a.runState === "waiting_approval" || cutOffByRestart(a)).length, [visibleAgents]);
+	const waitingAgentCount = useMemo(
+		() => visibleAgents.filter((a) => a.runState === "waiting_approval" || cutOffByRestart(a)).length,
+		[visibleAgents],
+	);
 	const filteredAgents = useMemo(
 		() => (agentFilter === "active" ? visibleAgents.filter(isAgentActive) : visibleAgents),
 		[agentFilter, visibleAgents],
 	);
 
 	const checkouts = nodeView.checkouts ?? [];
-	const liveTerminals = useMemo(
-		() => (nodeView.terminals ?? []).filter((t) => t.exited === undefined),
-		[nodeView.terminals],
-	);
+	const liveTerminals = useMemo(() => (nodeView.terminals ?? []).filter((t) => t.exited === undefined), [nodeView.terminals]);
 	const agentsByCheckout = useMemo(() => {
 		const counts = new Map<string, number>();
 		for (const agent of visibleAgents) {
@@ -300,9 +305,7 @@ export function MachineCanvas({
 	const workersRssTotal = workerRssSummary.totalBytes ?? 0;
 	const daemonRss = diagnostics?.daemonRssBytes;
 	const hasHostMem =
-		diagnostics?.hostTotalMemBytes !== undefined &&
-		diagnostics.hostTotalMemBytes > 0 &&
-		diagnostics.hostFreeMemBytes !== undefined;
+		diagnostics?.hostTotalMemBytes !== undefined && diagnostics.hostTotalMemBytes > 0 && diagnostics.hostFreeMemBytes !== undefined;
 	const hostUsedMem = hasHostMem ? Math.max(0, diagnostics!.hostTotalMemBytes! - diagnostics!.hostFreeMemBytes!) : undefined;
 	const hostMemRatio = hasHostMem ? hostUsedMem! / diagnostics!.hostTotalMemBytes! : undefined;
 
@@ -311,8 +314,7 @@ export function MachineCanvas({
 	const primaryDiskUsedRatio = primaryDisk ? Math.max(0, Math.min(1, 1 - primaryDisk.freePercent / 100)) : undefined;
 
 	const load1 = diagnostics?.loadAvg?.[0];
-	const cpuLoadRatio =
-		load1 !== undefined && diagnostics?.cpuCount && diagnostics.cpuCount > 0 ? load1 / diagnostics.cpuCount : undefined;
+	const cpuLoadRatio = load1 !== undefined && diagnostics?.cpuCount && diagnostics.cpuCount > 0 ? load1 / diagnostics.cpuCount : undefined;
 	const cpuShort = shortenCpuModel(diagnostics?.cpuModel);
 
 	const osArch = diagnostics ? `${diagnostics.os}/${diagnostics.arch}` : undefined;
@@ -435,19 +437,23 @@ export function MachineCanvas({
 					<section aria-label="Resource usage" data-machine-resources="">
 						<div className="grid grid-cols-1 divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
 							{/* Memory */}
-							<div className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-b sm:border-line lg:border-b-0" data-metric="memory">
+							<div
+								className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-b sm:border-line lg:border-b-0"
+								data-metric="memory"
+							>
 								<div className="flex items-center justify-between gap-2 text-meta font-medium text-muted">
 									<span className="inline-flex items-center gap-1.5">
 										<MemoryStick {...uiIcon(14)} className="text-subtle" />
 										Memory
 									</span>
-									{hostMemRatio !== undefined && (
-										<span className="font-mono text-subtle tnum">{Math.round(hostMemRatio * 100)}%</span>
-									)}
+									{hostMemRatio !== undefined && <span className="font-mono text-subtle tnum">{Math.round(hostMemRatio * 100)}%</span>}
 								</div>
-								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
+								<div
+									className="truncate font-mono text-kpi font-semibold text-ink tabular-nums"
+									{...(hasHostMem ? tip(`${formatBytes(hostUsedMem)} / ${formatBytes(diagnostics!.hostTotalMemBytes)}`) : {})}
+								>
 									{hasHostMem
-										? `${formatBytes(hostUsedMem)} / ${formatBytes(diagnostics!.hostTotalMemBytes)}`
+										? formatBytes(hostUsedMem)
 										: daemonRss !== undefined
 											? formatBytes(daemonRss + workersRssTotal)
 											: loading
@@ -455,29 +461,29 @@ export function MachineCanvas({
 												: "—"}
 								</div>
 								{hostMemRatio !== undefined && <MeterBar ratio={hostMemRatio} />}
-								<div className="truncate text-meta text-subtle tnum">
-									{daemonRss !== undefined
-										? `Daemon ${formatBytes(daemonRss)}${
-												workerRssSummary.totalBytes !== undefined
-													? ` · Workers ${formatBytes(workerRssSummary.totalBytes)}`
-													: workerRssSummary.workerCount > 0
-														? " · Workers —"
-														: ""
-											}`
-										: "Waiting for diagnostics"}
+								<div
+									className="truncate text-meta text-subtle tnum"
+									{...(hasHostMem ? tip(`${formatBytes(hostUsedMem)} / ${formatBytes(diagnostics!.hostTotalMemBytes)}`) : {})}
+								>
+									{hasHostMem
+										? `of ${formatBytes(diagnostics!.hostTotalMemBytes)} total${daemonRss !== undefined ? ` · Daemon ${formatBytes(daemonRss)}${workerRssSummary.totalBytes !== undefined ? ` · Workers ${formatBytes(workerRssSummary.totalBytes)}` : workerRssSummary.workerCount > 0 ? " · Workers —" : ""}` : ""}`
+										: daemonRss !== undefined
+											? `Daemon ${formatBytes(daemonRss)}${workerRssSummary.totalBytes !== undefined ? ` · Workers ${formatBytes(workerRssSummary.totalBytes)}` : workerRssSummary.workerCount > 0 ? " · Workers —" : ""}`
+											: "Waiting for diagnostics"}
 								</div>
 							</div>
 
 							{/* CPU / Load */}
-							<div className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-b sm:border-l sm:border-line lg:border-b-0 lg:border-l-0" data-metric="cpu">
+							<div
+								className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-b sm:border-l sm:border-line lg:border-b-0 lg:border-l-0"
+								data-metric="cpu"
+							>
 								<div className="flex items-center justify-between gap-2 text-meta font-medium text-muted">
 									<span className="inline-flex items-center gap-1.5">
 										<Cpu {...uiIcon(14)} className="text-subtle" />
 										{diagnostics?.loadAvg ? "CPU Load" : "Runtime"}
 									</span>
-									{diagnostics?.cpuCount !== undefined && (
-										<span className="font-mono text-subtle tnum">{diagnostics.cpuCount} cores</span>
-									)}
+									{diagnostics?.cpuCount !== undefined && <span className="font-mono text-subtle tnum">{diagnostics.cpuCount} cores</span>}
 								</div>
 								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
 									{diagnostics?.loadAvg
@@ -491,10 +497,7 @@ export function MachineCanvas({
 								{cpuLoadRatio !== undefined && <MeterBar ratio={cpuLoadRatio} />}
 								<div className="truncate text-meta text-subtle tnum" {...(cpuShort ? tip(cpuShort) : {})}>
 									{diagnostics?.loadAvg
-										? [
-												cpuShort,
-												diagnostics.activeProcessesCount > 0 ? `${diagnostics.activeProcessesCount} procs` : undefined,
-											]
+										? [cpuShort, diagnostics.activeProcessesCount > 0 ? `${diagnostics.activeProcessesCount} procs` : undefined]
 												.filter(Boolean)
 												.join(" · ") || "1m · 5m · 15m avg"
 										: diagnostics
@@ -511,22 +514,13 @@ export function MachineCanvas({
 										Disk
 									</span>
 									{primaryDisk && (
-										<span
-											className={cn(
-												"font-mono tnum",
-												primaryDisk.lowSpace ? "font-semibold text-red" : "text-subtle",
-											)}
-										>
+										<span className={cn("font-mono tnum", primaryDisk.lowSpace ? "font-semibold text-red" : "text-subtle")}>
 											{primaryDisk.freePercent.toFixed(0)}% free
 										</span>
 									)}
 								</div>
 								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
-									{primaryDisk
-										? `${formatBytes(primaryDisk.freeBytes)} free`
-										: loading
-											? "Loading…"
-											: "—"}
+									{primaryDisk ? `${formatBytes(primaryDisk.freeBytes)} free` : loading ? "Loading…" : "—"}
 								</div>
 								{primaryDiskUsedRatio !== undefined && (
 									<MeterBar
@@ -542,7 +536,10 @@ export function MachineCanvas({
 							</div>
 
 							{/* Network & Link */}
-							<div className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-l sm:border-line lg:border-l-0" data-metric="network">
+							<div
+								className="flex flex-col justify-between gap-2 px-4 py-3.5 sm:border-l sm:border-line lg:border-l-0"
+								data-metric="network"
+							>
 								<div className="flex items-center justify-between gap-2 text-meta font-medium text-muted">
 									<span className="inline-flex items-center gap-1.5">
 										<Network {...uiIcon(14)} className="text-subtle" />
@@ -551,11 +548,7 @@ export function MachineCanvas({
 									<span className="font-mono text-subtle">{diagnostics?.iceCandidateType ?? "Plane 1"}</span>
 								</div>
 								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
-									{diagnostics?.rttMs !== undefined
-										? `${diagnostics.rttMs} ms`
-										: online
-											? "Connected"
-											: NODE_STATE_LABELS[state]}
+									{diagnostics?.rttMs !== undefined ? `${diagnostics.rttMs} ms` : online ? "Connected" : NODE_STATE_LABELS[state]}
 								</div>
 								<div className="truncate text-meta text-subtle tnum">
 									{diagnostics?.hostUptimeSec !== undefined
@@ -622,19 +615,16 @@ export function MachineCanvas({
 										: `No agents on ${nodeView.info.name} yet.`}
 								</span>
 								{online && canAgent && onNewThread && (
-									<button
-										type="button"
-										onClick={() => onNewThread(nodeId)}
-										className="shrink-0 text-ui font-medium text-accent hover:underline"
-									>
+									<Pressable onClick={() => onNewThread(nodeId)} className="shrink-0 text-ui font-medium text-accent hover:underline">
 										Start a thread →
-									</button>
+									</Pressable>
 								)}
 							</div>
 						) : (
 							<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised">
 								{filteredAgents.map((agent) => {
-									const worker = workerByAgentId.get(agent.agentId) ?? (agent.rootSessionId ? workerByAgentId.get(agent.rootSessionId) : undefined);
+									const worker =
+										workerByAgentId.get(agent.agentId) ?? (agent.rootSessionId ? workerByAgentId.get(agent.rootSessionId) : undefined);
 									const badge = agentStateLabel(agent);
 									const running = isAgentActive(agent);
 									const key = agentInboxKey(nodeId, agent.agentId);
@@ -646,10 +636,9 @@ export function MachineCanvas({
 											className="group flex items-center gap-3 px-3.5 py-2.5 transition-colors hover:bg-hover/60"
 											data-machine-agent-row={agent.agentId}
 										>
-											<button
-												type="button"
+											<Pressable
 												onClick={() => onSelectAgent(key)}
-												className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:underline"
+												className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:underline"
 											>
 												<span className="inline-flex size-4 shrink-0 items-center justify-center">
 													{agent.runState === "running" || agent.runState === "queued" ? (
@@ -688,15 +677,20 @@ export function MachineCanvas({
 														{cutOffByRestart(agent)?.doing && (
 															<>
 																<span aria-hidden="true">·</span>
-																<span className="max-w-[320px] truncate" data-machine-agent-doing="">{cutOffByRestart(agent)?.doing}</span>
+																<span className="max-w-[320px] truncate" data-machine-agent-doing="">
+																	{cutOffByRestart(agent)?.doing}
+																</span>
 															</>
 														)}
 													</span>
 												</span>
-											</button>
+											</Pressable>
 
 											{worker && (
-												<div className="hidden shrink-0 items-center gap-3 font-mono text-meta text-muted tnum sm:flex" data-machine-agent-worker={worker.pid}>
+												<div
+													className="hidden shrink-0 items-center gap-3 font-mono text-meta text-muted tnum sm:flex"
+													data-machine-agent-worker={worker.pid}
+												>
 													<span {...tip(`Worker PID ${worker.pid}`)}>PID {worker.pid}</span>
 													<span
 														data-machine-agent-rss={worker.agentId ?? worker.rootSessionId}
@@ -748,26 +742,24 @@ export function MachineCanvas({
 								{online && (onAddCheckout || onCloneCheckout) && (
 									<div className="flex items-center gap-2 text-meta">
 										{onAddCheckout && (
-											<button
-												type="button"
+											<Pressable
 												onClick={() => onAddCheckout(nodeId)}
-												className="inline-flex items-center gap-1 font-medium text-muted hover:text-ink"
+												className="gap-1 font-medium text-muted hover:text-ink"
 												data-machine-add-repo=""
 											>
 												<FolderPlus {...uiIcon(14)} />
 												<span>Add</span>
-											</button>
+											</Pressable>
 										)}
 										{onCloneCheckout && (
-											<button
-												type="button"
+											<Pressable
 												onClick={() => onCloneCheckout(nodeId)}
-												className="inline-flex items-center gap-1 font-medium text-muted hover:text-ink"
+												className="gap-1 font-medium text-muted hover:text-ink"
 												data-machine-clone-repo=""
 											>
 												<GitBranch {...uiIcon(14)} />
 												<span>Clone</span>
-											</button>
+											</Pressable>
 										)}
 									</div>
 								)}
@@ -779,22 +771,14 @@ export function MachineCanvas({
 									{online && (onAddCheckout || onCloneCheckout) && (
 										<div className="mt-2 flex flex-wrap items-center gap-3">
 											{onAddCheckout && (
-												<button
-													type="button"
-													onClick={() => onAddCheckout(nodeId)}
-													className="font-medium text-accent hover:underline"
-												>
+												<Pressable onClick={() => onAddCheckout(nodeId)} className="font-medium text-accent hover:underline">
 													Add Existing Repository…
-												</button>
+												</Pressable>
 											)}
 											{onCloneCheckout && (
-												<button
-													type="button"
-													onClick={() => onCloneCheckout(nodeId)}
-													className="text-muted hover:text-ink hover:underline"
-												>
+												<Pressable onClick={() => onCloneCheckout(nodeId)} className="text-muted hover:text-ink hover:underline">
 													Clone or create…
-												</button>
+												</Pressable>
 											)}
 										</div>
 									)}
@@ -807,8 +791,7 @@ export function MachineCanvas({
 										const wtCount = checkout.worktrees?.length ?? 0;
 										return (
 											<li key={checkout.id} data-machine-checkout={checkout.id}>
-												<button
-													type="button"
+												<Pressable
 													onClick={() => onSelectCheckout?.(nodeId, checkout)}
 													className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-hover/60"
 												>
@@ -821,9 +804,7 @@ export function MachineCanvas({
 														<span className="flex items-center gap-2">
 															<span className="truncate text-ui font-medium text-ink">{sanitize(checkout.name)}</span>
 															{mainWt?.branch && (
-																<span className="max-w-[110px] truncate font-mono text-meta text-subtle">
-																	{sanitize(mainWt.branch)}
-																</span>
+																<span className="max-w-[110px] truncate font-mono text-meta text-subtle">{sanitize(mainWt.branch)}</span>
 															)}
 														</span>
 														<span className="block truncate font-mono text-meta text-subtle">
@@ -833,7 +814,7 @@ export function MachineCanvas({
 													<span className="shrink-0 text-meta text-subtle tnum">
 														{repoAgents > 0 ? `${repoAgents} ${repoAgents === 1 ? "agent" : "agents"}` : wtCount > 1 ? `${wtCount} wt` : ""}
 													</span>
-												</button>
+												</Pressable>
 											</li>
 										);
 									})}
@@ -852,39 +833,30 @@ export function MachineCanvas({
 										<span className="text-meta text-subtle tnum">{liveTerminals.length}</span>
 									</div>
 									{online && onNewTerminal && (
-										<button
-											type="button"
-											onClick={() => onNewTerminal(nodeId)}
-											className="inline-flex items-center gap-1 text-ui font-medium text-muted hover:text-ink"
-										>
+										<Pressable onClick={() => onNewTerminal(nodeId)} className="gap-1 text-ui font-medium text-muted hover:text-ink">
 											<Plus {...uiIcon(14)} />
 											<span>New shell</span>
-										</button>
+										</Pressable>
 									)}
 								</div>
 
 								{liveTerminals.length === 0 ? (
-									<div className="rounded-sm border border-line bg-raised px-4 py-3 text-meta text-muted">
-										No live terminals running.
-									</div>
+									<div className="rounded-sm border border-line bg-raised px-4 py-3 text-meta text-muted">No live terminals running.</div>
 								) : (
 									<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised">
 										{liveTerminals.map((term: TerminalInfo) => (
 											<li key={term.terminalId} data-machine-terminal={term.terminalId}>
-												<button
-													type="button"
+												<Pressable
 													onClick={() => onSelectTerminal?.(nodeId, term.terminalId)}
 													className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-hover/60"
 												>
 													<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
 													<span className="min-w-0 flex-1">
 														<span className="block truncate text-ui font-medium text-ink">{paneLabel(term)}</span>
-														<span className="block truncate font-mono text-meta text-subtle">
-															{homePath(sanitize(term.cwd), home)}
-														</span>
+														<span className="block truncate font-mono text-meta text-subtle">{homePath(sanitize(term.cwd), home)}</span>
 													</span>
 													<span className="shrink-0 font-mono text-meta text-subtle tnum">PID {term.pid}</span>
-												</button>
+												</Pressable>
 											</li>
 										))}
 									</RowList>
@@ -912,16 +884,15 @@ export function MachineCanvas({
 					{/* Collapsible Redacted Daemon Logs (Admin only) */}
 					{online && isAdmin && (
 						<section className="border-t border-line pt-4" data-machine-logs="">
-							<button
-								type="button"
+							<Pressable
 								aria-expanded={logsOpen}
 								onClick={handleToggleLogs}
-								className="inline-flex items-center gap-1.5 text-ui font-medium text-muted hover:text-ink"
+								className="gap-1.5 text-ui font-medium text-muted hover:text-ink"
 								data-machine-logs-toggle=""
 							>
 								{logsOpen ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 								<span>Daemon logs (redacted, &le; 64 KiB)</span>
-							</button>
+							</Pressable>
 							{logsOpen && (
 								<div className="mt-2.5 space-y-3">
 									{diagnostics?.logs?.daemonLog ? (

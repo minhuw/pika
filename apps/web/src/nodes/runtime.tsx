@@ -1,9 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useApi } from "../lib/api";
 import { withBase } from "../lib/base";
 import { useDesktop } from "../lib/desktop";
-import { connectionIsBack } from "../lib/late";
 import { shortUserAgent } from "../lib/devices";
+import { connectionIsBack } from "../lib/late";
 import { indexedDbName, readStorageBase } from "../lib/storage";
 import { NodesClient, type NodesClientOptions } from "./client";
 import { useDesktopNotifications } from "./desktopNotifications";
@@ -12,7 +12,7 @@ import { EditorStores } from "./editor-stores";
 import { IndexedDbKeyStore } from "./identity";
 import { MessageDraftsProvider } from "./MessageDraftsProvider";
 import { nodeSocketUrl, type WebSocketLike } from "./socket";
-import { useAttention, type UseAttentionResult } from "./useAttention";
+import { type UseAttentionResult, useAttention } from "./useAttention";
 import { RecentTerminals } from "./workspace/recent";
 import { WorkspaceHub } from "./workspace/store";
 

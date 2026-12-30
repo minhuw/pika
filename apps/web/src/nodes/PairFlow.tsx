@@ -1,37 +1,25 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "../components/icons";
-import { Callout, cn } from "../components/ui";
-import { Button } from "../components/ui/button";
+import { Button, Callout, cn, Pressable } from "../components/ui";
 import { useCopyFeedback } from "../lib/clipboard";
 import type { NodesClient, NodeView } from "./client";
 import type { ParsedPairLink } from "./contract";
-import {
-	currentBrowserLabel,
-	formatMonoCountdown,
-	isMobileBrowserLabel,
-	normalizeMachineName,
-	useSafeConfirmAction,
-} from "./pair";
+import { currentBrowserLabel, formatMonoCountdown, isMobileBrowserLabel, normalizeMachineName, useSafeConfirmAction } from "./pair";
 
 export function PairCommandBox({ command = "pika-node pair", dataAttr = "data-pair-command" }: { command?: string; dataAttr?: string }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<div
-			className="flex items-stretch overflow-hidden rounded-sm border border-line bg-code"
-			{...{ [dataAttr]: command }}
-		>
-			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-ui whitespace-nowrap text-ink select-all">
-				{command}
-			</code>
-			<button
+		<div className="flex items-stretch overflow-hidden rounded-sm border border-line bg-code" {...{ [dataAttr]: command }}>
+			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-ui whitespace-nowrap text-ink select-all">{command}</code>
+			<Pressable
 				type="button"
 				onClick={() => void copy(command)}
-				className="inline-flex shrink-0 items-center gap-1.5 border-l border-line bg-raised px-3 text-ui font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph max-sm:min-h-11"
+				className="shrink-0 gap-1.5 border-l border-line bg-raised px-3 text-ui font-medium text-muted hover:bg-hover hover:text-ink max-sm:min-h-11"
 				data-copy-pair-command=""
 			>
 				<Icon name={copied ? "check" : "copy"} size={14} />
 				<span>{copied ? "Copied" : "Copy"}</span>
-			</button>
+			</Pressable>
 		</div>
 	);
 }
@@ -53,14 +41,14 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 	const legacyFallback = onPairWithFingerprint ? (
 		<p className="mt-6 text-meta text-muted">
 			Using an older pika-node?{" "}
-			<button
+			<Pressable
 				type="button"
+				className="font-medium text-blue-glyph hover:underline max-sm:min-h-11"
 				onClick={onPairWithFingerprint}
-				className="font-medium text-blue hover:underline max-sm:inline-flex max-sm:min-h-11 max-sm:items-center"
 				data-pair-node=""
 			>
 				Pair with fingerprint instead
-			</button>
+			</Pressable>
 		</p>
 	) : null;
 
@@ -70,9 +58,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				<h1 ref={headingRef} tabIndex={-1} className="text-[18px] font-semibold text-ink outline-none">
 					Connection cancelled
 				</h1>
-				<p className="mt-2 text-ui text-muted">
-					You cancelled connecting this browser to {machineName}, so nothing was connected.
-				</p>
+				<p className="mt-2 text-ui text-muted">You cancelled connecting this browser to {machineName}, so nothing was connected.</p>
 				<div className="mt-5">
 					<Button type="button" variant="outline" onClick={onBack} className="max-sm:h-11 max-sm:w-full" data-pair-ask-new="">
 						Ask for a new link
@@ -189,9 +175,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="clock">
-						<p className="text-ui text-red">
-							This pair link was already used, so nothing was connected to {machineName}.
-						</p>
+						<p className="text-ui text-red">This pair link was already used, so nothing was connected to {machineName}.</p>
 					</Callout>
 				</div>
 				<div className="mt-5">
@@ -212,9 +196,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="clock">
-						<p className="text-ui text-red">
-							Pair links work once and expire after 5 minutes, so nothing was connected to {machineName}.
-						</p>
+						<p className="text-ui text-red">Pair links work once and expire after 5 minutes, so nothing was connected to {machineName}.</p>
 					</Callout>
 				</div>
 				<div className="mt-5">
@@ -257,9 +239,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="alert">
-						<p className="text-ui text-red">
-							{machineName} has reached its connection limit. Close another tab or try again in a moment.
-						</p>
+						<p className="text-ui text-red">{machineName} has reached its connection limit. Close another tab or try again in a moment.</p>
 					</Callout>
 				</div>
 				<div className="mt-5">
@@ -302,9 +282,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="shield">
-						<p className="text-ui text-red">
-							Could not complete the end-to-end handshake with {machineName}. Nothing was connected.
-						</p>
+						<p className="text-ui text-red">Could not complete the end-to-end handshake with {machineName}. Nothing was connected.</p>
 					</Callout>
 				</div>
 				<div className="mt-5">
@@ -346,9 +324,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="shield">
-						<p className="text-ui text-red">
-							This browser was removed from {machineName}. Make a fresh link before connecting again.
-						</p>
+						<p className="text-ui text-red">This browser was removed from {machineName}. Make a fresh link before connecting again.</p>
 					</Callout>
 				</div>
 				<div className="mt-3">
@@ -386,9 +362,7 @@ export function PairErrorView({ code, machineName, onBack, onPairWithFingerprint
 				</h1>
 				<div className="mt-4">
 					<Callout tone="red" icon="alert">
-						<p className="text-ui text-red">
-							The connection to {machineName} dropped before pairing finished. Nothing was connected.
-						</p>
+						<p className="text-ui text-red">The connection to {machineName} dropped before pairing finished. Nothing was connected.</p>
 					</Callout>
 				</div>
 				<div className="mt-5">
@@ -564,9 +538,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 		return (
 			<div data-pair-already-connected="">
 				<h1 className="text-[18px] font-semibold text-ink">Already connected to {machineName}</h1>
-				<p className="mt-2 text-ui text-muted">
-					This browser is already connected end-to-end to {machineName}.
-				</p>
+				<p className="mt-2 text-ui text-muted">This browser is already connected end-to-end to {machineName}.</p>
 				<div className="mt-5 flex items-center gap-2 max-sm:flex-col max-sm:items-stretch">
 					<Button
 						type="button"
@@ -712,10 +684,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 		if (!isNewMachine || !normalizedName) return undefined;
 		for (const n of snapshot.nodes) {
 			if (n.info.id === parsed.nodeId || !n.pin) continue;
-			if (
-				normalizeMachineName(n.pin.name) === normalizedName ||
-				normalizeMachineName(n.info.name) === normalizedName
-			) {
+			if (normalizeMachineName(n.pin.name) === normalizedName || normalizeMachineName(n.info.name) === normalizedName) {
 				return n.info.id;
 			}
 		}
@@ -727,7 +696,11 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 		}
 		return undefined;
 	})();
-	const shortFingerprint = parsed.nodeFingerprintHex.slice(0, 12).match(/.{1,4}/g)?.join(" ") ?? parsed.nodeFingerprintHex.slice(0, 12);
+	const shortFingerprint =
+		parsed.nodeFingerprintHex
+			.slice(0, 12)
+			.match(/.{1,4}/g)
+			?.join(" ") ?? parsed.nodeFingerprintHex.slice(0, 12);
 	const isQrInvite = parsed.modeHint === "confirm_on_approver";
 
 	return (
@@ -743,7 +716,8 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 				<div className="mt-4" data-pair-name-clash={sameNameClashId}>
 					<Callout tone="yellow" icon="alert">
 						<p className="text-ui text-yellow">
-							Another machine you already connected is also called {machineName}. Check that this link came from the right machine before connecting.
+							Another machine you already connected is also called {machineName}. Check that this link came from the right machine before
+							connecting.
 						</p>
 					</Callout>
 				</div>
@@ -777,7 +751,9 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 			</dl>
 
 			<details className="mt-3 text-meta text-muted" data-pair-details="">
-				<summary className="cursor-pointer select-none font-medium text-muted hover:text-ink max-sm:flex max-sm:min-h-11 max-sm:items-center">Details</summary>
+				<summary className="cursor-pointer select-none font-medium text-muted hover:text-ink max-sm:flex max-sm:min-h-11 max-sm:items-center">
+					Details
+				</summary>
 				<div className="mt-2 flex items-center justify-between gap-4 rounded-xs bg-soft px-3 py-2">
 					<span>Key</span>
 					<code className="font-mono text-ink" data-pair-short-fp={shortFingerprint}>

@@ -34,15 +34,43 @@ beforeAll(() => {
 });
 
 const fileTab = (path: string, text: string, extra: Partial<FileTab> = {}): FileTab => ({
-	kind: "file", key: `file:${path}`, path, name: path.slice(path.lastIndexOf("/") + 1) || path,
-	body: { kind: "text", text, saved: text, stat: { size: text.length, mtimeMs: 1, hash: "h1" }, hasLeadingBom: false, savedHasLeadingBom: false },
-	saving: false, compare: false, watched: true, tabIncarnation: 1, mutationEpoch: 0, verifySeq: 0, localRevision: 0, loadInFlight: false, ...extra,
+	kind: "file",
+	key: `file:${path}`,
+	path,
+	name: path.slice(path.lastIndexOf("/") + 1) || path,
+	body: {
+		kind: "text",
+		text,
+		saved: text,
+		stat: { size: text.length, mtimeMs: 1, hash: "h1" },
+		hasLeadingBom: false,
+		savedHasLeadingBom: false,
+	},
+	saving: false,
+	compare: false,
+	watched: true,
+	tabIncarnation: 1,
+	mutationEpoch: 0,
+	verifySeq: 0,
+	localRevision: 0,
+	loadInFlight: false,
+	...extra,
 });
 const editorEl = (tab: FileTab, open: string[], scope = "node-1") => (
 	<CodeEditor scope={scope} tab={tab} open={open} theme="dark" onChange={vi.fn()} onSave={vi.fn()} />
 );
 const tabBodyEl = (store: EditorStore, tab: FileTab, keys: string[]) => (
-	<EditorTabBody node="node-1" nodeName="node01" home={DEFAULT_HOME} store={store} tab={tab} keys={keys} theme="dark" diffInline={false} onDiffInline={vi.fn()} />
+	<EditorTabBody
+		node="node-1"
+		nodeName="node01"
+		home={DEFAULT_HOME}
+		store={store}
+		tab={tab}
+		keys={keys}
+		theme="dark"
+		diffInline={false}
+		onDiffInline={vi.fn()}
+	/>
 );
 
 beforeEach(() => monacoMock.reset());
@@ -62,16 +90,27 @@ describe("CodeEditor invariants", () => {
 		}
 
 		const tab = fileTab("/repo/a.ts", "const a = 1;\n");
-		const view = render(<>{editorEl(tab, [tab.key])}<RenderProbe /></>);
+		const view = render(
+			<>
+				{editorEl(tab, [tab.key])}
+				<RenderProbe />
+			</>,
+		);
 		expect(observed).toEqual([0]);
 		expect(monacoMock.createModel).toHaveBeenCalledTimes(1);
 
 		const compareTab = fileTab("/repo/compare.ts", "mine\n", {
-			compare: true, disk: { kind: "changed", stat: { size: 7, mtimeMs: 2, hash: "h2" }, text: "theirs\n" },
+			compare: true,
+			disk: { kind: "changed", stat: { size: 7, mtimeMs: 2, hash: "h2" }, text: "theirs\n" },
 		});
 		const before = monacoMock.createModel.mock.calls.length;
 		observed.length = 0;
-		view.rerender(<>{editorEl(compareTab, [compareTab.key])}<RenderProbe /></>);
+		view.rerender(
+			<>
+				{editorEl(compareTab, [compareTab.key])}
+				<RenderProbe />
+			</>,
+		);
 		expect(observed).toEqual([before]);
 		expect(monacoMock.createModel).toHaveBeenCalledTimes(before + 2);
 		view.unmount();
@@ -106,7 +145,12 @@ describe("CodeEditor invariants", () => {
 
 	it("keeps split-group models alive until the last editor in a scope unmounts, and detaches CompareView before disposal", () => {
 		const [tabA, tabB] = [fileTab("/repo/a.ts", "alpha\n"), fileTab("/repo/b.ts", "beta\n")];
-		const view = render(<>{editorEl(tabA, [tabA.key, tabB.key])}{editorEl(tabB, [tabA.key, tabB.key])}</>);
+		const view = render(
+			<>
+				{editorEl(tabA, [tabA.key, tabB.key])}
+				{editorEl(tabB, [tabA.key, tabB.key])}
+			</>,
+		);
 		const [modelA, modelB] = monacoMock.models;
 		expect([modelA!.disposed, modelB!.disposed]).toEqual([false, false]);
 
@@ -114,7 +158,8 @@ describe("CodeEditor invariants", () => {
 		expect([modelA!.disposed, modelB!.disposed]).toEqual([true, false]);
 
 		const compareB = fileTab("/repo/b.ts", "beta\n", {
-			compare: true, disk: { kind: "changed", stat: { size: 5, mtimeMs: 2, hash: "h2" }, text: "disk\n" },
+			compare: true,
+			disk: { kind: "changed", stat: { size: 5, mtimeMs: 2, hash: "h2" }, text: "disk\n" },
 		});
 		view.rerender(editorEl(compareB, [compareB.key]));
 		const originalModel = monacoMock.models[2]!;
@@ -157,7 +202,10 @@ describe("CodeEditor invariants", () => {
 	it("scopes Monaco models and saved view states per (node, key) without colliding across scopes, and releases prior scope on switch", () => {
 		const [readme1, other1] = [fileTab("/repo/README.md", "# node-1\n"), fileTab("/repo/other.ts", "// 1\n")];
 		const [readme2, other2] = [fileTab("/repo/README.md", "# node-2\n"), fileTab("/repo/other.ts", "// 2\n")];
-		const [viewState1, viewState2] = [{ scrollTop: 500, cursor: { lineNumber: 42, column: 1 } }, { scrollTop: 90, cursor: { lineNumber: 7, column: 3 } }];
+		const [viewState1, viewState2] = [
+			{ scrollTop: 500, cursor: { lineNumber: 42, column: 1 } },
+			{ scrollTop: 90, cursor: { lineNumber: 7, column: 3 } },
+		];
 
 		// Concurrent scopes for two nodes keep independent models and view states for the same path.
 		const view = render(
@@ -217,7 +265,11 @@ function multiNodeSocket(nodes: readonly { node: FakeNode; name: string }[]): ()
 		let channels = 0;
 		const emit = (frame: object) => queueMicrotask(() => socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) })));
 		const socket: WebSocketLike = {
-			readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null,
+			readyState: 0,
+			onopen: null,
+			onmessage: null,
+			onclose: null,
+			onerror: null,
 			send(text: string) {
 				const f = JSON.parse(text) as { type: string; ref?: string; node?: string; channel?: string; body?: Body; code?: string };
 				if (f.type === "open") {
@@ -232,12 +284,19 @@ function multiNodeSocket(nodes: readonly { node: FakeNode; name: string }[]): ()
 				} else if (f.type === "frame") routes.get(f.channel!)?.send(f.body!);
 				else if (f.type === "close") routes.get(f.channel!)?.close(f.code!);
 			},
-			close() { (socket as { readyState: number }).readyState = 3; },
+			close() {
+				(socket as { readyState: number }).readyState = 3;
+			},
 		} as WebSocketLike;
 		queueMicrotask(() => {
 			(socket as { readyState: number }).readyState = 1;
 			socket.onopen?.(new Event("open"));
-			emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+			emit({
+				type: "welcome",
+				serverVersion: "0.9.0",
+				transportVersion: 2,
+				limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+			});
 			emit({ type: "nodes", items: nodes.map((e) => ({ id: e.node.id, name: e.name, online: true })) });
 		});
 		return socket;
@@ -253,7 +312,12 @@ async function setupTwoNodes() {
 		node.allowed.add(identity.fingerprint);
 		await keyStore.pin({ node: node.id, fingerprint: node.identity.fingerprint, publicKey: "k", name: node.id, pinnedAt: 1 });
 	}
-	const socket = { create: multiNodeSocket([{ node: node1, name: "alpha" }, { node: node2, name: "beta" }]) };
+	const socket = {
+		create: multiNodeSocket([
+			{ node: node1, name: "alpha" },
+			{ node: node2, name: "beta" },
+		]),
+	};
 	return { node1, node2, fs1, fs2, keyStore, socket };
 }
 
@@ -281,7 +345,10 @@ describe("Deck multi-node beforeunload dirty check", () => {
 
 		const client = new NodesClient({ socketUrl: "ws://pika.test/api/v1/node/connect", store: keyStore, label: "test", socket });
 		client.start();
-		await waitFor(() => { expect(client.files("node-1")).toBeDefined(); expect(client.files("node-2")).toBeDefined(); });
+		await waitFor(() => {
+			expect(client.files("node-1")).toBeDefined();
+			expect(client.files("node-2")).toBeDefined();
+		});
 
 		const [store1, store2] = [new EditorStore(), new EditorStore()];
 		store1.setFiles(client.files("node-1"));
@@ -308,10 +375,22 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		fs1.status = { top: repo1.path, branch: "main", entries: [], truncated: false };
 		fs2.status = { top: repo2.path, branch: "main", entries: [], truncated: false };
 
-		for (const [node, repo, termId] of [[node1, repo1, "t1"], [node2, repo2, "t2"]] as const) {
+		for (const [node, repo, termId] of [
+			[node1, repo1, "t1"],
+			[node2, repo2, "t2"],
+		] as const) {
 			const welcome = node.welcome.bind(node);
 			node.welcome = () => ({ ...welcome(), home: DEFAULT_HOME, capabilities: ["terminal", "files", "agent"] });
-			const terms = [makeTerminal(termId, { cwd: repo.path, pid: 1, createdAt: 1, argv: ["/bin/zsh", "-l"], checkoutId: repo.id, worktreePath: repo.path })];
+			const terms = [
+				makeTerminal(termId, {
+					cwd: repo.path,
+					pid: 1,
+					createdAt: 1,
+					argv: ["/bin/zsh", "-l"],
+					checkoutId: repo.id,
+					worktreePath: repo.path,
+				}),
+			];
 			const fsHandler = node.onMessage;
 			node.onMessage = (msg: ClientMessage, fake: FakeNode) => {
 				if ("id" in msg && msg.type === "term.list") return reply(fake, msg.id, { terminals: terms });
@@ -321,15 +400,22 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		}
 
 		let client: NodesClient | undefined;
-		const factory = (opts: ConstructorParameters<typeof NodesClient>[0]) => (client = new NodesClient({ ...opts, store: keyStore, socket }));
+		const factory = (opts: ConstructorParameters<typeof NodesClient>[0]) =>
+			(client = new NodesClient({ ...opts, store: keyStore, socket }));
 		const view = renderWithApi(
 			<NodesClientFactory.Provider value={factory}>
-				<Routes><Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} /></Routes>
+				<Routes>
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+				</Routes>
 			</NodesClientFactory.Provider>,
-			deckFetch, "/workspace/node-1",
+			deckFetch,
+			"/workspace/node-1",
 		);
 
-		await waitFor(() => { expect(client?.files("node-1")).toBeDefined(); expect(client?.files("node-2")).toBeDefined(); });
+		await waitFor(() => {
+			expect(client?.files("node-1")).toBeDefined();
+			expect(client?.files("node-2")).toBeDefined();
+		});
 		await act(() => settle(40));
 		await waitFor(() => expect(document.querySelector("[data-quick-open-bar]")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-quick-open-bar]")!);

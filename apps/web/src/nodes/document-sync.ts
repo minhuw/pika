@@ -8,8 +8,8 @@ import { NodeRequestError } from "./channel";
 import type { Stat } from "./contract";
 import { afterOtherEdit, afterOwnEdit, type Mark, spliceRaw, toLf } from "./document-text";
 import { type FileTab, isDirty, type SaveResult, splitLeadingBom, synthesizeDiskText, type TabBody } from "./editor";
-import type { KeptText, KeptTexts } from "./kept-text";
 import { dirName, type NodeFiles, READ_LIMIT_LABEL } from "./files";
+import type { KeptText, KeptTexts } from "./kept-text";
 
 /** Saves this long after the last edit. */
 export const SAVE_PAUSE_MS = 1_000;
@@ -109,7 +109,11 @@ const sameTimes = (a: Times | undefined, b: Times): boolean =>
  * `branch`. `sent` went to the node and was not answered: where the file has it, it is saved; where the file is
  * untouched since `base`, it never arrived; and otherwise it may have been there and been taken out by others.
  */
-function judge(mine: Content & { base: Content & { stat: Times | undefined }; branch: Branch; sent: Content | undefined }, disk: OnDisk, branch: Branch): "same" | "branch" | "sent" | "landed" | "merge" {
+function judge(
+	mine: Content & { base: Content & { stat: Times | undefined }; branch: Branch; sent: Content | undefined },
+	disk: OnDisk,
+	branch: Branch,
+): "same" | "branch" | "sent" | "landed" | "merge" {
 	const now = rawOf(disk);
 	if (now === rawOf(mine)) return "same";
 	if (branch === undefined || branch !== mine.branch) return "branch";
@@ -256,7 +260,16 @@ export class DocumentSync {
 	}
 
 	/** The change of a tab that belongs to an edit of the owner, or to undo and redo; `step` is the choice that these move over. */
-	edited(tab: FileTab, text: string, { undo, step, own = false, hasLeadingBom = tab.body.kind === "text" && tab.body.hasLeadingBom }: { undo?: UndoStep; step?: number; own?: boolean; hasLeadingBom?: boolean } = {}): Partial<FileTab> {
+	edited(
+		tab: FileTab,
+		text: string,
+		{
+			undo,
+			step,
+			own = false,
+			hasLeadingBom = tab.body.kind === "text" && tab.body.hasLeadingBom,
+		}: { undo?: UndoStep; step?: number; own?: boolean; hasLeadingBom?: boolean } = {},
+	): Partial<FileTab> {
 		if (!tab.document || tab.body.kind !== "text") return {};
 		const { body, disk, document } = tab;
 		const job = this.#job(tab.key);
@@ -275,7 +288,11 @@ export class DocumentSync {
 		const known = choice && exact(choice) ? sides(choice).to : undefined;
 		const next: TextBody = { ...body, text: known?.text ?? text, hasLeadingBom: known?.hasLeadingBom ?? hasLeadingBom };
 		const marks = known?.marks ?? afterOwnEdit(document.marks, letterHunks(toLf(body.text), plain));
-		const edited: DocumentTab = { ...document, marks, ...(own ? { step: document.step + 1, between: toLf(body.text), chosen: plain } : {}) };
+		const edited: DocumentTab = {
+			...document,
+			marks,
+			...(own ? { step: document.step + 1, between: toLf(body.text), chosen: plain } : {}),
+		};
 		if (disk?.kind === "changed" && disk.text !== undefined && plain === toLf(disk.text)) {
 			// The buffer is as the file: nothing is left to ask, and nothing to save.
 			this.#answered(job, disk.why);
@@ -283,8 +300,21 @@ export class DocumentSync {
 			job.deletedOnOtherBranch = false;
 			clearTimeout(job.deletedBranchTimer);
 			job.deletedBranchTimer = undefined;
-			const same: TextBody = { ...body, text: disk.text, saved: disk.text, stat: disk.stat, hasLeadingBom: disk.hasLeadingBom ?? false, savedHasLeadingBom: disk.hasLeadingBom ?? false };
-			return { body: same, document: disk.why === "branch" ? { ...edited, branch: disk.branch } : edited, disk: undefined, compare: false, ...this.#nothingLeft(tab.key, same) };
+			const same: TextBody = {
+				...body,
+				text: disk.text,
+				saved: disk.text,
+				stat: disk.stat,
+				hasLeadingBom: disk.hasLeadingBom ?? false,
+				savedHasLeadingBom: disk.hasLeadingBom ?? false,
+			};
+			return {
+				body: same,
+				document: disk.why === "branch" ? { ...edited, branch: disk.branch } : edited,
+				disk: undefined,
+				compare: false,
+				...this.#nothingLeft(tab.key, same),
+			};
 		}
 		return { body: next, document: edited, ...this.#nothingLeft(tab.key, next) };
 	}
@@ -306,7 +336,12 @@ export class DocumentSync {
 	 * Makes a change that the owner chose. `other` is the text on the other side of the owner's part: what others wrote is
 	 * in both, so that undo and redo never touch it.
 	 */
-	#choose({ key }: OpenTab, change: Partial<FileTab> & { body: TextBody; document: DocumentTab }, other: string, otherMarks?: readonly Mark[]): void {
+	#choose(
+		{ key }: OpenTab,
+		change: Partial<FileTab> & { body: TextBody; document: DocumentTab },
+		other: string,
+		otherMarks?: readonly Mark[],
+	): void {
 		const tab = this.#open(key);
 		if (!tab) return;
 		const { body, document } = change;
@@ -342,7 +377,10 @@ export class DocumentSync {
 		const text = sides[side];
 		// The marks of another branch say nothing here; and a deletion of the owner's words is not a change of others.
 		const start = document.generation === tab.document.generation || side === "mine" ? document.marks : [];
-		const withMine = document.generation !== tab.document.generation && side === "theirs" ? [] : afterOtherEdit(mine, start, hunks(mine, sides.mine), Date.now());
+		const withMine =
+			document.generation !== tab.document.generation && side === "theirs"
+				? []
+				: afterOtherEdit(mine, start, hunks(mine, sides.mine), Date.now());
 		const marks = side === "mine" ? withMine : withMine.length === 0 ? withMine : afterOwnEdit(withMine, letterHunks(sides.mine, text));
 		const change = {
 			body: {
@@ -511,7 +549,8 @@ export class DocumentSync {
 		clearTimeout(job.deletedBranchTimer);
 		job.deletedBranchTimer = undefined;
 		// Sent words that are still in the file would be doubled by a merge from before them.
-		const sent = why !== undefined && unanswered && holds(toLf(read.text), toLf(savedOf(body).text), toLf(unanswered.text)) ? unanswered : undefined;
+		const sent =
+			why !== undefined && unanswered && holds(toLf(read.text), toLf(savedOf(body).text), toLf(unanswered.text)) ? unanswered : undefined;
 		const base = toLf(sent?.text ?? body.saved);
 		if (why === "branch") {
 			const { branch } = disk as { branch?: string | null };
@@ -539,7 +578,10 @@ export class DocumentSync {
 		}
 		if (conflictsIn(merge(base, toLf(tab.body.text), toLf(disk.text))) === 0) return this.#decide(tab, disk, base, "mine", true, document);
 		// Words that are in the file already are no edit any more. -1: nobody knows when they came there.
-		if (landed) this.#host.replace(tab.key, { body: { ...tab.body, saved: landed.text, savedHasLeadingBom: landed.hasLeadingBom, stat: NEVER_ON_DISK } });
+		if (landed)
+			this.#host.replace(tab.key, {
+				body: { ...tab.body, saved: landed.text, savedHasLeadingBom: landed.hasLeadingBom, stat: NEVER_ON_DISK },
+			});
 		this.#ask({ ...tab, document }, disk);
 	}
 
@@ -555,10 +597,21 @@ export class DocumentSync {
 		const taken = tab.document.marks.filter(({ id }) => ids.includes(id));
 		if (taken.length === 0) return;
 		const changes = taken.map(({ from, to, old }) => ({ from, to, insert: old }));
-		this.#choose(tab, {
-			body: { ...tab.body, text: spliceRaw(tab.body.text, applyChanges(toLf(tab.body.text), changes)) },
-			document: { ...tab.document, marks: afterOwnEdit(tab.document.marks.filter((mark) => !taken.includes(mark)), changes) },
-		}, toLf(tab.body.text), tab.document.marks);
+		this.#choose(
+			tab,
+			{
+				body: { ...tab.body, text: spliceRaw(tab.body.text, applyChanges(toLf(tab.body.text), changes)) },
+				document: {
+					...tab.document,
+					marks: afterOwnEdit(
+						tab.document.marks.filter((mark) => !taken.includes(mark)),
+						changes,
+					),
+				},
+			},
+			toLf(tab.body.text),
+			tab.document.marks,
+		);
 		this.#schedule(key, SAVE_SOON_MS);
 	}
 
@@ -617,7 +670,8 @@ export class DocumentSync {
 		const { kept } = job;
 		const outstanding = job.marked ?? job.unanswered;
 		let written = !isDirty(tab) && (body.kind !== "text" || !outstanding || outstanding.raw === rawOf(body));
-		if (!written && body.kind === "text" && tab.document && !tab.disk && !tab.document.unreadable && !job.doubt) written = await this.#writeLast(tab.path, body, job);
+		if (!written && body.kind === "text" && tab.document && !tab.disk && !tab.document.unreadable && !job.doubt)
+			written = await this.#writeLast(tab.path, body, job);
 		if (!kept || !texts) return;
 		if (written) texts.update(kept.id, null);
 		texts.leave(kept.id);
@@ -636,7 +690,13 @@ export class DocumentSync {
 		const data = rawOf(body);
 		if (data === rawOf(base)) return true;
 		const { hash, mtimeMs, ctimeMs, size } = base.stat;
-		const record = kept?.record && { ...kept.record, base: base.text, baseHasLeadingBom: base.hasLeadingBom, hash, baseStat: { mtimeMs, ctimeMs } };
+		const record = kept?.record && {
+			...kept.record,
+			base: base.text,
+			baseHasLeadingBom: base.hasLeadingBom,
+			hash,
+			baseStat: { mtimeMs, ctimeMs },
+		};
 		if (kept && record && texts) {
 			// What cannot be marked any more is not sent: the record offers it later.
 			if (!texts.update(kept.id, { ...record, sent: { text: body.text, hasLeadingBom: body.hasLeadingBom } })) return false;
@@ -726,10 +786,12 @@ export class DocumentSync {
 		job.wanted = false;
 		if (!keeping || !files || !before) return;
 		if (!job.left) {
-			const left = await keeping.texts.claim(keeping.node, before.path, before.realPath ?? before.path, this.#teller(key)).catch((error) => {
-				console.warn(`pika: unsaved text of ${before.path} could not be read`, error);
-				return undefined;
-			});
+			const left = await keeping.texts
+				.claim(keeping.node, before.path, before.realPath ?? before.path, this.#teller(key))
+				.catch((error) => {
+					console.warn(`pika: unsaved text of ${before.path} could not be read`, error);
+					return undefined;
+				});
 			if (!left) return;
 			// The tab was closed meanwhile.
 			if (this.#jobs.get(key) !== job) return keeping.texts.leave(left.id);
@@ -777,10 +839,15 @@ export class DocumentSync {
 		const hasLeadingBom = left.hasLeadingBom === from.hasLeadingBom ? disk.hasLeadingBom : left.hasLeadingBom;
 		if (text === toLf(disk.text) && hasLeadingBom === disk.hasLeadingBom) return this.changed(tab);
 		job.brought = { before: toLf(body.text), after: text };
-		this.#choose(tab, {
-			body: { ...body, text: spliceRaw(disk.text, text), hasLeadingBom },
-			document: { ...tab.document, marks: afterOwnEdit(tab.document.marks, letterHunks(toLf(body.text), text)), restored: left.at },
-		}, toLf(body.text), tab.document.marks);
+		this.#choose(
+			tab,
+			{
+				body: { ...body, text: spliceRaw(disk.text, text), hasLeadingBom },
+				document: { ...tab.document, marks: afterOwnEdit(tab.document.marks, letterHunks(toLf(body.text), text)), restored: left.at },
+			},
+			toLf(body.text),
+			tab.document.marks,
+		);
 		this.#saveRest(key);
 	}
 
@@ -793,10 +860,15 @@ export class DocumentSync {
 		job.brought = undefined;
 		const now = toLf(tab.body.text);
 		const text = pick(merge(after, now, before), "mine");
-		this.#choose(tab, {
-			body: { ...tab.body, text: spliceRaw(tab.body.text, text) },
-			document: { ...tab.document, marks: afterOwnEdit(tab.document.marks, letterHunks(now, text)), restored: undefined },
-		}, now, tab.document.marks);
+		this.#choose(
+			tab,
+			{
+				body: { ...tab.body, text: spliceRaw(tab.body.text, text) },
+				document: { ...tab.document, marks: afterOwnEdit(tab.document.marks, letterHunks(now, text)), restored: undefined },
+			},
+			now,
+			tab.document.marks,
+		);
 		this.#saveRest(key);
 	}
 
@@ -812,7 +884,11 @@ export class DocumentSync {
 		clearTimeout(job.deletedBranchTimer);
 		job.deletedBranchTimer = undefined;
 		const { body } = tab;
-		this.#host.replace(key, { body: { ...body, text: body.saved, hasLeadingBom: body.savedHasLeadingBom }, disk: undefined, compare: false });
+		this.#host.replace(key, {
+			body: { ...body, text: body.saved, hasLeadingBom: body.savedHasLeadingBom },
+			disk: undefined,
+			compare: false,
+		});
 	}
 
 	#job(key: string): Job {
@@ -1001,7 +1077,8 @@ export class DocumentSync {
 				this.#host.replace(key, { disk: { kind: "deleted" }, compare: false, watched: false });
 				if (!job.externalWatch) this.#awaitReturn(key, path, job, files);
 				if (!job.deletedOnOtherBranch) await this.#noteDeletedBranch(key, job, epoch, files, path);
-			} else if (error instanceof NodeRequestError && error.code === "too_large") this.#unreadable(key, `is now over ${READ_LIMIT_LABEL}, the most a node sends in one read`);
+			} else if (error instanceof NodeRequestError && error.code === "too_large")
+				this.#unreadable(key, `is now over ${READ_LIMIT_LABEL}, the most a node sends in one read`);
 			else {
 				this.#failed(key, job, true);
 				this.#host.replace(key, { saveError: `The file could not be read: ${messageOf(error)}` });
@@ -1131,7 +1208,13 @@ export class DocumentSync {
 
 	#unreadable(key: string, reason: string, realPath?: string): void {
 		const tab = this.#open(key);
-		if (tab) this.#host.replace(key, { disk: undefined, compare: false, document: { ...tab.document, unreadable: reason }, ...(realPath !== undefined ? { realPath } : {}) });
+		if (tab)
+			this.#host.replace(key, {
+				disk: undefined,
+				compare: false,
+				document: { ...tab.document, unreadable: reason },
+				...(realPath !== undefined ? { realPath } : {}),
+			});
 	}
 
 	/** Takes what others wrote into the buffer. `text` is the merged text; the disk is what the next save starts from. */
@@ -1240,7 +1323,8 @@ export class DocumentSync {
 		job.branchAt = Date.now();
 		const branch = await this.#branchOf(files, tab.path, job.branchRoot);
 		const now = this.#open(key);
-		if (now && now.document.branch === undefined && branch !== undefined) this.#host.replace(key, { document: { ...now.document, branch } });
+		if (now && now.document.branch === undefined && branch !== undefined)
+			this.#host.replace(key, { document: { ...now.document, branch } });
 	}
 
 	/** For a tab where nothing is unsaved, or was not a moment ago. A file that differs there is left to the check. */

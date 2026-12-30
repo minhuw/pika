@@ -1,7 +1,7 @@
 import { useMemo } from "react";
-import { cn } from "../../../components/ui";
+import { cn, Pressable } from "../../../components/ui";
 import { sanitize } from "../../contract";
-import { fmtDurationMs, TURN_WALL_PHASES, type AgentToolStatsTelemetry, type AgentTurnTelemetry } from "./types";
+import { type AgentToolStatsTelemetry, type AgentTurnTelemetry, fmtDurationMs, TURN_WALL_PHASES } from "./types";
 
 export interface ToolStatsPopoverProps {
 	toolStats?: AgentToolStatsTelemetry;
@@ -97,7 +97,10 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 							<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta">
 								{wallSplit.visiblePhases.map((phase) => (
 									<span key={phase.key} className="inline-flex items-center gap-1.5">
-										<span className="inline-block size-[6px] shrink-0 rounded-full" style={{ background: phase.color, opacity: phase.opacity }} />
+										<span
+											className="inline-block size-[6px] shrink-0 rounded-full"
+											style={{ background: phase.color, opacity: phase.opacity }}
+										/>
 										<span className="text-muted">{phase.label}</span>
 										<span className="font-mono font-medium text-ink tnum">{phase.ms > 0 && phase.pct === 0 ? "<1%" : `${phase.pct}%`}</span>
 									</span>
@@ -138,7 +141,9 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 												</div>
 											)}
 											<span className="w-9 shrink-0 text-right font-mono text-meta text-muted tnum">{entry.calls}</span>
-											<span className="w-12 shrink-0 text-right font-mono text-meta font-medium text-ink tnum">{fmtDurationMs(entry.totalMs)}</span>
+											<span className="w-12 shrink-0 text-right font-mono text-meta font-medium text-ink tnum">
+												{fmtDurationMs(entry.totalMs)}
+											</span>
 											<span className="w-12 shrink-0 text-right font-mono text-meta text-subtle tnum">
 												{fmtDurationMs(entry.calls > 0 ? entry.totalMs / entry.calls : 0)}
 											</span>
@@ -157,13 +162,12 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 									const rawSummary = sanitize(spot.summary);
 									const displaySummary = cleanHotspotSummary(spot.name, spot.summary);
 									return (
-										<button
+										<Pressable
 											key={spot.callId}
-											type="button"
 											onClick={() => onSelectHotspot?.(spot.callId)}
 											data-tool-hotspot={spot.callId}
 											title={rawSummary || undefined}
-											className="group -mx-1.5 flex w-[calc(100%+12px)] items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
+											className="group -mx-1.5 flex w-[calc(100%+12px)] items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors hover:bg-hover"
 										>
 											<span
 												className={cn(
@@ -177,15 +181,10 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 											<span className="min-w-0 flex-1 truncate font-mono text-meta text-muted transition-colors group-hover:text-ink">
 												{displaySummary}
 											</span>
-											<span
-												className={cn(
-													"shrink-0 font-mono text-meta font-medium tnum",
-													spot.isError ? "text-red" : "text-ink",
-												)}
-											>
+											<span className={cn("shrink-0 font-mono text-meta font-medium tnum", spot.isError ? "text-red" : "text-ink")}>
 												{fmtDurationMs(spot.durationMs)}
 											</span>
-										</button>
+										</Pressable>
 									);
 								})}
 							</div>

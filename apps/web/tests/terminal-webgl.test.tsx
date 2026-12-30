@@ -8,18 +8,27 @@ import { resetWebgl2AvailableCacheForTest, TerminalView, webgl2Available } from 
 import { createCanvas2dStub } from "./setup";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
-const fakeChannel = () => ({
-	request: vi.fn((type: string, p: { terminalId: string }) =>
-		Promise.resolve(type === "term.attach" ? { terminal: makeTerminal(p.terminalId), snapshot: { data: "", cols: 80, rows: 24, outputSequence: 0 } } : {}),
-	),
-	notify: vi.fn(() => Promise.resolve()),
-	onEvent: () => () => {},
-}) as unknown as NodeChannel;
+const fakeChannel = () =>
+	({
+		request: vi.fn((type: string, p: { terminalId: string }) =>
+			Promise.resolve(
+				type === "term.attach"
+					? { terminal: makeTerminal(p.terminalId), snapshot: { data: "", cols: 80, rows: 24, outputSequence: 0 } }
+					: {},
+			),
+		),
+		notify: vi.fn(() => Promise.resolve()),
+		onEvent: () => () => {},
+	}) as unknown as NodeChannel;
 
 function mockWebgl2() {
-	const loseContext = vi.fn(), getExtension = vi.fn(() => ({ loseContext }));
+	const loseContext = vi.fn(),
+		getExtension = vi.fn(() => ({ loseContext }));
 	let probedCanvas: HTMLCanvasElement | undefined;
-	const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement, kind: string) {
+	const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
+		this: HTMLCanvasElement,
+		kind: string,
+	) {
 		if (kind === "2d") return createCanvas2dStub();
 		if (kind !== "webgl2") return null;
 		probedCanvas = this;
@@ -29,7 +38,10 @@ function mockWebgl2() {
 }
 
 beforeEach(() => resetWebgl2AvailableCacheForTest());
-afterEach(() => { resetWebgl2AvailableCacheForTest(); vi.restoreAllMocks(); });
+afterEach(() => {
+	resetWebgl2AvailableCacheForTest();
+	vi.restoreAllMocks();
+});
 
 describe("webgl2Available", () => {
 	it("immediately releases the probe context via WEBGL_lose_context and resets the canvas", () => {
@@ -49,7 +61,12 @@ describe("webgl2Available", () => {
 
 	it.each([
 		["returns null", () => null],
-		["throws", () => { throw new Error("WebGL disabled"); }],
+		[
+			"throws",
+			() => {
+				throw new Error("WebGL disabled");
+			},
+		],
 	])("returns and caches false safely when getContext('webgl2') %s", (_label, impl) => {
 		const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(impl);
 		expect([webgl2Available(), webgl2Available()]).toEqual([false, false]);
@@ -57,9 +74,14 @@ describe("webgl2Available", () => {
 	});
 
 	it("handles missing or throwing getExtension without failing the probe", () => {
-		const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+		const getContext = vi
+			.spyOn(HTMLCanvasElement.prototype, "getContext")
 			.mockReturnValueOnce({} as unknown as WebGL2RenderingContext)
-			.mockReturnValueOnce({ getExtension: () => { throw new Error("extension blocked"); } } as unknown as WebGL2RenderingContext);
+			.mockReturnValueOnce({
+				getExtension: () => {
+					throw new Error("extension blocked");
+				},
+			} as unknown as WebGL2RenderingContext);
 		expect([webgl2Available(), getContext.mock.calls.length]).toEqual([true, 1]);
 		resetWebgl2AvailableCacheForTest();
 		expect([webgl2Available(), getContext.mock.calls.length]).toEqual([true, 2]);
@@ -71,9 +93,20 @@ describe("TerminalView WebGL2 probing", () => {
 		const { getContext, getExtension, loseContext } = mockWebgl2();
 		const open = vi.spyOn(Terminal.prototype, "open");
 		const dispose = vi.spyOn(Terminal.prototype, "dispose");
-		const renderersA: Renderer[] = [], renderersB: Renderer[] = [];
+		const renderersA: Renderer[] = [],
+			renderersB: Renderer[] = [];
 		const mount = (id: string, out: Renderer[]) =>
-			render(<TerminalView channel={fakeChannel()} terminal={makeTerminal(id)} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} onRenderer={(r) => out.push(r)} />);
+			render(
+				<TerminalView
+					channel={fakeChannel()}
+					terminal={makeTerminal(id)}
+					theme="dark"
+					home={DEFAULT_HOME}
+					onKill={() => {}}
+					onOpenFile={() => {}}
+					onRenderer={(r) => out.push(r)}
+				/>,
+			);
 		const views = [mount("t1", renderersA), mount("t2", renderersB)];
 		await waitFor(() => {
 			expect(open).toHaveBeenCalledTimes(2);
@@ -91,7 +124,17 @@ describe("TerminalView WebGL2 probing", () => {
 	it("selects canvas renderer and reports no-webgl without re-probing when WebGL2 is unavailable", async () => {
 		const open = vi.spyOn(Terminal.prototype, "open");
 		const renderers: Renderer[] = [];
-		const view = render(<TerminalView channel={fakeChannel()} terminal={makeTerminal("t1")} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} onRenderer={(r) => renderers.push(r)} />);
+		const view = render(
+			<TerminalView
+				channel={fakeChannel()}
+				terminal={makeTerminal("t1")}
+				theme="dark"
+				home={DEFAULT_HOME}
+				onKill={() => {}}
+				onOpenFile={() => {}}
+				onRenderer={(r) => renderers.push(r)}
+			/>,
+		);
 		await waitFor(() => expect(renderers).toContain("no-webgl"));
 		expect((open.mock.contexts[0] as Terminal).options.renderer).toBe("canvas");
 		view.unmount();
@@ -102,10 +145,14 @@ describe("TerminalView WebGL2 probing", () => {
 		const open = vi.spyOn(Terminal.prototype, "open");
 		const channel = fakeChannel();
 		const info = makeTerminal("t1");
-		const view = render(<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
+		const view = render(
+			<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
+		);
 		await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
 		const term = open.mock.contexts[0] as Terminal;
-		view.rerender(<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
+		view.rerender(
+			<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
+		);
 		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.light.ground);
 		expect(warn).not.toHaveBeenCalled();
 		view.unmount();

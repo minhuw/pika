@@ -172,15 +172,7 @@ function ToastControllerBridge({ children }: { children: ReactNode }) {
  * Single root toast provider mounted once in `App.tsx` (and in isolated unit tests that render toast emitters
  * outside `AppProviders`). Each instance owns its own Base UI provider state so tests stay isolated.
  */
-function AppToastProvider({
-	children,
-	timeout = 5_000,
-	limit = 3,
-}: {
-	children: ReactNode;
-	timeout?: number;
-	limit?: number;
-}) {
+function AppToastProvider({ children, timeout = 5_000, limit = 3 }: { children: ReactNode; timeout?: number; limit?: number }) {
 	return (
 		<ToastProvider timeout={timeout} limit={limit}>
 			<ToastControllerBridge>{children}</ToastControllerBridge>
@@ -192,11 +184,11 @@ export {
 	AppToastProvider,
 	createToastManager,
 	Toast,
-	toast,
 	ToastAction,
 	ToastProvider,
 	ToastTitle,
 	ToastViewport,
+	toast,
 	useToast,
 	useToastManager,
 };

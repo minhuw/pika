@@ -1,9 +1,16 @@
 import { asRecord } from "../../session/timeline";
-import { sanitize, type AgentAttachEntry } from "../contract";
+import { type AgentAttachEntry, sanitize } from "../contract";
 
 export type WorkspaceSwarmCardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
 
-const STATUS_PRIORITY: Readonly<Record<WorkspaceSwarmCardStatus, number>> = { blocked: 0, doing: 1, todo: 2, failed: 3, done: 4, dropped: 5 };
+const STATUS_PRIORITY: Readonly<Record<WorkspaceSwarmCardStatus, number>> = {
+	blocked: 0,
+	doing: 1,
+	todo: 2,
+	failed: 3,
+	done: 4,
+	dropped: 5,
+};
 
 export interface WorkspaceSwarmCard {
 	id: string;
@@ -90,7 +97,9 @@ export function parseSwarmBoard(raw: unknown): WorkspaceSwarmBoard {
 		});
 	}
 
-	cards.sort((a, b) => STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status] || (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id));
+	cards.sort(
+		(a, b) => STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status] || (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id),
+	);
 	const sessionId = typeof source.sessionId === "string" && source.sessionId.trim() ? sanitize(source.sessionId).trim() : undefined;
 	const updatedAt = parseTimestamp(source.updatedAt);
 	return { ...(sessionId ? { sessionId } : {}), ...(updatedAt !== undefined ? { updatedAt } : {}), cards };

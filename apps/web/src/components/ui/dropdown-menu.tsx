@@ -35,11 +35,21 @@ function DropdownMenuContent({
 	collisionPadding = 4,
 	className,
 	...props
-}: MenuPrimitive.Popup.Props & Pick<MenuPrimitive.Positioner.Props, "anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding">) {
+}: MenuPrimitive.Popup.Props &
+	Pick<MenuPrimitive.Positioner.Props, "anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding">) {
 	const container = usePortalContainer();
 	return (
 		<MenuPrimitive.Portal container={container}>
-			<MenuPrimitive.Positioner className="isolate z-50 outline-none" positionMethod="fixed" anchor={anchor} align={align} alignOffset={alignOffset} side={side} sideOffset={sideOffset} collisionPadding={collisionPadding}>
+			<MenuPrimitive.Positioner
+				className="isolate z-50 outline-none"
+				positionMethod="fixed"
+				anchor={anchor}
+				align={align}
+				alignOffset={alignOffset}
+				side={side}
+				sideOffset={sideOffset}
+				collisionPadding={collisionPadding}
+			>
 				<MenuPrimitive.Popup data-slot="dropdown-menu-content" className={cn(POPUP, className)} {...props} />
 			</MenuPrimitive.Positioner>
 		</MenuPrimitive.Portal>
@@ -55,7 +65,10 @@ function DropdownMenuLabel({ className, ...props }: MenuPrimitive.GroupLabel.Pro
 	return (
 		<MenuPrimitive.GroupLabel
 			data-slot="dropdown-menu-label"
-			className={cn("truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-meta font-semibold whitespace-nowrap text-subtle first:pt-1 max-sm:pl-8", className)}
+			className={cn(
+				"truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-meta font-semibold whitespace-nowrap text-subtle first:pt-1 max-sm:pl-8",
+				className,
+			)}
 			{...props}
 		/>
 	);
@@ -64,7 +77,11 @@ function DropdownMenuLabel({ className, ...props }: MenuPrimitive.GroupLabel.Pro
 const ITEM =
 	"group/menu-item flex h-7 max-sm:h-11 w-full cursor-default items-center gap-2 rounded-sm pr-2.5 pl-2 text-left whitespace-nowrap text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:text-ink/40 data-disabled:data-highlighted:bg-hover data-[variant=destructive]:text-red data-[variant=destructive]:data-highlighted:bg-red-soft";
 
-function DropdownMenuItem({ className, variant = "default", ...props }: MenuPrimitive.Item.Props & { variant?: "default" | "destructive" }) {
+function DropdownMenuItem({
+	className,
+	variant = "default",
+	...props
+}: MenuPrimitive.Item.Props & { variant?: "default" | "destructive" }) {
 	return <MenuPrimitive.Item data-slot="dropdown-menu-item" data-variant={variant} className={cn(ITEM, className)} {...props} />;
 }
 
@@ -110,7 +127,9 @@ function DropdownMenuShortcut({ className, children, ...props }: ComponentProps<
 }
 
 function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
-	return <MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-menu-line", className)} {...props} />;
+	return (
+		<MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-menu-line", className)} {...props} />
+	);
 }
 
 function DropdownMenuSub(props: MenuPrimitive.SubmenuRoot.Props) {
@@ -119,7 +138,11 @@ function DropdownMenuSub(props: MenuPrimitive.SubmenuRoot.Props) {
 
 function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive.SubmenuTrigger.Props) {
 	return (
-		<MenuPrimitive.SubmenuTrigger data-slot="dropdown-menu-sub-trigger" className={cn(ITEM, "data-popup-open:bg-menu-hi", className)} {...props}>
+		<MenuPrimitive.SubmenuTrigger
+			data-slot="dropdown-menu-sub-trigger"
+			className={cn(ITEM, "data-popup-open:bg-menu-hi", className)}
+			{...props}
+		>
 			{children}
 			<ChevronRight
 				{...uiIcon(14)}
@@ -130,8 +153,23 @@ function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive
 }
 
 /** A submenu beside its item, its first row level with it; it flips to the left at the window's edge. */
-function DropdownMenuSubContent({ align = "start", alignOffset = -5, side = "inline-end", sideOffset = 2, ...props }: ComponentProps<typeof DropdownMenuContent>) {
-	return <DropdownMenuContent data-slot="dropdown-menu-sub-content" align={align} alignOffset={alignOffset} side={side} sideOffset={sideOffset} {...props} />;
+function DropdownMenuSubContent({
+	align = "start",
+	alignOffset = -5,
+	side = "inline-end",
+	sideOffset = 2,
+	...props
+}: ComponentProps<typeof DropdownMenuContent>) {
+	return (
+		<DropdownMenuContent
+			data-slot="dropdown-menu-sub-content"
+			align={align}
+			alignOffset={alignOffset}
+			side={side}
+			sideOffset={sideOffset}
+			{...props}
+		/>
+	);
 }
 
 export {

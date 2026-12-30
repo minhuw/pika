@@ -1,4 +1,4 @@
-import { Terminal, type ITerminalOptions } from "@gkoreli/ghostty-vt-js";
+import { type ITerminalOptions, Terminal } from "@gkoreli/ghostty-vt-js";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureGhostty } from "../src/nodes/ghostty";
 import { DEFERRED_QUERY_OPTIONS, withDeferredQueries } from "../src/nodes/queries";
@@ -6,30 +6,51 @@ import { TERMINAL_OPTIONS } from "../src/nodes/TerminalView";
 
 const ST = "\x1b\\";
 const ANSWERED: [string, string][] = [
-	["DA1 (CSI c)", "\x1b[c"], ["DA1 (CSI 0 c)", "\x1b[0c"], ["DA2 (CSI > c)", "\x1b[>c"],
-	["DA2 (CSI > 0 c)", "\x1b[>0c"], ["DA3 (CSI = c)", "\x1b[=c"],
-	["DSR status (CSI 5 n)", "\x1b[5n"], ["CPR (CSI 6 n)", "\x1b[6n"], ["DEC CPR (CSI ? 6 n)", "\x1b[?6n"],
+	["DA1 (CSI c)", "\x1b[c"],
+	["DA1 (CSI 0 c)", "\x1b[0c"],
+	["DA2 (CSI > c)", "\x1b[>c"],
+	["DA2 (CSI > 0 c)", "\x1b[>0c"],
+	["DA3 (CSI = c)", "\x1b[=c"],
+	["DSR status (CSI 5 n)", "\x1b[5n"],
+	["CPR (CSI 6 n)", "\x1b[6n"],
+	["DEC CPR (CSI ? 6 n)", "\x1b[?6n"],
 	["color scheme (CSI ? 996 n)", "\x1b[?996n"],
-	["DECRQM ANSI insert (CSI 4 $ p)", "\x1b[4$p"], ["DECRQM ANSI newline (CSI 20 $ p)", "\x1b[20$p"],
-	["DECRQM DEC cursor keys (CSI ? 1 $ p)", "\x1b[?1$p"], ["DECRQM DEC cursor (CSI ? 25 $ p)", "\x1b[?25$p"],
-	["DECRQM DEC bracketed paste (CSI ? 2004 $ p)", "\x1b[?2004$p"], ["DECRQM DEC alt screen (CSI ? 1049 $ p)", "\x1b[?1049$p"],
+	["DECRQM ANSI insert (CSI 4 $ p)", "\x1b[4$p"],
+	["DECRQM ANSI newline (CSI 20 $ p)", "\x1b[20$p"],
+	["DECRQM DEC cursor keys (CSI ? 1 $ p)", "\x1b[?1$p"],
+	["DECRQM DEC cursor (CSI ? 25 $ p)", "\x1b[?25$p"],
+	["DECRQM DEC bracketed paste (CSI ? 2004 $ p)", "\x1b[?2004$p"],
+	["DECRQM DEC alt screen (CSI ? 1049 $ p)", "\x1b[?1049$p"],
 	["DECRQM DEC unknown mode (CSI ? 9999 $ p)", "\x1b[?9999$p"],
-	["keyboard flags (CSI ? u)", "\x1b[?u"], ["XTVERSION (CSI > q)", "\x1b[>q"], ["XTVERSION (CSI > 0 q)", "\x1b[>0q"],
-	["window pixels (CSI 14 t)", "\x1b[14t"], ["cell pixels (CSI 16 t)", "\x1b[16t"], ["window chars (CSI 18 t)", "\x1b[18t"],
-	["DECRQSS SGR (DCS $ q m ST)", `\x1bP$qm${ST}`], ["DECRQSS margins (DCS $ q r ST)", `\x1bP$qr${ST}`],
+	["keyboard flags (CSI ? u)", "\x1b[?u"],
+	["XTVERSION (CSI > q)", "\x1b[>q"],
+	["XTVERSION (CSI > 0 q)", "\x1b[>0q"],
+	["window pixels (CSI 14 t)", "\x1b[14t"],
+	["cell pixels (CSI 16 t)", "\x1b[16t"],
+	["window chars (CSI 18 t)", "\x1b[18t"],
+	["DECRQSS SGR (DCS $ q m ST)", `\x1bP$qm${ST}`],
+	["DECRQSS margins (DCS $ q r ST)", `\x1bP$qr${ST}`],
 	["DECRQSS cursor style (DCS $ q SP q ST)", `\x1bP$q q${ST}`],
-	["palette (OSC 4 ; 1 ; ? ST)", `\x1b]4;1;?${ST}`], ["palette, BEL (OSC 4 ; 255 ; ? BEL)", "\x1b]4;255;?\x07"],
-	["foreground (OSC 10 ; ? ST)", `\x1b]10;?${ST}`], ["background (OSC 11 ; ? ST)", `\x1b]11;?${ST}`],
-	["background, BEL (OSC 11 ; ? BEL)", "\x1b]11;?\x07"], ["cursor colour (OSC 12 ; ? ST)", `\x1b]12;?${ST}`],
+	["palette (OSC 4 ; 1 ; ? ST)", `\x1b]4;1;?${ST}`],
+	["palette, BEL (OSC 4 ; 255 ; ? BEL)", "\x1b]4;255;?\x07"],
+	["foreground (OSC 10 ; ? ST)", `\x1b]10;?${ST}`],
+	["background (OSC 11 ; ? ST)", `\x1b]11;?${ST}`],
+	["background, BEL (OSC 11 ; ? BEL)", "\x1b]11;?\x07"],
+	["cursor colour (OSC 12 ; ? ST)", `\x1b]12;?${ST}`],
 	["chained foreground and background (OSC 10 ; ? ; ? ST)", `\x1b]10;?;?${ST}`],
 ];
 const EXTRA_QUERIES: [string, string][] = [
-	['DECRQSS conformance (DCS $ q " p ST)', `\x1bP$q"p${ST}`], ['DECRQSS protection (DCS $ q " q ST)', `\x1bP$q"q${ST}`],
+	['DECRQSS conformance (DCS $ q " p ST)', `\x1bP$q"p${ST}`],
+	['DECRQSS protection (DCS $ q " q ST)', `\x1bP$q"q${ST}`],
 	["DECRQSS unknown (DCS $ q x ST)", `\x1bP$qx${ST}`],
-	["window state (CSI 11 t)", "\x1b[11t"], ["window position (CSI 13 t)", "\x1b[13t"],
-	["screen pixels (CSI 15 t)", "\x1b[15t"], ["screen chars (CSI 19 t)", "\x1b[19t"],
-	["icon label (CSI 20 t)", "\x1b[20t"], ["window title (CSI 21 t)", "\x1b[21t"],
-	["XTGETTCAP (DCS + q 544e ST)", `\x1bP+q544e${ST}`], ["DEC DSR printer (CSI ? 15 n)", "\x1b[?15n"],
+	["window state (CSI 11 t)", "\x1b[11t"],
+	["window position (CSI 13 t)", "\x1b[13t"],
+	["screen pixels (CSI 15 t)", "\x1b[15t"],
+	["screen chars (CSI 19 t)", "\x1b[19t"],
+	["icon label (CSI 20 t)", "\x1b[20t"],
+	["window title (CSI 21 t)", "\x1b[21t"],
+	["XTGETTCAP (DCS + q 544e ST)", `\x1bP+q544e${ST}`],
+	["DEC DSR printer (CSI ? 15 n)", "\x1b[?15n"],
 ];
 const ALL = [...ANSWERED, ...EXTRA_QUERIES];
 const join = (list: [string, string][], sep = "") => list.map(([, q]) => q).join(sep);

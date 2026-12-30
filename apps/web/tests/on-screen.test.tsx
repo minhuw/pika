@@ -11,7 +11,11 @@ import { jsonResponse, makeAgent } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
-const see = (selector: string) => waitFor(() => { if (!q(selector)) throw new Error(`${selector} missing`); return q(selector)!; }, firstRender);
+const see = (selector: string) =>
+	waitFor(() => {
+		if (!q(selector)) throw new Error(`${selector} missing`);
+		return q(selector)!;
+	}, firstRender);
 
 const shown: FakeNotification[] = [];
 class FakeNotification {
@@ -19,24 +23,30 @@ class FakeNotification {
 	closed = false;
 	body?: string;
 	onclick?: () => void;
-	constructor(readonly title: string, options?: NotificationOptions) {
+	constructor(
+		readonly title: string,
+		options?: NotificationOptions,
+	) {
 		this.body = options?.body;
 		shown.push(this);
 	}
-	close() { this.closed = true; }
+	close() {
+		this.closed = true;
+	}
 }
 const says = () => shown.map(({ title, body }) => `${title}: ${body}`);
 
 let focused = true;
 let visibility: DocumentVisibilityState = "visible";
 /** The browser window: whether it is in front, and whether its tab is the one shown. */
-const setWindow = (next: { focused?: boolean; visibility?: DocumentVisibilityState }) => act(async () => {
-	focused = next.focused ?? focused;
-	visibility = next.visibility ?? visibility;
-	window.dispatchEvent(new Event(focused ? "focus" : "blur"));
-	document.dispatchEvent(new Event("visibilitychange"));
-	await settle(20);
-});
+const setWindow = (next: { focused?: boolean; visibility?: DocumentVisibilityState }) =>
+	act(async () => {
+		focused = next.focused ?? focused;
+		visibility = next.visibility ?? visibility;
+		window.dispatchEvent(new Event(focused ? "focus" : "blur"));
+		document.dispatchEvent(new Event("visibilitychange"));
+		await settle(20);
+	});
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
@@ -60,26 +70,49 @@ afterEach(() => {
 });
 
 const bot = {
-	id: "b1", slug: "b1", name: "Bot", description: "", hostNodeId: "n1", hostGeneration: 1, soulMd: "", memoryMd: "", hasUndo: false,
-	permissionMode: "read-only", defaultModel: null, enabled: true, openNeedsCount: 0, createdAt: 1, updatedAt: 1,
+	id: "b1",
+	slug: "b1",
+	name: "Bot",
+	description: "",
+	hostNodeId: "n1",
+	hostGeneration: 1,
+	soulMd: "",
+	memoryMd: "",
+	hasUndo: false,
+	permissionMode: "read-only",
+	defaultModel: null,
+	enabled: true,
+	openNeedsCount: 0,
+	createdAt: 1,
+	updatedAt: 1,
 } as unknown as BotRecord;
 const running = (id: string, over: Partial<AgentInfo> = {}) => makeAgent(id, { runState: "running", completedTurn: 0, ...over });
 const DOCUMENT = { id: "doc_1", type: "text", title: "Notes", createdAt: 1_000, updatedAt: 2_000, openThreads: 0 };
 
 /** What can happen to a chat, and what its alert says. */
 const EVENTS: Record<string, [Partial<AgentInfo>, string]> = {
-	waiting: [{ runState: "waiting_approval", pendingRequests: [{ id: "ask", method: "confirm", title: "Run it?", message: "", createdAt: 5 }] }, "Run it?"],
+	waiting: [
+		{ runState: "waiting_approval", pendingRequests: [{ id: "ask", method: "confirm", title: "Run it?", message: "", createdAt: 5 }] },
+		"Run it?",
+	],
 	finished: [{ runState: "idle", completedTurn: 1 }, "Finished on mac"],
 	failed: [{ runState: "idle", completedTurn: 1, failedTurn: { turn: 1 } }, "Failed on mac"],
-	interrupted: [{ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash" } }, "Interrupted by a restart on mac: Running bash"],
+	interrupted: [
+		{ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash" } },
+		"Interrupted by a restart on mac: Running bash",
+	],
 };
 
 const openPage = async (initialPath = "/workspace/n1/agent:here", agents = [running("here"), running("other")]) => {
 	const read: string[] = [];
 	const page = await mountWorkspacePage({
-		agents, capabilities: ["agent", "files", "terminal"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
+		agents,
+		capabilities: ["agent", "files", "terminal"],
+		initialPath,
+		moreRoutes: ["/workspace/documents/:documentId?"],
 		fetchOverride: (url, init) => {
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", uid: "alice", features: ["nodes", "documents", "agent_reads"] });
+			if (url.includes("/api/health"))
+				return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", uid: "alice", features: ["nodes", "documents", "agent_reads"] });
 			if (url.includes("/agent-reads")) {
 				read.push(...(JSON.parse(String(init!.body)) as { reads: { agent: string }[] }).reads.map(({ agent }) => agent));
 				return jsonResponse({ items: [], more: false });
@@ -91,18 +124,30 @@ const openPage = async (initialPath = "/workspace/n1/agent:here", agents = [runn
 		},
 	} as Parameters<typeof mountWorkspacePage>[0]);
 	await act(() => settle(60));
-	const push = (agent: AgentInfo) => act(async () => { await page.fake.send({ type: "agent.status", agent }); await settle(SETTLE_MS + 50); });
-	const close = async () => { page.view.unmount(); page.client.dispose(); await act(() => settle(10)); };
+	const push = (agent: AgentInfo) =>
+		act(async () => {
+			await page.fake.send({ type: "agent.status", agent });
+			await settle(SETTLE_MS + 50);
+		});
+	const close = async () => {
+		page.view.unmount();
+		page.client.dispose();
+		await act(() => settle(10));
+	};
 	return { ...page, read, push, close };
 };
 type Page = Awaited<ReturnType<typeof openPage>>;
 
-const settings = (open: boolean) => act(async () => {
-	if (open) window.dispatchEvent(new CustomEvent("pika:open-settings", { detail: { section: "general" } }));
-	else fireEvent.click(q("[data-settings-close]")!);
-	await settle(40);
-});
-const rail = async (domain: string) => { fireEvent.click(await see(`[data-rail-domain='${domain}']`)); await act(() => settle(60)); };
+const settings = (open: boolean) =>
+	act(async () => {
+		if (open) window.dispatchEvent(new CustomEvent("pika:open-settings", { detail: { section: "general" } }));
+		else fireEvent.click(q("[data-settings-close]")!);
+		await settle(40);
+	});
+const rail = async (domain: string) => {
+	fireEvent.click(await see(`[data-rail-domain='${domain}']`));
+	await act(() => settle(60));
+};
 const dock = async (open: boolean) => {
 	await see("[data-toggle-companion]");
 	if (Boolean(q("[data-companion-agent]")) !== open) fireEvent.click(q("[data-toggle-companion]")!);
@@ -114,32 +159,41 @@ const dock = async (open: boolean) => {
 const AWAY: Record<string, [leave: () => Promise<unknown>, back: () => Promise<unknown>]> = {
 	"behind Settings": [() => settings(true), () => settings(false)],
 	"behind Bots": [() => rail("bots"), () => rail("agents")],
-	"behind Documents": [async () => { await rail("documents"); await see("[data-workspace-subview='documents']"); }, () => rail("agents")],
+	"behind Documents": [
+		async () => {
+			await rail("documents");
+			await see("[data-workspace-subview='documents']");
+		},
+		() => rail("agents"),
+	],
 	"in a hidden tab": [() => setWindow({ focused: false, visibility: "hidden" }), () => setWindow({ focused: true, visibility: "visible" })],
 	"in a window behind others": [() => setWindow({ focused: false }), () => setWindow({ focused: true })],
 };
 
 describe("a chat that is open but not on screen", () => {
-	it.each(Object.keys(AWAY).flatMap((place) => Object.keys(EVENTS).map((event) => [place, event] as const)))("%s, alerts once when it is %s", async (place, event) => {
-		const [leave, back] = AWAY[place]!;
-		const [change, body] = EVENTS[event]!;
-		const page = await openPage();
-		await see("[data-agent-thread='here']");
-		await leave();
-		await page.push(running("here", change));
-		expect(says()).toEqual([`here: ${body}`]);
-		expect(shown[0]!.closed).toBe(false);
-		expect(page.read).toEqual([]);
+	it.each(Object.keys(AWAY).flatMap((place) => Object.keys(EVENTS).map((event) => [place, event] as const)))(
+		"%s, alerts once when it is %s",
+		async (place, event) => {
+			const [leave, back] = AWAY[place]!;
+			const [change, body] = EVENTS[event]!;
+			const page = await openPage();
+			await see("[data-agent-thread='here']");
+			await leave();
+			await page.push(running("here", change));
+			expect(says()).toEqual([`here: ${body}`]);
+			expect(shown[0]!.closed).toBe(false);
+			expect(page.read).toEqual([]);
 
-		await back();
-		await see("[data-agent-thread='here']");
-		await waitFor(() => expect(shown[0]!.closed).toBe(true));
-		if (change.completedTurn) await waitFor(() => expect(page.read).toEqual(["here"]));
-		await leave();
-		await page.push(running("here", { ...change, updatedAt: 99 }));
-		expect(says()).toHaveLength(1);
-		await page.close();
-	});
+			await back();
+			await see("[data-agent-thread='here']");
+			await waitFor(() => expect(shown[0]!.closed).toBe(true));
+			if (change.completedTurn) await waitFor(() => expect(page.read).toEqual(["here"]));
+			await leave();
+			await page.push(running("here", { ...change, updatedAt: 99 }));
+			expect(says()).toHaveLength(1);
+			await page.close();
+		},
+	);
 });
 
 describe("a chat on screen", () => {
@@ -165,7 +219,11 @@ describe("a chat on screen", () => {
 		vi.spyOn(stream, "scrollHeight", "get").mockReturnValue(5_000);
 		vi.spyOn(stream, "clientHeight", "get").mockReturnValue(500);
 		stream.scrollTop = 100;
-		await act(async () => { fireEvent.wheel(stream, { deltaY: -100 }); fireEvent.scroll(stream); await settle(20); });
+		await act(async () => {
+			fireEvent.wheel(stream, { deltaY: -100 });
+			fireEvent.scroll(stream);
+			await settle(20);
+		});
 		await page.push(running("here", EVENTS.finished![0]));
 		expect([says(), page.read]).toEqual([[], []]);
 		await settings(true);
@@ -200,7 +258,11 @@ describe("a chat on screen", () => {
 			localStorage.clear();
 			shown.length = 0;
 			const page = await openPage(path);
-			if (!path.includes("documents")) await act(async () => { fireEvent.keyDown(window, { key: "F2", code: "F2", ctrlKey: true, shiftKey: true }); await settle(40); });
+			if (!path.includes("documents"))
+				await act(async () => {
+					fireEvent.keyDown(window, { key: "F2", code: "F2", ctrlKey: true, shiftKey: true });
+					await settle(40);
+				});
 			await dock(true);
 			await page.push(running("here", EVENTS.waiting![0]));
 			expect(says()).toEqual([]);
@@ -251,7 +313,10 @@ describe("on the way from one place to another", () => {
 		await page.push(running("here", EVENTS.finished![0]));
 		await page.push(running("other", EVENTS.finished![0]));
 		expect(says()).toEqual(["here: Finished on mac", "other: Finished on mac"]);
-		await act(async () => { shown[1]!.onclick!(); await settle(5); });
+		await act(async () => {
+			shown[1]!.onclick!();
+			await settle(5);
+		});
 		await act(() => settle(SETTLE_MS + 50));
 		await see("[data-agent-thread='other']");
 		expect(page.read).toEqual(["other"]);

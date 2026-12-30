@@ -36,11 +36,7 @@ export function PaneHeader({
 	return (
 		<Tag
 			data-slot="pane-header"
-			className={cn(
-				"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4",
-				SURFACE_CLASSES[surface],
-				className,
-			)}
+			className={cn("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4", SURFACE_CLASSES[surface], className)}
 			{...props}
 		>
 			<div className="flex min-w-0 flex-1 items-center gap-2">

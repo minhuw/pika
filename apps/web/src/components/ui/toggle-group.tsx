@@ -60,18 +60,9 @@ function ToggleGroup<Value extends string>({
 	);
 }
 
-function ToggleGroupItem({
-	className,
-	size,
-	fullWidth,
-	...props
-}: TogglePrimitive.Props & VariantProps<typeof toggleGroupItemVariants>) {
+function ToggleGroupItem({ className, size, fullWidth, ...props }: TogglePrimitive.Props & VariantProps<typeof toggleGroupItemVariants>) {
 	return (
-		<TogglePrimitive
-			data-slot="toggle-group-item"
-			className={cn(toggleGroupItemVariants({ size, fullWidth }), className)}
-			{...props}
-		/>
+		<TogglePrimitive data-slot="toggle-group-item" className={cn(toggleGroupItemVariants({ size, fullWidth }), className)} {...props} />
 	);
 }
 

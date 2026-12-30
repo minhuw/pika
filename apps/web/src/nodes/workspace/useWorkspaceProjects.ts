@@ -11,19 +11,9 @@ import { ApiError, type PikaApi, type WorkspaceProjectRow } from "../../lib/api"
 import type { LogicalProject, ProjectRepoLink } from "../../lib/types";
 import type { NodesSnapshot } from "../client";
 import { sanitize } from "../contract";
-import {
-	keyItemOf,
-	ProjectKeys,
-	WorkspaceProjects,
-	type WorkspaceProjectsSnapshot,
-} from "../workspace-projects";
-import {
-	formatRepoKeyLabel,
-	isCanonicalRepoKey,
-	resolveCheckoutRepoKey,
-	sortLogicalProjects,
-} from "./projectContext";
+import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../workspace-projects";
 import type { KnownRepoOption } from "./ProjectManagerDialog";
+import { formatRepoKeyLabel, isCanonicalRepoKey, resolveCheckoutRepoKey, sortLogicalProjects } from "./projectContext";
 
 export interface UseWorkspaceProjectsResult {
 	keys: ProjectKeys;
@@ -35,10 +25,7 @@ export interface UseWorkspaceProjectsResult {
 	logicalProjectsError: string | undefined;
 	refreshLogicalProjects: () => Promise<LogicalProject[]>;
 	createLogicalProject: (body: { name?: string; collapsed?: boolean; repos?: string[]; key?: string }) => Promise<LogicalProject>;
-	updateLogicalProject: (
-		id: string,
-		body: { name?: string | null; collapsed?: boolean; published?: boolean },
-	) => Promise<LogicalProject>;
+	updateLogicalProject: (id: string, body: { name?: string | null; collapsed?: boolean; published?: boolean }) => Promise<LogicalProject>;
 	deleteLogicalProject: (id: string) => Promise<{ deleted: boolean }>;
 	linkRepo: (projectId: string, repoKey: string, options?: { isLegacyDefault?: boolean }) => Promise<ProjectRepoLink[]>;
 	unlinkRepo: (projectId: string, repoKey: string) => Promise<{ projectId: string; repoKey: string; unlinked: boolean }>;
@@ -87,10 +74,7 @@ function primaryKeyOf(projectId: string, repos: readonly ProjectRepoLink[]): str
 }
 
 /** Collects deduplicated canonical `repo:` / `local:` keys from connected nodes' checkouts (never legacy Deck keys). */
-export function collectKnownReposFromSnapshot(
-	snapshot: NodesSnapshot | undefined,
-	keys: ProjectKeys,
-): KnownRepoOption[] {
+export function collectKnownReposFromSnapshot(snapshot: NodesSnapshot | undefined, keys: ProjectKeys): KnownRepoOption[] {
 	if (!snapshot) return [];
 	const seen = new Set<string>();
 	const rawOptions: Array<{ repoKey: string; baseLabel: string; isLocal: boolean }> = [];
@@ -106,17 +90,12 @@ export function collectKnownReposFromSnapshot(
 		for (const checkout of view.checkouts ?? []) {
 			const serverKey = keys.keyOf(keyItemOf(nodeId, checkout));
 			const remoteOrServerKey = resolveCheckoutRepoKey(checkout, serverKey);
-			const canonical =
-				remoteOrServerKey ??
-				agentKeyByCheckoutId.get(checkout.id) ??
-				resolveCheckoutRepoKey(checkout, null, nodeId);
+			const canonical = remoteOrServerKey ?? agentKeyByCheckoutId.get(checkout.id) ?? resolveCheckoutRepoKey(checkout, null, nodeId);
 			if (!canonical || seen.has(canonical)) continue;
 			seen.add(canonical);
 			const isLocal = canonical.startsWith("local:");
 			const checkoutLabel = sanitize(checkout.name || checkout.project || "").trim();
-			const baseLabel = isLocal && checkoutLabel
-				? `${checkoutLabel} · ${view.info.name}`
-				: formatRepoKeyLabel(canonical);
+			const baseLabel = isLocal && checkoutLabel ? `${checkoutLabel} · ${view.info.name}` : formatRepoKeyLabel(canonical);
 			rawOptions.push({ repoKey: canonical, baseLabel, isLocal });
 		}
 	}
@@ -136,10 +115,7 @@ export function collectKnownReposFromSnapshot(
 	return options.sort((a, b) => (a.label ?? a.repoKey).localeCompare(b.label ?? b.repoKey, "en", { sensitivity: "base" }));
 }
 
-export function useWorkspaceProjects(
-	api: PikaApi,
-	snapshot: NodesSnapshot = EMPTY_SNAPSHOT,
-): UseWorkspaceProjectsResult {
+export function useWorkspaceProjects(api: PikaApi, snapshot: NodesSnapshot = EMPTY_SNAPSHOT): UseWorkspaceProjectsResult {
 	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.workspaceProjectKeys(items)).keys), [api]);
 	const presentation = useMemo(
 		() =>
@@ -158,9 +134,7 @@ export function useWorkspaceProjects(
 	const projects = useSyncExternalStore(presentation.subscribe, presentation.getSnapshot);
 
 	useEffect(() => {
-		keys.want(
-			snapshot.nodes.flatMap((view) => (view.checkouts ?? []).map((checkout) => keyItemOf(view.info.id, checkout))),
-		);
+		keys.want(snapshot.nodes.flatMap((view) => (view.checkouts ?? []).map((checkout) => keyItemOf(view.info.id, checkout))));
 	}, [keys, snapshot]);
 
 	const [logicalProjects, setLogicalProjects] = useState<LogicalProject[]>([]);
@@ -233,10 +207,7 @@ export function useWorkspaceProjects(
 	);
 
 	const updateLogicalProject = useCallback(
-		async (
-			id: string,
-			body: { name?: string | null; collapsed?: boolean; published?: boolean },
-		): Promise<LogicalProject> => {
+		async (id: string, body: { name?: string | null; collapsed?: boolean; published?: boolean }): Promise<LogicalProject> => {
 			const updated = await api.patchProject(id, body);
 			if (mountedRef.current) {
 				setLogicalProjects((current) => upsertProject(current, updated));
@@ -262,16 +233,10 @@ export function useWorkspaceProjects(
 	);
 
 	const linkRepo = useCallback(
-		async (
-			projectId: string,
-			repoKey: string,
-			options?: { isLegacyDefault?: boolean },
-		): Promise<ProjectRepoLink[]> => {
+		async (projectId: string, repoKey: string, options?: { isLegacyDefault?: boolean }): Promise<ProjectRepoLink[]> => {
 			const trimmed = repoKey.trim();
 			if (!isCanonicalRepoKey(trimmed)) {
-				throw new Error(
-					"Repository key must be a canonical repo:https://... or local:<nodeId>:<16-hex> key.",
-				);
+				throw new Error("Repository key must be a canonical repo:https://... or local:<nodeId>:<16-hex> key.");
 			}
 			const res = await api.linkProjectRepo(projectId, {
 				repoKey: trimmed,
@@ -299,10 +264,7 @@ export function useWorkspaceProjects(
 	);
 
 	const unlinkRepo = useCallback(
-		async (
-			projectId: string,
-			repoKey: string,
-		): Promise<{ projectId: string; repoKey: string; unlinked: boolean }> => {
+		async (projectId: string, repoKey: string): Promise<{ projectId: string; repoKey: string; unlinked: boolean }> => {
 			const trimmed = repoKey.trim();
 			const res = await api.unlinkProjectRepo(projectId, trimmed);
 			if (mountedRef.current) {

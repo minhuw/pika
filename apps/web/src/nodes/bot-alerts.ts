@@ -39,8 +39,7 @@ export function attentionWorkspaceUrl(item: Pick<AttentionItem, "docId" | "convI
 }
 
 /** Deterministic deduplication key for a unified `AttentionItem` notification across browser tabs. */
-export const attentionAlertKey = (item: Pick<AttentionItem, "itemId" | "attentionSeq">): string =>
-	`${item.itemId}@${item.attentionSeq}`;
+export const attentionAlertKey = (item: Pick<AttentionItem, "itemId" | "attentionSeq">): string => `${item.itemId}@${item.attentionSeq}`;
 
 const ATTENTION_DEFAULT_TITLES: Record<AttentionItemKind, string> = {
 	host_approval: "Approval needed",
@@ -89,11 +88,9 @@ export class AttentionAlerts {
 			writeLocal(ATTENTION_STORE_KEY, JSON.stringify([...stored, key].slice(-MAX_TOLD)));
 
 			const title = attentionAlertTitle(item);
-			const parts = [
-				sanitize(item.toolName).trim(),
-				sanitize(item.targetSummary).trim(),
-				sanitize(item.body).trim(),
-			].filter((part, index, list) => Boolean(part) && part !== title && list.indexOf(part) === index);
+			const parts = [sanitize(item.toolName).trim(), sanitize(item.targetSummary).trim(), sanitize(item.body).trim()].filter(
+				(part, index, list) => Boolean(part) && part !== title && list.indexOf(part) === index,
+			);
 			const body = parts.join(". ").trim();
 			alerts.push({
 				key,

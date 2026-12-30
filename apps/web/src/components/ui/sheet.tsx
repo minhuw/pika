@@ -6,7 +6,7 @@
  * shortcuts stand still while a sheet is open.
  */
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps, ReactNode, RefObject } from "react";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
 
@@ -44,6 +44,10 @@ export interface SheetContentProps extends DialogPrimitive.Popup.Props {
 	backdropClassName?: string;
 	forceBackdrop?: boolean;
 	onBackdropClick?: () => void;
+	/** Keep the portal mounted while closed (for externally controlled drawers). */
+	keepMounted?: boolean;
+	/** Parent element for the portal; defaults to the app portal container. */
+	container?: HTMLElement | ShadowRoot | RefObject<HTMLElement | ShadowRoot | null> | null;
 	children?: ReactNode;
 }
 
@@ -53,13 +57,16 @@ function SheetContent({
 	backdropClassName,
 	forceBackdrop = false,
 	onBackdropClick,
+	keepMounted = false,
+	container: portalContainer,
 	className,
 	children,
 	...props
 }: SheetContentProps) {
-	const container = usePortalContainer();
+	const defaultContainer = usePortalContainer();
+	const container = portalContainer ?? defaultContainer;
 	return (
-		<DialogPrimitive.Portal container={container}>
+		<DialogPrimitive.Portal container={container} keepMounted={keepMounted}>
 			{showBackdrop ? (
 				<DialogPrimitive.Backdrop
 					data-slot="sheet-backdrop"

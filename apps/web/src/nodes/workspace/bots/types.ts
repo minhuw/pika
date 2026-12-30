@@ -1,3 +1,4 @@
+import type { StatusTone } from "../../../components/ui/status";
 import type {
 	BotConversationSummary,
 	CloudBotAutomation,
@@ -16,7 +17,6 @@ import {
 	type LogicalProject,
 	RESERVED_BOT_SLUGS,
 } from "../../../lib/types";
-import type { StatusTone } from "../../../components/ui/status";
 import type { NodeView } from "../../client";
 import {
 	type BotNeedFailure,

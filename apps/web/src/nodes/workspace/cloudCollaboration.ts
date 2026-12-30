@@ -12,15 +12,21 @@
  *   current `botEpoch`, never fabricating a pause phase from legacy `enabled === false`.
  */
 import { apiErrorCode } from "../../lib/api";
-import type { BotPauseDrainStatus, CloudAgentCapabilityState, NodeCloudControlStatusView, NodeSummary, OfflineBotNode } from "../../lib/types";
+import type {
+	BotPauseDrainStatus,
+	CloudAgentCapabilityState,
+	NodeCloudControlStatusView,
+	NodeSummary,
+	OfflineBotNode,
+} from "../../lib/types";
 import type { NodeView } from "../client/types";
 import {
-	CLOUD_AGENT_CAPABILITY,
 	type AgentControllerInfo,
 	type AgentExecFloor,
 	type AgentInfo,
 	type AgentRunState,
 	type BotPermissionMode,
+	CLOUD_AGENT_CAPABILITY,
 	type NodeCloudControlMode,
 } from "../contract";
 
@@ -162,7 +168,9 @@ function unpackCapabilitySource(source: CloudCapabilitySource): CloudCapabilityB
 	return {};
 }
 
-function stateFromFields(fields: Pick<NodeSummary, "cloudAgentCapability" | "cloudAgentV1" | "capabilities"> | undefined): CloudAgentCapabilityState | undefined {
+function stateFromFields(
+	fields: Pick<NodeSummary, "cloudAgentCapability" | "cloudAgentV1" | "capabilities"> | undefined,
+): CloudAgentCapabilityState | undefined {
 	if (!fields) return undefined;
 	if (isCapabilityState(fields.cloudAgentCapability)) return fields.cloudAgentCapability;
 	if (fields.cloudAgentV1 === true || fields.capabilities?.includes(CLOUD_AGENT_CAPABILITY)) return "supported";
@@ -235,10 +243,7 @@ export interface DeriveBotPauseOptions {
  * Derives UI pause status strictly from authoritative `BotPauseDrainStatus` for the current
  * `botEpoch`. Never fabricates `pause_committed` when `pauseStatus` is absent or stale.
  */
-export function deriveBotPauseView(
-	pauseStatus: BotPauseDrainStatus | null | undefined,
-	options: DeriveBotPauseOptions = {},
-): BotPauseView {
+export function deriveBotPauseView(pauseStatus: BotPauseDrainStatus | null | undefined, options: DeriveBotPauseOptions = {}): BotPauseView {
 	if (!pauseStatus || !pauseStatus.paused || pauseStatus.status === "running") {
 		return { phase: "none" };
 	}
@@ -251,9 +256,7 @@ export function deriveBotPauseView(
 			offlineNodes: pauseStatus.offlineNodes,
 		};
 	}
-	const pendingConnectedNodeNames = pauseStatus.pendingConnectedNodes.map(
-		(nodeId) => options.nodeNameOf?.(nodeId)?.trim() || nodeId,
-	);
+	const pendingConnectedNodeNames = pauseStatus.pendingConnectedNodes.map((nodeId) => options.nodeNameOf?.(nodeId)?.trim() || nodeId);
 	return {
 		phase: "pause_committed",
 		pendingCloudCount: pauseStatus.pendingCloudAborts.length,
@@ -322,8 +325,7 @@ export function ownerHintAction(ctx: CollaborationActionContext): CollaborationA
 }
 
 /** Default warning shown before confirming an assign restricted to propose-only / scratch. */
-export const PROPOSE_ONLY_ASSIGN_WARNING =
-	"Propose-only mode: writes stay in isolated worktrees and scratch on this node.";
+export const PROPOSE_ONLY_ASSIGN_WARNING = "Propose-only mode: writes stay in isolated worktrees and scratch on this node.";
 
 export interface AssignBotWarningOptions {
 	nodeCloudControlMode?: NodeCloudControlMode;
@@ -380,7 +382,10 @@ export function mapCollaborationError(code: string, message?: string): Collabora
 		case "node_upgrade_required":
 			return { message: "This node needs pika-node 0.11.0 with cloud_agent_v1 before assigning Cloud Bots.", retryable: false };
 		case "cloud_control_disabled":
-			return { message: "Cloud Bot control is turned off on this node. Enable Propose only or Full in Settings › Nodes.", retryable: false };
+			return {
+				message: "Cloud Bot control is turned off on this node. Enable Propose only or Full in Settings › Nodes.",
+				retryable: false,
+			};
 		case "stale_controller":
 			return { message: "Controller changed while assigning — refresh and try again.", retryable: true };
 		case "controller_active_takeover_required":
@@ -388,7 +393,10 @@ export function mapCollaborationError(code: string, message?: string): Collabora
 		case "node_unavailable":
 			return { message: "This node is currently offline. Reconnect the node and try again.", retryable: true };
 		case "model_unavailable":
-			return { message: "No configured model is available for this Bot on this node. Check model settings and try again.", retryable: false };
+			return {
+				message: "No configured model is available for this Bot on this node. Check model settings and try again.",
+				retryable: false,
+			};
 		case "unsupported":
 			return {
 				message: message

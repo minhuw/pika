@@ -3,7 +3,7 @@
  * Feature files drive a picker through a ref (`ref.current?.click()`) or `hidden` styling,
  * so this component is a thin semantic wrapper that always renders `type="file"`.
  */
-import { forwardRef, type ComponentPropsWithoutRef, type Ref } from "react";
+import { type ComponentPropsWithoutRef, forwardRef, type Ref } from "react";
 import { cn } from "./utils";
 
 export interface FileInputProps extends Omit<ComponentPropsWithoutRef<"input">, "type"> {

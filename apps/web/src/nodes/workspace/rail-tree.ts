@@ -48,7 +48,8 @@ export function installRailTree(root: HTMLElement): () => void {
 	const restoreFocus = () => {
 		if (!ownsFocus || focusedId === undefined) return;
 		const active = document.activeElement;
-		const lost = active === document.body || (active instanceof HTMLElement && root.contains(active) && active.matches(ROW) && !isVisibleRow(active));
+		const lost =
+			active === document.body || (active instanceof HTMLElement && root.contains(active) && active.matches(ROW) && !isVisibleRow(active));
 		if (!lost) return;
 		const rows = visibleRows();
 		const target =

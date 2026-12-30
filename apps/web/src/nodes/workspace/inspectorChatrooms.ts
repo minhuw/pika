@@ -13,7 +13,11 @@ export function normalizeProjectMatchKey(raw: string | undefined): string {
 	if (!raw) return "";
 	let s = raw.trim().toLowerCase();
 	if (s.startsWith("repo:")) s = s.slice(5);
-	s = s.replace(/^https?:\/\//, "").replace(/^ssh:\/\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
+	s = s
+		.replace(/^https?:\/\//, "")
+		.replace(/^ssh:\/\//, "")
+		.replace(/\.git$/, "")
+		.replace(/\/+$/, "");
 	return s;
 }
 

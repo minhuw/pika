@@ -1,5 +1,16 @@
 import { CLOUD_NODE_ID } from "../lib/devices";
-import { CLOUD_AGENT_CAPABILITY, parseJson, parseServerToClient, timing, type AttentionUpdated, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
+import {
+	type AttentionUpdated,
+	type Body,
+	CLOUD_AGENT_CAPABILITY,
+	type ClientToServer,
+	type CloudConvStatus,
+	type NodeInfo,
+	parseJson,
+	parseServerToClient,
+	type TransportVersion,
+	timing,
+} from "./contract";
 
 export type CloudAgentCapabilityState = "supported" | "unsupported" | "unknown";
 
@@ -29,9 +40,7 @@ function extractCloudNodePresence(raw: unknown): Map<string, CloudNodePresence> 
 		if (typeof id !== "string" || !id || id === CLOUD_NODE_ID) continue;
 		const rawCap = rec.cloudAgentCapability;
 		const rawV1 = typeof rec.cloudAgentV1 === "boolean" ? rec.cloudAgentV1 : undefined;
-		const rawCaps = Array.isArray(rec.capabilities)
-			? rec.capabilities.filter((cap): cap is string => typeof cap === "string")
-			: undefined;
+		const rawCaps = Array.isArray(rec.capabilities) ? rec.capabilities.filter((cap): cap is string => typeof cap === "string") : undefined;
 		if (!isCloudAgentCapabilityState(rawCap) && rawV1 === undefined && rawCaps === undefined) {
 			continue;
 		}

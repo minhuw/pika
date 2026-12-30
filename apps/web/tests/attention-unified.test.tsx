@@ -11,6 +11,7 @@ import type {
 	AttentionUpdated,
 } from "../src/nodes/contract";
 import {
+	type AttentionClientLike,
 	computeSafeNextAttentionSeq,
 	countOpenAttention,
 	emptyAttentionState,
@@ -19,7 +20,6 @@ import {
 	mergeAttentionDelta,
 	sortAttentionItems,
 	useAttention,
-	type AttentionClientLike,
 } from "../src/nodes/useAttention";
 import { AgentRail, RAIL_KEY, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
 import { AttentionFeed } from "../src/nodes/workspace/AttentionFeed";
@@ -28,11 +28,7 @@ import { DEFAULT_REPO, jsonResponse, makeAgent, makeNodeView } from "./support/w
 
 const HOUR = 3_600_000;
 
-function makeAttentionItem(
-	itemId: string,
-	kind: AttentionItemKind = "host_approval",
-	over: Partial<AttentionItem> = {},
-): AttentionItem {
+function makeAttentionItem(itemId: string, kind: AttentionItemKind = "host_approval", over: Partial<AttentionItem> = {}): AttentionItem {
 	return {
 		id: itemId,
 		itemId,
@@ -144,7 +140,13 @@ describe("useAttention pure reducer and helpers", () => {
 			attentionSeq: 8,
 			items: [
 				makeAttentionItem("att_1", "bot_failure", { attentionSeq: 6, projRev: 3, title: "Failed 3 times", createdAt: 1_000 }),
-				makeAttentionItem("att_3", "doc_proposal", { attentionSeq: 8, projRev: 1, title: "Review RFC edits", docId: "doc_1", createdAt: 500 }),
+				makeAttentionItem("att_3", "doc_proposal", {
+					attentionSeq: 8,
+					projRev: 1,
+					title: "Review RFC edits",
+					docId: "doc_1",
+					createdAt: 500,
+				}),
 			],
 			closed: [closedEntry],
 			hasMore: false,
@@ -368,11 +370,7 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 			}),
 		);
 		await waitFor(() => expect(result.current.attentionSeq).toBe(10));
-		expect(urls).toEqual([
-			"/api/v1/attention?state=open",
-			"/api/v1/attention?sinceSeq=5",
-			"/api/v1/attention?sinceSeq=8",
-		]);
+		expect(urls).toEqual(["/api/v1/attention?state=open", "/api/v1/attention?sinceSeq=5", "/api/v1/attention?sinceSeq=8"]);
 		expect(result.current.openItems.map((i) => i.itemId)).toEqual(["att_8", "att_10"]);
 	});
 
@@ -471,9 +469,7 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 						makeAttentionItem("att_11", "bot_question", { attentionSeq: 11, createdAt: 1_100 }),
 						makeAttentionItem("att_12", "bot_question", { attentionSeq: 12, createdAt: 1_200 }),
 					],
-					closed: [
-						{ itemId: "att_old_1", kind: "bot_paused", closedState: "dismissed", attentionSeq: 20, closedAt: 2_000 },
-					],
+					closed: [{ itemId: "att_old_1", kind: "bot_paused", closedState: "dismissed", attentionSeq: 20, closedAt: 2_000 }],
 					hasMore: true,
 				});
 			}
@@ -484,9 +480,7 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 						makeAttentionItem("att_13", "bot_question", { attentionSeq: 13, createdAt: 1_300 }),
 						makeAttentionItem("att_14", "bot_question", { attentionSeq: 14, createdAt: 1_400 }),
 					],
-					closed: [
-						{ itemId: "att_old_1", kind: "bot_paused", closedState: "dismissed", attentionSeq: 20, closedAt: 2_000 },
-					],
+					closed: [{ itemId: "att_old_1", kind: "bot_paused", closedState: "dismissed", attentionSeq: 20, closedAt: 2_000 }],
 					hasMore: false,
 				});
 			}
@@ -494,9 +488,7 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 				return jsonResponse({
 					attentionSeq: 40,
 					items: [makeAttentionItem("att_40", "host_approval", { attentionSeq: 40, createdAt: 4_000 })],
-					closed: [
-						{ itemId: "att_old_2", kind: "bot_paused", closedState: "dismissed", attentionSeq: 25, closedAt: 2_500 },
-					],
+					closed: [{ itemId: "att_old_2", kind: "bot_paused", closedState: "dismissed", attentionSeq: 25, closedAt: 2_500 }],
 					hasMore: true,
 				});
 			}
@@ -504,9 +496,7 @@ describe("useAttention hook (HTTP initial load, WS welcome/attention_updated del
 				return jsonResponse({
 					attentionSeq: 40,
 					items: [makeAttentionItem("att_40", "host_approval", { attentionSeq: 40, createdAt: 4_000 })],
-					closed: [
-						{ itemId: "att_13", kind: "bot_question", closedState: "resolved", attentionSeq: 30, closedAt: 3_000 },
-					],
+					closed: [{ itemId: "att_13", kind: "bot_question", closedState: "resolved", attentionSeq: 30, closedAt: 3_000 }],
 					hasMore: false,
 				});
 			}
@@ -620,9 +610,7 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 			convId: "conv_push",
 		});
 
-		const { container } = render(
-			<AttentionFeed items={[item]} onResolve={onResolve} onOpenConversation={onOpenConversation} />,
-		);
+		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} onOpenConversation={onOpenConversation} />);
 
 		expect(container.querySelector('[data-attention-tool="apr_ui"]')?.textContent).toBe("Git push");
 		// One solid primary CTA per card: Approve is solid, Deny is quiet soft-fill.
@@ -659,9 +647,7 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 		fireEvent.change(input, { target: { value: "Yes, ship after noon" } });
 		expect(submitBtn.disabled).toBe(false);
 		fireEvent.click(submitBtn);
-		await waitFor(() =>
-			expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answer: "Yes, ship after noon" }),
-		);
+		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "answer", answer: "Yes, ship after noon" }));
 
 		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="dismiss"]')!);
 		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("q_1", { action: "dismiss" }));
@@ -681,12 +667,8 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 		});
 
 		const { container } = render(<AttentionFeed items={[item]} onResolve={onResolve} />);
-		expect(container.querySelector('[data-attention-memory-hook="mem_ui"]')?.textContent).toContain(
-			"Always check maintenance window",
-		);
-		expect(container.querySelector('[data-attention-memory-body="mem_ui"]')?.textContent).toContain(
-			"Mondays and Thursdays",
-		);
+		expect(container.querySelector('[data-attention-memory-hook="mem_ui"]')?.textContent).toContain("Always check maintenance window");
+		expect(container.querySelector('[data-attention-memory-body="mem_ui"]')?.textContent).toContain("Mondays and Thursdays");
 
 		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);
 		await waitFor(() => expect(onResolve).toHaveBeenCalledWith("mem_ui", { action: "approve" }));
@@ -711,9 +693,7 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 			createdAt: 2_000,
 		});
 
-		const { container } = render(
-			<AttentionFeed items={[proposal, mention]} onResolve={onResolve} onOpenDocument={onOpenDocument} />,
-		);
+		const { container } = render(<AttentionFeed items={[proposal, mention]} onResolve={onResolve} onOpenDocument={onOpenDocument} />);
 
 		const propCard = container.querySelector('[data-attention-card="doc_p1"]')!;
 		fireEvent.click(propCard.querySelector<HTMLButtonElement>('[data-attention-action="open-document"]')!);
@@ -746,13 +726,7 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 		});
 
 		const { container } = render(
-			<AttentionFeed
-				items={[item]}
-				onResolve={onResolve}
-				onAck={onAck}
-				onOpenBot={onOpenBot}
-				onOpenConversation={onOpenConversation}
-			/>,
+			<AttentionFeed items={[item]} onResolve={onResolve} onAck={onAck} onOpenBot={onOpenBot} onOpenConversation={onOpenConversation} />,
 		);
 
 		expect(container.textContent).toContain(title);
@@ -865,11 +839,7 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		const onResolve = vi.fn().mockResolvedValue({ ok: true });
 
 		const { container } = render(
-			<UnifiedRailHarness
-				waitingAgents={localAgents}
-				attentionItems={cloudItems}
-				onResolveAttention={onResolve}
-			/>,
+			<UnifiedRailHarness waitingAgents={localAgents} attentionItems={cloudItems} onResolveAttention={onResolve} />,
 		);
 
 		const group = container.querySelector("[data-pinned-needs-you]")!;
@@ -910,22 +880,12 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		expect(section).not.toBeNull();
 		expect(section.className).toContain("bg-yellow-soft");
 		expect(section.querySelector("[data-needs-count]")?.textContent).toBe("1");
-		expect(section.querySelector('[data-pinned-attention-row="att_recents"]')?.textContent).toContain(
-			"Release bot paused",
-		);
+		expect(section.querySelector('[data-pinned-attention-row="att_recents"]')?.textContent).toContain("Release bot paused");
 	});
 
 	it("renders ActivityRail unified attentionCount on Agents row and Fleet status", () => {
 		const { container } = render(
-			<ActivityRail
-				domain="bots"
-				onSelectDomain={vi.fn()}
-				socket="open"
-				online={1}
-				nodes={1}
-				needs={1}
-				attentionCount={2}
-			/>,
+			<ActivityRail domain="bots" onSelectDomain={vi.fn()} socket="open" online={1} nodes={1} needs={1} attentionCount={2} />,
 		);
 		expect(container.querySelector('[data-rail-dot="attention"]')).not.toBeNull();
 		expect(container.querySelector("[data-rail-attention-count]")?.textContent).toBe("2");

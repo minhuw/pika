@@ -77,23 +77,27 @@ const handshakes = (fake: FakeNode) => fake.wire.filter((item) => "body" in item
 const closes = (fake: FakeNode) => fake.wire.flatMap((item) => ("close" in item ? [`${item.from}:${item.close}`] : []));
 
 describe("a pair link pasted in the Workspace", () => {
-	it.each<Mode>(["direct", "confirm_on_approver"])("%s: the connection that has just succeeded is not cut", async (mode) => {
-		const { fake, store, client, welcome } = await connectPasted(mode);
-		if (mode === "confirm_on_approver") {
-			expect(find("[data-pair-check-code='4829']")).toBeTruthy();
-			fake.welcome = welcome;
-			await act(async () => {
-				await fake.send(welcome());
-				await settle();
-			});
-		}
-		await appears("[data-pair-connected-banner]");
-		await act(async () => void (await settle(60)));
+	it.each<Mode>(["direct", "confirm_on_approver"])(
+		"%s: the connection that has just succeeded is not cut",
+		async (mode) => {
+			const { fake, store, client, welcome } = await connectPasted(mode);
+			if (mode === "confirm_on_approver") {
+				expect(find("[data-pair-check-code='4829']")).toBeTruthy();
+				fake.welcome = welcome;
+				await act(async () => {
+					await fake.send(welcome());
+					await settle();
+				});
+			}
+			await appears("[data-pair-connected-banner]");
+			await act(async () => void (await settle(60)));
 
-		expect(client.getSnapshot().nodes[0]!.link.kind).toBe("ready");
-		expect(await store.pins()).toHaveLength(1);
-		expect({ handshakes: handshakes(fake), closes: closes(fake) }).toEqual({ handshakes: 1, closes: [] });
-	}, 45_000);
+			expect(client.getSnapshot().nodes[0]!.link.kind).toBe("ready");
+			expect(await store.pins()).toHaveLength(1);
+			expect({ handshakes: handshakes(fake), closes: closes(fake) }).toEqual({ handshakes: 1, closes: [] });
+		},
+		45_000,
+	);
 
 	it("leaving before the machine is ready still cancels", async () => {
 		const { fake, store, view, client } = await connectPasted("confirm_on_approver");

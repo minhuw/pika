@@ -29,7 +29,10 @@ function PopoverContent({
 	className,
 	...props
 }: PopoverPrimitive.Popup.Props &
-	Pick<PopoverPrimitive.Positioner.Props, "anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionBoundary" | "collisionPadding">) {
+	Pick<
+		PopoverPrimitive.Positioner.Props,
+		"anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionBoundary" | "collisionPadding"
+	>) {
 	const container = usePortalContainer();
 	return (
 		<PopoverPrimitive.Portal container={container}>

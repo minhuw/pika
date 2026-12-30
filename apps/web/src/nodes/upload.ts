@@ -1,5 +1,5 @@
 import { NodeRequestError } from "./channel";
-import { LIMITS, toBase64Url, type Requests, type Results, type Stat } from "./contract";
+import { LIMITS, type Requests, type Results, type Stat, toBase64Url } from "./contract";
 import { Sha256 } from "./sha256";
 
 type UploadRequestType = "fs.uploadStart" | "fs.uploadChunk" | "fs.uploadFinish" | "fs.uploadCancel";
@@ -62,7 +62,11 @@ export function uploadName(name: string): string {
  * file into place. Resolves with the final paths, in order. A cancel stops between chunks and deletes the item in
  * flight (`fs.uploadCancel`); items already finished stay.
  */
-export async function uploadFiles(request: UploadRequest, items: readonly UploadItem[], options: UploadOptions = {}): Promise<{ path: string; stat: Stat }[]> {
+export async function uploadFiles(
+	request: UploadRequest,
+	items: readonly UploadItem[],
+	options: UploadOptions = {},
+): Promise<{ path: string; stat: Stat }[]> {
 	const chunkBytes = Math.min(options.chunkBytes ?? LIMITS.maxUploadChunkBytes, LIMITS.maxUploadChunkBytes);
 	const total = items.reduce((sum, item) => sum + item.blob.size, 0);
 	const tooLarge = items.find((item) => item.blob.size > LIMITS.maxUploadBytes);
@@ -74,7 +78,11 @@ export async function uploadFiles(request: UploadRequest, items: readonly Upload
 		if (signal?.aborted) throw new UploadCancelled();
 		const report = () => options.onProgress?.({ index, count: items.length, name: item.name, sent, total });
 		report();
-		const { upload } = await request("fs.uploadStart", { name: item.name, size: item.blob.size, ...(options.dir ? { dir: options.dir } : {}) });
+		const { upload } = await request("fs.uploadStart", {
+			name: item.name,
+			size: item.blob.size,
+			...(options.dir ? { dir: options.dir } : {}),
+		});
 		const hash = new Sha256();
 		try {
 			for (let offset = 0; offset < item.blob.size; ) {

@@ -5,7 +5,7 @@ import { AgentReads } from "../src/nodes/agentReads";
 import { type PaneAlert, PaneAlerts, paneCounts } from "../src/nodes/alerts";
 import type { NodesSnapshot } from "../src/nodes/client";
 import type { AgentInfo } from "../src/nodes/contract";
-import { agentRawSection, attentionText, inboxBadge, InboxTracker, layoutInbox, nextNeeding } from "../src/nodes/workspace/inbox";
+import { agentRawSection, attentionText, InboxTracker, inboxBadge, layoutInbox, nextNeeding } from "../src/nodes/workspace/inbox";
 import { agentMark, sectionMark } from "../src/nodes/workspace/status";
 import { usePaneAlerts } from "../src/pages/workspace/useNodeWorkspaceHooks";
 import { nodeCrypto, settle } from "./support/fakeNode";
@@ -20,13 +20,20 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 const cut = (id: string, at = 100, restart?: { id: string; agents: number }, over: Partial<AgentInfo> = {}) =>
-	makeAgent(id, { name: id, runState: "interrupted", interruptedByRestart: { at, doing: "Running bash", ...(restart ? { restart } : {}) }, ...over });
-const many = (count: number, id = "r1", at = 100) => Array.from({ length: count }, (_, i) => cut(`a${i + 1}`, at + i, { id, agents: count }));
+	makeAgent(id, {
+		name: id,
+		runState: "interrupted",
+		interruptedByRestart: { at, doing: "Running bash", ...(restart ? { restart } : {}) },
+		...over,
+	});
+const many = (count: number, id = "r1", at = 100) =>
+	Array.from({ length: count }, (_, i) => cut(`a${i + 1}`, at + i, { id, agents: count }));
 const view = (agents: AgentInfo[]) => makeNodeView("n1", agents, { name: "studio" });
 const HIDDEN = { shown: new Set<string>() };
 const says = (alerts: readonly PaneAlert[]) => alerts.map((alert) => [alert.title, alert.body]);
 /** The agents become known one after the other, as pushes and pages bring them. */
-const oneByOne = (alerts: PaneAlerts, agents: AgentInfo[]) => agents.flatMap((_, i) => alerts.update([view(agents.slice(0, i + 1))], HIDDEN));
+const oneByOne = (alerts: PaneAlerts, agents: AgentInfo[]) =>
+	agents.flatMap((_, i) => alerts.update([view(agents.slice(0, i + 1))], HIDDEN));
 
 describe("the alert of a restart", () => {
 	it("is one for each of up to three agents", () => {
@@ -37,7 +44,9 @@ describe("the alert of a restart", () => {
 	it("is a single one from four on, also when they arrive one after the other, and not again after a reload", () => {
 		for (const count of [4, 7]) {
 			localStorage.clear();
-			expect(says(oneByOne(new PaneAlerts(), many(count)))).toEqual([["studio", `${count} agents were interrupted by a restart on studio`]]);
+			expect(says(oneByOne(new PaneAlerts(), many(count)))).toEqual([
+				["studio", `${count} agents were interrupted by a restart on studio`],
+			]);
 			expect(oneByOne(new PaneAlerts(), many(count))).toEqual([]);
 		}
 	});
@@ -66,7 +75,10 @@ describe("the alert of a restart", () => {
 			static permission = "granted";
 			tag?: string;
 			onclick?: () => void;
-			constructor(readonly title: string, options?: NotificationOptions) {
+			constructor(
+				readonly title: string,
+				options?: NotificationOptions,
+			) {
 				this.tag = options?.tag;
 				shown.push(this);
 			}
@@ -118,7 +130,9 @@ describe("Dismiss", () => {
 	const mount = async (capabilities: string[], initialPath = "/workspace/n1/agent:a1") => {
 		const agent = cut("a1", Date.now() - 1_000);
 		return mountWorkspacePage({
-			agents: [agent], capabilities, initialPath,
+			agents: [agent],
+			capabilities,
+			initialPath,
 			onMessage: (msg, node) => {
 				if ((msg.type as string) !== "agent.dismiss_interruption") return;
 				const { interruptedByRestart: _gone, ...rest } = agent;

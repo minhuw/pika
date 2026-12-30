@@ -6,14 +6,7 @@
  * Shares the `@pika/outbox` IndexedDB store (`pika-outbox:<scope>`), synchronous page-end mirror, and Web Locks
  * (`decisions.md` #13), while keeping the file-buffer lifecycle separate.
  */
-import {
-	type Device,
-	type Entry,
-	isValidEntry,
-	type MirrorOp,
-	type Outbox,
-	RevisionClock,
-} from "@pika/outbox";
+import { type Device, type Entry, isValidEntry, type MirrorOp, type Outbox, RevisionClock } from "@pika/outbox";
 import { outboxForScope } from "../lib/outbox";
 
 export interface KeptText {
@@ -88,7 +81,11 @@ export interface KeptSnapshot {
 }
 
 const messageOf = (error: unknown): string =>
-	error instanceof Error ? (error.name === "QuotaExceededError" ? "the browser's storage is full" : error.message || error.name) : String(error);
+	error instanceof Error
+		? error.name === "QuotaExceededError"
+			? "the browser's storage is full"
+			: error.message || error.name
+		: String(error);
 
 export class KeptTexts {
 	readonly #storage: KeptStorage;
@@ -188,10 +185,16 @@ export class KeptTexts {
 			await this.#store(id, live);
 		};
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([store(), new Promise<void>((resolve) => (timer = setTimeout(() => {
-				live.tell("the browser's storage does not answer");
-				resolve();
-			}, FLUSH_MS)))]);
+		await Promise.race([
+			store(),
+			new Promise<void>(
+				(resolve) =>
+					(timer = setTimeout(() => {
+						live.tell("the browser's storage does not answer");
+						resolve();
+					}, FLUSH_MS)),
+			),
+		]);
 		clearTimeout(timer);
 	}
 
@@ -275,7 +278,10 @@ export class KeptTexts {
 			const taken = await this.#locks.taken();
 			const all = await this.#storage.all();
 			if (this.#disposed) return;
-			this.#publish(all.filter(({ id }) => !taken.has(id) && !this.#live.has(id)).sort((a, b) => a.at - b.at), true);
+			this.#publish(
+				all.filter(({ id }) => !taken.has(id) && !this.#live.has(id)).sort((a, b) => a.at - b.at),
+				true,
+			);
 			if (all.some(({ id }) => taken.has(id) && !this.#live.has(id))) this.#look = setTimeout(() => void this.look(), LOOK_MS);
 		} catch (error) {
 			if (!this.#disposed) this.#set({ ...this.getSnapshot(), ready: true, error: messageOf(error) });
@@ -465,12 +471,9 @@ export function createBrowserKeptStorage(scopeOrOutbox: string | Outbox): KeptSt
 			const address = keptAddress(record.id);
 			const rev = nextRev(record.id);
 			const entry = makeKeptEntry(record, rev);
-			const result = await device.casWrite(
-				address,
-				record.id,
-				[{ id: record.id, expected: null, rev, lastBy: record.id, entry }],
-				{ ensureRow: true },
-			);
+			const result = await device.casWrite(address, record.id, [{ id: record.id, expected: null, rev, lastBy: record.id, entry }], {
+				ensureRow: true,
+			});
 			if (!result.ok) {
 				// Another revision already existed with a different holder; force-advance via read + rewrite once.
 				const current = await device.readAddress(address);
@@ -546,10 +549,13 @@ export function createWebLocks(scope: string, locks: LockManager | undefined = g
 		},
 		async taken() {
 			const held = locks ? ((await locks.query()).held ?? []) : [];
-			return new Set([...mine, ...held.flatMap(({ name }) => {
-				const id = idFromLock(name);
-				return id ? [id] : [];
-			})]);
+			return new Set([
+				...mine,
+				...held.flatMap(({ name }) => {
+					const id = idFromLock(name);
+					return id ? [id] : [];
+				}),
+			]);
 		},
 	};
 }

@@ -6,8 +6,9 @@
  * - Canonical non-Git local folder key: `local:<nodeId>:<sha256_16(canonicalRootPath)>`
  * - Legacy Deck keys (`local:<name>@node:<id>`) and raw unhashed browser paths are strictly rejected.
  */
-import type { LogicalProject, ProjectRepoLink } from "../../lib/types";
+
 import { sha256TextHex } from "../../lib/sha256";
+import type { LogicalProject, ProjectRepoLink } from "../../lib/types";
 import type { Checkout } from "../contract";
 
 export type ProjectContextMode = "none" | "single" | "multi";
@@ -235,10 +236,7 @@ function compareDisplayNameThenId(a: LogicalProject, b: LogicalProject): number 
  * Returns all logical Projects whose active `repos` (ignoring entries with `reboundTo != null`) include `repoKey`,
  * deterministically sorted: `isLegacyDefault` first, then alphabetical by display name, then `id`.
  */
-export function resolveProjectsForRepo(
-	projects: readonly LogicalProject[],
-	repoKey: string | null | undefined,
-): LogicalProject[] {
+export function resolveProjectsForRepo(projects: readonly LogicalProject[], repoKey: string | null | undefined): LogicalProject[] {
 	if (!repoKey) return [];
 	const target = repoMatchKey(repoKey);
 	if (!target) return [];
@@ -320,7 +318,10 @@ export function canonicalizeProjectRoot(path: string): string {
  * matching `pika-node` (`localProjectKey`) and `pika-core` (`local_project_key`).
  */
 export function computeLocalProjectKey(nodeId: string, canonicalRootPath: string): string | null {
-	const safeNode = nodeId.trim().replace(/[\s:\u0000-\u001f\u007f-\u009f]+/gu, "_").slice(0, 128);
+	const safeNode = nodeId
+		.trim()
+		.replace(/[\s:\u0000-\u001f\u007f-\u009f]+/gu, "_")
+		.slice(0, 128);
 	if (!safeNode || LOCAL_NODE_INVALID_RE.test(safeNode)) return null;
 	const normalizedRoot = canonicalizeProjectRoot(canonicalRootPath);
 	if (!normalizedRoot) return null;

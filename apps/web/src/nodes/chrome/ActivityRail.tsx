@@ -5,9 +5,9 @@
  */
 
 import { Activity, Archive, Bot, FileText, type LucideIcon, MessageSquare, Settings, Sparkles } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable, type PressableProps } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { ShellDomain } from "../workspace/majorMode";
 import { connectionLabel, type FleetHealthTone, resolveFleetHealthTone } from "./FleetView";
@@ -51,20 +51,30 @@ export interface ActivityRailProps {
 
 export const needYou = (count: number): string => (count === 1 ? "1 needs you" : `${count} need you`);
 
-function RailRow({ icon: Glyph, label, active, children, ...props }: { icon: LucideIcon; label: string; active: boolean; children?: ReactNode } & ComponentProps<"button">) {
+function RailRow({
+	icon: Glyph,
+	label,
+	active,
+	children,
+	...props
+}: { icon: LucideIcon; label: string; active: boolean; children?: ReactNode } & Omit<PressableProps, "children">) {
 	return (
-		<button
+		<Pressable
+			variant="row"
 			type="button"
 			aria-label={label}
 			aria-pressed={active}
-			className={cn("flex h-7 w-full shrink-0 items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row max-sm:h-11", active && "font-medium")}
+			className={cn(
+				"flex h-7 w-full shrink-0 items-center gap-2 rounded-sm px-2 text-left text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink ws-nav-row max-sm:h-11",
+				active && "bg-nav-active font-medium text-ink",
+			)}
 			{...props}
 			data-active={active ? "true" : undefined}
 		>
 			<Glyph {...uiIcon()} className="shrink-0" />
 			<span className="min-w-0 flex-1 truncate">{label}</span>
 			{children}
-		</button>
+		</Pressable>
 	);
 }
 
@@ -76,7 +86,12 @@ const FLEET_DOT: Record<FleetHealthTone, string> = {
 	needs: "bg-yellow-glyph",
 	connected: "bg-green-glyph",
 };
-const FLEET_INK: Record<FleetHealthTone, string> = { reconnecting: "text-subtle", failed: "text-red", needs: "text-yellow", connected: "text-subtle" };
+const FLEET_INK: Record<FleetHealthTone, string> = {
+	reconnecting: "text-subtle",
+	failed: "text-red",
+	needs: "text-yellow",
+	connected: "text-subtle",
+};
 
 export function ActivityRail({
 	domain,
@@ -134,8 +149,14 @@ export function ActivityRail({
 	const botCount = botNeeds + botFailed + botUnread;
 	// Amber keeps its place before red; without it, red says its word, as in the row of the fleet.
 	const botsFailed = botNeeds === 0 && botFailed > 0;
-	const botSummary = [botNeeds && needYou(botNeeds), botFailed && `${botFailed} failed`, botUnread && `${botUnread} unread`].filter(Boolean).join(", ");
-	const place = (id: ShellDomain) => ({ active: (activeDomain ?? domain) === id, onClick: () => onSelectDomain(id), "data-rail-domain": id });
+	const botSummary = [botNeeds && needYou(botNeeds), botFailed && `${botFailed} failed`, botUnread && `${botUnread} unread`]
+		.filter(Boolean)
+		.join(", ");
+	const place = (id: ShellDomain) => ({
+		active: (activeDomain ?? domain) === id,
+		onClick: () => onSelectDomain(id),
+		"data-rail-domain": id,
+	});
 
 	return (
 		<>
@@ -147,17 +168,36 @@ export function ActivityRail({
 					{...(attentionCount > 0 ? { "aria-label": `Agents (${needYou(attentionCount)})`, ...tip(needYou(attentionCount)) } : {})}
 				>
 					{attentionCount > 0 && (
-						<span className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum" aria-hidden="true" data-rail-attention-count="">
+						<span
+							className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum"
+							aria-hidden="true"
+							data-rail-attention-count=""
+						>
 							<span className={cn(DOT, "bg-yellow-glyph")} data-rail-dot="attention" />
 							{attentionCount}
 						</span>
 					)}
 				</RailRow>
 				{showConversations && <RailRow icon={MessageSquare} label="Conversations" {...place("conversations")} />}
-				<RailRow icon={Bot} label="Bots" {...place("bots")} aria-label={botCount ? `Bots (${botSummary})` : "Bots"} {...tip(botCount ? botSummary : undefined)}>
+				<RailRow
+					icon={Bot}
+					label="Bots"
+					{...place("bots")}
+					aria-label={botCount ? `Bots (${botSummary})` : "Bots"}
+					{...tip(botCount ? botSummary : undefined)}
+				>
 					{botCount > 0 && (
-						<span className={cn("flex shrink-0 items-center gap-1.5 text-meta font-medium tnum", botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle")} aria-hidden="true">
-							<span className={cn(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")} data-rail-dot="bots" />
+						<span
+							className={cn(
+								"flex shrink-0 items-center gap-1.5 text-meta font-medium tnum",
+								botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle",
+							)}
+							aria-hidden="true"
+						>
+							<span
+								className={cn(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")}
+								data-rail-dot="bots"
+							/>
 							{botsFailed ? `${botFailed} failed` : botCount}
 						</span>
 					)}

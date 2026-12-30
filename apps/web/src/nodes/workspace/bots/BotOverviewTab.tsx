@@ -9,13 +9,7 @@ import { DismissibleNotice } from "../../../components/ui/callout";
 import { Input } from "../../../components/ui/input";
 import { Row, RowList, Section } from "../../../components/ui/section";
 import { MetaLine, StatusDot, StatusLabel, type StatusTone } from "../../../components/ui/status";
-import type {
-	BotConversationSummary,
-	BotPauseDrainStatus,
-	CloudBotAutomation,
-	CloudBotRecord,
-	LogicalProject,
-} from "../../../lib/api";
+import type { BotConversationSummary, BotPauseDrainStatus, CloudBotAutomation, CloudBotRecord, LogicalProject } from "../../../lib/api";
 import type { NodeView } from "../../client";
 import {
 	type BotNeedFailure,
@@ -50,7 +44,11 @@ import {
 /** The session of a run on its own page. */
 function SessionLink({ id, className }: { id: string; className?: string }) {
 	return (
-		<Link to={`/s/${encodeURIComponent(id)}`} className={cn("text-muted underline decoration-line-strong hover:text-ink", className)} data-bot-run-session={id}>
+		<Link
+			to={`/s/${encodeURIComponent(id)}`}
+			className={cn("text-muted underline decoration-line-strong hover:text-ink", className)}
+			data-bot-run-session={id}
+		>
 			Open session
 		</Link>
 	);
@@ -107,7 +105,11 @@ export interface BotOverviewTabProps {
 	hostCanRpc?: boolean;
 	onOpenConversation?: (convId: string) => void;
 	onOpenChat?: () => void;
-	onTriggerRun?: (input: { automationId?: string; triggerKind?: BotRunTriggerKind; webhookAgain?: { needId: string; deliveryId: string } }) => Promise<void>;
+	onTriggerRun?: (input: {
+		automationId?: string;
+		triggerKind?: BotRunTriggerKind;
+		webhookAgain?: { needId: string; deliveryId: string };
+	}) => Promise<void>;
 	onResolveNeed: (needId: string, status: BotNeedResolutionStatus, resolution?: string) => Promise<void>;
 	onStopRun?: (runId: string) => Promise<void>;
 }
@@ -199,7 +201,8 @@ export function BotOverviewTab({
 		setBusyNeedIds((prev) => new Set(prev).add(needId));
 		try {
 			if (failure.triggerKind === "webhook") await onTriggerRun({ webhookAgain: { needId, deliveryId: event!.id } });
-			else await onTriggerRun({ triggerKind: failure.triggerKind, ...(failure.automationId ? { automationId: failure.automationId } : {}) });
+			else
+				await onTriggerRun({ triggerKind: failure.triggerKind, ...(failure.automationId ? { automationId: failure.automationId } : {}) });
 		} catch (error) {
 			setActionError(errorText(error));
 		} finally {
@@ -320,7 +323,8 @@ export function BotOverviewTab({
 													: run.triggerKind === failure.triggerKind),
 									);
 								const meta = need.metadata ?? {};
-								const rawBranch = typeof meta.workerBranch === "string" ? meta.workerBranch : typeof meta.branch === "string" ? meta.branch : "";
+								const rawBranch =
+									typeof meta.workerBranch === "string" ? meta.workerBranch : typeof meta.branch === "string" ? meta.branch : "";
 								const branch = rawBranch.trim() ? sanitize(rawBranch.trim()) : undefined;
 								const url = isSafeHttpUrl(meta.url) ? meta.url.trim() : undefined;
 								const v2Need = need as unknown as {
@@ -334,12 +338,22 @@ export function BotOverviewTab({
 								const isBotQuestion = needKind === "bot_question";
 								const isMemoryProposal = needKind === "bot_memory_proposal";
 								const isAckOnlyKind = needKind === "bot_paused" || needKind === "bot_failure" || needKind === "node_offline";
-								const targetSummary = typeof v2Need.targetSummary === "string" && v2Need.targetSummary.trim() ? sanitize(v2Need.targetSummary.trim()) : undefined;
-								const toolName = typeof v2Need.toolName === "string" && v2Need.toolName.trim() ? sanitize(v2Need.toolName.trim()) : undefined;
+								const targetSummary =
+									typeof v2Need.targetSummary === "string" && v2Need.targetSummary.trim()
+										? sanitize(v2Need.targetSummary.trim())
+										: undefined;
+								const toolName =
+									typeof v2Need.toolName === "string" && v2Need.toolName.trim() ? sanitize(v2Need.toolName.trim()) : undefined;
 								const convId = typeof v2Need.convId === "string" && v2Need.convId.trim() ? v2Need.convId.trim() : undefined;
 								const titleText = sanitize(need.title || targetSummary || toolName || needKindLabel(needKind));
 								return (
-									<li key={need.id} className="py-3" data-bot-need-row={need.id} data-bot-need-status={need.status} data-bot-need-kind={needKind}>
+									<li
+										key={need.id}
+										className="py-3"
+										data-bot-need-row={need.id}
+										data-bot-need-status={need.status}
+										data-bot-need-kind={needKind}
+									>
 										<div className="flex items-start justify-between gap-3">
 											<div className="min-w-0 flex-1 space-y-1">
 												<div className="flex flex-wrap items-center gap-1.5">
@@ -349,9 +363,7 @@ export function BotOverviewTab({
 													>
 														{failure ? BOT_NEED_FAILURE_LABELS[failure.kind] : needKindLabel(needKind)}
 													</StatusLabel>
-													<span className={cn("text-ui font-medium", isOpen ? "text-ink" : "text-muted line-through")}>
-														{titleText}
-													</span>
+													<span className={cn("text-ui font-medium", isOpen ? "text-ink" : "text-muted line-through")}>{titleText}</span>
 													<span className="text-meta text-subtle tnum">{formatTimeAgo(failure?.lastAt ?? need.createdAt, now)}</span>
 													{!isOpen && (
 														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle capitalize">{need.status}</span>
@@ -360,7 +372,12 @@ export function BotOverviewTab({
 
 												{need.body && <p className="text-talk whitespace-pre-wrap text-muted">{sanitize(need.body)}</p>}
 
-												{(branch || url || need.hostNodeId || toolName || (targetSummary && targetSummary !== titleText) || (convId && onOpenConversation)) && (
+												{(branch ||
+													url ||
+													need.hostNodeId ||
+													toolName ||
+													(targetSummary && targetSummary !== titleText) ||
+													(convId && onOpenConversation)) && (
 													<div className="flex flex-wrap items-center gap-2 pt-0.5 text-meta text-subtle">
 														{toolName && (
 															<span className="inline-flex items-center rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
@@ -403,9 +420,7 @@ export function BotOverviewTab({
 													</div>
 												)}
 
-												{!isOpen && need.resolution && (
-													<p className="pt-0.5 text-talk text-subtle">Note: {sanitize(need.resolution)}</p>
-												)}
+												{!isOpen && need.resolution && <p className="pt-0.5 text-talk text-subtle">Note: {sanitize(need.resolution)}</p>}
 
 												{isOpen && (isBotQuestion || expandedNoteId === need.id) && (
 													<div className="pt-1.5">
@@ -524,9 +539,7 @@ export function BotOverviewTab({
 					<Section
 						title="Recent conversations"
 						actions={
-							cloudConversations.length > 0 ? (
-								<span className="text-meta text-subtle tnum">{cloudConversations.length}</span>
-							) : undefined
+							cloudConversations.length > 0 ? <span className="text-meta text-subtle tnum">{cloudConversations.length}</span> : undefined
 						}
 						data-bot-conversations-section=""
 					>
@@ -546,13 +559,7 @@ export function BotOverviewTab({
 											key={conv.id}
 											data-bot-conv-row={conv.id}
 											data-bot-conv-status={conv.status ?? "idle"}
-											leading={
-												<StatusDot
-													tone={convStatusTone(conv.status)}
-													pulse={active}
-													label={convStatusLabel(conv.status)}
-												/>
-											}
+											leading={<StatusDot tone={convStatusTone(conv.status)} pulse={active} label={convStatusLabel(conv.status)} />}
 											title={
 												<Button
 													type="button"
@@ -634,13 +641,7 @@ export function BotOverviewTab({
 								return (
 									<li key={run.id} data-bot-run-row={run.id} data-bot-run-status={run.status}>
 										<Row
-											leading={
-												<StatusDot
-													tone={runStatusTone(run.status)}
-													pulse={active}
-													label={BOT_RUN_STATUS_LABELS[run.status]}
-												/>
-											}
+											leading={<StatusDot tone={runStatusTone(run.status)} pulse={active} label={BOT_RUN_STATUS_LABELS[run.status]} />}
 											title={BOT_RUN_STATUS_LABELS[run.status]}
 											description={
 												<MetaLine

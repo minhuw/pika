@@ -1,10 +1,10 @@
 import { conflictsIn, merge, pick } from "@pika/docs-text/merge";
-import { type DiffMode, type DiffSource, diffSpec } from "./changes";
 import { recordTheirsChosen } from "../documents/fileRemarks";
+import { type DiffMode, type DiffSource, diffSpec } from "./changes";
 import { NodeRequestError } from "./channel";
 import type { NodeLspClient } from "./client/lsp";
 import type { Expected, Stat } from "./contract";
-import { type DocumentTab, DocumentSync, type Keeping, type UndoStep } from "./document-sync";
+import { DocumentSync, type DocumentTab, type Keeping, type UndoStep } from "./document-sync";
 import { spliceRaw, toLf } from "./document-text";
 import { baseName, decodeText, type NodeFiles, normalizePosixPath } from "./files";
 
@@ -293,7 +293,8 @@ export class EditorStore {
 				return tab?.kind === "file" ? tab : undefined;
 			},
 			replace: (key, change) => this.#replace(key, change),
-			watch: (path) => (this.#externalWatchKeys.has(fileKey(path)) ? Promise.resolve(false) : (this.#watch(path)?.ready ?? Promise.resolve(false))),
+			watch: (path) =>
+				this.#externalWatchKeys.has(fileKey(path)) ? Promise.resolve(false) : (this.#watch(path)?.ready ?? Promise.resolve(false)),
 			saved: (tab, submitted, stat) =>
 				this.#emitDidSave({
 					path: tab.path,
@@ -828,12 +829,20 @@ export class EditorStore {
 		if (options?.externalWatch) this.#externalWatchKeys.add(key);
 		const externalWatch = Boolean(options?.externalWatch || this.#externalWatchKeys.has(key));
 		if (tab.document) {
-			this.#documents.open(key, { unsure: tab.unsure, externalWatch, ...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}) });
+			this.#documents.open(key, {
+				unsure: tab.unsure,
+				externalWatch,
+				...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}),
+			});
 			return;
 		}
 		// Without edits its text was saved or given up by hand: first, or it would be brought back.
 		if (!isDirty(tab)) this.#dropKept(tab, false);
-		this.#documents.open(key, { unsure: tab.unsure, externalWatch, ...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}) });
+		this.#documents.open(key, {
+			unsure: tab.unsure,
+			externalWatch,
+			...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}),
+		});
 		// Otherwise the text has a new record now, and the old one goes when that is stored.
 		if (isDirty(tab)) void this.#documents.stored(key).then(() => this.#dropKept(tab, false));
 	}
@@ -1503,8 +1512,7 @@ export class EditorStore {
 		const existing = this.#tabsByKey.get(key);
 		if (!existing) return;
 		const next = { ...existing, ...change } as EditorTab;
-		for (const [name, value] of Object.entries(change))
-			if (value === undefined) delete (next as unknown as Record<string, unknown>)[name];
+		for (const [name, value] of Object.entries(change)) if (value === undefined) delete (next as unknown as Record<string, unknown>)[name];
 		this.#tabsByKey.set(key, next);
 		this.#tabs = this.#tabs.map((tab) => (tab.key === key ? next : tab));
 		if (next.kind === "file" && next.document) this.#documents.changed(next);
@@ -1512,7 +1520,11 @@ export class EditorStore {
 	}
 
 	#emit(): void {
-		this.#snapshot = { tabs: this.#tabs, ...(this.#files ? {} : { offline: true as const }), ...(this.#codeOnly ? { codeOnly: true as const } : {}) };
+		this.#snapshot = {
+			tabs: this.#tabs,
+			...(this.#files ? {} : { offline: true as const }),
+			...(this.#codeOnly ? { codeOnly: true as const } : {}),
+		};
 		for (const listener of this.#listeners) listener();
 	}
 

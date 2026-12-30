@@ -10,19 +10,28 @@ import { mountWorkspacePage, RailHarness } from "./support/workspaceMount";
 const REPO = gitCheckout("a", DEFAULT_REPO);
 const RAIL = rail("mac", [REPO]);
 const HOUR = 3_600_000;
-const agent = (id: string, extra: Partial<AgentInfo> = {}) => makeAgent(id, { checkoutId: REPO.id, worktreePath: DEFAULT_REPO, createdAt: 1, ...extra });
+const agent = (id: string, extra: Partial<AgentInfo> = {}) =>
+	makeAgent(id, { checkoutId: REPO.id, worktreePath: DEFAULT_REPO, createdAt: 1, ...extra });
 const waiting = (id: string, hours: number, extra: Partial<AgentInfo> = {}) =>
-	agent(id, { runState: "waiting_approval", pendingRequests: [{ id: `req-${id}`, method: "confirm", title: "Run it?", message: "", createdAt: Date.now() - hours * HOUR }], ...extra });
+	agent(id, {
+		runState: "waiting_approval",
+		pendingRequests: [{ id: `req-${id}`, method: "confirm", title: "Run it?", message: "", createdAt: Date.now() - hours * HOUR }],
+		...extra,
+	});
 /** w1 has waited longest; listed the other way round, with the last activity in the opposite order. */
-const waitingSet = (count: number) => Array.from({ length: count }, (_, i) => waiting(`w${i + 1}`, count - i, { updatedAt: Date.now() - i * HOUR })).reverse();
+const waitingSet = (count: number) =>
+	Array.from({ length: count }, (_, i) => waiting(`w${i + 1}`, count - i, { updatedAt: Date.now() - i * HOUR })).reverse();
 
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const group = () => q("[data-pinned-needs-you], [data-rail-section='needs']")!;
-const rows = () => [...group().querySelectorAll<HTMLElement>("li [data-sidebar-row]")].map((row) => row.dataset.sidebarRow!.split("agent:")[1]);
+const rows = () =>
+	[...group().querySelectorAll<HTMLElement>("li [data-sidebar-row]")].map((row) => row.dataset.sidebarRow!.split("agent:")[1]);
 const more = () => q<HTMLButtonElement>("[data-needs-more]", group());
 const w = (...numbers: number[]) => numbers.map((n) => `w${n}`);
 const mount = (agents: AgentInfo[], props: Partial<Parameters<typeof RailHarness>[0]> = {}) => {
-	const element = (next: Partial<Parameters<typeof RailHarness>[0]>) => <RailHarness nodes={[makeNodeView("mac", agents)]} railNodeOf={() => RAIL} {...props} {...next} />;
+	const element = (next: Partial<Parameters<typeof RailHarness>[0]>) => (
+		<RailHarness nodes={[makeNodeView("mac", agents)]} railNodeOf={() => RAIL} {...props} {...next} />
+	);
 	const view = render(element({}));
 	return { ...view, update: (next: Partial<Parameters<typeof RailHarness>[0]>) => view.rerender(element(next)) };
 };
@@ -31,7 +40,9 @@ let scrolled: string[] = [];
 beforeEach(() => {
 	localStorage.clear();
 	scrolled = [];
-	Element.prototype.scrollIntoView = function (this: Element) { scrolled.push((this as HTMLElement).dataset.sidebarRow ?? ""); };
+	Element.prototype.scrollIntoView = function (this: Element) {
+		scrolled.push((this as HTMLElement).dataset.sidebarRow ?? "");
+	};
 });
 afterEach(() => localStorage.clear());
 
@@ -41,7 +52,12 @@ describe.each(["project", "recents"])("What needs you, grouped by %s", (view) =>
 	it("shows the five that have waited longest, and how many more there are", () => {
 		mount(waitingSet(10));
 		expect(rows()).toEqual(w(1, 2, 3, 4, 5));
-		expect([more()!.tagName, more()!.type, more()!.textContent, more()!.getAttribute("aria-expanded")]).toEqual(["BUTTON", "button", "5 more", "false"]);
+		expect([more()!.tagName, more()!.type, more()!.textContent, more()!.getAttribute("aria-expanded")]).toEqual([
+			"BUTTON",
+			"button",
+			"5 more",
+			"false",
+		]);
 		expect(more()!.getAttribute("aria-label")).toBe("5 more agents that need you");
 		expect(group().contains(document.getElementById(more()!.getAttribute("aria-controls")!))).toBe(true);
 	});
@@ -156,7 +172,9 @@ describe("The time of a row", () => {
 		const classes = slot("idle").className.split(" ");
 		expect(classes).toEqual(expect.arrayContaining(["shrink-0", "group-hover:opacity-0", "group-has-[:focus-visible]:opacity-0"]));
 		expect(slot("idle").className).not.toMatch(/\b(min-)?w-/);
-		expect(q("[data-agent-row='agent:idle']")!.parentElement!.querySelector("[data-row-actions]")!.classList.contains("absolute")).toBe(true);
+		expect(q("[data-agent-row='agent:idle']")!.parentElement!.querySelector("[data-row-actions]")!.classList.contains("absolute")).toBe(
+			true,
+		);
 		const row = q("[data-agent-row='agent:idle']")!;
 		expect(row.className).not.toMatch(/group-hover:|group-has-/);
 		expect(row.parentElement!.querySelectorAll("[data-row-actions] button").length).toBe(2);

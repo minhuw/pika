@@ -2,25 +2,26 @@ import { Check, ChevronDown, MoreHorizontal } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { cn } from "../../components/ui";
-import { Button } from "../../components/ui/button";
+import { Button, IconButton } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/popover";
+import { Pressable } from "../../components/ui/pressable";
 import { Switch } from "../../components/ui/switch";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { formatDisplayPath } from "../chrome/FolderPathField";
 import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from "../chrome/FolderPickerDialog";
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
 import { homePath } from "../client";
-import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout, type ServiceTier } from "../contract";
+import { type AgentImage, type AgentThinkingLevel, type Checkout, type ServiceTier, sanitize } from "../contract";
 import { normalizeFileListRoot } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
-import { resolveSlashCommands } from "../slash-commands";
 import type { DraftPlace } from "../message-drafts";
+import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
-import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
+import { findModelMetadata, loadModelPreferences, type ModelPreferences, saveLastSelection } from "./modelPreferences";
+import { ProjectContextSelector } from "./ProjectContextSelector";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import { computeLocalProjectKey, projectDisplayName, resolveCheckoutRepoKey, resolveDefaultProjectContext } from "./projectContext";
-import { ProjectContextSelector } from "./ProjectContextSelector";
 import type { SurfaceContextChip } from "./surfaceContext";
 import { clampThinkingToSupported } from "./ThinkingEffortPicker";
 import { errorMessage, useDraftLanguage, useWorkspaceFilePaths } from "./threadCanvasHooks";
@@ -123,14 +124,26 @@ export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetO
 		const canCreateWorktree = makesWorktrees(checkout);
 		const worktrees = visibleWorktrees(checkout);
 		if (checkout.kind === "folder" || worktrees.length === 0) {
-			options.push({ key: `${checkout.id}:${checkout.path}`, checkout, path: checkout.path, checkoutName, isMain: true, canCreateWorktree });
+			options.push({
+				key: `${checkout.id}:${checkout.path}`,
+				checkout,
+				path: checkout.path,
+				checkoutName,
+				isMain: true,
+				canCreateWorktree,
+			});
 			continue;
 		}
 		for (const wt of worktrees) {
 			const branch = wt.branch ? sanitize(wt.branch) : wt.head?.slice(0, 7);
 			options.push({
-				key: `${checkout.id}:${wt.path}`, checkout, path: wt.path, checkoutName,
-				...(branch ? { branch } : {}), isMain: wt.isMain, canCreateWorktree,
+				key: `${checkout.id}:${wt.path}`,
+				checkout,
+				path: wt.path,
+				checkoutName,
+				...(branch ? { branch } : {}),
+				isMain: wt.isMain,
+				canCreateWorktree,
 			});
 		}
 	}
@@ -145,8 +158,12 @@ function PopoverRowCheck({ active }: { active: boolean }) {
 	);
 }
 
-const POPOVER_ROW_CLS =
-	"flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-menu-hi focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45";
+const POPOVER_ROW_CLS = "h-7 w-full gap-1.5 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
+
+const formatRoomLabel = (roomName: string) => {
+	const trimmed = roomName.trim();
+	return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+};
 
 function TargetOptionRow({
 	icon,
@@ -166,18 +183,40 @@ function TargetOptionRow({
 	onClick: () => void;
 }) {
 	return (
-		<button type="button" disabled={disabled} className={cn(POPOVER_ROW_CLS, active && "bg-soft")} {...dataAttr} onClick={onClick}>
+		<Pressable
+			type="button"
+			variant="row"
+			disabled={disabled}
+			className={cn(POPOVER_ROW_CLS, active && "bg-soft")}
+			{...dataAttr}
+			onClick={onClick}
+		>
 			<PopoverRowCheck active={active} />
 			<Icon name={icon} {...uiIcon(14)} className="shrink-0 text-muted" />
 			<span className={cn("shrink-0", active && "font-medium")}>{label}</span>
 			<span className="ml-auto min-w-0 shrink-[1000] truncate font-mono text-meta text-subtle">{hint}</span>
-		</button>
+		</Pressable>
 	);
 }
 
 /** Shared stateful controller for Draft Thread target directory, isolated worktree, sticky prefs, and SWR `@file` candidates. */
 export function useDraftTargetController({
-	nodeId, nodeName, home, checkouts, activeWorktreePath, initialWorkspaceId, logicalProjects = EMPTY_LOGICAL_PROJECTS, repoKey, activeProjectId, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
+	nodeId,
+	nodeName,
+	home,
+	checkouts,
+	activeWorktreePath,
+	initialWorkspaceId,
+	logicalProjects = EMPTY_LOGICAL_PROJECTS,
+	repoKey,
+	activeProjectId,
+	providers = [],
+	filePaths,
+	files,
+	listFolders,
+	onPickNative,
+	connected = true,
+	active = true,
 }: DraftTargetControllerOptions) {
 	const targets = useMemo(() => buildTargetOptions(checkouts), [checkouts]);
 	const initialTarget = useMemo(
@@ -208,14 +247,21 @@ export function useDraftTargetController({
 	const [error, setError] = useState<string>();
 	const [mentionRequested, setMentionRequested] = useState(false);
 
-	useEffect(() => { setRecentFolders(loadRecentFolders(recentKey)); }, [recentKey]);
-	useEffect(() => { setWorkspaceId(initialWorkspaceId); }, [initialWorkspaceId]);
+	useEffect(() => {
+		setRecentFolders(loadRecentFolders(recentKey));
+	}, [recentKey]);
+	useEffect(() => {
+		setWorkspaceId(initialWorkspaceId);
+	}, [initialWorkspaceId]);
 
 	const resolvedListFolders = useMemo(() => listFolders ?? makeNodeListFolders(files), [files, listFolders]);
 	const quickRoots = useMemo(() => buildQuickRoots(checkouts, home), [checkouts, home]);
 	const canBrowseFolder = Boolean(onPickNative || resolvedListFolders);
 	const selectedTarget = useMemo(
-		() => (useCustomPath ? undefined : (selectedTargetKey ? targets.find((item) => item.key === selectedTargetKey) : undefined) ?? initialTarget),
+		() =>
+			useCustomPath
+				? undefined
+				: ((selectedTargetKey ? targets.find((item) => item.key === selectedTargetKey) : undefined) ?? initialTarget),
 		[initialTarget, selectedTargetKey, targets, useCustomPath],
 	);
 
@@ -246,8 +292,7 @@ export function useDraftTargetController({
 		return null;
 	}, [customPath, home, initialTarget?.key, isCustomMode, nodeId, repoKey, selectedTarget, targets.length]);
 
-	const explicitProjectId =
-		projectSelection && projectSelection.repoKey === effectiveRepoKey ? projectSelection.projectId : undefined;
+	const explicitProjectId = projectSelection && projectSelection.repoKey === effectiveRepoKey ? projectSelection.projectId : undefined;
 	const setExplicitProjectId = (nextProjectId: string | null) => {
 		setProjectSelection({ repoKey: effectiveRepoKey, projectId: nextProjectId });
 	};
@@ -279,8 +324,12 @@ export function useDraftTargetController({
 	);
 	const isBroadRoot = !activeDirectory || activeDirectory === "/" || (normalizedHome !== "" && activeDirectory === normalizedHome);
 	const { filePaths: resolvedFilePaths, loading: filePathsLoading } = useWorkspaceFilePaths({
-		files, root: activeDirectory, home, enabled: active && connected && !isBroadRoot && (!isCustomMode || mentionRequested),
-		preloaded: filePaths, requireEnabledForPaths: true,
+		files,
+		root: activeDirectory,
+		home,
+		enabled: active && connected && !isBroadRoot && (!isCustomMode || mentionRequested),
+		preloaded: filePaths,
+		requireEnabledForPaths: true,
 	});
 
 	const previewWorktreePath = useMemo(
@@ -357,13 +406,19 @@ export function useDraftTargetController({
 
 	const updatePrefs = (patch: Parameters<typeof saveLastSelection>[0]) => setPrefs((cur) => saveLastSelection(patch, cur));
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) => {
+	const handleSelectModel = (
+		nextProvider: string,
+		nextModelId: string,
+		nextServiceTier?: ServiceTier,
+		nextThinking?: AgentThinkingLevel,
+	) => {
 		setProvider(nextProvider);
 		setModelId(nextModelId);
 		if (nextServiceTier) setServiceTier(nextServiceTier);
 		if (nextThinking) setThinking(nextThinking);
 		updatePrefs({
-			provider: nextProvider, modelId: nextModelId,
+			provider: nextProvider,
+			modelId: nextModelId,
 			...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
 			...(nextThinking ? { thinking: nextThinking } : {}),
 		});
@@ -412,16 +467,18 @@ export function useDraftTargetController({
 					? clampThinkingToSupported(thinking, activeModelMeta.thinkingLevels)
 					: thinking;
 
-		setPrefs(saveLastSelection({
-			...(provider && modelId ? { provider, modelId } : {}),
-			...(effectiveThinking ? { thinking: effectiveThinking } : {}),
-			...(serviceTier ? { serviceTier } : {}),
-		}, prefs));
+		setPrefs(
+			saveLastSelection(
+				{
+					...(provider && modelId ? { provider, modelId } : {}),
+					...(effectiveThinking ? { thinking: effectiveThinking } : {}),
+					...(serviceTier ? { serviceTier } : {}),
+				},
+				prefs,
+			),
+		);
 
-		const includeProjectId =
-			projectContext.mode !== "none" ||
-			explicitProjectId !== undefined ||
-			projectContext.projectId !== null;
+		const includeProjectId = projectContext.mode !== "none" || explicitProjectId !== undefined || projectContext.projectId !== null;
 
 		const params: DraftThreadSubmitParams = {
 			cwd: resolvedCwd,
@@ -457,10 +514,7 @@ export function useDraftTargetController({
 			: selectedTarget.checkoutName;
 
 	const spawnDialogContext = useMemo<OpenSpawnDialogContext>(() => {
-		const includeProjectId =
-			projectContext.mode !== "none" ||
-			explicitProjectId !== undefined ||
-			projectContext.projectId !== null;
+		const includeProjectId = projectContext.mode !== "none" || explicitProjectId !== undefined || projectContext.projectId !== null;
 		const resolvedDraftCwd = isCustomMode
 			? (() => {
 					const expanded = expandHome(customPath.trim(), home);
@@ -481,19 +535,76 @@ export function useDraftTargetController({
 			...(resolvedProjectLabel ? { projectLabel: resolvedProjectLabel } : {}),
 			...(effectiveRepoKey !== null ? { repoKey: effectiveRepoKey } : {}),
 		};
-	}, [customPath, effectiveRepoKey, explicitProjectId, home, isCustomMode, logicalProjects, projectContext.mode, projectContext.projectId, selectedTarget]);
+	}, [
+		customPath,
+		effectiveRepoKey,
+		explicitProjectId,
+		home,
+		isCustomMode,
+		logicalProjects,
+		projectContext.mode,
+		projectContext.projectId,
+		selectedTarget,
+	]);
 
 	return {
-		targets, selectedTarget, isCustomMode, canIsolateWorktree, isolateActive, groupedByCheckout, filteredRecentFolders,
-		normalizedHome, showHomeOption,
-		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
-		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
-		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
-		effectiveRepoKey, projectContext, explicitProjectId, setExplicitProjectId, spawnDialogContext,
-		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
-		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, responseLanguage,
-		handleSelectModel, handleThinkingChange, handleServiceTierChange, handleResponseLanguageChange, error, setError,
-		buildSubmitParams, recordRecentCustomCwd,
+		targets,
+		selectedTarget,
+		isCustomMode,
+		canIsolateWorktree,
+		isolateActive,
+		groupedByCheckout,
+		filteredRecentFolders,
+		normalizedHome,
+		showHomeOption,
+		activeDirectory,
+		resolvedFilePaths,
+		filePathsLoading,
+		previewWorktreePath,
+		targetTriggerLabel,
+		canBrowseFolder,
+		resolvedListFolders,
+		quickRoots,
+		onPickNative,
+		customPath,
+		setCustomPath,
+		createWorktree,
+		setCreateWorktree,
+		branchName,
+		setBranchName,
+		workspaceId,
+		setWorkspaceId,
+		setUseCustomPath,
+		setSelectedTargetKey,
+		setMentionRequested,
+		mentionRequested,
+		effectiveRepoKey,
+		projectContext,
+		explicitProjectId,
+		setExplicitProjectId,
+		spawnDialogContext,
+		menuPickerOpen,
+		setMenuPickerOpen,
+		menuPickerInitialPath,
+		menuPickerNotice,
+		setMenuPickerNotice,
+		applyPickedFolder,
+		handleMenuBrowseFolder,
+		prefs,
+		setPrefs,
+		provider,
+		modelId,
+		thinking,
+		serviceTier,
+		responseLanguage,
+		handleSelectModel,
+		handleThinkingChange,
+		handleServiceTierChange,
+		handleResponseLanguageChange,
+		error,
+		setError,
+		buildSubmitParams,
+		recordRecentCustomCwd,
 	};
 }
 
@@ -616,10 +727,7 @@ export function DraftTargetRail({
 						side="top"
 						align="start"
 						sideOffset={6}
-						className={cn(
-							"surface-popover p-2 text-meta",
-							compact ? "w-[min(312px,calc(100vw-24px))]" : "w-[min(360px,calc(100vw-24px))]",
-						)}
+						className={cn("surface-popover p-2 text-meta", compact ? "w-[min(312px,calc(100vw-24px))]" : "w-[min(360px,calc(100vw-24px))]")}
 						data-draft-target-popover=""
 						data-draft-worktree-menu=""
 					>
@@ -630,8 +738,9 @@ export function DraftTargetRail({
 									{availableNodes!.map((n) => {
 										const active = n.id === nodeId;
 										return (
-											<button
+											<Pressable
 												key={n.id}
+												variant="row"
 												type="button"
 												disabled={disabled}
 												aria-pressed={active}
@@ -645,7 +754,7 @@ export function DraftTargetRail({
 												<PopoverRowCheck active={active} />
 												<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
 												<span className={cn("min-w-0 flex-1 truncate", active && "font-medium")}>{n.name}</span>
-											</button>
+											</Pressable>
 										);
 									})}
 								</div>
@@ -669,9 +778,7 @@ export function DraftTargetRail({
 										key={group.items[0]!.key}
 										icon={group.items[0]!.checkout.kind === "git" ? "branch" : "folder"}
 										label={
-											group.items[0]!.branch
-												? `${group.items[0]!.checkoutName} · ${group.items[0]!.branch}`
-												: group.items[0]!.checkoutName
+											group.items[0]!.branch ? `${group.items[0]!.checkoutName} · ${group.items[0]!.branch}` : group.items[0]!.checkoutName
 										}
 										hint={homePath(group.items[0]!.path, home)}
 										active={!c.isCustomMode && c.selectedTarget?.key === group.items[0]!.key}
@@ -753,7 +860,8 @@ export function DraftTargetRail({
 								<div className="my-1.5 h-px bg-line" />
 								<div className="px-2 pb-1 text-meta font-medium text-subtle">Workspace</div>
 								<div className="max-h-36 space-y-0.5 overflow-y-auto" data-draft-workspace-menu="">
-									<button
+									<Pressable
+										variant="row"
 										type="button"
 										disabled={controlsDisabled}
 										data-draft-workspace-option=""
@@ -766,12 +874,13 @@ export function DraftTargetRail({
 										<PopoverRowCheck active={!c.workspaceId} />
 										<span className={cn("min-w-0 flex-1 truncate", !c.workspaceId && "font-medium")}>No workspace</span>
 										<span className="ml-auto shrink-0 text-meta text-subtle">Ungrouped</span>
-									</button>
+									</Pressable>
 									{workspaces.map((ws) => {
 										const active = c.workspaceId === ws.id;
 										return (
-											<button
+											<Pressable
 												key={ws.id}
+												variant="row"
 												type="button"
 												disabled={controlsDisabled}
 												data-draft-workspace-option={ws.id}
@@ -783,12 +892,13 @@ export function DraftTargetRail({
 											>
 												<PopoverRowCheck active={active} />
 												<span className={cn("min-w-0 flex-1 truncate", active && "font-medium")}>{ws.name}</span>
-												<span className="ml-auto shrink-0 font-mono text-meta text-subtle">#{ws.roomName}</span>
-											</button>
+												<span className="ml-auto shrink-0 font-mono text-meta text-subtle">{formatRoomLabel(ws.roomName)}</span>
+											</Pressable>
 										);
 									})}
 									{onCreateWorkspace && (
-										<button
+										<Pressable
+											variant="row"
 											type="button"
 											disabled={controlsDisabled}
 											data-draft-create-workspace=""
@@ -802,7 +912,7 @@ export function DraftTargetRail({
 												<Icon name="plus" {...uiIcon(14)} />
 											</span>
 											<span>New Workspace…</span>
-										</button>
+										</Pressable>
 									)}
 								</div>
 							</>
@@ -891,17 +1001,18 @@ export function DraftTargetRail({
 									}}
 								/>
 								{pathInputDirty && (
-									<button
+									<IconButton
 										type="button"
+										label="Apply directory"
+										tooltip="Apply directory"
+										variant="default"
 										disabled={controlsDisabled}
 										onClick={confirmCustomPath}
-										aria-label="Apply directory"
-										data-tip="Apply directory"
 										data-draft-custom-path-apply=""
-										className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm bg-ink text-page transition-opacity duration-[120ms] outline-none hover:opacity-85 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+										className="shrink-0"
 									>
 										<Check {...uiIcon(14)} />
-									</button>
+									</IconButton>
 								)}
 								{c.canBrowseFolder && (
 									<Button
@@ -932,7 +1043,9 @@ export function DraftTargetRail({
 
 				{showMultiProject && (
 					<>
-						<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
+						<span className="shrink-0 text-subtle" aria-hidden="true">
+							·
+						</span>
 						<ProjectContextSelector
 							projects={logicalProjects!}
 							repoKey={c.effectiveRepoKey ?? repoKey ?? null}
@@ -949,23 +1062,31 @@ export function DraftTargetRail({
 			</div>
 
 			{onOpenSpawnDialog && (
-				<button
+				<IconButton
 					type="button"
+					label="More options"
+					tooltip="More options"
+					size="icon-xs"
 					disabled={controlsDisabled}
 					onClick={() => onOpenSpawnDialog(c.spawnDialogContext)}
-					aria-label="More options"
-					data-tip="More options"
 					data-draft-open-spawn-dialog=""
-					className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] outline-none hover:bg-soft hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 				>
 					<MoreHorizontal {...uiIcon(14)} />
-				</button>
+				</IconButton>
 			)}
 		</div>
 	);
 }
 
-export function DraftFolderPickerModal({ nodeName, home, controller }: { nodeName: string; home: string; controller: DraftTargetController }) {
+export function DraftFolderPickerModal({
+	nodeName,
+	home,
+	controller,
+}: {
+	nodeName: string;
+	home: string;
+	controller: DraftTargetController;
+}) {
 	if (!controller.resolvedListFolders) return null;
 	const close = () => {
 		controller.setMenuPickerOpen(false);
@@ -982,7 +1103,10 @@ export function DraftFolderPickerModal({ nodeName, home, controller }: { nodeNam
 			{...(controller.menuPickerNotice ? { notice: controller.menuPickerNotice } : {})}
 			listFolders={controller.resolvedListFolders}
 			quickRoots={controller.quickRoots}
-			onSelect={(selectedAbsPath) => { close(); controller.applyPickedFolder(selectedAbsPath); }}
+			onSelect={(selectedAbsPath) => {
+				close();
+				controller.applyPickedFolder(selectedAbsPath);
+			}}
 			onCancel={close}
 		/>
 	);
@@ -990,8 +1114,21 @@ export function DraftFolderPickerModal({ nodeName, home, controller }: { nodeNam
 
 export function DraftThreadView(props: DraftThreadViewProps) {
 	const {
-		nodeName, home, providers = [], availableCommands = [], canManageProviders = false, onConnectProvider,
-		onOpenSpawnDialog, connected = true, surfaceChips, onDismissSurfaceChip, onConsumeSurfaceChips, onSelectSurfaceChip, compact = false, onSubmitDraft, className,
+		nodeName,
+		home,
+		providers = [],
+		availableCommands = [],
+		canManageProviders = false,
+		onConnectProvider,
+		onOpenSpawnDialog,
+		connected = true,
+		surfaceChips,
+		onDismissSurfaceChip,
+		onConsumeSurfaceChips,
+		onSelectSurfaceChip,
+		compact = false,
+		onSubmitDraft,
+		className,
 	} = props;
 	const controller = useDraftTargetController({ ...props, providers, connected, active: true });
 	const [submitting, setSubmitting] = useState(false);

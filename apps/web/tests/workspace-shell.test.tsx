@@ -15,7 +15,12 @@ const ranList = () => q("[data-ran]")?.getAttribute("data-ran");
 const expectMenuClosed = (name?: string) => waitFor(() => expect(screen.queryByRole("menu", name ? { name } : undefined)).toBeNull());
 const expectFocus = (el: Element | null) => waitFor(() => expect(document.activeElement).toBe(el));
 const expectFocusedText = (text: string) => waitFor(() => expect(document.activeElement?.textContent).toBe(text));
-const waitEl = <T extends Element = HTMLElement>(sel: string) => waitFor(() => { const el = q<T>(sel); if (!el) throw new Error(`${sel} missing`); return el; });
+const waitEl = <T extends Element = HTMLElement>(sel: string) =>
+	waitFor(() => {
+		const el = q<T>(sel);
+		if (!el) throw new Error(`${sel} missing`);
+		return el;
+	});
 
 function openAt(by: "keyboard" | "pointer") {
 	const button = screen.getByRole("button", { name: "Open" });
@@ -38,23 +43,60 @@ function MenuHost({ items }: { items?: (ran: (id: string) => void) => MenuEntry[
 	];
 	return (
 		<div {...WORKSPACE_ROOT}>
-			<button type="button" onClick={(e) => (openFor ? close() : open({ ...menuBelow(e.currentTarget), label: "Things", items: entries }))}>Open</button>
-			<output data-ran={ran.join(",")} />{menu}
+			<button type="button" onClick={(e) => (openFor ? close() : open({ ...menuBelow(e.currentTarget), label: "Things", items: entries }))}>
+				Open
+			</button>
+			<output data-ran={ran.join(",")} />
+			{menu}
 		</div>
 	);
 }
 
-function TooltipHost({ label, command, withRoot, ariaLabel, text }: { label: string | undefined; command?: "help"; withRoot?: boolean; ariaLabel?: string; text: string }) {
+function TooltipHost({
+	label,
+	command,
+	withRoot,
+	ariaLabel,
+	text,
+}: {
+	label: string | undefined;
+	command?: "help";
+	withRoot?: boolean;
+	ariaLabel?: string;
+	text: string;
+}) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
-	return <div ref={setRoot} {...(withRoot ? WORKSPACE_ROOT : {})}><button type="button" aria-label={ariaLabel} {...tip(label, command)}>{text}</button><WorkspaceTooltips root={root} /></div>;
+	return (
+		<div ref={setRoot} {...(withRoot ? WORKSPACE_ROOT : {})}>
+			<button type="button" aria-label={ariaLabel} {...tip(label, command)}>
+				{text}
+			</button>
+			<WorkspaceTooltips root={root} />
+		</div>
+	);
 }
 
 function DialogMenuHost() {
 	const [asking, setAsking] = useState(false);
-	return <><MenuHost items={() => [{ id: "add", label: "Add Project…", run: () => setAsking(true) }]} />{asking && <Dialog open onOpenChange={(o) => !o && setAsking(false)}><DialogContent><DialogTitle>Add</DialogTitle><input autoFocus aria-label="Folder" /></DialogContent></Dialog>}</>;
+	return (
+		<>
+			<MenuHost items={() => [{ id: "add", label: "Add Project…", run: () => setAsking(true) }]} />
+			{asking && (
+				<Dialog open onOpenChange={(o) => !o && setAsking(false)}>
+					<DialogContent>
+						<DialogTitle>Add</DialogTitle>
+						<input autoFocus aria-label="Folder" />
+					</DialogContent>
+				</Dialog>
+			)}
+		</>
+	);
 }
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+});
 
 describe("Workspace's frame", () => {
 	beforeAll(preloadWorkspace, 60_000);
@@ -63,7 +105,8 @@ describe("Workspace's frame", () => {
 		renderApp("/workspace", createFakeServer({ features: [] }).fetch);
 		await screen.findByText("Nodes are off on this server", {}, firstRender);
 		expect([q("[data-workspace] [data-workspace-bar]"), q("[data-activity-rail]")]).not.toContain(null);
-		for (const absent of ["[data-sign-band]", "[data-workspace-header]", "[data-workspace-status]", "[data-rail-domain='chatrooms']"]) expect(q(absent)).toBeNull();
+		for (const absent of ["[data-sign-band]", "[data-workspace-header]", "[data-workspace-status]", "[data-rail-domain='chatrooms']"])
+			expect(q(absent)).toBeNull();
 
 		fireEvent.click(q("[data-rail-domain='pika']")!);
 		const archiveSidebar = q("[data-pika-archive-sidebar]")!;
@@ -93,11 +136,18 @@ describe("Workspace's menu", () => {
 		render(<MenuHost />);
 		const { button } = openAt("keyboard");
 		await expectFocusedText("Alpha");
-		expect([q("[data-highlighted]"), Boolean(document.activeElement?.querySelector("[data-slot='dropdown-menu-icon'] svg"))]).toEqual([document.activeElement, true]);
+		expect([q("[data-highlighted]"), Boolean(document.activeElement?.querySelector("[data-slot='dropdown-menu-icon'] svg"))]).toEqual([
+			document.activeElement,
+			true,
+		]);
 
 		activeKey("ArrowDown");
 		const bravo = document.activeElement!;
-		expect([bravo.textContent, bravo.getAttribute("aria-disabled"), document.getElementById(bravo.getAttribute("aria-describedby")!)?.textContent]).toEqual(["Bravo", "true", "Update pika-node on mac to use this"]);
+		expect([
+			bravo.textContent,
+			bravo.getAttribute("aria-disabled"),
+			document.getElementById(bravo.getAttribute("aria-describedby")!)?.textContent,
+		]).toEqual(["Bravo", "true", "Update pika-node on mac to use this"]);
 		await waitFor(() => expect(q("[data-menu-reason]")?.textContent).toBe("Update pika-node on mac to use this"));
 		fireEvent.click(bravo);
 		expect([ranList(), Boolean(screen.getByRole("menu"))]).toEqual(["", true]);
@@ -105,7 +155,10 @@ describe("Workspace's menu", () => {
 		activeKey("ArrowDown");
 		expect(document.activeElement?.textContent).toContain("Charlie");
 		await waitFor(() => expect(q("[data-menu-reason]")).toBeNull());
-		expect([document.activeElement?.querySelector("kbd")?.textContent, document.activeElement?.getAttribute("data-variant")]).toEqual(["⌘C", "destructive"]);
+		expect([document.activeElement?.querySelector("kbd")?.textContent, document.activeElement?.getAttribute("data-variant")]).toEqual([
+			"⌘C",
+			"destructive",
+		]);
 
 		activeKey("a");
 		await expectFocusedText("Alpha");
@@ -137,16 +190,33 @@ describe("Workspace's menu", () => {
 		render(
 			<MenuHost
 				items={(ran) => [
-					{ kind: "header", label: "atlas · mac" }, { id: "t", label: "New Terminal", run: () => ran("t") }, "separator",
+					{ kind: "header", label: "atlas · mac" },
+					{ id: "t", label: "New Terminal", run: () => ran("t") },
+					"separator",
 					{ kind: "header", label: "Other nodes" },
-					{ id: "node01", label: "node01", icon: "node", submenu: [{ id: "t", label: "New Terminal", run: () => ran("node01:t") }, { id: "p", label: "Add Project…", run: () => ran("node01:p") }] },
+					{
+						id: "node01",
+						label: "node01",
+						icon: "node",
+						submenu: [
+							{ id: "t", label: "New Terminal", run: () => ran("node01:t") },
+							{ id: "p", label: "Add Project…", run: () => ran("node01:p") },
+						],
+					},
 				]}
 			/>,
 		);
 		const { button } = openAt("keyboard");
-		expect(within(screen.getByRole("group", { name: "atlas · mac" })).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["New Terminal"]);
+		expect(
+			within(screen.getByRole("group", { name: "atlas · mac" }))
+				.getAllByRole("menuitem")
+				.map((i) => i.textContent),
+		).toEqual(["New Terminal"]);
 		const parent = screen.getByRole("menuitem", { name: "node01" });
-		expect([within(screen.getByRole("group", { name: "Other nodes" })).getByRole("menuitem"), parent.getAttribute("aria-haspopup")]).toEqual([parent, "menu"]);
+		expect([
+			within(screen.getByRole("group", { name: "Other nodes" })).getByRole("menuitem"),
+			parent.getAttribute("aria-haspopup"),
+		]).toEqual([parent, "menu"]);
 
 		await expectFocusedText("New Terminal");
 		activeKey("ArrowDown");
@@ -215,7 +285,11 @@ describe("Workspace's tooltips", () => {
 			const bubble = q("[data-tooltip]");
 			// Nothing of it takes a press that is meant for what lies below.
 			expect(bubble!.parentElement!.className).toContain("pointer-events-none");
-			expect([bubble?.textContent?.startsWith("Keyboard shortcuts"), Boolean(bubble?.querySelector("kbd")?.textContent), bubble?.getAttribute("aria-hidden")]).toEqual([true, true, "true"]);
+			expect([
+				bubble?.textContent?.startsWith("Keyboard shortcuts"),
+				Boolean(bubble?.querySelector("kbd")?.textContent),
+				bubble?.getAttribute("aria-hidden"),
+			]).toEqual([true, true, "true"]);
 			fireEvent.pointerDown(button);
 		} else {
 			render(<TooltipHost label="Kill" text="x" />);

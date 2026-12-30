@@ -11,7 +11,10 @@ import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { renderWithApi } from "./support/render";
 import { DEFAULT_HOME, jsonResponse, makeAgent, makeTerminal, pinFakeNode, reply, replyError, wireFakeNodeRpc } from "./support/workspace";
 
-beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); Element.prototype.scrollIntoView = () => {}; });
+beforeAll(() => {
+	vi.stubGlobal("crypto", nodeCrypto);
+	Element.prototype.scrollIntoView = () => {};
+});
 
 function deckServer() {
 	const sent: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -21,34 +24,50 @@ function deckServer() {
 		const [method, body] = [init?.method ?? "GET", init?.body ? (JSON.parse(String(init.body)) as unknown) : undefined];
 		sent.push({ method, path: url.pathname, ...(body ? { body } : {}) });
 		if (url.pathname === "/api/health") return jsonResponse({ ok: true, version: "0.9.0", basePath: "/", features: ["nodes"] });
-		if (url.pathname === "/api/v1/workspace/project-keys") return jsonResponse({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
+		if (url.pathname === "/api/v1/workspace/project-keys")
+			return jsonResponse({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
 		if (url.pathname === "/api/v1/workspace/projects") return jsonResponse({ projects: [...rows.values()] });
 		const m = /^\/api\/v1\/workspace\/projects\/(.+)$/.exec(url.pathname);
 		if (!m) return jsonResponse({ error: "not_found" }, 404);
 		const key = decodeURIComponent(m[1]!);
 		if (method === "DELETE") return jsonResponse({ deleted: rows.delete(key) });
 		const row = { key, name: null, collapsed: false, ...rows.get(key), ...(body as object), updatedAt: "2026-11-12T00:00:00Z" };
-		return rows.set(key, row), jsonResponse(row);
+		return (rows.set(key, row), jsonResponse(row));
 	}) as typeof fetch;
 	return { sent, rows, fetchImpl };
 }
 
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
-const shell = (id: string, extra: Partial<TerminalInfo> = {}) => makeTerminal(id, { cwd: DEFAULT_HOME, pid: 1, createdAt: 1, argv: ["/bin/zsh", "-l"], ...extra });
+const shell = (id: string, extra: Partial<TerminalInfo> = {}) =>
+	makeTerminal(id, { cwd: DEFAULT_HOME, pid: 1, createdAt: 1, argv: ["/bin/zsh", "-l"], ...extra });
 
 describe("Deck on checkouts", () => {
 	let client: NodesClient | undefined;
 	let node: FakeNode;
 	const baseRepo = () => gitCheckout("a", `${DEFAULT_HOME}/repo`);
 
-	afterEach(() => { client?.dispose(); client = undefined; });
+	afterEach(() => {
+		client?.dispose();
+		client = undefined;
+	});
 
-	async function open(opts: { repo?: Checkout; checkouts?: Checkout[]; agents?: AgentInfo[]; terminals?: TerminalInfo[]; capabilities?: string[]; onMessage?: (msg: ClientMessage, fake: FakeNode) => boolean | undefined } = {}) {
+	async function open(
+		opts: {
+			repo?: Checkout;
+			checkouts?: Checkout[];
+			agents?: AgentInfo[];
+			terminals?: TerminalInfo[];
+			capabilities?: string[];
+			onMessage?: (msg: ClientMessage, fake: FakeNode) => boolean | undefined;
+		} = {},
+	) {
 		const [repo, server] = [opts.repo ?? baseRepo(), deckServer()];
 		const checkouts = opts.checkouts ?? [repo];
 		node = await FakeNode.create("node-1");
 		wireFakeNodeRpc(node, {
-			home: DEFAULT_HOME, capabilities: ["terminal", "files", ...(opts.capabilities ?? [])], checkouts,
+			home: DEFAULT_HOME,
+			capabilities: ["terminal", "files", ...(opts.capabilities ?? [])],
+			checkouts,
 			...(opts.agents ? { agents: opts.agents } : {}),
 			terminals: opts.terminals ?? [shell("t1", placed(repo, repo.path)), shell("t2", { cwd: "/srv" })],
 			onMessage: (msg, fake) => opts.onMessage?.(msg, fake) === true || msg.type === "fs.list" || msg.type === "git.status",
@@ -56,9 +75,12 @@ describe("Deck on checkouts", () => {
 		const { store } = await pinFakeNode(node, "node01");
 		renderWithApi(
 			<NodesClientFactory.Provider value={(o) => (client = new NodesClient({ ...o, store, socket: { create: socketTo(node, "node01") } }))}>
-				<Routes><Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} /></Routes>
+				<Routes>
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+				</Routes>
 			</NodesClientFactory.Provider>,
-			server.fetchImpl, "/workspace/node-1",
+			server.fetchImpl,
+			"/workspace/node-1",
 		);
 		await waitFor(() => expect(q("[data-agent-list]")).not.toBeNull());
 		await act(() => settle(40));
@@ -71,24 +93,43 @@ describe("Deck on checkouts", () => {
 		fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
 		fireEvent.click(q(`[${menu}] [data-menu-item='${item}']`)!);
 	};
-	const agentsUnder = (path: string) => [...document.querySelectorAll(`[data-worktree-card='${path}'] [data-agent-row]`)].map((r) => r.getAttribute("data-agent-row"));
+	const agentsUnder = (path: string) =>
+		[...document.querySelectorAll(`[data-worktree-card='${path}'] [data-agent-row]`)].map((r) => r.getAttribute("data-agent-row"));
 	const received = (type: string) => node.received.filter((m) => m.type === type);
 	const waitRec = (type: string, len: number) => waitFor(() => expect(received(type)).toHaveLength(len));
-	const drawn = () => [...document.querySelectorAll("[data-layer-terminal]")].map((b) => b.getAttribute("data-layer-terminal")!.split("\n")[1]).sort();
+	const drawn = () =>
+		[...document.querySelectorAll("[data-layer-terminal]")].map((b) => b.getAttribute("data-layer-terminal")!.split("\n")[1]).sort();
 	const expectDrawn = (ids: string[]) => waitFor(() => expect(drawn()).toEqual(ids));
 	const footer = (id: string) => q(`[data-layer-terminal='node-1\\a ${id}']`)!.querySelector("[data-setup-footer]");
 	const clickFooter = (id: string, action: string) => fireEvent.click(footer(id)!.querySelector(`[data-setup-action='${action}']`)!);
-	const send = (event: NodeMessage) => act(async () => { await node.send(event); await settle(); });
+	const send = (event: NodeMessage) =>
+		act(async () => {
+			await node.send(event);
+			await settle();
+		});
 	const exitTerm = (terminalId: string, code: number) => send({ type: "term.exit", terminalId, code, signal: null });
-	const replaceTerm = async (oldId: string, terminal: TerminalInfo, replacedBy?: string) => { await send({ type: "term.created", terminal }); await send({ type: "term.removed", terminalId: oldId, ...(replacedBy ? { replacedBy } : {}) }); };
-	const setupTerm = (id: string, repo: Checkout, path: string) => shell(id, { ...placed(repo, path), argv: ["sh", "-c", "npm ci"], role: "setup" });
+	const replaceTerm = async (oldId: string, terminal: TerminalInfo, replacedBy?: string) => {
+		await send({ type: "term.created", terminal });
+		await send({ type: "term.removed", terminalId: oldId, ...(replacedBy ? { replacedBy } : {}) });
+	};
+	const setupTerm = (id: string, repo: Checkout, path: string) =>
+		shell(id, { ...placed(repo, path), argv: ["sh", "-c", "npm ci"], role: "setup" });
 
 	it("groups by the server's key, places terminals by checkoutId and worktreePath, and keeps a layout per worktree", async () => {
 		const { repo, server } = await open();
-		expect(server.sent.filter((i) => i.path === "/api/v1/workspace/project-keys")).toEqual([{ method: "POST", path: "/api/v1/workspace/project-keys", body: { items: [{ repository: repo.repository, project: "repo", node: "node-1" }] } }]);
+		expect(server.sent.filter((i) => i.path === "/api/v1/workspace/project-keys")).toEqual([
+			{
+				method: "POST",
+				path: "/api/v1/workspace/project-keys",
+				body: { items: [{ repository: repo.repository, project: "repo", node: "node-1" }] },
+			},
+		]);
 		expect([q("[data-project-name]")!.textContent, agentsUnder(repo.path), agentsUnder("other:")]).toEqual(["repo", [], []]);
 		await waitFor(() => expect(q("[data-workspace-place]")!.textContent).toBe("main · repo"));
-		const stored = JSON.parse(localStorage.getItem(`${WORKSPACE_KEY_PREFIX}node-1`)!) as { version: number; layouts: Record<string, unknown> };
+		const stored = JSON.parse(localStorage.getItem(`${WORKSPACE_KEY_PREFIX}node-1`)!) as {
+			version: number;
+			layouts: Record<string, unknown>;
+		};
 		expect([stored.version, Object.keys(stored.layouts).sort()]).toEqual([2, [placeKey(repo.id, repo.path), "other:"].sort()]);
 
 		await send({ type: "term.placed", terminalId: "t1", checkoutId: null, worktreePath: null });
@@ -96,7 +137,11 @@ describe("Deck on checkouts", () => {
 
 		fireEvent.click(q("[data-project-heading]")!);
 		await waitFor(() => expect(server.sent.some((i) => i.method === "PATCH")).toBe(true));
-		expect(server.sent.find((i) => i.method === "PATCH")).toEqual({ method: "PATCH", path: `/api/v1/workspace/projects/${encodeURIComponent(`repo:${repo.repository}`)}`, body: { collapsed: true } });
+		expect(server.sent.find((i) => i.method === "PATCH")).toEqual({
+			method: "PATCH",
+			path: `/api/v1/workspace/projects/${encodeURIComponent(`repo:${repo.repository}`)}`,
+			body: { collapsed: true },
+		});
 		expect(q("[data-project-heading]")!.getAttribute("aria-expanded")).toBe("false");
 	});
 
@@ -104,18 +149,34 @@ describe("Deck on checkouts", () => {
 		const repo: Checkout = { ...baseRepo(), settings: { setupScript: "npm ci" } };
 		const fix = worktree(`${DEFAULT_HOME}/repo/.git/pika/worktrees/user/fix`, "fix");
 		const setup = shell("t9", { argv: ["sh", "-c", "npm ci"], ...placed(repo, fix.path) });
-		await open({ repo, onMessage: (msg, fake) => { if (msg.type === "worktree.create") return reply(fake, msg.id, { checkout: { ...repo, worktrees: [...repo.worktrees, fix] }, worktree: fix, setupTerminal: setup }), true; } });
+		await open({
+			repo,
+			onMessage: (msg, fake) => {
+				if (msg.type === "worktree.create")
+					return (
+						reply(fake, msg.id, { checkout: { ...repo, worktrees: [...repo.worktrees, fix] }, worktree: fix, setupTerminal: setup }), true
+					);
+			},
+		});
 		openMenu(q("[data-project-heading]")!, "data-project-menu", "new-worktree");
 		const dialog = await screen.findByRole("dialog", { name: "New worktree of repo" });
 		fireEvent.change(dialog.querySelector("[data-worktree-name]")!, { target: { value: "fix" } });
-		expect([dialog.querySelector("[data-worktree-path-preview]")!.textContent, Boolean(dialog.querySelector("[data-worktree-setup]"))]).toEqual(["~/repo/.git/pika/worktrees/user/fix", true]);
+		expect([
+			dialog.querySelector("[data-worktree-path-preview]")!.textContent,
+			Boolean(dialog.querySelector("[data-worktree-setup]")),
+		]).toEqual(["~/repo/.git/pika/worktrees/user/fix", true]);
 		fireEvent.click(within(dialog).getByRole("checkbox", { name: "Start pi in it" }));
 		fireEvent.click(dialog.querySelector("[data-worktree-submit]")!);
 		await waitRec("worktree.create", 1);
 		expect(received("worktree.create")[0]).toMatchObject({ checkoutId: repo.id, name: "fix", base: "HEAD", cols: 80, rows: 24 });
 		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 		await act(() => settle());
-		expect([q("[data-workspace-place]")!.textContent, Boolean(q("[data-layer-terminal='node-1\\a t9']")), agentsUnder(fix.path), received("term.create").length]).toEqual(["fix · repo", true, [], 0]);
+		expect([
+			q("[data-workspace-place]")!.textContent,
+			Boolean(q("[data-layer-terminal='node-1\\a t9']")),
+			agentsUnder(fix.path),
+			received("term.create").length,
+		]).toEqual(["fix · repo", true, [], 0]);
 	});
 
 	it("keeps an exited setup terminal's pane with a footer: Rerun, Open shell here, Close; other panes still go", async () => {
@@ -123,18 +184,30 @@ describe("Deck on checkouts", () => {
 		const repo: Checkout = { ...baseRepo(), worktrees: [...baseRepo().worktrees, fix] };
 		const inFix = placed(repo, fix.path);
 		await open({
-			repo, capabilities: ["terminal"], terminals: [setupTerm("s1", repo, fix.path), setupTerm("s2", repo, fix.path), shell("t3", inFix)],
+			repo,
+			capabilities: ["terminal"],
+			terminals: [setupTerm("s1", repo, fix.path), setupTerm("s2", repo, fix.path), shell("t3", inFix)],
 			onMessage: (msg, fake) => {
-				if (msg.type === "term.restart") return reply(fake, msg.id, { terminal: setupTerm("s9", repo, fix.path) }), true;
-				if (msg.type === "term.create") return reply(fake, msg.id, { terminal: shell("t11", { ...inFix, cols: msg.cols, rows: msg.rows }) }), true;
-				if (msg.type === "term.kill") return reply(fake, msg.id, {}), true;
+				if (msg.type === "term.restart") return (reply(fake, msg.id, { terminal: setupTerm("s9", repo, fix.path) }), true);
+				if (msg.type === "term.create")
+					return (reply(fake, msg.id, { terminal: shell("t11", { ...inFix, cols: msg.cols, rows: msg.rows }) }), true);
+				if (msg.type === "term.kill") return (reply(fake, msg.id, {}), true);
 			},
 		});
 		await expectDrawn(["s1", "s2", "t3"]);
 		expect(footer("s1")).toBeNull();
 
-		await exitTerm("s1", 1); await exitTerm("s2", 0); await exitTerm("t3", 0);
-		expect([drawn(), footer("s1")!.getAttribute("data-setup-footer"), footer("s1")!.querySelector("[data-setup-outcome]")!.textContent, footer("s2")!.querySelector("[data-setup-outcome]")!.textContent, [...footer("s1")!.querySelectorAll("button")].map((b) => b.textContent), agentsUnder(fix.path)]).toEqual([["s1", "s2"], "error", "Setup failed (exit 1)", "Setup finished", ["Rerun", "Open shell here", "Close"], []]);
+		await exitTerm("s1", 1);
+		await exitTerm("s2", 0);
+		await exitTerm("t3", 0);
+		expect([
+			drawn(),
+			footer("s1")!.getAttribute("data-setup-footer"),
+			footer("s1")!.querySelector("[data-setup-outcome]")!.textContent,
+			footer("s2")!.querySelector("[data-setup-outcome]")!.textContent,
+			[...footer("s1")!.querySelectorAll("button")].map((b) => b.textContent),
+			agentsUnder(fix.path),
+		]).toEqual([["s1", "s2"], "error", "Setup failed (exit 1)", "Setup finished", ["Rerun", "Open shell here", "Close"], []]);
 
 		clickFooter("s1", "rerun");
 		await waitRec("term.restart", 1);
@@ -164,7 +237,13 @@ describe("Deck on checkouts", () => {
 
 	it("closes an exited setup terminal's pane from its footer", async () => {
 		const repo = baseRepo();
-		await open({ repo, terminals: [setupTerm("s2", repo, repo.path), shell("t1", placed(repo, repo.path))], onMessage: (msg, fake) => { if (msg.type === "term.kill") return reply(fake, msg.id, {}), true; } });
+		await open({
+			repo,
+			terminals: [setupTerm("s2", repo, repo.path), shell("t1", placed(repo, repo.path))],
+			onMessage: (msg, fake) => {
+				if (msg.type === "term.kill") return (reply(fake, msg.id, {}), true);
+			},
+		});
 		await expectDrawn(["s2", "t1"]);
 		await exitTerm("s2", 0);
 		expect(footer("s2")!.getAttribute("data-setup-footer")).toBe("done");
@@ -175,12 +254,16 @@ describe("Deck on checkouts", () => {
 		await expectDrawn(["t1"]);
 	});
 
-	async function runBusyRemoval(onRetry: (msg: Extract<ClientMessage, { type: "worktree.remove" }>, fake: FakeNode, repo: Checkout) => void, deleteBranch = false) {
+	async function runBusyRemoval(
+		onRetry: (msg: Extract<ClientMessage, { type: "worktree.remove" }>, fake: FakeNode, repo: Checkout) => void,
+		deleteBranch = false,
+	) {
 		const fix = worktree(`${DEFAULT_HOME}/repo-fix`, "fix");
 		const repo: Checkout = { ...baseRepo(), worktrees: [...baseRepo().worktrees, fix] };
 		const removals: ClientMessage[] = [];
 		await open({
-			repo, terminals: [shell("t3", placed(repo, fix.path))],
+			repo,
+			terminals: [shell("t3", placed(repo, fix.path))],
 			onMessage: (msg, fake) => {
 				if (msg.type !== "worktree.remove") return;
 				removals.push(msg);
@@ -198,13 +281,22 @@ describe("Deck on checkouts", () => {
 	}
 
 	it("removes a worktree: busy offers to stop its terminals, the branch kept unless asked", async () => {
-		const { fix, repo, removals } = await runBusyRemoval((msg, fake, r) => reply(fake, msg.id, { checkout: { ...r, worktrees: [r.worktrees[0]!] }, branch: { name: "fix", deleted: false, message: "error: the branch 'fix' is not fully merged" } }), true);
+		const { fix, repo, removals } = await runBusyRemoval(
+			(msg, fake, r) =>
+				reply(fake, msg.id, {
+					checkout: { ...r, worktrees: [r.worktrees[0]!] },
+					branch: { name: "fix", deleted: false, message: "error: the branch 'fix' is not fully merged" },
+				}),
+			true,
+		);
 		await waitFor(() => expect(removals).toHaveLength(2));
 		expect(removals.map((m) => ({ ...m, id: undefined }))).toEqual([
 			{ type: "worktree.remove", id: undefined, checkoutId: repo.id, path: fix.path, deleteBranch: true },
 			{ type: "worktree.remove", id: undefined, checkoutId: repo.id, path: fix.path, deleteBranch: true, force: true },
 		]);
-		await waitFor(() => expect(q("[data-undo-notice]")!.textContent).toContain("kept the branch fix: error: the branch 'fix' is not fully merged"));
+		await waitFor(() =>
+			expect(q("[data-undo-notice]")!.textContent).toContain("kept the branch fix: error: the branch 'fix' is not fully merged"),
+		);
 		expect(q(`[data-worktree-card='${fix.path}']`)).toBeNull();
 	});
 
@@ -220,7 +312,13 @@ describe("Deck on checkouts", () => {
 
 	it("removes a checkout from Workspace with an undo that unhides it", async () => {
 		const [hidden, repo] = [[] as string[], baseRepo()];
-		await open({ repo, onMessage: (msg, fake) => { if (msg.type === "checkout.hide") return hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true; if (msg.type === "checkout.unhide") return reply(fake, msg.id, { checkout: repo }), true; } });
+		await open({
+			repo,
+			onMessage: (msg, fake) => {
+				if (msg.type === "checkout.hide") return (hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true);
+				if (msg.type === "checkout.unhide") return (reply(fake, msg.id, { checkout: repo }), true);
+			},
+		});
 		openMenu(q("[data-project-heading]")!, "data-project-menu", "hide");
 		await waitFor(() => expect(hidden).toEqual([repo.id]));
 		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
@@ -249,11 +347,11 @@ describe("Deck on checkouts", () => {
 			capabilities: ["agent"],
 			agents: [idleThread],
 			onMessage: (msg, fake) => {
-				if (msg.type === "checkout.hide") return hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true;
-				if (msg.type === "checkout.unhide") return reply(fake, msg.id, { checkout: repo }), true;
+				if (msg.type === "checkout.hide") return (hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true);
+				if (msg.type === "checkout.unhide") return (reply(fake, msg.id, { checkout: repo }), true);
 				if (msg.type === "agent.archive") {
 					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
-					return reply(fake, msg.id, { agent: { ...idleThread, archived: msg.archived } }), true;
+					return (reply(fake, msg.id, { agent: { ...idleThread, archived: msg.archived } }), true);
 				}
 			},
 		});
@@ -268,7 +366,12 @@ describe("Deck on checkouts", () => {
 
 		fireEvent.click(q("[data-undo]")!);
 		await waitRec("checkout.unhide", 1);
-		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-idle", archived: true }, { agentId: "ag-idle", archived: false }]));
+		await waitFor(() =>
+			expect(archivedCalls).toEqual([
+				{ agentId: "ag-idle", archived: true },
+				{ agentId: "ag-idle", archived: false },
+			]),
+		);
 		await waitFor(() => expect(q("[data-project-heading]")).not.toBeNull());
 		await waitFor(() => expect(q("[data-agent-row='agent:ag-idle']")).not.toBeNull());
 	});
@@ -292,11 +395,11 @@ describe("Deck on checkouts", () => {
 			capabilities: ["agent"],
 			agents: [runningThread],
 			onMessage: (msg, fake) => {
-				if (msg.type === "checkout.hide") return hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true;
-				if (msg.type === "checkout.unhide") return reply(fake, msg.id, { checkout: repo }), true;
+				if (msg.type === "checkout.hide") return (hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true);
+				if (msg.type === "checkout.unhide") return (reply(fake, msg.id, { checkout: repo }), true);
 				if (msg.type === "agent.archive") {
 					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
-					return reply(fake, msg.id, { agent: { ...runningThread, archived: msg.archived } }), true;
+					return (reply(fake, msg.id, { agent: { ...runningThread, archived: msg.archived } }), true);
 				}
 			},
 		});
@@ -348,7 +451,7 @@ describe("Deck on checkouts", () => {
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.archive") {
 					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
-					return reply(fake, msg.id, { agent: { ...orphanThread, archived: msg.archived } }), true;
+					return (reply(fake, msg.id, { agent: { ...orphanThread, archived: msg.archived } }), true);
 				}
 			},
 		});
@@ -360,7 +463,12 @@ describe("Deck on checkouts", () => {
 		expect(q("[data-undo-notice]")!.textContent).toContain("Removed tokenzhang.com from Workspace and archived 1 thread");
 
 		fireEvent.click(q("[data-undo]")!);
-		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-orphan", archived: true }, { agentId: "ag-orphan", archived: false }]));
+		await waitFor(() =>
+			expect(archivedCalls).toEqual([
+				{ agentId: "ag-orphan", archived: true },
+				{ agentId: "ag-orphan", archived: false },
+			]),
+		);
 		await waitFor(() => expect(q("[data-project-name]")?.textContent).toBe("tokenzhang.com"));
 	});
 });

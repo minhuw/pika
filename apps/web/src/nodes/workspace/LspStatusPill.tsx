@@ -6,7 +6,7 @@
 import { AlertCircle, CheckCircle2, Download, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import type { ClientRole } from "../contract";
@@ -173,7 +173,7 @@ export function LspStatusPill({
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
-			<button
+			<Pressable
 				ref={triggerRef}
 				type="button"
 				onClick={() => setOpen((prev) => !prev)}
@@ -210,7 +210,7 @@ export function LspStatusPill({
 						{status.warningCount}W
 					</span>
 				)}
-			</button>
+			</Pressable>
 
 			<PopoverContent
 				anchor={triggerRef}
@@ -252,7 +252,7 @@ export function LspStatusPill({
 
 				<div className="mt-1.5 flex flex-col gap-0.5 border-t border-line pt-1.5">
 					{canInstall && status.serverId && (
-						<button
+						<Pressable
 							type="button"
 							disabled={!isAdmin || busyAction !== null}
 							onClick={() =>
@@ -263,14 +263,15 @@ export function LspStatusPill({
 							}
 							data-lsp-action="install"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<Download {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "install" ? "Installing…" : `Install ${status.catalogEntry?.displayName ?? status.serverId}`}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canTrust && status.projectRoot && status.serverId && (
-						<button
+						<Pressable
 							type="button"
 							disabled={!isAdmin || busyAction !== null}
 							onClick={() =>
@@ -281,14 +282,15 @@ export function LspStatusPill({
 							}
 							data-lsp-action="trust"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<ShieldAlert {...uiIcon(14)} className="shrink-0 text-yellow" />
 							<span>{busyAction === "trust" ? "Trusting…" : "Trust workspace for LSP"}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canClaim && (
-						<button
+						<Pressable
 							type="button"
 							disabled={busyAction !== null}
 							onClick={() =>
@@ -299,14 +301,15 @@ export function LspStatusPill({
 							}
 							data-lsp-action="claim"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<CheckCircle2 {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "claim" ? "Syncing…" : "Use this tab for LSP"}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canRecheck && (
-						<button
+						<Pressable
 							type="button"
 							disabled={busyAction !== null}
 							onClick={() =>
@@ -317,14 +320,15 @@ export function LspStatusPill({
 							}
 							data-lsp-action="recheck"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "recheck" ? "Re-checking…" : "Re-check diagnostics"}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canFixWithAgent && (
-						<button
+						<Pressable
 							type="button"
 							disabled={busyAction !== null}
 							onClick={() => {
@@ -333,14 +337,15 @@ export function LspStatusPill({
 							}}
 							data-lsp-action="fix-with-agent"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<Sparkles {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>Fix with Agent</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canReopen && (
-						<button
+						<Pressable
 							type="button"
 							disabled={busyAction !== null}
 							onClick={() =>
@@ -351,14 +356,15 @@ export function LspStatusPill({
 							}
 							data-lsp-action="reopen"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "reopen" ? "Reconnecting…" : "Reconnect LSP"}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{canRestart && status.serverId && status.projectRoot && (
-						<button
+						<Pressable
 							type="button"
 							disabled={!isAdmin || busyAction !== null}
 							onClick={() =>
@@ -369,10 +375,11 @@ export function LspStatusPill({
 							}
 							data-lsp-action="restart"
 							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							variant="row"
 						>
 							<RefreshCw {...uiIcon(14)} className="shrink-0" />
 							<span>{busyAction === "restart" ? "Restarting…" : "Restart language server"}</span>
-						</button>
+						</Pressable>
 					)}
 
 					{!isAdmin && (canInstall || canTrust || canRestart) && (

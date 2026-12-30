@@ -3,7 +3,7 @@
  * Follows `DESIGN_SYSTEM.md`: amber waits/needs attention, blue runs, green is online/done, red failed;
  * colour never stands alone — pair `StatusDot` with words (`StatusLabel`) or an explicit accessible label.
  */
-import { Fragment, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { type ComponentPropsWithoutRef, Fragment, type ReactNode } from "react";
 import { cn } from "./utils";
 
 export type StatusTone = "neutral" | "blue" | "green" | "yellow" | "red";
@@ -35,15 +35,7 @@ export interface StatusDotProps extends ComponentPropsWithoutRef<"span"> {
 	label?: string;
 }
 
-export function StatusDot({
-	tone = "neutral",
-	size = "md",
-	pulse = false,
-	hollow = false,
-	label,
-	className,
-	...props
-}: StatusDotProps) {
+export function StatusDot({ tone = "neutral", size = "md", pulse = false, hollow = false, label, className, ...props }: StatusDotProps) {
 	return (
 		<span
 			data-slot="status-dot"
@@ -71,15 +63,7 @@ export interface StatusLabelProps extends ComponentPropsWithoutRef<"span"> {
 	children: ReactNode;
 }
 
-export function StatusLabel({
-	tone = "neutral",
-	pulse = false,
-	hollow = false,
-	icon,
-	children,
-	className,
-	...props
-}: StatusLabelProps) {
+export function StatusLabel({ tone = "neutral", pulse = false, hollow = false, icon, children, className, ...props }: StatusLabelProps) {
 	return (
 		<span
 			data-slot="status-label"

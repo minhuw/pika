@@ -1,20 +1,28 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChannelClosed, NodeChannel, NodeRequestError } from "../src/nodes/channel";
-import { ChannelError, generateIdentity, LIMITS, maxInnerJsonForFrame, type Identity } from "../src/nodes/contract";
+import { ChannelError, generateIdentity, type Identity, LIMITS, maxInnerJsonForFrame } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { DEFAULT_HOME, makeTerminal, reply, replyError } from "./support/workspace";
 
 let client: Identity, node: FakeNode;
-beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); });
+beforeAll(() => {
+	vi.stubGlobal("crypto", nodeCrypto);
+});
 afterEach(() => vi.useRealTimers());
-beforeEach(async () => { [client, node] = await Promise.all([clientIdentity(new MemoryKeyStore()), FakeNode.create("node-1")]); });
+beforeEach(async () => {
+	[client, node] = await Promise.all([clientIdentity(new MemoryKeyStore()), FakeNode.create("node-1")]);
+});
 
-const sentTypes = (fake: FakeNode) => fake.wire.flatMap((i) => (i.from !== "client" ? [] : "body" in i ? [i.body.t as string] : [`close:${i.close}`]));
+const sentTypes = (fake: FakeNode) =>
+	fake.wire.flatMap((i) => (i.from !== "client" ? [] : "body" in i ? [i.body.t as string] : [`close:${i.close}`]));
 const terminal = makeTerminal("t1", { cwd: DEFAULT_HOME, createdAt: 1, argv: [] });
 
-async function openChannel(opts: { target?: FakeNode; allow?: boolean; pinned?: string | true; label?: string; maxFrameBytes?: number } = {}) {
-	const target = opts.target ?? node, events: string[] = [];
+async function openChannel(
+	opts: { target?: FakeNode; allow?: boolean; pinned?: string | true; label?: string; maxFrameBytes?: number } = {},
+) {
+	const target = opts.target ?? node,
+		events: string[] = [];
 	if (opts.allow) target.allowed.add(client.fingerprint);
 	const pinned = opts.pinned === true ? target.identity.fingerprint : opts.pinned;
 	const route = target.route();
@@ -32,7 +40,8 @@ async function expectClosedOps(ch: NodeChannel, notify?: Parameters<NodeChannel[
 
 describe("the client identity", () => {
 	it("is a non-extractable P-256 key, kept across loads", async () => {
-		const store = new MemoryKeyStore(), first = await clientIdentity(store);
+		const store = new MemoryKeyStore(),
+			first = await clientIdentity(store);
 		expect([first.privateKey.extractable, (await clientIdentity(store)).fingerprint]).toEqual([false, first.fingerprint]);
 		expect(first.fingerprint).toMatch(/^[0-9a-f]{64}$/);
 	});
@@ -56,7 +65,10 @@ describe("a channel to a pinned node", () => {
 		await channel.notify({ type: "term.input", terminalId: "t1", data: "ls\r" });
 		await settle();
 		expect(node.received.map((m) => m.type)).toEqual(["term.list", "term.kill", "term.input"]);
-		await Promise.all([node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }), node.send({ type: "term.title", terminalId: "t1", title: "hi" })]);
+		await Promise.all([
+			node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }),
+			node.send({ type: "term.title", terminalId: "t1", title: "hi" }),
+		]);
 		await settle();
 		expect(events).toEqual(["term.output", "term.title"]);
 	});
@@ -70,9 +82,16 @@ describe("a channel to a pinned node", () => {
 	});
 	it("fails loudly with node_key_changed and sends nothing after hs1", async () => {
 		node.allowed.add(client.fingerprint);
-		const impostor = await FakeNode.create("node-1"), pinned = node.identity.fingerprint;
+		const impostor = await FakeNode.create("node-1"),
+			pinned = node.identity.fingerprint;
 		const { channel } = await openChannel({ target: impostor, allow: true, pinned });
-		expect(channel.state).toEqual({ kind: "closed", code: "node_key_changed", reason: expect.any(String), nodeFingerprint: impostor.identity.fingerprint, pinnedFingerprint: pinned });
+		expect(channel.state).toEqual({
+			kind: "closed",
+			code: "node_key_changed",
+			reason: expect.any(String),
+			nodeFingerprint: impostor.identity.fingerprint,
+			pinnedFingerprint: pinned,
+		});
 		expect(sentTypes(impostor)).toEqual(["hs1", "close:node_key_changed"]);
 		await expectClosedOps(channel, { type: "term.input", terminalId: "t1", data: "x" });
 		expect(sentTypes(impostor)).toEqual(["hs1", "close:node_key_changed"]);
@@ -102,7 +121,10 @@ describe("a broken channel", () => {
 		const { channel } = await openChannel({ allow: true, pinned: true });
 		await node.send({ type: "term.output", terminalId: "t1", seq: 0, data: "x" });
 		await settle();
-		expect([channel.state, sentTypes(node).at(-1)]).toEqual([expect.objectContaining({ kind: "closed", code: "protocol_error" }), "close:protocol_error"]);
+		expect([channel.state, sentTypes(node).at(-1)]).toEqual([
+			expect.objectContaining({ kind: "closed", code: "protocol_error" }),
+			"close:protocol_error",
+		]);
 	});
 	it("closes with handshake_timeout when the node never answers", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -125,12 +147,14 @@ describe("pre-seal frame budget guard", () => {
 		const wireBefore = node.wire.length;
 
 		// 400 KiB of newlines is <= maxReadBytes (512 KiB) raw, but JSON-escapes to > 800 KiB (> 778,122 B).
-		const err = await channel.request("fs.write", {
-			path: "/tmp/newlines.txt",
-			encoding: "utf8",
-			data: "\n".repeat(400 * 1024),
-			expected: { absent: true },
-		}).catch((e: unknown) => e);
+		const err = await channel
+			.request("fs.write", {
+				path: "/tmp/newlines.txt",
+				encoding: "utf8",
+				data: "\n".repeat(400 * 1024),
+				expected: { absent: true },
+			})
+			.catch((e: unknown) => e);
 		expect(err).toBeInstanceOf(ChannelError);
 		expect((err as ChannelError).code).toBe("too_large");
 
@@ -148,23 +172,27 @@ describe("pre-seal frame budget guard", () => {
 		const smallLimit = maxInnerJsonForFrame(smallFrame);
 		const { channel } = await openChannel({ allow: true, pinned: true, maxFrameBytes: smallFrame });
 
-		const tooBig = await channel.request("fs.write", {
-			path: "/tmp/small-cap.txt",
-			encoding: "utf8",
-			data: "a".repeat(smallLimit),
-			expected: { absent: true },
-		}).catch((e: unknown) => e);
+		const tooBig = await channel
+			.request("fs.write", {
+				path: "/tmp/small-cap.txt",
+				encoding: "utf8",
+				data: "a".repeat(smallLimit),
+				expected: { absent: true },
+			})
+			.catch((e: unknown) => e);
 		expect(tooBig).toBeInstanceOf(ChannelError);
 		expect((tooBig as ChannelError).code).toBe("too_large");
 		expect(channel.state.kind).toBe("ready");
 
 		// A payload that fits within the smaller frame ceiling succeeds immediately after.
-		await expect(channel.request("fs.write", {
-			path: "/tmp/small-cap.txt",
-			encoding: "utf8",
-			data: "a".repeat(smallLimit - 512),
-			expected: { absent: true },
-		})).resolves.toEqual({ stat: { size: 1, mtimeMs: 1 } });
+		await expect(
+			channel.request("fs.write", {
+				path: "/tmp/small-cap.txt",
+				encoding: "utf8",
+				data: "a".repeat(smallLimit - 512),
+				expected: { absent: true },
+			}),
+		).resolves.toEqual({ stat: { size: 1, mtimeMs: 1 } });
 
 		// A 2 MiB server frame allows records above 778 KiB up to LIMITS.maxRecordBytes.
 		const node2 = await FakeNode.create("node-2");
@@ -172,20 +200,24 @@ describe("pre-seal frame budget guard", () => {
 			if (msg.type === "fs.write") reply(fake, msg.id, { stat: { size: 2, mtimeMs: 2 } });
 		};
 		const { channel: bigChannel } = await openChannel({ target: node2, allow: true, pinned: true, maxFrameBytes: 2 * 1024 * 1024 });
-		await expect(bigChannel.request("fs.write", {
-			path: "/tmp/newlines-2m.txt",
-			encoding: "utf8",
-			data: "\n".repeat(400 * 1024),
-			expected: { absent: true },
-		})).resolves.toEqual({ stat: { size: 2, mtimeMs: 2 } });
+		await expect(
+			bigChannel.request("fs.write", {
+				path: "/tmp/newlines-2m.txt",
+				encoding: "utf8",
+				data: "\n".repeat(400 * 1024),
+				expected: { absent: true },
+			}),
+		).resolves.toEqual({ stat: { size: 2, mtimeMs: 2 } });
 
 		// Still rejects payloads exceeding LIMITS.maxRecordBytes without closing.
-		const overRecord = await bigChannel.request("fs.write", {
-			path: "/tmp/too-big-2m.txt",
-			encoding: "utf8",
-			data: "a".repeat(LIMITS.maxRecordBytes),
-			expected: { absent: true },
-		}).catch((e: unknown) => e);
+		const overRecord = await bigChannel
+			.request("fs.write", {
+				path: "/tmp/too-big-2m.txt",
+				encoding: "utf8",
+				data: "a".repeat(LIMITS.maxRecordBytes),
+				expected: { absent: true },
+			})
+			.catch((e: unknown) => e);
 		expect(overRecord).toBeInstanceOf(ChannelError);
 		expect((overRecord as ChannelError).code).toBe("too_large");
 		expect(bigChannel.state.kind).toBe("ready");
@@ -246,10 +278,7 @@ describe("requestCancelable", () => {
 		c1.abort("user cancelled");
 		c2.abort();
 
-		const [err1, err2] = await Promise.all([
-			req1.promise.catch((e: unknown) => e),
-			req2.promise.catch((e: unknown) => e),
-		]);
+		const [err1, err2] = await Promise.all([req1.promise.catch((e: unknown) => e), req2.promise.catch((e: unknown) => e)]);
 		expect(err1).toBeInstanceOf(Error);
 		expect((err1 as Error).name).toBe("AbortError");
 		expect(err2).toBeInstanceOf(Error);

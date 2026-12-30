@@ -7,7 +7,7 @@ import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { cid } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender } from "./support/render";
-import { connectFakeClient, jsonResponse, makeAgent as baseAgent, makeTerminal as baseTerminal, reply } from "./support/workspace";
+import { makeAgent as baseAgent, makeTerminal as baseTerminal, connectFakeClient, jsonResponse, reply } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 const monacoMock = await vi.hoisted(async () => (await import("./support/monaco")).createMonacoMock());
@@ -20,7 +20,15 @@ vi.mock("../src/nodes/monaco/setup", () => ({
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 	Element.prototype.scrollIntoView = () => {};
-	if (typeof ResizeObserver === "undefined") vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+	if (typeof ResizeObserver === "undefined")
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 });
 
 const HOME = "/home/dev";
@@ -39,15 +47,26 @@ const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 		return el;
 	}, opts);
 const waitGone = (sel: string, root: ParentNode = document) => waitFor(() => expect(q(sel, root)).toBeNull());
-const expectAll = (sels: readonly string[], root: ParentNode = document) => { for (const s of sels) expect(q(s, root)).not.toBeNull(); };
+const expectAll = (sels: readonly string[], root: ParentNode = document) => {
+	for (const s of sels) expect(q(s, root)).not.toBeNull();
+};
 const currentMode = () => q("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode");
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
 	baseAgent({
-		agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", name: "Primary Agent",
-		cwd: REPO, checkoutId: CHECKOUT_ID, worktreePath: REPO,
-		provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium",
-		sessionModes: ["selfdrive"], contextUsage: { tokens: 12_000, contextWindow: 200_000, percent: 6 }, pid: 4242,
+		agentId: "ag-1",
+		sessionId: "sess-1",
+		rootSessionId: "sess-1",
+		name: "Primary Agent",
+		cwd: REPO,
+		checkoutId: CHECKOUT_ID,
+		worktreePath: REPO,
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		sessionModes: ["selfdrive"],
+		contextUsage: { tokens: 12_000, contextWindow: 200_000, percent: 6 },
+		pid: 4242,
 		...overrides,
 	});
 
@@ -58,12 +77,24 @@ async function switchMode(mode: string) {
 
 function mockOverlayRect(el: HTMLElement) {
 	vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
-		left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200, x: 0, y: 0, toJSON: () => ({}),
+		left: 0,
+		top: 0,
+		right: 400,
+		bottom: 200,
+		width: 400,
+		height: 200,
+		x: 0,
+		y: 0,
+		toJSON: () => ({}),
 	} as DOMRect);
 }
 
 const waitForPrompt = (rpcCalls: ClientMessage[], agentId: string, check: (msg: string) => boolean) =>
-	waitFor(() => expect(rpcCalls.some((m) => m.type === "agent.command" && m.agentId === agentId && m.command.type === "prompt" && check(m.command.message))).toBe(true));
+	waitFor(() =>
+		expect(
+			rpcCalls.some((m) => m.type === "agent.command" && m.agentId === agentId && m.command.type === "prompt" && check(m.command.message)),
+		).toBe(true),
+	);
 
 let activeCleanup: (() => Promise<void>) | undefined;
 
@@ -73,14 +104,25 @@ async function mountPhase2Workspace() {
 		[`${REPO}/src/app.ts`, "export function greet() {\n\treturn 'hello';\n}\n"],
 	]);
 	const agents = [makeAgent(), makeAgent({ agentId: "ag-2", sessionId: "sess-2", rootSessionId: "sess-2", name: "Review Agent" })];
-	const terminals = [baseTerminal("t-1", { title: "zsh", cwd: REPO, pid: 9001, argv: ["/bin/zsh", "-l"], checkoutId: CHECKOUT_ID, worktreePath: REPO })];
+	const terminals = [
+		baseTerminal("t-1", { title: "zsh", cwd: REPO, pid: 9001, argv: ["/bin/zsh", "-l"], checkoutId: CHECKOUT_ID, worktreePath: REPO }),
+	];
 
 	const ctx = await mountWorkspacePage({
-		nodeId: "n1", nodeName: "mac-studio", home: HOME, repoPath: REPO, repoLetter: "c", repoOptions: { source: "configured" },
-		clientRole: "admin", capabilities: ["terminal", "files", "agent", "browser", "rtc"],
-		agents, terminals, initialPath: "/workspace/n1/agent:ag-1",
+		nodeId: "n1",
+		nodeName: "mac-studio",
+		home: HOME,
+		repoPath: REPO,
+		repoLetter: "c",
+		repoOptions: { source: "configured" },
+		clientRole: "admin",
+		capabilities: ["terminal", "files", "agent", "browser", "rtc"],
+		agents,
+		terminals,
+		initialPath: "/workspace/n1/agent:ag-1",
 		fetchOverride: (url) => {
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.9.0", revision: "p2wire", basePath: "/", features: ["nodes", "relay"] });
+			if (url.includes("/api/health"))
+				return jsonResponse({ ok: true, version: "0.9.0", revision: "p2wire", basePath: "/", features: ["nodes", "relay"] });
 			if (url.includes("/api/v1/rtc/ice-servers")) return jsonResponse({ iceServers: [], ttl: 60, provider: "stun_only" });
 			if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
 			if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
@@ -94,7 +136,11 @@ async function mountPhase2Workspace() {
 					return ok({ top: REPO, branch: "main", entries: [{ path: "src/auth.ts", x: ".", y: "M", conflict: false }], truncated: false });
 				case "fs.read": {
 					const data = diskFiles.get(msg.path) ?? MOD_AUTH;
-					return ok({ encoding: "utf8", data, stat: { size: data.length, mtimeMs: 100, hash: data.length.toString(16).padStart(64, "a") } });
+					return ok({
+						encoding: "utf8",
+						data,
+						stat: { size: data.length, mtimeMs: 100, hash: data.length.toString(16).padStart(64, "a") },
+					});
 				}
 				case "fs.write":
 					diskFiles.set(msg.path, msg.data);
@@ -114,25 +160,49 @@ async function mountPhase2Workspace() {
 				case "browser.attach":
 					reply(node, msg.id, { attached: true, mode: "view_only", url: "https://localhost:5173/login", title: "Login" });
 					void node.send({
-						type: "browser.frame", agentId: msg.agentId, frameSeq: 1, mimeType: "image/png", data: ONE_PIXEL_PNG,
-						width: 800, height: 600, timestamp: Date.now(), url: "https://localhost:5173/login", title: "Login",
+						type: "browser.frame",
+						agentId: msg.agentId,
+						frameSeq: 1,
+						mimeType: "image/png",
+						data: ONE_PIXEL_PNG,
+						width: 800,
+						height: 600,
+						timestamp: Date.now(),
+						url: "https://localhost:5173/login",
+						title: "Login",
 					} as NodeMessage);
 					return true;
 				case "browser.control":
 					reply(node, msg.id, { mode: msg.mode, leaseHolder: msg.mode === "interactive" ? "owner" : undefined });
 					void node.send({
-						type: "browser.lease_state", agentId: msg.agentId, mode: msg.mode, active: msg.mode === "interactive",
+						type: "browser.lease_state",
+						agentId: msg.agentId,
+						mode: msg.mode,
+						active: msg.mode === "interactive",
 						...(msg.mode === "interactive" ? { holderLabel: "owner" } : {}),
 					} as NodeMessage);
 					return true;
 				case "browser.inspect":
-					return ok({ found: true, selector: "button.submit-login", tagName: "button", text: "Sign In", box: { x: 0.4, y: 0.5, width: 0.2, height: 0.08 } });
+					return ok({
+						found: true,
+						selector: "button.submit-login",
+						tagName: "button",
+						text: "Sign In",
+						box: { x: 0.4, y: 0.5, width: 0.2, height: 0.08 },
+					});
 				case "rtc.open":
 					return ok({ rtcId: "rtc-1", generation: 1, desktopCapability: "control" });
 				case "rtc.control":
 					return ok({ mode: msg.mode, leaseHolder: msg.mode === "interactive" ? "owner" : undefined });
 				case "term.create": {
-					const created = baseTerminal("t-main", { title: "zsh", cwd: msg.cwd ?? REPO, pid: 9002, argv: ["/bin/zsh"], checkoutId: CHECKOUT_ID, worktreePath: REPO });
+					const created = baseTerminal("t-main", {
+						title: "zsh",
+						cwd: msg.cwd ?? REPO,
+						pid: 9002,
+						argv: ["/bin/zsh"],
+						checkoutId: CHECKOUT_ID,
+						worktreePath: REPO,
+					});
 					terminals.push(created);
 					return ok({ terminal: created });
 				}
@@ -176,8 +246,23 @@ describe("Phase 2 ComposerDock transparent removable context chips", () => {
 		const onDismiss = vi.fn();
 		const onSubmit = vi.fn();
 		const chips: SurfaceContextChip[] = [
-			{ id: "code-selection", kind: "code-selection", label: "auth.ts:L12-18", file: "/home/dev/repo/src/auth.ts", startLine: 12, endLine: 18, snippet: "export function verify() { return true; }" },
-			{ id: "browser-pin:p1", kind: "browser-pin", label: "Pin · button.submit", selector: "button.submit", url: "https://localhost:5173/login", image: { mimeType: "image/png", data: `data:image/png;base64,${ONE_PIXEL_PNG}`, name: "submit.png" } },
+			{
+				id: "code-selection",
+				kind: "code-selection",
+				label: "auth.ts:L12-18",
+				file: "/home/dev/repo/src/auth.ts",
+				startLine: 12,
+				endLine: 18,
+				snippet: "export function verify() { return true; }",
+			},
+			{
+				id: "browser-pin:p1",
+				kind: "browser-pin",
+				label: "Pin · button.submit",
+				selector: "button.submit",
+				url: "https://localhost:5173/login",
+				image: { mimeType: "image/png", data: `data:image/png;base64,${ONE_PIXEL_PNG}`, name: "submit.png" },
+			},
 		];
 
 		render(<ComposerDock surfaceChips={chips} onDismissSurfaceChip={onDismiss} onSubmit={onSubmit} />);
@@ -194,7 +279,8 @@ describe("Phase 2 ComposerDock transparent removable context chips", () => {
 
 		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
 		const payload = onSubmit.mock.calls[0]![0] as { message: string; images: Array<{ mimeType: string; data: string }> };
-		for (const part of ["<workspace_context>", 'kind="code-selection"', 'selector="button.submit"', "Fix the submit handler"]) expect(payload.message).toContain(part);
+		for (const part of ["<workspace_context>", 'kind="code-selection"', 'selector="button.submit"', "Fix the submit handler"])
+			expect(payload.message).toContain(part);
 		expect(payload.message).not.toContain(ONE_PIXEL_PNG);
 		expect(payload.images).toEqual([{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }]);
 	});
@@ -264,12 +350,16 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 
 		fireEvent.click(q(`[data-hunk-revert="${secondHunkId}"]`)!);
 		await waitFor(() =>
-			expect(ctx.rpcCalls.some((m) => m.type === "fs.write" && m.path === changedPath && m.data === "line 1\nnew auth\nline 3\nold tail\n")).toBe(true),
+			expect(
+				ctx.rpcCalls.some((m) => m.type === "fs.write" && m.path === changedPath && m.data === "line 1\nnew auth\nline 3\nold tail\n"),
+			).toBe(true),
 		);
 
 		// Batched Inline Review Notes: add note -> neutral card -> Send to Agent
 		fireEvent.click(q("[data-add-review-note]")!);
-		fireEvent.change(await waitForEl<HTMLInputElement>("[data-review-note-input]"), { target: { value: "Validate null token before parsing" } });
+		fireEvent.change(await waitForEl<HTMLInputElement>("[data-review-note-input]"), {
+			target: { value: "Validate null token before parsing" },
+		});
 		fireEvent.click(q("[data-review-note-submit]")!);
 
 		const reviewCard = await waitForEl("[data-review-comments-card]");
@@ -348,7 +438,11 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		fireEvent.pointerUp(pinOverlay, { pointerId: 1, button: 0, clientX: 200, clientY: 100 });
 
 		await waitFor(() =>
-			expect(ctx.rpcCalls.some((m) => m.type === "browser.inspect" && m.agentId === "ag-1" && Math.abs(m.x - 0.5) < 0.01 && Math.abs(m.y - 0.5) < 0.01)).toBe(true),
+			expect(
+				ctx.rpcCalls.some(
+					(m) => m.type === "browser.inspect" && m.agentId === "ag-1" && Math.abs(m.x - 0.5) < 0.01 && Math.abs(m.y - 0.5) < 0.01,
+				),
+			).toBe(true),
 		);
 		expect((await waitForEl("[data-browser-sidebar] [data-browser-pin-row]")).textContent).toContain("button.submit-login");
 		await waitForEl('[data-companion-agent] [data-surface-chip-kind="browser-pin"]');
@@ -365,7 +459,8 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		// Console error row -> clicking sends error to bound Companion Agent
 		await act(async () => {
 			await ctx.fake.send({
-				type: "agent.event", agentId: "ag-1",
+				type: "agent.event",
+				agentId: "ag-1",
 				event: { type: "browser_console_error", message: "TypeError: Cannot read properties of null", source: "login.ts", line: 42 },
 			} as NodeMessage);
 			await settle(10);
@@ -388,7 +483,10 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		const label = q("[data-desktop-header-label]", topBar)?.textContent;
 		expect(label).toContain("mac");
 		expect(label).toContain("Display 1");
-		expectAll(["[data-desktop-transport]", "[data-desktop-lease-toggle]", "[data-desktop-clipboard-trigger]", "[data-desktop-snapshot-toggle]"], topBar);
+		expectAll(
+			["[data-desktop-transport]", "[data-desktop-lease-toggle]", "[data-desktop-clipboard-trigger]", "[data-desktop-snapshot-toggle]"],
+			topBar,
+		);
 
 		fireEvent.click(q("[data-desktop-snapshot-toggle]", topBar)!);
 		const regionOverlay = await waitForEl('[data-visual-pin-overlay="region"]');
@@ -404,7 +502,8 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 
 	it("releases rtc.control (view_only) and fires onHandBackAndContinue on DesktopTab controller handBackAndContinue", async () => {
 		const { client, rpcCalls } = await connectFakeClient({
-			nodeId: "n1", nodeName: "mac-studio",
+			nodeId: "n1",
+			nodeName: "mac-studio",
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
 				if (msg.type === "rtc.open") return (reply(node, msg.id, { rtcId: "rtc-hb", generation: 1, desktopCapability: "control" }), true);
@@ -413,11 +512,19 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			},
 		});
 
-		const offer = { type: "offer", sdp: `v=0\r\na=fingerprint:sha-256 ${"AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:".repeat(2).slice(0, -1)}\r\n` };
+		const offer = {
+			type: "offer",
+			sdp: `v=0\r\na=fingerprint:sha-256 ${"AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:".repeat(2).slice(0, -1)}\r\n`,
+		};
 		const fakePc = {
-			connectionState: "connected", localDescription: offer,
+			connectionState: "connected",
+			localDescription: offer,
 			createDataChannel: () => ({ label: "desktop-input/1", readyState: "open", send: vi.fn(), close: vi.fn() }),
-			addTransceiver: vi.fn(), createOffer: async () => offer, setLocalDescription: async () => {}, setRemoteDescription: async () => {}, close: vi.fn(),
+			addTransceiver: vi.fn(),
+			createOffer: async () => offer,
+			setLocalDescription: async () => {},
+			setRemoteDescription: async () => {},
+			close: vi.fn(),
 		} as unknown as RTCPeerConnection;
 
 		const controllerRef: { current: DesktopController | null } = { current: null };
@@ -425,18 +532,28 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 
 		render(
 			<DesktopTab
-				node="n1" nodeName="mac-studio" channel={client.channel("n1")!} clientRole="admin"
+				node="n1"
+				nodeName="mac-studio"
+				channel={client.channel("n1")!}
+				clientRole="admin"
 				mintIceServers={async () => ({ iceServers: [], ttl: 60, provider: "stun_only" })}
-				createPeerConnection={() => fakePc} hideToolbar controllerRef={controllerRef} onHandBackAndContinue={onHandBack}
+				createPeerConnection={() => fakePc}
+				hideToolbar
+				controllerRef={controllerRef}
+				onHandBackAndContinue={onHandBack}
 			/>,
 		);
 
 		await waitFor(() => expect(rpcCalls.some((m) => m.type === "rtc.open")).toBe(true));
 		await act(() => controllerRef.current?.setControl("interactive", false));
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "interactive" })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "interactive" })),
+		);
 
 		await act(() => controllerRef.current?.handBackAndContinue());
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "view_only" })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "view_only" })),
+		);
 		expect(onHandBack).toHaveBeenCalledTimes(1);
 		client.dispose();
 	});

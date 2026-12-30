@@ -43,7 +43,11 @@ export function dropZone(group: Box, point: { x: number; y: number }, stripHeigh
 }
 
 /** The part of the group's body a drop in `zone` would fill, for the drop's preview; relative to the panel. */
-export function zonePreview(zone: Exclude<DropZone, "strip">, group: { width: number; height: number }, stripHeight = TAB_STRIP_HEIGHT): Box {
+export function zonePreview(
+	zone: Exclude<DropZone, "strip">,
+	group: { width: number; height: number },
+	stripHeight = TAB_STRIP_HEIGHT,
+): Box {
 	const body = { left: 0, top: stripHeight, width: group.width, height: Math.max(0, group.height - stripHeight) };
 	if (zone === "left") return { ...body, width: body.width / 2 };
 	if (zone === "right") return { ...body, left: body.width / 2, width: body.width / 2 };

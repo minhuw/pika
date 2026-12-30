@@ -213,7 +213,10 @@ describe("others write the file", () => {
 		disk.put(TEXT.replace("quick brown", "slow red"));
 		await pass(3_000);
 		expect(disk.text()).toBe(TEXT.replace("sunny", "rainy").replace("quick brown", "slow red"));
-		expect(marks()).toEqual([["quick", "slow"], ["brown", "red"]]);
+		expect(marks()).toEqual([
+			["quick", "slow"],
+			["brown", "red"],
+		]);
 		expect(tab().disk).toBeUndefined();
 	});
 
@@ -242,7 +245,9 @@ describe("others write the file", () => {
 		expect(await store.save(KEY)).toBe("conflict");
 		await (side === "mine" ? store.overwrite(KEY) : store.reload(KEY));
 		await pass(2_000);
-		expect(disk.text()).toBe(TEXT.replace("lazy", word).replace("sunny", "rainy").replace("Last", "Final").replace("# Notes", "# My notes"));
+		expect(disk.text()).toBe(
+			TEXT.replace("lazy", word).replace("sunny", "rainy").replace("Last", "Final").replace("# Notes", "# My notes"),
+		);
 		expect(tab().disk).toBeUndefined();
 	});
 
@@ -252,7 +257,10 @@ describe("others write the file", () => {
 		await pass(1_100);
 		disk.put(TEXT.replace("quick", "slow"));
 		await pass(20);
-		expect(marks()).toEqual([["quick", "slow"], [" My words.", ""]]);
+		expect(marks()).toEqual([
+			["quick", "slow"],
+			[" My words.", ""],
+		]);
 		store.undoMarks(KEY, [tab().document!.marks[1]!.id]);
 		await pass(1_000);
 		expect(disk.text()).toBe(TEXT.replace("quick", "slow").replace("Last paragraph.", "Last paragraph. My words."));

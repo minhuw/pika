@@ -23,7 +23,7 @@ function makeFakeIndexedDb(options: FakeIdbOptions = {}) {
 	const records = new Map<unknown, unknown>();
 	if (options.initialRecord !== undefined) records.set("client", options.initialRecord);
 
-	const makeReq = <T,>(run: () => T) => {
+	const makeReq = <T>(run: () => T) => {
 		const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
 		queueMicrotask(() => {
 			try {
@@ -63,7 +63,14 @@ function makeFakeIndexedDb(options: FakeIdbOptions = {}) {
 	};
 
 	const open = vi.fn(() => {
-		const req: Record<string, unknown> = { result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+		const req: Record<string, unknown> = {
+			result: db,
+			error: null,
+			onupgradeneeded: null,
+			onsuccess: null,
+			onerror: null,
+			onblocked: null,
+		};
 		queueMicrotask(() => {
 			(req.onsuccess as (() => void) | null)?.();
 		});

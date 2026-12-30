@@ -1,7 +1,7 @@
 import { Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn, Dialog, DialogContent, Input, StatusDot } from "../../components/ui";
+import { cn, Dialog, DialogContent, Input, Pressable, StatusDot } from "../../components/ui";
 import { type CommandPaletteItem, filterCommandPaletteItems } from "./commandPaletteItems";
 
 const ROW_CLASS =
@@ -114,9 +114,9 @@ export function CommandPalette({
 									const index = flatIndex;
 									const active = index === activeIndex;
 									return (
-										<div
+										<Pressable
 											key={item.id}
-											// biome-ignore lint/a11y/useFocusableInteractive: the search input owns keyboard focus; rows are mouse targets synced to the active index.
+											variant="row"
 											role="option"
 											aria-selected={active}
 											data-cmdk-index={index}
@@ -135,7 +135,7 @@ export function CommandPalette({
 											<span className="min-w-0 truncate">{item.title}</span>
 											{item.subtitle && <span className="min-w-0 truncate text-meta text-muted">{item.subtitle}</span>}
 											{item.hint && <span className="ml-auto shrink-0 text-meta text-faint">{item.hint}</span>}
-										</div>
+										</Pressable>
 									);
 								})}
 							</div>

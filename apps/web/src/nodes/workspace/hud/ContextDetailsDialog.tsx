@@ -1,10 +1,9 @@
 import { Check, ChevronDown, ChevronRight, Copy, RefreshCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PlainInput } from "../../../components/PlainField";
 import { CodeBlock } from "../../../components/code";
 import { uiIcon } from "../../../components/icons";
 import { Markdown } from "../../../components/Markdown";
-import { cn } from "../../../components/ui";
+import { Button, cn, IconButton, Input, Pressable, SegmentedControl } from "../../../components/ui";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../../components/ui/dialog";
 import { sectionsToSystemText, systemSections } from "../../../context/payload";
 import { useCopyFeedback } from "../../../lib/clipboard";
@@ -21,7 +20,7 @@ import type {
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
 import { WorkingRing } from "../status";
-import { fmtTok, type AgentTelemetrySnapshot } from "./types";
+import { type AgentTelemetrySnapshot, fmtTok } from "./types";
 
 const ITEM_PREVIEW_CHARS = 4000;
 const ITEM_PREVIEW_LINES = 80;
@@ -176,7 +175,11 @@ export function buildLocalContextDetailsFallback(opts: {
 			} else if (content) {
 				sysText = content;
 			}
-			const rawTools = Array.isArray(entry.data.tools) ? entry.data.tools : Array.isArray(entry.data.toolsAdded) ? entry.data.toolsAdded : [];
+			const rawTools = Array.isArray(entry.data.tools)
+				? entry.data.tools
+				: Array.isArray(entry.data.toolsAdded)
+					? entry.data.toolsAdded
+					: [];
 			for (const raw of rawTools) {
 				if (!isRecord(raw)) continue;
 				const fn = isRecord(raw.function) ? raw.function : raw;
@@ -459,7 +462,13 @@ function parseToolParameters(parameters: unknown): ParsedSchemaProp[] | null {
 			typeLabel = rawDef.type.join(" | ");
 		} else if (Array.isArray(rawDef.anyOf)) {
 			const types = rawDef.anyOf
-				.map((item) => (isRecord(item) && typeof item.type === "string" ? item.type : isRecord(item) && item.const !== undefined ? JSON.stringify(item.const) : undefined))
+				.map((item) =>
+					isRecord(item) && typeof item.type === "string"
+						? item.type
+						: isRecord(item) && item.const !== undefined
+							? JSON.stringify(item.const)
+							: undefined,
+				)
 				.filter((t): t is string => Boolean(t));
 			if (types.length > 0) typeLabel = types.join(" | ");
 		} else if (rawDef.const !== undefined) {
@@ -478,23 +487,38 @@ function parseToolParameters(parameters: unknown): ParsedSchemaProp[] | null {
 
 function CopyIconButton({ text, label = "Copy", compact = false }: { text: string; label?: string; compact?: boolean }) {
 	const { copied, copy } = useCopyFeedback();
+	if (compact) {
+		return (
+			<IconButton
+				label={copied ? "Copied" : label}
+				size="icon-xs"
+				onClick={(e) => {
+					e.stopPropagation();
+					copy(text);
+				}}
+				title={copied ? "Copied" : label}
+				className="shrink-0 text-subtle"
+			>
+				{copied ? <Check {...uiIcon(14)} className="text-green" /> : <Copy {...uiIcon(14)} />}
+			</IconButton>
+		);
+	}
 	return (
-		<button
+		<Button
 			type="button"
+			variant="ghost"
+			size="xs"
 			onClick={(e) => {
 				e.stopPropagation();
 				copy(text);
 			}}
 			aria-label={copied ? "Copied" : label}
 			title={copied ? "Copied" : label}
-			className={cn(
-				"inline-flex shrink-0 items-center gap-1 rounded-xs text-meta font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
-				compact ? "h-6 px-1.5 text-subtle hover:bg-hover hover:text-ink" : "h-7 px-2 text-muted hover:bg-hover hover:text-ink",
-			)}
+			className="shrink-0 gap-1 font-medium text-muted"
 		>
 			{copied ? <Check {...uiIcon(14)} className="text-green" /> : <Copy {...uiIcon(14)} />}
-			{!compact && <span>{copied ? "Copied" : label}</span>}
-		</button>
+			<span>{copied ? "Copied" : label}</span>
+		</Button>
 	);
 }
 
@@ -627,7 +651,10 @@ export function preparePromptMarkdown(text: string, opts: { unwrapOuterTag?: boo
 				}
 			}
 			if (closeIdx > i) {
-				const inner = lines.slice(i + 1, closeIdx).join("\n").trim();
+				const inner = lines
+					.slice(i + 1, closeIdx)
+					.join("\n")
+					.trim();
 				if (tagName === "available_skills" && inner.includes("<skill>")) {
 					out.push("", `${heading} ${tagName}`, "", formatSkillXmlBlocks(inner), "");
 				} else {
@@ -645,7 +672,10 @@ export function preparePromptMarkdown(text: string, opts: { unwrapOuterTag?: boo
 		}
 		out.push(line);
 	}
-	source = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	source = out
+		.join("\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
 	return source;
 }
 
@@ -682,25 +712,16 @@ function ExpandableContent({
 	return (
 		<div>
 			{mode === "markdown" ? (
-				<Markdown
-					text={display}
-					className={cn("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-meta" : "text-ui")}
-				/>
+				<Markdown text={display} className={cn("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-meta" : "text-ui")} />
 			) : mode === "json" ? (
 				<CodeBlock code={display} language="json" maxHeight="22rem" wrap />
 			) : (
-				<pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-meta text-ink select-text">
-					{display}
-				</pre>
+				<pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-meta text-ink select-text">{display}</pre>
 			)}
 			{isLong && (
-				<button
-					type="button"
-					onClick={() => setExpanded((v) => !v)}
-					className="mt-2 inline-flex items-center rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-				>
+				<Button type="button" variant="secondary" size="xs" onClick={() => setExpanded((v) => !v)} className="mt-2 font-medium text-muted">
 					{expanded ? "Show less" : `Show all ${prepared.length.toLocaleString("en-US")} chars`}
-				</button>
+				</Button>
 			)}
 		</div>
 	);
@@ -733,28 +754,31 @@ function ToolDefinitionCard({
 
 	return (
 		<div className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-tool-card={tool.name}>
-			<div
-				role="button"
-				tabIndex={0}
-				aria-expanded={open}
-				onClick={onToggle}
-				onKeyDown={(e) => {
-					if (e.key === "Enter" || e.key === " ") {
-						e.preventDefault();
-						onToggle();
-					}
-				}}
-				className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60 outline-none focus-visible:bg-hover"
-			>
-				{open ? <ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" /> : <ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />}
-				<span className="shrink-0 font-mono text-meta font-semibold text-ink">{tool.name}</span>
-				{!open && tool.description && <span className="min-w-0 flex-1 truncate text-meta text-subtle">{tool.description.replace(/\s+/g, " ")}</span>}
-				{open && <span className="min-w-0 flex-1" />}
-				<span className="hidden h-[4px] w-14 shrink-0 overflow-hidden rounded-full bg-soft sm:inline-flex" aria-hidden="true">
-					<span className="h-full rounded-full bg-subtle" style={{ width: `${Math.max(4, Math.min(100, sharePct))}%` }} />
-				</span>
-				<span className="shrink-0 font-mono text-meta font-medium text-ink tnum">{fmtTok(tool.tokens)}</span>
-				<span className="w-8 shrink-0 text-right font-mono text-meta text-subtle tnum">{tool.tokens > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}</span>
+			<div className="flex items-center gap-2 px-3 py-2 transition-colors hover:bg-hover/60 focus-within:bg-hover">
+				<Pressable
+					type="button"
+					aria-expanded={open}
+					onClick={onToggle}
+					className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-none bg-transparent px-0 py-0 text-left outline-none"
+				>
+					{open ? (
+						<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
+					) : (
+						<ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />
+					)}
+					<span className="shrink-0 font-mono text-meta font-semibold text-ink">{tool.name}</span>
+					{!open && tool.description && (
+						<span className="min-w-0 flex-1 truncate text-meta text-subtle">{tool.description.replace(/\s+/g, " ")}</span>
+					)}
+					{open && <span className="min-w-0 flex-1" />}
+					<span className="hidden h-[4px] w-14 shrink-0 overflow-hidden rounded-full bg-soft sm:inline-flex" aria-hidden="true">
+						<span className="h-full rounded-full bg-subtle" style={{ width: `${Math.max(4, Math.min(100, sharePct))}%` }} />
+					</span>
+					<span className="shrink-0 font-mono text-meta font-medium text-ink tnum">{fmtTok(tool.tokens)}</span>
+					<span className="w-8 shrink-0 text-right font-mono text-meta text-subtle tnum">
+						{tool.tokens > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}
+					</span>
+				</Pressable>
 				<CopyIconButton text={fullCopyPayload} label={`Copy ${tool.name} definition`} compact />
 			</div>
 
@@ -769,17 +793,17 @@ function ToolDefinitionCard({
 					{tool.parameters !== undefined ? (
 						<div className="space-y-2">
 							<div className="flex items-center justify-between gap-2">
-								<span className="text-meta font-medium text-subtle">
-									Parameters{parsedProps ? ` (${parsedProps.length})` : ""}
-								</span>
+								<span className="text-meta font-medium text-subtle">Parameters{parsedProps ? ` (${parsedProps.length})` : ""}</span>
 								{parsedProps && parsedProps.length > 0 && (
-									<button
+									<Button
 										type="button"
+										variant="secondary"
+										size="xs"
 										onClick={() => setShowRawSchema((v) => !v)}
-										className="rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+										className="font-medium text-muted"
 									>
 										{showRawSchema ? "Structured" : "Raw JSON"}
-									</button>
+									</Button>
 								)}
 							</div>
 
@@ -790,9 +814,7 @@ function ToolDefinitionCard({
 											<div className="flex flex-wrap items-center gap-1.5">
 												<span className="font-mono font-medium text-ink">{prop.name}</span>
 												<span className="rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-muted">{prop.typeLabel}</span>
-												{prop.required && (
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-ink">required</span>
-												)}
+												{prop.required && <span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-ink">required</span>}
 											</div>
 											{prop.description && <Markdown text={prop.description} className="text-meta text-muted select-text" />}
 											{prop.enumValues && prop.enumValues.length > 0 && (
@@ -814,7 +836,9 @@ function ToolDefinitionCard({
 							)}
 						</div>
 					) : tool.truncated ? (
-						<div className="rounded-sm bg-soft px-2.5 py-1.5 text-meta text-subtle">Parameter schema omitted to stay within wire frame budget.</div>
+						<div className="rounded-sm bg-soft px-2.5 py-1.5 text-meta text-subtle">
+							Parameter schema omitted to stay within wire frame budget.
+						</div>
 					) : null}
 				</div>
 			)}
@@ -941,7 +965,7 @@ export function ContextDetailsDialog({
 		);
 	}, [breakdown, contextUsage?.tokens]);
 
-	const pct = contextWindow > 0 ? Math.max(0, Math.min(100, Math.round((totalUsed / contextWindow) * 100))) : contextUsage?.percent ?? 0;
+	const pct = contextWindow > 0 ? Math.max(0, Math.min(100, Math.round((totalUsed / contextWindow) * 100))) : (contextUsage?.percent ?? 0);
 	const remaining = Math.max(0, contextWindow - totalUsed);
 
 	const segments = useMemo(() => {
@@ -1060,7 +1084,9 @@ export function ContextDetailsDialog({
 				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
 					<div className="flex min-w-0 items-center gap-2">
 						<DialogTitle className="shrink-0 text-ui font-semibold text-ink">Context Inspector</DialogTitle>
-						<DialogDescription className="sr-only">Inspect the system prompt, active tool definitions, and messages in the current context window.</DialogDescription>
+						<DialogDescription className="sr-only">
+							Inspect the system prompt, active tool definitions, and messages in the current context window.
+						</DialogDescription>
 						{sourceBadge && (
 							<span title={sourceBadge.title} className={cn("shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium", sourceBadge.cls)}>
 								{sourceBadge.label}
@@ -1074,17 +1100,16 @@ export function ContextDetailsDialog({
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
 						{copyAllText.length > 0 && <CopyIconButton text={copyAllText} label="Copy" />}
-						<button
-							type="button"
+						<IconButton
+							label="Refresh context details"
+							size="icon-sm"
+							tooltip="Refresh"
 							onClick={handleRefresh}
 							disabled={loading}
 							aria-busy={loading}
-							aria-label="Refresh context details"
-							title="Refresh"
-							className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
 						>
 							<RefreshCw {...uiIcon(14)} />
-						</button>
+						</IconButton>
 						<DialogClose
 							aria-label="Close context inspector"
 							className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
@@ -1098,13 +1123,15 @@ export function ContextDetailsDialog({
 				{segments.length > 0 && (
 					<div className="flex h-[5px] w-full shrink-0 gap-px bg-soft" aria-hidden="true">
 						{segments.map((seg) => (
-							<button
+							<Pressable
 								key={seg.key}
-								type="button"
 								tabIndex={-1}
 								title={`${seg.label}: ${fmtTok(seg.val)} tokens`}
 								onClick={() => handleSelectCategory(seg.key)}
-								className={cn("h-full cursor-pointer transition-opacity hover:opacity-100", seg.key === category ? "opacity-100" : "opacity-65")}
+								className={cn(
+									"h-full cursor-pointer transition-opacity hover:opacity-100",
+									seg.key === category ? "opacity-100" : "opacity-65",
+								)}
 								style={{ width: `${seg.width.toFixed(2)}%`, background: seg.color }}
 							/>
 						))}
@@ -1124,14 +1151,13 @@ export function ContextDetailsDialog({
 								const share = contextWindow > 0 ? Math.round((val / contextWindow) * 100) : 0;
 								const active = cat.key === category;
 								return (
-									<button
+									<Pressable
 										key={cat.key}
-										type="button"
 										onClick={() => handleSelectCategory(cat.key)}
 										data-ctx-tab={cat.key}
 										aria-current={active ? "page" : undefined}
 										className={cn(
-											"flex h-7 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-ui transition-colors outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+											"flex h-7 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-ui transition-colors",
 											active ? "bg-selected font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 										)}
 									>
@@ -1144,11 +1170,9 @@ export function ContextDetailsDialog({
 										</span>
 										<span className="inline-flex shrink-0 items-baseline gap-1 font-mono text-meta tnum">
 											<span className={active ? "text-ink" : "text-muted"}>{fmtTok(val)}</span>
-											{contextWindow > 0 && val > 0 && (
-												<span className="text-subtle">{share === 0 ? "<1%" : `${share}%`}</span>
-											)}
+											{contextWindow > 0 && val > 0 && <span className="text-subtle">{share === 0 ? "<1%" : `${share}%`}</span>}
 										</span>
-									</button>
+									</Pressable>
 								);
 							})}
 						</div>
@@ -1175,7 +1199,7 @@ export function ContextDetailsDialog({
 						<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
 							<div className="relative flex min-w-0 flex-1 max-w-[300px] items-center">
 								<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
-								<PlainInput
+								<Input
 									type="text"
 									value={search}
 									onChange={(e) => setSearch(e.target.value)}
@@ -1191,14 +1215,9 @@ export function ContextDetailsDialog({
 									className="h-7 w-full rounded-sm bg-soft pr-7 pl-7 text-ui text-ink placeholder:text-subtle outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 								/>
 								{search && (
-									<button
-										type="button"
-										onClick={() => setSearch("")}
-										aria-label="Clear search"
-										className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
-									>
+									<IconButton label="Clear search" size="icon-xs" onClick={() => setSearch("")} className="absolute right-1.5 text-subtle">
 										<X {...uiIcon(14)} />
-									</button>
+									</IconButton>
 								)}
 							</div>
 
@@ -1208,28 +1227,18 @@ export function ContextDetailsDialog({
 										<span className="hidden font-mono text-subtle tnum md:inline">
 											{activeData.systemPrompt.chars.toLocaleString("en-US")} chars · {fmtTok(activeData.systemPrompt.tokens)} tok
 										</span>
-										<div className="inline-flex rounded-sm bg-soft p-0.5">
-											{(
-												[
-													{ id: "sections", label: "Sections" },
-													{ id: "markdown", label: "Markdown" },
-													{ id: "raw", label: "Raw" },
-												] as const
-											).map((mode) => (
-												<button
-													key={mode.id}
-													type="button"
-													onClick={() => setSystemView(mode.id)}
-													data-ctx-sys-view={mode.id}
-													className={cn(
-														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
-														systemView === mode.id ? "bg-float text-ink" : "text-muted hover:text-ink",
-													)}
-												>
-													{mode.label}
-												</button>
-											))}
-										</div>
+										<SegmentedControl
+											label="System prompt view"
+											size="xs"
+											variant="quiet"
+											value={systemView}
+											onChange={setSystemView}
+											options={[
+												{ value: "sections", label: <span data-ctx-sys-view="sections">Sections</span> },
+												{ value: "markdown", label: <span data-ctx-sys-view="markdown">Markdown</span> },
+												{ value: "raw", label: <span data-ctx-sys-view="raw">Raw</span> },
+											]}
+										/>
 									</>
 								)}
 
@@ -1240,27 +1249,18 @@ export function ContextDetailsDialog({
 												? `${activeData.toolDefinitions.count} tools`
 												: `${sortedFilteredTools.length} / ${activeData.toolDefinitions.count} tools`}
 										</span>
-										<div className="inline-flex rounded-sm bg-soft p-0.5">
-											{(
-												[
-													{ id: "tokens", label: "Largest" },
-													{ id: "name", label: "A–Z" },
-													{ id: "order", label: "Order" },
-												] as const
-											).map((opt) => (
-												<button
-													key={opt.id}
-													type="button"
-													onClick={() => setToolSort(opt.id)}
-													className={cn(
-														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
-														toolSort === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
-													)}
-												>
-													{opt.label}
-												</button>
-											))}
-										</div>
+										<SegmentedControl
+											label="Sort tools"
+											size="xs"
+											variant="quiet"
+											value={toolSort}
+											onChange={setToolSort}
+											options={[
+												{ value: "tokens", label: "Largest" },
+												{ value: "name", label: "A–Z" },
+												{ value: "order", label: "Order" },
+											]}
+										/>
 									</>
 								)}
 
@@ -1271,48 +1271,40 @@ export function ContextDetailsDialog({
 												? `${activeData.items.totalCount} ${activeData.items.totalCount === 1 ? "item" : "items"}`
 												: `${filteredMessageItems.length} / ${activeData.items.totalCount}`}
 										</span>
-										<div className="inline-flex rounded-sm bg-soft p-0.5">
-											{(
+										<SegmentedControl
+											label="Content view"
+											size="xs"
+											variant="quiet"
+											value={itemRenderModes[category] ?? (category === "toolCalls" || category === "toolResults" ? "raw" : "rendered")}
+											onChange={(next) => setItemRenderModes((prev) => ({ ...prev, [category]: next }))}
+											options={
 												category === "toolCalls" || category === "toolResults"
-													? ([
-															{ id: "raw", label: "Code" },
-															{ id: "rendered", label: "Markdown" },
-														] as const)
-													: ([
-															{ id: "rendered", label: "Markdown" },
-															{ id: "raw", label: "Raw" },
-														] as const)
-											).map((opt) => {
-												const activeMode: ContentRenderMode =
-													itemRenderModes[category] ?? (category === "toolCalls" || category === "toolResults" ? "raw" : "rendered");
-												return (
-													<button
-														key={opt.id}
-														type="button"
-														onClick={() => setItemRenderModes((prev) => ({ ...prev, [category]: opt.id }))}
-														data-ctx-item-view={opt.id}
-														className={cn(
-															"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
-															activeMode === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
-														)}
-													>
-														{opt.label}
-													</button>
-												);
-											})}
-										</div>
+													? [
+															{ value: "raw", label: <span data-ctx-item-view="raw">Code</span> },
+															{ value: "rendered", label: <span data-ctx-item-view="rendered">Markdown</span> },
+														]
+													: [
+															{ value: "rendered", label: <span data-ctx-item-view="rendered">Markdown</span> },
+															{ value: "raw", label: <span data-ctx-item-view="raw">Raw</span> },
+														]
+											}
+										/>
 										{filteredMessageItems.length > 1 && (
-											<button
+											<Button
 												type="button"
+												variant="secondary"
+												size="xs"
 												onClick={() => {
 													const keys = filteredMessageItems.map((it) => `msg:${category}:${it.index}`);
 													const anyCollapsed = keys.some((k, idx) => !(openKeys[k] ?? idx < 5));
 													setAllExpanded(keys, anyCollapsed);
 												}}
-												className="rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+												className="font-medium text-muted"
 											>
-												{filteredMessageItems.some((it, idx) => !(openKeys[`msg:${category}:${it.index}`] ?? idx < 5)) ? "Expand all" : "Collapse all"}
-											</button>
+												{filteredMessageItems.some((it, idx) => !(openKeys[`msg:${category}:${it.index}`] ?? idx < 5))
+													? "Expand all"
+													: "Collapse all"}
+											</Button>
 										)}
 									</>
 								)}
@@ -1336,7 +1328,8 @@ export function ContextDetailsDialog({
 									<div className="space-y-2.5">
 										{activeData.systemPrompt.truncated && (
 											<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
-												System prompt truncated to fit wire frame budget ({activeData.systemPrompt.chars.toLocaleString("en-US")} chars total).
+												System prompt truncated to fit wire frame budget ({activeData.systemPrompt.chars.toLocaleString("en-US")} chars
+												total).
 											</div>
 										)}
 										{systemView === "sections" && parsedSystemSections.length > 0 ? (
@@ -1348,19 +1341,15 @@ export function ContextDetailsDialog({
 													const totalSysTok = activeData.systemPrompt?.tokens || 1;
 													const share = Math.round((sec.tokens / totalSysTok) * 100);
 													return (
-														<div key={key} className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-sys-section={sec.title}>
-															<div
-																role="button"
-																tabIndex={0}
+														<div
+															key={key}
+															className="overflow-hidden rounded-sm border border-line bg-float"
+															data-ctx-sys-section={sec.title}
+														>
+															<Pressable
 																aria-expanded={isOpen}
 																onClick={() => toggleKey(key, defaultOpen)}
-																onKeyDown={(e) => {
-																	if (e.key === "Enter" || e.key === " ") {
-																		e.preventDefault();
-																		toggleKey(key, defaultOpen);
-																	}
-																}}
-																className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
+																className="flex w-full items-center justify-between gap-2 rounded-none px-3 py-2 text-left transition-colors hover:bg-hover/60"
 															>
 																<span className="inline-flex min-w-0 items-center gap-1.5">
 																	{isOpen ? (
@@ -1375,7 +1364,7 @@ export function ContextDetailsDialog({
 																	<span>{sec.tokens > 0 && share === 0 ? "<1%" : `${share}%`}</span>
 																	<CopyIconButton text={sec.text} label={`Copy ${sec.title}`} compact />
 																</span>
-															</div>
+															</Pressable>
 															{isOpen && (
 																<div className="border-t border-line bg-page/60 px-3.5 py-2.5">
 																	<ExpandableContent text={sec.text} mode="markdown" unwrapOuterTag />
@@ -1419,7 +1408,8 @@ export function ContextDetailsDialog({
 									<div className="space-y-2">
 										{activeData.toolDefinitions.truncated && (
 											<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
-												Showing {activeData.toolDefinitions.tools.length} of {activeData.toolDefinitions.count} tools within wire frame budget.
+												Showing {activeData.toolDefinitions.tools.length} of {activeData.toolDefinitions.count} tools within wire frame
+												budget.
 											</div>
 										)}
 										{sortedFilteredTools.length > 0 ? (
@@ -1456,7 +1446,8 @@ export function ContextDetailsDialog({
 								<div className="space-y-2">
 									{activeData.items.truncated && (
 										<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
-											Showing {activeData.items.entries.length} of {activeData.items.totalCount} items (large entries truncated to fit frame budget).
+											Showing {activeData.items.entries.length} of {activeData.items.totalCount} items (large entries truncated to fit frame
+											budget).
 										</div>
 									)}
 									{filteredMessageItems.length > 0 ? (
@@ -1477,26 +1468,21 @@ export function ContextDetailsDialog({
 											const respTruncated = isToolTab ? (category === "toolCalls" ? item.pairedTruncated : item.truncated) : false;
 											const previewSource = isToolTab && callText ? callText : item.text;
 											const previewLine = previewSource.replace(/\s+/g, " ").trim();
-											const activeRenderMode: ContentRenderMode =
-												itemRenderModes[category] ?? (isToolTab ? "raw" : "rendered");
+											const activeRenderMode: ContentRenderMode = itemRenderModes[category] ?? (isToolTab ? "raw" : "rendered");
 											const copyPayload =
 												isToolTab && callText !== undefined && respText !== undefined
 													? `Call (${title}):\n${callText}\n\nResponse:\n${respText}`
 													: item.text;
 											return (
-												<div key={key} className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-item={String(item.index)}>
-													<div
-														role="button"
-														tabIndex={0}
+												<div
+													key={key}
+													className="overflow-hidden rounded-sm border border-line bg-float"
+													data-ctx-item={String(item.index)}
+												>
+													<Pressable
 														aria-expanded={isOpen}
 														onClick={() => toggleKey(key, defaultOpen)}
-														onKeyDown={(e) => {
-															if (e.key === "Enter" || e.key === " ") {
-																e.preventDefault();
-																toggleKey(key, defaultOpen);
-															}
-														}}
-														className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
+														className="flex w-full items-center gap-2 rounded-none px-3 py-2 text-left transition-colors hover:bg-hover/60"
 													>
 														{isOpen ? (
 															<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -1509,9 +1495,13 @@ export function ContextDetailsDialog({
 															<span className="shrink-0 rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red">error</span>
 														)}
 														{item.toolCallId && (
-															<span className="hidden max-w-[140px] shrink-0 truncate font-mono text-meta text-subtle sm:inline">{item.toolCallId}</span>
+															<span className="hidden max-w-[140px] shrink-0 truncate font-mono text-meta text-subtle sm:inline">
+																{item.toolCallId}
+															</span>
 														)}
-														{!isOpen && previewLine && <span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{previewLine}</span>}
+														{!isOpen && previewLine && (
+															<span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{previewLine}</span>
+														)}
 														{isOpen && <span className="min-w-0 flex-1" />}
 														{isToolTab ? (
 															<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum">
@@ -1533,15 +1523,18 @@ export function ContextDetailsDialog({
 															<span className="shrink-0 font-mono text-meta text-muted tnum">{fmtTok(item.tokens)}</span>
 														)}
 														<CopyIconButton text={copyPayload} label={`Copy item ${item.index}`} compact />
-													</div>
-													{isOpen && (
-														isToolTab ? (
+													</Pressable>
+													{isOpen &&
+														(isToolTab ? (
 															<div className="divide-y divide-line border-t border-line bg-page/60">
 																{/* Call / Arguments section */}
 																<div className="px-3.5 py-2.5" data-ctx-tool-call-part="">
 																	<div className="mb-1.5 flex items-center justify-between gap-2">
 																		<span className="inline-flex items-center gap-1.5 text-meta font-medium text-subtle">
-																			<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: "var(--color-hud-agent)" }} />
+																			<span
+																				className="inline-block h-2 w-[2.5px] rounded-full"
+																				style={{ background: "var(--color-hud-agent)" }}
+																			/>
 																			<span>Call arguments</span>
 																			{callTokens !== undefined && (
 																				<span className="font-mono font-normal text-muted tnum">{fmtTok(callTokens)}</span>
@@ -1567,10 +1560,15 @@ export function ContextDetailsDialog({
 																<div className="px-3.5 py-2.5" data-ctx-tool-result-part="">
 																	<div className="mb-1.5 flex items-center justify-between gap-2">
 																		<span className="inline-flex items-center gap-1.5 text-meta font-medium text-subtle">
-																			<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: "var(--color-green)" }} />
+																			<span
+																				className="inline-block h-2 w-[2.5px] rounded-full"
+																				style={{ background: "var(--color-green)" }}
+																			/>
 																			<span>Tool response</span>
 																			{hasError && (
-																				<span className="rounded-xs bg-red-soft px-1.5 py-0.5 font-sans text-meta font-medium text-red">error</span>
+																				<span className="rounded-xs bg-red-soft px-1.5 py-0.5 font-sans text-meta font-medium text-red">
+																					error
+																				</span>
 																			)}
 																			{respTokens !== undefined && (
 																				<span className="font-mono font-normal text-muted tnum">{fmtTok(respTokens)}</span>
@@ -1601,8 +1599,7 @@ export function ContextDetailsDialog({
 																	</div>
 																)}
 															</div>
-														)
-													)}
+														))}
 												</div>
 											);
 										})

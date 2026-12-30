@@ -1,23 +1,23 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { PlainTextarea } from "../components/PlainField";
 import { Icon, uiIcon } from "../components/icons";
 import { ShortcutKeys } from "../components/Keycap";
 import { Callout, cn } from "../components/ui";
-import { Button } from "../components/ui/button";
+import { Button, IconButton } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
 import { storageKey } from "../lib/storage";
 import {
 	ACTIONS,
-	BUILT_IN,
 	type ActionId,
 	type ActionSpec,
-	type Keymap,
-	KEYS_EXAMPLE,
-	KEYS_KEY,
+	BUILT_IN,
 	chordFromEvent,
 	formatChord,
-	keySettings,
+	KEYS_EXAMPLE,
+	KEYS_KEY,
+	type Keymap,
 	keymapFrom,
+	keySettings,
 	saveKeySettings,
 	subscribeKeys,
 	terminalSafe,
@@ -106,9 +106,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			} else {
 				const formatted = nextKeymap.bindings.get(recording)?.[0];
 				onFeedbackRef.current?.(
-					spec
-						? `Bound “${spec.label}” to ${formatted ? formatChord(formatted, nextKeymap.mac) : chord}`
-						: `Bound ${chord}`,
+					spec ? `Bound “${spec.label}” to ${formatted ? formatChord(formatted, nextKeymap.mac) : chord}` : `Bound ${chord}`,
 				);
 			}
 			setRecording(null);
@@ -158,11 +156,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			{/* Toolbar: Filter + Reset custom + JSON toggle */}
 			<div className="flex flex-wrap items-center gap-2">
 				<div className="relative min-w-[180px] flex-1">
-					<Icon
-						name="search"
-						{...uiIcon(14)}
-						className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle"
-					/>
+					<Icon name="search" {...uiIcon(14)} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" />
 					<Input
 						type="search"
 						value={filter}
@@ -174,13 +168,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 					/>
 				</div>
 				{customCount > 0 && (
-					<Button
-						type="button"
-						variant="outline"
-						onClick={resetAll}
-						data-keys-reset-all=""
-						title="Restore all default shortcuts"
-					>
+					<Button type="button" variant="outline" onClick={resetAll} data-keys-reset-all="" title="Restore all default shortcuts">
 						<Icon name="rotateCcw" {...uiIcon(14)} />
 						<span>Reset ({customCount})</span>
 					</Button>
@@ -219,10 +207,12 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 						<span className="font-mono text-meta text-subtle">localStorage[&quot;{storageKey(KEYS_KEY)}&quot;]</span>
 					</div>
 					<p className="mt-1 text-talk text-muted">
-						Map action IDs to a chord such as <code className="code-chip">{keymap.mac ? "Cmd+Alt+N" : "Ctrl+Shift+Alt+N"}</code>, a list of chords, or <code className="code-chip">[]</code>.
+						Map action IDs to a chord such as <code className="code-chip">{keymap.mac ? "Cmd+Alt+N" : "Ctrl+Shift+Alt+N"}</code>, a list of
+						chords, or <code className="code-chip">[]</code>.
 					</p>
-					<PlainTextarea
-						className="mt-2 h-36 w-full rounded-xs border border-line-strong bg-raised p-2 font-mono text-ui text-ink outline-none focus:border-blue-glyph"
+					<Textarea
+						mono
+						className="mt-2 h-36 p-2"
 						spellCheck={false}
 						aria-label="Key bindings JSON"
 						value={draft}
@@ -278,40 +268,38 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 												<div className="flex min-w-0 flex-1 items-center gap-2">
 													<span className="truncate text-ui text-ink">{spec.label}</span>
 													{isCustom && (
-														<span
-															className="size-1.5 shrink-0 rounded-full bg-accent"
-															title="Custom binding"
-															data-key-custom={spec.id}
-														/>
+														<span className="size-1.5 shrink-0 rounded-full bg-accent" title="Custom binding" data-key-custom={spec.id} />
 													)}
-													{firstNote && (
-														<span className="shrink-0 text-meta text-subtle">{firstNote}</span>
-													)}
+													{firstNote && <span className="shrink-0 text-meta text-subtle">{firstNote}</span>}
 												</div>
 												<div className="flex shrink-0 items-center gap-1.5">
 													{isCustom && (
-														<button
+														<IconButton
 															type="button"
+															label={`Reset ${spec.label} to default`}
+															size="icon-xs"
+															variant="ghost"
 															onClick={() => resetAction(spec)}
 															title={`Reset “${spec.label}” to default`}
-															aria-label={`Reset ${spec.label} to default`}
 															data-reset-key={spec.id}
-															className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+															className="rounded-xs"
 														>
 															<Icon name="rotateCcw" {...uiIcon(14)} />
-														</button>
+														</IconButton>
 													)}
-													<button
+													<Button
 														type="button"
+														variant="outline"
+														size="sm"
 														onClick={() => setRecording((current) => (current === spec.id ? null : spec.id))}
 														aria-label={isRecording ? `Recording shortcut for ${spec.label}` : `Rebind ${spec.label}`}
 														title={isRecording ? "Press a key combination (Esc to cancel)" : "Click to record a new shortcut"}
 														data-record-key={spec.id}
 														className={cn(
-															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-xs border px-2 font-sans text-ui transition-colors duration-[120ms]",
+															"min-w-[72px] gap-1 rounded-xs px-2",
 															isRecording
 																? "border-blue-glyph bg-page font-medium text-ink outline-2 outline-offset-[-1px] outline-blue-glyph"
-																: "border-line bg-code text-ink hover:border-line-strong",
+																: "border-line bg-code hover:border-line-strong",
 														)}
 													>
 														{isRecording ? (
@@ -326,7 +314,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 																</span>
 															))
 														)}
-													</button>
+													</Button>
 												</div>
 											</div>
 										);
@@ -353,8 +341,8 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			</div>
 
 			<p className="mt-4 text-talk text-muted">
-				In the terminal, only {keymap.mac ? "⌘ chords" : "Ctrl+Shift chords"} reach these shortcuts; every other key goes to the shell or pi.
-				Browser-reserved keys ({keymap.mac ? "⌘W, ⌘T, ⌘N, ⌘L" : "Ctrl+W, Ctrl+T, Ctrl+N, Ctrl+L"}) cannot be bound.
+				In the terminal, only {keymap.mac ? "⌘ chords" : "Ctrl+Shift chords"} reach these shortcuts; every other key goes to the shell or
+				pi. Browser-reserved keys ({keymap.mac ? "⌘W, ⌘T, ⌘N, ⌘L" : "Ctrl+W, Ctrl+T, Ctrl+N, Ctrl+L"}) cannot be bound.
 			</p>
 		</div>
 	);

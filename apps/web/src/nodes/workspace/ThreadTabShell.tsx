@@ -2,9 +2,8 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cn } from "../../components/ui";
 import { ApiContext, ApiError, apiErrorCode, type PikaApi } from "../../lib/api";
-import { agentLabel, type AgentThreadState } from "../client";
-import { isAgentSandboxState, type NodeCloudControlMode } from "../contract";
-import { useOptionalWorkspaceRuntime } from "../runtime";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
+import { type AgentThreadState, agentLabel } from "../client";
 import type {
 	AgentCommand,
 	AgentContextCategory,
@@ -19,37 +18,53 @@ import type {
 	StopTaskTarget,
 	TerminalInfo,
 } from "../contract";
+import { isAgentSandboxState, type NodeCloudControlMode } from "../contract";
 import type { NodeFiles } from "../files";
 import { projectPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
-import { AgentStreamTargetProvider, useAgentStreamSource, useAgentThread, type AgentStreamSource } from "./AgentStreamContext";
-import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
-import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSent, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { useOptionalWorkspaceRuntime } from "../runtime";
 import { BotCollaborationBar, NeedsUpgradeBanner } from "./AgentCollaboration";
+import { type AgentStreamSource, AgentStreamTargetProvider, useAgentStreamSource, useAgentThread } from "./AgentStreamContext";
+import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
 import {
-	type BotCatalogEntry,
-	createBotNameLookup,
-	deriveAgentActor,
-	hasCloudCapability,
-	needsCloudUpgrade,
-} from "./cloudCollaboration";
-import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
-import { DraftFolderPickerModal, DraftTargetRail, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "./DraftThreadView";
-import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
-import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import { computeLocalProjectKey, normalizeCanonicalRepoKey, resolveAgentMemoryScope, resolveCheckoutRepoKey, resolveDefaultProjectContext } from "./projectContext";
-import { ProjectContextSelector } from "./ProjectContextSelector";
+	ComposerAlertBanner,
+	ComposerDock,
+	type ComposerDockHandle,
+	type ComposerDockProps,
+	type ComposerSent,
+	type ComposerSubmitPayload,
+	type HarnessSlashCommand,
+} from "./ComposerDock";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability, needsCloudUpgrade } from "./cloudCollaboration";
+import {
+	DraftFolderPickerModal,
+	type DraftNodeOption,
+	DraftTargetRail,
+	type DraftThreadSubmitParams,
+	type OpenSpawnDialogContext,
+	useDraftTargetController,
+} from "./DraftThreadView";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
-import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
+import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
+import { type HarnessModelProvider, isThinkingLevel } from "./modelPreferences";
+import { ProjectContextSelector } from "./ProjectContextSelector";
+import {
+	computeLocalProjectKey,
+	normalizeCanonicalRepoKey,
+	resolveAgentMemoryScope,
+	resolveCheckoutRepoKey,
+	resolveDefaultProjectContext,
+} from "./projectContext";
+import { type SandboxStatusData, SandboxStatusPill } from "./SandboxStatusPill";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
+	type ComposerServiceTierProp,
+	type ComposerTelemetryProp,
 	errorMessage,
+	type HighlightsChatroomsProp,
 	prefersReducedMotion,
 	useAgentThreadController,
 	useWorkspaceFileResolver,
-	type ComposerServiceTierProp,
-	type ComposerTelemetryProp,
-	type HighlightsChatroomsProp,
 } from "./threadCanvasHooks";
 
 export interface ThreadTabShellProps {
@@ -203,7 +218,15 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const [project] = useState(() => projectPlace(node, checkouts, props.activeWorktreePath));
 
 	const draftController = useDraftTargetController({ ...props, nodeId: node, checkouts, providers, active: isDraft });
-	const ctrl = useAgentThreadController({ ...props, thread: liveThread, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic, composerRef });
+	const ctrl = useAgentThreadController({
+		...props,
+		thread: liveThread,
+		active: !isDraft,
+		resetDraftOnSwitch: false,
+		onCommand,
+		storeOwnedOptimistic,
+		composerRef,
+	});
 
 	const runtime = useOptionalWorkspaceRuntime();
 	const nodesClient = runtime?.client ?? null;
@@ -224,10 +247,18 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				sandbox={sandbox}
 				supported={supported}
 				disabled={!connected}
-				onSetEnabled={async (enabled) => { await command({ type: "set_sandbox", enabled }); }}
-				onAllow={async (path, scope) => { await command({ type: "sandbox_allow", path, scope }); }}
-				onDeny={async (path) => { await command({ type: "sandbox_deny", path }); }}
-				onRefreshProbe={async () => { await nodesClient.nodeSandboxStatus(node, true); }}
+				onSetEnabled={async (enabled) => {
+					await command({ type: "set_sandbox", enabled });
+				}}
+				onAllow={async (path, scope) => {
+					await command({ type: "sandbox_allow", path, scope });
+				}}
+				onDeny={async (path) => {
+					await command({ type: "sandbox_deny", path });
+				}}
+				onRefreshProbe={async () => {
+					await nodesClient.nodeSandboxStatus(node, true);
+				}}
 				onLoadStatus={loadStatus}
 			/>
 		);
@@ -245,7 +276,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		[agentId, isDraft, node, nodesClient],
 	);
 	const collabNodeView = useSyncExternalStore(subscribeNodes, getCollabNodeView, () => undefined);
-	const collabNodeVersion = collabNodeView ? (collabNodeView.link.kind === "ready" ? collabNodeView.link.welcome.version : collabNodeView.info.version) : undefined;
+	const collabNodeVersion = collabNodeView
+		? collabNodeView.link.kind === "ready"
+			? collabNodeView.link.welcome.version
+			: collabNodeView.info.version
+		: undefined;
 	const collabCloudCapable = hasCloudCapability(collabNodeView);
 	const collabNeedsUpgrade = needsCloudUpgrade(collabNodeView);
 
@@ -318,11 +353,9 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		}
 		return null;
 	}, [agent, checkouts, node]);
-	const explicitAssignProjectId =
-		agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
+	const explicitAssignProjectId = agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
 	const boundAgentProjectId = agent?.projectId !== undefined ? agent.projectId : rememberedProjectId;
-	const effectiveExplicitProjectId =
-		explicitAssignProjectId !== undefined ? explicitAssignProjectId : boundAgentProjectId;
+	const effectiveExplicitProjectId = explicitAssignProjectId !== undefined ? explicitAssignProjectId : boundAgentProjectId;
 	const agentProjectContext = useMemo(
 		() =>
 			resolveDefaultProjectContext({
@@ -364,9 +397,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				setCollabBusy(false);
 			}
 		};
-		const onTakeOver = nodesClient
-			? () => run(() => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId))
-			: undefined;
+		const onTakeOver = nodesClient ? () => run(() => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId)) : undefined;
 		const onAssign = api
 			? (botId: string) =>
 					run(() =>
@@ -395,9 +426,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							repoKey={agentRepoKey}
 							activeSidebarProjectId={activeProjectId ?? null}
 							value={effectiveExplicitProjectId}
-							onChange={(nextProjectId) =>
-								setAssignProjectSelection({ agentId: agent.agentId, projectId: nextProjectId })
-							}
+							onChange={(nextProjectId) => setAssignProjectSelection({ agentId: agent.agentId, projectId: nextProjectId })}
 							{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 							disabled={collabBusy || !connected}
 							compact={compact}
@@ -542,7 +571,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		return { taken: submitPromise };
 	};
 
-	const activeThinking: AgentThinkingLevel | undefined = isDraft ? draftController.thinking : isThinkingLevel(agent?.thinking) ? agent.thinking : undefined;
+	const activeThinking: AgentThinkingLevel | undefined = isDraft
+		? draftController.thinking
+		: isThinkingLevel(agent?.thinking)
+			? agent.thinking
+			: undefined;
 	const composerHudProps = {
 		...(ctrl.hud.resolvedTelemetry !== undefined ? { telemetry: ctrl.hud.resolvedTelemetry } : {}),
 		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
@@ -554,190 +587,200 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
 			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
-			<div
-				className={cn("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
-				data-thread-shell={isDraft ? "draft" : "agent"}
-				data-thread-mount-key={mountKey}
-				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) } : {})}
-			>
-				<div className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
-					{!isDraft && (agent ? (
-						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-							<AgentThreadTranscriptBody
-								{...props}
+				<div
+					className={cn("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
+					data-thread-shell={isDraft ? "draft" : "agent"}
+					data-thread-mount-key={mountKey}
+					{...(isDraft
+						? { "data-draft-thread": "" }
+						: agent
+							? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) }
+							: {})}
+				>
+					<div
+						className={cn(
+							"relative flex min-h-0 min-w-0 flex-1 flex-col",
+							isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"),
+						)}
+					>
+						{!isDraft &&
+							(agent ? (
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+									<AgentThreadTranscriptBody
+										{...props}
+										agent={agent}
+										thread={liveThread}
+										onAttach={onAttach}
+										onDetach={onDetach}
+										onCommand={onCommand}
+										onRespond={onRespond}
+										onStop={onStop}
+										highlightsOpen={ctrl.effectiveHighlightsOpen}
+										onCloseHighlights={ctrl.handleCloseHighlights}
+										telemetry={ctrl.hud.resolvedTelemetry}
+										mutationMeta={ctrl.effectiveMutationMeta}
+										visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
+										scrollPinTrigger={ctrl.scrollPinTrigger}
+										mountKey={mountKey}
+										compact={compact}
+										hideHeader={hideHeader}
+										renderInspector={false}
+										onCommandError={ctrl.setCommandError}
+										bots={cloudBots}
+									/>
+									{!compact && (
+										<AgentHighlightsCard
+											open={ctrl.effectiveHighlightsOpen}
+											onClose={ctrl.handleCloseHighlights}
+											agent={agent}
+											thread={liveThread}
+											swarmActive={ctrl.swarmActive}
+											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+											home={home}
+											projectTerminals={projectTerminals}
+											onSelectTerminal={onSelectTerminal}
+											onNewProjectTerminal={onNewProjectTerminal}
+											onKillTerminal={onKillTerminal}
+											onRestartTerminal={onRestartTerminal}
+											changedFileItems={changedFileItems}
+											onSelectChangedFile={onSelectChangedFile}
+											onSelectDescendant={ctrl.setInspectedDescendant}
+											onStopTask={onStopTask}
+											onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+											mutationMeta={ctrl.effectiveMutationMeta}
+											highlightsHudProps={ctrl.hud.highlightsHudProps}
+											connected={connected}
+											{...(agentMemoryScope !== undefined
+												? {
+														resolvedProjectKey: agentMemoryScope.projectKey ?? null,
+														resolvedProjectName: agentMemoryScope.projectName ?? null,
+													}
+												: {})}
+										/>
+									)}
+								</div>
+							) : (
+								<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
+									Agent session is not available on {nodeName}.
+								</div>
+							))}
+
+						{(isDraft || agent) && (
+							<div
+								ref={composerSlotRef}
+								className={cn(
+									"shrink-0 bg-page",
+									isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
+									isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
+								)}
+								data-thread-composer-slot={isDraft ? "draft" : "agent"}
+							>
+								{!isDraft && ctrl.commandError && (
+									<div className={cn("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
+										<ComposerAlertBanner
+											message={ctrl.commandError}
+											onDismiss={() => ctrl.setCommandError(undefined)}
+											dataAttr={{ "data-agent-command-error": "" }}
+										/>
+									</div>
+								)}
+								{!isDraft && collaboration}
+								<ComposerDock
+									composerRef={composerRef}
+									{...(isDraft ? { draftPlace: project } : agent ? { draftPlace: { node, conversation: agent.agentId } } : {})}
+									onMentionTriggerChange={isDraft ? draftController.setMentionRequested : undefined}
+									onDraftActivity={isDraft && rollbackNudge ? clearRollbackNudge : undefined}
+									nodeId={node}
+									providers={providers}
+									provider={isDraft ? draftController.provider : agent?.provider}
+									modelId={isDraft ? draftController.modelId : agent?.model}
+									onSelectModel={isDraft ? draftController.handleSelectModel : ctrl.handleSelectModel}
+									canManageProviders={clientRole === "admin"}
+									onConnectProvider={onConnectProvider}
+									thinking={activeThinking}
+									onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
+									{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
+									{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
+									{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
+									{...(sandboxPill ? { sandboxPill } : {})}
+									{...(!isDraft && agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
+									{...(surfaceChips ? { surfaceChips } : {})}
+									{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+									{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
+									{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
+									filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}
+									{...(ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
+									filePathsLoading={isDraft ? draftController.filePathsLoading : ctrl.agentFilesLoading}
+									availableCommands={ctrl.resolvedCommands}
+									slashCommandKind="agent"
+									running={ctrl.running}
+									disabled={!connected}
+									offlineDraft={!connected && !!props.offlineDraft}
+									autoFocus={isDraft && !compact}
+									error={isDraft ? draftController.error : undefined}
+									{...(isDraft ? { onDismissError: () => draftController.setError(undefined) } : {})}
+									placeholder={isDraft ? (compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…") : undefined}
+									onSubmit={handleSubmit}
+									modelPreferences={isDraft ? draftController.prefs : ctrl.modelPrefs}
+									onModelPreferencesChange={isDraft ? draftController.setPrefs : ctrl.setModelPrefs}
+									compact={compact}
+									{...composerHudProps}
+									{...(compact ? { className: "max-w-none" } : {})}
+								/>
+								{isDraft && (
+									<DraftTargetRail
+										nodeId={node}
+										nodeName={nodeName}
+										availableNodes={props.availableNodes}
+										onSelectNode={props.onSelectNode}
+										workspaces={props.workspaces}
+										onCreateWorkspace={props.onCreateWorkspace}
+										logicalProjects={logicalProjects}
+										repoKey={repoKey}
+										activeProjectId={activeProjectId}
+										onOpenProjectManager={onOpenProjectManager}
+										home={home}
+										controller={draftController}
+										connected={connected}
+										compact={compact}
+										onOpenSpawnDialog={onOpenSpawnDialog}
+									/>
+								)}
+							</div>
+						)}
+					</div>
+
+					{!isDraft && agent && (
+						<>
+							<AgentDescendantOverlay
+								selection={ctrl.inspectedDescendant}
+								agentId={agent.agentId}
+								thread={liveThread}
+								swarmActive={ctrl.swarmActive}
+								connected={connected}
+								onClose={() => ctrl.setInspectedDescendant(null)}
+								onStopTask={onStopTask}
+								onSteerWorker={ctrl.handleSteerWorker}
+								onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+								mutationMeta={ctrl.effectiveMutationMeta}
+							/>
+							<ContextDetailsDialog
+								open={inspectedContextCategory !== null}
+								initialCategory={inspectedContextCategory ?? "systemPrompt"}
+								onOpenChange={(nextOpen) => {
+									if (!nextOpen) setInspectedContextCategory(null);
+								}}
 								agent={agent}
 								thread={liveThread}
-								onAttach={onAttach}
-								onDetach={onDetach}
-								onCommand={onCommand}
-								onRespond={onRespond}
-								onStop={onStop}
-								highlightsOpen={ctrl.effectiveHighlightsOpen}
-								onCloseHighlights={ctrl.handleCloseHighlights}
 								telemetry={ctrl.hud.resolvedTelemetry}
-								mutationMeta={ctrl.effectiveMutationMeta}
-								visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
-								scrollPinTrigger={ctrl.scrollPinTrigger}
-								mountKey={mountKey}
-								compact={compact}
-								hideHeader={hideHeader}
-								renderInspector={false}
-								onCommandError={ctrl.setCommandError}
-								bots={cloudBots}
+								contextUsage={agent.contextUsage}
+								connected={connected}
+								{...(onReadContextDetails ? { onReadContextDetails: (cat) => onReadContextDetails(agent.agentId, cat) } : {})}
 							/>
-							{!compact && (
-								<AgentHighlightsCard
-									open={ctrl.effectiveHighlightsOpen}
-									onClose={ctrl.handleCloseHighlights}
-									agent={agent}
-									thread={liveThread}
-									swarmActive={ctrl.swarmActive}
-									onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-									home={home}
-									projectTerminals={projectTerminals}
-									onSelectTerminal={onSelectTerminal}
-									onNewProjectTerminal={onNewProjectTerminal}
-									onKillTerminal={onKillTerminal}
-									onRestartTerminal={onRestartTerminal}
-									changedFileItems={changedFileItems}
-									onSelectChangedFile={onSelectChangedFile}
-									onSelectDescendant={ctrl.setInspectedDescendant}
-									onStopTask={onStopTask}
-									onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-									mutationMeta={ctrl.effectiveMutationMeta}
-									highlightsHudProps={ctrl.hud.highlightsHudProps}
-									connected={connected}
-									{...(agentMemoryScope !== undefined
-										? {
-												resolvedProjectKey: agentMemoryScope.projectKey ?? null,
-												resolvedProjectName: agentMemoryScope.projectName ?? null,
-											}
-										: {})}
-								/>
-							)}
-						</div>
-					) : (
-						<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
-							Agent session is not available on {nodeName}.
-						</div>
-					))}
-
-					{(isDraft || agent) && (
-						<div
-							ref={composerSlotRef}
-							className={cn(
-								"shrink-0 bg-page",
-								isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
-								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
-							)}
-							data-thread-composer-slot={isDraft ? "draft" : "agent"}
-						>
-							{!isDraft && ctrl.commandError && (
-								<div className={cn("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
-									<ComposerAlertBanner
-										message={ctrl.commandError}
-										onDismiss={() => ctrl.setCommandError(undefined)}
-										dataAttr={{ "data-agent-command-error": "" }}
-									/>
-								</div>
-							)}
-							{!isDraft && collaboration}
-							<ComposerDock
-								composerRef={composerRef}
-								{...(isDraft ? { draftPlace: project } : agent ? { draftPlace: { node, conversation: agent.agentId } } : {})}
-								onMentionTriggerChange={isDraft ? draftController.setMentionRequested : undefined}
-								onDraftActivity={isDraft && rollbackNudge ? clearRollbackNudge : undefined}
-								nodeId={node}
-								providers={providers}
-								provider={isDraft ? draftController.provider : agent?.provider}
-								modelId={isDraft ? draftController.modelId : agent?.model}
-								onSelectModel={isDraft ? draftController.handleSelectModel : ctrl.handleSelectModel}
-								canManageProviders={clientRole === "admin"}
-								onConnectProvider={onConnectProvider}
-								thinking={activeThinking}
-								onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
-								{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
-								{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
-								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
-								{...(sandboxPill ? { sandboxPill } : {})}
-								{...(!isDraft && agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
-								{...(surfaceChips ? { surfaceChips } : {})}
-								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
-								{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
-								{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
-								filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}
-								{...(ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
-								filePathsLoading={isDraft ? draftController.filePathsLoading : ctrl.agentFilesLoading}
-								availableCommands={ctrl.resolvedCommands}
-								slashCommandKind="agent"
-								running={ctrl.running}
-								disabled={!connected}
-								offlineDraft={!connected && !!props.offlineDraft}
-								autoFocus={isDraft && !compact}
-								error={isDraft ? draftController.error : undefined}
-								{...(isDraft ? { onDismissError: () => draftController.setError(undefined) } : {})}
-								placeholder={isDraft ? (compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…") : undefined}
-								onSubmit={handleSubmit}
-								modelPreferences={isDraft ? draftController.prefs : ctrl.modelPrefs}
-								onModelPreferencesChange={isDraft ? draftController.setPrefs : ctrl.setModelPrefs}
-								compact={compact}
-								{...composerHudProps}
-								{...(compact ? { className: "max-w-none" } : {})}
-							/>
-							{isDraft && (
-								<DraftTargetRail
-									nodeId={node}
-									nodeName={nodeName}
-									availableNodes={props.availableNodes}
-									onSelectNode={props.onSelectNode}
-									workspaces={props.workspaces}
-									onCreateWorkspace={props.onCreateWorkspace}
-									logicalProjects={logicalProjects}
-									repoKey={repoKey}
-									activeProjectId={activeProjectId}
-									onOpenProjectManager={onOpenProjectManager}
-									home={home}
-									controller={draftController}
-									connected={connected}
-									compact={compact}
-									onOpenSpawnDialog={onOpenSpawnDialog}
-								/>
-							)}
-						</div>
+						</>
 					)}
+					<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />
 				</div>
-
-				{!isDraft && agent && (
-					<>
-						<AgentDescendantOverlay
-							selection={ctrl.inspectedDescendant}
-							agentId={agent.agentId}
-							thread={liveThread}
-							swarmActive={ctrl.swarmActive}
-							connected={connected}
-							onClose={() => ctrl.setInspectedDescendant(null)}
-							onStopTask={onStopTask}
-							onSteerWorker={ctrl.handleSteerWorker}
-							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-							mutationMeta={ctrl.effectiveMutationMeta}
-						/>
-						<ContextDetailsDialog
-							open={inspectedContextCategory !== null}
-							initialCategory={inspectedContextCategory ?? "systemPrompt"}
-							onOpenChange={(nextOpen) => {
-								if (!nextOpen) setInspectedContextCategory(null);
-							}}
-							agent={agent}
-							thread={liveThread}
-							telemetry={ctrl.hud.resolvedTelemetry}
-							contextUsage={agent.contextUsage}
-							connected={connected}
-							{...(onReadContextDetails ? { onReadContextDetails: (cat) => onReadContextDetails(agent.agentId, cat) } : {})}
-						/>
-					</>
-				)}
-				<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />
-			</div>
 			</MarkdownFileResolverContext.Provider>
 		</AgentStreamTargetProvider>
 	);

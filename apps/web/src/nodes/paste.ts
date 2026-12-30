@@ -31,7 +31,13 @@ export function pasteText(paths: readonly string[], target: PasteTarget): string
 	return target.bracketed ? `${BRACKET_START}${text}${BRACKET_END}` : text;
 }
 
-const IMAGE_EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/bmp": "bmp" };
+const IMAGE_EXTENSIONS: Record<string, string> = {
+	"image/png": "png",
+	"image/jpeg": "jpg",
+	"image/webp": "webp",
+	"image/gif": "gif",
+	"image/bmp": "bmp",
+};
 
 /**
  * The first image on the clipboard, as pi's read tool takes it (PNG, JPEG, GIF, WebP, or BMP, detected from its
@@ -46,7 +52,11 @@ export function clipboardImage(data: DataTransfer | null, now = new Date()): { b
 		if (!extension) continue;
 		const blob = item.getAsFile();
 		if (!blob) continue;
-		const stamp = now.toISOString().replace(/\.\d+Z$/, "").replaceAll(":", "-").replace("T", "-");
+		const stamp = now
+			.toISOString()
+			.replace(/\.\d+Z$/, "")
+			.replaceAll(":", "-")
+			.replace("T", "-");
 		return { blob, name: `pasted-${stamp}.${extension}` };
 	}
 	return undefined;

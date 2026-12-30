@@ -127,7 +127,8 @@ export function parseTree(value: unknown, seen = new Set<string>()): GroupTree |
 		seen.add(node.groupId);
 		return leaf(node.groupId);
 	}
-	if (node.type !== "split" || (node.direction !== "row" && node.direction !== "column") || typeof node.ratio !== "number") return undefined;
+	if (node.type !== "split" || (node.direction !== "row" && node.direction !== "column") || typeof node.ratio !== "number")
+		return undefined;
 	const first = parseTree(node.first, seen);
 	const second = first && parseTree(node.second, seen);
 	if (!first || !second) return undefined;

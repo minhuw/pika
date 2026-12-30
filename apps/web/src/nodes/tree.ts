@@ -1,6 +1,6 @@
 import { NodeRequestError } from "./channel";
 import type { DirEntry } from "./contract";
-import { within, type NodeFiles } from "./files";
+import { type NodeFiles, within } from "./files";
 
 export interface DirView {
 	status: "loading" | "ready" | "failed";
@@ -152,7 +152,8 @@ export class FileTree {
 		} catch (error) {
 			if (this.#loads.get(dir) !== load) return;
 			this.#cache.delete(dir);
-			const message = error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
+			const message =
+				error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
 			this.#update(dir, { status: "failed", error: message });
 		}
 	}
@@ -194,7 +195,6 @@ export function visibleEntries(entries: readonly DirEntry[], hidden: boolean): D
 		.filter((entry) => hidden || !entry.name.startsWith("."))
 		.sort((a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") || a.name.localeCompare(b.name));
 }
-
 
 /**
  * The tree's root for a pane: the innermost of `roots` (the node's worktrees and folders) holding its cwd, else the

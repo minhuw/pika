@@ -4,14 +4,15 @@
  * an item fills it in. Workspace lists the items inline under the field (Add Project's folders), not in a popup.
  */
 import { Autocomplete as AutocompletePrimitive } from "@base-ui/react/autocomplete";
-import { useTextField } from "../../lib/composition";
 import { INPUT } from "./input";
 import { cn } from "./utils";
 
 const Autocomplete = AutocompletePrimitive.Root;
 
 function AutocompleteInput({ className, ...props }: AutocompletePrimitive.Input.Props) {
-	return <AutocompletePrimitive.Input data-slot="autocomplete-input" className={cn(INPUT, className)} {...useTextField(props)} {...props} />;
+	return (
+		<AutocompletePrimitive.Input data-slot="autocomplete-input" className={cn(INPUT, className)} {...props} />
+	);
 }
 
 function AutocompleteList({ className, ...props }: AutocompletePrimitive.List.Props) {

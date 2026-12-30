@@ -1,13 +1,13 @@
 import {
-	getDesktopBridge,
-	pickDesktopDirectory,
 	type DesktopLocalNodeStatus,
+	getDesktopBridge,
 	type PickDirectoryOptions,
 	type PikaDesktopBridge,
+	pickDesktopDirectory,
 } from "../../lib/desktop";
 import { readLocal, writeLocal } from "../../lib/storage";
 import type { NodeView } from "../client";
-import { sanitize, type Checkout } from "../contract";
+import { type Checkout, sanitize } from "../contract";
 import { baseName, type NodeFiles } from "../files";
 import { type FolderQuickRoot, normalizeFolderPath } from "./FolderPickerDialog";
 
@@ -91,8 +91,7 @@ export function makeNodeListFolders(files: Pick<NodeFiles, "readDir"> | undefine
 	if (!files || typeof files.readDir !== "function") return undefined;
 	let cached = listFoldersCache.get(files);
 	if (!cached) {
-		cached = async (dir: string) =>
-			(await files.readDir(dir)).entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name);
+		cached = async (dir: string) => (await files.readDir(dir)).entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name);
 		listFoldersCache.set(files, cached);
 	}
 	return cached;

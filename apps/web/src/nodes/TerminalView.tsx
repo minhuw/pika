@@ -1,29 +1,28 @@
-import { Terminal, type Ghostty, type ILink, type ITerminalOptions, type ITheme, type SearchResults } from "@gkoreli/ghostty-vt-js";
+import { type Ghostty, type ILink, type ITerminalOptions, type ITheme, type SearchResults, Terminal } from "@gkoreli/ghostty-vt-js";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
-import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
-import { PlainInput } from "../components/PlainField";
-import { Button, Callout, cn } from "../components/ui";
+import { type DragEvent, type ReactNode, type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { Button, Callout, cn, FileInput, IconButton, Input } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { AttachStream, type ScreenOp } from "./attach";
-import { NodeRequestError, type NodeChannel } from "./channel";
-import { selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
+import { type NodeChannel, NodeRequestError } from "./channel";
 import { tip } from "./chrome/Tooltips";
+import { selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
 import { homePath, paneCwd } from "./client";
 import { LIMITS, type TerminalInfo } from "./contract";
 import { documentFonts, followFonts, MONO_FONT_FAMILY } from "./fonts";
 import { applyTerminalTheme, ensureGhostty, getLoadedGhostty, rebuildFontAtlas } from "./ghostty";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
-import { cellRange, findPaths, PathChecker, resolvePath, type CellText, type PathMatch } from "./links";
+import { type CellText, cellRange, findPaths, PathChecker, type PathMatch, resolvePath } from "./links";
 import { RtcTransportBadge } from "./panes/DesktopTab";
 import type { TerminalHandle } from "./panes/slot-contract";
 import { clipboardImage, pasteText } from "./paste";
 import { DEFERRED_QUERY_OPTIONS } from "./queries";
-import { RendererTracker, type Renderer } from "./renderer";
+import { type Renderer, RendererTracker } from "./renderer";
 import { onSettled, whenSettled } from "./resize-gate";
-import { TermInputWriter, type RtcTransportKind } from "./rtc";
+import { type RtcTransportKind, TermInputWriter } from "./rtc";
 import { SizeOwner } from "./size";
-import { UploadCancelled, uploadFiles, uploadName, type UploadItem, type UploadProgress } from "./upload";
+import { UploadCancelled, type UploadItem, type UploadProgress, uploadFiles, uploadName } from "./upload";
 import { GRAPHEME_WIDTH_METHOD } from "./widths";
 
 /** Workspace's ground and ink (`styles.css`), so the terminal reads as part of the page in either theme. */
@@ -143,7 +142,8 @@ function osc7Path(data: string): string | undefined {
 export const SIZE_HINT_MS = 1_000;
 
 const SIZE_FORMAT = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
-const bytes = (size: number) => (size < 1024 * 1024 ? `${SIZE_FORMAT.format(size / 1024)} KiB` : `${SIZE_FORMAT.format(size / 1024 / 1024)} MiB`);
+const bytes = (size: number) =>
+	size < 1024 * 1024 ? `${SIZE_FORMAT.format(size / 1024)} KiB` : `${SIZE_FORMAT.format(size / 1024 / 1024)} MiB`;
 
 interface SizeView {
 	cols: number;
@@ -302,7 +302,8 @@ export function TerminalView({
 		};
 
 		const measure = () => {
-			if (!term || !opened || !visibleRef.current || element.clientWidth < MIN_FIT_PX.width || element.clientHeight < MIN_FIT_PX.height) return;
+			if (!term || !opened || !visibleRef.current || element.clientWidth < MIN_FIT_PX.width || element.clientHeight < MIN_FIT_PX.height)
+				return;
 			const proposed = term.proposal;
 			if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
 			owner.fitChanged({ cols: clamp(proposed.cols, LIMITS.maxCols), rows: clamp(proposed.rows, LIMITS.maxRows) });
@@ -532,11 +533,7 @@ export function TerminalView({
 					publish();
 				} else if (parsed.type === "term.output" && typeof parsed.seq === "number" && typeof parsed.data === "string") {
 					apply(stream.output(parsed.seq, parsed.data));
-				} else if (
-					parsed.type === "term.input_ack" &&
-					typeof parsed.writerEpoch === "number" &&
-					typeof parsed.upToInSeq === "number"
-				) {
+				} else if (parsed.type === "term.input_ack" && typeof parsed.writerEpoch === "number" && typeof parsed.upToInSeq === "number") {
 					inputWriter.ack(parsed.writerEpoch, parsed.upToInSeq);
 				}
 			} catch {
@@ -747,7 +744,12 @@ export function TerminalView({
 			});
 			const term = termRef.current;
 			if (abort.signal.aborted || !term || !openedRef.current || latest.current.terminal.exited) return;
-			sendInput.current(pasteText(done.map((item) => item.path), { bracketed: term.hasBracketedPaste(), pi: false }));
+			sendInput.current(
+				pasteText(
+					done.map((item) => item.path),
+					{ bracketed: term.hasBracketedPaste(), pi: false },
+				),
+			);
 			term.focus();
 		} catch (error) {
 			if (!(error instanceof UploadCancelled)) setUploadError(messageOf(error));
@@ -827,9 +829,8 @@ export function TerminalView({
 				</div>
 			)}
 			{!exited && (
-				<input
+				<FileInput
 					ref={fileInput}
-					type="file"
 					multiple
 					hidden
 					onChange={(event) => {
@@ -850,9 +851,9 @@ export function TerminalView({
 						role="search"
 						data-terminal-search=""
 					>
-						<PlainInput
+						<Input
 							ref={searchInput}
-							className="h-6 w-[200px] min-w-0 shrink rounded-xs border border-line-strong bg-page px-1.5 text-ui outline-none focus:border-blue-glyph"
+							className="h-6 w-[200px] shrink bg-page px-1.5"
 							aria-label="Find in the terminal"
 							placeholder="Find"
 							value={search.query}
@@ -876,13 +877,32 @@ export function TerminalView({
 							}}
 							data-find-input=""
 						/>
-						<span className={cn("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.total === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
+						<span
+							className={cn(
+								"min-w-[64px] shrink-0 px-1.5 text-right tabular-nums",
+								search.results?.total === 0 ? "text-ink" : "text-subtle",
+							)}
+							role="status"
+							data-find-results=""
+						>
 							{results}
 						</span>
-						<FindButton label="Previous match" keys={IS_MAC ? "⇧↩" : "Shift+Enter"} onClick={() => find(search.query, true)} disabled={!search.query} data="data-find-previous">
+						<FindButton
+							label="Previous match"
+							keys={IS_MAC ? "⇧↩" : "Shift+Enter"}
+							onClick={() => find(search.query, true)}
+							disabled={!search.query}
+							data="data-find-previous"
+						>
 							<ChevronUp className="size-3.5" aria-hidden="true" />
 						</FindButton>
-						<FindButton label="Next match" keys={IS_MAC ? "↩" : "Enter"} onClick={() => find(search.query)} disabled={!search.query} data="data-find-next">
+						<FindButton
+							label="Next match"
+							keys={IS_MAC ? "↩" : "Enter"}
+							onClick={() => find(search.query)}
+							disabled={!search.query}
+							data="data-find-next"
+						>
 							<ChevronDown className="size-3.5" aria-hidden="true" />
 						</FindButton>
 						<FindButton label="Close" keys="Esc" onClick={closeSearch} data="data-find-close">
@@ -940,7 +960,14 @@ export function TerminalView({
 								<span className="shrink-0 tabular-nums text-subtle">
 									{bytes(upload.progress.sent)} of {bytes(upload.progress.total)}
 								</span>
-								<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={() => upload.abort.abort()} data-upload-cancel="">
+								<Button
+									type="button"
+									variant="ghost"
+									size="xs"
+									className="px-1.5"
+									onClick={() => upload.abort.abort()}
+									data-upload-cancel=""
+								>
 									Cancel
 								</Button>
 							</span>
@@ -950,7 +977,15 @@ export function TerminalView({
 								<span className="tabular-nums">
 									Sized by another window · {size.cols}×{size.rows}
 								</span>
-								<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={fitHere} {...tip("Resize the terminal to this window")} data-fit-here="">
+								<Button
+									type="button"
+									variant="ghost"
+									size="xs"
+									className="px-1.5"
+									onClick={fitHere}
+									{...tip("Resize the terminal to this window")}
+									data-fit-here=""
+								>
 									Fit here
 								</Button>
 							</span>
@@ -973,19 +1008,35 @@ export function TerminalView({
 /** A floating note over the grid: a raised sheet like the menus, in meta type. */
 const CHIP = "flex h-7 items-center rounded-sm border border-menu-line bg-raised px-2.5 text-meta text-ink shadow-float";
 
-function FindButton({ label, keys, onClick, disabled, data, children }: { label: string; keys: string; onClick: () => void; disabled?: boolean; data: string; children: ReactNode }) {
+function FindButton({
+	label,
+	keys,
+	onClick,
+	disabled,
+	data,
+	children,
+}: {
+	label: string;
+	keys: string;
+	onClick: () => void;
+	disabled?: boolean;
+	data: string;
+	children: ReactNode;
+}) {
 	return (
-		<button
+		<IconButton
 			type="button"
-			className="flex size-6 shrink-0 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+			label={label}
+			size="icon-xs"
+			variant="ghost"
+			className="rounded-xs text-muted"
 			onClick={onClick}
 			disabled={disabled}
-			aria-label={label}
 			data-tip={label}
 			data-tip-keys={keys}
 			{...{ [data]: "" }}
 		>
 			{children}
-		</button>
+		</IconButton>
 	);
 }

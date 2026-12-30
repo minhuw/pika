@@ -23,11 +23,15 @@ import type { TerminalInfo } from "../contract";
 import { keepsPaneOnExit } from "../panes/actions";
 import type { TerminalHandle } from "../panes/slot-contract";
 import type { Renderer } from "../renderer";
-import { SetupFooter, type SetupAction } from "./SetupFooter";
+import { type SetupAction, SetupFooter } from "./SetupFooter";
 import type { SlotRegistry } from "./slots";
 
 // Until it loads, an empty view's space, so an exited setup terminal's footer stays at the bottom.
-const TerminalView = onDemand(() => import("../TerminalView").then((module) => module.TerminalView), <div className="min-h-0 flex-1" data-terminal-loading="" />, { name: "The terminal" });
+const TerminalView = onDemand(
+	() => import("../TerminalView").then((module) => module.TerminalView),
+	<div className="min-h-0 flex-1" data-terminal-loading="" />,
+	{ name: "The terminal" },
+);
 const ghostty = late(() => import("../ghostty"));
 
 /** Starts loading the terminal view's chunk and Ghostty WASM, so a terminal shows as soon as its node's channel is open. */
@@ -195,7 +199,9 @@ const LayerItem = memo(function LayerItem({
 				onKill={() => onKill(node, terminal)}
 				onOpenFile={(path, at) => onOpenFile(node, id, path, at)}
 			/>
-			{terminal.exited && keepsPaneOnExit(terminal) && <SetupFooter exited={terminal.exited} onAction={(action) => onSetupAction(node, id, action)} />}
+			{terminal.exited && keepsPaneOnExit(terminal) && (
+				<SetupFooter exited={terminal.exited} onAction={(action) => onSetupAction(node, id, action)} />
+			)}
 		</div>
 	);
 });

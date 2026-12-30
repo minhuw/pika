@@ -16,13 +16,29 @@ const column = () => q("[data-activity-rail]");
 const toggle = () => q<HTMLButtonElement>("[data-toggle-rail]")!;
 const stored = () => JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}") as Record<string, unknown>;
 
-function Frame({ waiting, content = true, darwin = false, rail = {} }: { waiting?: string; content?: boolean; darwin?: boolean; rail?: Partial<ActivityRailProps> }) {
+function Frame({
+	waiting,
+	content = true,
+	darwin = false,
+	rail = {},
+}: {
+	waiting?: string;
+	content?: boolean;
+	darwin?: boolean;
+	rail?: Partial<ActivityRailProps>;
+}) {
 	return (
 		<WorkspaceFrame
 			darwinDesktop={darwin}
 			column={useSidebarColumn(waiting)}
 			activityRail={<ActivityRail domain="agents" onSelectDomain={() => {}} showDocuments socket="open" online={1} nodes={2} {...rail} />}
-			sidebar={content ? <button type="button" data-entry="" aria-current="true">Entry</button> : undefined}
+			sidebar={
+				content ? (
+					<button type="button" data-entry="" aria-current="true">
+						Entry
+					</button>
+				) : undefined
+			}
 			topStrip={<WorkspaceTopStrip domain="agents" majorMode="agent" title="Thread" />}
 		>
 			<p>Canvas</p>
@@ -44,9 +60,12 @@ describe("The one sidebar", () => {
 	it("holds the bar, the places, what the view lists, and the fleet in this order, for the eye and for Tab", () => {
 		render(<Host />);
 		const tabbable = [...document.querySelectorAll<HTMLElement>("[data-activity-rail] button, [data-splitter]")];
-		expect(tabbable.map((el) => el.dataset.railDomain ?? Object.keys(el.dataset).find((key) => ["toggleRail", "entry", "appMenuOpen", "splitter"].includes(key)))).toEqual([
-			"toggleRail", "agents", "conversations", "bots", "documents", "pika", "entry", "fleet", "appMenuOpen", "splitter",
-		]);
+		expect(
+			tabbable.map(
+				(el) =>
+					el.dataset.railDomain ?? Object.keys(el.dataset).find((key) => ["toggleRail", "entry", "appMenuOpen", "splitter"].includes(key)),
+			),
+		).toEqual(["toggleRail", "agents", "conversations", "bots", "documents", "pika", "entry", "fleet", "appMenuOpen", "splitter"]);
 		expect(tabbable.every((el) => el.tabIndex === 0)).toBe(true);
 		const words = [...document.querySelectorAll("[data-activity-rail] nav [data-rail-domain]")].map((el) => el.textContent);
 		expect(words).toEqual(["Agents", "Conversations", "Bots", "Documents", "Pika Archive"]);
@@ -101,10 +120,17 @@ describe("The one sidebar", () => {
 		render(<Host darwin />);
 		const bar = q("[data-rail-drag]")!;
 		expect([bar.hasAttribute("data-electron-drag"), bar.className.includes("pl-[84px]")]).toEqual([true, true]);
-		expect([q("[data-workspace-bar]")!.dataset.shellTitlebar, q("[data-workspace-bar]")!.className.includes("pl-[84px]")]).toEqual([undefined, false]);
+		expect([q("[data-workspace-bar]")!.dataset.shellTitlebar, q("[data-workspace-bar]")!.className.includes("pl-[84px]")]).toEqual([
+			undefined,
+			false,
+		]);
 		fireEvent.click(toggle());
 		const strip = q("[data-workspace-bar]")!;
-		expect([strip.dataset.shellTitlebar, strip.hasAttribute("data-electron-drag"), strip.className.includes("pl-[84px]")]).toEqual(["true", true, true]);
+		expect([strip.dataset.shellTitlebar, strip.hasAttribute("data-electron-drag"), strip.className.includes("pl-[84px]")]).toEqual([
+			"true",
+			true,
+			true,
+		]);
 	});
 });
 
@@ -116,7 +142,14 @@ describe("The width of the sidebar", () => {
 			return bound === "min" ? px >= Number(value) : bound === "max" ? px <= Number(value) : false;
 		});
 
-	it.each([[1512, 240], [1400, 240], [1399, 208], [1281, 208], [1280, 184], [1180, 184]])("is by default, in a window of %i px, %i px", (px, want) => {
+	it.each([
+		[1512, 240],
+		[1400, 240],
+		[1399, 208],
+		[1281, 208],
+		[1280, 184],
+		[1180, 184],
+	])("is by default, in a window of %i px, %i px", (px, want) => {
 		windowOf(px);
 		render(<Host />);
 		expect(column()!.style.width).toBe(`${want}px`);
@@ -149,7 +182,9 @@ describe("The width of the sidebar", () => {
 });
 
 describe("The states of the fixed rows", () => {
-	const rail = (props: Partial<ActivityRailProps> = {}) => <ActivityRail domain="agents" onSelectDomain={() => {}} socket="open" online={2} nodes={2} {...props} />;
+	const rail = (props: Partial<ActivityRailProps> = {}) => (
+		<ActivityRail domain="agents" onSelectDomain={() => {}} socket="open" online={2} nodes={2} {...props} />
+	);
 	const fleet = () => [q("[data-fleet-trigger]")!.dataset.healthTone, q("[data-fleet-state]")!.textContent];
 
 	it("says the state of the fleet in words, the one that decides its colour, and the rest in its name", () => {
@@ -163,7 +198,11 @@ describe("The states of the fixed rows", () => {
 		rerender(rail({ needs: 2, failed: 1 }));
 		expect(fleet()).toEqual(["failed", "1 failed"]);
 		expect(q("[data-fleet-trigger]")!.getAttribute("aria-label")).toBe("Active fleet: Connected · 2 nodes online · 2 need you · 1 failed");
-		for (const [socket, words] of [["closed", "Reconnecting…"], ["loading", "Connecting…"], ["insecure", "Disconnected"]] as const) {
+		for (const [socket, words] of [
+			["closed", "Reconnecting…"],
+			["loading", "Connecting…"],
+			["insecure", "Disconnected"],
+		] as const) {
 			rerender(rail({ socket, failed: 1 }));
 			expect(fleet()).toEqual(["reconnecting", words]);
 		}
@@ -172,7 +211,9 @@ describe("The states of the fixed rows", () => {
 	it("shows how many bots wait with words for screen readers, and omits Chatrooms from the rail", () => {
 		const { rerender } = render(rail({ botNeeds: 3 }));
 		const bots = q("[data-rail-domain='bots']")!;
-		expect([bots.textContent, bots.getAttribute("aria-label"), q("[data-rail-dot='bots']")!.className.includes("bg-yellow-glyph")]).toEqual(["Bots3", "Bots (3 need you)", true]);
+		expect([bots.textContent, bots.getAttribute("aria-label"), q("[data-rail-dot='bots']")!.className.includes("bg-yellow-glyph")]).toEqual(
+			["Bots3", "Bots (3 need you)", true],
+		);
 		expect(q("[data-rail-domain='chatrooms']")).toBeNull();
 		rerender(rail());
 		expect(q("[data-rail-dot]")).toBeNull();
@@ -181,7 +222,12 @@ describe("The states of the fixed rows", () => {
 	it("marks one current place, and lists a place only where the server has it", () => {
 		render(rail({ domain: "pika", showConversations: false, showDocuments: false }));
 		expect([...document.querySelectorAll("[data-active='true']")].map((el) => (el as HTMLElement).dataset.railDomain)).toEqual(["pika"]);
-		expect([...document.querySelectorAll<HTMLElement>("[data-rail-domain]")].map((el) => el.dataset.railDomain)).toEqual(["agents", "bots", "pika", "fleet"]);
+		expect([...document.querySelectorAll<HTMLElement>("[data-rail-domain]")].map((el) => el.dataset.railDomain)).toEqual([
+			"agents",
+			"bots",
+			"pika",
+			"fleet",
+		]);
 	});
 });
 

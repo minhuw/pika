@@ -4,16 +4,31 @@ import { storageKey } from "../src/lib/storage";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
 import { FleetCanvas } from "../src/nodes/chrome/FleetView";
-import { getPikaArchiveSectionLabel, isPikaArchiveSection, PIKA_ARCHIVE_SECTIONS, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../src/nodes/chrome/PikaArchiveView";
+import {
+	getPikaArchiveSectionLabel,
+	isPikaArchiveSection,
+	PIKA_ARCHIVE_SECTIONS,
+	PikaArchiveCanvas,
+	type PikaArchiveSection,
+	PikaArchiveSidebar,
+} from "../src/nodes/chrome/PikaArchiveView";
 import type { AgentRunState, TerminalInfo } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
-import { placeKey, projectTerminalsFor, railNode } from "../src/nodes/workspace/places";
-import { gitCheckout, worktree } from "./support/checkouts";
 import {
-	DEFAULT_MAJOR_MODE, DEFAULT_SHELL_DOMAIN, getMajorModeMeta, isMajorMode, isShellDomain,
-	loadSessionMajorMode, MAJOR_MODES, MAX_SESSION_MAJOR_MODES, SESSION_MAJOR_MODES_KEY, saveSessionMajorMode,
+	DEFAULT_MAJOR_MODE,
+	DEFAULT_SHELL_DOMAIN,
+	getMajorModeMeta,
+	isMajorMode,
+	isShellDomain,
+	loadSessionMajorMode,
+	MAJOR_MODES,
+	MAX_SESSION_MAJOR_MODES,
+	SESSION_MAJOR_MODES_KEY,
+	saveSessionMajorMode,
 } from "../src/nodes/workspace/majorMode";
+import { placeKey, projectTerminalsFor, railNode } from "../src/nodes/workspace/places";
 import { AgentStatusBadge } from "../src/nodes/workspace/status";
+import { gitCheckout, worktree } from "./support/checkouts";
 import { firstRender, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { makeAgent } from "./support/workspace";
@@ -47,7 +62,11 @@ describe("majorMode", () => {
 
 		saveSessionMajorMode("node-1:agent-1", "writing");
 		saveSessionMajorMode("node-1:agent-2", "code");
-		expect([loadSessionMajorMode("node-1:agent-1"), loadSessionMajorMode("node-1:agent-2"), loadSessionMajorMode("node-1:agent-3")]).toEqual(["writing", "code", "agent"]);
+		expect([
+			loadSessionMajorMode("node-1:agent-1"),
+			loadSessionMajorMode("node-1:agent-2"),
+			loadSessionMajorMode("node-1:agent-3"),
+		]).toEqual(["writing", "code", "agent"]);
 
 		document.head.appendChild(Object.assign(document.createElement("meta"), { name: "pika-base", content: "/sub" }));
 		expect(loadSessionMajorMode("node-1:agent-1")).toBe("agent");
@@ -60,7 +79,14 @@ describe("majorMode", () => {
 		expect(loadSessionMajorMode("s1", null)).toBe("agent");
 		expect(() => saveSessionMajorMode("s1", "code", null)).not.toThrow();
 
-		const throwingStorage = { getItem: () => { throw new Error("SecurityError"); }, setItem: () => { throw new Error("QuotaExceededError"); } };
+		const throwingStorage = {
+			getItem: () => {
+				throw new Error("SecurityError");
+			},
+			setItem: () => {
+				throw new Error("QuotaExceededError");
+			},
+		};
 		expect(loadSessionMajorMode("s1", throwingStorage)).toBe("agent");
 		expect(() => saveSessionMajorMode("s1", "desktop", throwingStorage)).not.toThrow();
 
@@ -73,8 +99,10 @@ describe("majorMode", () => {
 	it("bounds persisted session entries to MAX_SESSION_MAJOR_MODES keeping most recent entries", () => {
 		for (let i = 0; i < MAX_SESSION_MAJOR_MODES + 5; i += 1) saveSessionMajorMode(`session-${i}`, "code");
 		expect([
-			loadSessionMajorMode("session-0"), loadSessionMajorMode("session-4"),
-			loadSessionMajorMode("session-5"), loadSessionMajorMode(`session-${MAX_SESSION_MAJOR_MODES + 4}`),
+			loadSessionMajorMode("session-0"),
+			loadSessionMajorMode("session-4"),
+			loadSessionMajorMode("session-5"),
+			loadSessionMajorMode(`session-${MAX_SESSION_MAJOR_MODES + 4}`),
 		]).toEqual(["agent", "agent", "code", "code"]);
 	});
 });
@@ -110,7 +138,12 @@ describe("ActivityRail", () => {
 		expect(q('[data-rail-dot="pika"]', pikaBtn)).toBeNull();
 		expect([botsBtn.textContent, pikaBtn.textContent, fleetBtn.textContent]).toEqual(["Bots2", "Pika Archive", "Fleet2 online"]);
 
-		for (const [btn, domain] of [[convBtn, "conversations"], [botsBtn, "bots"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
+		for (const [btn, domain] of [
+			[convBtn, "conversations"],
+			[botsBtn, "bots"],
+			[pikaBtn, "pika"],
+			[fleetBtn, "fleet"],
+		] as const) {
 			fireEvent.click(btn);
 			expect(onSelectDomain).toHaveBeenCalledWith(domain);
 		}
@@ -208,7 +241,11 @@ describe("PikaArchiveView", () => {
 		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "herder", "memory", "statistics", "extensions", "arena", "search"]);
 		for (const ok of ["sessions", "arena", "search"]) expect(isPikaArchiveSection(ok)).toBe(true);
 		for (const bad of ["active", "devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
-		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("arena"), getPikaArchiveSectionLabel("search")]).toEqual(["Sessions", "Arena", "Search"]);
+		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("arena"), getPikaArchiveSectionLabel("search")]).toEqual([
+			"Sessions",
+			"Arena",
+			"Search",
+		]);
 
 		const onSelectSection = vi.fn();
 		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} />);
@@ -219,7 +256,8 @@ describe("PikaArchiveView", () => {
 
 		const sessionsBtn = q<HTMLButtonElement>('[data-pika-section="sessions"]', sidebar)!;
 		expect([sessionsBtn.getAttribute("aria-current"), sessionsBtn.dataset.active]).toEqual(["page", "true"]);
-		for (const hidden of ["active", "settings", "devices", "publishing"]) expect(q(`[data-pika-section="${hidden}"]`, container)).toBeNull();
+		for (const hidden of ["active", "settings", "devices", "publishing"])
+			expect(q(`[data-pika-section="${hidden}"]`, container)).toBeNull();
 
 		fireEvent.click(q<HTMLButtonElement>('[data-pika-section="memory"]', sidebar)!);
 		expect(onSelectSection).toHaveBeenCalledWith("memory");
@@ -231,8 +269,13 @@ describe("PikaArchiveView", () => {
 	it("renders embedded archive pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
 		const server = createFakeServer({ features: ["relay", "nodes"] });
 		const cases: readonly [PikaArchiveSection, RegExp][] = [
-			["sessions", /^Sessions$/i], ["herder", /^Herder runs$/i],
-			["memory", /^Memory$/i], ["statistics", /^Statistics$/i], ["extensions", /^Extensions$/i], ["arena", /^Arena$/i], ["search", /^Search$/i],
+			["sessions", /^Sessions$/i],
+			["herder", /^Herder runs$/i],
+			["memory", /^Memory$/i],
+			["statistics", /^Statistics$/i],
+			["extensions", /^Extensions$/i],
+			["arena", /^Arena$/i],
+			["search", /^Search$/i],
 		];
 
 		for (const [section, heading] of cases) {
@@ -261,9 +304,20 @@ describe("FloatingHighlightsCard", () => {
 
 		rerender(
 			<FloatingHighlightsCard
-				open onClose={onClose}
-				orchestrationState={{ version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false, board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] }, workers: [], herderRuns: [], councils: [] }}
-				processes={[]} changedFiles={[]}
+				open
+				onClose={onClose}
+				orchestrationState={{
+					version: 1,
+					sessionId: "s-1",
+					updatedAt: 1,
+					swarmActive: false,
+					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+					workers: [],
+					herderRuns: [],
+					councils: [],
+				}}
+				processes={[]}
+				changedFiles={[]}
 			/>,
 		);
 		const card = q("[data-floating-highlights]", container)!;
@@ -277,7 +331,8 @@ describe("FloatingHighlightsCard", () => {
 		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard
-				open onClose={onClose}
+				open
+				onClose={onClose}
 				orchestrationState={{
 					version: 1,
 					sessionId: "s-1",
@@ -288,11 +343,25 @@ describe("FloatingHighlightsCard", () => {
 						{ id: "sub-1", kind: "agent", role: "verifier", status: "running" },
 						{ id: "sub-2", kind: "agent", role: "parser", status: "done" },
 					],
-					herderRuns: [{ runId: "run-1", title: "Release audit", status: "running", running: true, launchActive: false, completedSteps: 2, totalSteps: 4, steps: [] }],
+					herderRuns: [
+						{
+							runId: "run-1",
+							title: "Release audit",
+							status: "running",
+							running: true,
+							launchActive: false,
+							completedSteps: 2,
+							totalSteps: 4,
+							steps: [],
+						},
+					],
 					councils: [],
 				}}
 				processes={[{ id: "p-1", name: "vitest", status: "passed" }]}
-				changedFiles={[{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 }, { path: "apps/web/src/lib/auth.ts", insertions: 8 }]}
+				changedFiles={[
+					{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 },
+					{ path: "apps/web/src/lib/auth.ts", insertions: 8 },
+				]}
 				onSelectChangedFile={onSelectChangedFile}
 			/>,
 		);
@@ -324,15 +393,20 @@ describe("FloatingHighlightsCard", () => {
 		const onClose = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
-				open onClose={onClose}
+				open
+				onClose={onClose}
 				orchestrationState={{
-					version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false,
+					version: 1,
+					sessionId: "s-1",
+					updatedAt: 1,
+					swarmActive: false,
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
 					workers: [
 						{ id: "w-1", kind: "agent", role: "worker-1", description: "One", status: "running" },
 						{ id: "w-2", kind: "agent", role: "worker-2", description: "Two", status: "running" },
 					],
-					herderRuns: [], councils: [],
+					herderRuns: [],
+					councils: [],
 				}}
 				changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]}
 			/>,
@@ -352,12 +426,25 @@ describe("FloatingHighlightsCard", () => {
 		const onKillTerminal = vi.fn();
 		const onRestartTerminal = vi.fn();
 		const runningTerm: TerminalInfo = {
-			terminalId: "t-live", title: "vite", label: "Dev Server", cwd: "/Users/dev/Code/pika",
-			cols: 80, rows: 24, pid: 1234, createdAt: Date.now() - 60_000, argv: ["zsh"],
+			terminalId: "t-live",
+			title: "vite",
+			label: "Dev Server",
+			cwd: "/Users/dev/Code/pika",
+			cols: 80,
+			rows: 24,
+			pid: 1234,
+			createdAt: Date.now() - 60_000,
+			argv: ["zsh"],
 		};
 		const exitedTerm: TerminalInfo = {
-			terminalId: "t-exited", title: "cargo test", cwd: "/Users/dev/Code/pika-feat",
-			cols: 80, rows: 24, pid: 5678, createdAt: Date.now() - 300_000, argv: ["zsh"],
+			terminalId: "t-exited",
+			title: "cargo test",
+			cwd: "/Users/dev/Code/pika-feat",
+			cols: 80,
+			rows: 24,
+			pid: 5678,
+			createdAt: Date.now() - 300_000,
+			argv: ["zsh"],
 			exited: { code: 1, signal: null },
 		};
 
@@ -421,7 +508,15 @@ describe("projectTerminalsFor", () => {
 		const activePlace = placeKey(pikaCheckout.id, mainPath);
 
 		const makeTerm = (id: string, overrides: Partial<TerminalInfo>): TerminalInfo => ({
-			terminalId: id, title: "zsh", cwd: mainPath, cols: 80, rows: 24, pid: 100, createdAt: 1000, argv: ["zsh"], ...overrides,
+			terminalId: id,
+			title: "zsh",
+			cwd: mainPath,
+			cols: 80,
+			rows: 24,
+			pid: 100,
+			createdAt: 1000,
+			argv: ["zsh"],
+			...overrides,
 		});
 
 		const result = projectTerminalsFor({
@@ -430,19 +525,20 @@ describe("projectTerminalsFor", () => {
 			home: "/home/dev",
 			terminals: [
 				makeTerm("t-other-repo", { cwd: otherPath, checkoutId: otherCheckout.id, worktreePath: otherPath, createdAt: 5000 }),
-				makeTerm("t-exited-main", { cwd: mainPath, checkoutId: pikaCheckout.id, worktreePath: mainPath, createdAt: 4000, exited: { code: 0, signal: null } }),
+				makeTerm("t-exited-main", {
+					cwd: mainPath,
+					checkoutId: pikaCheckout.id,
+					worktreePath: mainPath,
+					createdAt: 4000,
+					exited: { code: 0, signal: null },
+				}),
 				makeTerm("t-live-wt", { cwd: `${wtPath}/apps/web`, checkoutId: pikaCheckout.id, worktreePath: wtPath, createdAt: 3000 }),
 				makeTerm("t-live-main-sub", { cwd: `${mainPath}/crates`, createdAt: 2000 }),
 				makeTerm("t-live-main-new", { cwd: mainPath, checkoutId: pikaCheckout.id, worktreePath: mainPath, createdAt: 4500 }),
 			],
 		});
 
-		expect(result.map((r) => r.terminal.terminalId)).toEqual([
-			"t-live-main-new",
-			"t-live-main-sub",
-			"t-live-wt",
-			"t-exited-main",
-		]);
+		expect(result.map((r) => r.terminal.terminalId)).toEqual(["t-live-main-new", "t-live-main-sub", "t-live-wt", "t-exited-main"]);
 		expect(result[0]?.inCurrentWorktree).toBe(true);
 		expect(result[0]?.worktreeLabel).toBe("main");
 		expect(result[2]?.inCurrentWorktree).toBe(false);
@@ -455,7 +551,9 @@ describe("WorkspaceTopStrip", () => {
 		const onToggle = vi.fn();
 		const { container, rerender } = render(
 			<WorkspaceTopStrip
-				domain="agents" majorMode="agent" title="Refactor tokens"
+				domain="agents"
+				majorMode="agent"
+				title="Refactor tokens"
 				statusBadge={<span data-pane-badge="working">Working</span>}
 				place={{ label: "pika · main", onOpen: vi.fn() }}
 				highlights={{ open: false, onToggle, hasActivity: true }}
@@ -468,18 +566,33 @@ describe("WorkspaceTopStrip", () => {
 		fireEvent.click(q<HTMLButtonElement>("[data-toggle-highlights]", bar)!);
 		expect(onToggle).toHaveBeenCalledTimes(1);
 
-		rerender(<WorkspaceTopStrip domain="agents" majorMode="agent" title="Refactor tokens" highlights={{ open: true, onToggle, hasActivity: true }} />);
+		rerender(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				title="Refactor tokens"
+				highlights={{ open: true, onToggle, hasActivity: true }}
+			/>,
+		);
 		expect(q("[data-highlights-activity-dot]", container)).toBeNull();
 	});
 
 	it("keeps title and branch identity on the left, places runtime status in the right cluster, hides Idle, and renders a quiet sleep icon for Hibernated", () => {
 		const baseAgent = makeAgent({
-			agentId: "ag-top-1", sessionId: "sess-top-1", rootSessionId: "sess-top-1", kind: "agent",
-			name: "carrel", cwd: "/Users/dev/Code/carrel", createdAt: Date.now() - 60_000, updatedAt: Date.now(),
+			agentId: "ag-top-1",
+			sessionId: "sess-top-1",
+			rootSessionId: "sess-top-1",
+			kind: "agent",
+			name: "carrel",
+			cwd: "/Users/dev/Code/carrel",
+			createdAt: Date.now() - 60_000,
+			updatedAt: Date.now(),
 		});
 		const strip = (runState: AgentRunState) => (
 			<WorkspaceTopStrip
-				domain="agents" majorMode="agent" title="carrel"
+				domain="agents"
+				majorMode="agent"
+				title="carrel"
 				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
 				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState }} runState={runState} />}
 			/>
@@ -500,7 +613,10 @@ describe("WorkspaceTopStrip", () => {
 		expect(hibBadge.getAttribute("data-tip")).toContain("Hibernated");
 		expect(hibBadge.getAttribute("data-tip")).toContain("0 MB RAM");
 
-		for (const [state, label] of [["running", "Working"], ["waiting_approval", "Needs approval"]] as const) {
+		for (const [state, label] of [
+			["running", "Working"],
+			["waiting_approval", "Needs approval"],
+		] as const) {
 			rerender(strip(state));
 			expect(q(`[data-agent-header-status='${state}']`, right)?.textContent).toContain(label);
 		}

@@ -63,24 +63,8 @@ interface IconButtonProps extends Omit<ButtonProps, "size" | "aria-label"> {
 	tooltipSide?: "top" | "bottom" | "left" | "right";
 }
 
-function IconButton({
-	label,
-	variant = "ghost",
-	size = "icon-sm",
-	tooltip,
-	tooltipSide = "bottom",
-	title,
-	...props
-}: IconButtonProps) {
-	const button = (
-		<Button
-			variant={variant}
-			size={size}
-			aria-label={label}
-			title={tooltip ? undefined : title}
-			{...props}
-		/>
-	);
+function IconButton({ label, variant = "ghost", size = "icon-sm", tooltip, tooltipSide = "bottom", title, ...props }: IconButtonProps) {
+	const button = <Button variant={variant} size={size} aria-label={label} title={tooltip ? undefined : title} {...props} />;
 	if (!tooltip) return button;
 	return (
 		<Tooltip>
@@ -90,4 +74,4 @@ function IconButton({
 	);
 }
 
-export { Button, buttonVariants, IconButton, type ButtonProps, type IconButtonProps };
+export { Button, type ButtonProps, buttonVariants, IconButton, type IconButtonProps };

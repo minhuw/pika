@@ -16,12 +16,12 @@ import { clearScrollOffsetCache, useLoadMoreScrollAnchor } from "../src/nodes/wo
 import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { installMatchMedia } from "./support/media";
 import {
+	makeAgent as baseAgent,
+	makeThread as baseThread,
 	connectFakeClient,
 	DEFAULT_HOME,
 	installManualRaf,
-	makeAgent as baseAgent,
 	makeAgentEntry,
-	makeThread as baseThread,
 } from "./support/workspace";
 
 beforeAll(() => {
@@ -74,10 +74,29 @@ const teardown = async (unmount: () => void, client: NodesClient) => {
 	await act(() => settle(10));
 };
 
-const noopThreadHandlers = { onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
+const noopThreadHandlers = {
+	onAttach: () => {},
+	onDetach: () => {},
+	onCommand: async () => {},
+	onRespond: async () => {},
+	onStop: async () => {},
+};
 
-function StreamLeafProbe({ client, node, agentId, onCommit }: { client: NodesClient; node: string; agentId: string; onCommit: () => void }) {
-	useSyncExternalStore((cb) => client.subscribeAgentStream(node, agentId, cb), () => client.getAgentStreamSnapshot(node, agentId));
+function StreamLeafProbe({
+	client,
+	node,
+	agentId,
+	onCommit,
+}: {
+	client: NodesClient;
+	node: string;
+	agentId: string;
+	onCommit: () => void;
+}) {
+	useSyncExternalStore(
+		(cb) => client.subscribeAgentStream(node, agentId, cb),
+		() => client.getAgentStreamSnapshot(node, agentId),
+	);
 	useEffect(() => onCommit());
 	return null;
 }
@@ -103,7 +122,9 @@ function ThreadHarness({
 	onLeafCommit?: () => void;
 }) {
 	const snap = useSyncExternalStore(client.subscribe, client.getSnapshot);
-	useEffect(() => { onParentRender?.(); });
+	useEffect(() => {
+		onParentRender?.();
+	});
 	const nodeView = snap.nodes[0];
 	const agent = nodeView?.agents?.[0];
 	const thread = agent ? nodeView?.agentThreads?.get(agent.agentId) : undefined;
@@ -128,7 +149,17 @@ function ThreadHarness({
 	);
 }
 
-function LoadMoreAnchorHarness({ ids, threadKey, getHeight, onElement }: { ids: string[]; threadKey?: string | null; getHeight: () => number; onElement: (el: HTMLDivElement | null) => void }) {
+function LoadMoreAnchorHarness({
+	ids,
+	threadKey,
+	getHeight,
+	onElement,
+}: {
+	ids: string[];
+	threadKey?: string | null;
+	getHeight: () => number;
+	onElement: (el: HTMLDivElement | null) => void;
+}) {
 	const scrollRef = useRef<HTMLDivElement>(null);
 	useLoadMoreScrollAnchor(scrollRef, ids[0] ?? null, ids.length, threadKey);
 	return (
@@ -162,9 +193,15 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			<ThreadHarness
 				client={client}
 				highlightsOpen
-				onParentRender={() => { parentRenderCount += 1; }}
-				onRailRender={() => { railRenderCount += 1; }}
-				onLeafCommit={() => { leafStreamCommits += 1; }}
+				onParentRender={() => {
+					parentRenderCount += 1;
+				}}
+				onRailRender={() => {
+					railRenderCount += 1;
+				}}
+				onLeafCommit={() => {
+					leafStreamCommits += 1;
+				}}
 			/>,
 		);
 		await waitFor(() => expect(container.querySelector("[data-entry-id='ent-a1']")).not.toBeNull());
@@ -173,7 +210,12 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const raf = installManualRaf();
 		try {
 			const completedElBefore = container.querySelector("[data-entry-id='ent-a1']");
-			const [baseParent, baseRail, baseLinks, baseLeaf] = [parentRenderCount, railRenderCount, completedLinkSpy.mock.calls.length, leafStreamCommits];
+			const [baseParent, baseRail, baseLinks, baseLeaf] = [
+				parentRenderCount,
+				railRenderCount,
+				completedLinkSpy.mock.calls.length,
+				leafStreamCommits,
+			];
 
 			const frames = 5;
 			let seq = 1;
@@ -197,11 +239,19 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 							...initialAgent,
 							updatedAt: 1_700_000_000_000 + tick * 250,
 							contextUsage: { tokens: pct * 2_000, contextWindow: 200_000, percent: pct },
-							telemetry: { tokensPerSec: 60 + tick, sparkline: [40, 50, 60 + tick], ttftMs: 280, chatrooms: [{ room: "live-room", peerCount: 2, unread: tick }] },
+							telemetry: {
+								tokensPerSec: 60 + tick,
+								sparkline: [40, 50, 60 + tick],
+								ttftMs: 280,
+								chatrooms: [{ room: "live-room", peerCount: 2, unread: tick }],
+							},
 						},
 					} as NodeMessage);
 				}
-				await act(async () => { await settle(15); raf.flushFrame(); });
+				await act(async () => {
+					await settle(15);
+					raf.flushFrame();
+				});
 			}
 
 			expect(parentRenderCount - baseParent).toBe(0);
@@ -233,8 +283,22 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const { container, unmount } = render(<ThreadHarness client={client} />);
 		await waitFor(() => expect(container.querySelector("[data-entry-id='ent-u1']")).not.toBeNull());
 
-		await sendEv(fake, agent, 1, { type: "message_update", agentId: agent.agentId, messageId: "msg-live-1", contentIndex: 0, kind: "thinking_delta", delta: "Inspecting handoffKeys continuity across live and settled surfaces." });
-		await sendEv(fake, agent, 2, { type: "message_update", agentId: agent.agentId, messageId: "msg-live-1", contentIndex: 1, kind: "text_delta", delta: "Final answer paragraph for zero-flicker handoff." });
+		await sendEv(fake, agent, 1, {
+			type: "message_update",
+			agentId: agent.agentId,
+			messageId: "msg-live-1",
+			contentIndex: 0,
+			kind: "thinking_delta",
+			delta: "Inspecting handoffKeys continuity across live and settled surfaces.",
+		});
+		await sendEv(fake, agent, 2, {
+			type: "message_update",
+			agentId: agent.agentId,
+			messageId: "msg-live-1",
+			contentIndex: 1,
+			kind: "text_delta",
+			delta: "Final answer paragraph for zero-flicker handoff.",
+		});
 		await waitFor(() => expect(container.querySelector("[data-agent-streaming='msg-live-1']")).not.toBeNull());
 
 		const liveThinking = container.querySelector<HTMLElement>("[data-thinking-block]")!;
@@ -285,14 +349,20 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const componentsRecord = markdownComponents as Record<string, (...args: unknown[]) => unknown>;
 		const linkRenderSpy = vi.spyOn(componentsRecord, "a");
 		const tableRenderSpy = vi.spyOn(componentsRecord, "table");
-		const basePrefix = "# Section Title\n\nFirst completed paragraph with a [reference link](https://example.com).\n\n| Key | Value |\n| --- | --- |\n| Latency | 0ms |\n\n```ts\nconst answer = 42;\n```\n";
+		const basePrefix =
+			"# Section Title\n\nFirst completed paragraph with a [reference link](https://example.com).\n\n| Key | Value |\n| --- | --- |\n| Latency | 0ms |\n\n```ts\nconst answer = 42;\n```\n";
 
 		const { container, rerender } = render(<StreamingMarkdown text={`${basePrefix}Tail chunk 0`} streaming reducedMotion />);
 		expect(linkRenderSpy).toHaveBeenCalledTimes(1);
 		expect(tableRenderSpy).toHaveBeenCalledTimes(1);
-		const [headingBefore, linkBefore, codeBefore] = [container.querySelector("h1"), container.querySelector("a"), container.querySelector("[data-code-block]")];
+		const [headingBefore, linkBefore, codeBefore] = [
+			container.querySelector("h1"),
+			container.querySelector("a"),
+			container.querySelector("[data-code-block]"),
+		];
 
-		for (let i = 1; i <= 10; i++) rerender(<StreamingMarkdown text={`${basePrefix}Tail chunk 0${" more words".repeat(i)}`} streaming reducedMotion />);
+		for (let i = 1; i <= 10; i++)
+			rerender(<StreamingMarkdown text={`${basePrefix}Tail chunk 0${" more words".repeat(i)}`} streaming reducedMotion />);
 		expect(linkRenderSpy).toHaveBeenCalledTimes(1);
 		expect(tableRenderSpy).toHaveBeenCalledTimes(1);
 		expect(container.textContent).toContain("more words");
@@ -333,7 +403,15 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 	it("useStickyScroll detaches on upward scroll, shows unread Jump-to-bottom chip, re-pins near bottom / on click, and useLoadMoreScrollAnchor preserves prepend offset", () => {
 		const entries: AgentAttachEntry[] = [makeEntry("e-1", "user", "Line 1"), makeEntry("e-2", "assistant", "Answer 1")];
 		const viewFor = (runState: AgentInfo["runState"], list: AgentAttachEntry[]) => (
-			<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ runState })} thread={makeThread({ runState, entries: list })} connected {...noopThreadHandlers} />
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState })}
+				thread={makeThread({ runState, entries: list })}
+				connected
+				{...noopThreadHandlers}
+			/>
 		);
 		const { container, rerender } = render(viewFor("idle", entries));
 		const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream]")!;
@@ -371,7 +449,9 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 
 		let anchorHeight = 600;
 		let anchorEl: HTMLDivElement | null = null;
-		const onEl = (el: HTMLDivElement | null) => { anchorEl = el; };
+		const onEl = (el: HTMLDivElement | null) => {
+			anchorEl = el;
+		};
 		const anchorView = render(<LoadMoreAnchorHarness ids={["e-3", "e-4"]} getHeight={() => anchorHeight} onElement={onEl} />);
 		anchorEl!.scrollTop = 40;
 		fireEvent.scroll(anchorEl!);
@@ -380,9 +460,23 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		expect(anchorEl!.scrollTop).toBe(360);
 	});
 
-	it.each([["large", false, "agent"], ["docked", true, "agent"], ["cloud", false, "conversation"]] as const)("floats the button inside the reserved end room of the %s transcript, so that no text moves", (name, compact, surface) => {
+	it.each([
+		["large", false, "agent"],
+		["docked", true, "agent"],
+		["cloud", false, "conversation"],
+	] as const)("floats the button inside the reserved end room of the %s transcript, so that no text moves", (name, compact, surface) => {
 		const { container } = render(
-			<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: `ag-room-${name}`, runState: "idle" })} thread={makeThread({ runState: "idle", entries: [makeEntry("r-1", "user", "Q"), makeEntry("r-2", "assistant", "A")] })} connected compact={compact} surface={surface} {...noopThreadHandlers} />,
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ agentId: `ag-room-${name}`, runState: "idle" })}
+				thread={makeThread({ runState: "idle", entries: [makeEntry("r-1", "user", "Q"), makeEntry("r-2", "assistant", "A")] })}
+				connected
+				compact={compact}
+				surface={surface}
+				{...noopThreadHandlers}
+			/>,
 		);
 		const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream], [data-conversation-stream]")!;
 		const endOf = () => scrollEl.className.split(" ").filter((cls) => /^(p|pb|py)-/.test(cls));
@@ -402,16 +496,29 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 	it("useStickyScroll never shows false-positive Jump to bottom on non-scrollable content, settled bottom gestures, or ResizeObserver layout shrink", () => {
 		const observedCallbacks: Array<() => void> = [];
 		const OrigRO = globalThis.ResizeObserver;
-		vi.stubGlobal("ResizeObserver", class {
-			constructor(cb: ResizeObserverCallback) { observedCallbacks.push(() => cb([], this as unknown as ResizeObserver)); }
-			observe() {}
-			unobserve() {}
-			disconnect() {}
-		});
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(cb: ResizeObserverCallback) {
+					observedCallbacks.push(() => cb([], this as unknown as ResizeObserver));
+				}
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 		try {
 			const entries = [makeEntry("e-short-1", "user", "Short question"), makeEntry("e-short-2", "assistant", "Short reply")];
 			const { container, unmount } = render(
-				<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: "ag-short-scroll", runState: "idle" })} thread={makeThread({ runState: "idle", entries })} connected {...noopThreadHandlers} />,
+				<AgentThreadView
+					node="n1"
+					nodeName="mac"
+					home={HOME}
+					agent={makeAgent({ agentId: "ag-short-scroll", runState: "idle" })}
+					thread={makeThread({ runState: "idle", entries })}
+					connected
+					{...noopThreadHandlers}
+				/>,
 			);
 			const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream]")!;
 			let mockScrollHeight = 380;
@@ -441,7 +548,9 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 
 			mockScrollHeight = 390;
 			scrollEl.scrollTop = 0;
-			act(() => { for (const cb of observedCallbacks) cb(); });
+			act(() => {
+				for (const cb of observedCallbacks) cb();
+			});
 			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
 			unmount();
 		} finally {
@@ -455,27 +564,43 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		// viewport geometry (same pattern as the layout-shrink test above).
 		const observedCallbacks: Array<() => void> = [];
 		const OrigRO = globalThis.ResizeObserver;
-		vi.stubGlobal("ResizeObserver", class {
-			constructor(cb: ResizeObserverCallback) { observedCallbacks.push(() => cb([], this as unknown as ResizeObserver)); }
-			observe() {}
-			unobserve() {}
-			disconnect() {}
-		});
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(cb: ResizeObserverCallback) {
+					observedCallbacks.push(() => cb([], this as unknown as ResizeObserver));
+				}
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 		// Reduced motion makes startFollowLoop snap synchronously to maxScrollTop,
 		// so a shrink-follow is observable right after the observer callback.
 		const restoreMedia = installMatchMedia((query) => query === "(prefers-reduced-motion: reduce)");
 		try {
 			// Distinct agentId so no stored scroll offset leaks in from other tests.
 			const { container, unmount } = render(
-				<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: "ag-shrink-follow", runState: "idle" })} thread={makeThread({ runState: "idle", entries: [makeEntry("s-1", "user", "Q"), makeEntry("s-2", "assistant", "A")] })} connected {...noopThreadHandlers} />,
+				<AgentThreadView
+					node="n1"
+					nodeName="mac"
+					home={HOME}
+					agent={makeAgent({ agentId: "ag-shrink-follow", runState: "idle" })}
+					thread={makeThread({ runState: "idle", entries: [makeEntry("s-1", "user", "Q"), makeEntry("s-2", "assistant", "A")] })}
+					connected
+					{...noopThreadHandlers}
+				/>,
 			);
 			const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream]")!;
-			let mockScrollHeight = 1200;
+			const mockScrollHeight = 1200;
 			let mockClientHeight = 400;
 			Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
 			Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => mockClientHeight });
 			const distanceFromBottom = () => mockScrollHeight - mockClientHeight - scrollEl.scrollTop;
-			const fireResize = () => act(() => { for (const cb of observedCallbacks) cb(); });
+			const fireResize = () =>
+				act(() => {
+					for (const cb of observedCallbacks) cb();
+				});
 
 			// Pinned at the bottom: scrollTop == maxScrollTop, pb-10 tail room in
 			// place, no Jump-to-bottom chip.
@@ -531,13 +656,17 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			onmessage: null,
 			onclose: null,
 			onerror: null,
-			send: (text) => { deliveredOutbound.push(JSON.parse(text).n as number); },
+			send: (text) => {
+				deliveredOutbound.push(JSON.parse(text).n as number);
+			},
 			close() {},
 		};
 		let rngFlip = false;
 		const controller = new DevLatencyController({ preset: "bursty", hudEnabled: false });
 		const wrapped = wrapWebSocketWithLatency(rawSocket, controller, () => ((rngFlip = !rngFlip) ? 0.99 : 0.01));
-		wrapped.onmessage = (event) => { deliveredInbound.push(JSON.parse(String(event.data)).n as number); };
+		wrapped.onmessage = (event) => {
+			deliveredInbound.push(JSON.parse(String(event.data)).n as number);
+		};
 
 		for (let n = 0; n < 100; n++) {
 			wrapped.send(JSON.stringify({ n }));
@@ -571,10 +700,18 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const { container, unmount } = render(<ThreadHarness client={client} highlightsOpen />);
 		await waitFor(() => expect(container.querySelector("[data-entry-id='proc-u1']")).not.toBeNull());
 
-		await sendEv(fake, agent, 1, { type: "processes_state", agentId: agent.agentId, processes: [{ id: "proc-dev", name: "vite dev", status: "running" }] });
+		await sendEv(fake, agent, 1, {
+			type: "processes_state",
+			agentId: agent.agentId,
+			processes: [{ id: "proc-dev", name: "vite dev", status: "running" }],
+		});
 		await waitFor(() => expect(container.querySelector("[data-highlights-process='proc-dev']")).not.toBeNull());
 
-		await sendEv(fake, agent, 2, { type: "entry_appended", agentId: agent.agentId, entry: makeEntry("proc-a1", "assistant", "Started vite dev.", "proc-u1") });
+		await sendEv(fake, agent, 2, {
+			type: "entry_appended",
+			agentId: agent.agentId,
+			entry: makeEntry("proc-a1", "assistant", "Started vite dev.", "proc-u1"),
+		});
 		await waitFor(() => expect(client.getSnapshot().nodes[0]?.agentThreads?.get(agent.agentId)?.processes).toHaveLength(1));
 
 		await sendEv(fake, agent, 3, { type: "processes_state", agentId: agent.agentId, processes: [] });
@@ -582,7 +719,11 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		expect(container.querySelector("[data-highlights-section='processes']")).toBeNull();
 		expect(client.getAgentStreamSnapshot("n1", agent.agentId)).toMatchObject({ hasProcesses: true, processes: [] });
 
-		await sendEv(fake, agent, 4, { type: "entry_appended", agentId: agent.agentId, entry: makeEntry("proc-a2", "assistant", "Stopped vite dev.", "proc-a1") });
+		await sendEv(fake, agent, 4, {
+			type: "entry_appended",
+			agentId: agent.agentId,
+			entry: makeEntry("proc-a2", "assistant", "Stopped vite dev.", "proc-a1"),
+		});
 		await waitFor(() => expect(container.querySelector("[data-entry-id='proc-a2']")).not.toBeNull());
 		expect(client.getSnapshot().nodes[0]?.agentThreads?.get(agent.agentId)?.processes).toEqual([]);
 		expect(container.querySelector("[data-highlights-process='proc-dev']")).toBeNull();
@@ -592,8 +733,12 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 	it("useLoadMoreScrollAnchor resets baseline without misfiring prepend adjustment across thread switches", () => {
 		let anchorHeight = 400;
 		let anchorEl: HTMLDivElement | null = null;
-		const onEl = (el: HTMLDivElement | null) => { anchorEl = el; };
-		const view = render(<LoadMoreAnchorHarness ids={["eA1", "eA2"]} threadKey="n1:ag-short:sess-A" getHeight={() => anchorHeight} onElement={onEl} />);
+		const onEl = (el: HTMLDivElement | null) => {
+			anchorEl = el;
+		};
+		const view = render(
+			<LoadMoreAnchorHarness ids={["eA1", "eA2"]} threadKey="n1:ag-short:sess-A" getHeight={() => anchorHeight} onElement={onEl} />,
+		);
 		anchorEl!.scrollTop = 20;
 		fireEvent.scroll(anchorEl!);
 
@@ -605,21 +750,39 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		anchorEl!.scrollTop = 50;
 		fireEvent.scroll(anchorEl!);
 		anchorHeight = 1550;
-		view.rerender(<LoadMoreAnchorHarness ids={["eB0", ...bIds]} threadKey="n1:ag-long:sess-B" getHeight={() => anchorHeight} onElement={onEl} />);
+		view.rerender(
+			<LoadMoreAnchorHarness ids={["eB0", ...bIds]} threadKey="n1:ag-long:sess-B" getHeight={() => anchorHeight} onElement={onEl} />,
+		);
 		expect(anchorEl!.scrollTop).toBe(400);
 	});
 
 	it("updates compact ContextUsageMeter live from AgentStreamStore with 0 parent re-renders", async () => {
-		const agent = makeAgent({ agentId: "ag-compact-ctx", leafId: "c-u1", contextUsage: { tokens: 152_000, contextWindow: 200_000, percent: 76 } });
+		const agent = makeAgent({
+			agentId: "ag-compact-ctx",
+			leafId: "c-u1",
+			contextUsage: { tokens: 152_000, contextWindow: 200_000, percent: 76 },
+		});
 		const { fake, client } = await createConnectedClient(agent, [makeEntry("c-u1", "user", "Compact companion prompt")]);
 		let parentRenders = 0;
-		const { container, unmount } = render(<ThreadHarness client={client} compact highlightsOpen={false} onParentRender={() => { parentRenders += 1; }} />);
+		const { container, unmount } = render(
+			<ThreadHarness
+				client={client}
+				compact
+				highlightsOpen={false}
+				onParentRender={() => {
+					parentRenders += 1;
+				}}
+			/>,
+		);
 		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull());
 		await act(() => settle(25));
 
 		expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("76%");
 		const baseline = parentRenders;
-		await fake.send({ type: "agent.status", agent: { ...agent, updatedAt: 1_700_000_005_000, contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 } } } as NodeMessage);
+		await fake.send({
+			type: "agent.status",
+			agent: { ...agent, updatedAt: 1_700_000_005_000, contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 } },
+		} as NodeMessage);
 		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("80%"));
 		expect(parentRenders - baseline).toBe(0);
 		await teardown(unmount, client);
@@ -629,7 +792,13 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const agent = makeAgent({ agentId: "ag-merge-wl", leafId: "wl-e1" });
 		const { fake, client } = await createConnectedClient(agent, [
 			makeEntry("wl-u1", "user", "Run two tool steps"),
-			{ type: "message", id: "wl-e1", parentId: "wl-u1", timestamp: "2026-12-07T10:00:01.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "README.md" } }] } },
+			{
+				type: "message",
+				id: "wl-e1",
+				parentId: "wl-u1",
+				timestamp: "2026-12-07T10:00:01.000Z",
+				message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "README.md" } }] },
+			},
 		]);
 		const { container, unmount } = render(<ThreadHarness client={client} />);
 		await waitFor(() => expect(container.querySelector("[data-worklog-group]")).not.toBeNull());
@@ -642,9 +811,22 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		await sendEv(fake, agent, 1, {
 			type: "entry_appended",
 			agentId: agent.agentId,
-			entry: { type: "message", id: "wl-tr1", parentId: "wl-e1", timestamp: "2026-12-07T10:00:02.000Z", message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", isError: false, content: [{ type: "text", text: "ok" }] } },
+			entry: {
+				type: "message",
+				id: "wl-tr1",
+				parentId: "wl-e1",
+				timestamp: "2026-12-07T10:00:02.000Z",
+				message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", isError: false, content: [{ type: "text", text: "ok" }] },
+			},
 		});
-		await sendEv(fake, agent, 2, { type: "message_update", agentId: agent.agentId, messageId: "msg-step-2", contentIndex: 0, kind: "thinking_delta", delta: "Planning second tool call." });
+		await sendEv(fake, agent, 2, {
+			type: "message_update",
+			agentId: agent.agentId,
+			messageId: "msg-step-2",
+			contentIndex: 0,
+			kind: "thinking_delta",
+			delta: "Planning second tool call.",
+		});
 		await waitFor(() => expect(container.querySelector("[data-worklog-step='msg-step-2:live-thinking']")).not.toBeNull());
 		// Folded into the single active WorklogGroupView — never split into a duplicate second spinning thinking row.
 		expect(container.querySelector("[data-thinking-block]")).toBeNull();
@@ -660,7 +842,13 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 				id: "wl-e2",
 				parentId: "wl-tr1",
 				timestamp: "2026-12-07T10:00:03.000Z",
-				message: { role: "assistant", content: [{ type: "thinking", thinking: "Planning second tool call." }, { type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "echo hi" } }] },
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "Planning second tool call." },
+						{ type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "echo hi" } },
+					],
+				},
 			},
 		});
 		await waitFor(() => expect(container.querySelector("[data-worklog-summary]")?.textContent).toContain("2 tools"));
@@ -678,8 +866,23 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		const { container, unmount } = render(<ThreadHarness client={client} />);
 		await waitFor(() => expect(container.querySelector("[data-entry-id='tc-u1']")).not.toBeNull());
 
-		await sendEv(fake, agent, 1, { type: "message_update", agentId: agent.agentId, messageId: "msg-tc-1", contentIndex: 0, kind: "toolcall_start", delta: "", toolName: "edit" });
-		await sendEv(fake, agent, 2, { type: "message_update", agentId: agent.agentId, messageId: "msg-tc-1", contentIndex: 0, kind: "toolcall_delta", delta: '{"path":"schema.rs","oldText":"PRAGMA user_version = 1;"}' });
+		await sendEv(fake, agent, 1, {
+			type: "message_update",
+			agentId: agent.agentId,
+			messageId: "msg-tc-1",
+			contentIndex: 0,
+			kind: "toolcall_start",
+			delta: "",
+			toolName: "edit",
+		});
+		await sendEv(fake, agent, 2, {
+			type: "message_update",
+			agentId: agent.agentId,
+			messageId: "msg-tc-1",
+			contentIndex: 0,
+			kind: "toolcall_delta",
+			delta: '{"path":"schema.rs","oldText":"PRAGMA user_version = 1;"}',
+		});
 
 		const indicator = await waitFor(() => {
 			const el = container.querySelector<HTMLElement>("[data-streaming-toolcall='msg-tc-1']");

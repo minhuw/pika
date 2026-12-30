@@ -7,7 +7,7 @@
  */
 import { useMemo } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import {
 	Select,
 	SelectContent,
@@ -102,8 +102,7 @@ export function ProjectContextSelector({
 	if (options.length === 0) return null;
 
 	const isMulti = resolved.mode === "multi";
-	const selectedProjectId =
-		resolved.projectId && options.some((project) => project.id === resolved.projectId) ? resolved.projectId : null;
+	const selectedProjectId = resolved.projectId && options.some((project) => project.id === resolved.projectId) ? resolved.projectId : null;
 	const selectValue = selectedProjectId ?? UNSCOPED_PROJECT_VALUE;
 
 	const items: Record<string, string> = {
@@ -116,11 +115,7 @@ export function ProjectContextSelector({
 	const triggerTooltip = isMulti
 		? "This repository belongs to multiple projects. Choose which project context to use."
 		: "Choose a logical project context or leave unscoped.";
-	const triggerAriaLabel =
-		ariaLabel ??
-		(isMulti
-			? "Project context (repository belongs to multiple projects)"
-			: "Project context");
+	const triggerAriaLabel = ariaLabel ?? (isMulti ? "Project context (repository belongs to multiple projects)" : "Project context");
 
 	return (
 		<div
@@ -163,11 +158,7 @@ export function ProjectContextSelector({
 					<SelectGroup>
 						<SelectLabel>{isMulti ? `Projects for this repo (${options.length})` : "Projects"}</SelectLabel>
 						{options.map((project) => (
-							<SelectItem
-								key={project.id}
-								value={project.id}
-								data-project-context-option={project.id}
-							>
+							<SelectItem key={project.id} value={project.id} data-project-context-option={project.id}>
 								{projectDisplayName(project)}
 							</SelectItem>
 						))}
@@ -180,7 +171,7 @@ export function ProjectContextSelector({
 						<>
 							<SelectSeparator />
 							<div className="px-1 pb-0.5" data-project-context-manage-footer="">
-								<button
+								<Pressable
 									type="button"
 									disabled={disabled}
 									onMouseDown={(event) => event.preventDefault()}
@@ -189,15 +180,15 @@ export function ProjectContextSelector({
 									title="Manage projects and repository links"
 									data-project-context-manage=""
 									className="flex h-7 w-full items-center rounded-sm px-2 text-left text-meta text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									variant="row"
 								>
 									Manage projects…
-								</button>
+								</Pressable>
 							</div>
 						</>
 					)}
 				</SelectContent>
 			</Select>
-
 		</div>
 	);
 }

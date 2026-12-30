@@ -153,9 +153,7 @@ describe("NodeStoragePanel (RFC-017)", () => {
 		expect(client.gcRun).not.toHaveBeenCalled();
 
 		fireEvent.click(screen.getByRole("button", { name: "Discard & delete" }));
-		await waitFor(() =>
-			expect(client.gcRun).toHaveBeenCalledWith("homelab", { candidateIds: ["dirty-1"], forceDirty: true }),
-		);
+		await waitFor(() => expect(client.gcRun).toHaveBeenCalledWith("homelab", { candidateIds: ["dirty-1"], forceDirty: true }));
 	});
 
 	it("protected items render read-only with no delete action", async () => {
@@ -360,12 +358,8 @@ describe("NodeStoragePanel (RFC-017)", () => {
 	});
 
 	it("fetches one scan page at a time and resets selection when paging", async () => {
-		const pageOne = [
-			candidate({ candidateId: "page-1-clean", path: "/repo/pika/worktrees/user/page-1", state: "clean_stale" }),
-		];
-		const pageTwo = [
-			candidate({ candidateId: "page-2-clean", path: "/repo/pika/worktrees/user/page-2", state: "clean_stale" }),
-		];
+		const pageOne = [candidate({ candidateId: "page-1-clean", path: "/repo/pika/worktrees/user/page-1", state: "clean_stale" })];
+		const pageTwo = [candidate({ candidateId: "page-2-clean", path: "/repo/pika/worktrees/user/page-2", state: "clean_stale" })];
 		const client = makeClient([], { results: [] });
 		client.gcScan.mockImplementation(async (_node: string, params?: { cursor?: string; limit?: number }) => {
 			if (!params?.cursor) return { ...baseScan, items: pageOne, nextCursor: "cursor-page-2" };

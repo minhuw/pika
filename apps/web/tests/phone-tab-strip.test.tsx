@@ -28,13 +28,7 @@ describe("CodeTopTabs active tab visibility", () => {
 
 		try {
 			const { rerender } = render(
-				<CodeTopTabs
-					tabs={tabs}
-					activeTabId={tabs[0]!.id}
-					editorSnapshot={emptySnapshot}
-					onActivate={vi.fn()}
-					onClose={vi.fn()}
-				/>,
+				<CodeTopTabs tabs={tabs} activeTabId={tabs[0]!.id} editorSnapshot={emptySnapshot} onActivate={vi.fn()} onClose={vi.fn()} />,
 			);
 
 			const list = document.querySelector<HTMLElement>("[data-code-top-tabs]")!;
@@ -56,15 +50,7 @@ describe("CodeTopTabs active tab visibility", () => {
 
 			// 1. Choosing tab1 while strip is narrow (120 px) must scroll tab1 into view
 			stripWidth = 120;
-			rerender(
-				<CodeTopTabs
-					tabs={tabs}
-					activeTabId={tabs[1]!.id}
-					editorSnapshot={emptySnapshot}
-					onActivate={vi.fn()}
-					onClose={vi.fn()}
-				/>,
-			);
+			rerender(<CodeTopTabs tabs={tabs} activeTabId={tabs[1]!.id} editorSnapshot={emptySnapshot} onActivate={vi.fn()} onClose={vi.fn()} />);
 			expect(tab1.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
 			expect(tab1.getBoundingClientRect().left).toBeLessThan(stripWidth);
 

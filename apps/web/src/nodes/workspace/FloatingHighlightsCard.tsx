@@ -1,11 +1,26 @@
 /** Floating right Session Inspector card for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
-import { ArrowUpRight, ChevronRight, FileDiff, GitBranch, GitFork, Hash, ListChecks, MessageSquare, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
+import {
+	ArrowUpRight,
+	ChevronRight,
+	FileDiff,
+	GitBranch,
+	GitFork,
+	Hash,
+	ListChecks,
+	MessageSquare,
+	Plus,
+	RotateCw,
+	Square,
+	Terminal,
+	Wrench,
+	X,
+} from "lucide-react";
 import { type ReactNode, useContext, useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { threadSelectionKey } from "../../components/messenger/helpers";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Pressable } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { ApiContext } from "../../lib/api";
 import { tip } from "../chrome/Tooltips";
@@ -25,9 +40,9 @@ import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger"
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { type AgentChatroomSummary, fmtRelativeTime } from "./hud/types";
+import { InspectorMemoryDrilldown, InspectorRoomDrilldown } from "./InspectorDrilldown";
 import { shortAgo } from "./inbox";
 import { useInspectorChatrooms } from "./inspectorChatrooms";
-import { InspectorMemoryDrilldown, InspectorRoomDrilldown } from "./InspectorDrilldown";
 import { type InspectorMemoryItem, MAX_MEMORY_OVERVIEW_ROWS, useInspectorMemory } from "./inspectorMemory";
 import {
 	isWorkerActiveStatus,
@@ -151,7 +166,7 @@ function worktreeBadgeTone(status: OrchestrationWorktreeStatus): string {
 }
 
 const HIGHLIGHT_ROW_BTN =
-	"flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
+	"w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover";
 
 function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 	for (const k of keys) {
@@ -186,7 +201,10 @@ function WorktreeMiniBadge({ status, branch }: { status: OrchestrationWorktreeSt
 		<span
 			data-worker-worktree-status={status}
 			{...(branch ? tip(`${branch} (${status})`) : {})}
-			className={cn("inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-sans text-meta font-medium", worktreeBadgeTone(status))}
+			className={cn(
+				"inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-sans text-meta font-medium",
+				worktreeBadgeTone(status),
+			)}
 		>
 			<GitBranch {...uiIcon(14)} className="shrink-0" />
 			<span>{worktreeBadgeLabel(status)}</span>
@@ -244,20 +262,21 @@ function StopTaskMiniButton(props: {
 	onClick: () => void;
 }) {
 	return (
-		<button
+		<IconButton
+			label={props.ariaLabel}
 			type="button"
 			disabled={props.disabled || props.stopping}
 			aria-busy={props.stopping || undefined}
 			onClick={props.onClick}
-			aria-label={props.ariaLabel}
 			{...{ [props.dataAttrName]: props.dataAttrValue }}
 			data-stop-task={props.stopTaskKind}
 			data-stop-task-pending={props.stopping ? "true" : undefined}
 			{...tip(props.tipLabel)}
-			className="flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+			className="hover:bg-red/10 hover:text-red"
+			size="icon-xs"
 		>
 			{props.stopping ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} fill="currentColor" stroke="none" className="shrink-0 p-0.5" />}
-		</button>
+		</IconButton>
 	);
 }
 
@@ -274,7 +293,7 @@ function DescendantSubRows<T extends { label: string; status: string; worktreeBr
 				const id = props.getKey(item);
 				return (
 					<li key={id} {...{ [props.itemAttrName]: id }}>
-						<button
+						<Pressable
 							type="button"
 							onClick={() => props.onSelect(item)}
 							{...(item.worktreeBranch ? tip(`${item.label} (${item.worktreeBranch})`) : {})}
@@ -285,7 +304,7 @@ function DescendantSubRows<T extends { label: string; status: string; worktreeBr
 								<span className="truncate">{item.label}</span>
 							</span>
 							<span className={cn("shrink-0 font-sans text-meta", statusTextTone(item.status))}>{item.status}</span>
-						</button>
+						</Pressable>
 					</li>
 				);
 			})}
@@ -413,14 +432,16 @@ export function FloatingHighlightsCard({
 	const setSectionOpen = (key: CollapsibleSectionKey, isOpen: boolean) => setCollapsedSections((cur) => ({ ...cur, [key]: !isOpen }));
 	const renderSeeAll = (section: CollapsibleSectionKey, total: number, limit = MAX_PREVIEW_ROWS) =>
 		total > limit ? (
-			<button
+			<Button
+				variant="ghost"
+				size="xs"
 				type="button"
 				onClick={() => setExpandedLists((cur) => ({ ...cur, [section]: !cur[section] }))}
 				data-highlights-see-all={section}
-				className="mt-1 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-ui font-normal text-subtle transition-colors outline-none hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+				className="mt-1 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-ui font-normal text-subtle transition-colors hover:text-ink "
 			>
 				{expandedLists[section] ? "Show less" : `See all (${total})`}
-			</button>
+			</Button>
 		) : null;
 
 	const resolvedOrchState = stream?.orchestrationState ?? propOrchestrationState;
@@ -436,16 +457,20 @@ export function FloatingHighlightsCard({
 	const activeStandaloneCount = orchView.standaloneWorkers.filter((w) => w.active).length;
 	const failedStandaloneCount = orchView.standaloneWorkers.filter((w) => w.status === "failed").length;
 	const summaryBadges: Array<{ key: string; label: string; tone: string }> = [];
-	if (orchView.summary.blockedCards > 0) summaryBadges.push({ key: "blocked", label: `${orchView.summary.blockedCards} blocked`, tone: "text-yellow" });
-	if (orchView.summary.conflictWorkers > 0) summaryBadges.push({ key: "conflict", label: `${orchView.summary.conflictWorkers} conflict`, tone: "text-yellow" });
-	if (orchView.summary.doingCards > 0) summaryBadges.push({ key: "doing", label: `${orchView.summary.doingCards} doing`, tone: "text-blue" });
+	if (orchView.summary.blockedCards > 0)
+		summaryBadges.push({ key: "blocked", label: `${orchView.summary.blockedCards} blocked`, tone: "text-yellow" });
+	if (orchView.summary.conflictWorkers > 0)
+		summaryBadges.push({ key: "conflict", label: `${orchView.summary.conflictWorkers} conflict`, tone: "text-yellow" });
+	if (orchView.summary.doingCards > 0)
+		summaryBadges.push({ key: "doing", label: `${orchView.summary.doingCards} doing`, tone: "text-blue" });
 	if (activeStandaloneCount > 0) summaryBadges.push({ key: "running", label: `${activeStandaloneCount} running`, tone: "text-blue" });
 	if (orchView.summary.todoCards > 0) summaryBadges.push({ key: "todo", label: `${orchView.summary.todoCards} todo`, tone: "text-muted" });
 	if (orchView.summary.failedCards + failedStandaloneCount > 0) {
 		summaryBadges.push({ key: "failed", label: `${orchView.summary.failedCards + failedStandaloneCount} failed`, tone: "text-red" });
 	}
 	if (orchView.summary.doneCards > 0) summaryBadges.push({ key: "done", label: `${orchView.summary.doneCards} done`, tone: "text-green" });
-	if (orchView.summary.droppedCards > 0) summaryBadges.push({ key: "dropped", label: `${orchView.summary.droppedCards} dropped`, tone: "text-subtle" });
+	if (orchView.summary.droppedCards > 0)
+		summaryBadges.push({ key: "dropped", label: `${orchView.summary.droppedCards} dropped`, tone: "text-subtle" });
 
 	const orchCountLabel =
 		orchView.summary.totalItems > 0
@@ -473,12 +498,12 @@ export function FloatingHighlightsCard({
 	const processList = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
 	const filesList = changedFiles ?? [];
 	const hasAnySection =
-		orchView.hasOrchestration
-		|| terminalsList.length > 0
-		|| hasChatroomsSection
-		|| hasMemorySection
-		|| processList.length > 0
-		|| filesList.length > 0;
+		orchView.hasOrchestration ||
+		terminalsList.length > 0 ||
+		hasChatroomsSection ||
+		hasMemorySection ||
+		processList.length > 0 ||
+		filesList.length > 0;
 
 	const totalInsertions = filesList.reduce((acc, f) => acc + posNum(f.insertions), 0);
 	const totalDeletions = filesList.reduce((acc, f) => acc + posNum(f.deletions), 0);
@@ -525,825 +550,850 @@ export function FloatingHighlightsCard({
 				/>
 			) : (
 				<>
-			<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
-				<span className="font-sans text-meta font-medium text-muted">Inspector</span>
-				<button
-					type="button"
-					onClick={onClose}
-					aria-label="Close inspector"
-					data-highlights-close=""
-					{...tip("Hide inspector")}
-					className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph max-sm:size-11"
-				>
-					<X {...uiIcon(14)} className="shrink-0" />
-				</button>
-			</div>
-
-			<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
-				{!hasAnySection && (
-					<div className="flex flex-col items-start px-3.5 py-5" data-highlights-empty="">
-						<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
-						<p className="font-sans text-talk font-medium text-muted">Nothing active</p>
-						<p className="mt-1 font-sans text-meta text-subtle">
-							Orchestration, terminals, chatrooms, memory, processes, and changed files appear here while this session works.
-						</p>
-						{onNewTerminal && (
-							<button
-								type="button"
-								disabled={!connected}
-								onClick={onNewTerminal}
-								data-highlights-new-terminal=""
-								className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-xs border border-line bg-page px-2 font-sans text-meta font-medium text-ink transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
-							>
-								<Plus {...uiIcon(14)} />
-								<span>New shell</span>
-							</button>
-						)}
+					<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
+						<span className="font-sans text-meta font-medium text-muted">Inspector</span>
+						<IconButton
+							label="Close inspector"
+							type="button"
+							onClick={onClose}
+							data-highlights-close=""
+							{...tip("Hide inspector")}
+							className="max-sm:size-11"
+							size="icon-xs"
+						>
+							<X {...uiIcon(14)} className="shrink-0" />
+						</IconButton>
 					</div>
-				)}
 
-				{orchView.hasOrchestration && (
-					<HighlightsSection
-						sectionKey="orchestration"
-						title="Orchestration"
-						count={orchCountLabel}
-						open={!collapsedSections.orchestration}
-						onOpenChange={(o) => setSectionOpen("orchestration", o)}
-						right={
-							orchView.summary.settledCards > 0 && onClearSwarmSettled ? (
-								<button
-									type="button"
-									disabled={!connected}
-									onClick={onClearSwarmSettled}
-									data-highlights-clear-swarm=""
-									{...tip("Clear settled Swarm cards")}
-									className="rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
-								>
-									Clear
-								</button>
-							) : undefined
-						}
-					>
-						{orchFeed.length > 0 ? (
-							<div className="mt-2">
-								{summaryBadges.length > 0 && (
-									<div
-										className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-sans text-meta font-medium tnum"
-										data-highlights-orchestration-summary=""
-										data-highlights-swarm-summary=""
+					<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
+						{!hasAnySection && (
+							<div className="flex flex-col items-start px-3.5 py-5" data-highlights-empty="">
+								<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
+								<p className="font-sans text-talk font-medium text-muted">Nothing active</p>
+								<p className="mt-1 font-sans text-meta text-subtle">
+									Orchestration, terminals, chatrooms, memory, processes, and changed files appear here while this session works.
+								</p>
+								{onNewTerminal && (
+									<Button
+										variant="outline"
+										size="xs"
+										type="button"
+										disabled={!connected}
+										onClick={onNewTerminal}
+										data-highlights-new-terminal=""
+										className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-xs border border-line bg-page px-2 font-sans text-meta font-medium text-ink transition-colors duration-[120ms] hover:bg-hover disabled:opacity-45"
 									>
-										{summaryBadges.map((badge) => (
-											<span key={badge.key} className={badge.tone}>
-												{badge.label}
-											</span>
-										))}
-									</div>
+										<Plus {...uiIcon(14)} />
+										<span>New shell</span>
+									</Button>
 								)}
-								<ul className="-mx-1.5 space-y-1">
-									{cap("orchestration", orchFeed, MAX_ORCHESTRATION_PREVIEW).map((entry) => {
-										if (entry.kind === "card") {
-											const { card } = entry;
-											const worker = card.worker;
-											const relTime = fmtRelativeTime(card.updatedAt);
-											const isConflict = worker?.worktree?.status === "conflict";
-											const tipText = [
-												card.title,
-												`[${card.status}]`,
-												card.agent && `@${card.agent}`,
-												worker?.activeTool && `tool: ${worker.activeTool}`,
-												worker?.worktree && `${worker.worktree.branch} (${worker.worktree.status})`,
-												card.note,
-											]
-												.filter(Boolean)
-												.join(" — ");
-											const workerRunning = Boolean(worker && isWorkerActiveStatus(worker.status));
-											const stopTarget: StopTaskTarget | null = worker && workerRunning ? { kind: "worker", workerId: worker.id } : null;
-											const stopping = stopTarget ? isStoppingTarget(stopTarget) : false;
-											return (
-												<li
-													key={entry.key}
-													data-highlights-swarm-card={card.id}
-													data-swarm-card-status={card.status}
-													className={cn(
-														"rounded-sm transition-colors duration-[120ms]",
-														(card.status === "blocked" || isConflict) && "bg-yellow-soft/45",
-													)}
-												>
-													<div className="flex items-start gap-1">
-														<button
-															type="button"
-															onClick={() => onSelectDescendant?.({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
-															{...tip(tipText)}
-															className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+							</div>
+						)}
+
+						{orchView.hasOrchestration && (
+							<HighlightsSection
+								sectionKey="orchestration"
+								title="Orchestration"
+								count={orchCountLabel}
+								open={!collapsedSections.orchestration}
+								onOpenChange={(o) => setSectionOpen("orchestration", o)}
+								right={
+									orchView.summary.settledCards > 0 && onClearSwarmSettled ? (
+										<Button
+											variant="ghost"
+											size="xs"
+											type="button"
+											disabled={!connected}
+											onClick={onClearSwarmSettled}
+											data-highlights-clear-swarm=""
+											{...tip("Clear settled Swarm cards")}
+											className="rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
+										>
+											Clear
+										</Button>
+									) : undefined
+								}
+							>
+								{orchFeed.length > 0 ? (
+									<div className="mt-2">
+										{summaryBadges.length > 0 && (
+											<div
+												className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-sans text-meta font-medium tnum"
+												data-highlights-orchestration-summary=""
+												data-highlights-swarm-summary=""
+											>
+												{summaryBadges.map((badge) => (
+													<span key={badge.key} className={badge.tone}>
+														{badge.label}
+													</span>
+												))}
+											</div>
+										)}
+										<ul className="-mx-1.5 space-y-1">
+											{cap("orchestration", orchFeed, MAX_ORCHESTRATION_PREVIEW).map((entry) => {
+												if (entry.kind === "card") {
+													const { card } = entry;
+													const worker = card.worker;
+													const relTime = fmtRelativeTime(card.updatedAt);
+													const isConflict = worker?.worktree?.status === "conflict";
+													const tipText = [
+														card.title,
+														`[${card.status}]`,
+														card.agent && `@${card.agent}`,
+														worker?.activeTool && `tool: ${worker.activeTool}`,
+														worker?.worktree && `${worker.worktree.branch} (${worker.worktree.status})`,
+														card.note,
+													]
+														.filter(Boolean)
+														.join(" — ");
+													const workerRunning = Boolean(worker && isWorkerActiveStatus(worker.status));
+													const stopTarget: StopTaskTarget | null =
+														worker && workerRunning ? { kind: "worker", workerId: worker.id } : null;
+													const stopping = stopTarget ? isStoppingTarget(stopTarget) : false;
+													return (
+														<li
+															key={entry.key}
+															data-highlights-swarm-card={card.id}
+															data-swarm-card-status={card.status}
+															className={cn(
+																"rounded-sm transition-colors duration-[120ms]",
+																(card.status === "blocked" || isConflict) && "bg-yellow-soft/45",
+															)}
 														>
-															<div className="flex items-start justify-between gap-2">
-																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																	<span className={cn("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])} aria-hidden="true" />
-																	<span
-																		className={cn(
-																			"truncate",
-																			(card.status === "done" || card.status === "dropped") && "text-muted",
-																			card.status === "dropped" && "line-through",
-																		)}
-																	>
-																		{card.title}
-																	</span>
-																</span>
-																<span className={cn("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
-																	{card.status}
-																</span>
-															</div>
-															{(card.agent || worker || card.note) && (
-																<div className="mt-0.5 space-y-0.5 pl-3.5">
-																	{(card.agent || worker?.activeTool || worker?.worktree) && (
-																		<div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-meta text-subtle">
-																			{(card.agent || worker?.role) && (
-																				<span className="max-w-[120px] truncate font-mono text-meta text-muted">
-																					{card.agent ? `@${card.agent}` : worker?.role}
-																				</span>
+															<div className="flex items-start gap-1">
+																<Pressable
+																	type="button"
+																	onClick={() => onSelectDescendant?.({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
+																	{...tip(tipText)}
+																	className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
+																>
+																	<div className="flex items-start justify-between gap-2">
+																		<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																			<span
+																				className={cn("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])}
+																				aria-hidden="true"
+																			/>
+																			<span
+																				className={cn(
+																					"truncate",
+																					(card.status === "done" || card.status === "dropped") && "text-muted",
+																					card.status === "dropped" && "line-through",
+																				)}
+																			>
+																				{card.title}
+																			</span>
+																		</span>
+																		<span className={cn("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
+																			{card.status}
+																		</span>
+																	</div>
+																	{(card.agent || worker || card.note) && (
+																		<div className="mt-0.5 space-y-0.5 pl-3.5">
+																			{(card.agent || worker?.activeTool || worker?.worktree) && (
+																				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-meta text-subtle">
+																					{(card.agent || worker?.role) && (
+																						<span className="max-w-[120px] truncate font-mono text-meta text-muted">
+																							{card.agent ? `@${card.agent}` : worker?.role}
+																						</span>
+																					)}
+																					{worker?.activeTool && (
+																						<span
+																							className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-mono text-meta text-subtle"
+																							data-worker-active-tool=""
+																						>
+																							<Wrench {...uiIcon(14)} className="shrink-0" />
+																							<span className="truncate">{worker.activeTool}</span>
+																						</span>
+																					)}
+																					{worker?.worktree ? (
+																						<span className="ml-auto shrink-0">
+																							<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
+																						</span>
+																					) : (
+																						relTime && <span className="ml-auto shrink-0 tnum">{relTime}</span>
+																					)}
+																				</div>
 																			)}
-																			{worker?.activeTool && (
-																				<span className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-mono text-meta text-subtle" data-worker-active-tool="">
-																					<Wrench {...uiIcon(14)} className="shrink-0" />
-																					<span className="truncate">{worker.activeTool}</span>
-																				</span>
-																			)}
-																			{worker?.worktree ? (
-																				<span className="ml-auto shrink-0">
-																					<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
-																				</span>
-																			) : (
-																				relTime && <span className="ml-auto shrink-0 tnum">{relTime}</span>
+																			{card.note && (
+																				<p className="line-clamp-2 font-reading text-talk text-muted" data-swarm-card-note="">
+																					{card.note}
+																				</p>
 																			)}
 																		</div>
 																	)}
-																	{card.note && (
-																		<p className="line-clamp-2 font-reading text-talk text-muted" data-swarm-card-note="">
-																			{card.note}
-																		</p>
+																</Pressable>
+																{stopTarget && canStop && (
+																	<div className="pt-1.5 pr-1">
+																		<StopTaskMiniButton
+																			disabled={!connected}
+																			stopping={stopping}
+																			ariaLabel={stopping ? `Stopping worker ${worker!.role}` : `Stop worker ${worker!.role}`}
+																			tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
+																			stopTaskKind="worker"
+																			dataAttrName="data-highlights-stop-worker"
+																			dataAttrValue={worker!.id}
+																			onClick={() => handleStopTaskClick(stopTarget)}
+																		/>
+																	</div>
+																)}
+															</div>
+														</li>
+													);
+												}
+
+												if (entry.kind === "herder") {
+													const { run } = entry;
+													const trailing =
+														run.completedSteps !== undefined && run.totalSteps !== undefined
+															? `${run.completedSteps}/${run.totalSteps}`
+															: run.status;
+													const target: StopTaskTarget = run.launchActive
+														? { kind: "herder_launch", runId: run.runId }
+														: { kind: "herder_run", runId: run.runId };
+													const stopping = isStoppingTarget(target);
+													return (
+														<li key={entry.key} className="space-y-0.5" data-highlights-herder={run.runId}>
+															<div className="flex items-center gap-1">
+																<Pressable
+																	variant="row"
+																	type="button"
+																	onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
+																	className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+																>
+																	<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																		<ListChecks {...uiIcon(14)} className="shrink-0 text-muted" />
+																		<span
+																			className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))}
+																			aria-hidden="true"
+																		/>
+																		<span className="truncate">{run.title}</span>
+																	</span>
+																	<span className={cn("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
+																</Pressable>
+																{run.running && canStop && (
+																	<StopTaskMiniButton
+																		disabled={!connected}
+																		stopping={stopping}
+																		ariaLabel={
+																			stopping
+																				? `Stopping ${run.title}`
+																				: run.launchActive
+																					? `Stop Herder launch ${run.title}`
+																					: `Abort Herder run ${run.title}`
+																		}
+																		tipLabel={stopping ? "Stopping…" : run.launchActive ? "Stop Herder Launch" : "Abort Herder Run"}
+																		stopTaskKind={target.kind}
+																		dataAttrName="data-highlights-stop-herder"
+																		dataAttrValue={run.runId}
+																		onClick={() => handleStopTaskClick(target)}
+																	/>
+																)}
+															</div>
+															<DescendantSubRows
+																items={run.steps}
+																getKey={(s) => s.stepId}
+																itemAttrName="data-highlights-herder-step"
+																onSelect={(step) =>
+																	onSelectDescendant?.({
+																		kind: "herder_step",
+																		run,
+																		step,
+																		...(step.worker ? { worker: step.worker } : {}),
+																	})
+																}
+															/>
+														</li>
+													);
+												}
+
+												if (entry.kind === "worker") {
+													const { worker } = entry;
+													const isConflict = worker.worktree?.status === "conflict";
+													const showRowStop = worker.active && canStop;
+													const stopTarget: StopTaskTarget = { kind: "worker", workerId: worker.id };
+													const stopping = isStoppingTarget(stopTarget);
+													return (
+														<li
+															key={entry.key}
+															data-highlights-worker={worker.id}
+															data-highlights-subagent={worker.id}
+															data-subagent-depth={worker.depth}
+															className={cn("rounded-sm", isConflict && "bg-yellow-soft/45")}
+														>
+															<div className="flex items-start gap-1">
+																<Pressable
+																	type="button"
+																	onClick={() => onSelectDescendant?.({ kind: "worker", worker })}
+																	style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
+																	className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
+																>
+																	<div className="flex items-center justify-between gap-2">
+																		<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																			<GitFork {...uiIcon(14)} className="shrink-0 text-muted" />
+																			<span
+																				className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(worker.status))}
+																				aria-hidden="true"
+																			/>
+																			<span className="truncate">{worker.label}</span>
+																		</span>
+																		<span className={cn("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>
+																			{worker.status}
+																		</span>
+																	</div>
+																	{(worker.activeTool || worker.worktree) && (
+																		<div className="mt-0.5 flex items-center justify-between gap-1.5 pl-6 font-sans text-meta text-subtle">
+																			<span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-meta">
+																				{worker.activeTool && (
+																					<>
+																						<Wrench {...uiIcon(14)} className="shrink-0" />
+																						<span className="truncate">{worker.activeTool}</span>
+																					</>
+																				)}
+																			</span>
+																			{worker.worktree && (
+																				<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
+																			)}
+																		</div>
 																	)}
-																</div>
-															)}
-														</button>
-														{stopTarget && canStop && (
-															<div className="pt-1.5 pr-1">
+																</Pressable>
+																{showRowStop && (
+																	<div className="pt-1 pr-1">
+																		<StopTaskMiniButton
+																			disabled={!connected}
+																			stopping={stopping}
+																			ariaLabel={stopping ? `Stopping worker ${worker.label}` : `Stop worker ${worker.label}`}
+																			tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
+																			stopTaskKind="worker"
+																			dataAttrName="data-highlights-stop-worker"
+																			dataAttrValue={worker.id}
+																			onClick={() => handleStopTaskClick(stopTarget)}
+																		/>
+																	</div>
+																)}
+															</div>
+														</li>
+													);
+												}
+
+												const { council } = entry;
+												const target: StopTaskTarget = { kind: "council", councilId: council.councilId };
+												const stopping = isStoppingTarget(target);
+												return (
+													<li key={entry.key} className="space-y-0.5" data-highlights-council={council.councilId}>
+														<div className="flex items-center gap-1">
+															<Pressable
+																variant="row"
+																type="button"
+																onClick={() => onSelectDescendant?.({ kind: "council", council })}
+																className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+															>
+																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																	<MessageSquare {...uiIcon(14)} className="shrink-0 text-muted" />
+																	<span
+																		className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))}
+																		aria-hidden="true"
+																	/>
+																	<span className="truncate">{council.title}</span>
+																</span>
+																<span className={cn("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
+															</Pressable>
+															{council.running && canStop && (
 																<StopTaskMiniButton
 																	disabled={!connected}
 																	stopping={stopping}
-																	ariaLabel={stopping ? `Stopping worker ${worker!.role}` : `Stop worker ${worker!.role}`}
-																	tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
-																	stopTaskKind="worker"
-																	dataAttrName="data-highlights-stop-worker"
-																	dataAttrValue={worker!.id}
-																	onClick={() => handleStopTaskClick(stopTarget)}
+																	ariaLabel={stopping ? `Stopping council ${council.title}` : `Stop council ${council.title}`}
+																	tipLabel={stopping ? "Stopping Council deliberation…" : "Stop Council deliberation"}
+																	stopTaskKind="council"
+																	dataAttrName="data-highlights-stop-council"
+																	dataAttrValue={council.councilId}
+																	onClick={() => handleStopTaskClick(target)}
 																/>
-															</div>
-														)}
-													</div>
-												</li>
-											);
-										}
+															)}
+														</div>
+														<DescendantSubRows
+															items={council.advisors}
+															getKey={(a) => a.advisorId}
+															itemAttrName="data-highlights-council-advisor"
+															onSelect={(advisor) =>
+																onSelectDescendant?.({
+																	kind: "council_advisor",
+																	council,
+																	advisor,
+																	...(advisor.worker ? { worker: advisor.worker } : {}),
+																})
+															}
+														/>
+													</li>
+												);
+											})}
+										</ul>
+										{renderSeeAll("orchestration", orchFeed.length, MAX_ORCHESTRATION_PREVIEW)}
+									</div>
+								) : (
+									<p className="mt-2 font-sans text-talk text-subtle" data-highlights-swarm-empty="">
+										Swarm mode active — no tasks or workers yet.
+									</p>
+								)}
+							</HighlightsSection>
+						)}
 
-										if (entry.kind === "herder") {
-											const { run } = entry;
-											const trailing =
-												run.completedSteps !== undefined && run.totalSteps !== undefined
-													? `${run.completedSteps}/${run.totalSteps}`
-													: run.status;
-											const target: StopTaskTarget = run.launchActive
-												? { kind: "herder_launch", runId: run.runId }
-												: { kind: "herder_run", runId: run.runId };
-											const stopping = isStoppingTarget(target);
-											return (
-												<li key={entry.key} className="space-y-0.5" data-highlights-herder={run.runId}>
-													<div className="flex items-center gap-1">
-														<button
-															type="button"
-															onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
-															className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
-														>
-															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																<ListChecks {...uiIcon(14)} className="shrink-0 text-muted" />
-																<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
-																<span className="truncate">{run.title}</span>
-															</span>
-															<span className={cn("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
-														</button>
-														{run.running && canStop && (
-															<StopTaskMiniButton
-																disabled={!connected}
-																stopping={stopping}
-																ariaLabel={
-																	stopping
-																		? `Stopping ${run.title}`
-																		: run.launchActive
-																			? `Stop Herder launch ${run.title}`
-																			: `Abort Herder run ${run.title}`
-																}
-																tipLabel={stopping ? "Stopping…" : run.launchActive ? "Stop Herder Launch" : "Abort Herder Run"}
-																stopTaskKind={target.kind}
-																dataAttrName="data-highlights-stop-herder"
-																dataAttrValue={run.runId}
-																onClick={() => handleStopTaskClick(target)}
-															/>
-														)}
-													</div>
-													<DescendantSubRows
-														items={run.steps}
-														getKey={(s) => s.stepId}
-														itemAttrName="data-highlights-herder-step"
-														onSelect={(step) =>
-															onSelectDescendant?.({
-																kind: "herder_step",
-																run,
-																step,
-																...(step.worker ? { worker: step.worker } : {}),
-															})
-														}
-													/>
-												</li>
-											);
-										}
-
-										if (entry.kind === "worker") {
-											const { worker } = entry;
-											const isConflict = worker.worktree?.status === "conflict";
-											const showRowStop = worker.active && canStop;
-											const stopTarget: StopTaskTarget = { kind: "worker", workerId: worker.id };
-											const stopping = isStoppingTarget(stopTarget);
+						{terminalsList.length > 0 && (
+							<HighlightsSection
+								sectionKey="terminals"
+								title="Terminals"
+								count={terminalsCountLabel}
+								open={!collapsedSections.terminals}
+								onOpenChange={(o) => setSectionOpen("terminals", o)}
+								right={
+									onNewTerminal ? (
+										<IconButton
+											label="New shell"
+											type="button"
+											disabled={!connected}
+											onClick={onNewTerminal}
+											data-highlights-new-terminal=""
+											{...tip("New shell in current worktree")}
+											size="icon-xs"
+										>
+											<Plus {...uiIcon(14)} />
+										</IconButton>
+									) : undefined
+								}
+							>
+								<div className="mt-2">
+									<ul className="-mx-1.5 space-y-0.5">
+										{cap("terminals", terminalsList).map((item) => {
+											const { terminal, worktreeLabel, active } = item;
+											const running = terminal.exited === undefined;
+											const exitCode = terminal.exited?.code;
+											const exitSignal = terminal.exited?.signal;
+											const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
+											const label = paneLabel(terminal);
+											const shortCwd = homePath(sanitize(terminal.cwd), home);
+											const statusLabel = running ? fmtRelativeTime(terminal.createdAt) : exitSignal ? exitSignal : `exit ${exitCode ?? 0}`;
+											const tipParts = [
+												label,
+												running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
+												shortCwd,
+												worktreeLabel ? `worktree: ${worktreeLabel}` : "",
+											]
+												.filter(Boolean)
+												.join(" — ");
 											return (
 												<li
-													key={entry.key}
-													data-highlights-worker={worker.id}
-													data-highlights-subagent={worker.id}
-													data-subagent-depth={worker.depth}
-													className={cn("rounded-sm", isConflict && "bg-yellow-soft/45")}
+													key={terminal.terminalId}
+													data-highlights-terminal-item={terminal.terminalId}
+													data-terminal-state={running ? "running" : "exited"}
+													className={cn("flex items-start gap-1 rounded-sm transition-colors duration-[120ms]", active && "bg-nav-active")}
 												>
-													<div className="flex items-start gap-1">
-														<button
-															type="button"
-															onClick={() => onSelectDescendant?.({ kind: "worker", worker })}
-															style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
-															className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
-														>
-															<div className="flex items-center justify-between gap-2">
-																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																	<GitFork {...uiIcon(14)} className="shrink-0 text-muted" />
-																	<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(worker.status))} aria-hidden="true" />
-																	<span className="truncate">{worker.label}</span>
-																</span>
-																<span className={cn("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>{worker.status}</span>
-															</div>
-															{(worker.activeTool || worker.worktree) && (
-																<div className="mt-0.5 flex items-center justify-between gap-1.5 pl-6 font-sans text-meta text-subtle">
-																	<span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-meta">
-																		{worker.activeTool && (
-																			<>
-																				<Wrench {...uiIcon(14)} className="shrink-0" />
-																				<span className="truncate">{worker.activeTool}</span>
-																			</>
-																		)}
-																	</span>
-																	{worker.worktree && (
-																		<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
+													<Pressable
+														type="button"
+														onClick={() => onSelectTerminal?.(terminal.terminalId)}
+														aria-current={active ? "true" : undefined}
+														data-highlights-terminal={terminal.terminalId}
+														{...tip(tipParts)}
+														className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
+													>
+														<div className="flex items-center justify-between gap-2">
+															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																<span
+																	className={cn(
+																		"size-1.5 shrink-0 rounded-full",
+																		running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
 																	)}
-																</div>
-															)}
-														</button>
-														{showRowStop && (
-															<div className="pt-1 pr-1">
-																<StopTaskMiniButton
-																	disabled={!connected}
-																	stopping={stopping}
-																	ariaLabel={stopping ? `Stopping worker ${worker.label}` : `Stop worker ${worker.label}`}
-																	tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
-																	stopTaskKind="worker"
-																	dataAttrName="data-highlights-stop-worker"
-																	dataAttrValue={worker.id}
-																	onClick={() => handleStopTaskClick(stopTarget)}
+																	aria-hidden="true"
 																/>
-															</div>
-														)}
-													</div>
+																<span className={cn("truncate", !running && "text-muted")}>{label}</span>
+															</span>
+															{statusLabel && (
+																<span className={cn("shrink-0 font-sans text-meta tnum", exitFailed ? "text-red" : "text-subtle")}>
+																	{statusLabel}
+																</span>
+															)}
+														</div>
+														<div className="mt-0.5 flex items-center gap-1.5 pl-3.5 text-meta text-subtle">
+															{terminal.role === SETUP_ROLE && (
+																<span className="shrink-0 rounded-xs bg-hover px-1 py-px font-sans text-meta text-muted">setup</span>
+															)}
+															{worktreeLabel && (
+																<span
+																	className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-sans text-meta text-muted"
+																	data-terminal-worktree=""
+																>
+																	<GitBranch {...uiIcon(14)} className="shrink-0" />
+																	<span className="truncate">{worktreeLabel}</span>
+																</span>
+															)}
+															<span className="min-w-0 truncate font-mono text-meta">{shortCwd}</span>
+														</div>
+													</Pressable>
+													{((!running && onRestartTerminal) || onKillTerminal) && (
+														<div className="flex shrink-0 items-center gap-0.5 pt-1 pr-1">
+															{!running && onRestartTerminal && (
+																<IconButton
+																	label={`Restart terminal ${label}`}
+																	type="button"
+																	disabled={!connected}
+																	onClick={() => onRestartTerminal(terminal)}
+																	data-highlights-restart-terminal={terminal.terminalId}
+																	{...tip("Restart terminal")}
+																	size="icon-xs"
+																>
+																	<RotateCw {...uiIcon(14)} />
+																</IconButton>
+															)}
+															{onKillTerminal && (
+																<IconButton
+																	label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
+																	type="button"
+																	disabled={!connected}
+																	onClick={() => onKillTerminal(terminal)}
+																	data-highlights-kill-terminal={terminal.terminalId}
+																	{...tip(running ? "Kill terminal" : "Remove terminal")}
+																	className="hover:bg-red/10 hover:text-red"
+																	size="icon-xs"
+																>
+																	{running ? (
+																		<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />
+																	) : (
+																		<X {...uiIcon(14)} />
+																	)}
+																</IconButton>
+															)}
+														</div>
+													)}
 												</li>
 											);
-										}
-
-										const { council } = entry;
-										const target: StopTaskTarget = { kind: "council", councilId: council.councilId };
-										const stopping = isStoppingTarget(target);
-										return (
-											<li key={entry.key} className="space-y-0.5" data-highlights-council={council.councilId}>
-												<div className="flex items-center gap-1">
-													<button
-														type="button"
-														onClick={() => onSelectDescendant?.({ kind: "council", council })}
-														className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
-													>
-														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-															<MessageSquare {...uiIcon(14)} className="shrink-0 text-muted" />
-															<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
-															<span className="truncate">{council.title}</span>
-														</span>
-														<span className={cn("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
-													</button>
-													{council.running && canStop && (
-														<StopTaskMiniButton
-															disabled={!connected}
-															stopping={stopping}
-															ariaLabel={stopping ? `Stopping council ${council.title}` : `Stop council ${council.title}`}
-															tipLabel={stopping ? "Stopping Council deliberation…" : "Stop Council deliberation"}
-															stopTaskKind="council"
-															dataAttrName="data-highlights-stop-council"
-															dataAttrValue={council.councilId}
-															onClick={() => handleStopTaskClick(target)}
-														/>
-													)}
-												</div>
-												<DescendantSubRows
-													items={council.advisors}
-													getKey={(a) => a.advisorId}
-													itemAttrName="data-highlights-council-advisor"
-													onSelect={(advisor) =>
-														onSelectDescendant?.({
-															kind: "council_advisor",
-															council,
-															advisor,
-															...(advisor.worker ? { worker: advisor.worker } : {}),
-														})
-													}
-												/>
-											</li>
-										);
-									})}
-								</ul>
-								{renderSeeAll("orchestration", orchFeed.length, MAX_ORCHESTRATION_PREVIEW)}
-							</div>
-						) : (
-							<p className="mt-2 font-sans text-talk text-subtle" data-highlights-swarm-empty="">
-								Swarm mode active — no tasks or workers yet.
-							</p>
+										})}
+									</ul>
+									{renderSeeAll("terminals", terminalsList.length)}
+								</div>
+							</HighlightsSection>
 						)}
-					</HighlightsSection>
-				)}
 
-				{terminalsList.length > 0 && (
-					<HighlightsSection
-						sectionKey="terminals"
-						title="Terminals"
-						count={terminalsCountLabel}
-						open={!collapsedSections.terminals}
-						onOpenChange={(o) => setSectionOpen("terminals", o)}
-						right={
-							onNewTerminal ? (
-								<button
-									type="button"
-									disabled={!connected}
-									onClick={onNewTerminal}
-									aria-label="New shell"
-									data-highlights-new-terminal=""
-									{...tip("New shell in current worktree")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
-								>
-									<Plus {...uiIcon(14)} />
-								</button>
-							) : undefined
-						}
-					>
-						<div className="mt-2">
-							<ul className="-mx-1.5 space-y-0.5">
-								{cap("terminals", terminalsList).map((item) => {
-									const { terminal, worktreeLabel, active } = item;
-									const running = terminal.exited === undefined;
-									const exitCode = terminal.exited?.code;
-									const exitSignal = terminal.exited?.signal;
-									const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
-									const label = paneLabel(terminal);
-									const shortCwd = homePath(sanitize(terminal.cwd), home);
-									const statusLabel = running
-										? fmtRelativeTime(terminal.createdAt)
-										: exitSignal
-											? exitSignal
-											: `exit ${exitCode ?? 0}`;
-									const tipParts = [
-										label,
-										running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
-										shortCwd,
-										worktreeLabel ? `worktree: ${worktreeLabel}` : "",
-									]
-										.filter(Boolean)
-										.join(" — ");
-									return (
-										<li
-											key={terminal.terminalId}
-											data-highlights-terminal-item={terminal.terminalId}
-											data-terminal-state={running ? "running" : "exited"}
-											className={cn(
-												"flex items-start gap-1 rounded-sm transition-colors duration-[120ms]",
-												active && "bg-nav-active",
-											)}
+						{hasChatroomsSection && (
+							<HighlightsSection
+								sectionKey="chatrooms"
+								title="Chatrooms"
+								{...(chatroomsList.length > 0 ? { count: chatroomsList.length } : {})}
+								open={!collapsedSections.chatrooms}
+								onOpenChange={(o) => setSectionOpen("chatrooms", o)}
+								right={
+									totalChatroomUnread > 0 ? (
+										<span
+											data-chatrooms-header-unread={totalChatroomUnread}
+											className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
 										>
-											<button
-												type="button"
-												onClick={() => onSelectTerminal?.(terminal.terminalId)}
-												aria-current={active ? "true" : undefined}
-												data-highlights-terminal={terminal.terminalId}
-												{...tip(tipParts)}
-												className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
-											>
-												<div className="flex items-center justify-between gap-2">
-													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-														<span
-															className={cn(
-																"size-1.5 shrink-0 rounded-full",
-																running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
-															)}
-															aria-hidden="true"
-														/>
-														<span className={cn("truncate", !running && "text-muted")}>{label}</span>
-													</span>
-													{statusLabel && (
-														<span
-															className={cn(
-																"shrink-0 font-sans text-meta tnum",
-																exitFailed ? "text-red" : "text-subtle",
-															)}
-														>
-															{statusLabel}
-														</span>
-													)}
-												</div>
-												<div className="mt-0.5 flex items-center gap-1.5 pl-3.5 text-meta text-subtle">
-													{terminal.role === SETUP_ROLE && (
-														<span className="shrink-0 rounded-xs bg-hover px-1 py-px font-sans text-meta text-muted">
-															setup
-														</span>
-													)}
-													{worktreeLabel && (
-														<span
-															className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-sans text-meta text-muted"
-															data-terminal-worktree=""
-														>
-															<GitBranch {...uiIcon(14)} className="shrink-0" />
-															<span className="truncate">{worktreeLabel}</span>
-														</span>
-													)}
-													<span className="min-w-0 truncate font-mono text-meta">{shortCwd}</span>
-												</div>
-											</button>
-											{((!running && onRestartTerminal) || onKillTerminal) && (
-												<div className="flex shrink-0 items-center gap-0.5 pt-1 pr-1">
-													{!running && onRestartTerminal && (
-														<button
-															type="button"
-															disabled={!connected}
-															onClick={() => onRestartTerminal(terminal)}
-															aria-label={`Restart terminal ${label}`}
-															data-highlights-restart-terminal={terminal.terminalId}
-															{...tip("Restart terminal")}
-															className="flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
-														>
-															<RotateCw {...uiIcon(14)} />
-														</button>
-													)}
-													{onKillTerminal && (
-														<button
-															type="button"
-															disabled={!connected}
-															onClick={() => onKillTerminal(terminal)}
-															aria-label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
-															data-highlights-kill-terminal={terminal.terminalId}
-															{...tip(running ? "Kill terminal" : "Remove terminal")}
-															className="flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
-														>
-															{running ? (
-																<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />
-															) : (
-																<X {...uiIcon(14)} />
-															)}
-														</button>
-													)}
-												</div>
-											)}
-										</li>
-									);
-								})}
-							</ul>
-							{renderSeeAll("terminals", terminalsList.length)}
-						</div>
-					</HighlightsSection>
-				)}
-
-				{hasChatroomsSection && (
-					<HighlightsSection
-						sectionKey="chatrooms"
-						title="Chatrooms"
-						{...(chatroomsList.length > 0 ? { count: chatroomsList.length } : {})}
-						open={!collapsedSections.chatrooms}
-						onOpenChange={(o) => setSectionOpen("chatrooms", o)}
-						right={
-							totalChatroomUnread > 0 ? (
-								<span
-									data-chatrooms-header-unread={totalChatroomUnread}
-									className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
-								>
-									{totalChatroomUnread} new
-								</span>
-							) : chatroomsList.length > 0 && onSelectChatroom ? (
-								<button
-									type="button"
-									onClick={() => onSelectChatroom("")}
-									aria-label="Open Chatrooms"
-									data-highlights-chatrooms-open=""
-									{...tip("Open Chatrooms")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
-								>
-									<ArrowUpRight {...uiIcon(14)} />
-								</button>
-							) : undefined
-						}
-					>
-						{chatroomsList.length === 0 ? (
-							<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-chatrooms-empty="">
-								<span className="truncate font-sans text-meta text-subtle">
-									{inspectorChatrooms.loading ? "Loading…" : "No rooms yet"}
-								</span>
-								{onSelectChatroom && (
-									<button
-										type="button"
-										onClick={() => onSelectChatroom("")}
-										data-highlights-chatrooms-open=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
-									>
-										<span>Open</span>
-										<ArrowUpRight {...uiIcon(14)} />
-									</button>
-								)}
-							</div>
-						) : (
-							<div className="mt-2 space-y-1">
-								{cap("chatrooms", chatroomsList).map((room) => {
-									const cleanRoom = sanitize(room.room.replace(/^#/, ""));
-									const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
-									const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
-									const rich = room.unread > 0 || Boolean(cleanPreview);
-									const relTime = fmtRelativeTime(room.lastAt);
-									const roomKey = threadSelectionKey({ kind: "room", room: room.room.trim().replace(/^#/, "") });
-									return (
-										<button
-											key={room.room}
-											type="button"
-											onClick={() => {
-												if (api) setDrilldown({ kind: "room", room: room.room });
-												else onSelectChatroom?.(room.room);
-											}}
-											data-highlights-chatroom={room.room}
-											className={cn(
-												"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11",
-												rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
-											)}
-										>
-											{rich ? (
-												<>
-													<div className="flex items-center justify-between gap-1.5">
-														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-															<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
-																{room.unread > 0 && <span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />}
-																<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
-															</span>
-															<span className="truncate">#{cleanRoom}</span>
-														</span>
-														{room.unread > 0 && (
-															<span
-																data-chatroom-unread={room.unread}
-																className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
-															>
-																{room.unread} new
-															</span>
-														)}
-													</div>
-													{cleanPreview && (
-														<p className="mt-0.5 truncate pl-4 font-reading text-meta text-muted" data-chatroom-preview="">
-															{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
-															{cleanSender ? ": " : ""}
-															{cleanPreview}
-														</p>
-													)}
-													<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-meta text-subtle tnum">
-														<span>
-															{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
-															{room.isRep ? ", rep: you" : ""}
-														</span>
-														<span className="flex shrink-0 gap-2">
-															<ThreadDraft threadKey={roomKey} />
-															{relTime && <span>{relTime}</span>}
-														</span>
-													</div>
-												</>
-											) : (
-												<>
-													<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-														<Hash {...uiIcon(14)} className="shrink-0 text-muted" />
-														<span className="truncate">#{cleanRoom}</span>
-													</span>
-													<span className="flex shrink-0 gap-2 font-sans text-meta text-subtle tnum">
-														<ThreadDraft threadKey={roomKey} />
-														<span>
-															{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
-														</span>
-													</span>
-												</>
-											)}
-										</button>
-									);
-								})}
-								{renderSeeAll("chatrooms", chatroomsList.length)}
-							</div>
-						)}
-					</HighlightsSection>
-				)}
-
-				{hasMemorySection && (
-					<HighlightsSection
-						sectionKey="memory"
-						title="Memory"
-						{...(memoryBadgeCount > 0 ? { count: memoryBadgeCount } : {})}
-						open={!collapsedSections.memory}
-						onOpenChange={(o) => setSectionOpen("memory", o)}
-						right={
-							memory.hasSessionSave ? (
-								<span
-									data-memory-header-saved=""
-									className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green"
-								>
-									saved
-								</span>
-							) : totalMemoryNotes > 0 ? (
-								<button
-									type="button"
-									onClick={() => setDrilldown({ kind: "memory" })}
-									aria-label="Browse memory"
-									data-highlights-memory-browse=""
-									{...tip("Browse all memory")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
-								>
-									<ArrowUpRight {...uiIcon(14)} />
-								</button>
-							) : undefined
-						}
-					>
-						{memory.recentlyReferred.length === 0 ? (
-							<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-memory-empty="">
-								<span className="truncate font-sans text-meta text-subtle">
-									{memory.loading ? "Loading…" : totalMemoryNotes > 0 ? "None referred recently" : "No notes yet"}
-								</span>
-								{totalMemoryNotes > 0 ? (
-									<button
-										type="button"
-										onClick={() => setDrilldown({ kind: "memory" })}
-										data-highlights-memory-all=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
-									>
-										<span>Browse ({totalMemoryNotes})</span>
-									</button>
-								) : onOpenMemory ? (
-									<button
-										type="button"
-										onClick={() => onOpenMemory()}
-										data-highlights-memory-open=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
-									>
-										<span>Manage</span>
-										<ArrowUpRight {...uiIcon(14)} />
-									</button>
-								) : null}
-							</div>
-						) : (
-							<div className="mt-2 space-y-1">
-								{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
-									const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
-									const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
-									return (
-										<button
-											key={item.id}
-											type="button"
-											onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
-											data-highlights-memory={item.id}
-											className="-mx-1.5 block w-[calc(100%+12px)] rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
-										>
-											<div className="flex items-center justify-between gap-2">
-												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-													<span
-														aria-hidden="true"
-														className={cn(
-															"size-1.5 shrink-0 rounded-full",
-															item.sessionAction === "saved"
-																? "bg-green-glyph"
-																: item.sessionAction === "read"
-																	? "bg-blue-glyph"
-																	: "bg-subtle",
-														)}
-													/>
-													<span className="truncate">{item.title}</span>
-												</span>
-												{item.sessionAction ? (
-													<span
-														className={cn(
-															"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
-															item.sessionAction === "saved" ? "bg-green-soft text-green" : "bg-blue-soft text-blue",
-														)}
-													>
-														{item.sessionAction}
-													</span>
-												) : (
-													when && <span className="shrink-0 font-sans text-meta text-subtle tnum">{when}</span>
-												)}
-											</div>
-											<div className="mt-0.5 flex items-center justify-between gap-2 pl-3.5 font-sans text-meta text-subtle">
-												<span className="truncate">{scopeTag}</span>
-												{item.sessionAction && when && <span className="shrink-0 tnum">{when}</span>}
-											</div>
-										</button>
-									);
-								})}
-								{totalMemoryNotes > Math.min(MAX_MEMORY_OVERVIEW_ROWS, memory.recentlyReferred.length) && (
-									<button
-										type="button"
-										onClick={() => setDrilldown({ kind: "memory" })}
-										data-highlights-memory-all=""
-										className="mt-0.5 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-meta font-normal text-subtle transition-colors outline-none hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
-									>
-										Browse all ({totalMemoryNotes})
-									</button>
-								)}
-							</div>
-						)}
-					</HighlightsSection>
-				)}
-
-				{processList.length > 0 && (
-					<HighlightsSection
-						sectionKey="processes"
-						title="Processes"
-						count={processList.length}
-						open={!collapsedSections.processes}
-						onOpenChange={(o) => setSectionOpen("processes", o)}
-					>
-						<div className="mt-2">
-							<ul className="-mx-1.5 space-y-0.5">
-								{cap("processes", processList).map((proc, index) => {
-									const id = strOf(proc, "id", "name") || `proc-${index}`;
-									const label = strOf(proc, "name", "command", "label") || id;
-									const status = strOf(proc, "status", "state") || "running";
-									return (
-										<li key={id} className="flex items-center justify-between gap-2 rounded-sm px-2 py-1" data-highlights-process={id}>
-											<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-												<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
-												<span className="truncate">{label}</span>
-											</span>
-											<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
-										</li>
-									);
-								})}
-							</ul>
-							{renderSeeAll("processes", processList.length)}
-						</div>
-					</HighlightsSection>
-				)}
-
-				{filesList.length > 0 && (
-					<HighlightsSection
-						sectionKey="changes"
-						title="Changes"
-						count={filesList.length}
-						open={!collapsedSections.changes}
-						onOpenChange={(o) => setSectionOpen("changes", o)}
-						right={(totalInsertions > 0 || totalDeletions > 0) && <DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />}
-					>
-						<div className="mt-2">
-							<div className="-mx-1.5 space-y-0.5">
-								{cap("changes", filesList).map((file) => (
-									<button
-										key={file.path}
-										type="button"
-										onClick={() => onSelectChangedFile?.(file.path)}
-										data-highlights-file={file.path}
-										{...tip(sanitize(file.path))}
-										className={cn(HIGHLIGHT_ROW_BTN, "focus-visible:outline-offset-1")}
-									>
-										<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-											<FileDiff {...uiIcon(14)} className="shrink-0 text-muted" />
-											<span className="truncate">{basenameOf(file.path)}</span>
+											{totalChatroomUnread} new
 										</span>
-										<DiffStatBadges insertions={file.insertions} deletions={file.deletions} />
-									</button>
-								))}
-							</div>
-							{renderSeeAll("changes", filesList.length)}
-						</div>
-					</HighlightsSection>
-				)}
-			</div>
+									) : chatroomsList.length > 0 && onSelectChatroom ? (
+										<IconButton
+											label="Open Chatrooms"
+											type="button"
+											onClick={() => onSelectChatroom("")}
+											data-highlights-chatrooms-open=""
+											{...tip("Open Chatrooms")}
+											size="icon-xs"
+										>
+											<ArrowUpRight {...uiIcon(14)} />
+										</IconButton>
+									) : undefined
+								}
+							>
+								{chatroomsList.length === 0 ? (
+									<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-chatrooms-empty="">
+										<span className="truncate font-sans text-meta text-subtle">
+											{inspectorChatrooms.loading ? "Loading…" : "No rooms yet"}
+										</span>
+										{onSelectChatroom && (
+											<Button
+												variant="ghost"
+												size="xs"
+												type="button"
+												onClick={() => onSelectChatroom("")}
+												data-highlights-chatrooms-open=""
+												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+											>
+												<span>Open</span>
+												<ArrowUpRight {...uiIcon(14)} />
+											</Button>
+										)}
+									</div>
+								) : (
+									<div className="mt-2 space-y-1">
+										{cap("chatrooms", chatroomsList).map((room) => {
+											const cleanRoom = sanitize(room.room.replace(/^#/, ""));
+											const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
+											const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
+											const rich = room.unread > 0 || Boolean(cleanPreview);
+											const relTime = fmtRelativeTime(room.lastAt);
+											const roomKey = threadSelectionKey({ kind: "room", room: room.room.trim().replace(/^#/, "") });
+											return (
+												<Pressable
+													key={room.room}
+													type="button"
+													onClick={() => {
+														if (api) setDrilldown({ kind: "room", room: room.room });
+														else onSelectChatroom?.(room.room);
+													}}
+													data-highlights-chatroom={room.room}
+													className={cn(
+														"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11",
+														rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
+													)}
+												>
+													{rich ? (
+														<>
+															<div className="flex items-center justify-between gap-1.5">
+																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																	<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
+																		{room.unread > 0 && (
+																			<span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />
+																		)}
+																		<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
+																	</span>
+																	<span className="truncate">#{cleanRoom}</span>
+																</span>
+																{room.unread > 0 && (
+																	<span
+																		data-chatroom-unread={room.unread}
+																		className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
+																	>
+																		{room.unread} new
+																	</span>
+																)}
+															</div>
+															{cleanPreview && (
+																<p className="mt-0.5 truncate pl-4 font-reading text-meta text-muted" data-chatroom-preview="">
+																	{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
+																	{cleanSender ? ": " : ""}
+																	{cleanPreview}
+																</p>
+															)}
+															<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-meta text-subtle tnum">
+																<span>
+																	{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
+																	{room.isRep ? ", rep: you" : ""}
+																</span>
+																<span className="flex shrink-0 gap-2">
+																	<ThreadDraft threadKey={roomKey} />
+																	{relTime && <span>{relTime}</span>}
+																</span>
+															</div>
+														</>
+													) : (
+														<>
+															<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
+																<Hash {...uiIcon(14)} className="shrink-0 text-muted" />
+																<span className="truncate">#{cleanRoom}</span>
+															</span>
+															<span className="flex shrink-0 gap-2 font-sans text-meta text-subtle tnum">
+																<ThreadDraft threadKey={roomKey} />
+																<span>
+																	{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
+																</span>
+															</span>
+														</>
+													)}
+												</Pressable>
+											);
+										})}
+										{renderSeeAll("chatrooms", chatroomsList.length)}
+									</div>
+								)}
+							</HighlightsSection>
+						)}
+
+						{hasMemorySection && (
+							<HighlightsSection
+								sectionKey="memory"
+								title="Memory"
+								{...(memoryBadgeCount > 0 ? { count: memoryBadgeCount } : {})}
+								open={!collapsedSections.memory}
+								onOpenChange={(o) => setSectionOpen("memory", o)}
+								right={
+									memory.hasSessionSave ? (
+										<span
+											data-memory-header-saved=""
+											className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green"
+										>
+											saved
+										</span>
+									) : totalMemoryNotes > 0 ? (
+										<IconButton
+											label="Browse memory"
+											type="button"
+											onClick={() => setDrilldown({ kind: "memory" })}
+											data-highlights-memory-browse=""
+											{...tip("Browse all memory")}
+											size="icon-xs"
+										>
+											<ArrowUpRight {...uiIcon(14)} />
+										</IconButton>
+									) : undefined
+								}
+							>
+								{memory.recentlyReferred.length === 0 ? (
+									<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-memory-empty="">
+										<span className="truncate font-sans text-meta text-subtle">
+											{memory.loading ? "Loading…" : totalMemoryNotes > 0 ? "None referred recently" : "No notes yet"}
+										</span>
+										{totalMemoryNotes > 0 ? (
+											<Button
+												variant="ghost"
+												size="xs"
+												type="button"
+												onClick={() => setDrilldown({ kind: "memory" })}
+												data-highlights-memory-all=""
+												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+											>
+												<span>Browse ({totalMemoryNotes})</span>
+											</Button>
+										) : onOpenMemory ? (
+											<Button
+												variant="ghost"
+												size="xs"
+												type="button"
+												onClick={() => onOpenMemory()}
+												data-highlights-memory-open=""
+												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+											>
+												<span>Manage</span>
+												<ArrowUpRight {...uiIcon(14)} />
+											</Button>
+										) : null}
+									</div>
+								) : (
+									<div className="mt-2 space-y-1">
+										{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
+											const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
+											const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
+											return (
+												<Pressable
+													key={item.id}
+													type="button"
+													onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
+													data-highlights-memory={item.id}
+													className="-mx-1.5 block w-[calc(100%+12px)] rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11"
+												>
+													<div className="flex items-center justify-between gap-2">
+														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+															<span
+																aria-hidden="true"
+																className={cn(
+																	"size-1.5 shrink-0 rounded-full",
+																	item.sessionAction === "saved"
+																		? "bg-green-glyph"
+																		: item.sessionAction === "read"
+																			? "bg-blue-glyph"
+																			: "bg-subtle",
+																)}
+															/>
+															<span className="truncate">{item.title}</span>
+														</span>
+														{item.sessionAction ? (
+															<span
+																className={cn(
+																	"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
+																	item.sessionAction === "saved" ? "bg-green-soft text-green" : "bg-blue-soft text-blue",
+																)}
+															>
+																{item.sessionAction}
+															</span>
+														) : (
+															when && <span className="shrink-0 font-sans text-meta text-subtle tnum">{when}</span>
+														)}
+													</div>
+													<div className="mt-0.5 flex items-center justify-between gap-2 pl-3.5 font-sans text-meta text-subtle">
+														<span className="truncate">{scopeTag}</span>
+														{item.sessionAction && when && <span className="shrink-0 tnum">{when}</span>}
+													</div>
+												</Pressable>
+											);
+										})}
+										{totalMemoryNotes > Math.min(MAX_MEMORY_OVERVIEW_ROWS, memory.recentlyReferred.length) && (
+											<Button
+												variant="ghost"
+												size="xs"
+												type="button"
+												onClick={() => setDrilldown({ kind: "memory" })}
+												data-highlights-memory-all=""
+												className="mt-0.5 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-meta font-normal text-subtle transition-colors hover:text-ink max-sm:h-11"
+											>
+												Browse all ({totalMemoryNotes})
+											</Button>
+										)}
+									</div>
+								)}
+							</HighlightsSection>
+						)}
+
+						{processList.length > 0 && (
+							<HighlightsSection
+								sectionKey="processes"
+								title="Processes"
+								count={processList.length}
+								open={!collapsedSections.processes}
+								onOpenChange={(o) => setSectionOpen("processes", o)}
+							>
+								<div className="mt-2">
+									<ul className="-mx-1.5 space-y-0.5">
+										{cap("processes", processList).map((proc, index) => {
+											const id = strOf(proc, "id", "name") || `proc-${index}`;
+											const label = strOf(proc, "name", "command", "label") || id;
+											const status = strOf(proc, "status", "state") || "running";
+											return (
+												<li key={id} className="flex items-center justify-between gap-2 rounded-sm px-2 py-1" data-highlights-process={id}>
+													<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
+														<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
+														<span className="truncate">{label}</span>
+													</span>
+													<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
+												</li>
+											);
+										})}
+									</ul>
+									{renderSeeAll("processes", processList.length)}
+								</div>
+							</HighlightsSection>
+						)}
+
+						{filesList.length > 0 && (
+							<HighlightsSection
+								sectionKey="changes"
+								title="Changes"
+								count={filesList.length}
+								open={!collapsedSections.changes}
+								onOpenChange={(o) => setSectionOpen("changes", o)}
+								right={
+									(totalInsertions > 0 || totalDeletions > 0) && <DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />
+								}
+							>
+								<div className="mt-2">
+									<div className="-mx-1.5 space-y-0.5">
+										{cap("changes", filesList).map((file) => (
+											<Pressable
+												variant="row"
+												key={file.path}
+												type="button"
+												onClick={() => onSelectChangedFile?.(file.path)}
+												data-highlights-file={file.path}
+												{...tip(sanitize(file.path))}
+												className={HIGHLIGHT_ROW_BTN}
+											>
+												<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
+													<FileDiff {...uiIcon(14)} className="shrink-0 text-muted" />
+													<span className="truncate">{basenameOf(file.path)}</span>
+												</span>
+												<DiffStatBadges insertions={file.insertions} deletions={file.deletions} />
+											</Pressable>
+										))}
+									</div>
+									{renderSeeAll("changes", filesList.length)}
+								</div>
+							</HighlightsSection>
+						)}
+					</div>
 				</>
 			)}
 		</aside>

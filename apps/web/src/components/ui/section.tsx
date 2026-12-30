@@ -69,11 +69,7 @@ export function RowList({ as = "div", topBorder = false, className, children, ..
 		);
 	}
 	return (
-		<div
-			data-slot="row-list"
-			className={cn("divide-y divide-line", topBorder && "border-t border-line", className)}
-			{...props}
-		>
+		<div data-slot="row-list" className={cn("divide-y divide-line", topBorder && "border-t border-line", className)} {...props}>
 			{children}
 		</div>
 	);
@@ -105,11 +101,7 @@ export function Row({
 }: RowProps) {
 	if (layout === "form") {
 		return (
-			<div
-				data-slot="row"
-				className={cn("grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1", className)}
-				{...props}
-			>
+			<div data-slot="row" className={cn("grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1", className)} {...props}>
 				<div className="min-w-0 pt-1">
 					{htmlFor ? (
 						<label htmlFor={htmlFor} className="block text-ui font-medium text-ink">

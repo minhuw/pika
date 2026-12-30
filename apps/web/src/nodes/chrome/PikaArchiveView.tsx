@@ -11,7 +11,7 @@
 import { Suspense, useState } from "react";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
-import { cn, Skeleton, SkeletonLines } from "../../components/ui";
+import { cn, Pressable, Skeleton, SkeletonLines } from "../../components/ui";
 import { latePart } from "../../lib/onDemand";
 import { ExtensionsPage } from "../../pages/Extensions";
 import { HerderRunsPage } from "../../pages/HerderRuns";
@@ -22,14 +22,7 @@ import { SessionListPage } from "../../pages/SessionList";
 const ArenaPage = latePart(() => import("../../pages/Arena").then((module) => module.ArenaPage), { name: "Arena" });
 const StatisticsPage = latePart(() => import("../../pages/Statistics").then((module) => module.StatisticsPage), { name: "Statistics" });
 
-export type PikaArchiveSection =
-	| "sessions"
-	| "herder"
-	| "memory"
-	| "statistics"
-	| "extensions"
-	| "arena"
-	| "search";
+export type PikaArchiveSection = "sessions" | "herder" | "memory" | "statistics" | "extensions" | "arena" | "search";
 
 export interface PikaArchiveSectionMeta {
 	id: PikaArchiveSection;
@@ -67,29 +60,26 @@ export interface PikaArchiveSidebarProps {
 	className?: string;
 }
 
-export function PikaArchiveSidebar({
-	section,
-	onSelectSection,
-	className,
-}: PikaArchiveSidebarProps) {
+export function PikaArchiveSidebar({ section, onSelectSection, className }: PikaArchiveSidebarProps) {
 	const renderRow = (item: PikaArchiveSectionMeta) => {
 		const active = section === item.id;
 		return (
-			<button
+			<Pressable
 				key={item.id}
+				variant="row"
 				type="button"
 				aria-current={active ? "page" : undefined}
 				data-pika-section={item.id}
 				data-active={active ? "true" : undefined}
 				onClick={() => onSelectSection(item.id)}
 				className={cn(
-					"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row",
-					active && "font-medium text-ink",
+					"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink",
+					active && "bg-nav-active font-medium text-ink",
 				)}
 			>
 				<Icon name={item.icon} {...uiIcon(16)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
 				<span className="min-w-0 flex-1 truncate">{item.label}</span>
-			</button>
+			</Pressable>
 		);
 	};
 

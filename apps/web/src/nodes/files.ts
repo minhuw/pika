@@ -72,7 +72,10 @@ export class NodeFiles {
 	}
 
 	/** Reads a binary file in chunks via `fs.readBytes`, enforcing `maxBytes` (default 20 MiB) and optional `root` confinement. Retries once if the file changes mid-read. */
-	async readBytes(path: string, options?: { root?: string; webPage?: boolean; maxBytes?: number }): Promise<{ bytes: Uint8Array; stat: Stat }> {
+	async readBytes(
+		path: string,
+		options?: { root?: string; webPage?: boolean; maxBytes?: number },
+	): Promise<{ bytes: Uint8Array; stat: Stat }> {
 		const maxBytes = Math.min(options?.maxBytes ?? LATEX_LIMITS.fileBytes, LATEX_LIMITS.fileBytes);
 		const chunkSize = LATEX_LIMITS.chunkBytes;
 		const tooLarge = () =>

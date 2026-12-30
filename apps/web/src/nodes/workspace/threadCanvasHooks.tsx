@@ -1,4 +1,8 @@
 import {
+	type Dispatch,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type RefObject,
+	type SetStateAction,
 	useCallback,
 	useEffect,
 	useEffectEvent,
@@ -6,10 +10,6 @@ import {
 	useMemo,
 	useRef,
 	useState,
-	type Dispatch,
-	type KeyboardEvent as ReactKeyboardEvent,
-	type RefObject,
-	type SetStateAction,
 } from "react";
 import {
 	createWorkspaceFileIndex,
@@ -17,15 +17,9 @@ import {
 	resolveWorkspaceFile,
 	type WorkspaceRecentFileIndex,
 } from "../../components/FileTypeIcon";
-import { Button, cn } from "../../components/ui";
+import { Button, cn, Pressable } from "../../components/ui";
+import { type AgentThreadState, type OptimisticUserPrompt, PREWARM_DEBOUNCE_MS, reconcileOptimisticPromptsWithEntries } from "../client";
 import {
-	PREWARM_DEBOUNCE_MS,
-	reconcileOptimisticPromptsWithEntries,
-	type AgentThreadState,
-	type OptimisticUserPrompt,
-} from "../client";
-import {
-	sanitize,
 	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentInfo,
@@ -33,26 +27,37 @@ import {
 	type AgentOrchestrationCommand,
 	type AgentRunState,
 	type AgentThinkingLevel,
+	sanitize,
 } from "../contract";
 import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "../file-list-cache";
 import type { NodeFiles } from "../files";
-import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
+import { type AgentMutationMeta, EMPTY_AGENT_MUTATION_META } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import type { ComposerDockHandle, ComposerDockProps, ComposerSent, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
+import { isBotControlledAgent } from "./cloudCollaboration";
 import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
-import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
-import { isBotControlledAgent } from "./cloudCollaboration";
-import { loadDefaultLanguage, loadModelPreferences, saveLastSelection, subscribeDefaultLanguage, type ModelPreferences } from "./modelPreferences";
+import {
+	loadDefaultLanguage,
+	loadModelPreferences,
+	type ModelPreferences,
+	saveLastSelection,
+	subscribeDefaultLanguage,
+} from "./modelPreferences";
+import type { OrchestrationSelection } from "./orchestration";
 import { buildLanguageSwitchCommand, resolveSessionLanguage } from "./sessionLanguage";
 import { WorkingRing } from "./status";
 import { useDelayedPending } from "./useDelayedPending";
 import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
 
 export type ComposerTelemetryProp = ComposerDockProps extends { telemetry?: infer T } ? Exclude<T, undefined> : Record<string, unknown>;
-export type ComposerServiceTierProp = ComposerDockProps extends { serviceTier?: infer T } ? Exclude<T, undefined> : "standard" | "fast" | "flex";
-export type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chatrooms?: infer T } ? Exclude<T, undefined> : readonly Record<string, unknown>[];
+export type ComposerServiceTierProp = ComposerDockProps extends { serviceTier?: infer T }
+	? Exclude<T, undefined>
+	: "standard" | "fast" | "flex";
+export type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chatrooms?: infer T }
+	? Exclude<T, undefined>
+	: readonly Record<string, unknown>[];
 
 export const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 export const isAgentRunningState = (runState: AgentRunState): boolean =>
@@ -121,10 +126,7 @@ export function useWorkspaceFileResolver(
 	filePaths: readonly string[],
 	recentFilePaths?: readonly string[],
 ): ((rawPath: string) => string | undefined) | undefined {
-	const repoIndex = useMemo(
-		() => (enabled ? createWorkspaceFileIndex(root, filePaths) : undefined),
-		[enabled, root, filePaths],
-	);
+	const repoIndex = useMemo(() => (enabled ? createWorkspaceFileIndex(root, filePaths) : undefined), [enabled, root, filePaths]);
 	const recentIndex = useMemo(
 		() =>
 			repoIndex && recentFilePaths && recentFilePaths.length > 0
@@ -143,7 +145,13 @@ export function useWorkspaceFileResolver(
 	}, [repoIndex]);
 }
 
-export function usePrewarmOnDraft(opts: { canPrewarm: boolean; disabled: boolean; hasDraft: boolean; scopeKey?: string; onPrewarm?: () => void }): () => void {
+export function usePrewarmOnDraft(opts: {
+	canPrewarm: boolean;
+	disabled: boolean;
+	hasDraft: boolean;
+	scopeKey?: string;
+	onPrewarm?: () => void;
+}): () => void {
 	const { canPrewarm, disabled, hasDraft, scopeKey, onPrewarm } = opts;
 	const firePrewarm = useEffectEvent(() => onPrewarm?.());
 	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -199,10 +207,13 @@ export function useHoverTimers() {
 	const cancelClose = useCallback(() => clearSlot(closeRef), []);
 	const scheduleOpen = useCallback((ms: number, fn: () => void) => armSlot(openRef, ms, fn), []);
 	const scheduleClose = useCallback((ms: number, fn: () => void) => armSlot(closeRef, ms, fn), []);
-	useEffect(() => () => {
-		clearSlot(openRef);
-		clearSlot(closeRef);
-	}, []);
+	useEffect(
+		() => () => {
+			clearSlot(openRef);
+			clearSlot(closeRef);
+		},
+		[],
+	);
 	return { cancelOpen, cancelClose, scheduleOpen, scheduleClose };
 }
 
@@ -351,7 +362,12 @@ export function applyModelSelectionCommand(opts: {
 	const includeTier = nextServiceTier !== undefined && nextServiceTier !== (currentServiceTier ?? "standard");
 	setModelPrefs((cur) =>
 		saveLastSelection(
-			{ provider: nextProvider, modelId: nextModelId, ...(includeTier ? { serviceTier: nextServiceTier } : {}), ...(nextThinking !== undefined ? { thinking: nextThinking } : {}) },
+			{
+				provider: nextProvider,
+				modelId: nextModelId,
+				...(includeTier ? { serviceTier: nextServiceTier } : {}),
+				...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+			},
 			cur,
 		),
 	);
@@ -577,7 +593,11 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		() =>
 			availableCommands && availableCommands.length > 0
 				? availableCommands
-				: resolveSlashCommands(slashCommandKind, active ? (thread?.availableCommands ?? thread?.lastKnownCommands) : undefined, learnedCommands),
+				: resolveSlashCommands(
+						slashCommandKind,
+						active ? (thread?.availableCommands ?? thread?.lastKnownCommands) : undefined,
+						learnedCommands,
+					),
 		[active, availableCommands, learnedCommands, slashCommandKind, thread?.availableCommands, thread?.lastKnownCommands],
 	);
 	const recentFilePaths = useMemo(() => (active ? changedFileItems?.map((i) => i.path) : undefined), [active, changedFileItems]);
@@ -648,7 +668,15 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		resolvedCommands,
 		recentFilePaths,
 		handleSelectModel: (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) =>
-			applyModelSelectionCommand({ nextProvider, nextModelId, currentServiceTier: hud.resolvedServiceTier, nextServiceTier, nextThinking, setModelPrefs, runCmd }),
+			applyModelSelectionCommand({
+				nextProvider,
+				nextModelId,
+				currentServiceTier: hud.resolvedServiceTier,
+				nextServiceTier,
+				nextThinking,
+				setModelPrefs,
+				runCmd,
+			}),
 		handleSelectThinking: (level: AgentThinkingLevel) => {
 			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
 			void runCmd({ type: "set_thinking_level", level });
@@ -679,16 +707,20 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 
 export type AgentThreadController = ReturnType<typeof useAgentThreadController>;
 
-export function LoadEarlierEntriesButton({ disabled, showLoading, onClick, dataAttr }: { disabled: boolean; showLoading: boolean; onClick: () => void; dataAttr?: string }) {
+export function LoadEarlierEntriesButton({
+	disabled,
+	showLoading,
+	onClick,
+	dataAttr,
+}: {
+	disabled: boolean;
+	showLoading: boolean;
+	onClick: () => void;
+	dataAttr?: string;
+}) {
 	return (
 		<div className="flex justify-center">
-			<Button
-				type="button"
-				variant="secondary"
-				disabled={disabled}
-				onClick={onClick}
-				{...(dataAttr ? { [dataAttr]: "" } : {})}
-			>
+			<Button type="button" variant="secondary" disabled={disabled} onClick={onClick} {...(dataAttr ? { [dataAttr]: "" } : {})}>
 				{showLoading && <WorkingRing size={14} />}
 				<span>{showLoading ? "Loading earlier entries…" : "Load earlier entries"}</span>
 			</Button>
@@ -716,8 +748,9 @@ export function SlashAutocompleteOptions({
 			{suggestions.map((cmd, index) => {
 				const active = index === activeIndex;
 				return (
-					<div
+					<Pressable
 						key={cmd.name}
+						variant="row"
 						id={`${listId}-${index}`}
 						role="option"
 						tabIndex={-1}
@@ -727,12 +760,16 @@ export function SlashAutocompleteOptions({
 						onMouseDown={(e) => e.preventDefault()}
 						onMouseEnter={() => onHover(index)}
 						onClick={() => onPick(index)}
-						className={cn("flex min-h-7 cursor-default items-center gap-2 px-2 py-1 text-meta text-ink select-none", optionRadius, active && "bg-menu-hi")}
+						className={cn(
+							"min-h-7 cursor-default gap-2 px-2 py-1 text-meta text-ink select-none",
+							optionRadius,
+							active && "bg-menu-hi",
+						)}
 					>
 						<span className="shrink-0 font-mono text-meta font-medium text-ink">/{sanitize(cmd.name)}</span>
 						{cmd.description && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(cmd.description)}</span>}
 						{cmd.source && <span className="ml-auto shrink-0 text-meta text-subtle">{cmd.source}</span>}
-					</div>
+					</Pressable>
 				);
 			})}
 		</>
@@ -776,7 +813,19 @@ export function handleAutocompleteMenuKeyDown(opts: {
 	onApply: (index: number) => void;
 	onSubmitExactSlash: () => void;
 }): boolean {
-	const { event, suggestionCount, activeIndex, isSlash, currentText, pickedSlashName, composing, onIndexChange, onDismiss, onApply, onSubmitExactSlash } = opts;
+	const {
+		event,
+		suggestionCount,
+		activeIndex,
+		isSlash,
+		currentText,
+		pickedSlashName,
+		composing,
+		onIndexChange,
+		onDismiss,
+		onApply,
+		onSubmitExactSlash,
+	} = opts;
 	if (suggestionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
 		event.preventDefault();
 		onIndexChange((cur) => (cur + (event.key === "ArrowDown" ? 1 : -1) + suggestionCount) % suggestionCount);
@@ -785,7 +834,12 @@ export function handleAutocompleteMenuKeyDown(opts: {
 	if (suggestionCount > 0 && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
 		if (composing || event.nativeEvent.isComposing) return true;
 		event.preventDefault();
-		if (event.key === "Enter" && isSlash && pickedSlashName && currentText.trim().toLowerCase() === `/${pickedSlashName.replace(/^\/+/, "").toLowerCase()}`) {
+		if (
+			event.key === "Enter" &&
+			isSlash &&
+			pickedSlashName &&
+			currentText.trim().toLowerCase() === `/${pickedSlashName.replace(/^\/+/, "").toLowerCase()}`
+		) {
 			onDismiss();
 			onSubmitExactSlash();
 		} else {

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
+import { type ModelCatalogEntry, modelMetrics } from "./modelCatalogClient";
 import { MakerLogo, makerColorVar, ServiceTierIcon } from "./modelIcons";
-import { CHART_EFFORTS, EFFORT_LABELS, fmtCost, fmtSec, TIER_META, type ChartEffort, type ServiceTier } from "./types";
+import { CHART_EFFORTS, type ChartEffort, EFFORT_LABELS, fmtCost, fmtSec, type ServiceTier, TIER_META } from "./types";
 
 export type ChartMode = "cost" | "speed";
 export interface Segment2D {
@@ -88,7 +88,16 @@ const LABEL_RINGS = [
 const pointsAttr = (pts: readonly Point2D[]) => pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
 
 /** Liang-Barsky exact line-segment / axis-aligned rectangle intersection test. */
-export function segIntersectsRect(x1: number, y1: number, x2: number, y2: number, rx1: number, ry1: number, rx2: number, ry2: number): boolean {
+export function segIntersectsRect(
+	x1: number,
+	y1: number,
+	x2: number,
+	y2: number,
+	rx1: number,
+	ry1: number,
+	rx2: number,
+	ry2: number,
+): boolean {
 	if (Math.max(x1, x2) < rx1 || Math.min(x1, x2) > rx2 || Math.max(y1, y2) < ry1 || Math.min(y1, y2) > ry2) return false;
 	let t0 = 0;
 	let t1 = 1;
@@ -137,8 +146,13 @@ export function rectsOverlap(a: Rect2D, b: Rect2D, pad = 3): boolean {
 }
 
 /** Computes the strict Pareto frontier over ONLY the provided plotted points. */
-export function computeParetoFrontier<T extends { score: number; cost: number; speed: number }>(points: readonly T[], mode: ChartMode): T[] {
-	const sorted = [...points].sort(mode === "cost" ? (a, b) => a.cost - b.cost || b.score - a.score : (a, b) => b.speed - a.speed || b.score - a.score);
+export function computeParetoFrontier<T extends { score: number; cost: number; speed: number }>(
+	points: readonly T[],
+	mode: ChartMode,
+): T[] {
+	const sorted = [...points].sort(
+		mode === "cost" ? (a, b) => a.cost - b.cost || b.score - a.score : (a, b) => b.speed - a.speed || b.score - a.score,
+	);
 	const frontier: T[] = [];
 	let best = -Infinity;
 	for (const pt of sorted) {
@@ -164,7 +178,15 @@ export function placeLabels(
 	for (const req of [...requests].sort((a, b) => a.priority - b.priority)) {
 		const tw = req.text.length * 5.8 + 4;
 		const th = 12;
-		let best: { pen: number; box: Rect2D; tx: number; ty: number; textAnchor: "start" | "middle" | "end"; anc: LabelAnchor; ringDist: number } | null = null;
+		let best: {
+			pen: number;
+			box: Rect2D;
+			tx: number;
+			ty: number;
+			textAnchor: "start" | "middle" | "end";
+			anc: LabelAnchor;
+			ringDist: number;
+		} | null = null;
 
 		for (const anc of req.anchors) {
 			for (const ring of LABEL_RINGS) {
@@ -225,7 +247,18 @@ export function placeLabels(
 					leader = { x1: best.anc.x + (dx / d) * 5.2, y1: best.anc.y + (dy / d) * 5.2, x2: nearX - (dx / d) * 2, y2: nearY - (dy / d) * 2 };
 				}
 			}
-			results.push({ id: req.id, text: req.text, color: req.color, opacity: req.opacity, weight: req.weight, box: best.box, tx: best.tx, ty: best.ty, textAnchor: best.textAnchor, ...(leader ? { leader } : {}) });
+			results.push({
+				id: req.id,
+				text: req.text,
+				color: req.color,
+				opacity: req.opacity,
+				weight: req.weight,
+				box: best.box,
+				tx: best.tx,
+				ty: best.ty,
+				textAnchor: best.textAnchor,
+				...(leader ? { leader } : {}),
+			});
 		}
 	}
 	return results;
@@ -431,7 +464,15 @@ const StaticChartScene = memo(function StaticChartScene({
 				{layout.placedLabels.map((lbl) => (
 					<g key={lbl.id}>
 						{lbl.leader && (
-							<line x1={lbl.leader.x1} y1={lbl.leader.y1} x2={lbl.leader.x2} y2={lbl.leader.y2} stroke={lbl.color} strokeOpacity={lbl.opacity * 0.45} strokeWidth={0.9} />
+							<line
+								x1={lbl.leader.x1}
+								y1={lbl.leader.y1}
+								x2={lbl.leader.x2}
+								y2={lbl.leader.y2}
+								stroke={lbl.color}
+								strokeOpacity={lbl.opacity * 0.45}
+								strokeWidth={0.9}
+							/>
 						)}
 						<text
 							x={lbl.tx}
@@ -658,10 +699,28 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 					};
 				});
 
-		const placedLabels = placeLabels(labelRequests, allSegments, allDots, { minX: padL + 3, maxX: W - padR - 3, minY: padT + 1, maxY: H - padB - 4 });
+		const placedLabels = placeLabels(labelRequests, allSegments, allDots, {
+			minX: padL + 3,
+			maxX: W - padR - 3,
+			minY: padT + 1,
+			maxY: H - padB - 4,
+		});
 		const pointByKey = new Map(allPlottedPoints.map((pt) => [pt.key, pt]));
 		const orderedSeries = [...seriesData.filter((s) => !s.isPrimary), seriesData[0]!];
-		return { isComparing, paretoActive, yTicks, xTicks, yOf, orderedSeries, frontierPts, frontierKeys, allSegments, allDots, placedLabels, pointByKey };
+		return {
+			isComparing,
+			paretoActive,
+			yTicks,
+			xTicks,
+			yOf,
+			orderedSeries,
+			frontierPts,
+			frontierKeys,
+			allSegments,
+			allDots,
+			placedLabels,
+			pointByKey,
+		};
 	}, [W, H, plotW, plotH, model, tier, comparedModels, chartMode, showPareto, equipped.familyId, equipped.tier, equipped.effort]);
 
 	const hoveredPt = hoveredKey ? layout.pointByKey.get(hoveredKey) : undefined;
@@ -670,24 +729,35 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 	const eqMetrics = modelMetrics(equippedModel ?? model, equipped.tier, equipped.effort);
 
 	const tooltipPos = useMemo(
-		() => (hoveredPt ? chooseTooltipCorner(hoveredPt.x, hoveredPt.y, W, H, padL, padR, padT, padB, chartMode, layout.allDots, layout.allSegments) : null),
+		() =>
+			hoveredPt
+				? chooseTooltipCorner(hoveredPt.x, hoveredPt.y, W, H, padL, padR, padT, padB, chartMode, layout.allDots, layout.allSegments)
+				: null,
 		[hoveredPt, W, H, chartMode, layout.allDots, layout.allSegments],
 	);
 
-	const xAxisVal = hoveredPt && hoveredMetrics ? (chartMode === "cost" ? fmtCost(hoveredMetrics.taskCost) : `${Math.round(hoveredPt.speed)} tok/s`) : "";
+	const xAxisVal =
+		hoveredPt && hoveredMetrics ? (chartMode === "cost" ? fmtCost(hoveredMetrics.taskCost) : `${Math.round(hoveredPt.speed)} tok/s`) : "";
 	const xPillW = Math.max(38, xAxisVal.length * 6.2 + 10);
 	const xPillX = hoveredPt ? Math.max(padL, Math.min(W - padR - xPillW, hoveredPt.x - xPillW / 2)) : padL;
 
 	const isSameAsEquipped =
-		hoveredPt !== undefined && hoveredPt.model.familyId === equipped.familyId && hoveredPt.tier === equipped.tier && hoveredPt.effort === equipped.effort;
+		hoveredPt !== undefined &&
+		hoveredPt.model.familyId === equipped.familyId &&
+		hoveredPt.tier === equipped.tier &&
+		hoveredPt.effort === equipped.effort;
 
 	const dScore = hoveredMetrics ? hoveredMetrics.score - eqMetrics.score : 0;
-	const dCostPct = hoveredMetrics && eqMetrics.taskCost > 0 ? Math.round(((hoveredMetrics.taskCost - eqMetrics.taskCost) / eqMetrics.taskCost) * 100) : 0;
+	const dCostPct =
+		hoveredMetrics && eqMetrics.taskCost > 0 ? Math.round(((hoveredMetrics.taskCost - eqMetrics.taskCost) / eqMetrics.taskCost) * 100) : 0;
 	const dTps = hoveredMetrics ? hoveredMetrics.tps - eqMetrics.tps : 0;
 
 	const renderDelta = (delta: number, positiveGood: boolean, suffix = "") =>
 		!isSameAsEquipped && delta !== 0 ? (
-			<span className="text-meta font-medium tnum" style={{ color: (positiveGood ? delta > 0 : delta < 0) ? "var(--color-green)" : "var(--color-red)" }}>
+			<span
+				className="text-meta font-medium tnum"
+				style={{ color: (positiveGood ? delta > 0 : delta < 0) ? "var(--color-green)" : "var(--color-red)" }}
+			>
 				{delta > 0 ? "+" : ""}
 				{delta}
 				{suffix}
@@ -737,14 +807,31 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 							{ x: xPillX, y: H - padB + 3, w: xPillW, rx: 4, op: 0.55, ty: H - padB + 14.5, text: xAxisVal },
 						].map((pill, idx) => (
 							<g key={idx}>
-								<rect x={pill.x} y={pill.y} width={pill.w} height={16} rx={pill.rx} fill="var(--color-raised)" stroke={hoveredColor} strokeOpacity={pill.op} strokeWidth={1} />
+								<rect
+									x={pill.x}
+									y={pill.y}
+									width={pill.w}
+									height={16}
+									rx={pill.rx}
+									fill="var(--color-raised)"
+									stroke={hoveredColor}
+									strokeOpacity={pill.op}
+									strokeWidth={1}
+								/>
 								<text x={pill.x + pill.w / 2} y={pill.ty} textAnchor="middle" fill="var(--color-ink)" fontSize={11} fontWeight={600}>
 									{pill.text}
 								</text>
 							</g>
 						))}
 						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={11.5} fill={hoveredColor} opacity={0.22} />
-						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={6.2} fill={hoveredColor} stroke="var(--color-hud-float, var(--color-float))" strokeWidth={1.8} />
+						<circle
+							cx={hoveredPt.x}
+							cy={hoveredPt.y}
+							r={6.2}
+							fill={hoveredColor}
+							stroke="var(--color-hud-float, var(--color-float))"
+							strokeWidth={1.8}
+						/>
 					</g>
 				)}
 			</svg>
@@ -758,14 +845,20 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 					}}
 				>
 					<div>
-						<div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-2" style={{ background: "var(--color-tip-head)" }}>
+						<div
+							className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-2"
+							style={{ background: "var(--color-tip-head)" }}
+						>
 							<div className="flex min-w-0 items-center gap-1.5">
 								<MakerLogo maker={hoveredPt.model.maker} size={14} />
 								<span className="hud-model-title truncate text-meta font-semibold text-ink">{hoveredPt.model.short}</span>
 							</div>
 							<div className="flex shrink-0 items-center gap-1">
 								{renderDelta(dScore, true)}
-								<span className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-xs bg-soft px-1.5 text-meta leading-none font-semibold tnum" style={{ color: hoveredColor }}>
+								<span
+									className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-xs bg-soft px-1.5 text-meta leading-none font-semibold tnum"
+									style={{ color: hoveredColor }}
+								>
 									{hoveredMetrics.score}
 								</span>
 							</div>

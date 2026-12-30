@@ -1,9 +1,8 @@
 /**
- * Canonical Pika textarea primitive with IME composition safety (`useTextField`), sans-serif regular weight default,
+ * Canonical Pika textarea primitive, sans-serif regular weight default,
  * explicit `mono` opt-in for code/JSON/templates, and optional `autoGrow` (`field-sizing: content`).
  */
 import type { ComponentPropsWithoutRef, Ref } from "react";
-import { useTextField } from "../../lib/composition";
 import { cn } from "./utils";
 
 export const TEXTAREA =
@@ -22,7 +21,6 @@ function Textarea({ className, mono = false, autoGrow = false, ...props }: Texta
 		<textarea
 			data-slot="textarea"
 			className={cn(TEXTAREA, mono && "font-mono", autoGrow && "[field-sizing:content] resize-none", className)}
-			{...useTextField(props)}
 			{...props}
 		/>
 	);

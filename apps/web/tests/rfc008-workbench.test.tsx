@@ -2,21 +2,37 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isManagedRoom, isProjectRoomVisible } from "../src/components/messenger/helpers";
 import { ApiError } from "../src/lib/api";
-import { DEFAULT_CLOUD_TOOLS, type CloudConversationSummary } from "../src/lib/cloud";
+import { type CloudConversationSummary, DEFAULT_CLOUD_TOOLS } from "../src/lib/cloud";
 import type { RelayRoom } from "../src/lib/types";
-import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
+import { type AgentInfo, DEFAULT_CONVERSATION_TOOLS, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
+import {
+	basenameOfProjectKey,
+	collectLiveWorkspaceIds,
+	disambiguateProjectGroups,
+	groupAgentsByProject,
+	normalizeRepoProjectKey,
+	reconcileWorkspaceOverrides,
+} from "../src/nodes/workspace/agent-grouping";
 import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
-import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
-import { basenameOfProjectKey, collectLiveWorkspaceIds, disambiguateProjectGroups, groupAgentsByProject, normalizeRepoProjectKey, reconcileWorkspaceOverrides } from "../src/nodes/workspace/agent-grouping";
-import { railNode as buildRailNode } from "../src/nodes/workspace/places";
 import type { RailNode } from "../src/nodes/workspace/places";
+import { railNode as buildRailNode } from "../src/nodes/workspace/places";
+import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
 import { gitCheckout, rail } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
-import { connectFakeClient, DEFAULT_HOME, jsonResponse, makeAgent, makeNodeView, makeThread, makeWorkspaceSummary, reply } from "./support/workspace";
-import { makeRailOps, mountWorkspacePage, type MountWorkspacePageOptions, RailHarness } from "./support/workspaceMount";
+import {
+	connectFakeClient,
+	DEFAULT_HOME,
+	jsonResponse,
+	makeAgent,
+	makeNodeView,
+	makeThread,
+	makeWorkspaceSummary,
+	reply,
+} from "./support/workspace";
+import { type MountWorkspacePageOptions, makeRailOps, mountWorkspacePage, RailHarness } from "./support/workspaceMount";
 
 const FORBIDDEN_SLOP_RE = /[\u{1F300}-\u{1FAFF}\u26A1\u26A0\u2295\u229E\u25D4\u2B24\u25CF\u2713]/u;
 const noop = () => {};
@@ -53,7 +69,10 @@ function selectGroupBy(container: HTMLElement, mode: "workspace" | "project" | "
 	fireEvent.click(q(`[data-group-by-option='${mode}']`, q("[data-group-by-menu]")!)!);
 }
 
-async function withRfc8Workspace(opts: MountWorkspacePageOptions, run: (ctx: Awaited<ReturnType<typeof mountWorkspacePage>>) => Promise<void>) {
+async function withRfc8Workspace(
+	opts: MountWorkspacePageOptions,
+	run: (ctx: Awaited<ReturnType<typeof mountWorkspacePage>>) => Promise<void>,
+) {
 	vi.stubGlobal("crypto", nodeCrypto);
 	const customFetch = opts.fetchOverride;
 	const ctx = await mountWorkspacePage({
@@ -61,7 +80,15 @@ async function withRfc8Workspace(opts: MountWorkspacePageOptions, run: (ctx: Awa
 		fetchOverride: (url, init) => {
 			const res = customFetch?.(url, init);
 			if (res) return res;
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.9.0", revision: "rfc8", basePath: "/", features: ["nodes", "relay", "cloud_conversations"], cloudCapabilities: ["messages", "sse"] });
+			if (url.includes("/api/health"))
+				return jsonResponse({
+					ok: true,
+					version: "0.9.0",
+					revision: "rfc8",
+					basePath: "/",
+					features: ["nodes", "relay", "cloud_conversations"],
+					cloudCapabilities: ["messages", "sse"],
+				});
 			if (url.includes("/api/v1/cloud/conversations")) return jsonResponse({ items: [], nextCursor: null });
 			if (url.includes("/api/v1/cloud/models")) return jsonResponse({ providers: [], models: [] });
 			if (url.includes("/api/v1/workspace/projects")) return jsonResponse({ projects: [] });
@@ -78,28 +105,81 @@ async function withRfc8Workspace(opts: MountWorkspacePageOptions, run: (ctx: Awa
 }
 
 describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/disambiguation, & Workspaces", () => {
-	beforeEach(() => { localStorage.clear(); Element.prototype.scrollIntoView = noop; });
+	beforeEach(() => {
+		localStorage.clear();
+		Element.prototype.scrollIntoView = noop;
+	});
 	afterEach(() => localStorage.clear());
 
 	it("supports all 5 Group by modes, pins Needs you at top, merges cross-machine repo:<url> projects, and disambiguates duplicate basenames", () => {
 		const repoMac = gitCheckout("c-mac", "/home/me/api", { repository: "https://github.com/acme/api" });
 		const repoLinux = gitCheckout("c-lin", "/srv/work/api", { repository: "https://github.com/acme/api.git" });
-		const railNodes = new Map<string, RailNode>([["mac", rail("mac", [repoMac])], ["linux", rail("linux", [repoLinux])]]);
-		const workspaces = [makeWorkspaceSummary("ws-auth", { slug: "auth-migration", name: "Auth Migration", memberCount: 2, unreadCount: 1 })];
+		const railNodes = new Map<string, RailNode>([
+			["mac", rail("mac", [repoMac])],
+			["linux", rail("linux", [repoLinux])],
+		]);
+		const workspaces = [
+			makeWorkspaceSummary("ws-auth", { slug: "auth-migration", name: "Auth Migration", memberCount: 2, unreadCount: 1 }),
+		];
 		const nodes = [
 			makeNodeView("mac", [
-				apiAgent("ag-mac", { name: "API refactor", runState: "waiting_approval", projectKey: "repo:https://github.com/acme/api", projectName: "api", projectRoot: "/home/me/api", workspaceId: "ws-auth", checkoutId: repoMac.id, worktreePath: "/home/me/api" }),
-				apiAgent("ag-local-a", { name: "Client A task", runState: "running", cwd: "/home/me/client-a/api", projectKey: "local:mac:hash-a", projectName: "api", projectRoot: "/home/me/client-a/api" }),
-				apiAgent("ag-local-b", { name: "Client B task", cwd: "/home/me/client-b/api", projectKey: "local:mac:hash-b", projectName: "api", projectRoot: "/home/me/client-b/api" }),
-				apiAgent("conv-1", { kind: "conversation", name: "General Q&A", cwd: "/home/me/.pika/conversations", conversationTools: { ...DEFAULT_CONVERSATION_TOOLS } }),
+				apiAgent("ag-mac", {
+					name: "API refactor",
+					runState: "waiting_approval",
+					projectKey: "repo:https://github.com/acme/api",
+					projectName: "api",
+					projectRoot: "/home/me/api",
+					workspaceId: "ws-auth",
+					checkoutId: repoMac.id,
+					worktreePath: "/home/me/api",
+				}),
+				apiAgent("ag-local-a", {
+					name: "Client A task",
+					runState: "running",
+					cwd: "/home/me/client-a/api",
+					projectKey: "local:mac:hash-a",
+					projectName: "api",
+					projectRoot: "/home/me/client-a/api",
+				}),
+				apiAgent("ag-local-b", {
+					name: "Client B task",
+					cwd: "/home/me/client-b/api",
+					projectKey: "local:mac:hash-b",
+					projectName: "api",
+					projectRoot: "/home/me/client-b/api",
+				}),
+				apiAgent("conv-1", {
+					kind: "conversation",
+					name: "General Q&A",
+					cwd: "/home/me/.pika/conversations",
+					conversationTools: { ...DEFAULT_CONVERSATION_TOOLS },
+				}),
 			]),
 			makeNodeView("linux", [
-				apiAgent("ag-linux", { name: "Linux worker", runState: "running", cwd: "/srv/work/api", projectKey: "repo:https://github.com/acme/api", projectName: "api", projectRoot: "/srv/work/api", workspaceId: "ws-auth", checkoutId: repoLinux.id, worktreePath: "/srv/work/api" }),
+				apiAgent("ag-linux", {
+					name: "Linux worker",
+					runState: "running",
+					cwd: "/srv/work/api",
+					projectKey: "repo:https://github.com/acme/api",
+					projectName: "api",
+					projectRoot: "/srv/work/api",
+					workspaceId: "ws-auth",
+					checkoutId: repoLinux.id,
+					worktreePath: "/srv/work/api",
+				}),
 			]),
 		];
 		const onOpenChatroom = vi.fn();
 		const onAssignWorkspace = vi.fn();
-		const { container } = render(<RailHarness nodes={nodes} railNodeOf={(id) => railNodes.get(id)} workspaces={workspaces} onOpenChatroom={onOpenChatroom} onAssignWorkspace={onAssignWorkspace} />);
+		const { container } = render(
+			<RailHarness
+				nodes={nodes}
+				railNodeOf={(id) => railNodes.get(id)}
+				workspaces={workspaces}
+				onOpenChatroom={onOpenChatroom}
+				onAssignWorkspace={onAssignWorkspace}
+			/>,
+		);
 
 		expect(q("[data-agent-row='agent:conv-1']", container)).toBeNull();
 		const pinned = q("[data-pinned-needs-you]", container)!;
@@ -131,7 +211,9 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 		expect(onOpenChatroom).toHaveBeenCalledWith(workspaces[0]);
 
 		fireEvent.contextMenu(q("[data-agent-row='agent:ag-mac']", wsGroup)!, { clientX: 20, clientY: 20 });
-		const agentMenuEl = [...document.querySelectorAll<HTMLElement>("[data-agent-menu]")].find((el) => el.getAttribute("data-agent-menu") === "mac\nagent:ag-mac")!;
+		const agentMenuEl = [...document.querySelectorAll<HTMLElement>("[data-agent-menu]")].find(
+			(el) => el.getAttribute("data-agent-menu") === "mac\nagent:ag-mac",
+		)!;
 		const moveItem = q("[data-menu-item='move-workspace']", agentMenuEl)!;
 		expect(moveItem).not.toBeNull();
 		fireEvent.pointerMove(moveItem);
@@ -166,11 +248,27 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 		const repo = gitCheckout("c-mac", "/home/me/api", { repository: "https://github.com/acme/api" });
 		const cases: Array<{ agents: AgentInfo[]; railNode?: RailNode; check: (c: HTMLElement, s: HTMLElement) => void }> = [
 			{ agents: [], check: (_c, s) => expect(s.textContent).toContain("Listing repositories") },
-			{ agents: [], railNode: rail("mac", []), check: (c, s) => { expect(q("[data-node]", c)).toBeNull(); expect(q("[data-no-projects='mac']", s)).not.toBeNull(); } },
-			{ agents: [apiAgent("ag-1", { checkoutId: repo.id, worktreePath: "/home/me/api" })], railNode: rail("mac", [repo]), check: (c, s) => { expect(q("[data-node]", c)).toBeNull(); expect(q("[data-project-name]", s)?.textContent).toBe("api"); } },
+			{
+				agents: [],
+				railNode: rail("mac", []),
+				check: (c, s) => {
+					expect(q("[data-node]", c)).toBeNull();
+					expect(q("[data-no-projects='mac']", s)).not.toBeNull();
+				},
+			},
+			{
+				agents: [apiAgent("ag-1", { checkoutId: repo.id, worktreePath: "/home/me/api" })],
+				railNode: rail("mac", [repo]),
+				check: (c, s) => {
+					expect(q("[data-node]", c)).toBeNull();
+					expect(q("[data-project-name]", s)?.textContent).toBe("api");
+				},
+			},
 		];
 		for (const { agents, railNode, check } of cases) {
-			const view = render(<RailHarness nodes={[makeNodeView("mac", agents)]} railNodeOf={(id) => (id === "mac" ? railNode : undefined)} ops={stubOps} />);
+			const view = render(
+				<RailHarness nodes={[makeNodeView("mac", agents)]} railNodeOf={(id) => (id === "mac" ? railNode : undefined)} ops={stubOps} />,
+			);
 			expect(q("[data-node-strip]", view.container)).toBeNull();
 			const section = q("[data-node-projects='mac'][data-node-state='online']", view.container);
 			expect(section).not.toBeNull();
@@ -247,7 +345,15 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 				updatedAt: 20,
 			},
 		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
-		const groups = groupAgentsByProject([nodeView], [chat, draft], () => rail, new Map([["qa:ag-1", 0], ["qa:draft-1", 1]]));
+		const groups = groupAgentsByProject(
+			[nodeView],
+			[chat, draft],
+			() => rail,
+			new Map([
+				["qa:ag-1", 0],
+				["qa:draft-1", 1],
+			]),
+		);
 		expect(groups).toHaveLength(1);
 		expect(groups[0]!.singleNodeProject?.project.id).toBe(rail.projects[0]!.id);
 		expect(groups[0]!.agents.map((a) => a.agent.agentId)).toEqual(["ag-1", "draft-1"]);
@@ -374,8 +480,24 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 });
 
 describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
-	const member = (sessionId: string, device: string, deviceName: string, cwd?: string) => ({ sessionId, device, deviceName, ...(cwd ? { cwd } : {}), online: true, state: "idle" as const, joinedAt: "2026-01-01T00:00:00Z" });
-	const makeRoom = (name: string, kind: RelayRoom["kind"], extra: Partial<RelayRoom>): RelayRoom => ({ name, kind, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", messageCount: 0, members: [], ...extra });
+	const member = (sessionId: string, device: string, deviceName: string, cwd?: string) => ({
+		sessionId,
+		device,
+		deviceName,
+		...(cwd ? { cwd } : {}),
+		online: true,
+		state: "idle" as const,
+		joinedAt: "2026-01-01T00:00:00Z",
+	});
+	const makeRoom = (name: string, kind: RelayRoom["kind"], extra: Partial<RelayRoom>): RelayRoom => ({
+		name,
+		kind,
+		createdAt: "2026-01-01T00:00:00Z",
+		updatedAt: "2026-01-01T00:00:00Z",
+		messageCount: 0,
+		members: [],
+		...extra,
+	});
 	const [m1, m2] = [member("s1", "d1", "mac", "/home/me/api"), member("s2", "d2", "linux", "/srv/api")];
 	const rooms: RelayRoom[] = [
 		makeRoom("ws-auth", "workspace", { workspaceId: "ws-1", messageCount: 2, members: [m1, m2] }),
@@ -445,7 +567,12 @@ describe("Cloud-only ConversationsSidebar", () => {
 		const rowMenu = q("[data-conversation-context-menu='conv-42']")!;
 		expect(rowMenu).not.toBeNull();
 		expect(q("[data-conversations-bg-menu]")).toBeNull();
-		expect([...rowMenu.querySelectorAll("[data-menu-item]")].map((el) => el.getAttribute("data-menu-item"))).toEqual(["open", "pin", "archive", "delete"]);
+		expect([...rowMenu.querySelectorAll("[data-menu-item]")].map((el) => el.getAttribute("data-menu-item"))).toEqual([
+			"open",
+			"pin",
+			"archive",
+			"delete",
+		]);
 		fireEvent.click(q("[data-menu-item='pin']", rowMenu)!);
 		expect(onTogglePin).toHaveBeenCalledWith(conv);
 
@@ -464,7 +591,9 @@ describe("Cloud-only ConversationsSidebar", () => {
 			makeCloudConv("conv-b", { name: "Carrel Planning Notes" }),
 		];
 		const commands = { current: {} as Record<string, () => void> };
-		const { container } = render(<ConversationsSidebar cloudEnabled conversations={convs} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />);
+		const { container } = render(
+			<ConversationsSidebar cloudEnabled conversations={convs} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />,
+		);
 
 		expect(q("[data-conversations-search-toggle]", container)).toBeNull();
 		expect(q("[data-rail-filter-toggle]", container)).toBeNull();
@@ -501,7 +630,15 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 				board: { version: 1, sessionId: "sess-root-1", updatedAt: 1, cards: [] },
 				workers: [
 					{ id: "sub-parent", kind: "agent", role: "explore", description: "Explore auth", status: "running" },
-					{ id: "sub-grandchild", kind: "agent", parentId: "sub-parent", role: "explore", description: "Inspect tokens", status: "running", output: "Checking JWT validation" },
+					{
+						id: "sub-grandchild",
+						kind: "agent",
+						parentId: "sub-parent",
+						role: "explore",
+						description: "Inspect tokens",
+						status: "running",
+						output: "Checking JWT validation",
+					},
 				],
 				herderRuns: [
 					{
@@ -536,7 +673,21 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 			return { stopped: true, scope: target.kind };
 		});
 		const { container } = render(
-			<AgentThreadView node="mac" nodeName="mac" home={DEFAULT_HOME} agent={apiAgent("root-1", { runState: "running" })} thread={thread} connected highlightsOpen onAttach={noop} onDetach={noop} onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop} onStopTask={onStopTask} />,
+			<AgentThreadView
+				node="mac"
+				nodeName="mac"
+				home={DEFAULT_HOME}
+				agent={apiAgent("root-1", { runState: "running" })}
+				thread={thread}
+				connected
+				highlightsOpen
+				onAttach={noop}
+				onDetach={noop}
+				onCommand={asyncNoop}
+				onRespond={asyncNoop}
+				onStop={asyncNoop}
+				onStopTask={onStopTask}
+			/>,
 		);
 
 		const expectInspector = (kind: string) => {
@@ -592,32 +743,65 @@ describe("RFC-008 NodesClient wire helpers (agent.command orchestration stop)", 
 			capabilities: ["terminal", "files", "agent"],
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
-				if (msg.type === "agent.command" && msg.command.type === "orchestration" && msg.command.action === "stop") { reply(node, msg.id, { response: { command: "orchestration", data: { action: "stop", stopped: true, scope: msg.command.target.kind, abortedIds: ["sub-9"] } } }); return true; }
+				if (msg.type === "agent.command" && msg.command.type === "orchestration" && msg.command.action === "stop") {
+					reply(node, msg.id, {
+						response: {
+							command: "orchestration",
+							data: { action: "stop", stopped: true, scope: msg.command.target.kind, abortedIds: ["sub-9"] },
+						},
+					});
+					return true;
+				}
 			},
 		});
 
-		expect(await client.stopAgentTask("mac", "ag-root", { kind: "worker", workerId: "sub-9" })).toEqual({ stopped: true, scope: "worker", abortedIds: ["sub-9"] });
+		expect(await client.stopAgentTask("mac", "ag-root", { kind: "worker", workerId: "sub-9" })).toEqual({
+			stopped: true,
+			scope: "worker",
+			abortedIds: ["sub-9"],
+		});
 		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["agent.command"]));
 		client.dispose();
 	});
 });
 
 describe("RFC-008 live workspace sync, multi-node draft providers, and Conversation ?resume routing", () => {
-	beforeEach(() => { localStorage.clear(); Element.prototype.scrollIntoView = noop; });
-	afterEach(() => { localStorage.clear(); vi.unstubAllGlobals(); });
+	beforeEach(() => {
+		localStorage.clear();
+		Element.prototype.scrollIntoView = noop;
+	});
+	afterEach(() => {
+		localStorage.clear();
+		vi.unstubAllGlobals();
+	});
 
 	it("reconciles live agent.status workspaceId transitions without stale override shadowing and refreshes Workspaces", async () => {
-		const rec = reconcileWorkspaceOverrides(new Map([["mac\nag-1", "ws-1"]]), new Map([["mac\nag-1", "ws-2"]]), new Map([["mac\nag-1", "ws-1"]]));
+		const rec = reconcileWorkspaceOverrides(
+			new Map([["mac\nag-1", "ws-1"]]),
+			new Map([["mac\nag-1", "ws-2"]]),
+			new Map([["mac\nag-1", "ws-1"]]),
+		);
 		expect(rec.changedKeys).toEqual(["mac\nag-1"]);
 		expect(rec.externalChangedKeys).toEqual(["mac\nag-1"]);
 		expect(rec.overrideRemoved).toBe(true);
 		expect(rec.nextOverrides.has("mac\nag-1")).toBe(false);
 
 		const repo = gitCheckout("c", "/home/me/api", { source: "configured", repository: "https://github.com/acme/api" });
-		const initialAgent = apiAgent("ag-1", { name: "API Worker", checkoutId: repo.id, worktreePath: "/home/me/api", projectKey: "repo:https://github.com/acme/api", projectName: "api", projectRoot: "/home/me/api", workspaceId: "ws-1" });
+		const initialAgent = apiAgent("ag-1", {
+			name: "API Worker",
+			checkoutId: repo.id,
+			worktreePath: "/home/me/api",
+			projectKey: "repo:https://github.com/acme/api",
+			projectName: "api",
+			projectRoot: "/home/me/api",
+			workspaceId: "ws-1",
+		});
 		let workspaceFetchCount = 0;
 		let agentsFetchCount = 0;
-		const wsList = [makeWorkspaceSummary("ws-1", { slug: "alpha", name: "Alpha", roomName: "ws-alpha", memberCount: 1 }), makeWorkspaceSummary("ws-2", { slug: "beta", name: "Beta", roomName: "ws-beta", memberCount: 0 })];
+		const wsList = [
+			makeWorkspaceSummary("ws-1", { slug: "alpha", name: "Alpha", roomName: "ws-alpha", memberCount: 1 }),
+			makeWorkspaceSummary("ws-2", { slug: "beta", name: "Beta", roomName: "ws-beta", memberCount: 0 }),
+		];
 
 		await withRfc8Workspace(
 			{
@@ -625,10 +809,24 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 				agents: [initialAgent],
 				initialPath: "/workspace/n1/agent:ag-1",
 				fetchOverride: (url) => {
-					if (url.includes("/api/v1/workspaces")) { workspaceFetchCount += 1; return jsonResponse({ items: wsList }); }
+					if (url.includes("/api/v1/workspaces")) {
+						workspaceFetchCount += 1;
+						return jsonResponse({ items: wsList });
+					}
 					if (url.includes("/api/v1/agents")) {
 						return ++agentsFetchCount === 1
-							? jsonResponse({ items: [{ nodeId: "n1", agentId: "ag-1", kind: "agent", workspaceId: "ws-1", archived: false, updatedAt: "2026-01-01T00:00:00Z" }] })
+							? jsonResponse({
+									items: [
+										{
+											nodeId: "n1",
+											agentId: "ag-1",
+											kind: "agent",
+											workspaceId: "ws-1",
+											archived: false,
+											updatedAt: "2026-01-01T00:00:00Z",
+										},
+									],
+								})
 							: new Response("error", { status: 500 });
 					}
 				},
@@ -642,7 +840,9 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 				await waitFor(() => expect(q("[data-workspace-group='ws-1'] [data-agent-row='agent:ag-1']")).not.toBeNull());
 
 				const beforeMove = workspaceFetchCount;
-				await act(async () => { await fake.send({ type: "agent.status", agent: { ...initialAgent, workspaceId: "ws-2" } } as NodeMessage); });
+				await act(async () => {
+					await fake.send({ type: "agent.status", agent: { ...initialAgent, workspaceId: "ws-2" } } as NodeMessage);
+				});
 				await waitFor(() => expect(q("[data-workspace-group='ws-2'] [data-agent-row='agent:ag-1']")).not.toBeNull());
 				expect(q("[data-workspace-group='ws-1'] [data-agent-row='agent:ag-1']")).toBeNull();
 				await waitFor(() => expect(workspaceFetchCount).toBeGreaterThan(beforeMove));
@@ -655,6 +855,10 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 			},
 		);
 
-		expect(collectLiveWorkspaceIds([makeNodeView("n1", [apiAgent("ag-1", { workspaceId: "ws-2" }), apiAgent("conv-1", { kind: "conversation" })])])).toEqual(new Map([["n1\nag-1", "ws-2"]]));
+		expect(
+			collectLiveWorkspaceIds([
+				makeNodeView("n1", [apiAgent("ag-1", { workspaceId: "ws-2" }), apiAgent("conv-1", { kind: "conversation" })]),
+			]),
+		).toEqual(new Map([["n1\nag-1", "ws-2"]]));
 	});
 });

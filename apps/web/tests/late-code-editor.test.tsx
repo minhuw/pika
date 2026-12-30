@@ -45,7 +45,9 @@ it("keeps the document and its words, and opens as code when the connection is b
 	const files = new NodeFiles({
 		request: async <K extends RequestType>(type: K, _params: Requests[K]) => {
 			if (type === "fs.read") return { encoding: "utf8", data: FIRST, stat: { size: FIRST.length, mtimeMs: 1, hash: "1" } } as Results[K];
-			return (type === "fs.watch" ? { watch: "w" } : type === "git.status" ? { top: "/r", branch: "main", entries: [], truncated: false } : {}) as Results[K];
+			return (
+				type === "fs.watch" ? { watch: "w" } : type === "git.status" ? { top: "/r", branch: "main", entries: [], truncated: false } : {}
+			) as Results[K];
 		},
 		onEvent: () => () => {},
 	});
@@ -54,7 +56,18 @@ it("keeps the document and its words, and opens as code when the connection is b
 	function View() {
 		const { tabs } = useSyncExternalStore(store.subscribe, store.getSnapshot);
 		return (
-			<EditorTabBody node="n" nodeName="Mac Studio" home="/r" keys={[KEY]} tab={tabs[0]!} store={store} offline theme="light" diffInline={false} onDiffInline={() => {}} />
+			<EditorTabBody
+				node="n"
+				nodeName="Mac Studio"
+				home="/r"
+				keys={[KEY]}
+				tab={tabs[0]!}
+				store={store}
+				offline
+				theme="light"
+				diffInline={false}
+				onDiffInline={() => {}}
+			/>
 		);
 	}
 	render(

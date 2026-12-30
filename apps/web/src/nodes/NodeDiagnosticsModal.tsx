@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import { SandboxDiagnosticRow } from "../components/settings/NodeSandboxSettingsPanel";
-import { Badge, Button, Callout, Dialog, DialogContent, DialogTitle } from "../components/ui";
+import { Badge, Button, Callout, Checkbox, Dialog, DialogContent, DialogTitle } from "../components/ui";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
 import type { ClientRole, NodeDiagnosticsResult, NodeDiskUsage } from "./contract";
@@ -104,10 +104,9 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 						<div className="flex items-center gap-2">
 							{isAdmin ? (
 								<label className="inline-flex cursor-pointer items-center gap-1.5 text-ui text-muted">
-									<input
-										type="checkbox"
+									<Checkbox
 										checked={includeLogs}
-										onChange={(event) => setIncludeLogs(event.target.checked)}
+										onCheckedChange={(checked) => setIncludeLogs(checked === true)}
 										data-diagnostics-include-logs=""
 									/>
 									Include redacted logs (&le; 64 KiB)
@@ -117,141 +116,149 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 									Log tails require admin role
 								</span>
 							)}
-							<Button type="button" variant="secondary" size="sm" className="px-2" disabled={loading} onClick={() => void load(includeLogs)}>
+							<Button
+								type="button"
+								variant="secondary"
+								size="sm"
+								className="px-2"
+								disabled={loading}
+								onClick={() => void load(includeLogs)}
+							>
 								{loading ? "Loading…" : "Refresh"}
 							</Button>
 						</div>
 					</div>
 
-				{error && <Callout tone="red">{error}</Callout>}
+					{error && <Callout tone="red">{error}</Callout>}
 
-				{diagnostics && (
-					<>
-						<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-							<StatCell label="Platform" value={`${diagnostics.os} / ${diagnostics.arch}`} />
-							<StatCell label="pika-node" value={diagnostics.daemonVersion} />
-							<StatCell label="Node.js" value={diagnostics.nodeVersion} />
-							<StatCell label="Uptime" value={formatUptime(diagnostics.uptimeMs)} />
-							<StatCell label="Daemon RSS" value={formatBytes(diagnostics.daemonRssBytes)} />
-							<StatCell label="Active Processes" value={String(diagnostics.activeProcessesCount)} />
-							<StatCell label="RTT" value={diagnostics.rttMs !== undefined ? `${diagnostics.rttMs} ms` : "—"} />
-							<StatCell label="ICE Type" value={diagnostics.iceCandidateType ?? "Plane 1"} />
-							<StatCell
-								label="P2P / TURN"
-								value={
-									diagnostics.rtcP2pBytes !== undefined || diagnostics.rtcTurnBytes !== undefined
-										? `${formatBytes(diagnostics.rtcP2pBytes)} / ${formatBytes(diagnostics.rtcTurnBytes)}`
-										: "—"
-								}
-							/>
-						</div>
-
-						{coalescingRatio !== undefined && (
-							<div className="text-meta text-muted">
-								SDK delta coalescing ratio: <span className="font-mono text-ink">{coalescingRatio.toFixed(2)}×</span> (
-								{diagnostics.rawSdkDeltas} raw &rarr; {diagnostics.coalescedWsFrames} WS frames)
+					{diagnostics && (
+						<>
+							<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+								<StatCell label="Platform" value={`${diagnostics.os} / ${diagnostics.arch}`} />
+								<StatCell label="pika-node" value={diagnostics.daemonVersion} />
+								<StatCell label="Node.js" value={diagnostics.nodeVersion} />
+								<StatCell label="Uptime" value={formatUptime(diagnostics.uptimeMs)} />
+								<StatCell label="Daemon RSS" value={formatBytes(diagnostics.daemonRssBytes)} />
+								<StatCell label="Active Processes" value={String(diagnostics.activeProcessesCount)} />
+								<StatCell label="RTT" value={diagnostics.rttMs !== undefined ? `${diagnostics.rttMs} ms` : "—"} />
+								<StatCell label="ICE Type" value={diagnostics.iceCandidateType ?? "Plane 1"} />
+								<StatCell
+									label="P2P / TURN"
+									value={
+										diagnostics.rtcP2pBytes !== undefined || diagnostics.rtcTurnBytes !== undefined
+											? `${formatBytes(diagnostics.rtcP2pBytes)} / ${formatBytes(diagnostics.rtcTurnBytes)}`
+											: "—"
+									}
+								/>
 							</div>
-						)}
 
-						{diagnostics.sandbox && (
+							{coalescingRatio !== undefined && (
+								<div className="text-meta text-muted">
+									SDK delta coalescing ratio: <span className="font-mono text-ink">{coalescingRatio.toFixed(2)}×</span> (
+									{diagnostics.rawSdkDeltas} raw &rarr; {diagnostics.coalescedWsFrames} WS frames)
+								</div>
+							)}
+
+							{diagnostics.sandbox && (
+								<section>
+									<h3 className="mb-1.5 text-meta font-medium text-muted">Command sandbox</h3>
+									<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
+								</section>
+							)}
+
 							<section>
-								<h3 className="mb-1.5 text-meta font-medium text-muted">Command sandbox</h3>
-								<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
-							</section>
-						)}
-
-						<section>
-							<h3 className="mb-1.5 text-meta font-medium text-muted">Disk usage</h3>
-							{disks.length === 0 ? (
-								<p className="text-talk text-muted">No disk mounts reported.</p>
-							) : (
-								<div className="overflow-x-auto rounded-sm border border-line">
-									<table className="w-full border-collapse text-meta" data-diagnostics-disk="">
-										<thead>
-											<tr className="border-b border-line bg-soft text-left text-muted">
-												<th className="px-2 py-1">Path</th>
-												<th className="px-2 py-1">Free</th>
-												<th className="px-2 py-1">Total</th>
-												<th className="px-2 py-1">Status</th>
-											</tr>
-										</thead>
-										<tbody>
-											{disks.map((entry) => (
-												<DiskRow key={entry.path} usage={entry} />
-											))}
-										</tbody>
-									</table>
-								</div>
-							)}
-						</section>
-
-						<section>
-							<h3 className="mb-1.5 text-meta font-medium text-muted">
-								agent-host workers ({diagnostics.workers.length})
-							</h3>
-							{diagnostics.workers.length === 0 ? (
-								<p className="text-talk text-muted">No active agent-host workers.</p>
-							) : (
-								<div className="overflow-x-auto rounded-sm border border-line">
-									<table className="w-full border-collapse text-meta" data-diagnostics-workers="">
-										<thead>
-											<tr className="border-b border-line bg-soft text-left text-muted">
-												<th className="px-2 py-1">Agent / Session</th>
-												<th className="px-2 py-1">PID</th>
-												<th className="px-2 py-1">RSS</th>
-												<th className="px-2 py-1">Heap</th>
-												<th className="px-2 py-1">State</th>
-											</tr>
-										</thead>
-										<tbody>
-											{diagnostics.workers.map((worker) => (
-												<tr key={`${worker.agentId ?? worker.rootSessionId}-${worker.pid}`} className="border-b border-line last:border-b-0">
-													<td className="px-2 py-1 font-mono text-ink">{worker.agentId ?? worker.rootSessionId}</td>
-													<td className="px-2 py-1 font-mono text-muted">{worker.pid}</td>
-													<td className="px-2 py-1 font-mono">{formatBytes(worker.rssBytes)}</td>
-													<td className="px-2 py-1 font-mono text-muted">{formatBytes(worker.heapUsedBytes)}</td>
-													<td className="px-2 py-1">{worker.runState}</td>
+								<h3 className="mb-1.5 text-meta font-medium text-muted">Disk usage</h3>
+								{disks.length === 0 ? (
+									<p className="text-talk text-muted">No disk mounts reported.</p>
+								) : (
+									<div className="overflow-x-auto rounded-sm border border-line">
+										<table className="w-full border-collapse text-meta" data-diagnostics-disk="">
+											<thead>
+												<tr className="border-b border-line bg-soft text-left text-muted">
+													<th className="px-2 py-1">Path</th>
+													<th className="px-2 py-1">Free</th>
+													<th className="px-2 py-1">Total</th>
+													<th className="px-2 py-1">Status</th>
 												</tr>
-											))}
-										</tbody>
-									</table>
-								</div>
-							)}
-						</section>
-
-						{isAdmin && diagnostics.logs && (
-							<section className="space-y-2" data-diagnostics-logs="">
-								<div className="flex items-center gap-2">
-									<h3 className="text-meta font-medium text-muted">Redacted log tails</h3>
-									{diagnostics.logs.truncated && <Badge variant="yellow">Truncated to &le; 64 KiB</Badge>}
-								</div>
-								{diagnostics.logs.daemonLog && (
-									<div>
-										<div className="mb-1 text-meta font-medium text-muted">daemon.log</div>
-										<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-meta whitespace-pre-wrap">
-											{diagnostics.logs.daemonLog}
-										</pre>
+											</thead>
+											<tbody>
+												{disks.map((entry) => (
+													<DiskRow key={entry.path} usage={entry} />
+												))}
+											</tbody>
+										</table>
 									</div>
 								)}
-								{diagnostics.logs.workerStderr &&
-									Object.entries(diagnostics.logs.workerStderr).map(([workerId, stderr]) => (
-										<div key={workerId}>
-											<div className="mb-1 text-meta font-medium text-muted">worker stderr · {workerId}</div>
+							</section>
+
+							<section>
+								<h3 className="mb-1.5 text-meta font-medium text-muted">agent-host workers ({diagnostics.workers.length})</h3>
+								{diagnostics.workers.length === 0 ? (
+									<p className="text-talk text-muted">No active agent-host workers.</p>
+								) : (
+									<div className="overflow-x-auto rounded-sm border border-line">
+										<table className="w-full border-collapse text-meta" data-diagnostics-workers="">
+											<thead>
+												<tr className="border-b border-line bg-soft text-left text-muted">
+													<th className="px-2 py-1">Agent / Session</th>
+													<th className="px-2 py-1">PID</th>
+													<th className="px-2 py-1">RSS</th>
+													<th className="px-2 py-1">Heap</th>
+													<th className="px-2 py-1">State</th>
+												</tr>
+											</thead>
+											<tbody>
+												{diagnostics.workers.map((worker) => (
+													<tr
+														key={`${worker.agentId ?? worker.rootSessionId}-${worker.pid}`}
+														className="border-b border-line last:border-b-0"
+													>
+														<td className="px-2 py-1 font-mono text-ink">{worker.agentId ?? worker.rootSessionId}</td>
+														<td className="px-2 py-1 font-mono text-muted">{worker.pid}</td>
+														<td className="px-2 py-1 font-mono">{formatBytes(worker.rssBytes)}</td>
+														<td className="px-2 py-1 font-mono text-muted">{formatBytes(worker.heapUsedBytes)}</td>
+														<td className="px-2 py-1">{worker.runState}</td>
+													</tr>
+												))}
+											</tbody>
+										</table>
+									</div>
+								)}
+							</section>
+
+							{isAdmin && diagnostics.logs && (
+								<section className="space-y-2" data-diagnostics-logs="">
+									<div className="flex items-center gap-2">
+										<h3 className="text-meta font-medium text-muted">Redacted log tails</h3>
+										{diagnostics.logs.truncated && <Badge variant="yellow">Truncated to &le; 64 KiB</Badge>}
+									</div>
+									{diagnostics.logs.daemonLog && (
+										<div>
+											<div className="mb-1 text-meta font-medium text-muted">daemon.log</div>
 											<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-meta whitespace-pre-wrap">
-												{stderr}
+												{diagnostics.logs.daemonLog}
 											</pre>
 										</div>
-									))}
-							</section>
-						)}
-					</>
-				)}
+									)}
+									{diagnostics.logs.workerStderr &&
+										Object.entries(diagnostics.logs.workerStderr).map(([workerId, stderr]) => (
+											<div key={workerId}>
+												<div className="mb-1 text-meta font-medium text-muted">worker stderr · {workerId}</div>
+												<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-meta whitespace-pre-wrap">
+													{stderr}
+												</pre>
+											</div>
+										))}
+								</section>
+							)}
+						</>
+					)}
 
-				<div className="flex justify-end pt-1">
-					<Button type="button" variant="secondary" onClick={onClose}>
-						Close
-					</Button>
-				</div>
+					<div className="flex justify-end pt-1">
+						<Button type="button" variant="secondary" onClick={onClose}>
+							Close
+						</Button>
+					</div>
 				</div>
 			</DialogContent>
 		</Dialog>

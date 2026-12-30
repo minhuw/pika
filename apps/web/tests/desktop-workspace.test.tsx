@@ -21,12 +21,17 @@ import { LocationProbe } from "./support/workspaceMount";
 
 const PAIRED: DesktopConfig = { origin: "https://pika.example.com", basePath: "/", paired: true };
 const UNPAIRED: DesktopConfig = { origin: "", basePath: "/", paired: false };
-const noopWs = (): WebSocketLike => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) satisfies WebSocketLike;
+const noopWs = (): WebSocketLike =>
+	({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) satisfies WebSocketLike;
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
 const loc = () => screen.getByTestId("loc").textContent;
 const waitLoc = (path: string, opts?: Parameters<typeof waitFor>[1]) => waitFor(() => expect(loc()).toBe(path), opts);
 const waitEl = <T extends Element = HTMLElement>(sel: string, opts?: Parameters<typeof waitFor>[1]) =>
-	waitFor(() => { const el = q<T>(sel); if (!el) throw new Error(`${sel} missing`); return el; }, opts);
+	waitFor(() => {
+		const el = q<T>(sel);
+		if (!el) throw new Error(`${sel} missing`);
+		return el;
+	}, opts);
 const pressDeckToggle = () => fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fakeFetch = (features = ["nodes", "relay"]) => createFakeServer({ features }).fetch;
@@ -34,25 +39,60 @@ const fakeFetch = (features = ["nodes", "relay"]) => createFakeServer({ features
 function makeBridge(initial: DesktopConfig, overrides: Partial<PikaDesktopBridge> = {}) {
 	const emitter = <T,>() => {
 		const fns = new Set<(v: T) => void>();
-		return { on: (cb: (v: T) => void) => (fns.add(cb), () => { fns.delete(cb); }), emit: (v: T) => { for (const fn of fns) fn(v); } };
+		return {
+			on: (cb: (v: T) => void) => (
+				fns.add(cb),
+				() => {
+					fns.delete(cb);
+				}
+			),
+			emit: (v: T) => {
+				for (const fn of fns) fn(v);
+			},
+		};
 	};
 	const [cfg, nav, toggle] = [emitter<DesktopConfig>(), emitter<string>(), emitter<void>()];
 	let cur = initial;
 	const signOutSpy = vi.fn(async () => ((cur = { ...cur, paired: false }), cfg.emit(cur), cur));
-	const startPairingSpy = vi.fn(async (url?: string) => (url && (cur = { ...cur, origin: url }), { ok: true as const, config: { ...cur, paired: true } }));
+	const startPairingSpy = vi.fn(
+		async (url?: string) => (url && (cur = { ...cur, origin: url }), { ok: true as const, config: { ...cur, paired: true } }),
+	);
 	const cancelPairingSpy = vi.fn(async () => {});
 	const bridge: PikaDesktopBridge = {
-		platform: "darwin", getConfig: async () => cur, setServerUrl: async (url) => ({ ok: true, config: { ...cur, origin: url } }),
-		startPairing: startPairingSpy, cancelPairing: cancelPairingSpy, signOut: signOutSpy, openExternal: vi.fn(async () => {}),
-		createWebSocket: vi.fn(() => noopWs()), setBadgeCount: vi.fn(), notify: vi.fn(), closeNotification: vi.fn(),
-		onConfigChange: cfg.on, onNavigate: nav.on, onToggleWorkspace: toggle.on, ...overrides,
+		platform: "darwin",
+		getConfig: async () => cur,
+		setServerUrl: async (url) => ({ ok: true, config: { ...cur, origin: url } }),
+		startPairing: startPairingSpy,
+		cancelPairing: cancelPairingSpy,
+		signOut: signOutSpy,
+		openExternal: vi.fn(async () => {}),
+		createWebSocket: vi.fn(() => noopWs()),
+		setBadgeCount: vi.fn(),
+		notify: vi.fn(),
+		closeNotification: vi.fn(),
+		onConfigChange: cfg.on,
+		onNavigate: nav.on,
+		onToggleWorkspace: toggle.on,
+		...overrides,
 	};
-	return { bridge, emitConfig: (next: DesktopConfig) => ((cur = next), cfg.emit(next)), emitNavigate: nav.emit, emitToggle: () => toggle.emit(undefined), signOutSpy, startPairingSpy, cancelPairingSpy };
+	return {
+		bridge,
+		emitConfig: (next: DesktopConfig) => ((cur = next), cfg.emit(next)),
+		emitNavigate: nav.emit,
+		emitToggle: () => toggle.emit(undefined),
+		signOutSpy,
+		startPairingSpy,
+		cancelPairingSpy,
+	};
 }
 
 type HarnessProps = {
-	initialPath: string; fetchImpl: typeof fetch; bridge: PikaDesktopBridge; initialConfig: DesktopConfig;
-	factory?: (opts: { socketUrl: string; label: string }) => NodesClient; onSetter?: (set: (next: DesktopConfig) => void) => void;
+	initialPath: string;
+	fetchImpl: typeof fetch;
+	bridge: PikaDesktopBridge;
+	initialConfig: DesktopConfig;
+	factory?: (opts: { socketUrl: string; label: string }) => NodesClient;
+	onSetter?: (set: (next: DesktopConfig) => void) => void;
 };
 
 function DesktopHarness({ initialPath, fetchImpl, bridge, initialConfig, factory, onSetter }: HarnessProps) {
@@ -60,13 +100,33 @@ function DesktopHarness({ initialPath, fetchImpl, bridge, initialConfig, factory
 	onSetter?.(setConfig);
 	const [queryClient] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } }));
 	const api = new PikaApi(config.basePath, fetchImpl, false, config.origin, true);
-	const desktop: DesktopState = { bridge, config, loading: false, setConfig, markUnpaired: () => setConfig((p) => ({ ...p, paired: false })) };
-	const router = <MemoryRouter initialEntries={[initialPath]}><AppRoutes /><LocationProbe /></MemoryRouter>;
-	return <AppProviders api={api} queryClient={queryClient} desktop={desktop}>{factory ? <NodesClientFactory.Provider value={factory}>{router}</NodesClientFactory.Provider> : router}</AppProviders>;
+	const desktop: DesktopState = {
+		bridge,
+		config,
+		loading: false,
+		setConfig,
+		markUnpaired: () => setConfig((p) => ({ ...p, paired: false })),
+	};
+	const router = (
+		<MemoryRouter initialEntries={[initialPath]}>
+			<AppRoutes />
+			<LocationProbe />
+		</MemoryRouter>
+	);
+	return (
+		<AppProviders api={api} queryClient={queryClient} desktop={desktop}>
+			{factory ? <NodesClientFactory.Provider value={factory}>{router}</NodesClientFactory.Provider> : router}
+		</AppProviders>
+	);
 }
 
-const mountDesktop = (bridge: PikaDesktopBridge, initialConfig: DesktopConfig, initialPath = "/", fetchImpl = fakeFetch(), extra?: Pick<HarnessProps, "factory" | "onSetter">) =>
-	((window.electronAPI = bridge), render(<DesktopHarness {...{ initialPath, fetchImpl, bridge, initialConfig, ...extra }} />));
+const mountDesktop = (
+	bridge: PikaDesktopBridge,
+	initialConfig: DesktopConfig,
+	initialPath = "/",
+	fetchImpl = fakeFetch(),
+	extra?: Pick<HarnessProps, "factory" | "onSetter">,
+) => ((window.electronAPI = bridge), render(<DesktopHarness {...{ initialPath, fetchImpl, bridge, initialConfig, ...extra }} />));
 
 async function submitPairing(url: string) {
 	expect(await screen.findByRole("heading", { name: "Connect to pika" })).toBeTruthy();
@@ -88,7 +148,12 @@ async function clickSignOut() {
 async function withStubbedFetch(fetchImpl: typeof fetch, run: () => Promise<void>) {
 	const orig = globalThis.fetch;
 	vi.stubGlobal("fetch", fetchImpl);
-	try { await run(); } finally { vi.stubGlobal("fetch", orig); window.history.replaceState(null, "", "/"); }
+	try {
+		await run();
+	} finally {
+		vi.stubGlobal("fetch", orig);
+		window.history.replaceState(null, "", "/");
+	}
 }
 
 afterEach(() => {
@@ -105,16 +170,29 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 
 	it("uses explicit origin and omits credentials on PikaApi in desktop mode and resolves nodeSocketUrl against origin", async () => {
 		const seen: Array<{ url: string; credentials: RequestCredentials | undefined }> = [];
-		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => (seen.push({ url: String(input), credentials: init?.credentials }), jsonResponse({ ok: true }))) as typeof fetch;
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => (
+			seen.push({ url: String(input), credentials: init?.credentials }), jsonResponse({ ok: true })
+		)) as typeof fetch;
 		const api = new PikaApi("/u/alice", fetchImpl, false, "https://pika.example.com", true);
 		await api.health();
 		await api.forPublic().session("s1");
-		expect(seen).toEqual([{ url: "https://pika.example.com/u/alice/api/health", credentials: "omit" }, { url: "https://pika.example.com/u/alice/api/public/sessions/s1", credentials: "omit" }]);
-		expect(nodeSocketUrl("/u/alice/api/v1/node/connect", { href: "https://pika.example.com" })).toBe("wss://pika.example.com/u/alice/api/v1/node/connect");
+		expect(seen).toEqual([
+			{ url: "https://pika.example.com/u/alice/api/health", credentials: "omit" },
+			{ url: "https://pika.example.com/u/alice/api/public/sessions/s1", credentials: "omit" },
+		]);
+		expect(nodeSocketUrl("/u/alice/api/v1/node/connect", { href: "https://pika.example.com" })).toBe(
+			"wss://pika.example.com/u/alice/api/v1/node/connect",
+		);
 	});
 
 	it("renders DesktopPairing when unpaired, shows persistenceRefused warning, submits origin, and handles Cancel", async () => {
-		const initial: DesktopConfig = { origin: "https://pika.example.com", basePath: "/u/alice", paired: false, persistenceRefused: true, storageWarning: "OS keychain unavailable; pairing is in-memory only." };
+		const initial: DesktopConfig = {
+			origin: "https://pika.example.com",
+			basePath: "/u/alice",
+			paired: false,
+			persistenceRefused: true,
+			storageWarning: "OS keychain unavailable; pairing is in-memory only.",
+		};
 		const { bridge, startPairingSpy, cancelPairingSpy } = makeBridge(initial);
 		const pair = createDeferred<{ ok: true; config: DesktopConfig }>();
 		startPairingSpy.mockImplementationOnce(() => pair.promise);
@@ -129,7 +207,11 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 	});
 
 	it.each([
-		{ label: "skips startPairing and enters /deck when setServerUrl reports paired: true", url: "https://noauth.example.com", paired: true },
+		{
+			label: "skips startPairing and enters /deck when setServerUrl reports paired: true",
+			url: "https://noauth.example.com",
+			paired: true,
+		},
 		{ label: "calls startPairing when setServerUrl reports paired: false", url: "https://auth.example.com", paired: false },
 	])("$label", async ({ url, paired }) => {
 		const setServerUrl = vi.fn(async (u: string) => ({ ok: true, config: { origin: u, basePath: "/", paired } }));
@@ -148,7 +230,10 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		server.state.authenticated = true;
 		mountDesktop(bridge, PAIRED, "/", server.fetch);
 		await waitLoc("/workspace", firstRender);
-		expect([(await waitEl("[data-workspace-bar]", firstRender)).hasAttribute("data-electron-drag"), Boolean(q("[data-activity-rail] [data-rail-drag][data-electron-drag]"))]).toEqual([true, true]);
+		expect([
+			(await waitEl("[data-workspace-bar]", firstRender)).hasAttribute("data-electron-drag"),
+			Boolean(q("[data-activity-rail] [data-rail-drag][data-electron-drag]")),
+		]).toEqual([true, true]);
 
 		fireEvent.click(q("[data-rail-domain='pika']")!);
 		await waitEl("[data-pika-archive-sidebar]");
@@ -163,10 +248,19 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		await waitLoc("/workspace/chatrooms", firstRender);
 		const chatroomsSidebarHeader = await waitEl("[data-chatrooms-header]", firstRender);
 		const chatroomsBar = q("[data-imessage-header]")!;
-		expect([Boolean(q("[data-workspace-subview='chatrooms']")), Boolean(q("[data-workspace-bar]")), chatroomsSidebarHeader.closest(".ws-inset-sheet"), chatroomsBar.getAttribute("data-shell-titlebar")]).toEqual([true, false, null, null]);
+		expect([
+			Boolean(q("[data-workspace-subview='chatrooms']")),
+			Boolean(q("[data-workspace-bar]")),
+			chatroomsSidebarHeader.closest(".ws-inset-sheet"),
+			chatroomsBar.getAttribute("data-shell-titlebar"),
+		]).toEqual([true, false, null, null]);
 		// With the sidebar hidden, Chatrooms' own bar sits under the window buttons.
 		fireEvent.click(q("[data-toggle-rail]")!);
-		expect([q("[data-activity-rail]"), chatroomsBar.getAttribute("data-shell-titlebar"), chatroomsBar.className.includes("pl-[84px]")]).toEqual([null, "true", true]);
+		expect([
+			q("[data-activity-rail]"),
+			chatroomsBar.getAttribute("data-shell-titlebar"),
+			chatroomsBar.className.includes("pl-[84px]"),
+		]).toEqual([null, "true", true]);
 		fireEvent.click(q("[data-toggle-rail]")!);
 
 		pressDeckToggle();
@@ -184,7 +278,8 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 	it("returns to DesktopPairing on 401 without showing the password login form", async () => {
 		const { bridge } = makeBridge(PAIRED);
 		const base = createFakeServer({ features: ["nodes"], password: "secret" });
-		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/v1/") ? new Response("", { status: 401 }) : base.fetch(input, init)) as typeof fetch;
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+			String(input).includes("/api/v1/") ? new Response("", { status: 401 }) : base.fetch(input, init)) as typeof fetch;
 		mountDesktop(bridge, PAIRED, "/sessions", fetchImpl);
 		expect(await screen.findByRole("heading", { name: "Connect to pika" })).toBeTruthy();
 		expect(screen.queryByLabelText("Password")).toBeNull();
@@ -208,13 +303,24 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		const items = Array.from({ length: 6 }, (_, i): AttentionItem => {
 			const itemId = i === 5 ? target : `question-${i}`;
 			return {
-				id: itemId, itemId, kind: "bot_question", source: "pika", state: "open", priority: "normal",
-				attentionSeq: i + 1, projRev: 1, title: `Question ${i + 1}`, createdAt: i + 1, updatedAt: i + 1,
+				id: itemId,
+				itemId,
+				kind: "bot_question",
+				source: "pika",
+				state: "open",
+				priority: "normal",
+				attentionSeq: i + 1,
+				projRev: 1,
+				title: `Question ${i + 1}`,
+				createdAt: i + 1,
+				updatedAt: i + 1,
 			};
 		});
 		const base = fakeFetch();
-		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/v1/attention?")
-			? jsonResponse({ attentionSeq: items.length, items }) : base(input, init)) as typeof fetch;
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+			String(input).includes("/api/v1/attention?")
+				? jsonResponse({ attentionSeq: items.length, items })
+				: base(input, init)) as typeof fetch;
 		mountDesktop(bridge, PAIRED, "/workspace", fetchImpl, {
 			factory: (opts) => new NodesClient({ ...opts, store: new MemoryKeyStore(), socket: { create: noopWs } }),
 		});
@@ -251,7 +357,8 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 	it("syncs pika-api-base meta on runtime pairing and clears it on sign-out under app://pika", async () => {
 		const origLoc = window.location;
 		const appLoc = Object.create(Object.getPrototypeOf(origLoc) as object, {
-			protocol: { get: () => "app:", configurable: true }, origin: { get: () => "app://pika", configurable: true },
+			protocol: { get: () => "app:", configurable: true },
+			origin: { get: () => "app://pika", configurable: true },
 			href: { get: () => `app://pika${origLoc.pathname}${origLoc.search}${origLoc.hash}`, configurable: true },
 			...Object.fromEntries((["pathname", "search", "hash"] as const).map((k) => [k, { get: () => origLoc[k], configurable: true }])),
 			...Object.fromEntries((["assign", "replace", "reload"] as const).map((k) => [k, { value: origLoc[k].bind(origLoc) }])),
@@ -271,19 +378,36 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 				await waitEl("[data-workspace-bar]", firstRender);
 				expect(q('meta[name="pika-api-base"]')?.getAttribute("content")).toBe("https://hub.example.com/u/alice");
 				expect(classifyImageSrc(imgUrl)).toEqual({ kind: "allowed", src: imgUrl });
-				expect(classifyImageSrc("/api/v1/sessions/s1/images/0")).toEqual({ kind: "allowed", src: "https://hub.example.com/api/v1/sessions/s1/images/0" });
+				expect(classifyImageSrc("/api/v1/sessions/s1/images/0")).toEqual({
+					kind: "allowed",
+					src: "https://hub.example.com/api/v1/sessions/s1/images/0",
+				});
 				await clickSignOut();
 				await waitFor(() => expect(screen.getByRole("heading", { name: "Connect to pika" })).toBeTruthy());
 				expect([q('meta[name="pika-api-base"]'), classifyImageSrc(imgUrl).kind]).toEqual([null, "external"]);
 			});
-		} finally { Object.defineProperty(window, "location", { configurable: true, value: origLoc }); }
+		} finally {
+			Object.defineProperty(window, "location", { configurable: true, value: origLoc });
+		}
 	});
 
 	it("blocks ⌘⇧D behind [aria-modal='true'] and on /docs, disables canSwitch on /public, routes /workspace/active rooms to /workspace/chatrooms, and re-ensures NodesClient on configKey change", async () => {
 		const { bridge } = makeBridge(PAIRED);
 		const server = createFakeServer({
 			features: ["nodes", "relay"],
-			relayEvents: [{ id: "ev-room", at: new Date().toISOString(), from: { kind: "web" }, to: { sessionId: "#general", title: "#general" }, room: "general", text: "Hello room", urgent: false, hops: 0, status: "delivered" }],
+			relayEvents: [
+				{
+					id: "ev-room",
+					at: new Date().toISOString(),
+					from: { kind: "web" },
+					to: { sessionId: "#general", title: "#general" },
+					room: "general",
+					text: "Hello room",
+					urgent: false,
+					hops: 0,
+					status: "delivered",
+				},
+			],
 		});
 		const docsView = mountDesktop(bridge, PAIRED, "/docs", server.fetch);
 		await waitLoc("/docs", firstRender);
@@ -292,7 +416,15 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		docsView.unmount();
 
 		delete (window as { electronAPI?: PikaDesktopBridge }).electronAPI;
-		const pubView = renderWithApi(<><AppRoutes /><LocationProbe /><Link to="/public">Go Public</Link></>, fakeFetch(), "/");
+		const pubView = renderWithApi(
+			<>
+				<AppRoutes />
+				<LocationProbe />
+				<Link to="/public">Go Public</Link>
+			</>,
+			fakeFetch(),
+			"/",
+		);
 		await waitEl("[data-workspace-toggle]", firstRender);
 		fireEvent.click(screen.getByRole("link", { name: "Go Public" }));
 		await waitLoc("/public", firstRender);
@@ -302,46 +434,71 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		pubView.unmount();
 
 		const activeView = mountDesktop(bridge, PAIRED, "/workspace/active", server.fetch);
-		expect((await waitEl<HTMLAnchorElement>("[data-relay-event='ev-room'] a[data-target]", firstRender)).getAttribute("href")).toBe("/workspace/chatrooms/general");
+		expect((await waitEl<HTMLAnchorElement>("[data-relay-event='ev-room'] a[data-target]", firstRender)).getAttribute("href")).toBe(
+			"/workspace/chatrooms/general",
+		);
 		const modal = document.createElement("div");
 		modal.setAttribute("aria-modal", "true");
 		document.body.appendChild(modal);
-		try { pressDeckToggle(); expect(loc()).toBe("/workspace/active"); } finally { modal.remove(); }
+		try {
+			pressDeckToggle();
+			expect(loc()).toBe("/workspace/active");
+		} finally {
+			modal.remove();
+		}
 		activeView.unmount();
 
 		const createdUrls: string[] = [];
 		let setCfg!: (next: DesktopConfig) => void;
-		const factory = (opts: { socketUrl: string; label: string }) => (createdUrls.push(opts.socketUrl), new NodesClient({ ...opts, store: new MemoryKeyStore(), socket: { create: noopWs } }));
-		mountDesktop(bridge, PAIRED, "/workspace", server.fetch, { factory, onSetter: (fn) => { setCfg = fn; } });
+		const factory = (opts: { socketUrl: string; label: string }) => (
+			createdUrls.push(opts.socketUrl), new NodesClient({ ...opts, store: new MemoryKeyStore(), socket: { create: noopWs } })
+		);
+		mountDesktop(bridge, PAIRED, "/workspace", server.fetch, {
+			factory,
+			onSetter: (fn) => {
+				setCfg = fn;
+			},
+		});
 		await waitFor(() => expect(createdUrls).toEqual(["wss://pika.example.com/api/v1/node/connect?v=2"]));
 		act(() => setCfg({ origin: "https://other.example.com", basePath: "/u/bob", paired: true }));
-		await waitFor(() => expect(createdUrls).toEqual(["wss://pika.example.com/api/v1/node/connect?v=2", "wss://other.example.com/u/bob/api/v1/node/connect?v=2"]));
+		await waitFor(() =>
+			expect(createdUrls).toEqual([
+				"wss://pika.example.com/api/v1/node/connect?v=2",
+				"wss://other.example.com/u/bob/api/v1/node/connect?v=2",
+			]),
+		);
 	});
 
 	it.each([
 		{ via: "setServerUrl" as const, url: "https://noauth-race.example.com" },
 		{ via: "startPairing" as const, url: "https://auth-race.example.com" },
-	])("renders /deck without hanging when onConfigChange fires before $via resolves while AuthGate fetches are in-flight", async ({ via, url }) => {
-		const baseFetch = fakeFetch();
-		const delayedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => (await sleep(10), baseFetch(input, init))) as typeof fetch;
-		const paired: DesktopConfig = { origin: url, basePath: "/", paired: true };
-		const race = makeBridge(UNPAIRED);
-		race.bridge.setServerUrl = vi.fn(async (u: string) => {
-			const cfg: DesktopConfig = via === "setServerUrl" ? paired : { origin: u, basePath: "/", paired: false };
-			race.emitConfig(cfg);
-			await sleep(1);
-			return { ok: true, config: cfg };
-		});
-		if (via === "startPairing") race.startPairingSpy.mockImplementationOnce(async () => (race.emitConfig(paired), await sleep(5), { ok: true, config: paired }));
-		window.electronAPI = race.bridge;
-		await withStubbedFetch(delayedFetch, async () => {
-			render(<App base="/" initialDesktopConfig={UNPAIRED} />);
-			await submitPairing(url);
-			if (via === "startPairing") await waitFor(() => expect(race.startPairingSpy).toHaveBeenCalledWith(url));
-			await waitEl("[data-workspace-bar]", firstRender);
-			if (via === "setServerUrl") expect(race.startPairingSpy).not.toHaveBeenCalled();
-		});
-	});
+	])(
+		"renders /deck without hanging when onConfigChange fires before $via resolves while AuthGate fetches are in-flight",
+		async ({ via, url }) => {
+			const baseFetch = fakeFetch();
+			const delayedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => (
+				await sleep(10), baseFetch(input, init)
+			)) as typeof fetch;
+			const paired: DesktopConfig = { origin: url, basePath: "/", paired: true };
+			const race = makeBridge(UNPAIRED);
+			race.bridge.setServerUrl = vi.fn(async (u: string) => {
+				const cfg: DesktopConfig = via === "setServerUrl" ? paired : { origin: u, basePath: "/", paired: false };
+				race.emitConfig(cfg);
+				await sleep(1);
+				return { ok: true, config: cfg };
+			});
+			if (via === "startPairing")
+				race.startPairingSpy.mockImplementationOnce(async () => (race.emitConfig(paired), await sleep(5), { ok: true, config: paired }));
+			window.electronAPI = race.bridge;
+			await withStubbedFetch(delayedFetch, async () => {
+				render(<App base="/" initialDesktopConfig={UNPAIRED} />);
+				await submitPairing(url);
+				if (via === "startPairing") await waitFor(() => expect(race.startPairingSpy).toHaveBeenCalledWith(url));
+				await waitEl("[data-workspace-bar]", firstRender);
+				if (via === "setServerUrl") expect(race.startPairingSpy).not.toHaveBeenCalled();
+			});
+		},
+	);
 
 	it.each(["cancel", "concurrent-pair"] as const)("skips startPairing on pending setServerUrl when interrupted by %s", async (mode) => {
 		const pending = createDeferred<{ ok: boolean; config?: DesktopConfig }>();
@@ -351,13 +508,27 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			await submitPairing("https://slow-auth.example.com");
 			await waitFor(() => expect(setServerUrl).toHaveBeenCalledWith("https://slow-auth.example.com"));
 			if (mode === "cancel") await clickCancel(cancelPairingSpy);
-			else { act(() => emitConfig({ origin: "https://already-paired.example.com", basePath: "/", paired: true })); await waitEl("[data-workspace-bar]", firstRender); }
-			await act(async () => { pending.resolve({ ok: true, config: { origin: "https://slow-auth.example.com", basePath: "/", paired: false } }); await Promise.resolve(); });
+			else {
+				act(() => emitConfig({ origin: "https://already-paired.example.com", basePath: "/", paired: true }));
+				await waitEl("[data-workspace-bar]", firstRender);
+			}
+			await act(async () => {
+				pending.resolve({ ok: true, config: { origin: "https://slow-auth.example.com", basePath: "/", paired: false } });
+				await Promise.resolve();
+			});
 			expect(startPairingSpy).not.toHaveBeenCalled();
 			if (mode === "cancel") expect(screen.getByRole("heading", { name: "Connect to pika" })).toBeTruthy();
 			else expect(q("[data-workspace-bar]")).not.toBeNull();
 		};
-		if (mode === "cancel") { mountDesktop(bridge, UNPAIRED); await run(); }
-		else { window.electronAPI = bridge; await withStubbedFetch(fakeFetch(), async () => { render(<App base="/" initialDesktopConfig={UNPAIRED} />); await run(); }); }
+		if (mode === "cancel") {
+			mountDesktop(bridge, UNPAIRED);
+			await run();
+		} else {
+			window.electronAPI = bridge;
+			await withStubbedFetch(fakeFetch(), async () => {
+				render(<App base="/" initialDesktopConfig={UNPAIRED} />);
+				await run();
+			});
+		}
 	});
 });

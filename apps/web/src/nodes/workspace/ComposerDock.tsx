@@ -1,6 +1,27 @@
-import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, FileText, Globe, Image, Monitor, Paperclip, PenLine, X } from "lucide-react";
 import {
+	AlertCircle,
+	ArrowUp,
+	Check,
+	ChevronDown,
+	Code,
+	Crosshair,
+	FileText,
+	Globe,
+	Image,
+	Monitor,
+	Paperclip,
+	PenLine,
+	X,
+} from "lucide-react";
+import {
+	type ChangeEvent,
+	type ClipboardEvent,
+	type DragEvent,
 	memo,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type MouseEvent as ReactMouseEvent,
+	type ReactNode,
+	type RefObject,
 	useCallback,
 	useDeferredValue,
 	useEffect,
@@ -10,16 +31,10 @@ import {
 	useRef,
 	useState,
 	useSyncExternalStore,
-	type ChangeEvent,
-	type ClipboardEvent,
-	type DragEvent,
-	type KeyboardEvent as ReactKeyboardEvent,
-	type MouseEvent as ReactMouseEvent,
-	type ReactNode,
-	type RefObject,
 } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Alert, Button, cn, FileInput, IconButton, Pressable, Textarea } from "../../components/ui";
+import { ComposerFrame, ComposerSubmitButton } from "../../components/ui/composer-frame";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -30,12 +45,20 @@ import {
 	DropdownMenuLabel,
 	DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
-import { ComposerSubmitButton } from "../../components/ui/composer-frame";
 import { Popover, PopoverContent } from "../../components/ui/popover";
-import { isComposing, useComposition } from "../../lib/composition";
+import { isComposing } from "../../lib/composition";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { ShrinkDeps } from "../../lib/shrinkImage";
-import { LIMITS, sanitize, type AgentContextCategory, type AgentImage, type AgentKind, type AgentThinkingLevel, type BotPermissionMode, type OrchestrationStateSnapshot } from "../contract";
+import {
+	type AgentContextCategory,
+	type AgentImage,
+	type AgentKind,
+	type AgentThinkingLevel,
+	type BotPermissionMode,
+	LIMITS,
+	type OrchestrationStateSnapshot,
+	sanitize,
+} from "../contract";
 import { rankPaths } from "../fuzzy";
 import { type DraftPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
@@ -43,21 +66,15 @@ import { useOptionalWorkspaceRuntime } from "../runtime";
 import { resolveSlashCommands } from "../slash-commands";
 import { useDraftField } from "../useDraftField";
 import { useOptionalTargetAgentStream } from "./AgentStreamContext";
+import { ComposerLanguagePicker } from "./ComposerLanguagePicker";
 import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
-import {
-	SERVICE_TIERS,
-	thinkingToChartEffort,
-	TIER_META,
-	type AgentTelemetrySnapshot,
-	type ServiceTier,
-} from "./hud/types";
-import { ComposerLanguagePicker } from "./ComposerLanguagePicker";
+import { type AgentTelemetrySnapshot, SERVICE_TIERS, type ServiceTier, TIER_META, thinkingToChartEffort } from "./hud/types";
+import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { type PictureProblem, useMessagePictures } from "./messagePictures";
-import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { WorkingRing } from "./status";
 import { contextPictures, prependSurfaceContext, type SurfaceContextChip, type SurfaceContextChipKind } from "./surfaceContext";
@@ -71,8 +88,8 @@ import {
 } from "./threadCanvasHooks";
 import { useDelayedPending } from "./useDelayedPending";
 
-export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
 export type { AgentTelemetrySnapshot, ServiceTier } from "./hud/types";
+export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
 
 export interface HarnessContextUsage {
 	tokens: number;
@@ -160,9 +177,7 @@ export function detectAutocompleteTrigger(text: string, cursor: number): Autocom
 
 export function filterSlashCommands(query: string, commands: readonly HarnessSlashCommand[]): HarnessSlashCommand[] {
 	const q = query.trim().toLowerCase();
-	const normalized = commands
-		.map((cmd) => ({ ...cmd, name: cmd.name.replace(/^\/+/, "").trim() }))
-		.filter((cmd) => cmd.name.length > 0);
+	const normalized = commands.map((cmd) => ({ ...cmd, name: cmd.name.replace(/^\/+/, "").trim() })).filter((cmd) => cmd.name.length > 0);
 	if (!q) return normalized.slice(0, MAX_AUTOCOMPLETE_ITEMS);
 
 	const scored: Array<{ cmd: HarnessSlashCommand; rank: number; order: number }> = [];
@@ -279,28 +294,21 @@ export function ComposerAlertBanner({
 	dataAttr?: Record<string, string>;
 }) {
 	return (
-		<div
-			role="alert"
-			className={cn(
-				"flex items-start gap-2 rounded-sm border border-red/20 bg-red-soft px-3 py-2 text-meta text-red",
-				className,
-			)}
-			{...dataAttr}
-		>
-			<AlertCircle {...uiIcon(14)} className="mt-[2px] shrink-0 text-red-glyph" />
-			<span className="min-w-0 flex-1 break-words">{message}</span>
-			{onDismiss && (
-				<button
-					type="button"
-					aria-label="Dismiss error"
-					onClick={onDismiss}
-					data-dismiss-alert=""
-					className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-red/75 transition-colors duration-[120ms] hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
-				>
-					<X {...uiIcon(14)} />
-				</button>
-			)}
-		</div>
+		<Alert tone="danger" icon="alert" className={cn("text-meta text-red", className)} {...dataAttr}>
+			<span className="flex items-start gap-2">
+				<span className="min-w-0 flex-1 break-words">{message}</span>
+				{onDismiss && (
+					<IconButton
+						label="Dismiss error"
+						onClick={onDismiss}
+						data-dismiss-alert=""
+						className="-mr-1 -mt-0.5 size-5 shrink-0 rounded-xs text-red/75 hover:bg-red/10 hover:text-red"
+					>
+						<X {...uiIcon(14)} />
+					</IconButton>
+				)}
+			</span>
+		</Alert>
 	);
 }
 
@@ -326,8 +334,7 @@ export function ContextUsageMeter({
 		: `Context ${tokensLabel} / ${windowLabel} (${pct}%)${onCompact ? " — Click to compact" : ""}`;
 
 	return (
-		<button
-			type="button"
+		<Pressable
 			disabled={disabled || compacting || !onCompact}
 			aria-busy={compacting || undefined}
 			onClick={() => !compacting && onCompact?.()}
@@ -337,7 +344,7 @@ export function ContextUsageMeter({
 			data-tip={tipText}
 			data-context-pct={pct}
 			className={cn(
-				"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+				"h-7 rounded-sm px-2 text-ui",
 				// 75/90 severity tones, matching `HudBezel.severityTextTone`.
 				pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted",
 				onCompact && !disabled && !compacting ? "hover:bg-hover" : "opacity-75",
@@ -368,7 +375,7 @@ export function ContextUsageMeter({
 					<span className="hidden tnum @[340px]:inline">{pct}%</span>
 				</>
 			)}
-		</button>
+		</Pressable>
 	);
 }
 
@@ -583,11 +590,21 @@ export const ComposerDock = memo(function ComposerDock({
 		write: writeDraft,
 		keep: keepDraft,
 		empty: emptyDraft,
-	} = useDraftField({ drafts, place: draftPlace, area: textareaRef, defaultText: defaultValue, text: controlledValue, images: controlledImages });
+	} = useDraftField({
+		drafts,
+		place: draftPlace,
+		area: textareaRef,
+		defaultText: defaultValue,
+		text: controlledValue,
+		images: controlledImages,
+	});
 
-	const resolvedCommandsForSlash = useMemo(() => resolveSlashCommands(slashCommandKind, availableCommands), [availableCommands, slashCommandKind]);
+	const resolvedCommandsForSlash = useMemo(
+		() => resolveSlashCommands(slashCommandKind, availableCommands),
+		[availableCommands, slashCommandKind],
+	);
 	const isSlashDraft = isSlashCommandText(draft, resolvedCommandsForSlash);
-	const chipPictures = useMemo(() => contextPictures(isSlashDraft ? [] : surfaceChips ?? []), [isSlashDraft, surfaceChips]);
+	const chipPictures = useMemo(() => contextPictures(isSlashDraft ? [] : (surfaceChips ?? [])), [isSlashDraft, surfaceChips]);
 	const ofChips = useMemo(() => [...chipPictures.values()], [chipPictures]);
 	const compose = useCallback(
 		(text: string, chips: readonly SurfaceContextChip[] = surfaceChips ?? []) => {
@@ -615,7 +632,6 @@ export const ComposerDock = memo(function ComposerDock({
 	const [capsuleEl, setCapsuleEl] = useState<HTMLDivElement | null>(null);
 	const [dockNarrow, setDockNarrow] = useState(false);
 
-	const composition = useComposition();
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const setTextareaElement = useCallback(
 		(el: HTMLTextAreaElement | null) => {
@@ -813,7 +829,19 @@ export const ComposerDock = memo(function ComposerDock({
 			},
 			focus: () => textareaRef.current?.focus(),
 		}),
-		[controlledImages, controlledValue, draftRef, field, notifyDraftEdges, onImagesChange, onMentionTriggerChange, onValueChange, setDraft, setLocalDraft, setLocalImages],
+		[
+			controlledImages,
+			controlledValue,
+			draftRef,
+			field,
+			notifyDraftEdges,
+			onImagesChange,
+			onMentionTriggerChange,
+			onValueChange,
+			setDraft,
+			setLocalDraft,
+			setLocalImages,
+		],
 	);
 
 	useEffect(() => {
@@ -852,12 +880,24 @@ export const ComposerDock = memo(function ComposerDock({
 	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, modelId), [modelId, provider, providers]);
 	const activeCatalogModel = useMemo(() => matchCatalogEntry(catalog.models, provider, modelId), [catalog.models, modelId, provider]);
 	const effectiveTierForModel: ServiceTier = useMemo(
-		() => (!activeCatalogModel ? effectiveServiceTier : activeCatalogModel.tiers.includes(effectiveServiceTier) ? effectiveServiceTier : "standard"),
+		() =>
+			!activeCatalogModel
+				? effectiveServiceTier
+				: activeCatalogModel.tiers.includes(effectiveServiceTier)
+					? effectiveServiceTier
+					: "standard",
 		[activeCatalogModel, effectiveServiceTier],
 	);
 	const activeMaker = activeCatalogModel?.maker ?? inferMaker(provider, modelId);
 	const activeCleanModel = useMemo(
-		() => cleanModelLabel(activeModelMeta?.modelName, modelId, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeCatalogModel?.contextLabel),
+		() =>
+			cleanModelLabel(
+				activeModelMeta?.modelName,
+				modelId,
+				activeCatalogModel?.name,
+				activeModelMeta?.contextWindow,
+				activeCatalogModel?.contextLabel,
+			),
 		[activeCatalogModel?.contextLabel, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeModelMeta?.modelName, modelId],
 	);
 	const chartEffort = thinkingToChartEffort(thinking);
@@ -920,7 +960,9 @@ export const ComposerDock = memo(function ComposerDock({
 	const suggestionCount = trigger?.kind === "file" ? fileSuggestions.length : trigger?.kind === "slash" ? slashSuggestions.length : 0;
 	const showFileStatusRow =
 		trigger?.kind === "file" && fileSuggestions.length === 0 && (filePathsLoading || (deferredFileQuery.length > 0 && filePool.length > 0));
-	const autocompleteOpen = Boolean(trigger && (suggestionCount > 0 || showFileStatusRow) && triggerKey !== dismissedTriggerKey && !disabled);
+	const autocompleteOpen = Boolean(
+		trigger && (suggestionCount > 0 || showFileStatusRow) && triggerKey !== dismissedTriggerKey && !disabled,
+	);
 	const activeSuggestionIndex = suggestionCount > 0 ? Math.min(autocompleteIndex, suggestionCount - 1) : 0;
 
 	const applyAutocomplete = (index: number) => {
@@ -983,7 +1025,14 @@ export const ComposerDock = memo(function ComposerDock({
 		drafts && draftPlace ? drafts.isPlaceUnkept(draftPlace) : false,
 	);
 	const hasDraft = hasTextDraft || (enableImages && images.length > 0);
-	const canSubmit = !disabled && !(sending || submitting) && picturesComing === 0 && plan.ready && plan.problems.size === 0 && !plan.textTooLong && hasDraft;
+	const canSubmit =
+		!disabled &&
+		!(sending || submitting) &&
+		picturesComing === 0 &&
+		plan.ready &&
+		plan.problems.size === 0 &&
+		!plan.textTooLong &&
+		hasDraft;
 	const showStopButton = running && !hasDraft;
 	const showDeliverySelector = allowDeliverySelector && running && hasTextDraft;
 
@@ -1011,7 +1060,18 @@ export const ComposerDock = memo(function ComposerDock({
 		if (overrideDraft === undefined) {
 			if (!canSubmit || !fits()) return;
 		} else {
-			if (disabled || sending || submitting || picturesComing !== 0 || !plan.ready || plan.problems.size !== 0 || plan.textTooLong || !effectiveHasDraft || !fits()) return;
+			if (
+				disabled ||
+				sending ||
+				submitting ||
+				picturesComing !== 0 ||
+				!plan.ready ||
+				plan.problems.size !== 0 ||
+				plan.textTooLong ||
+				!effectiveHasDraft ||
+				!fits()
+			)
+				return;
 		}
 		cancelPrewarmTimer();
 		const rawDraft = effectiveDraft;
@@ -1034,9 +1094,13 @@ export const ComposerDock = memo(function ComposerDock({
 		}
 		try {
 			const chips = activeChips.some((chip) => chip.kind === "code-selection" && chip.resolveForSend)
-				? await Promise.all(activeChips.map((chip) => (chip.kind === "code-selection" && chip.resolveForSend ? chip.resolveForSend() : chip)))
+				? await Promise.all(
+						activeChips.map((chip) => (chip.kind === "code-selection" && chip.resolveForSend ? chip.resolveForSend() : chip)),
+					)
 				: activeChips;
-			const review = chips.some((chip) => chip.kind === "code-selection" && chip.prepareReview) ? { chips, text: rawDraft.trim() || "(image)" } : undefined;
+			const review = chips.some((chip) => chip.kind === "code-selection" && chip.prepareReview)
+				? { chips, text: rawDraft.trim() || "(image)" }
+				: undefined;
 			const result = onSubmit({
 				message: compose(rawDraft, chips),
 				images: plan.images,
@@ -1139,7 +1203,8 @@ export const ComposerDock = memo(function ComposerDock({
 		if (disabled || !onSelectModel) return;
 		modelHover.cancelOpen();
 		if (!modelPickerOpen) openModelPicker(false);
-		else if (openedByHoverAtRef.current === 0 || performance.now() - openedByHoverAtRef.current > HUD_CLICK_AFTER_HOVER_GUARD_MS) closeModelPicker();
+		else if (openedByHoverAtRef.current === 0 || performance.now() - openedByHoverAtRef.current > HUD_CLICK_AFTER_HOVER_GUARD_MS)
+			closeModelPicker();
 	};
 
 	const syncCaret = (el: HTMLTextAreaElement) => {
@@ -1231,282 +1296,118 @@ export const ComposerDock = memo(function ComposerDock({
 				align="start"
 			/>
 
-			<div
-				ref={composerBoxRef}
-				onDragOver={(e: DragEvent<HTMLDivElement>) => {
-					if (enableImages && !disabled && e.dataTransfer?.types?.includes("Files")) {
-						e.preventDefault();
-						if (!dragActive) setDragActive(true);
-					}
-				}}
-				onDragLeave={(e: DragEvent<HTMLDivElement>) => {
-					if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
-				}}
-				onDrop={(e: DragEvent<HTMLDivElement>) => {
-					setDragActive(false);
-					if (!enableImages || disabled || !e.dataTransfer?.files?.length) return;
-					const imageFiles = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
-					if (imageFiles.length > 0) {
-						e.preventDefault();
-						void appendImageFiles(imageFiles);
-					}
-				}}
-				className={cn(
-					"surface-composer",
-					compact && "overflow-hidden",
-					dragActive && "border-blue-glyph bg-blue-soft/30",
-				)}
-				data-composer-frame=""
-				{...(isConversation ? { "data-conversation-composer": "" } : {})}
-			>
-				<Popover open={autocompleteOpen} modal={false}>
-					<PopoverContent
-						anchor={composerBoxRef}
-						side="top"
-						align="start"
-						sideOffset={6}
-						initialFocus={false}
-						finalFocus={false}
-						className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-md border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
-						data-composer-autocomplete={trigger?.kind}
-						{...(isConversation && trigger ? { "data-conversation-autocomplete": trigger.kind } : {})}
-					>
-						<div
-							id={autocompleteListId}
-							role="listbox"
-							aria-label={trigger?.kind === "file" ? "File mentions" : "Slash commands"}
-							className="max-h-60 overflow-y-auto"
-						>
-							{trigger?.kind === "file" &&
-								fileSuggestions.map((filePath, index) => {
-									const cleanPath = sanitize(filePath);
-									const slash = cleanPath.lastIndexOf("/");
-									const fileName = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
-									const dirName = slash > 0 ? cleanPath.slice(0, slash) : "";
-									const active = index === activeSuggestionIndex;
-									return (
-										<div
-											key={filePath}
-											id={`${autocompleteListId}-${index}`}
-											role="option"
-											tabIndex={-1}
-											aria-selected={active}
-											data-autocomplete-option={filePath}
-											data-highlighted={active ? "" : undefined}
-											onMouseDown={(e) => e.preventDefault()}
-											onMouseEnter={() => setAutocompleteIndex(index)}
-											onClick={() => applyAutocomplete(index)}
-											className={cn(
-												"flex h-7 cursor-default items-center gap-2 rounded-sm px-2 text-meta text-ink select-none",
-												active && "bg-menu-hi",
-											)}
-										>
-											<Icon name="file" {...uiIcon(14)} className="shrink-0 text-muted" />
-											<span className="shrink-0 font-mono text-meta font-medium text-ink">{fileName}</span>
-											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{dirName}</span>}
-											{recentFilePathSet.has(filePath) && (
-												<span className="ml-auto shrink-0 rounded-xs bg-soft px-1.5 py-px text-meta font-medium text-subtle">modified</span>
-											)}
-										</div>
-									);
-								})}
-
-							{showFileStatusRow && (
-								<div
-									className="flex h-7 items-center gap-2 px-2 text-meta text-subtle select-none"
-									data-autocomplete-status=""
-									{...(filePathsLoading ? { "data-autocomplete-loading": "" } : { "data-autocomplete-empty": "" })}
-								>
-									{filePathsLoading && <WorkingRing size={14} />}
-									<span>{filePathsLoading ? "Indexing files…" : "No matching files"}</span>
-								</div>
-							)}
-
-							{trigger?.kind === "slash" && (
-								<SlashAutocompleteOptions
-									listId={autocompleteListId}
-									suggestions={slashSuggestions}
-									activeIndex={activeSuggestionIndex}
-									onHover={setAutocompleteIndex}
-									onPick={applyAutocomplete}
-								/>
-							)}
-						</div>
-					</PopoverContent>
-				</Popover>
-
-				{surfaceChips && surfaceChips.length > 0 && (
-					<div
-						className={cn(
-							"flex flex-wrap items-center gap-1.5",
-							compact ? "px-3 pt-2.5 pb-0.5" : "px-4 pt-3 pb-0.5",
-						)}
-						data-surface-context-strip=""
-					>
-						{surfaceChips.map((chip) => {
-							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
-							const chipPicture = chipPictures.get(chip.id);
-							const chipThumb = chipPicture && classifyImageContent(chipPicture).kind === "allowed";
-							const canJump = Boolean(chip.file && onSelectSurfaceChip);
-							const hasDismiss = chip.dismissible !== false && Boolean(onDismissSurfaceChip);
-							const chipTitle = chip.file
-								? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
-								: cleanLabel;
-							// A tracked selection in the open document needs only its section;
-							// the document title is structural (`documentTitle`), never split from the label text.
-							const displayLabel =
-								chip.kind === "document-selection" && chip.tracked && chip.documentTitle && cleanLabel.startsWith(`${chip.documentTitle} · `)
-									? cleanLabel.slice(chip.documentTitle.length + 3)
-									: cleanLabel;
-							return (
-								<span
-									key={chip.id}
-									data-surface-chip={chip.id}
-									data-surface-chip-kind={chip.kind}
-									title={chipTitle}
-									className={cn(
-										"inline-flex h-6 max-w-full items-center gap-1 rounded-xs bg-soft text-meta font-medium text-ink",
-										hasDismiss ? "pr-1 pl-2" : "px-2",
-									)}
-								>
-									{canJump ? (
-										<button
-											type="button"
-											onClick={() => onSelectSurfaceChip?.(chip)}
-											data-open-surface-chip={chip.id}
-											className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-left text-ink transition-colors hover:text-accent outline-none"
-										>
-											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
-											<span className="truncate">{displayLabel}</span>
-										</button>
-									) : (
-										<span className={cn("inline-flex min-w-0 items-center gap-1.5 text-ink", !compact && "max-w-[240px]")}>
-											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
-											<span className="truncate">{displayLabel}</span>
-										</span>
-									)}
-									{chipPicture && <PictureNotes problem={plan.problems.get(chipPicture.data)} still={plan.stills.has(chipPicture.data)} />}
-									{chip.image && <UnkeptPicture image={chip.image} />}
-									{hasDismiss && (
-										<button
-											type="button"
-											disabled={disabled}
-											onClick={() => onDismissSurfaceChip?.(chip.id)}
-											aria-label={`Remove ${displayLabel}`}
-											data-dismiss-surface-chip={chip.id}
-											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
-										>
-											<X {...uiIcon(14)} className="shrink-0" />
-										</button>
-									)}
-								</span>
-							);
-						})}
-					</div>
-				)}
-
-				{enableImages && images.length > 0 && (
-					<div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5" data-composer-images="">
-						{images.map((img, index) => {
-							return (
-								<div
-									key={`${img.mimeType}-${index}`}
-									className="inline-flex items-center gap-1.5 rounded-sm bg-soft px-1.5 py-1 text-meta text-muted"
-									data-composer-image-chip={index}
-								>
-									<PictureThumb data={img.data} mimeType={img.mimeType} className="size-7 rounded-xs object-cover" />
-									<span className="font-mono text-meta text-subtle">{img.mimeType.replace(/^image\//, "").toUpperCase()}</span>
-									<PictureNotes problem={plan.problems.get(img.data)} still={plan.stills.has(img.data)} />
-									{field && <UnkeptPicture image={img} />}
-									<button
-										type="button"
-										disabled={disabled}
-										onClick={() => setImages((cur) => cur.filter((_, i) => i !== index))}
-										aria-label="Remove attached image"
-										data-remove-image={index}
-										className="inline-flex size-4 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-									>
-										<X {...uiIcon(14)} className="shrink-0" />
-									</button>
-								</div>
-							);
-						})}
-					</div>
-				)}
-
-				{plan.textTooLong && (
-					<div className="px-3.5 pt-2 text-meta text-yellow" role="status" data-picture-text-too-long="">
-						The text leaves no room for pictures
-					</div>
-				)}
-
-				{offlineDraft && (
-					<div className="px-3 pt-2 text-meta text-muted" role="status" data-composer-offline="">
-						Offline. You can send this draft when the machine reconnects.
-					</div>
-				)}
-				{placeUnkept && images.length === 0 && (
-					<div className="px-3 pt-2 text-meta text-yellow" role="status" data-composer-unkept="">
-						This device could not keep your draft. Leave this page open until it is sent.
-					</div>
-				)}
-				<textarea
-					ref={setTextareaElement}
-					value={draft}
-					rows={1}
-					disabled={disabled && !offlineDraft}
-					placeholder={computedPlaceholder}
-					aria-label={isConversation ? "Conversation message" : "Prompt composer"}
-					aria-autocomplete="list"
-					aria-controls={autocompleteOpen ? autocompleteListId : undefined}
-					aria-activedescendant={autocompleteOpen ? `${autocompleteListId}-${activeSuggestionIndex}` : undefined}
-					onChange={(e) => {
-						setDraft(e.target.value);
-						syncCaret(e.target);
-						setAutocompleteIndex((cur) => (cur === 0 ? cur : 0));
-						setDismissedTriggerKey((cur) => (cur === null ? cur : null));
-					}}
-					onClick={(e) => syncCaret(e.currentTarget)}
-					onKeyUp={(e) => {
-						if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Escape") syncCaret(e.currentTarget);
-					}}
-					onSelect={(e) => syncCaret(e.currentTarget)}
-					onKeyDown={handleTextareaKeyDown}
-					onPaste={enableImages ? handlePaste : undefined}
-					{...composition}
-					onCompositionStart={(event) => {
-						composition.onCompositionStart(event);
-						composingRef.current = true;
-					}}
-					onCompositionEnd={(event) => {
-						composingRef.current = false;
-						composition.onCompositionEnd(event);
-						const committed = event.currentTarget.value;
-						if (committed !== draftRef.current) setDraft(committed);
-						if (pendingSubmitAfterCompositionRef.current) {
-							pendingSubmitAfterCompositionRef.current = false;
-							void submitPrompt(committed);
-							return;
+			<ComposerFrame
+				frameRef={composerBoxRef}
+				compact={compact}
+				overflowHidden={compact}
+				dragActive={dragActive}
+				frameProps={{
+					...({ "data-composer-frame": "", ...(isConversation ? { "data-conversation-composer": "" } : {}) } as Record<string, string>),
+					onDragOver: (e: DragEvent<HTMLDivElement>) => {
+						if (enableImages && !disabled && e.dataTransfer?.types?.includes("Files")) {
+							e.preventDefault();
+							if (!dragActive) setDragActive(true);
 						}
-						writeDraft();
-						followStored();
-					}}
-					onBlur={followStored}
-					data-composer-textarea=""
-					{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
-					className={cn(
-						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
-						compact ? "min-h-[40px] px-3 pt-2 pb-1 text-talk" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-read",
-					)}
-				/>
+					},
+					onDragLeave: (e: DragEvent<HTMLDivElement>) => {
+						if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
+					},
+					onDrop: (e: DragEvent<HTMLDivElement>) => {
+						setDragActive(false);
+						if (!enableImages || disabled || !e.dataTransfer?.files?.length) return;
+						const imageFiles = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+						if (imageFiles.length > 0) {
+							e.preventDefault();
+							void appendImageFiles(imageFiles);
+						}
+					},
+				}}
+				overlay={
+					<Popover open={autocompleteOpen} modal={false}>
+						<PopoverContent
+							anchor={composerBoxRef}
+							side="top"
+							align="start"
+							sideOffset={6}
+							initialFocus={false}
+							finalFocus={false}
+							className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-md border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
+							data-composer-autocomplete={trigger?.kind}
+							{...(isConversation && trigger ? { "data-conversation-autocomplete": trigger.kind } : {})}
+						>
+							<div
+								id={autocompleteListId}
+								role="listbox"
+								aria-label={trigger?.kind === "file" ? "File mentions" : "Slash commands"}
+								className="max-h-60 overflow-y-auto"
+							>
+								{trigger?.kind === "file" &&
+									fileSuggestions.map((filePath, index) => {
+										const cleanPath = sanitize(filePath);
+										const slash = cleanPath.lastIndexOf("/");
+										const fileName = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+										const dirName = slash > 0 ? cleanPath.slice(0, slash) : "";
+										const active = index === activeSuggestionIndex;
+										return (
+											<Pressable
+												key={filePath}
+												variant="row"
+												id={`${autocompleteListId}-${index}`}
+												role="option"
+												tabIndex={-1}
+												aria-selected={active}
+												data-autocomplete-option={filePath}
+												data-highlighted={active ? "" : undefined}
+												onMouseDown={(e) => e.preventDefault()}
+												onMouseEnter={() => setAutocompleteIndex(index)}
+												onClick={() => applyAutocomplete(index)}
+												className={cn(
+													"h-7 cursor-default gap-2 rounded-sm px-2 text-meta text-ink select-none",
+													active && "bg-menu-hi",
+												)}
+											>
+												<Icon name="file" {...uiIcon(14)} className="shrink-0 text-muted" />
+												<span className="shrink-0 font-mono text-meta font-medium text-ink">{fileName}</span>
+												{dirName && <span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{dirName}</span>}
+												{recentFilePathSet.has(filePath) && (
+													<span className="ml-auto shrink-0 rounded-xs bg-soft px-1.5 py-px text-meta font-medium text-subtle">
+														modified
+													</span>
+												)}
+											</Pressable>
+										);
+									})}
 
-				<div className={cn("flex flex-wrap items-center justify-between pt-1 pb-2", compact ? "gap-0.5 px-1.5" : "gap-1.5 px-2.5")} data-composer-controls="">
-					<div className="flex flex-wrap items-center gap-0.5">
+								{showFileStatusRow && (
+									<div
+										className="flex h-7 items-center gap-2 px-2 text-meta text-subtle select-none"
+										data-autocomplete-status=""
+										{...(filePathsLoading ? { "data-autocomplete-loading": "" } : { "data-autocomplete-empty": "" })}
+									>
+										{filePathsLoading && <WorkingRing size={14} />}
+										<span>{filePathsLoading ? "Indexing files…" : "No matching files"}</span>
+									</div>
+								)}
+
+								{trigger?.kind === "slash" && (
+									<SlashAutocompleteOptions
+										listId={autocompleteListId}
+										suggestions={slashSuggestions}
+										activeIndex={activeSuggestionIndex}
+										onHover={setAutocompleteIndex}
+										onPick={applyAutocomplete}
+									/>
+								)}
+							</div>
+						</PopoverContent>
+					</Popover>
+				}
+				controlsLeft={
+					<>
 						{enableImages && (
 							<>
-								<input
+								<FileInput
 									ref={fileInputRef}
-									type="file"
 									accept="image/*"
 									multiple
 									hidden
@@ -1517,17 +1418,16 @@ export const ComposerDock = memo(function ComposerDock({
 									data-composer-file-input=""
 									data-agent-image-input=""
 								/>
-								<button
-									type="button"
+								<IconButton
+									label="Attach image"
 									disabled={disabled || picturesComing > 0 || images.length + ofChips.length + picturesComing >= LIMITS.maxAgentImages}
 									onClick={() => fileInputRef.current?.click()}
-									aria-label="Attach image"
 									data-tip="Attach image"
 									data-composer-attach=""
-									className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60"
+									className="text-muted hover:bg-hover hover:text-ink"
 								>
 									{compact ? <Paperclip {...uiIcon()} /> : <Icon name="plus" {...uiIcon(14)} />}
-								</button>
+								</IconButton>
 							</>
 						)}
 
@@ -1547,8 +1447,9 @@ export const ComposerDock = memo(function ComposerDock({
 							}}
 							className="relative inline-flex items-center"
 						>
-							<button
+							<Button
 								type="button"
+								variant="ghost"
 								disabled={disabled || !onSelectModel}
 								aria-haspopup="dialog"
 								aria-expanded={modelPickerOpen}
@@ -1560,28 +1461,35 @@ export const ComposerDock = memo(function ComposerDock({
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className={cn(
-									"relative max-w-[248px] overflow-hidden hover:bg-hover @max-[308px]:max-w-[140px]",
-									TOOLBAR_TRIGGER_BASE,
+									"relative h-7 max-w-[248px] justify-start overflow-hidden px-2 text-ui text-muted hover:bg-hover hover:text-ink @max-[308px]:max-w-[140px]",
 									modelPickerOpen && "bg-hover",
 									modelId?.trim() ? "font-medium text-ink" : onSelectModel ? "font-medium text-ink" : "text-muted",
 								)}
 							>
 								{showSwitchingHairline && (
-									<span aria-hidden="true" data-model-switching-hairline="" className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]" />
+									<span
+										aria-hidden="true"
+										data-model-switching-hairline=""
+										className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
+									/>
 								)}
 								{!compact && (
 									<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
 										<MakerLogo maker={activeMaker} size={14} />
 									</span>
 								)}
-								<span className={cn("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
+								<span
+									className={cn("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}
+								>
+									{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}
+								</span>
 								{!compact && activeCleanModel.contextTag && (
 									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
 									</span>
 								)}
 								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />
-							</button>
+							</Button>
 						</div>
 
 						{/* With no model selected there is no effort to choose; the picker rests hidden in compact. */}
@@ -1639,9 +1547,9 @@ export const ComposerDock = memo(function ComposerDock({
 									</DropdownMenuContent>
 								</DropdownMenu>
 							) : (
-								<button {...tierTriggerCommon} disabled={disabled || !onSelectModel} onClick={handleModelTriggerClick}>
+								<Button variant="ghost" {...tierTriggerCommon} disabled={disabled || !onSelectModel} onClick={handleModelTriggerClick}>
 									{tierTriggerInner}
-								</button>
+								</Button>
 							))}
 
 						{sandboxPill}
@@ -1655,9 +1563,10 @@ export const ComposerDock = memo(function ComposerDock({
 								disabled={disabled}
 							/>
 						)}
-					</div>
-
-					<div className={cn("ml-auto flex items-center", compact ? "gap-0.5" : "gap-1.5")}>
+					</>
+				}
+				controlsRight={
+					<>
 						{toolsBar}
 						{/* The language stays one slash away (`/language`) even when this resting compact row omits it. */}
 						{onChangeResponseLanguage &&
@@ -1707,7 +1616,7 @@ export const ComposerDock = memo(function ComposerDock({
 							</DropdownMenu>
 						)}
 
-					{!compact && effectiveShowHudStrip && (
+						{!compact && effectiveShowHudStrip && (
 							<ContextTelemetryTrigger
 								variant="ring"
 								telemetry={telemetry}
@@ -1730,7 +1639,14 @@ export const ComposerDock = memo(function ComposerDock({
 							/>
 						)}
 
-						{compact && <LiveCompactContextUsageMeter fallbackUsage={contextUsage} onCompact={onCompact} compacting={isCompacting} disabled={disabled} />}
+						{compact && (
+							<LiveCompactContextUsageMeter
+								fallbackUsage={contextUsage}
+								onCompact={onCompact}
+								compacting={isCompacting}
+								disabled={disabled}
+							/>
+						)}
 
 						{showStopButton ? (
 							<ComposerSubmitButton
@@ -1756,12 +1672,16 @@ export const ComposerDock = memo(function ComposerDock({
 									: {})}
 								className="shrink-0"
 							>
-								<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0"><rect x="3" y="3" width="8" height="8" fill="currentColor" /></svg>
+								<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
+									<rect x="3" y="3" width="8" height="8" fill="currentColor" />
+								</svg>
 								{isAborting && <span className="sr-only">Stopping…</span>}
 							</ComposerSubmitButton>
 						) : (
 							<ComposerSubmitButton
-								label={isConversation ? "Send message" : running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"}
+								label={
+									isConversation ? "Send message" : running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"
+								}
 								disabled={!canSubmit}
 								onClick={() => void submitPrompt()}
 								data-tip={running ? (delivery === "steer" ? "Steer" : "Queue follow-up") : "Send"}
@@ -1774,9 +1694,180 @@ export const ComposerDock = memo(function ComposerDock({
 								<ArrowUp {...uiIcon(14)} className="shrink-0" />
 							</ComposerSubmitButton>
 						)}
-					</div>
+					</>
+				}
+			>
+				<div className={cn(compact ? "-mx-2.5 -mt-2" : "-mx-3 -mt-2.5")}>
+					{surfaceChips && surfaceChips.length > 0 && (
+						<div
+							className={cn("flex flex-wrap items-center gap-1.5", compact ? "px-3 pt-2.5 pb-0.5" : "px-4 pt-3 pb-0.5")}
+							data-surface-context-strip=""
+						>
+							{surfaceChips.map((chip) => {
+								const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
+								const chipPicture = chipPictures.get(chip.id);
+								const chipThumb = chipPicture && classifyImageContent(chipPicture).kind === "allowed";
+								const canJump = Boolean(chip.file && onSelectSurfaceChip);
+								const hasDismiss = chip.dismissible !== false && Boolean(onDismissSurfaceChip);
+								const chipTitle = chip.file
+									? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
+									: cleanLabel;
+								// A tracked selection in the open document needs only its section;
+								// the document title is structural (`documentTitle`), never split from the label text.
+								const displayLabel =
+									chip.kind === "document-selection" &&
+									chip.tracked &&
+									chip.documentTitle &&
+									cleanLabel.startsWith(`${chip.documentTitle} · `)
+										? cleanLabel.slice(chip.documentTitle.length + 3)
+										: cleanLabel;
+								return (
+									<span
+										key={chip.id}
+										data-surface-chip={chip.id}
+										data-surface-chip-kind={chip.kind}
+										title={chipTitle}
+										className={cn(
+											"inline-flex h-6 max-w-full items-center gap-1 rounded-xs bg-soft text-meta font-medium text-ink",
+											hasDismiss ? "pr-1 pl-2" : "px-2",
+										)}
+									>
+										{canJump ? (
+											<Pressable
+												onClick={() => onSelectSurfaceChip?.(chip)}
+												data-open-surface-chip={chip.id}
+												className="min-w-0 max-w-[240px] text-ink hover:text-accent"
+											>
+												{chipThumb ? (
+													<PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" />
+												) : (
+													<SurfaceChipGlyph kind={chip.kind} />
+												)}
+												<span className="truncate">{displayLabel}</span>
+											</Pressable>
+										) : (
+											<span className={cn("inline-flex min-w-0 items-center gap-1.5 text-ink", !compact && "max-w-[240px]")}>
+												{chipThumb ? (
+													<PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" />
+												) : (
+													<SurfaceChipGlyph kind={chip.kind} />
+												)}
+												<span className="truncate">{displayLabel}</span>
+											</span>
+										)}
+										{chipPicture && (
+											<PictureNotes problem={plan.problems.get(chipPicture.data)} still={plan.stills.has(chipPicture.data)} />
+										)}
+										{chip.image && <UnkeptPicture image={chip.image} />}
+										{hasDismiss && (
+											<IconButton
+												label={`Remove ${displayLabel}`}
+												disabled={disabled}
+												onClick={() => onDismissSurfaceChip?.(chip.id)}
+												data-dismiss-surface-chip={chip.id}
+												className="size-4 shrink-0 rounded-full text-muted hover:bg-hover hover:text-ink"
+											>
+												<X {...uiIcon(14)} className="shrink-0" />
+											</IconButton>
+										)}
+									</span>
+								);
+							})}
+						</div>
+					)}
+
+					{enableImages && images.length > 0 && (
+						<div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5" data-composer-images="">
+							{images.map((img, index) => {
+								return (
+									<div
+										key={`${img.mimeType}-${index}`}
+										className="inline-flex items-center gap-1.5 rounded-sm bg-soft px-1.5 py-1 text-meta text-muted"
+										data-composer-image-chip={index}
+									>
+										<PictureThumb data={img.data} mimeType={img.mimeType} className="size-7 rounded-xs object-cover" />
+										<span className="font-mono text-meta text-subtle">{img.mimeType.replace(/^image\//, "").toUpperCase()}</span>
+										<PictureNotes problem={plan.problems.get(img.data)} still={plan.stills.has(img.data)} />
+										{field && <UnkeptPicture image={img} />}
+										<IconButton
+											label="Remove attached image"
+											disabled={disabled}
+											onClick={() => setImages((cur) => cur.filter((_, i) => i !== index))}
+											data-remove-image={index}
+											className="size-4 rounded-xs text-muted hover:bg-hover hover:text-ink"
+										>
+											<X {...uiIcon(14)} className="shrink-0" />
+										</IconButton>
+									</div>
+								);
+							})}
+						</div>
+					)}
+
+					{plan.textTooLong && (
+						<div className="px-3.5 pt-2 text-meta text-yellow" role="status" data-picture-text-too-long="">
+							The text leaves no room for pictures
+						</div>
+					)}
+
+					{offlineDraft && (
+						<div className="px-3 pt-2 text-meta text-muted" role="status" data-composer-offline="">
+							Offline. You can send this draft when the machine reconnects.
+						</div>
+					)}
+					{placeUnkept && images.length === 0 && (
+						<div className="px-3 pt-2 text-meta text-yellow" role="status" data-composer-unkept="">
+							This device could not keep your draft. Leave this page open until it is sent.
+						</div>
+					)}
+					<Textarea
+						ref={setTextareaElement}
+						value={draft}
+						rows={1}
+						disabled={disabled && !offlineDraft}
+						placeholder={computedPlaceholder}
+						aria-label={isConversation ? "Conversation message" : "Prompt composer"}
+						aria-autocomplete="list"
+						aria-controls={autocompleteOpen ? autocompleteListId : undefined}
+						aria-activedescendant={autocompleteOpen ? `${autocompleteListId}-${activeSuggestionIndex}` : undefined}
+						onChange={(e) => {
+							setDraft(e.target.value);
+							syncCaret(e.target);
+							setAutocompleteIndex((cur) => (cur === 0 ? cur : 0));
+							setDismissedTriggerKey((cur) => (cur === null ? cur : null));
+						}}
+						onClick={(e) => syncCaret(e.currentTarget)}
+						onKeyUp={(e) => {
+							if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Escape") syncCaret(e.currentTarget);
+						}}
+						onSelect={(e) => syncCaret(e.currentTarget)}
+						onKeyDown={handleTextareaKeyDown}
+						onPaste={enableImages ? handlePaste : undefined}
+						onCompositionStart={() => {
+							composingRef.current = true;
+						}}
+						onCompositionEnd={(event) => {
+							composingRef.current = false;
+							const committed = event.currentTarget.value;
+							if (committed !== draftRef.current) setDraft(committed);
+							if (pendingSubmitAfterCompositionRef.current) {
+								pendingSubmitAfterCompositionRef.current = false;
+								void submitPrompt(committed);
+								return;
+							}
+							writeDraft();
+							followStored();
+						}}
+						onBlur={followStored}
+						data-composer-textarea=""
+						{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
+						className={cn(
+							"max-h-48 resize-none overflow-y-auto border-0 bg-transparent px-0 py-0 font-reading text-ink shadow-none [field-sizing:content] focus:border-transparent focus:shadow-none placeholder:text-subtle",
+							compact ? "min-h-[40px] px-3 pt-2 pb-1 text-talk" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-read",
+						)}
+					/>
 				</div>
-			</div>
+			</ComposerFrame>
 		</div>
 	);
 });

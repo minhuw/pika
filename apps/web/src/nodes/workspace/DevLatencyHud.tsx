@@ -1,11 +1,6 @@
 import { useSyncExternalStore } from "react";
-import { cn } from "../../components/ui";
-import {
-	getDevLatencyController,
-	getDevLatencyState,
-	subscribeDevLatency,
-	type DevLatencyPreset,
-} from "../dev-latency";
+import { cn, IconButton, Pressable } from "../../components/ui";
+import { type DevLatencyPreset, getDevLatencyController, getDevLatencyState, subscribeDevLatency } from "../dev-latency";
 
 const PRESET_OPTIONS: readonly { preset: DevLatencyPreset; label: string }[] = [
 	{ preset: "off", label: "0ms" },
@@ -37,7 +32,7 @@ export function DevLatencyHud() {
 				{PRESET_OPTIONS.map((option) => {
 					const active = state.preset === option.preset;
 					return (
-						<button
+						<Pressable
 							key={option.preset}
 							type="button"
 							aria-pressed={active}
@@ -53,16 +48,16 @@ export function DevLatencyHud() {
 							)}
 						>
 							{option.label}
-						</button>
+						</Pressable>
 					);
 				})}
 			</div>
-			<button
+			<IconButton
 				type="button"
-				aria-label="Hide Dev Latency HUD"
 				data-dev-latency-close=""
 				onClick={() => controller.setHudEnabled(false)}
 				className="ml-0.5 inline-flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-(--dur-micro) hover:bg-hover hover:text-ink"
+				label="Hide Dev Latency HUD"
 			>
 				<svg
 					width="10"
@@ -76,7 +71,7 @@ export function DevLatencyHud() {
 				>
 					<path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" />
 				</svg>
-			</button>
+			</IconButton>
 		</aside>
 	);
 }

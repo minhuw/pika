@@ -1,6 +1,6 @@
 /** What the workspace takes of a terminal tab's pane tree (`../panes/pane-tree.ts`), under the names the model uses. */
 
-import { closeLeaf, focusSuccessorOnClose, leaf, leaves, LAYOUT_VERSION, parse, type PaneTree } from "../panes/pane-tree";
+import { closeLeaf, focusSuccessorOnClose, LAYOUT_VERSION, leaf, leaves, type PaneTree, parse } from "../panes/pane-tree";
 
 export type { PaneTree };
 

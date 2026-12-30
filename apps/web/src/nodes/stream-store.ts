@@ -172,16 +172,24 @@ const createBucket = (): AgentStreamBucket => ({
 function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 	const prev = bucket.snapshot;
 	const streamingMessages = bucket.messagesDirty
-		? bucket.messageOrder.length === 0 ? EMPTY_MESSAGES : Object.freeze(bucket.messageOrder.map(materializeMessage))
+		? bucket.messageOrder.length === 0
+			? EMPTY_MESSAGES
+			: Object.freeze(bucket.messageOrder.map(materializeMessage))
 		: prev.streamingMessages;
 	const bashExecutions = bucket.bashDirty
-		? bucket.bashOrder.length === 0 ? EMPTY_BASH : Object.freeze(bucket.bashOrder.map(materializeBash))
+		? bucket.bashOrder.length === 0
+			? EMPTY_BASH
+			: Object.freeze(bucket.bashOrder.map(materializeBash))
 		: prev.bashExecutions;
 	const processes = bucket.metaDirty
-		? bucket.processes.length === 0 ? EMPTY_PROCESSES : Object.freeze([...bucket.processes])
+		? bucket.processes.length === 0
+			? EMPTY_PROCESSES
+			: Object.freeze([...bucket.processes])
 		: prev.processes;
 	const handoffKeys = bucket.metaDirty
-		? bucket.handoffKeys.size === 0 ? EMPTY_HANDOFF_KEYS : new Map(bucket.handoffKeys)
+		? bucket.handoffKeys.size === 0
+			? EMPTY_HANDOFF_KEYS
+			: new Map(bucket.handoffKeys)
 		: prev.handoffKeys;
 	bucket.messagesDirty = bucket.bashDirty = bucket.metaDirty = false;
 	return (bucket.snapshot = Object.freeze({
@@ -384,7 +392,10 @@ export class AgentStreamStore {
 		return bucket && bucket.bashOrder.length > 0 ? bucket.bashOrder.map((acc) => ({ ...materializeBash(acc) })) : [];
 	}
 
-	peekExtras(node: string, agentId: string): { orchestrationState?: OrchestrationStateSnapshot; processes: Record<string, unknown>[]; hasProcesses: boolean } {
+	peekExtras(
+		node: string,
+		agentId: string,
+	): { orchestrationState?: OrchestrationStateSnapshot; processes: Record<string, unknown>[]; hasProcesses: boolean } {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
 		if (!bucket) return { processes: [], hasProcesses: false };
 		return {
@@ -492,7 +503,8 @@ export class AgentStreamStore {
 	#markDirty(key: string): void {
 		this.#dirtyKeys.add(key);
 		if (this.#disposed || this.#rafId !== null || this.#timerId !== null) return;
-		const useRaf = typeof requestAnimationFrame === "function" && (typeof document === "undefined" || document.visibilityState !== "hidden");
+		const useRaf =
+			typeof requestAnimationFrame === "function" && (typeof document === "undefined" || document.visibilityState !== "hidden");
 		if (useRaf) {
 			this.#rafId = requestAnimationFrame(() => {
 				this.#rafId = null;

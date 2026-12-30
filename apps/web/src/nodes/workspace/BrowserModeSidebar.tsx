@@ -2,7 +2,7 @@
 
 import { Crosshair, Globe } from "lucide-react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, Pressable } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
 import { ModeSidebarSectionCard, SidebarHeader, SidebarRowRemoveButton } from "./sidebarShared";
@@ -117,7 +117,9 @@ export function BrowserModeSidebar({
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
 				<ModeSidebarSectionCard title="Pages" sectionAttr="data-browser-pages-section" count={pages.length > 1 ? pages.length : undefined}>
 					{pages.length === 0 ? (
-						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pages-empty="">No pages visited yet.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pages-empty="">
+							No pages visited yet.
+						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">
 							{pages.map((page) => {
@@ -125,21 +127,38 @@ export function BrowserModeSidebar({
 								const hasTitle = Boolean(page.title && page.title !== shortUrl && page.title !== page.url);
 								return (
 									<li key={page.url}>
-										<button
+										<Pressable
 											type="button"
 											aria-current={page.active ? "page" : undefined}
 											data-active={page.active ? "true" : undefined}
 											data-browser-page-row={page.url}
 											onClick={() => onNavigate?.(page.url)}
 											{...tip(page.title ? `${page.title} · ${page.url}` : page.url)}
-											className={cn("group flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", hasTitle ? "py-1.5" : "h-7")}
+											className={cn(
+												"group flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row",
+												hasTitle ? "py-1.5" : "h-7",
+											)}
+											variant="row"
 										>
-											<Globe {...uiIcon(14)} className={cn("shrink-0 transition-colors duration-[140ms]", page.active ? "text-ink" : "text-subtle group-hover:text-ink")} />
+											<Globe
+												{...uiIcon(14)}
+												className={cn(
+													"shrink-0 transition-colors duration-[140ms]",
+													page.active ? "text-ink" : "text-subtle group-hover:text-ink",
+												)}
+											/>
 											<span className="min-w-0 flex-1">
-												<span className={cn("block truncate text-ui", page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{hasTitle ? page.title : shortUrl}</span>
+												<span
+													className={cn(
+														"block truncate text-ui",
+														page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
+													)}
+												>
+													{hasTitle ? page.title : shortUrl}
+												</span>
 												{hasTitle && <span className="block truncate font-mono text-meta text-subtle">{shortUrl}</span>}
 											</span>
-										</button>
+										</Pressable>
 									</li>
 								);
 							})}
@@ -149,7 +168,9 @@ export function BrowserModeSidebar({
 
 				<ModeSidebarSectionCard title="Pinned elements" sectionAttr="data-browser-pins-section" count={pinnedElements.length}>
 					{pinnedElements.length === 0 ? (
-						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pins-empty="">No pinned elements yet. Use Pin Element to inspect the page.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pins-empty="">
+							No pinned elements yet. Use Pin Element to inspect the page.
+						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">
 							{pinnedElements.map((pin) => {
@@ -157,19 +178,24 @@ export function BrowserModeSidebar({
 								const excerpt = pin.text?.trim() ? sanitize(pin.text.trim()) : undefined;
 								return (
 									<li key={pin.id} className="group relative" data-browser-pin-item={pin.id}>
-										<button
+										<Pressable
 											type="button"
 											data-browser-pin-row={pin.id}
 											onClick={() => onSelectPin?.(pin)}
 											{...tip(excerpt ? `${selector} · ${excerpt}` : selector)}
-											className={cn("flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", excerpt ? "py-1.5" : "h-7", onRemovePin && "pr-7")}
+											className={cn(
+												"flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row",
+												excerpt ? "py-1.5" : "h-7",
+												onRemovePin && "pr-7",
+											)}
+											variant="row"
 										>
 											<Crosshair {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
 											<span className="min-w-0 flex-1">
 												<span className="block truncate font-mono text-meta text-ink">{selector}</span>
 												{excerpt && <span className="block truncate text-meta text-subtle">{excerpt}</span>}
 											</span>
-										</button>
+										</Pressable>
 										{onRemovePin && (
 											<SidebarRowRemoveButton
 												ariaLabel={`Remove pinned element ${selector}`}
@@ -193,22 +219,24 @@ export function BrowserModeSidebar({
 								const rowId = err.id ?? String(index);
 								const cleanMessage = sanitize(err.message.trim());
 								const cleanSource = err.source?.trim() ? sanitize(err.source.trim()) : undefined;
-								const sourceLabel = cleanSource && typeof err.line === "number" && Number.isFinite(err.line) ? `${cleanSource}:${err.line}` : cleanSource;
+								const sourceLabel =
+									cleanSource && typeof err.line === "number" && Number.isFinite(err.line) ? `${cleanSource}:${err.line}` : cleanSource;
 								return (
 									<li key={rowId}>
-										<button
+										<Pressable
 											type="button"
 											data-browser-console-row={rowId}
 											onClick={() => onAskError?.(err)}
 											{...tip(sourceLabel ? `Ask Agent about ${cleanMessage} (${sourceLabel})` : `Ask Agent about ${cleanMessage}`)}
 											className="group flex w-full items-start gap-2 rounded-xs px-2 py-1.5 text-left ws-nav-row"
+											variant="row"
 										>
 											<span className="mt-[6px] size-[6px] shrink-0 rounded-full bg-red-glyph" aria-hidden="true" />
 											<span className="min-w-0 flex-1">
 												<span className="block truncate text-meta text-ink">{cleanMessage}</span>
 												{sourceLabel && <span className="block truncate font-mono text-meta text-subtle">{sourceLabel}</span>}
 											</span>
-										</button>
+										</Pressable>
 									</li>
 								);
 							})}

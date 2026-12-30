@@ -18,18 +18,28 @@ function rule(selector: string): Record<string, string> {
 }
 const scale = (selector: string) => {
 	const set = rule(selector);
-	return [...[1, 2, 3].map((n) => [set[`--prose-h${n}`], set[`--prose-h${n}-line`], set[`--prose-h${n}-above`]].join(" ")), set["--prose-code"]];
+	return [
+		...[1, 2, 3].map((n) => [set[`--prose-h${n}`], set[`--prose-h${n}-line`], set[`--prose-h${n}-above`]].join(" ")),
+		set["--prose-code"],
+	];
 };
 
 describe("the two sizes of Markdown", () => {
 	it("sets the headings and the code of 15 px and of 13 px text on the closed scale", () => {
-		expect(scale(".text-read .prose-pika,\n\t.prose-pika.text-read")).toEqual(["24px 32px 28px", "18px 26px 24px", "15px 26px 16px", "13px"]);
+		expect(scale(".text-read .prose-pika,\n\t.prose-pika.text-read")).toEqual([
+			"24px 32px 28px",
+			"18px 26px 24px",
+			"15px 26px 16px",
+			"13px",
+		]);
 		expect(scale(".prose-pika")).toEqual(["18px 26px 24px", "15px 24px 20px", "13px 22px 12px", "12px"]);
 	});
 
 	it.each([true, false])("chooses 15 px in a conversation and 13 px in a docked one, streaming: %s", (streaming) => {
 		const sizeOf = (compact: boolean) => {
-			const { container, unmount } = render(<AssistantMessageSurface surfaceId="a" text={"# 结论\n\n正文"} streaming={streaming} connected compact={compact} />);
+			const { container, unmount } = render(
+				<AssistantMessageSurface surfaceId="a" text={"# 结论\n\n正文"} streaming={streaming} connected compact={compact} />,
+			);
 			const large = container.querySelector(".text-read .prose-pika > h1, .prose-pika.text-read > h1") !== null;
 			expect(container.querySelector(".prose-pika > h1")?.textContent).toBe("结论");
 			unmount();

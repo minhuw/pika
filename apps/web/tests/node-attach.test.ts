@@ -9,53 +9,89 @@ const writes = (ops: ReturnType<AttachStream["output"]>) => ops.map((op) => (op.
 
 describe("attach and output sequence", () => {
 	it.each<[string, (s: AttachStream) => void]>([
-		["buffers output until the snapshot, then plays it past outputSequence", (s) => {
-			expect([s.output(4, "d4"), s.output(5, "d5"), s.output(6, "d6")]).toEqual([[], [], []]);
-			expect([writes(s.snapshot(snap(4))), s.attaching, s.applied, writes(s.output(7, "d7"))]).toEqual([["reset", "SCREEN", "d5", "d6"], false, 6, ["d7"]]);
-		}],
-		["drops chunks at or below the applied sequence", (s) => {
-			s.snapshot(snap(10));
-			expect([s.output(9, "old"), s.output(10, "old"), writes(s.output(11, "new"))]).toEqual([[], [], ["new"]]);
-		}],
-		["re-attaches on a gap while live, and buffers until the new snapshot", (s) => {
-			s.snapshot(snap(3));
-			expect([writes(s.output(5, "d5")), s.attaching, s.output(6, "d6"), writes(s.snapshot(snap(5, "S2")))]).toEqual([["reattach"], true, [], ["reset", "S2", "d6"]]);
-		}],
-		["re-attaches when the buffer has a gap past the snapshot", (s) => {
-			s.output(8, "d8");
-			expect([writes(s.snapshot(snap(6))), s.attaching]).toEqual([["reset", "SCREEN", "reattach"], true]);
-		}],
-		["takes a term.snapshot resync while live", (s) => {
-			s.snapshot(snap(1));
-			s.output(2, "d2");
-			expect([writes(s.snapshot(snap(19, "RESYNC"))), writes(s.output(20, "d20"))]).toEqual([["reset", "RESYNC"], ["d20"]]);
-		}],
-		["resets at the snapshot's size", (s) => {
-			expect(s.snapshot({ data: "", cols: 132, rows: 50, outputSequence: 0 })[0]).toEqual({ op: "reset", cols: 132, rows: 50 });
-		}],
-		["begin() discards a stale buffer", (s) => {
-			s.output(2, "stale");
-			s.begin();
-			expect(writes(s.snapshot(snap(1)))).toEqual(["reset", "SCREEN"]);
-		}],
+		[
+			"buffers output until the snapshot, then plays it past outputSequence",
+			(s) => {
+				expect([s.output(4, "d4"), s.output(5, "d5"), s.output(6, "d6")]).toEqual([[], [], []]);
+				expect([writes(s.snapshot(snap(4))), s.attaching, s.applied, writes(s.output(7, "d7"))]).toEqual([
+					["reset", "SCREEN", "d5", "d6"],
+					false,
+					6,
+					["d7"],
+				]);
+			},
+		],
+		[
+			"drops chunks at or below the applied sequence",
+			(s) => {
+				s.snapshot(snap(10));
+				expect([s.output(9, "old"), s.output(10, "old"), writes(s.output(11, "new"))]).toEqual([[], [], ["new"]]);
+			},
+		],
+		[
+			"re-attaches on a gap while live, and buffers until the new snapshot",
+			(s) => {
+				s.snapshot(snap(3));
+				expect([writes(s.output(5, "d5")), s.attaching, s.output(6, "d6"), writes(s.snapshot(snap(5, "S2")))]).toEqual([
+					["reattach"],
+					true,
+					[],
+					["reset", "S2", "d6"],
+				]);
+			},
+		],
+		[
+			"re-attaches when the buffer has a gap past the snapshot",
+			(s) => {
+				s.output(8, "d8");
+				expect([writes(s.snapshot(snap(6))), s.attaching]).toEqual([["reset", "SCREEN", "reattach"], true]);
+			},
+		],
+		[
+			"takes a term.snapshot resync while live",
+			(s) => {
+				s.snapshot(snap(1));
+				s.output(2, "d2");
+				expect([writes(s.snapshot(snap(19, "RESYNC"))), writes(s.output(20, "d20"))]).toEqual([["reset", "RESYNC"], ["d20"]]);
+			},
+		],
+		[
+			"resets at the snapshot's size",
+			(s) => {
+				expect(s.snapshot({ data: "", cols: 132, rows: 50, outputSequence: 0 })[0]).toEqual({ op: "reset", cols: 132, rows: 50 });
+			},
+		],
+		[
+			"begin() discards a stale buffer",
+			(s) => {
+				s.output(2, "stale");
+				s.begin();
+				expect(writes(s.snapshot(snap(1)))).toEqual(["reset", "SCREEN"]);
+			},
+		],
 	])("%s", (_name, run) => run(new AttachStream()));
 });
 
 describe("input frames", () => {
 	it("splits input into frames within the byte limit, never inside a character", () => {
 		expect([splitInput(""), splitInput("ls\r")]).toEqual([[], ["ls\r"]]);
-		const paste = `${"a".repeat(5)}é${"😀".repeat(3)}`, chunks = splitInput(paste, 4);
+		const paste = `${"a".repeat(5)}é${"😀".repeat(3)}`,
+			chunks = splitInput(paste, 4);
 		expect(chunks.join("")).toBe(paste);
 		for (const chunk of chunks) expect(new TextEncoder().encode(chunk).length).toBeLessThanOrEqual(4);
 		expect(chunks).toContain("😀");
 	});
 	it("claims the size for typing and pasting, not for focus or mouse reports", () => {
-		for (const typed of ["a", "ls\r", "\x1b", "\x1b[A", "\x1bOA", "\x1b[200~paste\x1b[201~", "\x1b[I typed"]) expect(claimsSize(typed), JSON.stringify(typed)).toBe(true);
-		for (const report of ["", "\x1b[I", "\x1b[O", "\x1b[O\x1b[I", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"]) expect(claimsSize(report), JSON.stringify(report)).toBe(false);
+		for (const typed of ["a", "ls\r", "\x1b", "\x1b[A", "\x1bOA", "\x1b[200~paste\x1b[201~", "\x1b[I typed"])
+			expect(claimsSize(typed), JSON.stringify(typed)).toBe(true);
+		for (const report of ["", "\x1b[I", "\x1b[O", "\x1b[O\x1b[I", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"])
+			expect(claimsSize(report), JSON.stringify(report)).toBe(false);
 	});
 	it("matches the focus reports a real Ghostty terminal sends", async () => {
 		const ghostty = await ensureGhostty();
-		const host = document.createElement("div"), term = new Terminal({ ghostty, cols: 20, rows: 4, renderer: "canvas" }), sent: string[] = [];
+		const host = document.createElement("div"),
+			term = new Terminal({ ghostty, cols: 20, rows: 4, renderer: "canvas" }),
+			sent: string[] = [];
 		document.body.append(host);
 		term.open(host);
 		term.onData((data) => sent.push(data));

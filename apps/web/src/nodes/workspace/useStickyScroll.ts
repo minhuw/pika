@@ -1,9 +1,17 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export type StickyScrollMode = "pinned" | "detached";
-export interface StoredScrollPosition { readonly mode: StickyScrollMode; readonly scrollTop: number }
-export interface ScrollAnchor { readonly scrollHeight: number; readonly scrollTop: number }
-export interface ScrollToBottomOptions { instant?: boolean }
+export interface StoredScrollPosition {
+	readonly mode: StickyScrollMode;
+	readonly scrollTop: number;
+}
+export interface ScrollAnchor {
+	readonly scrollHeight: number;
+	readonly scrollTop: number;
+}
+export interface ScrollToBottomOptions {
+	instant?: boolean;
+}
 
 export interface UseStickyScrollOptions {
 	scrollRef: RefObject<HTMLElement | null>;
@@ -100,7 +108,14 @@ export function useLoadMoreScrollAnchor(
 			return;
 		}
 		const prev = prevRef.current;
-		if (prev && prev.threadKey === threadKey && leadingKey != null && prev.leadingKey != null && leadingKey !== prev.leadingKey && itemCount > prev.itemCount) {
+		if (
+			prev &&
+			prev.threadKey === threadKey &&
+			leadingKey != null &&
+			prev.leadingKey != null &&
+			leadingKey !== prev.leadingKey &&
+			itemCount > prev.itemCount
+		) {
 			preservePrependScrollAnchor(el, { scrollHeight: prev.scrollHeight, scrollTop: prev.scrollTop });
 		}
 		prevRef.current = { threadKey, leadingKey, itemCount, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
@@ -119,10 +134,19 @@ export function useLoadMoreScrollAnchor(
 	}, [scrollRef]);
 }
 
-interface ActiveGlide { readonly startTop: number; readonly startTime: number; readonly durationMs: number }
+interface ActiveGlide {
+	readonly startTop: number;
+	readonly startTime: number;
+	readonly durationMs: number;
+}
 
 /** Critically-damped rAF sticky-bottom scroll state machine with 32-thread LRU offset retention. */
-export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabled = true }: UseStickyScrollOptions): UseStickyScrollResult {
+export function useStickyScroll({
+	scrollRef,
+	contentRef,
+	threadKey = null,
+	enabled = true,
+}: UseStickyScrollOptions): UseStickyScrollResult {
 	const [isDetached, setIsDetached] = useState(false);
 	const [hasUnread, setHasUnread] = useState(false);
 
@@ -248,7 +272,12 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 			repinNow();
 			if (!el) return;
 			const target = maxScrollTop(el);
-			if (options?.instant || readReducedMotion() || typeof requestAnimationFrame !== "function" || Math.abs(target - el.scrollTop) < STICKY_SNAP_EPSILON_PX) {
+			if (
+				options?.instant ||
+				readReducedMotion() ||
+				typeof requestAnimationFrame !== "function" ||
+				Math.abs(target - el.scrollTop) < STICKY_SNAP_EPSILON_PX
+			) {
 				cancelAnimation();
 				setScrollTopProgrammatic(el, target);
 				return;
@@ -336,43 +365,88 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 			scrollbarDragRef.current = false;
 		};
 
-		listen(el, "wheel", ((e: WheelEvent) => { if (e.deltaY < 0) markUpwardIntent(); }) as EventListener, { passive: true });
-		listen(el, "touchstart", ((e: TouchEvent) => { touchStartYRef.current = e.touches[0]?.clientY ?? null; }) as EventListener, { passive: true });
-		listen(el, "touchmove", ((e: TouchEvent) => {
-			const y = e.touches[0]?.clientY;
-			if (y !== undefined && touchStartYRef.current !== null && y > touchStartYRef.current + 2) markUpwardIntent();
-		}) as EventListener, { passive: true });
-		listen(el, "touchend", () => { touchStartYRef.current = null; }, { passive: true });
-		listen(el, "pointerdown", ((e: PointerEvent) => {
-			const rect = el.getBoundingClientRect();
-			const gutter = el.offsetWidth > el.clientWidth ? Math.max(SCROLLBAR_GUTTER_PX, el.offsetWidth - el.clientWidth) : SCROLLBAR_GUTTER_PX;
-			if (rect.width > 0 && e.clientX >= rect.right - gutter && e.clientX <= rect.right) scrollbarDragRef.current = true;
-		}) as EventListener, { passive: true });
+		listen(
+			el,
+			"wheel",
+			((e: WheelEvent) => {
+				if (e.deltaY < 0) markUpwardIntent();
+			}) as EventListener,
+			{ passive: true },
+		);
+		listen(
+			el,
+			"touchstart",
+			((e: TouchEvent) => {
+				touchStartYRef.current = e.touches[0]?.clientY ?? null;
+			}) as EventListener,
+			{ passive: true },
+		);
+		listen(
+			el,
+			"touchmove",
+			((e: TouchEvent) => {
+				const y = e.touches[0]?.clientY;
+				if (y !== undefined && touchStartYRef.current !== null && y > touchStartYRef.current + 2) markUpwardIntent();
+			}) as EventListener,
+			{ passive: true },
+		);
+		listen(
+			el,
+			"touchend",
+			() => {
+				touchStartYRef.current = null;
+			},
+			{ passive: true },
+		);
+		listen(
+			el,
+			"pointerdown",
+			((e: PointerEvent) => {
+				const rect = el.getBoundingClientRect();
+				const gutter =
+					el.offsetWidth > el.clientWidth ? Math.max(SCROLLBAR_GUTTER_PX, el.offsetWidth - el.clientWidth) : SCROLLBAR_GUTTER_PX;
+				if (rect.width > 0 && e.clientX >= rect.right - gutter && e.clientX <= rect.right) scrollbarDragRef.current = true;
+			}) as EventListener,
+			{ passive: true },
+		);
 		listen(el, "keydown", ((e: KeyboardEvent) => {
 			const active = typeof document !== "undefined" ? document.activeElement : null;
 			if (active && active !== el && !el.contains(active) && active !== document.body) return;
 			if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") markUpwardIntent();
 			else if (e.key === "End") repinNow();
 		}) as EventListener);
-		listen(el, "scroll", () => {
-			if (isEffectivelyAtBottom(el)) {
-				if (modeRef.current === "detached") repinNow();
-				else persistOffset(el, "pinned");
-				return;
-			}
-			const now = nowMs();
-			if (!scrollbarDragRef.current && programmaticTopRef.current !== null && now <= programmaticUntilRef.current && Math.abs(el.scrollTop - programmaticTopRef.current) <= 2) {
-				return;
-			}
-			const dist = distanceFromBottom(el);
-			if (((scrollbarDragRef.current || now <= upwardIntentUntilRef.current) && dist > STICKY_REPIN_THRESHOLD_PX) || (modeRef.current === "pinned" && dist > STICKY_DETACH_THRESHOLD_PX)) {
-				detachNow();
-			} else if (modeRef.current === "detached" && dist <= STICKY_REPIN_THRESHOLD_PX) {
-				repinNow();
-			} else {
-				persistOffset(el, modeRef.current);
-			}
-		}, { passive: true });
+		listen(
+			el,
+			"scroll",
+			() => {
+				if (isEffectivelyAtBottom(el)) {
+					if (modeRef.current === "detached") repinNow();
+					else persistOffset(el, "pinned");
+					return;
+				}
+				const now = nowMs();
+				if (
+					!scrollbarDragRef.current &&
+					programmaticTopRef.current !== null &&
+					now <= programmaticUntilRef.current &&
+					Math.abs(el.scrollTop - programmaticTopRef.current) <= 2
+				) {
+					return;
+				}
+				const dist = distanceFromBottom(el);
+				if (
+					((scrollbarDragRef.current || now <= upwardIntentUntilRef.current) && dist > STICKY_REPIN_THRESHOLD_PX) ||
+					(modeRef.current === "pinned" && dist > STICKY_DETACH_THRESHOLD_PX)
+				) {
+					detachNow();
+				} else if (modeRef.current === "detached" && dist <= STICKY_REPIN_THRESHOLD_PX) {
+					repinNow();
+				} else {
+					persistOffset(el, modeRef.current);
+				}
+			},
+			{ passive: true },
+		);
 
 		if (typeof window !== "undefined") {
 			listen(window, "pointerup", clearDrag, { passive: true });

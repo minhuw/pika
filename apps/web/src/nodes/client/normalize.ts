@@ -666,11 +666,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		const s = optSanitized(v);
 		if (s !== undefined) optStrings[k] = s;
 	}
-	const cleanProjectId: string | null | undefined = isConv
-		? undefined
-		: projectId === null
-			? null
-			: optTrimmed(projectId);
+	const cleanProjectId: string | null | undefined = isConv ? undefined : projectId === null ? null : optTrimmed(projectId);
 	if (!isConv) {
 		for (const [k, v] of [
 			["workspaceId", workspaceId],
@@ -701,7 +697,12 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(isConv && isConversationTools(conversationTools) ? { conversationTools: { ...conversationTools } } : {}),
 		...(cleanActiveDescendants !== undefined ? { activeDescendants: Math.floor(cleanActiveDescendants) } : {}),
 		...(interruptedByRestart
-			? { interruptedByRestart: { ...interruptedByRestart, ...(interruptedByRestart.doing ? { doing: sanitize(interruptedByRestart.doing) } : {}) } }
+			? {
+					interruptedByRestart: {
+						...interruptedByRestart,
+						...(interruptedByRestart.doing ? { doing: sanitize(interruptedByRestart.doing) } : {}),
+					},
+				}
 			: {}),
 		pendingRequests: parsePendingRequests(info.pendingRequests),
 	};
@@ -732,7 +733,13 @@ export function normalizeAgentModelProviders(result: Results["agent.models"]): R
 							const rawLevels = Array.isArray(m.thinkingLevels)
 								? m.thinkingLevels.filter(
 										(lvl): lvl is "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" =>
-											lvl === "off" || lvl === "minimal" || lvl === "low" || lvl === "medium" || lvl === "high" || lvl === "xhigh" || lvl === "max",
+											lvl === "off" ||
+											lvl === "minimal" ||
+											lvl === "low" ||
+											lvl === "medium" ||
+											lvl === "high" ||
+											lvl === "xhigh" ||
+											lvl === "max",
 									)
 								: undefined;
 							const thinkingLevels = rawLevels && rawLevels.length > 0 ? rawLevels : undefined;

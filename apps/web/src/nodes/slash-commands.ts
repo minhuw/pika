@@ -1,4 +1,4 @@
-import { LIMITS, sanitize, type AgentKind, type AgentSlashCommand } from "./contract";
+import { type AgentKind, type AgentSlashCommand, LIMITS, sanitize } from "./contract";
 
 export const LEARNED_SLASH_COMMANDS_STORAGE_KEY = "pika.slashCommands.v1";
 
@@ -335,7 +335,10 @@ export class LearnedSlashCommandsStore {
 	readonly #storageKey: string;
 	#loaded = false;
 	#byNode = new Map<string, { agent?: readonly AgentSlashCommand[]; conversation?: readonly AgentSlashCommand[]; updatedAt: number }>();
-	#nodeSnapshots = new Map<string, { readonly agent?: readonly AgentSlashCommand[]; readonly conversation?: readonly AgentSlashCommand[] }>();
+	#nodeSnapshots = new Map<
+		string,
+		{ readonly agent?: readonly AgentSlashCommand[]; readonly conversation?: readonly AgentSlashCommand[] }
+	>();
 
 	constructor(options: { storage?: SlashStorageLike; storageKey?: string } = {}) {
 		this.#storage = options.storage ?? defaultStorage();

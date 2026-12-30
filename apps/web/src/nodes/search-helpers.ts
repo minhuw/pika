@@ -116,12 +116,7 @@ export function expandMatchReplacement(
 }
 
 /** Computes the live inline replacement preview string for a matched submatch. */
-export function previewMatchReplacement(
-	matchedText: string,
-	query: string,
-	replacement: string,
-	options: SearchMatchOptions,
-): string {
+export function previewMatchReplacement(matchedText: string, query: string, replacement: string, options: SearchMatchOptions): string {
 	if (!options.regex) {
 		return options.preserveCase ? applyPreserveCase(matchedText, replacement) : replacement;
 	}

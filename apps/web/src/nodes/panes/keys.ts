@@ -13,13 +13,58 @@ import type { ActionSpec } from "../keys";
 export type PaneActionId = "split.right" | "split.down" | "split.focusNext" | "split.focusPrevious" | "split.close";
 
 export interface PaneActionSpec extends Omit<ActionSpec, "id"> {
-    id: PaneActionId;
+	id: PaneActionId;
 }
 
 export const PANE_ACTIONS: readonly PaneActionSpec[] = [
-    { id: "split.right", label: "Split the terminal right", group: "Terminal", mac: ["Cmd+Alt+\\"], other: ["Ctrl+Shift+Alt+\\"], terminal: true, text: false, only: "terminal" },
-    { id: "split.down", label: "Split the terminal down", group: "Terminal", mac: ["Cmd+Alt+-"], other: ["Ctrl+Shift+Alt+-"], terminal: true, text: false, only: "terminal" },
-    { id: "split.focusNext", label: "Next terminal pane in the tab", group: "Terminal", mac: ["Cmd+Alt+]"], other: ["Ctrl+Shift+]"], terminal: true, text: false, only: "terminal" },
-    { id: "split.focusPrevious", label: "Previous terminal pane in the tab", group: "Terminal", mac: ["Cmd+Alt+["], other: ["Ctrl+Shift+["], terminal: true, text: false, only: "terminal" },
-    { id: "split.close", label: "Close the terminal pane", group: "Terminal", mac: ["Cmd+Alt+Backspace"], other: ["Ctrl+Shift+Backspace"], terminal: true, text: false, only: "terminal" },
+	{
+		id: "split.right",
+		label: "Split the terminal right",
+		group: "Terminal",
+		mac: ["Cmd+Alt+\\"],
+		other: ["Ctrl+Shift+Alt+\\"],
+		terminal: true,
+		text: false,
+		only: "terminal",
+	},
+	{
+		id: "split.down",
+		label: "Split the terminal down",
+		group: "Terminal",
+		mac: ["Cmd+Alt+-"],
+		other: ["Ctrl+Shift+Alt+-"],
+		terminal: true,
+		text: false,
+		only: "terminal",
+	},
+	{
+		id: "split.focusNext",
+		label: "Next terminal pane in the tab",
+		group: "Terminal",
+		mac: ["Cmd+Alt+]"],
+		other: ["Ctrl+Shift+]"],
+		terminal: true,
+		text: false,
+		only: "terminal",
+	},
+	{
+		id: "split.focusPrevious",
+		label: "Previous terminal pane in the tab",
+		group: "Terminal",
+		mac: ["Cmd+Alt+["],
+		other: ["Ctrl+Shift+["],
+		terminal: true,
+		text: false,
+		only: "terminal",
+	},
+	{
+		id: "split.close",
+		label: "Close the terminal pane",
+		group: "Terminal",
+		mac: ["Cmd+Alt+Backspace"],
+		other: ["Ctrl+Shift+Backspace"],
+		terminal: true,
+		text: false,
+		only: "terminal",
+	},
 ];

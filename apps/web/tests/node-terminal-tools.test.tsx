@@ -1,11 +1,19 @@
-import { Terminal, type SearchResults } from "@gkoreli/ghostty-vt-js";
-import { fireEvent, render, screen } from "@testing-library/react";
 import { createHash } from "node:crypto";
+import { type SearchResults, Terminal } from "@gkoreli/ghostty-vt-js";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { countedTitle, paneCounts, PaneAlerts, type PaneScreen } from "../src/nodes/alerts";
+import { countedTitle, PaneAlerts, type PaneScreen, paneCounts } from "../src/nodes/alerts";
 import { NodeChannel, NodeRequestError } from "../src/nodes/channel";
 import { paneCwd } from "../src/nodes/client";
-import { fromBase64Url, LIMITS, type AgentInfo, type DirEntry, type PendingAgentUIRequest, type Requests, type TerminalInfo } from "../src/nodes/contract";
+import {
+	type AgentInfo,
+	type DirEntry,
+	fromBase64Url,
+	LIMITS,
+	type PendingAgentUIRequest,
+	type Requests,
+	type TerminalInfo,
+} from "../src/nodes/contract";
 import { NodeFiles } from "../src/nodes/files";
 import { fuzzyScore, rankPaths } from "../src/nodes/fuzzy";
 import { ensureGhostty } from "../src/nodes/ghostty";
@@ -16,7 +24,7 @@ import { clipboardImage, pasteText, shellQuote } from "../src/nodes/paste";
 import { QuickOpen } from "../src/nodes/QuickOpen";
 import { Sha256 } from "../src/nodes/sha256";
 import { TERMINAL_OPTIONS } from "../src/nodes/TerminalView";
-import { UploadCancelled, uploadFiles, uploadName, type UploadRequest } from "../src/nodes/upload";
+import { UploadCancelled, type UploadRequest, uploadFiles, uploadName } from "../src/nodes/upload";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { DEFAULT_HOME, makeAgent, makeNodeView, makeTerminal } from "./support/workspace";
@@ -88,10 +96,18 @@ function fakeUploads() {
 			finished.set(path, entry.data);
 			return { path, stat: { size: entry.data.length, mtimeMs: 1, hash: params.hash as string } };
 		}
-		if (type === "fs.uploadCancel") return uploads.delete(id), {};
+		if (type === "fs.uploadCancel") return (uploads.delete(id), {});
 		throw new Error(`unexpected ${type}`);
 	}) as unknown as UploadRequest;
-	return { request, calls, uploads, finished, setOnChunk: (fn: (o: number) => void) => (onChunk = fn), types: () => calls.map((c) => c.type), offsets: () => calls.filter((c) => c.type === "fs.uploadChunk").map((c) => c.params.offset) };
+	return {
+		request,
+		calls,
+		uploads,
+		finished,
+		setOnChunk: (fn: (o: number) => void) => (onChunk = fn),
+		types: () => calls.map((c) => c.type),
+		offsets: () => calls.filter((c) => c.type === "fs.uploadChunk").map((c) => c.params.offset),
+	};
 }
 
 describe("uploadFiles", () => {
@@ -101,7 +117,10 @@ describe("uploadFiles", () => {
 		const fake = fakeUploads();
 		const [first, second] = [item(2_500, "a.bin", 3), item(10, "b.bin", 5)];
 		const progress: { index: number; sent: number }[] = [];
-		const done = await uploadFiles(fake.request, [first, second], { chunkBytes: 1_000, onProgress: ({ index, sent }) => progress.push({ index, sent }) });
+		const done = await uploadFiles(fake.request, [first, second], {
+			chunkBytes: 1_000,
+			onProgress: ({ index, sent }) => progress.push({ index, sent }),
+		});
 		expect(done.map((x) => x.path)).toEqual([`${UPLOAD_DIR}/a.bin`, `${UPLOAD_DIR}/b.bin`]);
 		expect([...fake.finished.values()]).toEqual([first.bytes, second.bytes]);
 		expect(fake.offsets()).toEqual([0, 1_000, 2_000, 0]);
@@ -127,8 +146,18 @@ describe("uploadFiles", () => {
 		const fake = fakeUploads();
 		const abort = new AbortController();
 		fake.setOnChunk((o) => void (o === 100 && abort.abort()));
-		await expect(uploadFiles(fake.request, [item(50, "first.bin"), item(500, "second.bin")], { chunkBytes: 100, signal: abort.signal })).rejects.toBeInstanceOf(UploadCancelled);
-		expect(fake.types()).toEqual(["fs.uploadStart", "fs.uploadChunk", "fs.uploadFinish", "fs.uploadStart", "fs.uploadChunk", "fs.uploadChunk", "fs.uploadCancel"]);
+		await expect(
+			uploadFiles(fake.request, [item(50, "first.bin"), item(500, "second.bin")], { chunkBytes: 100, signal: abort.signal }),
+		).rejects.toBeInstanceOf(UploadCancelled);
+		expect(fake.types()).toEqual([
+			"fs.uploadStart",
+			"fs.uploadChunk",
+			"fs.uploadFinish",
+			"fs.uploadStart",
+			"fs.uploadChunk",
+			"fs.uploadChunk",
+			"fs.uploadCancel",
+		]);
 		expect(fake.uploads.size).toBe(0);
 		expect([...fake.finished.keys()]).toEqual([`${UPLOAD_DIR}/first.bin`]);
 	});
@@ -145,12 +174,14 @@ describe("uploadFiles", () => {
 
 	it("leaves a refused hash to the node, and cancels after any other failure", async () => {
 		const fake = fakeUploads();
-		const wrong: UploadRequest = (t, p) => (t === "fs.uploadFinish" ? fake.request(t, { ...p, hash: "0".repeat(64) } as never) : fake.request(t, p)) as never;
+		const wrong: UploadRequest = (t, p) =>
+			(t === "fs.uploadFinish" ? fake.request(t, { ...p, hash: "0".repeat(64) } as never) : fake.request(t, p)) as never;
 		await expect(uploadFiles(wrong, [item(10)])).rejects.toMatchObject({ code: "conflict" });
 		expect(fake.types()).not.toContain("fs.uploadCancel");
 
 		const failing = fakeUploads();
-		const broken: UploadRequest = (t, p) => (t === "fs.uploadChunk" ? Promise.reject(new NodeRequestError({ code: "io", message: "ENOSPC" })) : failing.request(t, p)) as never;
+		const broken: UploadRequest = (t, p) =>
+			(t === "fs.uploadChunk" ? Promise.reject(new NodeRequestError({ code: "io", message: "ENOSPC" })) : failing.request(t, p)) as never;
 		await expect(uploadFiles(broken, [item(10)])).rejects.toMatchObject({ code: "io" });
 		expect(failing.types()).toEqual(["fs.uploadStart", "fs.uploadCancel"]);
 	});
@@ -158,7 +189,13 @@ describe("uploadFiles", () => {
 
 describe("uploadName", () => {
 	it("makes a base name the node accepts", () => {
-		for (const [raw, out] of [["report.pdf", "report.pdf"], ["a/b\x1b[31m.txt", "a_b_[31m.txt"], ["..", "upload"], ["  ", "upload"]] as const) expect(uploadName(raw)).toBe(out);
+		for (const [raw, out] of [
+			["report.pdf", "report.pdf"],
+			["a/b\x1b[31m.txt", "a_b_[31m.txt"],
+			["..", "upload"],
+			["  ", "upload"],
+		] as const)
+			expect(uploadName(raw)).toBe(out);
 		const long = uploadName(`${"x".repeat(300)}.tar.gz`);
 		expect(long).toHaveLength(255);
 		expect(long.endsWith(".gz")).toBe(true);
@@ -167,7 +204,12 @@ describe("uploadName", () => {
 
 describe("pasteText", () => {
 	it("quotes a path for a shell only when it must", () => {
-		for (const [raw, out] of [[`${DEFAULT_HOME}/a.png`, `${DEFAULT_HOME}/a.png`], [`${DEFAULT_HOME}/Screen Shot.png`, `'${DEFAULT_HOME}/Screen Shot.png'`], ["/tmp/it's $HOME", `'/tmp/it'\\''s $HOME'`]] as const) expect(shellQuote(raw)).toBe(out);
+		for (const [raw, out] of [
+			[`${DEFAULT_HOME}/a.png`, `${DEFAULT_HOME}/a.png`],
+			[`${DEFAULT_HOME}/Screen Shot.png`, `'${DEFAULT_HOME}/Screen Shot.png'`],
+			["/tmp/it's $HOME", `'/tmp/it'\\''s $HOME'`],
+		] as const)
+			expect(shellQuote(raw)).toBe(out);
 	});
 
 	it("frames the paste only when the pane turned bracketed paste on", () => {
@@ -177,7 +219,8 @@ describe("pasteText", () => {
 			[paths, { bracketed: false, pi: false }, "'/u/a b.png' /u/c.txt "],
 			[paths, { bracketed: true, pi: true }, "\x1b[200~/u/a b.png\n/u/c.txt \x1b[201~"],
 			[[], { bracketed: true, pi: true }, ""],
-		] as const) expect(pasteText([...list], opts)).toBe(out);
+		] as const)
+			expect(pasteText([...list], opts)).toBe(out);
 	});
 
 	it("refuses a path that could end the paste early", () => {
@@ -192,22 +235,33 @@ describe("clipboardImage", () => {
 	it("takes the first image pi's read tool reads, named by its type", () => {
 		const png = new File([new Uint8Array([0x89, 0x50])], "image.png", { type: "image/png" });
 		const when = new Date("2026-11-12T09:08:07.123Z");
-		expect(clipboardImage(transfer([{ kind: "string", type: "text/html" }, { kind: "file", type: "image/png", file: png }]), when)).toEqual({ blob: png, name: "pasted-2026-11-12-09-08-07.png" });
+		expect(
+			clipboardImage(
+				transfer([
+					{ kind: "string", type: "text/html" },
+					{ kind: "file", type: "image/png", file: png },
+				]),
+				when,
+			),
+		).toEqual({ blob: png, name: "pasted-2026-11-12-09-08-07.png" });
 		expect(clipboardImage(transfer([{ kind: "file", type: "image/jpeg", file: png }]), when)?.name).toMatch(/\.jpg$/);
-		for (const type of ["image/svg+xml", "application/pdf"]) expect(clipboardImage(transfer([{ kind: "file", type, file: png }]))).toBeUndefined();
+		for (const type of ["image/svg+xml", "application/pdf"])
+			expect(clipboardImage(transfer([{ kind: "file", type, file: png }]))).toBeUndefined();
 		expect(clipboardImage(null)).toBeUndefined();
 	});
 });
 
 describe("findPaths", () => {
-	const paths = (line: string) => findPaths(line).map(({ path, line: at, column }) => [path, at, column].filter((p) => p !== undefined).join(":"));
+	const paths = (line: string) =>
+		findPaths(line).map(({ path, line: at, column }) => [path, at, column].filter((p) => p !== undefined).join(":"));
 
 	it("finds paths with grep's and compilers' line and column", () => {
 		for (const [line, out] of [
 			["src/a.ts:12:const x = 1", ["src/a.ts:12", "x", "1"]],
 			[`error at ${DEFAULT_HOME}/b.rs:3:7: expected ;`, ["error", "at", `${DEFAULT_HOME}/b.rs:3:7`, "expected"]],
 			["see ~/notes.md, then ./run.sh.", ["see", "~/notes.md", "then", "./run.sh"]],
-		] as const) expect(paths(line)).toEqual(out);
+		] as const)
+			expect(paths(line)).toEqual(out);
 	});
 
 	it("reads ls output, skipping flags, URLs, and marks", () => {
@@ -216,7 +270,8 @@ describe("findPaths", () => {
 			["ls -la https://example.com/a.ts .. ~", ["ls", "~"]],
 			["(a.ts) 'b.ts' [c.ts]", ["a.ts", "b.ts", "c.ts"]],
 			["--- +++ :: ", []],
-		] as const) expect(paths(line)).toEqual(out);
+		] as const)
+			expect(paths(line)).toEqual(out);
 	});
 
 	it("gives each match's range in the line, the location included", () => {
@@ -237,9 +292,15 @@ describe("findPaths", () => {
 describe("resolvePath", () => {
 	it("resolves against the pane's cwd and the node's home", () => {
 		for (const [raw, cwd, out] of [
-			["src/a.ts", `${DEFAULT_HOME}/code`, `${DEFAULT_HOME}/code/src/a.ts`], ["../b/./c.ts", `${DEFAULT_HOME}/code`, `${DEFAULT_HOME}/b/c.ts`],
-			["~/x.md", "/tmp", `${DEFAULT_HOME}/x.md`], ["~", "/tmp", DEFAULT_HOME], ["/etc//hosts", "/tmp", "/etc/hosts"], ["../../..", "/a", "/"], ["~root/.profile", "/tmp", undefined],
-		] as const) expect(resolvePath(raw, cwd, DEFAULT_HOME)).toBe(out);
+			["src/a.ts", `${DEFAULT_HOME}/code`, `${DEFAULT_HOME}/code/src/a.ts`],
+			["../b/./c.ts", `${DEFAULT_HOME}/code`, `${DEFAULT_HOME}/b/c.ts`],
+			["~/x.md", "/tmp", `${DEFAULT_HOME}/x.md`],
+			["~", "/tmp", DEFAULT_HOME],
+			["/etc//hosts", "/tmp", "/etc/hosts"],
+			["../../..", "/a", "/"],
+			["~root/.profile", "/tmp", undefined],
+		] as const)
+			expect(resolvePath(raw, cwd, DEFAULT_HOME)).toBe(out);
 	});
 });
 
@@ -247,13 +308,25 @@ describe("PathChecker", () => {
 	it("lists each directory once per window, and answers what it holds", async () => {
 		let now = 0;
 		const listed: string[] = [];
-		const listing: Record<string, DirEntry[]> = { "/p": [{ name: "a.ts", kind: "file", size: 1, mtimeMs: 1 }, { name: "src", kind: "dir", size: 1, mtimeMs: 1 }] };
-		const checker = new PathChecker(async (dir) => {
-			listed.push(dir);
-			if (!listing[dir]) throw new NodeRequestError({ code: "not_found", message: dir });
-			return listing[dir]!;
-		}, { ttlMs: 1_000, now: () => now });
-		expect(await Promise.all([checker.kind("/p/a.ts"), checker.kind("/p/src"), checker.kind("/p/nope")])).toEqual(["file", "dir", undefined]);
+		const listing: Record<string, DirEntry[]> = {
+			"/p": [
+				{ name: "a.ts", kind: "file", size: 1, mtimeMs: 1 },
+				{ name: "src", kind: "dir", size: 1, mtimeMs: 1 },
+			],
+		};
+		const checker = new PathChecker(
+			async (dir) => {
+				listed.push(dir);
+				if (!listing[dir]) throw new NodeRequestError({ code: "not_found", message: dir });
+				return listing[dir]!;
+			},
+			{ ttlMs: 1_000, now: () => now },
+		);
+		expect(await Promise.all([checker.kind("/p/a.ts"), checker.kind("/p/src"), checker.kind("/p/nope")])).toEqual([
+			"file",
+			"dir",
+			undefined,
+		]);
 		expect(await checker.kind("/missing/x")).toBeUndefined();
 		expect(listed).toEqual(["/p", "/missing"]);
 		now = 2_000;
@@ -264,7 +337,15 @@ describe("PathChecker", () => {
 });
 
 describe("quick open ranking", () => {
-	const PATHS = ["docs/api/parser.md", "src/nodes/paste.ts", "src/pages/Nodes.tsx", "src/nodes/TerminalView.tsx", "tests/node-paste.test.ts", "src/parse/a/s/t/e.ts", "README.md"];
+	const PATHS = [
+		"docs/api/parser.md",
+		"src/nodes/paste.ts",
+		"src/pages/Nodes.tsx",
+		"src/nodes/TerminalView.tsx",
+		"tests/node-paste.test.ts",
+		"src/parse/a/s/t/e.ts",
+		"README.md",
+	];
 
 	it("needs the query's characters in order, ignoring case and spaces", () => {
 		expect(fuzzyScore("pst", "src/nodes/paste.ts")).toBeDefined();
@@ -274,8 +355,17 @@ describe("quick open ranking", () => {
 	});
 
 	it("ranks a base-name match first, then segment starts over scattered letters", () => {
-		expect(rankPaths("paste", PATHS).map((x) => x.path)).toEqual(["src/nodes/paste.ts", "tests/node-paste.test.ts", "src/parse/a/s/t/e.ts"]);
-		for (const [q, top] of [["tv", "src/nodes/TerminalView.tsx"], ["readme", "README.md"], ["nodes", "src/pages/Nodes.tsx"]] as const) expect(rankPaths(q, PATHS)[0]!.path).toBe(top);
+		expect(rankPaths("paste", PATHS).map((x) => x.path)).toEqual([
+			"src/nodes/paste.ts",
+			"tests/node-paste.test.ts",
+			"src/parse/a/s/t/e.ts",
+		]);
+		for (const [q, top] of [
+			["tv", "src/nodes/TerminalView.tsx"],
+			["readme", "README.md"],
+			["nodes", "src/pages/Nodes.tsx"],
+		] as const)
+			expect(rankPaths(q, PATHS)[0]!.path).toBe(top);
 	});
 
 	it("keeps the listing's order for an empty query, and cuts at the limit", () => {
@@ -285,12 +375,8 @@ describe("quick open ranking", () => {
 });
 
 describe("PaneAlerts", () => {
-	const feed = (
-		a: PaneAlerts,
-		agents: AgentInfo[],
-		ctx: PaneScreen,
-		list: TerminalInfo[] = [],
-	) => a.update([node("n1", list, agents)], ctx);
+	const feed = (a: PaneAlerts, agents: AgentInfo[], ctx: PaneScreen, list: TerminalInfo[] = []) =>
+		a.update([node("n1", list, agents)], ctx);
 	const on = (...ids: string[]): PaneScreen => ({ shown: new Set(ids.map((id) => `n1\nagent:${id}`)) });
 	const req = (title: string): PendingAgentUIRequest => ({ id: "req-1", method: "confirm", title, message: title, createdAt: 2 });
 
@@ -319,9 +405,7 @@ describe("PaneAlerts", () => {
 		feed(alerts, [running], on());
 		expect(feed(alerts, [done], on("a9", "a1"))).toEqual([]);
 		feed(alerts, [running], on());
-		expect(feed(alerts, [done], on())).toEqual([
-			{ node: "n1", agentId: "a1", kind: "done", title: "Worker 1", body: "Finished on n1" },
-		]);
+		expect(feed(alerts, [done], on())).toEqual([{ node: "n1", agentId: "a1", kind: "done", title: "Worker 1", body: "Finished on n1" }]);
 	});
 
 	it("counts a turn that ends on screen as told although it is unread, and asks the read position for the others", () => {
@@ -367,7 +451,13 @@ describe("PaneAlerts", () => {
 		beforeEach(() => localStorage.clear());
 		const cut = (at: number, id = "a1") =>
 			makeAgent(id, { name: "Worker 1", runState: "interrupted", interruptedByRestart: { at, doing: "Running bash" } });
-		const told = { node: "n1", agentId: "a1", kind: "interrupted", title: "Worker 1", body: "Interrupted by a restart on n1: Running bash" };
+		const told = {
+			node: "n1",
+			agentId: "a1",
+			kind: "interrupted",
+			title: "Worker 1",
+			body: "Interrupted by a restart on n1: Running bash",
+		};
 		const hidden = on();
 
 		it("comes once: for a page that saw it run, for one that opens later, and not after a reload or in a second window", () => {
@@ -403,15 +493,33 @@ describe("PaneAlerts", () => {
 		const agWait2 = makeAgent("a2", { runState: "waiting_approval", pendingRequests: [req("Confirm?")] });
 		const nodes = [node("n1", [term("t1")], [agWait]), node("n2", [term("t4")], [agWait2])];
 		expect(paneCounts(nodes)).toEqual({ waiting: 2 });
-		for (const [counts, working, title] of [[{ waiting: 2 }, 0, "(2 waiting) pika"], [{ waiting: 0 }, 3, "(3 working) pika"], [{ waiting: 0 }, 0, "pika"]] as const) expect(countedTitle("pika", counts, working)).toBe(title);
+		for (const [counts, working, title] of [
+			[{ waiting: 2 }, 0, "(2 waiting) pika"],
+			[{ waiting: 0 }, 3, "(3 working) pika"],
+			[{ waiting: 0 }, 0, "pika"],
+		] as const)
+			expect(countedTitle("pika", counts, working)).toBe(title);
 	});
 });
 
 describe("shortcuts", () => {
-	const key = (letter: string, mods: Partial<KeyboardEvent> = {}) => ({ key: letter, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods });
+	const key = (letter: string, mods: Partial<KeyboardEvent> = {}) => ({
+		key: letter,
+		metaKey: false,
+		ctrlKey: false,
+		shiftKey: false,
+		altKey: false,
+		...mods,
+	});
 
 	it("use Cmd on macOS and Ctrl+Shift elsewhere, leaving readline's Ctrl-F alone", () => {
-		for (const [k, mac, out] of [[key("f", { metaKey: true }), true, true], [key("f", { ctrlKey: true }), true, false], [key("F", { ctrlKey: true, shiftKey: true }), false, true], [key("f", { ctrlKey: true }), false, false]] as const) expect(isFindKey(k, mac)).toBe(out);
+		for (const [k, mac, out] of [
+			[key("f", { metaKey: true }), true, true],
+			[key("f", { ctrlKey: true }), true, false],
+			[key("F", { ctrlKey: true, shiftKey: true }), false, true],
+			[key("f", { ctrlKey: true }), false, false],
+		] as const)
+			expect(isFindKey(k, mac)).toBe(out);
 	});
 });
 
@@ -431,9 +539,23 @@ describe("QuickOpen", () => {
 
 	it("lists the worktree holding the pane with fs.list and opens the best match", async () => {
 		const { files, fs, node: fakeNode } = await connected();
-		for (const p of [`${DEFAULT_HOME}/pika/src/nodes/paste.ts`, `${DEFAULT_HOME}/pika/src/pages/Nodes.tsx`, `${DEFAULT_HOME}/other/paste.ts`]) fs.put(p, "x", { silent: true });
+		for (const p of [
+			`${DEFAULT_HOME}/pika/src/nodes/paste.ts`,
+			`${DEFAULT_HOME}/pika/src/pages/Nodes.tsx`,
+			`${DEFAULT_HOME}/other/paste.ts`,
+		])
+			fs.put(p, "x", { silent: true });
 		const onPick = vi.fn();
-		render(<QuickOpen files={files} terminal={term("t1", { cwd: `${DEFAULT_HOME}/pika/src` })} roots={[`${DEFAULT_HOME}/other`, `${DEFAULT_HOME}/pika`]} home={DEFAULT_HOME} onPick={onPick} onClose={() => {}} />);
+		render(
+			<QuickOpen
+				files={files}
+				terminal={term("t1", { cwd: `${DEFAULT_HOME}/pika/src` })}
+				roots={[`${DEFAULT_HOME}/other`, `${DEFAULT_HOME}/pika`]}
+				home={DEFAULT_HOME}
+				onPick={onPick}
+				onClose={() => {}}
+			/>,
+		);
 		await screen.findByText("Nodes.tsx");
 		expect(fakeNode.received.find((m) => m.type === "fs.list")).toMatchObject({ root: `${DEFAULT_HOME}/pika` });
 		const input = screen.getByRole("combobox");
@@ -459,9 +581,7 @@ describe("QuickOpen", () => {
 					{ key: "node-1\nagent:ag-1", id: "ag-1", label: "Refactor Kernel", subtitle: "main · pika", mark: "working" },
 					{ key: "node-1\nagent:ag-2", id: "ag-2", label: "Fix Dark Mode", subtitle: "main · pika", mark: "idle" },
 				]}
-				conversations={[
-					{ key: "node-1\nconv-1", id: "conv-1", label: "Kernel Architecture Notes", pinned: true },
-				]}
+				conversations={[{ key: "node-1\nconv-1", id: "conv-1", label: "Kernel Architecture Notes", pinned: true }]}
 				onPick={onPick}
 				onPickThread={onPickThread}
 				onPickConversation={onPickConversation}
@@ -528,11 +648,15 @@ describe("terminal search", () => {
 describe("paneCwd", () => {
 	it("asks the shell's directory unless exited or term.cwd fails", async () => {
 		const asked: string[] = [];
-		const request = (async (type: string, params: { terminalId: string }) => (asked.push(`${type} ${params.terminalId}`), { cwd: "/srv/after-cd" })) as never;
+		const request = (async (type: string, params: { terminalId: string }) => (
+			asked.push(`${type} ${params.terminalId}`), { cwd: "/srv/after-cd" }
+		)) as never;
 		expect(await paneCwd(request, term("t1"))).toBe("/srv/after-cd");
 		expect(await paneCwd(request, term("t3", { exited: { code: 0, signal: null } }))).toBe(DEFAULT_HOME);
 		expect(asked).toEqual(["term.cwd t1"]);
-		const old = (async () => { throw new NodeRequestError({ code: "unsupported", message: "unknown request term.cwd" }); }) as never;
+		const old = (async () => {
+			throw new NodeRequestError({ code: "unsupported", message: "unknown request term.cwd" });
+		}) as never;
 		expect(await paneCwd(old, term("t4"))).toBe(DEFAULT_HOME);
 	});
 });

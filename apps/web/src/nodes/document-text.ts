@@ -72,7 +72,11 @@ let made = 0;
 const newMarkId = (): string => `mark-${++made}`;
 
 /** The text as it was before the marked changes. */
-export const withoutMarks = (text: string, marks: readonly Mark[]): string => applyChanges(text, marks.map(({ from, to, old }) => ({ from, to, insert: old })));
+export const withoutMarks = (text: string, marks: readonly Mark[]): string =>
+	applyChanges(
+		text,
+		marks.map(({ from, to, old }) => ({ from, to, insert: old })),
+	);
 
 /** Moves the marks along with an edit of the owner (`letterHunks`). What the owner wrote inside a mark splits it, and is not marked. */
 export function afterOwnEdit(marks: readonly Mark[], changes: readonly TextChange[]): readonly Mark[] {
@@ -105,7 +109,12 @@ export function afterOtherEdit(text: string, marks: readonly Mark[], changes: re
 		const from = Math.min(change.from, ...touched.map((mark) => mark.from));
 		const to = Math.max(change.to, ...touched.map((mark) => mark.to));
 		const shift = change.insert.length - (change.to - change.from);
-		const old = applyChanges(current, touched.map((mark) => ({ from: mark.from, to: mark.to, insert: mark.old })), from, to);
+		const old = applyChanges(
+			current,
+			touched.map((mark) => ({ from: mark.from, to: mark.to, insert: mark.old })),
+			from,
+			to,
+		);
 		const after = current.slice(from, change.from) + change.insert + current.slice(change.to, to);
 		let grown = 0;
 		const fresh = hunks(old, after).map((piece): Mark => {

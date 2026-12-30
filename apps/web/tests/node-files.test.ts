@@ -9,21 +9,45 @@ import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { pinFakeNode } from "./support/workspace";
 
-const A = "/repo/a.ts", KA = `file:${A}`;
+const A = "/repo/a.ts",
+	KA = `file:${A}`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const disposers: (() => void)[] = [];
 let node: FakeNode, fs: FakeFs, files: NodeFiles;
 
 const track = <T extends { dispose(): void }>(x: T): T => (disposers.push(() => x.dispose()), x);
-const step = async (fn: () => unknown) => { await fn(); await settle(); };
+const step = async (fn: () => unknown) => {
+	await fn();
+	await settle();
+};
 const makeTree = (root: string) => track(new FileTree(files, root));
-const settledTree = async (root: string) => { const t = makeTree(root); await settle(); return t; };
-const makeStore = (opts?: { echoWindowMs?: number }) => { const s = track(new EditorStore(opts)); s.setFiles(files); return s; };
-const fileTab = (store: EditorStore, path = A): FileTab => { const t = store.tab(`file:${path}`); if (t?.kind !== "file") throw new Error(`no file tab for ${path}`); return t; };
+const settledTree = async (root: string) => {
+	const t = makeTree(root);
+	await settle();
+	return t;
+};
+const makeStore = (opts?: { echoWindowMs?: number }) => {
+	const s = track(new EditorStore(opts));
+	s.setFiles(files);
+	return s;
+};
+const fileTab = (store: EditorStore, path = A): FileTab => {
+	const t = store.tab(`file:${path}`);
+	if (t?.kind !== "file") throw new Error(`no file tab for ${path}`);
+	return t;
+};
 const dirOf = (tree: FileTree, path: string) => tree.getSnapshot().dirs.get(path)!;
 const dirNames = (tree: FileTree, path: string) => dirOf(tree, path).entries.map((e) => e.name);
-const editSave = (store: EditorStore, text: string) => { store.edit(KA, text); return store.save(KA); };
-const openA = async (content: string, opts?: { echoWindowMs?: number }) => { fs.put(A, content); const s = makeStore(opts); await step(() => s.open(A)); return s; };
+const editSave = (store: EditorStore, text: string) => {
+	store.edit(KA, text);
+	return store.save(KA);
+};
+const openA = async (content: string, opts?: { echoWindowMs?: number }) => {
+	fs.put(A, content);
+	const s = makeStore(opts);
+	await step(() => s.open(A));
+	return s;
+};
 async function connect(): Promise<NodeFiles> {
 	const { identity } = await pinFakeNode(node);
 	const channel = new NodeChannel(node.route(), { identity, pinned: node.identity.fingerprint });
@@ -32,21 +56,38 @@ async function connect(): Promise<NodeFiles> {
 	return track(new NodeFiles(channel));
 }
 async function until(check: () => boolean, what: string): Promise<void> {
-	for (let i = 0; i < 2_000; i++) { if (check()) return; await settle(1); }
+	for (let i = 0; i < 2_000; i++) {
+		if (check()) return;
+		await settle(1);
+	}
 	throw new Error(`timed out waiting for ${what}`);
 }
 
 beforeAll(() => vi.stubGlobal("crypto", nodeCrypto));
-beforeEach(async () => { node = await FakeNode.create("node-1"); fs = new FakeFs(node); files = await connect(); });
-afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
+beforeEach(async () => {
+	node = await FakeNode.create("node-1");
+	fs = new FakeFs(node);
+	files = await connect();
+});
+afterEach(() => {
+	for (const dispose of disposers.splice(0)) dispose();
+});
 
 describe("the file tree", () => {
 	it("lists the root, loads directories when expanded, and refreshes on fs.changed", async () => {
-		for (const [p, d] of [["/repo/README.md", "# hi"], ["/repo/src/a.ts", "a"], ["/repo/.env", "SECRET=1"]] as const) fs.put(p, d);
+		for (const [p, d] of [
+			["/repo/README.md", "# hi"],
+			["/repo/src/a.ts", "a"],
+			["/repo/.env", "SECRET=1"],
+		] as const)
+			fs.put(p, d);
 		const tree = await settledTree("/repo");
 		const root = dirOf(tree, "/repo");
 		expect(root).toMatchObject({ status: "ready", watched: true });
-		expect([visibleEntries(root.entries, false).map((e) => e.name), visibleEntries(root.entries, true).map((e) => e.name)]).toEqual([["src", "README.md"], ["src", ".env", "README.md"]]);
+		expect([visibleEntries(root.entries, false).map((e) => e.name), visibleEntries(root.entries, true).map((e) => e.name)]).toEqual([
+			["src", "README.md"],
+			["src", ".env", "README.md"],
+		]);
 		expect(node.received.filter((m) => m.type === "fs.readDir").map((m) => "path" in m && m.path)).toEqual(["/repo"]);
 
 		await step(() => tree.expand("/repo/src"));
@@ -66,7 +107,11 @@ describe("the file tree", () => {
 
 	it("reports a directory it cannot list, and keeps its watches within budget", async () => {
 		fs.put("/repo/file.txt", "x");
-		expect(dirOf(await settledTree("/repo/missing"), "/repo/missing")).toMatchObject({ status: "failed", error: expect.stringMatching(/^not_found/), watched: false });
+		expect(dirOf(await settledTree("/repo/missing"), "/repo/missing")).toMatchObject({
+			status: "failed",
+			error: expect.stringMatching(/^not_found/),
+			watched: false,
+		});
 
 		const names = Array.from({ length: TREE_WATCH_BUDGET + 5 }, (_, i) => `/many/d${String(i).padStart(2, "0")}`);
 		for (const dir of names) fs.put(`${dir}/f`, "x");
@@ -87,7 +132,10 @@ describe("editor tabs", () => {
 		const paths = [A, "/repo/logo.png", "/repo/big.log", "/repo/gone.txt"];
 		for (const p of paths) await store.open(p);
 		expect(store.getSnapshot().tabs.map((t) => [t.key, t.kind === "file" ? t.body.kind : t.kind])).toEqual([
-			[KA, "text"], ["file:/repo/logo.png", "binary"], ["file:/repo/big.log", "too_large"], ["file:/repo/gone.txt", "missing"],
+			[KA, "text"],
+			["file:/repo/logo.png", "binary"],
+			["file:/repo/big.log", "too_large"],
+			["file:/repo/gone.txt", "missing"],
 		]);
 		await settle();
 		expect(fileTab(store).watched).toBe(true);
@@ -101,7 +149,10 @@ describe("editor tabs", () => {
 		store.edit(KA, "two");
 		expect(isDirty(fileTab(store))).toBe(true);
 		expect([await store.save(KA), fs.writes, fs.files.get(A)!.data, isDirty(fileTab(store))]).toEqual([
-			"saved", [{ path: A, expected: { mtimeMs: before.mtimeMs, size: before.size } }], "two", false,
+			"saved",
+			[{ path: A, expected: { mtimeMs: before.mtimeMs, size: before.size } }],
+			"two",
+			false,
 		]);
 		await settle();
 		const reads = () => node.received.filter((m) => m.type === "fs.read").length;
@@ -149,7 +200,12 @@ describe("editor tabs", () => {
 		await store.compare(KA, true);
 		expect(fileTab(store)).toMatchObject({ compare: true, disk: { kind: "conflict", text: "theirs!" } });
 
-		expect([await store.overwrite(KA), fs.files.get(A)!.data, fileTab(store).disk, fileTab(store).compare]).toEqual(["saved", "mine", undefined, false]);
+		expect([await store.overwrite(KA), fs.files.get(A)!.data, fileTab(store).disk, fileTab(store).compare]).toEqual([
+			"saved",
+			"mine",
+			undefined,
+			false,
+		]);
 		expect(fs.writes.at(-1)!.expected).toMatchObject({ size: 7 });
 
 		fs.put(A, "again", { silent: true });
@@ -184,7 +240,12 @@ describe("editor tabs", () => {
 		fs.head.set(A, "committed");
 		fs.put("/repo/new.ts", "brand new");
 		const store = makeStore();
-		for (const [p, kind] of [[A, "worktree"], [A, "staged"], ["/repo/new.ts", "worktree"]] as const) await store.openDiff(p, kind);
+		for (const [p, kind] of [
+			[A, "worktree"],
+			[A, "staged"],
+			["/repo/new.ts", "worktree"],
+		] as const)
+			await store.openDiff(p, kind);
 		expect(store.getSnapshot().tabs.map((t) => t.kind === "diff" && [t.key, t.labels.join(" → "), t.original, t.modified])).toEqual([
 			["diff:worktree:/repo/a.ts", "Index → Working tree", "staged", "working"],
 			["diff:staged:/repo/a.ts", "HEAD → Index", "committed", "staged"],
@@ -208,23 +269,34 @@ describe("the tree's root", () => {
 	const projects = [{ path: "/home/me/code" }, { path: "/home/me/code/pika" }, { path: "/srv/site" }];
 	it("is the innermost project holding the pane's cwd, else the cwd, else the first project or home", () => {
 		for (const [list, cwd, want] of [
-			[projects, "/home/me/code/pika/web/src", "/home/me/code/pika"], [projects, "/home/me/code/other", "/home/me/code"],
-			[projects, "/home/me/code/pikachu", "/home/me/code"], [projects, "/tmp/scratch", "/tmp/scratch"],
-			[projects, undefined, "/home/me/code"], [[], undefined, "/home/me"],
-		] as const) expect(rootFor(list, cwd, "/home/me")).toBe(want);
+			[projects, "/home/me/code/pika/web/src", "/home/me/code/pika"],
+			[projects, "/home/me/code/other", "/home/me/code"],
+			[projects, "/home/me/code/pikachu", "/home/me/code"],
+			[projects, "/tmp/scratch", "/tmp/scratch"],
+			[projects, undefined, "/home/me/code"],
+			[[], undefined, "/home/me"],
+		] as const)
+			expect(rootFor(list, cwd, "/home/me")).toBe(want);
 	});
 });
 
 describe("languageFor", () => {
 	const languages = [
-		{ id: "typescript", extensions: [".ts", ".tsx"] }, { id: "dockerfile", extensions: [".dockerfile"], filenames: ["Dockerfile"] },
-		{ id: "markdown", extensions: [".md"] }, { id: "declarations", extensions: [".d.ts"] },
+		{ id: "typescript", extensions: [".ts", ".tsx"] },
+		{ id: "dockerfile", extensions: [".dockerfile"], filenames: ["Dockerfile"] },
+		{ id: "markdown", extensions: [".md"] },
+		{ id: "declarations", extensions: [".d.ts"] },
 	];
 	it("matches file names, then the longest extension, case-insensitively", () => {
 		for (const [path, want] of [
-			["/r/src/App.TSX", "typescript"], ["/r/Dockerfile", "dockerfile"], ["/r/types.d.ts", "declarations"],
-			["/r/README.md", "markdown"], ["/r/.md", "plaintext"], ["/r/Makefile", "plaintext"],
-		] as const) expect(languageFor(path, languages)).toBe(want);
+			["/r/src/App.TSX", "typescript"],
+			["/r/Dockerfile", "dockerfile"],
+			["/r/types.d.ts", "declarations"],
+			["/r/README.md", "markdown"],
+			["/r/.md", "plaintext"],
+			["/r/Makefile", "plaintext"],
+		] as const)
+			expect(languageFor(path, languages)).toBe(want);
 	});
 });
 

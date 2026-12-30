@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
@@ -106,7 +106,13 @@ function WorkspaceDialogShell(props: {
 	);
 }
 
-export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input: { name: string; slug?: string }) => Promise<void>; onCancel: () => void }) {
+export function CreateWorkspaceDialog({
+	onCreate,
+	onCancel,
+}: {
+	onCreate: (input: { name: string; slug?: string }) => Promise<void>;
+	onCancel: () => void;
+}) {
 	const [name, setName] = useState("");
 	const [slug, setSlug] = useState("");
 	const { busy, error, setError, run } = useDialogSubmit();
@@ -177,7 +183,15 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 	);
 }
 
-export function RenameWorkspaceDialog({ workspace, onRename, onCancel }: { workspace: WorkspaceSummary; onRename: (id: string, name: string) => Promise<void>; onCancel: () => void }) {
+export function RenameWorkspaceDialog({
+	workspace,
+	onRename,
+	onCancel,
+}: {
+	workspace: WorkspaceSummary;
+	onRename: (id: string, name: string) => Promise<void>;
+	onCancel: () => void;
+}) {
 	const [name, setName] = useState(workspace.name);
 	const { busy, error, setError, run } = useDialogSubmit();
 	const nameId = useId();
@@ -189,7 +203,8 @@ export function RenameWorkspaceDialog({ workspace, onRename, onCancel }: { works
 			title="Rename Workspace"
 			description={
 				<>
-					Renaming updates the display label. Its managed Chatroom <code className="code-chip">{displayRoomName(workspace.roomName)}</code> stays unchanged.
+					Renaming updates the display label. Its managed Chatroom <code className="code-chip">{displayRoomName(workspace.roomName)}</code>{" "}
+					stays unchanged.
 				</>
 			}
 			busy={busy}
@@ -226,7 +241,15 @@ export function RenameWorkspaceDialog({ workspace, onRename, onCancel }: { works
 	);
 }
 
-export function DeleteWorkspaceDialog({ workspace, onDelete, onCancel }: { workspace: WorkspaceSummary; onDelete: (id: string) => Promise<void>; onCancel: () => void }) {
+export function DeleteWorkspaceDialog({
+	workspace,
+	onDelete,
+	onCancel,
+}: {
+	workspace: WorkspaceSummary;
+	onDelete: (id: string) => Promise<void>;
+	onCancel: () => void;
+}) {
 	const { busy, error, run } = useDialogSubmit();
 
 	return (
@@ -235,7 +258,8 @@ export function DeleteWorkspaceDialog({ workspace, onDelete, onCancel }: { works
 			title={`Delete ${workspace.name}?`}
 			description={
 				<>
-					This deletes the Workspace and its managed Chatroom <code className="code-chip">{displayRoomName(workspace.roomName)}</code>. Coding Agents inside it remain running and become ungrouped.
+					This deletes the Workspace and its managed Chatroom <code className="code-chip">{displayRoomName(workspace.roomName)}</code>.
+					Coding Agents inside it remain running and become ungrouped.
 				</>
 			}
 			busy={busy}

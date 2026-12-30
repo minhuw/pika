@@ -1,11 +1,10 @@
 import {
+	type AgentAttachEntry,
 	isOrchestrationStateSnapshot,
 	ORCHESTRATION_CARD_STATUSES,
 	ORCHESTRATION_WORKER_KINDS,
 	ORCHESTRATION_WORKER_STATUSES,
 	ORCHESTRATION_WORKTREE_STATUSES,
-	sanitize,
-	type AgentAttachEntry,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -17,13 +16,9 @@ import {
 	type OrchestrationWorkerStatus,
 	type OrchestrationWorkerWorktree,
 	type OrchestrationWorktreeStatus,
+	sanitize,
 } from "../contract";
-import {
-	latestSwarmBoardFromEntries,
-	parseSwarmBoard,
-	persistedSwarmActiveFromEntries,
-	type WorkspaceSwarmCard,
-} from "./swarm-board";
+import { latestSwarmBoardFromEntries, parseSwarmBoard, persistedSwarmActiveFromEntries, type WorkspaceSwarmCard } from "./swarm-board";
 
 const RUNNING_STATUSES: ReadonlySet<string> = new Set([
 	"running",
@@ -445,7 +440,7 @@ export function hydrateOrchestrationFromEntries(
 ): OrchestrationStateSnapshot | undefined {
 	const persistedActive = persistedSwarmActiveFromEntries(entries);
 	const persistedBoardRaw = latestSwarmBoardFromEntries(entries);
-	const effectiveActive = persistedActive ?? (fallbackSwarmActive === true);
+	const effectiveActive = persistedActive ?? fallbackSwarmActive === true;
 	if (!persistedBoardRaw && persistedActive === undefined && !effectiveActive) return undefined;
 	const board = normalizeBoard(persistedBoardRaw ?? { version: 1, cards: [] }, sessionId);
 	const cleanSession = cleanStr(board.sessionId) ?? cleanStr(sessionId) ?? "session";
@@ -559,9 +554,7 @@ export function parseOrchestrationView(
 	// 1. Swarm Cards linked to their live OrchestrationWorker
 	const parsedBoard = parseSwarmBoard(normalizedSnap?.board);
 	const cards: UnifiedSwarmCard[] = parsedBoard.cards.map((card) => {
-		const linkedWorker =
-			(card.workerId ? workersById.get(card.workerId) : undefined) ??
-			workersByCardId.get(card.id);
+		const linkedWorker = (card.workerId ? workersById.get(card.workerId) : undefined) ?? workersByCardId.get(card.id);
 		if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
 		return {
 			...card,
@@ -573,8 +566,7 @@ export function parseOrchestrationView(
 	const herderRuns: UnifiedHerderRun[] = (normalizedSnap?.herderRuns ?? []).map((run) => {
 		const steps: UnifiedHerderStep[] = run.steps.map((step) => {
 			const linkedWorker =
-				(step.workerId ? workersById.get(step.workerId) : undefined) ??
-				workersByRunStep.get(`${run.runId}\0${step.stepId}`);
+				(step.workerId ? workersById.get(step.workerId) : undefined) ?? workersByRunStep.get(`${run.runId}\0${step.stepId}`);
 			if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
 			const worktreeBranch = step.worktreeBranch ?? linkedWorker?.worktree?.branch;
 			return {
@@ -585,9 +577,9 @@ export function parseOrchestrationView(
 				running: step.running,
 				...(step.role ? { role: step.role } : {}),
 				...(step.attempt !== undefined ? { attempt: step.attempt } : {}),
-				...(step.workerId ?? linkedWorker?.id ? { workerId: step.workerId ?? linkedWorker?.id } : {}),
-				...(step.sessionId ?? linkedWorker?.sessionId ? { sessionId: step.sessionId ?? linkedWorker?.sessionId } : {}),
-				...(step.summary ?? linkedWorker?.output ? { summary: step.summary ?? linkedWorker?.output } : {}),
+				...((step.workerId ?? linkedWorker?.id) ? { workerId: step.workerId ?? linkedWorker?.id } : {}),
+				...((step.sessionId ?? linkedWorker?.sessionId) ? { sessionId: step.sessionId ?? linkedWorker?.sessionId } : {}),
+				...((step.summary ?? linkedWorker?.output) ? { summary: step.summary ?? linkedWorker?.output } : {}),
 				...(worktreeBranch ? { worktreeBranch } : {}),
 				...(linkedWorker ? { worker: linkedWorker } : {}),
 			};
@@ -618,10 +610,10 @@ export function parseOrchestrationView(
 				status: advisor.status,
 				running: advisor.running,
 				...(advisor.role ? { role: advisor.role } : {}),
-				...(advisor.model ?? linkedWorker?.model ? { model: advisor.model ?? linkedWorker?.model } : {}),
-				...(advisor.workerId ?? linkedWorker?.id ? { workerId: advisor.workerId ?? linkedWorker?.id } : {}),
-				...(advisor.sessionId ?? linkedWorker?.sessionId ? { sessionId: advisor.sessionId ?? linkedWorker?.sessionId } : {}),
-				...(advisor.summary ?? linkedWorker?.output ? { summary: advisor.summary ?? linkedWorker?.output } : {}),
+				...((advisor.model ?? linkedWorker?.model) ? { model: advisor.model ?? linkedWorker?.model } : {}),
+				...((advisor.workerId ?? linkedWorker?.id) ? { workerId: advisor.workerId ?? linkedWorker?.id } : {}),
+				...((advisor.sessionId ?? linkedWorker?.sessionId) ? { sessionId: advisor.sessionId ?? linkedWorker?.sessionId } : {}),
+				...((advisor.summary ?? linkedWorker?.output) ? { summary: advisor.summary ?? linkedWorker?.output } : {}),
 				...(linkedWorker ? { worker: linkedWorker } : {}),
 			};
 		});

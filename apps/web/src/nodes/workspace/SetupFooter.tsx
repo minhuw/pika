@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import type { TerminalInfo } from "../contract";
-import { StatusGlyph, type PaneMark } from "./status";
+import { type PaneMark, StatusGlyph } from "./status";
 
 export type SetupAction = "rerun" | "shell" | "close";
 
@@ -18,7 +18,13 @@ export function setupOutcome(exited: NonNullable<TerminalInfo["exited"]>): { mar
 
 const TONE: Partial<Record<PaneMark, string>> = { error: "text-red", done: "text-green" };
 
-export function SetupFooter({ exited, onAction }: { exited: NonNullable<TerminalInfo["exited"]>; onAction: (action: SetupAction) => Promise<void> }) {
+export function SetupFooter({
+	exited,
+	onAction,
+}: {
+	exited: NonNullable<TerminalInfo["exited"]>;
+	onAction: (action: SetupAction) => Promise<void>;
+}) {
 	const [pending, setPending] = useState<SetupAction>();
 	const { mark, text } = setupOutcome(exited);
 	const act = (action: SetupAction) => {

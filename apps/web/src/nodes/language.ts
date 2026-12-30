@@ -18,7 +18,8 @@ export function languageFor(path: string, languages: readonly LanguageInfo[]): s
 	for (const language of languages) {
 		for (const extension of language.extensions ?? []) {
 			const lower = extension.toLowerCase();
-			if (name.endsWith(lower) && name.length > lower.length && (!best || lower.length > best.length)) best = { length: lower.length, id: language.id };
+			if (name.endsWith(lower) && name.length > lower.length && (!best || lower.length > best.length))
+				best = { length: lower.length, id: language.id };
 		}
 	}
 	return best?.id ?? "plaintext";
@@ -37,7 +38,12 @@ export function resolveLspLanguageId(filePath: string, monacoLanguageId?: string
 	if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
 	if (lower.endsWith(".py") || lower.endsWith(".pyi")) return "python";
 	if (lower.endsWith(".rs")) return "rust";
-	if (monacoLanguageId === "typescript" || monacoLanguageId === "javascript" || monacoLanguageId === "python" || monacoLanguageId === "rust") {
+	if (
+		monacoLanguageId === "typescript" ||
+		monacoLanguageId === "javascript" ||
+		monacoLanguageId === "python" ||
+		monacoLanguageId === "rust"
+	) {
 		return monacoLanguageId;
 	}
 	return undefined;

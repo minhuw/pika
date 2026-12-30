@@ -1,10 +1,4 @@
-import {
-	type MagpieQuotaCard,
-	type MagpieQuotaGroup,
-	type MagpieQuotaReport,
-	type MagpieQuotaWindow,
-	sanitize,
-} from "../contract";
+import { type MagpieQuotaCard, type MagpieQuotaGroup, type MagpieQuotaReport, type MagpieQuotaWindow, sanitize } from "../contract";
 
 export type QuotaTone = "red" | "yellow" | "green" | "neutral";
 
@@ -33,7 +27,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typ
 
 function cleanText(value: unknown, maxLen: number): string | undefined {
 	if (typeof value !== "string") return undefined;
-	const cleaned = sanitize(value).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLen);
+	const cleaned = sanitize(value)
+		.replace(/[\r\n\t]+/g, " ")
+		.trim()
+		.slice(0, maxLen);
 	return cleaned.length > 0 ? cleaned : undefined;
 }
 
@@ -104,11 +101,15 @@ export function normalizeMagpieQuotaReport(raw: unknown): MagpieQuotaReport | un
 			}
 		}
 
-		const note = typeof rawGroup.note === "string" ? sanitize(rawGroup.note).replace(/[\r\n\t]+/g, " ").trim().slice(0, 512) : undefined;
+		const note =
+			typeof rawGroup.note === "string"
+				? sanitize(rawGroup.note)
+						.replace(/[\r\n\t]+/g, " ")
+						.trim()
+						.slice(0, 512)
+				: undefined;
 		const shared = rawGroup.shared === true || Boolean(note && /shared across models/i.test(note));
-		const hasReadableWindow = cards.some((card) =>
-			card.windows.some((w) => w.remaining !== undefined || w.unlimited === true),
-		);
+		const hasReadableWindow = cards.some((card) => card.windows.some((w) => w.remaining !== undefined || w.unlimited === true));
 		const uncertain =
 			rawGroup.uncertain === true ||
 			!hasReadableWindow ||
@@ -197,9 +198,7 @@ function bindingReadingForCard(card: MagpieQuotaCard): CardBindingReading | unde
 		if (
 			minRemaining === undefined ||
 			win.remaining < minRemaining ||
-			(win.remaining === minRemaining &&
-				win.resetsAt !== undefined &&
-				(minReset === undefined || win.resetsAt < minReset))
+			(win.remaining === minRemaining && win.resetsAt !== undefined && (minReset === undefined || win.resetsAt < minReset))
 		) {
 			minRemaining = win.remaining;
 			minReset = win.resetsAt;
@@ -264,7 +263,10 @@ function buildTooltip(groups: readonly MagpieQuotaGroup[], now: number): string 
 	for (const group of groups) {
 		const multiCard = group.cards.length > 1;
 		for (const card of group.cards) {
-			const shortCardLabel = card.label.replace(/\s*\([^)]*\)\s*/g, "").replace(/\s*·.*$/, "").trim();
+			const shortCardLabel = card.label
+				.replace(/\s*\([^)]*\)\s*/g, "")
+				.replace(/\s*·.*$/, "")
+				.trim();
 			for (const win of card.windows) {
 				const pct = formatQuotaPercent(win.remaining, win.unlimited, false);
 				const reset = formatQuotaReset(win.resetsAt, now);
@@ -287,11 +289,7 @@ function buildTooltip(groups: readonly MagpieQuotaGroup[], now: number): string 
  * Matches a Magpie model ID (from `agent.models` under `providerId === "magpie"`) against a
  * `MagpieQuotaReport`, returning a compact badge summary and detailed tooltip when readable quota exists.
  */
-export function resolveModelQuota(
-	report: MagpieQuotaReport | undefined,
-	modelId: string,
-	now = Date.now(),
-): ModelQuotaSummary | undefined {
+export function resolveModelQuota(report: MagpieQuotaReport | undefined, modelId: string, now = Date.now()): ModelQuotaSummary | undefined {
 	if (!report || !modelId.trim() || report.groups.length === 0) return undefined;
 	const target = modelId.trim();
 
@@ -327,9 +325,7 @@ export function resolveModelQuota(
 	}
 
 	if (matchedGroups.length === 0) return undefined;
-	const readings = matchedGroups
-		.map((group) => bindingReadingForGroup(group))
-		.filter((r): r is GroupBindingReading => r !== undefined);
+	const readings = matchedGroups.map((group) => bindingReadingForGroup(group)).filter((r): r is GroupBindingReading => r !== undefined);
 	if (readings.length === 0) return undefined;
 
 	// When multiple active accounts serve the same model, prefer the one with the highest remaining headroom.

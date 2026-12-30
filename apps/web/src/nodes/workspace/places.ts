@@ -4,9 +4,9 @@
  * worktree of one checkout (`placeKey`) or the node's "Other".
  */
 import type { WorkspaceKeyItem, WorkspaceProjectRow } from "../../lib/api";
-import { sanitize, type Checkout, type TerminalInfo, type Worktree } from "../contract";
-import { keyItemOf } from "../workspace-projects";
+import { type Checkout, sanitize, type TerminalInfo, type Worktree } from "../contract";
 import { baseName } from "../files";
+import { keyItemOf } from "../workspace-projects";
 import { OTHER } from "./store";
 
 /** A worktree's place: `<checkout id>:<worktree path>`. Checkout ids are hex, so no place starts like `OTHER`. */
@@ -39,7 +39,8 @@ export function worktreePathFor(checkout: Pick<Checkout, "path" | "commonDir">, 
 }
 
 /** A git checkout that can make worktrees: one with a main worktree (not a folder, not a bare repository). */
-export const makesWorktrees = (checkout: Pick<Checkout, "kind" | "worktrees">): boolean => checkout.kind === "git" && checkout.worktrees.some((worktree) => worktree.isMain);
+export const makesWorktrees = (checkout: Pick<Checkout, "kind" | "worktrees">): boolean =>
+	checkout.kind === "git" && checkout.worktrees.some((worktree) => worktree.isMain);
 
 const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
 const INTERNAL_REVIEW_WORKTREE_RE = /(?:^|\/)\.git\/pika\/(?:worktrees\/)?review(?:\/|$)/;
@@ -50,20 +51,13 @@ const INTERNAL_REVIEW_WORKTREE_RE = /(?:^|\/)\.git\/pika\/(?:worktrees\/)?review
  * while keeping `<commonDir>/pika/worktrees/user/*` visible, even when connected to an older node daemon
  * that still emits internal worktrees in `checkout.worktrees`.
  */
-export function isInternalOrchestrationWorktree(
-	worktree: Pick<Worktree, "path" | "branch" | "isMain">,
-	commonDir?: string,
-): boolean {
+export function isInternalOrchestrationWorktree(worktree: Pick<Worktree, "path" | "branch" | "isMain">, commonDir?: string): boolean {
 	if (worktree.isMain) return false;
 	if (worktree.branch?.startsWith("pika/worker/")) return true;
 	const normPath = worktree.path.replace(/\\/g, "/");
 	if (commonDir) {
 		const normCommon = commonDir.replace(/\\/g, "/").replace(/\/+$/, "");
-		for (const root of [
-			`${normCommon}/herder/worktrees`,
-			`${normCommon}/pika/worktrees/review`,
-			`${normCommon}/pika/review`,
-		]) {
+		for (const root of [`${normCommon}/herder/worktrees`, `${normCommon}/pika/worktrees/review`, `${normCommon}/pika/review`]) {
 			if (normPath === root || normPath.startsWith(`${root}/`)) return true;
 		}
 	}
@@ -131,7 +125,19 @@ export interface RailNode {
 export function worktreeCards(checkout: Checkout): RailWorktree[] {
 	if (checkout.kind === "folder") {
 		const title = sanitize(baseName(checkout.path));
-		return [{ place: placeKey(checkout.id, checkout.path), path: checkout.path, title, label: title, isMain: true, linked: false, prunable: false, locked: false, detached: false }];
+		return [
+			{
+				place: placeKey(checkout.id, checkout.path),
+				path: checkout.path,
+				title,
+				label: title,
+				isMain: true,
+				linked: false,
+				prunable: false,
+				locked: false,
+				detached: false,
+			},
+		];
 	}
 	return visibleWorktrees(checkout).map((worktree: Worktree) => {
 		const branch = worktree.branch ? sanitize(worktree.branch) : undefined;
@@ -170,7 +176,8 @@ export function railNode(node: string, checkouts: readonly Checkout[], options: 
 		const id = key ? key : key === undefined && checkout.repository ? `pending:${checkout.repository}` : `checkout:${checkout.id}`;
 		const group = byId.get(id);
 		if (group) group.checkouts.push(checkout);
-		else byId.set(id, { serverKey: key ?? null, ...(checkout.repository ? { repository: checkout.repository } : {}), checkouts: [checkout] });
+		else
+			byId.set(id, { serverKey: key ?? null, ...(checkout.repository ? { repository: checkout.repository } : {}), checkouts: [checkout] });
 	}
 	const places = new Map<string, PlaceInfo>();
 	const projects = [...byId].map(([id, group]): RailProject => {
@@ -189,7 +196,8 @@ export function railNode(node: string, checkouts: readonly Checkout[], options: 
 		for (const checkout of group.checkouts) {
 			const entry: RailCheckout = { checkout, worktrees: worktreeCards(checkout) };
 			project.checkouts.push(entry);
-			for (const worktree of entry.worktrees) if (!places.has(worktree.place)) places.set(worktree.place, { project, checkout: entry, worktree });
+			for (const worktree of entry.worktrees)
+				if (!places.has(worktree.place)) places.set(worktree.place, { project, checkout: entry, worktree });
 		}
 		return project;
 	});

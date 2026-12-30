@@ -16,6 +16,7 @@ import {
 	commitAttachResult,
 	upsertAgentState,
 } from "./client/agent-events";
+import { NodeLspClient } from "./client/lsp";
 import { normalizeMagpieQuotaReport } from "./client/magpie-quota";
 import {
 	cleanAgent,
@@ -91,11 +92,9 @@ import {
 	type SpawnAgentDetailedResult,
 	type SpawnPhase,
 } from "./client/types";
-import { resolvePairRequestDeadlineMono } from "./pair";
 import { generateUuidV7 } from "./client/uuidv7";
 import {
 	type AgentCommand,
-	sanitizeClientLabel,
 	type AgentCommandResponse,
 	type AgentContextCategory,
 	type AgentContextDetailsResult,
@@ -132,11 +131,11 @@ import {
 	type ServiceTier,
 	type StopTaskTarget,
 	sanitize,
+	sanitizeClientLabel,
 	type TerminalInfo,
 	toBase64Url,
 } from "./contract";
 import { NodeFiles } from "./files";
-import { NodeLspClient } from "./client/lsp";
 import { clientIdentity, type PinnedNode, webCryptoAvailable } from "./identity";
 import {
 	type AgentMutationMeta,
@@ -146,11 +145,11 @@ import {
 	type OptimisticMutation,
 	termLane,
 } from "./optimistic-ledger";
+import { resolvePairRequestDeadlineMono } from "./pair";
 import { LearnedSlashCommandsStore, resolveSlashCommands } from "./slash-commands";
 import { type CloudAgentCapabilityState, type CloudNodePresence, NodeSocket, OpenRefused, type SocketCloseInfo } from "./socket";
 import { type AgentStreamSnapshot, AgentStreamStore } from "./stream-store";
 
-export type { CloudAgentCapabilityState, CloudNodePresence };
 export {
 	agentLabel,
 	cleanAgent,
@@ -223,6 +222,7 @@ export {
 	type StreamingBashState,
 	type StreamingMessageState,
 } from "./stream-store";
+export type { CloudAgentCapabilityState, CloudNodePresence };
 
 function pairRequestsEqual(a: readonly LivePairRequest[], b: readonly LivePairRequest[]): boolean {
 	if (a.length !== b.length) return false;
@@ -1399,11 +1399,7 @@ export class NodesClient {
 			return await this.#ask(node, "clients.remove", { fingerprint });
 		} catch (error) {
 			// Removing this very browser closes our own channel with `client_removed` before the reply arrives.
-			if (
-				fingerprint === this.#identity?.fingerprint &&
-				error instanceof ChannelClosed &&
-				error.code === "client_removed"
-			) {
+			if (fingerprint === this.#identity?.fingerprint && error instanceof ChannelClosed && error.code === "client_removed") {
 				return { removed: true };
 			}
 			throw error;
@@ -1429,10 +1425,7 @@ export class NodesClient {
 	 * Finds other currently `ready` nodes where `fingerprint` is present in the node's allowlist,
 	 * for the inline multi-node revocation checkbox in Settings.
 	 */
-	async findClientOnOtherNodes(
-		excludeNodeId: string,
-		fingerprint: string,
-	): Promise<Array<{ nodeId: string; nodeName: string }>> {
+	async findClientOnOtherNodes(excludeNodeId: string, fingerprint: string): Promise<Array<{ nodeId: string; nodeName: string }>> {
 		const candidates: Array<{ nodeId: string; nodeName: string }> = [];
 		for (const [nodeId, entry] of this.#entries) {
 			if (nodeId === excludeNodeId || entry.link.kind !== "ready") continue;
@@ -2026,13 +2019,7 @@ export class NodesClient {
 			entry.lsp?.setChannel(channel);
 			this.#scheduleNodeStartupFetches(node, channel, entry);
 		}
-		if (
-			entry.pin &&
-			!entry.pin.removed &&
-			prevLink.kind === "ready" &&
-			state.kind === "closed" &&
-			state.code === "client_removed"
-		) {
+		if (entry.pin && !entry.pin.removed && prevLink.kind === "ready" && state.kind === "closed" && state.code === "client_removed") {
 			const updated: PinnedNode = { ...entry.pin, removed: true };
 			entry.pin = updated;
 			void this.#options.store.pin(updated).catch(() => {});

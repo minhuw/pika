@@ -1,7 +1,7 @@
 import { Layers, Shield, X } from "lucide-react";
 import { useMemo } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, IconButton, Pressable } from "../../components/ui";
 import type { BotPermissionMode, OrchestrationStateSnapshot } from "../contract";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { parseOrchestrationView } from "./orchestration";
@@ -26,7 +26,6 @@ const BOT_PERMISSION_INFO: Readonly<Record<BotPermissionMode, { label: string; d
 		description: "Runtime-enforced full local tool access on the assigned host machine.",
 	},
 };
-
 
 function runtimeModeMeta(mode: string): { label: string; description: string } {
 	return (
@@ -80,10 +79,7 @@ export function ModeStatusPill({
 	const isSwarm = orchView.swarmActive;
 	const summary = orchView.summary;
 	const showSwarmChip = isSwarm || summary.totalCards > 0 || summary.conflictWorkers > 0;
-	const otherModes = useMemo(
-		() => normalizedModes.filter((m) => m !== "interactive" && m !== "swarm"),
-		[normalizedModes],
-	);
+	const otherModes = useMemo(() => normalizedModes.filter((m) => m !== "interactive" && m !== "swarm"), [normalizedModes]);
 
 	const hasSwarmAlert = summary.blockedCards > 0 || summary.conflictWorkers > 0;
 	const swarmBadgeText =
@@ -137,9 +133,7 @@ export function ModeStatusPill({
 					data-tip={botPermissionMeta.description}
 					className={cn(
 						"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium select-none",
-						botPermissionMode === "full-access"
-							? "bg-yellow-soft text-yellow"
-							: "bg-soft text-muted",
+						botPermissionMode === "full-access" ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 					)}
 				>
 					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
@@ -150,7 +144,7 @@ export function ModeStatusPill({
 			{showSwarmChip && (
 				<div className="inline-flex items-center gap-0.5">
 					{onOpenSwarmBoard ? (
-						<button
+						<Pressable
 							type="button"
 							onClick={onOpenSwarmBoard}
 							aria-label={swarmBadgeText ? `Swarm: ${swarmBadgeText}` : "Swarm"}
@@ -169,7 +163,7 @@ export function ModeStatusPill({
 							)}
 						>
 							{swarmChipBody}
-						</button>
+						</Pressable>
 					) : (
 						<span
 							role="status"
@@ -188,17 +182,17 @@ export function ModeStatusPill({
 						</span>
 					)}
 					{isSwarm && onToggleSwarm && (
-						<button
+						<IconButton
 							type="button"
 							disabled={disabled}
 							onClick={() => onToggleSwarm(false)}
-							aria-label="Turn off Swarm mode"
 							data-mode-option="swarm"
 							data-tip="Turn off Swarm mode"
 							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+							label="Turn off Swarm mode"
 						>
 							<X {...uiIcon(14)} className="shrink-0" />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			)}

@@ -3,21 +3,23 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
-import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
+import { type MenuEntry, menuItems } from "../src/nodes/chrome/Menu";
 import type { NodeEvent, TerminalInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalCommand, TerminalHandle, TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { SIZE_HINT_MS, TerminalView } from "../src/nodes/TerminalView";
 import { activate, addTab, createWorkspace, fileTab, terminalTab, type Workspace } from "../src/nodes/workspace/model";
-import { SlotRegistry } from "../src/nodes/workspace/slots";
 import { CodeTerminalDrawer } from "../src/nodes/workspace/StudioBars";
-import { isTabStripHidden, tabMenuItems, WorkspaceView, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+import { SlotRegistry } from "../src/nodes/workspace/slots";
+import { isTabStripHidden, tabMenuItems, type WorkspaceActions, WorkspaceView } from "../src/nodes/workspace/WorkspaceView";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
 const info = (id: string, extra: Partial<TerminalInfo> = {}) =>
 	makeTerminal(id, { title: "", cwd: "/p", pid: 1, createdAt: 1, argv: ["bash"], ...extra });
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("the terminal view's chrome", () => {
 	async function mount(fit = { cols: 80, rows: 24 }, extra: Partial<TerminalInfo> = {}) {
@@ -28,15 +30,35 @@ describe("the terminal view's chrome", () => {
 		const notices: Record<string, unknown>[] = [];
 		const channel = {
 			request: vi.fn((type: string, p: { terminalId: string }) =>
-				Promise.resolve(type === "term.attach" ? { terminal: info(p.terminalId), snapshot: { data: "", cols: 80, rows: 24, outputSequence: 0 } } : {})),
-			notify: vi.fn((msg: Record<string, unknown>) => { notices.push(msg); return Promise.resolve(); }),
-			onEvent: (fn: (event: NodeEvent) => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+				Promise.resolve(
+					type === "term.attach" ? { terminal: info(p.terminalId), snapshot: { data: "", cols: 80, rows: 24, outputSequence: 0 } } : {},
+				),
+			),
+			notify: vi.fn((msg: Record<string, unknown>) => {
+				notices.push(msg);
+				return Promise.resolve();
+			}),
+			onEvent: (fn: (event: NodeEvent) => void) => {
+				listeners.add(fn);
+				return () => listeners.delete(fn);
+			},
 		} as unknown as NodeChannel;
 		const [handle, onKill] = [createRef<TerminalHandle>(), vi.fn()];
-		const view = render(<TerminalView ref={handle} channel={channel} terminal={info("t1", extra)} theme="dark" home={DEFAULT_HOME} onKill={onKill} onOpenFile={() => {}} />);
+		const view = render(
+			<TerminalView
+				ref={handle}
+				channel={channel}
+				terminal={info("t1", extra)}
+				theme="dark"
+				home={DEFAULT_HOME}
+				onKill={onKill}
+				onOpenFile={() => {}}
+			/>,
+		);
 		const q = <T extends Element = HTMLElement>(sel: string) => view.container.querySelector<T>(sel);
 		if (!extra.exited) await waitFor(() => expect(q("[data-terminal-attaching]")).toBeNull());
-		const resize = (cols: number, rows: number, owned: boolean) => act(() => listeners.forEach((fn) => fn({ type: "term.resized", terminalId: "t1", cols, rows, owned })));
+		const resize = (cols: number, rows: number, owned: boolean) =>
+			act(() => listeners.forEach((fn) => fn({ type: "term.resized", terminalId: "t1", cols, rows, owned })));
 		return { notices, handle, onKill, q, resize };
 	}
 
@@ -44,8 +66,18 @@ describe("the terminal view's chrome", () => {
 		const { q } = await mount();
 		const root = q("[data-terminal-view]")!;
 		expect(root.querySelectorAll("button")).toHaveLength(0);
-		for (const gone of ["[data-find-open]", "[data-upload-pick]", "[data-kill-terminal]", "[data-renderer]", "[data-size-owner]", "[data-terminal-size]"]) expect(root.querySelector(gone), gone).toBeNull();
-		expect([...root.children].filter((c) => !(c instanceof HTMLInputElement))).toEqual([root.querySelector("[data-terminal-host]")!.parentElement]);
+		for (const gone of [
+			"[data-find-open]",
+			"[data-upload-pick]",
+			"[data-kill-terminal]",
+			"[data-renderer]",
+			"[data-size-owner]",
+			"[data-terminal-size]",
+		])
+			expect(root.querySelector(gone), gone).toBeNull();
+		expect([...root.children].filter((c) => !(c instanceof HTMLInputElement))).toEqual([
+			root.querySelector("[data-terminal-host]")!.parentElement,
+		]);
 	});
 	it("opens a find widget floating over the grid, which finds next and previous and closes with Escape", async () => {
 		const [next, prev, clear] = [
@@ -70,7 +102,8 @@ describe("the terminal view's chrome", () => {
 		expect([next.mock.calls.length, prev.mock.calls.length]).toEqual([3, 2]);
 		fireEvent.keyDown(input, { key: "Escape" });
 		expect([q("[data-terminal-search]"), clear.mock.calls.length > 0]).toEqual([null, true]);
-		act(() => handle.current!.find()); fireEvent.click(screen.getByRole("button", { name: "Close" }));
+		act(() => handle.current!.find());
+		fireEvent.click(screen.getByRole("button", { name: "Close" }));
 		expect(q("[data-terminal-search]")).toBeNull();
 	});
 	it("offers Fit here only to a window that does not own the size, and only while its fit differs", async () => {
@@ -80,7 +113,14 @@ describe("the terminal view's chrome", () => {
 		expect(q("[data-size-owner]")!.textContent).toContain("Sized by another window · 80×24");
 		fireEvent.click(q("[data-fit-here]")!);
 		expect(notices.at(-1)).toMatchObject({ type: "term.resize", terminalId: "t1", cols: 100, rows: 30, claim: true });
-		for (const [c, r, owned] of [[100, 30, true], [90, 28, true], [100, 30, false]] as const) { await resize(c, r, owned); expect(q("[data-size-owner]")).toBeNull(); }
+		for (const [c, r, owned] of [
+			[100, 30, true],
+			[90, 28, true],
+			[100, 30, false],
+		] as const) {
+			await resize(c, r, owned);
+			expect(q("[data-size-owner]")).toBeNull();
+		}
 	});
 	it("tells the tab menu it offers Fit here exactly while the chip shows, and fits as the chip does", async () => {
 		const { q, resize, notices, handle } = await mount({ cols: 100, rows: 30 });
@@ -89,7 +129,13 @@ describe("the terminal view's chrome", () => {
 		expect([q("[data-fit-here]") !== null, handle.current!.offersFit()]).toEqual([true, true]);
 		act(() => handle.current!.fit());
 		expect(notices.filter((n) => n.claim === true)).toEqual([{ type: "term.resize", terminalId: "t1", cols: 100, rows: 30, claim: true }]);
-		for (const [c, r] of [[100, 30], [90, 28]] as const) { await resize(c, r, true); expect(handle.current!.offersFit()).toBe(false); }
+		for (const [c, r] of [
+			[100, 30],
+			[90, 28],
+		] as const) {
+			await resize(c, r, true);
+			expect(handle.current!.offersFit()).toBe(false);
+		}
 	});
 	it("offers no Fit here for an exited terminal, whoever owns the size", async () => {
 		const { handle, resize } = await mount({ cols: 100, rows: 30 }, { exited: { code: 0, signal: null } });
@@ -131,7 +177,11 @@ describe("the registry between terminals and chrome", () => {
 		registry.setHandle("n1", "t1", second);
 		registry.dropHandle("n1", "t1", first);
 		slots.command("t1", "upload");
-		expect([second.upload.mock.calls.length, slots.offersFit("t1"), registry.forNode("n2").command("t1", "find")]).toEqual([1, false, false]);
+		expect([second.upload.mock.calls.length, slots.offersFit("t1"), registry.forNode("n2").command("t1", "find")]).toEqual([
+			1,
+			false,
+			false,
+		]);
 		registry.dropHandle("n1", "t1", second);
 		expect(slots.command("t1", "kill")).toBe(false);
 	});
@@ -142,8 +192,14 @@ describe("the registry between terminals and chrome", () => {
 		registry.setRenderer("n1", "a", "webgl");
 		expect([registry.fallback(), heard.mock.calls.length]).toEqual([undefined, 0]);
 		for (const [id, reason, want] of [
-			["b", "context-lost", "context-lost"], ["c", "no-webgl", "no-webgl"], ["c", undefined, "context-lost"], ["b", undefined, undefined],
-		] as const) { registry.setRenderer("n1", id, reason); expect(registry.fallback()).toBe(want); }
+			["b", "context-lost", "context-lost"],
+			["c", "no-webgl", "no-webgl"],
+			["c", undefined, "context-lost"],
+			["b", undefined, undefined],
+		] as const) {
+			registry.setRenderer("n1", id, reason);
+			expect(registry.fallback()).toBe(want);
+		}
 		registry.setRenderer("n1", "a", "webgl");
 		expect(heard).toHaveBeenCalledTimes(4);
 	});
@@ -151,8 +207,22 @@ describe("the registry between terminals and chrome", () => {
 
 describe("the tab strip's terminal actions", () => {
 	const actions = (): WorkspaceActions => ({
-		activate: vi.fn(), focusGroup: vi.fn(), close: vi.fn(), closeOthers: vi.fn(), setPinned: vi.fn(), move: vi.fn(), split: vi.fn(),
-		setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(), newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(), renamePane: vi.fn(),
+		activate: vi.fn(),
+		focusGroup: vi.fn(),
+		close: vi.fn(),
+		closeOthers: vi.fn(),
+		setPinned: vi.fn(),
+		move: vi.fn(),
+		split: vi.fn(),
+		setRatio: vi.fn(),
+		setPanes: vi.fn(),
+		focusPane: vi.fn(),
+		splitPane: vi.fn(),
+		closePane: vi.fn(),
+		newTerminal: vi.fn(),
+		promote: vi.fn(),
+		resizeEnd: vi.fn(),
+		renamePane: vi.fn(),
 	});
 	const menuIds = (entries: MenuEntry[]) => entries.map((e) => (e === "separator" ? "|" : "id" in e ? e.id : "?"));
 	const menuItem = (entries: MenuEntry[], id: string) => menuItems(entries).find((i) => i.id === id)!;
@@ -167,9 +237,20 @@ describe("the tab strip's terminal actions", () => {
 		majorMode?: "agent" | "code" | "browser" | "desktop",
 	) => (
 		<WorkspaceView
-			node="n1" nodeName="node01" home={DEFAULT_HOME} ws={ws} terminals={new Map(terminals.map((t) => [t.terminalId, t]))}
-			editors={new EditorStore()} editorSnapshot={{ tabs: [] }} editorKeys={[]}
-			slots={slots} theme="light" diffInline={false} onDiffInline={() => {}} actions={run} onLayout={() => {}}
+			node="n1"
+			nodeName="node01"
+			home={DEFAULT_HOME}
+			ws={ws}
+			terminals={new Map(terminals.map((t) => [t.terminalId, t]))}
+			editors={new EditorStore()}
+			editorSnapshot={{ tabs: [] }}
+			editorKeys={[]}
+			slots={slots}
+			theme="light"
+			diffInline={false}
+			onDiffInline={() => {}}
+			actions={run}
+			onLayout={() => {}}
 			{...(majorMode ? { majorMode } : {})}
 		/>
 	);
@@ -179,7 +260,15 @@ describe("the tab strip's terminal actions", () => {
 		majorMode?: "agent" | "code" | "browser" | "desktop",
 	) => {
 		const commands: [string, TerminalCommand][] = [];
-		const slots: TerminalSlots = { attach: () => {}, resizeEnd: () => {}, offersFit: (id) => fits.has(id), command: (id, cmd) => { commands.push([id, cmd]); return true; } };
+		const slots: TerminalSlots = {
+			attach: () => {},
+			resizeEnd: () => {},
+			offersFit: (id) => fits.has(id),
+			command: (id, cmd) => {
+				commands.push([id, cmd]);
+				return true;
+			},
+		};
 		const [run, ws] = [actions(), base()];
 		return { page: render(view(ws, [info("t1", extra)], slots, run, majorMode)), slots, commands, run, ws };
 	};
@@ -187,14 +276,34 @@ describe("the tab strip's terminal actions", () => {
 	it("shows Find, Upload, and the splits for an active terminal tab, and nothing for a file tab", () => {
 		const { page, slots, commands, run, ws } = mountStrip();
 		expect(strip().querySelector("[data-terminal-actions='term:1']")).not.toBeNull();
-		expect([...strip().querySelectorAll("[data-terminal-action]")].map((el) => el.getAttribute("data-terminal-action"))).toEqual(["find", "upload", "split-right", "split-down"]);
-		expect([action("find")!.getAttribute("aria-label"), !!action("find")!.getAttribute("data-tip-keys"), !!action("split-right")!.getAttribute("data-tip-keys"), action("upload")!.getAttribute("data-tip")]).toEqual([
-			"Find", true, true, "Upload files",
+		expect([...strip().querySelectorAll("[data-terminal-action]")].map((el) => el.getAttribute("data-terminal-action"))).toEqual([
+			"find",
+			"upload",
+			"split-right",
+			"split-down",
 		]);
+		expect([
+			action("find")!.getAttribute("aria-label"),
+			!!action("find")!.getAttribute("data-tip-keys"),
+			!!action("split-right")!.getAttribute("data-tip-keys"),
+			action("upload")!.getAttribute("data-tip"),
+		]).toEqual(["Find", true, true, "Upload files"]);
 		for (const id of ["find", "upload", "split-right", "split-down"]) fireEvent.click(action(id)!);
-		expect([commands, (run.splitPane as ReturnType<typeof vi.fn>).mock.calls]).toEqual([[["t1", "find"], ["t1", "upload"]], [["term:1", "row"], ["term:1", "column"]]]);
+		expect([commands, (run.splitPane as ReturnType<typeof vi.fn>).mock.calls]).toEqual([
+			[
+				["t1", "find"],
+				["t1", "upload"],
+			],
+			[
+				["term:1", "row"],
+				["term:1", "column"],
+			],
+		]);
 		page.rerender(view(activate(ws, "file:/p/a.ts"), [info("t1")], slots, run));
-		expect([strip().querySelector("[data-terminal-actions]"), strip().querySelector("[data-group-new-terminal='g1']") !== null]).toEqual([null, true]);
+		expect([strip().querySelector("[data-terminal-actions]"), strip().querySelector("[data-group-new-terminal='g1']") !== null]).toEqual([
+			null,
+			true,
+		]);
 	});
 	it("leaves Upload out for an exited terminal", () => {
 		mountStrip({ exited: { code: 0, signal: null } });
@@ -204,11 +313,29 @@ describe("the tab strip's terminal actions", () => {
 		const [ws, commands, run] = [base(), [] as TerminalCommand[], actions()];
 		const live = tabMenuItems(ws, "term:1", run, { exited: false, run: (cmd) => commands.push(cmd) });
 		expect(menuIds(live)).toEqual([
-			"find", "upload", "split-pane-right", "split-pane-down", "|", "split-right", "split-left", "split-down", "split-up", "|", "pin", "|", "close", "close-others", "|", "kill",
+			"find",
+			"upload",
+			"split-pane-right",
+			"split-pane-down",
+			"|",
+			"split-right",
+			"split-left",
+			"split-down",
+			"split-up",
+			"|",
+			"pin",
+			"|",
+			"close",
+			"close-others",
+			"|",
+			"kill",
 		]);
 		expect(menuItem(live, "kill")).toMatchObject({ label: "Kill Terminal…", danger: true });
 		for (const id of ["find", "upload", "kill", "split-pane-down"]) menuItem(live, id).run!();
-		expect([commands, (run.splitPane as ReturnType<typeof vi.fn>).mock.calls]).toEqual([["find", "upload", "kill"], [["term:1", "column"]]]);
+		expect([commands, (run.splitPane as ReturnType<typeof vi.fn>).mock.calls]).toEqual([
+			["find", "upload", "kill"],
+			[["term:1", "column"]],
+		]);
 		const exited = tabMenuItems(ws, "term:1", run, { exited: true, run: () => {} });
 		expect(menuIds(exited)).not.toContain("upload");
 		expect(menuItem(exited, "kill")).toMatchObject({ label: "Remove Terminal…", danger: true });
@@ -227,12 +354,19 @@ describe("the tab strip's terminal actions", () => {
 	it("asks the drawn terminal whether it offers Fit here when the tab menu opens, and runs it once", () => {
 		const menuOf = (tabId: string) => document.querySelector<HTMLElement>(`[data-tab-menu='${tabId}']`)!;
 		const open = (tabId: string) => fireEvent.contextMenu(strip().querySelector(`[data-tab-id='${tabId}']`)!);
-		for (const [fits, extra, tabId] of [[new Set<string>(), {}, "term:1"], [new Set(["t1"]), { exited: { code: 0, signal: null } }, "term:1"], [new Set(["t1"]), {}, "file:/p/a.ts"]] as const) {
-			const { page } = mountStrip(extra, fits); open(tabId);
+		for (const [fits, extra, tabId] of [
+			[new Set<string>(), {}, "term:1"],
+			[new Set(["t1"]), { exited: { code: 0, signal: null } }, "term:1"],
+			[new Set(["t1"]), {}, "file:/p/a.ts"],
+		] as const) {
+			const { page } = mountStrip(extra, fits);
+			open(tabId);
 			expect(within(menuOf(tabId)).queryByRole("menuitem", { name: /Fit Here/ })).toBeNull();
-			fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" }); page.unmount();
+			fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+			page.unmount();
 		}
-		const { commands } = mountStrip({}, new Set(["t1"])); open("term:1");
+		const { commands } = mountStrip({}, new Set(["t1"]));
+		open("term:1");
 		fireEvent.click(within(menuOf("term:1")).getByRole("menuitem", { name: /Fit Here/ }));
 		expect(commands).toEqual([["t1", "fit"]]);
 	});
@@ -255,8 +389,12 @@ describe("the tab strip's terminal actions", () => {
 	it("renames a single-pane terminal inline outside role=tab without drag listeners, restores tab focus on Enter/Escape, and preserves external focus on blur", () => {
 		const frames: FrameRequestCallback[] = [];
 		vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
-		vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => { frames[id - 1] = () => {}; });
-		const flush = () => { for (const f of frames.splice(0)) f(0); };
+		vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+			frames[id - 1] = () => {};
+		});
+		const flush = () => {
+			for (const f of frames.splice(0)) f(0);
+		};
 
 		const { run } = mountStrip({ label: "dev" });
 		const tabWrapper = () => strip().querySelector<HTMLElement>("[data-tab-id='term:1']")!;
@@ -363,15 +501,28 @@ describe("CodeTerminalDrawer inline rename", () => {
 		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
 		const switchInput = page.container.querySelector<HTMLInputElement>("[data-inline-rename]")!;
 		fireEvent.change(switchInput, { target: { value: "stale" } });
-		page.rerender(<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
+		page.rerender(
+			<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />,
+		);
 		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
 		expect(onRename).toHaveBeenCalledTimes(1);
 
 		// Closing and reopening the drawer does not reopen stale edit mode.
 		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
 		expect(page.container.querySelector("[data-inline-rename]")).not.toBeNull();
-		page.rerender(<CodeTerminalDrawer open={false} terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
-		page.rerender(<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
+		page.rerender(
+			<CodeTerminalDrawer
+				open={false}
+				terminal={t2}
+				onNewTerminal={onNewTerminal}
+				onClose={onClose}
+				onLayout={() => {}}
+				onRename={onRename}
+			/>,
+		);
+		page.rerender(
+			<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />,
+		);
 		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
 
 		// Clicking + clears edit mode and calls onNewTerminal.

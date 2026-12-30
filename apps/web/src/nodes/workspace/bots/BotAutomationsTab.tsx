@@ -94,9 +94,7 @@ const EMPTY_SCHEDULE_VALUES: ScheduleFormValues = {
 
 function scheduleValuesFromAutomation(auto: CloudBotAutomation): ScheduleFormValues {
 	const triggerKind: ScheduleTriggerKind =
-		auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around"
-			? auto.triggerKind
-			: "cron";
+		auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around" ? auto.triggerKind : "cron";
 	return {
 		name: auto.name,
 		prompt: auto.prompt,
@@ -530,9 +528,7 @@ export function BotAutomationsTab({
 		setRunningAutoId(auto.id);
 		try {
 			const kind: BotRunTriggerKind =
-				auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around"
-					? auto.triggerKind
-					: "cron";
+				auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around" ? auto.triggerKind : "cron";
 			await onTriggerRun({ automationId: auto.id, triggerKind: kind });
 		} catch (failure) {
 			setActionError(errorText(failure));
@@ -609,7 +605,6 @@ export function BotAutomationsTab({
 					}
 					data-bot-schedules-section=""
 				>
-
 					{scheduleSeed && (
 						<form
 							noValidate
@@ -763,11 +758,7 @@ export function BotAutomationsTab({
 								<scheduleForm.Field name="projectId">
 									{(field) => (
 										<Field label="Project" htmlFor={autoProjectIdField}>
-											<Select
-												items={projectItems}
-												value={field.state.value}
-												onValueChange={(next) => field.handleChange(next ?? "")}
-											>
+											<Select items={projectItems} value={field.state.value} onValueChange={(next) => field.handleChange(next ?? "")}>
 												<SelectTrigger id={autoProjectIdField} size="sm" data-automation-project="">
 													<SelectValue className="data-placeholder:text-ink" />
 												</SelectTrigger>
@@ -875,31 +866,33 @@ export function BotAutomationsTab({
 										: auto.lastStatus && auto.lastStatus !== "succeeded"
 											? `Last ${auto.lastStatus}`
 											: null,
-									nextRun ? <span key="next" data-automation-next-run={auto.id}>Next run {nextRun}</span> : null,
+									nextRun ? (
+										<span key="next" data-automation-next-run={auto.id}>
+											Next run {nextRun}
+										</span>
+									) : null,
 									projectLabel ? `Runs in ${sanitize(projectLabel)}` : null,
 									BOT_CONVERSATION_MODE_LABELS[convMode],
 									BOT_OVERLAP_POLICY_LABELS[overlap],
-									auto.lastConvId
-										? onOpenConversation
-											? (
-													<Button
-														key="conv"
-														type="button"
-														variant="ghost"
-														size="xs"
-														onClick={() => onOpenConversation(auto.lastConvId!)}
-														className="h-auto px-0 text-blue hover:bg-transparent hover:underline"
-														data-automation-last-conv={auto.id}
-													>
-														Last conversation
-													</Button>
-												)
-											: (
-													<span key="conv" className="font-mono" data-automation-last-conv={auto.id}>
-														{sanitize(auto.lastConvId)}
-													</span>
-												)
-										: null,
+									auto.lastConvId ? (
+										onOpenConversation ? (
+											<Button
+												key="conv"
+												type="button"
+												variant="ghost"
+												size="xs"
+												onClick={() => onOpenConversation(auto.lastConvId!)}
+												className="h-auto px-0 text-blue hover:bg-transparent hover:underline"
+												data-automation-last-conv={auto.id}
+											>
+												Last conversation
+											</Button>
+										) : (
+											<span key="conv" className="font-mono" data-automation-last-conv={auto.id}>
+												{sanitize(auto.lastConvId)}
+											</span>
+										)
+									) : null,
 								];
 								return (
 									<li key={auto.id} data-automation-row={auto.id}>
@@ -983,13 +976,8 @@ export function BotAutomationsTab({
 					}
 					data-bot-webhooks-section=""
 				>
-
 					{revealedSecret && (
-						<div
-							role="status"
-							className="mb-3 space-y-2 rounded-md bg-yellow-soft/60 p-4"
-							data-webhook-secret-reveal=""
-						>
+						<div role="status" className="mb-3 space-y-2 rounded-md bg-yellow-soft/60 p-4" data-webhook-secret-reveal="">
 							<div className="flex items-start justify-between gap-2">
 								<div className="space-y-0.5">
 									<div className="text-ui font-semibold text-ink">
@@ -1093,11 +1081,7 @@ export function BotAutomationsTab({
 								<webhookForm.Field name="projectId">
 									{(field) => (
 										<Field label="Project" htmlFor={hookProjectIdField}>
-											<Select
-												items={projectItems}
-												value={field.state.value}
-												onValueChange={(next) => field.handleChange(next ?? "")}
-											>
+											<Select items={projectItems} value={field.state.value} onValueChange={(next) => field.handleChange(next ?? "")}>
 												<SelectTrigger id={hookProjectIdField} size="sm" data-webhook-project="">
 													<SelectValue className="data-placeholder:text-ink" />
 												</SelectTrigger>
@@ -1218,9 +1202,17 @@ export function BotAutomationsTab({
 									.join(" · ");
 								const meta: ReactNode[] = [
 									hook.provider === "github" ? "GitHub" : "Generic",
-									projectLabel ? <span key="project" data-webhook-project-badge={hook.id}>{sanitize(projectLabel)}</span> : null,
+									projectLabel ? (
+										<span key="project" data-webhook-project-badge={hook.id}>
+											{sanitize(projectLabel)}
+										</span>
+									) : null,
 									linkedAuto ? `Linked to ${sanitize(linkedAuto.name)}` : null,
-									filterText ? <span key="filters" data-webhook-filters={hook.id}>{filterText}</span> : null,
+									filterText ? (
+										<span key="filters" data-webhook-filters={hook.id}>
+											{filterText}
+										</span>
+									) : null,
 									hook.secretPreview ? (
 										<span key="secret" className="font-mono" data-webhook-secret-preview={hook.id}>
 											{sanitize(hook.secretPreview)}
@@ -1320,9 +1312,7 @@ export function BotAutomationsTab({
 													</Button>
 												</div>
 												{deliveries.length === 0 ? (
-													<p className="py-2 text-talk text-subtle">
-														{loadingLog ? "Loading deliveries…" : "No deliveries recorded yet."}
-													</p>
+													<p className="py-2 text-talk text-subtle">{loadingLog ? "Loading deliveries…" : "No deliveries recorded yet."}</p>
 												) : (
 													<ul className="divide-y divide-line">
 														{deliveries.map((del) => {
@@ -1337,9 +1327,7 @@ export function BotAutomationsTab({
 																>
 																	<StatusDot tone={deliveryStatusTone(del.status)} label={statusLabel} />
 																	<span className="text-meta font-medium text-ink">{statusLabel}</span>
-																	{del.eventName && (
-																		<span className="font-mono text-meta text-ink">{sanitize(del.eventName)}</span>
-																	)}
+																	{del.eventName && <span className="font-mono text-meta text-ink">{sanitize(del.eventName)}</span>}
 																	{del.dedupKey && (
 																		<span
 																			className="max-w-[180px] truncate font-mono text-meta text-subtle"

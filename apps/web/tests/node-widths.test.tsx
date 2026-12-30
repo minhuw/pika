@@ -1,6 +1,6 @@
+import { readFileSync } from "node:fs";
 import { Terminal, VtModes } from "@gkoreli/ghostty-vt-js";
 import { render } from "@testing-library/react";
-import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import { ensureGhostty } from "../src/nodes/ghostty";
@@ -31,10 +31,32 @@ async function cursorAfter(text: string, graphemeWidthMethod: "unicode" | "legac
 
 describe("terminal widths", () => {
 	const PI_WIDTHS: [string, number][] = [
-		["🐝", 2], ["⚡", 2], ["✅", 2], ["🟢", 2], ["⭐", 2], ["⌚", 2],
-		["❤", 1], ["❤\uFE0F", 2], ["✔\uFE0F", 2], ["🖥\uFE0F", 2], ["©", 1], ["#\uFE0F\u20E3", 2],
-		["👍🏽", 2], ["👨\u200D👩\u200D👧", 2], ["🏳\uFE0F\u200D🌈", 2], ["🧑\u200D💻", 2], ["🇨🇭", 2],
-		["中文", 4], ["한", 2], ["ｱ", 1], ["Ａ", 2], ["\uE0B0", 1], ["\u{F0615}", 1], ["▉", 1], ["…", 1], ["e\u0301", 1],
+		["🐝", 2],
+		["⚡", 2],
+		["✅", 2],
+		["🟢", 2],
+		["⭐", 2],
+		["⌚", 2],
+		["❤", 1],
+		["❤\uFE0F", 2],
+		["✔\uFE0F", 2],
+		["🖥\uFE0F", 2],
+		["©", 1],
+		["#\uFE0F\u20E3", 2],
+		["👍🏽", 2],
+		["👨\u200D👩\u200D👧", 2],
+		["🏳\uFE0F\u200D🌈", 2],
+		["🧑\u200D💻", 2],
+		["🇨🇭", 2],
+		["中文", 4],
+		["한", 2],
+		["ｱ", 1],
+		["Ａ", 2],
+		["\uE0B0", 1],
+		["\u{F0615}", 1],
+		["▉", 1],
+		["…", 1],
+		["e\u0301", 1],
 	];
 	it("are pi's for emoji, sequences, CJK and Private Use Area icons", async () => {
 		expect(await Promise.all(PI_WIDTHS.map(async ([t]) => [t, await cursorAfter(t)]))).toEqual(PI_WIDTHS);
@@ -54,18 +76,25 @@ describe("terminal widths", () => {
 		term.wasmTerm?.update();
 		// VT pending-wrap: a full 40-cell row leaves the cursor at column 39 (row 0) with '%' in the rightmost cell,
 		// and the very next character wraps onto row 1.
-		expect([term.buffer.active.cursorX, term.buffer.active.cursorY, term.buffer.active.getLine(0)?.getCell(39)?.getChars()]).toEqual([39, 0, "%"]);
+		expect([term.buffer.active.cursorX, term.buffer.active.cursorY, term.buffer.active.getLine(0)?.getCell(39)?.getChars()]).toEqual([
+			39,
+			0,
+			"%",
+		]);
 		await new Promise<void>((resolve) => term.write("!", resolve));
 		term.wasmTerm?.update();
 		expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([1, 1]);
 	});
 	it("pin the daemon's @gkoreli/ghostty-vt-js version across web, node, and workspace catalog", () => {
 		const deps = (p: string) => JSON.parse(readFileSync(p, "utf8")).dependencies as Record<string, string>;
-		const web = deps("package.json"), node = deps("../../packages/pika-node/package.json"), yaml = readFileSync("../../pnpm-workspace.yaml", "utf8");
+		const web = deps("package.json"),
+			node = deps("../../packages/pika-node/package.json"),
+			yaml = readFileSync("../../pnpm-workspace.yaml", "utf8");
 		const ver = (pkg: string, spec: string) =>
 			spec !== "catalog:"
 				? spec
-				: (yaml.match(new RegExp(`^\\s*["']?${pkg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?:\\s*["']?([^"'\\s]+)["']?`, "m"))?.[1] ?? spec);
+				: (yaml.match(new RegExp(`^\\s*["']?${pkg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?:\\s*["']?([^"'\\s]+)["']?`, "m"))?.[1] ??
+					spec);
 		const webGhostty = ver("@gkoreli/ghostty-vt-js", web["@gkoreli/ghostty-vt-js"]!);
 		const nodeGhostty = ver("@gkoreli/ghostty-vt-js", node["@gkoreli/ghostty-vt-js"]!);
 		expect(webGhostty).toBe(nodeGhostty);
@@ -75,7 +104,11 @@ describe("terminal widths", () => {
 });
 
 describe("TerminalView widths", () => {
-	const channel = { request: () => new Promise(() => {}), notify: () => Promise.resolve(), onEvent: () => () => {} } as unknown as NodeChannel;
+	const channel = {
+		request: () => new Promise(() => {}),
+		notify: () => Promise.resolve(),
+		onEvent: () => () => {},
+	} as unknown as NodeChannel;
 	it("configures Ghostty unicode grapheme widths (mode 2027) on its terminal", () => {
 		const open = vi.spyOn(Terminal.prototype, "open");
 		const view = render(

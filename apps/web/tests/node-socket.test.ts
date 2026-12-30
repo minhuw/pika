@@ -8,7 +8,12 @@ import { pinFakeNode, reply } from "./support/workspace";
 beforeAll(() => vi.stubGlobal("crypto", nodeCrypto));
 
 const SOCKET_URL = "ws://pika.test/api/v1/node/connect";
-const WELCOME_FRAME = { type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } };
+const WELCOME_FRAME = {
+	type: "welcome",
+	serverVersion: "0.9.0",
+	transportVersion: 2,
+	limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+};
 
 class MockWebSocket implements WebSocketLike {
 	readyState = 0;
@@ -18,25 +23,46 @@ class MockWebSocket implements WebSocketLike {
 	onerror: ((e: Event) => void) | null = null;
 	readonly sent: string[] = [];
 	readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
-	open = () => { this.readyState = 1; this.onopen?.(new Event("open")); };
+	open = () => {
+		this.readyState = 1;
+		this.onopen?.(new Event("open"));
+	};
 	receive = (frame: unknown) => this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
-	serverClose = (code: number, reason = "") => { this.readyState = 3; this.onclose?.(new CloseEvent("close", { code, reason })); };
+	serverClose = (code: number, reason = "") => {
+		this.readyState = 3;
+		this.onclose?.(new CloseEvent("close", { code, reason }));
+	};
 	send = (text: string) => void this.sent.push(text);
-	close = (code?: number, reason?: string) => { this.readyState = 3; this.closeCalls.push({ ...(code !== undefined ? { code } : {}), ...(reason !== undefined ? { reason } : {}) }); };
+	close = (code?: number, reason?: string) => {
+		this.readyState = 3;
+		this.closeCalls.push({ ...(code !== undefined ? { code } : {}), ...(reason !== undefined ? { reason } : {}) });
+	};
 }
 
 describe("NodeSocket", () => {
-	let sockets: MockWebSocket[] = [], socket: NodeSocket | undefined;
+	let sockets: MockWebSocket[] = [],
+		socket: NodeSocket | undefined;
 	const makeSocket = (backoffMs = [500, 1_000]) =>
-		(socket = new NodeSocket(SOCKET_URL, { create: () => { const ws = new MockWebSocket(); sockets.push(ws); return ws; }, backoffMs }));
+		(socket = new NodeSocket(SOCKET_URL, {
+			create: () => {
+				const ws = new MockWebSocket();
+				sockets.push(ws);
+				return ws;
+			},
+			backoffMs,
+		}));
 	const expectReconnectAfter = (ms: number, nextCount: number) => {
 		vi.advanceTimersByTime(ms - 1);
 		expect(sockets).toHaveLength(nextCount - 1);
 		vi.advanceTimersByTime(1);
 		expect(sockets).toHaveLength(nextCount);
 	};
-	const expectStaysSingle = (status: SocketStatus) => { vi.advanceTimersByTime(600_000); expect([sockets.length, socket!.status]).toEqual([1, status]); };
-	const expectRefused = (p: Promise<unknown>, code: string) => expect(p).rejects.toSatisfy((err: unknown) => err instanceof OpenRefused && err.code === code);
+	const expectStaysSingle = (status: SocketStatus) => {
+		vi.advanceTimersByTime(600_000);
+		expect([sockets.length, socket!.status]).toEqual([1, status]);
+	};
+	const expectRefused = (p: Promise<unknown>, code: string) =>
+		expect(p).rejects.toSatisfy((err: unknown) => err instanceof OpenRefused && err.code === code);
 	async function openWelcomeAndRoute(ws: MockWebSocket) {
 		ws.open();
 		ws.receive(WELCOME_FRAME);
@@ -49,8 +75,15 @@ describe("NodeSocket", () => {
 		return { routeClosed, pendingOpen: socket!.open("node-2") };
 	}
 
-	beforeEach(() => { vi.useFakeTimers(); sockets = []; socket = undefined; });
-	afterEach(() => { socket?.dispose(); vi.useRealTimers(); });
+	beforeEach(() => {
+		vi.useFakeTimers();
+		sockets = [];
+		socket = undefined;
+	});
+	afterEach(() => {
+		socket?.dispose();
+		vi.useRealTimers();
+	});
 
 	it("escalates reconnect backoff across repeated open-then-close(1006) cycles without welcome", () => {
 		const sock = makeSocket([500, 1_000, 2_000, 5_000]);
@@ -58,7 +91,16 @@ describe("NodeSocket", () => {
 		const cycles: Array<[number, string | undefined, number, (() => void)?]> = [
 			[1006, "dropped", 500, () => expect(sock.status).toBe("connecting")],
 			[1006, "dropped again", 1_000],
-			[1011, "server error", 2_000, () => { sockets[2]!.receive({ type: "pong" }); sockets[2]!.receive({ type: "welcome" }); expect(sock.status).toBe("connecting"); }],
+			[
+				1011,
+				"server error",
+				2_000,
+				() => {
+					sockets[2]!.receive({ type: "pong" });
+					sockets[2]!.receive({ type: "welcome" });
+					expect(sock.status).toBe("connecting");
+				},
+			],
 			[1012, "restarting", 5_000],
 			[1006, undefined, 5_000],
 		];
@@ -71,12 +113,17 @@ describe("NodeSocket", () => {
 				if (i === 0) expect(sock.status).toBe("closed");
 				expectReconnectAfter(waitMs, i + 2);
 			});
-		} finally { warnSpy.mockRestore(); }
+		} finally {
+			warnSpy.mockRestore();
+		}
 	});
 
 	it("resets reconnect backoff to the initial delay after receiving a valid welcome frame", () => {
 		const sock = makeSocket([500, 1_000, 2_000, 5_000]);
-		for (const [i, ms] of [[0, 500], [1, 1_000]] as const) {
+		for (const [i, ms] of [
+			[0, 500],
+			[1, 1_000],
+		] as const) {
 			sockets[i]!.open();
 			sockets[i]!.serverClose(1006);
 			vi.advanceTimersByTime(ms);
@@ -91,22 +138,23 @@ describe("NodeSocket", () => {
 		expect(sock.status).toBe("connecting");
 	});
 
-	it.each([[4401, "session revoked"], [4429, "too many sockets"], [4503, "nodes disabled"]])(
-		"stops reconnecting and enters fatal state on close code %i",
-		async (code, reason) => {
-			expect(FATAL_CLOSE_CODES.has(code)).toBe(true);
-			const sock = makeSocket();
-			const observed: Array<{ status: SocketStatus; fatalClose: typeof sock.fatalClose }> = [];
-			sock.subscribe(() => observed.push({ status: sock.status, fatalClose: sock.fatalClose }));
-			const { routeClosed, pendingOpen } = await openWelcomeAndRoute(sockets[0]!);
-			sockets[0]!.serverClose(code, reason);
-			expect(sock).toMatchObject({ status: "fatal", fatalClose: { code, reason }, lastClose: { code, reason } });
-			expect([observed.at(-1), routeClosed]).toEqual([{ status: "fatal", fatalClose: { code, reason } }, [{ code: "fatal", reason }]]);
-			await expect(pendingOpen).rejects.toMatchObject({ name: "Error", code: "fatal" });
-			await expectRefused(sock.open("node-1"), "fatal");
-			expectStaysSingle("fatal");
-		},
-	);
+	it.each([
+		[4401, "session revoked"],
+		[4429, "too many sockets"],
+		[4503, "nodes disabled"],
+	])("stops reconnecting and enters fatal state on close code %i", async (code, reason) => {
+		expect(FATAL_CLOSE_CODES.has(code)).toBe(true);
+		const sock = makeSocket();
+		const observed: Array<{ status: SocketStatus; fatalClose: typeof sock.fatalClose }> = [];
+		sock.subscribe(() => observed.push({ status: sock.status, fatalClose: sock.fatalClose }));
+		const { routeClosed, pendingOpen } = await openWelcomeAndRoute(sockets[0]!);
+		sockets[0]!.serverClose(code, reason);
+		expect(sock).toMatchObject({ status: "fatal", fatalClose: { code, reason }, lastClose: { code, reason } });
+		expect([observed.at(-1), routeClosed]).toEqual([{ status: "fatal", fatalClose: { code, reason } }, [{ code: "fatal", reason }]]);
+		await expect(pendingOpen).rejects.toMatchObject({ name: "Error", code: "fatal" });
+		await expectRefused(sock.open("node-1"), "fatal");
+		expectStaysSingle("fatal");
+	});
 
 	it("enters fatal state when a fatal close arrives before welcome", () => {
 		const sock = makeSocket();
@@ -123,7 +171,10 @@ describe("NodeSocket", () => {
 		const { routeClosed, pendingOpen } = await openWelcomeAndRoute(sockets[0]!);
 		sock.dispose();
 		expect([sock.status, sock.fatalClose, sockets[0]!.closeCalls, routeClosed.map((c) => c.code)]).toEqual([
-			"closed", undefined, [{ code: 1000, reason: "page closed" }], ["disconnected"],
+			"closed",
+			undefined,
+			[{ code: 1000, reason: "page closed" }],
+			["disconnected"],
 		]);
 		await expectRefused(pendingOpen, "disconnected");
 		sockets[0]!.serverClose(1006, "late close");
@@ -172,7 +223,10 @@ describe("NodeSocket", () => {
 
 describe("NodesClient fatal socket handling", () => {
 	let client: NodesClient | undefined;
-	afterEach(() => { client?.dispose(); client = undefined; });
+	afterEach(() => {
+		client?.dispose();
+		client = undefined;
+	});
 
 	it("surfaces fatal socket state and rejects in-flight channel requests without reconnecting", async () => {
 		const node = await FakeNode.create("node-1");
@@ -182,10 +236,20 @@ describe("NodesClient fatal socket handling", () => {
 			if (msg.type === "term.list") reply(node, msg.id, { terminals: [] });
 		};
 		const { store } = await pinFakeNode(node, "node01");
-		const createdSockets: WebSocketLike[] = [], baseCreate = socketTo(node, "node01");
+		const createdSockets: WebSocketLike[] = [],
+			baseCreate = socketTo(node, "node01");
 		client = new NodesClient({
-			socketUrl: SOCKET_URL, store, label: "Test",
-			socket: { create: () => { const ws = baseCreate(); createdSockets.push(ws); return ws; }, backoffMs: [50, 100] },
+			socketUrl: SOCKET_URL,
+			store,
+			label: "Test",
+			socket: {
+				create: () => {
+					const ws = baseCreate();
+					createdSockets.push(ws);
+					return ws;
+				},
+				backoffMs: [50, 100],
+			},
 		});
 		await client.start();
 		await settle();
@@ -199,7 +263,11 @@ describe("NodesClient fatal socket handling", () => {
 		createdSockets[0]!.onclose?.(new CloseEvent("close", { code: 4401, reason: "session revoked" }));
 		await expect(pendingRequest).rejects.toSatisfy((err: unknown) => err instanceof ChannelClosed && err.code === "fatal");
 		await settle();
-		expect(client.getSnapshot()).toMatchObject({ status: "fatal", fatalClose: { code: 4401, reason: "session revoked" }, failure: "Closed (4401): session revoked" });
+		expect(client.getSnapshot()).toMatchObject({
+			status: "fatal",
+			fatalClose: { code: 4401, reason: "session revoked" },
+			failure: "Closed (4401): session revoked",
+		});
 		expect(client.getSnapshot().nodes[0]?.link).toEqual({ kind: "closed", code: "fatal", reason: "session revoked" });
 
 		await new Promise((r) => setTimeout(r, 150));

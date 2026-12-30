@@ -92,7 +92,10 @@ function normalizeKeys(value: unknown, cap: number): string[] {
 function normalizePreferences(raw: unknown): ModelPreferences {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { favorites: [], recents: [] };
 	const record = raw as Record<string, unknown>;
-	const lm = record.lastModel && typeof record.lastModel === "object" && !Array.isArray(record.lastModel) ? (record.lastModel as Record<string, unknown>) : undefined;
+	const lm =
+		record.lastModel && typeof record.lastModel === "object" && !Array.isArray(record.lastModel)
+			? (record.lastModel as Record<string, unknown>)
+			: undefined;
 	const provider = typeof lm?.provider === "string" ? lm.provider.trim() : "";
 	const modelId = typeof lm?.modelId === "string" ? lm.modelId.trim() : "";
 	const lastModel: ModelSelection | undefined = provider && modelId ? { provider, modelId } : undefined;
@@ -147,7 +150,9 @@ export function toggleFavoriteModel(provider: string, modelId: string, current?:
 	const base = basePrefs(current);
 	const key = formatModelKey(provider, modelId);
 	if (!key || !parseModelKey(key)) return base;
-	const favorites = base.favorites.includes(key) ? base.favorites.filter((item) => item !== key) : [key, ...base.favorites].slice(0, MAX_FAVORITE_MODELS);
+	const favorites = base.favorites.includes(key)
+		? base.favorites.filter((item) => item !== key)
+		: [key, ...base.favorites].slice(0, MAX_FAVORITE_MODELS);
 	return persistModelPreferences({ ...base, favorites });
 }
 
@@ -210,7 +215,9 @@ export function findModelMetadata(
 		};
 	};
 	if (targetProvider) {
-		const exact = providers.find((e) => e.providerId === targetProvider) ?? providers.find((e) => e.providerId.toLowerCase() === targetProvider.toLowerCase());
+		const exact =
+			providers.find((e) => e.providerId === targetProvider) ??
+			providers.find((e) => e.providerId.toLowerCase() === targetProvider.toLowerCase());
 		return exact ? matchInProvider(exact) : undefined;
 	}
 	for (const configured of [true, false]) {

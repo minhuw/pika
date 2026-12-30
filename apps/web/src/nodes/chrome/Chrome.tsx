@@ -8,16 +8,20 @@
 import { ChevronDown, GitBranch, PanelRight, Search, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { MajorMode, ShellDomain } from "../workspace/majorMode";
-import { ModeArcSwitcher, type ModeActivityMap, type SwitcherEntry } from "./ModeArcSwitcher";
+import { type ModeActivityMap, ModeArcSwitcher, type SwitcherEntry } from "./ModeArcSwitcher";
 import { ShowSidebarButton, useTopBar } from "./SidebarColumn";
 import { tip } from "./Tooltips";
 
-/** Compact 28 px ghost toolbar button: neutral tonal hover/active fill, crisp 6 px radius. */
+/**
+ * Compact 28 px ghost toolbar button look for the few raw triggers that cannot render a `Button` (dropdown-menu
+ * triggers in other shards): neutral tonal hover/active fill, crisp 6 px radius. Prefer `Button variant="ghost"`
+ * (or `IconButton`) everywhere a real button is rendered.
+ */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-1.5 text-ui ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-1.5 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45 disabled:hover:bg-transparent data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink";
 
 function SearchGlyph() {
 	return <Search {...uiIcon(14)} className="shrink-0" />;
@@ -137,8 +141,7 @@ export function WorkspaceTopStrip({
 	const companionKeys = actionShortcut("companion.toggle");
 	const renderQuickOpen =
 		showQuickOpen ??
-		((domain === "agents" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing")) ||
-			domain === "conversations");
+		((domain === "agents" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing")) || domain === "conversations");
 
 	return (
 		<header
@@ -158,10 +161,7 @@ export function WorkspaceTopStrip({
 				{studioLeft ?? (
 					<>
 						{title && (
-							<span
-								className="min-w-0 truncate font-sans text-ui font-semibold text-ink"
-								data-workspace-title=""
-							>
+							<span className="min-w-0 truncate font-sans text-ui font-semibold text-ink" data-workspace-title="">
 								{title}
 							</span>
 						)}
@@ -169,16 +169,14 @@ export function WorkspaceTopStrip({
 						{place && title && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />}
 
 						{place && (
-							<button
+							<Button
 								type="button"
+								variant="ghost"
 								disabled={place.disabled || !place.onOpen}
 								aria-haspopup={place.onOpen ? "menu" : undefined}
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
-								className={cn(
-									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost disabled:opacity-60",
-									place.open && "bg-active text-ink",
-								)}
+								className={cn("max-w-[260px] min-w-0 shrink px-2 text-ui disabled:opacity-60", place.open && "bg-active text-ink")}
 								{...tip(place.title ?? place.label)}
 								data-workspace-place=""
 							>
@@ -186,7 +184,7 @@ export function WorkspaceTopStrip({
 								<span className="min-w-0 truncate">{place.label}</span>
 								{place.detail && <span className="shrink-0 text-meta text-subtle max-md:hidden">{place.detail}</span>}
 								{place.onOpen && <ChevronDownGlyph />}
-							</button>
+							</Button>
 						)}
 
 						{meta}
@@ -207,11 +205,11 @@ export function WorkspaceTopStrip({
 				{studioActions}
 
 				{renderQuickOpen && (
-					<button
+					<IconButton
 						type="button"
-						className={BAR_BUTTON}
+						variant="ghost"
+						label="Quick search"
 						disabled={!onQuickOpen}
-						aria-label="Quick search"
 						onClick={onQuickOpen}
 						{...tip(
 							onQuickOpen
@@ -223,22 +221,23 @@ export function WorkspaceTopStrip({
 						data-quick-open-bar=""
 					>
 						<SearchGlyph />
-					</button>
+					</IconButton>
 				)}
 
 				{domain === "agents" && codeTerminal && (
-					<button
+					<IconButton
 						type="button"
-						className={BAR_BUTTON}
+						variant="ghost"
+						className="data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink"
 						aria-pressed={codeTerminal.open}
-						aria-label={codeTerminal.open ? "Hide terminal drawer" : "Show terminal drawer"}
+						label={codeTerminal.open ? "Hide terminal drawer" : "Show terminal drawer"}
 						data-active={codeTerminal.open ? "true" : undefined}
 						data-toggle-code-terminal=""
 						onClick={codeTerminal.onToggle}
 						{...tip(codeTerminal.open ? "Hide terminal drawer" : "Show terminal drawer")}
 					>
 						<TerminalDrawerGlyph />
-					</button>
+					</IconButton>
 				)}
 
 				{domain === "agents" && onSelectMajorMode && (
@@ -262,11 +261,12 @@ export function WorkspaceTopStrip({
 				)}
 
 				{(domain === "documents" || (domain === "agents" && majorMode !== "agent")) && companion && (
-					<button
+					<IconButton
 						type="button"
-						className={cn(BAR_BUTTON, "max-sm:size-11")}
+						variant="ghost"
+						className="max-sm:size-11 data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink"
 						aria-pressed={companion.open}
-						aria-label={companion.open ? "Hide companion agent" : "Show companion agent"}
+						label={companion.open ? "Hide companion agent" : "Show companion agent"}
 						data-active={companion.open ? "true" : undefined}
 						data-toggle-companion=""
 						onClick={companion.onToggle}
@@ -277,21 +277,20 @@ export function WorkspaceTopStrip({
 						)}
 					>
 						<CompanionGlyph open={companion.open} />
-					</button>
+					</IconButton>
 				)}
 
 				{domain === "agents" && majorMode === "agent" && highlights && (
-					<button
+					<IconButton
 						type="button"
-						className={BAR_BUTTON}
+						variant="ghost"
+						className="relative data-active:bg-active data-active:text-ink aria-pressed:bg-active aria-pressed:text-ink"
 						aria-pressed={highlights.open}
-						aria-label={highlights.open ? "Hide session inspector" : "Show session inspector"}
+						label={highlights.open ? "Hide session inspector" : "Show session inspector"}
 						data-active={highlights.open ? "true" : undefined}
 						data-toggle-highlights=""
 						onClick={highlights.onToggle}
-						{...tip(
-							highlightsKeys ? `Session inspector (${highlightsKeys})` : "Session inspector",
-						)}
+						{...tip(highlightsKeys ? `Session inspector (${highlightsKeys})` : "Session inspector")}
 					>
 						<HighlightsGlyph open={highlights.open} />
 						{(highlights.hasActivity || highlights.hasAlert) && !highlights.open && (
@@ -305,7 +304,7 @@ export function WorkspaceTopStrip({
 								aria-hidden="true"
 							/>
 						)}
-					</button>
+					</IconButton>
 				)}
 
 				{overflowMenu}

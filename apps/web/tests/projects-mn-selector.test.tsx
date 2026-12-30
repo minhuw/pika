@@ -11,9 +11,10 @@ import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";
 import { cleanAgent, NodesClient, type NodesSnapshot } from "../src/nodes/client";
 import type { AgentInfo, ClientMessage, Request } from "../src/nodes/contract";
 import { NodesClientFactory, useWorkspaceRuntime, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
-import { ProjectKeys } from "../src/nodes/workspace-projects";
 import { CLOUD_AGENT_CAPABILITY } from "../src/nodes/workspace/cloudCollaboration";
-import { DraftThreadView, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "../src/nodes/workspace/DraftThreadView";
+import { type DraftThreadSubmitParams, DraftThreadView, type OpenSpawnDialogContext } from "../src/nodes/workspace/DraftThreadView";
+import { ProjectContextSelector, UNSCOPED_PROJECT_VALUE } from "../src/nodes/workspace/ProjectContextSelector";
+import { ProjectManagerDialog } from "../src/nodes/workspace/ProjectManagerDialog";
 import {
 	activeProjectRepos,
 	computeLocalProjectKey,
@@ -28,11 +29,10 @@ import {
 	resolveDefaultProjectContext,
 	resolveProjectsForRepo,
 } from "../src/nodes/workspace/projectContext";
-import { ProjectContextSelector, UNSCOPED_PROJECT_VALUE } from "../src/nodes/workspace/ProjectContextSelector";
-import { ProjectManagerDialog } from "../src/nodes/workspace/ProjectManagerDialog";
 import { OTHER, WorkspaceHub } from "../src/nodes/workspace/store";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { collectKnownReposFromSnapshot, useWorkspaceProjects } from "../src/nodes/workspace/useWorkspaceProjects";
+import { ProjectKeys } from "../src/nodes/workspace-projects";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { type LatestWorkspaceRefs, useAgentWorkspaceActions } from "../src/pages/workspace/useAgentWorkspaceActions";
 import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
@@ -142,13 +142,7 @@ function MultiSelectorHarness({
 	);
 }
 
-function StatefulProjectManagerHarness({
-	portalRoot,
-	calls,
-}: {
-	portalRoot: HTMLElement;
-	calls: Array<{ op: string; args: unknown[] }>;
-}) {
+function StatefulProjectManagerHarness({ portalRoot, calls }: { portalRoot: HTMLElement; calls: Array<{ op: string; args: unknown[] }> }) {
 	const [seq, setSeq] = useState(1);
 	const [projects, setProjects] = useState<LogicalProject[]>([
 		makeProject("proj_a", "Core Alpha", [makeLink("proj_a", REPO_SHARED, { isLegacyDefault: true })]),
@@ -189,15 +183,11 @@ function StatefulProjectManagerHarness({
 				}}
 				onLinkRepo={async (projectId, repoKey) => {
 					calls.push({ op: "link", args: [projectId, repoKey] });
-					setProjects((cur) =>
-						cur.map((p) => (p.id === projectId ? { ...p, repos: [...p.repos, makeLink(projectId, repoKey)] } : p)),
-					);
+					setProjects((cur) => cur.map((p) => (p.id === projectId ? { ...p, repos: [...p.repos, makeLink(projectId, repoKey)] } : p)));
 				}}
 				onUnlinkRepo={async (projectId, repoKey) => {
 					calls.push({ op: "unlink", args: [projectId, repoKey] });
-					setProjects((cur) =>
-						cur.map((p) => (p.id === projectId ? { ...p, repos: p.repos.filter((r) => r.repoKey !== repoKey) } : p)),
-					);
+					setProjects((cur) => cur.map((p) => (p.id === projectId ? { ...p, repos: p.repos.filter((r) => r.repoKey !== repoKey) } : p)));
 				}}
 			/>
 		</PortalContainer.Provider>
@@ -592,9 +582,7 @@ describe("useWorkspaceProjects M:N logical projects & legacy fallback", () => {
 		expect(result.current.logicalProjects.map((p) => p.id)).toEqual(["proj_a", "proj_b"]);
 
 		// Known repo collection exposes canonical keys cleanly.
-		expect(collectKnownReposFromSnapshot(snapshot, result.current.keys)).toEqual([
-			{ repoKey: REPO_SHARED, label: "acme/shared-core" },
-		]);
+		expect(collectKnownReposFromSnapshot(snapshot, result.current.keys)).toEqual([{ repoKey: REPO_SHARED, label: "acme/shared-core" }]);
 
 		// Reject legacy Deck key before hitting the wire.
 		await expect(result.current.linkRepo("proj_b", "local:foo@node:n1")).rejects.toThrow(/canonical/i);
@@ -790,11 +778,7 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				return client;
 			};
 
-			const renderShell = (
-				agent: AgentInfo,
-				logicalProjects: LogicalProject[],
-				rememberedProjectId?: string | null,
-			) => (
+			const renderShell = (agent: AgentInfo, logicalProjects: LogicalProject[], rememberedProjectId?: string | null) => (
 				<PortalContainer.Provider value={portalRoot}>
 					<ApiContext.Provider value={api}>
 						<NodesClientFactory.Provider value={factory}>
@@ -1087,7 +1071,11 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 					latest,
 					revealed,
 					viewOf: (id) => client.getSnapshot().nodes.find((n) => n.info.id === id),
-					agentOf: (id, agId) => client.getSnapshot().nodes.find((n) => n.info.id === id)?.agents?.find((a) => a.agentId === agId),
+					agentOf: (id, agId) =>
+						client
+							.getSnapshot()
+							.nodes.find((n) => n.info.id === id)
+							?.agents?.find((a) => a.agentId === agId),
 					placeFor: () => OTHER,
 					placeShown: () => OTHER,
 					newTerminal: vi.fn(),
@@ -1202,7 +1190,14 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			loadingList: false,
 			listError: null,
 			models: {
-				providers: [{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }] }],
+				providers: [
+					{
+						providerId: "anthropic",
+						name: "Anthropic",
+						configured: true,
+						models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+					},
+				],
 				models: [{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
 			},
 			loadingModels: false,

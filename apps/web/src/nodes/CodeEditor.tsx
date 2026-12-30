@@ -2,16 +2,14 @@ import { hunks } from "@pika/docs-text/merge";
 import { MessageSquarePlus, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
+import { Pressable } from "../components/ui/pressable";
 import { copyText } from "../lib/clipboard";
 import type { Theme } from "../lib/theme";
 import { type MenuEntry, menuAtPointer, useMenu } from "./chrome/Menu";
+import { choiceAfter, type UndoStep } from "./document-sync";
+import { toLf } from "./document-text";
 import { type DiffTab, type EditorTab, type FileTab, isDirty, type LspTargetTab } from "./editor";
-import {
-	clearActiveEditorStatus,
-	type CodeEditorStatus,
-	formatEditorLanguageLabel,
-	setActiveEditorStatus,
-} from "./editor-status";
+import { type CodeEditorStatus, clearActiveEditorStatus, formatEditorLanguageLabel, setActiveEditorStatus } from "./editor-status";
 import { normalizePosixPath } from "./files";
 import { MONO_FONT_FAMILY } from "./fonts";
 import { IS_MAC } from "./keys";
@@ -20,8 +18,6 @@ import { getLspBridge, setLspBridge } from "./lsp-bridge-handle";
 import { LspBridge } from "./monaco/lspBridge";
 import { monaco, themeName } from "./monaco/setup";
 import { clearUndo } from "./monaco/undo";
-import { choiceAfter, type UndoStep } from "./document-sync";
-import { toLf } from "./document-text";
 import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 /**
@@ -142,7 +138,8 @@ export interface ModelEntry {
 }
 
 /** Monaco tells nothing of the event in some tests. */
-const undoStepOf = (event?: { isUndoing: boolean; isRedoing: boolean }): UndoStep | undefined => (event?.isUndoing ? "undo" : event?.isRedoing ? "redo" : undefined);
+const undoStepOf = (event?: { isUndoing: boolean; isRedoing: boolean }): UndoStep | undefined =>
+	event?.isUndoing ? "undo" : event?.isRedoing ? "redo" : undefined;
 const EMPTY_OPEN: ReadonlySet<string> = new Set();
 const entryKey = (scope: string, key: string) => `${scope}\0${key}`;
 const language = (path: string) => languageFor(path, monaco.languages.getLanguages());
@@ -464,7 +461,6 @@ interface FloatingSelectionPillState {
 	left: number;
 }
 
-
 function computeSelectionPill(
 	editor: monaco.editor.IStandaloneCodeEditor,
 	model: monaco.editor.ITextModel | null | undefined,
@@ -488,10 +484,7 @@ function computeSelectionPill(
 	const maxLeft = hostWidth > 220 ? hostWidth - 216 : Math.max(8, hostWidth - 120);
 	const left = Math.max(8, Math.min(maxLeft, visible.left));
 	return {
-		selection:
-			lineOffset > 0
-				? { ...raw, startLine: raw.startLine + lineOffset, endLine: raw.endLine + lineOffset }
-				: raw,
+		selection: lineOffset > 0 ? { ...raw, startLine: raw.startLine + lineOffset, endLine: raw.endLine + lineOffset } : raw,
 		top,
 		left,
 	};
@@ -526,10 +519,7 @@ function attachEditorChatActions(
 				label: "Add to Chat",
 				...(hasKeys
 					? {
-							keybindings: [
-								monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL,
-								monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyL,
-							],
+							keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyL],
 						}
 					: {}),
 				run: () => {
@@ -581,10 +571,7 @@ export function buildEditorContextMenuItems(args: EditorContextMenuArgs): MenuEn
 	const pos = editor.getPosition();
 	const realLine = Math.max(1, (pos?.lineNumber ?? 1) + lineOffset);
 	const wordUnderCursor = pos && !model.isDisposed() ? model.getWordAtPosition(pos)?.word : undefined;
-	const searchSeed =
-		sel && !sel.snippet.includes("\n") && sel.snippet.length <= 120
-			? sel.snippet
-			: wordUnderCursor;
+	const searchSeed = sel && !sel.snippet.includes("\n") && sel.snippet.length <= 120 ? sel.snippet : wordUnderCursor;
 
 	const bridge = sharedLspBridge ?? getLspBridge();
 	const lspStatus = !readOnly && bridge ? bridge.getTabStatus(scope, path) : undefined;
@@ -761,10 +748,7 @@ export function buildEditorContextMenuItems(args: EditorContextMenuArgs): MenuEn
 	pushSection(editSection);
 
 	// 4. Reference Copy & Command Palette
-	const lineHint =
-		sel && sel.endLine > sel.startLine
-			? `:${sel.startLine}-${sel.endLine}`
-			: `:${sel ? sel.startLine : realLine}`;
+	const lineHint = sel && sel.endLine > sel.startLine ? `:${sel.startLine}-${sel.endLine}` : `:${sel ? sel.startLine : realLine}`;
 	pushSection([
 		{
 			id: "copy-path-line",
@@ -841,28 +825,30 @@ function FloatingSelectionChatBar({
 			onMouseDown={(e) => e.preventDefault()}
 			className="surface-popover pointer-events-auto absolute z-20 flex h-7 items-center gap-0.5 rounded-sm px-1 text-meta select-none"
 		>
-			<button
+			<Pressable
 				type="button"
+				variant="chip"
 				onClick={() => onAddToChat(pill.selection)}
 				data-editor-add-to-chat=""
-				className="inline-flex h-6 items-center gap-1.5 rounded-xs px-1.5 font-medium text-ink transition-colors hover:bg-hover outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+				className="h-6 gap-1.5 rounded-xs text-ink hover:bg-hover"
 			>
 				<MessageSquarePlus {...uiIcon(14)} className="shrink-0 text-accent" />
 				<span>Add to Chat</span>
 				<span className="font-mono text-meta text-subtle">{IS_MAC ? "⌘L" : "Ctrl+L"}</span>
-			</button>
+			</Pressable>
 			{onAddToNewChat && (
 				<>
 					<span className="h-3.5 w-px bg-line" aria-hidden="true" />
-					<button
+					<Pressable
 						type="button"
+						variant="chip"
 						onClick={() => onAddToNewChat(pill.selection)}
 						data-editor-add-to-new-chat=""
-						className="inline-flex h-6 items-center gap-1 rounded-xs px-1.5 text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="h-6 gap-1 rounded-xs font-normal text-muted hover:bg-hover hover:text-ink"
 					>
 						<Plus {...uiIcon(14)} className="shrink-0" />
 						<span>New Chat</span>
-					</button>
+					</Pressable>
 				</>
 			)}
 		</div>
@@ -1060,14 +1046,10 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 						refreshSelectionPill();
 					})
 				: undefined;
-		const scrollSub =
-			typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
-		const modelSwapSub =
-			typeof editor.onDidChangeModel === "function" ? editor.onDidChangeModel(() => setSelectionPill(null)) : undefined;
+		const scrollSub = typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
+		const modelSwapSub = typeof editor.onDidChangeModel === "function" ? editor.onDidChangeModel(() => setSelectionPill(null)) : undefined;
 		const focusSub =
-			typeof editor.onDidFocusEditorText === "function"
-				? editor.onDidFocusEditorText(() => publishStatus(current.current))
-				: undefined;
+			typeof editor.onDidFocusEditorText === "function" ? editor.onDidFocusEditorText(() => publishStatus(current.current)) : undefined;
 		const optionsSub =
 			typeof editor.onDidChangeModelOptions === "function"
 				? editor.onDidChangeModelOptions(() => publishStatus(current.current))
@@ -1565,10 +1547,8 @@ function LspTargetEditorView({
 						});
 					})
 				: undefined;
-		const scrollSub =
-			typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
-		const focusSub =
-			typeof editor.onDidFocusEditorText === "function" ? editor.onDidFocusEditorText(() => publishStatus()) : undefined;
+		const scrollSub = typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
+		const focusSub = typeof editor.onDidFocusEditorText === "function" ? editor.onDidFocusEditorText(() => publishStatus()) : undefined;
 		return () => {
 			setSelectionPill(null);
 			clearActiveEditorStatus(tab.key);

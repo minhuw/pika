@@ -1,11 +1,11 @@
 import {
-	sanitize,
 	type AgentInfo,
 	type AgentUIResponse,
 	type Checkout,
 	type PendingAgentUIRequest,
 	type ServiceTier,
 	type StopTaskTarget,
+	sanitize,
 	type TerminalInfo,
 } from "./contract";
 
@@ -83,7 +83,8 @@ export const EMPTY_AGENT_MUTATION_META: AgentMutationMeta = Object.freeze({
 	inFlightRequestIds: EMPTY_SET,
 });
 
-const defaultNow = (): number => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+const defaultNow = (): number =>
+	typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 const cleanTrimmed = (value: string | null): string => (value ? sanitize(value).trim() : "");
 
 export const agentLane = (agentId: string, field: string): string => `agent:${agentId}:${field}`;
@@ -378,7 +379,8 @@ export function buildResolvedApprovalRecord(params: {
 }): ResolvedApprovalRecord {
 	const { requestId, request, response, anchorEntryId } = params;
 	const method: PendingAgentUIRequest["method"] = request?.method ?? "confirm";
-	const note = "note" in response && typeof response.note === "string" ? truncateText(response.note, MAX_NOTE_CHARS) || undefined : undefined;
+	const note =
+		"note" in response && typeof response.note === "string" ? truncateText(response.note, MAX_NOTE_CHARS) || undefined : undefined;
 	let outcomeTone: ApprovalOutcomeTone = "positive";
 	let decisionLabel = "Submitted";
 	let summary: string | undefined;
@@ -403,9 +405,7 @@ export function buildResolvedApprovalRecord(params: {
 			for (const q of request.payload.questions) {
 				const ans = byId.get(q.id);
 				if (!ans) continue;
-				const labels = (ans.selected ?? [])
-					.map((optId) => q.options?.find((o) => o.id === optId)?.label ?? optId)
-					.filter(Boolean);
+				const labels = (ans.selected ?? []).map((optId) => q.options?.find((o) => o.id === optId)?.label ?? optId).filter(Boolean);
 				const custom = ans.otherText?.trim();
 				const vals = [...labels, ...(custom ? [custom] : [])];
 				if (vals.length === 0) continue;

@@ -51,8 +51,7 @@ const DRAWER_POPUP_BASE =
 const DRAWER_POPUP_SIDE: Record<DrawerSide, string> = {
 	right: "h-full w-[min(480px,100vw)] border-l border-line-strong data-starting-style:translate-x-4 data-ending-style:translate-x-4",
 	left: "h-full w-[min(480px,100vw)] border-r border-line-strong data-starting-style:-translate-x-4 data-ending-style:-translate-x-4",
-	bottom:
-		"max-h-[85vh] w-full rounded-t-md border-t border-line-strong data-starting-style:translate-y-4 data-ending-style:translate-y-4",
+	bottom: "max-h-[85vh] w-full rounded-t-md border-t border-line-strong data-starting-style:translate-y-4 data-ending-style:translate-y-4",
 };
 
 function DrawerContent({

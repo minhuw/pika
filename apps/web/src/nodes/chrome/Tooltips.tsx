@@ -15,7 +15,7 @@
 import { useEffect, useState } from "react";
 import { ShortcutKeys } from "../../components/Keycap";
 import { Tooltip, TooltipContent } from "../../components/ui/tooltip";
-import { actionShortcut, type ActionId } from "../keys";
+import { type ActionId, actionShortcut } from "../keys";
 
 /** A control's tooltip, with the shortcut of the action it runs. */
 export function tip(label: string | undefined, action?: ActionId): { "data-tip"?: string; "data-tip-keys"?: string } {

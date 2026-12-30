@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type PointerEvent } from "react";
+import { type KeyboardEvent, type PointerEvent, useRef } from "react";
 import { cn } from "../components/ui";
 
 /** The line of a divider in a hit area of 7px or 8px: stronger under the pointer, blue with the focus. */

@@ -32,15 +32,7 @@ import {
  * Bot actors always render; human actors render only when `explicit` (thread header),
  * keeping the sidebar rail uncluttered by default.
  */
-export function ActorBadge({
-	actor,
-	explicit = false,
-	className,
-}: {
-	actor: AgentActor;
-	explicit?: boolean;
-	className?: string;
-}) {
+export function ActorBadge({ actor, explicit = false, className }: { actor: AgentActor; explicit?: boolean; className?: string }) {
 	if (actor.kind === "human") {
 		if (!explicit) return null;
 		const detail = formatActorDescription(actor);
@@ -71,10 +63,7 @@ export function ActorBadge({
 			data-controller-generation={String(actor.generation)}
 			{...(actor.botId ? { "data-actor-bot-id": actor.botId } : {})}
 			{...(actor.execFloor ? { "data-exec-floor": actor.execFloor } : {})}
-			className={cn(
-				"inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none",
-				className,
-			)}
+			className={cn("inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none", className)}
 		>
 			<Bot {...uiIcon(14)} className="shrink-0 opacity-80" />
 			<span className="truncate">{actor.label}</span>
@@ -104,7 +93,10 @@ export function NeedsUpgradeBanner({
 		<div
 			role="status"
 			data-needs-upgrade-banner=""
-			className={cn("flex items-center gap-2 rounded-sm border border-yellow/30 bg-yellow-soft/60 px-3 py-2 text-meta text-yellow", className)}
+			className={cn(
+				"flex items-center gap-2 rounded-sm border border-yellow/30 bg-yellow-soft/60 px-3 py-2 text-meta text-yellow",
+				className,
+			)}
 		>
 			<span className="min-w-0">
 				{nodeName} needs upgrade — Cloud Bot control (Assign, Take over) needs pika-node 0.11.0
@@ -339,17 +331,12 @@ export function PauseStatusLine({ pauseStatus, currentBotEpoch, nodes }: PauseSt
 	if (view.phase === "pause_committed") {
 		const pendingParts: string[] = [];
 		if (view.pendingCloudCount > 0) {
-			pendingParts.push(
-				`${view.pendingCloudCount} Cloud ${view.pendingCloudCount === 1 ? "conversation" : "conversations"}`,
-			);
+			pendingParts.push(`${view.pendingCloudCount} Cloud ${view.pendingCloudCount === 1 ? "conversation" : "conversations"}`);
 		}
 		if (view.pendingConnectedNodeNames.length > 0) {
 			pendingParts.push(view.pendingConnectedNodeNames.join(", "));
 		}
-		const primaryText =
-			pendingParts.length > 0
-				? `Paused — draining ${pendingParts.join(" and ")}.`
-				: "Paused — draining active work.";
+		const primaryText = pendingParts.length > 0 ? `Paused — draining ${pendingParts.join(" and ")}.` : "Paused — draining active work.";
 
 		return (
 			<div role="status" className="mt-1 space-y-0.5 text-meta text-subtle" data-pause-status="pause_committed">

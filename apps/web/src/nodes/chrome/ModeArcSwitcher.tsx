@@ -13,11 +13,9 @@
 
 import { Code, FileText, Globe, Monitor, PencilLine, Sparkles } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
-import { cn } from "../../components/ui";
-import { usePortalContainer } from "../../components/ui/portal";
+import { Button, cn, Dialog, DialogContent, Pressable } from "../../components/ui";
 import { getMajorModeMeta, type MajorMode } from "../workspace/majorMode";
 import { tip } from "./Tooltips";
 
@@ -145,6 +143,7 @@ export function ModeArcSwitcher({
 	modeRef.current = mode;
 
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
+	const cardRefs = useRef(new Map<SwitcherEntry, HTMLButtonElement>());
 	const arcRowRef = useRef<HTMLDivElement | null>(null);
 	const draggingRef = useRef(false);
 	const dragMovedRef = useRef(false);
@@ -155,10 +154,11 @@ export function ModeArcSwitcher({
 	const prevOpenRef = useRef(false);
 	const ctrlHeldOpenRef = useRef(false);
 	const ctrlNavigatedRef = useRef(false);
+	/** Whether closing should return real focus to the trigger (false for a Ctrl-hold peek, which must not steal focus). */
+	const returnFocusRef = useRef(true);
 
-	const contextPortal = usePortalContainer();
-	const mountTarget =
-		portalContainer !== undefined ? portalContainer : (contextPortal ?? (typeof document !== "undefined" ? document.body : null));
+	// `portalContainer` is accepted for compatibility; the Base UI Dialog portals into the workspace PortalContainer.
+	void portalContainer;
 
 	const setOpenState = useCallback(
 		(next: boolean) => {
@@ -175,10 +175,14 @@ export function ModeArcSwitcher({
 		setFocusedMode(next);
 	}, []);
 
-	// Sync focused item to current mode whenever the switcher opens (including externally controlled opens).
+	// Sync focused item to current mode whenever the switcher opens (including externally controlled opens), and move
+	// real DOM focus onto that card so keyboard focus is never merely visual. A Ctrl-hold peek keeps focus where it was.
 	useEffect(() => {
 		if (isOpen && !prevOpenRef.current) {
 			updateFocused(mode);
+			if (!ctrlHeldOpenRef.current) {
+				queueMicrotask(() => cardRefs.current.get(mode)?.focus());
+			}
 		}
 		if (!isOpen) {
 			draggingRef.current = false;
@@ -191,6 +195,7 @@ export function ModeArcSwitcher({
 
 	const commitMode = useCallback(
 		(nextMode: SwitcherEntry) => {
+			returnFocusRef.current = !ctrlHeldOpenRef.current;
 			draggingRef.current = false;
 			dragMovedRef.current = false;
 			ctrlHeldOpenRef.current = false;
@@ -202,6 +207,7 @@ export function ModeArcSwitcher({
 	);
 
 	const cancelAndClose = useCallback(() => {
+		returnFocusRef.current = !ctrlHeldOpenRef.current;
 		draggingRef.current = false;
 		dragMovedRef.current = false;
 		ctrlHeldOpenRef.current = false;
@@ -260,7 +266,6 @@ export function ModeArcSwitcher({
 			cancelPending();
 			if (!ctrlHeldOpenRef.current) return;
 			const shouldCommit = ctrlNavigatedRef.current;
-			ctrlHeldOpenRef.current = false;
 			ctrlNavigatedRef.current = false;
 			if (shouldCommit) {
 				commitMode(focusedModeRef.current);
@@ -388,6 +393,7 @@ export function ModeArcSwitcher({
 				if (next) {
 					if (ctrlHeld) ctrlNavigatedRef.current = true;
 					updateFocused(next);
+					if (!ctrlHeld) queueMicrotask(() => cardRefs.current.get(next)?.focus());
 				}
 				return;
 			}
@@ -397,6 +403,7 @@ export function ModeArcSwitcher({
 				event.stopPropagation();
 				if (ctrlHeld) ctrlNavigatedRef.current = true;
 				updateFocused(order[0]!);
+				if (!ctrlHeld) queueMicrotask(() => cardRefs.current.get(order[0]!)?.focus());
 				return;
 			}
 
@@ -405,6 +412,7 @@ export function ModeArcSwitcher({
 				event.stopPropagation();
 				if (ctrlHeld) ctrlNavigatedRef.current = true;
 				updateFocused(order[order.length - 1]!);
+				if (!ctrlHeld) queueMicrotask(() => cardRefs.current.get(order[order.length - 1]!)?.focus());
 				return;
 			}
 
@@ -487,99 +495,98 @@ export function ModeArcSwitcher({
 	const reducedMotion = prefersReducedMotion();
 	const focusIdx = Math.max(0, order.indexOf(focusedMode));
 
-	const overlay =
-		isOpen && mountTarget
-			? createPortal(
-					<div
-						role="dialog"
-						aria-label="Mode switcher"
-						data-mode-arc-overlay=""
-						onClick={cancelAndClose}
-						className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center px-4 select-none"
-					>
-						<div
-							ref={arcRowRef}
-							data-mode-arc-row=""
-							onClick={(event) => event.stopPropagation()}
-							className="relative flex h-[96px] items-end justify-center gap-2"
-						>
-							{order.map((id, idx) => {
-								const dist = Math.abs(idx - focusIdx);
-								const isFocus = idx === focusIdx;
-								const isCurrent = id === mode;
-								const cardActivity = id === "documents" ? undefined : activity?.[id];
-								const hotkey = String(idx + 1);
-								const scale = isFocus ? 1.08 : dist === 1 ? 0.97 : 0.9;
-								const lift = isFocus ? -10 : dist === 1 ? -2 : 5;
-								const rot = isFocus ? 0 : (idx - (order.length - 1) / 2) * 3;
-								const opacity = isFocus ? 1 : dist === 1 ? 0.92 : 0.78;
-								const dotRingColor = isFocus ? "var(--color-ink)" : "var(--color-float)";
+	const overlay = (
+		<Dialog
+			open={isOpen}
+			modal={!ctrlHeldOpenRef.current}
+			onOpenChange={(next) => {
+				if (!next) cancelAndClose();
+			}}
+		>
+			<DialogContent
+				aria-modal={false as never}
+				aria-label="Mode switcher"
+				forceBackdrop={false}
+				backdropClassName="bg-transparent"
+				initialFocus={() => (ctrlHeldOpenRef.current ? false : (cardRefs.current.get(modeRef.current) ?? true))}
+				finalFocus={() => (returnFocusRef.current ? (triggerRef.current ?? false) : false)}
+				onClick={cancelAndClose}
+				className="top-1/2 flex max-w-none -translate-x-1/2 -translate-y-1/2 items-center justify-center border-0 bg-transparent p-0 shadow-none select-none"
+				data-mode-arc-overlay=""
+			>
+				<div
+					ref={arcRowRef}
+					data-mode-arc-row=""
+					onClick={(event) => event.stopPropagation()}
+					className="relative flex h-[96px] items-end justify-center gap-2"
+				>
+					{order.map((id, idx) => {
+						const dist = Math.abs(idx - focusIdx);
+						const isFocus = idx === focusIdx;
+						const isCurrent = id === mode;
+						const cardActivity = id === "documents" ? undefined : activity?.[id];
+						const hotkey = String(idx + 1);
+						const scale = isFocus ? 1.08 : dist === 1 ? 0.97 : 0.9;
+						const lift = isFocus ? -10 : dist === 1 ? -2 : 5;
+						const rot = isFocus ? 0 : (idx - (order.length - 1) / 2) * 3;
+						const opacity = isFocus ? 1 : dist === 1 ? 0.92 : 0.78;
+						const dotRingColor = isFocus ? "var(--color-ink)" : "var(--color-float)";
 
-								return (
-									<button
-										key={id}
-										type="button"
-										data-major-mode={id}
-										data-mode-hotkey={hotkey}
-										data-arc-focused={isFocus ? "true" : "false"}
-										data-arc-current={isCurrent ? "true" : "false"}
-										aria-current={isCurrent ? "true" : undefined}
-										onPointerEnter={() => updateFocused(id)}
-										onClick={(event) => {
-											event.stopPropagation();
-											commitMode(id);
-										}}
-										className={cn(
-											"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-md border pt-2.5 pb-1.5 outline-none motion-reduce:transition-none",
-											"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-										)}
-										style={{
-											transform: `translateY(${lift}px) scale(${scale}) rotate(${rot}deg)`,
-											opacity,
-											transition: reducedMotion ? "none" : SPRING_TRANSITION,
-											background: isFocus ? "var(--color-ink)" : "var(--color-float)",
-											color: isFocus ? "var(--color-page)" : "var(--color-ink)",
-											borderColor: isFocus
-												? "var(--color-ink)"
-												: isCurrent
-													? "var(--color-line-strong)"
-													: "var(--color-menu-line)",
-											boxShadow: isFocus ? "var(--shadow-popover)" : "var(--shadow-float)",
-										}}
-									>
-										<Keycap
-											token={hotkey}
-											size="xs"
-											tone={isFocus ? "solid" : "subtle"}
-											as="span"
-											className="absolute top-1 left-1"
+						return (
+							<Pressable
+								key={id}
+								ref={(el) => {
+									if (el) cardRefs.current.set(id, el);
+									else cardRefs.current.delete(id);
+								}}
+								type="button"
+								data-major-mode={id}
+								data-mode-hotkey={hotkey}
+								data-arc-focused={isFocus ? "true" : "false"}
+								data-arc-current={isCurrent ? "true" : "false"}
+								aria-current={isCurrent ? "true" : undefined}
+								onPointerEnter={() => updateFocused(id)}
+								onClick={() => commitMode(id)}
+								className={cn(
+									"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-md border pt-2.5 pb-1.5 motion-reduce:transition-none",
+								)}
+								style={{
+									transform: `translateY(${lift}px) scale(${scale}) rotate(${rot}deg)`,
+									opacity,
+									transition: reducedMotion ? "none" : SPRING_TRANSITION,
+									background: isFocus ? "var(--color-ink)" : "var(--color-float)",
+									color: isFocus ? "var(--color-page)" : "var(--color-ink)",
+									borderColor: isFocus ? "var(--color-ink)" : isCurrent ? "var(--color-line-strong)" : "var(--color-menu-line)",
+									boxShadow: isFocus ? "var(--shadow-popover)" : "var(--shadow-float)",
+								}}
+							>
+								<Keycap token={hotkey} size="xs" tone={isFocus ? "solid" : "subtle"} as="span" className="absolute top-1 left-1" />
+								<span className="relative inline-flex items-center justify-center">
+									<ModeGlyph mode={id} size={16} />
+									{cardActivity?.active && (
+										<span
+											data-mode-activity-dot={id}
+											className={cn("absolute -top-0.5 -right-1 size-1.5 rounded-full", toneDotClass(cardActivity.tone))}
+											style={{ boxShadow: `0 0 0 2px ${dotRingColor}` }}
+											aria-hidden="true"
 										/>
-										<span className="relative inline-flex items-center justify-center">
-											<ModeGlyph mode={id} size={16} />
-											{cardActivity?.active && (
-												<span
-													data-mode-activity-dot={id}
-													className={cn("absolute -top-0.5 -right-1 size-1.5 rounded-full", toneDotClass(cardActivity.tone))}
-													style={{ boxShadow: `0 0 0 2px ${dotRingColor}` }}
-													aria-hidden="true"
-												/>
-											)}
-										</span>
-										<span className="text-meta leading-none font-medium">{entryLabel(id)}</span>
-									</button>
-								);
-							})}
-						</div>
-					</div>,
-					mountTarget,
-				)
-			: null;
+									)}
+								</span>
+								<span className="text-meta leading-none font-medium">{entryLabel(id)}</span>
+							</Pressable>
+						);
+					})}
+				</div>
+			</DialogContent>
+		</Dialog>
+	);
 
 	return (
 		<>
-			<button
+			<Button
 				ref={triggerRef}
 				type="button"
+				variant="ghost"
 				data-mode-switcher-trigger=""
 				data-current-mode={mode}
 				data-major-mode-trigger={mode}
@@ -590,8 +597,7 @@ export function ModeArcSwitcher({
 				onClick={handleTriggerClick}
 				{...tip("Switch mode (hold Ctrl)")}
 				className={cn(
-					"relative inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-ui font-medium text-ink ws-ghost",
-					"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
+					"relative gap-1.5 rounded-full px-2.5 font-medium text-ink data-active:bg-active data-active:text-ink aria-expanded:bg-active aria-expanded:text-ink",
 					className,
 				)}
 			>
@@ -604,7 +610,7 @@ export function ModeArcSwitcher({
 						aria-hidden="true"
 					/>
 				)}
-			</button>
+			</Button>
 			{overlay}
 		</>
 	);

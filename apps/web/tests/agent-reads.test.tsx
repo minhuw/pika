@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PikaApi } from "../src/lib/api";
 import { AgentReadContext, useAgentReads, useReadAtEnd } from "../src/nodes/agentReads";
@@ -8,12 +8,24 @@ import type { NodesSnapshot } from "../src/nodes/client";
 import { agentInboxKey } from "../src/nodes/workspace/inbox";
 
 const key = agentInboxKey("node", "agent");
-const snapshot = (turn: number | undefined, running = false) => ({
-	nodes: [{ info: { id: "node" }, agents: [{
-		agentId: "agent", sessionId: "s", runState: running ? "running" : "idle",
-		leafId: running ? "old" : "new", pendingRequests: [], completedTurn: turn,
-	}] }],
-}) as unknown as NodesSnapshot;
+const snapshot = (turn: number | undefined, running = false) =>
+	({
+		nodes: [
+			{
+				info: { id: "node" },
+				agents: [
+					{
+						agentId: "agent",
+						sessionId: "s",
+						runState: running ? "running" : "idle",
+						leafId: running ? "old" : "new",
+						pendingRequests: [],
+						completedTurn: turn,
+					},
+				],
+			},
+		],
+	}) as unknown as NodesSnapshot;
 
 const server = () => {
 	let through = 0;
@@ -30,8 +42,13 @@ const server = () => {
 };
 
 const mount = (api: PikaApi, initialProps: NodesSnapshot, uid = "alice", enabled = true) =>
-	renderHook((state) => useAgentReads(state, api, { uid, features: enabled ? ["agent_reads"] : [] }, [{ id: "bot", hostNodeId: "node" }]), { initialProps });
-const flush = async (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+	renderHook((state) => useAgentReads(state, api, { uid, features: enabled ? ["agent_reads"] : [] }, [{ id: "bot", hostNodeId: "node" }]), {
+		initialProps,
+	});
+const flush = async (ms = 0) =>
+	act(async () => {
+		await vi.advanceTimersByTimeAsync(ms);
+	});
 afterEach(() => {
 	cleanup();
 	localStorage.clear();
@@ -110,7 +127,9 @@ it("only reads a mounted conversation at its end in a foreground window", async 
 	const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
 	const hook = renderHook(({ turn, pinned }) => useReadAtEnd("node", "agent", turn, pinned, el), {
 		initialProps: { turn: 1, pinned: true },
-		wrapper: ({ children }: { children: ReactNode }) => <AgentReadContext.Provider value={a.result.current.store}>{children}</AgentReadContext.Provider>,
+		wrapper: ({ children }: { children: ReactNode }) => (
+			<AgentReadContext.Provider value={a.result.current.store}>{children}</AgentReadContext.Provider>
+		),
 	});
 	await flush(4000);
 	expect(through()).toBe(0);
@@ -135,7 +154,9 @@ it("follows the revision cursor across pages and keeps a newer click made during
 	vi.useFakeTimers();
 	const { api, sync } = server();
 	let release!: () => void;
-	const waitForNetwork = new Promise<void>((resolve) => { release = resolve; });
+	const waitForNetwork = new Promise<void>((resolve) => {
+		release = resolve;
+	});
 	sync.mockImplementationOnce(async () => {
 		await waitForNetwork;
 		return { items: [{ node: "node", agent: "agent", through: 1, revision: 5 }], more: true };
@@ -167,12 +188,15 @@ it("picks up a same-browser read while offline, ignoring other accounts and olde
 	sync.mockRejectedValue(new Error("offline"));
 	const a = mount(api, snapshot(2));
 	await flush();
-	const send = (uid: string, through: number) => act(() => {
-		window.dispatchEvent(new StorageEvent("storage", {
-			key: "pika.agent-read.v1:" + JSON.stringify(["", "/", uid]) + ":" + key,
-			newValue: String(through),
-		}));
-	});
+	const send = (uid: string, through: number) =>
+		act(() => {
+			window.dispatchEvent(
+				new StorageEvent("storage", {
+					key: "pika.agent-read.v1:" + JSON.stringify(["", "/", uid]) + ":" + key,
+					newValue: String(through),
+				}),
+			);
+		});
 	send("bob", 2);
 	expect(a.result.current.unread.has(key)).toBe(true);
 	send("alice", 2);

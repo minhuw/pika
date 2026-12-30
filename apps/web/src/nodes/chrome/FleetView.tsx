@@ -11,6 +11,7 @@ import { Icon, uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { Callout, cn } from "../../components/ui";
 import { Button } from "../../components/ui/button";
+import { Pressable } from "../../components/ui/pressable";
 import { ActiveSessionsPage } from "../../pages/ActiveSessions";
 import type { Renderer } from "../renderer";
 import { tip } from "./Tooltips";
@@ -229,17 +230,15 @@ export function FleetCanvas({
 								{nodeItems.map((node) => (
 									<li key={node.id} data-fleet-node={node.id}>
 										{onSelectNode ? (
-											<button
+											<Pressable
+												variant="row"
 												type="button"
 												onClick={() => onSelectNode(node.id)}
 												className="flex w-full items-center justify-between gap-3 rounded-xs px-1 py-2 text-left text-ui transition-colors hover:bg-hover/60"
 											>
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
-														className={cn(
-															"size-[6px] shrink-0 rounded-full",
-															node.online === false ? "bg-subtle" : "bg-green-glyph",
-														)}
+														className={cn("size-[6px] shrink-0 rounded-full", node.online === false ? "bg-subtle" : "bg-green-glyph")}
 														aria-hidden="true"
 													/>
 													<span className="truncate font-medium">{node.name}</span>
@@ -248,15 +247,12 @@ export function FleetCanvas({
 												<span className={cn("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
 													{node.online === false ? "Offline" : "Online"}
 												</span>
-											</button>
+											</Pressable>
 										) : (
 											<div className="flex items-center justify-between gap-3 py-2 text-ui">
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
-														className={cn(
-															"size-[6px] shrink-0 rounded-full",
-															node.online === false ? "bg-subtle" : "bg-green-glyph",
-														)}
+														className={cn("size-[6px] shrink-0 rounded-full", node.online === false ? "bg-subtle" : "bg-green-glyph")}
 														aria-hidden="true"
 													/>
 													<span className="truncate font-medium">{node.name}</span>

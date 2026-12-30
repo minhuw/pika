@@ -1,8 +1,8 @@
 import { ChevronDown } from "lucide-react";
 import { type KeyboardEvent, useRef, useState } from "react";
-import { KeycapGroup } from "../../components/Keycap";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { KeycapGroup } from "../../components/Keycap";
+import { Button, cn, Pressable } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import type { AgentThinkingLevel } from "../contract";
 import { EffortBars } from "./hud/modelIcons";
@@ -63,16 +63,20 @@ export const thinkingLevelLabel = (level: AgentThinkingLevel | undefined): strin
 	THINKING_EFFORT_OPTIONS_WITH_MAX.find((o) => o.level === (level ?? "medium"))?.label ?? "Medium";
 
 /** Cycles to the next supported thinking effort level. */
-export function cycleThinkingLevel(
-	current: AgentThinkingLevel | undefined,
-	supported?: readonly AgentThinkingLevel[],
-): AgentThinkingLevel {
+export function cycleThinkingLevel(current: AgentThinkingLevel | undefined, supported?: readonly AgentThinkingLevel[]): AgentThinkingLevel {
 	const pool =
 		supported && supported.length > 0
 			? THINKING_EFFORT_OPTIONS_WITH_MAX.filter((o) => supported.includes(o.level))
 			: THINKING_EFFORT_OPTIONS;
 	if (pool.length === 0) return "off";
-	const effective = supported && supported.length > 0 ? clampThinkingToSupported(current, supported) : current === undefined ? "off" : current === "max" ? "xhigh" : current;
+	const effective =
+		supported && supported.length > 0
+			? clampThinkingToSupported(current, supported)
+			: current === undefined
+				? "off"
+				: current === "max"
+					? "xhigh"
+					: current;
 	const index = pool.findIndex((o) => o.level === effective);
 	return pool[index < 0 ? 0 : (index + 1) % pool.length]!.level;
 }
@@ -143,28 +147,43 @@ export function ThinkingEffortPicker({
 
 	if (reasoningSupported === false) {
 		if (hideWhenUnsupported) {
-			return <button type="button" hidden disabled aria-hidden="true" tabIndex={-1} data-thinking-picker="" data-thinking-unsupported="true" />;
+			return (
+				<Button
+					type="button"
+					variant="ghost"
+					hidden
+					disabled
+					aria-hidden="true"
+					tabIndex={-1}
+					data-thinking-picker=""
+					data-thinking-unsupported="true"
+				/>
+			);
 		}
 		return (
-			<button
+			<Button
 				type="button"
+				variant="ghost"
 				disabled
 				aria-disabled="true"
 				aria-label="Thinking not supported by this model"
 				data-thinking-picker=""
 				data-thinking-unsupported="true"
 				data-tip="This model does not support extended thinking"
-				className={cn("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink select-none", className)}
+				className={cn("h-7 gap-1.5 rounded-xs px-1.5 text-ui text-ink select-none", className)}
 			>
 				<EffortBars bars={0} muted />
 				<span>No thinking</span>
-			</button>
+			</Button>
 		);
 	}
 
 	const options = resolveOptions(includeMax, supportedLevels);
 	const current = resolveOption(value, includeMax, supportedLevels);
-	const activeIndex = Math.max(0, options.findIndex((o) => o.level === current.level));
+	const activeIndex = Math.max(
+		0,
+		options.findIndex((o) => o.level === current.level),
+	);
 	const hoveredIndex = hoveredLevel ? options.findIndex((o) => o.level === hoveredLevel) : -1;
 	const previewIndex = hoveredIndex >= 0 ? hoveredIndex : activeIndex;
 	const previewOption = options[previewIndex] ?? current;
@@ -209,18 +228,14 @@ export function ThinkingEffortPicker({
 		}
 	};
 
-	const scaleTag =
-		previewOption.level === "off"
-			? "OFF"
-			: previewOption.level === "max"
-				? "MAX"
-				: `${previewIndex}/${maxStep}`;
+	const scaleTag = previewOption.level === "off" ? "OFF" : previewOption.level === "max" ? "MAX" : `${previewIndex}/${maxStep}`;
 
 	return (
 		<Popover open={isOpen} onOpenChange={setOpen} modal={false}>
-			<button
+			<Button
 				ref={triggerRef}
 				type="button"
+				variant="ghost"
 				disabled={disabled}
 				aria-haspopup="dialog"
 				aria-expanded={isOpen}
@@ -234,7 +249,7 @@ export function ThinkingEffortPicker({
 					setOpen(!isOpen);
 				}}
 				className={cn(
-					"inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60",
+					"h-7 gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 select-none disabled:opacity-60",
 					className,
 					isOpen && "bg-hover text-ink",
 				)}
@@ -242,7 +257,7 @@ export function ThinkingEffortPicker({
 				{showBars && <EffortBars bars={current.bars} className={showChevron ? "hidden @max-[308px]:inline-flex" : undefined} />}
 				<span className="truncate @max-[308px]:hidden">{current.label}</span>
 				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />}
-			</button>
+			</Button>
 
 			<PopoverContent
 				anchor={triggerRef}
@@ -279,12 +294,11 @@ export function ThinkingEffortPicker({
 						const offActive = option.level === "off" && previewIndex === 0;
 
 						return (
-							<button
+							<Pressable
 								key={option.level}
 								ref={(el) => {
 									optionRefs.current[idx] = el;
 								}}
-								type="button"
 								role="radio"
 								aria-checked={isSelected}
 								onClick={() => commit(option.level)}
@@ -293,7 +307,7 @@ export function ThinkingEffortPicker({
 								data-thinking-option={option.level}
 								data-selected={isSelected ? "true" : undefined}
 								className={cn(
-									"relative flex h-[60px] flex-col items-center justify-end gap-1.5 rounded-xs border px-0.5 pt-2 pb-1.5 outline-none transition-[background-color,border-color,color] duration-100 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+									"relative flex h-[60px] flex-col items-center justify-end gap-1.5 rounded-xs border px-0.5 pt-2 pb-1.5 transition-[background-color,border-color,color] duration-100 select-none",
 									isSelected
 										? "border-line-strong bg-raised text-ink shadow-inset"
 										: isHovered
@@ -338,7 +352,7 @@ export function ThinkingEffortPicker({
 									{option.shortLabel}
 								</span>
 								{option.shortLabel !== option.label && <span className="sr-only">{option.label}</span>}
-							</button>
+							</Pressable>
 						);
 					})}
 				</div>

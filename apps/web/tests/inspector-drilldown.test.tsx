@@ -9,7 +9,12 @@ const noop = () => {};
 const jsonResponse = (body: unknown, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-function makeToolResultEntry(id: string, toolName: string, details: Record<string, unknown>, extra?: { isError?: boolean; timestamp?: number }): AgentAttachEntry {
+function makeToolResultEntry(
+	id: string,
+	toolName: string,
+	details: Record<string, unknown>,
+	extra?: { isError?: boolean; timestamp?: number },
+): AgentAttachEntry {
 	return {
 		type: "message",
 		id,
@@ -118,9 +123,7 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			}),
 		];
 
-		const { container } = render(
-			<FloatingHighlightsCard open onClose={noop} memories={memories} onOpenMemory={onOpenMemory} />,
-		);
+		const { container } = render(<FloatingHighlightsCard open onClose={noop} memories={memories} onOpenMemory={onOpenMemory} />);
 
 		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
 		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
@@ -275,7 +278,15 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			if (url.endsWith("/api/v1/memory")) {
 				return jsonResponse({
 					scopes: [
-						{ key: "project:pika", kind: "project", label: "pika", noteCount: 2, indexLines: 38, limitLines: 200, updatedAt: "2026-12-24T09:00:00Z" },
+						{
+							key: "project:pika",
+							kind: "project",
+							label: "pika",
+							noteCount: 2,
+							indexLines: 38,
+							limitLines: 200,
+							updatedAt: "2026-12-24T09:00:00Z",
+						},
 						{ key: "project:other", kind: "project", label: "other", noteCount: 5, updatedAt: "2026-12-24T09:00:00Z" },
 						{ key: "room:ws-auth", kind: "room", label: "ws-auth", noteCount: 1, updatedAt: "2026-12-24T09:00:00Z" },
 						{ key: "room:unrelated", kind: "room", label: "unrelated", noteCount: 4, updatedAt: "2026-12-24T09:00:00Z" },

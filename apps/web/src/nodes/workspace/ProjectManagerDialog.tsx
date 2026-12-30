@@ -8,23 +8,11 @@
  */
 import { useEffect, useId, useMemo, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { ActionRow, Field, RowList, Section } from "../../components/ui";
+import { ActionRow, Field, Pressable, RowList, Section } from "../../components/ui";
 import { Button } from "../../components/ui/button";
-import {
-	Dialog,
-	DialogContent,
-	DialogDescription,
-	DialogFooter,
-	DialogTitle,
-} from "../../components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
-import {
-	Select,
-	SelectContent,
-	SelectItem,
-	SelectTrigger,
-	SelectValue,
-} from "../../components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { apiErrorCode } from "../../lib/api";
 import type { LogicalProject } from "../../lib/types";
 import { validProjectName } from "../workspace-projects";
@@ -51,10 +39,7 @@ export interface ProjectManagerDialogProps {
 	/** Canonical repository keys discovered from connected nodes' checkouts. */
 	knownRepos?: readonly KnownRepoOption[];
 	onCreateProject: (input: { name: string; repos?: string[] }) => Promise<unknown>;
-	onUpdateProject: (
-		id: string,
-		patch: { name?: string | null; collapsed?: boolean; published?: boolean },
-	) => Promise<unknown>;
+	onUpdateProject: (id: string, patch: { name?: string | null; collapsed?: boolean; published?: boolean }) => Promise<unknown>;
 	onDeleteProject: (id: string) => Promise<unknown>;
 	onLinkRepo: (projectId: string, repoKey: string) => Promise<unknown>;
 	onUnlinkRepo: (projectId: string, repoKey: string) => Promise<unknown>;
@@ -83,8 +68,7 @@ function validateAndNormalizeRepoKey(raw: string): { ok: true; key: string } | {
 	if (isLegacyDeckKey(trimmed)) {
 		return {
 			ok: false,
-			error:
-				"Legacy Deck keys (local:<name>@node:<id>) are not allowed. Use a canonical repo:https://... or local:<nodeId>:<16-hex> key.",
+			error: "Legacy Deck keys (local:<name>@node:<id>) are not allowed. Use a canonical repo:https://... or local:<nodeId>:<16-hex> key.",
 		};
 	}
 	const canonical = normalizeCanonicalRepoKey(trimmed);
@@ -160,10 +144,7 @@ export function ProjectManagerDialog({
 		return out.sort((a, b) => a.label.localeCompare(b.label, "en", { sensitivity: "base" }));
 	}, [knownRepos]);
 
-	const knownLabelByKey = useMemo(
-		() => new Map(canonicalKnownRepos.map((opt) => [opt.repoKey, opt.label])),
-		[canonicalKnownRepos],
-	);
+	const knownLabelByKey = useMemo(() => new Map(canonicalKnownRepos.map((opt) => [opt.repoKey, opt.label])), [canonicalKnownRepos]);
 	const repoLabelOf = (repoKey: string) => knownLabelByKey.get(repoKey) ?? formatRepoKeyLabel(repoKey);
 
 	const availableForCreate = useMemo(
@@ -290,13 +271,11 @@ export function ProjectManagerDialog({
 				onOpenChange(nextOpen);
 			}}
 		>
-			<DialogContent
-				className="flex max-h-[85vh] w-[min(92vw,680px)] max-w-[680px] flex-col"
-				data-dialog="project-manager"
-			>
+			<DialogContent className="flex max-h-[85vh] w-[min(92vw,680px)] max-w-[680px] flex-col" data-dialog="project-manager">
 				<DialogTitle>Projects</DialogTitle>
 				<DialogDescription>
-					Organize logical Projects across repositories, or create zero-repo Projects for documents and knowledge. A repository can belong to multiple Projects.
+					Organize logical Projects across repositories, or create zero-repo Projects for documents and knowledge. A repository can belong
+					to multiple Projects.
 				</DialogDescription>
 
 				<div className="mt-4 min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
@@ -315,25 +294,21 @@ export function ProjectManagerDialog({
 						}}
 					>
 						<Field label="New project" htmlFor={createNameId}>
-								<Input
-									id={createNameId}
-									value={newName}
-									onChange={(event) => {
-										setNewName(event.target.value);
-										if (error) setError(null);
-									}}
-									placeholder="Platform core, Product docs…"
-									disabled={busy}
-									autoFocus
-									data-project-create-name=""
-								/>
+							<Input
+								id={createNameId}
+								value={newName}
+								onChange={(event) => {
+									setNewName(event.target.value);
+									if (error) setError(null);
+								}}
+								placeholder="Platform core, Product docs…"
+								disabled={busy}
+								autoFocus
+								data-project-create-name=""
+							/>
 						</Field>
 
-						<Field
-							label="Initial repositories"
-							htmlFor={createRepoId}
-							hint="Optional — leave empty for a docs or knowledge project."
-						>
+						<Field label="Initial repositories" htmlFor={createRepoId} hint="Optional — leave empty for a docs or knowledge project.">
 							<div className="flex flex-col gap-1.5">
 								{availableForCreate.length > 0 && (
 									<Select
@@ -394,7 +369,7 @@ export function ProjectManagerDialog({
 											className="inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-2 text-meta text-ink"
 										>
 											<span className="max-w-[220px] truncate">{repoLabelOf(repoKey)}</span>
-											<button
+											<Pressable
 												type="button"
 												disabled={busy}
 												aria-label={`Remove ${repoLabelOf(repoKey)}`}
@@ -402,7 +377,7 @@ export function ProjectManagerDialog({
 												className="inline-flex items-center text-muted hover:text-ink"
 											>
 												<Icon name="close" {...uiIcon(14)} />
-											</button>
+											</Pressable>
 										</span>
 									))}
 								</div>
@@ -410,13 +385,7 @@ export function ProjectManagerDialog({
 						</Field>
 
 						<div className="flex justify-end pt-1">
-							<Button
-								type="submit"
-								variant="default"
-								size="default"
-								disabled={busy || !newName.trim()}
-								data-project-create-submit=""
-							>
+							<Button type="submit" variant="default" size="default" disabled={busy || !newName.trim()} data-project-create-submit="">
 								{busy ? "Saving…" : "Create project"}
 							</Button>
 						</div>
@@ -511,10 +480,8 @@ export function ProjectManagerDialog({
 																	className="shrink-0 text-muted"
 																/>
 																<span className="max-w-[240px] truncate">{repoLabel}</span>
-																{link.isLegacyDefault && (
-																	<span className="text-meta text-subtle">Default</span>
-																)}
-																<button
+																{link.isLegacyDefault && <span className="text-meta text-subtle">Default</span>}
+																<Pressable
 																	type="button"
 																	disabled={busy}
 																	aria-label={`Unlink ${repoLabel} from ${displayName}`}
@@ -524,7 +491,7 @@ export function ProjectManagerDialog({
 																	className="inline-flex items-center text-muted hover:text-red disabled:opacity-45"
 																>
 																	<Icon name="close" {...uiIcon(14)} />
-																</button>
+																</Pressable>
 															</span>
 														);
 													})}
@@ -561,13 +528,7 @@ export function ProjectManagerDialog({
 													>
 														Save
 													</Button>
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={busy}
-														onClick={() => setRenamingId(null)}
-													>
+													<Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setRenamingId(null)}>
 														Cancel
 													</Button>
 												</form>
@@ -632,13 +593,7 @@ export function ProjectManagerDialog({
 													>
 														Link
 													</Button>
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={busy}
-														onClick={() => setLinkingId(null)}
-													>
+													<Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setLinkingId(null)}>
 														Cancel
 													</Button>
 												</form>

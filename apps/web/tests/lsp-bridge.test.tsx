@@ -15,6 +15,11 @@
  */
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { ILanguageFeaturesService } from "monaco-editor/editor/common/services/languageFeatures";
+import { ITextModelService } from "monaco-editor/editor/common/services/resolverService";
+// Real Monaco 0.57.0 internal service registries (never mocked!)
+import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices";
+import { CommandsRegistry } from "monaco-editor/platform/commands/common/commands";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeLspSettingsPanel } from "../src/components/settings/NodeLspSettingsPanel";
 import {
@@ -25,20 +30,13 @@ import {
 	parseNodeFileUri,
 } from "../src/nodes/CodeEditor";
 import { NodeChannel, NodeRequestError } from "../src/nodes/channel";
-import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
-import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
-import { reply } from "./support/workspace";
-import {
-	isLspCallerAbortError,
-	isLspTransportTimeoutError,
-	type LspClientChannelLike,
-	NodeLspClient,
-} from "../src/nodes/client/lsp";
 import type { NodesClient, NodeView } from "../src/nodes/client";
+import { isLspCallerAbortError, isLspTransportTimeoutError, type LspClientChannelLike, NodeLspClient } from "../src/nodes/client/lsp";
 import type { LspRequestType, NodeEvent, Requests, Results } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import { clearActiveEditorStatus, formatEditorLanguageLabel, setActiveEditorStatus } from "../src/nodes/editor-status";
 import type { NodeFiles } from "../src/nodes/files";
+import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { resolveLspLanguageId } from "../src/nodes/language";
 import { setLspBridge } from "../src/nodes/lsp-bridge-handle";
 import {
@@ -75,21 +73,15 @@ import {
 	storeWorkspace,
 } from "../src/nodes/workspace/model";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
-
-// Real Monaco 0.57.0 internal service registries (never mocked!)
-import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices";
-import { ILanguageFeaturesService } from "monaco-editor/editor/common/services/languageFeatures";
-import { ITextModelService } from "monaco-editor/editor/common/services/resolverService";
-import { CommandsRegistry } from "monaco-editor/platform/commands/common/commands";
+import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
+import { reply } from "./support/workspace";
 
 const NODE_A = "550e8400-e29b-41d4-a716-446655440001";
 const NODE_B = "550e8400-e29b-41d4-a716-446655440002";
 
 const activeBridges: LspBridge[] = [];
 
-function createBridge(
-	host: Partial<ConstructorParameters<typeof LspBridge>[0]> = {},
-): LspBridge {
+function createBridge(host: Partial<ConstructorParameters<typeof LspBridge>[0]> = {}): LspBridge {
 	const bridge = new LspBridge({
 		openFileTab: host.openFileTab ?? vi.fn(),
 		openReadOnlyTargetTab: host.openReadOnlyTargetTab ?? vi.fn(),
@@ -143,10 +135,7 @@ class FakeLspChannel implements LspClientChannelLike {
 		signal?: AbortSignal,
 	) => { promise: Promise<unknown> };
 
-	constructor(
-		capabilities: readonly string[] = ["lsp"],
-		handler?: FakeLspChannel["handler"],
-	) {
+	constructor(capabilities: readonly string[] = ["lsp"], handler?: FakeLspChannel["handler"]) {
 		this.state = { kind: "ready", welcome: { capabilities } };
 		this.handler =
 			handler ??
@@ -227,10 +216,12 @@ function createFakeEditor(initialModel: monaco.editor.ITextModel | null = null):
 		keyUp: new Set<(e: { browserEvent?: { key?: string } }) => void>(),
 	};
 
-	const mkSub = <T extends (...args: never[]) => void>(set: Set<T>) => (cb: T) => {
-		set.add(cb);
-		return { dispose: () => set.delete(cb) };
-	};
+	const mkSub =
+		<T extends (...args: never[]) => void>(set: Set<T>) =>
+		(cb: T) => {
+			set.add(cb);
+			return { dispose: () => set.delete(cb) };
+		};
 
 	const editor = {
 		getDomNode: () => domNode,
@@ -595,9 +586,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 				if (nextChangeMode === "timeout") {
 					return {
 						promise: new Promise((_res, rej) => {
-							signal?.addEventListener("abort", () =>
-								rej(new DOMException(String(signal.reason || "aborted"), "AbortError")),
-							);
+							signal?.addEventListener("abort", () => rej(new DOMException(String(signal.reason || "aborted"), "AbortError")));
 						}),
 					};
 				}
@@ -851,22 +840,16 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		}
 		for (const p of langFeatures.signatureHelpProvider.all(entry.model)) {
 			expect(
-				(await p.provideSignatureHelp(
-					entry.model,
-					new monaco.Position(1, 1),
-					makeCancelToken(),
-					{ triggerKind: 1, isRetrigger: false } as never,
-				)) ?? null,
+				(await p.provideSignatureHelp(entry.model, new monaco.Position(1, 1), makeCancelToken(), {
+					triggerKind: 1,
+					isRetrigger: false,
+				} as never)) ?? null,
 			).toBeNull();
 		}
 		for (const p of langFeatures.codeActionProvider.all(entry.model)) {
 			expect(
-				(await p.provideCodeActions(
-					entry.model,
-					new monaco.Range(1, 1, 1, 2),
-					{ trigger: 1, markers: [] } as never,
-					makeCancelToken(),
-				)) ?? null,
+				(await p.provideCodeActions(entry.model, new monaco.Range(1, 1, 1, 2), { trigger: 1, markers: [] } as never, makeCancelToken())) ??
+					null,
 			).toBeNull();
 		}
 		expect(ch.calls.filter((c) => c.type === "lsp.request").length).toBe(reqCountBefore);
@@ -889,7 +872,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 	// 4. Dynamic `triggerCharacters`, `LocationLink` (`uri`), SignatureHelp, & Binding-Fenced `pika.lsp.applyCodeAction`
 
 	it("re-registers dynamic triggerCharacters, translates LocationLink/SignatureHelp/markdown safely, and enforces binding/range fences in pika.lsp.applyCodeAction", async () => {
-		let serverDocVer = 1;
+		const serverDocVer = 1;
 		const fixedChips: SurfaceContextChip[] = [];
 
 		const ch = new FakeLspChannel(["lsp"], (type, params) => {
@@ -1000,12 +983,10 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		// SignatureHelp defaults + `isTrusted: false` markdown
 		const sigResult = await sigProviders
 			.find((p) => p.signatureHelpTriggerCharacters?.includes("("))!
-			.provideSignatureHelp(
-				entry.model,
-				new monaco.Position(1, 5),
-				makeCancelToken(),
-				{ triggerKind: 1, isRetrigger: false } as monaco.languages.SignatureHelpContext,
-			);
+			.provideSignatureHelp(entry.model, new monaco.Position(1, 5), makeCancelToken(), {
+				triggerKind: 1,
+				isRetrigger: false,
+			} as monaco.languages.SignatureHelpContext);
 		expect(sigResult?.value.activeSignature).toBe(0);
 		expect(sigResult?.value.activeParameter).toBe(0);
 		const docMd = sigResult?.value.signatures[0]?.documentation as monaco.IMarkdownString;
@@ -1121,7 +1102,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 	it("isolates split-editor ?hoverId= cancellation, deduplicates targetKey fs.read, reuses live ModelRegistry models on mid-fetch tab-open, and clips readOnlyTarget hovers", async () => {
 		let fsReadCount = 0;
 		let resolveFsRead!: (val: { encoding: "utf8"; data: string; stat: { size: number; mtimeMs: number } }) => void;
-		let readTargetCalls: Array<{ path: string; startLine?: number; maxLines?: number }> = [];
+		const readTargetCalls: Array<{ path: string; startLine?: number; maxLines?: number }> = [];
 
 		const fakeFiles: NodeFiles = {
 			read: () => {
@@ -1497,9 +1478,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 
 		// `LspStatusPill`: hidden when node lacks `"lsp"`, shown when node advertises `"lsp"`, Fix with Agent fires `pinSurfaceChip`!
 		const oldNodeView = makeReadyNodeView(NODE_A, ["files", "agent"]);
-		const { container: hiddenContainer } = render(
-			<LspStatusPill nodeId={NODE_A} nodeView={oldNodeView} filePath="/repo/a.ts" />,
-		);
+		const { container: hiddenContainer } = render(<LspStatusPill nodeId={NODE_A} nodeView={oldNodeView} filePath="/repo/a.ts" />);
 		expect(hiddenContainer.innerHTML).toBe("");
 		cleanup();
 
@@ -1619,9 +1598,9 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 	});
 
 	it("handles pre-register & reconnect sync, concurrent syncFileModel dedup, stale open retry, busy recovery, in-flight codeAction fence, normalized/bg save, teardown reopen, & LRU clear", async () => {
-		let openCalls: Array<Record<string, unknown>> = [];
-		let changeCalls: Array<Record<string, unknown>> = [];
-		let saveCalls: Array<Record<string, unknown>> = [];
+		const openCalls: Array<Record<string, unknown>> = [];
+		const changeCalls: Array<Record<string, unknown>> = [];
+		const saveCalls: Array<Record<string, unknown>> = [];
 		let failFirstOpenAsStale = true;
 		let failNextChangeAsBusy = false;
 		let resolveCodeAction: ((v: unknown) => void) | undefined;
@@ -1851,12 +1830,8 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		const ed = createFakeEditor(entry.model);
 		const detach = bridge.attachEditor(ed.editor, NODE_A);
 		expect(ed.editor.addCommand).not.toHaveBeenCalled();
-		expect(ed.addedActions.get("editor.action.peekDefinition")?.keybindings).toEqual([
-			monaco.KeyMod.Alt | monaco.KeyCode.F12,
-		]);
-		expect(ed.addedActions.get("editor.action.goToReferences")?.keybindings).toEqual([
-			monaco.KeyMod.Shift | monaco.KeyCode.F12,
-		]);
+		expect(ed.addedActions.get("editor.action.peekDefinition")?.keybindings).toEqual([monaco.KeyMod.Alt | monaco.KeyCode.F12]);
+		expect(ed.addedActions.get("editor.action.goToReferences")?.keybindings).toEqual([monaco.KeyMod.Shift | monaco.KeyCode.F12]);
 		detach();
 
 		editorStore.dispose();
@@ -1929,12 +1904,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		expect(openCount).toBe(1);
 
 		render(
-			<LspStatusPill
-				nodeId={NODE_A}
-				nodeView={makeReadyNodeView(NODE_A, ["files", "lsp"])}
-				filePath="/repo/index.ts"
-				clientRole="admin"
-			/>,
+			<LspStatusPill nodeId={NODE_A} nodeView={makeReadyNodeView(NODE_A, ["files", "lsp"])} filePath="/repo/index.ts" clientRole="admin" />,
 		);
 
 		// Missing + installAvailable shows `TS · Install`, opens popover with Install action and NO Restart action!
@@ -1947,11 +1917,7 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 
 		// Clicking Install starts async install job -> binding transitions to `installing` WITHOUT premature reopen!
 		fireEvent.click(installBtn);
-		for (
-			let i = 0;
-			i < 20 && (installCalls.length < 1 || bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state !== "installing");
-			i++
-		) {
+		for (let i = 0; i < 20 && (installCalls.length < 1 || bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state !== "installing"); i++) {
 			await new Promise((r) => setTimeout(r, 5));
 		}
 		expect(installCalls).toEqual([{ serverId: "vtsls" }]);

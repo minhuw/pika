@@ -1,6 +1,6 @@
 import { readLocal, writeLocal } from "../lib/storage";
 import { agentLabel, type NodeView } from "./client";
-import { sanitize, type AgentInfo } from "./contract";
+import { type AgentInfo, sanitize } from "./contract";
 import { agentRawSection, cutOffByRestart } from "./workspace/inbox";
 
 export interface PaneAlert {
@@ -89,19 +89,35 @@ export class PaneAlerts {
 				const now = { waiting: agentWaiting(agent), running: agent.runState === "running", turn: agent.completedTurn };
 				const before = this.#seenAgents.get(key);
 				const restart = cutOffByRestart(agent);
-				const finished = before !== undefined && (now.turn !== undefined && before.turn !== undefined
-					? now.turn > before.turn
-					: before.running && (agent.runState === "waiting_input" || agent.runState === "idle"));
+				const finished =
+					before !== undefined &&
+					(now.turn !== undefined && before.turn !== undefined
+						? now.turn > before.turn
+						: before.running && (agent.runState === "waiting_input" || agent.runState === "idle"));
 				// Whether a turn is unread is known once the server has answered, and once the agent rests. Till then it is kept.
 				const section = agentRawSection(agent);
-				const undecided = finished && !onScreen && now.turn !== undefined && unread !== undefined && (!loaded || section === "working" || (section === "needs" && !restart));
+				const undecided =
+					finished &&
+					!onScreen &&
+					now.turn !== undefined &&
+					unread !== undefined &&
+					(!loaded || section === "working" || (section === "needs" && !restart));
 				this.#seenAgents.set(key, undecided && before ? { ...now, turn: before.turn } : now);
 
-				const base = { node: view.info.id, agentId: agent.agentId, title: agentLabel(agent, view.link.kind === "ready" ? view.link.welcome?.home : undefined) };
+				const base = {
+					node: view.info.id,
+					agentId: agent.agentId,
+					title: agentLabel(agent, view.link.kind === "ready" ? view.link.welcome?.home : undefined),
+				};
 				if (finished && onScreen) {
 					if (now.turn !== undefined) this.#told.takeOnce(`${key}\nturn:${now.turn}`, Date.now());
-				} else if (finished && !undecided && screen.canAlert !== false && (!unread || unread.has(key))
-					&& (now.turn === undefined || this.#told.takeOnce(`${key}\nturn:${now.turn}`, Date.now()))) {
+				} else if (
+					finished &&
+					!undecided &&
+					screen.canAlert !== false &&
+					(!unread || unread.has(key)) &&
+					(now.turn === undefined || this.#told.takeOnce(`${key}\nturn:${now.turn}`, Date.now()))
+				) {
 					const failed = agent.failedTurn && agent.failedTurn.turn > (before?.turn ?? 0) ? agent.failedTurn : undefined;
 					if (failed) {
 						const why = failed.reason ? `. ${sanitize(failed.reason)}` : "";

@@ -1,8 +1,8 @@
 import { Check, Languages } from "lucide-react";
 import { type FormEvent, useMemo, useRef, useState } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Pressable } from "../../components/ui";
+import { Input } from "../../components/ui/input";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import { normalizeAgentLanguage } from "../contract";
 import { COMPOSER_LANGUAGE_PRESETS } from "./sessionLanguage";
@@ -103,7 +103,7 @@ export function ComposerLanguagePicker({
 			}}
 			modal={false}
 		>
-			<button
+			<Pressable
 				ref={triggerRef}
 				type="button"
 				disabled={disabled}
@@ -132,77 +132,70 @@ export function ComposerLanguagePicker({
 				)}
 			>
 				<Languages {...uiIcon(14)} className="shrink-0" />
-				{active ? (
-					<span className="max-w-[84px] truncate">{active}</span>
-				) : (
-					!compact && <span className="truncate">Auto</span>
-				)}
-			</button>
+				{active ? <span className="max-w-[84px] truncate">{active}</span> : !compact && <span className="truncate">Auto</span>}
+			</Pressable>
 
-			<PopoverContent
-				anchor={triggerRef}
-				side="top"
-				align="end"
-				sideOffset={6}
-				className="w-[224px] p-1"
-				data-language-menu=""
-			>
+			<PopoverContent anchor={triggerRef} side="top" align="end" sideOffset={6} className="w-[224px] p-1" data-language-menu="">
 				<div className="flex items-center justify-between gap-2 px-2 py-1">
 					<span className="text-meta font-medium text-subtle">Response language</span>
 					{switched && (
-						<button
+						<Button
 							type="button"
 							onClick={() => commit(undefined)}
 							data-language-reset=""
 							className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							variant="ghost"
+							size="xs"
 						>
 							Reset
-						</button>
+						</Button>
 					)}
 				</div>
 
 				<div className="space-y-0.5">
 					{showAutoOption && (
-						<button
+						<Pressable
 							type="button"
 							onClick={() => commit(undefined)}
 							data-language-option="auto"
 							data-selected={!active ? "true" : undefined}
 							className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-hover"
+							variant="row"
 						>
 							<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
 								{!active && <Check {...uiIcon(14)} />}
 							</span>
 							<span className={cn("min-w-0 flex-1 truncate", !active && "font-medium")}>Auto</span>
 							<span className="shrink-0 text-meta text-subtle">Follow prompt</span>
-						</button>
+						</Pressable>
 					)}
 
 					{options.map((name) => {
 						const isSelected = sameLang(active, name);
 						const isDefault = pinned && sameLang(base, name);
 						return (
-							<button
+							<Pressable
 								key={name}
 								type="button"
 								onClick={() => commit(isDefault ? undefined : name)}
 								data-language-option={name}
 								data-selected={isSelected ? "true" : undefined}
 								className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-hover"
+								variant="row"
 							>
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
 									{isSelected && <Check {...uiIcon(14)} />}
 								</span>
 								<span className={cn("min-w-0 flex-1 truncate", isSelected && "font-medium")}>{name}</span>
 								{isDefault && <span className="shrink-0 text-meta text-subtle">Default</span>}
-							</button>
+							</Pressable>
 						);
 					})}
 				</div>
 
 				<form onSubmit={handleCustomSubmit} className="mt-1 border-t border-line px-1.5 pt-1.5 pb-1">
 					<div className="flex items-center gap-1">
-						<PlainInput
+						<Input
 							type="text"
 							value={customDraft}
 							onChange={(event) => {
@@ -215,15 +208,15 @@ export function ComposerLanguagePicker({
 							data-language-custom-input=""
 							className="h-6 min-w-0 flex-1 rounded-xs border border-line bg-page px-2 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
 						/>
-						<button
+						<IconButton
 							type="submit"
 							disabled={!customDraft.trim()}
-							aria-label="Apply custom language"
 							data-language-custom-apply=""
 							className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:opacity-30"
+							label="Apply custom language"
 						>
 							<Check {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 					{customError && (
 						<p role="alert" data-language-custom-error="" className="mt-1 px-0.5 text-meta text-red">

@@ -6,7 +6,6 @@
  */
 import { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import { Check } from "lucide-react";
-import { useTextField } from "../../lib/composition";
 import { uiIcon } from "../icons";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
@@ -24,7 +23,6 @@ function ComboboxInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
 		<ComboboxPrimitive.Input
 			data-slot="combobox-input"
 			className={typeof className === "function" ? (state) => cn(COMBOBOX_INPUT, className(state)) : cn(COMBOBOX_INPUT, className)}
-			{...useTextField(props)}
 			{...props}
 		/>
 	);

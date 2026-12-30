@@ -55,7 +55,14 @@ export type ActionId =
 	| "rail.remove";
 
 /** Switch between Workspace v2's five Emacs-inspired Major Modes (and summon the Magnetic Arc Fan switcher). */
-export type ModeActionId = "mode.switcher" | "mode.agent" | "mode.code" | "mode.writing" | "mode.browser" | "mode.desktop" | "mode.documents";
+export type ModeActionId =
+	| "mode.switcher"
+	| "mode.agent"
+	| "mode.code"
+	| "mode.writing"
+	| "mode.browser"
+	| "mode.desktop"
+	| "mode.documents";
 
 /** "Go to tab N" in the focused group; tab 9 is the last tab, as in browsers. */
 export type TabNumberId = "tab.1" | "tab.2" | "tab.3" | "tab.4" | "tab.5" | "tab.6" | "tab.7" | "tab.8" | "tab.9";
@@ -77,16 +84,80 @@ export interface ActionSpec {
 
 export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "settings", label: "Open client settings", group: "General", mac: ["Cmd+,"], other: ["Ctrl+Shift+,"], terminal: true, text: true },
-	{ id: "help", label: "Show these shortcuts", group: "General", mac: ["?", "Cmd+/"], other: ["?", "Ctrl+/"], terminal: false, text: false },
+	{
+		id: "help",
+		label: "Show these shortcuts",
+		group: "General",
+		mac: ["?", "Cmd+/"],
+		other: ["?", "Ctrl+/"],
+		terminal: false,
+		text: false,
+	},
 	{ id: "commandPalette", label: "Command palette", group: "General", mac: ["Cmd+K"], other: ["Ctrl+K"], terminal: true, text: true },
-	{ id: "quickOpen", label: "Quick search (threads, conversations, files)", group: "General", mac: ["Cmd+P"], other: ["Ctrl+Shift+P"], terminal: true, text: true },
-	{ id: "sidebar.left", label: "Show or hide the agent list", group: "General", mac: ["Cmd+Shift+\\"], other: ["Ctrl+Shift+Alt+B"], terminal: true, text: true },
-	{ id: "files.toggle", label: "Show or hide the explorer and changes", group: "General", mac: ["Cmd+\\"], other: ["Ctrl+Shift+\\"], terminal: true, text: true },
-	{ id: "search.files", label: "Search in files", group: "Files", mac: ["Cmd+Shift+F"], other: ["Ctrl+Shift+S"], terminal: true, text: true },
-	{ id: "search.replace", label: "Replace in files", group: "Files", mac: ["Cmd+Shift+H"], other: ["Ctrl+Shift+H"], terminal: true, text: true },
-	{ id: "chat.addSelection", label: "Add selected code or file to chat", group: "Files", mac: ["Cmd+Alt+L"], other: ["Ctrl+Shift+A"], terminal: true, text: true },
+	{
+		id: "quickOpen",
+		label: "Quick search (threads, conversations, files)",
+		group: "General",
+		mac: ["Cmd+P"],
+		other: ["Ctrl+Shift+P"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "sidebar.left",
+		label: "Show or hide the agent list",
+		group: "General",
+		mac: ["Cmd+Shift+\\"],
+		other: ["Ctrl+Shift+Alt+B"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "files.toggle",
+		label: "Show or hide the explorer and changes",
+		group: "General",
+		mac: ["Cmd+\\"],
+		other: ["Ctrl+Shift+\\"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "search.files",
+		label: "Search in files",
+		group: "Files",
+		mac: ["Cmd+Shift+F"],
+		other: ["Ctrl+Shift+S"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "search.replace",
+		label: "Replace in files",
+		group: "Files",
+		mac: ["Cmd+Shift+H"],
+		other: ["Ctrl+Shift+H"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "chat.addSelection",
+		label: "Add selected code or file to chat",
+		group: "Files",
+		mac: ["Cmd+Alt+L"],
+		other: ["Ctrl+Shift+A"],
+		terminal: true,
+		text: true,
+	},
 	// Ctrl+Alt+M would be AltGr+M, which types a letter on several layouts.
-	{ id: "doc.comment", label: "Comment on the selection in a document", group: "Files", mac: ["Cmd+Alt+M"], other: ["Ctrl+Shift+Alt+C"], terminal: false, text: true },
+	{
+		id: "doc.comment",
+		label: "Comment on the selection in a document",
+		group: "Files",
+		mac: ["Cmd+Alt+M"],
+		other: ["Ctrl+Shift+Alt+C"],
+		terminal: false,
+		text: true,
+	},
 	// Workspace v2 Major Modes and Minor Mode overlays:
 	// - Cmd+1..5 / Ctrl+1..5 are browser tab keys (RESERVED), Cmd+Alt+1..3 / Ctrl+Shift+1..3 focus panes,
 	//   Cmd+Ctrl+1..9 / Ctrl+Shift+Alt+1..9 jump tabs, and Cmd+Shift+3..5 are macOS screenshot chords.
@@ -95,44 +166,260 @@ export const ACTIONS: readonly ActionSpec[] = [
 	//   companion.toggle uses Cmd+Ctrl+\ on macOS and Ctrl+Shift+L elsewhere.
 	// - Cmd+Shift+M is handled locally inside ComposerDock for Model Picker, so mode.switcher uses Cmd+Ctrl+M on macOS
 	//   and Ctrl+Shift+Alt+M elsewhere (both terminal-safe and non-colliding).
-	{ id: "mode.switcher", label: "Open mode switcher", group: "General", mac: ["Cmd+Ctrl+M"], other: ["Ctrl+Shift+Alt+M"], terminal: true, text: true },
-	{ id: "mode.agent", label: "Switch to Agent mode", group: "General", mac: ["Cmd+Alt+Shift+1"], other: ["Ctrl+Shift+F1"], terminal: true, text: true },
-	{ id: "mode.code", label: "Switch to Code mode", group: "General", mac: ["Cmd+Alt+Shift+2"], other: ["Ctrl+Shift+F2"], terminal: true, text: true },
-	{ id: "mode.writing", label: "Switch to Writing mode", group: "General", mac: ["Cmd+Alt+Shift+3"], other: ["Ctrl+Shift+F3"], terminal: true, text: true },
-	{ id: "mode.browser", label: "Switch to Browser mode", group: "General", mac: ["Cmd+Alt+Shift+4"], other: ["Ctrl+Shift+F4"], terminal: true, text: true },
-	{ id: "mode.desktop", label: "Switch to Desktop mode", group: "General", mac: ["Cmd+Alt+Shift+5"], other: ["Ctrl+Shift+F5"], terminal: true, text: true },
-	{ id: "mode.documents", label: "Open Documents", group: "General", mac: ["Cmd+Alt+Shift+6"], other: ["Ctrl+Shift+F6"], terminal: true, text: true },
-	{ id: "companion.toggle", label: "Show or hide the docked Agent companion", group: "General", mac: ["Cmd+Ctrl+\\"], other: ["Ctrl+Shift+L"], terminal: true, text: true },
-	{ id: "highlights.toggle", label: "Show or hide the Highlights card", group: "General", mac: ["Cmd+Ctrl+H"], other: ["Ctrl+Shift+Alt+H"], terminal: true, text: true },
-	{ id: "rail.filter", label: "Filter the agent list", group: "Agents", mac: ["Cmd+Alt+F"], other: ["Ctrl+Shift+Alt+F"], terminal: true, text: true },
-	{ id: "rail.find", label: "Filter the agent list (in the list)", group: "Agents", mac: ["/"], other: ["/"], terminal: false, text: false, only: "rail" },
-	{ id: "rail.rename", label: "Rename the project or checkout", group: "Agents", mac: ["F2"], other: ["F2"], terminal: false, text: false, only: "rail" },
-	{ id: "rail.remove", label: "Remove the checkout from Workspace, or the worktree", group: "Agents", mac: ["Delete", "Backspace"], other: ["Delete", "Backspace"], terminal: false, text: false, only: "rail" },
-	{ id: "pane.next", label: "Next agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowDown"], other: ["Ctrl+Shift+ArrowDown"], terminal: true, text: true },
-	{ id: "pane.previous", label: "Previous agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowUp"], other: ["Ctrl+Shift+ArrowUp"], terminal: true, text: true },
-	{ id: "pane.waiting", label: "Next pane waiting for you", group: "Panes", mac: ["Cmd+Alt+Enter"], other: ["Ctrl+Shift+Enter"], terminal: true, text: true },
-	{ id: "agent.new", label: "New agent thread", group: "Agents", mac: ["Cmd+Ctrl+N"], other: ["Ctrl+Shift+O"], terminal: true, text: true },
-	{ id: "terminal.new", label: "New terminal in this worktree", group: "Panes", mac: ["Cmd+Alt+T"], other: ["Ctrl+Shift+`"], terminal: true, text: true },
-	{ id: "focus.terminal", label: "Focus the terminal", group: "Panes", mac: ["Cmd+Alt+1"], other: ["Ctrl+Shift+1"], terminal: true, text: true },
-	{ id: "focus.files", label: "Focus the file tree or changes", group: "Panes", mac: ["Cmd+Alt+2"], other: ["Ctrl+Shift+2"], terminal: true, text: true },
-	{ id: "focus.editor", label: "Focus the editor", group: "Panes", mac: ["Cmd+Alt+3"], other: ["Ctrl+Shift+3"], terminal: true, text: true },
-	{ id: "tab.next", label: "Next tab in the group", group: "Tabs", mac: ["Cmd+Ctrl+ArrowRight"], other: ["Ctrl+Shift+Alt+PageDown"], terminal: true, text: true },
-	{ id: "tab.previous", label: "Previous tab in the group", group: "Tabs", mac: ["Cmd+Ctrl+ArrowLeft"], other: ["Ctrl+Shift+Alt+PageUp"], terminal: true, text: true },
-	...TAB_NUMBERS.map((n): ActionSpec => ({
-		id: `tab.${n}`,
-		label: n === 9 ? "Last tab in the group" : `Tab ${n} in the group`,
-		group: "Tabs",
-		mac: [`Cmd+Ctrl+${n}`],
-		other: [`Ctrl+Shift+Alt+${n}`],
+	{
+		id: "mode.switcher",
+		label: "Open mode switcher",
+		group: "General",
+		mac: ["Cmd+Ctrl+M"],
+		other: ["Ctrl+Shift+Alt+M"],
 		terminal: true,
 		text: true,
-	})),
+	},
+	{
+		id: "mode.agent",
+		label: "Switch to Agent mode",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+1"],
+		other: ["Ctrl+Shift+F1"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "mode.code",
+		label: "Switch to Code mode",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+2"],
+		other: ["Ctrl+Shift+F2"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "mode.writing",
+		label: "Switch to Writing mode",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+3"],
+		other: ["Ctrl+Shift+F3"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "mode.browser",
+		label: "Switch to Browser mode",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+4"],
+		other: ["Ctrl+Shift+F4"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "mode.desktop",
+		label: "Switch to Desktop mode",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+5"],
+		other: ["Ctrl+Shift+F5"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "mode.documents",
+		label: "Open Documents",
+		group: "General",
+		mac: ["Cmd+Alt+Shift+6"],
+		other: ["Ctrl+Shift+F6"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "companion.toggle",
+		label: "Show or hide the docked Agent companion",
+		group: "General",
+		mac: ["Cmd+Ctrl+\\"],
+		other: ["Ctrl+Shift+L"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "highlights.toggle",
+		label: "Show or hide the Highlights card",
+		group: "General",
+		mac: ["Cmd+Ctrl+H"],
+		other: ["Ctrl+Shift+Alt+H"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "rail.filter",
+		label: "Filter the agent list",
+		group: "Agents",
+		mac: ["Cmd+Alt+F"],
+		other: ["Ctrl+Shift+Alt+F"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "rail.find",
+		label: "Filter the agent list (in the list)",
+		group: "Agents",
+		mac: ["/"],
+		other: ["/"],
+		terminal: false,
+		text: false,
+		only: "rail",
+	},
+	{
+		id: "rail.rename",
+		label: "Rename the project or checkout",
+		group: "Agents",
+		mac: ["F2"],
+		other: ["F2"],
+		terminal: false,
+		text: false,
+		only: "rail",
+	},
+	{
+		id: "rail.remove",
+		label: "Remove the checkout from Workspace, or the worktree",
+		group: "Agents",
+		mac: ["Delete", "Backspace"],
+		other: ["Delete", "Backspace"],
+		terminal: false,
+		text: false,
+		only: "rail",
+	},
+	{
+		id: "pane.next",
+		label: "Next agent in the list",
+		group: "Panes",
+		mac: ["Cmd+Ctrl+ArrowDown"],
+		other: ["Ctrl+Shift+ArrowDown"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "pane.previous",
+		label: "Previous agent in the list",
+		group: "Panes",
+		mac: ["Cmd+Ctrl+ArrowUp"],
+		other: ["Ctrl+Shift+ArrowUp"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "pane.waiting",
+		label: "Next pane waiting for you",
+		group: "Panes",
+		mac: ["Cmd+Alt+Enter"],
+		other: ["Ctrl+Shift+Enter"],
+		terminal: true,
+		text: true,
+	},
+	{ id: "agent.new", label: "New agent thread", group: "Agents", mac: ["Cmd+Ctrl+N"], other: ["Ctrl+Shift+O"], terminal: true, text: true },
+	{
+		id: "terminal.new",
+		label: "New terminal in this worktree",
+		group: "Panes",
+		mac: ["Cmd+Alt+T"],
+		other: ["Ctrl+Shift+`"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "focus.terminal",
+		label: "Focus the terminal",
+		group: "Panes",
+		mac: ["Cmd+Alt+1"],
+		other: ["Ctrl+Shift+1"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "focus.files",
+		label: "Focus the file tree or changes",
+		group: "Panes",
+		mac: ["Cmd+Alt+2"],
+		other: ["Ctrl+Shift+2"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "focus.editor",
+		label: "Focus the editor",
+		group: "Panes",
+		mac: ["Cmd+Alt+3"],
+		other: ["Ctrl+Shift+3"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "tab.next",
+		label: "Next tab in the group",
+		group: "Tabs",
+		mac: ["Cmd+Ctrl+ArrowRight"],
+		other: ["Ctrl+Shift+Alt+PageDown"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "tab.previous",
+		label: "Previous tab in the group",
+		group: "Tabs",
+		mac: ["Cmd+Ctrl+ArrowLeft"],
+		other: ["Ctrl+Shift+Alt+PageUp"],
+		terminal: true,
+		text: true,
+	},
+	...TAB_NUMBERS.map(
+		(n): ActionSpec => ({
+			id: `tab.${n}`,
+			label: n === 9 ? "Last tab in the group" : `Tab ${n} in the group`,
+			group: "Tabs",
+			mac: [`Cmd+Ctrl+${n}`],
+			other: [`Ctrl+Shift+Alt+${n}`],
+			terminal: true,
+			text: true,
+		}),
+	),
 	{ id: "tab.close", label: "Close the tab", group: "Tabs", mac: ["Cmd+Ctrl+W"], other: ["Ctrl+Shift+Alt+W"], terminal: true, text: true },
-	{ id: "tab.reopen", label: "Reopen the closed tab", group: "Tabs", mac: ["Cmd+Ctrl+Shift+T"], other: ["Ctrl+Shift+Alt+T"], terminal: true, text: true },
-	{ id: "find", label: "Find in the terminal", group: "Terminal", mac: ["Cmd+F"], other: ["Ctrl+Shift+F"], terminal: true, text: true, only: "terminal" },
+	{
+		id: "tab.reopen",
+		label: "Reopen the closed tab",
+		group: "Tabs",
+		mac: ["Cmd+Ctrl+Shift+T"],
+		other: ["Ctrl+Shift+Alt+T"],
+		terminal: true,
+		text: true,
+	},
+	{
+		id: "find",
+		label: "Find in the terminal",
+		group: "Terminal",
+		mac: ["Cmd+F"],
+		other: ["Ctrl+Shift+F"],
+		terminal: true,
+		text: true,
+		only: "terminal",
+	},
 	...PANE_ACTIONS,
-	{ id: "diff.next", label: "Next change", group: "Diff", mac: ["F7", "Alt+ArrowDown"], other: ["F7", "Alt+ArrowDown"], terminal: false, text: true, only: "diff" },
-	{ id: "diff.previous", label: "Previous change", group: "Diff", mac: ["Shift+F7", "Alt+ArrowUp"], other: ["Shift+F7", "Alt+ArrowUp"], terminal: false, text: true, only: "diff" },
+	{
+		id: "diff.next",
+		label: "Next change",
+		group: "Diff",
+		mac: ["F7", "Alt+ArrowDown"],
+		other: ["F7", "Alt+ArrowDown"],
+		terminal: false,
+		text: true,
+		only: "diff",
+	},
+	{
+		id: "diff.previous",
+		label: "Previous change",
+		group: "Diff",
+		mac: ["Shift+F7", "Alt+ArrowUp"],
+		other: ["Shift+F7", "Alt+ArrowUp"],
+		terminal: false,
+		text: true,
+		only: "diff",
+	},
 ];
 
 const SPECS = new Map(ACTIONS.map((spec) => [spec.id, spec]));
@@ -150,20 +437,94 @@ export const BUILT_IN: readonly { label: string; mac: string; other: string }[] 
 /** The browser's and the system's own chords: a binding to one is refused. */
 export const RESERVED: { readonly mac: readonly string[]; readonly other: readonly string[] } = {
 	mac: [
-		"Cmd+W", "Cmd+T", "Cmd+N", "Cmd+L", "Cmd+Q", "Cmd+H", "Cmd+M", "Cmd+R", "Cmd+Shift+T", "Cmd+Shift+N", "Cmd+Shift+W",
-		"Cmd+[", "Cmd+]", "Cmd+Shift+[", "Cmd+Shift+]", "Cmd+Alt+ArrowLeft", "Cmd+Alt+ArrowRight", "Cmd+Alt+I", "Cmd+Alt+J", "Cmd+Alt+B",
-		"Cmd+C", "Cmd+V", "Cmd+X", "Cmd+A", "Cmd+Z", "Cmd+Shift+Z", "Cmd+`", "Cmd+Tab",
-		"Cmd+1", "Cmd+2", "Cmd+3", "Cmd+4", "Cmd+5", "Cmd+6", "Cmd+7", "Cmd+8", "Cmd+9",
+		"Cmd+W",
+		"Cmd+T",
+		"Cmd+N",
+		"Cmd+L",
+		"Cmd+Q",
+		"Cmd+H",
+		"Cmd+M",
+		"Cmd+R",
+		"Cmd+Shift+T",
+		"Cmd+Shift+N",
+		"Cmd+Shift+W",
+		"Cmd+[",
+		"Cmd+]",
+		"Cmd+Shift+[",
+		"Cmd+Shift+]",
+		"Cmd+Alt+ArrowLeft",
+		"Cmd+Alt+ArrowRight",
+		"Cmd+Alt+I",
+		"Cmd+Alt+J",
+		"Cmd+Alt+B",
+		"Cmd+C",
+		"Cmd+V",
+		"Cmd+X",
+		"Cmd+A",
+		"Cmd+Z",
+		"Cmd+Shift+Z",
+		"Cmd+`",
+		"Cmd+Tab",
+		"Cmd+1",
+		"Cmd+2",
+		"Cmd+3",
+		"Cmd+4",
+		"Cmd+5",
+		"Cmd+6",
+		"Cmd+7",
+		"Cmd+8",
+		"Cmd+9",
 		// Firefox's tab keys, which it acts on even when the page handles them; and its full screen.
-		"Cmd+Alt+ArrowUp", "Cmd+Alt+ArrowDown", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+PageUp", "Ctrl+PageDown", "Ctrl+Shift+PageUp", "Ctrl+Shift+PageDown",
+		"Cmd+Alt+ArrowUp",
+		"Cmd+Alt+ArrowDown",
+		"Ctrl+Tab",
+		"Ctrl+Shift+Tab",
+		"Ctrl+PageUp",
+		"Ctrl+PageDown",
+		"Ctrl+Shift+PageUp",
+		"Ctrl+Shift+PageDown",
 		"Cmd+Ctrl+F",
 	],
 	other: [
-		"Ctrl+W", "Ctrl+T", "Ctrl+N", "Ctrl+L", "Ctrl+Shift+T", "Ctrl+Shift+N", "Ctrl+Shift+W", "Ctrl+Shift+Q", "Ctrl+Tab", "Ctrl+Shift+Tab",
-		"Ctrl+Shift+I", "Ctrl+Shift+J", "Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl+Shift+B", "Ctrl+Shift+Delete", "Alt+ArrowLeft", "Alt+ArrowRight", "Alt+F4",
-		"Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "Ctrl+Shift+Z",
-		"Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8", "Ctrl+9",
-		"Ctrl+PageUp", "Ctrl+PageDown", "Ctrl+Shift+PageUp", "Ctrl+Shift+PageDown", "Ctrl+F4",
+		"Ctrl+W",
+		"Ctrl+T",
+		"Ctrl+N",
+		"Ctrl+L",
+		"Ctrl+Shift+T",
+		"Ctrl+Shift+N",
+		"Ctrl+Shift+W",
+		"Ctrl+Shift+Q",
+		"Ctrl+Tab",
+		"Ctrl+Shift+Tab",
+		"Ctrl+Shift+I",
+		"Ctrl+Shift+J",
+		"Ctrl+Shift+C",
+		"Ctrl+Shift+V",
+		"Ctrl+Shift+B",
+		"Ctrl+Shift+Delete",
+		"Alt+ArrowLeft",
+		"Alt+ArrowRight",
+		"Alt+F4",
+		"Ctrl+C",
+		"Ctrl+V",
+		"Ctrl+X",
+		"Ctrl+A",
+		"Ctrl+Z",
+		"Ctrl+Shift+Z",
+		"Ctrl+1",
+		"Ctrl+2",
+		"Ctrl+3",
+		"Ctrl+4",
+		"Ctrl+5",
+		"Ctrl+6",
+		"Ctrl+7",
+		"Ctrl+8",
+		"Ctrl+9",
+		"Ctrl+PageUp",
+		"Ctrl+PageDown",
+		"Ctrl+Shift+PageUp",
+		"Ctrl+Shift+PageDown",
+		"Ctrl+F4",
 	],
 };
 
@@ -180,27 +541,65 @@ export interface Chord {
 }
 
 const MODIFIERS: Record<string, "meta" | "ctrl" | "alt" | "shift"> = {
-	cmd: "meta", command: "meta", meta: "meta", "⌘": "meta",
-	ctrl: "ctrl", control: "ctrl", "⌃": "ctrl",
-	alt: "alt", option: "alt", opt: "alt", "⌥": "alt",
-	shift: "shift", "⇧": "shift",
+	cmd: "meta",
+	command: "meta",
+	meta: "meta",
+	"⌘": "meta",
+	ctrl: "ctrl",
+	control: "ctrl",
+	"⌃": "ctrl",
+	alt: "alt",
+	option: "alt",
+	opt: "alt",
+	"⌥": "alt",
+	shift: "shift",
+	"⇧": "shift",
 };
 
 const NAMED = new Map(
-	["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Tab", "Space", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"]
+	[
+		"ArrowUp",
+		"ArrowDown",
+		"ArrowLeft",
+		"ArrowRight",
+		"Enter",
+		"Escape",
+		"Tab",
+		"Space",
+		"Backspace",
+		"Delete",
+		"Home",
+		"End",
+		"PageUp",
+		"PageDown",
+	]
 		.concat(Array.from({ length: 12 }, (_, i) => `F${i + 1}`))
 		.map((name) => [name.toLowerCase(), name] as const),
 );
-const ALIASES: Record<string, string> = { up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", esc: "Escape", return: "Enter" };
+const ALIASES: Record<string, string> = {
+	up: "ArrowUp",
+	down: "ArrowDown",
+	left: "ArrowLeft",
+	right: "ArrowRight",
+	esc: "Escape",
+	return: "Enter",
+};
 
 /** Punctuation that has a key of its own, matched by its physical key so Shift or Alt changing the character does not matter. */
 const PUNCTUATION_CODES: Record<string, string> = {
-	"/": "Slash", "\\": "Backslash", ".": "Period", ",": "Comma", ";": "Semicolon", "'": "Quote", "`": "Backquote",
-	"[": "BracketLeft", "]": "BracketRight", "-": "Minus", "=": "Equal",
+	"/": "Slash",
+	"\\": "Backslash",
+	".": "Period",
+	",": "Comma",
+	";": "Semicolon",
+	"'": "Quote",
+	"`": "Backquote",
+	"[": "BracketLeft",
+	"]": "BracketRight",
+	"-": "Minus",
+	"=": "Equal",
 };
-const CODE_TO_PUNCTUATION: Record<string, string> = Object.fromEntries(
-	Object.entries(PUNCTUATION_CODES).map(([ch, code]) => [code, ch]),
-);
+const CODE_TO_PUNCTUATION: Record<string, string> = Object.fromEntries(Object.entries(PUNCTUATION_CODES).map(([ch, code]) => [code, ch]));
 
 const MODIFIER_ONLY_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "OS", "AltGraph", "CapsLock", "Dead", "Process"]);
 
@@ -271,8 +670,16 @@ export const chordId = (chord: Chord): string =>
 	`${chord.meta ? "Cmd+" : ""}${chord.ctrl ? "Ctrl+" : ""}${chord.alt ? "Alt+" : ""}${chord.shift ? "Shift+" : ""}${isLetter(chord.key) ? chord.key.toUpperCase() : chord.key}`;
 
 const KEY_NAMES: Record<string, readonly [string, string]> = {
-	ArrowUp: ["↑", "Up"], ArrowDown: ["↓", "Down"], ArrowLeft: ["←", "Left"], ArrowRight: ["→", "Right"],
-	Enter: ["↩", "Enter"], Escape: ["Esc", "Esc"], Tab: ["⇥", "Tab"], Space: ["Space", "Space"], Backspace: ["⌫", "Backspace"], Delete: ["⌦", "Delete"],
+	ArrowUp: ["↑", "Up"],
+	ArrowDown: ["↓", "Down"],
+	ArrowLeft: ["←", "Left"],
+	ArrowRight: ["→", "Right"],
+	Enter: ["↩", "Enter"],
+	Escape: ["Esc", "Esc"],
+	Tab: ["⇥", "Tab"],
+	Space: ["Space", "Space"],
+	Backspace: ["⌫", "Backspace"],
+	Delete: ["⌦", "Delete"],
 };
 
 /** How the page writes a chord: `⌘⌥↓` on macOS, `Ctrl+Shift+Down` elsewhere. */
@@ -334,15 +741,19 @@ const exclusive = (a: ActionSpec, b: ActionSpec): boolean => a.only !== undefine
  */
 export function buildKeymap(settings: unknown, mac: boolean = IS_MAC): Keymap {
 	const problems: KeyProblem[] = [];
-	const bindings = new Map<ActionId, Chord[]>(ACTIONS.map((spec) => [spec.id, (mac ? spec.mac : spec.other).map((text) => parseChord(text)!)]));
+	const bindings = new Map<ActionId, Chord[]>(
+		ACTIONS.map((spec) => [spec.id, (mac ? spec.mac : spec.other).map((text) => parseChord(text)!)]),
+	);
 	const custom = new Set<ActionId>();
 	const reserved = new Set((mac ? RESERVED.mac : RESERVED.other).map((text) => chordId(parseChord(text)!)));
 
 	if (settings !== undefined && settings !== null) {
 		const rebound = typeof settings === "object" && !Array.isArray(settings) ? (settings as Record<string, unknown>).bindings : undefined;
-		if (typeof settings !== "object" || Array.isArray(settings)) problems.push({ message: "The settings are not a JSON object; the defaults apply." });
+		if (typeof settings !== "object" || Array.isArray(settings))
+			problems.push({ message: "The settings are not a JSON object; the defaults apply." });
 		else {
-			for (const key of Object.keys(settings)) if (key !== "bindings" && key !== "version") problems.push({ message: `Unknown setting "${key}".` });
+			for (const key of Object.keys(settings))
+				if (key !== "bindings" && key !== "version") problems.push({ message: `Unknown setting "${key}".` });
 			if (rebound !== undefined && (typeof rebound !== "object" || rebound === null || Array.isArray(rebound)))
 				problems.push({ message: '"bindings" is not an object of action names to chords.' });
 		}
@@ -353,7 +764,8 @@ export function buildKeymap(settings: unknown, mac: boolean = IS_MAC): Keymap {
 					problems.push({ message: `Unknown action "${name}".` });
 					continue;
 				}
-				const texts = typeof value === "string" ? [value] : Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+				const texts =
+					typeof value === "string" ? [value] : Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
 				if (!texts) {
 					problems.push({ action: spec.id, message: `${spec.label}: give a chord, a list of chords, or [] for none.` });
 					continue;
@@ -363,7 +775,8 @@ export function buildKeymap(settings: unknown, mac: boolean = IS_MAC): Keymap {
 				for (const text of texts) {
 					const chord = parseChord(text);
 					if (!chord) problems.push({ action: spec.id, message: `${spec.label}: "${text}" is not a chord.` });
-					else if (reserved.has(chordId(chord))) problems.push({ action: spec.id, message: `${spec.label}: ${formatChord(chord, mac)} belongs to the browser.` });
+					else if (reserved.has(chordId(chord)))
+						problems.push({ action: spec.id, message: `${spec.label}: ${formatChord(chord, mac)} belongs to the browser.` });
 					else {
 						chords.push(chord);
 						continue;
@@ -386,7 +799,10 @@ export function buildKeymap(settings: unknown, mac: boolean = IS_MAC): Keymap {
 			const id = chordId(chord);
 			const holder = owners.get(id)?.find((other) => !exclusive(other, spec));
 			if (holder) {
-				problems.push({ action: spec.id, message: `${formatChord(chord, mac)} is bound to both "${holder.label}" and "${spec.label}"; "${holder.label}" keeps it.` });
+				problems.push({
+					action: spec.id,
+					message: `${formatChord(chord, mac)} is bound to both "${holder.label}" and "${spec.label}"; "${holder.label}" keeps it.`,
+				});
 				continue;
 			}
 			owners.set(id, [...(owners.get(id) ?? []), spec]);
@@ -413,7 +829,11 @@ export function focusOf(target: EventTarget | null): KeyFocus {
 	const element = target as HTMLElement;
 	const text =
 		!terminal &&
-		(element.tagName === "INPUT" || element.tagName === "TEXTAREA" || element.tagName === "SELECT" || element.isContentEditable || target.closest(".monaco-editor") !== null);
+		(element.tagName === "INPUT" ||
+			element.tagName === "TEXTAREA" ||
+			element.tagName === "SELECT" ||
+			element.isContentEditable ||
+			target.closest(".monaco-editor") !== null);
 	return { terminal, text, diff: target.closest("[data-diff-view]") !== null, rail: target.closest("[data-agent-list]") !== null };
 }
 
@@ -478,7 +898,10 @@ export function keymapFrom(text: string | null, mac: boolean = IS_MAC): Keymap {
 		parsed = JSON.parse(text);
 	} catch (error) {
 		const keymap = buildKeymap(undefined, mac);
-		return { ...keymap, problems: [{ message: `The settings are not JSON (${error instanceof Error ? error.message : String(error)}); the defaults apply.` }] };
+		return {
+			...keymap,
+			problems: [{ message: `The settings are not JSON (${error instanceof Error ? error.message : String(error)}); the defaults apply.` }],
+		};
 	}
 	return buildKeymap(parsed, mac);
 }

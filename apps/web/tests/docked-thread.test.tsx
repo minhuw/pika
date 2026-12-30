@@ -1,5 +1,5 @@
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -97,8 +97,12 @@ describe("A docked conversation", () => {
 		const text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
 		const { container } = render(
 			<>
-				<ReactMarkdown remarkPlugins={[remarkGfm]} components={streamingMarkdownComponents}>{text}</ReactMarkdown>
-				<ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{text}</ReactMarkdown>
+				<ReactMarkdown remarkPlugins={[remarkGfm]} components={streamingMarkdownComponents}>
+					{text}
+				</ReactMarkdown>
+				<ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+					{text}
+				</ReactMarkdown>
 			</>,
 		);
 		expect(container.querySelectorAll("[data-markdown-table] > [data-markdown-table-scroll] > table").length).toBe(2);
@@ -207,9 +211,24 @@ describe("A docked conversation", () => {
 		};
 		const VIEWPORT = 20_000;
 		const isStream = (el: HTMLElement) => el.hasAttribute("data-agent-stream");
-		Object.defineProperty(proto, "clientHeight", { configurable: true, get(this: HTMLElement) { return isStream(this) ? VIEWPORT : 0; } });
-		Object.defineProperty(proto, "clientWidth", { configurable: true, get(this: HTMLElement) { return isStream(this) ? 1200 : 0; } });
-		Object.defineProperty(proto, "scrollHeight", { configurable: true, get(this: HTMLElement) { return isStream(this) ? VIEWPORT : 0; } });
+		Object.defineProperty(proto, "clientHeight", {
+			configurable: true,
+			get(this: HTMLElement) {
+				return isStream(this) ? VIEWPORT : 0;
+			},
+		});
+		Object.defineProperty(proto, "clientWidth", {
+			configurable: true,
+			get(this: HTMLElement) {
+				return isStream(this) ? 1200 : 0;
+			},
+		});
+		Object.defineProperty(proto, "scrollHeight", {
+			configurable: true,
+			get(this: HTMLElement) {
+				return isStream(this) ? VIEWPORT : 0;
+			},
+		});
 		try {
 			// 62+ historical grouped items (threshold 60, live tail keeps the last 2):
 			// first grouped item is a user entry, later one is the user row under test.
@@ -338,8 +357,18 @@ describe("A docked conversation", () => {
 
 		const doneBlock = makeDocBlock([
 			{ id: "c-out", name: "document_output", args: { documentId: docId }, result: { text: "It compiled (tectonic)." } },
-			{ id: "c-pic", name: "document_picture", args: { documentId: docId, address: "slide-1" }, result: { text: "Slide 1, 1280×720 pixels" } },
-			{ id: "c-scr", name: "document_script", args: { documentId: docId, script: "return 1;", summary: "Update slide 1" }, result: { text: "ok" } },
+			{
+				id: "c-pic",
+				name: "document_picture",
+				args: { documentId: docId, address: "slide-1" },
+				result: { text: "Slide 1, 1280×720 pixels" },
+			},
+			{
+				id: "c-scr",
+				name: "document_script",
+				args: { documentId: docId, script: "return 1;", summary: "Update slide 1" },
+				result: { text: "ok" },
+			},
 		]);
 
 		// Beside open document: renders friendly verbs + DocumentChip with document title ("Untitled"), never raw docId or tool name.
@@ -374,7 +403,12 @@ describe("A docked conversation", () => {
 			{ id: "c-scr-run", name: "document_script", args: { documentId: docId, script: "return 1;" } },
 			{ id: "c-out-err", name: "document_output", args: { documentId: docId }, result: { text: "No window open", isError: true } },
 			{ id: "c-pic-err", name: "document_picture", args: { documentId: docId }, result: { text: "No picture", isError: true } },
-			{ id: "c-scr-err", name: "document_script", args: { documentId: docId, script: "throw 1;" }, result: { text: "Error", isError: true } },
+			{
+				id: "c-scr-err",
+				name: "document_script",
+				args: { documentId: docId, script: "throw 1;" },
+				result: { text: "Error", isError: true },
+			},
 		]);
 		rerender(
 			<DocumentLinksContext.Provider value={besideUntitled}>

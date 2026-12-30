@@ -12,7 +12,8 @@ const PREFIX = "pika.agent-read.v1:";
 
 /** What the server takes (`agent_reads.rs`). It refuses a whole batch for one entry that is not like this. */
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
-const sendable = (read: AgentRead): boolean => ID.test(read.node) && ID.test(read.agent) && Number.isSafeInteger(read.through) && read.through >= 1;
+const sendable = (read: AgentRead): boolean =>
+	ID.test(read.node) && ID.test(read.agent) && Number.isSafeInteger(read.through) && read.through >= 1;
 
 /** The server read the batch and does not take what is in it. Everything else (offline, 401, 429, 5xx) may pass. */
 const refusesContent = (error: unknown): boolean => error instanceof ApiError && (error.status === 400 || error.status === 422);
@@ -35,7 +36,11 @@ export class AgentReads {
 	private agents = new Map<string, AgentInfo>();
 	private readonly legacy = new Set<string>();
 
-	constructor(private readonly api: PikaApi, private readonly uid: string, private readonly enabled: boolean) {
+	constructor(
+		private readonly api: PikaApi,
+		private readonly uid: string,
+		private readonly enabled: boolean,
+	) {
 		this.loaded = !enabled;
 		this.prefix = PREFIX + JSON.stringify([api.origin, api.base, uid]) + ":";
 	}
@@ -45,7 +50,9 @@ export class AgentReads {
 	isLoaded = (): boolean => this.loaded;
 	subscribe = (callback: () => void) => {
 		this.listeners.add(callback);
-		return () => { this.listeners.delete(callback); };
+		return () => {
+			this.listeners.delete(callback);
+		};
 	};
 
 	private publish() {
@@ -70,8 +77,12 @@ export class AgentReads {
 				next.set(key, agent);
 				// Older nodes have no durable completion counter. Retain the
 				// transition signal without guessing from renames or timestamps.
-				if (agent.completedTurn === undefined && this.agents.get(key)?.runState === "running"
-					&& (agent.runState === "idle" || agent.runState === "waiting_input")) this.legacy.add(key);
+				if (
+					agent.completedTurn === undefined &&
+					this.agents.get(key)?.runState === "running" &&
+					(agent.runState === "idle" || agent.runState === "waiting_input")
+				)
+					this.legacy.add(key);
 			}
 		}
 		this.agents = next;
@@ -89,7 +100,9 @@ export class AgentReads {
 		const key = this.prefix + agentInboxKey(read.node, read.agent);
 		try {
 			if (Number(localStorage.getItem(key)) < read.through) localStorage.setItem(key, String(read.through));
-		} catch { /* Storage can be unavailable. Keep syncing this window. */ }
+		} catch {
+			/* Storage can be unavailable. Keep syncing this window. */
+		}
 	}
 
 	mark(node: string, agent: string, through: number | undefined) {
@@ -102,7 +115,11 @@ export class AgentReads {
 		const id = this.prefix + "pending:" + JSON.stringify(read);
 		if (this.enabled && sendable(read)) {
 			this.pending.set(id, read);
-			try { localStorage.setItem(id, "1"); } catch { /* Retain the in-memory queue. */ }
+			try {
+				localStorage.setItem(id, "1");
+			} catch {
+				/* Retain the in-memory queue. */
+			}
 		}
 		this.cache(read);
 		this.publish();
@@ -125,7 +142,11 @@ export class AgentReads {
 				const key = name.slice(this.prefix.length);
 				if (key.startsWith("pending:")) {
 					let read: AgentRead;
-					try { read = JSON.parse(key.slice(8)); } catch { continue; }
+					try {
+						read = JSON.parse(key.slice(8));
+					} catch {
+						continue;
+					}
 					if (!read || typeof read.node !== "string" || typeof read.agent !== "string" || !sendable(read)) {
 						localStorage.removeItem(name);
 						continue;
@@ -137,7 +158,9 @@ export class AgentReads {
 					if (Number.isSafeInteger(through) && through > (this.seen.get(key) ?? 0)) this.seen.set(key, through);
 				}
 			}
-		} catch { /* A server refresh still works without the local cache. */ }
+		} catch {
+			/* A server refresh still works without the local cache. */
+		}
 	}
 
 	/** Sends `batch`, takes in what others have read since, and says whether there is more of that. */
@@ -168,7 +191,11 @@ export class AgentReads {
 
 	private forget(id: string) {
 		this.pending.delete(id);
-		try { localStorage.removeItem(id); } catch { /* Replays are idempotent. */ }
+		try {
+			localStorage.removeItem(id);
+		} catch {
+			/* Replays are idempotent. */
+		}
 	}
 
 	private whenShown = () => {

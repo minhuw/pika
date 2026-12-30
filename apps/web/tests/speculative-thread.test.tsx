@@ -9,10 +9,10 @@ import { gitCheckout } from "./support/checkouts";
 import { type FakeNode, nodeCrypto } from "./support/fakeNode";
 import { installMatchMedia } from "./support/media";
 import {
+	makeAgent as baseAgent,
 	createDeferred,
 	DEFAULT_HOME,
 	FAKE_TIMERS_OPTS,
-	makeAgent as baseAgent,
 	makeAgentEntry,
 	makeThread,
 	reply,
@@ -36,8 +36,17 @@ const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a
 type SpawnClientMsg = Extract<ClientMessage, { type: "agent.spawn" }>;
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
-	baseAgent({ agentId: "ag-real-1", name: "Real Agent", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", pid: 4242, ...overrides });
-const makeUserEntry = (id: string, text: string): AgentAttachEntry => makeAgentEntry(id, "user", text, { timestamp: "2026-12-07T09:00:00.000Z" });
+	baseAgent({
+		agentId: "ag-real-1",
+		name: "Real Agent",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		pid: 4242,
+		...overrides,
+	});
+const makeUserEntry = (id: string, text: string): AgentAttachEntry =>
+	makeAgentEntry(id, "user", text, { timestamp: "2026-12-07T09:00:00.000Z" });
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const qa = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelectorAll<T>(sel);
 const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) =>
@@ -47,14 +56,25 @@ const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 		return el;
 	});
 const seedCompanionLayout = () =>
-	localStorage.setItem("pika.nodes.layout", JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }));
-const attachRes = (runState: AgentInfo["runState"] = "running", entries: AgentAttachEntry[] = []) =>
-	({ entries, hasMoreBefore: false, resync: false, generation: 1, runState });
+	localStorage.setItem(
+		"pika.nodes.layout",
+		JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }),
+	);
+const attachRes = (runState: AgentInfo["runState"] = "running", entries: AgentAttachEntry[] = []) => ({
+	entries,
+	hasMoreBefore: false,
+	resync: false,
+	generation: 1,
+	runState,
+});
 const emitEntry = (fake: FakeNode, agentId: string, entry: AgentAttachEntry) =>
 	act(async () => {
 		await fake.send({ type: "agent.event", agentId, generation: 1, event: { type: "entry_appended", entry } } as NodeMessage);
 	});
-const advance = (ms: number) => act(async () => { vi.advanceTimersByTime(ms); });
+const advance = (ms: number) =>
+	act(async () => {
+		vi.advanceTimersByTime(ms);
+	});
 
 async function openDraft() {
 	fireEvent.click(await waitForEl<HTMLButtonElement>("[data-new-rpc-agent]"));
@@ -87,11 +107,26 @@ function mountWorkspaceHarness(options: HarnessOptions = {}) {
 		capabilities: ["terminal", "files", "agent", ...(options.capabilities ?? [])],
 		initialPath: options.initialPath ?? "/workspace/n1",
 		onMessage: (msg, node) => {
-			if (msg.type === "worktree.create" && options.onWorktreeCreate) { options.onWorktreeCreate(msg, node); return true; }
-			if (msg.type === "agent.spawn" && options.onSpawn) { options.onSpawn(msg, node); return true; }
-			if (msg.type === "agent.attach" && options.onAttach) { options.onAttach(msg, node); return true; }
-			if (msg.type === "agent.command" && options.onCommand) { options.onCommand(msg, node); return true; }
-			if (msg.type === "agent.stop" && options.onStop) { options.onStop(msg, node); return true; }
+			if (msg.type === "worktree.create" && options.onWorktreeCreate) {
+				options.onWorktreeCreate(msg, node);
+				return true;
+			}
+			if (msg.type === "agent.spawn" && options.onSpawn) {
+				options.onSpawn(msg, node);
+				return true;
+			}
+			if (msg.type === "agent.attach" && options.onAttach) {
+				options.onAttach(msg, node);
+				return true;
+			}
+			if (msg.type === "agent.command" && options.onCommand) {
+				options.onCommand(msg, node);
+				return true;
+			}
+			if (msg.type === "agent.stop" && options.onStop) {
+				options.onStop(msg, node);
+				return true;
+			}
 		},
 	});
 }
@@ -149,7 +184,8 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		const observer = new MutationObserver((records) => {
 			for (const rec of records) {
 				for (const added of rec.addedNodes) {
-					if (added instanceof HTMLElement && (added.matches("[data-composer-dock]") || added.querySelector("[data-composer-dock]"))) dockMountEvents++;
+					if (added instanceof HTMLElement && (added.matches("[data-composer-dock]") || added.querySelector("[data-composer-dock]")))
+						dockMountEvents++;
 				}
 			}
 		});
@@ -159,8 +195,12 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		act(() => textareaBefore.focus());
 		expect(document.activeElement).toBe(textareaBefore);
 
-		act(() => { fireEvent.change(textareaBefore, { target: { value: "Refactor auth middleware" } }); });
-		act(() => { fireEvent.click(q<HTMLButtonElement>("[data-agent-send]")!); });
+		act(() => {
+			fireEvent.change(textareaBefore, { target: { value: "Refactor auth middleware" } });
+		});
+		act(() => {
+			fireEvent.click(q<HTMLButtonElement>("[data-agent-send]")!);
+		});
 		await waitUntil(() => spawnMsgId !== null, "agent.spawn RPC");
 
 		// t = 0ms (during 1.2s cold fork): canonical UUIDv7 agentId already active!
@@ -389,7 +429,8 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		const { client, view } = await mountWorkspaceHarness({
 			initialAgents: [makeAgent({ agentId: "ag-intact", name: "Intact Agent", runState: "idle" })],
 			onSpawn: (msg, node) => void spawnFailGate.promise.then(() => replyError(node, msg.id, "spawn_failed", "Spawn quota exceeded")),
-			onWorktreeCreate: (msg, node) => void worktreeFailGate.promise.then(() => replyError(node, msg.id, "worktree_failed", "Branch feat/bad already exists")),
+			onWorktreeCreate: (msg, node) =>
+				void worktreeFailGate.promise.then(() => replyError(node, msg.id, "worktree_failed", "Branch feat/bad already exists")),
 		});
 
 		await openDraft();
@@ -501,12 +542,32 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				sessionId: "",
 				generation: 0,
 				runState: "queued",
-				optimisticPrompts: [{ id: "opt-rm-1", agentId: rmId, text: "Reduced motion check", imageCount: 0, baselineLastEntryId: null, waking: true, settled: false } satisfies OptimisticUserPrompt],
+				optimisticPrompts: [
+					{
+						id: "opt-rm-1",
+						agentId: rmId,
+						text: "Reduced motion check",
+						imageCount: 0,
+						baselineLastEntryId: null,
+						waking: true,
+						settled: false,
+					} satisfies OptimisticUserPrompt,
+				],
 				spawnPhase: "spawning",
 			});
 
 			const view = render(
-				<ThreadTabShell mode="draft" mountKey="mk-rm" node="n1" nodeName="Mac" home={HOME} connected checkouts={[gitCheckout("a", `${HOME}/repo`)]} onSubmitDraft={async () => {}} storeOwnedOptimistic />,
+				<ThreadTabShell
+					mode="draft"
+					mountKey="mk-rm"
+					node="n1"
+					nodeName="Mac"
+					home={HOME}
+					connected
+					checkouts={[gitCheckout("a", `${HOME}/repo`)]}
+					onSubmitDraft={async () => {}}
+					storeOwnedOptimistic
+				/>,
 			);
 			const slotEl = q("[data-thread-composer-slot]", view.container)!;
 			const dockEl = q("[data-composer-dock]", view.container)!;
@@ -517,7 +578,17 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 
 			sendAgentPrompt("Reduced motion check", view.container);
 			view.rerender(
-				<ThreadTabShell mode="agent" mountKey="mk-rm" node="n1" nodeName="Mac" home={HOME} connected agent={spawningAgent} thread={spawningThread} storeOwnedOptimistic />,
+				<ThreadTabShell
+					mode="agent"
+					mountKey="mk-rm"
+					node="n1"
+					nodeName="Mac"
+					home={HOME}
+					connected
+					agent={spawningAgent}
+					thread={spawningThread}
+					storeOwnedOptimistic
+				/>,
 			);
 
 			expect(q("[data-composer-dock]", view.container)).toBe(dockEl);
@@ -603,9 +674,18 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				agents.push(compLate);
 				void compSpawnGate.promise.then(() => reply(node, msg.id, { agent: compLate }));
 			},
-			onAttach: (msg, node) => { attachedIds.push(msg.agentId); reply(node, msg.id, attachRes("idle")); },
-			onCommand: (msg, node) => { commandedIds.push(msg.agentId); reply(node, msg.id, { response: { command: msg.command.type } }); },
-			onStop: (msg, node) => { stoppedIds.push(msg.agentId); reply(node, msg.id, { stopped: true }); },
+			onAttach: (msg, node) => {
+				attachedIds.push(msg.agentId);
+				reply(node, msg.id, attachRes("idle"));
+			},
+			onCommand: (msg, node) => {
+				commandedIds.push(msg.agentId);
+				reply(node, msg.id, { response: { command: msg.command.type } });
+			},
+			onStop: (msg, node) => {
+				stoppedIds.push(msg.agentId);
+				reply(node, msg.id, { stopped: true });
+			},
 		});
 
 		const companionPane = await waitForEl("[data-companion-agent]");
@@ -691,8 +771,14 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 					}),
 				);
 			},
-			onAttach: (msg, node) => { attachCalls.push(msg.agentId); reply(node, msg.id, attachRes("running")); },
-			onCommand: (msg, node) => { commandMessages.push(msg); reply(node, msg.id, { response: { command: msg.command.type } }); },
+			onAttach: (msg, node) => {
+				attachCalls.push(msg.agentId);
+				reply(node, msg.id, attachRes("running"));
+			},
+			onCommand: (msg, node) => {
+				commandMessages.push(msg);
+				reply(node, msg.id, { response: { command: msg.command.type } });
+			},
 		});
 
 		expect(client.hasCapability("n1", "agent")).toBe(true);
@@ -757,8 +843,14 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				fastHarness.agents.push(compFast);
 				reply(node, msg.id, { agent: compFast, attached: true, promptAccepted: true });
 			},
-			onAttach: (msg, node) => { fastAttachCalls.push(msg.agentId); reply(node, msg.id, attachRes("running")); },
-			onCommand: (msg, node) => { fastCommandCalls.push(`${msg.agentId}:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
+			onAttach: (msg, node) => {
+				fastAttachCalls.push(msg.agentId);
+				reply(node, msg.id, attachRes("running"));
+			},
+			onCommand: (msg, node) => {
+				fastCommandCalls.push(`${msg.agentId}:${msg.command.type}`);
+				reply(node, msg.id, { response: { command: msg.command.type } });
+			},
 		});
 
 		const companionPane = await waitForEl("[data-companion-agent]");
@@ -787,8 +879,14 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				fbHarness.agents.push(fbAgent);
 				reply(node, msg.id, { agent: fbAgent });
 			},
-			onAttach: (msg, node) => { wireOrder.push("attach"); reply(node, msg.id, attachRes("running")); },
-			onCommand: (msg, node) => { wireOrder.push(`command:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
+			onAttach: (msg, node) => {
+				wireOrder.push("attach");
+				reply(node, msg.id, attachRes("running"));
+			},
+			onCommand: (msg, node) => {
+				wireOrder.push(`command:${msg.command.type}`);
+				reply(node, msg.id, { response: { command: msg.command.type } });
+			},
 		});
 
 		await openDraft();
@@ -817,9 +915,7 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 					capturedSpawnMsg = msg;
 					targetAgent = makeAgent({ agentId: msg.agentId!, name: "Queued Followup Fast Spawn", runState: "running" });
 					agents.push(targetAgent);
-					void spawnGate.promise.then(() =>
-						reply(node, msg.id, { agent: targetAgent, attached: true, promptAccepted: true }),
-					);
+					void spawnGate.promise.then(() => reply(node, msg.id, { agent: targetAgent, attached: true, promptAccepted: true }));
 				},
 				onCommand: (msg, node) => {
 					commandMessages.push(msg);
@@ -843,7 +939,14 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				const preAssistantEntry = makeAgentEntry(`a-${agentId}-1`, "assistant", "Reply to initial prompt");
 				serverEntries.push(preAssistantEntry);
 				await emitEntry(fake, agentId, preAssistantEntry);
-				await waitFor(() => expect(client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.entries.some((e) => e.id === `a-${agentId}-1`)).toBe(true));
+				await waitFor(() =>
+					expect(
+						client
+							.getSnapshot()
+							.nodes[0]?.agentThreads?.get(agentId)
+							?.entries.some((e) => e.id === `a-${agentId}-1`),
+					).toBe(true),
+				);
 			}
 
 			spawnGate.resolve();
@@ -857,7 +960,11 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				expect(promptsAfterSpawn[0]).toMatchObject({ text: "Initial fast prompt", settled: true });
 				expect(promptsAfterSpawn[1]).toMatchObject({ text: "Queued follow-up while spawning", settled: false });
 				await emitEntry(fake, agentId, makeUserEntry(`u-${agentId}-1`, "Initial fast prompt"));
-				await emitEntry(fake, agentId, makeAgentEntry(`a-${agentId}-1`, "assistant", "Reply to initial prompt", { parentId: `u-${agentId}-1` }));
+				await emitEntry(
+					fake,
+					agentId,
+					makeAgentEntry(`a-${agentId}-1`, "assistant", "Reply to initial prompt", { parentId: `u-${agentId}-1` }),
+				);
 			}
 
 			await waitFor(() => {

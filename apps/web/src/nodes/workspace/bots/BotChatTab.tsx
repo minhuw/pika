@@ -276,9 +276,7 @@ function BotChatTranscriptRow({ entry }: { entry: CloudMessageEntry }) {
 		if (!text) return null;
 		return (
 			<div className="flex justify-end" data-bot-chat-message="user" data-bot-chat-entry-id={entry.id}>
-				<div className="max-w-[82%] rounded-md bg-soft px-3.5 py-2 text-read whitespace-pre-wrap break-words text-ink">
-					{text}
-				</div>
+				<div className="max-w-[82%] rounded-md bg-soft px-3.5 py-2 text-read whitespace-pre-wrap break-words text-ink">{text}</div>
 			</div>
 		);
 	}
@@ -434,10 +432,7 @@ export function BotChatTab({
 		return lookupProviderForModelId(modelId, providers);
 	}, [modelId, provider, providers]);
 
-	const effectiveProjectIds = useMemo(
-		() => grantedProjectIds ?? bot.projectIds ?? [],
-		[bot.projectIds, grantedProjectIds],
-	);
+	const effectiveProjectIds = useMemo(() => grantedProjectIds ?? bot.projectIds ?? [], [bot.projectIds, grantedProjectIds]);
 	const projectItems = useMemo(() => {
 		const items: Array<{ value: string; label: string }> = [{ value: "", label: "No project scope" }];
 		for (const pid of effectiveProjectIds) {
@@ -469,10 +464,7 @@ export function BotChatTab({
 			if (activeConvIdRef.current !== convId) return;
 			if (!opts?.silent) setLoadingConv(true);
 			try {
-				const [conv, page] = await Promise.all([
-					cloudApi.getConversation(convId),
-					cloudApi.listMessages(convId, { limit: 100 }),
-				]);
+				const [conv, page] = await Promise.all([cloudApi.getConversation(convId), cloudApi.listMessages(convId, { limit: 100 })]);
 				if (!mountedRef.current || activeConvIdRef.current !== convId || convEpochRef.current !== reqEpoch) {
 					return;
 				}
@@ -525,8 +517,7 @@ export function BotChatTab({
 		const subConvId = activeConvId;
 		const subEpoch = convEpochRef.current;
 		let closed = false;
-		const isCurrent = () =>
-			!closed && mountedRef.current && activeConvIdRef.current === subConvId && convEpochRef.current === subEpoch;
+		const isCurrent = () => !closed && mountedRef.current && activeConvIdRef.current === subConvId && convEpochRef.current === subEpoch;
 
 		if (sseSupported) {
 			const sub = cloudApi.subscribeEvents(subConvId, {
@@ -542,12 +533,7 @@ export function BotChatTab({
 						setStreamingText(live.text);
 						if (typeof payload.status === "string" || "lastError" in payload) {
 							const snapStatus = typeof payload.status === "string" ? (payload.status as CloudConversationDetail["status"]) : undefined;
-							const snapLastError =
-								"lastError" in payload
-									? typeof payload.lastError === "string"
-										? payload.lastError
-										: null
-									: undefined;
+							const snapLastError = "lastError" in payload ? (typeof payload.lastError === "string" ? payload.lastError : null) : undefined;
 							setActiveConvDetail((cur) => {
 								if (!cur) return cur;
 								return {
@@ -565,10 +551,7 @@ export function BotChatTab({
 						return;
 					}
 
-					if (
-						(evt.event === "message_update" || evt.event === "text_delta" || evt.event === "delta") &&
-						payload
-					) {
+					if ((evt.event === "message_update" || evt.event === "text_delta" || evt.event === "delta") && payload) {
 						const subEvt =
 							payload.assistantMessageEvent && typeof payload.assistantMessageEvent === "object"
 								? (payload.assistantMessageEvent as Record<string, unknown>)
@@ -581,12 +564,7 @@ export function BotChatTab({
 									: typeof payload.type === "string" && payload.type !== "message_update"
 										? payload.type
 										: evt.event;
-						const delta =
-							typeof subEvt?.delta === "string"
-								? subEvt.delta
-								: typeof payload.delta === "string"
-									? payload.delta
-									: "";
+						const delta = typeof subEvt?.delta === "string" ? subEvt.delta : typeof payload.delta === "string" ? payload.delta : "";
 						if (delta && (deltaKind === "text_delta" || deltaKind === "delta")) {
 							setStreamingText((prev) => prev + delta);
 						}
@@ -602,12 +580,7 @@ export function BotChatTab({
 						return;
 					}
 
-					if (
-						evt.event === "turn_end" ||
-						evt.event === "message_end" ||
-						evt.event === "agent_end" ||
-						evt.event === "agent_settled"
-					) {
+					if (evt.event === "turn_end" || evt.event === "message_end" || evt.event === "agent_end" || evt.event === "agent_settled") {
 						setStreamingText("");
 						if (payload?.entry) {
 							const normalized = normalizeCloudMessageEntry(payload.entry);
@@ -621,14 +594,9 @@ export function BotChatTab({
 					}
 
 					if ((evt.event === "status" || evt.event === "state" || evt.event === "cloud_conv_status") && payload) {
-						const nextStatus =
-							typeof payload.status === "string" ? (payload.status as CloudConversationDetail["status"]) : undefined;
+						const nextStatus = typeof payload.status === "string" ? (payload.status as CloudConversationDetail["status"]) : undefined;
 						const hasLastError = "lastError" in payload;
-						const nextLastError = hasLastError
-							? typeof payload.lastError === "string"
-								? payload.lastError
-								: null
-							: undefined;
+						const nextLastError = hasLastError ? (typeof payload.lastError === "string" ? payload.lastError : null) : undefined;
 						if (nextStatus || hasLastError) {
 							setActiveConvDetail((cur) => {
 								const base: CloudConversationDetail | null =
@@ -880,10 +848,7 @@ export function BotChatTab({
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-tab="">
 			{/* Conversation switcher bar */}
 			{(allConversations.length > 0 || activeConvId) && (
-				<div
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-1.5"
-					data-bot-chat-bar=""
-				>
+				<div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-1.5" data-bot-chat-bar="">
 					<div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
 						<Button
 							type="button"
@@ -962,14 +927,15 @@ export function BotChatTab({
 
 			{paused && (
 				<div role="status" className="shrink-0 border-b border-line bg-yellow-soft px-4 py-2 text-meta text-yellow" data-bot-chat-paused="">
-					<div className="mx-auto max-w-chat">
-						{sanitize(bot.name)} is paused. Resume the bot in Identity to start new turns.
-					</div>
+					<div className="mx-auto max-w-chat">{sanitize(bot.name)} is paused. Resume the bot in Identity to start new turns.</div>
 				</div>
 			)}
 
 			{!activeConvId ? (
-				<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto scroll-stable px-5 py-8" data-bot-chat-draft="">
+				<div
+					className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto scroll-stable px-5 py-8"
+					data-bot-chat-draft=""
+				>
 					<div className="mx-auto flex w-full max-w-chat flex-col gap-5">
 						<div className="flex flex-col items-center space-y-2 text-center">
 							<KubaiBotsEmptyHero size={44} />

@@ -22,10 +22,7 @@ export const SAFE_TRIANGLE_SCAN_DWELL_MS = 40;
  */
 export function pushPointerSample(samples: PointerSample[], x: number, y: number, t: number): void {
 	samples.push({ x, y, t });
-	while (
-		samples.length > SAFE_TRIANGLE_MAX_SAMPLES ||
-		(samples.length > 2 && t - samples[0]!.t > SAFE_TRIANGLE_WINDOW_MS)
-	) {
+	while (samples.length > SAFE_TRIANGLE_MAX_SAMPLES || (samples.length > 2 && t - samples[0]!.t > SAFE_TRIANGLE_WINDOW_MS)) {
 		samples.shift();
 	}
 }

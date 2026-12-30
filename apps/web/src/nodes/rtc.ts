@@ -1,13 +1,13 @@
 import type { IceServersResponse } from "../lib/types";
 import type { NodeChannel } from "./channel";
 import {
-	verifySdpSingleFingerprint,
 	type ControlMode,
 	type DesktopCapability,
 	type NodeEvent,
 	type RtcIceServer,
 	type RtcSessionState,
 	type RtcTarget,
+	verifySdpSingleFingerprint,
 } from "./contract";
 
 export type RtcTransportKind = "p2p" | "relay" | "unknown";

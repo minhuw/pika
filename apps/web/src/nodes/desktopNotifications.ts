@@ -21,7 +21,8 @@ export function agentCompletionNotifications(before: NodesSnapshot, after: Nodes
 	for (const node of after.nodes) {
 		if (!node.agentsListed || node.link.kind !== "ready") continue;
 		const previous = before.nodes.find((view) => view.info.id === node.info.id);
-		if (!previous?.agentsListed || previous.link.kind !== "ready" || previous.epoch !== node.epoch || previous.agents === node.agents) continue;
+		if (!previous?.agentsListed || previous.link.kind !== "ready" || previous.epoch !== node.epoch || previous.agents === node.agents)
+			continue;
 		const running = new Map<string, number>();
 		for (const agent of previous.agents ?? []) {
 			if (agent.runState === "running" && agent.completedTurn !== undefined) running.set(agent.agentId, agent.completedTurn);

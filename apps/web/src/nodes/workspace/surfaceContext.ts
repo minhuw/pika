@@ -54,7 +54,8 @@ export function fillActiveChatComposer(text: string): void {
 
 /** Waits for a composer that is just being opened. False when none came, and nothing was written. */
 export async function chatComposerShown(timeoutMs = 2_000): Promise<boolean> {
-	for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) if (pickComposer()) return true;
+	for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50)))
+		if (pickComposer()) return true;
 	return false;
 }
 
@@ -138,12 +139,24 @@ export interface CodeSelectionChip extends SurfaceContextChipBase {
 	reviewTree?: string;
 	reviewOf?: string;
 }
-export interface WritingRangeChip extends SurfaceContextChipBase { kind: "writing-range"; }
-export interface CompileErrorChip extends SurfaceContextChipBase { kind: "compile-error"; }
-export interface BrowserUrlChip extends SurfaceContextChipBase { kind: "browser-url"; }
-export interface BrowserPinChip extends SurfaceContextChipBase { kind: "browser-pin"; }
-export interface DesktopDisplayChip extends SurfaceContextChipBase { kind: "desktop-display"; }
-export interface DesktopFrameChip extends SurfaceContextChipBase { kind: "desktop-frame"; }
+export interface WritingRangeChip extends SurfaceContextChipBase {
+	kind: "writing-range";
+}
+export interface CompileErrorChip extends SurfaceContextChipBase {
+	kind: "compile-error";
+}
+export interface BrowserUrlChip extends SurfaceContextChipBase {
+	kind: "browser-url";
+}
+export interface BrowserPinChip extends SurfaceContextChipBase {
+	kind: "browser-pin";
+}
+export interface DesktopDisplayChip extends SurfaceContextChipBase {
+	kind: "desktop-display";
+}
+export interface DesktopFrameChip extends SurfaceContextChipBase {
+	kind: "desktop-frame";
+}
 
 export interface DocumentSelectionChip extends SurfaceContextChipBase {
 	kind: "document-selection";
@@ -163,9 +176,15 @@ export type SurfaceContextChip =
 
 const DATA_URL_RE = /^data:([^;,]+);base64,(.*)$/is;
 const escapeXmlAttr = (value: string): string =>
-	value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\r\n]+/g, " ");
+	value
+		.replace(/&/g, "&amp;")
+		.replace(/"/g, "&quot;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/[\r\n]+/g, " ");
 const formatCoord = (value: number): string => (Number.isFinite(value) ? String(Number(value.toFixed(4))) : "0");
-const formatBox = (b: SurfaceContextBox): string => `x=${formatCoord(b.x)},y=${formatCoord(b.y)},w=${formatCoord(b.width)},h=${formatCoord(b.height)}`;
+const formatBox = (b: SurfaceContextBox): string =>
+	`x=${formatCoord(b.x)},y=${formatCoord(b.y)},w=${formatCoord(b.width)},h=${formatCoord(b.height)}`;
 
 function formatLineRange(startLine?: number, endLine?: number): string | undefined {
 	if (typeof startLine !== "number" || !Number.isFinite(startLine)) return undefined;
@@ -246,7 +265,11 @@ export interface ParsedSurfaceMessage {
 }
 
 const unescapeXmlAttr = (value: string): string =>
-	value.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+	value
+		.replace(/&quot;/g, '"')
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&amp;/g, "&");
 
 const WORKSPACE_CONTEXT_PREFIX_RE = /^\s*<workspace_context>\r?\n([\s\S]*?)\r?\n<\/workspace_context>(?:\r?\n\r?\n|\r?\n|$)/;
 const CONTEXT_ENTRY_RE = /<context\s+([^>]*?)(?:\s*\/>|>([\s\S]*?)<\/context>)/g;

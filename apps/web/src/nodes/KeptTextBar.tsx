@@ -12,7 +12,14 @@ export const whenOf = (at: number): string => WHEN.format(at);
 /** A tab that opens with the page takes its text over in this time; only what is left then is worth a word. */
 const SETTLE_MS = 1_500;
 
-export function KeptTextBar({ kept, nodes, shown, returning, onOpen, onDiscard }: {
+export function KeptTextBar({
+	kept,
+	nodes,
+	shown,
+	returning,
+	onOpen,
+	onDiscard,
+}: {
 	kept: KeptSnapshot;
 	/** The nodes that are listed now. */
 	nodes: readonly { id: string; name: string; connected: boolean; canSave: boolean }[];
@@ -52,7 +59,11 @@ export function KeptTextBar({ kept, nodes, shown, returning, onOpen, onDiscard }
 					? `When the machine is back and the tab of the file opens again, it is saved, ${asks}.`
 					: "It is not saved by itself: open the file when the machine is back.";
 	return (
-		<div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-yellow-soft px-4 py-2 text-ui text-ink" role="status" data-kept-text={text.path}>
+		<div
+			className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-yellow-soft px-4 py-2 text-ui text-ink"
+			role="status"
+			data-kept-text={text.path}
+		>
 			<p className="min-w-0 flex-1 basis-[280px]" {...tip(sanitize(text.path))}>
 				{`Unsaved text of ${sanitize(baseName(text.path))} on ${sanitize(node?.name ?? text.nodeName ?? "a machine that was removed")}, ${whenOf(text.at)}, is only on this device. ${next}`}
 				{texts.length > 1 && <span className="text-muted">{` ${texts.length - 1} more after this.`}</span>}
@@ -67,7 +78,13 @@ export function KeptTextBar({ kept, nodes, shown, returning, onOpen, onDiscard }
 					Copy text
 				</Button>
 				{!open && (
-					<Button type="button" variant="ghost" onClick={() => (sure === text.id ? onDiscard(text.id) : setSure(text.id))} onBlur={() => setSure(undefined)} data-kept-discard="">
+					<Button
+						type="button"
+						variant="ghost"
+						onClick={() => (sure === text.id ? onDiscard(text.id) : setSure(text.id))}
+						onBlur={() => setSure(undefined)}
+						data-kept-discard=""
+					>
 						{sure === text.id ? "Discard for good" : "Discard"}
 					</Button>
 				)}

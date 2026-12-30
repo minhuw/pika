@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { cn } from "../../../components/ui";
-import { fmtCost, fmtDurationMs, fmtTok, TURN_WALL_PHASES, type AgentTurnTelemetry } from "./types";
+import { cn, Pressable } from "../../../components/ui";
+import { type AgentTurnTelemetry, fmtCost, fmtDurationMs, fmtTok, TURN_WALL_PHASES } from "./types";
 
 export interface WaterfallPopoverProps {
 	turns?: readonly AgentTurnTelemetry[];
@@ -10,9 +10,12 @@ export interface WaterfallPopoverProps {
 
 function buildTurnDetailParts(turn: AgentTurnTelemetry): readonly string[] {
 	const parts: string[] = [`TTFT ${fmtDurationMs(turn.ttftMs)}`];
-	if (turn.thinkingMs > 0) parts.push(`Thinking ${fmtDurationMs(turn.thinkingMs)}${turn.thinkingTokens ? ` (${fmtTok(turn.thinkingTokens)})` : ""}`);
-	if (turn.outputMs > 0) parts.push(`Output ${fmtDurationMs(turn.outputMs)}${turn.tokensPerSec ? ` (${Math.round(turn.tokensPerSec)} tok/s)` : ""}`);
-	if (turn.toolMs > 0 || turn.toolCount > 0) parts.push(`Tools ${fmtDurationMs(turn.toolMs)}${turn.toolCount > 0 ? ` (${turn.toolCount})` : ""}`);
+	if (turn.thinkingMs > 0)
+		parts.push(`Thinking ${fmtDurationMs(turn.thinkingMs)}${turn.thinkingTokens ? ` (${fmtTok(turn.thinkingTokens)})` : ""}`);
+	if (turn.outputMs > 0)
+		parts.push(`Output ${fmtDurationMs(turn.outputMs)}${turn.tokensPerSec ? ` (${Math.round(turn.tokensPerSec)} tok/s)` : ""}`);
+	if (turn.toolMs > 0 || turn.toolCount > 0)
+		parts.push(`Tools ${fmtDurationMs(turn.toolMs)}${turn.toolCount > 0 ? ` (${turn.toolCount})` : ""}`);
 	if (typeof turn.costUsd === "number" && Number.isFinite(turn.costUsd) && turn.costUsd > 0) parts.push(fmtCost(turn.costUsd));
 	return parts;
 }
@@ -29,7 +32,8 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 		for (const turn of list) {
 			const tot = Math.max(0, turn.ttftMs) + Math.max(0, turn.thinkingMs) + Math.max(0, turn.outputMs) + Math.max(0, turn.toolMs);
 			if (tot > maxMs) maxMs = tot;
-			if (typeof turn.tokensPerSec === "number" && Number.isFinite(turn.tokensPerSec) && turn.tokensPerSec > 0) tpsVals.push(turn.tokensPerSec);
+			if (typeof turn.tokensPerSec === "number" && Number.isFinite(turn.tokensPerSec) && turn.tokensPerSec > 0)
+				tpsVals.push(turn.tokensPerSec);
 			if (typeof turn.ttftMs === "number" && Number.isFinite(turn.ttftMs) && turn.ttftMs >= 0) ttftVals.push(turn.ttftMs);
 		}
 		ttftVals.sort((a, b) => a - b);
@@ -71,7 +75,10 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-muted">
 						{TURN_WALL_PHASES.map((phase) => (
 							<span key={phase.key} className="inline-flex items-center gap-1.5">
-								<span className="inline-block size-[6px] shrink-0 rounded-full" style={{ background: phase.color, opacity: phase.opacity }} />
+								<span
+									className="inline-block size-[6px] shrink-0 rounded-full"
+									style={{ background: phase.color, opacity: phase.opacity }}
+								/>
 								<span>{phase.label}</span>
 							</span>
 						))}
@@ -82,15 +89,14 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 							const totMs = Math.max(0, turn.ttftMs) + Math.max(0, turn.thinkingMs) + Math.max(0, turn.outputMs) + Math.max(0, turn.toolMs);
 							const isSelected = activeTurn?.id === turn.id;
 							return (
-								<button
-									type="button"
+								<Pressable
 									key={turn.id}
 									aria-label={`Turn #${turn.turnIndex}`}
 									data-waterfall-row={turn.id}
 									onMouseEnter={() => setHoveredId(turn.id)}
 									onFocus={() => setHoveredId(turn.id)}
 									className={cn(
-										"flex w-full cursor-default items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover",
+										"flex w-full cursor-default items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors hover:bg-hover",
 										isSelected && "bg-hover",
 									)}
 								>
@@ -114,7 +120,7 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 									<span className="w-14 shrink-0 text-right font-mono text-meta font-medium text-ink tnum">
 										{turn.tokensPerSec ? `${Math.round(turn.tokensPerSec)} t/s` : "—"}
 									</span>
-								</button>
+								</Pressable>
 							);
 						})}
 					</div>

@@ -1,12 +1,7 @@
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionEntryRecord } from "../src/nodes/contract";
-import {
-	extractRunReceipt,
-	groupTranscriptIntoRuns,
-	RunCheckpointFooter,
-	RunReceiptBar,
-} from "../src/nodes/workspace/RunTimeline";
+import { extractRunReceipt, groupTranscriptIntoRuns, RunCheckpointFooter, RunReceiptBar } from "../src/nodes/workspace/RunTimeline";
 import { groupTranscriptEntries } from "../src/nodes/workspace/WorklogGroup";
 
 afterEach(() => cleanup());
@@ -34,7 +29,14 @@ function makeFixtureEntries(): SessionEntryRecord[] {
 			type: "message",
 			id: "tr1",
 			timestamp: "2026-12-20T10:00:01.020Z",
-			message: { role: "toolResult", toolCallId: "tc-r1", toolName: "read", isError: false, durationMs: 20, content: [{ type: "text", text: "body {}" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-r1",
+				toolName: "read",
+				isError: false,
+				durationMs: 20,
+				content: [{ type: "text", text: "body {}" }],
+			},
 		},
 		{
 			type: "message",
@@ -70,19 +72,40 @@ function makeFixtureEntries(): SessionEntryRecord[] {
 			type: "message",
 			id: "tr-w1",
 			timestamp: "2026-12-20T10:01:03.000Z",
-			message: { role: "toolResult", toolCallId: "tc-w1", toolName: "worker", isError: false, durationMs: 100, content: [{ type: "text", text: "done" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-w1",
+				toolName: "worker",
+				isError: false,
+				durationMs: 100,
+				content: [{ type: "text", text: "done" }],
+			},
 		},
 		{
 			type: "message",
 			id: "tr-e1",
 			timestamp: "2026-12-20T10:01:03.010Z",
-			message: { role: "toolResult", toolCallId: "tc-e1", toolName: "edit", isError: false, durationMs: 10, content: [{ type: "text", text: "ok" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-e1",
+				toolName: "edit",
+				isError: false,
+				durationMs: 10,
+				content: [{ type: "text", text: "ok" }],
+			},
 		},
 		{
 			type: "message",
 			id: "tr-t1",
 			timestamp: "2026-12-20T10:01:05.010Z",
-			message: { role: "toolResult", toolCallId: "tc-t1", toolName: "bash", isError: true, durationMs: 2_000, content: [{ type: "text", text: "1 test failed" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-t1",
+				toolName: "bash",
+				isError: true,
+				durationMs: 2_000,
+				content: [{ type: "text", text: "1 test failed" }],
+			},
 		},
 		{
 			type: "message",
@@ -109,9 +132,7 @@ describe("RunTimeline grouping, schema-grounded receipt derivation, and checkpoi
 
 		const engReceipt = extractRunReceipt(runs[1]!.worklogs, CWD);
 		expect(engReceipt).toEqual({
-			files: [
-				{ path: `${CWD}/src/app.ts`, displayPath: "src/app.ts", basename: "app.ts", added: 2, removed: 1, op: "edit" },
-			],
+			files: [{ path: `${CWD}/src/app.ts`, displayPath: "src/app.ts", basename: "app.ts", added: 2, removed: 1, op: "edit" }],
 			totalAdded: 2,
 			totalRemoved: 1,
 			workerCount: 1,

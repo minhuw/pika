@@ -20,10 +20,7 @@ const sameLanguage = (a: string | undefined, b: string | undefined): boolean =>
  * Derives the current branch's language state from persisted `customType: "language"` session entries,
  * mirroring `readBranch` in `packages/agent-modules/language/index.ts`.
  */
-export function resolveSessionLanguage(
-	entries: readonly SessionEntryRecord[] | undefined,
-	fallbackDefault?: string,
-): SessionLanguageState {
+export function resolveSessionLanguage(entries: readonly SessionEntryRecord[] | undefined, fallbackDefault?: string): SessionLanguageState {
 	let pinned = false;
 	let base: string | undefined;
 	let latestActive: string | null | undefined;
@@ -44,12 +41,7 @@ export function resolveSessionLanguage(
 	}
 
 	const fallback = normalizeAgentLanguage(fallbackDefault);
-	const active =
-		latestActive !== undefined
-			? (latestActive ?? (pinned ? base : fallback))
-			: pinned
-				? base
-				: fallback;
+	const active = latestActive !== undefined ? (latestActive ?? (pinned ? base : fallback)) : pinned ? base : fallback;
 
 	const effectiveBase = pinned ? base : fallback;
 	const switched = active !== undefined && !sameLanguage(active, effectiveBase);

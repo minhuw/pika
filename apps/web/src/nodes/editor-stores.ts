@@ -43,7 +43,11 @@ export class EditorStores {
 		if (!store) {
 			store = new EditorStore({
 				place: { account: this.#account, node },
-				kept: { texts: this.kept, node, nodeName: () => this.#client?.getSnapshot().nodes.find((view) => view.info.id === node)?.info.name },
+				kept: {
+					texts: this.kept,
+					node,
+					nodeName: () => this.#client?.getSnapshot().nodes.find((view) => view.info.id === node)?.info.name,
+				},
 			});
 			// A store first asked for on a route change has its files now, not with the next change of the client.
 			void store.setFiles(client?.files(node));

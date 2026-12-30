@@ -15,7 +15,11 @@ const overlays = late(() => import("./overlays"));
 function overlay<P extends object>(name: string, load: () => Promise<ComponentType<P>>, close: (props: P) => void) {
 	return onDemand(load, null, {
 		failure: (props, { reason, loading, retry }) => (
-			<div role="alert" className="fixed bottom-4 left-1/2 z-50 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-3 rounded-md border border-menu-line bg-float px-4 py-3 text-ui text-ink shadow-float" data-late-failure={reason}>
+			<div
+				role="alert"
+				className="fixed bottom-4 left-1/2 z-50 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-3 rounded-md border border-menu-line bg-float px-4 py-3 text-ui text-ink shadow-float"
+				data-late-failure={reason}
+			>
 				<div className="min-w-0">
 					<p className="font-medium">{lateTitle(name, reason)}</p>
 					<p className="text-muted">{lateDetail(reason)}</p>
@@ -29,13 +33,41 @@ function overlay<P extends object>(name: string, load: () => Promise<ComponentTy
 	});
 }
 
-export const AddCheckoutDialog = overlay("The dialog", () => overlays().then((module) => module.AddCheckoutDialog), (props) => props.onCancel());
-export const CheckoutSettingsDialog = overlay("The dialog", () => overlays().then((module) => module.CheckoutSettingsDialog), (props) => props.onCancel());
-export const ConfirmDialog = overlay("The question", () => overlays().then((module) => module.ConfirmDialog), (props) => props.onCancel());
-export const NewWorktreeDialog = overlay("The dialog", () => overlays().then((module) => module.NewWorktreeDialog), (props) => props.onCancel());
-export const RemoveWorktreeDialog = overlay("The dialog", () => overlays().then((module) => module.RemoveWorktreeDialog), (props) => props.onCancel());
-export const UndoToast = overlay("The offer to undo", () => overlays().then((module) => module.UndoToast), (props) => props.onDone());
-export const QuickOpen = overlay("Quick search", () => overlays().then((module) => module.QuickOpen), (props) => props.onClose());
+export const AddCheckoutDialog = overlay(
+	"The dialog",
+	() => overlays().then((module) => module.AddCheckoutDialog),
+	(props) => props.onCancel(),
+);
+export const CheckoutSettingsDialog = overlay(
+	"The dialog",
+	() => overlays().then((module) => module.CheckoutSettingsDialog),
+	(props) => props.onCancel(),
+);
+export const ConfirmDialog = overlay(
+	"The question",
+	() => overlays().then((module) => module.ConfirmDialog),
+	(props) => props.onCancel(),
+);
+export const NewWorktreeDialog = overlay(
+	"The dialog",
+	() => overlays().then((module) => module.NewWorktreeDialog),
+	(props) => props.onCancel(),
+);
+export const RemoveWorktreeDialog = overlay(
+	"The dialog",
+	() => overlays().then((module) => module.RemoveWorktreeDialog),
+	(props) => props.onCancel(),
+);
+export const UndoToast = overlay(
+	"The offer to undo",
+	() => overlays().then((module) => module.UndoToast),
+	(props) => props.onDone(),
+);
+export const QuickOpen = overlay(
+	"Quick search",
+	() => overlays().then((module) => module.QuickOpen),
+	(props) => props.onClose(),
+);
 
 const ALL = [AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, UndoToast, QuickOpen];
 

@@ -78,6 +78,7 @@ export {
 	DropdownMenuTrigger,
 } from "./dropdown-menu";
 export { EmptyState, ErrorState } from "./empty-state";
+export { FileInput, type FileInputProps } from "./file-input";
 export {
 	Field,
 	type FieldProps,
@@ -88,13 +89,13 @@ export {
 	firstFieldError,
 	firstFormError,
 } from "./form-field";
-export { FileInput, type FileInputProps } from "./file-input";
 export { INPUT, Input, type InputProps } from "./input";
+export { ModalSurface, type ModalSurfaceProps } from "./modal-surface";
 export { PAGE_COLUMN, Page, PageTitle } from "./page";
 export { PaneHeader, type PaneHeaderProps } from "./pane-header";
-export { Pressable, type PressableProps, pressableVariants } from "./pressable";
 export { Popover, PopoverContent, PopoverTrigger } from "./popover";
 export { PortalContainer, usePortalContainer } from "./portal";
+export { Pressable, type PressableProps, pressableVariants } from "./pressable";
 export { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "./preview-card";
 export { Properties, type Property } from "./properties";
 export { RadioGroup, RadioGroupItem, type RadioGroupItemProps, type RadioGroupProps } from "./radio-group";
@@ -179,4 +180,5 @@ export {
 } from "./toast";
 export { ToggleGroup, ToggleGroupItem, toggleGroupItemVariants, toggleGroupVariants } from "./toggle-group";
 export { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
+export { TooltipSurface, type TooltipSurfaceProps } from "./tooltip-surface";
 export { cn } from "./utils";

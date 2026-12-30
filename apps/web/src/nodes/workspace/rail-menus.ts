@@ -1,12 +1,14 @@
 /** Agent rail menu data builders (omit inapplicable actions). */
 import type { WorkspaceSummary } from "../../lib/types";
-import type { Checkout } from "../contract";
 import type { MenuEntry, MenuGlyph, MenuItem } from "../chrome/Menu";
+import type { Checkout } from "../contract";
 import { actionShortcut } from "../keys";
 import type { Section } from "./inbox";
 import { makesWorktrees } from "./places";
 
 export const notConnected = (node: string): string => `${node} is not connected`;
+
+const displayRoomLabel = (roomName: string): string => (roomName.startsWith("#") ? roomName : `#${roomName}`);
 
 type Item = MenuItem;
 type Options = Partial<Pick<Item, "disabled" | "reason" | "danger" | "shortcut" | "icon" | "hint" | "submenu">>;
@@ -30,7 +32,8 @@ const rpcAgentItem = (on: boolean, canAgent: boolean | undefined, run?: () => vo
 const shellItem = (on: boolean, label: string, run?: () => void, withShortcut = false): Part =>
 	on && run && item("new-terminal", label, run, { icon: "terminal", ...(withShortcut ? shortcut("terminal.new") : {}) });
 const revealItem = (on: boolean, run?: () => void): Part => on && run && item("reveal", "Reveal in Explorer", run, { icon: "reveal" });
-const copyItem = (id: string, label: string, run: () => void, extra: Options = {}): Item => item(id, label, run, { icon: "copy", ...extra });
+const copyItem = (id: string, label: string, run: () => void, extra: Options = {}): Item =>
+	item(id, label, run, { icon: "copy", ...extra });
 
 const shortcut = (action: "rail.rename" | "rail.remove" | "terminal.new" | "agent.new"): Partial<Item> => {
 	const text = actionShortcut(action);
@@ -193,18 +196,32 @@ export interface ProjectMenuActions {
 
 export function projectMenu(state: ProjectMenuState, run: ProjectMenuActions): MenuEntry[] {
 	const on = state.connected;
-	const from = state.worktreeFrom.filter(({ checkout }) => makesWorktrees(checkout)).map(({ checkout, label }) => ({ id: checkout.id, label }));
+	const from = state.worktreeFrom
+		.filter(({ checkout }) => makesWorktrees(checkout))
+		.map(({ checkout, label }) => ({ id: checkout.id, label }));
 	const [edit, reach, remove] = state.checkout && run.checkout ? checkoutParts(state.checkout, run.checkout) : [[], [], []];
 	return groups(
 		[
 			rpcAgentItem(on, state.canAgent, run.newRpcAgent),
 			shellItem(on, "Open Shell", run.newTerminal, true),
 			on &&
-				pickOrSubmenu(from, "new-worktree", "New Worktree", "branch", (c) => run.newWorktree(c.id), (c) => ({ id: c.id, label: `${c.label}…`, icon: "folder" }), {
-					singleSuffix: "…",
-				}),
+				pickOrSubmenu(
+					from,
+					"new-worktree",
+					"New Worktree",
+					"branch",
+					(c) => run.newWorktree(c.id),
+					(c) => ({ id: c.id, label: `${c.label}…`, icon: "folder" }),
+					{
+						singleSuffix: "…",
+					},
+				),
 		],
-		[state.persisted && item("rename", "Rename Project…", run.rename, { icon: "pencil", ...shortcut("rail.rename") }), ...edit, foldItem(state.collapsed, run.fold)],
+		[
+			state.persisted && item("rename", "Rename Project…", run.rename, { icon: "pencil", ...shortcut("rail.rename") }),
+			...edit,
+			foldItem(state.collapsed, run.fold),
+		],
 		[
 			...reach,
 			state.branch !== undefined && run.copyBranch && copyItem("copy-branch", "Copy Branch Name", run.copyBranch),
@@ -261,7 +278,10 @@ export interface OtherMenuActions {
 	fold: () => void;
 }
 
-export function otherMenu(state: { nodeName: string; connected: boolean; folded: boolean; canAgent?: boolean }, run: OtherMenuActions): MenuEntry[] {
+export function otherMenu(
+	state: { nodeName: string; connected: boolean; folded: boolean; canAgent?: boolean },
+	run: OtherMenuActions,
+): MenuEntry[] {
 	const on = state.connected;
 	return groups(
 		[rpcAgentItem(on, state.canAgent, run.newRpcAgent), shellItem(on, "Open Shell in Home", run.newTerminal)],
@@ -341,7 +361,8 @@ export interface AddMenuActions {
 }
 
 const NODE_GROUPS = 4;
-const nameList = (names: readonly string[]): string => (names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+const nameList = (names: readonly string[]): string =>
+	names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
 export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 	const { nodes } = state;
@@ -359,7 +380,9 @@ export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 	const place = isCurrent ? state.current?.place : undefined;
 	const id = (node: AddMenuNode, name: string, prefix: boolean) => (prefix ? `${node.id}:${name}` : name);
 	const create = (node: AddMenuNode, prefix: boolean, here?: AddMenuPlace): Part[] => [
-		node.canAgent && run.newRpcAgent && item(id(node, "new-rpc-agent", prefix), "New Agent", () => run.newRpcAgent!(node.id, here?.place), { icon: "sparkle" }),
+		node.canAgent &&
+			run.newRpcAgent &&
+			item(id(node, "new-rpc-agent", prefix), "New Agent", () => run.newRpcAgent!(node.id, here?.place), { icon: "sparkle" }),
 		item(id(node, "new-terminal", prefix), "Open Shell", () => run.newTerminal(node.id, here?.place, false), {
 			icon: "terminal",
 			...(here && isCurrent ? shortcut("terminal.new") : {}),
@@ -394,7 +417,7 @@ export function workspaceGroupMenu(
 	return groups(
 		[
 			run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
-			item("open-chatroom", `Open #${state.workspace.roomName}`, run.openChatroom, { icon: "message" }),
+			item("open-chatroom", `Open ${displayRoomLabel(state.workspace.roomName)}`, run.openChatroom, { icon: "message" }),
 		],
 		[item("rename-workspace", "Rename Workspace…", run.rename, { icon: "pencil" }), foldItem(state.folded, run.fold, "fold-workspace")],
 		[item("delete-workspace", "Delete Workspace…", run.deleteWorkspace, { danger: true, icon: "trash" })],
@@ -423,8 +446,16 @@ export function canonicalProjectMenu(
 	return groups(
 		[
 			run.newRpcAgent &&
-				pickOrSubmenu(state.targets.filter((t) => t.canAgent), "new-rpc-agent", "New Agent", "sparkle", (t) => run.newRpcAgent!(t.nodeId, t.place), targetSub),
-			run.newTerminal && pickOrSubmenu(state.targets, "new-terminal", "Open Shell", "terminal", (t) => run.newTerminal!(t.nodeId, t.place), targetSub),
+				pickOrSubmenu(
+					state.targets.filter((t) => t.canAgent),
+					"new-rpc-agent",
+					"New Agent",
+					"sparkle",
+					(t) => run.newRpcAgent!(t.nodeId, t.place),
+					targetSub,
+				),
+			run.newTerminal &&
+				pickOrSubmenu(state.targets, "new-terminal", "Open Shell", "terminal", (t) => run.newTerminal!(t.nodeId, t.place), targetSub),
 		],
 		[foldItem(state.folded, run.fold)],
 		[
@@ -522,13 +553,17 @@ export function railCreateMenu(state: RailCreateMenuState, run: RailCreateMenuAc
 	const addRepoEntry: Part = run.addCheckout
 		? nodes.length === 0
 			? item("add-checkout", "Add Existing Repository…", () => {}, { icon: "folder", disabled: true, reason: offlineReason })
-			: pickOrSubmenu(nodes, "add-checkout", "Add Existing Repository", "folder", (n) => run.addCheckout!(n.id), nodeSub, { singleSuffix: "…" })
+			: pickOrSubmenu(nodes, "add-checkout", "Add Existing Repository", "folder", (n) => run.addCheckout!(n.id), nodeSub, {
+					singleSuffix: "…",
+				})
 		: false;
 
 	const cloneRepoEntry: Part = run.cloneCheckout
 		? nodes.length === 0
 			? item("clone-checkout", "Clone or Create Repository…", () => {}, { icon: "branch", disabled: true, reason: offlineReason })
-			: pickOrSubmenu(nodes, "clone-checkout", "Clone or Create Repository", "branch", (n) => run.cloneCheckout!(n.id), nodeSub, { singleSuffix: "…" })
+			: pickOrSubmenu(nodes, "clone-checkout", "Clone or Create Repository", "branch", (n) => run.cloneCheckout!(n.id), nodeSub, {
+					singleSuffix: "…",
+				})
 		: false;
 
 	const worktreeEntry: Part =
@@ -539,10 +574,15 @@ export function railCreateMenu(state: RailCreateMenuState, run: RailCreateMenuAc
 	const shellEntry: Part =
 		run.newTerminal && nodes.length > 0
 			? nodes.length === 1
-				? item("new-terminal", "Open Shell", () => run.newTerminal!(nodes[0]!.id, nodes[0]!.id === currentNode?.id ? currentPlace?.place : undefined), {
-						icon: "terminal",
-						...(nodes[0]!.id === currentNode?.id && currentPlace ? shortcut("terminal.new") : {}),
-					})
+				? item(
+						"new-terminal",
+						"Open Shell",
+						() => run.newTerminal!(nodes[0]!.id, nodes[0]!.id === currentNode?.id ? currentPlace?.place : undefined),
+						{
+							icon: "terminal",
+							...(nodes[0]!.id === currentNode?.id && currentPlace ? shortcut("terminal.new") : {}),
+						},
+					)
 				: pickOrSubmenu(
 						nodes,
 						"new-terminal",
@@ -558,15 +598,9 @@ export function railCreateMenu(state: RailCreateMenuState, run: RailCreateMenuAc
 		: [];
 
 	return groups(
-		[
-			newAgentEntry,
-			run.createWorkspace && item("create-workspace", "New Workspace…", run.createWorkspace, { icon: "folder" }),
-		],
+		[newAgentEntry, run.createWorkspace && item("create-workspace", "New Workspace…", run.createWorkspace, { icon: "folder" })],
 		[addRepoEntry, cloneRepoEntry, worktreeEntry, shellEntry],
-		[
-			...pairEntries,
-			run.addNode && item("add-node", "Add Machine…", run.addNode, { icon: "node" }),
-		],
+		[...pairEntries, run.addNode && item("add-node", "Add Machine…", run.addNode, { icon: "node" })],
 	);
 }
 
@@ -597,8 +631,20 @@ export function sidebarBackgroundMenu(state: SidebarBackgroundMenuState, run: Si
 	return groups(
 		[
 			state.canNewThread && run.newThread && item("new-thread", "New Agent", run.newThread, { icon: "sparkle", ...shortcut("agent.new") }),
-			run.addCheckout && pickOrSubmenu(state.checkoutNodes, "add-checkout", "Add Existing Repository", "folder", (n) => run.addCheckout!(n.id), nodeSub, { singleSuffix: "…" }),
-			run.cloneCheckout && pickOrSubmenu(state.checkoutNodes, "clone-checkout", "Clone or Create Repository", "branch", (n) => run.cloneCheckout!(n.id), nodeSub, { singleSuffix: "…" }),
+			run.addCheckout &&
+				pickOrSubmenu(state.checkoutNodes, "add-checkout", "Add Existing Repository", "folder", (n) => run.addCheckout!(n.id), nodeSub, {
+					singleSuffix: "…",
+				}),
+			run.cloneCheckout &&
+				pickOrSubmenu(
+					state.checkoutNodes,
+					"clone-checkout",
+					"Clone or Create Repository",
+					"branch",
+					(n) => run.cloneCheckout!(n.id),
+					nodeSub,
+					{ singleSuffix: "…" },
+				),
 			run.addNode && item("add-node", "Add Machine…", run.addNode, { icon: "node" }),
 			run.createWorkspace && item("create-workspace", "New Workspace…", run.createWorkspace, { icon: "folder" }),
 		],

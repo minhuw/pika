@@ -18,7 +18,6 @@ import {
 	PauseStatusLine,
 } from "../src/nodes/workspace/AgentCollaboration";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
-import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { BotIdentityTab } from "../src/nodes/workspace/bots/BotIdentityTab";
 import {
 	assignAction,
@@ -36,6 +35,7 @@ import {
 	resolveCloudAgentCapability,
 	takeOverAction,
 } from "../src/nodes/workspace/cloudCollaboration";
+import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { DEFAULT_HOME, jsonResponse, makeAgent, makeNodeView, makeThread, pinFakeNode, reply } from "./support/workspace";
 
@@ -43,7 +43,14 @@ beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 	Element.prototype.scrollIntoView = () => {};
 	if (typeof ResizeObserver === "undefined") {
-		vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 	}
 });
 
@@ -531,7 +538,13 @@ describe("PikaApi live Cloud collaboration & Bot pause HTTP endpoints", () => {
 				return jsonResponse({ agentId: "ag-1", botId: "b1", conversationId: "cc-1", execFloor: "propose-only", scratchRestricted: true });
 			}
 			if (url.endsWith("/take-over")) {
-				return jsonResponse({ agentId: "ag-1", sessionId: "sess-1", controllerGeneration: 5, controllerActor: "actor:human:owner", handedOff: true });
+				return jsonResponse({
+					agentId: "ag-1",
+					sessionId: "sess-1",
+					controllerGeneration: 5,
+					controllerActor: "actor:human:owner",
+					handedOff: true,
+				});
 			}
 			if (url.endsWith("/pause") || url.endsWith("/stop")) {
 				return jsonResponse({
@@ -630,14 +643,7 @@ describe("NodeCloudControlPanel", () => {
 			nodeCloudControlSet: setMode,
 		});
 		render(
-			<NodeCloudControlPanel
-				nodeId="n1"
-				nodeName="Studio Mac"
-				client={client}
-				clientRole="admin"
-				cloudCapable
-				onFeedback={onFeedback}
-			/>,
+			<NodeCloudControlPanel nodeId="n1" nodeName="Studio Mac" client={client} clientRole="admin" cloudCapable onFeedback={onFeedback} />,
 		);
 		await waitFor(() => expect(screen.getByRole("button", { name: "Propose only" })).toBeTruthy());
 		const full = screen.getByRole("button", { name: "Full" });
@@ -661,14 +667,7 @@ describe("NodeCloudControlPanel", () => {
 			nodeCloudControlSet: setMode,
 		});
 		render(
-			<NodeCloudControlPanel
-				nodeId="n1"
-				nodeName="Studio Mac"
-				client={client}
-				clientRole="admin"
-				cloudCapable
-				onFeedback={onFeedback}
-			/>,
+			<NodeCloudControlPanel nodeId="n1" nodeName="Studio Mac" client={client} clientRole="admin" cloudCapable onFeedback={onFeedback} />,
 		);
 		await waitFor(() => expect(screen.getByRole("button", { name: "Propose only" })).toBeTruthy());
 		fireEvent.click(screen.getByRole("button", { name: "Full" }));
@@ -857,9 +856,7 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			httpCalls.push({ method, url, ...(body !== undefined ? { body } : {}) });
 			if (url.endsWith("/api/v1/bots")) {
 				return jsonResponse({
-					bots: [
-						{ id: "cloud-bot-1", name: "Cloud Shepherd", slug: "cloud-shepherd", preset: "operator", enabled: true, paused: false },
-					],
+					bots: [{ id: "cloud-bot-1", name: "Cloud Shepherd", slug: "cloud-shepherd", preset: "operator", enabled: true, paused: false }],
 				});
 			}
 			if (url.endsWith("/api/v1/nodes/n1/agents/ag-1/assign")) {
@@ -957,9 +954,7 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			expect(screen.getByText(/Controlled by Cloud Shepherd/)).toBeTruthy();
 			fireEvent.click(q("[data-take-over-action]")!);
 			await waitFor(() =>
-				expect(e2eCalls).toContainEqual(
-					expect.objectContaining({ type: "agent.take_over", agentId: "ag-1", sessionId: "sess-ag-1" }),
-				),
+				expect(e2eCalls).toContainEqual(expect.objectContaining({ type: "agent.take_over", agentId: "ag-1", sessionId: "sess-ag-1" })),
 			);
 		} finally {
 			client.dispose();
@@ -1189,7 +1184,13 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 
 describe("PauseStatusLine & BotIdentityTab authoritative BotPauseDrainStatus", () => {
 	it("renders nothing when running, null, undefined, or mismatched botEpoch", () => {
-		const running = makePauseStatus({ status: "running", paused: false, pauseCommitted: false, pendingCloudAborts: [], pendingConnectedNodes: [] });
+		const running = makePauseStatus({
+			status: "running",
+			paused: false,
+			pauseCommitted: false,
+			pendingCloudAborts: [],
+			pendingConnectedNodes: [],
+		});
 		const { rerender } = render(<PauseStatusLine pauseStatus={running} currentBotEpoch={4} />);
 		expect(q("[data-pause-status]")).toBeNull();
 
@@ -1251,9 +1252,7 @@ describe("PauseStatusLine & BotIdentityTab authoritative BotPauseDrainStatus", (
 			],
 		};
 		rerender(<PauseStatusLine pauseStatus={drainedWithOffline} currentBotEpoch={6} />);
-		expect(q("[data-pause-status='cascade_drained']")?.textContent).toContain(
-			"Paused — Cloud conversations and connected nodes drained.",
-		);
+		expect(q("[data-pause-status='cascade_drained']")?.textContent).toContain("Paused — Cloud conversations and connected nodes drained.");
 		expect(q("[data-pause-offline-nodes]")?.textContent).toBe("Offline: Travel Air, Lab GPU — will fence on reconnect");
 	});
 
@@ -1271,12 +1270,7 @@ describe("PauseStatusLine & BotIdentityTab authoritative BotPauseDrainStatus", (
 		};
 		await act(async () => {
 			render(
-				<BotIdentityTab
-					bot={legacyDisabledBot}
-					onUpdateBot={async () => {}}
-					onUndoMemory={async () => {}}
-					onDeleteBot={async () => {}}
-				/>,
+				<BotIdentityTab bot={legacyDisabledBot} onUpdateBot={async () => {}} onUndoMemory={async () => {}} onDeleteBot={async () => {}} />,
 			);
 		});
 		expect(q("[data-pause-status]")).toBeNull();

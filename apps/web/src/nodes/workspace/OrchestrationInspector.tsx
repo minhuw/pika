@@ -1,9 +1,9 @@
 import { AlertTriangle, GitBranch, Lock, Send, Square, Wrench, X } from "lucide-react";
 import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
-import { Button, cn } from "../../components/ui";
+import { Button, cn, IconButton } from "../../components/ui";
+import { Input } from "../../components/ui/input";
 import { ApiContext } from "../../lib/api";
 import type { Turn } from "../../lib/types";
 import { tip } from "../chrome/Tooltips";
@@ -16,12 +16,7 @@ import type {
 	StopTaskTarget,
 } from "../contract";
 import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger";
-import {
-	isSteerableWorker,
-	isWorkerActiveStatus,
-	type OrchestrationSelection,
-	worktreeBadgeLabel,
-} from "./orchestration";
+import { isSteerableWorker, isWorkerActiveStatus, type OrchestrationSelection, worktreeBadgeLabel } from "./orchestration";
 import { WorkingRing } from "./status";
 import { errorMessage } from "./threadCanvasHooks";
 
@@ -168,7 +163,10 @@ function selectionDetails(selection: OrchestrationSelection): SelectionViewModel
 				...(run.planSummary || run.goal ? { summary: run.planSummary ?? run.goal } : {}),
 				meta: metaRows([
 					["Run", run.runId],
-					["Progress", run.completedSteps !== undefined && run.totalSteps !== undefined ? `${run.completedSteps}/${run.totalSteps} steps` : undefined],
+					[
+						"Progress",
+						run.completedSteps !== undefined && run.totalSteps !== undefined ? `${run.completedSteps}/${run.totalSteps} steps` : undefined,
+					],
 				]),
 			};
 		}
@@ -181,8 +179,8 @@ function selectionDetails(selection: OrchestrationSelection): SelectionViewModel
 				...(worker?.model ? { modelPill: worker.model } : {}),
 				title: step.label,
 				status: step.status,
-				...(step.sessionId ?? worker?.sessionId ? { sessionId: step.sessionId ?? worker?.sessionId } : {}),
-				...(step.summary ?? worker?.output ? { summary: step.summary ?? worker?.output } : {}),
+				...((step.sessionId ?? worker?.sessionId) ? { sessionId: step.sessionId ?? worker?.sessionId } : {}),
+				...((step.summary ?? worker?.output) ? { summary: step.summary ?? worker?.output } : {}),
 				...(worker?.error ? { errorText: worker.error } : {}),
 				...(worker?.worktree ? { worktree: worker.worktree } : step.worktreeBranch ? { worktreeBranchOnly: step.worktreeBranch } : {}),
 				meta: metaRows([
@@ -215,11 +213,11 @@ function selectionDetails(selection: OrchestrationSelection): SelectionViewModel
 			return {
 				badge: "Council Advisor",
 				...(advisor.role ? { rolePill: advisor.role } : {}),
-				...(advisor.model ?? worker?.model ? { modelPill: advisor.model ?? worker?.model } : {}),
+				...((advisor.model ?? worker?.model) ? { modelPill: advisor.model ?? worker?.model } : {}),
 				title: advisor.label,
 				status: advisor.status,
-				...(advisor.sessionId ?? worker?.sessionId ? { sessionId: advisor.sessionId ?? worker?.sessionId } : {}),
-				...(advisor.summary ?? worker?.output ? { summary: advisor.summary ?? worker?.output } : {}),
+				...((advisor.sessionId ?? worker?.sessionId) ? { sessionId: advisor.sessionId ?? worker?.sessionId } : {}),
+				...((advisor.summary ?? worker?.output) ? { summary: advisor.summary ?? worker?.output } : {}),
 				...(worker?.error ? { errorText: worker.error } : {}),
 				meta: metaRows([
 					["Council", council.title],
@@ -296,7 +294,12 @@ function getStopBarConfig(selection: OrchestrationSelection): StopBarConfig | nu
 					? [
 							{
 								target: { kind: "herder_launch" as const, runId: selection.run.runId },
-								fallbackCommand: { type: "orchestration" as const, action: "herder_stop" as const, runId: selection.run.runId, scope: "launch" as const },
+								fallbackCommand: {
+									type: "orchestration" as const,
+									action: "herder_stop" as const,
+									runId: selection.run.runId,
+									scope: "launch" as const,
+								},
 								targetId: selection.run.runId,
 								variant: "secondary" as const,
 								busyLabel: "Stopping…",
@@ -360,10 +363,7 @@ function MemberListSection({
 			<h3 className="font-sans text-meta font-medium text-subtle">{heading}</h3>
 			<ul className="space-y-1">
 				{items.map((item) => (
-					<li
-						key={item.id}
-						className="flex items-center justify-between gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-talk"
-					>
+					<li key={item.id} className="flex items-center justify-between gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-talk">
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<span className={cn("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
 							<span className="truncate text-ink">{item.label}</span>
@@ -391,10 +391,7 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 			aria-label="Worktree"
 			data-orchestration-worktree=""
 			data-orchestration-worktree-status={worktree?.status ?? "active"}
-			className={cn(
-				"space-y-2 rounded-sm px-3 py-2.5",
-				isConflict ? "bg-yellow-soft/45" : "bg-soft",
-			)}
+			className={cn("space-y-2 rounded-sm px-3 py-2.5", isConflict ? "bg-yellow-soft/45" : "bg-soft")}
 		>
 			<div className="flex items-center justify-between gap-2">
 				<span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-meta font-medium text-ink">
@@ -603,13 +600,9 @@ export function OrchestrationInspector({
 			<header className="flex shrink-0 items-start justify-between gap-2 border-b border-line px-4 py-3">
 				<div className="min-w-0 space-y-1">
 					<div className="flex flex-wrap items-center gap-1.5 font-sans text-meta text-subtle">
-						<span className="rounded-xs bg-soft px-1.5 py-0.5 font-medium text-muted">
-							{details.badge}
-						</span>
+						<span className="rounded-xs bg-soft px-1.5 py-0.5 font-medium text-muted">{details.badge}</span>
 						{details.rolePill && (
-							<span className="rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-muted">
-								{details.rolePill}
-							</span>
+							<span className="rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-muted">{details.rolePill}</span>
 						)}
 						{details.modelPill && (
 							<span
@@ -635,25 +628,23 @@ export function OrchestrationInspector({
 						{details.title}
 					</h2>
 				</div>
-				<button
+				<IconButton
 					type="button"
 					onClick={onClose}
-					aria-label="Close inspector"
 					data-orchestration-close=""
 					data-descendant-close=""
-					className="flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost"
+					className="flex size-7 shrink-0 items-center justify-center rounded-sm "
+					label="Close inspector"
 				>
 					<X {...uiIcon(14)} />
-				</button>
+				</IconButton>
 			</header>
 
 			<div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-ui select-text" data-descendant-trajectory="">
 				{details.cardNote && (
 					<section className="space-y-1" aria-label="Card note" data-orchestration-card-note="">
 						<h3 className="font-sans text-meta font-medium text-subtle">Card note</h3>
-						<p className="rounded-sm bg-soft px-3 py-2 font-reading text-talk text-ink">
-							{details.cardNote}
-						</p>
+						<p className="rounded-sm bg-soft px-3 py-2 font-reading text-talk text-ink">{details.cardNote}</p>
 					</section>
 				)}
 
@@ -731,11 +722,7 @@ export function OrchestrationInspector({
 					<div className="space-y-3" data-descendant-turns="" data-orchestration-output="">
 						{turns.map((turn) => (
 							<article key={turn.index} className="space-y-2 border-t border-line pt-3 first:border-t-0 first:pt-0">
-								{turn.userText && (
-									<div className="rounded-sm bg-soft px-3 py-2 font-reading text-ui text-ink">
-										{turn.userText}
-									</div>
-								)}
+								{turn.userText && <div className="rounded-sm bg-soft px-3 py-2 font-reading text-ui text-ink">{turn.userText}</div>}
 								{turn.finalText && (
 									<div className="font-reading text-ui text-ink">
 										<Markdown text={turn.finalText} />
@@ -783,7 +770,7 @@ export function OrchestrationInspector({
 					{canSteer && (
 						<form onSubmit={(e) => void submitSteer(e)} className="space-y-1.5" data-orchestration-steer-form="">
 							<div className="flex items-center gap-1.5">
-								<PlainInput
+								<Input
 									type="text"
 									value={steerDraft}
 									onChange={(e) => setSteerDraft(e.target.value)}
@@ -802,11 +789,7 @@ export function OrchestrationInspector({
 									data-orchestration-steer-submit=""
 									className="font-sans"
 								>
-									{steering ? (
-										<WorkingRing size={14} />
-									) : (
-										<Send {...uiIcon(14)} className="shrink-0" />
-									)}
+									{steering ? <WorkingRing size={14} /> : <Send {...uiIcon(14)} className="shrink-0" />}
 									<span>{steering ? "Sending…" : "Steer"}</span>
 								</Button>
 							</div>

@@ -3,7 +3,7 @@
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type AgentRead, type PikaApi } from "../src/lib/api";
+import { type AgentRead, ApiError, type PikaApi } from "../src/lib/api";
 import { AgentReads, useAgentReads } from "../src/nodes/agentReads";
 import { type PaneAlert, PaneAlerts } from "../src/nodes/alerts";
 import { ActivityRail } from "../src/nodes/chrome/ActivityRail";
@@ -20,7 +20,11 @@ const REASON = "The model provider refused the request: the key is not valid.";
 const REPO = gitCheckout("a", DEFAULT_REPO);
 const agent = (over: Partial<AgentInfo> = {}, id = "a1") =>
 	makeAgent(id, { name: id, runState: "idle", completedTurn: 0, checkoutId: REPO.id, worktreePath: DEFAULT_REPO, createdAt: 1, ...over });
-const cut = (over: Partial<AgentInfo> = {}, id = "a1") => agent({ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash", restart: { id: "r1", agents: 1 } }, ...over }, id);
+const cut = (over: Partial<AgentInfo> = {}, id = "a1") =>
+	agent(
+		{ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash", restart: { id: "r1", agents: 1 } }, ...over },
+		id,
+	);
 const view = (...agents: AgentInfo[]) => makeNodeView("n1", agents, { name: "studio" });
 const snapshot = (...agents: AgentInfo[]) => ({ status: "open", nodes: [view(...agents)] }) as unknown as NodesSnapshot;
 const key = agentInboxKey("n1", "a1");
@@ -43,7 +47,10 @@ const makeServer = () => {
 	return server;
 };
 const refusal = (status: number) => new ApiError(status, `HTTP ${status}`);
-const flush = async (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const flush = async (ms = 0) =>
+	act(async () => {
+		await vi.advanceTimersByTimeAsync(ms);
+	});
 
 beforeEach(() => {
 	localStorage.clear();
@@ -57,24 +64,37 @@ afterEach(() => {
 });
 
 /** A window behind others: its reads and its alerts. */
-const openWindow = (server: ReturnType<typeof makeServer>, first: NodesSnapshot, features = ["agent_reads"], bots: Parameters<typeof useAgentReads>[3] = []) => {
+const openWindow = (
+	server: ReturnType<typeof makeServer>,
+	first: NodesSnapshot,
+	features = ["agent_reads"],
+	bots: Parameters<typeof useAgentReads>[3] = [],
+) => {
 	const shown: { title: string; body?: string; closed: boolean }[] = [];
 	class FakeNotification {
 		static permission = "granted";
 		closed = false;
 		body?: string;
-		constructor(readonly title: string, options?: NotificationOptions) {
+		constructor(
+			readonly title: string,
+			options?: NotificationOptions,
+		) {
 			this.body = options?.body;
 			shown.push(this);
 		}
-		close() { this.closed = true; }
+		close() {
+			this.closed = true;
+		}
 	}
 	vi.stubGlobal("Notification", FakeNotification);
-	const hook = renderHook((snap) => {
-		const reads = useAgentReads(snap, server.api, { uid: "alice", features }, bots);
-		usePaneAlerts(snap, () => {}, 0, reads.store, reads.unread);
-		return reads;
-	}, { initialProps: first });
+	const hook = renderHook(
+		(snap) => {
+			const reads = useAgentReads(snap, server.api, { uid: "alice", features }, bots);
+			usePaneAlerts(snap, () => {}, 0, reads.store, reads.unread);
+			return reads;
+		},
+		{ initialProps: first },
+	);
 	return { ...hook, says: () => shown.map((n) => n.body) };
 };
 
@@ -82,7 +102,12 @@ describe("the alert of a finished turn", () => {
 	it("comes although the turn ended before the server told how far the owner has read", async () => {
 		const server = makeServer();
 		let answer!: () => void;
-		server.sync.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve({ items: [], more: false }); }));
+		server.sync.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					answer = () => resolve({ items: [], more: false });
+				}),
+		);
 		const page = openWindow(server, snapshot(agent({ runState: "running" })));
 		page.rerender(snapshot(agent({ completedTurn: 1 })));
 		expect(page.says()).toEqual([]);
@@ -106,7 +131,12 @@ describe("the alert of a finished turn", () => {
 	it("says that it failed, never that it finished, and with the reason when there is one", async () => {
 		const page = openWindow(makeServer(), snapshot(agent({ runState: "running" }), agent({ runState: "running" }, "a2")));
 		await flush();
-		page.rerender(snapshot(agent({ completedTurn: 1, failedTurn: { turn: 1, reason: REASON } }), agent({ completedTurn: 1, failedTurn: { turn: 1 } }, "a2")));
+		page.rerender(
+			snapshot(
+				agent({ completedTurn: 1, failedTurn: { turn: 1, reason: REASON } }),
+				agent({ completedTurn: 1, failedTurn: { turn: 1 } }, "a2"),
+			),
+		);
 		expect(page.says()).toEqual([`Failed on studio. ${REASON}`, "Failed on studio"]);
 	});
 
@@ -146,7 +176,13 @@ describe("one alert for one event", () => {
 
 describe("the row", () => {
 	const mount = (agents: AgentInfo[], unread: [string, "finished" | "failed"][]) =>
-		render(<RailHarness nodes={[view(...agents)]} railNodeOf={() => rail("n1", [REPO])} unreadKeys={new Map(unread.map(([id, how]) => [agentInboxKey("n1", id), how]))} />);
+		render(
+			<RailHarness
+				nodes={[view(...agents)]}
+				railNodeOf={() => rail("n1", [REPO])}
+				unreadKeys={new Map(unread.map(([id, how]) => [agentInboxKey("n1", id), how]))}
+			/>,
+		);
 	const row = (id: string) => document.querySelector<HTMLElement>(`[data-agent-row='${id}'], [data-agent-row='agent:${id}']`)!;
 	const mark = (id: string) => row(id).querySelector("[data-pane-mark]")?.getAttribute("data-pane-mark") ?? "none";
 	const bold = (id: string) => row(id).querySelector("[data-agent-label]")!.className.includes("font-medium");
@@ -163,7 +199,13 @@ describe("the row", () => {
 
 	it("of a failed turn stands in Failed while it is unread, also after a later good turn", () => {
 		const failed = { failedTurn: { turn: 1, reason: REASON } };
-		mount([agent({ completedTurn: 2, ...failed }), agent({ completedTurn: 1 }, "a2"), agent({ completedTurn: 1, ...failed }, "a3")], [["a1", "failed"], ["a2", "finished"]]);
+		mount(
+			[agent({ completedTurn: 2, ...failed }), agent({ completedTurn: 1 }, "a2"), agent({ completedTurn: 1, ...failed }, "a3")],
+			[
+				["a1", "failed"],
+				["a2", "finished"],
+			],
+		);
 		expect(["a1", "a2", "a3"].map(mark)).toEqual(["error", "done", "none"]);
 		expect(row("a1").dataset.tip).toContain(`A turn failed. ${REASON}`);
 		expect([bold("a1"), bold("a2"), bold("a3")]).toEqual([true, true, false]);
@@ -198,10 +240,25 @@ describe("which turns are unread", () => {
 });
 
 describe("a bot whose chats have unread turns", () => {
-	const bot = (id: string, over: Partial<BotRecord> = {}) => ({
-		id, slug: id, name: `Bot ${id}`, description: "", hostNodeId: "n1", hostGeneration: 1, soulMd: "", memoryMd: "", hasUndo: false,
-		permissionMode: "read-only", defaultModel: null, enabled: true, openNeedsCount: 0, createdAt: 1, updatedAt: 1, ...over,
-	}) as unknown as BotRecord;
+	const bot = (id: string, over: Partial<BotRecord> = {}) =>
+		({
+			id,
+			slug: id,
+			name: `Bot ${id}`,
+			description: "",
+			hostNodeId: "n1",
+			hostGeneration: 1,
+			soulMd: "",
+			memoryMd: "",
+			hasUndo: false,
+			permissionMode: "read-only",
+			defaultModel: null,
+			enabled: true,
+			openNeedsCount: 0,
+			createdAt: 1,
+			updatedAt: 1,
+			...over,
+		}) as unknown as BotRecord;
 	const sidebar = (bots: BotRecord[], chats: ComponentProps<typeof BotsSidebar>["unreadChats"]) =>
 		render(<BotsSidebar bots={bots} nodes={[view()]} unreadChats={chats} onSelectBot={() => {}} onCreateBot={async () => {}} />);
 	const mark = (id: string) => {
@@ -217,7 +274,13 @@ describe("a bot whose chats have unread turns", () => {
 	};
 
 	it("says in its row that it failed or is unread, beside what needs the owner", () => {
-		sidebar([bot("x", { openNeedsCount: 3 }), bot("y"), bot("q")], new Map([["x", "failed"], ["y", "finished"]]));
+		sidebar(
+			[bot("x", { openNeedsCount: 3 }), bot("y"), bot("q")],
+			new Map([
+				["x", "failed"],
+				["y", "finished"],
+			]),
+		);
 		expect(mark("x")).toEqual(["1 failed", "red"]);
 		expect(document.querySelector("[data-bot-needs-badge='x']")!.textContent).toBe("3");
 		expect(mark("y")).toEqual(["1 unread", "green"]);
@@ -227,7 +290,12 @@ describe("a bot whose chats have unread turns", () => {
 	it("is told beside Bots in the sidebar: amber first, then red with the word, then green", () => {
 		expect(bots({ botUnread: 2 })).toEqual(["Bots (2 unread)", "2 unread", "2", "green"]);
 		expect(bots({ botUnread: 2, botFailed: 1 })).toEqual(["Bots (1 failed, 2 unread)", "1 failed, 2 unread", "1 failed", "red"]);
-		expect(bots({ botNeeds: 1, botFailed: 1, botUnread: 2 })).toEqual(["Bots (1 needs you, 1 failed, 2 unread)", "1 needs you, 1 failed, 2 unread", "4", "yellow"]);
+		expect(bots({ botNeeds: 1, botFailed: 1, botUnread: 2 })).toEqual([
+			"Bots (1 needs you, 1 failed, 2 unread)",
+			"1 needs you, 1 failed, 2 unread",
+			"4",
+			"yellow",
+		]);
 		expect(bots({ botNeeds: 1 })).toEqual(["Bots (1 needs you)", "1 needs you", "1", "yellow"]);
 		expect(bots({})).toEqual(["Bots", undefined, undefined, undefined]);
 	});
@@ -254,7 +322,10 @@ describe("the talk with the server", () => {
 		await flush();
 		window.dispatchEvent(new Event("online"));
 		await flush();
-		expect([...server.through]).toEqual([["one", 3], ["two", 3]]);
+		expect([...server.through]).toEqual([
+			["one", 3],
+			["two", 3],
+		]);
 		expect(pendingKeys()).toEqual([]);
 		expect(warn).toHaveBeenCalledTimes(1);
 		const alone = server.sync.mock.calls.filter(([batch]) => batch.reads.length === 1 && batch.reads[0]!.agent === "odd");
@@ -295,7 +366,12 @@ describe("the talk with the server", () => {
 	it("never sends an entry that the server must refuse, not even one from the storage", async () => {
 		const server = makeServer();
 		const prefix = `pika.agent-read.v1:${JSON.stringify(["", "/", "alice"])}:pending:`;
-		for (const read of [{ node: "n 1", agent: "a", through: 1 }, { node: "n1", agent: "x".repeat(129), through: 1 }, { node: "n1", agent: "a", through: 0.5 }]) localStorage.setItem(prefix + JSON.stringify(read), "1");
+		for (const read of [
+			{ node: "n 1", agent: "a", through: 1 },
+			{ node: "n1", agent: "x".repeat(129), through: 1 },
+			{ node: "n1", agent: "a", through: 0.5 },
+		])
+			localStorage.setItem(prefix + JSON.stringify(read), "1");
 		const { store, stop } = start(server);
 		store.mark("n1", "with space", 2);
 		store.mark("n1", "good", 2);

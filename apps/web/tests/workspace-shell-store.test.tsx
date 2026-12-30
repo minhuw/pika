@@ -2,17 +2,17 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useShallow } from "zustand/react/shallow";
 import { PikaApi } from "../src/lib/api";
-import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
 import { preloadOverlays } from "../src/nodes/chrome/OnDemand";
+import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
 import { WorkspaceHub } from "../src/nodes/workspace/store";
+import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { SHELL_SELECTORS } from "../src/pages/workspace/shellSelectors";
 import { type WorkspaceShellSnapshot, WorkspaceShellStore } from "../src/pages/workspace/store";
-import { WorkspaceShellProvider, useWorkspaceShellSelector } from "../src/pages/workspace/WorkspaceContext";
+import { useWorkspaceShellSelector, WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { WorkspaceDialogsLayer, type WorkspaceDialogsLayerProps } from "../src/pages/workspace/WorkspaceDialogsLayer";
-import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
-import { DEFAULT_HOME, jsonResponse, makeNodeView, makeTerminal, MULTI_PROVIDER_CATALOG } from "./support/workspace";
+import { DEFAULT_HOME, jsonResponse, MULTI_PROVIDER_CATALOG, makeNodeView, makeTerminal } from "./support/workspace";
 
 type SelectorKey = keyof typeof SHELL_SELECTORS;
 
@@ -22,10 +22,7 @@ function createStore() {
 	return new WorkspaceShellStore({ routeView: "workspace", hasNodeTarget: true });
 }
 
-function makeDialogsProps(
-	store: WorkspaceShellStore,
-	overrides: Partial<WorkspaceDialogsLayerProps> = {},
-): WorkspaceDialogsLayerProps {
+function makeDialogsProps(store: WorkspaceShellStore, overrides: Partial<WorkspaceDialogsLayerProps> = {}): WorkspaceDialogsLayerProps {
 	const node: NodeView = makeNodeView("n1", [], {
 		name: "mac",
 		home: DEFAULT_HOME,
@@ -294,9 +291,7 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 		function MountObserver({ id }: { id: string }) {
 			const { quickOpen } = useWorkspaceShellSelector(useShallow(SHELL_SELECTORS.WorkspaceDialogsLayer));
 			const { clientSettingsSection } = useWorkspaceShellSelector(useShallow(SHELL_SELECTORS.ClientSettingsOverlay));
-			return (
-				<div data-mount={id} data-quick-open={String(quickOpen)} data-settings={clientSettingsSection ?? "closed"} />
-			);
+			return <div data-mount={id} data-quick-open={String(quickOpen)} data-settings={clientSettingsSection ?? "closed"} />;
 		}
 
 		renderWithApi(
@@ -416,10 +411,14 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 		// Switching domain in mount 1 does not affect mount 2's active domain.
 		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-workspace-host='first'] [data-rail-domain='conversations']")!);
 		await waitFor(() =>
-			expect(document.querySelector("[data-workspace-host='first'] [data-rail-domain='conversations']")?.getAttribute("aria-pressed")).toBe("true"),
+			expect(document.querySelector("[data-workspace-host='first'] [data-rail-domain='conversations']")?.getAttribute("aria-pressed")).toBe(
+				"true",
+			),
 		);
 		expect(document.querySelector("[data-workspace-host='second'] [data-rail-domain='agents']")?.getAttribute("aria-pressed")).toBe("true");
-		expect(document.querySelector("[data-workspace-host='second'] [data-rail-domain='conversations']")?.getAttribute("aria-pressed")).toBe("false");
+		expect(document.querySelector("[data-workspace-host='second'] [data-rail-domain='conversations']")?.getAttribute("aria-pressed")).toBe(
+			"false",
+		);
 	});
 });
 

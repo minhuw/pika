@@ -83,7 +83,8 @@ export async function clientIdentity(store: KeyStore): Promise<Identity> {
 
 async function checked(stored: Identity): Promise<Identity> {
 	if (stored.privateKey.extractable) throw new Error("The stored client key is extractable; refusing to use it.");
-	if ((await fingerprint(stored.spki)) !== stored.fingerprint) throw new Error("The stored client key's fingerprint does not match its public key.");
+	if ((await fingerprint(stored.spki)) !== stored.fingerprint)
+		throw new Error("The stored client key's fingerprint does not match its public key.");
 	return stored;
 }
 
@@ -165,7 +166,12 @@ export class IndexedDbKeyStore implements KeyStore {
 	}
 
 	async saveIdentity(identity: Identity): Promise<void> {
-		const record: Identity = { publicKey: identity.publicKey, privateKey: identity.privateKey, spki: identity.spki, fingerprint: identity.fingerprint };
+		const record: Identity = {
+			publicKey: identity.publicKey,
+			privateKey: identity.privateKey,
+			spki: identity.spki,
+			fingerprint: identity.fingerprint,
+		};
 		await promised((await this.#store(IDENTITY, "readwrite")).add(record, CLIENT_KEY));
 	}
 

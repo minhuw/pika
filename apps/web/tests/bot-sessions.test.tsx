@@ -13,9 +13,30 @@ import { jsonResponse } from "./support/workspace";
 const HOUR = 3_600_000;
 const old = Date.now() - 5 * HOUR;
 const run = (id: string, over: Partial<BotRunRecord> = {}): BotRunRecord => ({
-	id, botId: "b1", hostNodeId: "n1", triggerKind: "cron", permissionMode: "propose-only", status: "succeeded", summary: "fine", sessionId: `sess_${id}`, startedAt: old, finishedAt: old + 1_000, ...over,
+	id,
+	botId: "b1",
+	hostNodeId: "n1",
+	triggerKind: "cron",
+	permissionMode: "propose-only",
+	status: "succeeded",
+	summary: "fine",
+	sessionId: `sess_${id}`,
+	startedAt: old,
+	finishedAt: old + 1_000,
+	...over,
 });
-const bot: BotRecord = { id: "b1", slug: "b", name: "B", hostNodeId: "n1", hostGeneration: 1, permissionMode: "propose-only", enabled: true, revision: 1, createdAt: 1, updatedAt: 1 };
+const bot: BotRecord = {
+	id: "b1",
+	slug: "b",
+	name: "B",
+	hostNodeId: "n1",
+	hostGeneration: 1,
+	permissionMode: "propose-only",
+	enabled: true,
+	revision: 1,
+	createdAt: 1,
+	updatedAt: 1,
+};
 
 /** The server's list of sessions, in pages. */
 function sessionsServer(ids: string[], pageSize = 1_000) {
@@ -113,7 +134,9 @@ describe("a guest who follows the link from a room", () => {
 		const answers: string[] = [];
 		const fetchFn: typeof fetch = async (input, init) => {
 			const url = String(input);
-			const response = await (url.startsWith("/api/public/") ? gallery.fetch(url.replace("/api/public/", "/api/v1/"), init) : owner.fetch(url, init));
+			const response = await (url.startsWith("/api/public/")
+				? gallery.fetch(url.replace("/api/public/", "/api/v1/"), init)
+				: owner.fetch(url, init));
 			if (url.includes("sessions/t1")) answers.push(`${url.split("?")[0]} ${response.status}`);
 			return response;
 		};

@@ -8,7 +8,7 @@
  * - Pressing `Escape` cancels immediately (`onCancel`).
  */
 
-import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type WheelEvent } from "react";
+import { type MouseEvent, type PointerEvent, useEffect, useRef, useState, type WheelEvent } from "react";
 import { cn } from "../../components/ui";
 
 export type VisualPinMode = "point" | "region";
@@ -71,9 +71,7 @@ function clamp01(value: number): number {
  */
 export function normalizeClientPoint(clientX: number, clientY: number, bounds: BoundsLike): NormalizedPoint {
 	const x =
-		Number.isFinite(bounds.width) && bounds.width > 0 && Number.isFinite(bounds.left)
-			? clamp01((clientX - bounds.left) / bounds.width)
-			: 0;
+		Number.isFinite(bounds.width) && bounds.width > 0 && Number.isFinite(bounds.left) ? clamp01((clientX - bounds.left) / bounds.width) : 0;
 	const y =
 		Number.isFinite(bounds.height) && bounds.height > 0 && Number.isFinite(bounds.top)
 			? clamp01((clientY - bounds.top) / bounds.height)
@@ -294,11 +292,7 @@ export function VisualPinOverlay({
 		const dx = Math.abs(event.clientX - drag.startClientX);
 		const dy = Math.abs(event.clientY - drag.startClientY);
 		if (dx >= dragThresholdPx || dy >= dragThresholdPx) {
-			const rect = normalizeDragRect(
-				{ x: drag.startClientX, y: drag.startClientY },
-				{ x: event.clientX, y: event.clientY },
-				bounds,
-			);
+			const rect = normalizeDragRect({ x: drag.startClientX, y: drag.startClientY }, { x: event.clientX, y: event.clientY }, bounds);
 			if (rect.width > 0 && rect.height > 0) {
 				onSelectRegion?.(rect, "crop");
 				return;

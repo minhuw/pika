@@ -114,7 +114,11 @@ export class ProjectKeys {
  */
 export function validProjectName(name: string): boolean {
 	return (
-		name.length > 0 && new TextEncoder().encode(name).length <= 1_024 && !/[\u0000-\u001f\u007f-\u009f/\\]/.test(name) && name !== "." && name !== ".."
+		name.length > 0 &&
+		new TextEncoder().encode(name).length <= 1_024 &&
+		!/[\u0000-\u001f\u007f-\u009f/\\]/.test(name) &&
+		name !== "." &&
+		name !== ".."
 	);
 }
 
@@ -177,7 +181,8 @@ export class WorkspaceProjects {
 	/** The name every browser shows for the project; null (or blank) goes back to the first checkout's name. */
 	rename(key: string, name: string | null): Promise<void> {
 		const trimmed = name?.trim() || null;
-		if (trimmed !== null && !validProjectName(trimmed)) return Promise.reject(new Error(`“${trimmed}” cannot name a project: no slashes, control characters, “.” or “..”`));
+		if (trimmed !== null && !validProjectName(trimmed))
+			return Promise.reject(new Error(`“${trimmed}” cannot name a project: no slashes, control characters, “.” or “..”`));
 		return this.#change(key, { name: trimmed });
 	}
 

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { ConfirmDialog } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { copyText } from "../lib/clipboard";
-import { sanitize, type FileProposal, type FileReview } from "./contract";
+import { type FileProposal, type FileReview, sanitize } from "./contract";
 import type { NodeFiles } from "./files";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -83,7 +83,9 @@ export function ReviewCopies({ files, open, current }: { files: NodeFiles | unde
 		};
 	}, [files, refresh]);
 	if (!files?.fileReview) return null;
-	const proposals = list.flatMap(({ path, proposals }) => proposals.filter((c) => c.state === "open" || c.issue).map((item) => ({ path, item })));
+	const proposals = list.flatMap(({ path, proposals }) =>
+		proposals.filter((c) => c.state === "open" || c.issue).map((item) => ({ path, item })),
+	);
 	const remove = async () => {
 		if (!discard) return;
 		const { path, item } = discard;
@@ -91,9 +93,12 @@ export function ReviewCopies({ files, open, current }: { files: NodeFiles | unde
 		try {
 			const latest = await files.request("review.list", { path });
 			const copy = !("documents" in latest) && latest.proposals.find((p) => p.id === item.id);
-			if (!copy || JSON.stringify(copy) !== JSON.stringify(item)) throw new Error("The copy changed. Check its contents again before discarding.");
+			if (!copy || JSON.stringify(copy) !== JSON.stringify(item))
+				throw new Error("The copy changed. Check its contents again before discarding.");
 			const result = await files.request("review.set", { path, change: { kind: "discard", proposalId: item.id, remove: true } });
-			setMessage(result.retainedTree ? "The folder could not be removed. The files remain in " + result.retainedTree : "Discarded the copy.");
+			setMessage(
+				result.retainedTree ? "The folder could not be removed. The files remain in " + result.retainedTree : "Discarded the copy.",
+			);
 			reload();
 		} catch (e) {
 			setError(errorText(e));
@@ -165,7 +170,12 @@ export function ReviewCopies({ files, open, current }: { files: NodeFiles | unde
 				</details>
 			)}
 			{discard && (
-				<ConfirmDialog title="Discard this Review copy?" confirmLabel="Discard" onConfirm={() => void remove()} onCancel={() => setDiscard(undefined)}>
+				<ConfirmDialog
+					title="Discard this Review copy?"
+					confirmLabel="Discard"
+					onConfirm={() => void remove()}
+					onCancel={() => setDiscard(undefined)}
+				>
 					This removes the proposals for {sanitize(discard.path)} and all work in {sanitize(discard.item.tree)}. It cannot be undone.
 					<div className="max-h-48 overflow-auto">
 						<CopyDetails copy={discard.item} />
@@ -178,8 +188,14 @@ export function ReviewCopies({ files, open, current }: { files: NodeFiles | unde
 				</ConfirmDialog>
 			)}
 			{reset && (
-				<ConfirmDialog title="Reset Review on this node?" confirmLabel="Reset Review" onConfirm={() => void startAgain()} onCancel={() => setReset(false)}>
-					The previous records will be backed up and the copies left on disk. Agents will edit the originals directly until you turn Review on again.
+				<ConfirmDialog
+					title="Reset Review on this node?"
+					confirmLabel="Reset Review"
+					onConfirm={() => void startAgain()}
+					onCancel={() => setReset(false)}
+				>
+					The previous records will be backed up and the copies left on disk. Agents will edit the originals directly until you turn Review
+					on again.
 				</ConfirmDialog>
 			)}
 		</div>

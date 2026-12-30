@@ -30,11 +30,23 @@ function AlertDialogFooter({ className, ...props }: ComponentProps<"div">) {
 }
 
 function AlertDialogTitle({ className, ...props }: AlertDialogPrimitive.Title.Props) {
-	return <AlertDialogPrimitive.Title data-slot="alert-dialog-title" className={cn("text-section font-semibold break-words", className)} {...props} />;
+	return (
+		<AlertDialogPrimitive.Title
+			data-slot="alert-dialog-title"
+			className={cn("text-section font-semibold break-words", className)}
+			{...props}
+		/>
+	);
 }
 
 function AlertDialogDescription({ className, ...props }: AlertDialogPrimitive.Description.Props) {
-	return <AlertDialogPrimitive.Description data-slot="alert-dialog-description" className={cn("mt-2 text-ui text-muted", className)} {...props} />;
+	return (
+		<AlertDialogPrimitive.Description
+			data-slot="alert-dialog-description"
+			className={cn("mt-2 text-ui text-muted", className)}
+			{...props}
+		/>
+	);
 }
 
 function AlertDialogClose(props: AlertDialogPrimitive.Close.Props) {

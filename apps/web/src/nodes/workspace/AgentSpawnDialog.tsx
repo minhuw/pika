@@ -1,14 +1,21 @@
-import { useId, useMemo, useState, type FormEvent } from "react";
+import { type FormEvent, useId, useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
 import { Switch } from "../../components/ui/switch";
 import { FolderPathField, type FolderQuickRoot } from "../chrome/FolderPathField";
 import { homePath } from "../client";
-import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";
+import { type AgentThinkingLevel, LIMITS, type Requests, type ServiceTier } from "../contract";
 import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
-import { findModelMetadata, loadDefaultLanguage, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
+import {
+	findModelMetadata,
+	type HarnessModelProvider,
+	loadDefaultLanguage,
+	loadModelPreferences,
+	type ModelPreferences,
+	saveLastSelection,
+} from "./modelPreferences";
 import { clampThinkingToSupported, ThinkingEffortPicker } from "./ThinkingEffortPicker";
 import { errorMessage } from "./threadCanvasHooks";
 
@@ -224,7 +231,7 @@ export function AgentSpawnDialog({
 								align="start"
 							/>
 							{(provider || model || thinking || serviceTier) && (
-								<button
+								<Button
 									type="button"
 									disabled={busy}
 									onClick={() => {
@@ -235,14 +242,19 @@ export function AgentSpawnDialog({
 									}}
 									className="ml-auto text-meta text-subtle hover:text-ink"
 									data-spawn-reset-model=""
+									variant="ghost"
+									size="xs"
 								>
 									Use default
-								</button>
+								</Button>
 							)}
 						</div>
 					</div>
 					{projectId !== undefined && (
-						<div className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-1.5 text-meta" data-spawn-project-row="">
+						<div
+							className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-1.5 text-meta"
+							data-spawn-project-row=""
+						>
 							<span className="font-medium text-muted">Project</span>
 							<span className="min-w-0 truncate font-medium text-ink" data-spawn-project-value="">
 								{projectId === null ? "Unscoped" : (projectLabel ?? projectId)}
@@ -250,7 +262,10 @@ export function AgentSpawnDialog({
 						</div>
 					)}
 					{sandboxSupported && (
-						<div className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-2" data-spawn-sandbox-row="">
+						<div
+							className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-2"
+							data-spawn-sandbox-row=""
+						>
 							<div className="min-w-0">
 								<div className="text-ui font-medium text-ink">Command sandbox</div>
 								<div className="text-meta text-muted" data-spawn-sandbox-state="">

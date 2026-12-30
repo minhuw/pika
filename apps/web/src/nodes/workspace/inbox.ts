@@ -1,5 +1,5 @@
 import type { NodeView } from "../client";
-import { sanitize, type AgentInfo, type InterruptedByRestart, type TerminalInfo } from "../contract";
+import { type AgentInfo, type InterruptedByRestart, sanitize, type TerminalInfo } from "../contract";
 
 export type Section = "needs" | "failed" | "done" | "working" | "quiet";
 export const SECTIONS: readonly Section[] = ["needs", "failed", "done", "working", "quiet"];
@@ -30,7 +30,10 @@ export function agentRawSection(agent: AgentInfo, unread?: UnreadTurn): Section 
 	// Only the owner can say whether it goes on.
 	if (cutOffByRestart(agent)) return "needs";
 	if (agent.runState === "interrupted") return "failed";
-	if (agent.exited && ((agent.exited.code !== null && agent.exited.code !== undefined && agent.exited.code !== 0) || Boolean(agent.exited.signal))) {
+	if (
+		agent.exited &&
+		((agent.exited.code !== null && agent.exited.code !== undefined && agent.exited.code !== 0) || Boolean(agent.exited.signal))
+	) {
 		return "failed";
 	}
 	if (agent.runState === "running" || agent.runState === "queued") return "working";
@@ -58,7 +61,8 @@ const maxFinite = (values: readonly (number | undefined)[]): number | undefined 
 };
 
 function entryReportedAt(entry: InboxEntry): number | undefined {
-	if (isAgentEntry(entry)) return maxFinite(entry.agent.pendingRequests.map((r) => r.createdAt)) ?? entry.agent.updatedAt ?? entry.agent.createdAt;
+	if (isAgentEntry(entry))
+		return maxFinite(entry.agent.pendingRequests.map((r) => r.createdAt)) ?? entry.agent.updatedAt ?? entry.agent.createdAt;
 	return undefined;
 }
 
@@ -166,8 +170,10 @@ export function layoutInbox(entries: readonly InboxEntry[], placements: Readonly
 	}
 	const since = (key: string) => placements.get(key)!.since;
 	for (const section of SECTIONS) {
-		layout[section].sort((l, r) =>
-			(section === "working" ? created.get(l)! - created.get(r)! : section === "needs" ? since(l) - since(r) : since(r) - since(l)) || l.localeCompare(r),
+		layout[section].sort(
+			(l, r) =>
+				(section === "working" ? created.get(l)! - created.get(r)! : section === "needs" ? since(l) - since(r) : since(r) - since(l)) ||
+				l.localeCompare(r),
 		);
 	}
 	return layout;
@@ -282,7 +288,8 @@ export function nodeLinkState(view: NodeView): NodeLinkState {
 	if (!view.pin) return "unpaired";
 	if (!view.info.online) return "offline";
 	if (link.kind === "opening" || link.kind === "handshaking" || link.kind === "idle") return "connecting";
-	if ((link.kind === "closed" || link.kind === "refused") && ["disconnected", "node_offline", "client_gone"].includes(link.code)) return "connecting";
+	if ((link.kind === "closed" || link.kind === "refused") && ["disconnected", "node_offline", "client_gone"].includes(link.code))
+		return "connecting";
 	return "error";
 }
 

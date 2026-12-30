@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MarkdownFileResolverContext } from "../src/components/Markdown";
 import { ChangesStore } from "../src/nodes/changes";
 import { NodeChannel } from "../src/nodes/channel";
-import { MAX_THREAD_NOTICES, NodesClient, type AgentThreadState } from "../src/nodes/client";
+import { type AgentThreadState, MAX_THREAD_NOTICES, NodesClient } from "../src/nodes/client";
 import { estimateThreadBytes, estimateValueBytes } from "../src/nodes/client/normalize";
 import type { AgentAttachEntry, AgentInfo, Body, ClientMessage } from "../src/nodes/contract";
 import { EditorStore, MAX_HYDRATED_EDITOR_TABS } from "../src/nodes/editor";
@@ -15,14 +15,9 @@ import type { WebSocketLike } from "../src/nodes/socket";
 import { useInbox } from "../src/nodes/workspace/AgentRail";
 import { ModelCatalogChart } from "../src/nodes/workspace/hud/ModelCatalogChart";
 import { SEED_MODEL_CATALOG } from "../src/nodes/workspace/hud/modelCatalogClient";
-import {
-	layerKey,
-	MAX_BACKGROUND_LAYER_TERMINALS,
-	selectLayerTerminals,
-	type LayerTerminal,
-} from "../src/nodes/workspace/TerminalLayer";
-import { useWorkspaceFileResolver } from "../src/nodes/workspace/threadCanvasHooks";
+import { type LayerTerminal, layerKey, MAX_BACKGROUND_LAYER_TERMINALS, selectLayerTerminals } from "../src/nodes/workspace/TerminalLayer";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
+import { useWorkspaceFileResolver } from "../src/nodes/workspace/threadCanvasHooks";
 import { groupTranscriptEntries, WorklogGroupView } from "../src/nodes/workspace/WorklogGroup";
 import {
 	MAX_BROWSER_PINS,
@@ -46,7 +41,12 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function makeAgentEntry(id: string, role: "user" | "assistant" | "toolResult", text: string, extra: Record<string, unknown> = {}): AgentAttachEntry {
+function makeAgentEntry(
+	id: string,
+	role: "user" | "assistant" | "toolResult",
+	text: string,
+	extra: Record<string, unknown> = {},
+): AgentAttachEntry {
 	return {
 		type: "message",
 		id,
@@ -208,7 +208,18 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 				agent: workingAgent,
 				node: {
 					info: { id: "n1", name: "node1", online: true },
-					link: { kind: "ready" as const, nodeFingerprint: "fp-1", welcome: { home: DEFAULT_HOME, capabilities: ["agent"], hostname: "h", platform: "darwin", arch: "arm64", nodeVersion: "22" } as never },
+					link: {
+						kind: "ready" as const,
+						nodeFingerprint: "fp-1",
+						welcome: {
+							home: DEFAULT_HOME,
+							capabilities: ["agent"],
+							hostname: "h",
+							platform: "darwin",
+							arch: "arm64",
+							nodeVersion: "22",
+						} as never,
+					},
 					epoch: 1,
 					terminals: [],
 					listed: true,
@@ -280,7 +291,10 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 				if (msg.type === "checkouts.list") return reply(target, msg.id, { checkouts: [], truncated: false });
 				if (msg.type === "agent.list") {
 					return reply(target, msg.id, {
-						agents: target.id === "node-1" ? [{ agentId: "ag-1", name: "A1", cwd: "/repo", runState: "running", createdAt: 1, updatedAt: 1 }] : [],
+						agents:
+							target.id === "node-1"
+								? [{ agentId: "ag-1", name: "A1", cwd: "/repo", runState: "running", createdAt: 1, updatedAt: 1 }]
+								: [],
 					});
 				}
 				if (msg.type === "agent.attach") {
@@ -296,11 +310,18 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 		const socket = {
 			create: (): WebSocketLike => {
 				const routes = new Map<string, ReturnType<FakeNode["route"]>>();
-				const byId = new Map([["node-1", node1], ["node-2", node2]]);
+				const byId = new Map([
+					["node-1", node1],
+					["node-2", node2],
+				]);
 				let ch = 0;
 				const emit = (frame: object) => queueMicrotask(() => ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) })));
 				const ws: WebSocketLike = {
-					readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null,
+					readyState: 0,
+					onopen: null,
+					onmessage: null,
+					onclose: null,
+					onerror: null,
 					send(text: string) {
 						const f = JSON.parse(text) as { type: string; ref?: string; node?: string; channel?: string; body?: Body; code?: string };
 						if (f.type === "open") {
@@ -315,13 +336,26 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 						} else if (f.type === "frame") routes.get(f.channel!)?.send(f.body!);
 						else if (f.type === "close") routes.get(f.channel!)?.close(f.code!);
 					},
-					close() { (ws as { readyState: number }).readyState = 3; },
+					close() {
+						(ws as { readyState: number }).readyState = 3;
+					},
 				} as WebSocketLike;
 				queueMicrotask(() => {
 					(ws as { readyState: number }).readyState = 1;
 					ws.onopen?.(new Event("open"));
-					emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
-					emit({ type: "nodes", items: [{ id: "node-1", name: "alpha", online: true }, { id: "node-2", name: "beta", online: true }] });
+					emit({
+						type: "welcome",
+						serverVersion: "0.9.0",
+						transportVersion: 2,
+						limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+					});
+					emit({
+						type: "nodes",
+						items: [
+							{ id: "node-1", name: "alpha", online: true },
+							{ id: "node-2", name: "beta", online: true },
+						],
+					});
 				});
 				return ws;
 			},
@@ -532,7 +566,8 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 			api = useSurfaceModes({
 				shell: shellStub,
 				snapshot: { status: "open", nodes: [] },
-				ready: undefined, domain: "agents",
+				ready: undefined,
+				domain: "agents",
 				majorMode,
 				companionOpen: true,
 				changedFileCount: 0,

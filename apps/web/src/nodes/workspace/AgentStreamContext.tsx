@@ -1,7 +1,7 @@
-import { createContext, useCallback, useContext, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useSyncExternalStore } from "react";
 import type { AgentThreadState } from "../client/types";
 import { useOptionalWorkspaceRuntime } from "../runtime";
-import { EMPTY_AGENT_STREAM_SNAPSHOT, type AgentStreamSnapshot } from "../stream-store";
+import { type AgentStreamSnapshot, EMPTY_AGENT_STREAM_SNAPSHOT } from "../stream-store";
 
 /** Minimal read/subscribe contract implemented by `NodesClient` for per-agent stream and thread isolation. */
 export interface AgentStreamSource {
@@ -26,23 +26,11 @@ const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
 const GET_EMPTY_SNAPSHOT = (): AgentStreamSnapshot => EMPTY_AGENT_STREAM_SNAPSHOT;
 const GET_UNDEFINED_THREAD = (): AgentThreadState | undefined => undefined;
 
-export function AgentStreamProvider({
-	value,
-	children,
-}: {
-	value: AgentStreamSource | null;
-	children: ReactNode;
-}) {
+export function AgentStreamProvider({ value, children }: { value: AgentStreamSource | null; children: ReactNode }) {
 	return <AgentStreamSourceContext.Provider value={value}>{children}</AgentStreamSourceContext.Provider>;
 }
 
-export function AgentStreamTargetProvider({
-	value,
-	children,
-}: {
-	value: AgentStreamTarget | null;
-	children: ReactNode;
-}) {
+export function AgentStreamTargetProvider({ value, children }: { value: AgentStreamTarget | null; children: ReactNode }) {
 	return <AgentStreamTargetContext.Provider value={value}>{children}</AgentStreamTargetContext.Provider>;
 }
 
@@ -117,11 +105,7 @@ export function useAgentStream(
 		return source.getAgentStreamSnapshot(node, agentId);
 	}, [active, agentId, node, source]);
 
-	const snapshot = useSyncExternalStore(
-		active ? subscribe : NOOP_SUBSCRIBE,
-		active ? getSnapshot : GET_EMPTY_SNAPSHOT,
-		GET_EMPTY_SNAPSHOT,
-	);
+	const snapshot = useSyncExternalStore(active ? subscribe : NOOP_SUBSCRIBE, active ? getSnapshot : GET_EMPTY_SNAPSHOT, GET_EMPTY_SNAPSHOT);
 
 	return active ? snapshot : null;
 }
@@ -130,10 +114,7 @@ export function useAgentStream(
  * Convenience hook for leaf widgets (`HudBezel`, `FloatingHighlightsCard`, live HUD popovers)
  * rendered inside an `AgentStreamTargetProvider`.
  */
-export function useOptionalTargetAgentStream(
-	enabled = true,
-	explicitTarget?: AgentStreamTarget | null,
-): AgentStreamSnapshot | null {
+export function useOptionalTargetAgentStream(enabled = true, explicitTarget?: AgentStreamTarget | null): AgentStreamSnapshot | null {
 	const contextTarget = useContext(AgentStreamTargetContext);
 	const target = explicitTarget ?? contextTarget;
 	return useAgentStream(target?.source ?? null, target?.node, target?.agentId, enabled);

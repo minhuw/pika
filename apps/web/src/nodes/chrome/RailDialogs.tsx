@@ -6,15 +6,21 @@
  * once, and Undo puts it back for five seconds). None is open on Workspace's first paint, so Workspace loads them on demand
  * (`OnDemand.tsx`); the inline rename field the rail draws is `InlineRename.tsx`.
  */
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { PlainTextarea } from "../../components/PlainField";
-import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../../components/ui/alert-dialog";
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+	AlertDialog,
+	AlertDialogClose,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogTitle,
+} from "../../components/ui/alert-dialog";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
+import { Textarea } from "../../components/ui/textarea";
 import { useToast } from "../../components/ui/toast";
-import { cn } from "../../components/ui/utils";
 import { NodeRequestError } from "../channel";
 import { homePath } from "../client";
 import type { Checkout, CheckoutSettings } from "../contract";
@@ -206,6 +212,7 @@ export function NewWorktreeDialog({
 		}
 	};
 	const enter = (event: KeyboardEvent<HTMLInputElement>) => {
+		if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 		if (event.key !== "Enter") return;
 		event.preventDefault();
 		void submit();
@@ -238,7 +245,18 @@ export function NewWorktreeDialog({
 				<label className={LABEL} htmlFor={`${id}-base`}>
 					Start from
 				</label>
-				<Input id={`${id}-base`} mono className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
+				<Input
+					id={`${id}-base`}
+					mono
+					className="mt-1"
+					value={base}
+					placeholder="HEAD"
+					spellCheck={false}
+					autoComplete="off"
+					onValueChange={setBase}
+					onKeyDown={enter}
+					data-worktree-base=""
+				/>
 				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-meta" data-worktree-preview="">
 					<dt className="text-subtle">Branch</dt>
 					<dd className="truncate font-mono text-ink" data-worktree-branch-preview="">
@@ -255,7 +273,7 @@ export function NewWorktreeDialog({
 					</p>
 				)}
 				<label className="mt-3 flex w-fit items-center gap-2 text-ui">
-					<Checkbox checked={startAgent} onCheckedChange={setStartAgent} data-worktree-start-agent="" />
+					<Checkbox checked={startAgent} onCheckedChange={setStartAgent} aria-label="Start pi in it" data-worktree-start-agent="" />
 					Start pi in it
 				</label>
 				{error && (
@@ -345,13 +363,19 @@ export function RemoveWorktreeDialog({
 						</span>
 					) : (
 						<span className="block">
-							Runs <code className="code-chip">git worktree remove</code> on {nodeName}, which deletes <span className="font-mono">{homePath(path, home)}</span>. git
-							refuses when it has changes or untracked files.
+							Runs <code className="code-chip">git worktree remove</code> on {nodeName}, which deletes{" "}
+							<span className="font-mono">{homePath(path, home)}</span>. git refuses when it has changes or untracked files.
 						</span>
 					)}
 					{branch && (
 						<label className="mt-3 flex w-fit items-center gap-2 text-ui text-ink">
-							<Checkbox checked={deleteBranch} onCheckedChange={setDeleteBranch} disabled={working} data-remove-delete-branch="" />
+							<Checkbox
+								checked={deleteBranch}
+								onCheckedChange={setDeleteBranch}
+								disabled={working}
+								aria-label={`Also delete branch ${branch}`}
+								data-remove-delete-branch=""
+							/>
 							Also delete branch <span className="font-mono">{branch}</span>
 						</label>
 					)}
@@ -365,7 +389,13 @@ export function RemoveWorktreeDialog({
 					<AlertDialogClose ref={cancel} render={<Button variant="outline" />} disabled={working}>
 						Cancel
 					</AlertDialogClose>
-					<Button variant="destructive" onClick={() => void confirm()} disabled={working} data-confirm="" data-force={busyCount !== undefined ? "" : undefined}>
+					<Button
+						variant="destructive"
+						onClick={() => void confirm()}
+						disabled={working}
+						data-confirm=""
+						data-force={busyCount !== undefined ? "" : undefined}
+					>
 						{working ? "Removing…" : busyCount !== undefined ? `Stop ${terminalsText(busyCount)} and Remove` : "Remove Worktree"}
 					</Button>
 				</AlertDialogFooter>
@@ -451,9 +481,10 @@ export function CheckoutSettingsDialog({
 				<label className={LABEL} htmlFor={`${id}-script`}>
 					Setup script
 				</label>
-				<PlainTextarea
+				<Textarea
 					id={`${id}-script`}
-					className={cn(INPUT_AREA, "mt-1")}
+					className="mt-1"
+					mono
 					rows={4}
 					value={script}
 					placeholder="npm ci"
@@ -484,9 +515,6 @@ export function CheckoutSettingsDialog({
 		</Dialog>
 	);
 }
-
-const INPUT_AREA =
-	"w-full min-w-0 resize-y rounded-xs border border-line-strong bg-raised px-2 py-1.5 font-mono text-meta text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)]";
 
 /**
  * A confirmation of something that ends or destroys (Kill, Close without saving, Remove Worktree, Forget the Key):

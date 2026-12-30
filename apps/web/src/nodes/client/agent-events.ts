@@ -16,11 +16,7 @@ import { sharedFileListCache } from "../file-list-cache";
 import { extractApprovalResolutionRequestId } from "../optimistic-ledger";
 import { type LearnedSlashCommandsStore, sanitizeSlashCommands, slashCommandsEqual } from "../slash-commands";
 import type { AgentStreamStore } from "../stream-store";
-import {
-	hydrateOrchestrationFromEntries,
-	normalizeOrchestrationSnapshot,
-	patchOrchestrationFromEntry,
-} from "../workspace/orchestration";
+import { hydrateOrchestrationFromEntries, normalizeOrchestrationSnapshot, patchOrchestrationFromEntry } from "../workspace/orchestration";
 import {
 	agentStructuralEqual,
 	applyGapSafeEntry,
@@ -268,13 +264,7 @@ export function upsertAgentState(
 		existingThread !== undefined &&
 		!slashCommandsEqual(existingThread.availableCommands, incomingCommands);
 
-	if (
-		!forceEmit &&
-		prevProjected &&
-		!learnedChanged &&
-		!commandsChanged &&
-		agentStructuralEqual(prevProjected, effectiveAgent)
-	) {
+	if (!forceEmit && prevProjected && !learnedChanged && !commandsChanged && agentStructuralEqual(prevProjected, effectiveAgent)) {
 		const threadInSync =
 			!existingThread ||
 			(existingThread.runState === effectiveAgent.runState &&
@@ -385,13 +375,7 @@ export function upsertAgentState(
 		ctx.streamStore.hasSubscribers(node, effectiveAgent.agentId) ||
 		ctx.streamStore.hasBucket(node, effectiveAgent.agentId);
 	const notifyTelemetry = shouldPushTelemetry
-		? ctx.streamStore.setTelemetry(
-				node,
-				effectiveAgent.agentId,
-				effectiveAgent.telemetry,
-				effectiveAgent.contextUsage,
-				{ sync: true },
-			)
+		? ctx.streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage, { sync: true })
 		: null;
 	ctx.emitWithStream([notifyStream ?? notifyTelemetry]);
 	if (triggerResyncForRotation && ctx.getChannel(node) && !entry.attachingAgents.has(effectiveAgent.agentId)) {
@@ -555,10 +539,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				const sessionInfoUpdate = record.type === "session_info";
 				const nextSessionName = sessionInfoUpdate ? cleanSessionInfoName(record.name) : undefined;
 				const railAffecting =
-					!hadThread ||
-					sessionInfoUpdate ||
-					existing.spawnPhase !== nextThread.spawnPhase ||
-					existing.runState !== nextThread.runState;
+					!hadThread || sessionInfoUpdate || existing.spawnPhase !== nextThread.spawnPhase || existing.runState !== nextThread.runState;
 				updateRawAgent(entry, agentId, (item) => {
 					const updated = { ...item, leafId: record.id };
 					return sessionInfoUpdate ? withAgentSessionName(updated, nextSessionName) : updated;
@@ -578,8 +559,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				structuralChanged = true;
 				entry.appendedSinceLruCheck += 1;
 				const needsLruCheck =
-					entry.appendedSinceLruCheck >= THREAD_LRU_CHECK_INTERVAL ||
-					estimateEntryBytes(record) >= LARGE_ENTRY_LRU_THRESHOLD_BYTES;
+					entry.appendedSinceLruCheck >= THREAD_LRU_CHECK_INTERVAL || estimateEntryBytes(record) >= LARGE_ENTRY_LRU_THRESHOLD_BYTES;
 				if (needsLruCheck) {
 					entry.appendedSinceLruCheck = 0;
 				}
@@ -667,7 +647,11 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			});
 			const notices =
 				event.aborted === true
-					? appendBoundedNotice(existing.notices, { id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info", message: "Turn aborted" })
+					? appendBoundedNotice(existing.notices, {
+							id: `abort-${Date.now()}-${existing.notices.length}`,
+							tone: "info",
+							message: "Turn aborted",
+						})
 					: existing.notices;
 			nextThread = withStreamExtras({
 				...existing,
@@ -764,9 +748,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 		case "event_truncated": {
 			if (existing.attached && entry.activeAgentAttachments.has(agentId) && ctx.getChannel(node)) {
 				const expectedLeaf =
-					typeof event.leafId === "string" && event.leafId.length > 0
-						? event.leafId
-						: (rawAgent?.leafId ?? existing.leafId);
+					typeof event.leafId === "string" && event.leafId.length > 0 ? event.leafId : (rawAgent?.leafId ?? existing.leafId);
 				if (expectedLeaf && !hasEntryId(existing.entries, expectedLeaf)) {
 					entry.agentSyncAttemptedLeaf.delete(agentId);
 					queueMicrotask(() => ctx.maybeCatchUpThread(node, agentId, expectedLeaf));

@@ -14,13 +14,7 @@ function ChipIcon({ kind }: { kind: string }) {
 	return <Paperclip {...props} />;
 }
 
-export function MessageContextChips({
-	chips,
-	className,
-}: {
-	chips: readonly ParsedContextChip[];
-	className?: string;
-}) {
+export function MessageContextChips({ chips, className }: { chips: readonly ParsedContextChip[]; className?: string }) {
 	if (chips.length === 0) return null;
 	return (
 		<div className={cn("flex flex-wrap items-center gap-1.5", className)} data-message-context-chips="">

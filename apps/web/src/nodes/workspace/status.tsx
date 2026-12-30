@@ -131,13 +131,26 @@ export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; cl
 			) : mark === "waiting" ? (
 				<svg width="12" height="12" viewBox="0 0 12 12" className="text-yellow-glyph" aria-hidden="true">
 					<path d="M6 .8a5.2 5.2 0 0 0-4.6 7.6L.9 11.1l2.8-.6A5.2 5.2 0 1 0 6 .8z" fill="currentColor" />
-					<path d="M4.6 4.6a1.45 1.45 0 1 1 2.1 1.3c-.45.24-.7.5-.7.95v.25" fill="none" stroke="var(--color-page)" strokeWidth="1.15" strokeLinecap="round" />
+					<path
+						d="M4.6 4.6a1.45 1.45 0 1 1 2.1 1.3c-.45.24-.7.5-.7.95v.25"
+						fill="none"
+						stroke="var(--color-page)"
+						strokeWidth="1.15"
+						strokeLinecap="round"
+					/>
 					<circle cx="6" cy="8.75" r=".7" fill="var(--color-page)" />
 				</svg>
 			) : mark === "done" ? (
 				<svg width="12" height="12" viewBox="0 0 12 12" className="text-green-glyph" aria-hidden="true">
 					<circle cx="6" cy="6" r="5.4" fill="currentColor" />
-					<path d="M3.6 6.2 5.3 7.8 8.5 4.4" fill="none" stroke="var(--color-page)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M3.6 6.2 5.3 7.8 8.5 4.4"
+						fill="none"
+						stroke="var(--color-page)"
+						strokeWidth="1.4"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</svg>
 			) : mark === "error" ? (
 				<svg width="12" height="12" viewBox="0 0 12 12" className="text-red-glyph" aria-hidden="true">

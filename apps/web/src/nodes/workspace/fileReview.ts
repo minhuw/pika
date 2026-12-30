@@ -1,6 +1,12 @@
 import { isDocumentPath } from "../document-text";
 import type { NodeFiles } from "../files";
-import { buildCodeSelectionChip, type CodeContextSelection, type CodeSelectionChip, prependSurfaceContext, type SurfaceContextChip } from "./surfaceContext";
+import {
+	buildCodeSelectionChip,
+	type CodeContextSelection,
+	type CodeSelectionChip,
+	prependSurfaceContext,
+	type SurfaceContextChip,
+} from "./surfaceContext";
 
 type Agent = { agentId: string; sessionId?: string | undefined };
 
@@ -14,7 +20,9 @@ export async function fileChip(files: NodeFiles | undefined, selection: CodeCont
 	if ("documents" in mode || mode.mode !== "review") return chip;
 	if (!agent) return { ...chip, label: chip.label + " · Review copy", prepareReview: selection };
 	const list = await files.request("review.set", { path, change: { kind: "prepare", ...agent } });
-	const copy = list.proposals.find((c) => c.agentId === agent.agentId && (!agent.sessionId || !c.sessionId || c.sessionId === agent.sessionId));
+	const copy = list.proposals.find(
+		(c) => c.agentId === agent.agentId && (!agent.sessionId || !c.sessionId || c.sessionId === agent.sessionId),
+	);
 	if (!copy || copy.issue) throw new Error(copy?.issue || "The Review copy is not available.");
 	const prepared = buildCodeSelectionChip({ ...selection, path: copy.copyPath });
 	return { ...prepared, reviewOf: selection.path, reviewTree: copy.tree, label: prepared.label + " · Review copy" };
@@ -47,7 +55,9 @@ export interface DraftReview {
 export async function reviewMessage(files: NodeFiles | undefined, draft: DraftReview, agentId: string) {
 	if (!files?.fileReview) throw new Error("Reconnect to the node before starting this Review.");
 	const chips = await Promise.all(
-		draft.chips.map((chip) => (chip.kind === "code-selection" && chip.prepareReview ? fileChip(files, chip.prepareReview, { agentId }) : chip)),
+		draft.chips.map((chip) =>
+			chip.kind === "code-selection" && chip.prepareReview ? fileChip(files, chip.prepareReview, { agentId }) : chip,
+		),
 	);
 	const copy = chips.find((c): c is CodeSelectionChip => c.kind === "code-selection" && !!c.reviewTree);
 	return { message: prependSurfaceContext(draft.text, chips), cwd: copy?.reviewTree };

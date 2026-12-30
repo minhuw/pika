@@ -40,10 +40,7 @@ export function QrCode({ value, label = "Pairing QR code", quietModules = 4, cla
 	}
 
 	return (
-		<div
-			className={className ?? "inline-flex shrink-0 rounded-sm border border-line bg-[#ffffff] p-2"}
-			data-pair-qr=""
-		>
+		<div className={className ?? "inline-flex shrink-0 rounded-sm border border-line bg-[#ffffff] p-2"} data-pair-qr="">
 			<svg
 				role="img"
 				aria-label={label}

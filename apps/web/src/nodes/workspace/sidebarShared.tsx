@@ -1,7 +1,7 @@
 import { X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { type MutableRefObject, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { cn, IconButton } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import type { PageCommands } from "../keys";
 import { threadPlace, useHasDraft } from "../message-drafts";
@@ -15,7 +15,11 @@ export const ROW_END = "shrink-0 text-right text-meta text-subtle tnum group-has
 /** Said in the row of a conversation for which something is written and not sent. */
 export function RowDraft({ node, conversation, className = ROW_END }: { node: string; conversation: string; className?: string }) {
 	const hasDraft = useHasDraft(node, conversation);
-	return hasDraft ? <span className={className} data-agent-draft="">Draft</span> : null;
+	return hasDraft ? (
+		<span className={className} data-agent-draft="">
+			Draft
+		</span>
+	) : null;
 }
 
 /** For rows without actions, where nothing covers the word. */
@@ -94,7 +98,17 @@ export function useDebouncedAgentPrefetch(onPrefetchAgent?: (nodeId: string, age
  * What the list below shows, with the actions on the whole list. A list that carries the name of its place does not
  * repeat it for the eye (`quiet`); without actions the row then takes no height.
  */
-export function SidebarHeader({ heading, quiet = false, headerAttr = "data-rail-header", right }: { heading: string; quiet?: boolean; headerAttr?: string; right?: ReactNode }) {
+export function SidebarHeader({
+	heading,
+	quiet = false,
+	headerAttr = "data-rail-header",
+	right,
+}: {
+	heading: string;
+	quiet?: boolean;
+	headerAttr?: string;
+	right?: ReactNode;
+}) {
 	return (
 		<div className={cn("shrink-0", quiet && !right ? "sr-only" : "flex h-7 items-center gap-1 pr-2 pl-4")} {...{ [headerAttr]: "" }}>
 			<h2 className={quiet ? "sr-only" : "min-w-0 flex-1 truncate text-meta font-medium text-subtle"} data-sidebar-heading="">
@@ -145,18 +159,18 @@ export function SidebarRowRemoveButton({
 	onRemove: () => void;
 }) {
 	return (
-		<button
+		<IconButton
 			type="button"
-			aria-label={ariaLabel}
 			{...{ [dataAttrName]: dataAttrValue }}
 			onClick={(event) => {
 				event.stopPropagation();
 				onRemove();
 			}}
 			{...tip(tipLabel)}
-			className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-xs opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+			className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-xs opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+			label={ariaLabel}
 		>
 			<X {...uiIcon(14)} className="shrink-0" />
-		</button>
+		</IconButton>
 	);
 }

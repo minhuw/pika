@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Input } from "../../components/ui/input";
+import { isComposing } from "../../lib/composition";
 import { cn } from "../../components/ui/utils";
-import { PlainInput } from "../../components/PlainField";
 
 /**
  * A name edited in place: Enter or leaving the field saves (blank text clears the name), Escape gives up. The field
@@ -37,7 +38,7 @@ export function InlineRename({
 		onCommit(trimmed || null);
 	};
 	return (
-		<PlainInput
+		<Input
 			ref={field}
 			className={cn("h-6 min-w-0 flex-1 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none", className)}
 			value={value}
@@ -47,6 +48,7 @@ export function InlineRename({
 			onChange={(event) => setValue(event.target.value)}
 			onKeyDown={(event) => {
 				event.stopPropagation();
+				if (isComposing(event)) return;
 				if (event.key === "Enter") {
 					event.preventDefault();
 					finish(true);

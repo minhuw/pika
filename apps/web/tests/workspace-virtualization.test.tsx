@@ -7,7 +7,7 @@ import { MessageList } from "../src/components/messenger/MessageList";
 import type { ChatMessage } from "../src/components/messenger/types";
 import type { DirEntry } from "../src/nodes/contract";
 import { Explorer, flattenFileTree } from "../src/nodes/FilePanel";
-import { NodeFiles, type FilesChannel } from "../src/nodes/files";
+import { type FilesChannel, NodeFiles } from "../src/nodes/files";
 import type { TreeSnapshot } from "../src/nodes/tree";
 import { onlineSession, relayEvent } from "./support/fixtures";
 import { mockLayout, renderWithApi } from "./support/render";
@@ -299,9 +299,7 @@ describe("FilePanel Explorer virtualization", () => {
 
 	it("gracefully renders all rows in plain jsdom without layout mocks (0x0 fallback)", async () => {
 		const files = makeMockFiles(
-			new Map([
-				["/repo", { entries: Array.from({ length: 40 }, (_, i) => makeEntry(`item-${String(i).padStart(2, "0")}.ts`)) }],
-			]),
+			new Map([["/repo", { entries: Array.from({ length: 40 }, (_, i) => makeEntry(`item-${String(i).padStart(2, "0")}.ts`)) }]]),
 		);
 
 		const { container } = render(
@@ -328,9 +326,7 @@ describe("FilePanel Explorer virtualization", () => {
 describe("MessageList virtualization", () => {
 	it("windows 600 messages to a bounded DOM slice under mockLayout, preserves scroll state, and supports reply jump to unmounted messages", async () => {
 		restoreLayout = mockLayout({ viewport: 800, rowHeight: 100 });
-		const messages: ChatMessage[] = Array.from({ length: 600 }, (_, i) =>
-			makeChatMessage(i, i === 599 ? { replyTo: "m-5" } : {}),
-		);
+		const messages: ChatMessage[] = Array.from({ length: 600 }, (_, i) => makeChatMessage(i, i === 599 ? { replyTo: "m-5" } : {}));
 		const jumps: string[] = [];
 		const bottomStates: boolean[] = [];
 

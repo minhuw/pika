@@ -51,7 +51,9 @@ export function useRecordedSessions(runs: readonly SessionRun[]): ReadonlySet<st
 				const found = await loadRecordedSessions(api, runsRef.current);
 				if (gone) return;
 				setRecorded(found);
-				const comes = runsRef.current.some((run) => run.sessionId && !found.has(run.sessionId) && Date.now() - (run.finishedAt ?? run.startedAt) < RECENT_MS);
+				const comes = runsRef.current.some(
+					(run) => run.sessionId && !found.has(run.sessionId) && Date.now() - (run.finishedAt ?? run.startedAt) < RECENT_MS,
+				);
 				if (comes) timer = setTimeout(load, RETRY_MS);
 			} catch (error) {
 				console.warn("pika: the sessions of the bot's runs could not be read", error);

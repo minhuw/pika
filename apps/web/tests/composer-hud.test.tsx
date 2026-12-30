@@ -5,20 +5,33 @@ import type { AgentContextCategory, AgentContextDetailsResult, AgentInfo } from 
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { ComposerDock, HUD_CLICK_AFTER_HOVER_GUARD_MS, HUD_HOVER_OPEN_DELAY_MS, HUD_POPOVER_LEAVE_CLOSE_DELAY_MS, HUD_UPWARD_TRAVEL_GRACE_MS, isSlashCommandText } from "../src/nodes/workspace/ComposerDock";
-import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
+import {
+	ComposerDock,
+	HUD_CLICK_AFTER_HOVER_GUARD_MS,
+	HUD_HOVER_OPEN_DELAY_MS,
+	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
+	HUD_UPWARD_TRAVEL_GRACE_MS,
+	isSlashCommandText,
+} from "../src/nodes/workspace/ComposerDock";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
-import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
 import { cleanModelLabel, ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
+import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
-import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
+import { type AgentThreadActions, type WorkspaceActions, WorkspaceView } from "../src/nodes/workspace/WorkspaceView";
 import { createDeferred, DEFAULT_HOME, makeAgent, makeThread } from "./support/workspace";
 
-beforeAll(() => { Element.prototype.scrollIntoView = () => {}; });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+beforeAll(() => {
+	Element.prototype.scrollIntoView = () => {};
+});
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
 const noop = () => {};
 const asyncNoop = async () => {};
@@ -26,7 +39,10 @@ const q = <T extends Element = HTMLElement>(root: ParentNode, sel: string) => ro
 const click = (root: ParentNode, sel: string) => fireEvent.click(q(root, sel));
 const txt = (root: ParentNode, sel: string) => root.querySelector(sel)?.textContent;
 const attr = (root: ParentNode, sel: string, name: string) => root.querySelector(sel)?.getAttribute(name);
-const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+const advance = (ms: number) =>
+	act(() => {
+		vi.advanceTimersByTime(ms);
+	});
 const expectContains = (text: string | null | undefined, parts: readonly string[]) => {
 	for (const p of parts) expect(text).toContain(p);
 };
@@ -38,62 +54,180 @@ const expectOpenState = (root: ParentNode, pairs: ReadonlyArray<[string, "true" 
 };
 
 const PROVIDERS: HarnessModelProvider[] = [
-	{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }] },
-	{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
-	{ providerId: "google", name: "Google", configured: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }] },
+	{
+		providerId: "anthropic",
+		name: "Anthropic",
+		configured: true,
+		models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
+	},
+	{
+		providerId: "openai",
+		name: "OpenAI",
+		configured: true,
+		models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+	},
+	{
+		providerId: "google",
+		name: "Google",
+		configured: true,
+		models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }],
+	},
 ];
-const PINNED_CHIP: SurfaceContextChip = { id: "pin-1", kind: "browser-pin", label: "Pin · button.submit", selector: "button.submit", dismissible: true };
+const PINNED_CHIP: SurfaceContextChip = {
+	id: "pin-1",
+	kind: "browser-pin",
+	label: "Pin · button.submit",
+	selector: "button.submit",
+	dismissible: true,
+};
 
 const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
-	tokensPerSec: 84, sparkline: [42, 65, 88, 76, 102, 84], ttftMs: 620,
-	usage: { input: 12_100, cacheRead: 54_200, cacheWrite: 6_300, thinking: 6_100, output: 3_900, totalTokens: 82_600, costUsd: 0.56, cacheSavedUsd: 0.42 },
-	contextBreakdown: { systemPrompt: 12_000, toolDefinitions: 8_000, userMessages: 10_000, assistantText: 12_100, toolCalls: 8_200, toolResults: 40_000, thinking: 6_000, window: 250_000 },
+	tokensPerSec: 84,
+	sparkline: [42, 65, 88, 76, 102, 84],
+	ttftMs: 620,
+	usage: {
+		input: 12_100,
+		cacheRead: 54_200,
+		cacheWrite: 6_300,
+		thinking: 6_100,
+		output: 3_900,
+		totalTokens: 82_600,
+		costUsd: 0.56,
+		cacheSavedUsd: 0.42,
+	},
+	contextBreakdown: {
+		systemPrompt: 12_000,
+		toolDefinitions: 8_000,
+		userMessages: 10_000,
+		assistantText: 12_100,
+		toolCalls: 8_200,
+		toolResults: 40_000,
+		thinking: 6_000,
+		window: 250_000,
+	},
 	turns: [
-		{ id: "t-1", turnIndex: 1, ttftMs: 480, thinkingMs: 1400, outputMs: 1100, toolMs: 400, tokensPerSec: 76, thinkingTokens: 600, outputTokens: 320, toolCount: 2, costUsd: 0.05 },
 		{
-			id: "t-2", turnIndex: 2, ttftMs: 620, thinkingMs: 3400, outputMs: 2100, toolMs: 4100, tokensPerSec: 84, thinkingTokens: 1400, outputTokens: 780, toolCount: 5, costUsd: 0.19,
+			id: "t-1",
+			turnIndex: 1,
+			ttftMs: 480,
+			thinkingMs: 1400,
+			outputMs: 1100,
+			toolMs: 400,
+			tokensPerSec: 76,
+			thinkingTokens: 600,
+			outputTokens: 320,
+			toolCount: 2,
+			costUsd: 0.05,
+		},
+		{
+			id: "t-2",
+			turnIndex: 2,
+			ttftMs: 620,
+			thinkingMs: 3400,
+			outputMs: 2100,
+			toolMs: 4100,
+			tokensPerSec: 84,
+			thinkingTokens: 1400,
+			outputTokens: 780,
+			toolCount: 5,
+			costUsd: 0.19,
 			detail: "Turn #2  TTFT 0.62s  Thinking 3.4s (1.4k)  Output 2.1s (84 tok/s)  Tools 4.1s  $0.19",
 		},
 	],
 	toolStats: {
-		totalCalls: 11, errorCount: 1, totalDurationMs: 7900,
-		byTool: [{ name: "Bash", calls: 3, errors: 1, totalMs: 4100 }, { name: "Edit", calls: 2, errors: 0, totalMs: 140 }],
+		totalCalls: 11,
+		errorCount: 1,
+		totalDurationMs: 7900,
+		byTool: [
+			{ name: "Bash", calls: 3, errors: 1, totalMs: 4100 },
+			{ name: "Edit", calls: 2, errors: 0, totalMs: 140 },
+		],
 		hotspots: [
 			{ callId: "c-1", name: "Bash", summary: "pnpm test", durationMs: 2200 },
 			{ callId: "c-2", name: "Bash", summary: "pnpm lint", durationMs: 1420, isError: true },
 		],
 	},
 	chatrooms: [
-		{ room: "ws-auth", unread: 2, peerCount: 3, lastSender: "node-worker", lastPreview: "backoff patch green", lastAt: Date.now() - 12_000, isRep: true },
+		{
+			room: "ws-auth",
+			unread: 2,
+			peerCount: 3,
+			lastSender: "node-worker",
+			lastPreview: "backoff patch green",
+			lastAt: Date.now() - 12_000,
+			isRep: true,
+		},
 		{ room: "proj-pika", unread: 0, peerCount: 2 },
 	],
 };
 
 const dockEl = (props: Partial<ComponentProps<typeof ComposerDock>> = {}) => (
-	<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} onSubmit={noop} {...props} />
+	<ComposerDock
+		providers={PROVIDERS}
+		provider="anthropic"
+		modelId="claude-fable-5-2"
+		onSelectModel={noop}
+		onThinkingChange={noop}
+		onSubmit={noop}
+		{...props}
+	/>
 );
 const STUB_SLOTS: TerminalSlots = { attach: noop, resizeEnd: noop, command: () => false, offersFit: () => false };
 const makeWsActions = (): WorkspaceActions => ({
-	activate: vi.fn(), focusGroup: vi.fn(), close: vi.fn(), closeOthers: vi.fn(), setPinned: vi.fn(), move: vi.fn(),
-	split: vi.fn(), setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(),
-	newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(),
+	activate: vi.fn(),
+	focusGroup: vi.fn(),
+	close: vi.fn(),
+	closeOthers: vi.fn(),
+	setPinned: vi.fn(),
+	move: vi.fn(),
+	split: vi.fn(),
+	setRatio: vi.fn(),
+	setPanes: vi.fn(),
+	focusPane: vi.fn(),
+	splitPane: vi.fn(),
+	closePane: vi.fn(),
+	newTerminal: vi.fn(),
+	promote: vi.fn(),
+	resizeEnd: vi.fn(),
 });
 const makeAgentActions = (onError?: (err: unknown) => void): AgentThreadActions => ({
-	attach: vi.fn(), detach: vi.fn(), command: vi.fn(asyncNoop), respond: vi.fn(asyncNoop), stop: vi.fn(asyncNoop),
+	attach: vi.fn(),
+	detach: vi.fn(),
+	command: vi.fn(asyncNoop),
+	respond: vi.fn(asyncNoop),
+	stop: vi.fn(asyncNoop),
 	...(onError ? { onError } : {}),
 });
 const hudAgent = (id: string, extra: Partial<AgentInfo> = {}) =>
 	makeAgent(id, { cwd: "/home/me/pika", provider: "openai", model: "gpt-6.2-astra", thinking: "high", ...extra });
 
-function workspaceViewEl(agentId: string, agent: AgentInfo, opts: Partial<ComponentProps<typeof WorkspaceView>> & { onError?: (err: unknown) => void } = {}) {
+function workspaceViewEl(
+	agentId: string,
+	agent: AgentInfo,
+	opts: Partial<ComponentProps<typeof WorkspaceView>> & { onError?: (err: unknown) => void } = {},
+) {
 	const { onError, ...rest } = opts;
 	return (
 		<WorkspaceView
-			node="n1" nodeName="mac" home={DEFAULT_HOME} ws={addTab(createWorkspace("g1"), agentTab(agentId))} modelProviders={PROVIDERS}
-			terminals={new Map()} agents={new Map([[agentId, agent]])} agentThreads={new Map()}
-			agentConnected agentActions={makeAgentActions(onError)} editors={new EditorStore()}
-			editorSnapshot={{ tabs: [] }} editorKeys={[]} slots={STUB_SLOTS} theme="dark"
-			diffInline={false} onDiffInline={noop} actions={makeWsActions()} onLayout={noop}
+			node="n1"
+			nodeName="mac"
+			home={DEFAULT_HOME}
+			ws={addTab(createWorkspace("g1"), agentTab(agentId))}
+			modelProviders={PROVIDERS}
+			terminals={new Map()}
+			agents={new Map([[agentId, agent]])}
+			agentThreads={new Map()}
+			agentConnected
+			agentActions={makeAgentActions(onError)}
+			editors={new EditorStore()}
+			editorSnapshot={{ tabs: [] }}
+			editorKeys={[]}
+			slots={STUB_SLOTS}
+			theme="dark"
+			diffInline={false}
+			onDiffInline={noop}
+			actions={makeWsActions()}
+			onLayout={noop}
 			{...rest}
 		/>
 	);
@@ -102,7 +236,13 @@ function workspaceViewEl(agentId: string, agent: AgentInfo, opts: Partial<Compon
 describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and adaptive ModelPickerPopover", () => {
 	it("renders serene single-layer composer at rest without permanent top bezel, and opens rich on-demand Telemetry & Context popover", () => {
 		const onCompact = vi.fn();
-		const baseProps = { thinking: "high" as const, serviceTier: "fast" as const, telemetry: SAMPLE_TELEMETRY, onCompact, onChangeServiceTier: vi.fn() };
+		const baseProps = {
+			thinking: "high" as const,
+			serviceTier: "fast" as const,
+			telemetry: SAMPLE_TELEMETRY,
+			onCompact,
+			onChangeServiceTier: vi.fn(),
+		};
 		const { container, rerender } = render(dockEl(baseProps));
 
 		const frame = q(container, "[data-composer-frame]");
@@ -136,10 +276,23 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const telemetryPopover = q(document, "[data-hud-telemetry-popover]");
 		expect(container.contains(telemetryPopover)).toBe(false);
 		expect(telemetryPopover.getAttribute("role")).toBe("dialog");
-		expectOpenState(document, [["[data-hud-telemetry-popover]", "true"], ["[data-hud-token-popover]", "false"], ["[data-hud-cost-popover]", "false"]]);
+		expectOpenState(document, [
+			["[data-hud-telemetry-popover]", "true"],
+			["[data-hud-token-popover]", "false"],
+			["[data-hud-cost-popover]", "false"],
+		]);
 		expect(onCompact).not.toHaveBeenCalled();
 		expectContains(q(telemetryPopover, "[data-hud-context-breakdown]").textContent, [
-			"Context", "System prompt", "Tool definitions", "User", "Assistant", "Tool calls", "Tool results", "Thinking", "96.3k / 250k", "153.7k free",
+			"Context",
+			"System prompt",
+			"Tool definitions",
+			"User",
+			"Assistant",
+			"Tool calls",
+			"Tool results",
+			"Thinking",
+			"96.3k / 250k",
+			"153.7k free",
 		]);
 
 		// Ring has no strip tokens/cost triggers at rest.
@@ -179,18 +332,24 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		fireEvent.click(ring);
 		expect(document.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).not.toBe("true");
 		click(container, "[data-model-picker-trigger]");
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.mouseEnter(ring);
 		expect(document.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).not.toBe("true");
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 	});
 
 	it("renders Magpie-style semantic Context Breakdown (System prompt, Tool definitions, User, Assistant, Tool calls, Tool results, Thinking) and hides zero-token tool rows on non-tool chats", () => {
 		const semanticTelemetry: AgentTelemetrySnapshot = {
 			...SAMPLE_TELEMETRY,
 			contextBreakdown: {
-				window: 200_000, thinking: 4_000,
-				systemPrompt: 3_600, toolDefinitions: 6_400, userMessages: 5_000, assistantText: 9_000, toolCalls: 4_000, toolResults: 68_000,
+				window: 200_000,
+				thinking: 4_000,
+				systemPrompt: 3_600,
+				toolDefinitions: 6_400,
+				userMessages: 5_000,
+				assistantText: 9_000,
+				toolCalls: 4_000,
+				toolResults: 68_000,
 			},
 		};
 		const { container, rerender } = render(dockEl({ thinking: "high", telemetry: semanticTelemetry, onCompact: noop }));
@@ -198,36 +357,68 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const ctxCard = q(document, "[data-hud-context-breakdown]");
 		expect(ctxCard.dataset.hudContextMode).toBe("semantic");
 		expectContains(ctxCard.textContent, [
-			"System prompt", "Tool definitions", "User", "Assistant", "Tool calls", "Tool results", "Thinking", "100.0k / 200k", "100.0k free",
+			"System prompt",
+			"Tool definitions",
+			"User",
+			"Assistant",
+			"Tool calls",
+			"Tool results",
+			"Thinking",
+			"100.0k / 200k",
+			"100.0k free",
 		]);
 
-		rerender(dockEl({
-			thinking: "high", onCompact: noop,
-			telemetry: {
-				...SAMPLE_TELEMETRY,
-				contextBreakdown: {
-					window: 200_000, thinking: 1_000,
-					systemPrompt: 2_000, toolDefinitions: 0, userMessages: 3_000, assistantText: 4_000, toolCalls: 0, toolResults: 0,
+		rerender(
+			dockEl({
+				thinking: "high",
+				onCompact: noop,
+				telemetry: {
+					...SAMPLE_TELEMETRY,
+					contextBreakdown: {
+						window: 200_000,
+						thinking: 1_000,
+						systemPrompt: 2_000,
+						toolDefinitions: 0,
+						userMessages: 3_000,
+						assistantText: 4_000,
+						toolCalls: 0,
+						toolResults: 0,
+					},
 				},
-			},
-		}));
-		for (const k of ["systemPrompt", "userMessages", "assistantText", "thinking"]) expect(ctxCard.querySelector(`[data-hud-ctx-row='${k}']`)).not.toBeNull();
+			}),
+		);
+		for (const k of ["systemPrompt", "userMessages", "assistantText", "thinking"])
+			expect(ctxCard.querySelector(`[data-hud-ctx-row='${k}']`)).not.toBeNull();
 		for (const k of ["toolDefinitions", "toolCalls", "toolResults"]) expect(ctxCard.querySelector(`[data-hud-ctx-row='${k}']`)).toBeNull();
 	});
 
 	it("cleans messy gateway model names like 'Grok 4.7 @ 500k', renders compact single-column picker for unmatched models, and expands benchmarks only for catalog-matched models", () => {
-		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({ title: "Grok 4.7", contextTag: "500k", extractedContext: "500k" });
-		expect(cleanModelLabel("Custom Model (200K)", "gateway/custom-200k")).toEqual({ title: "Custom Model", contextTag: "200k", extractedContext: "200k" });
+		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({
+			title: "Grok 4.7",
+			contextTag: "500k",
+			extractedContext: "500k",
+		});
+		expect(cleanModelLabel("Custom Model (200K)", "gateway/custom-200k")).toEqual({
+			title: "Custom Model",
+			contextTag: "200k",
+			extractedContext: "200k",
+		});
 
-		const messyProviders: HarnessModelProvider[] = [{
-			providerId: "gateway", name: "Custom Gateway", configured: true,
-			models: [
-				{ id: "xai-custom-unmatched", name: "Grok 4.7 @ 500k", reasoning: false },
-				{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
-			],
-		}];
+		const messyProviders: HarnessModelProvider[] = [
+			{
+				providerId: "gateway",
+				name: "Custom Gateway",
+				configured: true,
+				models: [
+					{ id: "xai-custom-unmatched", name: "Grok 4.7 @ 500k", reasoning: false },
+					{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
+				],
+			},
+		];
 
-		const { container } = render(dockEl({ providers: messyProviders, provider: "gateway", modelId: "xai-custom-unmatched", serviceTier: "standard" }));
+		const { container } = render(
+			dockEl({ providers: messyProviders, provider: "gateway", modelId: "xai-custom-unmatched", serviceTier: "standard" }),
+		);
 		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		expect(trigger.textContent).toContain("Grok 4.7");
 		expect(trigger.textContent).not.toContain("@ 500k");
@@ -236,7 +427,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 
 		fireEvent.click(trigger);
-		const popover = q(container, "[data-model-picker-popover]");
+		const popover = q(document, "[data-model-picker-popover]");
 		expect(popover).not.toBeNull();
 		expect(attr(popover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("single");
 		expect(popover.querySelector("[data-model-right-pane]")).toBeNull();
@@ -249,9 +440,11 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(txt(grokRow, "[data-model-context]")).toBe("500k");
 
 		// Catalog-matched model renders 2-pane Intelligence Card + toggleable Benchmarks pane.
-		const matchedView = render(<ModelPickerPopover providers={messyProviders} provider="gateway" modelId="claude-fable-5-2" onSelect={noop} />);
+		const matchedView = render(
+			<ModelPickerPopover providers={messyProviders} provider="gateway" modelId="claude-fable-5-2" onSelect={noop} />,
+		);
 		click(matchedView.container, "[data-model-picker-trigger]");
-		const matchedPopover = q(document, "[data-model-picker-popover][class*='menu-in']");
+		const matchedPopover = [...document.querySelectorAll("[data-model-picker-popover][class*='menu-in']")].at(-1)!;
 		expect(attr(matchedPopover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("split");
 		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
 		expect(matchedPopover.querySelector("[data-model-chart-svg]")).not.toBeNull();
@@ -267,7 +460,14 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 
 	it("degrades gracefully on older nodes without telemetry (falls back to legacy contextUsage and clean placeholders)", () => {
 		const { container } = render(
-			<ComposerDock providers={PROVIDERS} provider="google" modelId="gemini-4-neon" contextUsage={{ tokens: 50_000, contextWindow: 200_000, percent: 25 }} onSelectModel={noop} onSubmit={noop} />,
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="google"
+				modelId="gemini-4-neon"
+				contextUsage={{ tokens: 50_000, contextWindow: 200_000, percent: 25 }}
+				onSelectModel={noop}
+				onSubmit={noop}
+			/>,
 		);
 		expect(container.querySelector("[data-hud-context-ring]")).not.toBeNull();
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("25%");
@@ -278,44 +478,65 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 
 	it("supports hover-to-open (90ms), 450ms click-after-hover guard, 560ms upward travel grace, and 240ms leave auto-close", () => {
 		vi.useFakeTimers();
-		const { container } = render(<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onSubmit={noop} />);
+		const { container } = render(
+			<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onSubmit={noop} />,
+		);
 		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		const triggerWrap = trigger.parentElement!;
-		vi.spyOn(triggerWrap, "getBoundingClientRect").mockReturnValue({ top: 500, bottom: 528, left: 40, right: 260, width: 220, height: 28, x: 40, y: 500, toJSON: noop });
+		vi.spyOn(triggerWrap, "getBoundingClientRect").mockReturnValue({
+			top: 500,
+			bottom: 528,
+			left: 40,
+			right: 260,
+			width: 220,
+			height: 28,
+			x: 40,
+			y: 500,
+			toJSON: noop,
+		});
 
 		fireEvent.mouseEnter(triggerWrap);
 		advance(HUD_HOVER_OPEN_DELAY_MS - 10);
-		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
 		advance(20);
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
 		// Within 450ms guard, click keeps popover open; upward leave grants 560ms grace; entering panel cancels close.
 		advance(200);
 		fireEvent.click(trigger);
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.mouseLeave(triggerWrap, { clientY: 480 });
 		advance(HUD_UPWARD_TRAVEL_GRACE_MS - 60);
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
-		const panel = q(container, "[data-model-intelligence-panel]");
+		const panel = q(document, "[data-model-intelligence-panel]");
 		fireEvent.mouseEnter(panel);
 		advance(500);
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.mouseLeave(panel);
 		advance(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS + 10);
-		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
 
 		// Past 450ms guard, clicking trigger closes normally.
 		fireEvent.mouseEnter(triggerWrap);
 		advance(HUD_HOVER_OPEN_DELAY_MS + HUD_CLICK_AFTER_HOVER_GUARD_MS + 50);
-		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.click(trigger);
-		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
 	});
 
 	it("anchors the portaled ModelPickerPopover cleanly in compact mode and accepts clicks inside the portal without outside-mousedown dismissal", () => {
 		const onSelectModel = vi.fn();
-		const { container } = render(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={onSelectModel} onSubmit={noop} />);
+		const { container } = render(
+			<ComposerDock
+				compact
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={onSelectModel}
+				onSubmit={noop}
+			/>,
+		);
 		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		expect(trigger).not.toBeNull();
 
@@ -365,7 +586,9 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const onSelectHotspot = vi.fn();
 		const { container } = render(
 			<div>
-				<button type="button" data-outside-target="">Outside</button>
+				<button type="button" data-outside-target="">
+					Outside
+				</button>
 				<ContextTelemetryTrigger telemetry={SAMPLE_TELEMETRY} onSelectHotspot={onSelectHotspot} />
 			</div>,
 		);
@@ -411,13 +634,19 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const onSelectChatroom = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
-				open onClose={noop}
-				chatrooms={SAMPLE_TELEMETRY.chatrooms!} onSelectChatroom={onSelectChatroom}
+				open
+				onClose={noop}
+				chatrooms={SAMPLE_TELEMETRY.chatrooms!}
+				onSelectChatroom={onSelectChatroom}
 				orchestrationState={{
-					version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false,
+					version: 1,
+					sessionId: "s-1",
+					updatedAt: 1,
+					swarmActive: false,
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
 					workers: [{ id: "sub-1", kind: "agent", role: "token-auditor", description: "Audit tokens", status: "done" }],
-					herderRuns: [], councils: [],
+					herderRuns: [],
+					councils: [],
 				}}
 				changedFiles={[{ path: "src/auth.ts", insertions: 28, deletions: 9 }]}
 			/>,
@@ -473,8 +702,16 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {
 		const onSelectChatroom = vi.fn();
-		const agent = hudAgent("ag-hud-1", { name: "HUD Agent", provider: "anthropic", model: "claude-fable-5-2", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY as unknown as AgentInfo["telemetry"] });
-		const { container } = render(workspaceViewEl("ag-hud-1", agent, { highlightsOpen: true, onSelectChatroom, onChangeServiceTier: vi.fn() }));
+		const agent = hudAgent("ag-hud-1", {
+			name: "HUD Agent",
+			provider: "anthropic",
+			model: "claude-fable-5-2",
+			serviceTier: "fast",
+			telemetry: SAMPLE_TELEMETRY as unknown as AgentInfo["telemetry"],
+		});
+		const { container } = render(
+			workspaceViewEl("ag-hud-1", agent, { highlightsOpen: true, onSelectChatroom, onChangeServiceTier: vi.fn() }),
+		);
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("39%");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
 		click(container, '[data-highlights-toggle="chatrooms"]');
@@ -492,7 +729,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const { container, rerender } = render(renderView("standard"));
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 		click(container, "[data-model-picker-trigger]");
-		click(container, "[data-switch-tier='fast']");
+		click(document, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-tier-1", "fast");
 
 		rerender(renderView("fast"));
@@ -507,16 +744,35 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const onSelectChatroom = vi.fn();
 		const onChangeServiceTier = vi.fn();
 		const staleAgent = hudAgent("ag-ctx-1", {
-			name: "Stale Agent", serviceTier: "standard",
+			name: "Stale Agent",
+			serviceTier: "standard",
 			telemetry: { tokensPerSec: 12, chatrooms: [{ room: "stale-room", unread: 0, peerCount: 1 }] },
 		});
 		const liveChatrooms: AgentChatroomSummary[] = [{ room: "live-ctx-room", unread: 3, peerCount: 4 }];
 
 		const { container } = render(
-			<HudTelemetryContext.Provider value={{ telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 118 }, serviceTier: "flex", onChangeServiceTier, chatrooms: liveChatrooms, onSelectChatroom }}>
+			<HudTelemetryContext.Provider
+				value={{
+					telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 118 },
+					serviceTier: "flex",
+					onChangeServiceTier,
+					chatrooms: liveChatrooms,
+					onSelectChatroom,
+				}}
+			>
 				<AgentThreadView
-					node="n1" nodeName="mac" home={DEFAULT_HOME} agent={staleAgent} connected providers={PROVIDERS} highlightsOpen
-					onAttach={noop} onDetach={noop} onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
+					node="n1"
+					nodeName="mac"
+					home={DEFAULT_HOME}
+					agent={staleAgent}
+					connected
+					providers={PROVIDERS}
+					highlightsOpen
+					onAttach={noop}
+					onDetach={noop}
+					onCommand={asyncNoop}
+					onRespond={asyncNoop}
+					onStop={asyncNoop}
 				/>
 			</HudTelemetryContext.Provider>,
 		);
@@ -530,7 +786,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("live-ctx-room");
 		click(container, "[data-model-picker-trigger]");
-		click(container, "[data-switch-tier='fast']");
+		click(document, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("fast");
 	});
 
@@ -540,14 +796,23 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const tierDeferred = createDeferred<void>();
 		const onChangeServiceTier = vi.fn(() => tierDeferred.promise);
 		const liveAgent = hudAgent("ag-shadow-1", {
-			name: "Shadow Guard Agent", serviceTier: "standard",
-			telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 96, chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }] } as unknown as AgentInfo["telemetry"],
+			name: "Shadow Guard Agent",
+			serviceTier: "standard",
+			telemetry: {
+				...SAMPLE_TELEMETRY,
+				tokensPerSec: 96,
+				chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }],
+			} as unknown as AgentInfo["telemetry"],
 		});
 
 		const { container } = render(
 			workspaceViewEl("ag-shadow-1", liveAgent, {
-				highlightsOpen: true, chatrooms: [{ room: "live-ws-room", unread: 5, peerCount: 6 }],
-				onSelectChatroom, onChangeServiceTier, onError, agentThreads: new Map([["ag-shadow-1", makeThread({ agentId: "ag-shadow-1" })]]),
+				highlightsOpen: true,
+				chatrooms: [{ room: "live-ws-room", unread: 5, peerCount: 6 }],
+				onSelectChatroom,
+				onChangeServiceTier,
+				onError,
+				agentThreads: new Map([["ag-shadow-1", makeThread({ agentId: "ag-shadow-1" })]]),
 			}),
 		);
 
@@ -561,10 +826,12 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 		click(container, "[data-model-picker-trigger]");
-		click(container, "[data-switch-tier='fast']");
+		click(document, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-shadow-1", "fast");
 
-		act(() => { tierDeferred.reject(new Error("RPC rejected")); });
+		act(() => {
+			tierDeferred.reject(new Error("RPC rejected"));
+		});
 		await waitFor(() => {
 			expect(onError).toHaveBeenCalledTimes(1);
 			expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
@@ -659,9 +926,19 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const agent = hudAgent("ag-ctx-inspect", { telemetry: SAMPLE_TELEMETRY });
 		const { container } = render(
 			<AgentThreadView
-				node="n1" nodeName="mac" home={DEFAULT_HOME} agent={agent} connected providers={PROVIDERS}
-				telemetry={SAMPLE_TELEMETRY} onAttach={noop} onDetach={noop} onReadContextDetails={readContextDetails}
-				onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
+				node="n1"
+				nodeName="mac"
+				home={DEFAULT_HOME}
+				agent={agent}
+				connected
+				providers={PROVIDERS}
+				telemetry={SAMPLE_TELEMETRY}
+				onAttach={noop}
+				onDetach={noop}
+				onReadContextDetails={readContextDetails}
+				onCommand={asyncNoop}
+				onRespond={asyncNoop}
+				onStop={asyncNoop}
 			/>,
 		);
 
@@ -702,7 +979,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(document.querySelector("[data-ctx-tool-card='read_file']")).not.toBeNull();
 		expect(document.querySelector("[data-ctx-tool-card='run_bash']")).toBeNull();
 		// Expand read_file card -> shows structured parameter "path" marked required.
-		click(document, "[data-ctx-tool-card='read_file'] [role='button']");
+		click(document, "[data-ctx-tool-card='read_file'] [data-slot='pressable']");
 		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("Absolute file path");
 		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("required");
 		expect(document.querySelector("[data-ctx-tool-card='read_file'] [class*='yellow']")).toBeNull();
@@ -744,9 +1021,20 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const legacyAgent = hudAgent("ag-legacy-node", { telemetry: SAMPLE_TELEMETRY });
 		const legacyRender = render(
 			<AgentThreadView
-				node="n1" nodeName="mac" home={DEFAULT_HOME} agent={legacyAgent} thread={fallbackThread} connected providers={PROVIDERS}
-				telemetry={SAMPLE_TELEMETRY} onAttach={noop} onDetach={noop} onReadContextDetails={unsupportedRpc}
-				onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
+				node="n1"
+				nodeName="mac"
+				home={DEFAULT_HOME}
+				agent={legacyAgent}
+				thread={fallbackThread}
+				connected
+				providers={PROVIDERS}
+				telemetry={SAMPLE_TELEMETRY}
+				onAttach={noop}
+				onDetach={noop}
+				onReadContextDetails={unsupportedRpc}
+				onCommand={asyncNoop}
+				onRespond={asyncNoop}
+				onStop={asyncNoop}
 			/>,
 		);
 		click(legacyRender.container, "[data-hud-telemetry-trigger]");
@@ -773,7 +1061,17 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		const onConsumeSurfaceChips = vi.fn();
 		const chips = [PINNED_CHIP];
 		const { container, rerender } = render(
-			<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />,
+			<ComposerDock
+				compact
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={noop}
+				onThinkingChange={noop}
+				surfaceChips={chips}
+				onConsumeSurfaceChips={onConsumeSurfaceChips}
+				onSubmit={onSubmit}
+			/>,
 		);
 		const textarea = q<HTMLTextAreaElement>(container, "[data-composer-textarea]")!;
 
@@ -784,14 +1082,38 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		expect(onConsumeSurfaceChips).not.toHaveBeenCalled();
 		expect(container.querySelector("[data-surface-chip='pin-1']")).not.toBeNull();
 
-		rerender(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />);
+		rerender(
+			<ComposerDock
+				compact
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={noop}
+				onThinkingChange={noop}
+				surfaceChips={chips}
+				onConsumeSurfaceChips={onConsumeSurfaceChips}
+				onSubmit={onSubmit}
+			/>,
+		);
 		fireEvent.change(textarea, { target: { value: "/language English" } });
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
 		expect(onSubmit.mock.calls[1]![0].message).toBe("/language English");
 		expect(onConsumeSurfaceChips).not.toHaveBeenCalled();
 
-		rerender(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />);
+		rerender(
+			<ComposerDock
+				compact
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={noop}
+				onThinkingChange={noop}
+				surfaceChips={chips}
+				onConsumeSurfaceChips={onConsumeSurfaceChips}
+				onSubmit={onSubmit}
+			/>,
+		);
 		fireEvent.change(textarea, { target: { value: "Explain the pin" } });
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
@@ -812,7 +1134,9 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 			onSubmit: noop,
 			onChangeResponseLanguage: noop,
 		};
-		const { container, rerender } = render(<ComposerDock {...base} responseLanguage="简体中文" sessionDefaultLanguage="简体中文" sessionLanguagePinned />);
+		const { container, rerender } = render(
+			<ComposerDock {...base} responseLanguage="简体中文" sessionDefaultLanguage="简体中文" sessionLanguagePinned />,
+		);
 		// Pinned at its default: one slash away (`/language`), hidden in the resting compact row.
 		expect(container.querySelector("[data-language-picker]")).toBeNull();
 
@@ -827,7 +1151,9 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 	});
 
 	it("hides the compact context ring below 75% and tones it amber/red at 75/90, without moving Stop", () => {
-		const { container, rerender } = render(dockEl({ compact: true, contextUsage: { tokens: 100_000, contextWindow: 200_000, percent: 50 }, running: true }));
+		const { container, rerender } = render(
+			dockEl({ compact: true, contextUsage: { tokens: 100_000, contextWindow: 200_000, percent: 50 }, running: true }),
+		);
 		expect(container.querySelector("[data-context-usage-meter]")).toBeNull();
 		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
 
@@ -839,7 +1165,9 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		rerender(dockEl({ compact: true, contextUsage: { tokens: 180_000, contextWindow: 200_000, percent: 90 }, running: true }));
 		expect(q(container, "[data-context-usage-meter]").className).toContain("text-red");
 
-		rerender(dockEl({ compact: true, contextUsage: { tokens: 20_000, contextWindow: 200_000, percent: 10 }, compacting: true, running: true }));
+		rerender(
+			dockEl({ compact: true, contextUsage: { tokens: 20_000, contextWindow: 200_000, percent: 10 }, compacting: true, running: true }),
+		);
 		expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull();
 	});
 
@@ -856,7 +1184,9 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		// Effort bars stay hidden above 308px in compact too (`showChevron` path).
 		expect(effort.querySelector("[data-hud-effort-bars]")?.className).toContain("@max-[308px]:inline-flex");
 
-		rerender(<ComposerDock compact provider="anthropic" modelId="" onSelectModel={noop} onThinkingChange={noop} thinking="high" onSubmit={noop} />);
+		rerender(
+			<ComposerDock compact provider="anthropic" modelId="" onSelectModel={noop} onThinkingChange={noop} thinking="high" onSubmit={noop} />,
+		);
 		expect(container.querySelector("[data-thinking-picker]")).toBeNull();
 		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]")!;
 		expect(trigger.textContent).toContain("Select model");

@@ -1,62 +1,101 @@
 /** One place's workspace: split tree of tab groups with live dividers, drag-to-reorder/split, and strip actions. */
 
-import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
 import {
-	useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
-	type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
+	DndContext,
+	type DragEndEvent,
+	type DragMoveEvent,
+	DragOverlay,
+	type DragStartEvent,
+	PointerSensor,
+	useDraggable,
+	useSensor,
+	useSensors,
+} from "@dnd-kit/core";
+import {
+	type CSSProperties,
+	type KeyboardEvent,
+	type ReactNode,
+	type PointerEvent as ReactPointerEvent,
+	useCallback,
+	useContext,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
 } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { Icon, uiIcon } from "../../components/icons";
 import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
-import { Button, cn } from "../../components/ui";
+import { Button, cn, IconButton, Pressable } from "../../components/ui";
+import type { DocumentMachines } from "../../documents/host";
 import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
-import type { NodeChannel } from "../channel";
-import { agentLabel, isSpawningPhase, type NodesClient, type NodeView, paneLabel, type AgentThreadState } from "../client";
-import { InlineRename } from "../chrome/InlineRename";
-import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
-import { tip } from "../chrome/Tooltips";
-import { actionShortcut, type ActionId } from "../keys";
-import {
-	sanitize, type AgentCommand, type AgentContextCategory, type AgentContextDetailsResult, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse,
-	type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo,
-} from "../contract";
-import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
-import type { AgentMutationMeta } from "../optimistic-ledger";
-import { resolveSlashCommands } from "../slash-commands";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import type { CodeEditorSelection } from "../CodeEditor";
-import { EditorTabBody, diffKind } from "../FilePanel";
+import type { NodeChannel } from "../channel";
+import { InlineRename } from "../chrome/InlineRename";
+import { isMenuKey, type MenuEntry, type MenuGlyph, MenuIcon, useMenu } from "../chrome/Menu";
+import { tip } from "../chrome/Tooltips";
+import { type AgentThreadState, agentLabel, isSpawningPhase, type NodesClient, type NodeView, paneLabel } from "../client";
+import {
+	type AgentCommand,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
+	type AgentInfo,
+	type AgentSignal,
+	type AgentStopTaskResult,
+	type AgentUIResponse,
+	type Checkout,
+	type ClientRole,
+	type StopTaskTarget,
+	sanitize,
+	type TerminalInfo,
+} from "../contract";
+import { type EditorSnapshot, type EditorStore, isDirty } from "../editor";
+import { diffKind, EditorTabBody } from "../FilePanel";
 import { baseName, type NodeFiles, within } from "../files";
-import type { DocumentMachines } from "../../documents/host";
-import type { FileAgents } from "./fileAgents";
+import { type ActionId, actionShortcut } from "../keys";
+import type { SendOutcome } from "../message-drafts";
+import type { AgentMutationMeta } from "../optimistic-ledger";
 import { BrowserTab } from "../panes/BrowserTab";
 import { DesktopTab } from "../panes/DesktopTab";
-import { TerminalSplitView } from "../panes/TerminalSplitView";
-import { scrollActiveTabIntoView } from "./StudioBars";
-import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
+import { type TerminalCommand, type TerminalSlots, TerminalSlotsContext } from "../panes/slot-contract";
+import { TerminalSplitView } from "../panes/TerminalSplitView";
+import { resolveSlashCommands } from "../slash-commands";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessSlashCommand } from "./ComposerDock";
-import { ReviewCommentsCard } from "./DiffReviewControls";
-import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import type { SendOutcome } from "../message-drafts";
-import type { DraftNodeOption, DraftThreadSubmitParams, OpenSpawnDialogContext } from "./DraftThreadView";
-import { ThreadTabShell } from "./ThreadTabShell";
 import type { BotCatalogEntry } from "./cloudCollaboration";
+import { ReviewCommentsCard } from "./DiffReviewControls";
+import type { DraftNodeOption, DraftThreadSubmitParams, OpenSpawnDialogContext } from "./DraftThreadView";
+import { type Box, type DropZone, dropZone, TAB_STRIP_HEIGHT, zonePreview } from "./drop-zone";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
+import type { FileAgents } from "./fileAgents";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
-import { isServiceTier, type AgentChatroomSummary, type ServiceTier } from "./hud/types";
+import { type AgentChatroomSummary, isServiceTier, type ServiceTier } from "./hud/types";
 import { LspStatusPill } from "./LspStatusPill";
+import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
 import type { MajorMode } from "./majorMode";
+import {
+	type AgentTab,
+	activeTab,
+	type DraftTab,
+	type Group,
+	groupOf,
+	type TerminalTab,
+	tabTerminals,
+	type Workspace,
+	type WorkspaceTab,
+} from "./model";
 import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
-import type { CodeContextSelection, SurfaceContextChip } from "./surfaceContext";
-import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
-import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
-import { activeTab, groupOf, tabTerminals, type AgentTab, type DraftTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
+import { scrollActiveTabIntoView } from "./StudioBars";
 import { agentMark, paneMark, StatusGlyph, strongestMark } from "./status";
+import type { CodeContextSelection, SurfaceContextChip } from "./surfaceContext";
+import { ThreadTabShell } from "./ThreadTabShell";
 
 function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
 	const out: Record<string, unknown> = {};
@@ -187,7 +226,11 @@ export interface WorkspaceViewProps {
 	onLayout: () => void;
 }
 
-function tabTitle(tab: WorkspaceTab, terminals: ReadonlyMap<string, TerminalInfo>, agents?: ReadonlyMap<string, AgentInfo>): { name: string; detail?: string; title: string } {
+function tabTitle(
+	tab: WorkspaceTab,
+	terminals: ReadonlyMap<string, TerminalInfo>,
+	agents?: ReadonlyMap<string, AgentInfo>,
+): { name: string; detail?: string; title: string } {
 	if (tab.kind === "terminal") {
 		const ids = tabTerminals(tab);
 		const focused = terminals.get(tab.focused);
@@ -334,12 +377,17 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 			}
 			if (from?.id === groupId && (zone === "center" || group.tabOrder.length === 1)) return undefined;
 			const fill = zonePreview(zone, rect);
-			return { groupId, zone, preview: { left: rect.left - view.left + fill.left, top: rect.top - view.top + fill.top, width: fill.width, height: fill.height } };
+			return {
+				groupId,
+				zone,
+				preview: { left: rect.left - view.left + fill.left, top: rect.top - view.top + fill.top, width: fill.width, height: fill.height },
+			};
 		}
 		return undefined;
 	};
 
-	const pointOf = (event: DragMoveEvent | DragEndEvent) => (start.current ? { x: start.current.x + event.delta.x, y: start.current.y + event.delta.y } : undefined);
+	const pointOf = (event: DragMoveEvent | DragEndEvent) =>
+		start.current ? { x: start.current.x + event.delta.x, y: start.current.y + event.delta.y } : undefined;
 	const clearDrag = () => {
 		setDragging(undefined);
 		setTarget(undefined);
@@ -375,7 +423,15 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 		<TerminalSlotsContext.Provider value={props.slots}>
 			<DndContext sensors={sensors} onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd} onDragCancel={clearDrag}>
 				<div ref={root} className="relative flex min-h-0 min-w-0 flex-1" data-workspace="">
-					<SplitNode node={ws.root} path={[]} view={props} groupElements={groupElements} onMenu={openMenu} rename={renameControl} style={{ flex: "1 1 0%" }} />
+					<SplitNode
+						node={ws.root}
+						path={[]}
+						view={props}
+						groupElements={groupElements}
+						onMenu={openMenu}
+						rename={renameControl}
+						style={{ flex: "1 1 0%" }}
+					/>
 					{showWorkspaceInspector && (
 						<FloatingHighlightsCard
 							open
@@ -401,16 +457,22 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 					)}
 					{target && (
 						<div
-							className={cn("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
+							className={cn(
+								"pointer-events-none absolute z-20",
+								target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft",
+							)}
 							style={target.preview}
 							data-tab-drop={`${target.groupId}:${target.zone}`}
 						/>
 					)}
 					{props.reviewComments && props.reviewComments.length > 0 && props.onSendReviewComments && props.onRemoveReviewComment && (
 						<ReviewCommentsCard
-							comments={props.reviewComments} onRemoveComment={props.onRemoveReviewComment}
-							{...opt({ onClearComments: props.onClearReviewComments })} onSendToAgent={props.onSendReviewComments}
-							sending={Boolean(props.sendingReviewComments)} className="absolute right-4 bottom-4 z-20"
+							comments={props.reviewComments}
+							onRemoveComment={props.onRemoveReviewComment}
+							{...opt({ onClearComments: props.onClearReviewComments })}
+							onSendToAgent={props.onSendReviewComments}
+							sending={Boolean(props.sendingReviewComments)}
+							className="absolute right-4 bottom-4 z-20"
 						/>
 					)}
 				</div>
@@ -429,34 +491,81 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 }
 
 function SplitNode({
-	node, path, view, groupElements, onMenu, rename, style,
+	node,
+	path,
+	view,
+	groupElements,
+	onMenu,
+	rename,
+	style,
 }: {
-	node: GroupTree; path: TreePath; view: WorkspaceViewProps; groupElements: Map<string, HTMLElement>; onMenu: (menu: Menu) => void; rename: TabRenameControl; style: CSSProperties;
+	node: GroupTree;
+	path: TreePath;
+	view: WorkspaceViewProps;
+	groupElements: Map<string, HTMLElement>;
+	onMenu: (menu: Menu) => void;
+	rename: TabRenameControl;
+	style: CSSProperties;
 }) {
 	const [live, setLive] = useState<number>();
 	if (node.type === "leaf") {
 		const group = view.ws.groups[node.groupId];
-		return group ? <GroupPanel group={group} view={view} groupElements={groupElements} onMenu={onMenu} rename={rename} style={style} /> : null;
+		return group ? (
+			<GroupPanel group={group} view={view} groupElements={groupElements} onMenu={onMenu} rename={rename} style={style} />
+		) : null;
 	}
 	const ratio = live ?? node.ratio;
 	const row = node.direction === "row";
 	return (
-		<div className={cn("flex min-h-0 min-w-0", row ? "flex-row" : "flex-col")} style={style} data-group-split={path.join("/")} data-direction={node.direction}>
-			<SplitNode node={node.first} path={[...path, "first"]} view={view} groupElements={groupElements} onMenu={onMenu} rename={rename} style={{ flex: `${ratio} 1 0%` }} />
+		<div
+			className={cn("flex min-h-0 min-w-0", row ? "flex-row" : "flex-col")}
+			style={style}
+			data-group-split={path.join("/")}
+			data-direction={node.direction}
+		>
+			<SplitNode
+				node={node.first}
+				path={[...path, "first"]}
+				view={view}
+				groupElements={groupElements}
+				onMenu={onMenu}
+				rename={rename}
+				style={{ flex: `${ratio} 1 0%` }}
+			/>
 			<GroupDivider
-				row={row} ratio={node.ratio} onLive={setLive}
+				row={row}
+				ratio={node.ratio}
+				onLive={setLive}
 				onCommit={(next) => {
 					setLive(undefined);
 					if (next !== node.ratio) view.actions.setRatio(path, next);
 					view.actions.resizeEnd();
 				}}
 			/>
-			<SplitNode node={node.second} path={[...path, "second"]} view={view} groupElements={groupElements} onMenu={onMenu} rename={rename} style={{ flex: `${1 - ratio} 1 0%` }} />
+			<SplitNode
+				node={node.second}
+				path={[...path, "second"]}
+				view={view}
+				groupElements={groupElements}
+				onMenu={onMenu}
+				rename={rename}
+				style={{ flex: `${1 - ratio} 1 0%` }}
+			/>
 		</div>
 	);
 }
 
-function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: number; onLive: (ratio: number | undefined) => void; onCommit: (ratio: number) => void }) {
+function GroupDivider({
+	row,
+	ratio,
+	onLive,
+	onCommit,
+}: {
+	row: boolean;
+	ratio: number;
+	onLive: (ratio: number | undefined) => void;
+	onCommit: (ratio: number) => void;
+}) {
 	const drag = useRef<{ pointerId: number; total: number; origin: number; start: number; last: number; frame: number | null } | null>(null);
 	const axis = (e: ReactPointerEvent<HTMLDivElement>) => (row ? e.clientX : e.clientY);
 
@@ -490,9 +599,15 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 	const key = (event: KeyboardEvent<HTMLDivElement>) => {
 		const step = event.shiftKey ? 0.2 : 0.05;
 		const next =
-			event.key === (row ? "ArrowLeft" : "ArrowUp") ? ratio - step :
-			event.key === (row ? "ArrowRight" : "ArrowDown") ? ratio + step :
-			event.key === "Home" ? 0 : event.key === "End" ? 1 : undefined;
+			event.key === (row ? "ArrowLeft" : "ArrowUp")
+				? ratio - step
+				: event.key === (row ? "ArrowRight" : "ArrowDown")
+					? ratio + step
+					: event.key === "Home"
+						? 0
+						: event.key === "End"
+							? 1
+							: undefined;
 		if (next === undefined) return;
 		event.preventDefault();
 		onCommit(clampRatio(next));
@@ -500,21 +615,43 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 
 	return (
 		<div
-			role="separator" aria-orientation={row ? "vertical" : "horizontal"}
+			role="separator"
+			aria-orientation={row ? "vertical" : "horizontal"}
 			aria-label={row ? "Resize the groups side by side" : "Resize the groups above and below"}
-			aria-valuenow={Math.round(ratio * 100)} aria-valuemin={15} aria-valuemax={85} tabIndex={0}
-			onPointerDown={down} onPointerMove={move} onPointerUp={(e) => finish(false, e.pointerId)}
-			onPointerCancel={() => finish(true)} onLostPointerCapture={(e) => finish(false, e.pointerId)}
-			onDoubleClick={() => onCommit(0.5)} onKeyDown={key} data-group-divider=""
-			className={cn("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-blue-glyph", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
+			aria-valuenow={Math.round(ratio * 100)}
+			aria-valuemin={15}
+			aria-valuemax={85}
+			tabIndex={0}
+			onPointerDown={down}
+			onPointerMove={move}
+			onPointerUp={(e) => finish(false, e.pointerId)}
+			onPointerCancel={() => finish(true)}
+			onLostPointerCapture={(e) => finish(false, e.pointerId)}
+			onDoubleClick={() => onCommit(0.5)}
+			onKeyDown={key}
+			data-group-divider=""
+			className={cn(
+				"relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-blue-glyph",
+				row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize",
+			)}
 		/>
 	);
 }
 
 function GroupPanel({
-	group, view, groupElements, onMenu, rename, style,
+	group,
+	view,
+	groupElements,
+	onMenu,
+	rename,
+	style,
 }: {
-	group: Group; view: WorkspaceViewProps; groupElements: Map<string, HTMLElement>; onMenu: (menu: Menu) => void; rename: TabRenameControl; style: CSSProperties;
+	group: Group;
+	view: WorkspaceViewProps;
+	groupElements: Map<string, HTMLElement>;
+	onMenu: (menu: Menu) => void;
+	rename: TabRenameControl;
+	style: CSSProperties;
 }) {
 	const { ws, actions } = view;
 	const active = activeTab(ws, group.id);
@@ -540,24 +677,42 @@ function GroupPanel({
 
 	return (
 		<div
-			ref={ref} className="flex min-h-0 min-w-0 flex-col" style={style}
-			onPointerDownCapture={focusIfNeeded} onFocusCapture={focusIfNeeded}
-			data-group-id={group.id} data-group-focused={focused ? "" : undefined}
+			ref={ref}
+			className="flex min-h-0 min-w-0 flex-col"
+			style={style}
+			onPointerDownCapture={focusIfNeeded}
+			onFocusCapture={focusIfNeeded}
+			data-group-id={group.id}
+			data-group-focused={focused ? "" : undefined}
 		>
 			{!hideTabStrip && <TabStrip group={group} view={view} focused={focused && multi} onMenu={onMenu} rename={rename} />}
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-group-body={group.id}>
 				{codePlaceholder ? (
 					<EmptyCanvas
-						attr="data-code-empty" hero={<KubaiCodeEmptyHero size={46} />} maxWidth="max-w-[320px]"
+						attr="data-code-empty"
+						hero={<KubaiCodeEmptyHero size={46} />}
+						maxWidth="max-w-[320px]"
 						message="Select a file or changed diff from the sidebar to inspect or edit."
-						action={view.onQuickOpen && <Button type="button" variant="secondary" onClick={view.onQuickOpen}>Open file</Button>}
+						action={
+							view.onQuickOpen && (
+								<Button type="button" variant="secondary" onClick={view.onQuickOpen}>
+									Open file
+								</Button>
+							)
+						}
 					/>
 				) : active ? (
 					<TabBody tab={active} groupId={group.id} view={view} />
 				) : (
 					<EmptyCanvas
-						attr="data-group-empty" hero={<KubaiWorkspaceEmptyHero size={48} />} maxWidth="max-w-[340px]"
-						message={listsFiles ? "Nothing open here. Open a file from the sidebar, or start a terminal." : "Nothing open here. Files are listed in Code and Write."}
+						attr="data-group-empty"
+						hero={<KubaiWorkspaceEmptyHero size={48} />}
+						maxWidth="max-w-[340px]"
+						message={
+							listsFiles
+								? "Nothing open here. Open a file from the sidebar, or start a terminal."
+								: "Nothing open here. Files are listed in Code and Write."
+						}
 						action={
 							<div className="flex flex-wrap justify-center gap-2">
 								{!listsFiles && view.onShowFiles && (
@@ -579,7 +734,19 @@ function GroupPanel({
 	);
 }
 
-function EmptyCanvas({ attr, hero, maxWidth, message, action }: { attr: string; hero: ReactNode; maxWidth: string; message: string; action?: ReactNode }) {
+function EmptyCanvas({
+	attr,
+	hero,
+	maxWidth,
+	message,
+	action,
+}: {
+	attr: string;
+	hero: ReactNode;
+	maxWidth: string;
+	message: string;
+	action?: ReactNode;
+}) {
 	return (
 		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-ui text-muted" {...{ [attr]: "" }}>
 			{hero}
@@ -599,7 +766,8 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
 	const mutationMeta = agentId ? view.agentMutationMeta?.get(agentId) : undefined;
 	const availableCommands = useMemo(
-		() => resolveSlashCommands("agent", isDraft ? undefined : (thread?.availableCommands ?? thread?.lastKnownCommands), view.learnedCommands),
+		() =>
+			resolveSlashCommands("agent", isDraft ? undefined : (thread?.availableCommands ?? thread?.lastKnownCommands), view.learnedCommands),
 		[isDraft, thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
 	);
 
@@ -615,10 +783,14 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 				}
 				return;
 			}
-			const ch = view.channel as { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> } | undefined;
+			const ch = view.channel as
+				| { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> }
+				| undefined;
 			if (ch?.state?.kind === "ready" && typeof ch.request === "function") {
 				try {
-					void Promise.resolve(ch.request("agent.command", { agentId, command: { type: "set_service_tier", serviceTier: tier } })).catch(() => {});
+					void Promise.resolve(ch.request("agent.command", { agentId, command: { type: "set_service_tier", serviceTier: tier } })).catch(
+						() => {},
+					);
 				} catch {}
 			}
 		},
@@ -634,13 +806,35 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 	);
 	const aa = view.agentActions;
 	const {
-		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
-		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
+		node,
+		nodeName,
+		home,
+		clientRole,
+		files,
+		onOpenSpawnDialog,
+		changedFileItems,
+		onSelectChangedFile,
+		highlightsOpen,
+		onOpenHighlights,
+		onCloseHighlights,
+		onConnectProvider,
+		learnedCommands,
 	} = view;
 	const rememberedProjectId = agent ? view.agentProjectByKey?.[`${view.node}:${agent.agentId}`] : undefined;
 	const threadProps = {
-		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
-		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
+		node,
+		nodeName,
+		home,
+		clientRole,
+		files,
+		onOpenSpawnDialog,
+		changedFileItems,
+		onSelectChangedFile,
+		highlightsOpen,
+		onOpenHighlights,
+		onCloseHighlights,
+		onConnectProvider,
+		learnedCommands,
 		mode: (isDraft ? "draft" : "agent") as "draft" | "agent",
 		mountKey: tab.mountKey ?? tab.id,
 		connected: Boolean(view.agentConnected),
@@ -669,17 +863,33 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		onRespond: (id: string, reqId: string, resp: AgentUIResponse) => aa?.respond(id, reqId, resp) ?? Promise.resolve(),
 		onStop: (id: string, signal?: AgentSignal) => aa?.stop(id, signal) ?? Promise.resolve(),
 		...opt({
-			listFolders: view.listFolders, onPickNative: view.onPickNative, telemetry, serviceTier, chatrooms,
-			onSelectChatroom: view.onSelectChatroom, mutationMeta, onLoadMore: aa?.loadMore, onReadEntry: aa?.readEntry,
+			listFolders: view.listFolders,
+			onPickNative: view.onPickNative,
+			telemetry,
+			serviceTier,
+			chatrooms,
+			onSelectChatroom: view.onSelectChatroom,
+			mutationMeta,
+			onLoadMore: aa?.loadMore,
+			onReadEntry: aa?.readEntry,
 			onReadContextDetails: aa?.readContextDetails,
-			onPrewarm: aa?.prewarm, onStopTask: aa?.stopTask, onArchive: aa?.archive, onDelete: aa?.deleteSession,
+			onPrewarm: aa?.prewarm,
+			onStopTask: aa?.stopTask,
+			onArchive: aa?.archive,
+			onDelete: aa?.deleteSession,
 			onDismissInterruption: aa?.dismissInterruption,
-			onOpenBrowser: aa?.openBrowser, onOpenShell: aa?.openShell, streamSource: view.streamSource,
-			projectTerminals: view.projectTerminals, onSelectTerminal: view.onSelectTerminal,
-			onNewProjectTerminal: view.onNewProjectTerminal, onKillTerminal: view.onKillTerminal,
+			onOpenBrowser: aa?.openBrowser,
+			onOpenShell: aa?.openShell,
+			streamSource: view.streamSource,
+			projectTerminals: view.projectTerminals,
+			onSelectTerminal: view.onSelectTerminal,
+			onNewProjectTerminal: view.onNewProjectTerminal,
+			onKillTerminal: view.onKillTerminal,
 			onRestartTerminal: view.onRestartTerminal,
-			surfaceChips: view.surfaceChips, onDismissSurfaceChip: view.onDismissSurfaceChip,
-			onConsumeSurfaceChips: view.onConsumeSurfaceChips, onSelectSurfaceChip: view.onSelectSurfaceChip,
+			surfaceChips: view.surfaceChips,
+			onDismissSurfaceChip: view.onDismissSurfaceChip,
+			onConsumeSurfaceChips: view.onConsumeSurfaceChips,
+			onSelectSurfaceChip: view.onSelectSurfaceChip,
 		}),
 	};
 
@@ -711,9 +921,12 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 	if (tab.kind === "terminal") {
 		return wrap(
 			<TerminalSplitView
-				tree={tab.panes} focused={tab.focused}
-				onChange={(tree) => actions.setPanes(tab.id, tree)} onFocus={(id) => actions.focusPane(tab.id, id)}
-				onSplit={(dir) => actions.splitPane(tab.id, dir)} onClose={(id) => actions.closePane(tab.id, id)}
+				tree={tab.panes}
+				focused={tab.focused}
+				onChange={(tree) => actions.setPanes(tab.id, tree)}
+				onFocus={(id) => actions.focusPane(tab.id, id)}
+				onSplit={(dir) => actions.splitPane(tab.id, dir)}
+				onClose={(id) => actions.closePane(tab.id, id)}
 				{...(actions.renamePane ? { onRename: (id: string, label: string | null) => actions.renamePane!(id, label) } : {})}
 				label={(id) => {
 					const t = terminals.get(id);
@@ -723,14 +936,34 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 		);
 	}
 	if (tab.kind === "browser") {
-		return wrap(<BrowserTab key={tab.id} node={view.node} nodeName={view.nodeName} agentId={tab.agentId} channel={view.channel} agentRunning={view.agents?.get(tab.agentId)?.runState === "running"} />);
+		return wrap(
+			<BrowserTab
+				key={tab.id}
+				node={view.node}
+				nodeName={view.nodeName}
+				agentId={tab.agentId}
+				channel={view.channel}
+				agentRunning={view.agents?.get(tab.agentId)?.runState === "running"}
+			/>,
+		);
 	}
 	if (tab.kind === "desktop") {
 		const mintIceServers = () => (api ? api.mintIceServers() : Promise.resolve({ iceServers: [], ttl: 0, provider: "none" }));
-		return wrap(<DesktopTab key={tab.id} node={tab.nodeId} nodeName={view.nodeName} channel={view.channel} clientRole={view.clientRole} displayId={tab.displayId} mintIceServers={mintIceServers} />);
+		return wrap(
+			<DesktopTab
+				key={tab.id}
+				node={tab.nodeId}
+				nodeName={view.nodeName}
+				channel={view.channel}
+				clientRole={view.clientRole}
+				displayId={tab.displayId}
+				mintIceServers={mintIceServers}
+			/>,
+		);
 	}
 	const editorTab = view.editorSnapshot.tabs.find((item) => item.key === tab.id);
-	if (!editorTab) return <div className="flex flex-1 items-center justify-center text-ui text-muted">Opening {sanitize(baseName(tab.path))}…</div>;
+	if (!editorTab)
+		return <div className="flex flex-1 items-center justify-center text-ui text-muted">Opening {sanitize(baseName(tab.path))}…</div>;
 	const { node, nodeName, home, editors: store, editorKeys: keys, theme, diffInline, onDiffInline } = view;
 	return wrap(
 		<EditorTabBody
@@ -758,7 +991,19 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 	);
 }
 
-function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view: WorkspaceViewProps; focused: boolean; onMenu: (menu: Menu) => void; rename: TabRenameControl }) {
+function TabStrip({
+	group,
+	view,
+	focused,
+	onMenu,
+	rename,
+}: {
+	group: Group;
+	view: WorkspaceViewProps;
+	focused: boolean;
+	onMenu: (menu: Menu) => void;
+	rename: TabRenameControl;
+}) {
 	const { ws, actions } = view;
 	const strip = useRef<HTMLDivElement>(null);
 	const tabListRef = useRef<HTMLDivElement>(null);
@@ -804,13 +1049,22 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 
 	return (
 		<div
-			ref={strip} style={{ height: TAB_STRIP_HEIGHT }} data-tab-strip={group.id}
+			ref={strip}
+			style={{ height: TAB_STRIP_HEIGHT }}
+			data-tab-strip={group.id}
 			className={cn("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
 		>
-			<div ref={tabListRef} className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
+			<div
+				ref={tabListRef}
+				className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]"
+				role="group"
+				aria-label="Tabs"
+			>
 				{group.tabOrder.map((id) => {
 					const tab = ws.tabs[id];
-					return tab ? <TabItem key={id} tab={tab} active={group.activeTabId === id} view={view} onKeyDown={keyDown} onMenu={onMenu} rename={rename} /> : null;
+					return tab ? (
+						<TabItem key={id} tab={tab} active={group.activeTabId === id} view={view} onKeyDown={keyDown} onMenu={onMenu} rename={rename} />
+					) : null;
 				})}
 			</div>
 			{active?.kind === "file" && view.nodeView && view.majorMode !== "code" && (
@@ -825,14 +1079,20 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 				</div>
 			)}
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
-			{active?.kind === "agent" && !isSpawningPhase(view.agentThreads?.get(active.agentId)?.spawnPhase) && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
+			{active?.kind === "agent" &&
+				!isSpawningPhase(view.agentThreads?.get(active.agentId)?.spawnPhase) &&
+				(view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
 			{group.tabOrder.length > 0 && (
-				<button
-					type="button" className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
-					aria-label="New terminal here" {...tip("New terminal here")} onClick={() => actions.newTerminal(group.id)} data-group-new-terminal={group.id}
+				<IconButton
+					type="button"
+					className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
+					{...tip("New terminal here")}
+					onClick={() => actions.newTerminal(group.id)}
+					data-group-new-terminal={group.id}
+					label="New terminal here"
 				>
 					<Icon name="plus" {...uiIcon(14)} />
-				</button>
+				</IconButton>
 			)}
 		</div>
 	);
@@ -845,8 +1105,20 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 		<div className="flex shrink-0 items-stretch" role="group" aria-label="Terminal actions" data-terminal-actions={tab.id}>
 			<StripButton label="Find" action="find" glyph="search" onClick={() => run("find")} id="find" />
 			{terminal && !terminal.exited && <StripButton label="Upload files" glyph="upload" onClick={() => run("upload")} id="upload" />}
-			<StripButton label="Split right" action="split.right" glyph="split-right" onClick={() => view.actions.splitPane(tab.id, "row")} id="split-right" />
-			<StripButton label="Split down" action="split.down" glyph="split-down" onClick={() => view.actions.splitPane(tab.id, "column")} id="split-down" />
+			<StripButton
+				label="Split right"
+				action="split.right"
+				glyph="split-right"
+				onClick={() => view.actions.splitPane(tab.id, "row")}
+				id="split-right"
+			/>
+			<StripButton
+				label="Split down"
+				action="split.down"
+				glyph="split-down"
+				onClick={() => view.actions.splitPane(tab.id, "column")}
+				id="split-down"
+			/>
 			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
 		</div>
 	);
@@ -855,11 +1127,31 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 const STRIP_ICON_BUTTON =
 	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
 
-function AgentStripButton({ label, icon, disabled, onClick, attr }: { label: string; icon: "globe" | "terminal"; disabled: boolean; onClick: () => void; attr: string }) {
+function AgentStripButton({
+	label,
+	icon,
+	disabled,
+	onClick,
+	attr,
+}: {
+	label: string;
+	icon: "globe" | "terminal";
+	disabled: boolean;
+	onClick: () => void;
+	attr: string;
+}) {
 	return (
-		<button type="button" disabled={disabled} className={STRIP_ICON_BUTTON} aria-label={label} {...tip(label)} onClick={onClick} {...{ [attr]: "" }}>
+		<IconButton
+			type="button"
+			disabled={disabled}
+			className={STRIP_ICON_BUTTON}
+			{...tip(label)}
+			onClick={onClick}
+			{...{ [attr]: "" }}
+			label={label}
+		>
 			<Icon name={icon} {...uiIcon(14)} />
-		</button>
+		</IconButton>
 	);
 }
 
@@ -874,12 +1166,33 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 	const aa = view.agentActions;
 	return (
 		<div className="flex shrink-0 items-stretch" role="group" aria-label="Agent actions" data-agent-actions={tab.id}>
-			{aa?.openBrowser && <AgentStripButton label="Open BrowserTab" icon="globe" disabled={!connected} onClick={() => aa.openBrowser?.(agent.agentId)} attr="data-open-browser-tab" />}
-			{aa?.openShell && <AgentStripButton label="Open auxiliary ShellTab" icon="terminal" disabled={!connected} onClick={() => aa.openShell?.()} attr="data-open-shell-tab" />}
+			{aa?.openBrowser && (
+				<AgentStripButton
+					label="Open BrowserTab"
+					icon="globe"
+					disabled={!connected}
+					onClick={() => aa.openBrowser?.(agent.agentId)}
+					attr="data-open-browser-tab"
+				/>
+			)}
+			{aa?.openShell && (
+				<AgentStripButton
+					label="Open auxiliary ShellTab"
+					icon="terminal"
+					disabled={!connected}
+					onClick={() => aa.openShell?.()}
+					attr="data-open-shell-tab"
+				/>
+			)}
 			<AgentOverflowMenu
-				agent={agent} home={view.home} connected={connected} running={running} triggerClassName={STRIP_ICON_BUTTON}
+				agent={agent}
+				home={view.home}
+				connected={connected}
+				running={running}
+				triggerClassName={STRIP_ICON_BUTTON}
 				compacting={Boolean(thread?.compacting || view.agentMutationMeta?.get(tab.agentId)?.compactingSince)}
-				onCommand={(id, cmd) => aa?.command(id, cmd) ?? Promise.resolve()} onStop={(id, signal) => aa?.stop(id, signal) ?? Promise.resolve()}
+				onCommand={(id, cmd) => aa?.command(id, cmd) ?? Promise.resolve()}
+				onStop={(id, signal) => aa?.stop(id, signal) ?? Promise.resolve()}
 				{...opt({ onArchive: aa?.archive, onDelete: aa?.deleteSession, onError: aa?.onError })}
 			/>
 			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
@@ -887,25 +1200,55 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 	);
 }
 
-function StripButton({ label, action, glyph, onClick, id }: { label: string; action?: ActionId; glyph: MenuGlyph; onClick: () => void; id: string }) {
+function StripButton({
+	label,
+	action,
+	glyph,
+	onClick,
+	id,
+}: {
+	label: string;
+	action?: ActionId;
+	glyph: MenuGlyph;
+	onClick: () => void;
+	id: string;
+}) {
 	return (
-		<button
-			type="button" className="flex w-7 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
-			aria-label={label} {...tip(label, action)} onMouseDown={(e) => e.preventDefault()} onClick={onClick} data-terminal-action={id}
+		<IconButton
+			type="button"
+			className="flex w-7 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
+			{...tip(label, action)}
+			onMouseDown={(e) => e.preventDefault()}
+			onClick={onClick}
+			data-terminal-action={id}
+			label={label}
 		>
 			<MenuIcon glyph={glyph} />
-		</button>
+		</IconButton>
 	);
 }
 
 const TAB_KIND_ICON: Partial<Record<WorkspaceTab["kind"], "sparkle" | "branch" | "globe" | "device">> = {
-	draft: "sparkle", diff: "branch", browser: "globe", desktop: "device",
+	draft: "sparkle",
+	diff: "branch",
+	browser: "globe",
+	desktop: "device",
 };
 
 function TabItem({
-	tab, active, view, onKeyDown, onMenu, rename,
+	tab,
+	active,
+	view,
+	onKeyDown,
+	onMenu,
+	rename,
 }: {
-	tab: WorkspaceTab; active: boolean; view: WorkspaceViewProps; onKeyDown: (event: KeyboardEvent<HTMLDivElement>, tabId: string) => void; onMenu: (menu: Menu) => void; rename: TabRenameControl;
+	tab: WorkspaceTab;
+	active: boolean;
+	view: WorkspaceViewProps;
+	onKeyDown: (event: KeyboardEvent<HTMLDivElement>, tabId: string) => void;
+	onMenu: (menu: Menu) => void;
+	rename: TabRenameControl;
 }) {
 	const { actions } = view;
 	const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: tab.id });
@@ -942,7 +1285,9 @@ function TabItem({
 	const mark =
 		tab.kind === "terminal"
 			? strongestMark(tabTerminals(tab).map((id) => paneMark(view.terminals.get(id))))
-			: tab.kind === "agent" ? agentMark(view.agents?.get(tab.agentId)) : undefined;
+			: tab.kind === "agent"
+				? agentMark(view.agents?.get(tab.agentId))
+				: undefined;
 	const preview = tab.kind === "file" && tab.preview;
 	const isRenaming = tab.kind === "terminal" && rename.renamingTerminalId === tab.focused;
 	const { role: _role, "aria-roledescription": _description, tabIndex: _tabIndex, ...dragAttributes } = attributes;
@@ -963,8 +1308,11 @@ function TabItem({
 			onAuxClick={(event) => {
 				if (event.button === 1) actions.close(tab.id);
 			}}
-			data-tab-id={tab.id} data-tab-kind={tab.kind} data-preview={preview ? "" : undefined}
-			data-pinned={tab.pinned ? "" : undefined} data-dirty={dirty ? "" : undefined}
+			data-tab-id={tab.id}
+			data-tab-kind={tab.kind}
+			data-preview={preview ? "" : undefined}
+			data-pinned={tab.pinned ? "" : undefined}
+			data-dirty={dirty ? "" : undefined}
 		>
 			{isRenaming ? (
 				<div className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5" data-tab-renaming={tab.focused}>
@@ -985,11 +1333,17 @@ function TabItem({
 					/>
 				</div>
 			) : (
-				<button
-					type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1}
-					className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
-					{...tip(title)} onClick={() => actions.activate(tab.id)} onDoubleClick={() => preview && actions.promote(tab.id)}
-					{...dragAttributes} {...listeners}
+				<Pressable
+					type="button"
+					role="tab"
+					aria-selected={active}
+					tabIndex={active ? 0 : -1}
+					className="flex h-full min-w-0 shrink items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
+					{...tip(title)}
+					onClick={() => actions.activate(tab.id)}
+					onDoubleClick={() => preview && actions.promote(tab.id)}
+					{...dragAttributes}
+					{...listeners}
 				>
 					{tab.pinned && <PinGlyph />}
 					{mark ? (
@@ -1001,12 +1355,16 @@ function TabItem({
 					)}
 					<span className={cn("min-w-0 truncate", preview && "italic")}>{name}</span>
 					{detail && <span className="shrink-0 text-meta text-muted">{detail}</span>}
-				</button>
+				</Pressable>
 			)}
-			<button
-				type="button" tabIndex={-1} className="mr-1 flex size-5 shrink-0 items-center justify-center rounded-sm hover:bg-hover"
-				aria-label={dirty ? `Close ${name} (unsaved)` : `Close ${name}`} {...tip(dirty ? "Close (unsaved)" : "Close", "tab.close")}
-				onClick={() => actions.close(tab.id)} data-tab-close={tab.id}
+			<IconButton
+				type="button"
+				tabIndex={-1}
+				className="mr-1 flex size-5 shrink-0 items-center justify-center rounded-sm hover:bg-hover"
+				{...tip(dirty ? "Close (unsaved)" : "Close", "tab.close")}
+				onClick={() => actions.close(tab.id)}
+				data-tab-close={tab.id}
+				label={dirty ? `Close ${name} (unsaved)` : `Close ${name}`}
 			>
 				{dirty ? (
 					<>
@@ -1016,7 +1374,7 @@ function TabItem({
 				) : (
 					<Icon name="close" {...uiIcon(14)} className={cn(!active && "opacity-0 group-hover:opacity-100")} />
 				)}
-			</button>
+			</IconButton>
 		</div>
 	);
 }
@@ -1043,7 +1401,11 @@ export interface TerminalMenu {
 	run: (command: TerminalCommand) => void;
 }
 
-function terminalMenuOf(tab: TerminalTab, view: WorkspaceViewProps, onStartRename?: (terminalId: string) => void): TerminalMenu | undefined {
+function terminalMenuOf(
+	tab: TerminalTab,
+	view: WorkspaceViewProps,
+	onStartRename?: (terminalId: string) => void,
+): TerminalMenu | undefined {
 	const terminal = view.terminals.get(tab.focused);
 	if (!terminal) return undefined;
 	const exited = terminal.exited !== undefined;
@@ -1081,8 +1443,20 @@ export function tabMenuItems(
 				{ id: "find", label: "Find", icon: "search", run: () => terminal.run("find"), ...withShortcut("find") },
 				...(terminal.exited ? [] : [{ id: "upload", label: "Upload Files…", icon: "upload" as const, run: () => terminal.run("upload") }]),
 				...(terminal.offersFit ? [{ id: "fit", label: "Fit Here", run: () => terminal.run("fit") }] : []),
-				{ id: "split-pane-right", label: "Split Terminal Right", icon: "split-right", run: () => actions.splitPane(tab.id, "row"), ...withShortcut("split.right") },
-				{ id: "split-pane-down", label: "Split Terminal Down", icon: "split-down", run: () => actions.splitPane(tab.id, "column"), ...withShortcut("split.down") },
+				{
+					id: "split-pane-right",
+					label: "Split Terminal Right",
+					icon: "split-right",
+					run: () => actions.splitPane(tab.id, "row"),
+					...withShortcut("split.right"),
+				},
+				{
+					id: "split-pane-down",
+					label: "Split Terminal Down",
+					icon: "split-down",
+					run: () => actions.splitPane(tab.id, "column"),
+					...withShortcut("split.down"),
+				},
 				"separator",
 			]
 		: codeChat;

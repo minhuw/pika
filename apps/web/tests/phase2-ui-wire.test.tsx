@@ -4,44 +4,90 @@ import { NodeRequestError } from "../src/nodes/channel";
 import type { AgentThreadState } from "../src/nodes/client";
 import type { AgentInfo, AgentStopTaskResult, AgentUIResponse, PendingAgentUIRequest, SessionEntryRecord } from "../src/nodes/contract";
 import {
+	type AgentMutationMeta,
 	buildResolvedApprovalRecord,
 	EMPTY_AGENT_MUTATION_META,
 	settleApprovalRecord,
 	settleApprovalRecordNotFound,
-	type AgentMutationMeta,
 } from "../src/nodes/optimistic-ledger";
 import { AgentRail, type Inbox, type RailAgent } from "../src/nodes/workspace/AgentRail";
-import { AgentThreadView, ApprovalCard, filterUnmatchedOptimisticPrompts, type OptimisticUserPrompt } from "../src/nodes/workspace/AgentThreadView";
+import {
+	AgentThreadView,
+	ApprovalCard,
+	filterUnmatchedOptimisticPrompts,
+	type OptimisticUserPrompt,
+} from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
 import { emptyLayout } from "../src/nodes/workspace/inbox";
 import { folderCheckout } from "./support/checkouts";
-import { makeAgent as baseAgent, makeAgentEntry, makeDiffRequest, makeNodeView as baseNodeView, makeThread as baseThread } from "./support/workspace";
+import {
+	makeAgent as baseAgent,
+	makeNodeView as baseNodeView,
+	makeThread as baseThread,
+	makeAgentEntry,
+	makeDiffRequest,
+} from "./support/workspace";
 
 const HOME = "/Users/tester";
-const makeAgent = (overrides: Partial<AgentInfo> = {}) => baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", cwd: `${HOME}/repo`, ...overrides });
-const makeThread = (overrides: Partial<AgentThreadState> = {}) => baseThread({ agentId: "ag-1", sessionId: "sess-1", hydrationState: "hydrated", resolvedApprovals: [], ...overrides });
+const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
+	baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", cwd: `${HOME}/repo`, ...overrides });
+const makeThread = (overrides: Partial<AgentThreadState> = {}) =>
+	baseThread({ agentId: "ag-1", sessionId: "sess-1", hydrationState: "hydrated", resolvedApprovals: [], ...overrides });
 const makeEntry = (id: string, role: "user" | "assistant", text: string): SessionEntryRecord => makeAgentEntry(id, role, text);
-const makeNodeView = (id: string, agents: AgentInfo[]) => baseNodeView(id, agents, { name: "mac-studio", home: HOME, capabilities: ["terminal", "files", "agent"] });
+const makeNodeView = (id: string, agents: AgentInfo[]) =>
+	baseNodeView(id, agents, { name: "mac-studio", home: HOME, capabilities: ["terminal", "files", "agent"] });
 
-const threadEl = (agent: AgentInfo, thread: AgentThreadState, onRespond: (a: string, r: string, resp: AgentUIResponse) => Promise<void> = async () => {}) => (
-	<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={agent} thread={thread} connected onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={onRespond} onStop={async () => {}} />
+const threadEl = (
+	agent: AgentInfo,
+	thread: AgentThreadState,
+	onRespond: (a: string, r: string, resp: AgentUIResponse) => Promise<void> = async () => {},
+) => (
+	<AgentThreadView
+		node="n1"
+		nodeName="mac"
+		home={HOME}
+		agent={agent}
+		thread={thread}
+		connected
+		onAttach={() => {}}
+		onDetach={() => {}}
+		onCommand={async () => {}}
+		onRespond={onRespond}
+		onStop={async () => {}}
+	/>
 );
-const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+const tick = (ms: number) =>
+	act(() => {
+		vi.advanceTimersByTime(ms);
+	});
 
 afterEach(() => vi.useRealTimers());
 
 describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked Decision #2)", () => {
 	it("morphs Approve into a persistent 32px settled row, shows >350ms syncing hairline, and stays permanently after ACK at its chronological anchorEntryId", async () => {
 		vi.useFakeTimers();
-		const diffReq = makeDiffRequest("req-diff-1", { payload: { path: "src/status.tsx", tool: "edit", before: "old", after: "new", diff: "@@ -1 +1 @@\n-old\n+new" } });
+		const diffReq = makeDiffRequest("req-diff-1", {
+			payload: { path: "src/status.tsx", tool: "edit", before: "old", after: "new", diff: "@@ -1 +1 @@\n-old\n+new" },
+		});
 		let resolveRpc: (() => void) | undefined;
-		const onRespond = vi.fn(() => new Promise<void>((res) => { resolveRpc = res; }));
+		const onRespond = vi.fn(
+			() =>
+				new Promise<void>((res) => {
+					resolveRpc = res;
+				}),
+		);
 		const [e1, e2] = [makeEntry("u-1", "user", "Update status ring"), makeEntry("a-1", "assistant", "Proposing edit now.")];
 
-		const { rerender } = render(threadEl(makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }), makeThread({ runState: "waiting_approval", entries: [e1, e2] }), onRespond));
+		const { rerender } = render(
+			threadEl(
+				makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }),
+				makeThread({ runState: "waiting_approval", entries: [e1, e2] }),
+				onRespond,
+			),
+		);
 		const cardBefore = document.querySelector<HTMLElement>("[data-agent-approval='req-diff-1']")!;
 		expect(cardBefore).not.toBeNull();
 		expect(cardBefore.getAttribute("data-approval-phase")).toBe("pending");
@@ -50,8 +96,19 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		fireEvent.click(cardBefore.querySelector("[data-diff-approve]")!);
 		expect(onRespond).toHaveBeenCalledWith("ag-1", "req-diff-1", { choice: "approve", note: "Looks clean" });
 
-		const inFlightRecord = buildResolvedApprovalRecord({ requestId: diffReq.id, request: diffReq, response: { choice: "approve", note: "Looks clean" }, anchorEntryId: "a-1" });
-		rerender(threadEl(makeAgent({ runState: "running", pendingRequests: [] }), makeThread({ runState: "running", entries: [e1, e2], resolvedApprovals: [inFlightRecord] }), onRespond));
+		const inFlightRecord = buildResolvedApprovalRecord({
+			requestId: diffReq.id,
+			request: diffReq,
+			response: { choice: "approve", note: "Looks clean" },
+			anchorEntryId: "a-1",
+		});
+		rerender(
+			threadEl(
+				makeAgent({ runState: "running", pendingRequests: [] }),
+				makeThread({ runState: "running", entries: [e1, e2], resolvedApprovals: [inFlightRecord] }),
+				onRespond,
+			),
+		);
 
 		const cardInFlight = document.querySelector<HTMLElement>("[data-agent-approval='req-diff-1']")!;
 		expect(cardInFlight).toBe(cardBefore);
@@ -69,8 +126,16 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 
 		const settledRecord = settleApprovalRecord(inFlightRecord);
 		const e3 = makeEntry("a-2", "assistant", "Applied the edit cleanly.");
-		await act(async () => { resolveRpc?.(); });
-		rerender(threadEl(makeAgent({ runState: "idle", pendingRequests: [] }), makeThread({ runState: "idle", entries: [e1, e2, e3], resolvedApprovals: [settledRecord] }), onRespond));
+		await act(async () => {
+			resolveRpc?.();
+		});
+		rerender(
+			threadEl(
+				makeAgent({ runState: "idle", pendingRequests: [] }),
+				makeThread({ runState: "idle", entries: [e1, e2, e3], resolvedApprovals: [settledRecord] }),
+				onRespond,
+			),
+		);
 
 		tick(1_500);
 		const cardSettled = document.querySelector<HTMLElement>("[data-agent-approval='req-diff-1']")!;
@@ -86,22 +151,55 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 	});
 
 	it("preserves typed note & re-expands with rollback nudge on error, and settles calmly on not_found", async () => {
-		const diffReq = makeDiffRequest("req-rb-1", { title: "Update auth guard", payload: { path: "src/auth.ts", before: "", after: "guard()", diff: "+guard()" } });
+		const diffReq = makeDiffRequest("req-rb-1", {
+			title: "Update auth guard",
+			payload: { path: "src/auth.ts", before: "", after: "guard()", diff: "+guard()" },
+		});
 		let rejectRpc: ((err: Error) => void) | undefined;
-		const onRespond = vi.fn(() => new Promise<void>((_res, rej) => { rejectRpc = rej; }));
+		const onRespond = vi.fn(
+			() =>
+				new Promise<void>((_res, rej) => {
+					rejectRpc = rej;
+				}),
+		);
 		const e1 = makeEntry("u-1", "user", "Check auth");
 
-		const { rerender } = render(threadEl(makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }), makeThread({ runState: "waiting_approval", entries: [e1] }), onRespond));
+		const { rerender } = render(
+			threadEl(
+				makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }),
+				makeThread({ runState: "waiting_approval", entries: [e1] }),
+				onRespond,
+			),
+		);
 		const card = document.querySelector<HTMLElement>("[data-agent-approval='req-rb-1']")!;
 		fireEvent.change(card.querySelector<HTMLInputElement>("[data-diff-review-note]")!, { target: { value: "Keep strict null check" } });
 		fireEvent.click(card.querySelector("[data-diff-approve]")!);
 
-		const inFlight = buildResolvedApprovalRecord({ requestId: diffReq.id, request: diffReq, response: { choice: "approve", note: "Keep strict null check" }, anchorEntryId: "u-1" });
-		rerender(threadEl(makeAgent({ runState: "running", pendingRequests: [] }), makeThread({ runState: "running", entries: [e1], resolvedApprovals: [inFlight] }), onRespond));
+		const inFlight = buildResolvedApprovalRecord({
+			requestId: diffReq.id,
+			request: diffReq,
+			response: { choice: "approve", note: "Keep strict null check" },
+			anchorEntryId: "u-1",
+		});
+		rerender(
+			threadEl(
+				makeAgent({ runState: "running", pendingRequests: [] }),
+				makeThread({ runState: "running", entries: [e1], resolvedApprovals: [inFlight] }),
+				onRespond,
+			),
+		);
 		expect(card.querySelector("[data-approval-body-collapse]")?.getAttribute("data-approval-body-collapse")).toBe("collapsed");
 
-		await act(async () => { rejectRpc?.(new Error("Relay timeout")); });
-		rerender(threadEl(makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }), makeThread({ runState: "waiting_approval", entries: [e1], resolvedApprovals: [] }), onRespond));
+		await act(async () => {
+			rejectRpc?.(new Error("Relay timeout"));
+		});
+		rerender(
+			threadEl(
+				makeAgent({ runState: "waiting_approval", pendingRequests: [diffReq] }),
+				makeThread({ runState: "waiting_approval", entries: [e1], resolvedApprovals: [] }),
+				onRespond,
+			),
+		);
 
 		const restoredCard = document.querySelector<HTMLElement>("[data-agent-approval='req-rb-1']")!;
 		expect(restoredCard).toBe(card);
@@ -111,12 +209,29 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		expect(restoredCard.querySelector("[data-approval-error]")?.textContent).toContain("Relay timeout");
 
 		let rejectNotFound: ((err: Error) => void) | undefined;
-		const onRespondNotFound = vi.fn(() => new Promise<void>((_res, rej) => { rejectNotFound = rej; }));
-		const confirmReq: PendingAgentUIRequest = { id: "req-nf-1", method: "confirm", title: "Run build", message: "Run pnpm build?", createdAt: 1_700_000_000_000 };
-		const nfRecord = settleApprovalRecordNotFound(buildResolvedApprovalRecord({ requestId: confirmReq.id, request: confirmReq, response: { confirmed: true }, anchorEntryId: null }));
-		const { container, rerender: rerenderCard } = render(<ApprovalCard agentId="ag-1" request={confirmReq} onRespond={onRespondNotFound} />);
+		const onRespondNotFound = vi.fn(
+			() =>
+				new Promise<void>((_res, rej) => {
+					rejectNotFound = rej;
+				}),
+		);
+		const confirmReq: PendingAgentUIRequest = {
+			id: "req-nf-1",
+			method: "confirm",
+			title: "Run build",
+			message: "Run pnpm build?",
+			createdAt: 1_700_000_000_000,
+		};
+		const nfRecord = settleApprovalRecordNotFound(
+			buildResolvedApprovalRecord({ requestId: confirmReq.id, request: confirmReq, response: { confirmed: true }, anchorEntryId: null }),
+		);
+		const { container, rerender: rerenderCard } = render(
+			<ApprovalCard agentId="ag-1" request={confirmReq} onRespond={onRespondNotFound} />,
+		);
 		fireEvent.click(container.querySelector("[data-approval-approve]")!);
-		await act(async () => { rejectNotFound?.(new NodeRequestError({ code: "not_found", message: "Request already resolved" })); });
+		await act(async () => {
+			rejectNotFound?.(new NodeRequestError({ code: "not_found", message: "Request already resolved" }));
+		});
 		rerenderCard(<ApprovalCard agentId="ag-1" resolved={nfRecord} onRespond={onRespondNotFound} />);
 		expect(container.querySelector("[data-approval-settled-row]")?.getAttribute("data-approval-tone")).toBe("neutral");
 		expect(container.querySelector("[data-approval-decision]")?.textContent).toBe("Handled elsewhere");
@@ -133,7 +248,15 @@ describe("Phase 2B UI Wiring: baselineLastEntryId prompt dedup & hydration anti-
 			makeEntry("e3", "assistant", "Previous run passed"),
 			makeEntry("e4", "user", "Run tests"),
 		];
-		const prompt: OptimisticUserPrompt = { id: "opt-1", agentId: "ag-1", text: "Run tests", imageCount: 0, baselineLastEntryId: "e3", waking: false, settled: true };
+		const prompt: OptimisticUserPrompt = {
+			id: "opt-1",
+			agentId: "ag-1",
+			text: "Run tests",
+			imageCount: 0,
+			baselineLastEntryId: "e3",
+			waking: false,
+			settled: true,
+		};
 		expect(filterUnmatchedOptimisticPrompts([prompt], "ag-1", [e2, e3])).toHaveLength(1);
 		expect(filterUnmatchedOptimisticPrompts([prompt], "ag-1", [e0, e1, e2, e3])).toHaveLength(1);
 		expect(filterUnmatchedOptimisticPrompts([prompt], "ag-1", [e0, e1, e2, e3, e4])).toHaveLength(0);
@@ -167,10 +290,28 @@ describe("Phase 2B UI Wiring: Hover prefetch 120ms debounce & cancellation", () 
 		const layout = emptyLayout();
 		layout.quiet.push(railKey);
 		const now = Date.now();
-		const inbox: Inbox = { placements: new Map([[railKey, { section: "quiet", since: now - 10_000, changedAt: now - 10_000, stale: false, held: false }]]), layout, now };
+		const inbox: Inbox = {
+			placements: new Map([[railKey, { section: "quiet", since: now - 10_000, changedAt: now - 10_000, stale: false, held: false }]]),
+			layout,
+			now,
+		};
 
 		const railView = render(
-			<AgentRail nodes={[nodeView]} agents={new Map([[railKey, railAgent]])} inbox={inbox} railNodeOf={() => undefined} homeOf={() => HOME} onHover={() => {}} onAgent={() => {}} onNode={() => {}} onPlace={() => {}} canClosePane={() => false} onClosePane={() => {}} onKill={() => {}} onPrefetchAgent={onPrefetchRail} />,
+			<AgentRail
+				nodes={[nodeView]}
+				agents={new Map([[railKey, railAgent]])}
+				inbox={inbox}
+				railNodeOf={() => undefined}
+				homeOf={() => HOME}
+				onHover={() => {}}
+				onAgent={() => {}}
+				onNode={() => {}}
+				onPlace={() => {}}
+				canClosePane={() => false}
+				onClosePane={() => {}}
+				onKill={() => {}}
+				onPrefetchAgent={onPrefetchRail}
+			/>,
 		);
 		const agentRow = railView.container.querySelector<HTMLButtonElement>("[data-agent-row='agent:ag-code-1']")!;
 		expect(agentRow).not.toBeNull();
@@ -191,7 +332,15 @@ describe("Phase 2B UI Wiring: Hover prefetch 120ms debounce & cancellation", () 
 
 describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state & StopTask guard", () => {
 	it("offers 0ms built-in slash commands in DraftThreadView without waiting for agent.attach", () => {
-		const draftView = render(<DraftThreadView nodeId="n1" nodeName="mac" home={HOME} checkouts={[folderCheckout("c", `${HOME}/pika`, { id: "c1" })]} onSubmitDraft={async () => {}} />);
+		const draftView = render(
+			<DraftThreadView
+				nodeId="n1"
+				nodeName="mac"
+				home={HOME}
+				checkouts={[folderCheckout("c", `${HOME}/pika`, { id: "c1" })]}
+				onSubmitDraft={async () => {}}
+			/>,
+		);
 		const draftInput = draftView.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		expect(draftInput.placeholder).toContain("/ for commands");
 		fireEvent.change(draftInput, { target: { value: "/herd", selectionStart: 5 } });
@@ -206,7 +355,13 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state 
 	it("shows immediate Compacting… tactile state in ContextTelemetryTrigger and dedups Compact & FloatingHighlightsCard Stop clicks", () => {
 		const onCompact = vi.fn();
 		const bezelEl = (compacting: boolean) => (
-			<ContextTelemetryTrigger contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }} onCompact={onCompact} compacting={compacting} activePopover="context" onActivePopoverChange={() => {}} />
+			<ContextTelemetryTrigger
+				contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }}
+				onCompact={onCompact}
+				compacting={compacting}
+				activePopover="context"
+				onActivePopoverChange={() => {}}
+			/>
 		);
 		const { rerender } = render(bezelEl(false));
 		const compactBtn = document.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
@@ -236,7 +391,18 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state 
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
 					workers: [],
 					councils: [{ councilId: "c-1", title: "API design", status: "running", running: true, advisors: [] }],
-					herderRuns: [{ runId: "r-1", title: "Refactor", status: "running", running: true, launchActive: false, completedSteps: 1, totalSteps: 3, steps: [] }],
+					herderRuns: [
+						{
+							runId: "r-1",
+							title: "Refactor",
+							status: "running",
+							running: true,
+							launchActive: false,
+							completedSteps: 1,
+							totalSteps: 3,
+							steps: [],
+						},
+					],
 				}}
 				onStopTask={onStopTask}
 				mutationMeta={meta}
@@ -256,12 +422,18 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state 
 		highlights.unmount();
 
 		const composerLoading = render(<ComposerDock filePaths={[]} filePathsLoading onSubmit={() => {}} />);
-		fireEvent.change(composerLoading.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "@", selectionStart: 1 } });
+		fireEvent.change(composerLoading.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, {
+			target: { value: "@", selectionStart: 1 },
+		});
 		expect(document.querySelector("[data-autocomplete-loading]")?.textContent).toContain("Indexing files…");
 		composerLoading.unmount();
 
-		const composerBoost = render(<ComposerDock filePaths={["src/a.ts", "src/b.ts", "src/modified.ts"]} recentFilePaths={["src/modified.ts"]} onSubmit={() => {}} />);
-		fireEvent.change(composerBoost.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "@", selectionStart: 1 } });
+		const composerBoost = render(
+			<ComposerDock filePaths={["src/a.ts", "src/b.ts", "src/modified.ts"]} recentFilePaths={["src/modified.ts"]} onSubmit={() => {}} />,
+		);
+		fireEvent.change(composerBoost.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, {
+			target: { value: "@", selectionStart: 1 },
+		});
 		const fileOptions = within(document.querySelector<HTMLElement>("[data-composer-autocomplete='file']")!).getAllByRole("option");
 		expect(fileOptions[0]?.getAttribute("data-autocomplete-option")).toBe("src/modified.ts");
 		expect(fileOptions[0]?.textContent).toContain("modified");

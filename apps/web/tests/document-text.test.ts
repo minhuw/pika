@@ -31,21 +31,31 @@ describe("line ends", () => {
 		const ends = ["\r", "\n", "\r\n"];
 		const lines = (raw: string) => raw.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
 		expect(spliceRaw("a\rX\nb", "a\n\nb")).toBe("a\n\nb");
-		for (const one of ends) for (const two of ends) for (const three of ends) for (const words of [["a", "X", "b", "c"], ["a", "", "b", "c"], ["a", "", "", "c"]]) {
-			const raw = `${words[0]}${one}${words[1]}${two}${words[2]}${three}${words[3]}`;
-			const plain = toLf(raw);
-			for (let from = 0; from <= plain.length; from++) for (let to = from; to <= plain.length; to++) for (const insert of ["", "y", "\n", "\ny", "y\n", "y\nz"]) {
-				const next = plain.slice(0, from) + insert + plain.slice(to);
-				const out = spliceRaw(raw, next);
-				expect(toLf(out), JSON.stringify([raw, next])).toBe(next);
-				// The first line, when the edit is behind it, and the last one, when it is before it.
-				if (from > words[0]!.length + 1 && words[1]) expect(lines(out)[0]).toBe(lines(raw)[0]);
-				if (to < plain.length - words[3]!.length - 1 && words[2]) expect(out.endsWith(`${three}${words[3]}`)).toBe(true);
-			}
-		}
+		for (const one of ends)
+			for (const two of ends)
+				for (const three of ends)
+					for (const words of [
+						["a", "X", "b", "c"],
+						["a", "", "b", "c"],
+						["a", "", "", "c"],
+					]) {
+						const raw = `${words[0]}${one}${words[1]}${two}${words[2]}${three}${words[3]}`;
+						const plain = toLf(raw);
+						for (let from = 0; from <= plain.length; from++)
+							for (let to = from; to <= plain.length; to++)
+								for (const insert of ["", "y", "\n", "\ny", "y\n", "y\nz"]) {
+									const next = plain.slice(0, from) + insert + plain.slice(to);
+									const out = spliceRaw(raw, next);
+									expect(toLf(out), JSON.stringify([raw, next])).toBe(next);
+									// The first line, when the edit is behind it, and the last one, when it is before it.
+									if (from > words[0]!.length + 1 && words[1]) expect(lines(out)[0]).toBe(lines(raw)[0]);
+									if (to < plain.length - words[3]!.length - 1 && words[2]) expect(out.endsWith(`${three}${words[3]}`)).toBe(true);
+								}
+					}
 	});
 
-	it("knows Markdown files", () => expect(["a.md", "/b/README.MD", "c.markdown", "d.ts", "md"].map(isDocumentPath)).toEqual([true, true, true, false, false]));
+	it("knows Markdown files", () =>
+		expect(["a.md", "/b/README.MD", "c.markdown", "d.ts", "md"].map(isDocumentPath)).toEqual([true, true, true, false, false]));
 });
 
 /** A text with its marks, edited by both. */
@@ -90,7 +100,10 @@ describe("marks", () => {
 	it("shows a stale rewrite of the file as a deletion of the owner's words", () => {
 		const doc = new Marked(base).own(base.replace("One line here.", "One line here. My words."));
 		doc.other(base.replace("Three", "3"));
-		expect(doc.shown).toEqual([[" My words.", ""], ["Three", "3"]]);
+		expect(doc.shown).toEqual([
+			[" My words.", ""],
+			["Three", "3"],
+		]);
 		expect(withoutMarks(doc.text, doc.marks)).toBe(base.replace("One line here.", "One line here. My words."));
 	});
 

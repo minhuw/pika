@@ -1,13 +1,13 @@
-import { useCallback, useRef, type MouseEvent } from "react";
+import { type MouseEvent, useCallback, useRef } from "react";
 import { shortUserAgent } from "../lib/devices";
 import {
 	fingerprintBase64UrlToHex,
 	fingerprintHexToBase64Url,
 	formatPairLink,
-	sanitizeClientLabel,
-	timing,
 	type PairTokenMode,
 	type ParsedPairLink,
+	sanitizeClientLabel,
+	timing,
 } from "./contract";
 
 export const PENDING_PAIR_STORAGE_KEY = "pika:pending-pair";

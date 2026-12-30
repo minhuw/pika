@@ -4,7 +4,10 @@ import { PANE_ACTIONS } from "../src/nodes/panes/keys";
 
 const idOf = (text: string) => chordId(parseChord(text)!);
 
-describe.each([["macOS", true], ["elsewhere", false]] as const)("pane chords %s", (_, mac) => {
+describe.each([
+	["macOS", true],
+	["elsewhere", false],
+] as const)("pane chords %s", (_, mac) => {
 	const chordsOf = (spec: { mac: readonly string[]; other: readonly string[] }) => (mac ? spec.mac : spec.other);
 	const pairs = () => PANE_ACTIONS.flatMap((s) => chordsOf(s).map((t) => [s.id, t] as const));
 
@@ -17,7 +20,10 @@ describe.each([["macOS", true], ["elsewhere", false]] as const)("pane chords %s"
 	it("are in the page's registry, bound as given", () => {
 		const keymap = buildKeymap(undefined, mac);
 		for (const spec of PANE_ACTIONS) {
-			expect(ACTIONS.some((a) => a.id === spec.id), spec.id).toBe(true);
+			expect(
+				ACTIONS.some((a) => a.id === spec.id),
+				spec.id,
+			).toBe(true);
 			expect(keymap.bindings.get(spec.id)!.map(chordId), spec.id).toEqual(chordsOf(spec).map(idOf));
 		}
 	});

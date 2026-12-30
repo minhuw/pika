@@ -17,7 +17,8 @@
  *   Escape gives it back too; a press outside leaves it where the press puts it.
  */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Icon, type IconName, uiIcon } from "../../components/icons";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -33,7 +34,6 @@ import {
 	DropdownMenuSubTrigger,
 } from "../../components/ui/dropdown-menu";
 import { Tooltip, TooltipContent } from "../../components/ui/tooltip";
-import { Icon, type IconName, uiIcon } from "../../components/icons";
 
 /** An item's icon: one of the shared icons, or a glyph only menus draw. */
 export type MenuGlyph = IconName | "split-right" | "split-down" | "restart" | "kill" | "pin" | "fold" | "node" | "keyboard" | "reveal";
@@ -90,11 +90,14 @@ export interface MenuRequest {
 }
 
 /** A menu at a pointer event (a right click), or under an element (a button, or a row opened from the keyboard). */
-export const menuAtPointer = (event: { clientX: number; clientY: number }): { anchor: MenuAnchor } => ({ anchor: { x: event.clientX, y: event.clientY } });
+export const menuAtPointer = (event: { clientX: number; clientY: number }): { anchor: MenuAnchor } => ({
+	anchor: { x: event.clientX, y: event.clientY },
+});
 export const menuBelow = (element: Element): { anchor: MenuAnchor } => ({ anchor: element });
 
 /** Whether a key opens a focused element's context menu: the menu key, or Shift+F10. */
-export const isMenuKey = (event: { key: string; shiftKey: boolean }) => event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
+export const isMenuKey = (event: { key: string; shiftKey: boolean }) =>
+	event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
 
 const OPENED = "pika-workspace-menu";
 
@@ -125,7 +128,12 @@ export function useMenu(): { menu: ReactNode; open: (request: MenuRequest) => vo
 		window.addEventListener(OPENED, other);
 		return () => window.removeEventListener(OPENED, other);
 	}, [request, close]);
-	return { menu: request ? <EntryMenu key={request.serial} request={request} onClose={close} /> : null, open, close, openFor: request?.label };
+	return {
+		menu: request ? <EntryMenu key={request.serial} request={request} onClose={close} /> : null,
+		open,
+		close,
+		openFor: request?.label,
+	};
 }
 
 /** A point as Base UI's virtual anchor: a zero-size box at it. */
@@ -155,7 +163,9 @@ function EntryMenu({ request, onClose }: { request: MenuRequest; onClose: () => 
 		if (!keyboard) return;
 		const frame = requestAnimationFrame(() => {
 			const items = [...(popup.current?.querySelectorAll<HTMLElement>("[data-menu-item]") ?? [])];
-			(items.find((item) => item.getAttribute("aria-checked") === "true") ?? items.find((item) => !item.hasAttribute("data-disabled")))?.focus();
+			(
+				items.find((item) => item.getAttribute("aria-checked") === "true") ?? items.find((item) => !item.hasAttribute("data-disabled"))
+			)?.focus();
 		});
 		return () => cancelAnimationFrame(frame);
 	}, [keyboard]);
@@ -237,7 +247,15 @@ function reasons(entries: readonly MenuEntry[], prefix: string): [string, string
 }
 
 /** Entries as rows: consecutive items under a header form a group named by it. */
-function Entries({ entries, reasonIds, onChoose }: { entries: readonly MenuEntry[]; reasonIds: string; onChoose: (item: MenuItem) => void }) {
+function Entries({
+	entries,
+	reasonIds,
+	onChoose,
+}: {
+	entries: readonly MenuEntry[];
+	reasonIds: string;
+	onChoose: (item: MenuItem) => void;
+}) {
 	const rendered: ReactNode[] = [];
 	let group: { key: string; label: string; children: ReactNode[] } | undefined;
 	const flush = () => {
@@ -259,7 +277,11 @@ function Entries({ entries, reasonIds, onChoose }: { entries: readonly MenuEntry
 			group = { key: `group-${index}`, label: entry.label, children: [] };
 		} else if (!isMenuItem(entry)) {
 			(group?.children ?? rendered).push(
-				<div key={`note-${index}`} className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-meta whitespace-normal text-muted" data-menu-note="">
+				<div
+					key={`note-${index}`}
+					className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-meta whitespace-normal text-muted"
+					data-menu-note=""
+				>
 					{entry.text}
 				</div>,
 			);
@@ -274,7 +296,9 @@ function Entries({ entries, reasonIds, onChoose }: { entries: readonly MenuEntry
 function Row({ item, reasonId, onChoose }: { item: MenuItem; reasonId: string; onChoose: (item: MenuItem) => void }) {
 	const content = (
 		<>
-			<DropdownMenuIcon>{item.checked ? <MenuIcon glyph="check" /> : item.checked === undefined && item.icon ? <MenuIcon glyph={item.icon} /> : null}</DropdownMenuIcon>
+			<DropdownMenuIcon>
+				{item.checked ? <MenuIcon glyph="check" /> : item.checked === undefined && item.icon ? <MenuIcon glyph={item.icon} /> : null}
+			</DropdownMenuIcon>
 			<span className="min-w-0 shrink truncate">{item.label}</span>
 			{item.hint && <DropdownMenuHint>{item.hint}</DropdownMenuHint>}
 		</>
@@ -355,7 +379,16 @@ const GLYPHS: Record<Exclude<MenuGlyph, IconName> | "check", ReactNode> = {
 export function MenuIcon({ glyph }: { glyph: MenuGlyph | "check" }) {
 	if (glyph in GLYPHS) {
 		return (
-			<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round">
+			<svg
+				width="14"
+				height="14"
+				viewBox="0 0 16 16"
+				fill="none"
+				stroke="currentColor"
+				strokeWidth={1.4}
+				strokeLinecap="round"
+				strokeLinejoin="round"
+			>
 				{GLYPHS[glyph as keyof typeof GLYPHS]}
 			</svg>
 		);

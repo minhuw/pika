@@ -29,6 +29,7 @@ function DialogContent({
 	forceBackdrop = false,
 	children,
 	onBackdropClick,
+	"aria-modal": ariaModal,
 	...props
 }: DialogPrimitive.Popup.Props & {
 	backdropClassName?: string;
@@ -44,7 +45,12 @@ function DialogContent({
 				onClick={onBackdropClick}
 				className={cn(DIALOG_BACKDROP, backdropClassName)}
 			/>
-			<DialogPrimitive.Popup data-slot="dialog-content" aria-modal="true" className={cn(DIALOG_SHEET, className)} {...props}>
+			<DialogPrimitive.Popup
+				data-slot="dialog-content"
+				aria-modal={(ariaModal as unknown) === false ? undefined : (ariaModal ?? "true")}
+				className={cn(DIALOG_SHEET, className)}
+				{...props}
+			>
 				{children}
 			</DialogPrimitive.Popup>
 		</DialogPrimitive.Portal>

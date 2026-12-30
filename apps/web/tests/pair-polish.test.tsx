@@ -71,15 +71,27 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 		fake.allowed.add(fp);
 
 		let askedNewLink = false;
-		render(<LivePair client={client} link={link} onAskNew={() => { askedNewLink = true; }} />);
+		render(
+			<LivePair
+				client={client}
+				link={link}
+				onAskNew={() => {
+					askedNewLink = true;
+				}}
+			/>,
+		);
 		fireEvent.click(document.querySelector("[data-pair-connect]")!);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		expect(document.querySelector("[data-pair-check-code]")).toBeTruthy();
 
 		// Remove from allowlist (simulating previously removed browser) and press Cancel.
 		fake.allowed.delete(fp);
 		fireEvent.click(document.querySelector("[data-pair-cancel]")!);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 
 		// Page stays on a clear one-sentence cancelled screen with "Ask for a new link" and no legacy fingerprint prompt.
 		expect(askedNewLink).toBe(false);
@@ -90,23 +102,21 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 
 		// NodeGate after Cancel must ALSO stay off "Allow this browser" even though this browser still has an old pin.
 		cleanup();
-		renderWithApi(
-			<NodeGate client={client} view={client.getSnapshot().nodes[0]!} fingerprint={fp} />,
-			createFakeServer({}).fetch,
-		);
-		await act(async () => { await settle(); });
+		renderWithApi(<NodeGate client={client} view={client.getSnapshot().nodes[0]!} fingerprint={fp} />, createFakeServer({}).fetch);
+		await act(async () => {
+			await settle();
+		});
 		expect(document.body.textContent).not.toMatch(/Allow this browser/i);
 		expect(document.body.textContent).not.toContain("pika-node clients add");
 		expect(screen.getByRole("button", { name: "Pair with fingerprint instead" })).toBeTruthy();
 
 		// Only clicking "Pair with fingerprint instead" enters the legacy fingerprint enrolment flow.
 		fireEvent.click(screen.getByRole("button", { name: "Pair with fingerprint instead" }));
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		cleanup();
-		renderWithApi(
-			<NodeGate client={client} view={client.getSnapshot().nodes[0]!} fingerprint={fp} />,
-			createFakeServer({}).fetch,
-		);
+		renderWithApi(<NodeGate client={client} view={client.getSnapshot().nodes[0]!} fingerprint={fp} />, createFakeServer({}).fetch);
 		await waitFor(() => expect(document.body.textContent).toMatch(/Allow this browser on qa/i));
 
 		client.dispose();
@@ -116,49 +126,52 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 		["pair_denied", /denied/i],
 		["pair_token_expired", /expired/i],
 		["pair_token_used", /already used/i],
-	] as const)("%s says what happened in one sentence, offers 'Ask for a new link', and keeps old way behind 'Pair with fingerprint instead'", (code, pattern) => {
-		const snap = { status: "open", nodes: [] };
-		const pairSpy = vi.fn();
-		const cancelSpy = vi.fn();
-		const client = {
-			subscribe: () => () => {},
-			getSnapshot: () => snap,
-			connectWithPairLink() {},
-			cancelPairConnect: cancelSpy,
-			pair: pairSpy,
-		} as never;
-		const parsed = parsePairLink(`n1#${rnd(6)}.${rnd(16)}.${rnd(32)}`)!;
-		const onAskNew = vi.fn();
-		const r = render(
-			<PairFlow
-				client={client}
-				parsed={parsed}
-				view={{ info: { id: "n1", name: "qa", online: true }, link: { kind: "idle" } } as never}
-				onCancel={onAskNew}
-			/>,
-		);
-		fireEvent.click(document.querySelector("[data-pair-connect]")!);
-		r.rerender(
-			<PairFlow
-				client={client}
-				parsed={parsed}
-				view={{ info: { id: "n1", name: "qa", online: true }, link: { kind: "closed", code } } as never}
-				onCancel={onAskNew}
-			/>,
-		);
+	] as const)(
+		"%s says what happened in one sentence, offers 'Ask for a new link', and keeps old way behind 'Pair with fingerprint instead'",
+		(code, pattern) => {
+			const snap = { status: "open", nodes: [] };
+			const pairSpy = vi.fn();
+			const cancelSpy = vi.fn();
+			const client = {
+				subscribe: () => () => {},
+				getSnapshot: () => snap,
+				connectWithPairLink() {},
+				cancelPairConnect: cancelSpy,
+				pair: pairSpy,
+			} as never;
+			const parsed = parsePairLink(`n1#${rnd(6)}.${rnd(16)}.${rnd(32)}`)!;
+			const onAskNew = vi.fn();
+			const r = render(
+				<PairFlow
+					client={client}
+					parsed={parsed}
+					view={{ info: { id: "n1", name: "qa", online: true }, link: { kind: "idle" } } as never}
+					onCancel={onAskNew}
+				/>,
+			);
+			fireEvent.click(document.querySelector("[data-pair-connect]")!);
+			r.rerender(
+				<PairFlow
+					client={client}
+					parsed={parsed}
+					view={{ info: { id: "n1", name: "qa", online: true }, link: { kind: "closed", code } } as never}
+					onCancel={onAskNew}
+				/>,
+			);
 
-		expect(document.querySelector("h1")?.textContent ?? "").toMatch(pattern);
-		const askNewBtn = screen.getByRole("button", { name: "Ask for a new link" });
-		expect(askNewBtn).toBeTruthy();
-		expect(askNewBtn.className).toContain("max-sm:h-11");
-		expect(screen.getByRole("button", { name: "Pair with fingerprint instead" })).toBeTruthy();
-		expect(document.body.textContent).not.toMatch(/Allow this browser/i);
-		expect(document.body.textContent).not.toContain("pika-node clients add");
+			expect(document.querySelector("h1")?.textContent ?? "").toMatch(pattern);
+			const askNewBtn = screen.getByRole("button", { name: "Ask for a new link" });
+			expect(askNewBtn).toBeTruthy();
+			expect(askNewBtn.className).toContain("max-sm:h-11");
+			expect(screen.getByRole("button", { name: "Pair with fingerprint instead" })).toBeTruthy();
+			expect(document.body.textContent).not.toMatch(/Allow this browser/i);
+			expect(document.body.textContent).not.toContain("pika-node clients add");
 
-		fireEvent.click(askNewBtn);
-		expect(cancelSpy).toHaveBeenCalledWith("n1");
-		expect(onAskNew).toHaveBeenCalledTimes(1);
-	});
+			fireEvent.click(askNewBtn);
+			expect(cancelSpy).toHaveBeenCalledWith("n1");
+			expect(onAskNew).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("allowed browser with a pin reconnects by itself after Cancel while offline or still connecting", async () => {
 		const fake = await FakeNode.create("n1");
@@ -179,7 +192,9 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 			socket: { create: () => (sock = make()) as never },
 		});
 		const presence = (online: boolean) =>
-			sock!.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "Demo", online }] }) }));
+			sock!.onmessage?.(
+				new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "Demo", online }] }) }),
+			);
 		await client.start();
 		fake.allowed.add(client.identityFingerprint()!);
 		await settle();
@@ -193,7 +208,9 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 		});
 		const r1 = render(<LivePair client={client} link={makeLink(fake, "direct")} onAskNew={() => {}} />);
 		fireEvent.click(document.querySelector("[data-pair-cancel]")!);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		await act(async () => {
 			presence(true);
 			await settle();
@@ -223,7 +240,9 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 		const r2 = render(<LivePair client={client2} link={makeLink(fake2, "direct")} onAskNew={() => {}} />);
 		const cancelBtn = document.querySelector("[data-pair-cancel]");
 		if (cancelBtn) fireEvent.click(cancelBtn);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		expect(client2.getSnapshot().nodes[0]!.link.kind).toBe("ready");
 		r2.unmount();
 
@@ -247,7 +266,9 @@ describe("Item 1: Cancel, Deny, expired, and used links never lead to the old fi
 		render(<LivePair client={client} link={makeLink(fake, "direct")} onAskNew={() => {}} />);
 		fireEvent.click(document.querySelector("[data-pair-cancel]")!);
 		await act(async () => {
-			sock!.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "Demo", online: true }] }) }));
+			sock!.onmessage?.(
+				new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "Demo", online: true }] }) }),
+			);
 			await settle();
 		});
 		expect(client.getSnapshot().nodes[0]!.link.kind).toBe("idle");
@@ -459,10 +480,12 @@ describe("Item 3: copy names the requesting browser or says 'your other device' 
 			<PairFlow
 				client={client}
 				parsed={parsed}
-				view={{
-					info: { id: "n1", name: "qa", online: true },
-					link: { kind: "awaiting_approval", pid: parsed.pid, checkCode: "4829", expiresMono: performance.now() + 200_000 },
-				} as never}
+				view={
+					{
+						info: { id: "n1", name: "qa", online: true },
+						link: { kind: "awaiting_approval", pid: parsed.pid, checkCode: "4829", expiresMono: performance.now() + 200_000 },
+					} as never
+				}
 				onCancel={() => {}}
 			/>,
 		);
@@ -546,7 +569,9 @@ describe("Points 1–3 from manual run on 430bbf02", () => {
 
 		const link = makeLink(fake, "confirm_on_approver");
 		render(<LivePair client={client2} link={link} onAskNew={() => {}} />);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 
 		// Opening the invite MUST NOT auto-connect or create a legacy pending enrolment before Connect.
 		expect(fake.pendingEnrolments).toEqual([]);
@@ -554,13 +579,17 @@ describe("Points 1–3 from manual run on 430bbf02", () => {
 
 		// Pressing Cancel MUST ALSO NOT trigger background legacy enrolment.
 		fireEvent.click(document.querySelector("[data-pair-cancel]")!);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		expect(fake.pendingEnrolments).toEqual([]);
 		expect(fake.wire.filter((w) => "body" in w && w.body.t === "hs1").length).toBe(hs1Before);
 
 		// Explicitly choosing "Pair with fingerprint instead" still triggers the old enrolment flow.
 		fireEvent.click(screen.getByRole("button", { name: "Pair with fingerprint instead" }));
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		expect(fake.pendingEnrolments).toEqual([fp]);
 
 		client2.dispose();
@@ -619,7 +648,9 @@ describe("Points 1–3 from manual run on 430bbf02", () => {
 			socket: { create: () => (sock = make()) as never },
 		});
 		const presence = (online: boolean) =>
-			sock!.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "qa", online }] }) }));
+			sock!.onmessage?.(
+				new MessageEvent("message", { data: JSON.stringify({ type: "nodes", items: [{ id: "n1", name: "qa", online }] }) }),
+			);
 		await client.start();
 		fake.allowed.add(client.identityFingerprint()!);
 		await settle();
@@ -639,7 +670,9 @@ describe("Points 1–3 from manual run on 430bbf02", () => {
 		}
 		render(<LiveWithOpen />);
 		fireEvent.click(document.querySelector("[data-pair-cancel]")!);
-		await act(async () => { await settle(); });
+		await act(async () => {
+			await settle();
+		});
 		expect(document.querySelector("[data-pair-cancelled]")).toBeTruthy();
 		expect(document.body.textContent).toMatch(/nothing was connected/i);
 

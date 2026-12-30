@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
-import { PlainInput, PlainTextarea } from "../../components/PlainField";
-import { cn } from "../../components/ui";
+import { Button, cn, Input, Pressable, Textarea } from "../../components/ui";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { getDesktopBridge } from "../../lib/desktop";
 import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
@@ -63,10 +62,7 @@ function isQuestionAnswered(question: AskUserQuestion, draft: QuestionDraft | un
 	return draft.selected.length > 0 || (draft.otherActive && draft.otherText.trim().length > 0);
 }
 
-function buildAskUserAnswers(
-	questions: readonly AskUserQuestion[],
-	drafts: Readonly<Record<string, QuestionDraft>>,
-): AskUserAnswer[] {
+function buildAskUserAnswers(questions: readonly AskUserQuestion[], drafts: Readonly<Record<string, QuestionDraft>>): AskUserAnswer[] {
 	const answers: AskUserAnswer[] = [];
 	for (const question of questions) {
 		const draft = drafts[question.id] ?? EMPTY_DRAFT;
@@ -128,16 +124,7 @@ export interface AskUserCardProps {
 	onDismiss: () => void;
 }
 
-export function AskUserCard({
-	agentId,
-	requestId,
-	title,
-	payload,
-	busy = false,
-	error,
-	onSubmit,
-	onDismiss,
-}: AskUserCardProps) {
+export function AskUserCard({ agentId, requestId, title, payload, busy = false, error, onSubmit, onDismiss }: AskUserCardProps) {
 	const questions = payload.questions;
 	const [activeIndex, setActiveIndex] = useState(0);
 	const kept = useMessageDrafts()?.answers;
@@ -164,7 +151,8 @@ export function AskUserCard({
 	// What another window wrote, but not while somebody answers here.
 	const follow = useCallback(() => {
 		const stored = agentId && kept?.read(agentId, requestId);
-		if (!stored || composingRef.current || isWriting(cardRef.current) || JSON.stringify(stored) === JSON.stringify(typedRef.current)) return;
+		if (!stored || composingRef.current || isWriting(cardRef.current) || JSON.stringify(stored) === JSON.stringify(typedRef.current))
+			return;
 		typedRef.current = stored;
 		setTyped(stored);
 	}, [agentId, kept, requestId]);
@@ -273,6 +261,7 @@ export function AskUserCard({
 
 		// Cmd+Enter / Ctrl+Enter submits from anywhere in the card (or globally when idle).
 		if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
+			if (event.isComposing || event.keyCode === 229) return;
 			event.preventDefault();
 			handleSubmit();
 			return;
@@ -352,8 +341,7 @@ export function AskUserCard({
 		};
 	}, [requestId]);
 
-	const optionKeysFor = (digit: number): KeycapToken[] =>
-		heldModifier ? [heldModifier, String(digit)] : [String(digit)];
+	const optionKeysFor = (digit: number): KeycapToken[] => (heldModifier ? [heldModifier, String(digit)] : [String(digit)]);
 
 	return (
 		<div
@@ -385,11 +373,7 @@ export function AskUserCard({
 				</div>
 			</div>
 
-			{payload.description && (
-				<p className="border-b border-line/60 bg-page px-3.5 py-2 text-talk text-muted">
-					{payload.description}
-				</p>
-			)}
+			{payload.description && <p className="border-b border-line/60 bg-page px-3.5 py-2 text-talk text-muted">{payload.description}</p>}
 
 			{isMultiQuestion && (
 				<Tabs
@@ -439,45 +423,32 @@ export function AskUserCard({
 					<p className="text-talk font-medium text-ink" data-ask-user-prompt="">
 						{activeQuestion.prompt}
 					</p>
-					{activeKind === "multi" && (
-						<span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">
-							Multi-select
-						</span>
-					)}
+					{activeKind === "multi" && <span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Multi-select</span>}
 					{activeQuestion.required === false && (
-						<span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">
-							Optional
-						</span>
+						<span className="rounded-xs bg-code px-1.5 py-px font-sans text-meta text-subtle">Optional</span>
 					)}
 				</div>
-				{activeQuestion.description && (
-					<p className="mt-1 text-talk text-muted">{activeQuestion.description}</p>
-				)}
+				{activeQuestion.description && <p className="mt-1 text-talk text-muted">{activeQuestion.description}</p>}
 
 				{activeKind === "text" ? (
 					<div className="mt-2.5">
-						<PlainTextarea
+						<Textarea
 							rows={2}
 							value={activeDraft.otherText}
 							disabled={busy}
 							placeholder={activeQuestion.placeholder ?? "Type your response…"}
 							onChange={(e) => handleOtherTextChange(e.target.value)}
 							data-ask-user-text-input={activeQuestion.id}
-							className="w-full resize-y rounded-sm border border-line-strong bg-page px-2.5 py-2 text-ui text-ink outline-none transition-colors placeholder:text-subtle focus:border-blue"
+							className="min-h-0 resize-y bg-page transition-colors"
 						/>
 					</div>
 				) : (
-					<div
-						className="mt-2.5 space-y-1.5"
-						role={activeKind === "single" ? "radiogroup" : "group"}
-						aria-label={activeQuestion.prompt}
-					>
+					<div className="mt-2.5 space-y-1.5" role={activeKind === "single" ? "radiogroup" : "group"} aria-label={activeQuestion.prompt}>
 						{options.map((opt, idx) => {
 							const checked = activeDraft.selected.includes(opt.id);
 							return (
-								<button
+								<Pressable
 									key={opt.id}
-									type="button"
 									role={activeKind === "single" ? "radio" : "checkbox"}
 									aria-checked={checked}
 									disabled={busy}
@@ -485,10 +456,8 @@ export function AskUserCard({
 									data-ask-user-option={opt.id}
 									data-selected={checked ? "true" : "false"}
 									className={cn(
-										"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-default disabled:opacity-60",
-										checked
-											? "border-ink/45 bg-soft"
-											: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+										"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors disabled:cursor-default disabled:opacity-60",
+										checked ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
 									)}
 								>
 									<SelectionGlyph kind={activeKind} checked={checked} />
@@ -500,17 +469,9 @@ export function AskUserCard({
 													Recommended
 												</span>
 											)}
-											{opt.badge && (
-												<span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">
-													{opt.badge}
-												</span>
-											)}
+											{opt.badge && <span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">{opt.badge}</span>}
 										</span>
-										{opt.description && (
-											<span className="mt-0.5 block text-meta text-muted">
-												{opt.description}
-											</span>
-										)}
+										{opt.description && <span className="mt-0.5 block text-meta text-muted">{opt.description}</span>}
 									</span>
 									{idx < 9 && (
 										<span className="ml-auto mt-px shrink-0" data-ask-user-keycap={String(idx + 1)}>
@@ -527,7 +488,7 @@ export function AskUserCard({
 											/>
 										</span>
 									)}
-								</button>
+								</Pressable>
 							);
 						})}
 
@@ -535,28 +496,24 @@ export function AskUserCard({
 							<div
 								className={cn(
 									"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
-									activeDraft.otherActive
-										? "border-ink/45 bg-soft"
-										: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+									activeDraft.otherActive ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
 								)}
 								data-ask-user-other={activeQuestion.id}
 								data-selected={activeDraft.otherActive ? "true" : "false"}
 							>
-								<button
-									type="button"
+								<Pressable
 									role={activeKind === "single" ? "radio" : "checkbox"}
 									aria-checked={activeDraft.otherActive}
 									aria-label="Other custom answer"
 									disabled={busy}
 									onClick={toggleOther}
-									className="cursor-pointer outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 									data-ask-user-other-toggle=""
 								>
 									<SelectionGlyph kind={activeKind} checked={activeDraft.otherActive} />
-								</button>
+								</Pressable>
 								<div className="min-w-0 flex-1">
-									<PlainInput
-										ref={otherInputRef}
+									<Input
+													ref={otherInputRef}
 										type="text"
 										value={activeDraft.otherText}
 										disabled={busy}
@@ -566,7 +523,7 @@ export function AskUserCard({
 										}}
 										onChange={(e) => handleOtherTextChange(e.target.value)}
 										data-ask-user-other-input={activeQuestion.id}
-										className="w-full bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
+										className="h-auto border-0 bg-transparent px-0 py-0 shadow-none focus:border-transparent focus:shadow-none"
 									/>
 								</div>
 								{options.length < 9 && (
@@ -591,7 +548,7 @@ export function AskUserCard({
 
 				{noteOpen && (
 					<div className="mt-2.5">
-						<PlainInput
+						<Input
 							type="text"
 							value={note}
 							disabled={busy}
@@ -599,13 +556,17 @@ export function AskUserCard({
 							placeholder="Optional extra context for the agent…"
 							aria-label="Additional note"
 							data-ask-user-note=""
-							className="h-7 w-full rounded-sm border border-line-strong bg-page px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue"
+							className="bg-page"
 						/>
 					</div>
 				)}
 
 				{error && (
-					<div role="alert" className="mt-2.5 rounded-xs border border-red/30 bg-red-soft px-2.5 py-1.5 text-meta text-red" data-approval-error="">
+					<div
+						role="alert"
+						className="mt-2.5 rounded-xs border border-red/30 bg-red-soft px-2.5 py-1.5 text-meta text-red"
+						data-approval-error=""
+					>
 						{error}
 					</div>
 				)}
@@ -614,57 +575,65 @@ export function AskUserCard({
 			<div className="flex items-center justify-between gap-2 border-t border-line bg-sidebar/45 px-3.5 py-2">
 				<div className="flex items-center gap-1.5">
 					{isMultiQuestion && hasPrev && (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="sm"
 							disabled={busy}
 							onClick={() => setActiveIndex((idx) => Math.max(0, idx - 1))}
 							data-ask-user-prev=""
-							className="inline-flex h-7 cursor-pointer items-center rounded-sm px-2 text-ui text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="text-muted"
 						>
 							Back
-						</button>
+						</Button>
 					)}
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="sm"
 						disabled={busy}
 						onClick={onDismiss}
 						data-approval-cancel=""
-						className="inline-flex h-7 cursor-pointer items-center rounded-sm px-2 text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+						className="text-subtle"
 					>
 						Dismiss
-					</button>
+					</Button>
 					{!noteOpen && (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
 							disabled={busy}
 							onClick={() => change({ ...typedRef.current, noteOpen: true })}
 							data-ask-user-add-note=""
-							className="inline-flex h-7 cursor-pointer items-center rounded-sm px-2 text-meta text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="text-subtle"
 						>
 							+ Note
-						</button>
+						</Button>
 					)}
 				</div>
 				<div className="flex items-center gap-1.5">
 					{isMultiQuestion && hasNext && (
-						<button
+						<Button
 							type="button"
+							variant="secondary"
+							size="sm"
 							disabled={busy}
 							onClick={() => setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1))}
 							data-ask-user-next=""
-							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-soft px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
 							<span>Next</span>
 							<Icon name="arrowRight" {...uiIcon(14)} />
-						</button>
+						</Button>
 					)}
-					<button
+					<Button
 						type="button"
+						variant="primary"
 						disabled={!canSubmit}
 						onClick={handleSubmit}
 						data-ask-user-submit=""
 						className={cn(
-							"inline-flex h-7 cursor-pointer items-center gap-2 rounded-sm bg-ink text-ui font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40",
+							"gap-2 disabled:cursor-not-allowed",
 							isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? "px-3" : "pl-3 pr-2",
 						)}
 					>
@@ -678,7 +647,7 @@ export function AskUserCard({
 								<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
 							</span>
 						)}
-					</button>
+					</Button>
 				</div>
 			</div>
 		</div>

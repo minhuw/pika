@@ -90,8 +90,15 @@ export interface BotsSidebarProps {
 function UnreadMark({ how }: { how: UnreadTurn }) {
 	const failed = how === "failed";
 	return (
-		<span className={cn("ml-auto flex shrink-0 items-center gap-1.5 pl-2 font-medium tnum", failed ? "text-red" : "text-muted")} data-bot-unread="">
-			<span className={cn("size-1.5 shrink-0 rounded-full", failed ? "bg-red-glyph" : "bg-green-glyph")} aria-hidden="true" data-bot-unread-dot="" />
+		<span
+			className={cn("ml-auto flex shrink-0 items-center gap-1.5 pl-2 font-medium tnum", failed ? "text-red" : "text-muted")}
+			data-bot-unread=""
+		>
+			<span
+				className={cn("size-1.5 shrink-0 rounded-full", failed ? "bg-red-glyph" : "bg-green-glyph")}
+				aria-hidden="true"
+				data-bot-unread-dot=""
+			/>
 			{failed ? "1 failed" : "1 unread"}
 		</span>
 	);
@@ -217,11 +224,7 @@ export function BotsSidebar({
 											</span>
 										</span>
 										{needsCount > 0 && (
-											<Badge
-												variant="yellow"
-												className="h-[18px] min-w-[18px] shrink-0 justify-center px-1"
-												data-bot-needs-badge={bot.id}
-											>
+											<Badge variant="yellow" className="h-[18px] min-w-[18px] shrink-0 justify-center px-1" data-bot-needs-badge={bot.id}>
 												{needsCount}
 											</Badge>
 										)}
@@ -615,9 +618,7 @@ export function BotsCanvas({
 								</>
 							) : (
 								<>
-									<h2 className="text-heading font-semibold text-ink">
-										{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}
-									</h2>
+									<h2 className="text-heading font-semibold text-ink">{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}</h2>
 									<p className="text-talk text-muted">
 										Cloud Bots with a bounded <code className="code-chip">SOUL.md</code> persona, IAM presets, schedules, ingest-filtered
 										webhooks, and direct Cloud conversations.
@@ -678,7 +679,11 @@ export function BotsCanvas({
 									<TabsTab key={tab.id} value={tab.id} data-bot-tab={tab.id} data-active={selected ? "true" : undefined}>
 										<span>{tab.label}</span>
 										{tab.id === "overview" && openNeedsCount > 0 && (
-											<Badge variant="yellow" className="h-[18px] min-w-[18px] justify-center px-1" data-bot-tab-needs-count={openNeedsCount}>
+											<Badge
+												variant="yellow"
+												className="h-[18px] min-w-[18px] justify-center px-1"
+												data-bot-tab-needs-count={openNeedsCount}
+											>
 												{openNeedsCount}
 											</Badge>
 										)}
@@ -717,9 +722,7 @@ export function BotsCanvas({
 					clientRole={hostNode && clientRoleOf ? clientRoleOf(hostNode.info.id) : undefined}
 					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, undefined) : undefined}
 					onConnectProvider={onConnectProvider ? (providerId) => onConnectProvider(hostNode?.info.id ?? "cloud", providerId) : undefined}
-					onSpawnChat={
-						onSpawnBotChat ? (input) => onSpawnBotChat(hostNode?.info.id ?? "cloud", bot.id, input) : undefined
-					}
+					onSpawnChat={onSpawnBotChat ? (input) => onSpawnBotChat(hostNode?.info.id ?? "cloud", bot.id, input) : undefined}
 				/>
 			)}
 

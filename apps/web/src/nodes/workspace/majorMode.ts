@@ -28,7 +28,15 @@ export const MAJOR_MODES: readonly MajorModeMeta[] = [
 ] as const;
 
 const MAJOR_MODE_SET: ReadonlySet<string> = new Set<MajorMode>(["agent", "code", "writing", "browser", "desktop"]);
-const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>(["agents", "conversations", "bots", "chatrooms", "documents", "pika", "fleet"]);
+const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>([
+	"agents",
+	"conversations",
+	"bots",
+	"chatrooms",
+	"documents",
+	"pika",
+	"fleet",
+]);
 const MAJOR_MODE_BY_ID: Readonly<Record<MajorMode, MajorModeMeta>> = {
 	agent: MAJOR_MODES[0],
 	code: MAJOR_MODES[1],
@@ -87,10 +95,7 @@ function readStoredMap(storage: Pick<Storage, "getItem"> | undefined): Record<st
  * Loads the last remembered Major Mode for an Agent session key (e.g. `${nodeId}:${agentId}`),
  * defaulting cleanly to `"agent"` when missing, corrupt, or when storage is unavailable.
  */
-export function loadSessionMajorMode(
-	sessionKey: string | undefined,
-	storage?: Pick<Storage, "getItem"> | null,
-): MajorMode {
+export function loadSessionMajorMode(sessionKey: string | undefined, storage?: Pick<Storage, "getItem"> | null): MajorMode {
 	const cleanKey = sessionKey?.trim();
 	if (!cleanKey) return DEFAULT_MAJOR_MODE;
 	const map = readStoredMap(resolveStorage(storage));
@@ -117,9 +122,7 @@ export function saveSessionMajorMode(
 
 	const entries = Object.entries(current);
 	const bounded =
-		entries.length > MAX_SESSION_MAJOR_MODES
-			? Object.fromEntries(entries.slice(entries.length - MAX_SESSION_MAJOR_MODES))
-			: current;
+		entries.length > MAX_SESSION_MAJOR_MODES ? Object.fromEntries(entries.slice(entries.length - MAX_SESSION_MAJOR_MODES)) : current;
 
 	try {
 		store.setItem(storageKey(SESSION_MAJOR_MODES_KEY), JSON.stringify(bounded));

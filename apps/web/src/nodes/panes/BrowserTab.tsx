@@ -1,25 +1,19 @@
 import {
-	useCallback,
-	useEffect,
-	useRef,
-	useState,
 	type KeyboardEvent,
 	type MouseEvent,
 	type MutableRefObject,
 	type ReactNode,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
 	type WheelEvent,
 } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { Icon, uiIcon } from "../../components/icons";
-import { Badge, Button, Callout, cn } from "../../components/ui";
+import { Badge, Button, Callout, cn, Input } from "../../components/ui";
 import type { NodeChannel } from "../channel";
-import { sanitize, type BrowserInputEvent, type BrowserInspectResult, type ControlMode } from "../contract";
-import {
-	captureElementRegionDataUrl,
-	VisualPinOverlay,
-	type NormalizedPoint,
-	type NormalizedRect,
-} from "./VisualPinOverlay";
+import { type BrowserInputEvent, type BrowserInspectResult, type ControlMode, sanitize } from "../contract";
+import { captureElementRegionDataUrl, type NormalizedPoint, type NormalizedRect, VisualPinOverlay } from "./VisualPinOverlay";
 
 export interface BrowserLiveState {
 	attached: boolean;
@@ -534,14 +528,15 @@ export function BrowserTab({
 								<path d="M21 3v5h-5" />
 							</NavSvg>
 						</Button>
-						<PlainInput
+						<Input
+							mono
 							type="url"
 							value={urlDraft || url}
 							readOnly={!interactive}
 							onChange={(event) => setUrlDraft(event.target.value)}
 							placeholder="about:blank"
 							aria-label="Browser URL"
-							className="h-6 min-w-0 flex-1 rounded-xs border border-line bg-page px-2 font-mono text-meta text-ink outline-none focus:border-blue-glyph"
+							className="h-6 min-w-0 flex-1 border-line bg-page px-2 text-meta"
 							data-browser-url=""
 						/>
 					</form>
@@ -590,8 +585,12 @@ export function BrowserTab({
 			)}
 
 			{interactive && !hideToolbar && (
-				<div className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-meta text-ink" data-browser-lease-banner="">
-					Human Browser Lease active: all agent_browser observation and mutations are paused so credentials and 2FA codes stay out of transcripts.
+				<div
+					className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-meta text-ink"
+					data-browser-lease-banner=""
+				>
+					Human Browser Lease active: all agent_browser observation and mutations are paused so credentials and 2FA codes stay out of
+					transcripts.
 				</div>
 			)}
 

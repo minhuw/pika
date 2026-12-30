@@ -2,25 +2,42 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { Route, Routes } from "react-router";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodesClient } from "../src/nodes/client";
-import type { AgentAttachEntry, AgentCommand, AgentInfo, AgentModelProviderCatalog, ClientMessage, NodeMessage } from "../src/nodes/contract";
+import type {
+	AgentAttachEntry,
+	AgentCommand,
+	AgentInfo,
+	AgentModelProviderCatalog,
+	ClientMessage,
+	NodeMessage,
+} from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import type { NodeFiles } from "../src/nodes/files";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { activate, addTab, agentTab, createWorkspace, draftTab, fileTab, replaceTab, splitTab, storeWorkspace } from "../src/nodes/workspace/model";
+import {
+	activate,
+	addTab,
+	agentTab,
+	createWorkspace,
+	draftTab,
+	fileTab,
+	replaceTab,
+	splitTab,
+	storeWorkspace,
+} from "../src/nodes/workspace/model";
 import { loadModelPreferences, MODEL_PREFS_STORAGE_KEY, saveDefaultLanguage } from "../src/nodes/workspace/modelPreferences";
-import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+import { type AgentThreadActions, type WorkspaceActions, WorkspaceView } from "../src/nodes/workspace/WorkspaceView";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { renderWithApi } from "./support/render";
 import {
+	makeAgent as baseAgent,
+	makeThread as baseThread,
 	connectFakeClient,
 	DEFAULT_HOME,
 	jsonResponse,
-	makeAgent as baseAgent,
-	makeThread as baseThread,
 	pinFakeNode,
 	reply,
 	wireFakeNodeRpc,
@@ -45,11 +62,26 @@ const SAMPLE_CATALOG: AgentModelProviderCatalog[] = [
 			{ id: "claude-haiku-3-5", name: "Claude 3.5 Haiku", reasoning: false, contextWindow: 200_000 },
 		],
 	},
-	{ providerId: "openai", name: "OpenAI", configured: false, models: [{ id: "gpt-5", name: "GPT-5", reasoning: true, contextWindow: 400_000 }] },
+	{
+		providerId: "openai",
+		name: "OpenAI",
+		configured: false,
+		models: [{ id: "gpt-5", name: "GPT-5", reasoning: true, contextWindow: 400_000 }],
+	},
 ];
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
-	baseAgent({ agentId: "ag-wire-1", sessionId: "sess-wire-1", rootSessionId: "sess-wire-1", name: "Wire Agent", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", pid: 8123, ...overrides });
+	baseAgent({
+		agentId: "ag-wire-1",
+		sessionId: "sess-wire-1",
+		rootSessionId: "sess-wire-1",
+		name: "Wire Agent",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		pid: 8123,
+		...overrides,
+	});
 const makeThread = (overrides: Partial<Parameters<typeof baseThread>[0]> = {}) =>
 	baseThread({ agentId: "ag-wire-1", sessionId: "sess-wire-1", ...overrides });
 
@@ -88,7 +120,12 @@ describe("NodesClient GUI Harness 101 protocol wiring", () => {
 			nodeId: "n1",
 			capabilities: ["agent"],
 			catalog: SAMPLE_CATALOG,
-			agents: [makeAgent({ contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 }, sessionModes: ["selfdrive", "plan\u001b[31m"] })],
+			agents: [
+				makeAgent({
+					contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 },
+					sessionModes: ["selfdrive", "plan\u001b[31m"],
+				}),
+			],
 			onMessage: (msg, node) => {
 				if (msg.type === "agent.attach") {
 					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle", availableCommands });
@@ -127,9 +164,33 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 
 		const entries: AgentAttachEntry[] = [
 			{ type: "message", id: "u-1", message: { role: "user", content: [{ type: "text", text: "Fix login bug" }] } },
-			{ type: "message", id: "a-1", message: { role: "assistant", content: [{ type: "thinking", thinking: "Inspecting auth handler" }, { type: "toolCall", id: "tc-1", name: "read", arguments: { path: "src/auth.ts" } }] } },
-			{ type: "message", id: "tr-1", message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", isError: false, content: [{ type: "text", text: "export const ok = true;" }] } },
-			{ type: "message", id: "a-2", message: { role: "assistant", content: [{ type: "text", text: "Fixed the login validation check." }] } },
+			{
+				type: "message",
+				id: "a-1",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "Inspecting auth handler" },
+						{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "src/auth.ts" } },
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "tr-1",
+				message: {
+					role: "toolResult",
+					toolCallId: "tc-1",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "export const ok = true;" }],
+				},
+			},
+			{
+				type: "message",
+				id: "a-2",
+				message: { role: "assistant", content: [{ type: "text", text: "Fixed the login validation check." }] },
+			},
 		];
 		const availableCommands = [
 			{ name: "herder", description: "Run Herder workflow", source: "extension" as const },
@@ -149,7 +210,9 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 				connected
 				onAttach={() => {}}
 				onDetach={() => {}}
-				onCommand={async (_id, cmd) => { commands.push(cmd); }}
+				onCommand={async (_id, cmd) => {
+					commands.push(cmd);
+				}}
 				onRespond={async () => {}}
 				onStop={async () => {}}
 				onArchive={async () => {}}
@@ -165,7 +228,13 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 
 		fireEvent.click(q("[data-agent-overflow-menu]")!);
 		const menu = await waitForEl("[data-agent-overflow-content]");
-		for (const sel of ["[data-agent-compact]", "[data-agent-new-session]", "[data-agent-archive]", "[data-agent-stop]", "[data-agent-delete]"]) {
+		for (const sel of [
+			"[data-agent-compact]",
+			"[data-agent-new-session]",
+			"[data-agent-archive]",
+			"[data-agent-stop]",
+			"[data-agent-delete]",
+		]) {
 			expect(q(sel, menu)).not.toBeNull();
 		}
 		expect(q("[data-agent-cwd]", menu)?.textContent).toBe("~/repo");
@@ -224,26 +293,61 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 		const commands: AgentCommand[] = [];
 		const openBrowser = vi.fn();
 		const openShell = vi.fn();
-		let ws = addTab(addTab(createWorkspace("g1"), fileTab("/home/me/repo/README.md")), agentTab("ag-wire-1"));
+		const ws = addTab(addTab(createWorkspace("g1"), fileTab("/home/me/repo/README.md")), agentTab("ag-wire-1"));
 		const agent = makeAgent({ runState: "running" });
 		const thread = makeThread({ runState: "running" });
 		const slots: TerminalSlots = { attach: () => {}, resizeEnd: () => {}, command: () => false, offersFit: () => false };
 		const wsActions: WorkspaceActions = {
-			activate: vi.fn(), focusGroup: vi.fn(), close: vi.fn(), closeOthers: vi.fn(), setPinned: vi.fn(), move: vi.fn(),
-			split: vi.fn(), setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(),
-			newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(),
+			activate: vi.fn(),
+			focusGroup: vi.fn(),
+			close: vi.fn(),
+			closeOthers: vi.fn(),
+			setPinned: vi.fn(),
+			move: vi.fn(),
+			split: vi.fn(),
+			setRatio: vi.fn(),
+			setPanes: vi.fn(),
+			focusPane: vi.fn(),
+			splitPane: vi.fn(),
+			closePane: vi.fn(),
+			newTerminal: vi.fn(),
+			promote: vi.fn(),
+			resizeEnd: vi.fn(),
 		};
 		const agentActions: AgentThreadActions = {
-			attach: vi.fn(), detach: vi.fn(), command: async (_id, cmd) => { commands.push(cmd); }, respond: async () => {},
-			stop: vi.fn(async () => {}), archive: vi.fn(async () => {}), deleteSession: vi.fn(), openBrowser, openShell,
+			attach: vi.fn(),
+			detach: vi.fn(),
+			command: async (_id, cmd) => {
+				commands.push(cmd);
+			},
+			respond: async () => {},
+			stop: vi.fn(async () => {}),
+			archive: vi.fn(async () => {}),
+			deleteSession: vi.fn(),
+			openBrowser,
+			openShell,
 		};
 
 		const renderView = (nextWs: typeof ws) => (
 			<WorkspaceView
-				node="n1" nodeName="mac" home={HOME} ws={nextWs} terminals={new Map()}
-				agents={new Map([[agent.agentId, agent]])} agentThreads={new Map([[agent.agentId, thread]])}
-				agentConnected agentActions={agentActions} editors={new EditorStore()} editorSnapshot={{ tabs: [] }}
-				editorKeys={[]} slots={slots} theme="dark" diffInline={false} onDiffInline={() => {}} actions={wsActions} onLayout={() => {}}
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				ws={nextWs}
+				terminals={new Map()}
+				agents={new Map([[agent.agentId, agent]])}
+				agentThreads={new Map([[agent.agentId, thread]])}
+				agentConnected
+				agentActions={agentActions}
+				editors={new EditorStore()}
+				editorSnapshot={{ tabs: [] }}
+				editorKeys={[]}
+				slots={slots}
+				theme="dark"
+				diffInline={false}
+				onDiffInline={() => {}}
+				actions={wsActions}
+				onLayout={() => {}}
 			/>
 		);
 
@@ -290,7 +394,17 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 describe("Upgraded AgentSpawnDialog", () => {
 	it("uses ModelPickerPopover and ThinkingEffortPicker and submits chosen provider/model/thinking", async () => {
 		const onSpawn = vi.fn(async () => {});
-		render(<AgentSpawnDialog nodeName="mac" defaultCwd={`${HOME}/repo`} home={HOME} providers={SAMPLE_CATALOG} canManageProviders onSpawn={onSpawn} onCancel={() => {}} />);
+		render(
+			<AgentSpawnDialog
+				nodeName="mac"
+				defaultCwd={`${HOME}/repo`}
+				home={HOME}
+				providers={SAMPLE_CATALOG}
+				canManageProviders
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
 
 		fireEvent.change(q("[data-spawn-name]")!, { target: { value: "Audit Worker" } });
 		fireEvent.click(q("[data-model-picker-trigger]")!);
@@ -298,7 +412,15 @@ describe("Upgraded AgentSpawnDialog", () => {
 		fireEvent.click(q("[data-thinking-picker]")!);
 		fireEvent.click(await waitForEl("[data-thinking-option='xhigh']"));
 		fireEvent.click(q("[data-spawn-submit]")!);
-		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ profile: { kind: "coding", cwd: `${HOME}/repo` }, name: "Audit Worker", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "xhigh" }));
+		await waitFor(() =>
+			expect(onSpawn).toHaveBeenCalledWith({
+				profile: { kind: "coding", cwd: `${HOME}/repo` },
+				name: "Audit Worker",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				thinking: "xhigh",
+			}),
+		);
 	});
 });
 
@@ -356,30 +478,56 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 			},
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
-				if (msg.type === "agent.list") { reply(node, msg.id, { agents: spawnedAgent ? [spawnedAgent] : [] }); return true; }
+				if (msg.type === "agent.list") {
+					reply(node, msg.id, { agents: spawnedAgent ? [spawnedAgent] : [] });
+					return true;
+				}
 				if (msg.type === "agent.models") {
 					catalogCalls++;
-					reply(node, msg.id, { providers: SAMPLE_CATALOG.map((p) => (p.providerId === "openai" ? { ...p, configured: openAiConfigured } : p)) });
+					reply(node, msg.id, {
+						providers: SAMPLE_CATALOG.map((p) => (p.providerId === "openai" ? { ...p, configured: openAiConfigured } : p)),
+					});
 					return true;
 				}
 				if (msg.type === "worktree.create") {
-					const updated = { ...repo, worktrees: [...repo.worktrees, { path: newWorktreePath, branch: msg.name, head: "abc1234", isMain: false, prunable: false, locked: false, detached: false }] };
+					const updated = {
+						...repo,
+						worktrees: [
+							...repo.worktrees,
+							{ path: newWorktreePath, branch: msg.name, head: "abc1234", isMain: false, prunable: false, locked: false, detached: false },
+						],
+					};
 					reply(node, msg.id, { checkout: updated, worktree: updated.worktrees[1] });
 					return true;
 				}
 				if (msg.type === "agent.spawn") {
 					const cwd = msg.profile.kind === "coding" ? msg.profile.cwd : `${HOME}/repo`;
 					spawnedAgent = makeAgent({
-						agentId: "ag-draft-1", sessionId: "sess-draft-1", rootSessionId: "sess-draft-1", name: "Isolated Auth",
-						cwd, checkoutId: repo.id, worktreePath: cwd,
-						provider: msg.provider ?? "anthropic", model: msg.model ?? "claude-sonnet-4-5", thinking: msg.thinking ?? "medium", runState: "running",
+						agentId: "ag-draft-1",
+						sessionId: "sess-draft-1",
+						rootSessionId: "sess-draft-1",
+						name: "Isolated Auth",
+						cwd,
+						checkoutId: repo.id,
+						worktreePath: cwd,
+						provider: msg.provider ?? "anthropic",
+						model: msg.model ?? "claude-sonnet-4-5",
+						thinking: msg.thinking ?? "medium",
+						runState: "running",
 					});
 					reply(node, msg.id, { agent: spawnedAgent });
 					void node.send({ type: "agent.created", agent: spawnedAgent } as NodeMessage);
 					return true;
 				}
 				if (msg.type === "agent.attach") {
-					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running", availableCommands: [{ name: "herder", description: "Run Herder", source: "extension" }] });
+					reply(node, msg.id, {
+						entries: [],
+						hasMoreBefore: false,
+						resync: false,
+						generation: 1,
+						runState: "running",
+						availableCommands: [{ name: "herder", description: "Run Herder", source: "extension" }],
+					});
 					return true;
 				}
 			},
@@ -424,7 +572,9 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		expect(q("[data-workspace-bar] [data-agent-header-status='running']")?.textContent).toContain("Working");
 
 		await waitFor(() => {
-			const cmds = rpcCalls.filter((m): m is Extract<ClientMessage, { type: "agent.command" }> => m.type === "agent.command").map((m) => m.command);
+			const cmds = rpcCalls
+				.filter((m): m is Extract<ClientMessage, { type: "agent.command" }> => m.type === "agent.command")
+				.map((m) => m.command);
 			expect(cmds).toEqual([{ type: "prompt", message: "Implement OAuth callback" }]);
 		});
 
@@ -446,12 +596,27 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const fake = await FakeNode.create("n1");
 		const repo = gitCheckout("a", `${HOME}/repo`);
 		const hudCatalog: AgentModelProviderCatalog[] = [
-			{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
+			{
+				providerId: "openai",
+				name: "OpenAI",
+				configured: true,
+				models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+			},
 		];
 		let liveAgent: AgentInfo = makeAgent({
-			agentId: "ag-live-hud", sessionId: "sess-live-hud", rootSessionId: "sess-live-hud", name: "HUD Live Agent",
-			checkoutId: repo.id, worktreePath: `${HOME}/repo`, provider: "openai", model: "gpt-6.2-astra", serviceTier: "standard",
-			telemetry: { tokensPerSec: 72, chatrooms: [{ room: "ws-auth", unread: 2, peerCount: 3, lastSender: "worker", lastPreview: "ready" }] },
+			agentId: "ag-live-hud",
+			sessionId: "sess-live-hud",
+			rootSessionId: "sess-live-hud",
+			name: "HUD Live Agent",
+			checkoutId: repo.id,
+			worktreePath: `${HOME}/repo`,
+			provider: "openai",
+			model: "gpt-6.2-astra",
+			serviceTier: "standard",
+			telemetry: {
+				tokensPerSec: 72,
+				chatrooms: [{ room: "ws-auth", unread: 2, peerCount: 3, lastSender: "worker", lastPreview: "ready" }],
+			},
 		});
 		const agentsList: AgentInfo[] = [liveAgent];
 
@@ -468,7 +633,14 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 						msg.agentId === "ag-live-hud"
 							? [{ id: "lang-pin-1", parentId: null, type: "custom", customType: "language", data: { base: "简体中文" } }]
 							: [];
-					reply(node, msg.id, { entries, hasMoreBefore: false, resync: false, generation: 1, runState: "idle", agent: agentsList.find((a) => a.agentId === msg.agentId) });
+					reply(node, msg.id, {
+						entries,
+						hasMoreBefore: false,
+						resync: false,
+						generation: 1,
+						runState: "idle",
+						agent: agentsList.find((a) => a.agentId === msg.agentId),
+					});
 					return true;
 				}
 				if (msg.type === "agent.command" && msg.command.type === "prompt") {
@@ -488,8 +660,15 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 					const seq = agentsList.length;
 					const cwd = msg.profile.kind === "coding" ? msg.profile.cwd : `${HOME}/repo`;
 					const created = makeAgent({
-						agentId: `ag-spawned-${seq}`, sessionId: `sess-spawned-${seq}`, rootSessionId: `sess-spawned-${seq}`, name: `Draft ${seq}`,
-						cwd, checkoutId: repo.id, worktreePath: cwd, provider: msg.provider ?? "openai", model: msg.model ?? "gpt-6.2-astra",
+						agentId: `ag-spawned-${seq}`,
+						sessionId: `sess-spawned-${seq}`,
+						rootSessionId: `sess-spawned-${seq}`,
+						name: `Draft ${seq}`,
+						cwd,
+						checkoutId: repo.id,
+						worktreePath: cwd,
+						provider: msg.provider ?? "openai",
+						model: msg.model ?? "gpt-6.2-astra",
 						...(msg.serviceTier ? { serviceTier: msg.serviceTier } : {}),
 					});
 					agentsList.unshift(created);
@@ -526,7 +705,8 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		);
 
 		const threadEl = await waitForEl("[data-agent-thread='ag-live-hud']");
-		expect(q("[data-hud-tps]", threadEl)).toBeNull(); expect(q("[data-hud-context-ring]", threadEl)).not.toBeNull();
+		expect(q("[data-hud-tps]", threadEl)).toBeNull();
+		expect(q("[data-hud-context-ring]", threadEl)).not.toBeNull();
 
 		// Live thread displays its pinned language and switches via `/language <name>` without touching Settings.
 		await waitFor(() => expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("简体中文"));
@@ -534,7 +714,11 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-language-option='English']"));
 		await waitFor(() =>
 			expect(rpcCalls).toContainEqual(
-				expect.objectContaining({ type: "agent.command", agentId: "ag-live-hud", command: { type: "prompt", message: "/language English" } }),
+				expect.objectContaining({
+					type: "agent.command",
+					agentId: "ag-live-hud",
+					command: { type: "prompt", message: "/language English" },
+				}),
 			),
 		);
 		expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("English");
@@ -555,7 +739,15 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		fireEvent.click(q("[data-agent-thread='ag-live-hud'] [data-model-picker-trigger]")!);
 		fireEvent.click(q("[data-switch-tier='fast']")!);
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-live-hud", command: { type: "set_service_tier", serviceTier: "fast" } })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({
+					type: "agent.command",
+					agentId: "ag-live-hud",
+					command: { type: "set_service_tier", serviceTier: "fast" },
+				}),
+			),
+		);
 		await waitFor(() => expect(q("[data-agent-thread='ag-live-hud'] [data-hud-tier-pill]")?.textContent).toContain("Fast"));
 
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-new-rpc-agent]"));
@@ -580,7 +772,15 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const companionThread = await waitForEl("[data-companion-agent] [data-agent-thread='ag-spawned-1']");
 		fireEvent.click(q("[data-model-picker-trigger]", companionThread)!);
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-switch-tier='standard']"));
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-spawned-1", command: { type: "set_service_tier", serviceTier: "standard" } })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({
+					type: "agent.command",
+					agentId: "ag-spawned-1",
+					command: { type: "set_service_tier", serviceTier: "standard" },
+				}),
+			),
+		);
 		await waitFor(() => {
 			expect(q("[data-switch-tier='standard']")?.getAttribute("aria-pressed")).toBe("true");
 			expect(client?.getSnapshot().nodes[0]?.agents?.find((item) => item.agentId === "ag-spawned-1")?.serviceTier).toBe("standard");

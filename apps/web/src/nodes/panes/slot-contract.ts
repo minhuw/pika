@@ -6,17 +6,17 @@ import { createContext, useContext } from "react";
  * inside the view, so moving or resizing a pane never rebuilds its terminal emulator.
  */
 export interface TerminalSlots {
-    /** `element` is where `terminalId`'s terminal goes now; null when the slot is gone (the pane closed or moved). */
-    attach(terminalId: string, element: HTMLElement | null): void;
-    /** A divider drag (or another resize the user made) ended: fit the terminals and send their sizes to the node. */
-    resizeEnd(): void;
-    /**
-     * Runs `command` on `terminalId`'s drawn terminal: the tab strip's actions and the tab menu reach the terminal
-     * this way. False when no terminal of that id is drawn.
-     */
-    command(terminalId: string, command: TerminalCommand): boolean;
-    /** Whether `terminalId`'s drawn terminal offers "Fit here" now (the `fit` command): false when none is drawn. */
-    offersFit(terminalId: string): boolean;
+	/** `element` is where `terminalId`'s terminal goes now; null when the slot is gone (the pane closed or moved). */
+	attach(terminalId: string, element: HTMLElement | null): void;
+	/** A divider drag (or another resize the user made) ended: fit the terminals and send their sizes to the node. */
+	resizeEnd(): void;
+	/**
+	 * Runs `command` on `terminalId`'s drawn terminal: the tab strip's actions and the tab menu reach the terminal
+	 * this way. False when no terminal of that id is drawn.
+	 */
+	command(terminalId: string, command: TerminalCommand): boolean;
+	/** Whether `terminalId`'s drawn terminal offers "Fit here" now (the `fit` command): false when none is drawn. */
+	offersFit(terminalId: string): boolean;
 }
 
 /**
@@ -31,7 +31,7 @@ export type TerminalHandle = Record<TerminalCommand, () => void> & { offersFit()
 export const TerminalSlotsContext = createContext<TerminalSlots | null>(null);
 
 export function useTerminalSlots(): TerminalSlots {
-    const slots = useContext(TerminalSlotsContext);
-    if (!slots) throw new Error("TerminalSplitView needs a TerminalSlotsContext provider: the terminal layer that draws its panes.");
-    return slots;
+	const slots = useContext(TerminalSlotsContext);
+	if (!slots) throw new Error("TerminalSplitView needs a TerminalSlotsContext provider: the terminal layer that draws its panes.");
+	return slots;
 }

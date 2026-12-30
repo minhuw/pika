@@ -1,25 +1,20 @@
 import {
+	type KeyboardEvent,
+	type MouseEvent,
+	type MutableRefObject,
 	useCallback,
 	useEffect,
 	useRef,
 	useState,
 	useSyncExternalStore,
-	type KeyboardEvent,
-	type MouseEvent,
-	type MutableRefObject,
 } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { Icon, uiIcon } from "../../components/icons";
-import { Badge, Button, Callout, cn } from "../../components/ui";
+import { Badge, Button, Callout, cn, Input } from "../../components/ui";
 import type { IceServersResponse } from "../../lib/types";
 import type { NodeChannel } from "../channel";
 import type { ClientRole, ControlMode } from "../contract";
 import { RtcSession, type RtcSessionSnapshot, type RtcTransportKind } from "../rtc";
-import {
-	captureElementRegionDataUrl,
-	VisualPinOverlay,
-	type NormalizedRect,
-} from "./VisualPinOverlay";
+import { captureElementRegionDataUrl, type NormalizedRect, VisualPinOverlay } from "./VisualPinOverlay";
 
 const NOOP_SUBSCRIBE = () => () => {};
 const IDLE_RTC_SNAPSHOT: RtcSessionSnapshot = {
@@ -421,10 +416,11 @@ export function DesktopTab({
 			)}
 
 			{interactive && !hideToolbar && (
-				<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1.5 text-meta" data-desktop-lease-banner="">
-					<span className="text-ink">
-						Human Input Lease active: agent_desktop observation and actions are paused.
-					</span>
+				<div
+					className="flex shrink-0 flex-wrap items-center gap-2 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1.5 text-meta"
+					data-desktop-lease-banner=""
+				>
+					<span className="text-ink">Human Input Lease active: agent_desktop observation and actions are paused.</span>
 					<form
 						className="ml-auto flex items-center gap-1.5"
 						onSubmit={(event) => {
@@ -432,22 +428,16 @@ export function DesktopTab({
 							void sendClipboard();
 						}}
 					>
-						<PlainInput
+						<Input
 							type="text"
 							value={clipboardText}
 							onChange={(event) => setClipboardText(event.target.value)}
 							placeholder="Paste text to send explicitly…"
 							aria-label="Send clipboard text"
-							className="h-6 w-48 rounded-xs border border-line-strong bg-page px-2 text-meta text-ink outline-none focus:border-blue-glyph"
+							className="h-6 w-48 bg-page px-2 text-meta"
 							data-desktop-clipboard-input=""
 						/>
-						<Button
-							type="submit"
-							variant="secondary"
-							size="xs"
-							disabled={busy || !clipboardText}
-							data-desktop-send-clipboard=""
-						>
+						<Button type="submit" variant="secondary" size="xs" disabled={busy || !clipboardText} data-desktop-send-clipboard="">
 							Send Clipboard
 						</Button>
 					</form>
@@ -493,16 +483,12 @@ export function DesktopTab({
 				onKeyUp={(e) => handleKey("up", e)}
 				data-desktop-viewport=""
 			>
-				<video
-					ref={videoRef}
-					autoPlay
-					playsInline
-					muted
-					className="h-full w-full object-contain"
-					data-desktop-video=""
-				/>
+				<video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-contain" data-desktop-video="" />
 				{snapshot.state !== "connected" && (
-					<div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-page/60 text-ui text-muted" data-desktop-status="">
+					<div
+						className="pointer-events-none absolute inset-0 flex items-center justify-center bg-page/60 text-ui text-muted"
+						data-desktop-status=""
+					>
 						{!channel
 							? `Connect to ${nodeName} to open Remote Desktop.`
 							: snapshot.state === "opening" || snapshot.state === "connecting"

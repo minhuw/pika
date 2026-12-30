@@ -2,12 +2,23 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PortalContainer } from "../src/components/ui/portal";
-import { ARC_HOLD_THRESHOLD_MS, ARC_MODE_ORDER, CTRL_HOLD_THRESHOLD_MS, type ModeActivityMap, ModeArcSwitcher } from "../src/nodes/chrome/ModeArcSwitcher";
-import { LIMITS } from "../src/nodes/contract";
+import {
+	ARC_HOLD_THRESHOLD_MS,
+	ARC_MODE_ORDER,
+	CTRL_HOLD_THRESHOLD_MS,
+	type ModeActivityMap,
+	ModeArcSwitcher,
+} from "../src/nodes/chrome/ModeArcSwitcher";
 import { SidebarFrameProvider } from "../src/nodes/chrome/SidebarColumn";
+import { LIMITS } from "../src/nodes/contract";
 import { CompanionAgentPane, type CompanionSessionOption, DEFAULT_COMPANION_WIDTH } from "../src/nodes/workspace/CompanionAgentPane";
 import { computeDiffHunks, formatReviewCommentsPrompt, type ReviewComment, revertSingleHunk } from "../src/nodes/workspace/reviewComments";
-import { contextPictures, formatSurfaceContextPrefix, prependSurfaceContext, type SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
+import {
+	contextPictures,
+	formatSurfaceContextPrefix,
+	prependSurfaceContext,
+	type SurfaceContextChip,
+} from "../src/nodes/workspace/surfaceContext";
 import { installMatchMedia } from "./support/media";
 
 const FORBIDDEN_GLYPHS = /[⚡🛡💬⚠⊕⊞◔✦🌐🖥✎]/u;
@@ -15,19 +26,33 @@ const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = docu
 const triggerEl = () => q<HTMLButtonElement>("[data-mode-switcher-trigger]")!;
 const overlayEl = (root: ParentNode = document) => q("[data-mode-arc-overlay]", root);
 const isFocused = (mode: string, root: ParentNode = document) => q(`[data-major-mode="${mode}"]`, root)?.getAttribute("data-arc-focused");
-const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+const advance = (ms: number) =>
+	act(() => {
+		vi.advanceTimersByTime(ms);
+	});
 const key = (k: string) => fireEvent.keyDown(window, { key: k });
 
 function mockArcRowRect(width = 500, left = 100) {
 	const row = q("[data-mode-arc-row]")!;
 	expect(row).not.toBeNull();
 	vi.spyOn(row, "getBoundingClientRect").mockReturnValue({
-		x: left, y: 120, left, top: 120, right: left + width, bottom: 252, width, height: 132, toJSON: () => ({}),
+		x: left,
+		y: 120,
+		left,
+		top: 120,
+		right: left + width,
+		bottom: 252,
+		width,
+		height: 132,
+		toJSON: () => ({}),
 	});
 	return row;
 }
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+});
 
 describe("ModeArcSwitcher", () => {
 	it("renders a compact resting trigger pill with 1-word label, vector icon, and ambient other-mode dot only", () => {
@@ -37,13 +62,23 @@ describe("ModeArcSwitcher", () => {
 
 		const trigger = triggerEl();
 		expect(trigger).not.toBeNull();
-		expect([trigger.dataset.currentMode, trigger.dataset.majorModeTrigger, trigger.getAttribute("aria-haspopup"), trigger.getAttribute("aria-expanded"), trigger.textContent]).toEqual([
-			"agent", "agent", "dialog", "false", "Agent",
-		]);
+		expect([
+			trigger.dataset.currentMode,
+			trigger.dataset.majorModeTrigger,
+			trigger.getAttribute("aria-haspopup"),
+			trigger.getAttribute("aria-expanded"),
+			trigger.textContent,
+		]).toEqual(["agent", "agent", "dialog", "false", "Agent"]);
 		expect(q("svg", trigger)).not.toBeNull();
 		expect(q('[data-mode-activity-dot="other"]', trigger)).toBeNull();
 
-		rerender(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} activity={{ code: { active: true, tone: "warn" }, desktop: { active: true, tone: "ok" } }} />);
+		rerender(
+			<ModeArcSwitcher
+				mode="agent"
+				onSelectMode={onSelectMode}
+				activity={{ code: { active: true, tone: "warn" }, desktop: { active: true, tone: "ok" } }}
+			/>,
+		);
 		const otherDot = q('[data-mode-activity-dot="other"]', trigger);
 		expect(otherDot).not.toBeNull();
 		expect(otherDot?.className).toContain("bg-yellow-glyph");
@@ -51,7 +86,13 @@ describe("ModeArcSwitcher", () => {
 
 	it("opens via quick click as a compact centered arc fan (no full-screen blur) with 1–5 keycap badges", () => {
 		const onSelectMode = vi.fn();
-		render(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} activity={{ browser: { active: true, tone: "accent" }, desktop: { active: true, tone: "ok" } }} />);
+		render(
+			<ModeArcSwitcher
+				mode="agent"
+				onSelectMode={onSelectMode}
+				activity={{ browser: { active: true, tone: "accent" }, desktop: { active: true, tone: "ok" } }}
+			/>,
+		);
 
 		const trigger = triggerEl();
 		fireEvent.pointerDown(trigger, { button: 0 });
@@ -309,13 +350,51 @@ describe("surfaceContext", () => {
 
 	it("formats all 7 chip kinds cleanly without leaking raw base64 into text prefix", () => {
 		const chips: SurfaceContextChip[] = [
-			{ id: "c1", kind: "code-selection", label: "api.ts:42-68", dismissible: true, file: "apps/web/src/api.ts", startLine: 42, endLine: 68, snippet: "export async function fetchToken() {\n  return refresh();\n}" },
-			{ id: "c2", kind: "writing-range", label: "sec2.tex:18-24", file: "paper/sec2.tex", startLine: 18, endLine: 24, snippet: "\\section{Method}\nWe introduce a </context> guard." },
-			{ id: "c3", kind: "compile-error", label: "Undefined control sequence", file: "paper/sec2.tex", startLine: 21, snippet: "l.21 \\badcmd" },
+			{
+				id: "c1",
+				kind: "code-selection",
+				label: "api.ts:42-68",
+				dismissible: true,
+				file: "apps/web/src/api.ts",
+				startLine: 42,
+				endLine: 68,
+				snippet: "export async function fetchToken() {\n  return refresh();\n}",
+			},
+			{
+				id: "c2",
+				kind: "writing-range",
+				label: "sec2.tex:18-24",
+				file: "paper/sec2.tex",
+				startLine: 18,
+				endLine: 24,
+				snippet: "\\section{Method}\nWe introduce a </context> guard.",
+			},
+			{
+				id: "c3",
+				kind: "compile-error",
+				label: "Undefined control sequence",
+				file: "paper/sec2.tex",
+				startLine: 21,
+				snippet: "l.21 \\badcmd",
+			},
 			{ id: "c4", kind: "browser-url", label: "localhost:5173/login", url: "http://localhost:5173/login?next=%2Fapp" },
-			{ id: "c5", kind: "browser-pin", label: 'button.submit "Sign in"', url: "http://localhost:5173/login", selector: "form > button.submit", box: { x: 0.42, y: 0.18, width: 0.25, height: 0.08 }, image: { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==", name: "pin.png" } },
+			{
+				id: "c5",
+				kind: "browser-pin",
+				label: 'button.submit "Sign in"',
+				url: "http://localhost:5173/login",
+				selector: "form > button.submit",
+				box: { x: 0.42, y: 0.18, width: 0.25, height: 0.08 },
+				image: { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==", name: "pin.png" },
+			},
 			{ id: "c6", kind: "desktop-display", label: "mac-studio · Display 1" },
-			{ id: "c7", kind: "desktop-frame", label: "Desktop crop", box: { x: 0.1, y: 0.2, width: 0.5, height: 0.4 }, image: { mimeType: "image/jpeg", data: "data:image/jpeg;base64,/9j/4AAQSkZJRg==" } },
+			{
+				id: "c7",
+				kind: "desktop-frame",
+				label: "Desktop crop",
+				box: { x: 0.1, y: 0.2, width: 0.5, height: 0.4 },
+				image: { mimeType: "image/jpeg", data: "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+			},
 		];
 
 		const prefix = formatSurfaceContextPrefix(chips);
@@ -325,9 +404,14 @@ describe("surfaceContext", () => {
 			'kind="code-selection" label="api.ts:42-68" file="apps/web/src/api.ts" lines="42-68"',
 			'kind="compile-error" label="Undefined control sequence" file="paper/sec2.tex" lines="21"',
 			'kind="browser-url" label="localhost:5173/login" url="http://localhost:5173/login?next=%2Fapp" />',
-			'selector="form &gt; button.submit"', 'label="button.submit &quot;Sign in&quot;"', 'box="x=0.42,y=0.18,w=0.25,h=0.08"',
-			'image="pin.png (image/png)"', 'image="image/jpeg"', "We introduce a <\\/context> guard.",
-		]) expect(prefix).toContain(part);
+			'selector="form &gt; button.submit"',
+			'label="button.submit &quot;Sign in&quot;"',
+			'box="x=0.42,y=0.18,w=0.25,h=0.08"',
+			'image="pin.png (image/png)"',
+			'image="image/jpeg"',
+			"We introduce a <\\/context> guard.",
+		])
+			expect(prefix).toContain(part);
 		expect(prefix).not.toContain("iVBORw0KGgoAAAANSUhEUg==");
 		expect(prefix).not.toContain("/9j/4AAQSkZJRg==");
 		expect(prependSurfaceContext("Please inspect this button.", chips)).toBe(`${prefix}\n\nPlease inspect this button.`);
@@ -337,7 +421,12 @@ describe("surfaceContext", () => {
 		const chips: SurfaceContextChip[] = [
 			{ id: "pin-1", kind: "browser-pin", label: "Pin 1", image: { mimeType: "image/png", data: "AAA111" } },
 			{ id: "pin-dup", kind: "browser-pin", label: "Duplicate", image: { mimeType: "image/png", data: "data:image/png;base64,AAA111" } },
-			{ id: "frame-data-url", kind: "desktop-frame", label: "Frame", image: { mimeType: "IMAGE/WEBP", data: "data:image/webp;base64,BBB222" } },
+			{
+				id: "frame-data-url",
+				kind: "desktop-frame",
+				label: "Frame",
+				image: { mimeType: "IMAGE/WEBP", data: "data:image/webp;base64,BBB222" },
+			},
 			{ id: "invalid-mime", kind: "desktop-frame", label: "Not an image", image: { mimeType: "text/plain", data: "CCC333" } },
 			{ id: "empty-data", kind: "desktop-frame", label: "Empty", image: { mimeType: "image/png", data: "   " } },
 		];
@@ -348,7 +437,10 @@ describe("surfaceContext", () => {
 		]);
 
 		const manyChips: SurfaceContextChip[] = Array.from({ length: LIMITS.maxAgentImages + 5 }, (_, i) => ({
-			id: `f-${i}`, kind: "desktop-frame", label: `Frame ${i}`, image: { mimeType: "image/png", data: `BASE64_${i}` },
+			id: `f-${i}`,
+			kind: "desktop-frame",
+			label: `Frame ${i}`,
+			image: { mimeType: "image/png", data: `BASE64_${i}` },
 		}));
 		expect(contextPictures(manyChips).size).toBe(LIMITS.maxAgentImages + 5);
 	});
@@ -362,8 +454,24 @@ describe("reviewComments", () => {
 			"line 1\nline 2 edited\nline 3\ninserted A\ninserted B\nline 4\nline 5\nline 7\n",
 		);
 		expect(hunks).toHaveLength(3);
-		expect(hunks[0]).toMatchObject({ index: 0, oldStart: 2, oldCount: 1, newStart: 2, newCount: 1, oldLines: ["line 2"], newLines: ["line 2 edited"] });
-		expect(hunks[1]).toMatchObject({ index: 1, oldStart: 4, oldCount: 0, newStart: 4, newCount: 2, oldLines: [], newLines: ["inserted A", "inserted B"] });
+		expect(hunks[0]).toMatchObject({
+			index: 0,
+			oldStart: 2,
+			oldCount: 1,
+			newStart: 2,
+			newCount: 1,
+			oldLines: ["line 2"],
+			newLines: ["line 2 edited"],
+		});
+		expect(hunks[1]).toMatchObject({
+			index: 1,
+			oldStart: 4,
+			oldCount: 0,
+			newStart: 4,
+			newCount: 2,
+			oldLines: [],
+			newLines: ["inserted A", "inserted B"],
+		});
 		expect(hunks[2]).toMatchObject({ index: 2, oldStart: 6, oldCount: 1, newStart: 8, newCount: 0, oldLines: ["line 6"], newLines: [] });
 	});
 
@@ -410,14 +518,35 @@ describe("reviewComments", () => {
 		const singlePrompt = formatReviewCommentsPrompt([
 			{ id: "r1", file: "src/auth.ts", startLine: 14, endLine: 14, text: "Guard against expired tokens here.", createdAt: 100 },
 		]);
-		for (const part of ["Please address this inline review comment:", "### `src/auth.ts`", "1. **Line 14 (`src/auth.ts:14`)**", "Guard against expired tokens here."]) {
+		for (const part of [
+			"Please address this inline review comment:",
+			"### `src/auth.ts`",
+			"1. **Line 14 (`src/auth.ts:14`)**",
+			"Guard against expired tokens here.",
+		]) {
 			expect(singlePrompt).toContain(part);
 		}
 
 		const batched: ReviewComment[] = [
-			{ id: "c2", file: "src/auth.ts", startLine: 42, endLine: 48, snippet: "const token = await refresh();", text: "Deduplicate concurrent refresh calls.", createdAt: 200 },
+			{
+				id: "c2",
+				file: "src/auth.ts",
+				startLine: 42,
+				endLine: 48,
+				snippet: "const token = await refresh();",
+				text: "Deduplicate concurrent refresh calls.",
+				createdAt: 200,
+			},
 			{ id: "c1", file: "src/auth.ts", startLine: 10, endLine: 10, text: "Narrow this return type.", createdAt: 300 },
-			{ id: "c3", file: "docs/README.md", startLine: 5, endLine: 9, snippet: "```ts\nconsole.log('hi');\n```", text: "Update the example to match the new signature.", createdAt: 150 },
+			{
+				id: "c3",
+				file: "docs/README.md",
+				startLine: 5,
+				endLine: 9,
+				snippet: "```ts\nconsole.log('hi');\n```",
+				text: "Update the example to match the new signature.",
+				createdAt: 150,
+			},
 		];
 		const prompt = formatReviewCommentsPrompt(batched);
 		expect(prompt).toContain("Please address these 3 inline review comments across 2 files:");
@@ -437,7 +566,11 @@ describe("CompanionAgentPane", () => {
 
 	const openMenu = async () => {
 		fireEvent.click(q<HTMLButtonElement>("[data-companion-session-picker]")!);
-		return waitFor(() => { const el = q("[data-companion-session-menu]"); expect(el).not.toBeNull(); return el!; });
+		return waitFor(() => {
+			const el = q("[data-companion-session-menu]");
+			expect(el).not.toBeNull();
+			return el!;
+		});
 	};
 
 	it("renders 340px docked panel with 44px top strip on the ground of the page, hosts children, and collapses cleanly", () => {
@@ -466,16 +599,33 @@ describe("CompanionAgentPane", () => {
 
 	it("at the top of the window is a drag region of the desktop app, and leaves its button to the bar beside it", () => {
 		const frame = (darwinDesktop: boolean) => (
-			<SidebarFrameProvider column={{ open: false, onOpenChange: vi.fn(), width: null, onWidthChange: vi.fn() }} darwinDesktop={darwinDesktop} root={null}>
-				<CompanionAgentPane atWindowTop sessions={SESSIONS} activeSessionId="s1" width={340} onWidthChange={vi.fn()} onSelectSession={vi.fn()} onNewSession={vi.fn()} />
+			<SidebarFrameProvider
+				column={{ open: false, onOpenChange: vi.fn(), width: null, onWidthChange: vi.fn() }}
+				darwinDesktop={darwinDesktop}
+				root={null}
+			>
+				<CompanionAgentPane
+					atWindowTop
+					sessions={SESSIONS}
+					activeSessionId="s1"
+					width={340}
+					onWidthChange={vi.fn()}
+					onSelectSession={vi.fn()}
+					onNewSession={vi.fn()}
+				/>
 			</SidebarFrameProvider>
 		);
 		const { rerender } = render(frame(true));
 		const header = q("[data-companion-header]")!;
-		expect([header.hasAttribute("data-electron-drag"), header.hasAttribute("data-shell-titlebar"), header.className.includes("h-11")]).toEqual([true, false, true]);
+		expect([
+			header.hasAttribute("data-electron-drag"),
+			header.hasAttribute("data-shell-titlebar"),
+			header.className.includes("h-11"),
+		]).toEqual([true, false, true]);
 		expect(q("[data-toggle-companion]")).toBeNull();
 		// The rule for drag regions frees only buttons and fields in them, in the order of the page.
-		for (const button of [q("[data-companion-session-picker]")!, q("[data-companion-new]")!]) expect([button.tagName, header.contains(button)]).toEqual(["BUTTON", true]);
+		for (const button of [q("[data-companion-session-picker]")!, q("[data-companion-new]")!])
+			expect([button.tagName, header.contains(button)]).toEqual(["BUTTON", true]);
 		const handle = q("[data-companion-resize]")!;
 		expect(header.compareDocumentPosition(handle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 		expect(handle.className).toContain("[-webkit-app-region:no-drag]");
@@ -486,7 +636,13 @@ describe("CompanionAgentPane", () => {
 	it("switches bound sessions and creates a new session via the Base UI dropdown menu", async () => {
 		const [onSelectSession, onNewSession] = [vi.fn(), vi.fn()];
 		render(
-			<CompanionAgentPane sessions={SESSIONS} activeSessionId="s1" onSelectSession={onSelectSession} onNewSession={onNewSession} onCollapse={vi.fn()}>
+			<CompanionAgentPane
+				sessions={SESSIONS}
+				activeSessionId="s1"
+				onSelectSession={onSelectSession}
+				onNewSession={onNewSession}
+				onCollapse={vi.fn()}
+			>
 				<div>Thread body</div>
 			</CompanionAgentPane>,
 		);
@@ -518,13 +674,26 @@ describe("CompanionAgentPane", () => {
 	it("supports optional drag resizing clamped within minWidth and maxWidth", () => {
 		const onWidthChange = vi.fn();
 		render(
-			<CompanionAgentPane sessions={SESSIONS} activeSessionId="s1" width={340} minWidth={280} maxWidth={500} onWidthChange={onWidthChange} onSelectSession={vi.fn()} onCollapse={vi.fn()}>
+			<CompanionAgentPane
+				sessions={SESSIONS}
+				activeSessionId="s1"
+				width={340}
+				minWidth={280}
+				maxWidth={500}
+				onWidthChange={onWidthChange}
+				onSelectSession={vi.fn()}
+				onCollapse={vi.fn()}
+			>
 				<div>Thread body</div>
 			</CompanionAgentPane>,
 		);
 
 		fireEvent.pointerDown(q("[data-companion-resize]")!, { button: 0, clientX: 800 });
-		for (const [clientX, expected] of [[740, 400], [100, 500], [1200, 280]] as const) {
+		for (const [clientX, expected] of [
+			[740, 400],
+			[100, 500],
+			[1200, 280],
+		] as const) {
 			fireEvent.pointerMove(window, { clientX });
 			expect(onWidthChange).toHaveBeenLastCalledWith(expected);
 		}
@@ -538,7 +707,16 @@ describe("CompanionAgentPane", () => {
 			return (
 				<>
 					<button type="button" data-testid="toggle" onClick={() => setOpen(!open)} />
-					<CompanionAgentPane open={open} sessions={SESSIONS} activeSessionId="s1" width={width} minWidth={280} maxWidth={500} onWidthChange={setWidth} onSelectSession={vi.fn()}>
+					<CompanionAgentPane
+						open={open}
+						sessions={SESSIONS}
+						activeSessionId="s1"
+						width={width}
+						minWidth={280}
+						maxWidth={500}
+						onWidthChange={setWidth}
+						onSelectSession={vi.fn()}
+					>
 						<button type="button">Thread body</button>
 					</CompanionAgentPane>
 				</>
@@ -546,15 +724,26 @@ describe("CompanionAgentPane", () => {
 		};
 		render(<Frame />);
 		const divider = screen.getByRole("separator", { name: "Resize companion agent" });
-		expect(["aria-orientation", "aria-valuemin", "aria-valuemax"].map((name) => divider.getAttribute(name))).toEqual(["vertical", "280", "500"]);
+		expect(["aria-orientation", "aria-valuemin", "aria-valuemax"].map((name) => divider.getAttribute(name))).toEqual([
+			"vertical",
+			"280",
+			"500",
+		]);
 		expect(divider.compareDocumentPosition(screen.getByText("Thread body")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 		divider.focus();
 		expect(document.activeElement).toBe(divider);
 
 		// The pane is right of its divider: left makes it wider.
 		for (const [key, shiftKey, expected] of [
-			["ArrowLeft", false, 356], ["ArrowRight", false, 340], ["ArrowLeft", true, 404], ["ArrowRight", true, 340],
-			["End", false, 500], ["ArrowLeft", false, 500], ["Home", false, 280], ["ArrowRight", true, 280], ["ArrowLeft", false, 296],
+			["ArrowLeft", false, 356],
+			["ArrowRight", false, 340],
+			["ArrowLeft", true, 404],
+			["ArrowRight", true, 340],
+			["End", false, 500],
+			["ArrowLeft", false, 500],
+			["Home", false, 280],
+			["ArrowRight", true, 280],
+			["ArrowLeft", false, 296],
 		] as const) {
 			expect(fireEvent.keyDown(divider, { key, shiftKey })).toBe(false);
 			expect([q("[data-companion-agent]")!.style.width, divider.getAttribute("aria-valuenow")]).toEqual([`${expected}px`, `${expected}`]);

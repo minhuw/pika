@@ -128,7 +128,8 @@ export function shouldAutoConnectNode(entry: NodeEntry, info: NodeInfo): boolean
 		entry.handshakeRetries = 0;
 	}
 	// A node that was stopped says goodbye with "closed". Once it is connected anew, so is the channel.
-	const restarted = link.kind === "closed" && link.code === "closed" && info.connectedAt !== undefined && info.connectedAt !== entry.lastAttemptConnectedAt;
+	const restarted =
+		link.kind === "closed" && link.code === "closed" && info.connectedAt !== undefined && info.connectedAt !== entry.lastAttemptConnectedAt;
 	return (
 		link.kind === "idle" ||
 		reconnectedAfterHandshakeTimeout ||
@@ -140,7 +141,8 @@ export function shouldAutoConnectNode(entry: NodeEntry, info: NodeInfo): boolean
 
 /** The channel is not there now and comes back by itself (`shouldAutoConnectNode`). Any other end needs the owner. */
 export function comesBack(link: NodeLink): boolean {
-	if (link.kind === "closed" || link.kind === "refused") return TRANSIENT_CLOSE_CODES.has(link.code) || (link.kind === "closed" && link.code === "closed");
+	if (link.kind === "closed" || link.kind === "refused")
+		return TRANSIENT_CLOSE_CODES.has(link.code) || (link.kind === "closed" && link.code === "closed");
 	return link.kind === "idle" || link.kind === "opening" || link.kind === "handshaking";
 }
 

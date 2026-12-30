@@ -54,11 +54,7 @@ export function ActionRow({
 }: ActionRowProps) {
 	const hasMenu = Boolean(menuItems && menuItems.length > 0);
 	return (
-		<div
-			data-slot="action-row"
-			className={cn("flex items-center justify-between gap-3 py-2.5", className)}
-			{...props}
-		>
+		<div data-slot="action-row" className={cn("flex items-center justify-between gap-3 py-2.5", className)} {...props}>
 			<div className="flex min-w-0 flex-1 items-start gap-2.5">
 				{leading && <div className="mt-0.5 shrink-0">{leading}</div>}
 				<div className="min-w-0 flex-1">

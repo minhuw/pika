@@ -19,7 +19,9 @@ interface ThemeService {
 }
 
 const luminance = (hex: string): number => {
-	const [r, g, b] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+	const [r, g, b] = [1, 3, 5]
+		.map((at) => parseInt(hex.slice(at, at + 2), 16) / 255)
+		.map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
 	return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 };
 const contrast = (a: string, b: string): number => {
@@ -47,9 +49,15 @@ describe.each(["light", "dark"] as const)("selected text in %s", (theme) => {
 
 		const map = active.tokenTheme.getColorMap();
 		// Bits 15 to 23 of what a token gets are its foreground.
-		const words = (theme === "dark" ? vs_dark : vs).rules.map(({ token }) => [token, map[(active.tokenTheme.match(0, token) >>> 15) & 0x1ff]!.toString()] as const);
-		const brackets = [1, 2, 3].map((depth) => `editorBracketHighlight.foreground${depth}`).concat("editorBracketHighlight.unexpectedBracket.foreground");
-		const faint = [...words, ...brackets.map((id) => [id, color(id)] as const)].filter(([, hex]) => grounds.some((under) => contrast(hex, under) < 4.5));
+		const words = (theme === "dark" ? vs_dark : vs).rules.map(
+			({ token }) => [token, map[(active.tokenTheme.match(0, token) >>> 15) & 0x1ff]!.toString()] as const,
+		);
+		const brackets = [1, 2, 3]
+			.map((depth) => `editorBracketHighlight.foreground${depth}`)
+			.concat("editorBracketHighlight.unexpectedBracket.foreground");
+		const faint = [...words, ...brackets.map((id) => [id, color(id)] as const)].filter(([, hex]) =>
+			grounds.some((under) => contrast(hex, under) < 4.5),
+		);
 		expect(words.length).toBeGreaterThan(40);
 		expect(faint).toEqual([]);
 	});

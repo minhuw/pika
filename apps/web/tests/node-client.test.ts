@@ -1,6 +1,14 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentLabel, compareCheckouts, NodesClient } from "../src/nodes/client";
-import { toBase64Url, type AgentInfo, type Body, type Checkout, type ClientMessage, type NodeMessage, type TerminalInfo } from "../src/nodes/contract";
+import {
+	type AgentInfo,
+	type Body,
+	type Checkout,
+	type ClientMessage,
+	type NodeMessage,
+	type TerminalInfo,
+	toBase64Url,
+} from "../src/nodes/contract";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
 import { gitCheckout, worktree } from "./support/checkouts";
@@ -27,7 +35,12 @@ function createServer() {
 				queueMicrotask(() => sock.onmessage?.(new MessageEvent("message", { data })));
 			};
 			const sock: WebSocketLike & { emit(frame: object): void } = {
-				readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, emit,
+				readyState: 0,
+				onopen: null,
+				onmessage: null,
+				onclose: null,
+				onerror: null,
+				emit,
 				send: (text: string) => {
 					const f = JSON.parse(text) as { type: string; ref?: string; node?: string; channel?: string; body?: Body; code?: string };
 					server.toServer.push(f);
@@ -48,7 +61,12 @@ function createServer() {
 			queueMicrotask(() => {
 				(sock as { readyState: number }).readyState = 1;
 				sock.onopen?.(new Event("open"));
-				emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+				emit({
+					type: "welcome",
+					serverVersion: "0.9.0",
+					transportVersion: 2,
+					limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+				});
 				emit({ type: "nodes", items: server.nodeList() });
 			});
 			return (server.socket = sock);
@@ -58,7 +76,10 @@ function createServer() {
 }
 
 let client: NodesClient | undefined;
-afterEach(() => { client?.dispose(); routes.clear(); });
+afterEach(() => {
+	client?.dispose();
+	routes.clear();
+});
 
 async function pairNode(node: FakeNode, c: NodesClient, id = "node-1") {
 	node.allowed.add(c.getSnapshot().fingerprint!);
@@ -68,12 +89,19 @@ async function pairNode(node: FakeNode, c: NodesClient, id = "node-1") {
 	await settle();
 }
 
-async function setup(opts: {
-	node?: FakeNode; store?: MemoryKeyStore; caps?: string[]; terminals?: TerminalInfo[]; agents?: AgentInfo[]; pair?: boolean;
-	onMessage?: (msg: ClientMessage, fake: FakeNode) => void;
-	nodeList?: (server: ReturnType<typeof createServer>, node: FakeNode) => Record<string, unknown>[];
-	clientOpts?: Partial<ConstructorParameters<typeof NodesClient>[0]>;
-} = {}) {
+async function setup(
+	opts: {
+		node?: FakeNode;
+		store?: MemoryKeyStore;
+		caps?: string[];
+		terminals?: TerminalInfo[];
+		agents?: AgentInfo[];
+		pair?: boolean;
+		onMessage?: (msg: ClientMessage, fake: FakeNode) => void;
+		nodeList?: (server: ReturnType<typeof createServer>, node: FakeNode) => Record<string, unknown>[];
+		clientOpts?: Partial<ConstructorParameters<typeof NodesClient>[0]>;
+	} = {},
+) {
 	const server = createServer();
 	const node = opts.node ?? (await FakeNode.create("node-1"));
 	if (opts.caps?.length) {
@@ -92,11 +120,20 @@ async function setup(opts: {
 	server.nodes.set(node.id, node);
 	if (opts.nodeList) server.nodeList = () => opts.nodeList!(server, node);
 	const store = opts.store ?? new MemoryKeyStore();
-	client = new NodesClient({ socketUrl: "ws://pika.test/api/v1/node/connect", store, label: "Test", socket: { create: server.create }, ...opts.clientOpts });
+	client = new NodesClient({
+		socketUrl: "ws://pika.test/api/v1/node/connect",
+		store,
+		label: "Test",
+		socket: { create: server.create },
+		...opts.clientOpts,
+	});
 	await client.start();
 	await settle();
 	if (opts.pair) await pairNode(node, client, node.id);
-	const send = async (msg: NodeMessage, rounds?: number) => { await node.send(msg); await settle(rounds); };
+	const send = async (msg: NodeMessage, rounds?: number) => {
+		await node.send(msg);
+		await settle(rounds);
+	};
 	return { server, node, store, client, send };
 }
 
@@ -108,8 +145,16 @@ const link = (c: NodesClient) => node0(c).link;
 const agentOf = (c: NodesClient, id?: string) => (id ? node0(c).agents?.find((a) => a.agentId === id) : node0(c).agents?.[0]);
 const threadOf = (c: NodesClient, id: string) => node0(c).agentThreads?.get(id);
 const attachReply = (agent: AgentInfo, entries: unknown[], extra: Record<string, unknown> = {}) => ({
-	generation: 1, sessionId: agent.sessionId, leafId: (entries.at(-1) as { id?: string } | undefined)?.id ?? null,
-	entries, hasMoreBefore: false, resync: false, runState: agent.runState, pendingRequests: [], agent, ...extra,
+	generation: 1,
+	sessionId: agent.sessionId,
+	leafId: (entries.at(-1) as { id?: string } | undefined)?.id ?? null,
+	entries,
+	hasMoreBefore: false,
+	resync: false,
+	runState: agent.runState,
+	pendingRequests: [],
+	agent,
+	...extra,
 });
 
 describe("Deck client", () => {
@@ -123,7 +168,9 @@ describe("Deck client", () => {
 	it("shows a node's changed document permission although nothing else about the node changed", async () => {
 		const { server, client } = await setup({ nodeList: () => [{ id: "node-1", name: "mac", online: false, documentAccess: false }] });
 		expect(node0(client).info.documentAccess).toBe(false);
-		server.socket!.onmessage?.({ data: JSON.stringify({ type: "nodes", items: [{ id: "node-1", name: "mac", online: false, documentAccess: true }] }) } as MessageEvent);
+		server.socket!.onmessage?.({
+			data: JSON.stringify({ type: "nodes", items: [{ id: "node-1", name: "mac", online: false, documentAccess: true }] }),
+		} as MessageEvent);
 		expect(node0(client).info.documentAccess).toBe(true);
 	});
 
@@ -156,15 +203,25 @@ describe("Deck client", () => {
 		const { client: c, send } = await setup({ node, store, terminals: [shell, { ...shell, terminalId: "t2", title: "pi" }] });
 		expect(link(c).kind).toBe("ready");
 		await send({ type: "term.title", terminalId: "t2", title: "updated" });
-		expect(node0(c).terminals.map((t) => [t.terminalId, t.title])).toEqual([["t1", shell.title], ["t2", "updated"]]);
+		expect(node0(c).terminals.map((t) => [t.terminalId, t.title])).toEqual([
+			["t1", shell.title],
+			["t2", "updated"],
+		]);
 	});
 
 	it("lists terminals once per channel and then follows term.created and term.removed", async () => {
 		const other = { ...shell, terminalId: "t2", title: "pi", createdAt: 2 };
-		const { node, client: c, send } = await setup({
+		const {
+			node,
+			client: c,
+			send,
+		} = await setup({
 			pair: true,
 			onMessage: (m, fake) => {
-				if (m.type === "term.create") void fake.send({ type: "reply", id: m.id, result: { terminal: other } }).then(() => fake.send({ type: "term.created", terminal: other }));
+				if (m.type === "term.create")
+					void fake
+						.send({ type: "reply", id: m.id, result: { terminal: other } })
+						.then(() => fake.send({ type: "term.created", terminal: other }));
 				else if (m.type === "term.kill") reply(fake, m.id, {});
 			},
 		});
@@ -189,7 +246,11 @@ describe("Deck client", () => {
 	});
 
 	it("reads the daemon's capabilities, follows term.renamed, and sends renames", async () => {
-		const { node, client: c, send } = await setup({
+		const {
+			node,
+			client: c,
+			send,
+		} = await setup({
 			caps: ["bots", "rtc"],
 			onMessage: (m, fake) => void (m.type === "term.rename" && reply(fake, m.id, { terminal: { ...shell, label: "Built" } })),
 		});
@@ -237,15 +298,29 @@ describe("Deck client", () => {
 		const zed = gitCheckout("b", "/home/me/Zed");
 		const fix = worktree("/home/me/repo-fix", "fix");
 		const withFix: Checkout = { ...repo, worktrees: [...repo.worktrees, fix] };
-		const setupTerminal = { ...shell, terminalId: "t9", argv: ["sh", "-c", "npm ci"], cwd: fix.path, checkoutId: repo.id, worktreePath: fix.path };
+		const setupTerminal = {
+			...shell,
+			terminalId: "t9",
+			argv: ["sh", "-c", "npm ci"],
+			cwd: fix.path,
+			checkoutId: repo.id,
+			worktreePath: fix.path,
+		};
 		const responses: Record<string, object> = {
 			"checkouts.list": { checkouts: [zed, repo], truncated: false },
 			"worktree.create": { checkout: withFix, worktree: fix, setupTerminal },
 			"worktree.remove": { checkout: repo, branch: { name: "fix", deleted: false, message: "not fully merged" } },
-			"checkout.hide": {}, "checkout.unhide": { checkout: zed }, "checkout.update": { checkout: { ...repo, name: "Atlas", named: true } },
+			"checkout.hide": {},
+			"checkout.unhide": { checkout: zed },
+			"checkout.update": { checkout: { ...repo, name: "Atlas", named: true } },
 		};
-		const { node, client: c, send } = await setup({
-			caps: ["checkouts"], pair: true,
+		const {
+			node,
+			client: c,
+			send,
+		} = await setup({
+			caps: ["checkouts"],
+			pair: true,
 			onMessage: (m, fake) => void ("id" in m && responses[m.type] && reply(fake, m.id, responses[m.type])),
 		});
 		const view = () => node0(c);
@@ -268,7 +343,11 @@ describe("Deck client", () => {
 		expect(view().terminals.map((t) => t.terminalId)).toEqual(["t9", "t1"]);
 		const removed = await c.removeWorktree("node-1", { checkoutId: repo.id, path: fix.path, deleteBranch: true });
 		expect(removed.branch).toEqual({ name: "fix", deleted: false, message: "not fully merged" });
-		expect(node.received.find((m) => m.type === "worktree.remove")).toMatchObject({ checkoutId: repo.id, path: fix.path, deleteBranch: true });
+		expect(node.received.find((m) => m.type === "worktree.remove")).toMatchObject({
+			checkoutId: repo.id,
+			path: fix.path,
+			deleteBranch: true,
+		});
 		expect(view().checkouts![0]!.worktrees).toHaveLength(1);
 		await c.updateCheckout("node-1", repo.id, { name: "Atlas" });
 		expect(view().checkouts![0]).toMatchObject({ name: "Atlas", named: true });
@@ -283,7 +362,11 @@ describe("Deck client", () => {
 	});
 
 	it("orders checkouts as the node does", () => {
-		const list = [gitCheckout("a", "/x/b", { name: "beta" }), gitCheckout("b", "/x/a", { name: "Beta" }), gitCheckout("c", "/x/c", { name: "alpha" })];
+		const list = [
+			gitCheckout("a", "/x/b", { name: "beta" }),
+			gitCheckout("b", "/x/a", { name: "Beta" }),
+			gitCheckout("c", "/x/c", { name: "alpha" }),
+		];
 		expect(list.sort(compareCheckouts).map((x) => x.path)).toEqual(["/x/c", "/x/a", "/x/b"]);
 	});
 
@@ -293,7 +376,12 @@ describe("Deck client", () => {
 		first.dispose();
 		node.allowed.add((await store.loadIdentity())!.fingerprint);
 		const { server, client: c } = await setup({ node, store });
-		expect(link(c)).toMatchObject({ kind: "closed", code: "node_key_changed", pinnedFingerprint: "f".repeat(64), nodeFingerprint: node.identity.fingerprint });
+		expect(link(c)).toMatchObject({
+			kind: "closed",
+			code: "node_key_changed",
+			pinnedFingerprint: "f".repeat(64),
+			nodeFingerprint: node.identity.fingerprint,
+		});
 		expect(node.received).toEqual([]);
 		const opens = server.toServer.filter((f) => f.type === "open").length;
 		await settle();
@@ -306,10 +394,12 @@ describe("Deck client", () => {
 		const store = new MemoryKeyStore();
 		const trustedKeys: string[] = [];
 		const { client: c } = await setup({
-			node, store,
+			node,
+			store,
 			nodeList: (server) => [{ id: node.id, name: "wangminhus-Mini", online: server.online, publicKey: nodePublicKey }],
 			clientOpts: {
-				socketUrl: "wss://pika.example/api/v1/node/connect?v=2", label: "pika Desktop",
+				socketUrl: "wss://pika.example/api/v1/node/connect?v=2",
+				label: "pika Desktop",
 				localTrust: {
 					serverUrl: "https://pika.example",
 					trustClientKey: async (publicKey) => {
@@ -322,7 +412,10 @@ describe("Deck client", () => {
 			},
 		});
 		expect(trustedKeys).toHaveLength(1);
-		expect(c.getSnapshot().nodes.find((n) => n.info.id === "local-node-1")?.link).toMatchObject({ kind: "ready", nodeFingerprint: node.identity.fingerprint });
+		expect(c.getSnapshot().nodes.find((n) => n.info.id === "local-node-1")?.link).toMatchObject({
+			kind: "ready",
+			nodeFingerprint: node.identity.fingerprint,
+		});
 		expect(store.pinned.get("local-node-1")?.fingerprint).toBe(node.identity.fingerprint);
 	});
 
@@ -330,7 +423,11 @@ describe("Deck client", () => {
 		const { node, store, client: first } = await setup({ pair: true });
 		first.dispose();
 		let connectedAt = 1_000;
-		const { server, client: c } = await setup({ node, store, nodeList: () => [{ id: node.id, name: "node01", online: true, connectedAt }] });
+		const { server, client: c } = await setup({
+			node,
+			store,
+			nodeList: () => [{ id: node.id, name: "node01", online: true, connectedAt }],
+		});
 		expect(link(c).kind).toBe("ready");
 
 		node.closeChannel("handshake_timeout");
@@ -366,24 +463,42 @@ describe("Deck client", () => {
 	});
 
 	it("setAgentServiceTier calls agent.command set_service_tier, updates cached AgentInfo, and rejects on not_found", async () => {
-		const initial = makeAgent("ag-tier-1", { name: "Tier Worker", cwd: "/home/me/pika", provider: "openai", model: "gpt-5", serviceTier: "standard" });
+		const initial = makeAgent("ag-tier-1", {
+			name: "Tier Worker",
+			cwd: "/home/me/pika",
+			provider: "openai",
+			model: "gpt-5",
+			serviceTier: "standard",
+		});
 		let mode: "ok" | "not_found" = "ok";
-		const { node, client: c } = await setupAgent([initial], (m, fake) => {
-			if (m.type !== "agent.command" || m.command.type !== "set_service_tier") return;
-			if (mode === "ok") reply(fake, m.id, { response: { command: "set_service_tier", data: { serviceTier: m.command.serviceTier } } });
-			else replyError(fake, m.id, "not_found", "no agent ag-tier-1");
-		}, ["agent"]);
+		const { node, client: c } = await setupAgent(
+			[initial],
+			(m, fake) => {
+				if (m.type !== "agent.command" || m.command.type !== "set_service_tier") return;
+				if (mode === "ok") reply(fake, m.id, { response: { command: "set_service_tier", data: { serviceTier: m.command.serviceTier } } });
+				else replyError(fake, m.id, "not_found", "no agent ag-tier-1");
+			},
+			["agent"],
+		);
 
 		expect((await c.setAgentServiceTier("node-1", "ag-tier-1", "fast"))?.serviceTier).toBe("fast");
 		expect(agentOf(c)?.serviceTier).toBe("fast");
-		expect(node.received).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-tier-1", command: { type: "set_service_tier", serviceTier: "fast" } }));
+		expect(node.received).toContainEqual(
+			expect.objectContaining({ type: "agent.command", agentId: "ag-tier-1", command: { type: "set_service_tier", serviceTier: "fast" } }),
+		);
 
 		mode = "not_found";
 		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "fast")).rejects.toThrow("no agent ag-tier-1");
 	});
 
 	it("anchors attachAgent on loaded entries (never agent.status leafId), preserves streaming across custom entries, and self-heals skipped entry gaps", async () => {
-		const initial = makeAgent("ag-stream-1", { name: "Stream Worker", cwd: "/home/me/pika", leafId: "e-custom-tail", provider: "magpie", model: "grok/grok-4.7@500k" });
+		const initial = makeAgent("ag-stream-1", {
+			name: "Stream Worker",
+			cwd: "/home/me/pika",
+			leafId: "e-custom-tail",
+			provider: "magpie",
+			model: "grok/grok-4.7@500k",
+		});
 		const diskEntries = [
 			{ id: "e1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
 			{ id: "e2", parentId: "e1", type: "message", message: { role: "user", content: "hello" } },
@@ -397,7 +512,11 @@ describe("Deck client", () => {
 			const afterIdx = m.afterEntryId ? diskEntries.findIndex((e) => e.id === m.afterEntryId) : -1;
 			const slice = m.afterEntryId && afterIdx >= 0 ? diskEntries.slice(afterIdx + 1) : diskEntries;
 			const tail = diskEntries.at(-1)!.id;
-			reply(fake, m.id, attachReply({ ...initial, leafId: tail }, slice, { leafId: tail, resync: Boolean(m.afterEntryId && afterIdx < 0) }));
+			reply(
+				fake,
+				m.id,
+				attachReply({ ...initial, leafId: tail }, slice, { leafId: tail, resync: Boolean(m.afterEntryId && afterIdx < 0) }),
+			);
 		});
 
 		await c.attachAgent("node-1", "ag-stream-1");
@@ -407,7 +526,10 @@ describe("Deck client", () => {
 		const emitEv = (seq: number, event: Record<string, unknown>) =>
 			node.send({ type: "agent.event", agentId: "ag-stream-1", generation: 1, seq, event: { agentId: "ag-stream-1", ...event } } as never);
 		await emitEv(1, { type: "message_update", messageId: "m1", contentIndex: 0, kind: "text_delta", delta: "draft reply" });
-		await emitEv(2, { type: "entry_appended", entry: { id: "e5", parentId: "e-custom-tail", type: "custom", customType: "pi-extensions.pika-meta", data: {} } });
+		await emitEv(2, {
+			type: "entry_appended",
+			entry: { id: "e5", parentId: "e-custom-tail", type: "custom", customType: "pi-extensions.pika-meta", data: {} },
+		});
 		await emitEv(3, { type: "message_end", message: { role: "user", content: "follow-up" } });
 		await settle();
 		expect(threadOf(c, "ag-stream-1")?.streamingMessages).toHaveLength(1);
@@ -426,14 +548,23 @@ describe("Deck client", () => {
 	});
 
 	it("optimistically updates AgentInfo on set_model, resists stale agent.status flicker, and rolls back on failure", async () => {
-		const initial = makeAgent("ag-opt-1", { name: "Model Worker", cwd: "/home/me/pika", provider: "anthropic", model: "claude-sonnet-5-5", thinking: "medium" });
+		const initial = makeAgent("ag-opt-1", {
+			name: "Model Worker",
+			cwd: "/home/me/pika",
+			provider: "anthropic",
+			model: "claude-sonnet-5-5",
+			thinking: "medium",
+		});
 		let replyCommand: ((ok: boolean) => void) | undefined;
 		const { client: c, send } = await setupAgent([initial], (m, fake) => {
 			if (m.type !== "agent.command") return;
 			const { id, command: cmd } = m;
-			replyCommand = (ok) => ok
-				? reply(fake, id, { response: { command: cmd.type, data: cmd.type === "set_model" ? { provider: cmd.provider, model: cmd.modelId } : {} } })
-				: replyError(fake, id, "not_found", "model unavailable");
+			replyCommand = (ok) =>
+				ok
+					? reply(fake, id, {
+							response: { command: cmd.type, data: cmd.type === "set_model" ? { provider: cmd.provider, model: cmd.modelId } : {} },
+						})
+					: replyError(fake, id, "not_found", "model unavailable");
 		});
 
 		const pendingOk = c.commandAgent("node-1", "ag-opt-1", { type: "set_model", provider: "magpie", modelId: "grok/grok-4.7@500k" });
@@ -463,12 +594,27 @@ describe("Deck client", () => {
 	});
 
 	it("updates agent labels from agent.status, live session_info events, and attach entries, and uses a clean unnamed conversation fallback", async () => {
-		const unnamed = (a: AgentInfo): AgentInfo => { const { name: _, ...rest } = a; return rest; };
-		const conv = unnamed(makeAgent("ag-conv-1", { sessionId: "sess_25adbfc369b93ad58e41025b", rootSessionId: "sess_25adbfc369b93ad58e41025b", cwd: "/Users/me/.pika-node/conversations/sess_25adbfc369b93ad58e41025b", kind: "conversation", conversationTools: { browser: false, mcp: true, memory: true, web: true } }));
-		const code = unnamed(makeAgent("ag-code-1", { sessionId: "sess_code_1", rootSessionId: "sess_code_1", cwd: "/Users/me/Code/carrel", kind: "agent" }));
+		const unnamed = (a: AgentInfo): AgentInfo => {
+			const { name: _, ...rest } = a;
+			return rest;
+		};
+		const conv = unnamed(
+			makeAgent("ag-conv-1", {
+				sessionId: "sess_25adbfc369b93ad58e41025b",
+				rootSessionId: "sess_25adbfc369b93ad58e41025b",
+				cwd: "/Users/me/.pika-node/conversations/sess_25adbfc369b93ad58e41025b",
+				kind: "conversation",
+				conversationTools: { browser: false, mcp: true, memory: true, web: true },
+			}),
+		);
+		const code = unnamed(
+			makeAgent("ag-code-1", { sessionId: "sess_code_1", rootSessionId: "sess_code_1", cwd: "/Users/me/Code/carrel", kind: "agent" }),
+		);
 		expect(agentLabel(conv)).toBe("New conversation");
 		expect(agentLabel(code)).toBe("carrel");
-		expect(agentLabel({ ...conv, name: "Assessing a Defensible 100-Server Study Sample" })).toBe("Assessing a Defensible 100-Server Study Sample");
+		expect(agentLabel({ ...conv, name: "Assessing a Defensible 100-Server Study Sample" })).toBe(
+			"Assessing a Defensible 100-Server Study Sample",
+		);
 
 		// Home-directory coding agents must never collide with the human owner's username.
 		expect(agentLabel(unnamed(makeAgent("ag-home-linux", { cwd: "/home/minhu", kind: "agent" })))).toBe("Coding agent");
@@ -477,32 +623,74 @@ describe("Deck client", () => {
 		expect(agentLabel(unnamed(makeAgent("ag-home-root", { cwd: "/root", kind: "agent" })))).toBe("Coding agent");
 		expect(agentLabel(unnamed(makeAgent("ag-home-win", { cwd: "C:\\Users\\minhu", kind: "agent" })))).toBe("Coding agent");
 		expect(agentLabel(unnamed(makeAgent("ag-home-tilde", { cwd: "~", kind: "agent" })))).toBe("Coding agent");
-		expect(agentLabel(unnamed(makeAgent("ag-home-custom", { cwd: "/srv/users/alice", kind: "agent" })), "/srv/users/alice")).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-custom", { cwd: "/srv/users/alice", kind: "agent" })), "/srv/users/alice")).toBe(
+			"Coding agent",
+		);
 		expect(agentLabel(unnamed(makeAgent("ag-home-sub", { cwd: "/home/minhu/pika/", kind: "agent" })), "/home/minhu")).toBe("pika");
-		expect(agentLabel({ ...unnamed(makeAgent("ag-home-named", { cwd: "/home/minhu", kind: "agent" })), name: "LaTeX review" }, "/home/minhu")).toBe("LaTeX review");
+		expect(
+			agentLabel({ ...unnamed(makeAgent("ag-home-named", { cwd: "/home/minhu", kind: "agent" })), name: "LaTeX review" }, "/home/minhu"),
+		).toBe("LaTeX review");
 
-		const { client: c, send } = await setupAgent([conv, code], (m, fake) => {
-			if (m.type !== "agent.attach") return;
-			const entries = m.agentId === "ag-code-1"
-				? [{ id: "e1", type: "message", parentId: null, message: { role: "user", content: "hi" } }, { id: "e2", type: "session_info", parentId: "e1", name: "Carrel task kickoff" }]
-				: [];
-			reply(fake, m.id, attachReply(m.agentId === "ag-code-1" ? code : conv, entries));
-		}, ["agent", "conversation"]);
+		const { client: c, send } = await setupAgent(
+			[conv, code],
+			(m, fake) => {
+				if (m.type !== "agent.attach") return;
+				const entries =
+					m.agentId === "ag-code-1"
+						? [
+								{ id: "e1", type: "message", parentId: null, message: { role: "user", content: "hi" } },
+								{ id: "e2", type: "session_info", parentId: "e1", name: "Carrel task kickoff" },
+							]
+						: [];
+				reply(fake, m.id, attachReply(m.agentId === "ag-code-1" ? code : conv, entries));
+			},
+			["agent", "conversation"],
+		);
 
 		await c.attachAgent("node-1", "ag-code-1");
 		await settle();
 		expect(agentOf(c, "ag-code-1")?.name).toBe("Carrel task kickoff");
-		await send({ type: "agent.event", agentId: "ag-conv-1", event: { type: "session_info_changed", name: "Infrastructure Corpus Review" } });
+		await send({
+			type: "agent.event",
+			agentId: "ag-conv-1",
+			event: { type: "session_info_changed", name: "Infrastructure Corpus Review" },
+		});
 		expect(agentOf(c, "ag-conv-1")?.name).toBe("Infrastructure Corpus Review");
 		await send({ type: "agent.status", agent: { ...conv, name: "Benchmark Methodology Critique" } });
 		expect(agentOf(c, "ag-conv-1")?.name).toBe("Benchmark Methodology Critique");
 	});
 
 	it("hydrates Swarm Board from hibernated attach entries and updates live on orchestration_state and entry_appended events", async () => {
-		const initial = makeAgent("ag-swarm-1", { sessionId: "sess_swarm_1", rootSessionId: "sess_swarm_1", kind: "agent", cwd: "/home/me/pika", runState: "hibernated", sessionModes: ["swarm"], leafId: "sw-1" });
-		const board = (updatedAt: number, cards: Array<Record<string, unknown>>) => ({ version: 1, sessionId: "sess_swarm_1", updatedAt, cards });
+		const initial = makeAgent("ag-swarm-1", {
+			sessionId: "sess_swarm_1",
+			rootSessionId: "sess_swarm_1",
+			kind: "agent",
+			cwd: "/home/me/pika",
+			runState: "hibernated",
+			sessionModes: ["swarm"],
+			leafId: "sw-1",
+		});
+		const board = (updatedAt: number, cards: Array<Record<string, unknown>>) => ({
+			version: 1,
+			sessionId: "sess_swarm_1",
+			updatedAt,
+			cards,
+		});
 		const { client: c, send } = await setupAgent([initial], (m, fake) => {
-			if (m.type === "agent.attach") reply(fake, m.id, attachReply(initial, [{ id: "sw-1", type: "custom", parentId: null, customType: "swarm-board", data: board(1000, [{ id: "c1", title: "Persisted card", status: "todo" }]) }]));
+			if (m.type === "agent.attach")
+				reply(
+					fake,
+					m.id,
+					attachReply(initial, [
+						{
+							id: "sw-1",
+							type: "custom",
+							parentId: null,
+							customType: "swarm-board",
+							data: board(1000, [{ id: "c1", title: "Persisted card", status: "todo" }]),
+						},
+					]),
+				);
 		});
 		const cardsOf = (sb: unknown) => (sb as { cards?: Array<{ id: string; status: string }> })?.cards;
 
@@ -535,7 +723,20 @@ describe("Deck client", () => {
 		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)).toHaveLength(2);
 		expect(cardsOf(c.getAgentStreamSnapshot("node-1", "ag-swarm-1").orchestrationState?.board)?.[0]?.status).toBe("blocked");
 
-		await send({ type: "agent.event", agentId: "ag-swarm-1", event: { type: "entry_appended", entry: { id: "sw-2", type: "custom", parentId: "sw-1", customType: "swarm-board", data: board(3000, [{ id: "c1", title: "Persisted card", status: "done" }]) } } });
+		await send({
+			type: "agent.event",
+			agentId: "ag-swarm-1",
+			event: {
+				type: "entry_appended",
+				entry: {
+					id: "sw-2",
+					type: "custom",
+					parentId: "sw-1",
+					customType: "swarm-board",
+					data: board(3000, [{ id: "c1", title: "Persisted card", status: "done" }]),
+				},
+			},
+		});
 		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)?.[0]?.status).toBe("done");
 	});
 
@@ -557,7 +758,15 @@ describe("Deck client", () => {
 					attachCalls.push({ ...(m.afterEntryId ? { afterEntryId: m.afterEntryId } : {}) });
 					if (attachStage === 0) {
 						attachStage = 1;
-						reply(fake, m.id, attachReply(a1, [{ id: "e0", parentId: null, type: "message", message: { role: "user", content: "start" } }], { leafId: "e0", hasMoreBefore: false, resync: false }));
+						reply(
+							fake,
+							m.id,
+							attachReply(a1, [{ id: "e0", parentId: null, type: "message", message: { role: "user", content: "start" } }], {
+								leafId: "e0",
+								hasMoreBefore: false,
+								resync: false,
+							}),
+						);
 					} else if (attachStage === 1) {
 						attachStage = 2;
 						// Simulate delta overflow resync: replaces [e0] cleanly with [e2, e3, e4] + hasMoreBefore: true.
@@ -606,13 +815,23 @@ describe("Deck client", () => {
 		expect(threadOf(c, "ag-sync-1")?.hasMoreBefore).toBe(true);
 
 		// Compact event_truncated marker carrying a newer leafId cleanly triggers catch-up attach.
-		await send({
-			type: "agent.event",
-			agentId: "ag-sync-1",
-			generation: 1,
-			seq: 1,
-			event: { type: "event_truncated", agentId: "ag-sync-1", originalType: "custom_blob", byteLength: 800_000, resync: true, leafId: "e5" },
-		}, 30);
+		await send(
+			{
+				type: "agent.event",
+				agentId: "ag-sync-1",
+				generation: 1,
+				seq: 1,
+				event: {
+					type: "event_truncated",
+					agentId: "ag-sync-1",
+					originalType: "custom_blob",
+					byteLength: 800_000,
+					resync: true,
+					leafId: "e5",
+				},
+			},
+			30,
+		);
 		expect(attachCalls[2]).toEqual({ afterEntryId: "e4" });
 		expect(threadOf(c, "ag-sync-1")?.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4", "e5"]);
 	});

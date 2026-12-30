@@ -13,12 +13,12 @@ import "monaco-editor/internal/common/workers";
 import "monaco-editor/features/find/register";
 import "monaco-editor/languages/definitions/register.all";
 import * as monaco from "monaco-editor/editor/editor.api";
+import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import {
 	type ITextModelReference,
 	type ITextModelServiceOverride,
 	StandaloneServices,
 } from "monaco-editor/editor/standalone/browser/standaloneServices";
-import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import type { Theme } from "../../lib/theme";
 import { blend, selectionGround, WORKSPACE_TOKENS } from "../chrome/tokens";
 import { CODE_FONT } from "../fonts";
@@ -39,7 +39,9 @@ document.fonts?.forEach((face) => {
 	if (face.family.replace(/["']/g, "") !== CODE_FONT || face.status === "loaded") return;
 	void face.loaded.then(
 		() => monaco.editor.remeasureFonts(),
-		() => { /* The fallback measurements still apply. */ },
+		() => {
+			/* The fallback measurements still apply. */
+		},
 	);
 });
 
@@ -160,7 +162,7 @@ for (const theme of ["light", "dark"] as const) {
 			"editorGutter.background": tokens.ground,
 			"editorWidget.background": tokens.chrome,
 			"editorWidget.border": tokens.line,
-			"focusBorder": tokens.focus,
+			focusBorder: tokens.focus,
 			...BRACKETS[theme],
 		},
 	});

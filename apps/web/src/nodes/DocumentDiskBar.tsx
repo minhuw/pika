@@ -1,7 +1,8 @@
 /** What happened to a file on the disk that its owner has to decide on. The document view and the code view both show it. */
-import { copyText } from "../lib/clipboard";
+
 import { cn } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { copyText } from "../lib/clipboard";
 import { sanitize } from "./contract";
 import { type EditorStore, type FileTab, isDirty } from "./editor";
 import { whenOf } from "./KeptTextBar";
@@ -14,7 +15,8 @@ const WORDS = "min-w-0 flex-1 basis-[280px]";
 export function DocumentDiskBar(props: { tab: FileTab; store: EditorStore; nodeName: string; connected: boolean }) {
 	const { tab, store, connected } = props;
 	const { restored, unkept } = tab.document ?? {};
-	const stuck = isDirty(tab) && (!connected || tab.saveError !== undefined || tab.disk !== undefined || tab.document?.unreadable !== undefined);
+	const stuck =
+		isDirty(tab) && (!connected || tab.saveError !== undefined || tab.disk !== undefined || tab.document?.unreadable !== undefined);
 	return (
 		<>
 			<DiskBar {...props} />
@@ -25,9 +27,7 @@ export function DocumentDiskBar(props: { tab: FileTab; store: EditorStore; nodeN
 			)}
 			{restored !== undefined && !tab.disk && tab.document?.unreadable === undefined && (
 				<div className={cn(BAR, "bg-soft")} role="status" data-text-restored="">
-					<p className={WORDS}>
-						{`What you typed on ${whenOf(restored)} was not saved then. It is back here.`}
-					</p>
+					<p className={WORDS}>{`What you typed on ${whenOf(restored)} was not saved then. It is back here.`}</p>
 					<span className="flex shrink-0 items-center gap-1.5">
 						<Button type="button" variant="ghost" onClick={() => store.takeOutRestored(tab.key)} data-text-restored-out="">
 							Take it out
@@ -71,26 +71,49 @@ function DiskBar({ tab, store, nodeName, connected }: { tab: FileTab; store: Edi
 			<span className="flex shrink-0 items-center gap-1.5">
 				{(kind === "conflict" || kind === "branch" || kind === "sent") && (
 					<>
-						<Button type="button" variant="ghost" aria-pressed={tab.compare} onClick={() => void store.compare(tab.key, !tab.compare)} data-disk-compare="">
+						<Button
+							type="button"
+							variant="ghost"
+							aria-pressed={tab.compare}
+							onClick={() => void store.compare(tab.key, !tab.compare)}
+							data-disk-compare=""
+						>
 							{tab.compare ? "Hide comparison" : "Compare"}
 						</Button>
 						<Button type="button" variant="outline" onClick={() => void store.reload(tab.key)} data-disk-reload="">
 							Use the file's
 						</Button>
 						{!nothing && (
-							<Button type="button" variant="outline" disabled={!connected || tab.saving} onClick={() => void store.overwrite(tab.key)} data-disk-overwrite="">
+							<Button
+								type="button"
+								variant="outline"
+								disabled={!connected || tab.saving}
+								onClick={() => void store.overwrite(tab.key)}
+								data-disk-overwrite=""
+							>
 								Use mine
 							</Button>
 						)}
 					</>
 				)}
 				{kind === "deleted" && (
-					<Button type="button" variant="outline" disabled={!connected || tab.saving} onClick={() => void store.overwrite(tab.key)} data-disk-overwrite="">
+					<Button
+						type="button"
+						variant="outline"
+						disabled={!connected || tab.saving}
+						onClick={() => void store.overwrite(tab.key)}
+						data-disk-overwrite=""
+					>
 						Write it again
 					</Button>
 				)}
 				{kind === "unreadable" && (
-					<Button type="button" variant="outline" onClick={() => tab.body.kind === "text" && void copyText(tab.body.text)} data-disk-copy="">
+					<Button
+						type="button"
+						variant="outline"
+						onClick={() => tab.body.kind === "text" && void copyText(tab.body.text)}
+						data-disk-copy=""
+					>
 						Copy my text
 					</Button>
 				)}

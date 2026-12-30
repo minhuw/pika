@@ -1,6 +1,6 @@
 import { parseEpochMs } from "../../lib/epoch";
 import { asRecord, contentText } from "../../session/timeline";
-import { sanitize, type AgentAttachEntry, type OversizedSessionEntryStub, type SessionEntryRecord } from "../contract";
+import { type AgentAttachEntry, type OversizedSessionEntryStub, type SessionEntryRecord, sanitize } from "../contract";
 
 /** Cap automatic on-demand `agent.entry_read` fetches for user image previews so huge entries never stream unprompted. */
 export const AUTO_LOAD_USER_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
@@ -150,11 +150,12 @@ function extractImagesFromContent(content: unknown, entryId: string): UserPrompt
 						: undefined;
 		const data = typeof b.data === "string" && b.data.trim().length > 0 ? b.data : undefined;
 		const omitted = b.omitted === true || !data;
-		const rawByteLength = typeof b.byteLength === "number" && Number.isFinite(b.byteLength) && b.byteLength >= 0
-			? Math.round(b.byteLength)
-			: data
-				? decodedBase64Bytes(data)
-				: undefined;
+		const rawByteLength =
+			typeof b.byteLength === "number" && Number.isFinite(b.byteLength) && b.byteLength >= 0
+				? Math.round(b.byteLength)
+				: data
+					? decodedBase64Bytes(data)
+					: undefined;
 		out.push({
 			key: `${entryId}:img:${imgIdx}`,
 			name: formatUserImageName(mimeType, explicitName),
@@ -176,11 +177,13 @@ export function isLegacyOversizedUserStub(stub: OversizedSessionEntryStub): bool
  * Extracts best-effort words, image fallback metadata, and timestamp from an N-1 `pika-node`
  * `OversizedSessionEntryStub` representing a `role: "user"` message.
  */
-export function extractOversizedUserStubPreview(stub: OversizedSessionEntryStub): {
-	text: string;
-	images: UserPromptImage[];
-	timestamp?: number;
-} | undefined {
+export function extractOversizedUserStubPreview(stub: OversizedSessionEntryStub):
+	| {
+			text: string;
+			images: UserPromptImage[];
+			timestamp?: number;
+	  }
+	| undefined {
 	if (!isLegacyOversizedUserStub(stub)) return undefined;
 	const preview = stub.preview;
 	const timestampField = readJsonFieldString(preview, /"timestamp"\s*:\s*"/);
@@ -248,11 +251,16 @@ export function isUserAttachEntry(entry: AgentAttachEntry): boolean {
 	return asRecord(rec.message)?.role === "user";
 }
 
-function parseLoadedUserJson(loadedContent: string | undefined, entryId: string): {
-	text: string;
-	images: UserPromptImage[];
-	timestamp?: number;
-} | undefined {
+function parseLoadedUserJson(
+	loadedContent: string | undefined,
+	entryId: string,
+):
+	| {
+			text: string;
+			images: UserPromptImage[];
+			timestamp?: number;
+	  }
+	| undefined {
 	if (!loadedContent) return undefined;
 	try {
 		const parsed = asRecord(JSON.parse(loadedContent));

@@ -17,7 +17,7 @@ import { ResponseLanguageSection } from "../../components/settings/ResponseLangu
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
 import { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
 import { PROVIDERS_SETTINGS_KEY, UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
-import { Badge, Callout, cn, Disclosure, Row, RowList, SkeletonLines, Switch } from "../../components/ui";
+import { Badge, Callout, cn, Disclosure, Pressable, Row, RowList, SkeletonLines, Switch } from "../../components/ui";
 import { Button, IconButton } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
@@ -39,8 +39,8 @@ import { NodeRequestError } from "../channel";
 import type { NodesSnapshot } from "../client";
 import { formatQuotaPercent, formatQuotaReset, quotaSeverityTone } from "../client/magpie-quota";
 import type { MagpieQuotaReport } from "../contract";
-import { KeysHelpContent } from "../KeysHelp";
 import { setDesktopNotificationsEnabled, useDesktopNotificationsEnabled } from "../desktopNotificationPreferences";
+import { KeysHelpContent } from "../KeysHelp";
 import { useCoversThreads } from "../onScreen";
 import type { Renderer } from "../renderer";
 import { useOptionalWorkspaceRuntime } from "../runtime";
@@ -97,27 +97,141 @@ interface SearchEntry {
 }
 
 const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
-	{ id: "theme", section: "appearance", title: "Color theme", description: "Light, Dark, or System appearance", keywords: "appearance dark light system color theme" },
-	{ id: "response-language", section: "general", title: "Response language", description: "Default reply language for new Agent, Conversation, and Bot threads", keywords: "language locale response reply chinese english japanese korean 简体中文 繁體中文 中文 语言" },
-	{ id: "notifications", section: "general", title: "Attention alerts", description: "Desktop notifications when agents wait for approval", keywords: "notifications alerts bell desktop" },
-	{ id: "licenses", section: "general", title: "Third-party licenses", description: "Licenses of the fonts and components included in pika", keywords: "licenses open source fonts typst notice copyright legal" },
-	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
-	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
-	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
-	{ id: "magpie", section: "models", title: "Model Providers", description: "Unified tenant-level Magpie Gateway and direct providers for Cloud and paired nodes", keywords: "model providers magpie cloud gateway direct anthropic openai google api key vault sync url conversations nodes" },
-	{ id: "magpie-quota", section: "models", title: "Magpie Subscription Quota", description: "Live remaining provider and subscription quota windows and reset times", keywords: "magpie quota subscription limit remaining reset usage allowance" },
-	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
-	{ id: "nodes-fleet", section: "nodes", title: "Paired nodes", description: "Add, rename, revoke, read access, clients, diagnostics, clone", keywords: "devices machines fleet pair add node rename revoke read access diagnostics clone adopt" },
-	{ id: "shortcuts", section: "shortcuts", title: "Keyboard shortcuts", description: "Click-to-record workspace keybindings or edit JSON", keywords: "keys hotkeys keybindings shortcuts rebind json" },
-	{ id: "local-node", section: "desktop", desktopOnly: true, title: "Local node service", description: "Start/stop local pika-node daemon and stop-on-quit", keywords: "daemon service quit local node desktop" },
-	{ id: "remote-desktop", section: "desktop", desktopOnly: true, title: "Remote desktop access", description: "Off, View only, or Full control policy and screen capture helper", keywords: "remote desktop control view screen capture rtc helper policy" },
-	{ id: "published-projects", section: "publishing", title: "Published projects", description: "Toggle public gallery visibility, resolve conflicts, or delete projects", keywords: "public gallery privacy publish delete conflict project" },
-	{ id: "adopt-local", section: "publishing", title: "Adopt local projects", description: "Rebind local folders into canonical git repository keys", keywords: "adopt local git repository merge" },
-	{ id: "browser-sessions", section: "sessions", sessionsOnly: true, title: "Account & browser sessions", description: "Paired server, active browser logins, and sign out everywhere", keywords: "account login security browser sessions unpair logout" },
-	{ id: "about", section: "about", title: "About & diagnostics", description: "Client runtime, desktop updates, server version, and terminal renderer", keywords: "version revision webgl diagnostics runtime about update auto-update desktop" },
+	{
+		id: "theme",
+		section: "appearance",
+		title: "Color theme",
+		description: "Light, Dark, or System appearance",
+		keywords: "appearance dark light system color theme",
+	},
+	{
+		id: "response-language",
+		section: "general",
+		title: "Response language",
+		description: "Default reply language for new Agent, Conversation, and Bot threads",
+		keywords: "language locale response reply chinese english japanese korean 简体中文 繁體中文 中文 语言",
+	},
+	{
+		id: "notifications",
+		section: "general",
+		title: "Attention alerts",
+		description: "Desktop notifications when agents wait for approval",
+		keywords: "notifications alerts bell desktop",
+	},
+	{
+		id: "licenses",
+		section: "general",
+		title: "Third-party licenses",
+		description: "Licenses of the fonts and components included in pika",
+		keywords: "licenses open source fonts typst notice copyright legal",
+	},
+	{
+		id: "default-model",
+		section: "models",
+		title: "Default model & favorites",
+		description: "Preselected model and starred quick-picks for new threads",
+		keywords: "model default favorites star claude gemini gpt",
+	},
+	{
+		id: "thinking",
+		section: "models",
+		title: "Thinking effort",
+		description: "Default reasoning effort (Off through Max)",
+		keywords: "reasoning thinking effort xhigh max",
+	},
+	{
+		id: "tier",
+		section: "models",
+		title: "Service tier",
+		description: "Speed vs. cost tier for providers",
+		keywords: "service tier fast standard flex priority",
+	},
+	{
+		id: "magpie",
+		section: "models",
+		title: "Model Providers",
+		description: "Unified tenant-level Magpie Gateway and direct providers for Cloud and paired nodes",
+		keywords: "model providers magpie cloud gateway direct anthropic openai google api key vault sync url conversations nodes",
+	},
+	{
+		id: "magpie-quota",
+		section: "models",
+		title: "Magpie Subscription Quota",
+		description: "Live remaining provider and subscription quota windows and reset times",
+		keywords: "magpie quota subscription limit remaining reset usage allowance",
+	},
+	{
+		id: "cloud-mcp",
+		section: "models",
+		cloudOnly: true,
+		title: "Remote Cloud MCP Servers",
+		description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations",
+		keywords: "cloud mcp remote servers streamable http tools",
+	},
+	{
+		id: "nodes-fleet",
+		section: "nodes",
+		title: "Paired nodes",
+		description: "Add, rename, revoke, read access, clients, diagnostics, clone",
+		keywords: "devices machines fleet pair add node rename revoke read access diagnostics clone adopt",
+	},
+	{
+		id: "shortcuts",
+		section: "shortcuts",
+		title: "Keyboard shortcuts",
+		description: "Click-to-record workspace keybindings or edit JSON",
+		keywords: "keys hotkeys keybindings shortcuts rebind json",
+	},
+	{
+		id: "local-node",
+		section: "desktop",
+		desktopOnly: true,
+		title: "Local node service",
+		description: "Start/stop local pika-node daemon and stop-on-quit",
+		keywords: "daemon service quit local node desktop",
+	},
+	{
+		id: "remote-desktop",
+		section: "desktop",
+		desktopOnly: true,
+		title: "Remote desktop access",
+		description: "Off, View only, or Full control policy and screen capture helper",
+		keywords: "remote desktop control view screen capture rtc helper policy",
+	},
+	{
+		id: "published-projects",
+		section: "publishing",
+		title: "Published projects",
+		description: "Toggle public gallery visibility, resolve conflicts, or delete projects",
+		keywords: "public gallery privacy publish delete conflict project",
+	},
+	{
+		id: "adopt-local",
+		section: "publishing",
+		title: "Adopt local projects",
+		description: "Rebind local folders into canonical git repository keys",
+		keywords: "adopt local git repository merge",
+	},
+	{
+		id: "browser-sessions",
+		section: "sessions",
+		sessionsOnly: true,
+		title: "Account & browser sessions",
+		description: "Paired server, active browser logins, and sign out everywhere",
+		keywords: "account login security browser sessions unpair logout",
+	},
+	{
+		id: "about",
+		section: "about",
+		title: "About & diagnostics",
+		description: "Client runtime, desktop updates, server version, and terminal renderer",
+		keywords: "version revision webgl diagnostics runtime about update auto-update desktop",
+	},
 ];
 
-const NOTIFICATION_COPY: Readonly<Record<NotificationPermission | "unsupported", { desc: string; pill?: { tone: "green" | "neutral"; label: string } }>> = {
+const NOTIFICATION_COPY: Readonly<
+	Record<NotificationPermission | "unsupported", { desc: string; pill?: { tone: "green" | "neutral"; label: string } }>
+> = {
 	granted: { desc: "Desktop alerts are enabled when an agent needs approval or finishes.", pill: { tone: "green", label: "Enabled" } },
 	denied: { desc: "Notifications are blocked in your OS or browser settings.", pill: { tone: "neutral", label: "Blocked" } },
 	unsupported: { desc: "Desktop notifications are not available in this environment.", pill: { tone: "neutral", label: "Unavailable" } },
@@ -142,7 +256,10 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 	appearance: { title: "Appearance", subtitle: "Color theme and display preferences for this client." },
 	shortcuts: { title: "Keyboard Shortcuts", subtitle: "Click any keybinding to record a new shortcut, or toggle raw JSON." },
 	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
-	models: { title: "Models & Providers", subtitle: "New thread defaults and unified tenant-level model providers synced across Cloud and paired nodes." },
+	models: {
+		title: "Models & Providers",
+		subtitle: "New thread defaults and unified tenant-level model providers synced across Cloud and paired nodes.",
+	},
 	nodes: { title: "Nodes", subtitle: "Machines paired to your account, permissions, authorized clients, and node tools." },
 	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, project deletion, and adopting local repositories." },
 	sessions: { title: "Account & Sessions", subtitle: "Desktop server pairing and active browser sessions." },
@@ -150,7 +267,7 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 };
 
 const NAV_ROW_CLS =
-	"flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-meta outline-none ws-nav-row focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph";
+	"flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink data-active:bg-nav-active data-active:font-medium data-active:text-ink aria-current:bg-nav-active aria-current:text-ink";
 
 const EMPTY_RUNTIME_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 const noopSubscribe = () => () => {};
@@ -164,13 +281,7 @@ function formatQuotaTimestamp(ts: number): string {
 	}
 }
 
-function MagpieQuotaSection({
-	workspace,
-	refreshSignal,
-}: {
-	workspace?: SettingsWorkspaceContext;
-	refreshSignal: number;
-}) {
+function MagpieQuotaSection({ workspace, refreshSignal }: { workspace?: SettingsWorkspaceContext; refreshSignal: number }) {
 	const api = useApi();
 	const runtime = useOptionalWorkspaceRuntime();
 	const client = workspace?.client ?? runtime?.client ?? null;
@@ -350,14 +461,22 @@ function MagpieQuotaSection({
 				</div>
 			) : knownUnconfigured || errorCode === "magpie_unconfigured" ? (
 				<div className="mt-3 border-y border-line py-3 text-meta text-muted" data-magpie-quota-unconfigured="">
-					Magpie is not configured on {activeNode.info.name}. Configure a Magpie Gateway provider in Model Providers above to view subscription quota.
+					Magpie is not configured on {activeNode.info.name}. Configure a Magpie Gateway provider in Model Providers above to view
+					subscription quota.
 				</div>
 			) : errorText ? (
 				<div className="mt-3" data-magpie-quota-error="">
 					<Callout tone="neutral" title="Quota unavailable">
 						<div className="flex flex-wrap items-center justify-between gap-2 text-meta">
 							<span className="text-muted">{errorText}</span>
-							<Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadQuota(true)} data-magpie-quota-retry="">
+							<Button
+								type="button"
+								variant="outline"
+								size="sm"
+								disabled={loading}
+								onClick={() => void loadQuota(true)}
+								data-magpie-quota-retry=""
+							>
 								Retry
 							</Button>
 						</div>
@@ -370,11 +489,7 @@ function MagpieQuotaSection({
 			) : report ? (
 				<div className="mt-3 border-t border-line" data-magpie-quota-groups="">
 					{report.groups.map((group, groupIndex) => (
-						<div
-							key={`${group.provider}-${groupIndex}`}
-							data-magpie-quota-group={group.provider}
-							className="border-b border-line py-3"
-						>
+						<div key={`${group.provider}-${groupIndex}`} data-magpie-quota-group={group.provider} className="border-b border-line py-3">
 							<div className="flex flex-wrap items-center gap-2">
 								<span className="text-ui font-medium text-ink">{group.provider}</span>
 								{group.shared && (
@@ -452,10 +567,7 @@ function MagpieQuotaSection({
 																	>
 																		{pctText}
 																	</span>
-																	<span
-																		data-magpie-quota-reset=""
-																		className="min-w-[84px] text-right text-meta text-subtle tnum"
-																	>
+																	<span data-magpie-quota-reset="" className="min-w-[84px] text-right text-meta text-subtle tnum">
 																		{resetText ? `Resets ${resetText}` : "Reset unknown"}
 																	</span>
 																</div>
@@ -601,7 +713,8 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 	const runServiceAction = (kind: "start" | "stop" | "install" | "reload") => {
 		if (!localNode) return;
 		void runLocalAction(kind, async () => {
-			const res = kind === "start" ? await localNode.start?.() : kind === "stop" ? await localNode.stop?.() : await localNode.installService?.();
+			const res =
+				kind === "start" ? await localNode.start?.() : kind === "stop" ? await localNode.stop?.() : await localNode.installService?.();
 			if (res?.status) setStatus(res.status);
 			if (res && !res.ok) setError(res.error ?? `Failed to ${kind} local node.`);
 			else if (res?.deferredRestart) {
@@ -689,16 +802,18 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 							Managed <code className="code-chip">pika-node</code> daemon powering local workspaces, terminals, and coding agents.
 						</p>
 					</div>
-					<button
+					<IconButton
 						type="button"
+						variant="ghost"
+						size="icon-xs"
+						label="Refresh status"
+						title="Refresh status"
 						onClick={() => void refresh()}
 						disabled={busyAction !== null}
-						title="Refresh status"
-						aria-label="Refresh status"
-						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+						className="rounded-xs text-muted"
 					>
 						<Icon name="refresh" {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				</div>
 
 				{notice && (
@@ -778,19 +893,36 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 							<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 								{status.running
 									? localNode.stop && (
-											<Button type="button" variant="outline" disabled={busyAction !== null} onClick={() => void runServiceAction("stop")} data-local-node-stop="">
+											<Button
+												type="button"
+												variant="outline"
+												disabled={busyAction !== null}
+												onClick={() => void runServiceAction("stop")}
+												data-local-node-stop=""
+											>
 												<Icon name="square" {...uiIcon(14)} />
 												<span>{busyAction === "stop" ? "Stopping…" : "Stop"}</span>
 											</Button>
 										)
 									: localNode.start && (
-											<Button type="button" disabled={busyAction !== null} onClick={() => void runServiceAction("start")} data-local-node-start="">
+											<Button
+												type="button"
+												disabled={busyAction !== null}
+												onClick={() => void runServiceAction("start")}
+												data-local-node-start=""
+											>
 												<Icon name="play" {...uiIcon(14)} />
 												<span>{busyAction === "start" ? "Starting…" : "Start"}</span>
 											</Button>
 										)}
 								{!status.installed && localNode.installService && (
-									<Button type="button" variant="outline" disabled={busyAction !== null} onClick={() => void runServiceAction("install")} data-local-node-install="">
+									<Button
+										type="button"
+										variant="outline"
+										disabled={busyAction !== null}
+										onClick={() => void runServiceAction("install")}
+										data-local-node-install=""
+									>
 										{busyAction === "install" ? "Installing…" : "Install service"}
 									</Button>
 								)}
@@ -847,7 +979,13 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 										}}
 									>
 										{DESKTOP_POLICY_OPTIONS.map((opt) => (
-											<ToggleGroupItem key={opt.id} size="sm" value={opt.id} disabled={busyAction !== null} data-desktop-policy-option={opt.id}>
+											<ToggleGroupItem
+												key={opt.id}
+												size="sm"
+												value={opt.id}
+												disabled={busyAction !== null}
+												data-desktop-policy-option={opt.id}
+											>
 												{opt.label}
 											</ToggleGroupItem>
 										))}
@@ -858,13 +996,24 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 									<div className="mt-3" data-desktop-policy-confirm="">
 										<Callout tone="yellow" title="Confirm full remote control">
 											<p className="text-talk text-muted">
-												Enabling <strong className="text-ink">Full control</strong> allows authorized clients to move the pointer and type on this machine during a human control lease.
+												Enabling <strong className="text-ink">Full control</strong> allows authorized clients to move the pointer and type
+												on this machine during a human control lease.
 											</p>
 											<div className="mt-2.5 flex items-center gap-1.5">
-												<Button type="button" disabled={busyAction !== null} onClick={() => applyDesktopPolicy("control", true)} data-desktop-policy-confirm-accept="">
+												<Button
+													type="button"
+													disabled={busyAction !== null}
+													onClick={() => applyDesktopPolicy("control", true)}
+													data-desktop-policy-confirm-accept=""
+												>
 													Enable full control
 												</Button>
-												<Button type="button" variant="outline" disabled={busyAction !== null} onClick={() => setPendingControlConfirm(false)}>
+												<Button
+													type="button"
+													variant="outline"
+													disabled={busyAction !== null}
+													onClick={() => setPendingControlConfirm(false)}
+												>
 													Cancel
 												</Button>
 											</div>
@@ -882,7 +1031,13 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 									rtcHelper.installed && rtcHelper.plistValid ? (
 										<Badge variant="green">Installed</Badge>
 									) : localNode.installRtcHelper ? (
-										<Button type="button" variant="secondary" disabled={busyAction !== null} onClick={installRtcHelper} data-local-node-install-rtc="">
+										<Button
+											type="button"
+											variant="secondary"
+											disabled={busyAction !== null}
+											onClick={installRtcHelper}
+											data-local-node-install-rtc=""
+										>
 											{busyAction === "rtcHelper" ? "Installing…" : "Install helper"}
 										</Button>
 									) : (
@@ -947,9 +1102,7 @@ function formatDesktopUpdateStatus(state: DesktopUpdateState | undefined): {
 			};
 		case "downloaded":
 			return {
-				label: state.availableVersion
-					? `Pika Desktop v${state.availableVersion} is ready to install.`
-					: "An update is ready to install.",
+				label: state.availableVersion ? `Pika Desktop v${state.availableVersion} is ready to install.` : "An update is ready to install.",
 				pill: { tone: "green", text: "Ready" },
 			};
 		case "error":
@@ -1024,12 +1177,7 @@ function ClientAboutSection({
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 								{updater.state?.status === "downloaded" ? (
-									<Button
-										type="button"
-										disabled={updater.restarting}
-										onClick={() => void updater.restart()}
-										data-desktop-update-restart=""
-									>
+									<Button type="button" disabled={updater.restarting} onClick={() => void updater.restart()} data-desktop-update-restart="">
 										<Icon name="refresh" {...uiIcon(14)} />
 										<span>{updater.restarting ? "Restarting…" : "Restart to update"}</span>
 									</Button>
@@ -1228,7 +1376,12 @@ export function ClientSettingsView({
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing) return;
-			if (document.querySelector("[data-keys-recording], [role='dialog'][aria-modal='true'], [data-base-ui-portal] [role='dialog']:not([data-slot='toast'])")) return;
+			if (
+				document.querySelector(
+					"[data-keys-recording], [role='dialog'][aria-modal='true'], [data-base-ui-portal] [role='dialog']:not([data-slot='toast'])",
+				)
+			)
+				return;
 			const target = event.target as HTMLElement | null;
 			if (event.target instanceof Element && event.target.closest("[data-slot='toast-viewport']")) return;
 			const inEditable = Boolean(
@@ -1287,15 +1440,17 @@ export function ClientSettingsView({
 				{darwinDesktop && <div className="h-11 shrink-0" data-electron-drag="" aria-hidden="true" />}
 
 				<div className="flex h-11 shrink-0 items-center justify-between gap-2 px-2.5">
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="sm"
 						onClick={onClose}
 						data-settings-close=""
-						className="inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+						className="gap-1.5 rounded-xs px-1.5 font-medium text-muted"
 					>
 						<Icon name="arrowLeft" {...uiIcon(14)} />
 						<span>{backLabel}</span>
-					</button>
+					</Button>
 					<Keycap token="Esc" tone="ghost" />
 				</div>
 
@@ -1312,13 +1467,7 @@ export function ClientSettingsView({
 							data-settings-search=""
 							className="h-7 pl-7 pr-7 font-sans text-ui"
 						/>
-						{!searchQuery && (
-							<Keycap
-								token="/"
-								tone="ghost"
-								className="pointer-events-none absolute right-2"
-							/>
-						)}
+						{!searchQuery && <Keycap token="/" tone="ghost" className="pointer-events-none absolute right-2" />}
 					</div>
 				</div>
 
@@ -1331,16 +1480,17 @@ export function ClientSettingsView({
 								<>
 									<div className="px-2 pb-1 text-meta font-medium text-subtle tnum">{searchResults.length} matching</div>
 									{searchResults.map((entry) => (
-										<button
+										<Pressable
 											key={entry.id}
 											type="button"
+											variant="row"
 											onClick={() => jumpToSearchResult(entry)}
 											data-settings-search-hit={entry.id}
-											className="flex w-full flex-col items-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover"
+											className="flex w-full flex-col items-start justify-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 										>
 											<span className="text-meta font-medium text-ink">{entry.title}</span>
 											<span className="w-full truncate text-meta text-muted">{entry.description}</span>
-										</button>
+										</Pressable>
 									))}
 								</>
 							)}
@@ -1353,9 +1503,10 @@ export function ClientSettingsView({
 									{group.items.map((item) => {
 										const active = activeSection === item.id;
 										return (
-											<button
+											<Pressable
 												key={item.id}
 												type="button"
+												variant="row"
 												aria-current={active ? "page" : undefined}
 												data-client-settings-nav={item.id}
 												data-active={active ? "true" : undefined}
@@ -1364,7 +1515,7 @@ export function ClientSettingsView({
 											>
 												<Icon name={item.icon} {...uiIcon(14)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
 												<span className="min-w-0 flex-1 truncate">{item.label}</span>
-											</button>
+											</Pressable>
 										);
 									})}
 								</div>
@@ -1376,17 +1527,17 @@ export function ClientSettingsView({
 				{(onDocs || onSignOut) && (
 					<div className="shrink-0 space-y-0.5 border-t border-line px-2.5 py-2" data-settings-footer="">
 						{onDocs && (
-							<button type="button" onClick={onDocs} data-settings-docs="" className={NAV_ROW_CLS}>
+							<Pressable type="button" variant="row" onClick={onDocs} data-settings-docs="" className={NAV_ROW_CLS}>
 								<Icon name="file" {...uiIcon(14)} className="shrink-0 opacity-65" />
 								<span className="min-w-0 flex-1 truncate">Documentation</span>
 								<Icon name="external" {...uiIcon(14)} className="shrink-0 opacity-55" />
-							</button>
+							</Pressable>
 						)}
 						{onSignOut && (
-							<button type="button" onClick={onSignOut} data-sign-out="" className={NAV_ROW_CLS}>
+							<Pressable type="button" variant="row" onClick={onSignOut} data-sign-out="" className={NAV_ROW_CLS}>
 								<Icon name="signOut" {...uiIcon(14)} className="shrink-0 opacity-65" />
 								<span className="min-w-0 flex-1 truncate">Sign out</span>
-							</button>
+							</Pressable>
 						)}
 					</div>
 				)}
@@ -1399,122 +1550,132 @@ export function ClientSettingsView({
 					{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 				>
 					<div className="flex items-center justify-between gap-2">
-						<button
-							type="button"
-							onClick={onClose}
-							aria-label={backLabel}
-							className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xs px-1.5 text-ui font-medium text-muted hover:bg-hover hover:text-ink max-sm:h-11 max-sm:px-2"
-						>
+						<Button type="button" variant="ghost" size="sm" onClick={onClose} aria-label={backLabel} className="max-sm:h-11 max-sm:px-2">
 							<Icon name="arrowLeft" {...uiIcon(14)} />
 							<span>Back</span>
-						</button>
-						<button
+						</Button>
+						<IconButton
 							type="button"
+							variant="ghost"
+							label="Search settings"
 							onClick={() => setMobileSearchOpen((v) => !v)}
-							aria-label="Search settings"
-							className="inline-flex size-7 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink max-sm:size-11"
+							className="rounded-xs text-muted max-sm:size-11"
 						>
 							<Icon name="search" {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 					{mobileSearchOpen && (
-						<Input type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search settings…" aria-label="Search settings" className="h-7 font-sans text-ui max-sm:h-11" />
+						<Input
+							type="search"
+							value={searchQuery}
+							onChange={(e) => setSearchQuery(e.target.value)}
+							placeholder="Search settings…"
+							aria-label="Search settings"
+							className="h-7 font-sans text-ui max-sm:h-11"
+						/>
 					)}
 					<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
 						{visibleSections.map((item) => (
-							<button
+							<Button
 								key={item.id}
 								type="button"
+								variant="ghost"
+								size="sm"
 								onClick={() => selectSection(item.id)}
 								className={cn(
-									"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-xs px-2 text-ui font-medium transition-colors max-sm:h-11 max-sm:px-3",
-									activeSection === item.id ? "bg-page text-ink" : "text-muted hover:text-ink",
+									"shrink-0 gap-1.5 rounded-xs px-2 font-medium max-sm:h-11 max-sm:px-3",
+									activeSection === item.id ? "bg-page text-ink" : "text-muted",
 								)}
 							>
 								<Icon name={item.icon} {...uiIcon(14)} />
 								<span>{item.label}</span>
-							</button>
+							</Button>
 						))}
 					</div>
 				</div>
 
 				{darwinDesktop && <div className="hidden h-11 shrink-0 md:block" data-electron-drag="" aria-hidden="true" />}
 
-				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+				<div
+					ref={setScrollRoot}
+					data-scroll-root=""
+					data-client-settings-canvas={activeSection}
+					className="flex min-h-0 flex-1 flex-col overflow-hidden"
+				>
 					<ScrollRootContext.Provider value={scrollRoot}>
 						<SettingsFooterContext.Provider value={footerSlot}>
-						<div className="min-h-0 flex-1 overflow-y-auto scroll-stable">
-						<div className="mx-auto w-full max-w-[680px] px-5 pt-6 pb-24 sm:px-8">
-							{!hideSectionHeader && (
-								<header className="border-b border-line pb-4">
-									<h1 className="text-heading font-semibold text-ink">{heading.title}</h1>
-									<p className="mt-1 text-talk text-muted">{heading.subtitle}</p>
-								</header>
-							)}
+							<div className="min-h-0 flex-1 overflow-y-auto scroll-stable">
+								<div className="mx-auto w-full max-w-[680px] px-5 pt-6 pb-24 sm:px-8">
+									{!hideSectionHeader && (
+										<header className="border-b border-line pb-4">
+											<h1 className="text-heading font-semibold text-ink">{heading.title}</h1>
+											<p className="mt-1 text-talk text-muted">{heading.subtitle}</p>
+										</header>
+									)}
 
-							<div className={hideSectionHeader ? undefined : "mt-6"}>
-								{activeSection === "general" ? (
-									<ClientGeneralSection
-										{...(notificationPermission ? { notificationPermission } : {})}
-										{...(onEnableNotifications ? { onEnableNotifications } : {})}
-										onFeedback={showFeedback}
-									/>
-								) : activeSection === "appearance" ? (
-									<div className="space-y-8" data-client-settings-panel="appearance">
-										<AppearanceSection onFeedback={showFeedback} hideHeading />
+									<div className={hideSectionHeader ? undefined : "mt-6"}>
+										{activeSection === "general" ? (
+											<ClientGeneralSection
+												{...(notificationPermission ? { notificationPermission } : {})}
+												{...(onEnableNotifications ? { onEnableNotifications } : {})}
+												onFeedback={showFeedback}
+											/>
+										) : activeSection === "appearance" ? (
+											<div className="space-y-8" data-client-settings-panel="appearance">
+												<AppearanceSection onFeedback={showFeedback} hideHeading />
+											</div>
+										) : activeSection === "shortcuts" ? (
+											<div data-client-settings-panel="shortcuts">
+												<KeysHelpContent onFeedback={showFeedback} />
+											</div>
+										) : activeSection === "desktop" && desktop.bridge ? (
+											<DesktopLocalNodeSection bridge={desktop.bridge} onFeedback={showFeedback} />
+										) : activeSection === "models" ? (
+											<div className="space-y-8" data-client-settings-panel="models">
+												<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
+												<UnifiedProvidersSection
+													onSynced={() => {
+														workspace?.onRefreshAllModels?.();
+														setMagpieQuotaRefreshTick((n) => n + 1);
+													}}
+													onFeedback={showFeedback}
+													cloudEnabled={cloudEnabled}
+												/>
+												<MagpieQuotaSection workspace={workspace} refreshSignal={magpieQuotaRefreshTick} />
+												{cloudEnabled && <CloudMcpSettingsSection onFeedback={showFeedback} />}
+											</div>
+										) : activeSection === "nodes" ? (
+											<div data-client-settings-panel="nodes">
+												<NodesSettingsSection
+													workspace={workspace}
+													selectedNodeId={activeNodeId}
+													onSelectNodeId={setActiveNodeId}
+													onFeedback={showFeedback}
+												/>
+											</div>
+										) : activeSection === "publishing" ? (
+											<div data-client-settings-panel="publishing">
+												<PublishingDataSection onFeedback={showFeedback} onOpenStatisticsVisitors={onOpenStatisticsVisitors} />
+											</div>
+										) : activeSection === "sessions" ? (
+											<div data-client-settings-panel="sessions">
+												<AccountSessionsSection {...(onSignOut ? { onSignOut } : {})} onFeedback={showFeedback} />
+											</div>
+										) : (
+											<ClientAboutSection
+												{...(version ? { version } : {})}
+												{...(revision ? { revision } : {})}
+												{...(socket ? { socket } : {})}
+												{...(typeof onlineNodes === "number" ? { onlineNodes } : {})}
+												{...(typeof totalNodes === "number" ? { totalNodes } : {})}
+												{...(renderer ? { renderer } : {})}
+												{...(onDocs ? { onDocs } : {})}
+												onFeedback={showFeedback}
+											/>
+										)}
 									</div>
-								) : activeSection === "shortcuts" ? (
-									<div data-client-settings-panel="shortcuts">
-										<KeysHelpContent onFeedback={showFeedback} />
-									</div>
-								) : activeSection === "desktop" && desktop.bridge ? (
-									<DesktopLocalNodeSection bridge={desktop.bridge} onFeedback={showFeedback} />
-								) : activeSection === "models" ? (
-									<div className="space-y-8" data-client-settings-panel="models">
-										<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
-										<UnifiedProvidersSection
-											onSynced={() => {
-												workspace?.onRefreshAllModels?.();
-												setMagpieQuotaRefreshTick((n) => n + 1);
-											}}
-											onFeedback={showFeedback}
-											cloudEnabled={cloudEnabled}
-										/>
-										<MagpieQuotaSection workspace={workspace} refreshSignal={magpieQuotaRefreshTick} />
-										{cloudEnabled && <CloudMcpSettingsSection onFeedback={showFeedback} />}
-									</div>
-								) : activeSection === "nodes" ? (
-									<div data-client-settings-panel="nodes">
-										<NodesSettingsSection
-											workspace={workspace}
-											selectedNodeId={activeNodeId}
-											onSelectNodeId={setActiveNodeId}
-											onFeedback={showFeedback}
-										/>
-									</div>
-								) : activeSection === "publishing" ? (
-									<div data-client-settings-panel="publishing">
-										<PublishingDataSection onFeedback={showFeedback} onOpenStatisticsVisitors={onOpenStatisticsVisitors} />
-									</div>
-								) : activeSection === "sessions" ? (
-									<div data-client-settings-panel="sessions">
-										<AccountSessionsSection {...(onSignOut ? { onSignOut } : {})} onFeedback={showFeedback} />
-									</div>
-								) : (
-									<ClientAboutSection
-										{...(version ? { version } : {})}
-										{...(revision ? { revision } : {})}
-										{...(socket ? { socket } : {})}
-										{...(typeof onlineNodes === "number" ? { onlineNodes } : {})}
-										{...(typeof totalNodes === "number" ? { totalNodes } : {})}
-										{...(renderer ? { renderer } : {})}
-										{...(onDocs ? { onDocs } : {})}
-										onFeedback={showFeedback}
-									/>
-								)}
+								</div>
 							</div>
-						</div>
-						</div>
 						</SettingsFooterContext.Provider>
 					</ScrollRootContext.Provider>
 					<div ref={setFooterSlot} data-settings-footer-slot="" className="shrink-0 empty:hidden" />

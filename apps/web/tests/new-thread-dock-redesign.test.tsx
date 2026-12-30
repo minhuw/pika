@@ -5,15 +5,15 @@ import { PikaApi } from "../src/lib/api";
 import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";
 import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
 import type { AgentModelProviderCatalog, NodeSandboxDiagnostic, NodeSandboxStatusResult, Requests } from "../src/nodes/contract";
-import { DraftThreadView, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "../src/nodes/workspace/DraftThreadView";
+import { type DraftThreadSubmitParams, DraftThreadView, type OpenSpawnDialogContext } from "../src/nodes/workspace/DraftThreadView";
 import { UNSCOPED_PROJECT_VALUE } from "../src/nodes/workspace/ProjectContextSelector";
 import { computeLocalProjectKey } from "../src/nodes/workspace/projectContext";
 import { WorkspaceHub } from "../src/nodes/workspace/store";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
+import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { WorkspaceDialogsLayer } from "../src/pages/workspace/WorkspaceDialogsLayer";
-import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { folderCheckout, gitCheckout } from "./support/checkouts";
 import { renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -227,11 +227,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 		// Re-open, switch node -> invokes onSelectNode and closes.
 		fireEvent.click(trigger);
-		fireEvent.click(await waitFor(() => {
-			const el = q("[data-draft-node-option='n-air']");
-			if (!el) throw new Error("missing n-air");
-			return el;
-		}));
+		fireEvent.click(
+			await waitFor(() => {
+				const el = q("[data-draft-node-option='n-air']");
+				if (!el) throw new Error("missing n-air");
+				return el;
+			}),
+		);
 		expect(onSelectNode).toHaveBeenCalledWith("n-air", undefined);
 		await waitFor(() => expect(q("[data-draft-target-popover]")).toBeNull());
 
@@ -255,11 +257,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 		// Browse… inside popover closes popover and applies picked folder.
 		fireEvent.click(trigger);
-		fireEvent.click(await waitFor(() => {
-			const el = q("[data-draft-browse-folder-option]");
-			if (!el) throw new Error("missing browse button");
-			return el;
-		}));
+		fireEvent.click(
+			await waitFor(() => {
+				const el = q("[data-draft-browse-folder-option]");
+				if (!el) throw new Error("missing browse button");
+				return el;
+			}),
+		);
 		await waitFor(() => expect(onPickNative).toHaveBeenCalledTimes(1));
 		await waitFor(() => expect(trigger.textContent).toContain("minhu-homelab / ~/picked-via-browse"));
 		expect(q("[data-draft-target-popover]")).toBeNull();
@@ -322,11 +326,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 			// Switch to 2-project remote-less local Git checkout inside target popover.
 			fireEvent.click(q("[data-draft-target-trigger]")!);
-			fireEvent.click(await waitFor(() => {
-				const el = q(`[data-draft-worktree-option="${localPath}"]`, portalRoot);
-				if (!el) throw new Error("missing local-shared option");
-				return el;
-			}));
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q(`[data-draft-worktree-option="${localPath}"]`, portalRoot);
+					if (!el) throw new Error("missing local-shared option");
+					return el;
+				}),
+			);
 
 			// Inline borderless quiet ProjectContextSelector appears on the same rail (with no noisy sibling Manage button).
 			const rail = q("[data-draft-target-rail]")!;
@@ -501,11 +507,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			// 1. Pick Project Beta on the quiet rail, click ⋯, wait for live sandboxDefault=true, toggle explicitly OFF, and spawn.
 			const selectTrigger = q<HTMLButtonElement>("[data-project-context-select]")!;
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q("[data-project-context-option='proj_b']", portalRoot);
-				if (!el) throw new Error("missing proj_b");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q("[data-project-context-option='proj_b']", portalRoot);
+					if (!el) throw new Error("missing proj_b");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Project Beta"));
 
 			fireEvent.click(q("[data-draft-open-spawn-dialog]")!);
@@ -537,11 +545,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			// 2. Switch to Unscoped (null), re-open via ⋯ with live sandboxDefault=false, toggle explicitly ON, and spawn.
 			nodeSandboxStatus.mockResolvedValueOnce(makeSandboxStatus(false));
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
-				if (!el) throw new Error("missing unscoped");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
+					if (!el) throw new Error("missing unscoped");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Unscoped"));
 
 			fireEvent.click(q("[data-draft-open-spawn-dialog]")!);
@@ -599,20 +609,24 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			// 1. Select explicit Project Beta + enable worktree isolation with branch feat/keep-me.
 			const selectTrigger = q<HTMLButtonElement>("[data-project-context-select]")!;
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q("[data-project-context-option='proj_b']", portalRoot);
-				if (!el) throw new Error("missing proj_b");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q("[data-project-context-option='proj_b']", portalRoot);
+					if (!el) throw new Error("missing proj_b");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Project Beta"));
 
 			const targetTrigger = q<HTMLButtonElement>("[data-draft-target-trigger]")!;
 			fireEvent.click(targetTrigger);
-			fireEvent.click(await waitFor(() => {
-				const el = q("[data-draft-worktree-toggle]", portalRoot);
-				if (!el) throw new Error("missing worktree toggle");
-				return el;
-			}));
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-worktree-toggle]", portalRoot);
+					if (!el) throw new Error("missing worktree toggle");
+					return el;
+				}),
+			);
 			const branchInput = q<HTMLInputElement>("[data-draft-branch-input]", portalRoot)!;
 			fireEvent.change(branchInput, { target: { value: "feat/keep-me" } });
 
@@ -668,11 +682,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 			// 4. Switch to explicit Unscoped (null), type provisional path, Escape -> explicit null & isolation preserved!
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
-				if (!el) throw new Error("missing unscoped");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
+					if (!el) throw new Error("missing unscoped");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Unscoped"));
 
 			fireEvent.click(targetTrigger);
@@ -729,20 +745,24 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			// Choose explicit Project Beta + enable worktree isolation.
 			const selectTrigger = q<HTMLButtonElement>("[data-project-context-select]")!;
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q("[data-project-context-option='proj_b']", portalRoot);
-				if (!el) throw new Error("missing proj_b");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q("[data-project-context-option='proj_b']", portalRoot);
+					if (!el) throw new Error("missing proj_b");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Project Beta"));
 
 			const targetTrigger = q<HTMLButtonElement>("[data-draft-target-trigger]")!;
 			fireEvent.click(targetTrigger);
-			fireEvent.click(await waitFor(() => {
-				const el = q("[data-draft-worktree-toggle]", portalRoot);
-				if (!el) throw new Error("missing worktree toggle");
-				return el;
-			}));
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-worktree-toggle]", portalRoot);
+					if (!el) throw new Error("missing worktree toggle");
+					return el;
+				}),
+			);
 			fireEvent.change(q<HTMLInputElement>("[data-draft-branch-input]", portalRoot)!, { target: { value: "feat/slash-safe" } });
 
 			// Append trailing slash to checkout path and confirm via Enter.
@@ -768,11 +788,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 			// Switch to explicit Unscoped (null), confirm absolute path with multiple trailing slashes via Apply button.
 			fireEvent.click(selectTrigger);
-			pickSelectOption(await waitFor(() => {
-				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
-				if (!el) throw new Error("missing unscoped");
-				return el;
-			}));
+			pickSelectOption(
+				await waitFor(() => {
+					const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
+					if (!el) throw new Error("missing unscoped");
+					return el;
+				}),
+			);
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Unscoped"));
 
 			fireEvent.click(targetTrigger);

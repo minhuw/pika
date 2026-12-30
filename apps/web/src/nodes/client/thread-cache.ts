@@ -214,7 +214,8 @@ export function enforceGlobalLoadedEntriesLru(
 		}
 		const targetMap = inPlaceMap
 			? entry.agentThreads
-			: (clonedMaps.get(entry) ?? (() => {
+			: (clonedMaps.get(entry) ??
+				(() => {
 					const copy = new Map(entry.agentThreads);
 					clonedMaps.set(entry, copy);
 					return copy;
@@ -442,7 +443,13 @@ export function enforceGlobalThreadBudgets(
 export function markThreadLoading(entry: NodeEntry, agentId: string): boolean {
 	const existing = entry.agentThreads.get(agentId);
 	if (existing?.hydrationState === "hydrated") return false;
-	const base = existing ?? emptyThread(agentId, false, entry.rawAgents.find((a) => a.agentId === agentId));
+	const base =
+		existing ??
+		emptyThread(
+			agentId,
+			false,
+			entry.rawAgents.find((a) => a.agentId === agentId),
+		);
 	if (base.hydrationState === "loading" && existing) return false;
 	setThread(entry, agentId, { ...base, hydrationState: "loading" }, true);
 	return true;
@@ -875,7 +882,8 @@ export function reconcilePendingSpawnState(
 			options.promptAccepted && initialPromptId
 				? (thread.optimisticPrompts ?? []).map((p) => (p.id === initialPromptId ? { ...p, settled: true } : p))
 				: (thread.optimisticPrompts ?? []);
-		const recPrompts = record || options.promptAccepted ? reconcileThreadPrompts(ctx.streamStore, node, agentId, prompts, thread.entries) : null;
+		const recPrompts =
+			record || options.promptAccepted ? reconcileThreadPrompts(ctx.streamStore, node, agentId, prompts, thread.entries) : null;
 		notifyHandoffs = recPrompts?.notifyHandoffs ?? null;
 
 		const hasAssistantOrStream =

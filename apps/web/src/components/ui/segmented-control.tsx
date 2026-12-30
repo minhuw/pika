@@ -16,8 +16,7 @@ export type SegmentedOption<T extends string> =
 			title?: string;
 	  };
 
-export interface SegmentedControlProps<T extends string>
-	extends Omit<ComponentProps<"div">, "defaultValue" | "onChange" | "dir"> {
+export interface SegmentedControlProps<T extends string> extends Omit<ComponentProps<"div">, "defaultValue" | "onChange" | "dir"> {
 	/** Accessible label (`aria-label`) describing the control group. */
 	label: string;
 	value: T;
@@ -85,17 +84,11 @@ export function SegmentedControl<T extends string>({
 	);
 }
 
-export interface SegmentedControlItemProps
-	extends Omit<ComponentProps<typeof ToggleGroupItem>, "fullWidth"> {
+export interface SegmentedControlItemProps extends Omit<ComponentProps<typeof ToggleGroupItem>, "fullWidth"> {
 	/** Compact square padding for icon-only segments (requires `aria-label`). */
 	icon?: boolean;
 }
 
-export function SegmentedControlItem({
-	icon = false,
-	size = "sm",
-	className,
-	...props
-}: SegmentedControlItemProps) {
+export function SegmentedControlItem({ icon = false, size = "sm", className, ...props }: SegmentedControlItemProps) {
 	return <ToggleGroupItem size={size} className={cn(icon && "w-6.5 px-0", className)} {...props} />;
 }

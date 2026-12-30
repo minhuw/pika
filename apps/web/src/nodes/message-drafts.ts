@@ -10,14 +10,7 @@
  * Per `decisions.md` #11: a message draft belongs to one window while open and is claimed when
  * that window closes; there is no live cross-window overwrite while typing.
  */
-import {
-	createMemoryDevice,
-	type Entry,
-	type Holder,
-	newEntryId,
-	Outbox,
-	type Store,
-} from "@pika/outbox";
+import { createMemoryDevice, type Entry, type Holder, newEntryId, Outbox, type Store } from "@pika/outbox";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { outboxForScope } from "../lib/outbox";
 import type { AgentImage, Checkout, PendingAgentUIRequest } from "./contract";
@@ -97,8 +90,12 @@ const cleanMeta = (meta: ThreadDraftMeta | undefined): ThreadDraftMeta | undefin
 	};
 };
 
-const isEmptyContent = (text: string, images: readonly AgentImage[], chips: readonly SurfaceContextChip[], meta?: ThreadDraftMeta): boolean =>
-	!text.trim() && images.length === 0 && chips.length === 0 && !hasMeta(meta);
+const isEmptyContent = (
+	text: string,
+	images: readonly AgentImage[],
+	chips: readonly SurfaceContextChip[],
+	meta?: ThreadDraftMeta,
+): boolean => !text.trim() && images.length === 0 && chips.length === 0 && !hasMeta(meta);
 
 const sameImages = (a: readonly AgentImage[], b: readonly AgentImage[]): boolean =>
 	a === b || (a.length === b.length && a.every((image, i) => image.data === b[i]!.data && image.mimeType === b[i]!.mimeType));
@@ -146,7 +143,9 @@ interface AnswerData {
 const answerKey = (agentId: string, requestId: string): string => JSON.stringify([agentId, requestId]);
 
 function isAnswerData(value: unknown): value is AnswerData {
-	return Boolean(value && typeof value === "object" && typeof (value as AnswerData).answers === "object" && (value as AnswerData).answers !== null);
+	return Boolean(
+		value && typeof value === "object" && typeof (value as AnswerData).answers === "object" && (value as AnswerData).answers !== null,
+	);
 }
 
 /** Answers to agent questions (`AskUserCard`), backed by `@pika/outbox` (`answers` address). */
@@ -154,9 +153,17 @@ export class AnswerDrafts {
 	readonly #getHolder: () => Holder;
 	readonly #notify: () => void;
 	readonly #listeners = new Set<() => void>();
-	#allSnapshot: readonly { id: string; text: string; at: number; answers: Readonly<Record<string, AnswerToQuestion>>; noteOpen: boolean }[] = [];
+	#allSnapshot: readonly {
+		id: string;
+		text: string;
+		at: number;
+		answers: Readonly<Record<string, AnswerToQuestion>>;
+		noteOpen: boolean;
+	}[] = [];
 
-	readonly all: Store<readonly { id: string; text: string; at: number; answers: Readonly<Record<string, AnswerToQuestion>>; noteOpen: boolean }[]>;
+	readonly all: Store<
+		readonly { id: string; text: string; at: number; answers: Readonly<Record<string, AnswerToQuestion>>; noteOpen: boolean }[]
+	>;
 
 	constructor(getHolder: () => Holder, notify: () => void) {
 		this.#getHolder = getHolder;
@@ -566,10 +573,7 @@ export class MessageDrafts {
 			for (const entry of slot.holder.entries.get()) {
 				if (!isMessageEntry(entry)) continue;
 				const parsed = asMessageData(entry.data);
-				if (
-					parsed.images.some((img) => img.data === data) ||
-					parsed.chips.some((chip) => chip.image?.data === data)
-				) {
+				if (parsed.images.some((img) => img.data === data) || parsed.chips.some((chip) => chip.image?.data === data)) {
 					return true;
 				}
 			}
@@ -717,11 +721,7 @@ export class MessageDrafts {
 					...(existingOpen ? existingOpen.data.chips : []),
 				];
 				runChange(() => {
-					this.#putDraft(
-						slot,
-						{ text: own.text, images: own.images, chips, ...(resolvedMeta ? { meta: resolvedMeta } : {}) },
-						base.back,
-					);
+					this.#putDraft(slot, { text: own.text, images: own.images, chips, ...(resolvedMeta ? { meta: resolvedMeta } : {}) }, base.back);
 				});
 				own = { text: own.text, images: own.images, ...(resolvedMeta ? { meta: resolvedMeta } : {}) };
 				base = {
@@ -812,7 +812,15 @@ export class MessageDrafts {
 					if (remainingChips.length > 0) {
 						void holder
 							.write({
-								put: [{ id: newEntryId("msg"), kind: "message", state: "open", words: "", data: { images: [], chips: remainingChips } satisfies MessageEntryData }],
+								put: [
+									{
+										id: newEntryId("msg"),
+										kind: "message",
+										state: "open",
+										words: "",
+										data: { images: [], chips: remainingChips } satisfies MessageEntryData,
+									},
+								],
 							})
 							.catch(() => {});
 					}
@@ -956,7 +964,16 @@ export class MessageDrafts {
 				const replacementId = newEntryId("msg");
 				void holder
 					.write({
-						put: [{ id: replacementId, kind: "message", state: "returned", words: item.words, data: nextData, ...(item.reason ? { reason: item.reason } : {}) }],
+						put: [
+							{
+								id: replacementId,
+								kind: "message",
+								state: "returned",
+								words: item.words,
+								data: nextData,
+								...(item.reason ? { reason: item.reason } : {}),
+							},
+						],
 						remove: [{ id: item.id, into: replacementId }],
 					})
 					.catch(() => {});
@@ -1025,4 +1042,5 @@ export function useHasDraft(node: string, conversation: string): boolean {
 }
 
 /** Somebody writes in the field, or in a part of it: nothing changes there now. Of all windows only one has the keyboard. */
-export const isWriting = (field: Element | null): boolean => field !== null && document.hasFocus() && field.contains(document.activeElement);
+export const isWriting = (field: Element | null): boolean =>
+	field !== null && document.hasFocus() && field.contains(document.activeElement);

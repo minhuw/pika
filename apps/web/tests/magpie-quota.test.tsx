@@ -3,12 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { NodeRequestError } from "../src/nodes/channel";
 import { ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import { NodesClient } from "../src/nodes/client";
-import {
-	formatQuotaPercent,
-	formatQuotaReset,
-	normalizeMagpieQuotaReport,
-	resolveModelQuota,
-} from "../src/nodes/client/magpie-quota";
+import { formatQuotaPercent, formatQuotaReset, normalizeMagpieQuotaReport, resolveModelQuota } from "../src/nodes/client/magpie-quota";
 import type { Body, ClientMessage, MagpieQuotaReport } from "../src/nodes/contract";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
@@ -77,7 +72,12 @@ function createNodeServer() {
 			queueMicrotask(() => {
 				(sock as { readyState: number }).readyState = 1;
 				sock.onopen?.(new Event("open"));
-				emit({ type: "welcome", serverVersion: "0.8.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+				emit({
+					type: "welcome",
+					serverVersion: "0.8.0",
+					transportVersion: 2,
+					limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+				});
 				emit({ type: "nodes", items: [...server.nodes.values()].map((n) => ({ id: n.id, name: "node-alpha", online: true })) });
 			});
 			return sock;
@@ -86,10 +86,7 @@ function createNodeServer() {
 	return server;
 }
 
-async function setupClientNode(opts: {
-	caps?: string[];
-	onMessage?: (msg: ClientMessage, fake: FakeNode) => void;
-} = {}) {
+async function setupClientNode(opts: { caps?: string[]; onMessage?: (msg: ClientMessage, fake: FakeNode) => void } = {}) {
 	const server = createNodeServer();
 	const node = await FakeNode.create("node-1");
 	const baseWelcome = node.welcome.bind(node);
@@ -419,12 +416,7 @@ describe("ModelPickerPopover Magpie quota badges", () => {
 	it("renders modelsError and Retry button inside the empty picker state", () => {
 		const onRetry = vi.fn();
 		render(
-			<ModelPickerPopover
-				providers={[]}
-				modelsError="upstream Magpie returned HTTP 502"
-				onRetryModels={onRetry}
-				onSelect={vi.fn()}
-			/>,
+			<ModelPickerPopover providers={[]} modelsError="upstream Magpie returned HTTP 502" onRetryModels={onRetry} onSelect={vi.fn()} />,
 		);
 		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
 		expect(document.querySelector("[data-model-picker-error]")?.textContent).toContain("HTTP 502");
@@ -437,7 +429,10 @@ describe("ModelPickerPopover Magpie quota badges", () => {
 			hasCapability: vi.fn(() => false),
 			peekMagpieQuota: vi.fn(() => undefined),
 			fetchMagpieQuota: vi.fn(async () => undefined),
-			getSnapshot: () => ({ status: "open" as const, nodes: [makeNodeView("node-old", [], { capabilities: ["terminal", "files", "agent"] })] }),
+			getSnapshot: () => ({
+				status: "open" as const,
+				nodes: [makeNodeView("node-old", [], { capabilities: ["terminal", "files", "agent"] })],
+			}),
 		} as unknown as NodesClient;
 
 		render(
@@ -513,12 +508,7 @@ describe("ClientSettingsView Magpie Subscription Quota panel", () => {
 		} as unknown as NodesClient;
 
 		renderWithApi(
-			<ClientSettingsView
-				section="models"
-				onSelectSection={noop}
-				onClose={noop}
-				workspace={{ client: mockClient, nodes: [nodeView] }}
-			/>,
+			<ClientSettingsView section="models" onSelectSection={noop} onClose={noop} workspace={{ client: mockClient, nodes: [nodeView] }} />,
 			createFakeServer({ features: ["nodes"] }).fetch,
 			"/workspace",
 		);
@@ -552,12 +542,7 @@ describe("ClientSettingsView Magpie Subscription Quota panel", () => {
 		} as unknown as NodesClient;
 
 		renderWithApi(
-			<ClientSettingsView
-				section="models"
-				onSelectSection={noop}
-				onClose={noop}
-				workspace={{ client: n1Client, nodes: [n1Node] }}
-			/>,
+			<ClientSettingsView section="models" onSelectSection={noop} onClose={noop} workspace={{ client: n1Client, nodes: [n1Node] }} />,
 			createFakeServer({ features: ["nodes"] }).fetch,
 			"/workspace",
 		);

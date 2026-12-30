@@ -22,6 +22,8 @@ export interface SaveBarProps extends ComponentPropsWithoutRef<"div"> {
 	savingLabel?: string;
 	/** Form ID when Save submits an associated `<form>`. */
 	form?: string;
+	/** Extra attributes for the save `<button>` itself (e.g. test hooks), distinct from the bar container. */
+	saveButtonProps?: ComponentPropsWithoutRef<"button"> & Record<`data-${string}`, string | undefined>;
 	/** Keep rendered even when `!dirty` (e.g. inline form footers); defaults to hiding when clean and error-free. */
 	alwaysVisible?: boolean;
 }
@@ -39,6 +41,7 @@ export function SaveBar({
 	saveLabel = "Save",
 	savingLabel = "Saving…",
 	form,
+	saveButtonProps,
 	alwaysVisible = false,
 	className,
 	...props
@@ -48,10 +51,7 @@ export function SaveBar({
 		<div
 			data-slot="save-bar"
 			data-dirty={dirty ? "true" : "false"}
-			className={cn(
-				"flex shrink-0 items-center justify-between gap-3 border-t border-line bg-page/95 px-5 py-2.5",
-				className,
-			)}
+			className={cn("flex shrink-0 items-center justify-between gap-3 border-t border-line bg-page/95 px-5 py-2.5", className)}
 			{...props}
 		>
 			<div className="flex min-w-0 items-center gap-2.5">
@@ -74,11 +74,12 @@ export function SaveBar({
 				)}
 				{(onSave || form) && (
 					<Button
+						{...saveButtonProps}
 						type={form ? "submit" : "button"}
 						form={form}
 						variant={dirty ? "default" : "secondary"}
 						size="sm"
-						disabled={disabled || saving || !dirty}
+						disabled={disabled || saving || (!form && !dirty)}
 						onClick={form ? undefined : onSave}
 					>
 						{saving ? savingLabel : saveLabel}

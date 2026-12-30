@@ -69,7 +69,11 @@ export function normalizeRepoProjectKey(rawUrl: string): string {
 	return authority ? `repo:${scheme}://${authority}${path}` : "";
 }
 
-const stripRepoPrefix = (key: string): string => key.replace(/^repo:/, "").replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+const stripRepoPrefix = (key: string): string =>
+	key
+		.replace(/^repo:/, "")
+		.replace(/^https?:\/\//i, "")
+		.replace(/\/+$/, "");
 const pathSegments = (path: string | undefined): string[] => (path ? sanitize(path).replace(/\\/g, "/").split("/").filter(Boolean) : []);
 const basenameOfPath = (path: string | undefined): string => pathSegments(path).at(-1) ?? "";
 
@@ -109,7 +113,11 @@ export function resolveAgentProjectMeta(
 	const rawProjectKey = agent?.projectKey?.trim();
 	const rawProjectRoot = agent?.projectRoot?.trim() || checkout?.path || agentCwd(item);
 	const rawProjectName =
-		agent?.projectName?.trim() || railProject?.name || (checkout ? sanitize(checkout.name) : "") || basenameOfPath(rawProjectRoot) || "Other";
+		agent?.projectName?.trim() ||
+		railProject?.name ||
+		(checkout ? sanitize(checkout.name) : "") ||
+		basenameOfPath(rawProjectRoot) ||
+		"Other";
 
 	if (rawProjectKey) {
 		const canonicalKey = rawProjectKey.startsWith("repo:") ? normalizeRepoProjectKey(rawProjectKey) || rawProjectKey : rawProjectKey;
@@ -123,7 +131,8 @@ export function resolveAgentProjectMeta(
 	}
 	if (railProject?.repository) {
 		const normalized = normalizeRepoProjectKey(railProject.repository);
-		if (normalized) return { projectKey: normalized, projectName: rawProjectName, projectRoot: rawProjectRoot, repository: railProject.repository };
+		if (normalized)
+			return { projectKey: normalized, projectName: rawProjectName, projectRoot: rawProjectRoot, repository: railProject.repository };
 	}
 	if (railProject?.serverKey) {
 		const normalized = railProject.serverKey.startsWith("repo:") ? normalizeRepoProjectKey(railProject.serverKey) : railProject.serverKey;
@@ -286,7 +295,8 @@ export function groupAgentsByProject(
 						for (const id of extra.nodeIds) primary.nodeIds.add(id);
 						for (const [id, name] of extra.nodeNames) primary.nodeNames.set(id, name);
 						for (const rp of extra.railProjects) {
-							if (!primary.railProjects.some((cur) => cur.nodeId === rp.nodeId && cur.project.id === rp.project.id)) primary.railProjects.push(rp);
+							if (!primary.railProjects.some((cur) => cur.nodeId === rp.nodeId && cur.project.id === rp.project.id))
+								primary.railProjects.push(rp);
 						}
 						for (const agent of extra.agents) {
 							if (!primary.agents.some((cur) => cur.key === agent.key)) primary.agents.push(agent);
@@ -475,7 +485,11 @@ export function groupAgentsByWorkspace(
 	};
 }
 
-export function groupAgentsByMachine(nodes: readonly NodeView[], agents: readonly RailAgent[], order: ReadonlyMap<string, number>): MachineGroupItem[] {
+export function groupAgentsByMachine(
+	nodes: readonly NodeView[],
+	agents: readonly RailAgent[],
+	order: ReadonlyMap<string, number>,
+): MachineGroupItem[] {
 	const byNode = new Map<string, RailAgent[]>();
 	for (const agent of sortByOrder(agents, order)) pushMap(byNode, agent.node.info.id, agent);
 	return nodes.map((node) => ({ node, agents: byNode.get(node.info.id) ?? [] }));

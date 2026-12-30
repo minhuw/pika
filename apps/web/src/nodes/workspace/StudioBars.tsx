@@ -1,25 +1,24 @@
 /** 44px top-strip studio controls and collapsible bottom terminal drawer (`docs/specs/DESIGN_SYSTEM.md`, "Bar"). */
 
 import { Clipboard, Crop, Crosshair, GitBranch, Lock, Monitor, Pencil, Plus, RotateCw, Terminal, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { type FormEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Input } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
 import { paneLabel } from "../client";
 import { sanitize, type TerminalInfo } from "../contract";
-import { isDirty, type EditorSnapshot } from "../editor";
+import { type EditorSnapshot, isDirty } from "../editor";
 import { diffKind } from "../FilePanel";
 import { baseName } from "../files";
 import type { TerminalSlots } from "../panes/slot-contract";
 import type { RtcTransportKind } from "../rtc";
 import type { WorkspaceTab } from "./model";
 
-const STUDIO_GHOST_BTN = "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui font-medium ws-ghost disabled:opacity-45";
+const STUDIO_GHOST_BTN = "h-7 gap-1.5 px-2 text-ui";
 
 function StudioLeaseToggleButton(props: {
 	prefix: "browser" | "desktop";
@@ -29,18 +28,20 @@ function StudioLeaseToggleButton(props: {
 	onHandBackAndContinue: () => void;
 }) {
 	return (
-		<button
+		<Button
 			type="button"
+			variant={props.interactive ? "primary" : "secondary"}
+			size="sm"
 			disabled={props.disabled}
 			onClick={props.interactive ? props.onHandBackAndContinue : props.onTakeControl}
-			{...{ [`data-${props.prefix}-lease-toggle`]: "", [props.interactive ? `data-${props.prefix}-hand-back` : `data-${props.prefix}-take-control`]: "" }}
-			className={cn(
-				"inline-flex h-7 shrink-0 items-center rounded-sm px-2.5 text-ui font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
-				props.interactive ? "bg-ink text-page hover:opacity-85" : "bg-soft text-ink hover:bg-hover",
-			)}
+			{...{
+				[`data-${props.prefix}-lease-toggle`]: "",
+				[props.interactive ? `data-${props.prefix}-hand-back` : `data-${props.prefix}-take-control`]: "",
+			}}
+			className="px-2.5"
 		>
 			{props.interactive ? "Hand Back & Continue" : "Take Control"}
-		</button>
+		</Button>
 	);
 }
 
@@ -145,21 +146,22 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 								{detail && <span className="shrink-0 text-meta font-normal text-subtle">{detail}</span>}
 								{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}
 							</TabsTab>
-							<button
+							<IconButton
 								type="button"
-								aria-label={`Close ${name}`}
+								size="icon-xs"
+								label={`Close ${name}`}
 								data-tab-close={tab.id}
 								onClick={(e) => {
 									e.stopPropagation();
 									onClose(tab.id);
 								}}
 								className={cn(
-									"inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink",
+									"size-5 rounded-xs text-subtle hover:text-ink",
 									!active && "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100",
 								)}
 							>
 								<X {...uiIcon(14)} className="shrink-0" />
-							</button>
+							</IconButton>
 						</div>
 					);
 				})}
@@ -179,7 +181,16 @@ export interface CodeTerminalDrawerProps {
 	onRename?: (terminalId: string, label: string | null) => void;
 }
 
-export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPane = false, onNewTerminal, onClose, onLayout, onRename }: CodeTerminalDrawerProps) {
+export function CodeTerminalDrawer({
+	open,
+	terminal,
+	slots,
+	conflictsWithMainPane = false,
+	onNewTerminal,
+	onClose,
+	onLayout,
+	onRename,
+}: CodeTerminalDrawerProps) {
 	const terminalId = terminal?.terminalId;
 	const attachable = open && Boolean(terminalId) && Boolean(slots) && !conflictsWithMainPane;
 	const [renamingTerminalId, setRenamingTerminalId] = useState<string | null>(null);
@@ -217,7 +228,11 @@ export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPan
 	if (!open) return null;
 
 	return (
-		<section aria-label="Terminal drawer" data-code-terminal-drawer="" className="flex h-[180px] shrink-0 flex-col border-t border-line bg-page">
+		<section
+			aria-label="Terminal drawer"
+			data-code-terminal-drawer=""
+			className="flex h-[180px] shrink-0 flex-col border-t border-line bg-page"
+		>
 			<div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line px-2.5 text-meta text-muted">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5">
 					<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -239,49 +254,81 @@ export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPan
 				</div>
 				<div className="flex shrink-0 items-center gap-0.5">
 					{terminal && onRename && !isRenaming && (
-						<button
+						<IconButton
 							type="button"
+							size="icon-xs"
 							onClick={() => setRenamingTerminalId(terminal.terminalId)}
-							aria-label={`Rename ${sanitize(paneLabel(terminal))}`}
+							label={`Rename ${sanitize(paneLabel(terminal))}`}
 							data-code-terminal-rename=""
 							{...tip("Rename terminal")}
-							className="inline-flex size-6 items-center justify-center rounded-sm text-ui ws-ghost"
+							className="rounded-sm text-ui"
 						>
 							<Pencil {...uiIcon(14)} className="shrink-0" />
-						</button>
+						</IconButton>
 					)}
-					<button type="button" onClick={handleNewTerminal} aria-label="New terminal" data-code-terminal-new="" {...tip("New terminal")} className="inline-flex size-6 items-center justify-center rounded-sm ws-ghost">
+					<IconButton
+						type="button"
+						size="icon-xs"
+						onClick={handleNewTerminal}
+						label="New terminal"
+						data-code-terminal-new=""
+						{...tip("New terminal")}
+						className="rounded-sm"
+					>
 						<Plus {...uiIcon(14)} className="shrink-0" />
-					</button>
-					<button type="button" onClick={handleClose} aria-label="Close terminal drawer" data-code-terminal-close="" {...tip("Hide terminal drawer")} className="inline-flex size-6 items-center justify-center rounded-sm ws-ghost">
+					</IconButton>
+					<IconButton
+						type="button"
+						size="icon-xs"
+						onClick={handleClose}
+						label="Close terminal drawer"
+						data-code-terminal-close=""
+						{...tip("Hide terminal drawer")}
+						className="rounded-sm"
+					>
 						<X {...uiIcon(14)} className="shrink-0" />
-					</button>
+					</IconButton>
 				</div>
 			</div>
 
 			{attachable ? (
 				<div ref={slotRef} className="relative min-h-0 flex-1" data-code-terminal-slot={terminalId} />
 			) : conflictsWithMainPane ? (
-				<div className="flex min-h-0 flex-1 items-center justify-center px-4 text-meta text-subtle">Active terminal is already visible in the main pane.</div>
+				<div className="flex min-h-0 flex-1 items-center justify-center px-4 text-meta text-subtle">
+					Active terminal is already visible in the main pane.
+				</div>
 			) : (
-				<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-meta text-subtle" data-code-terminal-empty="">
+				<div
+					className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-meta text-subtle"
+					data-code-terminal-empty=""
+				>
 					<span>No terminal running in this worktree.</span>
-					<button
+					<Button
 						type="button"
+						variant="secondary"
+						size="sm"
 						onClick={onNewTerminal}
 						data-code-terminal-start=""
-						className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-soft px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
+						className="gap-1.5 px-2.5"
 					>
 						<Plus {...uiIcon(14)} className="shrink-0" />
 						<span>New terminal</span>
-					</button>
+					</Button>
 				</div>
 			)}
 		</section>
 	);
 }
 
-export function BrowserTopLeft({ url, interactive, onNavigate }: { url: string; interactive: boolean; onNavigate: (action: "goto" | "reload", nextUrl?: string) => void }) {
+export function BrowserTopLeft({
+	url,
+	interactive,
+	onNavigate,
+}: {
+	url: string;
+	interactive: boolean;
+	onNavigate: (action: "goto" | "reload", nextUrl?: string) => void;
+}) {
 	const [draft, setDraft] = useState(url);
 	useEffect(() => setDraft(url), [url]);
 
@@ -294,18 +341,20 @@ export function BrowserTopLeft({ url, interactive, onNavigate }: { url: string; 
 			}}
 			className="flex min-w-0 flex-1 items-center gap-1"
 		>
-			<button
+			<IconButton
 				type="button"
+				size="icon-sm"
 				disabled={!interactive}
 				onClick={() => onNavigate("reload")}
-				aria-label="Reload page"
+				label="Reload page"
 				data-browser-reload=""
 				{...tip(interactive ? "Reload page" : "Take Control to reload")}
-				className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost disabled:opacity-45"
+				className="rounded-sm"
 			>
 				<RotateCw {...uiIcon(14)} className="shrink-0" />
-			</button>
-			<PlainInput
+			</IconButton>
+			<Input
+				mono
 				type="url"
 				value={draft}
 				readOnly={!interactive}
@@ -313,7 +362,7 @@ export function BrowserTopLeft({ url, interactive, onNavigate }: { url: string; 
 				placeholder="about:blank"
 				aria-label="Browser URL"
 				data-browser-url=""
-				className="h-7 min-w-0 flex-1 rounded-sm bg-soft px-2.5 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:ring-1 focus:ring-blue-glyph"
+				className="h-7 min-w-0 flex-1 bg-soft px-2.5"
 			/>
 		</form>
 	);
@@ -338,9 +387,17 @@ export function BrowserTopActions({
 }) {
 	return (
 		<div className="flex shrink-0 items-center gap-1" data-browser-studio-actions="">
-			<StudioLeaseToggleButton prefix="browser" interactive={interactive} disabled={disabled || busy} onTakeControl={onTakeControl} onHandBackAndContinue={onHandBackAndContinue} />
-			<button
+			<StudioLeaseToggleButton
+				prefix="browser"
+				interactive={interactive}
+				disabled={disabled || busy}
+				onTakeControl={onTakeControl}
+				onHandBackAndContinue={onHandBackAndContinue}
+			/>
+			<Button
 				type="button"
+				variant="ghost"
+				size="sm"
 				disabled={disabled}
 				aria-pressed={pinMode}
 				data-active={pinMode ? "true" : undefined}
@@ -351,12 +408,20 @@ export function BrowserTopActions({
 			>
 				<Crosshair {...uiIcon(14)} className="shrink-0" />
 				<span>Pin</span>
-			</button>
+			</Button>
 		</div>
 	);
 }
 
-export function DesktopTopLeft({ nodeName, displayLabel, transport }: { nodeName: string; displayLabel: string; transport: RtcTransportKind }) {
+export function DesktopTopLeft({
+	nodeName,
+	displayLabel,
+	transport,
+}: {
+	nodeName: string;
+	displayLabel: string;
+	transport: RtcTransportKind;
+}) {
 	const transportLabel = transport === "p2p" ? "P2P" : transport === "relay" ? "TURN" : "Connecting";
 	const dotClass = transport === "p2p" ? "bg-green-glyph" : transport === "relay" ? "bg-subtle" : "bg-subtle/40";
 	return (
@@ -365,7 +430,11 @@ export function DesktopTopLeft({ nodeName, displayLabel, transport }: { nodeName
 			<span className="min-w-0 truncate text-ui font-medium text-ink" data-desktop-header-label="">
 				{sanitize(nodeName)} · {sanitize(displayLabel)}
 			</span>
-			<span data-desktop-transport={transport} data-rtc-transport={transport} className="inline-flex shrink-0 items-center gap-1.5 text-meta text-subtle">
+			<span
+				data-desktop-transport={transport}
+				data-rtc-transport={transport}
+				className="inline-flex shrink-0 items-center gap-1.5 text-meta text-subtle"
+			>
 				<span className={cn("size-[6px] rounded-full", dotClass)} aria-hidden="true" />
 				<span>{transportLabel}</span>
 			</span>
@@ -423,9 +492,11 @@ export function DesktopTopActions({
 				onHandBackAndContinue={onHandBackAndContinue}
 			/>
 
-			<button
+			<Button
 				ref={clipboardTriggerRef}
 				type="button"
+				variant="ghost"
+				size="sm"
 				disabled={!interactive || busy}
 				aria-haspopup="dialog"
 				aria-expanded={clipboardOpen}
@@ -436,13 +507,20 @@ export function DesktopTopActions({
 			>
 				<Clipboard {...uiIcon(14)} className="shrink-0" />
 				<span>Clipboard</span>
-			</button>
+			</Button>
 
 			<Popover open={clipboardOpen} onOpenChange={setClipboardOpen}>
-				<PopoverContent anchor={clipboardTriggerRef.current} side="bottom" align="end" sideOffset={6} className="w-[280px] p-2.5" data-desktop-clipboard-popover="">
+				<PopoverContent
+					anchor={clipboardTriggerRef.current}
+					side="bottom"
+					align="end"
+					sideOffset={6}
+					className="w-[280px] p-2.5"
+					data-desktop-clipboard-popover=""
+				>
 					<form onSubmit={(e) => void handleClipboardSubmit(e)} className="space-y-2">
 						<div className="text-meta font-medium text-ink">Send to remote clipboard</div>
-						<PlainInput
+						<Input
 							type="text"
 							value={clipboardDraft}
 							onChange={(e) => {
@@ -452,25 +530,29 @@ export function DesktopTopActions({
 							placeholder="Paste text to send explicitly…"
 							aria-label="Send clipboard text"
 							data-desktop-clipboard-input=""
-							className="h-7 w-full rounded-sm border border-line bg-page px-2 text-ui text-ink outline-none focus:border-blue-glyph"
+							className="h-7 w-full bg-page px-2"
 						/>
 						<div className="flex items-center justify-between gap-2">
 							<span className="text-meta text-subtle">{clipboardNotice ?? "Explicit paste only"}</span>
-							<button
+							<Button
 								type="submit"
+								variant="primary"
+								size="xs"
 								disabled={busy || !clipboardDraft}
 								data-desktop-send-clipboard=""
-								className="inline-flex h-6 items-center rounded-xs bg-ink px-2.5 text-meta font-medium text-page transition-opacity hover:opacity-85 disabled:opacity-40"
+								className="rounded-xs px-2.5"
 							>
 								Send
-							</button>
+							</Button>
 						</div>
 					</form>
 				</PopoverContent>
 			</Popover>
 
-			<button
+			<Button
 				type="button"
+				variant="ghost"
+				size="sm"
 				aria-pressed={snapshotMode}
 				data-active={snapshotMode ? "true" : undefined}
 				data-desktop-snapshot-toggle=""
@@ -480,7 +562,7 @@ export function DesktopTopActions({
 			>
 				<Crop {...uiIcon(14)} className="shrink-0" />
 				<span>Snapshot</span>
-			</button>
+			</Button>
 		</div>
 	);
 }

@@ -4,7 +4,6 @@
  * pass `mono` for code, API keys, URLs, slugs, paths, branches, or identifiers.
  */
 import { Input as InputPrimitive } from "@base-ui/react/input";
-import { useTextField } from "../../lib/composition";
 import { cn } from "./utils";
 
 export const INPUT =
@@ -16,14 +15,7 @@ export interface InputProps extends InputPrimitive.Props {
 }
 
 function Input({ className, mono = false, ...props }: InputProps) {
-	return (
-		<InputPrimitive
-			data-slot="input"
-			className={cn(INPUT, mono && "font-mono", className)}
-			{...useTextField(props)}
-			{...props}
-		/>
-	);
+	return <InputPrimitive data-slot="input" className={cn(INPUT, mono && "font-mono", className)} {...props} />;
 }
 
 export { Input };

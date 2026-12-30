@@ -1,8 +1,32 @@
 import { storageKey } from "../../lib/storage";
 import {
-	activate, activeTab, addTab, agentTab, agentTabId, allAgents, allTerminals, closeTab, createWorkspace, draftTab,
-	focusPane, groupOf, pruneAgents, pruneTerminals, removeTerminal, replaceTab, restoreWorkspace, splitTab,
-	storeWorkspace, tabOfAgent, tabOfTerminal, terminalTab, type DiffTab, type DraftTab, type FileTab, type LspTargetTabSpec, type Workspace,
+	activate,
+	activeTab,
+	addTab,
+	agentTab,
+	agentTabId,
+	allAgents,
+	allTerminals,
+	closeTab,
+	createWorkspace,
+	type DiffTab,
+	type DraftTab,
+	draftTab,
+	type FileTab,
+	focusPane,
+	groupOf,
+	type LspTargetTabSpec,
+	pruneAgents,
+	pruneTerminals,
+	removeTerminal,
+	replaceTab,
+	restoreWorkspace,
+	splitTab,
+	storeWorkspace,
+	tabOfAgent,
+	tabOfTerminal,
+	terminalTab,
+	type Workspace,
 	type WorkspaceTab,
 } from "./model";
 import { placeOpen } from "./placement";
@@ -81,13 +105,23 @@ export class NodeWorkspaces {
 	};
 
 	getSnapshot = (): WorkspacesSnapshot => this.#snapshot;
-	get key(): string { return storageKey(`${WORKSPACE_KEY_PREFIX}${this.node}`); }
-	get active(): string | undefined { return this.#active; }
+	get key(): string {
+		return storageKey(`${WORKSPACE_KEY_PREFIX}${this.node}`);
+	}
+	get active(): string | undefined {
+		return this.#active;
+	}
 	layout = (place: string): Workspace => this.#layouts.get(place) ?? createWorkspace();
-	know = (terminalId: string): void => { this.#known.add(terminalId); };
-	knowAgent = (agentId: string): void => { this.#knownAgents.add(agentId); };
+	know = (terminalId: string): void => {
+		this.#known.add(terminalId);
+	};
+	knowAgent = (agentId: string): void => {
+		this.#knownAgents.add(agentId);
+	};
 	restoredFiles = (): ReadonlySet<string> => this.#restored;
-	opened = (tabId: string): void => { this.#restored.delete(tabId); };
+	opened = (tabId: string): void => {
+		this.#restored.delete(tabId);
+	};
 	placeOf = (terminalId: string): string | undefined => this.#findPlace((ws) => tabOfTerminal(ws, terminalId));
 	placeOfAgent = (agentId: string): string | undefined => this.#findPlace((ws) => tabOfAgent(ws, agentId));
 
@@ -169,7 +203,12 @@ export class NodeWorkspaces {
 		if (!listed) return;
 		const first = !this.#listed;
 		this.#listed = true;
-		const items = terminals.map((t) => ({ id: t.terminalId, place: t.place, keepOnFirst: !(t.exited && !t.keepExited), skipAutoAdd: Boolean(t.exited) }));
+		const items = terminals.map((t) => ({
+			id: t.terminalId,
+			place: t.place,
+			keepOnFirst: !(t.exited && !t.keepExited),
+			skipAutoAdd: Boolean(t.exited),
+		}));
 		this.#reconcileKind(items, first, this.#known, pruneTerminals, allTerminals, (id) => terminalTab(id), this.#pending === 0);
 	}
 
@@ -187,16 +226,7 @@ export class NodeWorkspaces {
 			keepOnFirst: !a.exited,
 			skipAutoAdd: Boolean(a.exited || a.spawning),
 		}));
-		this.#reconcileKind(
-			items,
-			first,
-			this.#knownAgents,
-			pruneAgents,
-			allAgents,
-			(id) => agentTab(id),
-			true,
-			options.truncated === true,
-		);
+		this.#reconcileKind(items, first, this.#knownAgents, pruneAgents, allAgents, (id) => agentTab(id), true, options.truncated === true);
 	}
 
 	#findPlace(match: (ws: Workspace) => unknown): string | undefined {
@@ -339,7 +369,10 @@ export class NodeWorkspaces {
 		const { layout: currentLayout, tab: pendingTab, wasActiveInGroup, wasActive } = this.#tabFocusState(currentPlace, pendingTabId);
 		const fallbackMount = restoredDraft.mountKey ?? restoredDraft.id;
 		const stableMountKey = pendingTab?.kind === "agent" ? (pendingTab.mountKey ?? fallbackMount) : fallbackMount;
-		this.#layouts.set(currentPlace, replaceTab(currentLayout!, pendingTabId, { ...restoredDraft, mountKey: stableMountKey }, { activate: wasActiveInGroup }));
+		this.#layouts.set(
+			currentPlace,
+			replaceTab(currentLayout!, pendingTabId, { ...restoredDraft, mountKey: stableMountKey }, { activate: wasActiveInGroup }),
+		);
 		this.#commit();
 		return { found: true, wasActive, place: currentPlace };
 	}

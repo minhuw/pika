@@ -1,19 +1,15 @@
 import { Plus, X } from "lucide-react";
-import { PlainInput } from "../../components/PlainField";
+import { type FormEvent, useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { useEffect, useState, type FormEvent } from "react";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Input, Pressable } from "../../components/ui";
 import { NodeRequestError } from "../channel";
-import { sanitize, type Expected } from "../contract";
+import { type Expected, sanitize } from "../contract";
 import type { DiffTab, EditorStore } from "../editor";
 import { baseName, normalizePosixPath } from "../files";
-import { formatReviewCommentsPrompt, revertSingleHunk, type DiffHunk, type ReviewComment } from "./reviewComments";
+import { type DiffHunk, formatReviewCommentsPrompt, type ReviewComment, revertSingleHunk } from "./reviewComments";
 
-const HUNK_BTN_CLASS =
-	"inline-flex h-[16px] items-center rounded-xs px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
-const NOTE_INPUT_CLASS =
-	"h-6 rounded-xs border border-line bg-page text-ink outline-none focus:border-blue-glyph";
-const PRIMARY_CHIP_BTN = "inline-flex h-6 items-center rounded-xs bg-ink text-meta font-medium text-page transition-opacity hover:opacity-85";
+const HUNK_BTN_CLASS = "h-[16px] rounded-xs px-1 text-meta font-medium text-muted hover:bg-hover hover:text-ink";
+const NOTE_INPUT_CLASS = "h-6 rounded-xs border-line bg-page text-meta text-ink focus:border-blue-glyph";
 
 const formatRange = (start: number, end: number) => (end > start ? `${start}-${end}` : String(start));
 const formatHunkRange = (hunk: DiffHunk) => {
@@ -44,9 +40,7 @@ export async function applyDiffHunkRevert(store: EditorStore, tab: DiffTab, hunk
 	try {
 		const { stat } = await files.read(tab.path);
 		expected =
-			typeof stat.hash === "string" && /^[0-9a-f]{64}$/.test(stat.hash)
-				? { hash: stat.hash }
-				: { mtimeMs: stat.mtimeMs, size: stat.size };
+			typeof stat.hash === "string" && /^[0-9a-f]{64}$/.test(stat.hash) ? { hash: stat.hash } : { mtimeMs: stat.mtimeMs, size: stat.size };
 	} catch (error) {
 		if (error instanceof NodeRequestError && error.code === "not_found") expected = { absent: true };
 		else throw error;
@@ -88,10 +82,16 @@ export function DiffHunkInlineControls({ hunks, keptIds, canRevert, revertingId,
 					className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs bg-soft pr-1 pl-1.5 text-meta"
 				>
 					<span className="font-mono text-subtle tnum">{formatHunkRange(hunk)}</span>
-					<button type="button" disabled={revertingId !== null} onClick={() => onKeep(hunk)} data-hunk-keep={hunk.id} className={HUNK_BTN_CLASS}>
+					<Pressable
+						type="button"
+						disabled={revertingId !== null}
+						onClick={() => onKeep(hunk)}
+						data-hunk-keep={hunk.id}
+						className={HUNK_BTN_CLASS}
+					>
 						Keep
-					</button>
-					<button
+					</Pressable>
+					<Pressable
 						type="button"
 						disabled={!canRevert || revertingId !== null}
 						onClick={() => onRevert(hunk)}
@@ -100,7 +100,7 @@ export function DiffHunkInlineControls({ hunks, keptIds, canRevert, revertingId,
 						className={HUNK_BTN_CLASS}
 					>
 						{revertingId === hunk.id ? "Reverting…" : "Revert"}
-					</button>
+					</Pressable>
 				</span>
 			))}
 			{remaining > 0 && <span className="shrink-0 text-meta text-subtle tnum">+{remaining}</span>}
@@ -120,22 +120,30 @@ export interface InlineReviewNoteComposerProps {
 
 export function ReviewNoteTrigger({ open, onToggle }: { open: boolean; onToggle: () => void }) {
 	return (
-		<button
+		<Button
 			type="button"
+			variant="ghost"
+			size="xs"
 			aria-expanded={open}
 			data-add-review-note=""
 			data-active={open ? "true" : undefined}
 			onClick={onToggle}
-			className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta ws-ghost"
+			className="gap-1 px-1.5"
 		>
 			<Plus {...uiIcon(14)} className="shrink-0" />
 			<span>Review note</span>
-		</button>
+		</Button>
 	);
 }
 
 export function InlineReviewNoteComposer({
-	file, defaultStartLine, defaultEndLine, defaultSnippet, open, onOpenChange, onAddComment,
+	file,
+	defaultStartLine,
+	defaultEndLine,
+	defaultSnippet,
+	open,
+	onOpenChange,
+	onAddComment,
 }: InlineReviewNoteComposerProps) {
 	const [lineDraft, setLineDraft] = useState(() => formatRange(defaultStartLine, defaultEndLine));
 	const [text, setText] = useState("");
@@ -152,7 +160,11 @@ export function InlineReviewNoteComposer({
 		if (!cleanText) return;
 		const match = /^\s*(\d+)(?:\s*[-–:]\s*(\d+))?\s*$/.exec(lineDraft);
 		const startLine = match ? Math.max(1, Number.parseInt(match[1]!, 10)) : Math.max(1, defaultStartLine);
-		const endLine = match ? (match[2] ? Math.max(startLine, Number.parseInt(match[2], 10)) : startLine) : Math.max(defaultStartLine, defaultEndLine);
+		const endLine = match
+			? match[2]
+				? Math.max(startLine, Number.parseInt(match[2], 10))
+				: startLine
+			: Math.max(defaultStartLine, defaultEndLine);
 		onAddComment({
 			id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
 			file,
@@ -174,16 +186,17 @@ export function InlineReviewNoteComposer({
 		>
 			<label className="inline-flex items-center gap-1 text-meta text-subtle">
 				<span>Lines</span>
-				<PlainInput
+				<Input
 					type="text"
+					mono
 					value={lineDraft}
 					onChange={(event) => setLineDraft(event.target.value)}
 					aria-label="Review note line range"
 					data-review-note-line=""
-					className={cn(NOTE_INPUT_CLASS, "w-16 px-1.5 font-mono text-meta")}
+					className={cn(NOTE_INPUT_CLASS, "w-16 px-1.5")}
 				/>
 			</label>
-			<PlainInput
+			<Input
 				type="text"
 				value={text}
 				onChange={(event) => setText(event.target.value)}
@@ -198,12 +211,12 @@ export function InlineReviewNoteComposer({
 				data-review-note-input=""
 				className={cn(NOTE_INPUT_CLASS, "min-w-[200px] flex-1 px-2 text-ui placeholder:text-subtle")}
 			/>
-			<button type="submit" disabled={text.trim().length === 0} data-review-note-submit="" className={cn(PRIMARY_CHIP_BTN, "px-2.5 disabled:opacity-35")}>
+			<Button type="submit" variant="primary" size="xs" disabled={text.trim().length === 0} data-review-note-submit="" className="px-2.5">
 				Add note
-			</button>
-			<button type="button" onClick={() => onOpenChange(false)} className="inline-flex h-6 items-center rounded-xs px-2 text-meta ws-ghost">
+			</Button>
+			<Button type="button" variant="ghost" size="xs" onClick={() => onOpenChange(false)} className="rounded-xs px-2">
 				Cancel
-			</button>
+			</Button>
 		</form>
 	);
 }
@@ -217,7 +230,14 @@ export interface ReviewCommentsCardProps {
 	className?: string;
 }
 
-export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments, onSendToAgent, sending = false, className }: ReviewCommentsCardProps) {
+export function ReviewCommentsCard({
+	comments,
+	onRemoveComment,
+	onClearComments,
+	onSendToAgent,
+	sending = false,
+	className,
+}: ReviewCommentsCardProps) {
 	if (comments.length === 0) return null;
 
 	return (
@@ -233,22 +253,32 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 				<span className="font-medium text-ink tnum">Review notes ({comments.length})</span>
 				<div className="flex items-center gap-1">
 					{onClearComments && (
-						<button type="button" disabled={sending} onClick={onClearComments} data-clear-review-comments="" className="inline-flex h-6 items-center rounded-xs px-1.5 text-meta ws-ghost disabled:opacity-45">
+						<Button
+							type="button"
+							variant="ghost"
+							size="xs"
+							disabled={sending}
+							onClick={onClearComments}
+							data-clear-review-comments=""
+							className="rounded-xs px-1.5"
+						>
 							Clear
-						</button>
+						</Button>
 					)}
-					<button
+					<Button
 						type="button"
+						variant="primary"
+						size="xs"
 						disabled={sending}
 						onClick={() => {
 							const prompt = formatReviewCommentsPrompt(comments);
 							if (prompt) void onSendToAgent(prompt);
 						}}
 						data-send-review-comments=""
-						className={cn(PRIMARY_CHIP_BTN, "px-2 disabled:opacity-40")}
+						className="rounded-xs px-2"
 					>
 						{sending ? "Sending…" : "Send to Agent"}
-					</button>
+					</Button>
 				</div>
 			</div>
 
@@ -261,16 +291,17 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 								<div className="truncate font-mono text-meta text-subtle">{loc}</div>
 								<div className="line-clamp-2 text-meta text-ink">{sanitize(comment.text)}</div>
 							</div>
-							<button
+							<IconButton
 								type="button"
+								size="icon-xs"
 								disabled={sending}
 								onClick={() => onRemoveComment(comment.id)}
-								aria-label={`Remove review note on ${loc}`}
+								label={`Remove review note on ${loc}`}
 								data-remove-review-comment={comment.id}
-								className="inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink disabled:opacity-45"
+								className="size-5 rounded-xs text-subtle hover:text-ink"
 							>
 								<X {...uiIcon(14)} className="shrink-0" />
-							</button>
+							</IconButton>
 						</li>
 					);
 				})}

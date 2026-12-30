@@ -43,12 +43,7 @@ import {
 	updateRawAgent,
 	upsertRawAgent,
 } from "./thread-cache";
-import {
-	type AgentThreadState,
-	type ArchiveCoalescerState,
-	type CommandAgentOptions,
-	type NodeEntry,
-} from "./types";
+import type { AgentThreadState, ArchiveCoalescerState, CommandAgentOptions, NodeEntry } from "./types";
 
 export interface AgentCommandContext {
 	reducerCtx: AgentReducerContext;
@@ -228,8 +223,12 @@ export async function executeCommandAgent(
 	}
 
 	const RESEND_WINDOW_MS = 5 * 60_000;
-	const hasMessageId = (cmd: AgentCommand): cmd is Extract<AgentCommand, { type: "prompt" | "steer" | "follow_up" }> & { messageId: string } =>
-		(cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") && typeof cmd.messageId === "string" && cmd.messageId.length > 0;
+	const hasMessageId = (
+		cmd: AgentCommand,
+	): cmd is Extract<AgentCommand, { type: "prompt" | "steer" | "follow_up" }> & { messageId: string } =>
+		(cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") &&
+		typeof cmd.messageId === "string" &&
+		cmd.messageId.length > 0;
 
 	const wireCommandFor = (cmd: AgentCommand): { wire: AgentCommand; idempotent: boolean } => {
 		if (!hasMessageId(cmd)) return { wire: cmd, idempotent: false };

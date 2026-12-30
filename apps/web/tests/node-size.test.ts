@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { CLAIM_RETRY_MS, SizeOwner, type ResizeNotice } from "../src/nodes/size";
+import { CLAIM_RETRY_MS, type ResizeNotice, SizeOwner } from "../src/nodes/size";
 
 function owner(cols = 80, rows = 24) {
 	const sent: ResizeNotice[] = [];
 	let now = 1_000;
-	const s = new SizeOwner({ cols, rows }, (n) => sent.push(n), () => now);
+	const s = new SizeOwner(
+		{ cols, rows },
+		(n) => sent.push(n),
+		() => now,
+	);
 	const o = {
-		s, sent,
+		s,
+		sent,
 		fit: (c: number, r: number) => (s.fitChanged({ cols: c, rows: r }), o),
 		res: (c: number, r: number, owned: boolean) => (s.resized({ cols: c, rows: r, owned }), o),
 		att: (c: number, r: number) => (s.attached({ cols: c, rows: r }), o),

@@ -64,7 +64,10 @@ export function ComposerFrame({
 				)}
 			>
 				{topStrip && (
-					<div data-slot="composer-top-strip" className={cn("flex flex-wrap items-center gap-1.5", compact ? "px-2.5 pt-2" : "px-3 pt-2.5")}>
+					<div
+						data-slot="composer-top-strip"
+						className={cn("flex flex-wrap items-center gap-1.5", compact ? "px-2.5 pt-2" : "px-3 pt-2.5")}
+					>
 						{topStrip}
 					</div>
 				)}
@@ -74,10 +77,7 @@ export function ComposerFrame({
 				{(controlsLeft || controlsRight) && (
 					<div
 						data-slot="composer-controls"
-						className={cn(
-							"flex flex-nowrap items-end justify-between gap-2",
-							compact ? "px-2 pt-1 pb-2" : "px-2.5 pt-1.5 pb-2.5",
-						)}
+						className={cn("flex flex-nowrap items-end justify-between gap-2", compact ? "px-2 pt-1 pb-2" : "px-2.5 pt-1.5 pb-2.5")}
 					>
 						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">{controlsLeft}</div>
 						<div className="flex shrink-0 items-center gap-1.5">{controlsRight}</div>

@@ -33,13 +33,7 @@ import {
 import type { DidSaveEvent, EditorStore } from "../editor";
 import { decodeText, type NodeFiles, normalizePosixPath } from "../files";
 import { languageFor, resolveLspLanguageId } from "../language";
-import type {
-	LspBridgeController,
-	LspBridgeHostHooks,
-	LspDrawerKind,
-	LspDrawerState,
-	LspTabStatusSummary,
-} from "../lsp-bridge-handle";
+import type { LspBridgeController, LspBridgeHostHooks, LspDrawerKind, LspDrawerState, LspTabStatusSummary } from "../lsp-bridge-handle";
 import type { SurfaceContextChip } from "../workspace/surfaceContext";
 import { monaco, setTextModelReferenceHandler } from "./setup";
 
@@ -150,15 +144,9 @@ export function clipReadOnlyPreviewRange(wireRange: LspRange, startLine: number,
 	const localStartLine = Math.max(1, Math.min(windowLines, wireStartLine1 - startLine + 1));
 	const localStartCol = wireStartLine1 < startLine ? 1 : Math.max(1, wireRange.start.character + 1);
 	const localEndLine =
-		wireEndLine1 > maxLine1
-			? windowLines
-			: Math.max(localStartLine, Math.min(windowLines, wireEndLine1 - startLine + 1));
+		wireEndLine1 > maxLine1 ? windowLines : Math.max(localStartLine, Math.min(windowLines, wireEndLine1 - startLine + 1));
 	const localEndCol =
-		wireEndLine1 > maxLine1
-			? Number.MAX_SAFE_INTEGER
-			: wireEndLine1 < startLine
-				? 1
-				: Math.max(1, wireRange.end.character + 1);
+		wireEndLine1 > maxLine1 ? Number.MAX_SAFE_INTEGER : wireEndLine1 < startLine ? 1 : Math.max(1, wireRange.end.character + 1);
 
 	return new monaco.Range(localStartLine, localStartCol, localEndLine, localEndCol);
 }
@@ -227,14 +215,12 @@ export function stripHoverIdFromUri(uri: monaco.Uri): { targetUri: monaco.Uri; t
 
 // Pure-JS SHA-256 fallback (for environments without WebCrypto subtle) + WebCrypto fast path
 const SHA256_K = new Uint32Array([
-	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+	0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+	0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+	0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+	0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+	0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
 function sha256Pure(bytes: Uint8Array): string {
@@ -593,11 +579,7 @@ export class LspBridge implements LspBridgeController {
 	// -----------------------------------------------------------------------------------------------------------
 	// Node & Editor Registration
 
-	registerNode(
-		nodeId: string,
-		lsp: NodeLspClient,
-		options: { files?: NodeFiles; editorStore?: EditorStore } = {},
-	): () => void {
+	registerNode(nodeId: string, lsp: NodeLspClient, options: { files?: NodeFiles; editorStore?: EditorStore } = {}): () => void {
 		this.unregisterNode(nodeId);
 		const unsubs: Array<() => void> = [];
 		const reg: NodeRegistration = {
@@ -686,9 +668,7 @@ export class LspBridge implements LspBridgeController {
 		}
 		prev?.disposeSub?.dispose();
 		const disposeSub =
-			typeof model.onWillDispose === "function"
-				? model.onWillDispose(() => this.#forgetDesiredModel(nodeId, path, model))
-				: undefined;
+			typeof model.onWillDispose === "function" ? model.onWillDispose(() => this.#forgetDesiredModel(nodeId, path, model)) : undefined;
 		this.#desiredModels.set(key, {
 			nodeId,
 			path,
@@ -733,11 +713,7 @@ export class LspBridge implements LspBridgeController {
 	}
 
 	/** Attaches an active Monaco code editor instance to `LspBridge` (capture-phase pointer attribution + actions). */
-	attachEditor(
-		editor: monaco.editor.IStandaloneCodeEditor,
-		nodeId: string,
-		options: { sourceGroupId?: string } = {},
-	): () => void {
+	attachEditor(editor: monaco.editor.IStandaloneCodeEditor, nodeId: string, options: { sourceGroupId?: string } = {}): () => void {
 		this.#activeNodeId = nodeId;
 		const state: MountedEditorState = {
 			editor,
@@ -1043,12 +1019,7 @@ export class LspBridge implements LspBridgeController {
 		await this.#openBindingOnDaemon(binding, openText, bufHash, useExpectedDiskHash);
 	}
 
-	async #openBindingOnDaemon(
-		binding: DocBinding,
-		text: string,
-		bufHash: string,
-		expectedDiskHash?: string,
-	): Promise<void> {
+	async #openBindingOnDaemon(binding: DocBinding, text: string, bufHash: string, expectedDiskHash?: string): Promise<void> {
 		const reg = this.#nodes.get(binding.nodeId);
 		if (!reg || !reg.lsp.supported || binding.closed) {
 			binding.opening = false;
@@ -1233,11 +1204,7 @@ export class LspBridge implements LspBridgeController {
 		await this.#openBindingOnDaemon(binding, text, hash);
 	}
 
-	#queueModelContentChange(
-		binding: DocBinding,
-		event: monaco.editor.IModelContentChangedEvent,
-		claimOwnership: boolean,
-	): void {
+	#queueModelContentChange(binding: DocBinding, event: monaco.editor.IModelContentChangedEvent, claimOwnership: boolean): void {
 		if (binding.closed) return;
 		binding.currentLocalRevision++;
 		const accum = binding.pendingAccum ?? { changes: [], forceFull: false, claimOwnership: false };
@@ -1671,11 +1638,7 @@ export class LspBridge implements LspBridgeController {
 					b.state = "ready";
 					b.error = undefined;
 					if (event.version) b.version = event.version;
-					this.#updateLanguageTriggers(
-						b.model.getLanguageId(),
-						event.completionTriggerCharacters,
-						event.signatureTriggerCharacters,
-					);
+					this.#updateLanguageTriggers(b.model.getLanguageId(), event.completionTriggerCharacters, event.signatureTriggerCharacters);
 					if (!b.opened && !b.opening && !b.tooLarge && b.visible) {
 						void this.#reopenBinding(b);
 					}
@@ -1866,21 +1829,14 @@ export class LspBridge implements LspBridgeController {
 	// -----------------------------------------------------------------------------------------------------------
 	// Dynamic Trigger Characters & Global Monaco Providers
 
-	#updateLanguageTriggers(
-		monacoLanguageId: string,
-		completionChars?: readonly string[],
-		signatureChars?: readonly string[],
-	): void {
+	#updateLanguageTriggers(monacoLanguageId: string, completionChars?: readonly string[], signatureChars?: readonly string[]): void {
 		if (completionChars && completionChars.length > 0 && typeof monaco.languages.registerCompletionItemProvider === "function") {
 			const prev = this.#completionProviders.get(monacoLanguageId);
 			const nextKey = completionChars.join("\0");
 			if (!prev || prev.triggerChars.join("\0") !== nextKey) {
 				prev?.disposable.dispose();
 				const chars = [...completionChars];
-				const disposable = monaco.languages.registerCompletionItemProvider(
-					monacoLanguageId,
-					this.#createCompletionProvider(chars),
-				);
+				const disposable = monaco.languages.registerCompletionItemProvider(monacoLanguageId, this.#createCompletionProvider(chars));
 				this.#completionProviders.set(monacoLanguageId, { triggerChars: chars, disposable });
 			}
 		}
@@ -1890,10 +1846,7 @@ export class LspBridge implements LspBridgeController {
 			if (!prev || prev.triggerChars.join("\0") !== nextKey) {
 				prev?.disposable.dispose();
 				const chars = [...signatureChars];
-				const disposable = monaco.languages.registerSignatureHelpProvider(
-					monacoLanguageId,
-					this.#createSignatureHelpProvider(chars),
-				);
+				const disposable = monaco.languages.registerSignatureHelpProvider(monacoLanguageId, this.#createSignatureHelpProvider(chars));
 				this.#signatureProviders.set(monacoLanguageId, { triggerChars: chars, disposable });
 			}
 		}
@@ -2122,11 +2075,7 @@ export class LspBridge implements LspBridgeController {
 	}
 
 	#captureEditorStateForModel(model: monaco.editor.ITextModel): MountedEditorState | undefined {
-		if (
-			this.#lastPointerEditor &&
-			!this.#lastPointerEditor.editorDisposed &&
-			this.#lastPointerEditor.editor.getModel() === model
-		) {
+		if (this.#lastPointerEditor && !this.#lastPointerEditor.editorDisposed && this.#lastPointerEditor.editor.getModel() === model) {
 			return this.#lastPointerEditor;
 		}
 		let firstMatch: MountedEditorState | undefined;
@@ -2200,9 +2149,7 @@ export class LspBridge implements LspBridgeController {
 				const originSelectionRange = loc.originSelectionRange ? lspRangeToMonaco(loc.originSelectionRange) : undefined;
 				if (loc.readOnlyTarget) {
 					const startLine = Math.max(1, loc.targetSelectionRange.start.line + 1);
-					const hoverId = capturedEditorState
-						? this.#registerHoverContext(capturedEditorState, model, entryInteractionGen!)
-						: undefined;
+					const hoverId = capturedEditorState ? this.#registerHoverContext(capturedEditorState, model, entryInteractionGen!) : undefined;
 					const uri = buildReadOnlyTargetUri(ctx.binding.nodeId, loc.filePath, {
 						start: startLine,
 						targetLine: startLine,
@@ -2228,9 +2175,7 @@ export class LspBridge implements LspBridgeController {
 					};
 				}
 
-				const hoverId = capturedEditorState
-					? this.#registerHoverContext(capturedEditorState, model, entryInteractionGen!)
-					: undefined;
+				const hoverId = capturedEditorState ? this.#registerHoverContext(capturedEditorState, model, entryInteractionGen!) : undefined;
 				return {
 					uri: buildPreviewFileUri(ctx.binding.nodeId, mappedPath, hoverId),
 					range: lspRangeToMonaco(loc.targetRange),
@@ -2428,8 +2373,7 @@ export class LspBridge implements LspBridgeController {
 					// Default missing SignatureHelp fields & clamp bounds per Monaco parameterHintsWidget.js:161-167!
 					const signatures: monaco.languages.SignatureInformation[] = reply.result.signatures.map((sig) => {
 						const parameters: monaco.languages.ParameterInformation[] = (sig.parameters ?? []).map((p) => {
-							const paramLabel: string | [number, number] =
-								typeof p.label === "string" ? p.label : [p.label[0] ?? 0, p.label[1] ?? 0];
+							const paramLabel: string | [number, number] = typeof p.label === "string" ? p.label : [p.label[0] ?? 0, p.label[1] ?? 0];
 							return {
 								label: paramLabel,
 								...(p.documentation !== undefined
@@ -2452,8 +2396,7 @@ export class LspBridge implements LspBridgeController {
 					});
 					const activeSignature = Math.max(0, Math.min(signatures.length - 1, reply.result.activeSignature ?? 0));
 					const activeSigParams = signatures[activeSignature]?.parameters.length ?? 0;
-					const activeParameter =
-						activeSigParams > 0 ? Math.max(0, Math.min(activeSigParams - 1, reply.result.activeParameter ?? 0)) : 0;
+					const activeParameter = activeSigParams > 0 ? Math.max(0, Math.min(activeSigParams - 1, reply.result.activeParameter ?? 0)) : 0;
 
 					return {
 						value: { signatures, activeSignature, activeParameter },
@@ -2665,11 +2608,7 @@ export class LspBridge implements LspBridgeController {
 	// -----------------------------------------------------------------------------------------------------------
 	// Disjoint-URI `?hoverId=` `ITextModelService` (RFC-011 §4.3.1 #3)
 
-	#registerHoverContext(
-		editorState: MountedEditorState,
-		sourceModel: monaco.editor.ITextModel,
-		interactionGen: number,
-	): string {
+	#registerHoverContext(editorState: MountedEditorState, sourceModel: monaco.editor.ITextModel, interactionGen: number): string {
 		const id = `h${++hoverIdCounter}`;
 		this.#hoverContexts.set(id, {
 			editorState,
@@ -2805,12 +2744,7 @@ export class LspBridge implements LspBridgeController {
 		return this.#acquirePreviewModel(targetKey, targetUri, fetched.text, fetched.languageId);
 	}
 
-	#acquirePreviewModel(
-		targetKey: string,
-		targetUri: monaco.Uri,
-		text: string,
-		languageId: string,
-	): ITextModelReference {
+	#acquirePreviewModel(targetKey: string, targetUri: monaco.Uri, text: string, languageId: string): ITextModelReference {
 		let entry = this.#previewModels.get(targetKey);
 		if (!entry || entry.model.isDisposed()) {
 			const existing = monaco.editor.getModel(targetUri);

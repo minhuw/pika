@@ -1,10 +1,10 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
 import type { ParsedPairLink } from "../src/nodes/contract";
 import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
 import { PairFlow } from "../src/nodes/PairFlow";
-import { ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import { renderWithApi } from "./support/render";
 
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
@@ -155,10 +155,7 @@ describe("Pairing touch targets on phone (< 640 px)", () => {
 			if (url.includes("/api/v1/nodes")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
 			return new Response(JSON.stringify({}), { status: 200 });
 		};
-		renderWithApi(
-			<ClientSettingsView section="nodes" onSelectSection={() => {}} onClose={() => {}} />,
-			fetchImpl,
-		);
+		renderWithApi(<ClientSettingsView section="nodes" onSelectSection={() => {}} onClose={() => {}} />, fetchImpl);
 		await waitFor(() => expect(q("[data-client-settings='nodes']")).not.toBeNull());
 		const mobileBar = q("[data-settings-mobile-bar]")!;
 		expect(mobileBar).not.toBeNull();

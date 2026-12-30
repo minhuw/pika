@@ -23,33 +23,24 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Input, Pressable } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { type NodeView, nodeHasCapability } from "../client";
 import type { FsSearchFileResult, FsSearchLineMatch, FsSearchResult } from "../contract";
 import { type EditorStore, isDirty } from "../editor";
 import { baseName, type NodeFiles, normalizePosixPath } from "../files";
-import {
-	getSearchFocusRequest,
-	previewMatchReplacement,
-	replaceInOpenText,
-	subscribeSearchFocusRequest,
-} from "../search-helpers";
+import { getSearchFocusRequest, previewMatchReplacement, replaceInOpenText, subscribeSearchFocusRequest } from "../search-helpers";
 import { WorkingRing } from "./status";
 import type { CodeContextSelection } from "./surfaceContext";
-
 
 const INPUT_BOX =
 	"flex h-7 min-w-0 flex-1 items-center gap-0.5 rounded-sm border border-line bg-raised px-1.5 focus-within:border-blue-glyph";
 const FILTER_INPUT_BOX =
 	"flex h-7 min-w-0 items-center gap-0.5 rounded-sm border border-line bg-raised px-1.5 focus-within:border-blue-glyph";
-const TOGGLE_BTN =
-	"inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph";
 const TOGGLE_ACTIVE = "bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent";
-const SMALL_ACTION_BTN =
-	"inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph";
+const ROW_ACTION_BTN =
+	"hidden size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink group-hover:inline-flex";
 
 interface PersistedSearchState {
 	query: string;
@@ -128,9 +119,7 @@ function renderHighlightedLine(
 			parts.push(
 				<span key={`${start}-${end}-${i}`} className="inline">
 					<del className="rounded-xs bg-red-soft px-0.5 text-red line-through">{matchedSlice}</del>
-					{preview.length > 0 && (
-						<ins className="ml-0.5 rounded-xs bg-green/15 px-0.5 text-green no-underline">{preview}</ins>
-					)}
+					{preview.length > 0 && <ins className="ml-0.5 rounded-xs bg-green/15 px-0.5 text-green no-underline">{preview}</ins>}
 				</span>,
 			);
 		} else {
@@ -154,15 +143,7 @@ function formatEngineLabel(engine: FsSearchResult["engine"]): string {
 	return "walk";
 }
 
-export function SearchPanel({
-	nodeView,
-	files,
-	editors,
-	root,
-	onOpenMatch,
-	onAddToChat,
-	onRefreshChanges,
-}: SearchPanelProps) {
+export function SearchPanel({ nodeView, files, editors, root, onOpenMatch, onAddToChat, onRefreshChanges }: SearchPanelProps) {
 	const [query, setQuery] = useState(lastSearchState.query);
 	const [replacement, setReplacement] = useState(lastSearchState.replacement);
 	const [showReplace, setShowReplace] = useState(lastSearchState.showReplace);
@@ -211,7 +192,20 @@ export function SearchPanel({
 			useIgnoreFiles,
 			hidden,
 		};
-	}, [query, replacement, showReplace, showDetails, caseSensitive, wholeWord, regex, preserveCase, include, exclude, useIgnoreFiles, hidden]);
+	}, [
+		query,
+		replacement,
+		showReplace,
+		showDetails,
+		caseSensitive,
+		wholeWord,
+		regex,
+		preserveCase,
+		include,
+		exclude,
+		useIgnoreFiles,
+		hidden,
+	]);
 
 	// Honor `⌘⇧F` / `⌘⇧H` focus signals
 	const focusReq = useSyncExternalStore(subscribeSearchFocusRequest, getSearchFocusRequest);
@@ -400,10 +394,7 @@ export function SearchPanel({
 				let openFilesChanged = 0;
 				const openPathsHandled: string[] = [];
 
-				const applyToOpenTab = async (
-					filePath: string,
-					target?: { line: number; column: number; length: number },
-				): Promise<boolean> => {
+				const applyToOpenTab = async (filePath: string, target?: { line: number; column: number; length: number }): Promise<boolean> => {
 					const norm = normalizePosixPath(filePath);
 					const tab = loadedTabByNormPath.get(norm);
 					if (!tab || tab.kind !== "file" || tab.body.kind !== "text" || !editors) return false;
@@ -487,7 +478,9 @@ export function SearchPanel({
 				const totalRep = openReplacements + diskReplacements;
 				const totalFil = openFilesChanged + diskFilesChanged;
 				if (totalRep > 0) {
-					setNotice(`Replaced ${totalRep} ${totalRep === 1 ? "occurrence" : "occurrences"} in ${totalFil} ${totalFil === 1 ? "file" : "files"}`);
+					setNotice(
+						`Replaced ${totalRep} ${totalRep === 1 ? "occurrence" : "occurrences"} in ${totalFil} ${totalFil === 1 ? "file" : "files"}`,
+					);
 					onRefreshChanges?.();
 				}
 				setRefreshTick((n) => n + 1);
@@ -530,7 +523,11 @@ export function SearchPanel({
 
 	if (!searchCapable) {
 		return (
-			<div className="flex flex-1 flex-col items-start gap-1.5 px-3 py-4 text-meta text-muted" data-search-panel="" data-search-unsupported="">
+			<div
+				className="flex flex-1 flex-col items-start gap-1.5 px-3 py-4 text-meta text-muted"
+				data-search-panel=""
+				data-search-unsupported=""
+			>
 				<p className="font-medium text-ink">Search unavailable</p>
 				<p className="text-meta text-subtle">Upgrade pika-node on this machine to enable workspace search and replace.</p>
 			</div>
@@ -542,21 +539,22 @@ export function SearchPanel({
 			{/* Search & Replace input cluster */}
 			<div className="flex shrink-0 flex-col gap-1.5 border-b border-line px-2 py-2">
 				<div className="flex items-start gap-1">
-					<button
+					<IconButton
 						type="button"
+						size="icon-xs"
 						onClick={() => setShowReplace((prev) => !prev)}
 						aria-expanded={showReplace}
-						aria-label={showReplace ? "Hide replace" : "Show replace"}
+						label={showReplace ? "Hide replace" : "Show replace"}
 						{...tip(showReplace ? "Hide replace" : "Toggle replace", "search.replace")}
 						data-search-toggle-replace=""
-						className="mt-0.5 flex h-6 w-[18px] shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="mt-0.5 w-[18px] rounded-xs"
 					>
 						{showReplace ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
-					</button>
+					</IconButton>
 
 					<div className="flex min-w-0 flex-1 flex-col gap-1.5">
 						<div className={INPUT_BOX}>
-							<PlainInput
+							<Input
 								ref={searchInputRef}
 								type="text"
 								value={query}
@@ -579,45 +577,48 @@ export function SearchPanel({
 								data-search-input=""
 								className="min-w-0 flex-1 bg-transparent text-ui text-ink placeholder:text-subtle outline-none"
 							/>
-							<button
+							<IconButton
 								type="button"
+								size="icon-xs"
 								aria-pressed={caseSensitive}
-								aria-label="Match Case"
+								label="Match Case"
 								{...tip("Match Case")}
 								data-search-opt="case"
 								onClick={() => setCaseSensitive((v) => !v)}
-								className={cn(TOGGLE_BTN, caseSensitive && TOGGLE_ACTIVE)}
+								className={cn("size-5 rounded-xs", caseSensitive && TOGGLE_ACTIVE)}
 							>
 								<CaseSensitive {...uiIcon(14)} />
-							</button>
-							<button
+							</IconButton>
+							<IconButton
 								type="button"
+								size="icon-xs"
 								aria-pressed={wholeWord}
-								aria-label="Match Whole Word"
+								label="Match Whole Word"
 								{...tip("Match Whole Word")}
 								data-search-opt="word"
 								onClick={() => setWholeWord((v) => !v)}
-								className={cn(TOGGLE_BTN, wholeWord && TOGGLE_ACTIVE)}
+								className={cn("size-5 rounded-xs", wholeWord && TOGGLE_ACTIVE)}
 							>
 								<WholeWord {...uiIcon(14)} />
-							</button>
-							<button
+							</IconButton>
+							<IconButton
 								type="button"
+								size="icon-xs"
 								aria-pressed={regex}
-								aria-label="Use Regular Expression"
+								label="Use Regular Expression"
 								{...tip("Use Regular Expression")}
 								data-search-opt="regex"
 								onClick={() => setRegex((v) => !v)}
-								className={cn(TOGGLE_BTN, regex && TOGGLE_ACTIVE)}
+								className={cn("size-5 rounded-xs", regex && TOGGLE_ACTIVE)}
 							>
 								<Regex {...uiIcon(14)} />
-							</button>
+							</IconButton>
 						</div>
 
 						{showReplace && (
 							<div className="flex items-center gap-1">
 								<div className={INPUT_BOX}>
-									<PlainInput
+									<Input
 										ref={replaceInputRef}
 										type="text"
 										value={replacement}
@@ -634,29 +635,31 @@ export function SearchPanel({
 										data-replace-input=""
 										className="min-w-0 flex-1 bg-transparent text-ui text-ink placeholder:text-subtle outline-none"
 									/>
-									<button
+									<IconButton
 										type="button"
+										size="icon-xs"
 										aria-pressed={preserveCase}
-										aria-label="Preserve Case"
+										label="Preserve Case"
 										{...tip("Preserve Case")}
 										data-replace-preserve-case=""
 										onClick={() => setPreserveCase((v) => !v)}
-										className={cn(TOGGLE_BTN, "text-meta font-semibold", preserveCase && TOGGLE_ACTIVE)}
+										className={cn("size-5 rounded-xs text-meta font-semibold", preserveCase && TOGGLE_ACTIVE)}
 									>
 										AB
-									</button>
+									</IconButton>
 								</div>
-								<button
+								<IconButton
 									type="button"
+									size="icon-sm"
 									disabled={totalVisibleMatches === 0 || replacing || !query}
 									onClick={handleReplaceAllClick}
-									aria-label="Replace All"
+									label="Replace All"
 									{...tip("Replace All")}
 									data-replace-all=""
-									className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-35 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+									className="rounded-sm"
 								>
 									{replacing ? <WorkingRing size={14} /> : <ReplaceAll {...uiIcon(14)} />}
-								</button>
+								</IconButton>
 							</div>
 						)}
 					</div>
@@ -670,7 +673,7 @@ export function SearchPanel({
 								files to include
 							</label>
 							<div className={FILTER_INPUT_BOX}>
-								<PlainInput
+								<Input
 									id="pika-search-include"
 									type="text"
 									value={include}
@@ -687,7 +690,7 @@ export function SearchPanel({
 								files to exclude
 							</label>
 							<div className={FILTER_INPUT_BOX}>
-								<PlainInput
+								<Input
 									id="pika-search-exclude"
 									type="text"
 									value={exclude}
@@ -697,28 +700,30 @@ export function SearchPanel({
 									data-search-exclude=""
 									className="min-w-0 flex-1 bg-transparent text-ui text-ink placeholder:text-subtle outline-none"
 								/>
-								<button
+								<IconButton
 									type="button"
+									size="icon-xs"
 									aria-pressed={useIgnoreFiles}
-									aria-label="Use Exclude Settings and Ignore Files"
+									label="Use Exclude Settings and Ignore Files"
 									{...tip(useIgnoreFiles ? "Respecting .gitignore" : "Searching gitignored files")}
 									data-search-opt="ignore"
 									onClick={() => setUseIgnoreFiles((v) => !v)}
-									className={cn(TOGGLE_BTN, useIgnoreFiles && TOGGLE_ACTIVE)}
+									className={cn("size-5 rounded-xs", useIgnoreFiles && TOGGLE_ACTIVE)}
 								>
 									<Filter {...uiIcon(14)} />
-								</button>
-								<button
+								</IconButton>
+								<IconButton
 									type="button"
+									size="icon-xs"
 									aria-pressed={hidden}
-									aria-label="Include Hidden Files"
+									label="Include Hidden Files"
 									{...tip(hidden ? "Including dotfiles" : "Hiding dotfiles")}
 									data-search-opt="hidden"
 									onClick={() => setHidden((v) => !v)}
-									className={cn(TOGGLE_BTN, hidden && TOGGLE_ACTIVE)}
+									className={cn("size-5 rounded-xs", hidden && TOGGLE_ACTIVE)}
 								>
 									<Eye {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							</div>
 						</div>
 					</div>
@@ -746,37 +751,40 @@ export function SearchPanel({
 					</span>
 
 					<div className="flex shrink-0 items-center gap-0.5">
-						<button
+						<IconButton
 							type="button"
+							size="icon-xs"
 							disabled={!query || searching}
 							onClick={() => setRefreshTick((n) => n + 1)}
-							aria-label="Refresh search"
+							label="Refresh search"
 							{...tip("Refresh search")}
-							className={SMALL_ACTION_BTN}
+							className="rounded-xs"
 						>
 							<RefreshCw {...uiIcon(14)} />
-						</button>
-						<button
+						</IconButton>
+						<IconButton
 							type="button"
+							size="icon-xs"
 							disabled={visibleFiles.length === 0}
 							onClick={toggleCollapseAll}
-							aria-label={allCollapsed ? "Expand all results" : "Collapse all results"}
+							label={allCollapsed ? "Expand all results" : "Collapse all results"}
 							{...tip(allCollapsed ? "Expand all" : "Collapse all")}
-							className={SMALL_ACTION_BTN}
+							className="rounded-xs"
 						>
 							{allCollapsed ? <ChevronsUpDown {...uiIcon(14)} /> : <ChevronsDownUp {...uiIcon(14)} />}
-						</button>
-						<button
+						</IconButton>
+						<IconButton
 							type="button"
+							size="icon-xs"
 							aria-expanded={showDetails}
-							aria-label="Toggle search filters"
+							label="Toggle search filters"
 							{...tip("Files to include / exclude")}
 							data-search-toggle-details=""
 							onClick={() => setShowDetails((v) => !v)}
-							className={cn(SMALL_ACTION_BTN, (showDetails || hasActiveFilters) && TOGGLE_ACTIVE)}
+							className={cn("rounded-xs", (showDetails || hasActiveFilters) && TOGGLE_ACTIVE)}
 						>
 							<SlidersHorizontal {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 				</div>
 
@@ -790,21 +798,19 @@ export function SearchPanel({
 							Replace {totalVisibleMatches} in {visibleFiles.length} files?
 						</span>
 						<div className="flex shrink-0 items-center gap-1">
-							<button
-								type="button"
-								onClick={() => setConfirmReplaceAll(false)}
-								className="h-6 rounded-xs px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
-							>
+							<Button type="button" variant="ghost" size="xs" onClick={() => setConfirmReplaceAll(false)} className="rounded-xs px-1.5">
 								Cancel
-							</button>
-							<button
+							</Button>
+							<Button
 								type="button"
+								variant="primary"
+								size="xs"
 								onClick={() => void runReplace({ kind: "all" })}
 								data-replace-confirm-apply=""
-								className="h-6 rounded-xs bg-accent px-2 text-meta font-medium text-on-accent hover:opacity-90"
+								className="rounded-xs px-2"
 							>
 								Replace
-							</button>
+							</Button>
 						</div>
 					</div>
 				)}
@@ -816,16 +822,20 @@ export function SearchPanel({
 				)}
 
 				{notice && !error && (
-					<div className="ml-[22px] flex items-center justify-between gap-1 rounded-xs bg-accent-soft px-2 py-1 text-meta text-accent" data-search-notice="">
+					<div
+						className="ml-[22px] flex items-center justify-between gap-1 rounded-xs bg-accent-soft px-2 py-1 text-meta text-accent"
+						data-search-notice=""
+					>
 						<span className="truncate">{notice}</span>
-						<button
+						<IconButton
 							type="button"
-							aria-label="Dismiss notice"
+							size="icon-xs"
+							label="Dismiss notice"
 							onClick={() => setNotice(null)}
-							className="shrink-0 opacity-75 hover:opacity-100"
+							className="size-5 opacity-75 hover:opacity-100"
 						>
 							<X {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 				)}
 			</div>
@@ -860,11 +870,12 @@ export function SearchPanel({
 										}}
 										className="group flex items-center gap-1 rounded-xs px-1 hover:bg-hover"
 									>
-										<button
+										<Pressable
+											variant="row"
 											type="button"
 											onClick={() => toggleFile(row.file.path)}
 											aria-expanded={!row.collapsed}
-											className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
+											className="flex-1 shrink gap-1.5"
 										>
 											{row.collapsed ? (
 												<ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -874,55 +885,56 @@ export function SearchPanel({
 											<FileTypeIcon path={row.file.relativePath} className="size-3.5 shrink-0" />
 											<span className="truncate text-meta font-medium text-ink">{name}</span>
 											{dirLabel && <span className="truncate text-meta text-subtle">{dirLabel}</span>}
-										</button>
+										</Pressable>
 
 										<div className="flex shrink-0 items-center gap-0.5">
 											{onAddToChat && (
-												<button
+												<IconButton
 													type="button"
+													size="icon-xs"
 													onClick={(e) => {
 														e.stopPropagation();
 														onAddToChat({ path: row.file.path });
 													}}
-													aria-label={`Add ${name} to chat`}
+													label={`Add ${name} to chat`}
 													{...tip("Add to Chat")}
 													data-search-add-file={row.file.relativePath}
-													className="hidden size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink group-hover:inline-flex"
+													className={ROW_ACTION_BTN}
 												>
 													<MessageSquarePlus {...uiIcon(14)} />
-												</button>
+												</IconButton>
 											)}
 											{showReplace && (
-												<button
+												<IconButton
 													type="button"
+													size="icon-xs"
 													disabled={replacing}
 													onClick={(e) => {
 														e.stopPropagation();
 														void runReplace({ kind: "file", path: row.file.path });
 													}}
-													aria-label={`Replace all in ${name}`}
+													label={`Replace all in ${name}`}
 													{...tip("Replace all in file")}
 													data-search-replace-file={row.file.relativePath}
-													className="hidden size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink group-hover:inline-flex"
+													className={ROW_ACTION_BTN}
 												>
 													<ReplaceAll {...uiIcon(14)} />
-												</button>
+												</IconButton>
 											)}
-											<button
+											<IconButton
 												type="button"
+												size="icon-xs"
 												onClick={(e) => {
 													e.stopPropagation();
 													dismissFile(row.file.path);
 												}}
-												aria-label={`Dismiss ${name}`}
+												label={`Dismiss ${name}`}
 												{...tip("Dismiss")}
-												className="hidden size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink group-hover:inline-flex"
+												className={ROW_ACTION_BTN}
 											>
 												<X {...uiIcon(14)} />
-											</button>
-											<span className="rounded-xs bg-soft px-1.5 text-meta text-muted tnum">
-												{row.visibleCount}
-											</span>
+											</IconButton>
+											<span className="rounded-xs bg-soft px-1.5 text-meta text-muted tnum">{row.visibleCount}</span>
 										</div>
 									</div>
 								);
@@ -942,11 +954,12 @@ export function SearchPanel({
 									}}
 									className="group flex items-center gap-1 rounded-xs pl-5 pr-1 hover:bg-hover"
 								>
-									<button
+									<Pressable
+										variant="row"
 										type="button"
 										onClick={() => onOpenMatch(row.file.path, { line: row.match.line, column: row.match.column }, "preview")}
 										onDoubleClick={() => onOpenMatch(row.file.path, { line: row.match.line, column: row.match.column }, "open")}
-										className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
+										className="flex-1 shrink gap-1.5"
 									>
 										<span className="min-w-0 flex-1 truncate font-mono text-meta text-muted">
 											{renderHighlightedLine(row.match, query, replacement, showReplace, {
@@ -956,13 +969,12 @@ export function SearchPanel({
 												preserveCase,
 											})}
 										</span>
-										<span className="shrink-0 font-mono text-meta text-subtle tnum group-hover:hidden">
-											{row.match.line}
-										</span>
-									</button>
+										<span className="shrink-0 font-mono text-meta text-subtle tnum group-hover:hidden">{row.match.line}</span>
+									</Pressable>
 									<div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
 										{onAddToChat && (
-											<button
+											<IconButton
+												size="icon-xs"
 												type="button"
 												onClick={(e) => {
 													e.stopPropagation();
@@ -973,42 +985,44 @@ export function SearchPanel({
 														snippet: row.match.lineText.trim(),
 													});
 												}}
-												aria-label={`Add line ${row.match.line} to chat`}
+												label={`Add line ${row.match.line} to chat`}
 												{...tip("Add to Chat")}
 												data-search-add-match={`${row.file.relativePath}:${row.match.line}`}
-												className="inline-flex size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
+												className="size-5 rounded-xs"
 											>
 												<MessageSquarePlus {...uiIcon(14)} />
-											</button>
+											</IconButton>
 										)}
 										{showReplace && (
-											<button
+											<IconButton
+												size="icon-xs"
 												type="button"
 												disabled={replacing}
 												onClick={(e) => {
 													e.stopPropagation();
 													void runReplace({ kind: "match", path: row.file.path, match: row.match });
 												}}
-												aria-label={`Replace on line ${row.match.line}`}
+												label={`Replace on line ${row.match.line}`}
 												{...tip("Replace")}
 												data-search-replace-match={`${row.file.relativePath}:${row.match.line}`}
-												className="inline-flex size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
+												className="size-5 rounded-xs"
 											>
 												<Replace {...uiIcon(14)} />
-											</button>
+											</IconButton>
 										)}
-										<button
+										<IconButton
+											size="icon-xs"
 											type="button"
 											onClick={(e) => {
 												e.stopPropagation();
 												dismissLine(row.file.path, row.match.line);
 											}}
-											aria-label={`Dismiss line ${row.match.line}`}
+											label={`Dismiss line ${row.match.line}`}
 											{...tip("Dismiss")}
-											className="inline-flex size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
+											className="size-5 rounded-xs"
 										>
 											<X {...uiIcon(14)} />
-										</button>
+										</IconButton>
 									</div>
 								</div>
 							);

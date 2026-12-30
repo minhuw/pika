@@ -3,19 +3,14 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncE
 import { Icon, uiIcon } from "../components/icons";
 import { Callout } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
 import { ApiContext } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatRelative } from "../lib/format";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
-import {
-	displayFingerprint,
-	timing,
-	type ClientKey,
-	type ClientRole,
-	type PendingClient,
-} from "./contract";
 import type { LivePairRequest } from "./client/types";
+import { type ClientKey, type ClientRole, displayFingerprint, type PendingClient, timing } from "./contract";
 import {
 	buildPairInviteUrl,
 	formatMonoCountdown,
@@ -112,9 +107,7 @@ function PairApprovalBanner({
 
 					<p className="text-meta text-muted tnum">
 						If you did not scan the QR code just now, press Deny.{" "}
-						{expiresMono !== undefined
-							? `Expires in ${formatMonoCountdown(expiresMono, monoNow)}.`
-							: "Expires in up to 5 minutes."}
+						{expiresMono !== undefined ? `Expires in ${formatMonoCountdown(expiresMono, monoNow)}.` : "Expires in up to 5 minutes."}
 					</p>
 				</div>
 
@@ -262,11 +255,10 @@ function RemoveClientConfirm({
 
 			{!loadingOtherNodes && otherNodes.length > 0 && (
 				<label className="mt-2.5 flex cursor-pointer items-center gap-2 text-meta text-ink" data-remove-also-other-nodes="">
-					<input
-						type="checkbox"
+					<Checkbox
 						checked={alsoRemoveIds}
-						onChange={(event) => onToggleAlsoRemove(event.target.checked)}
-						className="size-3.5 rounded-xs accent-accent"
+						onCheckedChange={(checked) => onToggleAlsoRemove(checked === true)}
+						aria-label={otherLabel}
 						data-remove-also-other-checkbox=""
 					/>
 					<span>{otherLabel}</span>
@@ -306,14 +298,7 @@ function RemoveClientConfirm({
  * plus pair-v2 `clients.pair_create`, `clients.pair_cancel`, `clients.pair_approve`, `clients.pair_deny`).
  * Strictly gates QR invite UI on `"pair-v2"` capability; older daemons render legacy pending approval.
  */
-export function NodeClientsPanel({
-	nodeId,
-	nodeName,
-	client,
-	clientRole,
-	supportsPairV2,
-	embedded = false,
-}: NodeClientsPanelProps) {
+export function NodeClientsPanel({ nodeId, nodeName, client, clientRole, supportsPairV2, embedded = false }: NodeClientsPanelProps) {
 	const api = useContext(ApiContext);
 	const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
 	const nodeView = useMemo(() => snapshot.nodes.find((item) => item.info.id === nodeId), [snapshot.nodes, nodeId]);
@@ -368,49 +353,52 @@ export function NodeClientsPanel({
 
 	const { copied: copiedInvite, copy: copyInvite } = useCopyFeedback();
 
-	const load = useCallback(async (opts?: { silent?: boolean }) => {
-		const targetNode = nodeId;
-		if (opts?.silent && loadInFlightRef.current) {
-			loadQueuedRef.current = true;
-			return;
-		}
-		loadInFlightRef.current = true;
-		loadQueuedRef.current = false;
-		if (!opts?.silent) {
-			setLoading(true);
-			setError(null);
-			setErrorReqId(null);
-		}
-		try {
-			const res = await client.listClients(targetNode);
-			if (activeNodeRef.current !== targetNode) return;
-			setAllowed(res.clients);
-			setPending(res.pending);
-			const activeConfirmFp = confirmRemoveFpRef.current;
-			if (activeConfirmFp && !res.clients.some((c) => c.fingerprint === activeConfirmFp)) {
-				otherNodesReqIdRef.current++;
-				setConfirmRemoveFp(null);
-				setOtherNodes([]);
-				setLoadingOtherNodes(false);
-				setAlsoRemoveOthers(false);
+	const load = useCallback(
+		async (opts?: { silent?: boolean }) => {
+			const targetNode = nodeId;
+			if (opts?.silent && loadInFlightRef.current) {
+				loadQueuedRef.current = true;
+				return;
 			}
-		} catch (cause) {
-			if (activeNodeRef.current !== targetNode) return;
+			loadInFlightRef.current = true;
+			loadQueuedRef.current = false;
 			if (!opts?.silent) {
-				setError(cause instanceof Error ? cause.message : String(cause));
-				setErrorReqId(cause instanceof NodeRequestError && cause.requestId ? cause.requestId : null);
+				setLoading(true);
+				setError(null);
+				setErrorReqId(null);
 			}
-		} finally {
-			loadInFlightRef.current = false;
-			if (!opts?.silent && activeNodeRef.current === targetNode) {
-				setLoading(false);
+			try {
+				const res = await client.listClients(targetNode);
+				if (activeNodeRef.current !== targetNode) return;
+				setAllowed(res.clients);
+				setPending(res.pending);
+				const activeConfirmFp = confirmRemoveFpRef.current;
+				if (activeConfirmFp && !res.clients.some((c) => c.fingerprint === activeConfirmFp)) {
+					otherNodesReqIdRef.current++;
+					setConfirmRemoveFp(null);
+					setOtherNodes([]);
+					setLoadingOtherNodes(false);
+					setAlsoRemoveOthers(false);
+				}
+			} catch (cause) {
+				if (activeNodeRef.current !== targetNode) return;
+				if (!opts?.silent) {
+					setError(cause instanceof Error ? cause.message : String(cause));
+					setErrorReqId(cause instanceof NodeRequestError && cause.requestId ? cause.requestId : null);
+				}
+			} finally {
+				loadInFlightRef.current = false;
+				if (!opts?.silent && activeNodeRef.current === targetNode) {
+					setLoading(false);
+				}
+				if (loadQueuedRef.current && activeNodeRef.current === targetNode) {
+					loadQueuedRef.current = false;
+					void load({ silent: true });
+				}
 			}
-			if (loadQueuedRef.current && activeNodeRef.current === targetNode) {
-				loadQueuedRef.current = false;
-				void load({ silent: true });
-			}
-		}
-	}, [client, nodeId]);
+		},
+		[client, nodeId],
+	);
 
 	useEffect(() => {
 		void load();
@@ -496,9 +484,7 @@ export function NodeClientsPanel({
 	}, [livePairRequests, monoNow]);
 
 	// Hide QR once the matching invite has transitioned to a live approval request.
-	const inviteVisible = Boolean(
-		invite && invite.expiresMono > monoNow && !activePairRequests.some(({ req }) => req.pid === invite.pid),
-	);
+	const inviteVisible = Boolean(invite && invite.expiresMono > monoNow && !activePairRequests.some(({ req }) => req.pid === invite.pid));
 
 	useEffect(() => {
 		if (Object.keys(invitesByNode).length === 0 && activePairRequests.length === 0) return;
@@ -816,10 +802,7 @@ export function NodeClientsPanel({
 
 			{/* Active pair-v2 QR invite (shot 05) */}
 			{hasPairV2 && inviteVisible && invite && (
-				<div
-					className="mt-4 flex flex-wrap items-start gap-5 border-b border-line pb-5"
-					data-pair-invite-panel={invite.pid}
-				>
+				<div className="mt-4 flex flex-wrap items-start gap-5 border-b border-line pb-5" data-pair-invite-panel={invite.pid}>
 					<QrCode value={invite.url} label={`QR code to connect another browser to ${nodeName}`} />
 					<div className="min-w-[220px] flex-1">
 						<h4 className="text-body font-semibold text-ink">Connect another browser to {nodeName}</h4>
@@ -827,12 +810,7 @@ export function NodeClientsPanel({
 							Scan this QR code or copy the link to open on your other device. You will confirm a 4-digit code here before it connects.
 						</p>
 						<div className="mt-3 flex flex-wrap items-center gap-3">
-							<Button
-								type="button"
-								onClick={() => void copyInvite(invite.url)}
-								className="max-sm:h-11"
-								data-copy-invite-link=""
-							>
+							<Button type="button" onClick={() => void copyInvite(invite.url)} className="max-sm:h-11" data-copy-invite-link="">
 								<Icon name={copiedInvite ? "check" : "copy"} size={14} />
 								<span>{copiedInvite ? "Copied" : "Copy link"}</span>
 							</Button>
@@ -841,9 +819,7 @@ export function NodeClientsPanel({
 								<span>Expires in {formatMonoCountdown(invite.expiresMono, monoNow)}</span>
 							</span>
 						</div>
-						<p className="mt-2.5 text-meta text-muted">
-							Works once. If two browsers try this invite, it cancels automatically.
-						</p>
+						<p className="mt-2.5 text-meta text-muted">Works once. If two browsers try this invite, it cancels automatically.</p>
 					</div>
 				</div>
 			)}
@@ -932,11 +908,7 @@ export function NodeClientsPanel({
 													<div className="flex flex-wrap items-center gap-2">
 														<Icon name={mobile ? "tablet" : "laptop"} size={14} className="shrink-0 text-muted" />
 														<span className="truncate text-ui font-medium text-ink">{safeEntryLabel}</span>
-														{isCurrent && (
-															<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-																This browser
-															</span>
-														)}
+														{isCurrent && <span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">This browser</span>}
 													</div>
 													<div className="mt-0.5 text-meta text-muted">
 														{hasPairV2 ? (

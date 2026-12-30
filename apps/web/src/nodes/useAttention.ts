@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type AttentionAckResponse, type AttentionResolveResponse, type PikaApi } from "../lib/api";
 import type { NodesClient } from "./client";
 import {
-	isAttentionItemState,
 	type AttentionItem,
 	type AttentionItemKind,
 	type AttentionItemState,
 	type AttentionListResponse,
 	type AttentionResolveRequest,
 	type AttentionUpdated,
+	isAttentionItemState,
 } from "./contract";
 
 const TERMINAL_ATTENTION_STATES: ReadonlySet<AttentionItemState> = new Set([
@@ -60,11 +60,7 @@ export function emptyAttentionState(): AttentionStoreState {
 	return { items: [], attentionSeq: 0, closedSeqs: new Map() };
 }
 
-function shouldAcceptAttentionItem(
-	existing: AttentionItem | undefined,
-	incoming: AttentionItem,
-	closedSeq: number | undefined,
-): boolean {
+function shouldAcceptAttentionItem(existing: AttentionItem | undefined, incoming: AttentionItem, closedSeq: number | undefined): boolean {
 	if (closedSeq !== undefined && incoming.attentionSeq <= closedSeq) {
 		return false;
 	}
@@ -272,13 +268,7 @@ function formatError(error: unknown): string {
  * - Subscribes to `client.onAttentionUpdated` and socket reconnect `welcome.attentionSeq` changes, triggering
  *   serialized `GET /api/v1/attention?sinceSeq=<cursor>` delta syncs whenever the server cursor advances.
  */
-export function useAttention({
-	api,
-	client = null,
-	enabled = true,
-	botId,
-	kind,
-}: UseAttentionOptions): UseAttentionResult {
+export function useAttention({ api, client = null, enabled = true, botId, kind }: UseAttentionOptions): UseAttentionResult {
 	const [state, setState] = useState<AttentionStoreState>(emptyAttentionState);
 	const [ackedSeq, setAckedSeq] = useState(0);
 	const [loading, setLoading] = useState(true);
@@ -313,12 +303,7 @@ export function useAttention({
 		deltaInFlightRef.current = true;
 		try {
 			let pages = 0;
-			while (
-				mountedRef.current &&
-				gen === generationRef.current &&
-				!unsupportedRef.current &&
-				pages < MAX_ATTENTION_PAGES
-			) {
+			while (mountedRef.current && gen === generationRef.current && !unsupportedRef.current && pages < MAX_ATTENTION_PAGES) {
 				pages += 1;
 				const sinceSeq: number | null = syncedCursorRef.current;
 				if (sinceSeq === null) break;
@@ -528,31 +513,23 @@ export function useAttention({
 		await runDeltaSync(generationRef.current);
 	}, [enabled, loadInitial, runDeltaSync]);
 
-	const resolve = useCallback(
-		async (itemId: string, req: AttentionResolveRequest): Promise<AttentionResolveResponse> => {
-			const currentApi = apiRef.current;
-			if (!currentApi) throw new Error("Attention API is unavailable");
-			const res = await currentApi.resolveAttention(itemId, req);
-			if (mountedRef.current) {
-				setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
-				if (
-					res &&
-					typeof res === "object" &&
-					typeof res.attentionSeq === "number" &&
-					syncedCursorRef.current !== null
-				) {
-					if (res.attentionSeq === syncedCursorRef.current + 1) {
-						syncedCursorRef.current = res.attentionSeq;
-					}
-					if (res.attentionSeq > targetSeqRef.current) {
-						targetSeqRef.current = res.attentionSeq;
-					}
+	const resolve = useCallback(async (itemId: string, req: AttentionResolveRequest): Promise<AttentionResolveResponse> => {
+		const currentApi = apiRef.current;
+		if (!currentApi) throw new Error("Attention API is unavailable");
+		const res = await currentApi.resolveAttention(itemId, req);
+		if (mountedRef.current) {
+			setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
+			if (res && typeof res === "object" && typeof res.attentionSeq === "number" && syncedCursorRef.current !== null) {
+				if (res.attentionSeq === syncedCursorRef.current + 1) {
+					syncedCursorRef.current = res.attentionSeq;
+				}
+				if (res.attentionSeq > targetSeqRef.current) {
+					targetSeqRef.current = res.attentionSeq;
 				}
 			}
-			return res;
-		},
-		[],
-	);
+		}
+		return res;
+	}, []);
 
 	const ack = useCallback(async (attentionSeq: number): Promise<AttentionAckResponse> => {
 		const currentApi = apiRef.current;
