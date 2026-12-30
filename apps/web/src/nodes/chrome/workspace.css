@@ -62,7 +62,6 @@
 		animation: none;
 		will-change: auto;
 	}
-	[data-workspace] .ws-ghost,
 	[data-workspace] .ws-nav-row,
 	[data-workspace] .ws-transition {
 		transition: none;
@@ -107,23 +106,6 @@
 		background: var(--color-float);
 		border-radius: var(--radius-md);
 		box-shadow: var(--shadow-float);
-	}
-
-	[data-workspace] .ws-ghost {
-		color: var(--color-muted);
-		transition:
-			background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
-			color var(--dur-fast, 120ms) var(--ease-standard, ease);
-	}
-	[data-workspace] .ws-ghost:not(:disabled):hover {
-		background: var(--color-hover);
-		color: var(--color-ink);
-	}
-	[data-workspace] .ws-ghost[data-active="true"],
-	[data-workspace] .ws-ghost[aria-pressed="true"],
-	[data-workspace] .ws-ghost[aria-current="page"] {
-		background: var(--color-active);
-		color: var(--color-ink);
 	}
 
 	[data-workspace] .ws-nav-row {

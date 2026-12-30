@@ -65,7 +65,8 @@ const SCALE_RULES = {
 	text: /\btext-(?:\[(?!(?:12|13|15|18|24)px\])[\d.]+(?:px|r?em)\]|(?:xs|sm|base|lg|xl|[2-9]xl)\b)|\bfont-size:\s*(?!(?:12|13|15|18|24)px)[\d.]+px/g,
 	icon: /(?<=<[A-Z][\w.]*\b[^<>]{0,200}?)\bsize=\{(?!(?:14|16)\})[\d.]+\}/g,
 	height: /\b(?:min-)?h-(?:8|9|10|\[(?:22|26|30|32|34|36|38|40)px\])(?![\w.[-])/g,
-	radius: /\brounded(?:-[trblse]{1,2})?-(?:\[(?!(?:0|4|6|12)px\])[\d.]+px\]|(?:lg|xl|[2-9]xl)\b)|\bborder-radius:\s*(?!(?:0|4|6|12|9{3,4})px)[\d.]+px/g,
+	radius:
+		/\brounded(?:-[trblse]{1,2})?-(?:\[(?!(?:0|4|6|12)px\])[\d.]+px\]|(?:lg|xl|[2-9]xl)\b)|\bborder-radius:\s*(?!(?:0|4|6|12|9{3,4})px)[\d.]+px/g,
 	tracking: /\btracking-(?!normal\b)[\w[-]|\bletter-spacing:(?!\s*(?:0(?![.\d])|normal\b))/g,
 } as const;
 
@@ -123,7 +124,8 @@ const BAR_HEIGHT_RULES = {
 
 /** The one bar outside the heights, by file and declaration. */
 const BAR_HEIGHT_EXCEPTIONS: Record<string, string> = {
-	"nodes/workspace/drop-zone.ts: const TAB_STRIP_HEIGHT = 36": "the tabs of a split are a place to drop on, not a control, and stay below the 44 px bar",
+	"nodes/workspace/drop-zone.ts: const TAB_STRIP_HEIGHT = 36":
+		"the tabs of a split are a place to drop on, not a control, and stay below the 44 px bar",
 };
 
 function findBarHeights(file: string, source: string): string[] {
@@ -215,7 +217,8 @@ const UPPERCASE_EXCEPTIONS: Readonly<Record<string, string>> = {
  * A link to a file or a place in the app is blue and has its underline only under the pointer; a web link is ink with an
  * underline. So nothing is blue and underlined at rest, and nothing turns blue only under the pointer.
  */
-const LINK_RE = /\bdecoration-blue\b|(?<![\w:/-])hover:text-blue\b|(?<![\w:-])text-blue(?=[^"'`]*(?<![\w:-])underline(?![\w-]))|(?<![\w:-])underline(?![\w-])(?=[^"'`]*(?<![\w:-])text-blue\b)/g;
+const LINK_RE =
+	/\bdecoration-blue\b|(?<![\w:/-])hover:text-blue\b|(?<![\w:-])text-blue(?=[^"'`]*(?<![\w:-])underline(?![\w-]))|(?<![\w:-])underline(?![\w-])(?=[^"'`]*(?<![\w:-])text-blue\b)/g;
 
 /** Amber is the token `yellow`, so a class with `amber` draws nothing; a checked box or a chosen option is ink. */
 const COLOUR_RE = /\b(?:text|bg|border|fill|stroke)-amber\b|(?<![\w-])accent-blue\b|\bchecked \? "[^"]*\b(?:border|bg|text)-blue\b/g;
@@ -240,12 +243,14 @@ const BACKTICK_INLINE_RE = /`[^`\s\r\n][^`\r\n]*`/;
  * Wave B and all subsequent PRs may ONLY drive these numbers DOWN — never upward.
  */
 const COMPONENT_BYPASS_CEILINGS = {
-	rawButton: 575,
-	rawInput: 30,
-	rawTextarea: 9,
-	customRoleTablist: 3,
-	customRoleDialog: 5,
+	rawButton: 0,
+	rawInput: 0,
+	rawTextarea: 0,
+	customRoleTablist: 0,
+	customRoleDialog: 0,
 	customRoleSwitch: 0,
+	customRoleButton: 0,
+	customRoleTooltip: 0,
 } as const;
 
 type BypassCategory = keyof typeof COMPONENT_BYPASS_CEILINGS;
@@ -273,6 +278,8 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 			customRoleTablist: 0,
 			customRoleDialog: 0,
 			customRoleSwitch: 0,
+			customRoleButton: 0,
+			customRoleTooltip: 0,
 		},
 	};
 	const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
@@ -281,7 +288,12 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 	const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
 	function visit(node: ts.Node) {
-		if (!inUi && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+		if (
+			!inUi &&
+			(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+			node.moduleSpecifier &&
+			ts.isStringLiteral(node.moduleSpecifier)
+		) {
 			const spec = node.moduleSpecifier.text;
 			if (spec === "@base-ui/react" || spec.startsWith("@base-ui/react/")) {
 				result.baseUiImportsOutsideUi.push(`${file}:${lineOf(node)}: ${spec}`);
@@ -316,6 +328,14 @@ function auditTsxSource(file: string, source: string): AstAuditResult {
 			if (val === "tablist") result.bypassCounts.customRoleTablist += 1;
 			else if (val === "dialog") result.bypassCounts.customRoleDialog += 1;
 			else if (val === "switch") result.bypassCounts.customRoleSwitch += 1;
+			const attributes = node.parent;
+			const element =
+				attributes && (ts.isJsxOpeningElement(attributes.parent) || ts.isJsxSelfClosingElement(attributes.parent))
+					? attributes.parent
+					: undefined;
+			const tag = element ? element.tagName.getText(sf) : "";
+			if ((tag === "div" || tag === "span") && val === "button") result.bypassCounts.customRoleButton += 1;
+			else if ((tag === "div" || tag === "span") && val === "tooltip") result.bypassCounts.customRoleTooltip += 1;
 		}
 
 		if (!isDocOrDev) {
@@ -350,6 +370,8 @@ function auditWebAppAst(): AstAuditResult {
 				customRoleTablist: 0,
 				customRoleDialog: 0,
 				customRoleSwitch: 0,
+				customRoleButton: 0,
+				customRoleTooltip: 0,
 			},
 		};
 		for (const { file, source } of webAppSources()) {
@@ -399,12 +421,7 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 			expect(stylesCss, `Missing required semantic surface class ${surfaceClass} in styles.css`).toContain(surfaceClass);
 		}
 
-		for (const radiusRule of [
-			"--radius-xs: 4px;",
-			"--radius-sm: 6px;",
-			"--radius-md: 12px;",
-			"--radius-lg: 12px;",
-		]) {
+		for (const radiusRule of ["--radius-xs: 4px;", "--radius-sm: 6px;", "--radius-md: 12px;", "--radius-lg: 12px;"]) {
 			expect(stylesCss, `Missing proportional radius token \`${radiusRule}\` in styles.css`).toContain(radiusRule);
 		}
 	});
@@ -435,7 +452,9 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		const measured = measureWebApp();
 		if (process.env.PIKA_WRITE_DESIGN_BASELINE === "1") {
 			const listed = JSON.parse(readFileSync(baselinePath, "utf8")) as Record<string, ScaleCounts>;
-			const lines = Object.entries(nextBaseline(listed, measured)).map(([file, counts]) => `\t${JSON.stringify(file)}: ${JSON.stringify(counts)}`);
+			const lines = Object.entries(nextBaseline(listed, measured)).map(
+				([file, counts]) => `\t${JSON.stringify(file)}: ${JSON.stringify(counts)}`,
+			);
 			writeFileSync(baselinePath, `{\n${lines.join(",\n")}\n}\n`);
 		}
 		const baseline = JSON.parse(readFileSync(baselinePath, "utf8")) as Record<string, ScaleCounts>;
@@ -444,15 +463,22 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 				.filter(([rule, count]) => count > (baseline[file]?.[rule] ?? 0))
 				.map(([rule, count]) => `  apps/web/src/${file}: ${rule} ${count}, allowed ${baseline[file]?.[rule] ?? 0}`),
 		);
-		expect(grown, `Sizes outside the closed scales (see the tokens in styles.css and uiIcon in icons.tsx):\n${grown.join("\n")}`).toEqual([]);
+		expect(grown, `Sizes outside the closed scales (see the tokens in styles.css and uiIcon in icons.tsx):\n${grown.join("\n")}`).toEqual(
+			[],
+		);
 	});
 
 	it("draws no bar outside the heights but the tab strip of a split", () => {
 		const sources = webAppSources();
 		expect(sources.flatMap(({ file, source }) => findBarHeights(file, source))).toEqual(Object.keys(BAR_HEIGHT_EXCEPTIONS));
 		// Its height is for that strip alone: another bar that borrows the constant is a second exception.
-		expect(sources.flatMap(({ file, source }) => (source.match(/\bheight: TAB_STRIP_HEIGHT \}/g) ?? []).map(() => file))).toEqual(["nodes/workspace/WorkspaceView.tsx"]);
-		expect(sources.filter(({ source }) => /\bTAB_STRIP_HEIGHT\b/.test(source)).map(({ file }) => file)).toEqual(["nodes/workspace/WorkspaceView.tsx", "nodes/workspace/drop-zone.ts"]);
+		expect(sources.flatMap(({ file, source }) => (source.match(/\bheight: TAB_STRIP_HEIGHT \}/g) ?? []).map(() => file))).toEqual([
+			"nodes/workspace/WorkspaceView.tsx",
+		]);
+		expect(sources.filter(({ source }) => /\bTAB_STRIP_HEIGHT\b/.test(source)).map(({ file }) => file)).toEqual([
+			"nodes/workspace/WorkspaceView.tsx",
+			"nodes/workspace/drop-zone.ts",
+		]);
 	});
 
 	it("turns nothing but the ring of what runs", () => {
@@ -498,9 +524,7 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		}
 		const uiButtonHits = webAppSources()
 			.filter(({ file }) => file.endsWith(".css"))
-			.flatMap(({ file, lines }) =>
-				lines.flatMap((line, i) => (line.includes(".ui-button") ? [`${file}:${i + 1}: ${line.trim()}`] : [])),
-			);
+			.flatMap(({ file, lines }) => lines.flatMap((line, i) => (line.includes(".ui-button") ? [`${file}:${i + 1}: ${line.trim()}`] : [])));
 		expect(uiButtonHits, "`.ui-button` CSS overrides are retired; size buttons via `components/ui/button.tsx`").toEqual([]);
 
 		const workspaceCss = readFileSync(workspaceCssPath, "utf8");
@@ -521,10 +545,9 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 
 	it("forbids raw <select> elements outside apps/web/src/components/ui/", () => {
 		const { rawSelectOutsideUi } = auditWebAppAst();
-		expect(
-			rawSelectOutsideUi,
-			`Use components/ui/select.tsx instead of raw <select> elements:\n${rawSelectOutsideUi.join("\n")}`,
-		).toEqual([]);
+		expect(rawSelectOutsideUi, `Use components/ui/select.tsx instead of raw <select> elements:\n${rawSelectOutsideUi.join("\n")}`).toEqual(
+			[],
+		);
 	});
 
 	it("forbids literal Markdown backtick identifiers in user-facing UI copy outside docs/ and dev/", () => {
@@ -546,6 +569,18 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		expect(
 			regressions,
 			`UI component bypass debt grew above its frozen Wave A ceiling (never raise ceilings; migrate to components/ui/):\n${regressions.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("bans any import or reference to the retired PlainField component and any ws-ghost class outside components/ui/", () => {
+		const offenders: string[] = [];
+		for (const { file, source } of webAppSources()) {
+			if (file.startsWith("components/ui/")) continue;
+			if (/\bPlainField\b|\bPlainInput\b|\bPlainTextarea\b/.test(source) || source.includes("ws-ghost")) offenders.push(file);
+		}
+		expect(
+			offenders,
+			`Retired PlainField and ws-ghost are banned; use components/ui/ primitives instead:\n${offenders.join("\n")}`,
 		).toEqual([]);
 	});
 
@@ -574,24 +609,26 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 			"pages/Sample.tsx",
 			[
 				'import { Dialog } from "@base-ui/react/dialog";',
-				'export function Sample() {',
+				"export function Sample() {",
 				'  const note = "Configured in (`pika.sandbox`)";',
-				'  const tmpl = `Template ${note} stays valid`;',
+				"  const tmpl = `Template ${note} stays valid`;",
 				'  const key = "Ctrl+Shift+`";',
 				'  const fence = "```";',
 				'  const sel = document.querySelector("[role=\\"dialog\\"]");',
-				'  return (',
+				"  return (",
 				'    <div role="dialog">',
 				'      <div role="tablist" />',
 				'      <div role="switch" />',
-				'      <p>Stored in `config.json`</p>',
-				'      <select><option>a</option></select>',
+				'      <span role="button" />',
+				'      <div role="tooltip" />',
+				"      <p>Stored in `config.json`</p>",
+				"      <select><option>a</option></select>",
 				'      <button type="button">{tmpl}{key}{fence}{String(sel)}</button>',
-				'      <input /><textarea />',
-				'      <ToastProvider />',
-				'    </div>',
-				'  );',
-				'}',
+				"      <input /><textarea />",
+				"      <ToastProvider />",
+				"    </div>",
+				"  );",
+				"}",
 			].join("\n"),
 		);
 		expect(bad.baseUiImportsOutsideUi).toHaveLength(1);
@@ -605,15 +642,23 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 			customRoleTablist: 1,
 			customRoleDialog: 1,
 			customRoleSwitch: 1,
+			customRoleButton: 1,
+			customRoleTooltip: 1,
 		});
 	});
 
 	it("validates gate matchers catch real violations cleanly", () => {
 		expect('<Loader2 className="shrink-0 animate-spin" />'.match(SPINNER_RE)).toHaveLength(1);
-		expect('className="text-meta uppercase" sm:uppercase text-transform: uppercase; isUppercase toUpperCase()'.match(UPPERCASE_RE)).toHaveLength(3);
-		for (const link of ["text-blue/80 underline", "underline p-1 text-blue", "text-ink hover:text-blue", "underline decoration-blue/40"]) expect(link.match(LINK_RE), link).toHaveLength(1);
-		for (const link of ["text-blue underline-offset-2 hover:underline", "text-ink underline decoration-muted"]) expect(link.match(LINK_RE), link).toBeNull();
-		expect("{ ...ICON, size: 11.5 } { size: 10, x: 1 } { size: 14 } { size: 16, x: 1 } { ...uiIcon(14) }".match(SPREAD_ICON_RE)).toHaveLength(2);
+		expect(
+			'className="text-meta uppercase" sm:uppercase text-transform: uppercase; isUppercase toUpperCase()'.match(UPPERCASE_RE),
+		).toHaveLength(3);
+		for (const link of ["text-blue/80 underline", "underline p-1 text-blue", "text-ink hover:text-blue", "underline decoration-blue/40"])
+			expect(link.match(LINK_RE), link).toHaveLength(1);
+		for (const link of ["text-blue underline-offset-2 hover:underline", "text-ink underline decoration-muted"])
+			expect(link.match(LINK_RE), link).toBeNull();
+		expect(
+			"{ ...ICON, size: 11.5 } { size: 10, x: 1 } { size: 14 } { size: 16, x: 1 } { ...uiIcon(14) }".match(SPREAD_ICON_RE),
+		).toHaveLength(2);
 		expect("bg-page/95 backdrop-blur-xs".match(GLASS_RE)).toHaveLength(1);
 		expect('text-amber accent-blue checked ? "border-blue bg-page" : "" text-yellow accent-accent'.match(COLOUR_RE)).toHaveLength(3);
 		expect(
@@ -621,7 +666,11 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 				'<Check size={13} /> <Mark author={a} size={14} /> className="text-[11px] text-[13px] text-[18px] text-[20px] text-sm text-ink h-8 h-7 h-[26px] h-[320px] rounded-[6px] rounded-[8px] rounded-full tracking-[-0.01em]"',
 			),
 		).toEqual({ text: 3, icon: 1, height: 2, radius: 1, tracking: 1 });
-		expect(countOffScale("a { font-size: 12.5px; border-radius: 10px; letter-spacing: -0.006em; } b { font-size: 24px; border-radius: 9999px; letter-spacing: 0; }")).toEqual({
+		expect(
+			countOffScale(
+				"a { font-size: 12.5px; border-radius: 10px; letter-spacing: -0.006em; } b { font-size: 24px; border-radius: 9999px; letter-spacing: 0; }",
+			),
+		).toEqual({
 			text: 1,
 			radius: 1,
 			tracking: 1,
@@ -632,16 +681,16 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 				'const TOP_BAR_HEIGHT = 36; const ROW_HEIGHT = 30; const LIST_NOTICE_HEIGHT = 36; const BAR_HEIGHT = 44; <div style={{ width: 9, height: 36 }} /> <div style={{ height: 360 }} /> <div style={{ minHeight: "40px" }} />',
 			),
 		).toHaveLength(3);
-		expect(findBarHeights("a.css", "a { height: 36px; } b { min-height: 32px; } c { line-height: 32px; height: 44px; max-height: 36px; }")).toHaveLength(2);
+		expect(
+			findBarHeights("a.css", "a { height: 36px; } b { min-height: 32px; } c { line-height: 32px; height: 44px; max-height: 36px; }"),
+		).toHaveLength(2);
 		expect(
 			findShadowRingViolations(
 				"sample.css",
 				"--shadow-popover: 0 12px 24px rgb(0 0 0 / 0.2), 0 0 0 1px rgb(0 0 0 / 0.1);\n--ws-composer-shadow: 0 0 0 1px rgb(0 0 0 / 0.15);",
 			),
 		).toHaveLength(2);
-		expect(
-			findShadowRingViolations("sample.css", "--shadow-popover: 0 12px 32px -8px rgb(28 27 25 / 0.14);"),
-		).toEqual([]);
+		expect(findShadowRingViolations("sample.css", "--shadow-popover: 0 12px 32px -8px rgb(28 27 25 / 0.14);")).toEqual([]);
 		expect(
 			findOffScaleFontSizes("sample.tsx", 'className="text-[9px] text-[10.5px] text-[11.5px] text-[12.5px] text-[12px]"').map(
 				(v) => v.token,
