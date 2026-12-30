@@ -27,7 +27,8 @@ const count = (s: { calls: string[] }, path: string) => s.calls.filter((c) => c 
 const relayCalls = (s: { calls: string[] }) => s.calls.filter((c) => c.startsWith("/api/v1/relay/"));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const nav = () => screen.findByRole("navigation", { name: "Main" }, firstRender);
-const btn = (name: string | RegExp, root?: HTMLElement) => (root ? within(root) : screen).getByRole("button", { name }) as HTMLButtonElement;
+const btn = (name: string | RegExp, root?: HTMLElement) =>
+	(root ? within(root) : screen).getByRole("button", { name }) as HTMLButtonElement;
 const expectTexts = (root: HTMLElement, texts: string[]) => {
 	for (const t of texts) expect(within(root).getByText(t)).toBeTruthy();
 };
@@ -86,17 +87,39 @@ describe("active sessions page", () => {
 		mountActive({
 			online: [
 				onlineSession("aaaa1111-0000", { name: "Refactor the parser", state: "busy", onlineMs: 125 * 60_000, model: "codex/gpt-5@200k" }),
-				onlineSession("bbbb2222-0000", { name: undefined, title: "Fix the flaky test", onlineMs: 10 * 60_000, recorded: false, stateMs: 30_000 }),
-				onlineSession(BARE_ID, { device: "laptop", host: "laptop.local", name: undefined, title: undefined, model: undefined, project: "dotfiles", cwd: "/Users/me/dotfiles", onlineMs: 30_000 }),
+				onlineSession("bbbb2222-0000", {
+					name: undefined,
+					title: "Fix the flaky test",
+					onlineMs: 10 * 60_000,
+					recorded: false,
+					stateMs: 30_000,
+				}),
+				onlineSession(BARE_ID, {
+					device: "laptop",
+					host: "laptop.local",
+					name: undefined,
+					title: undefined,
+					model: undefined,
+					project: "dotfiles",
+					cwd: "/Users/me/dotfiles",
+					onlineMs: 30_000,
+				}),
 			],
 		});
 		expect(await screen.findByRole("heading", { name: "Active sessions", level: 1 }, firstRender)).toBeTruthy();
 		await waitFor(() => expect(rowIds()).toHaveLength(3));
-		expect([$$("[data-relay-device]").map((g) => g.dataset.relayDevice), rowIds()]).toEqual([["laptop", "mini"], [BARE_ID, "aaaa1111-0000", "bbbb2222-0000"]]);
+		expect([$$("[data-relay-device]").map((g) => g.dataset.relayDevice), rowIds()]).toEqual([
+			["laptop", "mini"],
+			[BARE_ID, "aaaa1111-0000", "bbbb2222-0000"],
+		]);
 		expectTexts(screen.getByRole("region", { name: "Sessions on mini" }), ["2 sessions", "mini.lan"]);
 
 		const busy = row("aaaa1111-0000");
-		expect([within(busy).getByRole("link", { name: "Refactor the parser" }).getAttribute("href"), $("[data-session-state]", busy)?.getAttribute("data-session-state"), within(busy).queryByText("codex/gpt-5@200k")]).toEqual(["/s/aaaa1111-0000", "busy", null]);
+		expect([
+			within(busy).getByRole("link", { name: "Refactor the parser" }).getAttribute("href"),
+			$("[data-session-state]", busy)?.getAttribute("data-session-state"),
+			within(busy).queryByText("codex/gpt-5@200k"),
+		]).toEqual(["/s/aaaa1111-0000", "busy", null]);
 		expectTexts(busy, ["Busy", "gpt-5", "pika", "/home/me/code/pika", "Online 2h 5m", "Last activity 3 minutes ago"]);
 
 		const unrecorded = row("bbbb2222-0000");
@@ -104,7 +127,11 @@ describe("active sessions page", () => {
 		expect(within(unrecorded).queryByRole("link")).toBeNull();
 
 		const bare = row(BARE_ID);
-		expect([Boolean(within(bare).getByRole("link", { name: "cccc3333" })), $("[data-model]", bare), Boolean(btn("Message cccc3333", bare))]).toEqual([true, null, true]);
+		expect([
+			Boolean(within(bare).getByRole("link", { name: "cccc3333" })),
+			$("[data-model]", bare),
+			Boolean(btn("Message cccc3333", bare)),
+		]).toEqual([true, null, true]);
 		expectTexts(bare, ["dotfiles", "Online <1m"]);
 		expect(rowIds().map((id) => row(id).getAttribute("aria-label"))).toEqual([null, null, null]);
 	});
@@ -112,8 +139,13 @@ describe("active sessions page", () => {
 	it("explains how sessions appear when none are online", async () => {
 		mountActive();
 		const text = (await screen.findByText("No sessions online")).parentElement?.textContent ?? "";
-		for (const part of ["pi sessions connected to pika appear here while they run", "relay", "pika-node join"]) expect(text).toContain(part);
-		expect(await screen.findByText("No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.")).toBeTruthy();
+		for (const part of ["pi sessions connected to pika appear here while they run", "relay", "pika-node join"])
+			expect(text).toContain(part);
+		expect(
+			await screen.findByText(
+				"No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.",
+			),
+		).toBeTruthy();
 	});
 
 	it("polls sessions and messages every 3 seconds, and pauses while the tab is hidden", async () => {
@@ -174,14 +206,30 @@ describe("device names", () => {
 		});
 		await waitFor(() => expect(rowIds()).toHaveLength(5));
 		const groups = $$("[data-relay-device]");
-		expect(groups.map((g) => [g.dataset.relayDevice, g.dataset.deviceName])).toEqual([["zz-legacy", "alpha box"], [MAC_B, "MacBook"], [MAC_A, "MacBook"], ["old-server", "old-server"]]);
-		expect([groups[0].getAttribute("aria-label"), Boolean(within(groups[0]).getByText("alpha box")), within(groups[0]).queryByText("zz-legacy")]).toEqual(["Sessions on alpha box", true, null]);
+		expect(groups.map((g) => [g.dataset.relayDevice, g.dataset.deviceName])).toEqual([
+			["zz-legacy", "alpha box"],
+			[MAC_B, "MacBook"],
+			[MAC_A, "MacBook"],
+			["old-server", "old-server"],
+		]);
+		expect([
+			groups[0].getAttribute("aria-label"),
+			Boolean(within(groups[0]).getByText("alpha box")),
+			within(groups[0]).queryByText("zz-legacy"),
+		]).toEqual(["Sessions on alpha box", true, null]);
 		expectTexts(groups[2], ["2 sessions", "macbook-a.local"]);
 		expect([rowIds(), within(groups[3]).getAllByText("old-server").length]).toEqual([["s-3", "s-2", "s-1", "s-5", "s-4"], 1]);
 	});
 
 	it("names devices in messages, falling back to their ids", async () => {
-		mountActive({ relayEvents: [relayEvent("m1", 60_000, { from: { kind: "session", sessionId: "s-a", device: MAC_A, deviceName: "Studio Mac", name: "Planner" }, to: { sessionId: "s-b", device: "laptop", name: "Reviewer" } })] });
+		mountActive({
+			relayEvents: [
+				relayEvent("m1", 60_000, {
+					from: { kind: "session", sessionId: "s-a", device: MAC_A, deviceName: "Studio Mac", name: "Planner" },
+					to: { sessionId: "s-b", device: "laptop", name: "Reviewer" },
+				}),
+			],
+		});
 		await waitFor(() => expect(eventIds()).toEqual(["m1"]));
 		expectTexts(event("m1"), ["Planner on Studio Mac", "Reviewer on laptop"]);
 	});
@@ -206,8 +254,19 @@ describe("message composer", () => {
 		fireEvent.keyDown(text, { key: "Enter", ctrlKey: true });
 
 		const result = await within(dialog).findByText("Delivered to Alpha on mini.");
-		expect([result.closest("[data-send-result]")?.getAttribute("data-send-result"), Boolean(result.closest("[role=status]")), text.value]).toEqual(["delivered", true, ""]);
-		expect(server.mutations).toEqual([{ method: "POST", path: "/api/v1/relay/messages", body: { id: expect.stringMatching(/^msg_/), to: "s-a", text: "Please rebase onto main.", urgent: false }, json: true }]);
+		expect([
+			result.closest("[data-send-result]")?.getAttribute("data-send-result"),
+			Boolean(result.closest("[role=status]")),
+			text.value,
+		]).toEqual(["delivered", true, ""]);
+		expect(server.mutations).toEqual([
+			{
+				method: "POST",
+				path: "/api/v1/relay/messages",
+				body: { id: expect.stringMatching(/^msg_/), to: "s-a", text: "Please rebase onto main.", urgent: false },
+				json: true,
+			},
+		]);
 		expectTexts(await waitFor(() => event("web-1")), ["You (web)", "Alpha on mini", "delivered"]);
 	});
 
@@ -215,30 +274,89 @@ describe("message composer", () => {
 		const { server, dialog, text } = await openAlpha({ relayAck: false });
 		fireEvent.click(within(dialog).getByRole("checkbox", { name: /Urgent/ }));
 		sendMsg(dialog, text, "Stop and check the logs.", "meta");
-		expect((await within(dialog).findByText(/^Queued for Alpha on mini: it has not been delivered yet\./)).textContent).toContain("within 5 minutes it is dropped");
-		expect([server.mutations.map((m) => m.body), (within(dialog).getByRole("checkbox", { name: /Urgent/ }) as HTMLInputElement).checked]).toEqual([[{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "Stop and check the logs.", urgent: true }], false]);
+		expect((await within(dialog).findByText(/^Queued for Alpha on mini: it has not been delivered yet\./)).textContent).toContain(
+			"within 5 minutes it is dropped",
+		);
+		expect([
+			server.mutations.map((m) => m.body),
+			within(dialog)
+				.getByRole("checkbox", { name: /Urgent/ })
+				.getAttribute("aria-checked") === "true",
+		]).toEqual([[{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "Stop and check the logs.", urgent: true }], false]);
 		expectTexts(await waitFor(() => event("web-1")), ["queued", "urgent"]);
 	});
 
 	it.each([
-		["shows a rate_limited refusal as a readable reason and keeps the text", { relayFailure: "rate_limited" }, "Too many messages in the last minute. Wait a moment and try again.", true, null, null],
-		["shows a mailbox_full refusal as a readable reason and keeps the text", { relayFailure: "mailbox_full" }, "Too many messages are waiting to be delivered. Try again later.", true, null, null],
-		["shows a unknown_session refusal as a readable reason and keeps the text", { relayFailure: "unknown_session" }, "pika doesn't know this session: it is offline and was never uploaded.", true, null, null],
-		["shows a too_large refusal as a readable reason and keeps the text", { relayFailure: "too_large" }, "The message is too long: the limit is 32 KiB.", true, null, null],
-		["shows a invalid refusal as a readable reason and keeps the text", { relayFailure: "invalid" }, "The message is empty, or the target, replyTo, or mention is not valid.", true, null, null],
-		["reads mailbox_full from a 429 as a full mailbox", { relayFailure: "mailbox_full" }, "Too many messages are waiting to be delivered. Try again later.", false, 429, "rejected: mailbox full"],
+		[
+			"shows a rate_limited refusal as a readable reason and keeps the text",
+			{ relayFailure: "rate_limited" },
+			"Too many messages in the last minute. Wait a moment and try again.",
+			true,
+			null,
+			null,
+		],
+		[
+			"shows a mailbox_full refusal as a readable reason and keeps the text",
+			{ relayFailure: "mailbox_full" },
+			"Too many messages are waiting to be delivered. Try again later.",
+			true,
+			null,
+			null,
+		],
+		[
+			"shows a unknown_session refusal as a readable reason and keeps the text",
+			{ relayFailure: "unknown_session" },
+			"pika doesn't know this session: it is offline and was never uploaded.",
+			true,
+			null,
+			null,
+		],
+		[
+			"shows a too_large refusal as a readable reason and keeps the text",
+			{ relayFailure: "too_large" },
+			"The message is too long: the limit is 32 KiB.",
+			true,
+			null,
+			null,
+		],
+		[
+			"shows a invalid refusal as a readable reason and keeps the text",
+			{ relayFailure: "invalid" },
+			"The message is empty, or the target, replyTo, or mention is not valid.",
+			true,
+			null,
+			null,
+		],
+		[
+			"reads mailbox_full from a 429 as a full mailbox",
+			{ relayFailure: "mailbox_full" },
+			"Too many messages are waiting to be delivered. Try again later.",
+			false,
+			429,
+			"rejected: mailbox full",
+		],
 		["says relay is off when a send gets relay_disabled", null, "Relay is turned off on this server.", false, null, null],
 	])("%s", async (_, state, message, checkKeepText, expectedStatus, eventLabel) => {
 		const statuses: number[] = [];
 		const wrap = expectedStatus
-			? (s: Server) => (async (i, init) => { const r = await s.fetch(i, init); if (String(i).includes("relay/messages")) statuses.push(r.status); return r; }) as typeof fetch
+			? (s: Server) =>
+					(async (i, init) => {
+						const r = await s.fetch(i, init);
+						if (String(i).includes("relay/messages")) statuses.push(r.status);
+						return r;
+					}) as typeof fetch
 			: undefined;
 		const { server, dialog, text } = await openAlpha(state ?? undefined, wrap);
 		if (!state) server.state.relay = false;
 		sendMsg(dialog, text, "Hello");
 		const alert = await within(dialog).findByRole("alert");
 		expect(alert.textContent).toContain(message);
-		if (checkKeepText) expect([alert.textContent?.includes("Not sent"), text.value, (await waitFor(() => event("web-1"))).dataset.status]).toEqual([true, "Hello", "rejected"]);
+		if (checkKeepText)
+			expect([alert.textContent?.includes("Not sent"), text.value, (await waitFor(() => event("web-1"))).dataset.status]).toEqual([
+				true,
+				"Hello",
+				"rejected",
+			]);
 		if (expectedStatus) expect(statuses).toEqual([expectedStatus]);
 		if (eventLabel) expect(within(await waitFor(() => event("web-1"))).getByText(eventLabel)).toBeTruthy();
 	});
@@ -246,7 +364,10 @@ describe("message composer", () => {
 	it("refuses text over 32 KiB before sending", async () => {
 		const { server, dialog, text } = await openAlpha();
 		fireEvent.change(text, { target: { value: "é".repeat(16 * 1024 + 1) } });
-		expect([Boolean(within(dialog).getByText("The message is too long: the limit is 32 KiB.")), btn("Send", dialog).disabled]).toEqual([true, true]);
+		expect([Boolean(within(dialog).getByText("The message is too long: the limit is 32 KiB.")), btn("Send", dialog).disabled]).toEqual([
+			true,
+			true,
+		]);
 		fireEvent.keyDown(text, { key: "Enter", ctrlKey: true });
 		expect(server.mutations).toEqual([]);
 	});
@@ -285,7 +406,10 @@ describe("message composer", () => {
 		await waitFor(() => expect(result()?.dataset.sendResult).toBe("queued"));
 		expect(result()?.hasAttribute("aria-busy")).toBe(false);
 		fireEvent.change(text, { target: { value: "x".repeat(32 * 1024 + 1) } });
-		expect(close.compareDocumentPosition(within(dialog).getByText("The message is too long: the limit is 32 KiB.")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(
+			close.compareDocumentPosition(within(dialog).getByText("The message is too long: the limit is 32 KiB.")) &
+				Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
 	});
 
 	it("sends once when Ctrl+Enter is pressed twice before it re-renders", async () => {
@@ -305,9 +429,18 @@ describe("recent messages", () => {
 		mountActive({
 			relayEvents: [
 				relayEvent("m4", 5_000, { status: "queued", urgent: true }),
-				relayEvent("m3", 60_000, { from: { kind: "web" }, to: { sessionId: "deadbeef-1234-4abc-8def-0123456789ab" }, status: "rejected", reason: "unknown_session" }),
+				relayEvent("m3", 60_000, {
+					from: { kind: "web" },
+					to: { sessionId: "deadbeef-1234-4abc-8def-0123456789ab" },
+					status: "rejected",
+					reason: "unknown_session",
+				}),
 				relayEvent("m2", 120_000, { status: "expired", replyTo: "m1" }),
-				relayEvent("m1", 3_600_000, { from: { kind: "session", sessionId: "s-c", device: "studio", title: "Write docs" }, status: "rejected", reason: "rate_limited" }),
+				relayEvent("m1", 3_600_000, {
+					from: { kind: "session", sessionId: "s-c", device: "studio", title: "Write docs" },
+					status: "rejected",
+					reason: "rate_limited",
+				}),
 			],
 		});
 		await waitFor(() => expect(eventIds()).toEqual(["m4", "m3", "m2", "m1"]));
@@ -322,13 +455,29 @@ describe("recent messages", () => {
 		mountActive({
 			relayEvents: [
 				relayEvent("m2", 60_000, { to: { sessionId: "no-such-session" } }),
-				relayEvent("m1", 120_000, { from: { kind: "session", sessionId: "0199aa00-1111-7222-8333-444455556666", device: "mini" }, to: { sessionId: "a".repeat(120) } }),
+				relayEvent("m1", 120_000, {
+					from: { kind: "session", sessionId: "0199aa00-1111-7222-8333-444455556666", device: "mini" },
+					to: { sessionId: "a".repeat(120) },
+				}),
 			],
 		});
 		await waitFor(() => expect(eventIds()).toEqual(["m2", "m1"]));
-		const [target, long, named] = [$("[data-target]", event("m2"))!, $("[data-target]", event("m1"))!, $("[data-sender] span:last-child", event("m2"))!];
-		expect([target.textContent, target.classList.contains("truncate"), within(event("m1")).getByText("0199aa00 on mini").classList.contains("truncate")]).toEqual(["no-such-session", true, true]);
-		expect([long.textContent, long.classList.contains("truncate"), named.textContent, named.classList.contains("break-words")]).toEqual(["a".repeat(120), true, "Planner on mini", true]);
+		const [target, long, named] = [
+			$("[data-target]", event("m2"))!,
+			$("[data-target]", event("m1"))!,
+			$("[data-sender] span:last-child", event("m2"))!,
+		];
+		expect([
+			target.textContent,
+			target.classList.contains("truncate"),
+			within(event("m1")).getByText("0199aa00 on mini").classList.contains("truncate"),
+		]).toEqual(["no-such-session", true, true]);
+		expect([long.textContent, long.classList.contains("truncate"), named.textContent, named.classList.contains("break-words")]).toEqual([
+			"a".repeat(120),
+			true,
+			"Planner on mini",
+			true,
+		]);
 	});
 
 	it("collapses long text to three lines and expands it, keeping that across polls", async () => {
@@ -341,11 +490,19 @@ describe("recent messages", () => {
 		const text = () => $("[data-event-text]", event("long"))!;
 		const clamped = () => text().classList.contains("line-clamp-3");
 		const toggle = btn("Show more", event("long"));
-		expect([text().textContent, clamped(), toggle.getAttribute("aria-expanded"), toggle.getAttribute("aria-controls")]).toEqual([long, true, "false", text().id]);
+		expect([text().textContent, clamped(), toggle.getAttribute("aria-expanded"), toggle.getAttribute("aria-controls")]).toEqual([
+			long,
+			true,
+			"false",
+			text().id,
+		]);
 
 		fireEvent.click(toggle);
 		expect([clamped(), btn("Show less", event("long")).getAttribute("aria-expanded")]).toEqual([false, "true"]);
-		server.state.relayEvents = [{ ...server.state.relayEvents[0], status: "queued" }, { ...server.state.relayEvents[1], status: "expired" }];
+		server.state.relayEvents = [
+			{ ...server.state.relayEvents[0], status: "queued" },
+			{ ...server.state.relayEvents[1], status: "expired" },
+		];
 		await advance(RELAY_POLL_MS);
 		await waitFor(() => expect(event("long").dataset.status).toBe("queued"));
 		expect(clamped()).toBe(false);
@@ -379,7 +536,11 @@ describe("active sessions in the band", () => {
 		const main = await nav();
 		const item = await within(main).findByRole("link", { name: /^Active sessions/ });
 		await waitFor(() => expect($("[data-online-count]", item)?.textContent).toBe("2 online"));
-		expect(within(main).getAllByRole("link").map((l) => l.getAttribute("href"))).toEqual(["/", "/runs", "/active", "/statistics", "/search"]);
+		expect(
+			within(main)
+				.getAllByRole("link")
+				.map((l) => l.getAttribute("href")),
+		).toEqual(["/", "/runs", "/active", "/statistics", "/search"]);
 
 		server.state.online.push(onlineSession("s-c"));
 		await advance(RELAY_BADGE_POLL_MS);
@@ -398,7 +559,9 @@ describe("active sessions in the band", () => {
 		vi.useFakeTimers({ shouldAdvanceTime: true });
 		const first = mount("/", { online: [onlineSession("s-a")] }, { healthFailures: 1 }).view;
 		await advance(1_000);
-		await waitFor(() => expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /^Active sessions/ })).toBeTruthy());
+		await waitFor(() =>
+			expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /^Active sessions/ })).toBeTruthy(),
+		);
 		first.unmount();
 
 		const { server: down } = mount("/", { online: [onlineSession("s-a")] }, { healthFailures: 3 });
@@ -427,7 +590,9 @@ describe("active sessions in the band", () => {
 
 	it("hides the item and explains on the page when the server runs with PIKA_RELAY=off", async () => {
 		const server = mountActive({ features: [] });
-		expect((await screen.findByText("Relay is turned off on this server")).closest("[data-callout]")?.textContent).toContain("PIKA_RELAY=off");
+		expect((await screen.findByText("Relay is turned off on this server")).closest("[data-callout]")?.textContent).toContain(
+			"PIKA_RELAY=off",
+		);
 		const { items } = await expectBandRelay(await nav(), false);
 		expect([items.includes("Nodes"), items.includes("Settings")]).toEqual([false, true]);
 		expect(relayCalls(server)).toEqual([]);
@@ -449,7 +614,10 @@ describe("active sessions in the band", () => {
 
 describe("session page", () => {
 	const openRecorded = async (extra: Parameters<typeof createFakeServer>[0]) => {
-		const { server } = mount("/s/s-a", { sessions: [{ detail: summary("s-a", { title: "Refactor the parser" }), turns: [], entries: [] }], ...extra });
+		const { server } = mount("/s/s-a", {
+			sessions: [{ detail: summary("s-a", { title: "Refactor the parser" }), turns: [], entries: [] }],
+			...extra,
+		});
 		expect(await screen.findByRole("heading", { name: "Refactor the parser", level: 1 }, firstRender)).toBeTruthy();
 		return server;
 	};
@@ -461,7 +629,9 @@ describe("session page", () => {
 		const dialog = screen.getByRole("dialog", { name: "Message parser" });
 		sendMsg(dialog, within(dialog).getByLabelText("Message text") as HTMLTextAreaElement, "How is it going?", "ctrl");
 		expect(await within(dialog).findByText("Delivered to parser on mini.")).toBeTruthy();
-		expect(server.mutations.map((m) => m.body)).toEqual([{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "How is it going?", urgent: false }]);
+		expect(server.mutations.map((m) => m.body)).toEqual([
+			{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "How is it going?", urgent: false },
+		]);
 	});
 
 	it.each([
@@ -481,10 +651,20 @@ describe("links into chatrooms", () => {
 		mountActive({
 			online: [onlineSession("s-a", { name: "Alpha" })],
 			relayRooms: [{ room: { name: "auth-sync", createdAt: at, updatedAt: at, messageCount: 0, members: [] }, messages: [] }],
-			relayEvents: [relayEvent("m-room", 5_000, { from: { kind: "web" }, to: { sessionId: "#auth-sync", name: "#auth-sync" }, room: "auth-sync", text: "Syncing schema." })],
+			relayEvents: [
+				relayEvent("m-room", 5_000, {
+					from: { kind: "web" },
+					to: { sessionId: "#auth-sync", name: "#auth-sync" },
+					room: "auth-sync",
+					text: "Syncing schema.",
+				}),
+			],
 		});
 		await waitFor(() => expect(rowIds()).toEqual(["s-a"]));
-		expect([$("[data-imessage]"), within(event("m-room")).getByRole("link", { name: "#auth-sync" }).getAttribute("href")]).toEqual([null, "/chatrooms/auth-sync"]);
+		expect([$("[data-imessage]"), within(event("m-room")).getByRole("link", { name: "#auth-sync" }).getAttribute("href")]).toEqual([
+			null,
+			"/chatrooms/auth-sync",
+		]);
 		const dmLink = within((await openComposer("Alpha")).dialog).getByRole("link", { name: "Open in Chatrooms" });
 		expect(dmLink.getAttribute("href")).toBe("/chatrooms?dm=s-a");
 		fireEvent.click(dmLink);

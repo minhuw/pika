@@ -1,35 +1,57 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import {
+	memo,
+	type PointerEvent as ReactPointerEvent,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
 import { drawGlyph, type GlyphName } from "../components/glyphs";
-import { cn } from "../components/ui";
+import { cn, IconButton, TooltipSurface } from "../components/ui";
 import { COST_DIAMETERS, costStep, formatCost, formatCount, plural } from "../lib/format";
 import type { SessionTrace } from "../lib/types";
 import {
+	type Axis,
 	agentRowBox,
 	axisTicks,
 	centreWindow,
 	clampWindow,
 	foldGaps,
+	type Interval,
 	isFullWindow,
+	type LaneBox,
 	layoutOverview,
-	makeScale,
 	MIN_WINDOW_MS,
+	makeScale,
+	type OverviewItem,
 	overviewLanes,
 	packChildren,
 	panWindow,
 	providerY,
+	type Scale,
 	tickStep,
 	traceIntervals,
 	trunkY,
 	windowAxis,
 	zoomWindow,
-	type Axis,
-	type Interval,
-	type LaneBox,
-	type OverviewItem,
-	type Scale,
 } from "./axis";
 import { formatClockTime, formatElapsed, formatGap, formatPhase, formatSpan, formatTick, plainLine } from "./format";
-import { backgroundLabel, childRanPast, hasProviderTiming, recordDuration, recordKey, recordName, recordSpan, recordSummary, spawningCall, turnStart, type Family } from "./kinds";
+import {
+	backgroundLabel,
+	childRanPast,
+	type Family,
+	hasProviderTiming,
+	recordDuration,
+	recordKey,
+	recordName,
+	recordSpan,
+	recordSummary,
+	spawningCall,
+	turnStart,
+} from "./kinds";
 import { KindBadge, KindBullet, useElementWidth } from "./parts";
 
 const FAMILY_VARS: Record<Family | "turn" | "error" | "thinking", string> = {
@@ -69,7 +91,8 @@ let measurer: CanvasRenderingContext2D | null | undefined;
 
 /** The width of a clock-row label, measured on a canvas in the row's face; an estimate where there is no canvas (tests). */
 function labelWidth(text: string, size: number, italic = false): number {
-	if (measurer === undefined) measurer = typeof document === "undefined" ? null : (document.createElement("canvas").getContext("2d") ?? null);
+	if (measurer === undefined)
+		measurer = typeof document === "undefined" ? null : (document.createElement("canvas").getContext("2d") ?? null);
 	if (!measurer) return text.length * size * 0.6;
 	measurer.font = `${italic ? "italic " : ""}400 ${size}px ${CANVAS_FONT}`;
 	return measurer.measureText(text).width;
@@ -242,10 +265,7 @@ export function createHoverChannel(): HoverChannel {
 export type ViewportChannel = ValueStore<Interval | undefined>;
 
 export function createViewportChannel(): ViewportChannel {
-	return createValueStore<Interval | undefined>(
-		undefined,
-		(a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end),
-	);
+	return createValueStore<Interval | undefined>(undefined, (a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end));
 }
 
 interface HoverPos {
@@ -261,10 +281,7 @@ function createHoverItemStore(): HoverItemStore {
 }
 
 function createHoverPosStore(): HoverPosStore {
-	return createValueStore<HoverPos | undefined>(
-		undefined,
-		(a, b) => a === b || Boolean(a && b && a.x === b.x && a.y === b.y),
-	);
+	return createValueStore<HoverPos | undefined>(undefined, (a, b) => a === b || Boolean(a && b && a.x === b.x && a.y === b.y));
 }
 
 function prepareCanvas(canvas: HTMLCanvasElement | null, width: number, height: number): CanvasRenderingContext2D | null {
@@ -503,7 +520,8 @@ function drawBase(
 	// A turn that began before a zoomed window has no station rule at its edge, only its number.
 	ctx.fillStyle = palette.muted;
 	ctx.globalAlpha = 0.7;
-	for (const station of stations) if (!station.cut) ctx.fillRect(Math.round(station.x0) - 0.5, lane.turns.y0 + 1, 1, lane.turns.y1 - lane.turns.y0 - 1);
+	for (const station of stations)
+		if (!station.cut) ctx.fillRect(Math.round(station.x0) - 0.5, lane.turns.y0 + 1, 1, lane.turns.y1 - lane.turns.y0 - 1);
 	ctx.globalAlpha = 1;
 
 	// The trunk: a thin line through the model-call row, broken where idle time is folded. A break too narrow for its
@@ -781,11 +799,6 @@ function drawNavigator(ctx: CanvasRenderingContext2D, trace: SessionTrace, scale
 	for (const { x0, x1 } of scale.breaks()) if (x1 - x0 >= 3) ctx.fillRect(x0 + 1, 0, x1 - x0 - 2, height);
 }
 
-const ZOOM_BUTTON = cn(
-	"inline-flex shrink-0 items-center justify-center rounded-sm border border-line text-muted transition-colors duration-150",
-	"hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40",
-);
-
 function ZoomIcon({ kind }: { kind: "in" | "out" | "all" | "range" }) {
 	return (
 		<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
@@ -845,7 +858,10 @@ export function Overview({
 	// The zoom window, in active time, for this session only; none is the whole session.
 	const [zoom, setZoom] = useState<{ sessionId: string; window: Interval } | undefined>();
 	const stored = zoom?.sessionId === trace.sessionId ? zoom.window : undefined;
-	const view = useMemo(() => (stored && !isFullWindow(axis, clampWindow(axis, stored)) ? clampWindow(axis, stored) : undefined), [axis, stored]);
+	const view = useMemo(
+		() => (stored && !isFullWindow(axis, clampWindow(axis, stored)) ? clampWindow(axis, stored) : undefined),
+		[axis, stored],
+	);
 	const zoomed = view !== undefined;
 	// The whole session's scale maps replay positions, the playhead, and the navigator; `scale` is what is drawn.
 	const fullScale = useMemo(() => makeScale(axis, Math.max(1, width)), [axis, width]);
@@ -878,7 +894,7 @@ export function Overview({
 	const gapLabels = useMemo(() => {
 		if (width <= 0 || breaks.length === 0) return [];
 		const maxLabels = Math.min(4, Math.max(1, Math.floor(width / 240)));
-		const ranked = [...breaks].sort((a, b) => (b.gap.end - b.gap.start) - (a.gap.end - a.gap.start));
+		const ranked = [...breaks].sort((a, b) => b.gap.end - b.gap.start - (a.gap.end - a.gap.start));
 		const chosen: ((typeof breaks)[number] & { center: number; half: number })[] = [];
 		for (const item of ranked) {
 			if (chosen.length >= maxLabels) break;
@@ -887,7 +903,11 @@ export function Overview({
 			if (center - half < 0 || center + half > width) continue;
 			const clearOfTicks = ticks.every((tick) => tick.right + 2 < center - half || tick.left - 2 > center + half);
 			if (!clearOfTicks) continue;
-			const clearOfGaps = chosen.every((other) => Math.abs(other.center - center) >= 110 && (other.center + other.half + 12 < center - half || other.center - other.half - 12 > center + half));
+			const clearOfGaps = chosen.every(
+				(other) =>
+					Math.abs(other.center - center) >= 110 &&
+					(other.center + other.half + 12 < center - half || other.center - other.half - 12 > center + half),
+			);
 			if (!clearOfGaps) continue;
 			chosen.push({ ...item, center, half });
 		}
@@ -1026,7 +1046,8 @@ export function Overview({
 			const { start, end } = recordSpan(record);
 			if (start !== undefined) map.set(recordKey(trace.sessionId, record), { start, end: end ?? start });
 		}
-		for (const turn of trace.turns) if (turn.at !== undefined) map.set(`turn:${turn.index}`, { start: turn.at, end: turn.at + Math.max(0, turn.durationMs || 0) });
+		for (const turn of trace.turns)
+			if (turn.at !== undefined) map.set(`turn:${turn.index}`, { start: turn.at, end: turn.at + Math.max(0, turn.durationMs || 0) });
 		return map;
 	}, [trace]);
 	const follow = useRef({ spans, fullScale });
@@ -1177,7 +1198,9 @@ export function Overview({
 	const stepsOnly = trace.children.length > 0 && trace.children.every((child) => child.kind === "herder-step");
 	// Marks for a time span, cut at the window's edges and left out beyond them.
 	const shown = (span: Interval | undefined) =>
-		span && span.end >= scale.axis.segments[0].start && span.start <= scale.axis.segments[scale.axis.segments.length - 1].end ? span : undefined;
+		span && span.end >= scale.axis.segments[0].start && span.start <= scale.axis.segments[scale.axis.segments.length - 1].end
+			? span
+			: undefined;
 	const rangeShown = shown(range);
 	const rangeBox = rangeShown ? { x0: scale.x(rangeShown.start), x1: scale.x(rangeShown.end) } : undefined;
 
@@ -1189,7 +1212,7 @@ export function Overview({
 		setWindow({ start: (a + b) / 2 - length / 2, end: (a + b) / 2 + length / 2 });
 	};
 	const atMinimum = view !== undefined && view.end - view.start <= Math.min(MIN_WINDOW_MS, axis.activeMs) + 0.5;
-	const button = cn(ZOOM_BUTTON, "h-4 w-[15px]");
+	const zoomBtn = "border border-line text-muted hover:bg-hover hover:text-ink";
 
 	return (
 		<div className="flex select-none" data-overview="" data-zoomed={zoomed || undefined} role="group" aria-label={label}>
@@ -1227,20 +1250,58 @@ export function Overview({
 							})}
 				</div>
 				{/* Zoom controls beside the clock row: the keyboard's way to zoom, and the mouse's without a modifier. */}
-				<div className="flex items-center gap-[2px]" style={{ height: clockHeight }} role="group" aria-label="Timeline zoom" data-overview-zoom="">
-					<button type="button" className={button} onClick={() => zoomAt(0.5, scale.width / 2)} disabled={!zoomed} aria-label="Zoom out" title="Zoom out (⌘/Ctrl + scroll)">
+				<div
+					className="flex items-center gap-[2px]"
+					style={{ height: clockHeight }}
+					role="group"
+					aria-label="Timeline zoom"
+					data-overview-zoom=""
+				>
+					<IconButton
+						label="Zoom out"
+						size="icon-xs"
+						variant="outline"
+						className={zoomBtn}
+						onClick={() => zoomAt(0.5, scale.width / 2)}
+						disabled={!zoomed}
+						title="Zoom out (⌘/Ctrl + scroll)"
+					>
 						<ZoomIcon kind="out" />
-					</button>
-					<button type="button" className={button} onClick={() => zoomAt(2, scale.width / 2)} disabled={atMinimum || axis.activeMs <= MIN_WINDOW_MS} aria-label="Zoom in" title="Zoom in (⌘/Ctrl + scroll)">
+					</IconButton>
+					<IconButton
+						label="Zoom in"
+						size="icon-xs"
+						variant="outline"
+						className={zoomBtn}
+						onClick={() => zoomAt(2, scale.width / 2)}
+						disabled={atMinimum || axis.activeMs <= MIN_WINDOW_MS}
+						title="Zoom in (⌘/Ctrl + scroll)"
+					>
 						<ZoomIcon kind="in" />
-					</button>
-					<button type="button" className={button} onClick={() => setWindow(undefined)} disabled={!zoomed} aria-label="Show the whole session" title="Show the whole session">
+					</IconButton>
+					<IconButton
+						label="Show the whole session"
+						size="icon-xs"
+						variant="outline"
+						className={zoomBtn}
+						onClick={() => setWindow(undefined)}
+						disabled={!zoomed}
+						title="Show the whole session"
+					>
 						<ZoomIcon kind="all" />
-					</button>
+					</IconButton>
 					{range && (
-						<button type="button" className={button} onClick={zoomToRange} aria-label="Zoom to the selected range" title="Zoom to the selected range" data-zoom-range="">
+						<IconButton
+							label="Zoom to the selected range"
+							size="icon-xs"
+							variant="outline"
+							className={zoomBtn}
+							onClick={zoomToRange}
+							title="Zoom to the selected range"
+							data-zoom-range=""
+						>
 							<ZoomIcon kind="range" />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			</div>
@@ -1295,7 +1356,11 @@ export function Overview({
 				{/* Elapsed time under the line, as a timetable's clock row; folded idle gaps say how long they were. */}
 				<div className="relative overflow-hidden" style={{ height: clockHeight }} aria-hidden="true">
 					{ticks.map((tick, i) => (
-						<span key={i} className="tnum absolute top-[3px] text-meta leading-none whitespace-nowrap text-muted" style={{ left: tick.left }}>
+						<span
+							key={i}
+							className="tnum absolute top-[3px] text-meta leading-none whitespace-nowrap text-muted"
+							style={{ left: tick.left }}
+						>
 							{tick.text}
 						</span>
 					))}
@@ -1400,7 +1465,11 @@ function Navigator({
 			data-overview-navigator=""
 		>
 			<canvas ref={canvasRef} className="absolute inset-0" />
-			<div className="pointer-events-none absolute inset-y-[-1px] rounded-sm border border-ink bg-ink/[0.06]" style={{ left: x0, width: x1 - x0 }} data-navigator-window="" />
+			<div
+				className="pointer-events-none absolute inset-y-[-1px] rounded-sm border border-ink bg-ink/[0.06]"
+				style={{ left: x0, width: x1 - x0 }}
+				data-navigator-window=""
+			/>
 		</div>
 	);
 }
@@ -1513,10 +1582,9 @@ function OverviewTooltip({
 	const child = item.childId ? childrenById.get(item.childId) : undefined;
 	const ranPast = child ? childRanPast(spawningCall(trace, child), child) : undefined;
 	return (
-		<div
+		<TooltipSurface
 			ref={tooltipRef}
-			role="tooltip"
-			className="pointer-events-none absolute top-0 left-0 z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float will-change-transform"
+			className="absolute top-0 left-0 z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float will-change-transform"
 			data-overview-tooltip=""
 		>
 			{record ? (
@@ -1579,6 +1647,6 @@ function OverviewTooltip({
 					)}
 				</>
 			)}
-		</div>
+		</TooltipSurface>
 	);
 }

@@ -14,7 +14,10 @@ import { createFakeServer } from "./support/server";
 import { connectFakeClient, jsonResponse, reply } from "./support/workspace";
 
 beforeAll(() => vi.stubGlobal("crypto", nodeCrypto));
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
 const prov = (unit: string, observer: string, quality: "exact" | "best_effort" | "estimated" = "exact") => ({ unit, observer, quality });
@@ -26,14 +29,50 @@ function makeTelemetry(overrides: Partial<TelemetryReport> = {}): TelemetryRepor
 		days: 30,
 		generatedAtMs: Date.parse("2026-12-01T12:00:00Z"),
 		storage: {
-			doSqlite: { dbSizeBytes: 7_500_000_000, capBytes: 10_000_000_000, pctOf10Gb: 75.0, slopeBytesPerDay7d: 50_000_000, projectedDaysTo10Gb: 50, warn: true, tableRows: { sessions: 4200, entries: 180_000 }, provenance: prov("bytes", "do_sqlite") },
-			committedR2: { pjlBytes: 200_000_000, pdxBytes: 10_000_000, pixBytes: 40_000_000, pposBytes: 5_000_000, pdcBytes: 2_000_000, stagedBytes: 3_000_000, documentBytes: 1_000_000, totalBytes: 261_000_000, rawJsonlBytes: 913_500_000, bytesUnmeasuredCount: 0, provenance: prov("bytes", "r2_commit") },
-			reconciledR2: { physicalR2Bytes: 270_000_000, stagingBytes: 4_000_000, retiredBytes: 5_000_000, reconciledAtMs: Date.parse("2026-12-01T06:00:00Z"), provenance: prov("bytes", "r2_reconcile", "best_effort") },
+			doSqlite: {
+				dbSizeBytes: 7_500_000_000,
+				capBytes: 10_000_000_000,
+				pctOf10Gb: 75.0,
+				slopeBytesPerDay7d: 50_000_000,
+				projectedDaysTo10Gb: 50,
+				warn: true,
+				tableRows: { sessions: 4200, entries: 180_000 },
+				provenance: prov("bytes", "do_sqlite"),
+			},
+			committedR2: {
+				pjlBytes: 200_000_000,
+				pdxBytes: 10_000_000,
+				pixBytes: 40_000_000,
+				pposBytes: 5_000_000,
+				pdcBytes: 2_000_000,
+				stagedBytes: 3_000_000,
+				documentBytes: 1_000_000,
+				totalBytes: 261_000_000,
+				rawJsonlBytes: 913_500_000,
+				bytesUnmeasuredCount: 0,
+				provenance: prov("bytes", "r2_commit"),
+			},
+			reconciledR2: {
+				physicalR2Bytes: 270_000_000,
+				stagingBytes: 4_000_000,
+				retiredBytes: 5_000_000,
+				reconciledAtMs: Date.parse("2026-12-01T06:00:00Z"),
+				provenance: prov("bytes", "r2_reconcile", "best_effort"),
+			},
 			ratios: { transcriptCompression: 3.5, searchIndexMultiplier: 0.22, compactionWriteAmplification: 1.15, stagingRetiredShare: 0.033 },
 		},
 		compute: {
 			queryTags: { "sessions.list": { rowsRead: 12_000, rowsWritten: 0, vmSteps: 45_000, provenance: prov("rows", "do_sqlite") } },
-			doWakesTotal: { wsClient: 100, wsNode: 50, wsRelay: 25, httpIngest: 300, httpQuery: 200, alarmGc: 5, alarmWs: 10, provenance: prov("wakes", "do_runtime") },
+			doWakesTotal: {
+				wsClient: 100,
+				wsNode: 50,
+				wsRelay: 25,
+				httpIngest: 300,
+				httpQuery: 200,
+				alarmGc: 5,
+				alarmWs: 10,
+				provenance: prov("wakes", "do_runtime"),
+			},
 			doActiveWallMs: 120_000,
 			doActiveGbS: 15.4,
 			workerCpuMs: { value: 4200, provenance: prov("ms", "worker_cpu", "estimated") },
@@ -56,10 +95,41 @@ function makeTelemetry(overrides: Partial<TelemetryReport> = {}): TelemetryRepor
 			rtcP2pBytes: 85_000_000,
 			rtcTurnBytes: 2_500_000,
 		},
-		latency: { traceOwnerMs: lat(50, 12, 38, 65), tracePublicMs: lat(20, 10, 28, 42), searchTotalMs: lat(40, 25, 70, 110), searchCollectMs: lat(40, 15, 45, 80), searchProjectMs: lat(40, 10, 25, 35), ingestStageR2Ms: lat(100, 18, 55, 90), nodeSessionRehydrateMs: lat(10, 40, 95, 140) },
+		latency: {
+			traceOwnerMs: lat(50, 12, 38, 65),
+			tracePublicMs: lat(20, 10, 28, 42),
+			searchTotalMs: lat(40, 25, 70, 110),
+			searchCollectMs: lat(40, 15, 45, 80),
+			searchProjectMs: lat(40, 10, 25, 35),
+			ingestStageR2Ms: lat(100, 18, 55, 90),
+			nodeSessionRehydrateMs: lat(10, 40, 95, 140),
+		},
 		topProjects: [{ project: "pika", sessions: 42, cost: 12.34, entries: 5000 }],
-		anomalies: [{ seq: 1, atMs: Date.parse("2026-12-01T11:30:00Z"), kind: "slow_query", entry: "GET /api/v1/search", detail: { req_id: "req_abc12345", status: 200, wall_ms: 820, rows_read: 9000 } }],
-		costEstimate: { ratesEffectiveDate: "2026-04-01", netUsdEnabled: false, grossUsd: 4.82, netUsd: 1.25, breakdownGrossUsd: { doDuration: 1.1, doSqlRead: 0.42, doSqlWrite: 0.3, r2Storage: 0.5, r2Ops: 0.25, workerQueueCpu: 0.75, rtcTurn: 1.5 }, provenance: prov("usd", "estimator", "estimated") },
+		anomalies: [
+			{
+				seq: 1,
+				atMs: Date.parse("2026-12-01T11:30:00Z"),
+				kind: "slow_query",
+				entry: "GET /api/v1/search",
+				detail: { req_id: "req_abc12345", status: 200, wall_ms: 820, rows_read: 9000 },
+			},
+		],
+		costEstimate: {
+			ratesEffectiveDate: "2026-04-01",
+			netUsdEnabled: false,
+			grossUsd: 4.82,
+			netUsd: 1.25,
+			breakdownGrossUsd: {
+				doDuration: 1.1,
+				doSqlRead: 0.42,
+				doSqlWrite: 0.3,
+				r2Storage: 0.5,
+				r2Ops: 0.25,
+				workerQueueCpu: 0.75,
+				rtcTurn: 1.5,
+			},
+			provenance: prov("usd", "estimator", "estimated"),
+		},
 		series: [],
 		...overrides,
 	};
@@ -72,10 +142,20 @@ class FakeRawSocket implements WebSocketLike {
 	onmessage: ((event: { data: unknown }) => void) | null = null;
 	onclose: ((event: { code: number; reason: string }) => void) | null = null;
 	onerror: (() => void) | null = null;
-	send(data: string) { this.sent.push(data); }
-	close(code = 1000, reason = "") { this.readyState = 3; this.onclose?.({ code, reason }); }
-	open() { this.readyState = 1; this.onopen?.(); }
-	receive(frame: unknown) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+	send(data: string) {
+		this.sent.push(data);
+	}
+	close(code = 1000, reason = "") {
+		this.readyState = 3;
+		this.onclose?.({ code, reason });
+	}
+	open() {
+		this.readyState = 1;
+		this.onopen?.();
+	}
+	receive(frame: unknown) {
+		this.onmessage?.({ data: JSON.stringify(frame) });
+	}
 }
 
 describe("RFC-004 NodeSocket ?v=2 client-initiated literal ping", () => {
@@ -84,7 +164,12 @@ describe("RFC-004 NodeSocket ?v=2 client-initiated literal ping", () => {
 		const ws = new FakeRawSocket();
 		const sock = new NodeSocket("wss://pika.example.com/api/v1/node/connect?v=2", { create: () => ws });
 		ws.open();
-		ws.receive({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+		ws.receive({
+			type: "welcome",
+			serverVersion: "0.9.0",
+			transportVersion: 2,
+			limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+		});
 		vi.advanceTimersByTime(20_000);
 		expect(ws.sent).toEqual(['{"type":"ping"}']);
 		ws.receive({ type: "pong" });
@@ -117,7 +202,15 @@ describe("RFC-004 NodesClient chunked agent.entry_read reassembly", () => {
 				if ("id" in msg && msg.type === "agent.entry_read") {
 					const offset = msg.offset ?? 0;
 					const data = offset === 0 ? "CHUNK_ONE_" : "CHUNK_TWO";
-					reply(node, msg.id, { entryId: msg.entryId, data, encoding: "utf8", offset, byteLength: data.length, totalBytes: 19, eof: offset !== 0 });
+					reply(node, msg.id, {
+						entryId: msg.entryId,
+						data,
+						encoding: "utf8",
+						offset,
+						byteLength: data.length,
+						totalBytes: 19,
+						eof: offset !== 0,
+					});
 					return true;
 				}
 			},
@@ -179,33 +272,61 @@ describe("RFC-005 BrowserTab, DesktopTab, & WebRTC rtc.ts", () => {
 			nodeId: "n1",
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
-				if (msg.type === "browser.attach") { reply(node, msg.id, { attached: true, mode: "view_only", url: "https://example.com", title: "Example" }); return true; }
-				if (msg.type === "browser.control") { reply(node, msg.id, { mode: msg.mode }); return true; }
-				if (msg.type === "browser.detach") { reply(node, msg.id, {}); return true; }
+				if (msg.type === "browser.attach") {
+					reply(node, msg.id, { attached: true, mode: "view_only", url: "https://example.com", title: "Example" });
+					return true;
+				}
+				if (msg.type === "browser.control") {
+					reply(node, msg.id, { mode: msg.mode });
+					return true;
+				}
+				if (msg.type === "browser.detach") {
+					reply(node, msg.id, {});
+					return true;
+				}
 			},
 		});
 		render(<BrowserTab node="n1" nodeName="mac" agentId="ag-1" channel={client.channel("n1")!} agentRunning />);
 		await waitFor(() => expect(q("[data-control-mode='view_only']")).not.toBeNull());
 		await act(async () => {
-			await fake.send({ type: "browser.frame", agentId: "ag-1", frameSeq: 7, mimeType: "image/jpeg", data: "AAAA", width: 800, height: 600, timestamp: 1 });
+			await fake.send({
+				type: "browser.frame",
+				agentId: "ag-1",
+				frameSeq: 7,
+				mimeType: "image/jpeg",
+				data: "AAAA",
+				width: 800,
+				height: 600,
+				timestamp: 1,
+			});
 			await settle(20);
 		});
 		expect(q("[data-browser-frame]")).not.toBeNull();
 		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "browser.ack", agentId: "ag-1", frameSeq: 7 })));
 
 		fireEvent.click(q("[data-browser-pause-take-control]")!);
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "browser.control", agentId: "ag-1", mode: "interactive", pauseRun: true })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({ type: "browser.control", agentId: "ag-1", mode: "interactive", pauseRun: true }),
+			),
+		);
 		expect(q("[data-control-mode='interactive']")).not.toBeNull();
 
 		fireEvent.click(q("[data-browser-hand-back]")!);
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "browser.control", agentId: "ag-1", mode: "view_only" })));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "browser.control", agentId: "ag-1", mode: "view_only" })),
+		);
 		client.dispose();
 	});
 
 	it("enforces DTLS single-fingerprint pinning, candidate classification, and TermInputWriter (writerEpoch, inSeq) failover dedupe", async () => {
 		const fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
 		expect(extractSdpDtlsSha256(`v=0\r\na=fingerprint:sha-256 ${fp}\r\n`)).toBe(fp);
-		expect([classifyCandidateType("relay"), classifyCandidateType("host"), classifyCandidateType("srflx")]).toEqual(["relay", "p2p", "p2p"]);
+		expect([classifyCandidateType("relay"), classifyCandidateType("host"), classifyCandidateType("srflx")]).toEqual([
+			"relay",
+			"p2p",
+			"p2p",
+		]);
 
 		const writer = new TermInputWriter(1);
 		expect(writer.enqueue("ls\n")).toEqual({ data: "ls\n", writerEpoch: 1, inSeq: 1 });
@@ -274,10 +395,33 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 			onMessage: (msg, node) => {
 				if ("id" in msg && msg.type === "node.diagnostics") {
 					reply(node, msg.id, {
-						os: "darwin", arch: "arm64", nodeVersion: "v22.19.0", daemonVersion: "0.4.0", uptimeMs: 3_600_000, daemonRssBytes: 64 * 1024 * 1024,
-						disks: [{ path: "/Users/me/.pika-node", freeBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, freePercent: 5.0, lowSpace: true }],
-						workers: [{ agentId: "ag-1", rootSessionId: "sess-1", pid: 9991, rssBytes: 120 * 1024 * 1024, heapUsedBytes: 45 * 1024 * 1024, runState: "running", uptimeMs: 60_000 }],
-						activeProcessesCount: 3, rttMs: 14, iceCandidateType: "host", rtcP2pBytes: 1024 * 1024, rtcTurnBytes: 0, rawSdkDeltas: 500, coalescedWsFrames: 50,
+						os: "darwin",
+						arch: "arm64",
+						nodeVersion: "v22.19.0",
+						daemonVersion: "0.4.0",
+						uptimeMs: 3_600_000,
+						daemonRssBytes: 64 * 1024 * 1024,
+						disks: [
+							{ path: "/Users/me/.pika-node", freeBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, freePercent: 5.0, lowSpace: true },
+						],
+						workers: [
+							{
+								agentId: "ag-1",
+								rootSessionId: "sess-1",
+								pid: 9991,
+								rssBytes: 120 * 1024 * 1024,
+								heapUsedBytes: 45 * 1024 * 1024,
+								runState: "running",
+								uptimeMs: 60_000,
+							},
+						],
+						activeProcessesCount: 3,
+						rttMs: 14,
+						iceCandidateType: "host",
+						rtcP2pBytes: 1024 * 1024,
+						rtcTurnBytes: 0,
+						rawSdkDeltas: 500,
+						coalescedWsFrames: 50,
 						...(msg.includeLogs ? { logs: { daemonLog: "[INFO] pika-node started [REDACTED]", truncated: true, byteLength: 42 } } : {}),
 					});
 					return true;
@@ -295,16 +439,17 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 		client.dispose();
 	});
 
-	it.each([["disabled", true], ["Linger=no", true], ["enabled", false]] as const)(
-		"renders Linux loginctl enable-linger banner when lingerStatus is %s (visible=%s)",
-		(lingerStatus, visible) => {
-			const view = renderWithApi(<NodesSettingsSection lingerStatus={lingerStatus} />, createFakeServer({}).fetch, "/settings/nodes");
-			const banner = q("[data-linger-banner]");
-			if (visible) {
-				expect(banner).not.toBeNull();
-				if (lingerStatus === "disabled") expect(banner!.textContent).toContain("loginctl enable-linger");
-			} else expect(banner).toBeNull();
-			view.unmount();
-		},
-	);
+	it.each([
+		["disabled", true],
+		["Linger=no", true],
+		["enabled", false],
+	] as const)("renders Linux loginctl enable-linger banner when lingerStatus is %s (visible=%s)", (lingerStatus, visible) => {
+		const view = renderWithApi(<NodesSettingsSection lingerStatus={lingerStatus} />, createFakeServer({}).fetch, "/settings/nodes");
+		const banner = q("[data-linger-banner]");
+		if (visible) {
+			expect(banner).not.toBeNull();
+			if (lingerStatus === "disabled") expect(banner!.textContent).toContain("loginctl enable-linger");
+		} else expect(banner).toBeNull();
+		view.unmount();
+	});
 });

@@ -1,19 +1,29 @@
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
+import {
+	forwardRef,
+	memo,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useImperativeHandle,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { CostDot } from "../components/CostDot";
 import { FilterChip, MenuCheck } from "../components/FilterChip";
-import { ModelMark } from "../components/ModelName";
-import { PikaLink as Link } from "../components/PikaLink";
-import { PlainInput } from "../components/PlainField";
 import { Icon } from "../components/icons";
 import { Keycap } from "../components/Keycap";
-import { cn, Skeleton } from "../components/ui";
-import { costStep, formatCount, formatCost, plural, totalTokens } from "../lib/format";
+import { ModelMark } from "../components/ModelName";
+import { PikaLink as Link } from "../components/PikaLink";
+import { Button, cn, Input, Pressable, Skeleton } from "../components/ui";
+import { costStep, formatCost, formatCount, plural, totalTokens } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import type { Interval } from "./axis";
 import { useLoadedEntry } from "./data";
-import { LedgerHelp } from "./Help";
 import { formatBytes, formatClockTime, formatElapsed, formatFineCost, formatInstant, formatSpan, plainLine, spanBetween } from "./format";
+import { LedgerHelp } from "./Help";
 import {
 	backgroundLabel,
 	cacheHit,
@@ -21,6 +31,7 @@ import {
 	FAMILIES,
 	FAMILY_CLASSES,
 	FAMILY_LABELS,
+	type Family,
 	recordDuration,
 	recordFamily,
 	recordIsError,
@@ -33,11 +44,22 @@ import {
 	toolName,
 	turnStart,
 	urlHost,
-	type Family,
 } from "./kinds";
-import { filterActive, type LedgerFilter, type LedgerRow } from "./rows";
+import {
+	Chip,
+	callIn,
+	DiffStat,
+	diffStatOf,
+	failedShellExitLabel,
+	KindBadge,
+	KindBullet,
+	PathChip,
+	RunningDot,
+	useElementWidth,
+	WaterfallBar,
+} from "./parts";
 import { callPerformance, formatTokenRate } from "./performance";
-import { callIn, Chip, diffStatOf, DiffStat, failedShellExitLabel, KindBadge, KindBullet, PathChip, RunningDot, useElementWidth, WaterfallBar } from "./parts";
+import { filterActive, type LedgerFilter, type LedgerRow } from "./rows";
 
 export const ROW_HEIGHT = 30;
 
@@ -88,8 +110,7 @@ function Num({ children, className, title }: { children: ReactNode; className?: 
 
 function Chevron({ open, onClick, label }: { open: boolean; onClick?: () => void; label: string }) {
 	return (
-		<button
-			type="button"
+		<Pressable
 			tabIndex={-1}
 			aria-label={label}
 			aria-expanded={open}
@@ -99,12 +120,18 @@ function Chevron({ open, onClick, label }: { open: boolean; onClick?: () => void
 				event.stopPropagation();
 				onClick?.();
 			}}
-			className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink"
+			className="size-[18px] justify-center rounded-sm text-muted hover:bg-hover hover:text-ink"
 		>
-			<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className={cn("transition-transform duration-150", open && "rotate-90")}>
+			<svg
+				width="10"
+				height="10"
+				viewBox="0 0 10 10"
+				aria-hidden="true"
+				className={cn("transition-transform duration-150", open && "rotate-90")}
+			>
 				<path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 			</svg>
-		</button>
+		</Pressable>
 	);
 }
 
@@ -299,12 +326,16 @@ const RecordRow = memo(function RecordRow({
 			aria-selected={state.selected}
 			id={ledgerRowId(row.key)}
 		>
-			<Num className="pl-4 text-left font-normal text-subtle">{window && start !== undefined ? formatElapsed(start - window.start) : ""}</Num>
+			<Num className="pl-4 text-left font-normal text-subtle">
+				{window && start !== undefined ? formatElapsed(start - window.start) : ""}
+			</Num>
 			<KindBadge variant="dot" record={record} family={family} error={error} />
 			<span className="relative flex h-full min-w-0 items-center gap-1.5" style={{ paddingLeft: depth * INDENT }}>
 				<Rails depth={depth} />
 				{/* Only subagents, which expand inline, lead with a chevron. */}
-				{subagent && <Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />}
+				{subagent && (
+					<Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />
+				)}
 				{agentSummary && record.kind === "tool" && record.summary ? (
 					<>
 						<span className="shrink-0 font-medium">{record.summary.split(":")[0]}</span>
@@ -336,7 +367,9 @@ const RecordRow = memo(function RecordRow({
 					</span>
 				)}
 				{subagent && row.children.length > 1 && <Chip tone="muted">{row.children.length} agents</Chip>}
-				{subagent && firstChild && row.children.length === 1 && <OpenSessionLink sessionId={firstChild.sessionId} title="Open the subagent's session as a page" />}
+				{subagent && firstChild && row.children.length === 1 && (
+					<OpenSessionLink sessionId={firstChild.sessionId} title="Open the subagent's session as a page" />
+				)}
 			</span>
 			{columns.waterfall && (
 				<span className="h-full px-1">
@@ -344,12 +377,31 @@ const RecordRow = memo(function RecordRow({
 				</span>
 			)}
 			<Num className="text-ink">{running ? "…" : formatSpan(recordDuration(record)).replace("—", "")}</Num>
-			{columns.performance && <Num title={performance ? `TTFT ${formatSpan(performance.ttftMs)} · ${formatTokenRate(performance.tokensPerSecond)} output tok/s over the whole call` : undefined} className="text-muted">{performance && <span data-call-performance="">{formatSpan(performance.ttftMs)} · {formatTokenRate(performance.tokensPerSecond)}<span className="text-meta">/s</span></span>}</Num>}
+			{columns.performance && (
+				<Num
+					title={
+						performance
+							? `TTFT ${formatSpan(performance.ttftMs)} · ${formatTokenRate(performance.tokensPerSecond)} output tok/s over the whole call`
+							: undefined
+					}
+					className="text-muted"
+				>
+					{performance && (
+						<span data-call-performance="">
+							{formatSpan(performance.ttftMs)} · {formatTokenRate(performance.tokensPerSecond)}
+							<span className="text-meta">/s</span>
+						</span>
+					)}
+				</Num>
+			)}
 			{columns.tokens && (
 				<span className="flex min-w-0 items-center justify-end gap-1.5">
 					{record.kind === "llm" ? (
 						<>
-							<Num className="text-ink" title={`${formatCount(record.input)} input · ${formatCount(record.cacheRead)} cache read · ${formatCount(record.cacheWrite)} cache write → ${formatCount(record.output)} output${hit !== undefined ? ` · ${Math.round(hit * 100)}% cached` : ""}`}>
+							<Num
+								className="text-ink"
+								title={`${formatCount(record.input)} input · ${formatCount(record.cacheRead)} cache read · ${formatCount(record.cacheWrite)} cache write → ${formatCount(record.output)} output${hit !== undefined ? ` · ${Math.round(hit * 100)}% cached` : ""}`}
+							>
 								{formatCount(record.input + record.cacheRead + record.cacheWrite)}
 								<span className="text-subtle">→</span>
 								{formatCount(record.output)}
@@ -470,8 +522,16 @@ const TurnRow = memo(function TurnRow({
 			id={ledgerRowId(row.key)}
 		>
 			<span className="flex min-w-0 items-center gap-1 pl-2" style={{ gridColumn: TURN_LABEL_SPAN }}>
-				<Chevron open={row.expanded} onClick={() => onToggle(turn)} label={row.expanded ? `Collapse turn ${turn.index + 1}` : `Expand turn ${turn.index + 1}`} />
-				<span className="shrink-0 text-ui font-semibold text-ink" title={turn.customType ?? start.label} data-turn-start={turn.customType ?? "prompt"}>
+				<Chevron
+					open={row.expanded}
+					onClick={() => onToggle(turn)}
+					label={row.expanded ? `Collapse turn ${turn.index + 1}` : `Expand turn ${turn.index + 1}`}
+				/>
+				<span
+					className="shrink-0 text-ui font-semibold text-ink"
+					title={turn.customType ?? start.label}
+					data-turn-start={turn.customType ?? "prompt"}
+				>
 					Turn {turn.index + 1}
 				</span>
 				<span className="tnum ml-1 truncate text-meta text-muted" title={formatInstant(turn.at)}>
@@ -608,10 +668,18 @@ function KindGlyph({ families, familyCounts }: { families: readonly Family[]; fa
 }
 
 /** The kind menu: the session's kinds as a small table, each with its share of the records, ticked to show only those. */
-function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "filter" | "onFilter" | "familyCounts"> & { close: () => void }) {
+function KindMenu({
+	filter,
+	onFilter,
+	familyCounts,
+	close,
+}: Pick<LedgerProps, "filter" | "onFilter" | "familyCounts"> & { close: () => void }) {
 	const total = familyCounts ? [...familyCounts.values()].reduce((a, b) => a + b, 0) : 0;
 	const toggle = (family: Family) =>
-		onFilter({ ...filter, families: filter.families.includes(family) ? filter.families.filter((f) => f !== family) : [...filter.families, family] });
+		onFilter({
+			...filter,
+			families: filter.families.includes(family) ? filter.families.filter((f) => f !== family) : [...filter.families, family],
+		});
 	return (
 		<div className="w-[292px]">
 			<div className="flex h-7 items-center justify-between border-b border-line px-2 text-meta text-muted" aria-hidden="true">
@@ -626,13 +694,18 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 					return (
 						<MenuCheck key={family} checked={checked} onToggle={() => toggle(family)} data-family-filter={family}>
 							<KindBullet family={family} size={16} className={empty ? "opacity-40" : undefined} />
-							<span className={cn("min-w-0 flex-1 truncate", checked && "font-medium", empty && "text-muted")}>{FAMILY_LABELS[family]}</span>
+							<span className={cn("min-w-0 flex-1 truncate", checked && "font-medium", empty && "text-muted")}>
+								{FAMILY_LABELS[family]}
+							</span>
 							{familyCounts && (
 								<>
 									{/* The kind's share of the session, in its own line colour. */}
 									<span className="h-1.5 w-14 shrink-0 bg-hover" aria-hidden="true">
 										{count > 0 && (
-											<span className={cn("block h-full", FAMILY_CLASSES[family].bar)} style={{ width: `max(2px, ${(count / Math.max(1, total)) * 100}%)` }} />
+											<span
+												className={cn("block h-full", FAMILY_CLASSES[family].bar)}
+												style={{ width: `max(2px, ${(count / Math.max(1, total)) * 100}%)` }}
+											/>
 										)}
 									</span>
 									<span className="tnum w-9 shrink-0 text-right text-meta text-muted">{formatCount(count)}</span>
@@ -644,17 +717,19 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 			</div>
 			<div className="flex items-end pt-2 border-t border-line">
 				{filter.families.length > 0 ? (
-					<button
+					<Button
+						variant="ghost"
+						size="sm"
 						type="button"
 						role="menuitem"
 						onClick={() => {
 							onFilter({ ...filter, families: [] });
 							close();
 						}}
-						className="flex h-7 w-full items-center rounded-sm px-2 text-left text-ui text-ink hover:bg-hover"
+						className="w-full justify-start px-2 text-ui text-ink"
 					>
 						Show every kind
-					</button>
+					</Button>
 				) : (
 					<p className="flex h-7 items-center px-2 text-meta text-muted">Tick kinds to show only their records.</p>
 				)}
@@ -676,14 +751,20 @@ function FilterBar({
 	errorCount,
 	narrow,
 	anyExpanded,
-}: Pick<LedgerProps, "filter" | "onFilter" | "counts" | "range" | "rangeLabel" | "onClearRange" | "onCollapseAll" | "filterRef" | "familyCounts" | "errorCount"> & {
+}: Pick<
+	LedgerProps,
+	"filter" | "onFilter" | "counts" | "range" | "rangeLabel" | "onClearRange" | "onCollapseAll" | "filterRef" | "familyCounts" | "errorCount"
+> & {
 	narrow: boolean;
 	anyExpanded: boolean;
 }) {
 	const active = filterActive(filter) || range !== undefined;
 	return (
 		// Shared 40px top bar aligned with the Inspector's header rule across the split.
-		<div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1" data-ledger-filter="">
+		<div
+			className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1"
+			data-ledger-filter=""
+		>
 			<label
 				className={cn(
 					"flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2 text-muted focus-within:border-blue-glyph",
@@ -691,7 +772,7 @@ function FilterBar({
 				)}
 			>
 				<Icon name="search" size={14} />
-				<PlainInput
+				<Input
 					ref={filterRef}
 					type="search"
 					value={filter.text}
@@ -707,23 +788,29 @@ function FilterBar({
 					}}
 					placeholder="Filter records"
 					aria-label="Filter records"
-					className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
+					className="h-auto min-w-0 flex-1 border-0 bg-transparent px-0 text-ui text-ink shadow-none placeholder:text-subtle focus:border-transparent focus:shadow-none"
 				/>
 				<Keycap token="/" tone="subtle" />
 			</label>
 			<div className="ml-1 flex shrink-0 items-center gap-1">
 				{/* One menu for the kinds, so each gets a full row with its name and count instead of a squeezed chip. */}
-				<FilterChip label="Kinds" value={kindsValue(filter.families)} glyph={<KindGlyph families={filter.families} familyCounts={familyCounts} />}>
+				<FilterChip
+					label="Kinds"
+					value={kindsValue(filter.families)}
+					glyph={<KindGlyph families={filter.families} familyCounts={familyCounts} />}
+				>
 					{(close) => <KindMenu filter={filter} onFilter={onFilter} familyCounts={familyCounts} close={close} />}
 				</FilterChip>
-				<button
+				<Button
+					variant={filter.errorsOnly ? "ghost" : "outline"}
+					size="sm"
 					type="button"
 					onClick={() => onFilter({ ...filter, errorsOnly: !filter.errorsOnly })}
 					aria-pressed={filter.errorsOnly}
 					className={cn(
-						"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-ui transition-colors duration-150",
+						"gap-1.5 px-2 text-ui",
 						filter.errorsOnly
-							? "border-red/40 bg-red-soft font-medium text-red hover:border-red/60"
+							? "border border-red/40 bg-red-soft font-medium text-red hover:border-red/60 hover:bg-red-soft"
 							: "border-line-strong bg-raised text-ink hover:bg-hover",
 					)}
 					data-errors-filter=""
@@ -733,33 +820,37 @@ function FilterBar({
 					{errorCount !== undefined && (
 						<span className={cn("tnum text-meta", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
 					)}
-				</button>
+				</Button>
 			</div>
 			<div className="ml-auto flex shrink-0 items-center gap-1.5 pl-2 text-meta text-muted">
 				{range && (
-					<button
+					<Button
+						variant="outline"
+						size="sm"
 						type="button"
 						onClick={onClearRange}
-						className="inline-flex h-7 items-center gap-1 rounded-sm border border-line-strong bg-raised px-1.5 text-ink hover:bg-hover"
+						className="gap-1 border-line-strong bg-raised px-1.5 text-ink hover:bg-hover"
 						title="Clear the time range (Esc)"
 						data-clear-range=""
 					>
 						<span className="tnum text-meta">{rangeLabel}</span>
 						<span aria-hidden="true">×</span>
 						<span className="sr-only">Clear range</span>
-					</button>
+					</Button>
 				)}
 				<span className="tnum whitespace-nowrap" data-ledger-count="">
 					{active ? `${formatCount(counts.shown)} of ${formatCount(counts.total)}` : `${formatCount(counts.total)} records`}
 				</span>
-				<button
+				<Button
+					variant="ghost"
+					size="sm"
 					type="button"
 					onClick={() => onCollapseAll(anyExpanded)}
-					className="inline-flex h-7 items-center rounded-sm px-1.5 whitespace-nowrap hover:bg-hover hover:text-ink"
+					className="px-1.5 whitespace-nowrap hover:text-ink"
 					data-collapse-all={anyExpanded ? "collapse" : "expand"}
 				>
 					{anyExpanded ? "Collapse all" : "Expand all"}
-				</button>
+				</Button>
 				<LedgerHelp />
 			</div>
 		</div>
@@ -779,7 +870,11 @@ function ColumnHeader({ columns }: { columns: Columns }) {
 			<span className={cell}>Record</span>
 			{columns.waterfall && <span className={cn(cell, "px-1")}>Waterfall</span>}
 			<span className={cn(cell, "text-right")}>Duration</span>
-			{columns.performance && <span className={cn(cell, "text-right")} title="TTFT / output tok/s over the whole call">Performance</span>}
+			{columns.performance && (
+				<span className={cn(cell, "text-right")} title="TTFT / output tok/s over the whole call">
+					Performance
+				</span>
+			)}
 			{columns.tokens && <span className={cn(cell, "text-right")}>Tokens</span>}
 			{columns.cost && <span className={cn(cell, "text-right")}>Cost</span>}
 		</div>
@@ -790,224 +885,247 @@ function rowSize(row: LedgerRow | undefined): number {
 	return row?.type === "turn" ? TURN_ROW_HEIGHT : ROW_HEIGHT;
 }
 
-export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger(props, ref) {
-	"use no memo";
-	const { rows, live, recordCount, freshKeys, startAtTail, selectedKey, highlightKey, replayKey, onSelect, onHover, onToggleTurn, onToggleExpand, onViewport } = props;
-	const [pane, setPane] = useState<HTMLDivElement | null>(null);
-	const width = useElementWidth(pane, 900, 900);
-	const columns = useMemo(() => columnsFor(width), [width]);
+export const Ledger = memo(
+	forwardRef<LedgerHandle, LedgerProps>(function Ledger(props, ref) {
+		"use no memo";
+		const {
+			rows,
+			live,
+			recordCount,
+			freshKeys,
+			startAtTail,
+			selectedKey,
+			highlightKey,
+			replayKey,
+			onSelect,
+			onHover,
+			onToggleTurn,
+			onToggleExpand,
+			onViewport,
+		} = props;
+		const [pane, setPane] = useState<HTMLDivElement | null>(null);
+		const width = useElementWidth(pane, 900, 900);
+		const columns = useMemo(() => columnsFor(width), [width]);
 
-	// Each turn row's index and where it starts in the pane; rows have fixed heights, so this is their layout.
-	const turnHeads = useMemo(() => {
-		const heads: { index: number; start: number }[] = [];
-		let start = COLUMN_HEADER;
-		rows.forEach((row, index) => {
-			if (row.type === "turn") heads.push({ index, start });
-			start += rowSize(row);
-		});
-		return heads;
-	}, [rows]);
-	const activeSticky = useRef(-1);
-	const rangeExtractor = useCallback(
-		(range: Range) => {
-			// The stuck turn is the one of the first row below the column header, which covers the top of the pane; the
-			// range starts at the row under the header, which may still be the previous turn's last.
-			const top = (pane?.scrollTop ?? 0) + COLUMN_HEADER;
-			let active = -1;
-			for (const { index, start } of turnHeads) {
-				if (start <= top) active = index;
-				else break;
-			}
-			activeSticky.current = active;
-			const indexes = defaultRangeExtractor(range);
-			if (active >= 0 && !indexes.includes(active)) indexes.unshift(active);
-			return indexes;
-		},
-		[turnHeads, pane],
-	);
-
-	const virtualizer = useVirtualizer({
-		count: rows.length,
-		getScrollElement: () => pane,
-		estimateSize: (index) => rowSize(rows[index]),
-		overscan: 10,
-		paddingStart: COLUMN_HEADER,
-		scrollPaddingStart: COLUMN_HEADER + TURN_ROW_HEIGHT,
-		getItemKey: (index) => rows[index]?.key ?? index,
-		rangeExtractor,
-	});
-	const items = virtualizer.getVirtualItems();
-
-	useImperativeHandle(
-		ref,
-		() => ({
-			scrollToKey: (key, align = "auto") => {
-				const index = rows.findIndex((row) => row.key === key);
-				if (index < 0) return;
-				if (align !== "center") return virtualizer.scrollToIndex(index, { align });
-				// Centred, the view lands at any offset and can leave a row half under the stuck turn header, so it moves on to the
-				// next row boundary (back to the previous one at the end of the list): the first row below the header is whole.
-				const [offset] = virtualizer.getOffsetForIndex(index, "center") ?? [];
-				if (offset === undefined) return;
-				const covered = COLUMN_HEADER + TURN_ROW_HEIGHT;
-				const under = virtualizer.getVirtualItemForOffset(offset + covered);
-				const cut = under && under.start < offset + covered ? under : undefined;
-				if (!cut) return virtualizer.scrollToOffset(offset);
-				const last = virtualizer.getTotalSize() - (pane?.clientHeight ?? 0);
-				virtualizer.scrollToOffset(cut.end - covered <= last ? cut.end - covered : Math.max(0, cut.start - covered));
+		// Each turn row's index and where it starts in the pane; rows have fixed heights, so this is their layout.
+		const turnHeads = useMemo(() => {
+			const heads: { index: number; start: number }[] = [];
+			let start = COLUMN_HEADER;
+			rows.forEach((row, index) => {
+				if (row.type === "turn") heads.push({ index, start });
+				start += rowSize(row);
+			});
+			return heads;
+		}, [rows]);
+		const activeSticky = useRef(-1);
+		const rangeExtractor = useCallback(
+			(range: Range) => {
+				// The stuck turn is the one of the first row below the column header, which covers the top of the pane; the
+				// range starts at the row under the header, which may still be the previous turn's last.
+				const top = (pane?.scrollTop ?? 0) + COLUMN_HEADER;
+				let active = -1;
+				for (const { index, start } of turnHeads) {
+					if (start <= top) active = index;
+					else break;
+				}
+				activeSticky.current = active;
+				const indexes = defaultRangeExtractor(range);
+				if (active >= 0 && !indexes.includes(active)) indexes.unshift(active);
+				return indexes;
 			},
-			focus: () => pane?.focus(),
-		}),
-		[rows, virtualizer, pane],
-	);
+			[turnHeads, pane],
+		);
 
-	// Live sessions open at the tail and follow it as records arrive, until the reader scrolls up.
-	const atBottom = useRef(true);
-	const measureBottom = useCallback(() => {
-		if (pane) atBottom.current = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 48;
-	}, [pane]);
-	useEffect(() => {
-		if (!pane) return;
-		pane.addEventListener("scroll", measureBottom, { passive: true });
-		return () => pane.removeEventListener("scroll", measureBottom);
-	}, [pane, measureBottom]);
-	const placed = useRef(false);
-	useLayoutEffect(() => {
-		if (placed.current || !pane || rows.length === 0) return;
-		placed.current = true;
-		if (!startAtTail) return measureBottom();
-		// After the commit, still before the first paint; scrolling re-renders the virtual rows.
-		const last = rows.length - 1;
-		queueMicrotask(() => {
-			virtualizer.scrollToIndex(last, { align: "end" });
-			measureBottom();
+		const virtualizer = useVirtualizer({
+			count: rows.length,
+			getScrollElement: () => pane,
+			estimateSize: (index) => rowSize(rows[index]),
+			overscan: 10,
+			paddingStart: COLUMN_HEADER,
+			scrollPaddingStart: COLUMN_HEADER + TURN_ROW_HEIGHT,
+			getItemKey: (index) => rows[index]?.key ?? index,
+			rangeExtractor,
 		});
-	}, [pane, rows.length, startAtTail, virtualizer, measureBottom]);
-	const followed = useRef({ rows, live });
-	useLayoutEffect(() => {
-		followed.current = { rows, live };
-	}, [rows, live]);
-	const previousCount = useRef(recordCount);
-	useLayoutEffect(() => {
-		// Rows that changed without new records (a turn expanded, a filter cleared) may have moved the tail out of view.
-		if (recordCount === previousCount.current) measureBottom();
-	}, [rows, recordCount, measureBottom]);
-	useEffect(() => {
-		const grew = recordCount > previousCount.current;
-		previousCount.current = recordCount;
-		const { rows, live } = followed.current;
-		if (live && grew && atBottom.current && rows.length > 0) virtualizer.scrollToIndex(rows.length - 1, { align: "end" });
-	}, [recordCount, virtualizer]);
+		const items = virtualizer.getVirtualItems();
 
-	// Report the time range on screen, for the overview's viewport indicator.
-	const visibleSignature = items.map((item) => item.key).join(",");
-	useEffect(() => {
-		if (!onViewport) return;
-		let start = Number.POSITIVE_INFINITY;
-		let end = Number.NEGATIVE_INFINITY;
-		const top = pane?.scrollTop ?? 0;
-		const bottom = top + (pane?.clientHeight ?? 0);
-		for (const item of virtualizer.getVirtualItems()) {
-			if (item.end < top || item.start > bottom) continue;
-			const row = rows[item.index];
-			if (row?.type !== "record" || row.depth > 0) continue;
-			const span = recordSpan(row.record);
-			if (span.start === undefined) continue;
-			start = Math.min(start, span.start);
-			end = Math.max(end, span.end ?? span.start);
-		}
-		onViewport(Number.isFinite(start) ? { start, end } : undefined);
-		// `visibleSignature` stands in for the virtual items, a new array every render.
-	}, [visibleSignature, rows, onViewport]);
+		useImperativeHandle(
+			ref,
+			() => ({
+				scrollToKey: (key, align = "auto") => {
+					const index = rows.findIndex((row) => row.key === key);
+					if (index < 0) return;
+					if (align !== "center") return virtualizer.scrollToIndex(index, { align });
+					// Centred, the view lands at any offset and can leave a row half under the stuck turn header, so it moves on to the
+					// next row boundary (back to the previous one at the end of the list): the first row below the header is whole.
+					const [offset] = virtualizer.getOffsetForIndex(index, "center") ?? [];
+					if (offset === undefined) return;
+					const covered = COLUMN_HEADER + TURN_ROW_HEIGHT;
+					const under = virtualizer.getVirtualItemForOffset(offset + covered);
+					const cut = under && under.start < offset + covered ? under : undefined;
+					if (!cut) return virtualizer.scrollToOffset(offset);
+					const last = virtualizer.getTotalSize() - (pane?.clientHeight ?? 0);
+					virtualizer.scrollToOffset(cut.end - covered <= last ? cut.end - covered : Math.max(0, cut.start - covered));
+				},
+				focus: () => pane?.focus(),
+			}),
+			[rows, virtualizer, pane],
+		);
 
-	const stateOf = (key: string): RowState => ({
-		selected: key === selectedKey,
-		highlighted: key === highlightKey,
-		replaying: key === replayKey,
-		fresh: freshKeys?.has(key) ?? false,
-	});
-	// Only a rendered row can be the active descendant.
-	const activeId = selectedKey && items.some((item) => rows[item.index]?.key === selectedKey) ? ledgerRowId(selectedKey) : undefined;
+		// Live sessions open at the tail and follow it as records arrive, until the reader scrolls up.
+		const atBottom = useRef(true);
+		const measureBottom = useCallback(() => {
+			if (pane) atBottom.current = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 48;
+		}, [pane]);
+		useEffect(() => {
+			if (!pane) return;
+			pane.addEventListener("scroll", measureBottom, { passive: true });
+			return () => pane.removeEventListener("scroll", measureBottom);
+		}, [pane, measureBottom]);
+		const placed = useRef(false);
+		useLayoutEffect(() => {
+			if (placed.current || !pane || rows.length === 0) return;
+			placed.current = true;
+			if (!startAtTail) return measureBottom();
+			// After the commit, still before the first paint; scrolling re-renders the virtual rows.
+			const last = rows.length - 1;
+			queueMicrotask(() => {
+				virtualizer.scrollToIndex(last, { align: "end" });
+				measureBottom();
+			});
+		}, [pane, rows.length, startAtTail, virtualizer, measureBottom]);
+		const followed = useRef({ rows, live });
+		useLayoutEffect(() => {
+			followed.current = { rows, live };
+		}, [rows, live]);
+		const previousCount = useRef(recordCount);
+		useLayoutEffect(() => {
+			// Rows that changed without new records (a turn expanded, a filter cleared) may have moved the tail out of view.
+			if (recordCount === previousCount.current) measureBottom();
+		}, [rows, recordCount, measureBottom]);
+		useEffect(() => {
+			const grew = recordCount > previousCount.current;
+			previousCount.current = recordCount;
+			const { rows, live } = followed.current;
+			if (live && grew && atBottom.current && rows.length > 0) virtualizer.scrollToIndex(rows.length - 1, { align: "end" });
+		}, [recordCount, virtualizer]);
 
-	const selectedTurn = useMemo(() => {
-		const row = rows.find((candidate) => candidate.key === selectedKey);
-		return row?.type === "turn" ? row.turn.index : undefined;
-	}, [rows, selectedKey]);
+		// Report the time range on screen, for the overview's viewport indicator.
+		const visibleSignature = items.map((item) => item.key).join(",");
+		useEffect(() => {
+			if (!onViewport) return;
+			let start = Number.POSITIVE_INFINITY;
+			let end = Number.NEGATIVE_INFINITY;
+			const top = pane?.scrollTop ?? 0;
+			const bottom = top + (pane?.clientHeight ?? 0);
+			for (const item of virtualizer.getVirtualItems()) {
+				if (item.end < top || item.start > bottom) continue;
+				const row = rows[item.index];
+				if (row?.type !== "record" || row.depth > 0) continue;
+				const span = recordSpan(row.record);
+				if (span.start === undefined) continue;
+				start = Math.min(start, span.start);
+				end = Math.max(end, span.end ?? span.start);
+			}
+			onViewport(Number.isFinite(start) ? { start, end } : undefined);
+			// `visibleSignature` stands in for the virtual items, a new array every render.
+		}, [visibleSignature, rows, onViewport]);
 
-	return (
-		<div className="flex h-full min-h-0 flex-col" data-ledger="">
-			<FilterBar
-				filter={props.filter}
-				onFilter={props.onFilter}
-				counts={props.counts}
-				range={props.range}
-				rangeLabel={props.rangeLabel}
-				onClearRange={props.onClearRange}
-				onCollapseAll={props.onCollapseAll}
-				filterRef={props.filterRef}
-				familyCounts={props.familyCounts}
-				errorCount={props.errorCount}
-				narrow={width < 560}
-				anyExpanded={rows.some((row) => row.type === "turn" && row.expanded)}
-			/>
-			<div
-				ref={setPane}
-				className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none [scrollbar-gutter:stable]"
-				data-scroll-pane=""
-				tabIndex={0}
-				role="listbox"
-				aria-label="Session records"
-				aria-activedescendant={activeId}
-				onMouseLeave={() => onHover(undefined)}
-			>
-				<ColumnHeader columns={columns} />
-				{rows.length === 0 ? (
-					<div className="px-4 py-10 text-center text-ui text-muted" data-ledger-empty="">
-						No records match.
-					</div>
-				) : (
-					<div className="relative" style={{ height: virtualizer.getTotalSize() - COLUMN_HEADER }} data-virtual-list="">
-						{items.map((item) => {
-							const row = rows[item.index];
-							if (!row) return null;
-							const sticky = row.type === "turn" && item.index === activeSticky.current;
-							return (
-								<div
-									key={item.key}
-									data-index={item.index}
-									className={cn("left-0 w-full", sticky ? "sticky z-[2]" : "absolute top-0")}
-									style={
-										sticky
-											? { top: COLUMN_HEADER, height: item.size }
-											: { height: item.size, transform: `translateY(${item.start - COLUMN_HEADER}px)` }
-									}
-									onClick={() => {
-										if (row.type === "turn") onToggleTurn(row.turn);
-										else if (row.type === "record" || row.type === "child") onSelect(row.key);
-									}}
-									onMouseEnter={() => onHover(row.type === "record" ? row.key : undefined)}
-								>
-									{row.type === "turn" ? (
-										<TurnRow
-											row={row}
-											columns={columns}
-											selected={selectedTurn === row.turn.index}
-											sticky={sticky}
-											onToggle={onToggleTurn}
-										/>
-									) : row.type === "record" ? (
-										<RecordRow row={row} columns={columns} {...stateOf(row.key)} live={live} primaryModel={props.primaryModel} onToggle={onToggleExpand} />
-									) : row.type === "child" ? (
-										<ChildRow row={row} columns={columns} {...stateOf(row.key)} onToggle={onToggleExpand} />
-									) : (
-										<StatusRow row={row} columns={columns} />
-									)}
-								</div>
-							);
-						})}
-					</div>
-				)}
+		const stateOf = (key: string): RowState => ({
+			selected: key === selectedKey,
+			highlighted: key === highlightKey,
+			replaying: key === replayKey,
+			fresh: freshKeys?.has(key) ?? false,
+		});
+		// Only a rendered row can be the active descendant.
+		const activeId = selectedKey && items.some((item) => rows[item.index]?.key === selectedKey) ? ledgerRowId(selectedKey) : undefined;
+
+		const selectedTurn = useMemo(() => {
+			const row = rows.find((candidate) => candidate.key === selectedKey);
+			return row?.type === "turn" ? row.turn.index : undefined;
+		}, [rows, selectedKey]);
+
+		return (
+			<div className="flex h-full min-h-0 flex-col" data-ledger="">
+				<FilterBar
+					filter={props.filter}
+					onFilter={props.onFilter}
+					counts={props.counts}
+					range={props.range}
+					rangeLabel={props.rangeLabel}
+					onClearRange={props.onClearRange}
+					onCollapseAll={props.onCollapseAll}
+					filterRef={props.filterRef}
+					familyCounts={props.familyCounts}
+					errorCount={props.errorCount}
+					narrow={width < 560}
+					anyExpanded={rows.some((row) => row.type === "turn" && row.expanded)}
+				/>
+				<div
+					ref={setPane}
+					className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none [scrollbar-gutter:stable]"
+					data-scroll-pane=""
+					tabIndex={0}
+					role="listbox"
+					aria-label="Session records"
+					aria-activedescendant={activeId}
+					onMouseLeave={() => onHover(undefined)}
+				>
+					<ColumnHeader columns={columns} />
+					{rows.length === 0 ? (
+						<div className="px-4 py-10 text-center text-ui text-muted" data-ledger-empty="">
+							No records match.
+						</div>
+					) : (
+						<div className="relative" style={{ height: virtualizer.getTotalSize() - COLUMN_HEADER }} data-virtual-list="">
+							{items.map((item) => {
+								const row = rows[item.index];
+								if (!row) return null;
+								const sticky = row.type === "turn" && item.index === activeSticky.current;
+								return (
+									<div
+										key={item.key}
+										data-index={item.index}
+										className={cn("left-0 w-full", sticky ? "sticky z-[2]" : "absolute top-0")}
+										style={
+											sticky
+												? { top: COLUMN_HEADER, height: item.size }
+												: { height: item.size, transform: `translateY(${item.start - COLUMN_HEADER}px)` }
+										}
+										onClick={() => {
+											if (row.type === "turn") onToggleTurn(row.turn);
+											else if (row.type === "record" || row.type === "child") onSelect(row.key);
+										}}
+										onMouseEnter={() => onHover(row.type === "record" ? row.key : undefined)}
+									>
+										{row.type === "turn" ? (
+											<TurnRow
+												row={row}
+												columns={columns}
+												selected={selectedTurn === row.turn.index}
+												sticky={sticky}
+												onToggle={onToggleTurn}
+											/>
+										) : row.type === "record" ? (
+											<RecordRow
+												row={row}
+												columns={columns}
+												{...stateOf(row.key)}
+												live={live}
+												primaryModel={props.primaryModel}
+												onToggle={onToggleExpand}
+											/>
+										) : row.type === "child" ? (
+											<ChildRow row={row} columns={columns} {...stateOf(row.key)} onToggle={onToggleExpand} />
+										) : (
+											<StatusRow row={row} columns={columns} />
+										)}
+									</div>
+								);
+							})}
+						</div>
+					)}
+				</div>
 			</div>
-		</div>
-	);
-}));
+		);
+	}),
+);

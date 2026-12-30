@@ -24,10 +24,9 @@ import { formatCost, formatCount, totalTokens } from "../lib/format";
 import type { Tokens, UsageBreakdown, UsageRequestMetrics } from "../lib/types";
 import { formatFineCost, formatSpan } from "../trace/format";
 import { formatTokenRate } from "../trace/performance";
-import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
 import { ModelName } from "./ModelName";
-import { Button, cn } from "./ui";
+import { Button, cn, Input, Pressable } from "./ui";
 
 export function cacheReadShare(tokens: Tokens): number | undefined {
 	const prompt = tokens.input + tokens.cacheRead + tokens.cacheWrite;
@@ -204,8 +203,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 			// A faint edge on the swatch keeps the lightest shades visible on the page.
 			const fill = meta?.swatch?.(item);
 			return (
-				<button
-					type="button"
+				<Pressable
 					onClick={row.getToggleExpandedHandler()}
 					aria-expanded={open}
 					aria-controls={open ? detailId : undefined}
@@ -226,7 +224,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 					) : (
 						<span className={cn("min-w-0 truncate", sentinel ? "text-muted" : "font-medium text-ink")}>{name}</span>
 					)}
-				</button>
+				</Pressable>
 			);
 		},
 	}),
@@ -458,9 +456,10 @@ export function UsageBreakdowns({
 					<span className="tnum shrink-0 text-meta text-muted max-sm:order-last">
 						{filteredCount === source.length ? `${source.length} ${dimension}` : `${filteredCount} of ${source.length}`}
 					</span>
+					{/* biome-ignore lint/a11y/noLabelWithoutControl: the search input inside is the control. */}
 					<label className="flex h-7 min-w-0 items-center gap-1.5 rounded-sm border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-blue-glyph max-sm:flex-1 sm:w-[220px]">
 						<Icon name="search" size={14} />
-						<PlainInput
+						<Input
 							type="search"
 							aria-label={`Search ${dimension}`}
 							placeholder={`Find a ${noun.toLowerCase()}`}
@@ -498,17 +497,16 @@ export function UsageBreakdowns({
 											title={meta?.headerTitle}
 										>
 											{header.column.getCanSort() ? (
-												<button
-													type="button"
+												<Pressable
 													onClick={header.column.getToggleSortingHandler()}
 													className={cn(
-														"-mx-1 inline-flex h-6 items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+														"-mx-1 h-6 gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 														sorted && "font-semibold text-ink",
 													)}
 												>
 													{sorted && <SortArrow ascending={sorted === "asc"} />}
 													<table.FlexRender header={header} />
-												</button>
+												</Pressable>
 											) : (
 												<table.FlexRender header={header} />
 											)}

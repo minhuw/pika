@@ -242,7 +242,9 @@ export class OutboxField {
 
 	get unkept(): boolean {
 		const holder = resolveHolder(this.#holderRef);
-		return this.#openField.unkept.get() || Boolean(this.#openField.id && holder && (holder.atRisk.get() || holder.ended.get() !== undefined));
+		return (
+			this.#openField.unkept.get() || Boolean(this.#openField.id && holder && (holder.atRisk.get() || holder.ended.get() !== undefined))
+		);
 	}
 
 	/** Mounts the field: listens for page end and claims any resumed `returned` entry to `open`. */

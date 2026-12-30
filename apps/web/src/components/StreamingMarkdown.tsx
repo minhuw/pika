@@ -8,8 +8,15 @@ import { useCopyFeedback } from "../lib/clipboard";
 import { normalizeLanguage } from "../lib/highlight";
 import { parseInlineFileRef } from "./FileTypeIcon";
 import { Icon } from "./icons";
-import { Markdown, markdownComponents, markdownUrlTransform, REHYPE_MENTIONS, REMARK_PLUGINS, streamingMarkdownComponents } from "./Markdown";
-import { cn } from "./ui";
+import {
+	Markdown,
+	markdownComponents,
+	markdownUrlTransform,
+	REHYPE_MENTIONS,
+	REMARK_PLUGINS,
+	streamingMarkdownComponents,
+} from "./Markdown";
+import { cn, IconButton } from "./ui";
 
 export type MarkdownBlockKind = "fence" | "table" | "list" | "heading" | "blockquote" | "thematic_break" | "paragraph";
 
@@ -939,22 +946,23 @@ const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }:
 	const body = firstNl === -1 ? "" : raw.slice(firstNl + 1);
 
 	return (
-		<div className="min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft" data-code-block="" data-streaming-large-fence="true">
+		<div
+			className="min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft"
+			data-code-block=""
+			data-streaming-large-fence="true"
+		>
 			<div className="flex h-7 items-center justify-between border-b border-line px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
-				<button
+				<IconButton
 					type="button"
+					label="Copy code"
 					onClick={() => void copy(body)}
-					aria-label="Copy code"
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
-					className={cn(
-						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
-						copied ? "text-green" : "text-subtle hover:text-ink",
-					)}
+					className={cn("rounded-xs hover:bg-hover", copied ? "text-green" : "text-subtle hover:text-ink")}
 				>
 					<Icon name={copied ? "check" : "copy"} size={14} />
-				</button>
+				</IconButton>
 			</div>
 			<pre className="code-block !rounded-none !border-0" style={{ maxHeight: "28rem" }} data-language={lang}>
 				<code>{body}</code>
@@ -1022,14 +1030,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown(props: Streamin
 		setEverStreamed(true);
 	}
 	if (!props.streaming && !everStreamed) {
-		return (
-			<Markdown
-				text={props.text}
-				className={props.className}
-				highlightMentions={props.highlightMentions}
-				streamingState="settled"
-			/>
-		);
+		return <Markdown text={props.text} className={props.className} highlightMentions={props.highlightMentions} streamingState="settled" />;
 	}
 	return <LiveStreamingMarkdown {...props} />;
 });

@@ -4,6 +4,7 @@ import type { Interval } from "./axis";
 import {
 	childRanPast,
 	createArrayIndexCache,
+	type Family,
 	isSubagentTool,
 	recordBadge,
 	recordFamily,
@@ -13,7 +14,6 @@ import {
 	recordSpan,
 	recordSummary,
 	toolName,
-	type Family,
 } from "./kinds";
 
 /** Nesting stops here, as for inline sessions in the transcript. */
@@ -174,7 +174,9 @@ function resolveChildrenOf(byCallId: ChildrenByCallId, record: TraceToolRecord):
 		});
 	}
 	// By start; children without one, just spawned, last.
-	return children.length > 1 ? children.sort((a, b) => (a.startedAt ?? Number.POSITIVE_INFINITY) - (b.startedAt ?? Number.POSITIVE_INFINITY)) : children;
+	return children.length > 1
+		? children.sort((a, b) => (a.startedAt ?? Number.POSITIVE_INFINITY) - (b.startedAt ?? Number.POSITIVE_INFINITY))
+		: children;
 }
 
 /** The child sessions a tool call spawned: by the children's parent tool call, or the record's own link. */
@@ -503,7 +505,15 @@ function pushChildren(
 	for (const child of children) {
 		const key = `${parentKey}>${child.sessionId}`;
 		const open = input.expanded.has(key);
-		rows.push({ type: "child", key, child, parentSessionId: ancestors[ancestors.length - 1], depth, expanded: open, ranPastMs: childRanPast(call, child) });
+		rows.push({
+			type: "child",
+			key,
+			child,
+			parentSessionId: ancestors[ancestors.length - 1],
+			depth,
+			expanded: open,
+			ranPastMs: childRanPast(call, child),
+		});
 		if (open) pushChildRecords(rows, key, child, depth + 1, input, ancestors);
 	}
 }

@@ -1,4 +1,4 @@
-import { createContext, useContext, type ComponentType } from "react";
+import { type ComponentType, createContext, useContext } from "react";
 import type { ChildSession, Entry } from "../lib/types";
 
 export interface SessionViewContextValue {

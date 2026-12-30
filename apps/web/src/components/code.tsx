@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { getCachedHighlight, highlightCodeSync, loadHighlighter, normalizeLanguage } from "../lib/highlight";
 import { Icon } from "./icons";
-import { cn } from "./ui";
+import { cn, IconButton, Pressable } from "./ui";
 
 const HIGHLIGHT_LIMIT = 200_000;
 export const CODE_DISPLAY_LIMIT = 50_000;
@@ -39,9 +39,7 @@ export function CodeBlock({
 
 	const lang = normalizeLanguage(language);
 	const canHighlight =
-		Boolean(lang) &&
-		shownCode.length <= HIGHLIGHT_LIMIT &&
-		(!streaming || shownCode.length <= STREAM_HIGHLIGHT_MAX_CHARS);
+		Boolean(lang) && shownCode.length <= HIGHLIGHT_LIMIT && (!streaming || shownCode.length <= STREAM_HIGHLIGHT_MAX_CHARS);
 	// Check synchronous byte-budgeted LRU cache on initial render for zero raw-text flash across remounts & handoffs.
 	const syncHtml = canHighlight && lang && !streaming ? getCachedHighlight(shownCode, lang) : null;
 
@@ -109,15 +107,9 @@ export function CodeBlock({
 		};
 	}, [canHighlight, shownCode, lang, streaming, syncHtml]);
 
-	const exactHighlighted =
-		syncHtml ?? (canHighlight && html && html.code === shownCode && html.lang === lang ? html.value : null);
+	const exactHighlighted = syncHtml ?? (canHighlight && html && html.code === shownCode && html.lang === lang ? html.value : null);
 	const prefixHighlighted =
-		canHighlight &&
-		exactHighlighted === null &&
-		html &&
-		html.lang === lang &&
-		html.code.length > 0 &&
-		shownCode.startsWith(html.code)
+		canHighlight && exactHighlighted === null && html && html.lang === lang && html.code.length > 0 && shownCode.startsWith(html.code)
 			? { html: html.value, tail: shownCode.slice(html.code.length) }
 			: null;
 
@@ -125,25 +117,18 @@ export function CodeBlock({
 		<div className={cn("min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft", className)} data-code-block="">
 			<div className="flex h-7 items-center justify-between border-b border-line px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
-				<button
+				<IconButton
 					type="button"
+					label="Copy code"
 					onClick={() => void copy(code)}
-					aria-label="Copy code"
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
-					className={cn(
-						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
-						copied ? "text-green" : "text-subtle hover:text-ink",
-					)}
+					className={cn("rounded-xs hover:bg-hover", copied ? "text-green" : "text-subtle hover:text-ink")}
 				>
 					<Icon name={copied ? "check" : "copy"} size={14} />
-				</button>
+				</IconButton>
 			</div>
-			<pre
-				className={cn("code-block !rounded-none !border-0", wrap && "wrap")}
-				style={{ maxHeight }}
-				data-language={lang}
-			>
+			<pre className={cn("code-block !rounded-none !border-0", wrap && "wrap")} style={{ maxHeight }} data-language={lang}>
 				{exactHighlighted !== null ? (
 					// biome-ignore lint/security/noDangerouslySetInnerHtml: highlight.js escapes raw code HTML before highlighting
 					<code className="hljs" dangerouslySetInnerHTML={{ __html: exactHighlighted }} />
@@ -159,14 +144,13 @@ export function CodeBlock({
 			</pre>
 			{tooLong && (
 				<div className="border-t border-line px-2.5 py-1">
-					<button
-						type="button"
+					<Pressable
 						data-code-toggle-full=""
 						className="rounded-sm px-1 text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
 						onClick={() => setShowAll((prev) => !prev)}
 					>
 						{showAll ? "Show less" : `Show all ${code.length.toLocaleString("en-US")} characters`}
-					</button>
+					</Pressable>
 				</div>
 			)}
 		</div>
@@ -184,13 +168,12 @@ export function OutputBlock({ text, className, empty = "(no output)" }: { text: 
 				{shown === "" ? <span className="text-muted italic">{empty}</span> : <code>{shown}</code>}
 			</pre>
 			{tooLong && (
-				<button
-					type="button"
+				<Pressable
 					className="mt-1 rounded-sm px-1 text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
 					onClick={() => setShowAll(!showAll)}
 				>
 					{showAll ? "Show less" : `Show all ${text.length.toLocaleString("en-US")} characters`}
-				</button>
+				</Pressable>
 			)}
 		</div>
 	);

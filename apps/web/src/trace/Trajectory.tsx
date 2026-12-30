@@ -1,38 +1,49 @@
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import {
+	type KeyboardEvent as ReactKeyboardEvent,
+	type PointerEvent as ReactPointerEvent,
+	useCallback,
+	useDeferredValue,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useReducer,
+	useRef,
+	useState,
+} from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
-import { cn } from "../components/ui";
+import { Button, cn, IconButton, SegmentedControl, SegmentedControlItem, Sheet, SheetContent } from "../components/ui";
 import { useApi } from "../lib/api";
-import { readLocal, writeLocal } from "../lib/storage";
 import { dataId } from "../lib/dataId";
+import { formatCount, plural } from "../lib/format";
 import { useMediaQuery } from "../lib/hooks";
 import { isTypingTarget } from "../lib/keyboard";
+import { readLocal, writeLocal } from "../lib/storage";
 import type { SessionTrace, TraceRecord, TraceTurn } from "../lib/types";
 import { useViewState } from "../lib/viewState";
-import { foldGaps, makeScale, traceIntervals, type Interval, type OverviewItem } from "./axis";
+import { foldGaps, type Interval, makeScale, type OverviewItem, traceIntervals } from "./axis";
 import { fetchTrace, traceKey } from "./data";
 import { formatClock } from "./format";
 import { Inspector, type InspectorTab, type InspectorTarget } from "./Inspector";
-import { formatCount, plural } from "../lib/format";
-import { hasProviderTiming, isSubagentTool, recordFamily, recordIsError, recordKey, recordSpan, type Family } from "./kinds";
+import { type Family, hasProviderTiming, isSubagentTool, recordFamily, recordIsError, recordKey, recordSpan } from "./kinds";
 import { Ledger, type LedgerHandle } from "./Ledger";
-import { TimeBreakdown } from "./TimeBreakdown";
 import { createHoverChannel, createViewportChannel, Overview } from "./Overview";
 import { PhaseSwatch } from "./parts";
-import { currentStop, initialReplay, REPLAY_SPEEDS, replayReducer, type ReplayState } from "./replay";
+import { currentStop, initialReplay, REPLAY_SPEEDS, type ReplayState, replayReducer } from "./replay";
 import {
 	buildLedger,
+	type ChildTraceState,
 	childrenOf,
 	filterActive,
 	isSelectable,
+	type LedgerFilter,
+	type LedgerRow,
 	NO_FILTER,
 	rowForSeq,
 	turnExpanded,
 	turnForSeq,
-	type ChildTraceState,
-	type LedgerFilter,
-	type LedgerRow,
 } from "./rows";
+import { TimeBreakdown } from "./TimeBreakdown";
 
 const HIGHLIGHT_MS = 2500;
 const TAB_KEY = "pika-inspector-tab";
@@ -61,7 +72,6 @@ function storedSplit(): number {
 /** Below this viewport width the inspector is a slide-over. */
 const WIDE_QUERY = "(min-width: 1200px)";
 
-
 /**
  * Whether the ledger's navigation keys apply to a key press: on the page itself or in the ledger, but never on a
  * control that handles keys itself (buttons, links, tabs, the splitter, the view switch, form fields) or inside the inspector.
@@ -69,7 +79,12 @@ const WIDE_QUERY = "(min-width: 1200px)";
 function navigationTarget(target: EventTarget | null): boolean {
 	if (!(target instanceof Element)) return true;
 	if (target === document.body || target === document.documentElement) return true;
-	if (target.closest("button, a, [role=tab], [role=radio], [role=checkbox], [role=switch], [role=menuitem], [role=separator], [contenteditable=''], [contenteditable=true], [data-inspector], [role=dialog]")) return false;
+	if (
+		target.closest(
+			'button, a, [role=tab], [role=radio], [role=checkbox], [role=switch], [role=menuitem], [role=separator], [data-slot="toggle-group-item"], [data-slot="radio-group-item"], [contenteditable=\'\'], [contenteditable=true], [data-inspector], [role=dialog]',
+		)
+	)
+		return false;
 	return target.closest("[data-ledger]") !== null || target.matches("[data-scroll-root], main");
 }
 
@@ -81,17 +96,24 @@ function prefersReducedMotion(): boolean {
 	return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispatch: (action: Parameters<typeof replayReducer>[1]) => void; origin: string }) {
+function ReplayControls({
+	state,
+	dispatch,
+	origin,
+}: {
+	state: ReplayState;
+	dispatch: (action: Parameters<typeof replayReducer>[1]) => void;
+	origin: string;
+}) {
 	const playing = state.status === "playing";
 	return (
 		<div className="flex items-center gap-1.5" data-replay="" data-status={state.status}>
-			<button
+			<Button
 				type="button"
+				variant={playing ? "primary" : "outline"}
+				size="sm"
 				onClick={() => dispatch({ type: "toggle" })}
-				className={cn(
-					"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-meta font-medium transition-colors duration-150",
-					playing ? "border-accent bg-accent text-on-accent hover:bg-accent/90" : "border-line-strong bg-raised text-ink hover:bg-hover",
-				)}
+				className={cn("text-meta", playing ? "hover:opacity-90" : "border-line-strong bg-raised hover:bg-hover")}
 				aria-label={playing ? "Pause replay" : "Replay the session"}
 				data-replay-toggle=""
 			>
@@ -106,40 +128,36 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 					</svg>
 				)}
 				{playing ? "Pause" : state.status === "paused" && state.position < state.duration ? "Resume" : "Replay"}
-			</button>
-			<div className="flex h-7 items-center gap-0.5 rounded-sm border border-line bg-soft p-0.5" role="group" aria-label="Replay speed">
+			</Button>
+			<SegmentedControl<string>
+				label="Replay speed"
+				value={String(state.speed)}
+				onChange={(value) => {
+					const speed = REPLAY_SPEEDS.find((candidate) => String(candidate) === value);
+					if (speed !== undefined) dispatch({ type: "speed", speed });
+				}}
+			>
 				{REPLAY_SPEEDS.map((speed) => (
-					<button
-						key={speed}
-						type="button"
-						onClick={() => dispatch({ type: "speed", speed })}
-						aria-pressed={state.speed === speed}
-						className={cn(
-							"tnum h-full rounded-xs px-1.5 text-meta font-medium transition-colors duration-150",
-							state.speed === speed ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
-						)}
-						data-speed={speed}
-					>
+					<SegmentedControlItem key={speed} value={String(speed)} data-speed={String(speed)}>
 						{speed}×
-					</button>
+					</SegmentedControlItem>
 				))}
-			</div>
+			</SegmentedControl>
 			{state.status !== "stopped" && (
 				<>
 					<span className="tnum px-1 text-meta text-ink" data-replay-clock="">
 						{formatClock(state.position)} <span className="text-muted">/ {formatClock(state.duration)}</span>
 					</span>
-					<button
-						type="button"
+					<IconButton
+						label="Stop replay"
 						onClick={() => dispatch({ type: "stop" })}
-						className="inline-flex h-7 items-center rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
-						aria-label="Stop replay"
+						className="text-meta text-muted hover:text-ink"
 						title="Stop (Esc)"
 					>
 						<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
 							<rect x="1.5" y="1.5" width="7" height="7" rx="1" fill="currentColor" />
 						</svg>
-					</button>
+					</IconButton>
 				</>
 			)}
 			<span className="sr-only" aria-live="polite">
@@ -432,7 +450,10 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 					setPending({ key: turnKey(sessionId, turn.index), align: "center" });
 				}
 			} else if (item.childId) {
-				const parent = trace.records.find((record) => record.kind === "tool" && trace.children.some((c) => c.sessionId === item.childId && c.parentToolCallId === record.callId));
+				const parent = trace.records.find(
+					(record) =>
+						record.kind === "tool" && trace.children.some((c) => c.sessionId === item.childId && c.parentToolCallId === record.callId),
+				);
 				if (parent) reveal(parent, { align: "center" });
 			}
 		},
@@ -620,7 +641,8 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 
 	const primaryModel = useMemo(() => {
 		const tally = new Map<string, number>();
-		for (const record of trace.records) if (record.kind === "llm" && record.model) tally.set(record.model, (tally.get(record.model) ?? 0) + 1);
+		for (const record of trace.records)
+			if (record.kind === "llm" && record.model) tally.set(record.model, (tally.get(record.model) ?? 0) + 1);
 		return [...tally].sort((a, b) => b[1] - a[1])[0]?.[0];
 	}, [trace]);
 
@@ -806,37 +828,63 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 						/>
 					</div>
 				)}
-				<aside
-					ref={aside}
-					className={cn(
-						"flex flex-col border-l border-line-strong bg-page min-[1200px]:border-l-0",
-						"fixed inset-y-0 right-0 z-30 w-[min(560px,100vw)] transition-transform duration-150",
-						// The shadow only while open: off screen it would still darken the page's right edge.
-						overlayOpen ? "translate-x-0 shadow-float" : "pointer-events-none translate-x-full",
-						"min-[1200px]:pointer-events-auto min-[1200px]:static min-[1200px]:z-auto min-[1200px]:min-w-0 min-[1200px]:flex-1 min-[1200px]:translate-x-0 min-[1200px]:shadow-none",
-						// With nothing to inspect, the ledger takes the whole width.
-						!paneShown && "min-[1200px]:hidden",
-					)}
-					aria-label="Inspector"
-					// Off screen as a closed slide-over: out of the tab order and the accessibility tree.
-					inert={overlay && !overlayOpen}
-					aria-hidden={overlay && !overlayOpen ? true : undefined}
-					data-slide-over={overlay ? (overlayOpen ? "open" : "closed") : undefined}
-					data-inspector-pane={paneShown ? "shown" : "hidden"}
-				>
-					<Inspector
-						ref={inspector}
-						target={inspected}
-						trace={trace}
-						tab={tab}
-						onTab={setTab}
-						preview={replayTarget !== undefined}
-						live={live}
-						filterEmpty={filterEmpty}
-						onClose={closeInspector}
-						onSelectCall={onSelectCall}
-					/>
-				</aside>
+				{overlay ? (
+					<Sheet open={overlayOpen} modal={false} disablePointerDismissal onOpenChange={(open) => !open && closeInspector()}>
+						<SheetContent
+							side="right"
+							keepMounted
+							showBackdrop={overlayOpen}
+							aria-label="Inspector"
+							aria-modal={false}
+							finalFocus={false}
+							className="inset-y-0 right-0 h-full w-[min(560px,100vw)] border-l border-line-strong bg-page p-0"
+						>
+							<aside
+								ref={aside}
+								className={cn("flex h-full min-h-0 flex-col bg-page", !paneShown && "min-[1200px]:hidden")}
+								aria-label="Inspector"
+								// Off screen as a closed slide-over: out of the tab order and the accessibility tree.
+								inert={!overlayOpen}
+								aria-hidden={!overlayOpen ? true : undefined}
+								data-slide-over={overlayOpen ? "open" : "closed"}
+								data-inspector-pane={paneShown ? "shown" : "hidden"}
+							>
+								<Inspector
+									ref={inspector}
+									target={inspected}
+									trace={trace}
+									tab={tab}
+									onTab={setTab}
+									preview={replayTarget !== undefined}
+									live={live}
+									filterEmpty={filterEmpty}
+									onClose={closeInspector}
+									onSelectCall={onSelectCall}
+								/>
+							</aside>
+						</SheetContent>
+					</Sheet>
+				) : (
+					<aside
+						ref={aside}
+						className={cn("flex min-w-0 flex-1 flex-col bg-page", !paneShown && "hidden")}
+						aria-label="Inspector"
+						data-inspector-pane={paneShown ? "shown" : "hidden"}
+					>
+						<Inspector
+							ref={inspector}
+							target={inspected}
+							trace={trace}
+							tab={tab}
+							onTab={setTab}
+							preview={replayTarget !== undefined}
+							live={live}
+							filterEmpty={filterEmpty}
+							onClose={closeInspector}
+							onSelectCall={onSelectCall}
+						/>
+					</aside>
+				)}
 			</div>
 		</div>
 	);

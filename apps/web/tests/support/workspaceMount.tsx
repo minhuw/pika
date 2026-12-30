@@ -12,13 +12,7 @@ import { NodesClientFactory, WorkspacePage } from "../../src/pages/Workspace";
 import { gitCheckout } from "./checkouts";
 import { FakeNode, socketTo } from "./fakeNode";
 import { renderWithApi } from "./render";
-import {
-	DEFAULT_HOME,
-	type FakeNodeRpcOptions,
-	jsonResponse,
-	pinFakeNode,
-	wireFakeNodeRpc,
-} from "./workspace";
+import { DEFAULT_HOME, type FakeNodeRpcOptions, jsonResponse, pinFakeNode, wireFakeNodeRpc } from "./workspace";
 
 export function LocationProbe() {
 	const loc = useLocation();
@@ -40,11 +34,7 @@ export function defaultWorkspaceFetch(
 		if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes"] });
 		if (url.includes("/api/v1/bots")) return jsonResponse({ bots: [] });
 		if (url.includes("/api/v1/workspace/project-keys")) return jsonResponse({ keys: [] });
-		if (
-			url.includes("/api/v1/workspace/projects") ||
-			url.includes("/api/v1/workspaces") ||
-			url.includes("/api/v1/agents")
-		) {
+		if (url.includes("/api/v1/workspace/projects") || url.includes("/api/v1/workspaces") || url.includes("/api/v1/agents")) {
 			return jsonResponse({ items: [] });
 		}
 		return jsonResponse({});
@@ -89,7 +79,9 @@ export async function mountWorkspacePage(options: MountWorkspacePageOptions = {}
 			<LocationProbe />
 			<Routes>
 				<Route path={options.routePattern ?? "/workspace/:node?/:terminal?"} element={<WorkspacePage />} />
-				{options.moreRoutes?.map((path) => <Route key={path} path={path} element={<WorkspacePage />} />)}
+				{options.moreRoutes?.map((path) => (
+					<Route key={path} path={path} element={<WorkspacePage />} />
+				))}
 			</Routes>
 		</NodesClientFactory.Provider>,
 		options.fetch ?? defaultWorkspaceFetch(options.fetchOverride),
@@ -214,7 +206,9 @@ export function RailHarness({
 				nodes,
 				(nodeId, item) => placeOfTerminal(railNodeOf(nodeId)?.places ?? new Map(), item),
 				(nodeId, place) => placeWords(railNodeOf(nodeId)?.places.get(place)),
-			).map((item) => (unreadKeys?.has(item.key) ? { ...item, unread: "get" in unreadKeys ? unreadKeys.get(item.key)! : ("finished" as const) } : item)),
+			).map((item) =>
+				unreadKeys?.has(item.key) ? { ...item, unread: "get" in unreadKeys ? unreadKeys.get(item.key)! : ("finished" as const) } : item,
+			),
 		[nodes, railNodeOf, unreadKeys],
 	);
 	const map = useMemo(() => new Map(agents.map((item) => [item.key, item])), [agents]);

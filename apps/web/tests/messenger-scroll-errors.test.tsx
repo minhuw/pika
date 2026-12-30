@@ -21,31 +21,58 @@ const waitSel = <T extends HTMLElement = HTMLElement>(sel: string) =>
 const reqUrl = (input: RequestInfo | URL) => (typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 const advancePoll = () => act(() => vi.advanceTimersByTimeAsync(RELAY_POLL_MS));
 const roomMessage = (room: string, seq: number, text = `Message ${seq}`): RelayRoomMessage => ({
-	id: `m-${seq}`, seq, room,
+	id: `m-${seq}`,
+	seq,
+	room,
 	from: { kind: "session", sessionId: "s-lead", device: "mini", name: "Lead", project: "pika" },
-	text, mentions: [], notified: [], urgent: false, hops: 1, at: iso(seq * 1_000),
+	text,
+	mentions: [],
+	notified: [],
+	urgent: false,
+	hops: 1,
+	at: iso(seq * 1_000),
 });
 const member = (sessionId: string, name: string, at = new Date().toISOString()): RelayRoomMember => ({
-	sessionId, device: "mini", name, project: "pika", state: "idle", online: true, joinedAt: at,
+	sessionId,
+	device: "mini",
+	name,
+	project: "pika",
+	state: "idle",
+	online: true,
+	joinedAt: at,
 });
-const opsServer = (opts: { messages?: RelayRoomMessage[]; members?: RelayRoomMember[]; topic?: string; online?: ReturnType<typeof onlineSession>[] } = {}) => {
+const opsServer = (
+	opts: { messages?: RelayRoomMessage[]; members?: RelayRoomMember[]; topic?: string; online?: ReturnType<typeof onlineSession>[] } = {},
+) => {
 	const at = new Date().toISOString();
 	const messages = opts.messages ?? [];
 	return createFakeServer({
 		online: opts.online ?? [],
-		relayRooms: [{
-			room: { name: "ops", createdAt: at, updatedAt: at, messageCount: messages.length, members: opts.members ?? [], ...(opts.topic ? { topic: opts.topic } : {}), ...(messages.length ? { lastMessage: messages.at(-1) } : {}) },
-			messages,
-		}],
+		relayRooms: [
+			{
+				room: {
+					name: "ops",
+					createdAt: at,
+					updatedAt: at,
+					messageCount: messages.length,
+					members: opts.members ?? [],
+					...(opts.topic ? { topic: opts.topic } : {}),
+					...(messages.length ? { lastMessage: messages.at(-1) } : {}),
+				},
+				messages,
+			},
+		],
 	});
 };
-const interceptFetch = (
-	server: ReturnType<typeof createFakeServer>,
-	match: (method: string, url: string) => Response | Promise<Response> | null,
-): typeof fetch => (input, init) => {
-	const hit = match(init?.method ?? "GET", reqUrl(input));
-	return hit ? Promise.resolve(hit) : server.fetch(input, init);
-};
+const interceptFetch =
+	(
+		server: ReturnType<typeof createFakeServer>,
+		match: (method: string, url: string) => Response | Promise<Response> | null,
+	): typeof fetch =>
+	(input, init) => {
+		const hit = match(init?.method ?? "GET", reqUrl(input));
+		return hit ? Promise.resolve(hit) : server.fetch(input, init);
+	};
 
 async function expectAlert(sel: string, parts: string[]) {
 	const el = await waitSel(sel);
@@ -57,12 +84,25 @@ async function expectAlert(sel: string, parts: string[]) {
 function mockStreamGeometry(initialScrollHeight: number, clientHeight = 400) {
 	let scrollHeight = initialScrollHeight;
 	const proto = HTMLElement.prototype;
-	const saved = { scrollHeight: Object.getOwnPropertyDescriptor(proto, "scrollHeight"), clientHeight: Object.getOwnPropertyDescriptor(proto, "clientHeight") };
-	for (const [key, getVal] of [["scrollHeight", () => scrollHeight], ["clientHeight", () => clientHeight]] as const) {
-		Object.defineProperty(proto, key, { configurable: true, get(this: HTMLElement) { return this.hasAttribute("data-imessage-stream") ? getVal() : 0; } });
+	const saved = {
+		scrollHeight: Object.getOwnPropertyDescriptor(proto, "scrollHeight"),
+		clientHeight: Object.getOwnPropertyDescriptor(proto, "clientHeight"),
+	};
+	for (const [key, getVal] of [
+		["scrollHeight", () => scrollHeight],
+		["clientHeight", () => clientHeight],
+	] as const) {
+		Object.defineProperty(proto, key, {
+			configurable: true,
+			get(this: HTMLElement) {
+				return this.hasAttribute("data-imessage-stream") ? getVal() : 0;
+			},
+		});
 	}
 	return {
-		setScrollHeight: (next: number) => { scrollHeight = next; },
+		setScrollHeight: (next: number) => {
+			scrollHeight = next;
+		},
 		restore: () => {
 			for (const [k, desc] of Object.entries(saved)) {
 				if (desc) Object.defineProperty(proto, k, desc);
@@ -129,7 +169,11 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 	it("continues auto-scrolling when a room stays at the 150-message cap and drops the oldest message", async () => {
 		const { stream, pushAtCap } = await mountCappedRoom();
 		await pushAtCap(ROOM_CAP + 1, 3_120, "Message 151 at cap");
-		expect([stream.querySelector('[data-imessage-bubble="m-1"]'), stream.querySelectorAll("[data-imessage-bubble]").length, stream.scrollTop]).toEqual([null, ROOM_CAP, 3_120]);
+		expect([
+			stream.querySelector('[data-imessage-bubble="m-1"]'),
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			stream.scrollTop,
+		]).toEqual([null, ROOM_CAP, 3_120]);
 	});
 
 	it("preserves the user-scrolled-up guard at the 150-message cap and resumes auto-scroll after jumping to latest", async () => {
@@ -137,7 +181,9 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 		stream.scrollTop = 1_000;
 		fireEvent.scroll(stream);
 		expect($("[data-imessage-jump-latest]")).toBeTruthy();
-		expect([stream.classList.contains("pb-1"), $("[data-imessage-jump-latest]")!.parentElement!.previousElementSibling === stream]).toEqual([true, true]);
+		expect([stream.classList.contains("pb-1"), $("[data-imessage-jump-latest]")!.parentElement!.previousElementSibling === stream]).toEqual(
+			[true, true],
+		);
 
 		await pushAtCap(ROOM_CAP + 1, 3_120);
 		expect([stream.scrollTop, Boolean($("[data-imessage-jump-latest]"))]).toEqual([1_000, true]);
@@ -155,7 +201,11 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 		const geometry = mockStreamGeometry(2_400);
 		restoreGeometry = geometry.restore;
 		const dm = (seq: number, agoMs: number, text = `DM ${seq}`) =>
-			relayEvent(`dm-${seq}`, agoMs, { from: { kind: "session", sessionId: "s-web", device: "mini", name: "Frontend" }, to: { sessionId: "s-other", name: "Reviewer" }, text });
+			relayEvent(`dm-${seq}`, agoMs, {
+				from: { kind: "session", sessionId: "s-web", device: "mini", name: "Frontend" },
+				to: { sessionId: "s-other", name: "Reviewer" },
+				text,
+			});
 		const server = createFakeServer({
 			online: [onlineSession("s-web", { name: "Frontend" })],
 			relayEvents: Array.from({ length: DM_CAP }, (_, i) => dm(DM_CAP - i, (i + 1) * 1_000)),
@@ -167,7 +217,11 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 		geometry.setScrollHeight(2_520);
 		await advancePoll();
 		await waitFor(() => expect(stream.querySelector('[data-imessage-bubble="dm-101"]')).toBeTruthy());
-		expect([stream.querySelector('[data-imessage-bubble="dm-1"]'), stream.querySelectorAll("[data-imessage-bubble]").length, stream.scrollTop]).toEqual([null, DM_CAP, 2_520]);
+		expect([
+			stream.querySelector('[data-imessage-bubble="dm-1"]'),
+			stream.querySelectorAll("[data-imessage-bubble]").length,
+			stream.scrollTop,
+		]).toEqual([null, DM_CAP, 2_520]);
 	});
 });
 
@@ -179,7 +233,10 @@ describe("Messenger async error handling", () => {
 				relayEvent("dm-init", 60_000, { from: { kind: "web" }, to: { sessionId: "s-web", name: "Frontend" }, text: "Ping" }),
 			);
 			const pending = createDeferred<Response>();
-			renderApp("/chatrooms/ops", interceptFetch(server, (m, u) => (m === "POST" && u.includes("/api/v1/relay/messages") ? pending.promise : null)));
+			renderApp(
+				"/chatrooms/ops",
+				interceptFetch(server, (m, u) => (m === "POST" && u.includes("/api/v1/relay/messages") ? pending.promise : null)),
+			);
 
 			const input = await waitSel<HTMLTextAreaElement>("[data-imessage-input]");
 			const sendBtn = $<HTMLButtonElement>("[data-imessage-send]")!;
@@ -196,7 +253,12 @@ describe("Messenger async error handling", () => {
 				await Promise.resolve();
 			});
 			await expectAlert('[data-imessage-feedback="error"]', ["Relay backend unreachable"]);
-			expect([sendBtn.disabled, sendBtn.getAttribute("aria-label"), sendBtn.textContent, input.value]).toEqual([false, "Send message", "", "Deploy status update"]);
+			expect([sendBtn.disabled, sendBtn.getAttribute("aria-label"), sendBtn.textContent, input.value]).toEqual([
+				false,
+				"Send message",
+				"",
+				"Deploy status update",
+			]);
 
 			click('[data-imessage-thread="dm:s-web"]');
 			await waitFor(() => expect($('[data-imessage-feedback="error"]')).toBeNull());
@@ -208,7 +270,14 @@ describe("Messenger async error handling", () => {
 		await withNoUnhandled(async () => {
 			const server = opsServer({ messages: [roomMessage("ops", 1, "Recovered history message")] });
 			let failDetail = true;
-			const first = renderApp("/chatrooms/ops", interceptFetch(server, (m, u) => (m === "GET" && /\/api\/v1\/relay\/rooms\/ops(?:\?|$)/.test(u) && failDetail ? jsonResponse({ error: "database temporarily locked" }, 500) : null)));
+			const first = renderApp(
+				"/chatrooms/ops",
+				interceptFetch(server, (m, u) =>
+					m === "GET" && /\/api\/v1\/relay\/rooms\/ops(?:\?|$)/.test(u) && failDetail
+						? jsonResponse({ error: "database temporarily locked" }, 500)
+						: null,
+				),
+			);
 			const alert = await expectAlert("[data-imessage-room-error]", ["Couldn’t load room history", "database temporarily locked"]);
 			expect(screen.queryByText(/Nothing posted in/i)).toBeNull();
 
@@ -223,7 +292,12 @@ describe("Messenger async error handling", () => {
 			expect($('[data-imessage-bubble="m-1"]')).toBeTruthy();
 			first.unmount();
 
-			renderApp("/chatrooms/ops", interceptFetch(server, (m, u) => (m === "GET" && u.includes("/api/v1/relay/rooms") ? jsonResponse({ error: "upstream timeout" }, 503) : null)));
+			renderApp(
+				"/chatrooms/ops",
+				interceptFetch(server, (m, u) =>
+					m === "GET" && u.includes("/api/v1/relay/rooms") ? jsonResponse({ error: "upstream timeout" }, 503) : null,
+				),
+			);
 			await expectAlert("[data-imessage-room-error]", ["Couldn’t load #ops", "upstream timeout"]);
 			expect(screen.queryByText(/does not exist/i)).toBeNull();
 			await expectAlert("[data-imessage-rooms-error]", ["upstream timeout"]);
@@ -232,13 +306,20 @@ describe("Messenger async error handling", () => {
 
 	it("surfaces member, representative, topic, and room-deletion errors without unhandled rejections or stuck loading states", async () => {
 		await withNoUnhandled(async () => {
-			const server = opsServer({ online: [onlineSession("s-lead", { name: "Lead" }), onlineSession("s-web", { name: "Frontend" })], members: [member("s-lead", "Lead")], topic: "Original topic" });
-			renderApp("/chatrooms/ops", interceptFetch(server, (m, u) => {
-				if (m === "POST" && u.includes("/api/v1/relay/rooms/ops/members")) return jsonResponse({ error: "member mutation failed" }, 500);
-				if (m === "POST" && /\/api\/v1\/relay\/rooms(?:\?|$)/.test(u)) return jsonResponse({ error: "topic save failed" }, 500);
-				if (m === "DELETE" && u.includes("/api/v1/relay/rooms/ops")) return jsonResponse({ error: "delete room failed" }, 500);
-				return null;
-			}));
+			const server = opsServer({
+				online: [onlineSession("s-lead", { name: "Lead" }), onlineSession("s-web", { name: "Frontend" })],
+				members: [member("s-lead", "Lead")],
+				topic: "Original topic",
+			});
+			renderApp(
+				"/chatrooms/ops",
+				interceptFetch(server, (m, u) => {
+					if (m === "POST" && u.includes("/api/v1/relay/rooms/ops/members")) return jsonResponse({ error: "member mutation failed" }, 500);
+					if (m === "POST" && /\/api\/v1\/relay\/rooms(?:\?|$)/.test(u)) return jsonResponse({ error: "topic save failed" }, 500);
+					if (m === "DELETE" && u.includes("/api/v1/relay/rooms/ops")) return jsonResponse({ error: "delete room failed" }, 500);
+					return null;
+				}),
+			);
 			await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#ops"), firstRender);
 
 			click("[data-imessage-manage-members]");

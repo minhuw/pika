@@ -9,7 +9,10 @@ import { rows, session } from "./support/trajectory";
 const rendered = vi.hoisted(() => [] as string[]);
 vi.mock("../src/trace/kinds", async (importOriginal) => {
 	const kinds = await importOriginal<typeof import("../src/trace/kinds")>();
-	return { ...kinds, recordGlyph: (r: TraceRecord) => (rendered.push(r.kind === "tool" ? r.callId : `${r.kind}:${r.seq}`), kinds.recordGlyph(r)) };
+	return {
+		...kinds,
+		recordGlyph: (r: TraceRecord) => (rendered.push(r.kind === "tool" ? r.callId : `${r.kind}:${r.seq}`), kinds.recordGlyph(r)),
+	};
 });
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -19,8 +22,14 @@ async function mountSession() {
 }
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); rendered.length = 0; });
-afterEach(() => { restore(); vi.useRealTimers(); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+	rendered.length = 0;
+});
+afterEach(() => {
+	restore();
+	vi.useRealTimers();
+});
 
 describe("replay rendering", () => {
 	it("re-renders only the rows whose state a replay frame changes", async () => {
@@ -36,16 +45,26 @@ describe("replay rendering", () => {
 			await advance(650);
 			await waitFor(() => expect(current()?.dataset.kind).toBe("shell"));
 			const touched = [...new Set(rendered)];
-			expect([touched.every((k) => k === "c_bash" || k === "llm:2"), touched.includes("c_bash"), document.querySelectorAll("[data-replay-current]").length, rendered.length <= 4]).toEqual([true, true, 1, true]);
+			expect([
+				touched.every((k) => k === "c_bash" || k === "llm:2"),
+				touched.includes("c_bash"),
+				document.querySelectorAll("[data-replay-current]").length,
+				rendered.length <= 4,
+			]).toEqual([true, true, 1, true]);
 			rendered.length = 0;
 			fireEvent.click(screen.getByRole("button", { name: "Pause replay" }));
 			await waitFor(() => expect(document.querySelector("[data-replay]")?.getAttribute("data-status")).toBe("paused"));
 			expect([...new Set(rendered)]).toEqual(["c_bash"]);
-		} finally { restoreMedia(); }
+		} finally {
+			restoreMedia();
+		}
 	});
 
 	it("re-renders no row for a frame that only moves the playhead", async () => {
-		vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "setInterval", "Date", "requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+		vi.useFakeTimers({
+			shouldAdvanceTime: true,
+			toFake: ["setTimeout", "setInterval", "Date", "requestAnimationFrame", "cancelAnimationFrame", "performance"],
+		});
 		await mountSession();
 		fireEvent.click(screen.getByRole("button", { name: "1×" }));
 		fireEvent.click(screen.getByRole("button", { name: "Replay the session" }));

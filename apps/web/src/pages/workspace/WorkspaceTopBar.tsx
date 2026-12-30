@@ -1,6 +1,7 @@
 import { type ReactNode, useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
-import { cn } from "../../components/ui";
+import { Button, cn } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
@@ -19,21 +20,20 @@ import {
 } from "../../nodes/client";
 import { type AgentInfo, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot } from "../../nodes/editor";
+import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
 import type { FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
 import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
 import { BrowserTopActions, BrowserTopLeft, CodeTopTabs, DesktopTopActions, DesktopTopLeft } from "../../nodes/workspace/StudioBars";
 import { AgentStatusBadge, markLabel, type PaneMark, paneMark, StatusGlyph } from "../../nodes/workspace/status";
-import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
-import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
+import { selectWorkspaceActivityRail, selectWorkspaceTopBar } from "./shellSelectors";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
-import { selectWorkspaceActivityRail, selectWorkspaceTopBar } from "./shellSelectors";
 import { useCompanionOpen, useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
-import { useShallow } from "zustand/react/shallow";
 
 export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
@@ -65,9 +65,7 @@ export function WorkspaceActivityRail({
 	onSelectDomain,
 }: WorkspaceActivityRailProps) {
 	const shell = useWorkspaceShell();
-	const { domain, clientSettingsSection, machineOverviewFromFleet } = useWorkspaceShellSelector(
-		useShallow(selectWorkspaceActivityRail),
-	);
+	const { domain, clientSettingsSection, machineOverviewFromFleet } = useWorkspaceShellSelector(useShallow(selectWorkspaceActivityRail));
 	return (
 		<ActivityRail
 			activeDomain={machineOverviewFromFleet ? "fleet" : domain}
@@ -175,7 +173,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 
 	const { agentActions, openDraftThread } = agentCtrl;
 	const { actions } = terminalCtrl;
-	const isMachineOverview = domain === "agents" && layout.majorMode === "agent" && Boolean(ready && machineOverviewNodeId === ready.info.id);
+	const isMachineOverview =
+		domain === "agents" && layout.majorMode === "agent" && Boolean(ready && machineOverviewNodeId === ready.info.id);
 
 	const stripTitle =
 		domain === "pika"
@@ -196,7 +195,9 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 									? agentLabel(activeAgentInfo, home)
 									: activeWorkspaceTab?.kind === "draft"
 										? "New thread"
-										: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff" || activeWorkspaceTab?.kind === "lsp-target"
+										: activeWorkspaceTab?.kind === "file" ||
+												activeWorkspaceTab?.kind === "diff" ||
+												activeWorkspaceTab?.kind === "lsp-target"
 											? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
 											: activeWorkspaceTab?.kind === "browser"
 												? "Browser"
@@ -261,17 +262,18 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				onClose={actions.close}
 				fallback={
 					ready && place ? (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
 							aria-haspopup="menu"
 							aria-expanded={placeMenuOpen}
 							onClick={(event) => openPlaceMenu(event.currentTarget)}
-							className="inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost"
+							className="inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui"
 							{...tip(currentPlacePath ? `${homePath(sanitize(currentPlacePath), home)}: switch worktree` : "Switch worktree")}
 							data-workspace-place=""
 						>
 							<span className="min-w-0 truncate">{currentPlaceLabel}</span>
-						</button>
+						</Button>
 					) : undefined
 				}
 			/>
@@ -337,7 +339,9 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				: {})}
 			{...(studioLeft ? { studioLeft } : {})}
 			{...(studioActions ? { studioActions } : {})}
-			{...(domain === "agents" && !isMachineOverview && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
+			{...(domain === "agents" && !isMachineOverview && onScreenInfo && !activeAgentInfo
+				? { meta: <PaneDetail terminal={onScreenInfo} /> }
+				: {})}
 			{...(domain === "agents" || domain === "conversations" ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
 			{...(domain === "agents" && layout.majorMode === "code" && ready && place
 				? {
@@ -437,10 +441,7 @@ export function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	const label = markLabel(mark);
 	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
-		<span
-			className={cn("inline-flex items-center gap-1 text-meta font-medium", ink[mark] ?? "text-muted")}
-			data-pane-badge={mark}
-		>
+		<span className={cn("inline-flex items-center gap-1 text-meta font-medium", ink[mark] ?? "text-muted")} data-pane-badge={mark}>
 			<StatusGlyph mark={mark} size={14} />
 			{label}
 		</span>

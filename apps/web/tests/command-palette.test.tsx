@@ -8,11 +8,11 @@ import { PikaApi } from "../src/lib/api";
 import { applyThemePreference, readThemePreference } from "../src/lib/theme";
 import type { RelayRoom } from "../src/lib/types";
 import { CommandPalette } from "../src/nodes/chrome/CommandPalette";
-import { IS_MAC } from "../src/nodes/keys";
 import { type CommandPaletteItem, filterCommandPaletteItems, GROUP_ACTIONS, GROUP_AGENTS } from "../src/nodes/chrome/commandPaletteItems";
+import { IS_MAC } from "../src/nodes/keys";
+import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
-import { nodeCrypto, settle } from "./support/fakeNode";
 import { jsonResponse, makeAgent } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
@@ -258,7 +258,15 @@ describe("CommandPalette in the workspace", () => {
 	beforeAll(() => {
 		vi.stubGlobal("crypto", nodeCrypto);
 		Element.prototype.scrollIntoView = () => {};
-		if (typeof ResizeObserver === "undefined") vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+		if (typeof ResizeObserver === "undefined")
+			vi.stubGlobal(
+				"ResizeObserver",
+				class {
+					observe() {}
+					unobserve() {}
+					disconnect() {}
+				},
+			);
 	});
 	beforeAll(preloadWorkspace, 180_000);
 
@@ -441,9 +449,12 @@ describe("CommandPalette in the workspace", () => {
 			await act(() => settle(30));
 			await waitFor(() => expect(q("[data-agent-list]")).not.toBeNull(), firstRender);
 
-			fireEvent.keyDown(document, IS_MAC
-				? { key: "\\", code: "Backslash", metaKey: true, shiftKey: true }
-				: { key: "B", code: "KeyB", ctrlKey: true, shiftKey: true, altKey: true });
+			fireEvent.keyDown(
+				document,
+				IS_MAC
+					? { key: "\\", code: "Backslash", metaKey: true, shiftKey: true }
+					: { key: "B", code: "KeyB", ctrlKey: true, shiftKey: true, altKey: true },
+			);
 			await waitFor(() => expect(q("[data-agent-list]")).toBeNull());
 
 			dispatchPaletteKey("k");

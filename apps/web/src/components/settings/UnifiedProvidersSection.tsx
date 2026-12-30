@@ -400,9 +400,7 @@ function describeNodeSync(
 		return {
 			tone: "muted",
 			label: node.online ? "Updating" : "Waiting to connect",
-			title: node.online
-				? "Catching up with the latest providers"
-				: "Will get the latest providers when it next connects",
+			title: node.online ? "Catching up with the latest providers" : "Will get the latest providers when it next connects",
 		};
 	}
 	return { tone: "muted", label: "—", title: "No providers saved yet" };
@@ -417,11 +415,7 @@ export interface UnifiedProvidersSectionProps {
 	cloudEnabled?: boolean;
 }
 
-export function UnifiedProvidersSection({
-	onSynced,
-	onFeedback,
-	cloudEnabled = true,
-}: UnifiedProvidersSectionProps) {
+export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = true }: UnifiedProvidersSectionProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const formId = useId();
@@ -796,7 +790,13 @@ export function UnifiedProvidersSection({
 				</div>
 			)}
 
-			<form id={formId} noValidate onSubmit={handleSave} className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line" data-providers-form="">
+			<form
+				id={formId}
+				noValidate
+				onSubmit={handleSave}
+				className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line"
+				data-providers-form=""
+			>
 				<div className="min-h-0 flex-1 overflow-y-auto scroll-stable py-3" data-providers-list="">
 					{rows.length === 0 ? (
 						<p className="py-2 text-meta text-muted" data-providers-empty="">
@@ -815,11 +815,7 @@ export function UnifiedProvidersSection({
 								const label = row.name.trim() || row.id.trim() || (row.kind === "magpie" ? "Magpie Gateway" : `Provider ${idx + 1}`);
 
 								return (
-									<div
-										key={row.localKey}
-										data-provider-row={row.id || idx}
-										className="space-y-2.5 rounded-sm bg-soft/45 p-3"
-									>
+									<div key={row.localKey} data-provider-row={row.id || idx} className="space-y-2.5 rounded-sm bg-soft/45 p-3">
 										<div className="flex flex-wrap items-center justify-between gap-2">
 											<div className="flex min-w-0 flex-wrap items-center gap-2">
 												<Switch
@@ -877,11 +873,7 @@ export function UnifiedProvidersSection({
 												label="Provider ID"
 												htmlFor={`${formId}-${idx}-id`}
 												className="min-w-0"
-												hint={
-													isReservedMagpieId && row.kind !== "magpie"
-														? "This ID is reserved for Magpie Gateway."
-														: undefined
-												}
+												hint={isReservedMagpieId && row.kind !== "magpie" ? "This ID is reserved for Magpie Gateway." : undefined}
 											>
 												<Input
 													id={`${formId}-${idx}-id`}
@@ -930,11 +922,7 @@ export function UnifiedProvidersSection({
 														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, kind: next } : r)));
 													}}
 												>
-													<SelectTrigger
-														size="sm"
-														aria-label={`Provider kind ${idx + 1}`}
-														data-provider-kind={idx}
-													>
+													<SelectTrigger size="sm" aria-label={`Provider kind ${idx + 1}`} data-provider-kind={idx}>
 														<SelectValue />
 													</SelectTrigger>
 													<SelectContent>
@@ -959,11 +947,7 @@ export function UnifiedProvidersSection({
 														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, api: next } : r)));
 													}}
 												>
-													<SelectTrigger
-														size="sm"
-														aria-label={`API Protocol ${idx + 1}`}
-														data-provider-api={idx}
-													>
+													<SelectTrigger size="sm" aria-label={`API Protocol ${idx + 1}`} data-provider-api={idx}>
 														<SelectValue />
 													</SelectTrigger>
 													<SelectContent>
@@ -998,9 +982,7 @@ export function UnifiedProvidersSection({
 														setDirty(true);
 														setFormError(null);
 														setRows((prev) =>
-															prev.map((r, i) =>
-																i === idx ? { ...r, baseUrl: e.target.value, confirmHeadersForNewOrigin: false } : r,
-															),
+															prev.map((r, i) => (i === idx ? { ...r, baseUrl: e.target.value, confirmHeadersForNewOrigin: false } : r)),
 														);
 													}}
 													placeholder={row.kind === "magpie" ? "https://magpie.example.com" : "https://api.openai.com/v1"}
@@ -1062,11 +1044,7 @@ export function UnifiedProvidersSection({
 															onClick={() => {
 																setDirty(true);
 																setFormError(null);
-																setRows((prev) =>
-																	prev.map((r, i) =>
-																		i === idx ? { ...r, clearApiKey: !r.clearApiKey, apiKey: "" } : r,
-																	),
-																);
+																setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, clearApiKey: !r.clearApiKey, apiKey: "" } : r)));
 															}}
 															data-provider-clear-key={idx}
 															className="absolute right-0.5"
@@ -1077,120 +1055,84 @@ export function UnifiedProvidersSection({
 												</div>
 											</Field>
 
-											<Disclosure
-												variant="row"
-												title="Limits for Cloud"
-												subtitle="Context window and output caps for Cloud conversations"
-												open={row.limitsOpen}
-												onOpenChange={(open) =>
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, limitsOpen: open } : r)))
-												}
-												triggerAttrs={{ "data-provider-limits-toggle": String(idx) }}
-											>
-												<div className="grid gap-2 sm:grid-cols-2">
-													<Field label="Context window" htmlFor={`${formId}-${idx}-context-window`} className="min-w-0">
-												<Input
-													id={`${formId}-${idx}-context-window`}
-													type="number"
-													inputMode="numeric"
-													min={CLOUD_MIN_CONTEXT_WINDOW}
-													max={CLOUD_MAX_CONTEXT_WINDOW}
-													step={1}
-													value={row.contextWindowText}
-													disabled={busy}
-													onChange={(e) => {
-														setDirty(true);
-														setFormError(null);
-														setRows((prev) =>
-															prev.map((r, i) => (i === idx ? { ...r, contextWindowText: e.target.value } : r)),
-														);
-													}}
-													placeholder="e.g. 128000"
-													aria-label={`Provider context window ${idx + 1}`}
-													data-provider-context-window={idx}
-													className="tnum"
-												/>
-													</Field>
-													<Field label="Max output tokens" htmlFor={`${formId}-${idx}-max-tokens`} className="min-w-0">
-												<Input
-													id={`${formId}-${idx}-max-tokens`}
-													type="number"
-													inputMode="numeric"
-													min={CLOUD_MIN_MAX_TOKENS}
-													max={CLOUD_MAX_MAX_TOKENS}
-													step={1}
-													value={row.maxTokensText}
-													disabled={busy}
-													onChange={(e) => {
-														setDirty(true);
-														setFormError(null);
-														setRows((prev) =>
-															prev.map((r, i) => (i === idx ? { ...r, maxTokensText: e.target.value } : r)),
-														);
-													}}
-													placeholder="e.g. 8192"
-													aria-label={`Provider max output tokens ${idx + 1}`}
-													data-provider-max-tokens={idx}
-													className="tnum"
-												/>
-													</Field>
-												</div>
-											</Disclosure>
-
-										{headerKeys.length > 0 && (
-											<div
-												data-provider-headers-bar={idx}
-												className={cn(
-													"flex flex-wrap items-center justify-between gap-2 rounded-xs px-2.5 py-1.5 text-meta",
-													originChanged && !row.headersCleared
-														? "bg-yellow-soft/60 text-ink"
-														: "bg-page/70 text-muted",
-												)}
-											>
-												{row.headersCleared ? (
-													<>
-														<span>Custom headers ({headerKeys.join(", ")}) will be cleared on save.</span>
-														<Button
-															type="button"
-															size="sm"
-															variant="ghost"
-															disabled={busy}
-															data-provider-restore-headers={idx}
-															onClick={() => {
-																setDirty(true);
-																setFormError(null);
-																setRows((prev) =>
-																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: false } : r)),
-																);
-															}}
-														>
-															Restore headers
-														</Button>
-													</>
-												) : originChanged ? (
-													<>
-														<span className="min-w-0 flex-1">
-															The address changed — its custom headers ({headerKeys.join(", ")}) need clearing, or keep them for the new address.
-														</span>
-														<div className="flex flex-wrap items-center gap-2">
-															<label htmlFor={`${formId}-${idx}-confirm-headers`} className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink">
-																<Checkbox
-																	id={`${formId}-${idx}-confirm-headers`}
-																	checked={row.confirmHeadersForNewOrigin}
+											{headerKeys.length > 0 && (
+												<div
+													data-provider-headers-bar={idx}
+													className={cn(
+														"flex flex-wrap items-center justify-between gap-2 rounded-xs px-2.5 py-1.5 text-meta",
+														originChanged && !row.headersCleared ? "bg-yellow-soft/60 text-ink" : "bg-page/70 text-muted",
+													)}
+												>
+													{row.headersCleared ? (
+														<>
+															<span>Custom headers ({headerKeys.join(", ")}) will be cleared on save.</span>
+															<Button
+																type="button"
+																size="sm"
+																variant="ghost"
+																disabled={busy}
+																data-provider-restore-headers={idx}
+																onClick={() => {
+																	setDirty(true);
+																	setFormError(null);
+																	setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, headersCleared: false } : r)));
+																}}
+															>
+																Restore headers
+															</Button>
+														</>
+													) : originChanged ? (
+														<>
+															<span className="min-w-0 flex-1">
+																The address changed — its custom headers ({headerKeys.join(", ")}) need clearing, or keep them for the new
+																address.
+															</span>
+															<div className="flex flex-wrap items-center gap-2">
+																<label
+																	htmlFor={`${formId}-${idx}-confirm-headers`}
+																	className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink"
+																>
+																	<Checkbox
+																		id={`${formId}-${idx}-confirm-headers`}
+																		checked={row.confirmHeadersForNewOrigin}
+																		disabled={busy}
+																		data-provider-confirm-headers={idx}
+																		onCheckedChange={(checked) => {
+																			setDirty(true);
+																			setFormError(null);
+																			setRows((prev) =>
+																				prev.map((r, i) => (i === idx ? { ...r, confirmHeadersForNewOrigin: checked } : r)),
+																			);
+																		}}
+																	/>
+																	<span>Keep for new address</span>
+																</label>
+																<Button
+																	type="button"
+																	size="sm"
+																	variant="ghost"
 																	disabled={busy}
-																	data-provider-confirm-headers={idx}
-																	onCheckedChange={(checked) => {
+																	data-provider-clear-headers={idx}
+																	onClick={() => {
 																		setDirty(true);
 																		setFormError(null);
 																		setRows((prev) =>
 																			prev.map((r, i) =>
-																				i === idx ? { ...r, confirmHeadersForNewOrigin: checked } : r,
+																				i === idx ? { ...r, headersCleared: true, confirmHeadersForNewOrigin: false } : r,
 																			),
 																		);
 																	}}
-																/>
-																<span>Keep for new address</span>
-															</label>
+																>
+																	Clear headers
+																</Button>
+															</div>
+														</>
+													) : (
+														<>
+															<span data-provider-headers-preserved={idx}>
+																Keeping {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}
+																).
+															</span>
 															<Button
 																type="button"
 																size="sm"
@@ -1200,58 +1142,80 @@ export function UnifiedProvidersSection({
 																onClick={() => {
 																	setDirty(true);
 																	setFormError(null);
-																	setRows((prev) =>
-																		prev.map((r, i) =>
-																			i === idx
-																				? { ...r, headersCleared: true, confirmHeadersForNewOrigin: false }
-																				: r,
-																		),
-																	);
+																	setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, headersCleared: true } : r)));
 																}}
 															>
 																Clear headers
 															</Button>
-														</div>
-													</>
-												) : (
-													<>
-														<span data-provider-headers-preserved={idx}>
-															Keeping {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}).
-														</span>
-														<Button
-															type="button"
-															size="sm"
-															variant="ghost"
-															disabled={busy}
-															data-provider-clear-headers={idx}
-															onClick={() => {
-																setDirty(true);
-																setFormError(null);
-																setRows((prev) =>
-																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: true } : r)),
-																);
-															}}
-														>
-															Clear headers
-														</Button>
-													</>
-												)}
-											</div>
-										)}
+														</>
+													)}
+												</div>
+											)}
 
-										{/* Optional portable models[] list display & editor — full width, outside the two-column grid above. */}
-										<div className="w-full pt-0.5" data-provider-models={idx}>
+											{/* Optional portable models[] list display & editor — full width, outside the two-column grid above. */}
+										</div>
 										<Disclosure
 											variant="row"
-											title={`Models (${row.models.length})`}
-											subtitle="Pinned model list, or auto-discovered when empty"
-											open={row.modelsOpen}
-											onOpenChange={(open) =>
-												setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, modelsOpen: open } : r)))
-											}
-											triggerAttrs={{ "data-provider-models-toggle": String(idx) }}
+											title="Limits for Cloud"
+											subtitle="Context window and output caps for Cloud conversations"
+											open={row.limitsOpen}
+											onOpenChange={(open) => setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, limitsOpen: open } : r)))}
+											triggerAttrs={{ "data-provider-limits-toggle": String(idx) }}
 										>
-
+											<div className="grid gap-2 sm:grid-cols-2">
+												<Field label="Context window" htmlFor={`${formId}-${idx}-context-window`} className="min-w-0">
+													<Input
+														id={`${formId}-${idx}-context-window`}
+														type="number"
+														inputMode="numeric"
+														min={CLOUD_MIN_CONTEXT_WINDOW}
+														max={CLOUD_MAX_CONTEXT_WINDOW}
+														step={1}
+														value={row.contextWindowText}
+														disabled={busy}
+														onChange={(e) => {
+															setDirty(true);
+															setFormError(null);
+															setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, contextWindowText: e.target.value } : r)));
+														}}
+														placeholder="e.g. 128000"
+														aria-label={`Provider context window ${idx + 1}`}
+														data-provider-context-window={idx}
+														className="tnum"
+													/>
+												</Field>
+												<Field label="Max output tokens" htmlFor={`${formId}-${idx}-max-tokens`} className="min-w-0">
+													<Input
+														id={`${formId}-${idx}-max-tokens`}
+														type="number"
+														inputMode="numeric"
+														min={CLOUD_MIN_MAX_TOKENS}
+														max={CLOUD_MAX_MAX_TOKENS}
+														step={1}
+														value={row.maxTokensText}
+														disabled={busy}
+														onChange={(e) => {
+															setDirty(true);
+															setFormError(null);
+															setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, maxTokensText: e.target.value } : r)));
+														}}
+														placeholder="e.g. 8192"
+														aria-label={`Provider max output tokens ${idx + 1}`}
+														data-provider-max-tokens={idx}
+														className="tnum"
+													/>
+												</Field>
+											</div>
+										</Disclosure>
+										<div className="w-full pt-0.5" data-provider-models={idx}>
+											<Disclosure
+												variant="row"
+												title={`Models (${row.models.length})`}
+												subtitle="Pinned model list, or auto-discovered when empty"
+												open={row.modelsOpen}
+												onOpenChange={(open) => setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, modelsOpen: open } : r)))}
+												triggerAttrs={{ "data-provider-models-toggle": String(idx) }}
+											>
 												<div className="mt-2 space-y-2 pl-2">
 													{row.models.length > 0 ? (
 														<div className="flex flex-wrap gap-1.5">
@@ -1275,11 +1239,7 @@ export function UnifiedProvidersSection({
 																			setDirty(true);
 																			setFormError(null);
 																			setRows((prev) =>
-																				prev.map((r, i) =>
-																					i === idx
-																						? { ...r, models: r.models.filter((_, mi) => mi !== modelIdx) }
-																						: r,
-																				),
+																				prev.map((r, i) => (i === idx ? { ...r, models: r.models.filter((_, mi) => mi !== modelIdx) } : r)),
 																			);
 																		}}
 																		data-provider-model-remove={model.id}
@@ -1296,15 +1256,13 @@ export function UnifiedProvidersSection({
 														</p>
 													)}
 
-													<div className="grid gap-1.5 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_auto] sm:items-center" data-provider-model-add-row={idx}>
+													<div className="grid min-w-0 gap-1.5" data-provider-model-add-row={idx}>
 														<Input
 															mono
 															value={row.newModelId}
 															disabled={busy}
 															onChange={(e) =>
-																setRows((prev) =>
-																	prev.map((r, i) => (i === idx ? { ...r, newModelId: e.target.value } : r)),
-																)
+																setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, newModelId: e.target.value } : r)))
 															}
 															onKeyDown={(e) => {
 																if (e.key === "Enter") {
@@ -1321,9 +1279,7 @@ export function UnifiedProvidersSection({
 															value={row.newModelName}
 															disabled={busy}
 															onChange={(e) =>
-																setRows((prev) =>
-																	prev.map((r, i) => (i === idx ? { ...r, newModelName: e.target.value } : r)),
-																)
+																setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, newModelName: e.target.value } : r)))
 															}
 															onKeyDown={(e) => {
 																if (e.key === "Enter") {
@@ -1334,7 +1290,6 @@ export function UnifiedProvidersSection({
 															placeholder="Display name (optional)"
 															aria-label={`Add model name for provider ${idx + 1}`}
 															data-provider-model-name-input={idx}
-
 														/>
 														<Button
 															type="button"
@@ -1343,16 +1298,15 @@ export function UnifiedProvidersSection({
 															disabled={busy || !row.newModelId.trim()}
 															onClick={() => addModelToRow(idx)}
 															data-provider-model-add={idx}
-															className="shrink-0 justify-self-start sm:justify-self-auto"
+															className="shrink-0 justify-self-start"
 														>
 															<Icon name="plus" {...uiIcon(14)} />
 															<span>Add model</span>
 														</Button>
 													</div>
 												</div>
-										</Disclosure>
-									</div>
-									</div>
+											</Disclosure>
+										</div>
 									</div>
 								);
 							})}
@@ -1418,7 +1372,8 @@ export function UnifiedProvidersSection({
 					<div className="mt-3" data-providers-clear-confirm="">
 						<Callout tone="red" title="Clear all model providers?">
 							<p className="text-meta text-muted">
-								Removes all saved providers and encrypted API keys from Cloud and paired nodes. Existing conversations and sessions stay intact.
+								Removes all saved providers and encrypted API keys from Cloud and paired nodes. Existing conversations and sessions stay
+								intact.
 							</p>
 							<div className="mt-2.5 flex items-center gap-1.5">
 								<Button
@@ -1445,7 +1400,6 @@ export function UnifiedProvidersSection({
 						</Callout>
 					</div>
 				)}
-
 			</form>
 			{footerSlot ? createPortal(saveBar, footerSlot) : saveBar}
 
@@ -1460,9 +1414,7 @@ export function UnifiedProvidersSection({
 						</span>
 					</span>
 				</div>
-				<p className="mt-0.5 text-meta text-subtle">
-					Read-only. Paired nodes get these providers automatically when they connect.
-				</p>
+				<p className="mt-0.5 text-meta text-subtle">Read-only. Paired nodes get these providers automatically when they connect.</p>
 
 				{nodes.length === 0 ? (
 					<p className="mt-2 border-y border-line py-2.5 text-meta text-muted" data-providers-nodes-empty="">
@@ -1486,7 +1438,10 @@ export function UnifiedProvidersSection({
 										/>
 										<span className="min-w-0 truncate text-meta font-medium text-ink">{node.name}</span>
 										{needsUpgrade && (
-											<Badge variant="yellow" title="This node is too old to receive providers automatically. Upgrade pika-node to 0.11.0 or newer.">
+											<Badge
+												variant="yellow"
+												title="This node is too old to receive providers automatically. Upgrade pika-node to 0.11.0 or newer."
+											>
 												<span data-provider-node-needs-upgrade={node.nodeId}>Needs upgrade</span>
 											</Badge>
 										)}
@@ -1526,7 +1481,6 @@ export function UnifiedProvidersSection({
 					</ul>
 				)}
 			</div>
-
 		</section>
 	);
 }

@@ -83,9 +83,7 @@ export function AskUserTool({ call, result }: ToolRenderProps) {
 						</div>
 					);
 				})}
-				{details.note && (
-					<div className="pt-1.5 text-meta italic text-muted">Note: “{details.note}”</div>
-				)}
+				{details.note && <div className="pt-1.5 text-meta italic text-muted">Note: “{details.note}”</div>}
 			</div>
 		) : undefined;
 
@@ -107,9 +105,7 @@ export function AskUserTool({ call, result }: ToolRenderProps) {
 				<div className="divide-y divide-line/60 px-3 py-1">
 					{questions.map((q, idx) => (
 						<div key={q.id ?? idx} className="flex items-baseline gap-2 py-1.5 text-meta">
-							{questions.length > 1 && (
-								<span className="w-4 shrink-0 font-mono text-meta text-subtle tnum">{idx + 1}.</span>
-							)}
+							{questions.length > 1 && <span className="w-4 shrink-0 font-mono text-meta text-subtle tnum">{idx + 1}.</span>}
 							<span className="min-w-0 flex-1 text-ink">
 								{q.header && <span className="mr-1.5 font-medium text-muted">{q.header} ·</span>}
 								{q.prompt}
@@ -130,11 +126,7 @@ export function AskUserTool({ call, result }: ToolRenderProps) {
 					isError={result.isError}
 					errorTitle="Ask user failed"
 					metaLabel={isCancelled ? "Dismissed" : undefined}
-					statusBadge={
-						!result.isError && !isCancelled ? (
-							<ToolCardStatusBadge tone="green" label="answered" />
-						) : undefined
-					}
+					statusBadge={!result.isError && !isCancelled ? <ToolCardStatusBadge tone="green" label="answered" /> : undefined}
 					customBody={customAnswerBody}
 					attrPrefix="mcp"
 				/>

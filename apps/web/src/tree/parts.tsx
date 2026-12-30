@@ -1,6 +1,7 @@
 import { Icon } from "../components/icons";
 import { cn } from "../components/ui";
 import { Badge } from "../components/ui/badge";
+import { Pressable } from "../components/ui/pressable";
 import { childLabel } from "../lib/labels";
 import type { ChildSession } from "../lib/types";
 import { KindBullet } from "../trace/parts";
@@ -99,7 +100,13 @@ export function TreeLines({
 	return continues.map((more, i) => {
 		const own = i === continues.length - 1;
 		return (
-			<span key={i} className="relative shrink-0 self-stretch" style={{ width: TREE_INDENT }} aria-hidden="true" data-tree-level={own ? (more ? "tee" : "end") : more ? "trunk" : ""}>
+			<span
+				key={i}
+				className="relative shrink-0 self-stretch"
+				style={{ width: TREE_INDENT }}
+				aria-hidden="true"
+				data-tree-level={own ? (more ? "tee" : "end") : more ? "trunk" : ""}
+			>
 				{more && <span className={cn("absolute inset-y-0 border-l", LINE_TONES[tones.trunks[i] ?? "agent"])} style={{ left: TRUNK }} />}
 				{own && (
 					<span
@@ -114,7 +121,14 @@ export function TreeLines({
 
 /** The line from an open row's caret down to its first child, `from` px below the top of the row. */
 export function TreeStub({ from, tone }: { from: number; tone: LineTone }) {
-	return <span className={cn("absolute bottom-0 border-l", LINE_TONES[tone])} style={{ left: TRUNK, top: from }} aria-hidden="true" data-tree-stub="" />;
+	return (
+		<span
+			className={cn("absolute bottom-0 border-l", LINE_TONES[tone])}
+			style={{ left: TRUNK, top: from }}
+			aria-hidden="true"
+			data-tree-stub=""
+		/>
+	);
 }
 
 /** A session's kind as a small ink tag: `main`, its agent type, or its Herder role. */
@@ -131,10 +145,20 @@ export function KindPill({ kind, children }: { kind: Kind; children: string }) {
  * Opens or closes a row's children. Inside the agent tree it takes no focus, so the tree's keys keep working;
  * elsewhere pass `focusable`.
  */
-export function Caret({ open, onClick, label, focusable = false }: { open: boolean; onClick: () => void; label?: string; focusable?: boolean }) {
+export function Caret({
+	open,
+	onClick,
+	label,
+	focusable = false,
+}: {
+	open: boolean;
+	onClick: () => void;
+	label?: string;
+	focusable?: boolean;
+}) {
 	const action = open ? "Collapse" : "Expand";
 	return (
-		<button
+		<Pressable
 			type="button"
 			tabIndex={focusable ? undefined : -1}
 			aria-label={label ? `${action} ${label}` : action}
@@ -145,12 +169,18 @@ export function Caret({ open, onClick, label, focusable = false }: { open: boole
 				event.stopPropagation();
 				onClick();
 			}}
-			className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink"
+			className="size-[18px] shrink-0 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink"
 			data-tree-toggle=""
 		>
-			<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className={cn("transition-transform duration-150", open && "rotate-90")}>
+			<svg
+				width="10"
+				height="10"
+				viewBox="0 0 10 10"
+				aria-hidden="true"
+				className={cn("transition-transform duration-150", open && "rotate-90")}
+			>
 				<path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 			</svg>
-		</button>
+		</Pressable>
 	);
 }

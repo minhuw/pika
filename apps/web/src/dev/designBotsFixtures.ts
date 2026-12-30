@@ -1,12 +1,7 @@
 import type { BotConversationSummary, CloudBotAutomation, CloudBotWebhook } from "../lib/api";
 import type { BotSlugEntry } from "../lib/types";
 import type { AgentThreadState } from "../nodes/client";
-import type {
-	AgentInfo,
-	BotNeedRecord,
-	BotRunRecord,
-	BotWebhookDeliveryRecord,
-} from "../nodes/contract";
+import type { AgentInfo, BotNeedRecord, BotRunRecord, BotWebhookDeliveryRecord } from "../nodes/contract";
 import type { BotDetailData, BotViewRecord } from "../nodes/workspace/BotsView";
 
 function msAgo(minutesAgo: number): number {
@@ -208,7 +203,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			id: "auto_staging_digest",
 			botId: releaseBot.id,
 			name: "Staging telemetry health digest",
-			prompt: "Inspect Cloudflare Worker error rates and recent DO reconnect latency; post a concise digest to #ops-release if p95 exceeds 400ms.",
+			prompt:
+				"Inspect Cloudflare Worker error rates and recent DO reconnect latency; post a concise digest to #ops-release if p95 exceeds 400ms.",
 			triggerKind: "interval",
 			scheduleSpec: "6h",
 			timezone: "UTC",
@@ -317,7 +313,14 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			title: `${releaseAutomations[0]!.name} failed 3 times`,
 			body: "The model provider refused the request: the key is not valid.",
 			metadata: {
-				failure: { kind: "failed", task: releaseAutomations[0]!.id, triggerKind: "cron", automationId: releaseAutomations[0]!.id, count: 3, lastAt: msAgo(12) },
+				failure: {
+					kind: "failed",
+					task: releaseAutomations[0]!.id,
+					triggerKind: "cron",
+					automationId: releaseAutomations[0]!.id,
+					count: 3,
+					lastAt: msAgo(12),
+				},
 			},
 			status: "open",
 			createdAt: msAgo(2_900),
@@ -364,7 +367,14 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			title: `${releaseAutomations[0]!.name} missed 2 runs`,
 			body: "The machine was off, or Pika did not run on it.",
 			metadata: {
-				failure: { kind: "missed", task: releaseAutomations[0]!.id, triggerKind: "cron", automationId: releaseAutomations[0]!.id, count: 2, lastAt: msAgo(1_460) },
+				failure: {
+					kind: "missed",
+					task: releaseAutomations[0]!.id,
+					triggerKind: "cron",
+					automationId: releaseAutomations[0]!.id,
+					count: 2,
+					lastAt: msAgo(1_460),
+				},
 			},
 			status: "open",
 			createdAt: msAgo(1_400),

@@ -28,7 +28,9 @@ export function modelRequest(id: string, payload: unknown, extra: Partial<ModelR
 
 export const piContextPayload = {
 	systemPrompt: SYSTEM,
-	tools: [{ name: "read", description: "Read the contents of a file.", parameters: { type: "object", properties: { path: { type: "string" } } } }],
+	tools: [
+		{ name: "read", description: "Read the contents of a file.", parameters: { type: "object", properties: { path: { type: "string" } } } },
+	],
 	messages: [
 		{ role: "user", content: "Fix the failing test", timestamp: 1 },
 		{
@@ -39,6 +41,13 @@ export const piContextPayload = {
 			],
 			timestamp: 2,
 		},
-		{ role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "export const base = '/';" }], isError: false, timestamp: 3 },
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			content: [{ type: "text", text: "export const base = '/';" }],
+			isError: false,
+			timestamp: 3,
+		},
 	],
 };

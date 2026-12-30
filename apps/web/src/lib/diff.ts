@@ -165,11 +165,7 @@ export function diffLines(oldText: string, newText: string): DiffLine[] {
 	let prefix = 0;
 	while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
 	let suffix = 0;
-	while (
-		suffix < a.length - prefix &&
-		suffix < b.length - prefix &&
-		a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-	) {
+	while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
 		suffix++;
 	}
 

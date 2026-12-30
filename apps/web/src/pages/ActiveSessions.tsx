@@ -1,24 +1,36 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { type CSSProperties, memo, type ReactNode, useCallback, useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Icon } from "../components/icons";
-import { ModelMark } from "../components/ModelName";
 import { useScrollRoot, useSigningOut } from "../components/Layout";
 import { MessageDialog } from "../components/MessageDialog";
-import { Badge, Button, buttonVariants, Callout, cn, EmptyState, ErrorState, Page, PageTitle, SkeletonLines } from "../components/ui";
+import { ModelMark } from "../components/ModelName";
+import {
+	Badge,
+	Button,
+	buttonVariants,
+	Callout,
+	cn,
+	EmptyState,
+	ErrorState,
+	Page,
+	PageTitle,
+	Pressable,
+	SkeletonLines,
+} from "../components/ui";
 import { formatDateTime, formatRelative, plural } from "../lib/format";
-import { bareModelOf } from "../lib/model";
 import { LAYOUT_GUARD_MS, useSettling } from "../lib/hooks";
+import { bareModelOf } from "../lib/model";
 import {
 	formatSince,
 	groupByDevice,
 	idsKey,
+	type RelayAvailability,
 	senderLabel,
 	sessionLabel,
 	shortReason,
 	targetLabel,
 	useRelayLiveFeed,
-	type RelayAvailability,
 } from "../lib/relay";
 import type { OnlineSession, RelayEvent, RelaySessionState } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
@@ -131,13 +143,7 @@ function SessionRow({
 					</span>
 				</div>
 			</div>
-			<Button
-				type="button"
-				variant="secondary"
-				onClick={() => onMessage(session)}
-				disabled={settling}
-				aria-label={`Message ${label}`}
-			>
+			<Button type="button" variant="secondary" onClick={() => onMessage(session)} disabled={settling} aria-label={`Message ${label}`}>
 				<Icon name="message" size={14} />
 				Message
 			</Button>
@@ -145,7 +151,17 @@ function SessionRow({
 	);
 }
 
-function DeviceGroup({ device, name, sessions, children }: { device: string; name: string; sessions: OnlineSession[]; children: ReactNode }) {
+function DeviceGroup({
+	device,
+	name,
+	sessions,
+	children,
+}: {
+	device: string;
+	name: string;
+	sessions: OnlineSession[];
+	children: ReactNode;
+}) {
 	const hosts = [...new Set(sessions.map((session) => session.host).filter((host) => host && host !== name && host !== device))];
 	return (
 		<section aria-label={`Sessions on ${name}`} data-relay-device={device} data-device-name={name} className="mt-5 first:mt-2">
@@ -177,11 +193,7 @@ function StatusBadge({ event }: { event: RelayEvent }) {
 				</Badge>
 			);
 		case "expired":
-			return (
-				<Badge title="Not delivered within 5 minutes, so it was dropped">
-					expired
-				</Badge>
-			);
+			return <Badge title="Not delivered within 5 minutes, so it was dropped">expired</Badge>;
 		case "rejected":
 			return <Badge variant="red">rejected: {shortReason(event.reason)}</Badge>;
 		default:
@@ -224,11 +236,7 @@ const EventItem = memo(function EventItem({
 			ref={measureRef}
 			data-index={virtualIndex}
 			style={style}
-			className={cn(
-				"px-1.5 py-2",
-				style ? "absolute top-0 left-0 w-full" : "last:border-b-0",
-				!isLast && "border-b border-line",
-			)}
+			className={cn("px-1.5 py-2", style ? "absolute top-0 left-0 w-full" : "last:border-b-0", !isLast && "border-b border-line")}
 			data-relay-event={event.id}
 			data-status={event.status}
 		>
@@ -285,7 +293,7 @@ const EventItem = memo(function EventItem({
 				{event.text}
 			</div>
 			{long && (
-				<button
+				<Pressable
 					type="button"
 					onClick={() => onToggle(event.id)}
 					disabled={settling}
@@ -294,7 +302,7 @@ const EventItem = memo(function EventItem({
 					className="-mx-1 mt-1 rounded-sm px-1 text-ui text-muted hover:bg-hover hover:text-ink disabled:cursor-default"
 				>
 					{expanded ? "Show less" : "Show more"}
-				</button>
+				</Pressable>
 			)}
 		</li>
 	);
@@ -365,15 +373,21 @@ export function RelayOff({ availability }: { availability: Exclude<RelayAvailabi
 		<div className="mt-8" data-relay-off={availability}>
 			<Callout tone="yellow" icon="alert" title="Relay is turned off on this server">
 				<div className="text-ui">
-					pika runs with <Code>PIKA_RELAY=off</Code>, so pi sessions don't connect to it and can't message each other.
-					Relay is on by default: remove the setting and restart pika to see the sessions running right now.
+					pika runs with <Code>PIKA_RELAY=off</Code>, so pi sessions don't connect to it and can't message each other. Relay is on by
+					default: remove the setting and restart pika to see the sessions running right now.
 				</div>
 			</Callout>
 		</div>
 	);
 }
 
-export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = false }: { chatroomsPath?: string; embedded?: boolean } = {}) {
+export function ActiveSessionsPage({
+	chatroomsPath = "/chatrooms",
+	embedded = false,
+}: {
+	chatroomsPath?: string;
+	embedded?: boolean;
+} = {}) {
 	const { signingOut } = useSigningOut();
 	const { health, sessions, events, availability, now } = useRelayLiveFeed({ signingOut });
 	const [messaging, setMessaging] = useState<OnlineSession | null>(null);
@@ -396,7 +410,12 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 	);
 
 	let body: ReactNode;
-	if (availability === "loading") body = <div className="mt-8"><SkeletonLines lines={3} /></div>;
+	if (availability === "loading")
+		body = (
+			<div className="mt-8">
+				<SkeletonLines lines={3} />
+			</div>
+		);
 	else if (availability === "error") body = <ErrorState error={health.error} onRetry={() => void health.refetch()} />;
 	else if (availability !== "on") body = <RelayOff availability={availability} />;
 	else
@@ -409,8 +428,8 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 					<ErrorState error={sessions.error} onRetry={() => void sessions.refetch()} />
 				) : items.length === 0 ? (
 					<EmptyState title="No sessions online">
-						pi sessions connected to pika appear here while they run, through relay. Start an agent on a machine enrolled
-						with <Code>pika-node join</Code> (Settings → Nodes), and it shows up within seconds.
+						pi sessions connected to pika appear here while they run, through relay. Start an agent on a machine enrolled with{" "}
+						<Code>pika-node join</Code> (Settings → Nodes), and it shows up within seconds.
 					</EmptyState>
 				) : (
 					<div data-online-sessions="">

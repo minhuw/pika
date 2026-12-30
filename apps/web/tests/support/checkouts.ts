@@ -1,6 +1,6 @@
-import type { Checkout, TerminalInfo, Worktree } from "../../src/nodes/contract";
-import { railNode, type RailNode } from "../../src/nodes/workspace/places";
 import type { WorkspaceKeyItem, WorkspaceProjectRow } from "../../src/lib/api";
+import type { Checkout, TerminalInfo, Worktree } from "../../src/nodes/contract";
+import { type RailNode, railNode } from "../../src/nodes/workspace/places";
 
 /** A checkout id: 32 hex characters, from a letter. */
 export const cid = (letter: string): string => letter.repeat(32);
@@ -41,11 +41,21 @@ export function folderCheckout(letter: string, path: string, options: Partial<Ch
 }
 
 /** Keys as the server computes them, without normalizing: `repo:<URL>`, else `local:<project>@node:<node>`. */
-export const fakeKey = (item: WorkspaceKeyItem): string | null => (item.repository ? `repo:${item.repository}` : item.project ? `local:${item.project}@node:${item.node}` : null);
+export const fakeKey = (item: WorkspaceKeyItem): string | null =>
+	item.repository ? `repo:${item.repository}` : item.project ? `local:${item.project}@node:${item.node}` : null;
 
-export function rail(node: string, checkouts: readonly Checkout[], rows: readonly WorkspaceProjectRow[] = [], keyOf: (item: WorkspaceKeyItem) => string | null | undefined = fakeKey): RailNode {
+export function rail(
+	node: string,
+	checkouts: readonly Checkout[],
+	rows: readonly WorkspaceProjectRow[] = [],
+	keyOf: (item: WorkspaceKeyItem) => string | null | undefined = fakeKey,
+): RailNode {
 	return railNode(node, checkouts, { keyOf, rows: new Map(rows.map((row) => [row.key, row])) });
 }
 
 /** A terminal the node placed in a worktree. */
-export const placed = (checkout: Checkout, path: string): Pick<TerminalInfo, "checkoutId" | "worktreePath" | "cwd"> => ({ checkoutId: checkout.id, worktreePath: path, cwd: path });
+export const placed = (checkout: Checkout, path: string): Pick<TerminalInfo, "checkoutId" | "worktreePath" | "cwd"> => ({
+	checkoutId: checkout.id,
+	worktreePath: path,
+	cwd: path,
+});

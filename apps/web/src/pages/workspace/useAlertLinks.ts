@@ -15,7 +15,18 @@ interface Target {
  * Follows an alert to its thread, machine or Needs you row. The mark is taken out of the address, so the next
  * alert counts, too. A Needs you link stays pending until the sidebar and its item have both loaded.
  */
-export function useAlertLinks({ params, routeNodeId, routeTerminal, client, snapshot, shell, navigate, revealed, showAgent, keepArchived }: {
+export function useAlertLinks({
+	params,
+	routeNodeId,
+	routeTerminal,
+	client,
+	snapshot,
+	shell,
+	navigate,
+	revealed,
+	showAgent,
+	keepArchived,
+}: {
 	params: URLSearchParams;
 	routeNodeId: string | undefined;
 	routeTerminal: string | undefined;
@@ -110,7 +121,8 @@ export function useAlertLinks({ params, routeNodeId, routeTerminal, client, snap
 	}, [target, removed, listed, client, keepArchived, navigate, revealed, shell, showAgent]);
 
 	// The owner went elsewhere before the machine was back.
-	const elsewhere = target && (routeNodeId !== target.node || (target.agentId !== undefined && routeTerminal !== `agent:${target.agentId}`));
+	const elsewhere =
+		target && (routeNodeId !== target.node || (target.agentId !== undefined && routeTerminal !== `agent:${target.agentId}`));
 	const marked = machine || agentId !== undefined;
 	useEffect(() => {
 		if (elsewhere && !marked && !removed) setTarget(undefined);

@@ -70,7 +70,7 @@ import { NodeSocket } from "../src/nodes/socket";
 import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { CloudRuntimeBadge, SessionManageActions } from "../src/session/manage";
-import { makeConversation, makeController } from "./support/cloud";
+import { makeController, makeConversation } from "./support/cloud";
 import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
@@ -4184,9 +4184,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		});
 
 		await waitFor(() => expect(document.querySelector("[data-cloud-seal-pending-banner]")).not.toBeNull());
-		expect(document.querySelector("[data-cloud-seal-pending-banner]")?.textContent).toContain(
-			"Sealing confirmation in progress",
-		);
+		expect(document.querySelector("[data-cloud-seal-pending-banner]")?.textContent).toContain("Sealing confirmation in progress");
 		// Read-only mode replaces live composer and disables plain delete while sealPending is active
 		expect(document.querySelector("[data-cloud-composer-input]")).toBeNull();
 		const delBtn = document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]");
@@ -4357,7 +4355,16 @@ describe("Wave B3 unified Cloud composer", () => {
 		render(
 			<CloudConversationCanvas
 				ctrl={ctrl}
-				logicalProjects={[{ id: "proj_alpha", name: "Alpha", color: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", repos: [] } as never]}
+				logicalProjects={[
+					{
+						id: "proj_alpha",
+						name: "Alpha",
+						color: null,
+						createdAt: "2026-01-01T00:00:00Z",
+						updatedAt: "2026-01-01T00:00:00Z",
+						repos: [],
+					} as never,
+				]}
 				onOpenProjectManager={onOpenProjectManager}
 			/>,
 		);

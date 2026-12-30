@@ -1,6 +1,6 @@
 import { type ComponentType, lazy, type ReactNode, Suspense, useEffect, useState, useSyncExternalStore } from "react";
 import { LateFailure } from "../components/LateFailure";
-import { type Late, late, type LateReason, type LateState } from "./late";
+import { type Late, type LateReason, type LateState, late } from "./late";
 
 /** A component loaded on demand, and the call that starts loading it early (on idle, or on an intent such as a hover). */
 export type OnDemand<P extends object> = ComponentType<P> & { preload: () => Promise<unknown> };
@@ -23,7 +23,10 @@ export interface LateOptions<P> {
  * until the page is reloaded, so here every attempt has one of its own, which never fails: `Body` shows what came of it.
  * Once loaded it renders at once, and an instance is never mounted twice.
  */
-export function latePart<P extends object>(load: () => Promise<ComponentType<P>>, { name = "This part", failure }: LateOptions<P> = {}): OnDemand<P> {
+export function latePart<P extends object>(
+	load: () => Promise<ComponentType<P>>,
+	{ name = "This part", failure }: LateOptions<P> = {},
+): OnDemand<P> {
 	const part = late(load);
 	const retry = () => void part().catch(() => {});
 	function Body(props: P) {
@@ -39,7 +42,11 @@ export function latePart<P extends object>(load: () => Promise<ComponentType<P>>
 		}
 		if (!error) return null;
 		const { reason } = error;
-		return failure ? failure(props, { reason, loading, retry }) : <LateFailure name={name} reason={reason} loading={loading} onRetry={retry} />;
+		return failure ? (
+			failure(props, { reason, loading, retry })
+		) : (
+			<LateFailure name={name} reason={reason} loading={loading} onRetry={retry} />
+		);
 	}
 	/** All that wait for one attempt wait with the same one. */
 	let waiting: ComponentType<P> | undefined;
@@ -60,7 +67,11 @@ export function latePart<P extends object>(load: () => Promise<ComponentType<P>>
 }
 
 /** `latePart` with a place of its own: until it has loaded it draws `fallback`, which should take the space the component will, so nothing shifts. */
-export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>, fallback: ReactNode = null, options?: LateOptions<P>): OnDemand<P> {
+export function onDemand<P extends object>(
+	load: () => Promise<ComponentType<P>>,
+	fallback: ReactNode = null,
+	options?: LateOptions<P>,
+): OnDemand<P> {
 	const Part = latePart(load, options);
 	const OnDemandComponent = (props: P) => (
 		<Suspense fallback={fallback}>

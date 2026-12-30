@@ -1,4 +1,4 @@
-import { diffLines, summarizeDiffLines, unifiedDiffFromLines, type DiffLine } from "../../lib/diff";
+import { type DiffLine, diffLines, summarizeDiffLines, unifiedDiffFromLines } from "../../lib/diff";
 import type { ToolCall } from "../../lib/types";
 
 export interface EditPair {
@@ -96,7 +96,10 @@ export function countEditDiff(pairs: readonly EditPair[]): DiffStats {
 const normalizeEditSnippet = (text: string): string => (text === "" || text.endsWith("\n") ? text : `${text}\n`);
 
 /** Computes per-pair normalized before/after, diff stats, and unified diff lines in a single Myers pass. */
-export function computeEditPairsDiff(pairs: readonly EditPair[], context = 3): {
+export function computeEditPairsDiff(
+	pairs: readonly EditPair[],
+	context = 3,
+): {
 	items: ComputedEditPairDiff[];
 	total: DiffStats;
 } {

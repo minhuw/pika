@@ -3,7 +3,7 @@ import type { IconName } from "../../components/icons";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
 import { AgentTool, GenericTool, WorkerTool } from "./agent";
-import { askUserMetric, askUserSummary, AskUserTool } from "./ask-user";
+import { AskUserTool, askUserMetric, askUserSummary } from "./ask-user";
 import { BashTool, parseBashOutput } from "./bash";
 import {
 	AutomationTool,
@@ -28,14 +28,14 @@ import {
 	processMetric,
 	processSummary,
 	RecallTool,
+	RelayTool,
 	recallMetric,
 	recallSummary,
-	RelayTool,
 	relayMetric,
 	relaySummary,
 	ScratchTool,
-	scratchSummary,
 	SwarmBoardTool,
+	scratchSummary,
 	swarmBoardSummary,
 } from "./extensions";
 import { CodemodeTool, countEditDiff, EditTool, editPairs, ReadTool, readRange, toolPath, WriteTool } from "./files";
@@ -186,7 +186,12 @@ function agentsMdLintMetric(_call: ToolCall, result?: ToolResultMessage): ReactN
 	if (result.isError) return <span className="text-red">error</span>;
 	const text = resultText(result);
 	const findings = text.match(/(\d+)\s+findings?/i);
-	if (findings) return <span className="text-yellow tnum">{findings[1]} {findings[1] === "1" ? "finding" : "findings"}</span>;
+	if (findings)
+		return (
+			<span className="text-yellow tnum">
+				{findings[1]} {findings[1] === "1" ? "finding" : "findings"}
+			</span>
+		);
 	if (/no findings/i.test(text)) return <span className="text-subtle">clean</span>;
 	return null;
 }

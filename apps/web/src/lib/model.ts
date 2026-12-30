@@ -5,7 +5,10 @@
  */
 export function bareModel(id: string): string {
 	const trimmed = id.trim();
-	const name = trimmed.slice(trimmed.lastIndexOf("/") + 1).split("@")[0].trim();
+	const name = trimmed
+		.slice(trimmed.lastIndexOf("/") + 1)
+		.split("@")[0]
+		.trim();
 	return name || trimmed;
 }
 

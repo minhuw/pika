@@ -15,9 +15,16 @@ export function NotFoundPage({ what = "page" }: { what?: string }) {
 				<span className="tnum">404.</span> It may not have been uploaded yet, or the link is wrong.
 			</p>
 			{ownerNote && (
-				<p className="mt-4 max-w-[60ch] rounded-r-sm border-l-2 border-accent bg-accent-soft/50 py-1.5 pr-3 pl-3 text-talk" data-guest-note="">
+				<p
+					className="mt-4 max-w-[60ch] rounded-r-sm border-l-2 border-accent bg-accent-soft/50 py-1.5 pr-3 pl-3 text-talk"
+					data-guest-note=""
+				>
 					Guest view: visitors get this page because this session’s project isn’t published. Publish it in{" "}
-					<OwnerLink to="/settings" onClick={() => setGuestView(false)} className="font-medium text-accent underline decoration-accent/40 underline-offset-[3px] hover:decoration-accent">
+					<OwnerLink
+						to="/settings"
+						onClick={() => setGuestView(false)}
+						className="font-medium text-accent underline decoration-accent/40 underline-offset-[3px] hover:decoration-accent"
+					>
 						Settings
 					</OwnerLink>{" "}
 					to share it.

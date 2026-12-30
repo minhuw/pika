@@ -92,11 +92,7 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 		try {
 			const updated = await client.setNodeUpgradeConfig(nodeId, { autoUpgrade: next });
 			setStatus(updated);
-			onFeedback?.(
-				next
-					? `Enabled idle auto-upgrade on ${nodeName}.`
-					: `Disabled idle auto-upgrade on ${nodeName}.`,
-			);
+			onFeedback?.(next ? `Enabled idle auto-upgrade on ${nodeName}.` : `Disabled idle auto-upgrade on ${nodeName}.`);
 		} catch (cause) {
 			setError(errorMessage(cause));
 		} finally {
@@ -179,9 +175,7 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 					<div className="mt-2.5" data-node-upgrade-aborted="">
 						<Callout tone="yellow">
 							<div className="flex flex-wrap items-center justify-between gap-2">
-								<span>
-									Update deferred because {upgradeResult.activeRuns ?? "active"} agent run(s) did not drain in time.
-								</span>
+								<span>Update deferred because {upgradeResult.activeRuns ?? "active"} agent run(s) did not drain in time.</span>
 								<Button
 									type="button"
 									variant="outline"

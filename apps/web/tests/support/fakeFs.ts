@@ -93,7 +93,12 @@ export class FakeFs {
 				}
 				for (const [path, file] of this.files) {
 					if (path.startsWith(prefix) && !path.slice(prefix.length).includes("/"))
-						names.set(path.slice(prefix.length), { name: path.slice(prefix.length), kind: "file", size: file.data.length, mtimeMs: file.mtimeMs });
+						names.set(path.slice(prefix.length), {
+							name: path.slice(prefix.length),
+							kind: "file",
+							size: file.data.length,
+							mtimeMs: file.mtimeMs,
+						});
 				}
 				const sorted = [...names.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 				return this.#reply(id, { entries: sorted.slice(0, this.maxEntries), truncated: sorted.length > this.maxEntries });
@@ -102,7 +107,11 @@ export class FakeFs {
 				const file = this.files.get(message.path);
 				if (!file) return this.#error(id, this.dirs.has(message.path) ? "is_a_directory" : "not_found");
 				if (file.data.length > 512 * 1024) return this.#error(id, "too_large");
-				return this.#reply(id, { encoding: file.binary ? "base64" : "utf8", data: file.binary ? "AAEC" : file.data, stat: this.stat(message.path) });
+				return this.#reply(id, {
+					encoding: file.binary ? "base64" : "utf8",
+					data: file.binary ? "AAEC" : file.data,
+					stat: this.stat(message.path),
+				});
 			}
 			case "fs.write": {
 				this.writes.push({ path: message.path, expected: message.expected });
@@ -111,7 +120,10 @@ export class FakeFs {
 				const ok =
 					"absent" in expected
 						? !current
-						: current !== undefined && ("hash" in expected ? current.hash === expected.hash : current.mtimeMs === expected.mtimeMs && current.size === expected.size);
+						: current !== undefined &&
+							("hash" in expected
+								? current.hash === expected.hash
+								: current.mtimeMs === expected.mtimeMs && current.size === expected.size);
 				if (!ok) return this.#error(id, "conflict", `${message.path} changed`, current);
 				// The daemon renames a temporary file over the target, which its watch reports as the save's echo.
 				this.put(message.path, message.data);
@@ -130,7 +142,10 @@ export class FakeFs {
 			case "fs.list": {
 				if (!this.dirs.has(message.root)) return this.#error(id, this.files.has(message.root) ? "not_a_directory" : "not_found");
 				const prefix = message.root === "/" ? "/" : `${message.root}/`;
-				const paths = [...this.files.keys()].filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length)).sort();
+				const paths = [...this.files.keys()]
+					.filter((path) => path.startsWith(prefix))
+					.map((path) => path.slice(prefix.length))
+					.sort();
 				const limit = message.limit ?? 20_000;
 				return this.#reply(id, { paths: paths.slice(0, limit), truncated: paths.length > limit, source: "walk" });
 			}

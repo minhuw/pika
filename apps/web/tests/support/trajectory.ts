@@ -12,14 +12,24 @@ export function session(): FakeSession {
 		{
 			...entry(
 				2,
-				assistantMessage([{ type: "thinking", thinking: "Run it." }, toolCall("c_bash", "bash", { command: "npm test\n--watch=false" })], 2000, {
-					durationMs: 1500,
-				}),
+				assistantMessage(
+					[{ type: "thinking", thinking: "Run it." }, toolCall("c_bash", "bash", { command: "npm test\n--watch=false" })],
+					2000,
+					{
+						durationMs: 1500,
+					},
+				),
 			),
 			requestId: "r1",
 		},
 		entry(3, toolResultMessage("c_bash", "bash", "1 failed\n\nCommand exited with code 1", { isError: true, at: 6000 })),
-		entry(4, assistantMessage([toolCall("c_read", "read", { path: "src/api.ts" }), toolCall("c_grep", "grep", { pattern: "retry", path: "src" })], 7000)),
+		entry(
+			4,
+			assistantMessage(
+				[toolCall("c_read", "read", { path: "src/api.ts" }), toolCall("c_grep", "grep", { pattern: "retry", path: "src" })],
+				7000,
+			),
+		),
 		entry(5, toolResultMessage("c_read", "read", "export const base = '/';", { at: 7100 })),
 		entry(6, toolResultMessage("c_grep", "grep", "src/api.ts:3", { at: 7200 })),
 		entry(7, assistantMessage([toolCall("c_edit", "edit", { path: "src/api.ts", oldText: "a\nb", newText: "a\nc\nd" })], 8000)),
@@ -44,7 +54,10 @@ export function manyTurns(id: string, count = 45, extra: Partial<FakeSession["de
 	const turns: Turn[] = [];
 	for (let i = 0; i < count; i++) {
 		const seq = 1 + i * 2;
-		entries.push(entry(seq, userMessage(`Question ${i}`, i * 10_000)), entry(seq + 1, assistantMessage([{ type: "text", text: `Answer ${i}` }], i * 10_000 + 2000)));
+		entries.push(
+			entry(seq, userMessage(`Question ${i}`, i * 10_000)),
+			entry(seq + 1, assistantMessage([{ type: "text", text: `Answer ${i}` }], i * 10_000 + 2000)),
+		);
 		turns.push(turn(i, seq, seq + 1, { userText: `Question ${i}`, at: iso(i * 10_000), durationMs: 2000 }));
 	}
 	return { detail: summary(id, { entryCount: entries.length, ...extra }), entries, turns };
@@ -77,4 +90,3 @@ export function entryCalls(calls: string[]): string[] {
 }
 
 export const key = (name: string) => fireEvent.keyDown(window, { key: name });
-

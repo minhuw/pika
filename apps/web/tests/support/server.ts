@@ -6,8 +6,8 @@ import type {
 	ArenaMatch,
 	ArenaRanking,
 	AuthMode,
-	SwarmBoard,
 	BrowserSession,
+	ChildSession,
 	Entry,
 	Facets,
 	IceServersResponse,
@@ -24,11 +24,11 @@ import type {
 	RelayTarget,
 	RunDetail,
 	SearchHit,
-	SessionMatches,
 	SessionDetail,
-	ChildSession,
+	SessionMatches,
 	SessionTrace,
 	SessionTree,
+	SwarmBoard,
 	TelemetryReport,
 	TraceRecord,
 	TreeNode,
@@ -128,7 +128,8 @@ function traceSummary(name: string, args: Json): string | undefined {
 		const limit = typeof args.limit === "number" ? args.limit : undefined;
 		summary = path && (offset !== undefined || limit !== undefined) ? `${path}:${offset ?? 1}-${(offset ?? 1) + (limit ?? 1) - 1}` : path;
 	} else if (base === "write" || base === "edit") summary = text("path") ?? text("file_path");
-	else if (["grep", "find", "ls", "glob"].includes(base)) summary = [text("pattern"), text("path")].filter(Boolean).join(" in ") || undefined;
+	else if (["grep", "find", "ls", "glob"].includes(base))
+		summary = [text("pattern"), text("path")].filter(Boolean).join(" in ") || undefined;
 	else if (base === "web_search") summary = text("query");
 	else if (base === "web_fetch") summary = text("url");
 	else if (name === "Agent") summary = `${text("subagent_type") ?? "agent"}: ${text("description") ?? ""}`;
@@ -152,7 +153,13 @@ export function traceOf(session: FakeSession): SessionTrace {
 		const turn = turnOf(item.seq);
 		const at = epoch(item.timestamp);
 		if (raw.type === "compaction") {
-			records.push({ kind: "compaction", seq: item.seq, turn, ...(at !== undefined ? { at } : {}), ...(typeof raw.tokensBefore === "number" ? { tokensBefore: raw.tokensBefore } : {}) });
+			records.push({
+				kind: "compaction",
+				seq: item.seq,
+				turn,
+				...(at !== undefined ? { at } : {}),
+				...(typeof raw.tokensBefore === "number" ? { tokensBefore: raw.tokensBefore } : {}),
+			});
 			continue;
 		}
 		if (raw.type === "branch_summary") {
@@ -195,7 +202,11 @@ export function traceOf(session: FakeSession): SessionTrace {
 			const resultMessage = isObject(result?.raw.message) ? result.raw.message : undefined;
 			const ended = resultMessage ? (epoch(resultMessage.timestamp) ?? epoch(result?.timestamp)) : undefined;
 			const durationMs =
-				typeof resultMessage?.durationMs === "number" ? resultMessage.durationMs : ended !== undefined && end !== undefined ? Math.max(0, ended - end) : undefined;
+				typeof resultMessage?.durationMs === "number"
+					? resultMessage.durationMs
+					: ended !== undefined && end !== undefined
+						? Math.max(0, ended - end)
+						: undefined;
 			const output = resultMessage && Array.isArray(resultMessage.content) ? resultMessage.content.filter(isObject) : [];
 			const child = children.find((candidate) => (candidate.parentToolCallId ?? candidate.link?.parentToolCallId) === callId);
 			const summary = traceSummary(name, isObject(call.arguments) ? call.arguments : {});
@@ -211,7 +222,9 @@ export function traceOf(session: FakeSession): SessionTrace {
 				...(durationMs !== undefined ? { durationMs } : {}),
 				isError: resultMessage?.isError === true,
 				...(summary !== undefined ? { summary } : {}),
-				...(resultMessage ? { outputSize: output.reduce((n, block) => n + (typeof block.text === "string" ? block.text.length : 0), 0) } : {}),
+				...(resultMessage
+					? { outputSize: output.reduce((n, block) => n + (typeof block.text === "string" ? block.text.length : 0), 0) }
+					: {}),
 				...(child && name === "Agent" ? { childSessionId: child.id } : {}),
 			});
 		}
@@ -243,7 +256,9 @@ export function traceOf(session: FakeSession): SessionTrace {
 		records,
 		children: children.map((child) => ({
 			sessionId: child.id,
-			...((child.parentToolCallId ?? child.link?.parentToolCallId) ? { parentToolCallId: child.parentToolCallId ?? child.link?.parentToolCallId } : {}),
+			...((child.parentToolCallId ?? child.link?.parentToolCallId)
+				? { parentToolCallId: child.parentToolCallId ?? child.link?.parentToolCallId }
+				: {}),
 			...(child.link?.agentType ? { agentType: child.link.agentType } : {}),
 			...(child.link?.description ? { description: child.link.description } : {}),
 			kind: child.link?.kind === "herder-step" ? "herder-step" : "subagent",
@@ -267,7 +282,11 @@ const TREE_MAX_DEPTH = 32;
  * neither limits the walk up nor keeps the path to `id` past the node limit, and it filters nothing for
  * the public namespace; tests of those give their own trees, through `trees` or their own fetch.
  */
-export function treeOf(sessions: readonly FakeSession[], id: string, limits = { nodes: TREE_MAX_NODES, depth: TREE_MAX_DEPTH }): SessionTree {
+export function treeOf(
+	sessions: readonly FakeSession[],
+	id: string,
+	limits = { nodes: TREE_MAX_NODES, depth: TREE_MAX_DEPTH },
+): SessionTree {
 	const summaries = new Map<string, ChildSession>();
 	const parents = new Map<string, string>();
 	for (const session of sessions) {
@@ -457,7 +476,9 @@ export function createFakeServer({
 				created: (seen?.created ?? false) || change.created,
 			});
 		}
-		const conflicts = [...touched].filter(([id, { last }]) => stored.notes.find((note) => note.id === id)?.revision !== last).map(([id]) => id);
+		const conflicts = [...touched]
+			.filter(([id, { last }]) => stored.notes.find((note) => note.id === id)?.revision !== last)
+			.map(([id]) => id);
 		if (conflicts.length) return json(409, { error: "revert_conflict", details: { notes: conflicts } });
 		const now = new Date().toISOString();
 		for (const [id, { first, created }] of touched) {
@@ -545,11 +566,19 @@ export function createFakeServer({
 		}
 
 		if (parts[0] === "me") {
-			return json(200, { authenticated: mode !== "password" || state.authenticated, passwordRequired: mode === "password", authMode: mode });
+			return json(200, {
+				authenticated: mode !== "password" || state.authenticated,
+				passwordRequired: mode === "password",
+				authMode: mode,
+			});
 		}
 		if (parts[0] === "login" && method === "POST") {
 			if (state.failedLogins >= LOGIN_FAILURES) {
-				return json(429, { error: "too_many_attempts", details: { retryAfter: loginRetryAfter } }, { "Retry-After": String(loginRetryAfter) });
+				return json(
+					429,
+					{ error: "too_many_attempts", details: { retryAfter: loginRetryAfter } },
+					{ "Retry-After": String(loginRetryAfter) },
+				);
 			}
 			if (password !== undefined && (body as { password?: string }).password !== password) {
 				state.failedLogins += 1;
@@ -583,7 +612,13 @@ export function createFakeServer({
 		}
 		if (parts[0] === "nodes") {
 			if (parts.length === 1 && method === "GET") {
-				return json(200, { items: byName(state.nodes, (n) => n.name, (n) => n.id) });
+				return json(200, {
+					items: byName(
+						state.nodes,
+						(n) => n.name,
+						(n) => n.id,
+					),
+				});
 			}
 			if (parts[1] === "join-tickets" && parts.length === 2 && method === "POST") {
 				if (state.joinTicketForbidden) return json(403, { error: "cookie_auth_required" });
@@ -644,7 +679,11 @@ export function createFakeServer({
 			if (parts[1] === "sessions" && method === "GET") {
 				// By device name, then id, then the newest connection first.
 				const newest = [...state.online].sort((a, b) => Date.parse(b.connectedAt) - Date.parse(a.connectedAt));
-				const items = byName(newest, (s) => s.deviceName ?? s.device, (s) => s.device);
+				const items = byName(
+					newest,
+					(s) => s.deviceName ?? s.device,
+					(s) => s.device,
+				);
 				return relayJson({ items });
 			}
 			if (parts[1] === "events" && method === "GET") {
@@ -769,7 +808,14 @@ export function createFakeServer({
 			}
 			if (parts[1] === "messages" && method === "POST") {
 				if (state.relayHold) await state.relayHold;
-				const request = (body ?? {}) as { to?: string; room?: string; mentions?: string[]; text?: string; urgent?: boolean; replyTo?: string };
+				const request = (body ?? {}) as {
+					to?: string;
+					room?: string;
+					mentions?: string[];
+					text?: string;
+					urgent?: boolean;
+					replyTo?: string;
+				};
 				const replyTo = typeof request.replyTo === "string" && request.replyTo.trim() ? request.replyTo.trim() : undefined;
 				if (typeof request.room === "string") {
 					// Posting never creates a room or adds a member; the web may post to any existing room.
@@ -823,7 +869,8 @@ export function createFakeServer({
 					const resolve = (tok: string): RelayRoomMember[] => {
 						const t = tok.toLowerCase();
 						const members = entry.room.members;
-						const exact = members.find((m) => handles[m.sessionId]?.toLowerCase() === t) ?? members.find((m) => m.sessionId.toLowerCase() === t);
+						const exact =
+							members.find((m) => handles[m.sessionId]?.toLowerCase() === t) ?? members.find((m) => m.sessionId.toLowerCase() === t);
 						if (exact) return [exact];
 						const inProject = members.filter((m) => m.project?.toLowerCase() === t);
 						if (inProject.length > 0) return [inProject.reduce((a, b) => (Date.parse(b.joinedAt) >= Date.parse(a.joinedAt) ? b : a))];
@@ -925,7 +972,11 @@ export function createFakeServer({
 				200,
 				facets ?? {
 					devices: byName(
-						[...new Map(sessions.map((s) => [s.detail.device, { id: s.detail.device, name: s.detail.deviceName ?? s.detail.device }])).values()],
+						[
+							...new Map(
+								sessions.map((s) => [s.detail.device, { id: s.detail.device, name: s.detail.deviceName ?? s.detail.device }]),
+							).values(),
+						],
 						(d) => d.name,
 						(d) => d.id,
 					),
@@ -937,7 +988,8 @@ export function createFakeServer({
 		if (parts[0] === "sessions" && parts.length === 1) {
 			let list = sessions.map((s) => s.detail);
 			// Root sessions have no recorded parent: none at all, or one the server does not have.
-			if (params.get("root") === "true") list = list.filter((s) => !s.parentSessionId || !sessions.some((p) => p.detail.id === s.parentSessionId));
+			if (params.get("root") === "true")
+				list = list.filter((s) => !s.parentSessionId || !sessions.some((p) => p.detail.id === s.parentSessionId));
 			for (const key of ["device", "project"] as const) {
 				const value = params.get(key);
 				if (value) list = list.filter((s) => s[key] === value);
@@ -991,7 +1043,12 @@ export function createFakeServer({
 				if (lastSeq <= since) return json(200, { lastSeq, lastAt });
 				// The newest turns, as a descending scan of the turns index finds them.
 				const grown = session.turns.filter((turn) => turn.endSeq > since).sort((a, b) => a.index - b.index);
-				const body: Record<string, unknown> = { lastSeq, lastAt, session: withoutChildren(session.detail), turns: grown.slice(-UPDATES_TURN_LIMIT) };
+				const body: Record<string, unknown> = {
+					lastSeq,
+					lastAt,
+					session: withoutChildren(session.detail),
+					turns: grown.slice(-UPDATES_TURN_LIMIT),
+				};
 				if (grown.length > UPDATES_TURN_LIMIT) body.truncated = true;
 				return json(200, body);
 			}
@@ -1009,7 +1066,15 @@ export function createFakeServer({
 			}
 		}
 		if (parts[0] === "herder" && parts[1] === "runs") {
-			if (parts.length === 2) return json(200, page(runs.map((run) => run.run), params, 50));
+			if (parts.length === 2)
+				return json(
+					200,
+					page(
+						runs.map((run) => run.run),
+						params,
+						50,
+					),
+				);
 			const run = runsById.get(parts[2]);
 			if (!run) return json(404, { error: "not found" });
 			const from = params.has("from") ? Number(params.get("from")) : 0;

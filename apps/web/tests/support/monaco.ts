@@ -113,12 +113,17 @@ export function createMonacoMock() {
 				modelSub?.dispose();
 				modelSub = null;
 				currentModel = next;
-				if (next) modelSub = next.onDidChangeContent(() => { for (const fn of [...contentListeners]) fn(); });
+				if (next)
+					modelSub = next.onDidChangeContent(() => {
+						for (const fn of [...contentListeners]) fn();
+					});
 			}),
 			getModel: () => currentModel,
 			getSelection: () => currentSelection,
 			saveViewState: vi.fn(() => editor.viewState),
-			restoreViewState: vi.fn((s: unknown) => { editor.viewState = s; }),
+			restoreViewState: vi.fn((s: unknown) => {
+				editor.viewState = s;
+			}),
 			addCommand: vi.fn(),
 			onDidChangeModelContent: (fn: () => void) => {
 				contentListeners.add(fn);
@@ -159,7 +164,9 @@ export function createMonacoMock() {
 		const resolvedUri = uri ?? makeUri({ scheme: "inmemory", authority: "model", path: `/${id}` });
 		events.push(`createModel(m${id})`);
 		const listeners = new Set<() => void>();
-		const fire = () => { for (const fn of [...listeners]) fn(); };
+		const fire = () => {
+			for (const fn of [...listeners]) fn();
+		};
 		const model: FakeMonacoModel = {
 			id,
 			uri: resolvedUri,
@@ -169,7 +176,10 @@ export function createMonacoMock() {
 			disposed: false,
 			listeners,
 			getValue: () => model.value,
-			setValue: (next: string) => { model.value = next; fire(); },
+			setValue: (next: string) => {
+				model.value = next;
+				fire();
+			},
 			getValueLength: () => model.value.length,
 			getLanguageId: () => model.language,
 			getEOL: () => model.eol,
@@ -189,8 +199,17 @@ export function createMonacoMock() {
 			},
 			detectIndentation: vi.fn(),
 			isDisposed: () => model.disposed,
-			getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: Math.max(1, model.value.split("\n").length), endColumn: model.value.length + 1 }),
-			getValueInRange: (sel: SelectionStub) => model.value.split("\n").slice(Math.max(0, sel.startLineNumber - 1), sel.endLineNumber).join("\n"),
+			getFullModelRange: () => ({
+				startLineNumber: 1,
+				startColumn: 1,
+				endLineNumber: Math.max(1, model.value.split("\n").length),
+				endColumn: model.value.length + 1,
+			}),
+			getValueInRange: (sel: SelectionStub) =>
+				model.value
+					.split("\n")
+					.slice(Math.max(0, sel.startLineNumber - 1), sel.endLineNumber)
+					.join("\n"),
 			pushEditOperations: vi.fn((_sel: unknown, edits: { text: string }[]) => {
 				if (edits[0]) model.value = edits[0].text;
 				fire();
@@ -205,7 +224,10 @@ export function createMonacoMock() {
 				model.disposed = true;
 				listeners.clear();
 			}),
-			simulateEdit: (next: string) => { model.value = next; fire(); },
+			simulateEdit: (next: string) => {
+				model.value = next;
+				fire();
+			},
 		};
 		models.push(model);
 		return model;
@@ -232,7 +254,9 @@ export function createMonacoMock() {
 			},
 			getLineChanges: () => (diff.models ? [{}] : []),
 			goToDiff: vi.fn(),
-			dispose: vi.fn(() => { events.push("diff.dispose()"); }),
+			dispose: vi.fn(() => {
+				events.push("diff.dispose()");
+			}),
 		};
 		diffEditors.push(diff);
 		return diff;

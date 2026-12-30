@@ -14,6 +14,7 @@ import { Callout, cn, EmptyState, ErrorState, SkeletonLines, Switch } from "../u
 import { Button, IconButton } from "../ui/button";
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
 
 /**
  * Settings sections shared by the routed Settings page (`pages/Settings.tsx`), the in-app settings view
@@ -30,9 +31,7 @@ const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" 
 ];
 
 /** Fixed miniature surface previews per theme (token values from `styles.css`, so a card reads the same in either app theme). */
-const THEME_PREVIEWS: Readonly<
-	Record<ThemePreference, { sidebar: string; canvas: string; card: string; line: string; ink: string }>
-> = {
+const THEME_PREVIEWS: Readonly<Record<ThemePreference, { sidebar: string; canvas: string; card: string; line: string; ink: string }>> = {
 	light: { sidebar: "#f5f3ee", canvas: "#fcfbf8", card: "#ffffff", line: "#d4d0c6", ink: "#181816" },
 	dark: { sidebar: "#121211", canvas: "#181816", card: "#252523", line: "#41413d", ink: "#eeeeea" },
 	// System previews the light ladder; the OS picks the real one.
@@ -72,7 +71,15 @@ interface DeletingTarget {
 	projectKey: string;
 }
 
-function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTarget; onDone: (text: string) => void; onCancel: () => void }) {
+function DeleteProjectDialog({
+	target,
+	onDone,
+	onCancel,
+}: {
+	target: DeletingTarget;
+	onDone: (text: string) => void;
+	onCancel: () => void;
+}) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const count = useQuery({
@@ -99,7 +106,9 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 		try {
 			const deleted = await api.deleteProjectByKey(target.projectKey);
 			void queryClient.invalidateQueries();
-			onDone(`Deleted ${target.project}: ${plural(deleted.deletedSessions, "session")} and ${plural(deleted.deletedHerderRuns, "Herder run")}.`);
+			onDone(
+				`Deleted ${target.project}: ${plural(deleted.deletedSessions, "session")} and ${plural(deleted.deletedHerderRuns, "Herder run")}.`,
+			);
 		} catch (cause) {
 			const activeCloud = extractCloudSessionActiveError(cause);
 			if (activeCloud) {
@@ -133,11 +142,16 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					</p>
 
 					<p className="mt-2 text-talk text-muted" data-deletion-count="">
-						{count.isPending
-							? "Counting what it holds…"
-							: count.data
-								? <>This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.</>
-								: "This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."}{" "}
+						{count.isPending ? (
+							"Counting what it holds…"
+						) : count.data ? (
+							<>
+								This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under
+								another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.
+							</>
+						) : (
+							"This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."
+						)}{" "}
 						<strong className="font-medium text-ink">It cannot be undone.</strong>
 					</p>
 
@@ -146,12 +160,18 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 							<Callout tone="yellow" title={`${plural(crossChildren.length, "child session")} in other projects will also be deleted`}>
 								<ul className="mt-1 max-h-36 space-y-1 overflow-y-auto">
 									{crossChildren.map((child) => (
-										<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-meta text-muted">
+										<li
+											key={child.sessionId}
+											data-cross-project-child={child.sessionId}
+											className="flex items-center justify-between gap-2 text-meta text-muted"
+										>
 											<span className="min-w-0 truncate">
 												<span className="font-mono text-ink">{child.sessionId.slice(0, 12)}</span>
 												{child.agentType ? ` · ${child.agentType}` : ""}
 											</span>
-											<span className="shrink-0 font-mono text-meta text-subtle">{child.projectName || child.projectKey || "other project"}</span>
+											<span className="shrink-0 font-mono text-meta text-subtle">
+												{child.projectName || child.projectKey || "other project"}
+											</span>
 										</li>
 									))}
 								</ul>
@@ -162,12 +182,27 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					<label htmlFor={inputId} className="mt-3 block text-meta text-muted">
 						Type <code className="font-mono text-ink">{target.project}</code> to confirm
 					</label>
-					<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-ui" />
+					<Input
+						ref={inputRef}
+						id={inputId}
+						value={typed}
+						onChange={(e) => setTyped(e.target.value)}
+						spellCheck={false}
+						autoComplete="off"
+						className="mt-1 font-sans text-ui"
+					/>
 					{cloudConflict && (
-						<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-delete-project-error="" data-cloud-session-active-error="">
+						<div
+							role="alert"
+							className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red"
+							data-delete-project-error=""
+							data-cloud-session-active-error=""
+						>
 							<p>{cloudConflict.message}</p>
 							<Link
-								to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
+								to={
+									cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"
+								}
 								onClick={onCancel}
 								data-cloud-session-active-link=""
 								className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"
@@ -195,7 +230,13 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	);
 }
 
-function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: readonly AdoptLocalCandidate[]; onAdopted: (message: string) => void }) {
+function AdoptLocalProjectsSection({
+	candidates,
+	onAdopted,
+}: {
+	candidates: readonly AdoptLocalCandidate[];
+	onAdopted: (message: string) => void;
+}) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -225,7 +266,8 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 				Adopt local projects
 			</h2>
 			<p className="mt-0.5 text-meta text-muted">
-				Local directories that later gained a git remote can be adopted into their canonical repository key so older sessions, memories, and Herder runs stay together.
+				Local directories that later gained a git remote can be adopted into their canonical repository key so older sessions, memories, and
+				Herder runs stay together.
 			</p>
 			{error && (
 				<div role="alert" className="mt-3 text-meta text-red">
@@ -252,7 +294,13 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 								{candidate.fromKey} → {candidate.toKey}
 							</div>
 						</div>
-						<Button type="button" variant="outline" disabled={busyKey !== null} onClick={() => void adopt(candidate)} data-adopt-local-btn={candidate.fromKey}>
+						<Button
+							type="button"
+							variant="outline"
+							disabled={busyKey !== null}
+							onClick={() => void adopt(candidate)}
+							data-adopt-local-btn={candidate.fromKey}
+						>
 							<Icon name="link" size={14} />
 							<span>{busyKey === candidate.fromKey ? "Adopting…" : "Adopt into repository"}</span>
 						</Button>
@@ -275,7 +323,11 @@ export function AppearanceSection({ hideHeading = false }: { onFeedback?: (messa
 	};
 
 	return (
-		<section aria-labelledby={hideHeading ? undefined : "appearance-title"} aria-label={hideHeading ? "Appearance" : undefined} data-appearance-section="">
+		<section
+			aria-labelledby={hideHeading ? undefined : "appearance-title"}
+			aria-label={hideHeading ? "Appearance" : undefined}
+			data-appearance-section=""
+		>
 			{!hideHeading && (
 				<h2 id="appearance-title" className="text-ui font-semibold text-ink">
 					Appearance
@@ -284,21 +336,22 @@ export function AppearanceSection({ hideHeading = false }: { onFeedback?: (messa
 			<p className={hideHeading ? "text-meta text-muted" : "mt-0.5 text-meta text-muted"}>
 				Applies immediately. System follows your operating system setting.
 			</p>
-			<div className="mt-3 grid grid-cols-3 gap-2.5 max-sm:grid-cols-1" role="radiogroup" aria-label="Color theme">
+			<RadioGroup
+				value={pref}
+				onValueChange={(next) => choose(next as ThemePreference)}
+				aria-label="Color theme"
+				className="mt-3 grid grid-cols-3 gap-2.5 max-sm:grid-cols-1"
+			>
 				{THEME_OPTIONS.map((opt) => {
 					const selected = pref === opt.id;
 					return (
-						<Button
+						<RadioGroupItem
 							key={opt.id}
-							type="button"
-							variant="ghost"
-							role="radio"
-							aria-checked={selected}
+							value={opt.id}
 							data-settings-theme-option={opt.id}
 							data-theme-selected={selected ? "true" : undefined}
-							onClick={() => choose(opt.id)}
 							className={cn(
-								"flex h-auto flex-col items-stretch gap-2 rounded-md border bg-page p-2 text-left font-normal whitespace-normal",
+								"flex h-auto w-full flex-col items-stretch gap-2 rounded-md border bg-page p-2 text-left font-normal whitespace-normal",
 								selected ? "border-line-strong ring-1 ring-ink" : "border-line hover:border-line-strong",
 							)}
 						>
@@ -307,10 +360,10 @@ export function AppearanceSection({ hideHeading = false }: { onFeedback?: (messa
 								<Icon name={opt.icon} size={14} className="shrink-0 text-muted" />
 								<span className="truncate text-ui font-medium text-ink">{opt.label}</span>
 							</span>
-						</Button>
+						</RadioGroupItem>
 					);
 				})}
-			</div>
+			</RadioGroup>
 		</section>
 	);
 }
@@ -374,7 +427,14 @@ export function PublishingDataSection({
 					</h2>
 					<div className="flex items-center gap-2">
 						{(settings.data?.projects.length ?? 0) > 3 && (
-							<Input type="search" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter…" aria-label="Filter projects" className="w-[160px] font-sans" />
+							<Input
+								type="search"
+								value={filter}
+								onChange={(e) => setFilter(e.target.value)}
+								placeholder="Filter…"
+								aria-label="Filter projects"
+								className="w-[160px] font-sans"
+							/>
 						)}
 						<Link
 							to="/public"
@@ -424,7 +484,10 @@ export function PublishingDataSection({
 									data-publishing-project-key={projectKey}
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span className={cn("shrink-0", published ? "text-green" : "text-subtle")} title={published ? "Public in gallery" : "Private"}>
+										<span
+											className={cn("shrink-0", published ? "text-green" : "text-subtle")}
+											title={published ? "Public in gallery" : "Private"}
+										>
 											<Icon name={published ? "globe" : "lock"} size={14} />
 										</span>
 										<div className="min-w-0 flex-1">
@@ -490,7 +553,8 @@ export function PublishingDataSection({
 				)}
 
 				<p className="mt-2.5 text-meta text-muted">
-					Publishing includes existing and future trajectories; captured raw provider requests stay private. Unpublishing removes public access but cannot recall copies visitors already saved.
+					Publishing includes existing and future trajectories; captured raw provider requests stay private. Unpublishing removes public
+					access but cannot recall copies visitors already saved.
 				</p>
 
 				{deleting && (
@@ -510,7 +574,14 @@ export function PublishingDataSection({
 			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-meta text-muted">
 				<span>Public traffic &amp; visitor origins live in Statistics.</span>
 				{onOpenStatisticsVisitors ? (
-					<Button type="button" variant="ghost" size="sm" onClick={onOpenStatisticsVisitors} data-open-statistics-visitors="" className={statsLinkCls}>
+					<Button
+						type="button"
+						variant="ghost"
+						size="sm"
+						onClick={onOpenStatisticsVisitors}
+						data-open-statistics-visitors=""
+						className={statsLinkCls}
+					>
 						{statsLinkBody}
 					</Button>
 				) : (

@@ -5,7 +5,7 @@ import { cn, Disclosure } from "../../components/ui";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
 import { asRecord } from "../timeline";
-import { args, argNumber, argString, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
+import { argNumber, argString, args, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
 function argStringList(call: ToolCall, ...names: string[]): string[] {
 	const values = args(call);
@@ -53,10 +53,29 @@ const TONE_CLASS: Record<Tone, string> = {
 };
 
 const STATUS_TONE: Record<string, Exclude<Tone, "default">> = {
-	delivered: "green", ready: "green", completed: "green", done: "green", approved: "green", passed: "green", online: "green",
-	error: "red", failed: "red", rejected: "red", expired: "red", aborted: "red", blocked: "red", stuck: "red",
-	waiting: "yellow", queued: "yellow", declined: "yellow", pending: "yellow",
-	running: "blue", starting: "blue", busy: "blue", active: "blue", doing: "blue",
+	delivered: "green",
+	ready: "green",
+	completed: "green",
+	done: "green",
+	approved: "green",
+	passed: "green",
+	online: "green",
+	error: "red",
+	failed: "red",
+	rejected: "red",
+	expired: "red",
+	aborted: "red",
+	blocked: "red",
+	stuck: "red",
+	waiting: "yellow",
+	queued: "yellow",
+	declined: "yellow",
+	pending: "yellow",
+	running: "blue",
+	starting: "blue",
+	busy: "blue",
+	active: "blue",
+	doing: "blue",
 };
 
 function recordsOf(value: unknown): Record<string, unknown>[] {
@@ -91,15 +110,33 @@ function StatusMetric({ value, allowBlue = false }: { value: string; allowBlue?:
 }
 
 function CountMetric({ count, singular, plural = `${singular}s` }: { count: number; singular: string; plural?: string }) {
-	return <span className="text-subtle tnum">{formatCount(count)} {count === 1 ? singular : plural}</span>;
+	return (
+		<span className="text-subtle tnum">
+			{formatCount(count)} {count === 1 ? singular : plural}
+		</span>
+	);
 }
 
 function TrailingStatus({ value }: { value: string }) {
-	return <span className="ml-auto font-mono text-meta"><MetaField value={value} tone={statusTone(value)} /></span>;
+	return (
+		<span className="ml-auto font-mono text-meta">
+			<MetaField value={value} tone={statusTone(value)} />
+		</span>
+	);
 }
 
-function ResultOutput({ result, ok, output, plain = false, allowEmpty = false }: {
-	result?: ToolResultMessage; ok?: ToolResultMessage; output: string; plain?: boolean; allowEmpty?: boolean;
+function ResultOutput({
+	result,
+	ok,
+	output,
+	plain = false,
+	allowEmpty = false,
+}: {
+	result?: ToolResultMessage;
+	ok?: ToolResultMessage;
+	output: string;
+	plain?: boolean;
+	allowEmpty?: boolean;
 }) {
 	if (!ok) return !result ? <PendingResult /> : null;
 	if (!output && !allowEmpty) return null;
@@ -213,13 +250,30 @@ export function fffMetric(call: ToolCall, result?: ToolResultMessage): ReactNode
 	return counted ? <CountMetric count={counted.count} singular={counted.unit} /> : null;
 }
 
-function FffList<T>({ items, label, text, renderRow }: { items: T[]; label: string; text: string; renderRow: (item: T, idx: number) => ReactNode }) {
+function FffList<T>({
+	items,
+	label,
+	text,
+	renderRow,
+}: {
+	items: T[];
+	label: string;
+	text: string;
+	renderRow: (item: T, idx: number) => ReactNode;
+}) {
 	const maxRows = 30;
 	return (
 		<div className="border-t border-line/70">
 			{items.slice(0, maxRows).map(renderRow)}
 			{items.length > maxRows && (
-				<Disclosure className="mt-1.5 text-meta" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
+				<Disclosure
+					className="mt-1.5 text-meta"
+					label={
+						<span className="text-muted tnum">
+							Full output ({formatCount(items.length)} {label})
+						</span>
+					}
+				>
 					<OutputBlock text={text} />
 				</Disclosure>
 			)}
@@ -269,7 +323,11 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 						label="matches"
 						text={text}
 						renderRow={(hit, idx) => (
-							<div key={`${hit.path}:${hit.line ?? idx}:${idx}`} className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-meta" data-fff-hit="">
+							<div
+								key={`${hit.path}:${hit.line ?? idx}:${idx}`}
+								className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-meta"
+								data-fff-hit=""
+							>
 								<span className="shrink-0 text-muted">{hit.path}</span>
 								{hit.line && <span className="shrink-0 text-meta text-subtle tnum">:{hit.line}</span>}
 								<span className="min-w-0 flex-1 truncate text-ink">{hit.content}</span>
@@ -384,7 +442,9 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 				<MetaField label="Action" value={action} />
 				{room && <MetaField value={`#${room}`} mono tone="blue" />}
 				{peer && <MetaField label="To" value={peer} mono />}
-				{mentions.length > 0 && <MetaField label="Mentions" value={mentions.map((m) => (m.startsWith("@") ? m : `@${m}`)).join(" ")} mono tone="muted" />}
+				{mentions.length > 0 && (
+					<MetaField label="Mentions" value={mentions.map((m) => (m.startsWith("@") ? m : `@${m}`)).join(" ")} mono tone="muted" />
+				)}
 				{urgent && <MetaField value="urgent" tone="yellow" />}
 				{replyTo && <MetaField label="Reply to" value={replyTo} mono tone="muted" />}
 				{filterProject && <MetaField label="Project" value={filterProject} mono tone="muted" />}
@@ -503,15 +563,7 @@ export function MemoryTool({ call, result }: ToolRenderProps) {
 	const revision = typeof note?.revision === "number" ? note.revision : undefined;
 	const output = resultText(ok).trim();
 	const opLabel =
-		base === "memory_save"
-			? id
-				? "Update"
-				: "Save"
-			: base === "memory_forget"
-				? "Forget"
-				: base === "memory_search"
-					? "Search"
-					: "Read";
+		base === "memory_save" ? (id ? "Update" : "Save") : base === "memory_forget" ? "Forget" : base === "memory_search" ? "Search" : "Read";
 
 	return (
 		<div className="space-y-2" data-extension-tool="memory">
@@ -718,9 +770,7 @@ export function HerderTool({ call, result }: ToolRenderProps) {
 				{effort && <MetaField label="Effort" value={effort} tone="muted" />}
 			</MetaRow>
 
-			{prompt && (
-				<div className="border-l border-line pl-3 text-talk whitespace-pre-wrap text-ink">{prompt}</div>
-			)}
+			{prompt && <div className="border-l border-line pl-3 text-talk whitespace-pre-wrap text-ink">{prompt}</div>}
 			{script && <CodeBlock code={script} language="typescript" />}
 			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
@@ -762,10 +812,7 @@ export function CouncilTool({ call, result }: ToolRenderProps) {
 		<div className="space-y-2 border-l border-line pl-3" data-extension-tool="council">
 			{topic && <div className="text-ui font-medium text-ink">{topic}</div>}
 			<MetaRow>
-				<MetaField
-					label="Advisors"
-					value={advisors.map((name) => name.charAt(0).toUpperCase() + name.slice(1)).join(", ")}
-				/>
+				<MetaField label="Advisors" value={advisors.map((name) => name.charAt(0).toUpperCase() + name.slice(1)).join(", ")} />
 				<MetaField label="Depth" value={`${rounds} ${rounds === 1 ? "round" : "rounds"}`} tone="muted" />
 				{paths.length > 0 && <MetaField label="Paths" value={paths.join(", ")} mono tone="muted" />}
 			</MetaRow>
@@ -851,7 +898,9 @@ export function ProcessTool({ call, result }: ToolRenderProps) {
 						{processList.map((item, idx) => (
 							<div key={String(item.id ?? item.name ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-meta">
 								<span className="font-mono font-medium text-ink">{String(item.name ?? item.id ?? "process")}</span>
-								{typeof item.command === "string" && <span className="min-w-0 flex-1 truncate font-mono text-meta text-muted">{item.command}</span>}
+								{typeof item.command === "string" && (
+									<span className="min-w-0 flex-1 truncate font-mono text-meta text-muted">{item.command}</span>
+								)}
 								{typeof item.pid === "number" && <span className="font-mono text-meta text-subtle tnum">pid {item.pid}</span>}
 								{typeof item.status === "string" && (
 									<span className="font-mono text-meta">
@@ -913,15 +962,14 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 			{ok ? (
 				<>
 					<ResultImages result={ok} />
-					{output && (
-						hasImage && output.length > 400 ? (
+					{output &&
+						(hasImage && output.length > 400 ? (
 							<Disclosure className="text-meta" label={<span className="text-muted">Snapshot / output</span>}>
 								<OutputBlock text={output} />
 							</Disclosure>
 						) : (
 							<OutputBlock text={output} />
-						)
-					)}
+						))}
 				</>
 			) : (
 				!result && <PendingResult />

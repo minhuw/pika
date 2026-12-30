@@ -9,9 +9,7 @@ import type {
 	RelayTarget,
 } from "../../lib/types";
 
-export type ThreadSelection =
-	| { kind: "dm"; sessionId: string }
-	| { kind: "room"; room: string };
+export type ThreadSelection = { kind: "dm"; sessionId: string } | { kind: "room"; room: string };
 
 export type PeerState = "idle" | "busy" | "offline";
 export type ThreadFilter = "all" | "rooms" | "direct";

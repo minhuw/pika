@@ -31,15 +31,28 @@ const reopenPicker = (rerender: ReturnType<typeof render>["rerender"], props: Pa
 	rerender(pickerEl({ ...props, open: true }));
 };
 
-function ControlledFolderPathField(props: Omit<FolderPathFieldProps, "value" | "onChange"> & { initialValue?: string; onChangeSpy?: (next: string) => void }) {
+function ControlledFolderPathField(
+	props: Omit<FolderPathFieldProps, "value" | "onChange"> & { initialValue?: string; onChangeSpy?: (next: string) => void },
+) {
 	const { initialValue = "~/", onChangeSpy, ...rest } = props;
 	const [value, setValue] = useState(initialValue);
-	return <FolderPathField {...rest} value={value} onChange={(next) => { setValue(next); onChangeSpy?.(next); }} />;
+	return (
+		<FolderPathField
+			{...rest}
+			value={value}
+			onChange={(next) => {
+				setValue(next);
+				onChangeSpy?.(next);
+			}}
+		/>
+	);
 }
 const renderField = (props: Partial<ComponentProps<typeof ControlledFolderPathField>> = {}) =>
 	render(<ControlledFolderPathField home={HOME} nodeName="mac" {...props} />);
 
-afterEach(() => { delete window.electronAPI; });
+afterEach(() => {
+	delete window.electronAPI;
+});
 
 describe("pickDesktopDirectory", () => {
 	it("returns null when the desktop bridge or pickDirectory is unavailable", async () => {
@@ -49,7 +62,11 @@ describe("pickDesktopDirectory", () => {
 	});
 
 	it("forwards options and returns the picked path or null when canceled", async () => {
-		const pickDirectory = vi.fn().mockResolvedValueOnce({ canceled: false, path: "/Users/me/Code/pika" }).mockResolvedValueOnce({ canceled: true }).mockResolvedValueOnce({ canceled: false, path: "   " });
+		const pickDirectory = vi
+			.fn()
+			.mockResolvedValueOnce({ canceled: false, path: "/Users/me/Code/pika" })
+			.mockResolvedValueOnce({ canceled: true })
+			.mockResolvedValueOnce({ canceled: false, path: "   " });
 		window.electronAPI = { platform: "darwin", pickDirectory } as unknown as PikaDesktopBridge;
 		expect(await pickDesktopDirectory({ defaultPath: "/Users/me", title: "Pick repo", buttonLabel: "Choose" })).toBe("/Users/me/Code/pika");
 		expect(pickDirectory).toHaveBeenNthCalledWith(1, { defaultPath: "/Users/me", title: "Pick repo", buttonLabel: "Choose" });
@@ -58,7 +75,10 @@ describe("pickDesktopDirectory", () => {
 	});
 
 	it("propagates bridge errors instead of swallowing them", async () => {
-		window.electronAPI = { platform: "darwin", pickDirectory: vi.fn().mockRejectedValue(new Error("IPC channel unavailable")) } as unknown as PikaDesktopBridge;
+		window.electronAPI = {
+			platform: "darwin",
+			pickDirectory: vi.fn().mockRejectedValue(new Error("IPC channel unavailable")),
+		} as unknown as PikaDesktopBridge;
 		await expect(pickDesktopDirectory()).rejects.toThrow("IPC channel unavailable");
 	});
 });
@@ -66,19 +86,28 @@ describe("pickDesktopDirectory", () => {
 describe("formatDisplayPath", () => {
 	it("formats home paths with ~ shorthand and strips trailing slashes", () => {
 		for (const [input, expected] of [
-			["/home/me", "~"], ["/home/me/", "~"], ["/home/me/Code/pika/", "~/Code/pika"], ["/var/log/", "/var/log"], ["/", "/"],
-		] as const) expect(formatDisplayPath(input, HOME)).toBe(expected);
+			["/home/me", "~"],
+			["/home/me/", "~"],
+			["/home/me/Code/pika/", "~/Code/pika"],
+			["/var/log/", "/var/log"],
+			["/", "/"],
+		] as const)
+			expect(formatDisplayPath(input, HOME)).toBe(expected);
 	});
 });
 
 describe("FolderPickerDialog", () => {
 	const baseTree: Record<string, string[] | Error> = {
-		"/": ["home", "var"], "/home": ["me"],
+		"/": ["home", "var"],
+		"/home": ["me"],
 		"/home/me": ["Code", "Documents", ".config", ".ssh"],
 		"/home/me/Code": ["pika", "atlas", "my-pika", ".git", "empty-dir"],
-		"/home/me/Code/pika": ["apps", "packages"], "/home/me/Code/empty-dir": [],
-		"/home/me/Code/only-hidden": [".hidden-a", ".hidden-b"], "/home/me/Documents": ["notes"],
-		"/var": ["log"], "/var/log": ["nginx"],
+		"/home/me/Code/pika": ["apps", "packages"],
+		"/home/me/Code/empty-dir": [],
+		"/home/me/Code/only-hidden": [".hidden-a", ".hidden-b"],
+		"/home/me/Documents": ["notes"],
+		"/var": ["log"],
+		"/var/log": ["nginx"],
 	};
 
 	it("navigates via breadcrumbs, up button, and disables up at filesystem root", async () => {
@@ -94,7 +123,11 @@ describe("FolderPickerDialog", () => {
 		expectSel("~/Code");
 
 		const upBtn = btn("Parent folder");
-		for (const [child, label] of [["Documents", "~"], ["me", "/home"], ["var", "/"]] as const) {
+		for (const [child, label] of [
+			["Documents", "~"],
+			["me", "/home"],
+			["var", "/"],
+		] as const) {
 			fireEvent.click(upBtn);
 			await findOpt(child);
 			expectSel(label);
@@ -105,13 +138,19 @@ describe("FolderPickerDialog", () => {
 
 	it("renders deduplicated quick roots and jumps on click", async () => {
 		const quickRoots: FolderQuickRoot[] = [
-			{ label: "Home dup", path: "/home/me/", kind: "home" }, { label: "pika", path: "/home/me/Code/pika", kind: "git" },
-			{ label: "pika dup", path: "~/Code/pika/", kind: "git" }, { label: "logs", path: "/var/log", kind: "folder" },
+			{ label: "Home dup", path: "/home/me/", kind: "home" },
+			{ label: "pika", path: "/home/me/Code/pika", kind: "git" },
+			{ label: "pika dup", path: "~/Code/pika/", kind: "git" },
+			{ label: "logs", path: "/var/log", kind: "folder" },
 		];
 		render(pickerEl({ initialPath: "~", listFolders: makeFakeFs(baseTree), quickRoots }));
 		await findOpt("Code");
 		const strip = document.querySelector<HTMLElement>("[data-folder-picker-quick-roots]")!;
-		expect(within(strip).getAllByRole("button").map((b) => b.textContent)).toEqual(["~", "pika", "logs"]);
+		expect(
+			within(strip)
+				.getAllByRole("button")
+				.map((b) => b.textContent),
+		).toEqual(["~", "pika", "logs"]);
 		fireEvent.click(within(strip).getByRole("button", { name: "logs" }));
 		await findOpt("nginx");
 		expectSel("/var/log");
@@ -200,7 +239,8 @@ describe("FolderPickerDialog", () => {
 		const pending = createDeferred<string[]>();
 		let attempts = 0;
 		const listFolders = vi.fn((dir: string) => {
-			if (dir === "/restricted") return ++attempts === 1 ? Promise.reject(new Error("EACCES: permission denied")) : Promise.resolve(["recovered"]);
+			if (dir === "/restricted")
+				return ++attempts === 1 ? Promise.reject(new Error("EACCES: permission denied")) : Promise.resolve(["recovered"]);
 			if (dir === "/home/me/pending") return pending.promise;
 			if (dir === "/home/me/Code/only-hidden") return Promise.resolve([".secret"]);
 			return Promise.resolve(["Code"]);
@@ -266,11 +306,17 @@ describe("FolderPickerDialog", () => {
 
 describe("FolderPathField", () => {
 	const tree: Record<string, string[] | Error> = {
-		"/home/me": ["Code", "Desktop", ".hidden"], "/home/me/Code": ["pika", "atlas"], "/home/me/Code/pika": ["apps"],
+		"/home/me": ["Code", "Desktop", ".hidden"],
+		"/home/me/Code": ["pika", "atlas"],
+		"/home/me/Code/pika": ["apps"],
 	};
 
 	it("uses native onPickNative with expanded current directory and formats picked path with ~ shorthand", async () => {
-		const onPickNative = vi.fn().mockResolvedValueOnce("/home/me/Code/pika").mockResolvedValueOnce("/var/www/site").mockResolvedValueOnce(null);
+		const onPickNative = vi
+			.fn()
+			.mockResolvedValueOnce("/home/me/Code/pika")
+			.mockResolvedValueOnce("/var/www/site")
+			.mockResolvedValueOnce(null);
 		const onChangeSpy = vi.fn();
 		renderField({ initialValue: "~/Code/", nodeName: "My Mac", onPickNative, onChangeSpy, inputTestAttr: "data-spawn-cwd" });
 
@@ -295,8 +341,12 @@ describe("FolderPathField", () => {
 	it("opens remote FolderPickerDialog when onPickNative is omitted and updates input on select", async () => {
 		const onChangeSpy = vi.fn();
 		renderField({
-			nodeName: "linux-box", listFolders: makeFakeFs(tree), onChangeSpy,
-			browseTitle: "Choose project folder", browseConfirmLabel: "Use Folder", inputProps: { "data-clone-target-path": "" },
+			nodeName: "linux-box",
+			listFolders: makeFakeFs(tree),
+			onChangeSpy,
+			browseTitle: "Choose project folder",
+			browseConfirmLabel: "Use Folder",
+			inputProps: { "data-clone-target-path": "" },
 		});
 		const input = document.querySelector<HTMLInputElement>("[data-clone-target-path]")!;
 		fireEvent.click(btn("Browse…"));
@@ -313,8 +363,10 @@ describe("FolderPathField", () => {
 
 	it("falls back to FolderPickerDialog without swallowing errors when onPickNative throws", async () => {
 		renderField({
-			nodeName: "mac-local", listFolders: makeFakeFs(tree),
-			onPickNative: vi.fn().mockRejectedValue(new Error("Finder unavailable")), inputTestAttr: "target-path",
+			nodeName: "mac-local",
+			listFolders: makeFakeFs(tree),
+			onPickNative: vi.fn().mockRejectedValue(new Error("Finder unavailable")),
+			inputTestAttr: "target-path",
 		});
 		fireEvent.click(btn("Browse…"));
 		expect((await screen.findByRole("alert")).textContent).toContain("Finder unavailable");
@@ -329,7 +381,13 @@ describe("FolderPathField", () => {
 		render(
 			<div>
 				<label htmlFor="target-folder-input">Target path</label>
-				<ControlledFolderPathField id="target-folder-input" initialValue="~/" home={HOME} nodeName="mac-local" onPickNative={vi.fn().mockRejectedValue(new Error("dialog blocked"))} />
+				<ControlledFolderPathField
+					id="target-folder-input"
+					initialValue="~/"
+					home={HOME}
+					nodeName="mac-local"
+					onPickNative={vi.fn().mockRejectedValue(new Error("dialog blocked"))}
+				/>
 			</div>,
 		);
 		expect(screen.getByLabelText("Target path")).toBeTruthy();
@@ -373,7 +431,14 @@ describe("FolderPathField", () => {
 			<Dialog open onOpenChange={(open) => !open && onParentCancel()}>
 				<DialogContent data-dialog="parent-dialog">
 					<DialogTitle>Parent Dialog</DialogTitle>
-					<ControlledFolderPathField initialValue="~/" home={HOME} nodeName="remote-box" listFolders={listFolders} compact inputTestAttr="data-nested-path" />
+					<ControlledFolderPathField
+						initialValue="~/"
+						home={HOME}
+						nodeName="remote-box"
+						listFolders={listFolders}
+						compact
+						inputTestAttr="data-nested-path"
+					/>
 				</DialogContent>
 			</Dialog>,
 		);

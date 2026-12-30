@@ -2,7 +2,7 @@ import { fireEvent, render, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { ToolCall, ToolResultMessage } from "../src/lib/types";
 import type { AgentAttachEntry } from "../src/nodes/contract";
-import { groupTranscriptEntries, WorklogGroupView, type WorklogBlock } from "../src/nodes/workspace/WorklogGroup";
+import { groupTranscriptEntries, type WorklogBlock, WorklogGroupView } from "../src/nodes/workspace/WorklogGroup";
 import { ToolView } from "../src/session/TimelineItemView";
 import { findToolRenderer } from "../src/session/tools/registry";
 import { toolCall, toolResultMessage } from "./support/fixtures";
@@ -12,10 +12,25 @@ type ToolOpts = { isError?: boolean; details?: unknown; durationMs?: number };
 
 function worklogFromToolCall(name: string, args: Record<string, unknown>, output: string, opts: ToolOpts = {}): WorklogBlock {
 	const entries: AgentAttachEntry[] = [
-		{ type: "message", id: "a-1", timestamp: "2026-12-05T10:00:00.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name, arguments: args }] } },
 		{
-			type: "message", id: "tr-1", timestamp: "2026-12-05T10:00:00.120Z",
-			message: { role: "toolResult", toolCallId: "tc-1", toolName: name, isError: opts.isError ?? false, ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}), ...(opts.details !== undefined ? { details: opts.details } : {}), content: [{ type: "text", text: output }] },
+			type: "message",
+			id: "a-1",
+			timestamp: "2026-12-05T10:00:00.000Z",
+			message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name, arguments: args }] },
+		},
+		{
+			type: "message",
+			id: "tr-1",
+			timestamp: "2026-12-05T10:00:00.120Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: name,
+				isError: opts.isError ?? false,
+				...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+				...(opts.details !== undefined ? { details: opts.details } : {}),
+				content: [{ type: "text", text: output }],
+			},
 		},
 	];
 	const block = groupTranscriptEntries(entries)[0];
@@ -26,7 +41,12 @@ function worklogFromToolCall(name: string, args: Record<string, unknown>, output
 const expectText = (node: Element, ...parts: string[]) => parts.forEach((p) => expect(node.textContent).toContain(p));
 
 function renderArchive(toolId: string, name: string, args: Record<string, unknown>, output: string, opts?: ToolOpts): HTMLElement {
-	const { container } = renderInSession(<ToolView call={toolCall("c", name, args) as ToolCall} result={toolResultMessage("c", name, output, opts).message as ToolResultMessage} />);
+	const { container } = renderInSession(
+		<ToolView
+			call={toolCall("c", name, args) as ToolCall}
+			result={toolResultMessage("c", name, output, opts).message as ToolResultMessage}
+		/>,
+	);
 	const node = container.querySelector<HTMLElement>(`[data-tool='${toolId}']`)!;
 	expect(node.querySelector(`[data-extension-tool='${toolId}']`)).not.toBeNull();
 	return node;
@@ -58,7 +78,11 @@ const REGISTRY_CASES: [string, string][] = (
 		["herder", ["herder_run", "herder_step", "herder_workflow", "herder_integrate", "herder_check", "herder_verify", "herder_deliver"]],
 		["process", ["process_start", "process_list", "process_logs", "process_stop", "process_restart", "process_wait"]],
 		["scratch", ["scratch", "scratch_create"]],
-		["council", ["council"]], ["browser", ["agent_browser"]], ["desktop", ["agent_desktop"]], ["goal", ["goal_update"]], ["swarm-board", ["swarm_board"]],
+		["council", ["council"]],
+		["browser", ["agent_browser"]],
+		["desktop", ["agent_desktop"]],
+		["goal", ["goal_update"]],
+		["swarm-board", ["swarm_board"]],
 		[
 			"document",
 			[
@@ -78,7 +102,9 @@ const REGISTRY_CASES: [string, string][] = (
 ).flatMap(([id, names]) => names.map((name): [string, string] => [name, id]));
 
 describe("Pika extension tool registry", () => {
-	it.each(REGISTRY_CASES)("maps %s to custom renderer %s", (toolName, expectedId) => expect(findToolRenderer(toolName).id).toBe(expectedId));
+	it.each(REGISTRY_CASES)("maps %s to custom renderer %s", (toolName, expectedId) =>
+		expect(findToolRenderer(toolName).id).toBe(expectedId),
+	);
 	it("falls through retired selfdrive tools to generic rendering", () => {
 		expect(findToolRenderer("selfdrive_task").id).toBe("generic");
 		expect(findToolRenderer("selfdrive_next").id).toBe("generic");
@@ -119,32 +145,70 @@ describe("Unified extension tool renderers in Archive (ToolView) and Agent View 
 
 	it("memory_save & memory_search: renders title, scope, tier, and revision cleanly in Archive & Agent View", () => {
 		const saveArgs = {
-			scope: "project", category: "project", tier: "pinned", expectedRevision: 0, title: "Keep pika module last in manifest",
-			hook: "Whenever modifying packages/agent-modules/manifest.ts", body: "Keep `packages/agent-modules/pika/index.ts` strictly last.",
+			scope: "project",
+			category: "project",
+			tier: "pinned",
+			expectedRevision: 0,
+			title: "Keep pika module last in manifest",
+			hook: "Whenever modifying packages/agent-modules/manifest.ts",
+			body: "Keep `packages/agent-modules/pika/index.ts` strictly last.",
 		};
-		expectText(renderArchive("memory", "memory_save", saveArgs, "Saved rev 2", { details: { note: { id: "n1", revision: 2, scope: { kind: "project", label: "pika" } } } }), "Keep pika module last in manifest", "rev 2");
-		const wl = openWorklog("memory", "memory_search", { query: "manifest", scope: "project" }, "Found 1 note", { details: { noteIds: ["n1"], total: 1 }, durationMs: 42 });
+		expectText(
+			renderArchive("memory", "memory_save", saveArgs, "Saved rev 2", {
+				details: { note: { id: "n1", revision: 2, scope: { kind: "project", label: "pika" } } },
+			}),
+			"Keep pika module last in manifest",
+			"rev 2",
+		);
+		const wl = openWorklog("memory", "memory_search", { query: "manifest", scope: "project" }, "Found 1 note", {
+			details: { noteIds: ["n1"], total: 1 },
+			durationMs: 42,
+		});
 		wl.expand(wl.open(["Memory search", "1 note", "42ms"]));
 	});
 
 	it("herder_step & council & process_start: render custom flat views in Archive & Agent View", () => {
-		expectText(renderArchive("herder", "herder_step", { role: "verifier", task: "T2", prompt: "Verify protocol tests" }, "All checks green", { details: { status: "passed" } }), "Verify protocol tests");
+		expectText(
+			renderArchive("herder", "herder_step", { role: "verifier", task: "T2", prompt: "Verify protocol tests" }, "All checks green", {
+				details: { status: "passed" },
+			}),
+			"Verify protocol tests",
+		);
 
-		const council = openWorklog("council", "council", { topic: "Cache invalidation strategy for model catalog", rounds: 2, paths: ["crates/pika-core/src/model_catalog.rs"] }, "Council convened with Caspar, Melchior, Balthasar", { durationMs: 410 });
+		const council = openWorklog(
+			"council",
+			"council",
+			{ topic: "Cache invalidation strategy for model catalog", rounds: 2, paths: ["crates/pika-core/src/model_catalog.rs"] },
+			"Council convened with Caspar, Melchior, Balthasar",
+			{ durationMs: 410 },
+		);
 		expectText(council.expand(council.open(["Council", "3 advisors 2r", "410ms"])), "Caspar, Melchior, Balthasar");
 
-		const proc = openWorklog("process", "process_start", { name: "web-dev", command: "pnpm --filter @pika/web dev", kind: "service" }, "Started web-dev on http://127.0.0.1:5173", {
-			details: { process: { name: "web-dev", status: "ready", pid: 9912, urls: ["http://127.0.0.1:5173"] } }, durationMs: 95,
-		});
+		const proc = openWorklog(
+			"process",
+			"process_start",
+			{ name: "web-dev", command: "pnpm --filter @pika/web dev", kind: "service" },
+			"Started web-dev on http://127.0.0.1:5173",
+			{
+				details: { process: { name: "web-dev", status: "ready", pid: 9912, urls: ["http://127.0.0.1:5173"] } },
+				durationMs: 95,
+			},
+		);
 		expectText(proc.expand(proc.open(["Process start", "ready", "95ms"])), "9912", "http://127.0.0.1:5173");
 	});
 
 	it("renders shared EditTool unified diff inside WorklogGroupView instead of raw JSON", () => {
-		const wl = openWorklog("edit", "edit", {
-			path: "packages/protocol/src/auth.ts",
-			oldText: "const pending = await load();\nthis.refreshing = pending;",
-			newText: "const pending = load();\nthis.refreshing = pending;\nawait pending;",
-		}, "Replaced 1 block", { durationMs: 62 });
+		const wl = openWorklog(
+			"edit",
+			"edit",
+			{
+				path: "packages/protocol/src/auth.ts",
+				oldText: "const pending = await load();\nthis.refreshing = pending;",
+				newText: "const pending = load();\nthis.refreshing = pending;\nawait pending;",
+			},
+			"Replaced 1 block",
+			{ durationMs: 62 },
+		);
 		expect(wl.summary.textContent).toContain("1 tool (62ms)");
 		expectText(wl.summary.querySelector<HTMLElement>("[data-worklog-diff]")!, "+2", "-1");
 		const row = wl.expand(wl.open(["Edit", "packages/protocol/src/auth.ts", "62ms"]), false);
@@ -160,7 +224,9 @@ describe("Unified extension tool renderers in Archive (ToolView) and Agent View 
 		expect(outRow.textContent).not.toContain("document_output");
 		expect(outRow.textContent).not.toContain(docId);
 
-		const picWl = openWorklog("document", "document_picture", { documentId: docId, address: "slide-2" }, "Slide 2, 1280×720 pixels", { durationMs: 80 });
+		const picWl = openWorklog("document", "document_picture", { documentId: docId, address: "slide-2" }, "Slide 2, 1280×720 pixels", {
+			durationMs: 80,
+		});
 		const picRow = picWl.open(["Viewed document", "slide-2", "80ms"]);
 		expect(picRow.textContent).not.toContain("document_picture");
 		expect(picRow.textContent).not.toContain(docId);

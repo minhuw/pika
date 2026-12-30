@@ -17,7 +17,8 @@ export interface LateFailureProps {
 
 const COPY = "Unsaved text of files is kept. Copy other text that you have not sent.";
 
-export const lateTitle = (name: string, reason: LateReason): string => (reason === "updated" ? "Pika was updated" : `${name} could not be loaded`);
+export const lateTitle = (name: string, reason: LateReason): string =>
+	reason === "updated" ? "Pika was updated" : `${name} could not be loaded`;
 export const lateDetail = (reason: LateReason): string =>
 	({
 		offline: "There is no connection to Pika. It loads when the connection is back.",

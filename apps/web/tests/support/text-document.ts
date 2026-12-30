@@ -122,7 +122,20 @@ export async function openRich(source: string) {
 	const caretBehind = () => view.state.doc.textBetween(Math.max(0, view.state.selection.head - 2), view.state.selection.head);
 	return { ...two, view, binding, undo, errors, detach, find, select, begin, show, end, compose, cancel, caretBehind };
 }
-export const SHELL = { readOnly: false, threads: [], changes: [], pending: [], activeChange: null, showHistory() {}, bind: () => () => {}, setSelection() {}, notify() {}, layoutChanged() {}, activateThread() {}, activateChange() {} };
+export const SHELL = {
+	readOnly: false,
+	threads: [],
+	changes: [],
+	pending: [],
+	activeChange: null,
+	showHistory() {},
+	bind: () => () => {},
+	setSelection() {},
+	notify() {},
+	layoutChanged() {},
+	activateThread() {},
+	activateChange() {},
+};
 export const noLetters = (states: string[]) => {
 	for (const state of states) expect(state).not.toMatch(/zh/);
 };

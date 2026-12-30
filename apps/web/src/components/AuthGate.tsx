@@ -11,7 +11,9 @@ import { isWorkspacePath } from "../lib/workspaceMode";
 import { MessageDraftsProvider } from "../nodes/MessageDraftsProvider";
 import { stashPendingPair } from "../nodes/pair";
 
-const LazyWorkspaceRuntimeProvider = latePart(() => import("../nodes/runtime").then((module) => module.WorkspaceRuntimeProvider), { name: "Workspace" });
+const LazyWorkspaceRuntimeProvider = latePart(() => import("../nodes/runtime").then((module) => module.WorkspaceRuntimeProvider), {
+	name: "Workspace",
+});
 
 function needsWorkspaceRuntime(pathname: string): boolean {
 	return (
@@ -72,7 +74,11 @@ export function useGalleryOpen(enabled = true) {
 	const publicApi = usePublicApi();
 	return useQuery({
 		queryKey: ["guest", "gallery"],
-		queryFn: () => publicApi.sessions({}, undefined, 1).then((page) => page.items.length > 0, () => false),
+		queryFn: () =>
+			publicApi.sessions({}, undefined, 1).then(
+				(page) => page.items.length > 0,
+				() => false,
+			),
 		enabled,
 	});
 }
@@ -82,7 +88,11 @@ function usePublishedSession(id: string | undefined) {
 	const publicApi = usePublicApi();
 	return useQuery({
 		queryKey: ["guest", "session", id],
-		queryFn: () => publicApi.session(id!).then(() => true, () => false),
+		queryFn: () =>
+			publicApi.session(id!).then(
+				() => true,
+				() => false,
+			),
 		enabled: id !== undefined,
 	});
 }

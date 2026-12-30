@@ -8,8 +8,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { NodesClient } from "../../nodes/client";
 import {
-	isNodeCloudControlMode,
 	type ClientRole,
+	isNodeCloudControlMode,
 	type NodeCloudControlMode,
 	type NodeCloudControlStatusResult,
 } from "../../nodes/contract";
@@ -32,14 +32,7 @@ const MODE_LABELS: Readonly<Record<NodeCloudControlMode, string>> = {
 	full: "Full",
 };
 
-export function NodeCloudControlPanel({
-	nodeId,
-	nodeName,
-	client,
-	clientRole,
-	onFeedback,
-	cloudCapable,
-}: NodeCloudControlPanelProps) {
+export function NodeCloudControlPanel({ nodeId, nodeName, client, clientRole, onFeedback, cloudCapable }: NodeCloudControlPanelProps) {
 	const [status, setStatus] = useState<NodeCloudControlStatusResult | undefined>(undefined);
 	const [loaded, setLoaded] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -138,7 +131,8 @@ export function NodeCloudControlPanel({
 				</>
 			) : (
 				<p className="text-meta text-muted" data-cloud-control-unavailable="">
-					This node does not report Cloud control yet. Cloud Bot control (Assign, Take over) needs pika-node 0.11.0 with the cloud_agent_v1 capability.
+					This node does not report Cloud control yet. Cloud Bot control (Assign, Take over) needs pika-node 0.11.0 with the cloud_agent_v1
+					capability.
 					{cloudCapable ? "" : " Human sessions keep working."}
 				</p>
 			)}

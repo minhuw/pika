@@ -1,5 +1,5 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
-import { type QueryClient, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { type QueryClient, type UseQueryResult, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
 import { ApiError, apiErrorCode, type PikaApi, useApi } from "./api";
 import { deviceLabel } from "./devices";
@@ -83,10 +83,7 @@ export const CLOUD_BOTS_UNAVAILABLE_MESSAGE =
 /** A 404 `bots_cloud_required`, which standalone `pika-server` answers for `/api/v1/bots*`. */
 export function isBotsCloudRequired(error: unknown): boolean {
 	if (error instanceof ApiError) {
-		return (
-			error.status === 404 &&
-			(apiErrorCode(error) === "bots_cloud_required" || error.message.trim() === "bots_cloud_required")
-		);
+		return error.status === 404 && (apiErrorCode(error) === "bots_cloud_required" || error.message.trim() === "bots_cloud_required");
 	}
 	return error instanceof Error && error.message.trim() === "bots_cloud_required";
 }
@@ -122,7 +119,10 @@ export function useDocumentsReachable(): { documents: boolean; failure: Error | 
 	const health = useHealth();
 	const failure = useFailure(health);
 	const unanswered = failure !== null && !(failure instanceof ApiError && failure.status < 500);
-	return { documents: health.data ? hasDocumentsFeature(health.data) : unanswered && readLocal(DOCUMENTS_SERVER_KEY) === api.url(""), failure };
+	return {
+		documents: health.data ? hasDocumentsFeature(health.data) : unanswered && readLocal(DOCUMENTS_SERVER_KEY) === api.url(""),
+		failure,
+	};
 }
 
 /** Whether `/api/health` allows entering Workspace (physical nodes, Cloud Conversations, or documents). */
@@ -152,18 +152,12 @@ export function cloudModeOf(health: ServerHealth | undefined): CloudMode | undef
 }
 
 /** Whether Cloud Conversations are currently in drain mode (prefers additive `cloudMode.drainMode` over legacy capability heuristic). */
-export function isCloudDrainMode(
-	cloudMode: CloudMode | undefined,
-	capabilities: ReadonlySet<CloudCapability>,
-): boolean {
+export function isCloudDrainMode(cloudMode: CloudMode | undefined, capabilities: ReadonlySet<CloudCapability>): boolean {
 	return cloudMode ? cloudMode.drainMode : capabilities.has("drain") && !capabilities.has("messages");
 }
 
 /** Whether the `Seal` action may be shown: strictly `cloudMode.drainMode` when `cloudMode` is advertised, else `cloudCapabilities.includes("drain")`. */
-export function canSealCloudConversations(
-	cloudMode: CloudMode | undefined,
-	capabilities: ReadonlySet<CloudCapability>,
-): boolean {
+export function canSealCloudConversations(cloudMode: CloudMode | undefined, capabilities: ReadonlySet<CloudCapability>): boolean {
 	return cloudMode ? cloudMode.drainMode : capabilities.has("drain");
 }
 
@@ -209,19 +203,15 @@ export function useOnlineSessions(pollMs: number | false, enabledOverride = true
  * used by `/active`, `/chatrooms`, `/workspace/active`, and `/workspace/chatrooms`.
  * Polling stops while the tab is hidden, when relay answers `relay_disabled`, and once signing out starts.
  */
-export function useRelayLiveFeed(opts: {
-	signingOut: boolean;
-	enabled?: boolean;
-	cancelRoomQueries?: boolean;
-	tickOnlyWhenOn?: boolean;
-}) {
+export function useRelayLiveFeed(opts: { signingOut: boolean; enabled?: boolean; cancelRoomQueries?: boolean; tickOnlyWhenOn?: boolean }) {
 	const { signingOut, enabled = true, cancelRoomQueries = false, tickOnlyWhenOn = false } = opts;
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(
-		signingOut || !enabled ? false : RELAY_POLL_MS,
-		enabled,
-	);
+	const {
+		health,
+		sessions,
+		availability: sessionsAvailability,
+	} = useOnlineSessions(signingOut || !enabled ? false : RELAY_POLL_MS, enabled);
 	const events = useQuery({
 		queryKey: RELAY_EVENTS_KEY,
 		queryFn: () => api.relayEvents(),
@@ -252,12 +242,18 @@ const REASONS: Record<string, { short: string; long: string }> = {
 	mailbox_full: { short: "mailbox full", long: "Too many messages are waiting to be delivered. Try again later." },
 	relay_disabled: { short: "relay off", long: "Relay is turned off on this server." },
 	managed_room: { short: "managed room", long: "This room is managed automatically by Pika and cannot be edited or deleted directly." },
-	reserved_room_prefix: { short: "reserved prefix", long: "Room names starting with ws- or proj- are reserved for managed Workspace and Project rooms." },
+	reserved_room_prefix: {
+		short: "reserved prefix",
+		long: "Room names starting with ws- or proj- are reserved for managed Workspace and Project rooms.",
+	},
 	room_archived: { short: "archived room", long: "This project room is archived and read-only until peer agents become active again." },
 	room_full: { short: "room full", long: "This room has reached its member limit." },
 	empty_message: { short: "empty message", long: "The message cannot be empty." },
 	invalid_room_name: { short: "invalid room name", long: "That room name is not valid." },
-	workspace_limit_reached: { short: "limit reached", long: "Workspace limit reached (200 maximum). Delete an unused Workspace before creating another." },
+	workspace_limit_reached: {
+		short: "limit reached",
+		long: "Workspace limit reached (200 maximum). Delete an unused Workspace before creating another.",
+	},
 };
 
 /** A rejection reason as a few words, for a status badge. */
@@ -309,7 +305,7 @@ export function targetLabel(target: RelayTarget): string {
 		const name = target.name?.trim();
 		const slug = target.slug?.trim();
 		if (name && slug) return `${name} (@${slug})`;
-		return name || (slug ? `@${slug}` : target.botId ?? target.sessionId);
+		return name || (slug ? `@${slug}` : (target.botId ?? target.sessionId));
 	}
 	if (target.sessionId.startsWith("#")) return target.sessionId;
 	const label = sessionLabel(target);
@@ -353,7 +349,10 @@ export function utf8Length(text: string): number {
 
 /** A key that changes when items come or go, for the layout guard. */
 export function idsKey(items: readonly { id: string }[] | undefined): string | undefined {
-	return items?.map((item) => item.id).sort().join(" ");
+	return items
+		?.map((item) => item.id)
+		.sort()
+		.join(" ");
 }
 
 /** Messages longer than this many lines or characters show a preview in the conversation and open in full on demand. */

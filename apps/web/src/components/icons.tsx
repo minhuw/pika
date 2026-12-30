@@ -24,14 +24,14 @@ import {
 	ExternalLink,
 	Eye,
 	FileText,
-	FoldVertical,
 	Folder,
+	FoldVertical,
 	GitBranch,
 	GitFork,
 	Globe,
 	Info,
-	KeyRound,
 	Keyboard,
+	KeyRound,
 	Laptop,
 	Layers,
 	Link,
@@ -39,6 +39,7 @@ import {
 	Lock,
 	LogIn,
 	LogOut,
+	type LucideIcon,
 	MessageSquare,
 	MessageSquarePlus,
 	Monitor,
@@ -75,7 +76,6 @@ import {
 	Wifi,
 	Wrench,
 	X,
-	type LucideIcon,
 } from "lucide-react";
 import type { SVGProps } from "react";
 

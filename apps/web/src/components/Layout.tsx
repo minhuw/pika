@@ -1,20 +1,26 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, type ReactNode, type RefObject, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useMatch, useNavigate, useResolvedPath } from "react-router";
 import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { guestPath, setGuestView } from "../lib/guestView";
 import { useShortcuts } from "../lib/keyboard";
 import { forgetDocuments, hasWorkspaceFeature, RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
-import { useTheme, type Theme } from "../lib/theme";
+import { type Theme, useTheme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
 import { DesktopUpdateBanner } from "./DesktopUpdateBanner";
-import { PlainInput } from "./PlainField";
-import { Icon, PikaLogo, type IconName } from "./icons";
+import { Icon, type IconName, PikaLogo } from "./icons";
 import { Keycap } from "./Keycap";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
-import { cn } from "./ui";
+import { cn, Input, Pressable } from "./ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 
 export const ScrollRootContext = createContext<HTMLElement | null>(null);
 
@@ -64,7 +70,10 @@ export function SignBand({ home, children, controls }: { home: string; children?
 			data-sign-band=""
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
-			<Link to={home} className="mr-1 flex h-7 shrink-0 items-center gap-2 rounded-sm pr-1.5 text-heading font-semibold text-band-ink sm:mr-2.5">
+			<Link
+				to={home}
+				className="mr-1 flex h-7 shrink-0 items-center gap-2 rounded-sm pr-1.5 text-heading font-semibold text-band-ink sm:mr-2.5"
+			>
 				<PikaLogo
 					size={22}
 					className="shrink-0"
@@ -79,8 +88,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 				<span className="font-brand max-sm:sr-only">pika</span>
 			</Link>
 			{workspace.canSwitch && (
-				<button
-					type="button"
+				<Pressable
 					onClick={workspace.toggleWorkspace}
 					className={cn(BAND_CONTROL, "border border-line-strong/60 bg-raised/60 px-2 text-band-ink")}
 					title="Switch to Workspace (⌘⇧D)"
@@ -89,7 +97,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 				>
 					<Icon name="terminal" size={14} />
 					<span className="max-md:sr-only">Workspace</span>
-				</button>
+				</Pressable>
 			)}
 			{children}
 			<div className="ml-auto flex shrink-0 items-center gap-1">{controls}</div>
@@ -99,8 +107,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 
 export function ThemeToggle({ theme, onToggle }: { theme: Theme; onToggle: () => void }) {
 	return (
-		<button
-			type="button"
+		<Pressable
 			onClick={onToggle}
 			className={BAND_CONTROL}
 			aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
@@ -108,7 +115,7 @@ export function ThemeToggle({ theme, onToggle }: { theme: Theme; onToggle: () =>
 			data-theme-toggle=""
 		>
 			<Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
-		</button>
+		</Pressable>
 	);
 }
 
@@ -154,9 +161,15 @@ export function NavItem({
 			)}
 		>
 			{/* Phones keep only the icons; the names stay for assistive technology. */}
-			<Icon name={icon} size={14} className={cn("shrink-0", !compact && (fit === "names" ? "md:hidden" : fit !== "icons" && "md:max-lg:hidden"))} />
+			<Icon
+				name={icon}
+				size={14}
+				className={cn("shrink-0", !compact && (fit === "names" ? "md:hidden" : fit !== "icons" && "md:max-lg:hidden"))}
+			/>
 			{/* A crowded band drops the names of the compact tabs first, then of the sections. */}
-			<span className={compact ? (fit === "full" ? "max-xl:sr-only" : "sr-only") : fit === "icons" ? "sr-only" : "max-md:sr-only"}>{children}</span>
+			<span className={compact ? (fit === "full" ? "max-xl:sr-only" : "sr-only") : fit === "icons" ? "sr-only" : "max-md:sr-only"}>
+				{children}
+			</span>
 			{badge}
 		</Link>
 	);
@@ -203,7 +216,7 @@ export function BandSearch({ path, label, inputRef }: { path: string; label: str
 				data-band-search=""
 			>
 				<Icon name="search" size={14} className="shrink-0" />
-				<PlainInput
+				<Input
 					ref={inputRef}
 					type="search"
 					value={value}
@@ -309,10 +322,7 @@ function MoreMenu() {
 	const fit = useContext(BandFitContext);
 	const { availability } = useOnlineSessions(false);
 	const relayOn = availability === "on";
-	const items = useMemo(
-		() => MORE_ROUTES.filter((route) => route.to !== "/chatrooms" || relayOn),
-		[relayOn],
-	);
+	const items = useMemo(() => MORE_ROUTES.filter((route) => route.to !== "/chatrooms" || relayOn), [relayOn]);
 	const activeRoute = MORE_ROUTES.find((route) => matchRoute(pathname, route) !== undefined);
 	const active = activeRoute !== undefined;
 
@@ -331,13 +341,7 @@ function MoreMenu() {
 				)}
 			>
 				<span className={fit === "icons" ? "sr-only" : undefined}>More</span>
-				<svg
-					width="10"
-					height="10"
-					viewBox="0 0 10 10"
-					aria-hidden="true"
-					className="shrink-0 opacity-75"
-				>
+				<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className="shrink-0 opacity-75">
 					<path
 						d="M2.5 3.75 5 6.25l2.5-2.5"
 						fill="none"
@@ -363,10 +367,7 @@ function MoreMenu() {
 							<DropdownMenuItem
 								aria-current={state}
 								onClick={() => navigate(item.to)}
-								className={cn(
-									"cursor-pointer text-ink data-highlighted:bg-menu-hi",
-									state && "font-medium text-accent",
-								)}
+								className={cn("cursor-pointer text-ink data-highlighted:bg-menu-hi", state && "font-medium text-accent")}
 							>
 								<DropdownMenuIcon
 									className={cn(
@@ -444,10 +445,10 @@ function SignOutButton() {
 	if (!signOut) return null;
 	return (
 		// Like View as guest: the icon always, and the name only on wide screens.
-		<button type="button" onClick={() => void signOut()} className={BAND_CONTROL} title="Sign out" data-sign-out="">
+		<Pressable onClick={() => void signOut()} className={BAND_CONTROL} title="Sign out" data-sign-out="">
 			<Icon name="signOut" size={16} />
 			<span className="max-xl:sr-only">Sign out</span>
-		</button>
+		</Pressable>
 	);
 }
 
@@ -626,7 +627,9 @@ export function Layout({ children }: { children?: ReactNode }) {
 				</main>
 				{/* The colophon: a quiet cool-slate footer line with documentation and the server's build version. */}
 				<footer className="flex h-6 shrink-0 items-center justify-end border-t border-line bg-sidebar/50 px-4 text-subtle">
-					<Link to="/docs" className="mr-auto text-meta text-muted hover:text-ink hover:underline">Documentation</Link>
+					<Link to="/docs" className="mr-auto text-meta text-muted hover:text-ink hover:underline">
+						Documentation
+					</Link>
 					<ServerVersion />
 				</footer>
 			</div>

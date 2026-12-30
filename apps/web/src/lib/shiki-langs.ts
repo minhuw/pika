@@ -65,10 +65,7 @@ export const CORE_SHIKI_LANG_ALIASES: Readonly<Record<string, CoreShikiLangId>> 
 	properties: "ini",
 };
 
-const CORE_LANG_SET: ReadonlySet<string> = new Set<string>([
-	...CORE_SHIKI_LANG_IDS,
-	...Object.keys(CORE_SHIKI_LANG_ALIASES),
-]);
+const CORE_LANG_SET: ReadonlySet<string> = new Set<string>([...CORE_SHIKI_LANG_IDS, ...Object.keys(CORE_SHIKI_LANG_ALIASES)]);
 
 export function isBundledShikiLanguage(lang: string | undefined): boolean {
 	if (!lang || lang === "text" || lang === "ansi") return true;

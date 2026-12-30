@@ -7,10 +7,10 @@ import { TimelineItemView } from "../src/session/TimelineItemView";
 afterEach(() => cleanup());
 
 const PARK_PAYLOAD =
-	'<workspace_context>\n' +
+	"<workspace_context>\n" +
 	'<context kind="document-selection" label="Park review" document="doc_MXC3rUc7A21Bk-SdqAegGw" title="Park review" type="text" />\n' +
-	'</workspace_context>\n\n' +
-	'What is the title of this document? Just answer, no edits.';
+	"</workspace_context>\n\n" +
+	"What is the title of this document? Just answer, no edits.";
 
 describe("Surface context chips in user messages", () => {
 	it("parses document, snippet, and code context prefixes while preserving plain messages", () => {
@@ -72,7 +72,15 @@ describe("Surface context chips in user messages", () => {
 					kind: "user",
 					key: "1",
 					seq: 1,
-					entry: { seq: 1, offset: 0, id: "e1", parentId: null, timestamp: "2026-12-27T08:00:00Z", type: "message", raw: { type: "message" } },
+					entry: {
+						seq: 1,
+						offset: 0,
+						id: "e1",
+						parentId: null,
+						timestamp: "2026-12-27T08:00:00Z",
+						type: "message",
+						raw: { type: "message" },
+					},
 					content: PARK_PAYLOAD,
 				}}
 			/>,

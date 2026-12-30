@@ -8,11 +8,17 @@ import { createFakeServer } from "./support/server";
 import { jsonResponse } from "./support/workspace";
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+});
 afterEach(() => restore());
 
 const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document, opts?: Parameters<typeof waitFor>[1]) =>
-	waitFor(() => { const el = root.querySelector<T>(sel); expect(el).not.toBeNull(); return el!; }, opts);
+	waitFor(() => {
+		const el = root.querySelector<T>(sel);
+		expect(el).not.toBeNull();
+		return el!;
+	}, opts);
 
 function renderPublishing(
 	getSettings: () => PublishingSettings,
@@ -38,20 +44,40 @@ describe("RFC-008 PikaApi client methods", () => {
 			const method = init?.method ?? "GET";
 			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
 			calls.push({ url, method, ...(body !== undefined ? { body } : {}) });
-			return method === "DELETE" && url.includes("/api/v1/workspaces/") ? new Response(null, { status: 204 }) : jsonResponse({ items: [], projects: [], conflicts: [], candidates: [] });
+			return method === "DELETE" && url.includes("/api/v1/workspaces/")
+				? new Response(null, { status: 204 })
+				: jsonResponse({ items: [], projects: [], conflicts: [], candidates: [] });
 		});
 		const repoKey = "repo:https://github.com/acme/api";
 		const encKey = encodeURIComponent(repoKey);
 		const cases: Array<[() => Promise<unknown>, { url: string; method: string; body?: unknown }]> = [
 			[() => api.workspaces(), { url: "/api/v1/workspaces", method: "GET" }],
-			[() => api.createWorkspace({ name: "Auth Migration" }), { url: "/api/v1/workspaces", method: "POST", body: { name: "Auth Migration" } }],
-			[() => api.renameWorkspace("ws-1", { name: "Auth v2" }), { url: "/api/v1/workspaces/ws-1", method: "PATCH", body: { name: "Auth v2" } }],
+			[
+				() => api.createWorkspace({ name: "Auth Migration" }),
+				{ url: "/api/v1/workspaces", method: "POST", body: { name: "Auth Migration" } },
+			],
+			[
+				() => api.renameWorkspace("ws-1", { name: "Auth v2" }),
+				{ url: "/api/v1/workspaces/ws-1", method: "PATCH", body: { name: "Auth v2" } },
+			],
 			[() => api.deleteWorkspace("ws-1"), { url: "/api/v1/workspaces/ws-1", method: "DELETE" }],
-			[() => api.assignAgentWorkspace("mac", "ag-1", "ws-1"), { url: "/api/v1/workspaces/agents/mac/ag-1", method: "PUT", body: { workspaceId: "ws-1" } }],
-			[() => api.agents({ kind: "conversation", workspaceId: "ws-1" }), { url: "/api/v1/agents?kind=conversation&workspaceId=ws-1", method: "GET" }],
-			[() => api.sessions({ kind: "conversation", projectKey: repoKey }), { url: `/api/v1/sessions?kind=conversation&projectKey=${encKey}`, method: "GET" }],
+			[
+				() => api.assignAgentWorkspace("mac", "ag-1", "ws-1"),
+				{ url: "/api/v1/workspaces/agents/mac/ag-1", method: "PUT", body: { workspaceId: "ws-1" } },
+			],
+			[
+				() => api.agents({ kind: "conversation", workspaceId: "ws-1" }),
+				{ url: "/api/v1/agents?kind=conversation&workspaceId=ws-1", method: "GET" },
+			],
+			[
+				() => api.sessions({ kind: "conversation", projectKey: repoKey }),
+				{ url: `/api/v1/sessions?kind=conversation&projectKey=${encKey}`, method: "GET" },
+			],
 			[() => api.projectAdoptCandidates(), { url: "/api/v1/projects/adopt-candidates", method: "GET" }],
-			[() => api.adoptLocalProject({ fromKey: "local:mac:abc", toKey: repoKey }), { url: "/api/v1/projects/adopt-local", method: "POST", body: { fromKey: "local:mac:abc", toKey: repoKey } }],
+			[
+				() => api.adoptLocalProject({ fromKey: "local:mac:abc", toKey: repoKey }),
+				{ url: "/api/v1/projects/adopt-local", method: "POST", body: { fromKey: "local:mac:abc", toKey: repoKey } },
+			],
 			[() => api.projectDeletionByKey(repoKey), { url: `/api/v1/projects/deletion?projectKey=${encKey}`, method: "GET" }],
 			[() => api.deleteProjectByKey(repoKey), { url: `/api/v1/projects?projectKey=${encKey}`, method: "DELETE" }],
 			[() => api.relayRooms({ includeArchived: true }), { url: "/api/v1/relay/rooms?includeArchived=true", method: "GET" }],
@@ -63,7 +89,11 @@ describe("RFC-008 PikaApi client methods", () => {
 
 describe("RFC-008 Pika Archive Sessions kind filter (Coding vs Conversations)", () => {
 	it("filters sessions by kind and renders Conversation badge without polluting coding Project filters", async () => {
-		const coding = { ...summary("coding-1", { title: "Refactor router", project: "pika" }), kind: "agent" as const, projectKey: "repo:https://github.com/acme/pika" };
+		const coding = {
+			...summary("coding-1", { title: "Refactor router", project: "pika" }),
+			kind: "agent" as const,
+			projectKey: "repo:https://github.com/acme/pika",
+		};
 		const conv = { ...summary("conv-1", { title: "Brainstorm naming", project: "" }), kind: "conversation" as const };
 		const base = createFakeServer({});
 		const seenUrls: string[] = [];
@@ -97,7 +127,18 @@ describe("RFC-008 Pika Archive Sessions kind filter (Coding vs Conversations)", 
 
 describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", () => {
 	it("renders Adopt Local Project candidates and adopts into canonical repo key", async () => {
-		let candidates: AdoptLocalCandidate[] = [{ fromKey: "local:mac:abc123", toKey: "repo:https://github.com/acme/api", nodeId: "mac", projectRoot: "/Users/me/api", projectName: "api", sessionCount: 5, herderRunCount: 1, hasMemory: true }];
+		let candidates: AdoptLocalCandidate[] = [
+			{
+				fromKey: "local:mac:abc123",
+				toKey: "repo:https://github.com/acme/api",
+				nodeId: "mac",
+				projectRoot: "/Users/me/api",
+				projectName: "api",
+				sessionCount: 5,
+				herderRunCount: 1,
+				hasMemory: true,
+			},
+		];
 		const adoptCalls: unknown[] = [];
 		renderPublishing(() => ({ projects: [] }), {
 			getCandidates: () => candidates,
@@ -105,7 +146,13 @@ describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", 
 				if (url === "/api/v1/projects/adopt-local" && init?.method === "POST") {
 					adoptCalls.push(JSON.parse(String(init.body)));
 					candidates = [];
-					return jsonResponse({ fromKey: "local:mac:abc123", toKey: "repo:https://github.com/acme/api", reboundSessions: 5, reboundHerderRuns: 1, reboundMemoryScopes: 1 });
+					return jsonResponse({
+						fromKey: "local:mac:abc123",
+						toKey: "repo:https://github.com/acme/api",
+						reboundSessions: 5,
+						reboundHerderRuns: 1,
+						reboundMemoryScopes: 1,
+					});
 				}
 			},
 		});
@@ -122,8 +169,23 @@ describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", 
 		};
 		renderPublishing(() => settings, {
 			onRequest: (url, init) => {
-				if (url === `/api/v1/projects/deletion?projectKey=${apiEnc}`) return jsonResponse({ deletedSessions: 4, deletedHerderRuns: 1, crossProjectChildren: [{ sessionId: "child-cross-99", projectKey: "repo:https://github.com/org-a/shared-lib", projectName: "shared-lib", agentType: "explore" }] });
-				if (url === `/api/v1/projects?projectKey=${apiEnc}` && init?.method === "DELETE") { deletedUrls.push(url); return jsonResponse({ deletedSessions: 4, deletedHerderRuns: 1 }); }
+				if (url === `/api/v1/projects/deletion?projectKey=${apiEnc}`)
+					return jsonResponse({
+						deletedSessions: 4,
+						deletedHerderRuns: 1,
+						crossProjectChildren: [
+							{
+								sessionId: "child-cross-99",
+								projectKey: "repo:https://github.com/org-a/shared-lib",
+								projectName: "shared-lib",
+								agentType: "explore",
+							},
+						],
+					});
+				if (url === `/api/v1/projects?projectKey=${apiEnc}` && init?.method === "DELETE") {
+					deletedUrls.push(url);
+					return jsonResponse({ deletedSessions: 4, deletedHerderRuns: 1 });
+				}
 			},
 		});
 

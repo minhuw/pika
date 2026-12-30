@@ -178,7 +178,13 @@ export function buildRunView(detail: RunDetail): RunView {
 				const launch = num(e.launch);
 				if (launch === undefined) break;
 				const group = launchFor(launch);
-				Object.assign(group, { status: str(e.status), error: str(e.error), reused: num(e.reused), changed: num(e.changed), new: num(e.new) });
+				Object.assign(group, {
+					status: str(e.status),
+					error: str(e.error),
+					reused: num(e.reused),
+					changed: num(e.changed),
+					new: num(e.new),
+				});
 				break;
 			}
 			case "step.started": {
@@ -191,7 +197,12 @@ export function buildRunView(detail: RunDetail): RunView {
 					run = { launch, status: "running", attempts: 0, checks: [], startedAt: event.at };
 					runs.push(run);
 				}
-				Object.assign(run, { status: "running", attempts: Math.max(run.attempts, num(e.attempt) ?? 1), error: undefined, endedAt: undefined });
+				Object.assign(run, {
+					status: "running",
+					attempts: Math.max(run.attempts, num(e.attempt) ?? 1),
+					error: undefined,
+					endedAt: undefined,
+				});
 				run.sessionId = str(e.sessionId) ?? run.sessionId;
 				break;
 			}
@@ -211,7 +222,11 @@ export function buildRunView(detail: RunDetail): RunView {
 				stepErrors.set(key, str(e.message) ?? "failed");
 				const run = currentRun(key);
 				if (!run) break;
-				Object.assign(run, { status: e.errorClass === "stopped" ? "stopped" : "failed", error: str(e.message) ?? "failed", endedAt: event.at });
+				Object.assign(run, {
+					status: e.errorClass === "stopped" ? "stopped" : "failed",
+					error: str(e.message) ?? "failed",
+					endedAt: event.at,
+				});
 				run.sessionId = str(e.sessionId) ?? run.sessionId;
 				break;
 			}
@@ -241,7 +256,9 @@ export function buildRunView(detail: RunDetail): RunView {
 					verdict: str(e.verdict) ?? "unknown",
 					head: str(e.head),
 					criteria: Array.isArray(e.criteria)
-						? e.criteria.filter(isRecord).map((c) => ({ id: str(c.id) ?? "?", status: str(c.status) ?? "unknown", evidence: str(c.evidence) ?? "" }))
+						? e.criteria
+								.filter(isRecord)
+								.map((c) => ({ id: str(c.id) ?? "?", status: str(c.status) ?? "unknown", evidence: str(c.evidence) ?? "" }))
 						: [],
 					gaps: Array.isArray(e.gaps)
 						? e.gaps.filter(isRecord).map((g) => ({

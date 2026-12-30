@@ -8,23 +8,23 @@
  */
 import { createMemoryDevice, Outbox } from "@pika/outbox";
 import { MESSAGE_ID_CAPABILITY } from "@pika/protocol";
-import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
 import { useCloudConversations } from "../src/cloud/useCloudConversations";
+import { useComposer } from "../src/components/messenger/useComposer";
 import { ApiContext, PikaApi } from "../src/lib/api";
 import { isRelayServerIdempotent, sendRelayIdempotent } from "../src/lib/relaySend";
 import { ChannelClosed, NodeRequestError } from "../src/nodes/channel";
-import { executeCommandAgent, type AgentCommandContext } from "../src/nodes/client/agent-commands";
+import { type AgentCommandContext, executeCommandAgent } from "../src/nodes/client/agent-commands";
+import { createMemoryMessageDrafts, MessageDrafts, MessageDraftsContext, threadPlace } from "../src/nodes/message-drafts";
 import { OptimisticLedger } from "../src/nodes/optimistic-ledger";
 import { AgentStreamStore } from "../src/nodes/stream-store";
-import { createMemoryMessageDrafts, MessageDrafts, MessageDraftsContext, threadPlace } from "../src/nodes/message-drafts";
 import { ApprovalCard } from "../src/nodes/workspace/AgentThreadView";
 import { BotChatTab } from "../src/nodes/workspace/bots/BotChatTab";
 import { ComposerDock, type ComposerSubmitPayload } from "../src/nodes/workspace/ComposerDock";
-import { useComposer } from "../src/components/messenger/useComposer";
 import { makeController, makeConversation } from "./support/cloud";
 import { nodeCrypto } from "./support/fakeNode";
 import { makeAgent, reply } from "./support/workspace";
@@ -222,7 +222,9 @@ describe("pika-node message-id capability gating and auto-resend", () => {
 			oldSeen.push(cmd);
 			throw new ChannelClosed("drop");
 		});
-		await expect(executeCommandAgent(oldCtx, "n1", "ag-a", { type: "prompt", message: "No retry", messageId: "msg_old_1" })).rejects.toBeInstanceOf(ChannelClosed);
+		await expect(
+			executeCommandAgent(oldCtx, "n1", "ag-a", { type: "prompt", message: "No retry", messageId: "msg_old_1" }),
+		).rejects.toBeInstanceOf(ChannelClosed);
 		expect(oldSeen).toEqual([{ type: "prompt", message: "No retry" }]);
 	});
 });
@@ -268,7 +270,11 @@ describe("Relay rooms & DMs idempotency and preserved Notify/mentions/replyTo", 
 			});
 		}) as typeof fetch);
 
-		const first = await sendRelayIdempotent(modernApi, { room: "alpha", text: "Warmup", urgent: false }, { id: "msg_warm_1", retryDelayMs: 5 });
+		const first = await sendRelayIdempotent(
+			modernApi,
+			{ room: "alpha", text: "Warmup", urgent: false },
+			{ id: "msg_warm_1", retryDelayMs: 5 },
+		);
 		expect(first.id).toBe("msg_warm_1");
 		expect(isRelayServerIdempotent(modernApi)).toBe(true);
 		const res = await sendRelayIdempotent(modernApi, { room: "alpha", text: "Hi", urgent: false }, { id: "msg_same_1", retryDelayMs: 5 });
@@ -298,8 +304,14 @@ describe("Relay rooms & DMs idempotency and preserved Notify/mentions/replyTo", 
 
 	it("preserves mentions, urgent (Notify), and replyTo when a room send fails", async () => {
 		const qc = new QueryClient();
-		const api = new PikaApi("https://pika.test/", (async () =>
-			new Response(JSON.stringify({ error: "failed" }), { status: 500, headers: { "content-type": "application/json" } })) as typeof fetch);
+		const api = new PikaApi(
+			"https://pika.test/",
+			(async () =>
+				new Response(JSON.stringify({ error: "failed" }), {
+					status: 500,
+					headers: { "content-type": "application/json" },
+				})) as typeof fetch,
+		);
 		const drafts = createMemoryMessageDrafts();
 		const wrapper = ({ children }: { children: ReactNode }) => (
 			<QueryClientProvider client={qc}>
@@ -403,7 +415,10 @@ describe("Cloud Conversations requestId preservation across reload and 409 idemp
 				});
 			}
 			if (url.includes("/cloud/conversations/cc_1")) {
-				return new Response(JSON.stringify(makeConversation({ id: "cc_1" })), { status: 200, headers: { "content-type": "application/json" } });
+				return new Response(JSON.stringify(makeConversation({ id: "cc_1" })), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
 			}
 			return new Response(JSON.stringify({ items: [makeConversation({ id: "cc_1" })], nextCursor: null }), {
 				status: 200,

@@ -1,7 +1,7 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { UI_ICON_STROKE } from "./icons";
-import { cn } from "./ui";
+import { cn, Pressable } from "./ui";
 
 const CHILD_PAGE = 100;
 const STRING_PREVIEW = 300;
@@ -32,13 +32,12 @@ function Scalar({ value }: { value: unknown }) {
 			<span className="hljs-string [overflow-wrap:anywhere] whitespace-pre-wrap">
 				"{long && !full ? `${value.slice(0, STRING_PREVIEW)}…` : value}"
 				{long && (
-					<button
-						type="button"
+					<Pressable
 						onClick={() => setFull(!full)}
 						className="ml-1 rounded-sm px-1 font-sans text-meta text-muted hover:bg-hover hover:text-ink"
 					>
 						{full ? "less" : `${value.length.toLocaleString("en-US")} chars`}
-					</button>
+					</Pressable>
 				)}
 			</span>
 		);
@@ -70,8 +69,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 	const entries: [string, unknown][] = Array.isArray(value) ? value.map((item, index) => [String(index), item]) : Object.entries(value);
 	return (
 		<div data-json-node="">
-			<button
-				type="button"
+			<Pressable
 				aria-expanded={open}
 				onClick={() => setOpen(!open)}
 				className="flex items-center gap-1 rounded-sm py-px pr-1.5 text-left hover:bg-hover"
@@ -79,20 +77,19 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 				<Chevron open={open} />
 				{label}
 				<span className="text-subtle">{preview(value)}</span>
-			</button>
+			</Pressable>
 			{open && (
 				<div className={cn("ml-1.5 border-l border-line pl-1", depth > 12 && "pl-1")}>
 					{entries.slice(0, shown).map(([key, child]) => (
 						<Node key={key} name={key} value={child} depth={depth + 1} defaultOpen={false} />
 					))}
 					{entries.length > shown && (
-						<button
-							type="button"
+						<Pressable
 							onClick={() => setShown(shown + CHILD_PAGE)}
 							className="ml-4 rounded-sm px-1 font-sans text-meta text-muted hover:bg-hover hover:text-ink"
 						>
 							Show {Math.min(CHILD_PAGE, entries.length - shown)} more of {entries.length - shown}
-						</button>
+						</Pressable>
 					)}
 				</div>
 			)}
@@ -103,10 +100,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 /** Collapsible JSON viewer; children render only when their parent is open. */
 export function JsonTree({ value, className }: { value: unknown; className?: string }) {
 	return (
-		<div
-			className={cn("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-meta", className)}
-			data-json-tree=""
-		>
+		<div className={cn("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-meta", className)} data-json-tree="">
 			<Node value={value} depth={0} defaultOpen />
 		</div>
 	);

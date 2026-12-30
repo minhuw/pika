@@ -1,16 +1,16 @@
 import { webcrypto } from "node:crypto";
 import {
 	answerHandshake,
-	finishNodeHandshake,
-	generateIdentity,
-	parseChannelBody,
-	parseClientMessage,
-	parseJson,
 	type Body,
 	type ClientMessage,
+	finishNodeHandshake,
+	generateIdentity,
 	type Identity,
 	type NodeMessage,
 	type NodePending,
+	parseChannelBody,
+	parseClientMessage,
+	parseJson,
 	type Session,
 	type Welcome,
 } from "../../src/nodes/contract";
@@ -105,7 +105,13 @@ export class FakeNode {
 			role: "admin",
 			protocolVersion: 1,
 			capabilities: ["terminal", "files"],
-			limits: { maxRecordBytes: 1 << 20, maxSnapshotBytes: 512 << 10, maxReadBytes: 512 << 10, maxUploadBytes: 256 << 20, maxUploadChunkBytes: 512 << 10 },
+			limits: {
+				maxRecordBytes: 1 << 20,
+				maxSnapshotBytes: 512 << 10,
+				maxReadBytes: 512 << 10,
+				maxUploadBytes: 256 << 20,
+				maxUploadChunkBytes: 512 << 10,
+			},
 		};
 	}
 
@@ -218,7 +224,12 @@ export function socketTo(node: FakeNode, name = "mac"): () => WebSocketLike {
 		queueMicrotask(() => {
 			(socket as { readyState: number }).readyState = 1;
 			socket.onopen?.(new Event("open"));
-			emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+			emit({
+				type: "welcome",
+				serverVersion: "0.9.0",
+				transportVersion: 2,
+				limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 },
+			});
 			emit({ type: "nodes", items: [{ id: node.id, name, online: true }] });
 		});
 		return socket;

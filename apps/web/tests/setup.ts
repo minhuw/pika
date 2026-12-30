@@ -1,6 +1,6 @@
-import { cleanup } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 import { installMatchMedia } from "./support/media";
 

@@ -5,7 +5,7 @@ import { foldGaps, layoutOverview, makeScale, overviewLanes, traceIntervals } fr
 import { assistantMessage, entry, header, summary, toolCall, turn, userMessage } from "./support/fixtures";
 import { installMatchMedia } from "./support/media";
 import { firstRender, mockLayout, renderApp } from "./support/render";
-import { createFakeServer, traceOf, type FakeSession } from "./support/server";
+import { createFakeServer, type FakeSession, traceOf } from "./support/server";
 import { entryCalls, inspector, key, manyTurns, row, rows, selected, session, slideOver } from "./support/trajectory";
 
 const q = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
@@ -13,14 +13,22 @@ const pane = () => q("[data-ledger] [data-scroll-pane]")!;
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const click = (el: Element) => fireEvent.click(el);
 const clickBtn = (name: string | RegExp, root?: HTMLElement) => click((root ? within(root) : screen).getByRole("button", { name }));
-const waitEl = (sel: string, opts = firstRender) => waitFor(() => { const el = q(sel); expect(el).not.toBeNull(); return el!; }, opts);
+const waitEl = (sel: string, opts = firstRender) =>
+	waitFor(() => {
+		const el = q(sel);
+		expect(el).not.toBeNull();
+		return el!;
+	}, opts);
 const open = (path: string, opts: Parameters<typeof createFakeServer>[0] = { sessions: [session()] }) => {
 	const server = createFakeServer(opts);
 	return { server, ...renderApp(path, server.fetch) };
 };
 const scrollPane = (top: number) => {
 	const node = pane();
-	act(() => { node.scrollTop = Math.max(0, Math.min(top, node.scrollHeight - node.clientHeight)); node.dispatchEvent(new Event("scroll")); });
+	act(() => {
+		node.scrollTop = Math.max(0, Math.min(top, node.scrollHeight - node.clientHeight));
+		node.dispatchEvent(new Event("scroll"));
+	});
 };
 async function traceFetches(server: { calls: string[] }, id: string, count: number) {
 	const fetched = () => server.calls.filter((c) => c === `/api/v1/sessions/${id}/trace`).length;
@@ -30,11 +38,18 @@ async function traceFetches(server: { calls: string[] }, id: string, count: numb
 async function withFakeTimers(fn: () => Promise<void>, reducedMotion = false) {
 	const restoreMedia = reducedMotion ? installMatchMedia((query) => query.includes("reduce")) : undefined;
 	vi.useFakeTimers({ shouldAdvanceTime: true });
-	try { await fn(); } finally { vi.useRealTimers(); restoreMedia?.(); }
+	try {
+		await fn();
+	} finally {
+		vi.useRealTimers();
+		restoreMedia?.();
+	}
 }
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+});
 afterEach(() => restore());
 
 describe("a trace with missing times", () => {
@@ -42,18 +57,45 @@ describe("a trace with missing times", () => {
 		const now = Date.now();
 		const iso = (ms: number) => new Date(now - 30_000 + ms).toISOString();
 		const child = (id: string, callId: string, entryCount: number): ChildSession => ({
-			...summary(id, { parentSessionId: "p", entryCount, startedAt: iso(2000), lastAt: iso(entryCount ? 9000 : 2000), title: `Child ${id}` }),
-			parentToolCallId: callId, link: { kind: "subagent", parentSessionId: "p", parentToolCallId: callId, agentType: "worker", description: `Work ${id}` },
+			...summary(id, {
+				parentSessionId: "p",
+				entryCount,
+				startedAt: iso(2000),
+				lastAt: iso(entryCount ? 9000 : 2000),
+				title: `Child ${id}`,
+			}),
+			parentToolCallId: callId,
+			link: { kind: "subagent", parentSessionId: "p", parentToolCallId: callId, agentType: "worker", description: `Work ${id}` },
 		});
 		const children = [child("fresh", "call_new", 0), child("wf_a", "call_wf", 0), child("wf_b", "call_wf", 3)];
 		const entries: Entry[] = [
-			entry(0, header("p")), entry(1, userMessage("Delegate", now - 30_000)),
-			entry(2, assistantMessage([toolCall("call_new", "Agent", { subagent_type: "worker", description: "Fix tests" }), toolCall("call_wf", "SubagentWorkflow", { name: "fanout" })], now - 28_000)),
+			entry(0, header("p")),
+			entry(1, userMessage("Delegate", now - 30_000)),
+			entry(
+				2,
+				assistantMessage(
+					[
+						toolCall("call_new", "Agent", { subagent_type: "worker", description: "Fix tests" }),
+						toolCall("call_wf", "SubagentWorkflow", { name: "fanout" }),
+					],
+					now - 28_000,
+				),
+			),
 		];
-		const empty = (id: string, entryCount = 0): FakeSession => ({ detail: summary(id, { entryCount, parentSessionId: "p" }), entries: [], turns: [] });
+		const empty = (id: string, entryCount = 0): FakeSession => ({
+			detail: summary(id, { entryCount, parentSessionId: "p" }),
+			entries: [],
+			turns: [],
+		});
 		return [
-			{ detail: summary("p", { title: "Delegating", entryCount: entries.length, lastAt: iso(2000), childCount: children.length, children }), entries, turns: [turn(0, 1, 2, { userText: "Delegate", at: iso(0), durationMs: 2000, modelCalls: 1, toolCalls: 2 })] },
-			empty("fresh"), empty("wf_a"), empty("wf_b", 3),
+			{
+				detail: summary("p", { title: "Delegating", entryCount: entries.length, lastAt: iso(2000), childCount: children.length, children }),
+				entries,
+				turns: [turn(0, 1, 2, { userText: "Delegate", at: iso(0), durationMs: 2000, modelCalls: 1, toolCalls: 2 })],
+			},
+			empty("fresh"),
+			empty("wf_a"),
+			empty("wf_b", 3),
 		];
 	}
 
@@ -61,10 +103,20 @@ describe("a trace with missing times", () => {
 		const errors = vi.spyOn(console, "error");
 		const sessions = spawning();
 		const trace = traceOf(sessions[0]);
-		expect(trace.children.map((c) => [c.sessionId, c.startedAt === undefined])).toEqual([["fresh", true], ["wf_a", true], ["wf_b", false]]);
+		expect(trace.children.map((c) => [c.sessionId, c.startedAt === undefined])).toEqual([
+			["fresh", true],
+			["wf_a", true],
+			["wf_b", false],
+		]);
 		open("/s/p", { sessions });
 		const workflow = await waitFor(() => row("[data-kind='agent'][data-seq='2'][data-running]:not([data-depth])"), firstRender);
-		expect([q("[data-overview]") !== null, layoutOverview(trace, makeScale(foldGaps(traceIntervals(trace)), 800), overviewLanes()).filter((i) => i.lane === "agents").map((i) => i.childId).sort()]).toEqual([true, ["fresh", "wf_a", "wf_b"]]);
+		expect([
+			q("[data-overview]") !== null,
+			layoutOverview(trace, makeScale(foldGaps(traceIntervals(trace)), 800), overviewLanes())
+				.filter((i) => i.lane === "agents")
+				.map((i) => i.childId)
+				.sort(),
+		]).toEqual([true, ["fresh", "wf_a", "wf_b"]]);
 		clickBtn("Expand subagent", rows().find((n) => n.textContent?.includes("fanout"))!);
 		const fresh = await waitFor(() => row("[data-record='child'][data-child='wf_a']"));
 		expect(fresh.textContent).toContain("—");
@@ -76,7 +128,10 @@ describe("a trace with missing times", () => {
 		for (const bad of ["NaN", "Invalid Date", "1970"]) expect(document.body.textContent).not.toContain(bad);
 		click(screen.getByRole("radio", { name: "Transcript" }));
 		await waitEl("[data-transcript-overview] [data-overview]", undefined);
-		expect([q("[data-trajectory-error], [data-overview-error]"), errors.mock.calls.some((c) => String(c[0]).includes("failed to render"))]).toEqual([null, false]);
+		expect([
+			q("[data-trajectory-error], [data-overview-error]"),
+			errors.mock.calls.some((c) => String(c[0]).includes("failed to render")),
+		]).toEqual([null, false]);
 	});
 
 	it("shows a calm error with a link to the transcript when the trajectory cannot render, and logs it", async () => {
@@ -100,8 +155,25 @@ describe("keyboard scope", () => {
 		await waitFor(() => expect(rows()).toHaveLength(9), firstRender);
 		const replay = q("[data-replay]")!;
 		const speed = within(replay).getByRole("button", { name: "60×" });
-		for (const target of [speed, screen.getByRole("radio", { name: "Trajectory" }), within(q("[data-session-header]")!).getByRole("link", { name: "pika" })]) {
-			for (const name of ["ArrowDown", "ArrowUp", "j", "k", "Enter", "[", "]", "ArrowRight"]) expect(fireEvent.keyDown(target, { key: name }), `${name} on ${target.textContent}`).toBe(true);
+		// Base UI roving-focus widgets (the replay-speed SegmentedControl and the View RadioGroup) own the
+		// arrow keys (and Enter/Space activation on the radio) themselves, so those keys are
+		// default-prevented by the control, never by the ledger; the remaining ledger keys must pass
+		// through untouched on every control target, and the ledger selection must not move either way.
+		for (const target of [
+			speed,
+			screen.getByRole("radio", { name: "Trajectory" }),
+			within(q("[data-session-header]")!).getByRole("link", { name: "pika" }),
+		]) {
+			const roving = target === speed || target.getAttribute("role") === "radio";
+			for (const name of ["j", "k", "[", "]"])
+				expect(fireEvent.keyDown(target, { key: name }), `${name} on ${target.textContent}`).toBe(true);
+			// Arrow/Enter keys are not fired at roving controls: Base UI would move real focus/selection
+			// in jsdom as a side effect, perturbing the ledger assertions below.
+			if (!roving) {
+				for (const name of ["ArrowDown", "ArrowUp", "ArrowRight", "Enter"])
+					expect(fireEvent.keyDown(target, { key: name }), `${name} on ${target.textContent}`).toBe(true);
+			}
+			if (!roving) expect(fireEvent.keyDown(target, { key: "ArrowLeft" }), `ArrowLeft on ${target.textContent}`).toBe(true);
 		}
 		expect(selected()).toBeNull();
 		const listbox = screen.getByRole("listbox", { name: "Session records" });
@@ -112,7 +184,11 @@ describe("keyboard scope", () => {
 		for (const target of [within(inspector()).getByRole("tab", { name: "Input" }), q("[data-scroll-pane]", inspector())!]) {
 			for (const name of ["ArrowDown", "ArrowUp", "Enter", "j"]) expect(fireEvent.keyDown(target, { key: name })).toBe(true);
 		}
-		expect([selected()?.dataset.kind, fireEvent.keyDown(speed, { key: "/" }), document.activeElement]).toEqual(["shell", false, screen.getByRole("searchbox", { name: "Filter records" })]);
+		expect([selected()?.dataset.kind, fireEvent.keyDown(speed, { key: "/" }), document.activeElement]).toEqual([
+			"shell",
+			false,
+			screen.getByRole("searchbox", { name: "Filter records" }),
+		]);
 		expect(screen.getByRole("heading", { name: "Fix the flaky test", level: 1 })).toBeTruthy();
 		clickBtn("Replay the session", replay);
 		await waitFor(() => expect(replay.dataset.status).toBe("playing"));
@@ -124,7 +200,11 @@ describe("keyboard scope", () => {
 		localStorage.setItem("pika-session-view", "transcript");
 		open("/s/t1");
 		await waitEl("[data-turn='1']");
-		for (const [k, expected] of [["j", "0"], ["j", "1"], ["k", "0"]] as const) {
+		for (const [k, expected] of [
+			["j", "0"],
+			["j", "1"],
+			["k", "0"],
+		] as const) {
 			key(k);
 			await waitFor(() => expect(q("[data-turn][data-active]")?.dataset.turn).toBe(expected));
 		}
@@ -138,22 +218,55 @@ describe("a selected record in a live session", () => {
 		withFakeTimers(async () => {
 			const now = Date.now();
 			const at = (ms: number) => new Date(now - 60_000 + ms).toISOString();
-			const raw = (seq: number, id: string, message: Record<string, unknown>, ms: number) => entry(seq, { type: "message", id, message, timestamp: at(ms) } as never);
+			const raw = (seq: number, id: string, message: Record<string, unknown>, ms: number) =>
+				entry(seq, { type: "message", id, message, timestamp: at(ms) } as never);
 			const fixture: FakeSession = {
 				detail: summary("live", { title: "Live session", lastAt: at(5000), entryCount: 3, startedAt: at(0) }),
-				entries: [entry(0, header("live")), raw(1, "u", { role: "user", content: "Go", timestamp: now - 60_000 }, 0), raw(2, "a", { role: "assistant", content: [toolCall("run", "bash", { command: "make check" })], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, timestamp: now - 59_000 }, 1000)],
+				entries: [
+					entry(0, header("live")),
+					raw(1, "u", { role: "user", content: "Go", timestamp: now - 60_000 }, 0),
+					raw(
+						2,
+						"a",
+						{
+							role: "assistant",
+							content: [toolCall("run", "bash", { command: "make check" })],
+							usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+							timestamp: now - 59_000,
+						},
+						1000,
+					),
+				],
 				turns: [turn(0, 1, 2, { userText: "Go", at: at(0), durationMs: 1000 })],
 			};
 			const { server } = open("/s/live", { sessions: [fixture] });
 			click(await waitFor(() => row("[data-kind='shell'][data-running]"), firstRender));
 			click(within(inspector()).getByRole("tab", { name: "Output" }));
 			await waitFor(() => expect(inspector().textContent).toContain("No result recorded."));
-			fixture.entries.push(raw(3, "r", { role: "toolResult", toolCallId: "run", toolName: "bash", content: [{ type: "text", text: "all checks passed" }], isError: false, timestamp: now - 2000 }, 58_000));
+			fixture.entries.push(
+				raw(
+					3,
+					"r",
+					{
+						role: "toolResult",
+						toolCallId: "run",
+						toolName: "bash",
+						content: [{ type: "text", text: "all checks passed" }],
+						isError: false,
+						timestamp: now - 2000,
+					},
+					58_000,
+				),
+			);
 			fixture.turns[0] = { ...fixture.turns[0], endSeq: 3 };
 			fixture.detail = { ...fixture.detail, entryCount: 4, lastAt: new Date().toISOString() };
 			await traceFetches(server, "live", 2);
 			await waitFor(() => expect(inspector().textContent).toContain("all checks passed"));
-			expect([entryCalls(server.calls).includes("/api/v1/sessions/live/entries?from=3&to=3&limit=1"), row("[data-kind='shell']").dataset.running, selected()?.dataset.kind]).toEqual([true, undefined, "shell"]);
+			expect([
+				entryCalls(server.calls).includes("/api/v1/sessions/live/entries?from=3&to=3&limit=1"),
+				row("[data-kind='shell']").dataset.running,
+				selected()?.dataset.kind,
+			]).toEqual([true, undefined, "shell"]);
 		}));
 });
 
@@ -165,7 +278,13 @@ describe("replay", () => {
 			clickBtn("Replay the session");
 			await advance(700);
 			const current = await waitEl("[data-replay-current]", undefined);
-			expect([current.dataset.turnIndex, current.getAttribute("aria-selected"), selected(), slideOver()?.dataset.slideOver, slideOver()?.hasAttribute("inert")]).toEqual(["0", "false", null, "closed", true]);
+			expect([
+				current.dataset.turnIndex,
+				current.getAttribute("aria-selected"),
+				selected(),
+				slideOver()?.dataset.slideOver,
+				slideOver()?.hasAttribute("inert"),
+			]).toEqual(["0", "false", null, "closed", true]);
 			key("Escape");
 			await waitFor(() => expect(rows().map((n) => n.dataset.turnIndex)).toEqual(["42", "43", "44"]));
 			expect(selected()).toBeNull();
@@ -179,7 +298,9 @@ describe("replay", () => {
 		fireEvent.change(filter, { target: { value: "grep" } });
 		await waitFor(() => expect(rows().map((n) => n.dataset.kind)).toEqual(["read"]));
 		const trace = traceOf(fixture);
-		const edit = layoutOverview(trace, makeScale(foldGaps(traceIntervals(trace)), 800), overviewLanes()).find((i) => i.key === "t:t1:c_edit")!;
+		const edit = layoutOverview(trace, makeScale(foldGaps(traceIntervals(trace)), 800), overviewLanes()).find(
+			(i) => i.key === "t:t1:c_edit",
+		)!;
 		const at = { clientX: (edit.x0 + edit.x1) / 2, clientY: (edit.y0 + edit.y1) / 2, button: 0 };
 		fireEvent.pointerDown(q("[data-overview-plot]")!, at);
 		fireEvent.pointerUp(q("[data-overview-plot]")!, at);
@@ -193,7 +314,10 @@ describe("replay", () => {
 });
 
 describe("the live tail", () => {
-	beforeEach(() => { restore(); restore = mockLayout({ viewport: 400, rowHeight: 34 }); });
+	beforeEach(() => {
+		restore();
+		restore = mockLayout({ viewport: 400, rowHeight: 34 });
+	});
 
 	it("opens a finished session at the top and a live one at its tail", async () => {
 		const done = open("/s/done", { sessions: [manyTurns("done")] });
@@ -202,7 +326,10 @@ describe("the live tail", () => {
 		done.unmount();
 		open("/s/live", { sessions: [manyTurns("live", 45, { lastAt: new Date().toISOString() })] });
 		await waitFor(() => expect(pane().scrollTop).toBeGreaterThan(0), firstRender);
-		expect([pane().scrollTop, row("[data-seq='90']").textContent]).toEqual([pane().scrollHeight - pane().clientHeight, expect.stringContaining("Answer 44")]);
+		expect([pane().scrollTop, row("[data-seq='90']").textContent]).toEqual([
+			pane().scrollHeight - pane().clientHeight,
+			expect.stringContaining("Answer 44"),
+		]);
 	});
 
 	it("follows arriving records only from the tail, and neither scrolls nor fades in rows that expanding reveals", () =>
@@ -219,7 +346,10 @@ describe("the live tail", () => {
 			expect([pane().scrollTop, q(".row-in")]).toEqual([top, null]);
 			const append = (n: number) => {
 				const seq = fixture.entries.length;
-				fixture.entries.push(entry(seq, userMessage(`Question ${n}`, n * 10_000)), entry(seq + 1, assistantMessage([{ type: "text", text: `Answer ${n}` }], n * 10_000 + 2000)));
+				fixture.entries.push(
+					entry(seq, userMessage(`Question ${n}`, n * 10_000)),
+					entry(seq + 1, assistantMessage([{ type: "text", text: `Answer ${n}` }], n * 10_000 + 2000)),
+				);
 				fixture.turns.push(turn(n, seq, seq + 1, { userText: `Question ${n}`, at: new Date(n * 10_000).toISOString(), durationMs: 2000 }));
 				fixture.detail = { ...fixture.detail, entryCount: fixture.entries.length, lastAt: new Date().toISOString() };
 			};
@@ -247,7 +377,11 @@ describe("accessibility", () => {
 		await waitFor(() => expect(rows().length).toBeGreaterThan(5));
 		const options = within(listbox).getAllByRole("option");
 		const heads = options.filter((o) => o.hasAttribute("data-turn-head"));
-		expect([heads.length > 0, heads[0].getAttribute("aria-label"), options.every((o) => o.id && document.getElementById(o.id) === o)]).toEqual([true, expect.stringMatching(/^Turn \d+: Question \d+$/), true]);
+		expect([
+			heads.length > 0,
+			heads[0].getAttribute("aria-label"),
+			options.every((o) => o.id && document.getElementById(o.id) === o),
+		]).toEqual([true, expect.stringMatching(/^Turn \d+: Question \d+$/), true]);
 		fireEvent.keyDown(listbox, { key: "j" });
 		await waitFor(() => expect(selected()).not.toBeNull());
 		const id = listbox.getAttribute("aria-activedescendant");
@@ -269,7 +403,11 @@ describe("accessibility", () => {
 		await waitFor(() => expect(document.activeElement).toBe(inspector()));
 		fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 		await waitFor(() => expect(aside.dataset.slideOver).toBe("closed"));
-		expect([aside.hasAttribute("inert"), document.activeElement, selected()?.dataset.kind]).toEqual([true, screen.getByRole("listbox", { name: "Session records" }), "shell"]);
+		expect([aside.hasAttribute("inert"), document.activeElement, selected()?.dataset.kind]).toEqual([
+			true,
+			screen.getByRole("listbox", { name: "Session records" }),
+			"shell",
+		]);
 	});
 });
 
@@ -278,6 +416,10 @@ describe("transcript deep links", () => {
 		open("/s/t1?view=transcript&seq=5");
 		const target = await waitEl("[data-entry-seq='4'][data-highlighted]");
 		await waitFor(() => expect(q("[data-tool='read'] > button", target)!.getAttribute("aria-expanded")).toBe("true"));
-		expect([target.textContent, q("[data-tool-name='grep'] > button")!.getAttribute("aria-expanded"), document.querySelectorAll("[data-highlighted]").length]).toEqual([expect.stringContaining("export const base"), "false", 1]);
+		expect([
+			target.textContent,
+			q("[data-tool-name='grep'] > button")!.getAttribute("aria-expanded"),
+			document.querySelectorAll("[data-highlighted]").length,
+		]).toEqual([expect.stringContaining("export const base"), "false", 1]);
 	});
 });

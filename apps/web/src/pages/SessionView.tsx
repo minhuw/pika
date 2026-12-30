@@ -1,27 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
 import { Suspense, useCallback, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
-import { PikaLink as Link } from "../components/PikaLink";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Icon } from "../components/icons";
 import { MessageDialog } from "../components/MessageDialog";
-import { Badge, Button, Callout, cn, ErrorState, Skeleton, SkeletonLines } from "../components/ui";
+import { PikaLink as Link } from "../components/PikaLink";
+import { Badge, Button, Callout, Checkbox, cn, ErrorState, Pressable, Skeleton, SkeletonLines } from "../components/ui";
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
 import { isCloudDevice } from "../lib/devices";
 import { latePart } from "../lib/onDemand";
-import { readLocal, writeLocal } from "../lib/storage";
 import { useOnlineSessions } from "../lib/relay";
+import { readLocal, writeLocal } from "../lib/storage";
 import type { OnlineSession, SessionTrace } from "../lib/types";
 import { ViewStateProvider } from "../lib/viewState";
-import { SessionSlotsContext, SessionViewContext, type SessionSlots } from "../session/context";
+import { type SessionSlots, SessionSlotsContext, SessionViewContext } from "../session/context";
 import { isLive, useLiveUpdates } from "../session/live";
 import { CloudRuntimeBadge, HiddenBadge, SessionManageActions } from "../session/manage";
 import { InlineAgentChild, sessionContextFor } from "../session/subagents";
 import { TurnList } from "../session/TurnList";
 import type { OverviewItem } from "../trace/axis";
 import { useTrace } from "../trace/data";
-import { Breadcrumb, KpiStrip, SessionChips, ViewSwitch, type SessionViewMode } from "../trace/Header";
+import { Breadcrumb, KpiStrip, SessionChips, type SessionViewMode, ViewSwitch } from "../trace/Header";
 import { AgentTreeSkeleton } from "../tree/Skeleton";
 import { NotFoundPage } from "./NotFound";
 
@@ -68,7 +68,12 @@ function SessionTimeline({
 }) {
 	return (
 		<div className={cn(framed ? TRANSCRIPT_COLUMN : TRAJECTORY_COLUMN, "mt-3")} data-transcript-overview="">
-			<div className={cn("min-h-[84px] pt-2 pb-1.5", framed ? "rounded-md border border-line bg-raised px-4" : "-mx-6 border-y border-line px-6")}>
+			<div
+				className={cn(
+					"min-h-[84px] pt-2 pb-1.5",
+					framed ? "rounded-md border border-line bg-raised px-4" : "-mx-6 border-y border-line px-6",
+				)}
+			>
 				<ErrorBoundary
 					label="the transcript's timeline"
 					resetKey={trace}
@@ -99,9 +104,9 @@ function TrajectoryError({ id, reset }: { id: string; reset: () => void }) {
 						<Link to={`/s/${encodeURIComponent(id)}?view=transcript`} className="text-accent hover:underline" data-open-transcript="">
 							Open the transcript
 						</Link>
-						<button type="button" onClick={reset} className="text-muted hover:text-ink">
+						<Pressable type="button" onClick={reset} className="text-muted hover:text-ink">
 							Try again
-						</button>
+						</Pressable>
 					</div>
 				</div>
 			</Callout>
@@ -117,9 +122,9 @@ function AgentTreeError({ reset }: { reset: () => void }) {
 				<div className="text-ui">
 					Something in this family’s records could not be drawn. The Subagents tile still lists the direct children.
 					<div className="mt-2">
-						<button type="button" onClick={reset} className="text-muted hover:text-ink">
+						<Pressable type="button" onClick={reset} className="text-muted hover:text-ink">
 							Try again
-						</button>
+						</Pressable>
 					</div>
 				</div>
 			</Callout>
@@ -210,7 +215,9 @@ function SessionPage({ id }: { id: string }) {
 	);
 	const selectOverview = useCallback(
 		(item: OverviewItem) => {
-			const seq = item.record?.seq ?? (item.turnIndex !== undefined ? trace.data?.turns.find((turn) => turn.index === item.turnIndex)?.startSeq : undefined);
+			const seq =
+				item.record?.seq ??
+				(item.turnIndex !== undefined ? trace.data?.turns.find((turn) => turn.index === item.turnIndex)?.startSeq : undefined);
 			if (seq !== undefined) focusOn(seq);
 		},
 		[trace.data, focusOn],
@@ -255,11 +262,13 @@ function SessionPage({ id }: { id: string }) {
 				</div>
 				<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 					{shown === "transcript" && (
-						<label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink">
-							<input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} className="accent-accent" />
+						<span className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink">
+							<Checkbox checked={showHidden} onCheckedChange={setShowHidden} aria-label="Show hidden entries" />
 							<Icon name="eye" size={14} />
-							Show hidden entries
-						</label>
+							<Pressable type="button" onClick={() => setShowHidden(!showHidden)} className="cursor-pointer">
+								Show hidden entries
+							</Pressable>
+						</span>
 					)}
 					{online && (
 						<Button type="button" variant="default" onClick={() => setMessaging(online)} aria-label="Message this session">
@@ -304,7 +313,11 @@ function SessionPage({ id }: { id: string }) {
 					{header}
 					<div className="flex min-h-0 flex-1 flex-col">
 						{trace.data ? (
-							<ErrorBoundary label="the trajectory view" resetKey={trace.data} fallback={({ reset }) => <TrajectoryError id={id} reset={reset} />}>
+							<ErrorBoundary
+								label="the trajectory view"
+								resetKey={trace.data}
+								fallback={({ reset }) => <TrajectoryError id={id} reset={reset} />}
+							>
 								<Suspense fallback={<TrajectorySkeleton />}>
 									<Trajectory key={id} sessionId={id} trace={trace.data} live={live} focusSeq={focusSeq} onFocusHandled={clearFocus} />
 								</Suspense>

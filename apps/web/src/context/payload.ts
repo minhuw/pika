@@ -153,7 +153,15 @@ function leadingSystem(items: unknown[], textFor: (item: Rec) => string): { part
 function piBlocks(message: Rec): Block[] {
 	const role = str(message.role);
 	if (role === "toolResult") {
-		return [{ kind: "tool-result", id: str(message.toolCallId), name: str(message.toolName), text: textOf(message.content), isError: message.isError === true }];
+		return [
+			{
+				kind: "tool-result",
+				id: str(message.toolCallId),
+				name: str(message.toolName),
+				text: textOf(message.content),
+				isError: message.isError === true,
+			},
+		];
 	}
 	if (role === "bashExecution") return [{ kind: "text", text: `$ ${str(message.command) ?? ""}\n${str(message.output) ?? ""}` }];
 	if (role === "compactionSummary" || role === "branchSummary") return [{ kind: "text", text: str(message.summary) ?? "" }];
@@ -256,7 +264,11 @@ function findLatestSystemMessage(entries: readonly Entry[]): SnapshotSystem | un
  * `parentId` ancestry (excluding `targetEntry` itself). Returns `null` when neither a
  * `pi-extensions.context-snapshot` nor a `compaction.systemMessage` nor a `system` message exists.
  */
-export function reconstructContextFromAncestry(targetEntry: Entry, orderedAncestors: readonly Entry[], sessionId: string): ModelRequest | null {
+export function reconstructContextFromAncestry(
+	targetEntry: Entry,
+	orderedAncestors: readonly Entry[],
+	sessionId: string,
+): ModelRequest | null {
 	let compactionIndex = -1;
 	for (let i = orderedAncestors.length - 1; i >= 0; i--) {
 		if (orderedAncestors[i].type === "compaction") {
@@ -399,7 +411,8 @@ const CONTEXT_FIELDS = new Set(["messages", "systemPrompt", "sections", "tools"]
 
 export function normalizeRequest(payload: unknown, hints: { fidelity?: string; api?: string } = {}): NormalRequest {
 	const shape = detectShape(payload, hints);
-	if (shape === "generic" || !isRecord(payload)) return { shape: "generic", system: null, systemMissing: [], tools: [], messages: [], settings: {} };
+	if (shape === "generic" || !isRecord(payload))
+		return { shape: "generic", system: null, systemMissing: [], tools: [], messages: [], settings: {} };
 	const parts = normalizePiContext(payload);
 	const settings: Rec = {};
 	for (const [key, value] of Object.entries(payload)) {
@@ -424,7 +437,8 @@ function comparable(value: unknown): unknown {
 	if (Array.isArray(out.content)) out.content = out.content.filter((block) => !isCachePoint(block));
 	if (Array.isArray(out.content) && out.content.length === 1) {
 		const [block] = out.content;
-		if (isRecord(block) && block.type === "text" && typeof block.text === "string" && Object.keys(block).length === 2) out.content = block.text;
+		if (isRecord(block) && block.type === "text" && typeof block.text === "string" && Object.keys(block).length === 2)
+			out.content = block.text;
 	}
 	return out;
 }
@@ -475,7 +489,13 @@ export function systemSections(text: string): Section[] {
 			if (close > i) {
 				flush();
 				const attrs = tag[2]?.trim();
-				sections.push({ title: attrs ? `${tag[1]} ${attrs}` : tag[1], text: lines.slice(i + 1, close).join("\n").trim() });
+				sections.push({
+					title: attrs ? `${tag[1]} ${attrs}` : tag[1],
+					text: lines
+						.slice(i + 1, close)
+						.join("\n")
+						.trim(),
+				});
 				current = { title: "", lines: [] };
 				i = close;
 				continue;

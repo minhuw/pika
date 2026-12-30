@@ -1,13 +1,13 @@
 import { memo, useId, useMemo, useState } from "react";
 import { ModelName } from "../components/ModelName";
-import { cn } from "../components/ui";
+import { Button, cn, SegmentedControl } from "../components/ui";
 import { plural } from "../lib/format";
 import { readLocal, writeLocal } from "../lib/storage";
 import type { SessionTrace } from "../lib/types";
-import type { Interval } from "./axis";
-import { buildBreakdown, type Breakdown, type BreakdownFamily, type BreakdownItem, type SubagentMode } from "./breakdown";
-import { MAX_DESCENDANTS, useDescendantTraces } from "./data";
 import { Chevron } from "../session/tools/shared";
+import type { Interval } from "./axis";
+import { type Breakdown, type BreakdownFamily, type BreakdownItem, buildBreakdown, type SubagentMode } from "./breakdown";
+import { MAX_DESCENDANTS, useDescendantTraces } from "./data";
 import { formatSpan } from "./format";
 import { FAMILY_CLASSES, FAMILY_LABELS, toolGlyph } from "./kinds";
 import { KindBullet, RunningDot } from "./parts";
@@ -66,12 +66,20 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 	const [mode, setModeState] = useState<SubagentMode>(() => stored(BREAKDOWN_MODE_KEY, ["one", "split"], "one"));
 	const [open, setOpenState] = useState(() => stored(BREAKDOWN_OPEN_KEY, ["open", "closed"], "closed") === "open");
 	const detailsId = useId();
-	const hasSubagents = trace.children.length > 0 || trace.records.some((record) => record.kind === "tool" && record.childSessionId !== undefined);
+	const hasSubagents =
+		trace.children.length > 0 || trace.records.some((record) => record.kind === "tool" && record.childSessionId !== undefined);
 	const split = mode === "split" && hasSubagents;
 	const descendants = useDescendantTraces(trace, split);
 	// A live session's running calls count up to now, as of its latest trace.
 	const breakdown = useMemo(
-		() => buildBreakdown({ trace, mode: split ? "split" : "one", traces: descendants.traces, now: live ? Date.now() : undefined, window: range }),
+		() =>
+			buildBreakdown({
+				trace,
+				mode: split ? "split" : "one",
+				traces: descendants.traces,
+				now: live ? Date.now() : undefined,
+				window: range,
+			}),
 		[trace, split, descendants.traces, live, range],
 	);
 	const hasCalls = useMemo(() => trace.records.some((record) => record.kind === "llm" || record.kind === "tool"), [trace]);
@@ -90,23 +98,29 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 	const pending = split ? descendants.wanted - descendants.traces.size - descendants.failed : 0;
 
 	return (
-		<div className="mt-1.5 border-t border-line/75 pt-1.5" data-breakdown="" data-mode={split ? "split" : "one"} data-range={range ? "" : undefined}>
+		<div
+			className="mt-1.5 border-t border-line/75 pt-1.5"
+			data-breakdown=""
+			data-mode={split ? "split" : "one"}
+			data-range={range ? "" : undefined}
+		>
 			{/* One compact bar by default; expanding shows the per-kind bullet row and per-model/tool breakdown. */}
 			<div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 whitespace-nowrap">
 				<h3 className="text-meta font-medium text-muted">Time by kind</h3>
 				{range && (
 					// The range it counts, as the ledger's toolbar shows it; clearing it here clears it everywhere.
-					<button
-						type="button"
+					<Button
+						variant="outline"
+						size="xs"
 						onClick={onClearRange}
-						className="-mx-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm border border-line-strong bg-raised px-1.5 text-meta text-ink hover:bg-hover"
+						className="-mx-1 gap-1 px-1.5 text-meta text-ink"
 						title="Only the selected time range counts. Clear it (Esc)"
 						data-breakdown-range=""
 					>
 						<span className="tnum">{rangeLabel}</span>
 						<span aria-hidden="true">×</span>
 						<span className="sr-only">Clear range</span>
-					</button>
+					</Button>
 				)}
 				<span
 					className="tnum shrink-0 text-meta text-muted"
@@ -128,44 +142,39 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 					{hasSubagents && (
 						<div className="flex items-center gap-1.5 text-meta text-muted">
 							<span aria-hidden="true">Subagents</span>
-							<div className="flex h-6 items-center gap-0.5 rounded-sm border border-line bg-soft p-0.5" role="group" aria-label="Subagents">
-								{MODES.map((option) => (
-									<button
-										key={option.mode}
-										type="button"
-										onClick={() => setMode(option.mode)}
-										aria-pressed={mode === option.mode}
-										title={option.title}
-										className={cn(
-											"h-full rounded-xs px-2 text-meta font-medium transition-colors duration-150",
-											mode === option.mode ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
-										)}
-										data-breakdown-mode={option.mode}
-									>
-										{option.label}
-									</button>
-								))}
-							</div>
+							<SegmentedControl<SubagentMode>
+								label="Subagents"
+								value={mode}
+								onChange={setMode}
+								size="xs"
+								options={MODES.map((option) => ({ value: option.mode, label: option.label, title: option.title }))}
+							/>
 						</div>
 					)}
-					<button
-						type="button"
+					<Button
+						variant="ghost"
+						size="xs"
 						onClick={toggle}
 						aria-expanded={open}
 						aria-controls={detailsId}
-						className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
+						className="gap-1 px-1.5 text-meta text-muted hover:text-ink"
 						data-breakdown-details-toggle=""
 					>
 						<Chevron open={open} size={14} className="text-current" />
 						By model and tool
-					</button>
+					</Button>
 				</div>
 			</div>
 			{open && !empty && (
 				<div id={detailsId} className="mt-2 space-y-2">
 					<ul className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-meta" aria-label="Time by kind" data-breakdown-kinds="">
 						{breakdown.families.map((family) => (
-							<li key={family.family} className="flex shrink-0 items-center gap-1.5" data-breakdown-family={family.family} title={`${plural(family.count, "call")}`}>
+							<li
+								key={family.family}
+								className="flex shrink-0 items-center gap-1.5"
+								data-breakdown-family={family.family}
+								title={`${plural(family.count, "call")}`}
+							>
 								<KindBullet family={family.family} size={14} />
 								<span>{FAMILY_LABELS[family.family]}</span>
 								<span className="tnum font-medium" data-breakdown-time="">
@@ -195,7 +204,11 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 /** The kinds' shares as one bar, in their line colours. */
 function BreakdownBar({ breakdown }: { breakdown: Breakdown }) {
 	return (
-		<span className="flex h-[7px] min-w-[96px] flex-1 gap-[2px] max-md:order-last max-md:basis-full" aria-hidden="true" data-breakdown-bar="">
+		<span
+			className="flex h-[7px] min-w-[96px] flex-1 gap-[2px] max-md:order-last max-md:basis-full"
+			aria-hidden="true"
+			data-breakdown-bar=""
+		>
 			{breakdown.families.map((family) =>
 				family.ms > 0 ? (
 					<span
@@ -289,12 +302,19 @@ function FamilyDetails({ family, total }: { family: BreakdownFamily; total: numb
 
 function ItemRow({ item, total }: { item: BreakdownItem; total: number }) {
 	let name;
-	if (item.kind === "model") name = item.name ? <ModelName model={item.name} keepName /> : <span className="min-w-0 truncate text-muted italic">Unknown model</span>;
+	if (item.kind === "model")
+		name = item.name ? <ModelName model={item.name} keepName /> : <span className="min-w-0 truncate text-muted italic">Unknown model</span>;
 	else if (item.kind === "tool") name = <span className="mono min-w-0 truncate text-meta">{item.label}</span>;
 	else name = <span className="min-w-0 truncate">{item.label}</span>;
 	return (
-		<li className="flex h-6 min-w-0 items-center gap-2 border-b border-line" title={`${item.label || "Unknown model"}: ${plural(item.count, "call")}, ${formatSpan(item.ms)}`} data-breakdown-item={item.name}>
-			{item.kind !== "model" && <KindBullet family={item.family} glyph={item.kind === "tool" ? toolGlyph(item.name) : undefined} size={14} />}
+		<li
+			className="flex h-6 min-w-0 items-center gap-2 border-b border-line"
+			title={`${item.label || "Unknown model"}: ${plural(item.count, "call")}, ${formatSpan(item.ms)}`}
+			data-breakdown-item={item.name}
+		>
+			{item.kind !== "model" && (
+				<KindBullet family={item.family} glyph={item.kind === "tool" ? toolGlyph(item.name) : undefined} size={14} />
+			)}
 			{name}
 			<span className="tnum ml-auto shrink-0 text-muted">{item.count}×</span>
 			<span className="tnum w-[52px] shrink-0 text-right">{formatSpan(item.ms)}</span>

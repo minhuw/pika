@@ -32,10 +32,7 @@ afterEach(cleanup);
 function ToastEmitter() {
 	const toast = useToast();
 	return (
-		<Button
-			variant="secondary"
-			onClick={() => toast.show("Settings saved", { timeout: 2200, data: { settingsToast: true } })}
-		>
+		<Button variant="secondary" onClick={() => toast.show("Settings saved", { timeout: 2200, data: { settingsToast: true } })}>
 			Emit toast
 		</Button>
 	);
@@ -183,12 +180,20 @@ describe("Unified components/ui/ Wave A primitives", () => {
 				<ActionRow
 					title="pika"
 					meta={["mac-studio", "main"]}
-					action={<Button variant="secondary" size="xs">Open</Button>}
+					action={
+						<Button variant="secondary" size="xs">
+							Open
+						</Button>
+					}
 					menuItems={[{ id: "delete", label: "Delete", destructive: true, onSelect: onDelete }]}
 				/>
 				<ComposerFrame
 					topStrip={<Badge>Context</Badge>}
-					controlsLeft={<Button variant="ghost" size="xs">Model</Button>}
+					controlsLeft={
+						<Button variant="ghost" size="xs">
+							Model
+						</Button>
+					}
 					controlsRight={<ComposerSubmitButton label="Send message">↑</ComposerSubmitButton>}
 				>
 					<Textarea aria-label="Prompt" autoGrow />

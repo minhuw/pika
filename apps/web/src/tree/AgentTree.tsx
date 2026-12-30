@@ -1,19 +1,19 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { type CSSProperties, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { CostDot } from "../components/CostDot";
 import { Icon } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
 import { PikaLink as Link } from "../components/PikaLink";
-import { Badge, Callout, cn, ErrorState } from "../components/ui";
+import { Badge, Button, Callout, cn, ErrorState } from "../components/ui";
 import { useApi } from "../lib/api";
 import { costStep, formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
 import { useViewState } from "../lib/viewState";
 import { useScrollMargin } from "../lib/virtual";
-import { useFamily } from "./data";
-import { continuesAt, defaultExpanded, expandAll, familyTotals, visibleRows, type FamilyNode, type FamilyTree } from "./model";
 import { KindBullet } from "../trace/parts";
-import { Caret, KIND_CLASSES, KindPill, lineTones, rowLabel, TreeLines, TreeStub, type Kind } from "./parts";
+import { useFamily } from "./data";
+import { continuesAt, defaultExpanded, expandAll, type FamilyNode, type FamilyTree, familyTotals, visibleRows } from "./model";
+import { Caret, KIND_CLASSES, type Kind, KindPill, lineTones, rowLabel, TreeLines, TreeStub } from "./parts";
 import { AgentTreeSkeleton } from "./Skeleton";
 
 /** Fixed row height matching `h-7` (28px) so `@tanstack/react-virtual` needs no per-row DOM measurement. */
@@ -206,7 +206,7 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 		}
 	};
 	const [focusedId, setFocusedId] = useState(sessionId);
-	const focused = rowIndexById.has(focusedId) ? focusedId : (rowIndexById.has(sessionId) ? sessionId : rows[0]?.id);
+	const focused = rowIndexById.has(focusedId) ? focusedId : rowIndexById.has(sessionId) ? sessionId : rows[0]?.id;
 
 	const scrollRoot = useScrollRoot();
 	const listRef = useRef<HTMLDivElement>(null);
@@ -290,26 +290,28 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 		event.preventDefault();
 	};
 
-	const button = "inline-flex h-6 items-center rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink";
 	return (
 		<div className="px-6 pt-3 pb-8" data-agent-tree="">
 			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
 				<span className="tnum text-ui text-muted" data-tree-summary="">
-					{plural(totals.sessions, "session")} · {plural(totals.levels, "level")} · {formatCost(totals.cost)} · {formatCount(totals.tokens)} tokens across the tree
+					{plural(totals.sessions, "session")} · {plural(totals.levels, "level")} · {formatCost(totals.cost)} · {formatCount(totals.tokens)}{" "}
+					tokens across the tree
 				</span>
 				<span className="ml-auto flex items-center gap-0.5">
-					<button type="button" className={button} onClick={() => setExpanded([...expandAll(family)])}>
+					<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={() => setExpanded([...expandAll(family)])}>
 						Expand all
-					</button>
-					<button type="button" className={button} onClick={() => setExpanded([])}>
+					</Button>
+					<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={() => setExpanded([])}>
 						Collapse all
-					</button>
+					</Button>
 				</span>
 			</div>
 			{family.truncated && (
 				<div className="mt-2" data-tree-truncated="">
 					<Callout title="Only part of this family is shown">
-						<div className="text-ui">Only the first 2,000 sessions, at most 32 levels deep, are listed; the rest of the tree was left out.</div>
+						<div className="text-ui">
+							Only the first 2,000 sessions, at most 32 levels deep, are listed; the rest of the tree was left out.
+						</div>
 					</Callout>
 				</div>
 			)}

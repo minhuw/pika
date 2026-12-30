@@ -43,17 +43,27 @@ export class Disk {
 	connect(options?: { safeWrite?: boolean }): NodeFiles {
 		this.watches.clear();
 		this.#listeners.clear();
-		return new NodeFiles({
-			request: async <K extends RequestType>(type: K, params: Requests[K]) => this.#answer(type, params) as Results[K],
-			onEvent: (listener) => {
-				this.#listeners.add(listener);
-				return () => this.#listeners.delete(listener);
+		return new NodeFiles(
+			{
+				request: async <K extends RequestType>(type: K, params: Requests[K]) => this.#answer(type, params) as Results[K],
+				onEvent: (listener) => {
+					this.#listeners.add(listener);
+					return () => this.#listeners.delete(listener);
+				},
 			},
-		}, options);
+			options,
+		);
 	}
 	stat(path: string): Stat | undefined {
 		const data = this.files.get(path);
-		return data && { size: data.length, mtimeMs: this.mtimes.get(path) ?? 1, ...(this.noCtime ? {} : { ctimeMs: this.ctimes.get(path) ?? 1 }), hash: createHash("sha256").update(data).digest("hex") };
+		return (
+			data && {
+				size: data.length,
+				mtimeMs: this.mtimes.get(path) ?? 1,
+				...(this.noCtime ? {} : { ctimeMs: this.ctimes.get(path) ?? 1 }),
+				hash: createHash("sha256").update(data).digest("hex"),
+			}
+		);
 	}
 	text(path = NOTES) {
 		return this.files.get(path)?.toString("utf8");
@@ -79,14 +89,17 @@ export class Disk {
 	}
 	#answer(type: RequestType, params: unknown): unknown {
 		const { path, ...rest } = params as Requests["fs.write"];
-		const fail = (code: string, current?: Stat) => new NodeRequestError({ code: code as never, message: code, ...(current ? { current } : {}) });
+		const fail = (code: string, current?: Stat) =>
+			new NodeRequestError({ code: code as never, message: code, ...(current ? { current } : {}) });
 		const data = this.files.get(path);
 		switch (type) {
 			case "fs.read": {
 				if (!data) throw fail("not_found");
 				if (data.length > 512 * 1024) throw fail("too_large");
 				const text = data.toString("utf8");
-				return Buffer.from(text).equals(data) ? { encoding: "utf8", data: text, stat: this.stat(path) } : { encoding: "base64", data: data.toString("base64url"), stat: this.stat(path) };
+				return Buffer.from(text).equals(data)
+					? { encoding: "utf8", data: text, stat: this.stat(path) }
+					: { encoding: "base64", data: data.toString("base64url"), stat: this.stat(path) };
 			}
 			case "fs.write": {
 				if (this.swallow) return new Promise(() => {});
@@ -95,7 +108,12 @@ export class Disk {
 				this.writes.push({ data: rest.data, expected: rest.expected });
 				if (this.broken) throw fail(this.broken);
 				const now = this.stat(path);
-				const ok = "absent" in rest.expected ? !now : "hash" in rest.expected ? now?.hash === rest.expected.hash : now?.mtimeMs === rest.expected.mtimeMs && now.size === rest.expected.size;
+				const ok =
+					"absent" in rest.expected
+						? !now
+						: "hash" in rest.expected
+							? now?.hash === rest.expected.hash
+							: now?.mtimeMs === rest.expected.mtimeMs && now.size === rest.expected.size;
 				if (!ok) throw fail("conflict", now);
 				this.put(rest.data, path);
 				if (this.loseAnswer) {

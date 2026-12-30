@@ -78,10 +78,7 @@ export function deriveCloudMaxTokens(contextWindow: number): number {
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0;
 	const cw = Math.trunc(contextWindow);
 	const quarter = Math.max(1_024, Math.min(64_000, Math.trunc(cw / 4)));
-	const maxAllowedOutput = Math.max(
-		256,
-		Math.min(1_000_000, Math.max(0, cw - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)),
-	);
+	const maxAllowedOutput = Math.max(256, Math.min(1_000_000, Math.max(0, cw - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)));
 	return Math.min(quarter, maxAllowedOutput);
 }
 
@@ -155,14 +152,11 @@ export function estimateCloudSendBudget(input: CloudSendBudgetInput): CloudSendB
 	const rawContentBytes = blocks.length > 0 ? utf8ByteLength(JSON.stringify(rawContent)) : 0;
 	const combinedWireBytes = wireEst.wireBytes + pendingInboxBytes;
 
-	const wireLimitExceeded = queued
-		? wireEst.wireBytes > CLOUD_QUEUED_WIRE_BUDGET_BYTES
-		: combinedWireBytes > CLOUD_IDLE_WIRE_BUDGET_BYTES;
+	const wireLimitExceeded = queued ? wireEst.wireBytes > CLOUD_QUEUED_WIRE_BUDGET_BYTES : combinedWireBytes > CLOUD_IDLE_WIRE_BUDGET_BYTES;
 	const inboxItemLimitExceeded = queued && pendingInboxCount >= CLOUD_MAX_INBOX_ITEMS;
 	const inboxBytesLimitExceeded = queued && pendingInboxBytes + wireEst.wireBytes > CLOUD_MAX_USER_INBOX_BYTES;
 
-	const hasContextWindow =
-		typeof input.contextWindow === "number" && Number.isFinite(input.contextWindow) && input.contextWindow > 0;
+	const hasContextWindow = typeof input.contextWindow === "number" && Number.isFinite(input.contextWindow) && input.contextWindow > 0;
 	const contextWindow = hasContextWindow ? Math.trunc(input.contextWindow!) : null;
 	const effectiveMaxTokens =
 		contextWindow !== null
@@ -171,15 +165,12 @@ export function estimateCloudSendBudget(input: CloudSendBudgetInput): CloudSendB
 				: deriveCloudMaxTokens(contextWindow)
 			: null;
 	const availableInputTokens =
-		contextWindow !== null && effectiveMaxTokens !== null
-			? availableInputContextWindow(contextWindow, effectiveMaxTokens)
-			: null;
+		contextWindow !== null && effectiveMaxTokens !== null ? availableInputContextWindow(contextWindow, effectiveMaxTokens) : null;
 
 	const existingContextTokens = Math.max(0, Math.trunc(input.existingContextTokens ?? 0));
 	const textUtf8Bytes = message.length > 0 ? utf8ByteLength(message) : 0;
 	const textBytesForWindow = textUtf8Bytes + (!queued ? pendingInboxBytes : 0);
-	const estimatedPromptTokens =
-		blocks.length > 0 ? estimateCloudPromptTokens(textBytesForWindow, images.length) : 0;
+	const estimatedPromptTokens = blocks.length > 0 ? estimateCloudPromptTokens(textBytesForWindow, images.length) : 0;
 	const totalEstimatedTokens = estimatedPromptTokens + existingContextTokens;
 	const contextWindowExceeded =
 		blocks.length > 0 &&

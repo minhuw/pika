@@ -12,13 +12,19 @@ import { manyTurns } from "./support/trajectory";
 import { jsonResponse } from "./support/workspace";
 
 const LocationSearch = () => <output data-location-search="">{useLocation().search}</output>;
-const hit = (sessionId: string, seq: number, kind: SearchHit["kind"], snippet: string, sessionTitle = `Session ${sessionId}`): SearchHit =>
-	({ sessionId, sessionTitle, seq, entryId: `e${seq}`, kind, snippet, at: iso(seq * 1000) });
+const hit = (
+	sessionId: string,
+	seq: number,
+	kind: SearchHit["kind"],
+	snippet: string,
+	sessionTitle = `Session ${sessionId}`,
+): SearchHit => ({ sessionId, sessionTitle, seq, entryId: `e${seq}`, kind, snippet, at: iso(seq * 1000) });
 const sessions = (): FakeSession[] => [
 	{
 		detail: summary("s1", { title: "Fix the base path" }),
 		entries: [
-			entry(0, header("s1")), entry(1, userMessage("Fix the base path")),
+			entry(0, header("s1")),
+			entry(1, userMessage("Fix the base path")),
 			entry(2, assistantMessage([toolCall("call_a", "bash", { command: "grep -rn base src" })])),
 			entry(3, toolResultMessage("call_a", "bash", "src/api.ts: base = '/'")),
 			entry(4, assistantMessage([{ type: "text", text: "The base path now ends without a slash." }], 5000)),
@@ -38,7 +44,15 @@ const HITS = [
 ];
 
 const fakeServer = (list = sessions(), hits = HITS) => createFakeServer({ sessions: list, hits });
-const renderWithLoc = (f: typeof fetch, path = "/search?q=base") => renderWithApi(<><SearchPage /><LocationSearch /></>, f, path);
+const renderWithLoc = (f: typeof fetch, path = "/search?q=base") =>
+	renderWithApi(
+		<>
+			<SearchPage />
+			<LocationSearch />
+		</>,
+		f,
+		path,
+	);
 const groups = () => [...document.querySelectorAll<HTMLElement>("[data-result-group]")];
 const groupIds = () => groups().map((g) => g.getAttribute("data-result-group"));
 const searchCalls = (calls: string[]) => calls.filter((c) => c.includes("/search?"));
@@ -56,8 +70,12 @@ const sortBtns = () => {
 	const g = screen.getByRole("group", { name: "Sort" });
 	return [within(g).getByRole("button", { name: "Newest" }), within(g).getByRole("button", { name: "Relevance" })] as const;
 };
-const expectSort = (newest: string, relevance: string) => expect(sortBtns().map((b) => b.getAttribute("aria-pressed"))).toEqual([newest, relevance]);
-const submitInput = (input: HTMLElement, value: string) => { fireEvent.change(input, { target: { value } }); fireEvent.submit(input.closest("form")!); };
+const expectSort = (newest: string, relevance: string) =>
+	expect(sortBtns().map((b) => b.getAttribute("aria-pressed"))).toEqual([newest, relevance]);
+const submitInput = (input: HTMLElement, value: string) => {
+	fireEvent.change(input, { target: { value } });
+	fireEvent.submit(input.closest("form")!);
+};
 async function pickFilter(button: RegExp, option: string) {
 	fireEvent.click(screen.getByRole("button", { name: button }));
 	fireEvent.click(await screen.findByRole("menuitemradio", { name: option }));
@@ -73,19 +91,41 @@ function interceptSearch(base: ReturnType<typeof fakeServer>, onSearch: (params:
 	const fetchImpl: typeof fetch = async (input, init) => {
 		const url = String(input);
 		calls.push(url);
-		return (url.startsWith("/api/v1/search?") ? onSearch(new URL(url, "http://localhost").searchParams) : undefined) ?? base.fetch(input, init);
+		return (
+			(url.startsWith("/api/v1/search?") ? onSearch(new URL(url, "http://localhost").searchParams) : undefined) ?? base.fetch(input, init)
+		);
 	};
 	return { fetch: fetchImpl, calls };
 }
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+});
 afterEach(() => restore());
 
 describe("search snippets", () => {
 	it.each([
-		["parses marks and entities into text segments", "a &lt;b&gt; &amp; <mark>c&#39;s</mark> d", [{ text: "a <b> & ", mark: false }, { text: "c's", mark: true }, { text: " d", mark: false }], false],
-		["never turns snippet markup other than <mark> into elements", '<img src=x onerror="alert(1)"><mark>hit</mark> &lt;script&gt;alert(2)&lt;/script&gt;<b>bold</b>', [{ text: '<img src=x onerror="alert(1)">', mark: false }, { text: "hit", mark: true }, { text: " <script>alert(2)</script><b>bold</b>", mark: false }], true],
+		[
+			"parses marks and entities into text segments",
+			"a &lt;b&gt; &amp; <mark>c&#39;s</mark> d",
+			[
+				{ text: "a <b> & ", mark: false },
+				{ text: "c's", mark: true },
+				{ text: " d", mark: false },
+			],
+			false,
+		],
+		[
+			"never turns snippet markup other than <mark> into elements",
+			'<img src=x onerror="alert(1)"><mark>hit</mark> &lt;script&gt;alert(2)&lt;/script&gt;<b>bold</b>',
+			[
+				{ text: '<img src=x onerror="alert(1)">', mark: false },
+				{ text: "hit", mark: true },
+				{ text: " <script>alert(2)</script><b>bold</b>", mark: false },
+			],
+			true,
+		],
 	])("%s", (_name, snippet, segments, checkDom) => {
 		expect(parseSnippet(snippet)).toEqual(segments);
 		if (!checkDom) return;
@@ -103,7 +143,10 @@ describe("search page", () => {
 		expect(groupIds()).toEqual(["s1", "s2"]);
 		expect(within(g0).getByText("Fix the base path", { selector: "span" })).toBeTruthy();
 		expect(within(g0).getByText("Tool result")).toBeTruthy();
-		expect([...g0.querySelectorAll("[data-hit]")].map((n) => [n.getAttribute("data-kind"), n.getAttribute("href")])).toEqual([["assistant", "/s/s1?seq=4"], ["tool-result", "/s/s1?seq=3"]]);
+		expect([...g0.querySelectorAll("[data-hit]")].map((n) => [n.getAttribute("data-kind"), n.getAttribute("href")])).toEqual([
+			["assistant", "/s/s1?seq=4"],
+			["tool-result", "/s/s1?seq=3"],
+		]);
 		const s2 = g1.querySelector("[data-snippet]")!;
 		expect(s2.textContent).toBe("rename the base <div>");
 		expect(s2.querySelector("div")).toBeNull();
@@ -113,7 +156,11 @@ describe("search page", () => {
 		const server = await openSearch("/search?q=base+", sessions(), [...HITS, ...many]);
 		expect(server.calls).toContain(sUrl("base+"));
 		expect(groups()).toHaveLength(SESSION_LIMIT);
-		expect(groups().slice(0, 2).map((g) => g.querySelector("[data-matches]")?.textContent)).toEqual(["2 matches", "1 match"]);
+		expect(
+			groups()
+				.slice(0, 2)
+				.map((g) => g.querySelector("[data-matches]")?.textContent),
+		).toEqual(["2 matches", "1 match"]);
 		expect(screen.getByText(/Showing the 20 most recent sessions/)).toBeTruthy();
 		expect(screen.queryByRole("button", { name: "More results" })).toBeNull();
 	});
@@ -187,7 +234,10 @@ describe("search page", () => {
 			await waitFor(() => expect(document.querySelector("[data-entry-seq='2'][data-highlighted]")).toBeTruthy(), firstRender);
 			expect(screen.getByRole("button", { name: /2 model calls/ }).getAttribute("aria-expanded")).toBe("true");
 		} else {
-			await waitFor(() => expect(document.querySelector("[data-ledger-row][data-seq='2'][data-kind='shell'][data-highlighted]")).toBeTruthy(), firstRender);
+			await waitFor(
+				() => expect(document.querySelector("[data-ledger-row][data-seq='2'][data-kind='shell'][data-highlighted]")).toBeTruthy(),
+				firstRender,
+			);
 			const row = document.querySelector<HTMLElement>("[data-ledger-row][data-highlighted]")!;
 			expect(row.getAttribute("aria-selected")).toBe("true");
 			// What was found is blue; amber waits for somebody.
@@ -204,7 +254,12 @@ describe("search page", () => {
 		const target = 1 + 120 * 2 + 1;
 		renderApp(`/s/long?view=transcript&seq=${target}`, server.fetch);
 		await waitFor(() => expect(document.querySelector(`[data-entry-seq='${target}'][data-highlighted]`)).toBeTruthy(), firstRender);
-		expect(server.calls).toEqual(expect.arrayContaining(["/api/v1/sessions/long/turns?cursor=100&limit=100", `/api/v1/sessions/long/entries?from=${target - 1}&to=${target}&limit=200`]));
+		expect(server.calls).toEqual(
+			expect.arrayContaining([
+				"/api/v1/sessions/long/turns?cursor=100&limit=100",
+				`/api/v1/sessions/long/entries?from=${target - 1}&to=${target}&limit=200`,
+			]),
+		);
 		expect(screen.getByText("Answer 120")).toBeTruthy();
 		expect(screen.queryByText("Question 0")).toBeNull();
 	});
@@ -232,7 +287,13 @@ describe("search page", () => {
 		const s1: SessionMatches = { sessionId: "s1", sessionTitle: "Fix the base path", matches: 2, hits: [HITS[0], HITS[2]] };
 		const s2: SessionMatches = { sessionId: "s2", sessionTitle: "Rename the base div", matches: 1, hits: [HITS[1]] };
 		const { fetch: fetchImpl, calls } = interceptSearch(fakeServer(), (p) =>
-			p.get("group") !== "session" ? undefined : !p.get("cursor") ? jsonResponse({ items: [s1], nextCursor: "c-page-2" }) : p.get("cursor") === "c-page-2" ? jsonResponse({ items: [s1, s2], nextCursor: null }) : undefined,
+			p.get("group") !== "session"
+				? undefined
+				: !p.get("cursor")
+					? jsonResponse({ items: [s1], nextCursor: "c-page-2" })
+					: p.get("cursor") === "c-page-2"
+						? jsonResponse({ items: [s1, s2], nextCursor: null })
+						: undefined,
 		);
 		renderApp("/search?q=base", fetchImpl);
 		await waitMarks(firstRender);
@@ -243,9 +304,15 @@ describe("search page", () => {
 		expect(loadMoreBtn()).toBeNull();
 	});
 	it("paginates flat entry results with nextCursor and works cleanly with sort=relevance", async () => {
-		const manyHits = Array.from({ length: ENTRY_LIMIT + 3 }, (_, i) => hit(`e${i}`, i + 1, "user", `Entry <mark>base</mark> #${i}`, `Session e${i}`));
+		const manyHits = Array.from({ length: ENTRY_LIMIT + 3 }, (_, i) =>
+			hit(`e${i}`, i + 1, "user", `Entry <mark>base</mark> #${i}`, `Session e${i}`),
+		);
 		const { fetch: fetchImpl, calls } = interceptSearch(fakeServer(sessions(), manyHits), (p) =>
-			p.get("sort") !== "relevance" ? undefined : p.get("cursor") ? jsonResponse({ error: "sort=relevance returns one page" }, 400) : jsonResponse({ items: manyHits.slice(0, Number(p.get("limit") ?? ENTRY_LIMIT)), nextCursor: null }),
+			p.get("sort") !== "relevance"
+				? undefined
+				: p.get("cursor")
+					? jsonResponse({ error: "sort=relevance returns one page" }, 400)
+					: jsonResponse({ items: manyHits.slice(0, Number(p.get("limit") ?? ENTRY_LIMIT)), nextCursor: null }),
 		);
 		renderWithLoc(fetchImpl);
 		await waitMarks();
@@ -272,7 +339,10 @@ describe("search page", () => {
 	});
 	it("builds searchSessions and searchEntries URLs omitting undefined sort and cursor", async () => {
 		const calls: string[] = [];
-		const api = new PikaApi("/", (async (input) => { calls.push(String(input)); return jsonResponse({ items: [], nextCursor: null }); }) as typeof fetch);
+		const api = new PikaApi("/", (async (input) => {
+			calls.push(String(input));
+			return jsonResponse({ items: [], nextCursor: null });
+		}) as typeof fetch);
 		await Promise.all([
 			api.searchSessions({ q: "foo", limit: 20 }),
 			api.searchSessions({ q: "foo", sort: "relevance", cursor: "c1", limit: 20 }),
@@ -280,7 +350,8 @@ describe("search page", () => {
 			api.searchEntries({ q: "foo", project: "pika", sort: "relevance", cursor: "50", limit: 50 }),
 		]);
 		expect(calls).toEqual([
-			sUrl("foo"), sUrl("foo", { tail: "&sort=relevance&cursor=c1" }),
+			sUrl("foo"),
+			sUrl("foo", { tail: "&sort=relevance&cursor=c1" }),
 			sUrl("foo", { extra: "&device=mini", group: "entry", limit: 50 }),
 			sUrl("foo", { extra: "&project=pika", group: "entry", tail: "&sort=relevance&cursor=50", limit: 50 }),
 		]);
@@ -288,7 +359,8 @@ describe("search page", () => {
 });
 
 describe("band search", () => {
-	const field = (name = "Search every session", opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("searchbox", { name }, opts);
+	const field = (name = "Search every session", opts?: Parameters<typeof screen.findByRole>[2]) =>
+		screen.findByRole("searchbox", { name }, opts);
 	it("opens the search page with what was typed, where its tab then stands in for the field", async () => {
 		const server = fakeServer();
 		renderApp("/", server.fetch);
@@ -301,7 +373,12 @@ describe("band search", () => {
 		expect(document.querySelector("[data-band-search]")).toBeNull();
 		const nav = screen.getByRole("navigation", { name: "Main" });
 		expect(within(nav).getByRole("link", { name: "Search" }).getAttribute("aria-current")).toBe("page");
-		expect(within(nav).getAllByRole("link").map((l) => l.getAttribute("href")).at(-1)).toBe("/search");
+		expect(
+			within(nav)
+				.getAllByRole("link")
+				.map((l) => l.getAttribute("href"))
+				.at(-1),
+		).toBe("/search");
 		expect(within(nav).getByRole("button", { name: "More" })).toBeTruthy();
 	});
 	it("opens the search page itself for an empty query", async () => {
@@ -350,7 +427,11 @@ describe("public search", () => {
 	});
 	it("is in the public band, with its shortcut, and says what it searches", async () => {
 		renderApp("/public", publicServer().fetch);
-		expect(within(await screen.findByRole("navigation", { name: "Public" }, firstRender)).getByRole("link", { name: /Search/ }).getAttribute("href")).toBe("/public/search");
+		expect(
+			within(await screen.findByRole("navigation", { name: "Public" }, firstRender))
+				.getByRole("link", { name: /Search/ })
+				.getAttribute("href"),
+		).toBe("/public/search");
 		await screen.findByRole("heading", { name: "Published trajectories" }, firstRender);
 		fireEvent.keyDown(window, { key: "/" });
 		expect(await screen.findByText("Search published trajectories")).toBeTruthy();
@@ -362,7 +443,11 @@ describe("public search", () => {
 		submitInput(await screen.findByRole("searchbox", { name: "Search published trajectories" }, firstRender), "base");
 		await waitMarks();
 		expect(server.calls).toContain(sUrl("base", { pub: true }));
-		expect(within(screen.getByRole("navigation", { name: "Public" })).getByRole("link", { name: "Search" }).getAttribute("aria-current")).toBe("page");
+		expect(
+			within(screen.getByRole("navigation", { name: "Public" }))
+				.getByRole("link", { name: "Search" })
+				.getAttribute("aria-current"),
+		).toBe("page");
 	});
 	it("is where the owner's guest view of search goes, with the query", async () => {
 		renderApp("/search?q=base", fakeServer().fetch);

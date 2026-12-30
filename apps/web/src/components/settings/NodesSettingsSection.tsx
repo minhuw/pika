@@ -6,8 +6,8 @@ import { useCopyFeedback } from "../../lib/clipboard";
 import { getDesktopBridge, useDesktop } from "../../lib/desktop";
 import { DEVICE_NAME_RULE, isValidDeviceName } from "../../lib/devices";
 import { formatDateTime, formatRelative } from "../../lib/format";
-import { indexedDbName, readStorageBase } from "../../lib/storage";
 import { hasDocumentsFeature, useHealth } from "../../lib/relay";
+import { indexedDbName, readStorageBase } from "../../lib/storage";
 import type { NodeSummary } from "../../lib/types";
 import { AddNodeModal } from "../../nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../../nodes/CloneCheckoutDialog";
@@ -220,7 +220,10 @@ export function NodesSettingsSection({
 			queryClient.setQueryData<{ items: NodeSummary[]; restricted: boolean }>(NODES_QUERY_KEY, (prev) =>
 				prev ? { ...prev, items: prev.items.map((i) => (i.id === node.id ? { ...i, readAccess: result.readAccess } : i)) } : prev,
 			);
-			notify("green", result.readAccess ? `Agents on ${node.name} can now read trajectories.` : `Agents on ${node.name} can no longer read trajectories.`);
+			notify(
+				"green",
+				result.readAccess ? `Agents on ${node.name} can now read trajectories.` : `Agents on ${node.name} can no longer read trajectories.`,
+			);
 		} catch (cause) {
 			notify("red", `Could not update read access for ${node.name}: ${errorMessage(cause)}`);
 			if (cause instanceof ApiError && cause.status === 404) void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
@@ -285,7 +288,10 @@ export function NodesSettingsSection({
 	const cloneListFolders = cloneNode ? makeNodeListFolders(client?.files(cloneNode.id)) : undefined;
 	const cloneQuickRoots = cloneNode ? buildQuickRoots(cloneNodeView?.checkouts, cloneNodeHome) : undefined;
 	const clonePickNative = cloneNode
-		? makeNativeDirectoryPicker(cloneNodeView, localNodeIdentity, desktopBridge, { title: `Choose folder on ${cloneNode.name}`, buttonLabel: "Select Folder" })
+		? makeNativeDirectoryPicker(cloneNodeView, localNodeIdentity, desktopBridge, {
+				title: `Choose folder on ${cloneNode.name}`,
+				buttonLabel: "Select Folder",
+			})
 		: undefined;
 
 	const resolvedAdminSpki = identityProp?.spki ?? client?.identitySpki() ?? localIdentity?.spki;
@@ -303,7 +309,13 @@ export function NodesSettingsSection({
 				/>
 			)}
 			{diagnosticsNode && client && (
-				<NodeDiagnosticsModal nodeId={diagnosticsNode.id} nodeName={diagnosticsNode.name} client={client} clientRole={client.clientRole(diagnosticsNode.id)} onClose={() => setDiagnosticsNode(null)} />
+				<NodeDiagnosticsModal
+					nodeId={diagnosticsNode.id}
+					nodeName={diagnosticsNode.name}
+					client={client}
+					clientRole={client.clientRole(diagnosticsNode.id)}
+					onClose={() => setDiagnosticsNode(null)}
+				/>
 			)}
 			{cloneNode && client && (
 				<CloneCheckoutDialog
@@ -530,9 +542,7 @@ export function NodesSettingsSection({
 									title="Language servers (LSP)"
 									badge={
 										<span className="text-meta text-muted">
-											{activeConnected && activeLive && !nodeHasCapability(activeLive, "lsp")
-												? "Upgrade required"
-												: "Code intelligence"}
+											{activeConnected && activeLive && !nodeHasCapability(activeLive, "lsp") ? "Upgrade required" : "Code intelligence"}
 										</span>
 									}
 									triggerAttrs={{ "data-toggle-node-lsp": "" }}
@@ -554,9 +564,7 @@ export function NodesSettingsSection({
 											</p>
 										)
 									) : (
-										<p className="py-1 text-meta text-muted">
-											Connect this node over an active E2E channel to manage language servers.
-										</p>
+										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage language servers.</p>
 									)}
 								</Disclosure>
 							</div>
@@ -615,9 +623,7 @@ export function NodesSettingsSection({
 									onOpenChange={setCloudOpen}
 									title="Cloud Bot control"
 									badge={
-										<span className="text-meta text-muted">
-											{activeNeedsCloudUpgrade ? "Needs upgrade" : "Ceiling for Cloud Bots"}
-										</span>
+										<span className="text-meta text-muted">{activeNeedsCloudUpgrade ? "Needs upgrade" : "Ceiling for Cloud Bots"}</span>
 									}
 									triggerAttrs={{ "data-toggle-node-cloud-control": "" }}
 									panelAttrs={{ "data-node-cloud-control-container": "" }}
@@ -656,7 +662,12 @@ export function NodesSettingsSection({
 									description="Channel diagnostics or clone a repository onto this node."
 									right={
 										<div className="flex shrink-0 flex-wrap items-center gap-1.5">
-											<Button type="button" variant="outline" onClick={() => setDiagnosticsNode(activeNode)} data-diagnostics-node={activeNode.id}>
+											<Button
+												type="button"
+												variant="outline"
+												onClick={() => setDiagnosticsNode(activeNode)}
+												data-diagnostics-node={activeNode.id}
+											>
 												<Icon name="pulse" size={14} />
 												<span>Diagnostics</span>
 											</Button>
@@ -679,7 +690,8 @@ export function NodesSettingsSection({
 									title="Revoke node"
 									description={
 										<>
-											Immediately invalidates its <code className="code-chip">pkn_</code> credential and closes active connections. Uploaded sessions remain intact.
+											Immediately invalidates its <code className="code-chip">pkn_</code> credential and closes active connections. Uploaded
+											sessions remain intact.
 										</>
 									}
 									right={
@@ -705,7 +717,13 @@ export function NodesSettingsSection({
 													Node ID <code className="code-chip">{activeNode.id}</code> will lose access immediately.
 												</p>
 												<div className="mt-2.5 flex items-center gap-1.5">
-													<Button type="button" variant="destructive" disabled={revoking} onClick={() => void revokeNode(activeNode)} data-confirm-revoke-node="">
+													<Button
+														type="button"
+														variant="destructive"
+														disabled={revoking}
+														onClick={() => void revokeNode(activeNode)}
+														data-confirm-revoke-node=""
+													>
 														{revoking ? "Revoking…" : "Revoke node"}
 													</Button>
 													<Button type="button" variant="outline" disabled={revoking} onClick={() => setConfirmRevoke(false)}>
@@ -734,7 +752,8 @@ export function NodesSettingsSection({
 					<Callout tone="yellow" title="Linux user linger is disabled (Linger=no)">
 						<p className="text-meta">
 							Systemd user services stop when you log out unless linger is enabled. Run{" "}
-							<code className="code-chip">loginctl enable-linger $USER</code> so <code className="code-chip">pika-node</code> stays online in the background.
+							<code className="code-chip">loginctl enable-linger $USER</code> so <code className="code-chip">pika-node</code> stays online
+							in the background.
 						</p>
 					</Callout>
 				</div>
@@ -754,12 +773,23 @@ export function NodesSettingsSection({
 					</p>
 				</div>
 				{restricted && desktopBridge && manageInBrowserUrl ? (
-					<Button type="button" variant="outline" onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)} data-settings-manage-nodes-web="">
+					<Button
+						type="button"
+						variant="outline"
+						onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)}
+						data-settings-manage-nodes-web=""
+					>
 						<span>Manage in Browser</span>
 						<Icon name="external" size={14} />
 					</Button>
 				) : !restricted ? (
-					<Button type="button" onClick={() => (workspace?.onAddNode ? workspace.onAddNode() : setAddNodeOpen(true))} className="max-sm:h-11" data-settings-add-node="" data-add-node-btn="">
+					<Button
+						type="button"
+						onClick={() => (workspace?.onAddNode ? workspace.onAddNode() : setAddNodeOpen(true))}
+						className="max-sm:h-11"
+						data-settings-add-node=""
+						data-add-node-btn=""
+					>
 						<Icon name="plus" size={14} />
 						<span>Add Node</span>
 					</Button>
@@ -770,7 +800,8 @@ export function NodesSettingsSection({
 				<div className="mt-3" data-nodes-fleet-token-notice="">
 					<Callout tone="neutral">
 						<p className="text-meta text-muted">
-							This server version requires interactive browser sign-in to add, rename, or revoke machines. Live fleet presence is shown below; manage nodes
+							This server version requires interactive browser sign-in to add, rename, or revoke machines. Live fleet presence is shown
+							below; manage nodes
 							{desktopBridge && manageInBrowserUrl ? (
 								<>
 									{" "}
@@ -823,7 +854,10 @@ export function NodesSettingsSection({
 									className="flex h-auto w-full items-center justify-between gap-3 rounded-none px-1.5 py-2.5 text-left font-normal whitespace-normal hover:bg-hover"
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span className={cn("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
+										<span
+											className={cn("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
+											title={node.online ? "Online" : "Offline"}
+										/>
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-1.5">
 												<span className="truncate text-ui font-medium text-ink">{node.name}</span>

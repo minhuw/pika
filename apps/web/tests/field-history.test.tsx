@@ -54,10 +54,15 @@ const put = (field: Field, text: string, inputType: string) => {
 const type = (field: Field, text: string) => {
 	for (const letter of text) put(field, letter, "insertText");
 };
-const select = (field: Field, words: string) => field.setSelectionRange(field.value.indexOf(words), field.value.indexOf(words) + words.length);
+const select = (field: Field, words: string) =>
+	field.setSelectionRange(field.value.indexOf(words), field.value.indexOf(words) + words.length);
 const compose = (field: Field, result: string) => {
 	const { value, selectionStart: from, selectionEnd: to } = field as { value: string; selectionStart: number; selectionEnd: number };
-	const letters = (text: string) => shows(field, value.slice(0, from) + text + value.slice(to), from + text.length, from + text.length, { inputType: "insertCompositionText", isComposing: true });
+	const letters = (text: string) =>
+		shows(field, value.slice(0, from) + text + value.slice(to), from + text.length, from + text.length, {
+			inputType: "insertCompositionText",
+			isComposing: true,
+		});
 	fireEvent.compositionStart(field, { data: value.slice(from, to) });
 	letters("d");
 	letters("dong");
@@ -115,7 +120,8 @@ function replay(field: Field, log: string) {
 		const [event = "", text = "", caret = ""] = line.split("|");
 		const [name, kind = "", third = ""] = event.split(" ");
 		const isComposing = event.endsWith("composing");
-		if (name === "keydown" || name === "keyup") fireEvent[name === "keydown" ? "keyDown" : "keyUp"](field, { key: kind, keyCode: Number(third), isComposing });
+		if (name === "keydown" || name === "keyup")
+			fireEvent[name === "keydown" ? "keyDown" : "keyUp"](field, { key: kind, keyCode: Number(third), isComposing });
 		else if (name === "compositionstart") fireEvent.compositionStart(field, { data: kind });
 		else if (name === "compositionend") fireEvent.compositionEnd(field, { data: "" });
 		else if (name === "beforeinput") before(field, kind, { isComposing, data: third === "-" ? "" : third });
@@ -468,7 +474,8 @@ describe("a field that begins anew", () => {
 		expect(field.value).toBe("a");
 	});
 
-	const letters = (field: Field, text: string) => shows(field, text, text.length, text.length, { inputType: "insertCompositionText", isComposing: true });
+	const letters = (field: Field, text: string) =>
+		shows(field, text, text.length, text.length, { inputType: "insertCompositionText", isComposing: true });
 	/** A composition that opens the cell, with `restart` at one of its moments. */
 	const composeOver = (field: Field, when: string, result: string) => {
 		const at = (now: string) => now === when && historyOf(field).restart(SHOWN);

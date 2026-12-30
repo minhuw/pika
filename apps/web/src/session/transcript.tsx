@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import { cn } from "../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui/collapsible";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
@@ -26,15 +26,25 @@ export function resolveToolCallSummary(call: ToolCall, fallbackSummary?: string)
 
 /** Shared rendered body for any tool call + optional error callout, used across Live Worklog, Archive Transcript, and Trace Inspector. */
 export function TranscriptToolBody({
-	call, result, resultEntry, renderer: providedRenderer,
-}: { call: ToolCall; result?: ToolResultMessage; resultEntry?: Entry; renderer?: ToolRenderer }) {
+	call,
+	result,
+	resultEntry,
+	renderer: providedRenderer,
+}: {
+	call: ToolCall;
+	result?: ToolResultMessage;
+	resultEntry?: Entry;
+	renderer?: ToolRenderer;
+}) {
 	const renderer = providedRenderer ?? findToolRenderer(call.name);
 	const Component = renderer.Component;
 	return (
 		<>
 			<Component call={call} result={result} resultEntry={resultEntry} />
 			{result?.isError && !renderer.handlesErrors && (
-				<div className="mt-2"><ToolErrorCallout result={result} /></div>
+				<div className="mt-2">
+					<ToolErrorCallout result={result} />
+				</div>
 			)}
 		</>
 	);
@@ -73,8 +83,12 @@ export function AlignedSpan({ ms, className, dataAttr = false }: { ms?: number; 
 			data-duration-tier={tier}
 			{...(dataAttr ? { "data-step-duration": "" } : {})}
 		>
-			<span className="inline-block min-w-[4ch] text-right" data-duration-value="">{value}</span>
-			<span className="inline-block w-[2ch] text-right opacity-75" data-duration-unit="">{unit}</span>
+			<span className="inline-block min-w-[4ch] text-right" data-duration-value="">
+				{value}
+			</span>
+			<span className="inline-block w-[2ch] text-right opacity-75" data-duration-unit="">
+				{unit}
+			</span>
 		</span>
 	);
 }
@@ -114,9 +128,34 @@ export interface TranscriptToolRowProps {
 
 /** Single unified collapsible tool-call disclosure shared by live Workspace worklogs and archived session transcripts. */
 export function TranscriptToolRow({
-	call, result, resultEntry, renderer: providedRenderer, open, onOpenChange, summary: explicitSummary, summaryClassName, summaryTitle,
-	interactiveSummary = false, triggerAriaLabel, inlineMetric, durationMs, durationClassName, durationDataAttr = false, reserveDurationColumn = false, alignDurationUnits = false, chevronClassName, leading, trailing, badges, trailingClassName,
-	triggerClassName, panelClassName, chevronSize = 10, rootAttrs, triggerAttrs, panelAttrs,
+	call,
+	result,
+	resultEntry,
+	renderer: providedRenderer,
+	open,
+	onOpenChange,
+	summary: explicitSummary,
+	summaryClassName,
+	summaryTitle,
+	interactiveSummary = false,
+	triggerAriaLabel,
+	inlineMetric,
+	durationMs,
+	durationClassName,
+	durationDataAttr = false,
+	reserveDurationColumn = false,
+	alignDurationUnits = false,
+	chevronClassName,
+	leading,
+	trailing,
+	badges,
+	trailingClassName,
+	triggerClassName,
+	panelClassName,
+	chevronSize = 10,
+	rootAttrs,
+	triggerAttrs,
+	panelAttrs,
 }: TranscriptToolRowProps) {
 	const fallbackRenderer = useMemo(() => (providedRenderer ? undefined : findToolRenderer(call.name)), [call.name, providedRenderer]);
 	const renderer = providedRenderer ?? fallbackRenderer!;
@@ -144,14 +183,22 @@ export function TranscriptToolRow({
 	);
 
 	const trailingContent = (
-		<span className={cn("ml-auto flex shrink-0 items-center justify-end gap-1.5 tnum", interactiveSummary && "pointer-events-none relative z-10", trailingClassName)}>
+		<span
+			className={cn(
+				"ml-auto flex shrink-0 items-center justify-end gap-1.5 tnum",
+				interactiveSummary && "pointer-events-none relative z-10",
+				trailingClassName,
+			)}
+		>
 			{trailing}
 			{alignDurationUnits ? (
 				durationMs !== undefined || reserveDurationColumn ? (
 					<AlignedSpan ms={durationMs} className={durationClassName} dataAttr={durationDataAttr} />
 				) : null
 			) : durationMs !== undefined ? (
-				<span className={durationClassName} {...(durationDataAttr ? { "data-step-duration": "" } : {})}>{formatSpan(durationMs)}</span>
+				<span className={durationClassName} {...(durationDataAttr ? { "data-step-duration": "" } : {})}>
+					{formatSpan(durationMs)}
+				</span>
 			) : reserveDurationColumn ? (
 				<span aria-hidden="true" className={durationClassName} />
 			) : null}
@@ -172,9 +219,7 @@ export function TranscriptToolRow({
 						className="absolute inset-0 cursor-pointer rounded-xs outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
 						{...triggerAttrs}
 					/>
-					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">
-						{mainContent}
-					</span>
+					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">{mainContent}</span>
 					{trailingContent}
 				</div>
 			) : (

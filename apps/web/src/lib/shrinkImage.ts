@@ -50,7 +50,11 @@ export interface ShrinkDeps {
 }
 
 /** The steps for a picture of this size, best first. Never larger than the picture. `largest` and `smallest` are long edges. */
-export function imageSteps(width: number, height: number, { largest = Number.POSITIVE_INFINITY, smallest }: { largest?: number; smallest: number }): ImageStep[] {
+export function imageSteps(
+	width: number,
+	height: number,
+	{ largest = Number.POSITIVE_INFINITY, smallest }: { largest?: number; smallest: number },
+): ImageStep[] {
 	const long = Math.max(1, width, height);
 	const step = (edge: number, quality: number): ImageStep => {
 		const scale = Math.min(1, edge / long);
@@ -69,7 +73,11 @@ export function imageSteps(width: number, height: number, { largest = Number.POS
  * Finds the first of `count` steps that fits, when each one gives fewer bytes than the one before. `fits` is undefined for a step that
  * nobody tried: then the answer is the step to try next. Undefined when none fits.
  */
-export function findStep(count: number, first: number, fits: (step: number) => boolean | undefined): { step: number } | { ask: number } | undefined {
+export function findStep(
+	count: number,
+	first: number,
+	fits: (step: number) => boolean | undefined,
+): { step: number } | { ask: number } | undefined {
 	let low = 0;
 	let high = count;
 	let next = Math.min(first, count - 1);
@@ -129,7 +137,13 @@ export async function decodeImage(blob: Blob): Promise<DecodedImage> {
 const pageGround = (): string => getComputedStyle(document.documentElement).getPropertyValue("--color-page").trim() || "#ffffff";
 
 /** `toBlob` encodes beside the page, several pictures at once. A worker of our own was slower and held up the page as long. */
-async function renderImage(source: CanvasImageSource, width: number, height: number, mimeType: SentImageMime, quality: number): Promise<string> {
+async function renderImage(
+	source: CanvasImageSource,
+	width: number,
+	height: number,
+	mimeType: SentImageMime,
+	quality: number,
+): Promise<string> {
 	const canvas = document.createElement("canvas");
 	canvas.width = width;
 	canvas.height = height;
@@ -190,7 +204,9 @@ export async function shrinkImage(
 		const steps = imageSteps(decoded.width, decoded.height, edges);
 		const made = new Map<number, EncodedImage | undefined>();
 		for (;;) {
-			const found = findStep(steps.length, 0, (step) => (made.has(step) ? (made.get(step)?.data.length ?? Number.POSITIVE_INFINITY) <= limit : undefined));
+			const found = findStep(steps.length, 0, (step) =>
+				made.has(step) ? (made.get(step)?.data.length ?? Number.POSITIVE_INFINITY) <= limit : undefined,
+			);
 			if (found && "ask" in found) {
 				made.set(found.ask, await encoder.encode(decoded, steps[found.ask]!));
 				continue;

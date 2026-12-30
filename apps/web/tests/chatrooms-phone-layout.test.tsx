@@ -21,9 +21,36 @@ const ROOM: RelayRoom = {
 	messageCount: 0,
 	updatedAt: new Date().toISOString(),
 	members: [
-		{ sessionId: "sess-1", handle: "token-verifier", name: "token-verifier", project: "pika", device: "studio-mac", state: "idle", online: true, joinedAt: "2026-12-24T09:00:00Z" },
-		{ sessionId: "sess-2", handle: "visual-critic", name: "visual-critic", project: "pika", device: "studio-mac", state: "busy", online: true, joinedAt: "2026-12-24T09:00:00Z" },
-		{ sessionId: "sess-3", handle: "docs-shell", name: "docs-shell", project: "pika", device: "mbp-16", state: "idle", online: true, joinedAt: "2026-12-24T09:00:00Z" },
+		{
+			sessionId: "sess-1",
+			handle: "token-verifier",
+			name: "token-verifier",
+			project: "pika",
+			device: "studio-mac",
+			state: "idle",
+			online: true,
+			joinedAt: "2026-12-24T09:00:00Z",
+		},
+		{
+			sessionId: "sess-2",
+			handle: "visual-critic",
+			name: "visual-critic",
+			project: "pika",
+			device: "studio-mac",
+			state: "busy",
+			online: true,
+			joinedAt: "2026-12-24T09:00:00Z",
+		},
+		{
+			sessionId: "sess-3",
+			handle: "docs-shell",
+			name: "docs-shell",
+			project: "pika",
+			device: "mbp-16",
+			state: "idle",
+			online: true,
+			joinedAt: "2026-12-24T09:00:00Z",
+		},
 	],
 };
 
@@ -94,11 +121,12 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 	});
 
 	it("puts the Inspector room Notify bar on a single sideways-scrolling line below 640px with 44px chips", async () => {
-		const fetchImpl = vi.fn(async () =>
-			new Response(JSON.stringify({ room: ROOM, messages: [] }), {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			}),
+		const fetchImpl = vi.fn(
+			async () =>
+				new Response(JSON.stringify({ room: ROOM, messages: [] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
 		) as unknown as typeof fetch;
 		const api = new PikaApi("/", fetchImpl, false, "http://127.0.0.1");
 
@@ -191,21 +219,49 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 	});
 
 	it("hides the byte counter below half capacity and shows it quietly at/above half, amber near the limit", () => {
-		const stub = (bytes: number, tooLong = false): ComposerController => ({ ...stubComposer(), bytes, tooLong, text: "x".repeat(10), canSend: !tooLong });
+		const stub = (bytes: number, tooLong = false): ComposerController => ({
+			...stubComposer(),
+			bytes,
+			tooLong,
+			text: "x".repeat(10),
+			canSend: !tooLong,
+		});
 		const byteEl = () => document.querySelector<HTMLElement>("[data-imessage-bytes]");
 
 		const { rerender } = render(
-			<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(0)} />,
+			<Composer
+				selection={{ kind: "room", room: "ws-graphite" }}
+				activeRoom={ROOM}
+				replyTo={null}
+				onClearReply={vi.fn()}
+				composer={stub(0)}
+			/>,
 		);
 		expect(byteEl()).toBeNull();
 		const send = document.querySelector<HTMLButtonElement>("[data-imessage-send]")!;
 		expect(send.getAttribute("data-slot")).toBe("composer-submit");
 
-		rerender(<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(20 * 1024)} />);
+		rerender(
+			<Composer
+				selection={{ kind: "room", room: "ws-graphite" }}
+				activeRoom={ROOM}
+				replyTo={null}
+				onClearReply={vi.fn()}
+				composer={stub(20 * 1024)}
+			/>,
+		);
 		expect(byteEl()?.textContent).toContain("20.0 KB");
 		expect(byteEl()?.getAttribute("data-bytes-state")).toBe("half");
 
-		rerender(<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(31 * 1024)} />);
+		rerender(
+			<Composer
+				selection={{ kind: "room", room: "ws-graphite" }}
+				activeRoom={ROOM}
+				replyTo={null}
+				onClearReply={vi.fn()}
+				composer={stub(31 * 1024)}
+			/>,
+		);
 		expect(byteEl()?.getAttribute("data-bytes-state")).toBe("near");
 		expect(byteEl()?.className).toContain("text-yellow");
 	});

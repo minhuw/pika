@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { AgentThinkingLevel } from "../../nodes/contract";
-import { SERVICE_TIERS, TIER_META, type ServiceTier } from "../../nodes/workspace/hud/types";
+import { SERVICE_TIERS, type ServiceTier, TIER_META } from "../../nodes/workspace/hud/types";
 import {
 	formatContextWindow,
 	formatModelKey,
@@ -13,8 +13,9 @@ import {
 } from "../../nodes/workspace/modelPreferences";
 import { Icon } from "../icons";
 import { cn } from "../ui";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { Input } from "../ui/input";
+import { Pressable } from "../ui/pressable";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 
 const THINKING_CHOICES: readonly { id: AgentThinkingLevel; label: string; shortLabel: string }[] = [
@@ -36,10 +37,7 @@ interface ModelChoice {
 	configured: boolean;
 }
 
-function collectModelChoices(
-	providers: readonly HarnessModelProvider[] | undefined,
-	prefs: ModelPreferences,
-): ModelChoice[] {
+function collectModelChoices(providers: readonly HarnessModelProvider[] | undefined, prefs: ModelPreferences): ModelChoice[] {
 	const map = new Map<string, ModelChoice>();
 
 	for (const provider of providers ?? []) {
@@ -166,9 +164,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 							data-default-model-trigger=""
 						>
 							<span className="max-w-[180px] truncate" data-last-model="">
-								{activeChoice
-									? activeChoice.modelName
-									: activeModelKey || (choices.length > 0 ? "Select model" : "Auto")}
+								{activeChoice ? activeChoice.modelName : activeModelKey || (choices.length > 0 ? "Select model" : "Auto")}
 							</span>
 							{activeChoice && <span className="font-normal text-muted">{activeChoice.providerName}</span>}
 							<Icon name={pickerOpen ? "chevronDown" : "chevronRight"} size={14} className="text-subtle" />
@@ -187,7 +183,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 								const label = choice?.modelName ?? parsed?.modelId ?? key;
 								const isDefault = key === activeModelKey;
 								return (
-									<button
+									<Pressable
 										key={key}
 										type="button"
 										onClick={() => {
@@ -199,14 +195,12 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 										}}
 										data-favorite-model-chip={key}
 										className={cn(
-											"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors duration-[120ms]",
-											isDefault
-												? "bg-accent text-on-accent"
-												: "border border-line bg-page text-ink hover:bg-hover",
+											"h-6 rounded-xs px-2 text-meta",
+											isDefault ? "bg-accent text-on-accent" : "border border-line bg-page text-ink hover:bg-hover",
 										)}
 									>
 										{label}
-									</button>
+									</Pressable>
 								);
 							})}
 						</div>
@@ -237,7 +231,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 												data-model-choice={choice.key}
 												className="flex items-center justify-between gap-2 border-b border-line px-1 py-1.5 transition-colors duration-[120ms] hover:bg-hover"
 											>
-												<button
+												<Pressable
 													type="button"
 													onClick={() => selectModel(choice)}
 													data-pick-default-model={choice.key}
@@ -253,20 +247,18 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 															<Icon name="checkCircle" size={14} />
 														</span>
 													)}
-												</button>
-												<button
+												</Pressable>
+												<IconButton
 													type="button"
+													size="icon-xs"
 													onClick={() => toggleFav(choice)}
 													title={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
-													aria-label={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
+													label={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
 													data-toggle-favorite-model={choice.key}
-													className={cn(
-														"inline-flex size-6 shrink-0 items-center justify-center rounded-xs transition-colors duration-[120ms] hover:bg-hover",
-														isFav ? "text-ink" : "text-subtle hover:text-ink",
-													)}
+													className={cn(isFav ? "text-ink" : "text-subtle hover:text-ink")}
 												>
 													<Icon name={isFav ? "starFill" : "star"} size={14} />
-												</button>
+												</IconButton>
 											</div>
 										);
 									})
@@ -292,13 +284,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 						}}
 					>
 						{THINKING_CHOICES.map((opt) => (
-							<ToggleGroupItem
-								key={opt.id}
-								size="sm"
-								value={opt.id}
-								data-default-thinking={opt.id}
-								title={opt.label}
-							>
+							<ToggleGroupItem key={opt.id} size="sm" value={opt.id} data-default-thinking={opt.id} title={opt.label}>
 								{opt.shortLabel}
 							</ToggleGroupItem>
 						))}

@@ -20,8 +20,18 @@ afterEach(() => {
 
 function item(itemId: string, attentionSeq: number, overrides: Partial<AttentionItem> = {}): AttentionItem {
 	return {
-		id: itemId, itemId, attentionSeq, kind: "bot_question", source: "conv", state: "open", priority: "normal",
-		projRev: 1, createdAt: 1, updatedAt: 1, title: "Which region should we deploy to?", ...overrides,
+		id: itemId,
+		itemId,
+		attentionSeq,
+		kind: "bot_question",
+		source: "conv",
+		state: "open",
+		priority: "normal",
+		projRev: 1,
+		createdAt: 1,
+		updatedAt: 1,
+		title: "Which region should we deploy to?",
+		...overrides,
 	};
 }
 
@@ -95,7 +105,9 @@ describe("desktop notifications", () => {
 		});
 		expect(page.setBadgeCount).toHaveBeenLastCalledWith(3);
 		expect(page.notify).toHaveBeenCalledExactlyOnceWith({
-			id: "attention:need:1/2 & 3", title: "Needs you", body: fresh.title,
+			id: "attention:need:1/2 & 3",
+			title: "Needs you",
+			body: fresh.title,
 			target: "/workspace?attention=need%3A1%2F2%20%26%203",
 		});
 	});
@@ -134,7 +146,9 @@ describe("desktop notifications", () => {
 		expect(page.result.current).toBe(3);
 		expect(page.setBadgeCount).toHaveBeenLastCalledWith(3);
 		expect(page.notify).toHaveBeenCalledExactlyOnceWith({
-			id: "attention:fresh", title: "Needs you", body: fresh.title,
+			id: "attention:fresh",
+			title: "Needs you",
+			body: fresh.title,
 			target: "/workspace?attention=fresh",
 		});
 	});
@@ -188,7 +202,10 @@ describe("desktop notifications", () => {
 		});
 		expect(page.notify.mock.calls.map(([alert]) => alert.body)).toEqual(["Run completed", "Run failed"]);
 		expect(page.notify).toHaveBeenCalledWith({
-			id: "agent:mac:agent_123", title: "Review the release", body: "Run completed", target: "/workspace/mac/agent:agent_123?alert=1",
+			id: "agent:mac:agent_123",
+			title: "Review the release",
+			body: "Run completed",
+			target: "/workspace/mac/agent:agent_123?alert=1",
 		});
 		expect(page.setBadgeCount).toHaveBeenLastCalledWith(0);
 	});

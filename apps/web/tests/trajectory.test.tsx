@@ -10,7 +10,7 @@ import { Overview } from "../src/trace/Overview";
 import { assistantMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { installMatchMedia } from "./support/media";
 import { firstRender, largeSessionTest, mockLayout, renderApp } from "./support/render";
-import { createFakeServer, traceOf, type FakeSession } from "./support/server";
+import { createFakeServer, type FakeSession, traceOf } from "./support/server";
 import { entryCalls, inspector, key, manyTurns, row, rows, selected, session, slideOver } from "./support/trajectory";
 
 const q = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
@@ -26,9 +26,17 @@ const expectText = (text: string | null | undefined, has: string[], lacks: strin
 	for (const s of lacks) expect(text).not.toContain(s);
 };
 const waitEl = (sel: string, opts = firstRender, root: ParentNode = document) =>
-	waitFor(() => { const el = q(sel, root); expect(el).not.toBeNull(); return el!; }, opts);
+	waitFor(() => {
+		const el = q(sel, root);
+		expect(el).not.toBeNull();
+		return el!;
+	}, opts);
 const waitContext = (id: string) =>
-	waitFor(() => { const n = q(`[data-context-panel='${id}']`, inspector()); expect(n?.querySelector("[data-context-message]")).toBeTruthy(); return n!; });
+	waitFor(() => {
+		const n = q(`[data-context-panel='${id}']`, inspector());
+		expect(n?.querySelector("[data-context-message]")).toBeTruthy();
+		return n!;
+	});
 const open = (path: string, opts: Parameters<typeof createFakeServer>[0] = { sessions: [session()] }) => {
 	const server = createFakeServer(opts);
 	return { server, ...renderApp(path, server.fetch) };
@@ -54,10 +62,17 @@ function simple(id: string, prompt: string, calls: ReturnType<typeof toolCall>[]
 	const entries: Entry[] = [entry(0, header(id)), entry(1, userMessage(prompt))];
 	let seq = 2;
 	for (const call of calls) {
-		entries.push(entry(seq++, assistantMessage([call], 1000 + seq * 100)), entry(seq++, toolResultMessage(call.id, call.name, `${call.name} finished`, { at: 1050 + seq * 100 })));
+		entries.push(
+			entry(seq++, assistantMessage([call], 1000 + seq * 100)),
+			entry(seq++, toolResultMessage(call.id, call.name, `${call.name} finished`, { at: 1050 + seq * 100 })),
+		);
 	}
 	entries.push(entry(seq, assistantMessage([{ type: "text", text: `${id} done` }], 1000 + seq * 100)));
-	return { detail: summary(id, { childCount: children.length, children, title: prompt }), entries, turns: [turn(0, 1, seq, { userText: prompt, modelCalls: calls.length + 1, toolCalls: calls.length })] };
+	return {
+		detail: summary(id, { childCount: children.length, children, title: prompt }),
+		entries,
+		turns: [turn(0, 1, seq, { userText: prompt, modelCalls: calls.length + 1, toolCalls: calls.length })],
+	};
 }
 function agents(): FakeSession[] {
 	const worker = child("c1", "p1", "call_agent", { agentType: "worker", description: "Fix tests" }, 1000);
@@ -65,7 +80,15 @@ function agents(): FakeSession[] {
 	const reviewA = child("w1", "p1", "call_wf", { agentType: "reviewer", description: "Review A", workflowId: "wf" }, 3000);
 	const reviewB = child("w2", "p1", "call_wf", { agentType: "reviewer", description: "Review B", workflowId: "wf" }, 4000);
 	return [
-		simple("p1", "Ship it", [toolCall("call_agent", "Agent", { subagent_type: "worker", description: "Fix tests" }), toolCall("call_wf", "SubagentWorkflow", { name: "review-fanout" })], [worker, reviewA, reviewB]),
+		simple(
+			"p1",
+			"Ship it",
+			[
+				toolCall("call_agent", "Agent", { subagent_type: "worker", description: "Fix tests" }),
+				toolCall("call_wf", "SubagentWorkflow", { name: "review-fanout" }),
+			],
+			[worker, reviewA, reviewB],
+		),
 		simple("c1", "Child prompt", [toolCall("call_nested", "Agent", { subagent_type: "recon", description: "Look around" })], [nested]),
 		simple("c1n", "Nested prompt", [toolCall("n_read", "read", { path: "README.md" })]),
 		simple("w1", "Review A", []),
@@ -74,15 +97,29 @@ function agents(): FakeSession[] {
 }
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+});
 afterEach(() => restore());
 
 describe("trajectory ledger", () => {
 	it("shows one row per record under sticky turn headers, with badges by family and summaries", async () => {
 		const { server } = await openT1();
-		expect([q("[data-trajectory]") !== null, server.calls.includes("/api/v1/sessions/t1/trace"), entryCalls(server.calls)]).toEqual([true, true, []]);
+		expect([q("[data-trajectory]") !== null, server.calls.includes("/api/v1/sessions/t1/trace"), entryCalls(server.calls)]).toEqual([
+			true,
+			true,
+			[],
+		]);
 		expect(rows().map((n) => `${n.dataset.turnIndex}:${n.dataset.seq}:${n.dataset.kind}:${q("[data-badge]", n)?.textContent}`)).toEqual([
-			"0:2:llm:LLM", "0:2:shell:BASH", "0:4:llm:LLM", "0:4:read:READ", "0:4:read:GREP", "0:7:llm:LLM", "0:7:write:EDIT", "0:9:llm:LLM", "1:11:llm:LLM",
+			"0:2:llm:LLM",
+			"0:2:shell:BASH",
+			"0:4:llm:LLM",
+			"0:4:read:READ",
+			"0:4:read:GREP",
+			"0:7:llm:LLM",
+			"0:7:write:EDIT",
+			"0:9:llm:LLM",
+			"1:11:llm:LLM",
 		]);
 		expectText(q("[data-turn='0'][data-turn-head]")!.textContent, ["Turn 1", "Fix the flaky test", "1 err"]);
 		const bash = row("[data-kind='shell']");
@@ -90,10 +127,17 @@ describe("trajectory ledger", () => {
 		expectText(bash.textContent, ["$ npm test", "2.5s"], ["--watch"]);
 		expect(within(bash).getByText("failed")).toBeTruthy();
 		for (const [sel, has] of [
-			["[data-seq='2'][data-kind='llm']", ["→ bash", "1.5s"]], ["[data-seq='4'][data-kind='llm']", ["read · grep"]],
-			["[data-kind='read']", ["src/api.ts"]], ["[data-seq='9']", ["Fixed the retry count."]],
-		] as const) expectText(row(sel).textContent, [...has]);
-		expect(within(screen.getByRole("listbox", { name: "Session records" })).getAllByRole("option").every((o) => o.getAttribute("aria-selected") === "false")).toBe(true);
+			["[data-seq='2'][data-kind='llm']", ["→ bash", "1.5s"]],
+			["[data-seq='4'][data-kind='llm']", ["read · grep"]],
+			["[data-kind='read']", ["src/api.ts"]],
+			["[data-seq='9']", ["Fixed the retry count."]],
+		] as const)
+			expectText(row(sel).textContent, [...has]);
+		expect(
+			within(screen.getByRole("listbox", { name: "Session records" }))
+				.getAllByRole("option")
+				.every((o) => o.getAttribute("aria-selected") === "false"),
+		).toBe(true);
 	});
 
 	it("keeps the shortcuts and colors in the toolbar's help, and the inspector hidden until something is inspected", async () => {
@@ -119,22 +163,35 @@ describe("trajectory ledger", () => {
 		expect(button.getAttribute("aria-describedby")).toBe(tip.id);
 		expectText(tip.textContent, ["filter the timeline by time", "fold a turn", "Model call", "Error"]);
 		fireEvent.keyDown(button, { key: "Escape" });
-		expect([document.activeElement !== button, selected(), pane.dataset.inspectorPane]).toEqual([true, row("[data-kind='shell']"), "shown"]);
+		expect([document.activeElement !== button, selected(), pane.dataset.inspectorPane]).toEqual([
+			true,
+			row("[data-kind='shell']"),
+			"shown",
+		]);
 		await waitFor(() => expect(q("#ledger-help")).toBeNull());
 	});
 
 	it("names a model call by its bare model and leaves the provider out of its input", async () => {
 		const call = toolCall("c_ls", "ls", { path: "." });
 		const entries = [
-			entry(0, header("m1")), entry(1, userMessage("List")),
+			entry(0, header("m1")),
+			entry(1, userMessage("List")),
 			entry(2, assistantMessage([call], 1200, { model: "codex/gpt-6.1-sol@1m", provider: "magpie-internal", api: "openai-responses" })),
 			entry(3, toolResultMessage(call.id, call.name, "ok", { at: 1300 })),
 		];
-		open("/s/m1", { sessions: [{ detail: summary("m1", { title: "List" }), entries, turns: [turn(0, 1, 3, { userText: "List", modelCalls: 1, toolCalls: 1 })] }] });
+		open("/s/m1", {
+			sessions: [
+				{ detail: summary("m1", { title: "List" }), entries, turns: [turn(0, 1, 3, { userText: "List", modelCalls: 1, toolCalls: 1 })] },
+			],
+		});
 		click(await waitFor(() => row("[data-seq='2'][data-kind='llm']"), firstRender));
 		await waitFor(() => expect(inspector().textContent).toContain("gpt-6.1-sol"));
 		clickTab("Input");
-		expectText((await waitEl("[data-json-tree]", undefined, inspector())).textContent, ["gpt-6.1-sol", "openai-responses"], ["codex/", "@1m", "provider", "magpie-internal"]);
+		expectText(
+			(await waitEl("[data-json-tree]", undefined, inspector())).textContent,
+			["gpt-6.1-sol", "openai-responses"],
+			["codex/", "@1m", "provider", "magpie-internal"],
+		);
 		clickTab("Raw");
 		expect(inspector().textContent).toContain('"model": "codex/gpt-6.1-sol@1m"');
 	});
@@ -146,14 +203,22 @@ describe("trajectory ledger", () => {
 		expect(selected()).toBe(row("[data-kind='shell']"));
 		await waitEl("[data-tool='bash']", undefined, inspector());
 		expect([inspector().dataset.tab, entryCalls(server.calls), within(inspector()).getByRole("alert").textContent]).toEqual([
-			"rendered", ["/api/v1/sessions/t1/entries?from=2&to=2&limit=1", "/api/v1/sessions/t1/entries?from=3&to=3&limit=1"], expect.stringContaining("Exited with code 1"),
+			"rendered",
+			["/api/v1/sessions/t1/entries?from=2&to=2&limit=1", "/api/v1/sessions/t1/entries?from=3&to=3&limit=1"],
+			expect.stringContaining("Exited with code 1"),
 		]);
 		clickTab("Input");
-		expect([inspector().dataset.tab, q("[data-json-tree]", inspector())?.textContent]).toEqual(["input", expect.stringContaining("command")]);
+		expect([inspector().dataset.tab, q("[data-json-tree]", inspector())?.textContent]).toEqual([
+			"input",
+			expect.stringContaining("command"),
+		]);
 		clickTab("Output");
 		expect(inspector().textContent).toContain("1 failed");
 		clickTab("Raw");
-		expect([inspector().textContent, localStorage.getItem("pika-inspector-tab")]).toEqual([expect.stringContaining('"toolCallId": "c_bash"'), "raw"]);
+		expect([inspector().textContent, localStorage.getItem("pika-inspector-tab")]).toEqual([
+			expect.stringContaining('"toolCallId": "c_bash"'),
+			"raw",
+		]);
 		click(row("[data-kind='write']"));
 		clickTab("Rendered");
 		await waitEl("[data-diff]", undefined, inspector());
@@ -165,11 +230,36 @@ describe("trajectory ledger", () => {
 	it("reconstructs inline pi-extensions.context-snapshot in the Context tab and reports missing snapshot when absent", async () => {
 		const entries: Entry[] = [
 			entry(0, header("t-inline")),
-			entry(1, { type: "custom", id: "snap-1", parentId: null, timestamp: "2026-10-20T09:00:00.500Z", customType: "pi-extensions.context-snapshot", data: { hash: "h-inline", sections: { preamble: "System from inline snapshot" }, tools: [{ name: "read", description: "Read file", parameters: { type: "object" } }] } } as unknown as RawEntry),
+			entry(1, {
+				type: "custom",
+				id: "snap-1",
+				parentId: null,
+				timestamp: "2026-10-20T09:00:00.500Z",
+				customType: "pi-extensions.context-snapshot",
+				data: {
+					hash: "h-inline",
+					sections: { preamble: "System from inline snapshot" },
+					tools: [{ name: "read", description: "Read file", parameters: { type: "object" } }],
+				},
+			} as unknown as RawEntry),
 			entry(2, { ...userMessage("Inspect inline context", 1000), id: "u-1", parentId: "snap-1" } as unknown as RawEntry),
-			entry(3, { ...assistantMessage([{ type: "text", text: "Upstream error reply" }], 2000), id: "a-1", parentId: "u-1", isError: true, errorMessage: "rate_limit" } as unknown as RawEntry),
+			entry(3, {
+				...assistantMessage([{ type: "text", text: "Upstream error reply" }], 2000),
+				id: "a-1",
+				parentId: "u-1",
+				isError: true,
+				errorMessage: "rate_limit",
+			} as unknown as RawEntry),
 		];
-		const { server } = open("/s/t-inline", { sessions: [{ detail: summary("t-inline", { entryCount: entries.length }), entries, turns: [turn(0, 2, 3, { userText: "Inspect inline context", modelCalls: 1, toolCalls: 0 })] }] });
+		const { server } = open("/s/t-inline", {
+			sessions: [
+				{
+					detail: summary("t-inline", { entryCount: entries.length }),
+					entries,
+					turns: [turn(0, 2, 3, { userText: "Inspect inline context", modelCalls: 1, toolCalls: 0 })],
+				},
+			],
+		});
 		click(await waitFor(() => row("[data-seq='3'][data-kind='llm']"), firstRender));
 		clickTab("Context");
 		const panel = await waitContext("3");
@@ -189,23 +279,44 @@ describe("trajectory ledger", () => {
 		Object.assign(call, { sentAt: call.start + 20, responseAt: call.start + 330, firstTokenAt: call.start + 900, firstToken: "thinking" });
 		open("/s/t1", { sessions: [fixture], traces: { t1: trace } });
 		const overview = await waitEl("[data-overview]");
-		expect([qAll("[data-overview-rows] span", overview).map((n) => n.textContent), q("[data-phase-key]")?.textContent]).toEqual([["Turns", "Provider", "Model calls", "Tools", "Subagents"], "WaitingStreaming"]);
+		expect([qAll("[data-overview-rows] span", overview).map((n) => n.textContent), q("[data-phase-key]")?.textContent]).toEqual([
+			["Turns", "Provider", "Model calls", "Tools", "Subagents"],
+			"WaitingStreaming",
+		]);
 
 		const bar = overviewItems(trace, true).find((i) => i.lane === "provider")!;
 		fireEvent.pointerMove(q("[data-overview-plot]", overview)!, { clientX: (bar.x0 + bar.x1) / 2, clientY: (bar.y0 + bar.y1) / 2 });
 		const tooltip = within(overview).getByRole("tooltip");
-		expect([tooltip.textContent, q("[data-tooltip-ttft]", tooltip)?.textContent]).toEqual([expect.stringContaining("LLM"), `TTFT 880 ms · streamed ${formatPhase(call.end - call.start - 900)} · first token: thinking`]);
+		expect([tooltip.textContent, q("[data-tooltip-ttft]", tooltip)?.textContent]).toEqual([
+			expect.stringContaining("LLM"),
+			`TTFT 880 ms · streamed ${formatPhase(call.end - call.start - 900)} · first token: thinking`,
+		]);
 
 		click(row("[data-seq='2'][data-kind='llm']"));
 		const ladder = await waitEl("[data-ladder]", undefined, inspector());
 		const toggle = within(ladder).getByRole("button", { name: /Timing/ });
-		expect([toggle.getAttribute("aria-expanded"), ladder.dataset.open, within(ladder).queryByRole("img"), q("[data-ladder-summary]", ladder)?.textContent]).toEqual(["false", "false", null, expect.stringContaining("TTFT 880 ms · streamed")]);
+		expect([
+			toggle.getAttribute("aria-expanded"),
+			ladder.dataset.open,
+			within(ladder).queryByRole("img"),
+			q("[data-ladder-summary]", ladder)?.textContent,
+		]).toEqual(["false", "false", null, expect.stringContaining("TTFT 880 ms · streamed")]);
 		click(toggle);
 		expect([
-			toggle.getAttribute("aria-expanded"), ladder.dataset.open, q("[data-ladder-ttft]", ladder)?.textContent,
+			toggle.getAttribute("aria-expanded"),
+			ladder.dataset.open,
+			q("[data-ladder-ttft]", ladder)?.textContent,
 			qAll("[data-ladder-arrow]", ladder).map((n) => n.getAttribute("data-ladder-arrow")),
-			within(ladder).getByRole("img").getAttribute("aria-label"), localStorage.getItem(LADDER_OPEN_KEY),
-		]).toEqual(["true", "true", "880 ms", ["request", "headers", "first token", "done"], expect.stringContaining("first token after 880 ms"), "open"]);
+			within(ladder).getByRole("img").getAttribute("aria-label"),
+			localStorage.getItem(LADDER_OPEN_KEY),
+		]).toEqual([
+			"true",
+			"true",
+			"880 ms",
+			["request", "headers", "first token", "done"],
+			expect.stringContaining("first token after 880 ms"),
+			"open",
+		]);
 		expectText(ladder.textContent, ["+310 ms", "+880 ms"]);
 
 		click(row("[data-seq='9']"));
@@ -215,13 +326,20 @@ describe("trajectory ledger", () => {
 		const reopened = await waitEl("[data-ladder]", undefined, inspector());
 		expect([reopened.dataset.open, q("[data-ladder-ttft]", reopened)?.textContent]).toEqual(["true", "880 ms"]);
 		clickBtn(/Timing/, reopened);
-		expect([reopened.dataset.open, within(reopened).queryByRole("img"), localStorage.getItem(LADDER_OPEN_KEY)]).toEqual(["false", null, "closed"]);
+		expect([reopened.dataset.open, within(reopened).queryByRole("img"), localStorage.getItem(LADDER_OPEN_KEY)]).toEqual([
+			"false",
+			null,
+			"closed",
+		]);
 	});
 
 	it("keeps the timeline as it was for a session without timing", async () => {
 		open("/s/t1");
 		const overview = await waitEl("[data-overview]");
-		expect([qAll("[data-overview-rows] span", overview).map((n) => n.textContent), q("[data-phase-key]")]).toEqual([["Turns", "Model calls", "Tools", "Subagents"], null]);
+		expect([qAll("[data-overview-rows] span", overview).map((n) => n.textContent), q("[data-phase-key]")]).toEqual([
+			["Turns", "Model calls", "Tools", "Subagents"],
+			null,
+		]);
 		click(row("[data-seq='2'][data-kind='llm']"));
 		await waitEl("[data-usage]", undefined, inspector());
 		expect(q("[data-ladder]", inspector())).toBeNull();
@@ -230,12 +348,26 @@ describe("trajectory ledger", () => {
 	it("moves with j, k, and arrows, folds turns with ← and →, jumps with [ and ], and filters with /", async () => {
 		await openT1();
 		const steps: [string, () => void][] = [
-			["j", () => expect(selected()?.dataset.seq).toBe("2")], ["ArrowDown", () => expect(selected()?.dataset.kind).toBe("shell")],
-			["k", () => expect(selected()?.dataset.kind).toBe("llm")], ["ArrowLeft", () => expect([rowData("turnIndex"), q("[data-turn='0'] button[aria-expanded]")?.getAttribute("aria-expanded")]).toEqual([["1"], "false"])],
-			["ArrowRight", () => expect(rows()).toHaveLength(9)], ["]", () => expect(inspector().textContent).toContain("Prompt 2")],
-			["[", () => expect(inspector().textContent).toContain("Prompt 1")], ["Enter", () => expect(rowData("turnIndex")).toEqual(["1"])],
+			["j", () => expect(selected()?.dataset.seq).toBe("2")],
+			["ArrowDown", () => expect(selected()?.dataset.kind).toBe("shell")],
+			["k", () => expect(selected()?.dataset.kind).toBe("llm")],
+			[
+				"ArrowLeft",
+				() =>
+					expect([rowData("turnIndex"), q("[data-turn='0'] button[aria-expanded]")?.getAttribute("aria-expanded")]).toEqual([
+						["1"],
+						"false",
+					]),
+			],
+			["ArrowRight", () => expect(rows()).toHaveLength(9)],
+			["]", () => expect(inspector().textContent).toContain("Prompt 2")],
+			["[", () => expect(inspector().textContent).toContain("Prompt 1")],
+			["Enter", () => expect(rowData("turnIndex")).toEqual(["1"])],
 		];
-		for (const [k, check] of steps) { key(k); await waitFor(check); }
+		for (const [k, check] of steps) {
+			key(k);
+			await waitFor(check);
+		}
 		key("/");
 		const input = screen.getByRole("searchbox", { name: "Filter records" });
 		expect(document.activeElement).toBe(input);
@@ -289,7 +421,10 @@ describe("trajectory overview", () => {
 		const fixture = session();
 		open("/s/t1", { sessions: [fixture] });
 		const overview = await waitEl("[data-overview]");
-		expect([overview.getAttribute("aria-label"), overview.querySelectorAll("canvas").length]).toEqual(["Session timeline: 2 turns, 5 model calls, 4 tool calls, 1m 10s active.", 2]);
+		expect([overview.getAttribute("aria-label"), overview.querySelectorAll("canvas").length]).toEqual([
+			"Session timeline: 2 turns, 5 model calls, 4 tool calls, 1m 10s active.",
+			2,
+		]);
 		const items = overviewItems(traceOf(fixture));
 		const edit = items.find((i) => i.key === "t:t1:c_edit")!;
 		const plot = q("[data-overview-plot]", overview)!;
@@ -318,7 +453,13 @@ describe("trajectory overview", () => {
 		const btn = (name: string) => within(overview).queryByRole("button", { name }) as HTMLButtonElement | null;
 		const waitZoom = (val: string | undefined) => waitFor(() => expect(overview.dataset.zoomed).toBe(val));
 		const whole = btn("Show the whole session")!;
-		expect([whole.disabled, btn("Zoom out")!.disabled, btn("Zoom to the selected range"), overview.dataset.zoomed, q("[data-overview-navigator]", overview)]).toEqual([true, true, null, undefined, null]);
+		expect([
+			whole.disabled,
+			btn("Zoom out")!.disabled,
+			btn("Zoom to the selected range"),
+			overview.dataset.zoomed,
+			q("[data-overview-navigator]", overview),
+		]).toEqual([true, true, null, undefined, null]);
 
 		click(btn("Zoom in")!);
 		await waitZoom("true");
@@ -327,9 +468,16 @@ describe("trajectory overview", () => {
 		await waitZoom(undefined);
 		expect([whole.disabled, q("[data-overview-navigator]", overview)]).toEqual([true, null]);
 
-		expect([fireEvent.wheel(plot, { deltaY: 120, clientX: 400 }), overview.dataset.zoomed, fireEvent.wheel(plot, { deltaY: -120, ctrlKey: true, clientX: 400 })]).toEqual([true, undefined, false]);
+		expect([
+			fireEvent.wheel(plot, { deltaY: 120, clientX: 400 }),
+			overview.dataset.zoomed,
+			fireEvent.wheel(plot, { deltaY: -120, ctrlKey: true, clientX: 400 }),
+		]).toEqual([true, undefined, false]);
 		await waitZoom("true");
-		expect([fireEvent.wheel(plot, { deltaY: 120, shiftKey: true, clientX: 400 }), fireEvent.wheel(plot, { deltaY: 120, clientX: 400 })]).toEqual([false, true]);
+		expect([
+			fireEvent.wheel(plot, { deltaY: 120, shiftKey: true, clientX: 400 }),
+			fireEvent.wheel(plot, { deltaY: 120, clientX: 400 }),
+		]).toEqual([false, true]);
 		click(whole);
 		await waitZoom(undefined);
 
@@ -424,7 +572,10 @@ describe("trajectory overview", () => {
 	it("replays: plays, pauses, changes speed, and stops with Esc", async () => {
 		open("/s/t1");
 		const replay = await waitEl("[data-replay]");
-		expect([replay.dataset.status, within(replay).getByRole("button", { name: "10×" }).getAttribute("aria-pressed")]).toEqual(["stopped", "true"]);
+		expect([replay.dataset.status, within(replay).getByRole("button", { name: "10×" }).getAttribute("aria-pressed")]).toEqual([
+			"stopped",
+			"true",
+		]);
 		clickBtn("60×", replay);
 		expect(within(replay).getByRole("button", { name: "60×" }).getAttribute("aria-pressed")).toBe("true");
 		clickBtn("Replay the session", replay);
@@ -446,7 +597,13 @@ describe("trajectory overview", () => {
 			const current = () => q("[data-replay-current]");
 			await advance(700);
 			await waitFor(() => expect(current()?.dataset.kind).toBe("llm"));
-			expect([current()?.getAttribute("aria-selected"), selected(), q("[data-inspector-preview]", inspector()) !== null, slideOver()?.dataset.slideOver, entryCalls(server.calls)]).toEqual(["false", null, true, "closed", []]);
+			expect([
+				current()?.getAttribute("aria-selected"),
+				selected(),
+				q("[data-inspector-preview]", inspector()) !== null,
+				slideOver()?.dataset.slideOver,
+				entryCalls(server.calls),
+			]).toEqual(["false", null, true, "closed", []]);
 			await advance(700);
 			await waitFor(() => expect(current()?.dataset.kind).toBe("shell"));
 			expect(qAll("[data-replay-current]")).toHaveLength(1);
@@ -501,11 +658,21 @@ describe("live trajectory", () => {
 	it("appends new records, shows running tools, and follows the trace", async () => {
 		const now = Date.now();
 		const at = (ms: number) => new Date(now - 60_000 + ms).toISOString();
-		const raw = (seq: number, id: string, message: Record<string, unknown>, ms: number) => entry(seq, { type: "message", id, message, timestamp: at(ms) } as never);
+		const raw = (seq: number, id: string, message: Record<string, unknown>, ms: number) =>
+			entry(seq, { type: "message", id, message, timestamp: at(ms) } as never);
 		const u = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
 		const fixture: FakeSession = {
 			detail: summary("live", { title: "Live session", lastAt: at(5000), entryCount: 3, startedAt: at(0) }),
-			entries: [entry(0, header("live")), raw(1, "u", { role: "user", content: "Go", timestamp: now - 60_000 }, 0), raw(2, "a", { role: "assistant", content: [toolCall("run", "bash", { command: "sleep 100" })], usage: u, timestamp: now - 59_000 }, 1000)],
+			entries: [
+				entry(0, header("live")),
+				raw(1, "u", { role: "user", content: "Go", timestamp: now - 60_000 }, 0),
+				raw(
+					2,
+					"a",
+					{ role: "assistant", content: [toolCall("run", "bash", { command: "sleep 100" })], usage: u, timestamp: now - 59_000 },
+					1000,
+				),
+			],
 			turns: [turn(0, 1, 2, { userText: "Go", at: at(0), durationMs: 1000 })],
 		};
 		const { server } = open("/s/live", { sessions: [fixture] });
@@ -513,7 +680,19 @@ describe("live trajectory", () => {
 		expect([bash.dataset.running, bash.textContent]).toEqual(["true", expect.stringContaining("running")]);
 
 		fixture.entries.push(
-			raw(3, "r", { role: "toolResult", toolCallId: "run", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: now - 2000 }, 58_000),
+			raw(
+				3,
+				"r",
+				{
+					role: "toolResult",
+					toolCallId: "run",
+					toolName: "bash",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: now - 2000,
+				},
+				58_000,
+			),
 			raw(4, "b", { role: "assistant", content: [{ type: "text", text: "All done" }], usage: u, timestamp: now - 1000 }, 59_000),
 		);
 		fixture.turns[0] = { ...fixture.turns[0], endSeq: 4 };
@@ -522,12 +701,21 @@ describe("live trajectory", () => {
 		expect(server.calls.filter((c) => c === "/api/v1/sessions/live/trace")).toHaveLength(1);
 		await untilRefetched(server.calls, "/api/v1/sessions/live/trace");
 		const added = await waitFor(() => row("[data-seq='4']"));
-		expect([added.textContent, added.classList.contains("row-in"), row("[data-kind='shell']").dataset.running]).toEqual([expect.stringContaining("All done"), true, undefined]);
+		expect([added.textContent, added.classList.contains("row-in"), row("[data-kind='shell']").dataset.running]).toEqual([
+			expect.stringContaining("All done"),
+			true,
+			undefined,
+		]);
 	});
 
 	function liveFamily() {
 		const worker = child("c1", "p1", "call_agent", { agentType: "worker", description: "Fix tests" }, 1000);
-		const parent = simple("p1", "Ship it", [toolCall("call_agent", "Agent", { subagent_type: "worker", description: "Fix tests" })], [worker]);
+		const parent = simple(
+			"p1",
+			"Ship it",
+			[toolCall("call_agent", "Agent", { subagent_type: "worker", description: "Fix tests" })],
+			[worker],
+		);
 		parent.detail = { ...parent.detail, entryCount: parent.entries.length, lastAt: new Date().toISOString() };
 		const c1 = simple("c1", "Child prompt", []);
 		const grow = () => {
@@ -535,7 +723,12 @@ describe("live trajectory", () => {
 			const seq = parent.entries.length;
 			parent.entries.push(entry(seq, assistantMessage([{ type: "text", text: "Still going" }], 9000)));
 			parent.turns[0] = { ...parent.turns[0], endSeq: seq };
-			parent.detail = { ...parent.detail, children: [{ ...worker, entryCount: c1.entries.length, lastAt: new Date(Date.now() - 1000).toISOString() }], entryCount: parent.entries.length, lastAt: new Date().toISOString() };
+			parent.detail = {
+				...parent.detail,
+				children: [{ ...worker, entryCount: c1.entries.length, lastAt: new Date(Date.now() - 1000).toISOString() }],
+				entryCount: parent.entries.length,
+				lastAt: new Date().toISOString(),
+			};
 		};
 		return { sessions: [parent, c1], grow };
 	}
@@ -577,9 +770,17 @@ describe("subagents in the ledger", () => {
 		expect(server.calls.some((c) => c.startsWith("/api/v1/sessions/c1"))).toBe(false);
 		clickBtn("Expand subagent", agent);
 		await waitFor(() => expect(qAll("[data-ledger-row][data-depth='1']").length).toBeGreaterThan(0));
-		expect([server.calls.includes("/api/v1/sessions/c1/trace"), server.calls.some((c) => c.startsWith("/api/v1/sessions/c1/entries"))]).toEqual([true, false]);
+		expect([
+			server.calls.includes("/api/v1/sessions/c1/trace"),
+			server.calls.some((c) => c.startsWith("/api/v1/sessions/c1/entries")),
+		]).toEqual([true, false]);
 		const nested = row("[data-depth='1'][data-kind='agent']");
-		expect([nested.textContent, within(nested).getByRole("link", { name: /Open as page/ }).getAttribute("href")]).toEqual([expect.stringContaining("recon"), "/s/c1n"]);
+		expect([
+			nested.textContent,
+			within(nested)
+				.getByRole("link", { name: /Open as page/ })
+				.getAttribute("href"),
+		]).toEqual([expect.stringContaining("recon"), "/s/c1n"]);
 		clickBtn("Expand subagent", nested);
 		await waitEl("[data-ledger-row][data-depth='2'][data-kind='read']", undefined);
 		expect(server.calls).toContain("/api/v1/sessions/c1n/trace");
@@ -594,7 +795,10 @@ describe("subagents in the ledger", () => {
 		clickBtn("Expand subagent", workflow);
 		await waitFor(() => expect(qAll("[data-ledger-row][data-record='child']")).toHaveLength(2));
 		const children = qAll("[data-ledger-row][data-record='child']");
-		expect([children.map((n) => n.dataset.child), server.calls.some((c) => c.includes("/w1/") || c.includes("/w2/"))]).toEqual([["w1", "w2"], false]);
+		expect([children.map((n) => n.dataset.child), server.calls.some((c) => c.includes("/w1/") || c.includes("/w2/"))]).toEqual([
+			["w1", "w2"],
+			false,
+		]);
 		clickBtn("Expand subagent", children[1]);
 		await waitFor(() => expect(server.calls).toContain("/api/v1/sessions/w2/trace"));
 		expect(server.calls).not.toContain("/api/v1/sessions/w1/trace");
@@ -609,19 +813,37 @@ describe("time breakdown", () => {
 		const { server, unmount } = open("/s/p1", { sessions: agents() });
 		const strip = await waitEl("[data-breakdown]");
 		const toggle = within(strip).getByRole("button", { name: /By model and tool/ });
-		expect([screen.getByRole("region", { name: "Timeline" }).contains(strip), strip.dataset.mode, toggle.getAttribute("aria-expanded"), kinds(strip)]).toEqual([true, "one", "false", []]);
+		expect([
+			screen.getByRole("region", { name: "Timeline" }).contains(strip),
+			strip.dataset.mode,
+			toggle.getAttribute("aria-expanded"),
+			kinds(strip),
+		]).toEqual([true, "one", "false", []]);
 		click(toggle);
-		expect([toggle.getAttribute("aria-expanded"), kinds(strip), traces(server.calls)]).toEqual(["true", ["llm", "agent", "between"], ["/api/v1/sessions/p1/trace"]]);
+		expect([toggle.getAttribute("aria-expanded"), kinds(strip), traces(server.calls)]).toEqual([
+			"true",
+			["llm", "agent", "between"],
+			["/api/v1/sessions/p1/trace"],
+		]);
 		const split = within(strip).getByRole("button", { name: "Split" });
 		click(split);
 		expect(split.getAttribute("aria-pressed")).toBe("true");
 		await waitFor(() => expect(q("[data-breakdown-total]", strip)?.textContent).toContain("5 sessions"), firstRender);
 		expect(new Set(traces(server.calls))).toEqual(new Set(["p1", "c1", "w1", "w2", "c1n"].map((id) => `/api/v1/sessions/${id}/trace`)));
-		expect([strip.dataset.mode, kinds(strip), q("[data-breakdown-loading]", strip), qAll("[data-breakdown-item]", within(strip).getByRole("region", { name: "Read & search" })).map((i) => i.dataset.breakdownItem)]).toEqual(["split", ["llm", "read", "between"], null, ["read"]]);
+		expect([
+			strip.dataset.mode,
+			kinds(strip),
+			q("[data-breakdown-loading]", strip),
+			qAll("[data-breakdown-item]", within(strip).getByRole("region", { name: "Read & search" })).map((i) => i.dataset.breakdownItem),
+		]).toEqual(["split", ["llm", "read", "between"], null, ["read"]]);
 		unmount();
 		renderApp("/s/p1", server.fetch);
 		const again = await waitEl("[data-breakdown]");
-		expect([again.dataset.mode, q("[data-breakdown-kinds]", again) !== null, q("[data-breakdown-details]", again) !== null]).toEqual(["split", true, true]);
+		expect([again.dataset.mode, q("[data-breakdown-kinds]", again) !== null, q("[data-breakdown-details]", again) !== null]).toEqual([
+			"split",
+			true,
+			true,
+		]);
 	});
 
 	it("counts only the range dragged on the strip map, and clears it from its own chip", async () => {
@@ -636,14 +858,23 @@ describe("time breakdown", () => {
 
 		dragRange(q("[data-overview-plot]")!, overviewItems(traceOf(fixture)).find((i) => i.key === "l:t1:11")!);
 		await waitFor(() => expect(rowData("seq")).toEqual(["11"]));
-		expect([strip.hasAttribute("data-range"), kinds(strip).filter((k) => k !== "between"), total()]).toEqual([true, ["llm"], expect.stringContaining("1 call")]);
+		expect([strip.hasAttribute("data-range"), kinds(strip).filter((k) => k !== "between"), total()]).toEqual([
+			true,
+			["llm"],
+			expect.stringContaining("1 call"),
+		]);
 		const label = q("[data-clear-range] .tnum")?.textContent;
 		expect(label).toMatch(/^\d.*–\d/);
 		const chip = within(strip).getByRole("button", { name: /Clear range/ });
 		expect(chip.textContent).toContain(label!);
 		click(chip);
 		await waitFor(() => expect(rows()).toHaveLength(9));
-		expect([q("[data-clear-range]"), q("[data-overview] [data-range]"), strip.hasAttribute("data-range"), total()]).toEqual([null, null, false, whole]);
+		expect([q("[data-clear-range]"), q("[data-overview] [data-range]"), strip.hasAttribute("data-range"), total()]).toEqual([
+			null,
+			null,
+			false,
+			whole,
+		]);
 	});
 
 	it("has no subagent switch for a session without subagents", async () => {
@@ -661,45 +892,62 @@ describe("time breakdown", () => {
 		await waitEl("[data-usage]", undefined, inspector());
 		const splitter = screen.getByRole("separator", { name: "Resize ledger and inspector" });
 		expect(splitter.getAttribute("aria-valuenow")).toBe("56");
-		for (const [k, val] of [["ArrowLeft", "54"], ["End", "72"], ["Home", "38"]] as const) {
+		for (const [k, val] of [
+			["ArrowLeft", "54"],
+			["End", "72"],
+			["Home", "38"],
+		] as const) {
 			fireEvent.keyDown(splitter, { key: k });
 			expect(splitter.getAttribute("aria-valuenow")).toBe(val);
 		}
 		setFilter("zzzz-no-match");
 		await waitFor(() => expect(rows()).toHaveLength(0));
-		expect([q("[data-usage]", inspector()), q("[data-inspector-empty='filtered']", inspector())?.textContent]).toEqual([null, expect.stringContaining("No records match the current filter.")]);
+		expect([q("[data-usage]", inspector()), q("[data-inspector-empty='filtered']", inspector())?.textContent]).toEqual([
+			null,
+			expect.stringContaining("No records match the current filter."),
+		]);
 	});
 });
 
 describe("trajectory virtualization", () => {
-	it("keeps a 5,000-entry session under 300 entry nodes, expanded and scrolled", async () => {
-		restore();
-		restore = mockLayout({ viewport: 800, rowHeight: 100 });
-		const entries: Entry[] = [entry(0, header("big")), entry(1, userMessage("Run the migration"))];
-		const turns: Turn[] = [];
-		for (let seq = 2, call = 0, start = 1; seq < 5000; ) {
-			const id = `call_${call++}`;
-			entries.push(entry(seq++, assistantMessage([toolCall(id, "bash", { command: `step ${id}` })], seq * 100)), entry(seq++, toolResultMessage(id, "bash", `done ${id}`, { at: seq * 100 })));
-			if (call % 100 === 0) {
-				turns.push(turn(turns.length, start, seq - 1, { at: iso(start * 100), durationMs: (seq - start) * 100 }));
-				if (seq < 5000) entries.push(entry(seq, userMessage(`Continue ${turns.length}`, seq * 100)));
-				start = seq++;
+	it(
+		"keeps a 5,000-entry session under 300 entry nodes, expanded and scrolled",
+		async () => {
+			restore();
+			restore = mockLayout({ viewport: 800, rowHeight: 100 });
+			const entries: Entry[] = [entry(0, header("big")), entry(1, userMessage("Run the migration"))];
+			const turns: Turn[] = [];
+			for (let seq = 2, call = 0, start = 1; seq < 5000; ) {
+				const id = `call_${call++}`;
+				entries.push(
+					entry(seq++, assistantMessage([toolCall(id, "bash", { command: `step ${id}` })], seq * 100)),
+					entry(seq++, toolResultMessage(id, "bash", `done ${id}`, { at: seq * 100 })),
+				);
+				if (call % 100 === 0) {
+					turns.push(turn(turns.length, start, seq - 1, { at: iso(start * 100), durationMs: (seq - start) * 100 }));
+					if (seq < 5000) entries.push(entry(seq, userMessage(`Continue ${turns.length}`, seq * 100)));
+					start = seq++;
+				}
 			}
-		}
-		expect(entries.length).toBeGreaterThanOrEqual(5000);
-		const { server } = open("/s/big", { sessions: [{ detail: summary("big", { entryCount: entries.length }), entries, turns }] });
-		const count = () => document.querySelectorAll("[data-turn], [data-entry-seq]").length;
-		await waitFor(() => expect(count()).toBeGreaterThan(0), firstRender);
-		expect(count()).toBeLessThan(300);
-		clickBtn(/Collapse all|Expand all/);
-		if (screen.queryByRole("button", { name: "Expand all" })) clickBtn("Expand all");
-		await waitFor(() => expect(q("[data-ledger-count]")?.textContent).toBe("5k records"));
-		const pane = q("[data-ledger] [data-scroll-pane]")!;
-		for (const fraction of [0.25, 0.5, 0.99]) {
-			await act(async () => { pane.scrollTop = (pane.scrollHeight - pane.clientHeight) * fraction; pane.dispatchEvent(new Event("scroll")); });
-			await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+			expect(entries.length).toBeGreaterThanOrEqual(5000);
+			const { server } = open("/s/big", { sessions: [{ detail: summary("big", { entryCount: entries.length }), entries, turns }] });
+			const count = () => document.querySelectorAll("[data-turn], [data-entry-seq]").length;
+			await waitFor(() => expect(count()).toBeGreaterThan(0), firstRender);
 			expect(count()).toBeLessThan(300);
-		}
-		expect([Math.max(...rowData("seq").map(Number)) > 4000, entryCalls(server.calls)]).toEqual([true, []]);
-	}, largeSessionTest);
+			clickBtn(/Collapse all|Expand all/);
+			if (screen.queryByRole("button", { name: "Expand all" })) clickBtn("Expand all");
+			await waitFor(() => expect(q("[data-ledger-count]")?.textContent).toBe("5k records"));
+			const pane = q("[data-ledger] [data-scroll-pane]")!;
+			for (const fraction of [0.25, 0.5, 0.99]) {
+				await act(async () => {
+					pane.scrollTop = (pane.scrollHeight - pane.clientHeight) * fraction;
+					pane.dispatchEvent(new Event("scroll"));
+				});
+				await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+				expect(count()).toBeLessThan(300);
+			}
+			expect([Math.max(...rowData("seq").map(Number)) > 4000, entryCalls(server.calls)]).toEqual([true, []]);
+		},
+		largeSessionTest,
+	);
 });

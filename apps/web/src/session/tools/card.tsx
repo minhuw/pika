@@ -1,7 +1,6 @@
 import { type ReactNode, useMemo, useRef, useState } from "react";
-import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Input, Pressable, SegmentedControl } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 
@@ -31,20 +30,16 @@ export function ToolCopyIconButton({
 	size?: number;
 }) {
 	return (
-		<button
-			type="button"
-			onClick={onClick}
+		<IconButton
+			label={copied ? "Copied" : label}
+			size="icon-xs"
 			title={copied ? "Copied" : label}
-			aria-label={copied ? "Copied" : label}
-			className={cn(
-				"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-				copied ? "text-green" : "text-subtle hover:text-ink",
-				className,
-			)}
+			onClick={onClick}
+			className={cn(copied ? "text-green" : "text-subtle hover:text-ink", className)}
 			{...dataAttr}
 		>
 			<Icon name={copied ? "check" : "copy"} size={size} />
-		</button>
+		</IconButton>
 	);
 }
 
@@ -58,37 +53,23 @@ export function ToolCardSegmentedToggle<T extends string>({
 }: {
 	value: T;
 	onChange: (next: T) => void;
-	options: readonly { value: T; label: string }[];
+	options: readonly { value: T; label: string; title?: string }[];
 	ariaLabel: string;
 	dataAttr?: Record<string, string>;
 	/** `"sidebar"` blends with `bg-sidebar/70` top bar; `"code"` blends with recessed `bg-code/65` output header. */
 	surface?: "sidebar" | "code";
 }) {
 	return (
-		<div
-			className={cn(
-				"inline-flex items-center rounded-xs p-0.5 font-sans text-meta",
-				surface === "code" ? "bg-line/70" : "bg-hover/80",
-			)}
-			role="group"
-			aria-label={ariaLabel}
+		<SegmentedControl<T>
+			label={ariaLabel}
+			value={value}
+			onChange={onChange}
+			size="xs"
+			variant="quiet"
+			className={cn(surface === "code" ? "bg-line/70" : "bg-hover/80")}
+			options={options.map((option) => ({ value: option.value, label: option.label, ...(option.title ? { title: option.title } : {}) }))}
 			{...dataAttr}
-		>
-			{options.map((option) => (
-				<button
-					key={option.value}
-					type="button"
-					onClick={() => onChange(option.value)}
-					aria-pressed={value === option.value}
-					className={cn(
-						"cursor-pointer rounded-xs px-1.5 py-px transition-colors",
-						value === option.value ? "bg-page font-medium text-ink" : "text-subtle hover:text-ink",
-					)}
-				>
-					{option.label}
-				</button>
-			))}
-		</div>
+		/>
 	);
 }
 
@@ -215,7 +196,12 @@ export function ToolCardOutputSection({
 	const filterResult = useMemo(() => {
 		const trimmed = filterQuery.trim();
 		if (!canFilter || !filterOpen || !trimmed) {
-			return { active: false as const, error: undefined as string | undefined, matches: [] as Array<{ lineNo: number; text: string }>, matcher: null as RegExp | string | null };
+			return {
+				active: false as const,
+				error: undefined as string | undefined,
+				matches: [] as Array<{ lineNo: number; text: string }>,
+				matcher: null as RegExp | string | null,
+			};
 		}
 		if (filterRegex) {
 			try {
@@ -259,10 +245,7 @@ export function ToolCardOutputSection({
 	const tooManyChars = expanded && output.length > DISPLAY_CHAR_LIMIT && !showAllChars;
 	const renderedFull = tooManyChars ? output.slice(0, DISPLAY_CHAR_LIMIT) : output;
 
-	const preClass = cn(
-		"m-0 font-mono text-meta whitespace-pre-wrap break-words",
-		isError ? "text-ink" : "text-ink/90",
-	);
+	const preClass = cn("m-0 font-mono text-meta whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90");
 
 	// Empty success output with no custom body or footer: single slim recessed strip (`Output · No output` + badge).
 	if (!isError && !hasOutputText && !customBody && !footer) {
@@ -283,16 +266,10 @@ export function ToolCardOutputSection({
 	const headText = canFoldLines ? lines.slice(0, headCount).join("\n") : output.slice(0, LONG_SINGLE_HEAD_CHARS);
 	const tailText = canFoldLines ? lines.slice(lines.length - tailCount).join("\n") : output.slice(output.length - LONG_SINGLE_TAIL_CHARS);
 	const hiddenChars = Math.max(0, output.length - LONG_SINGLE_HEAD_CHARS - LONG_SINGLE_TAIL_CHARS);
-	const sizeBadge = canFoldLines
-		? `${formatCount(lines.length)} lines`
-		: canFoldChars
-			? `${formatCount(output.length)} chars`
-			: undefined;
+	const sizeBadge = canFoldLines ? `${formatCount(lines.length)} lines` : canFoldChars ? `${formatCount(output.length)} chars` : undefined;
 	const combinedMeta = [metaLabel, sizeBadge].filter(Boolean).join(" · ");
 
-	const rootAttrs: Record<string, string> = isError
-		? { [`data-${attrPrefix}-error`]: "" }
-		: { [`data-${attrPrefix}-output`]: "" };
+	const rootAttrs: Record<string, string> = isError ? { [`data-${attrPrefix}-error`]: "" } : { [`data-${attrPrefix}-output`]: "" };
 	if (isLong) rootAttrs[`data-${attrPrefix}-output-long`] = "true";
 
 	const hasBody = Boolean(customBody || hasOutputText || footer);
@@ -300,10 +277,7 @@ export function ToolCardOutputSection({
 	return (
 		<div
 			role={isError ? "alert" : undefined}
-			className={cn(
-				"border-t px-3 py-2",
-				isError ? "border-red/30 bg-red-soft/50" : "border-line bg-code/65",
-			)}
+			className={cn("border-t px-3 py-2", isError ? "border-red/30 bg-red-soft/50" : "border-line bg-code/65")}
 			{...rootAttrs}
 		>
 			<div className={cn("flex items-center justify-between gap-2", hasBody && "mb-1.5")}>
@@ -324,30 +298,29 @@ export function ToolCardOutputSection({
 				<div className="flex shrink-0 items-center gap-1.5">
 					{headerExtra}
 					{canFilter && (
-						<button
+						<IconButton
+							label={filterOpen ? "Close output filter" : "Filter output lines"}
 							type="button"
 							onClick={toggleFilter}
 							aria-pressed={filterOpen}
 							title={filterOpen ? "Close output filter" : "Filter output lines"}
-							aria-label={filterOpen ? "Close output filter" : "Filter output lines"}
 							{...{ [`data-${attrPrefix}-filter-toggle`]: "" }}
-							className={cn(
-								"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-								filterOpen ? "bg-page text-ink" : "text-subtle hover:bg-hover hover:text-ink",
-							)}
+							className={cn("size-5", filterOpen ? "bg-page text-ink" : "text-subtle hover:bg-hover hover:text-ink")}
 						>
 							<Icon name="search" size={14} />
-						</button>
+						</IconButton>
 					)}
 					{isLong && expanded && !filterResult.active && (
-						<button
+						<Button
+							variant="ghost"
+							size="xs"
 							type="button"
 							onClick={() => setExpanded(false)}
 							{...{ [`data-${attrPrefix}-collapse-output`]: "" }}
-							className="cursor-pointer font-sans text-meta text-subtle transition-colors hover:text-ink"
+							className="font-sans text-meta text-subtle hover:text-ink"
 						>
 							Collapse
-						</button>
+						</Button>
 					)}
 					{hasCopyable && (
 						<ToolCopyIconButton
@@ -371,7 +344,8 @@ export function ToolCardOutputSection({
 					{...{ [`data-${attrPrefix}-filter-bar`]: "" }}
 				>
 					<Icon name="search" size={14} className="shrink-0 text-subtle" />
-					<PlainInput
+					<Input
+						mono
 						ref={filterInputRef}
 						type="text"
 						value={filterQuery}
@@ -386,7 +360,7 @@ export function ToolCardOutputSection({
 						placeholder={filterRegex ? "Filter by regex…" : "Filter lines…"}
 						aria-label="Filter output lines"
 						{...{ [`data-${attrPrefix}-filter-input`]: "" }}
-						className="min-w-0 flex-1 bg-transparent font-mono text-meta text-ink outline-none placeholder:text-subtle"
+						className="h-auto min-w-0 flex-1 border-0 bg-transparent px-0 text-meta text-ink shadow-none placeholder:text-subtle focus:border-transparent focus:shadow-none"
 					/>
 					{filterResult.active && (
 						<span
@@ -399,7 +373,9 @@ export function ToolCardOutputSection({
 							{filterResult.error ? "invalid" : `${formatCount(filterResult.matches.length)}/${formatCount(lines.length)}`}
 						</span>
 					)}
-					<button
+					<Button
+						variant="ghost"
+						size="xs"
 						type="button"
 						onClick={() => setFilterRegex((v) => !v)}
 						aria-pressed={filterRegex}
@@ -407,22 +383,22 @@ export function ToolCardOutputSection({
 						aria-label="Use regular expression"
 						{...{ [`data-${attrPrefix}-filter-regex`]: "" }}
 						className={cn(
-							"inline-flex h-4 shrink-0 cursor-pointer items-center rounded-xs px-1 font-mono text-meta transition-colors",
+							"h-4 px-1 font-mono text-meta",
 							filterRegex ? "bg-blue/15 font-medium text-blue" : "text-subtle hover:bg-hover hover:text-ink",
 						)}
 					>
 						.*
-					</button>
+					</Button>
 					{filterQuery && (
-						<button
+						<IconButton
+							label="Clear filter"
 							type="button"
 							onClick={() => setFilterQuery("")}
 							title="Clear filter"
-							aria-label="Clear filter"
-							className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+							className="size-4 text-subtle hover:bg-hover hover:text-ink"
 						>
 							<Icon name="close" size={14} />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			)}
@@ -464,24 +440,29 @@ export function ToolCardOutputSection({
 							{renderedFull}
 						</pre>
 						{tooManyChars && (
-							<button
+							<Button
+								variant="ghost"
+								size="xs"
 								type="button"
 								onClick={() => setShowAllChars(true)}
 								{...{ [`data-${attrPrefix}-show-all-chars`]: "" }}
-								className="mt-1.5 cursor-pointer font-sans text-meta text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink"
+								className="mt-1.5 font-sans text-meta text-muted underline decoration-line-strong underline-offset-2 hover:text-ink"
 							>
 								Show all {formatCount(output.length)} characters
-							</button>
+							</Button>
 						)}
 					</>
 				) : (
 					<div {...{ [`data-${attrPrefix}-output-folded`]: "" }}>
-						<pre className={preClass} {...{ [`data-${attrPrefix}-output-head`]: "" }}>{headText}</pre>
-						<button
+						<pre className={preClass} {...{ [`data-${attrPrefix}-output-head`]: "" }}>
+							{headText}
+						</pre>
+						<Pressable
+							variant="row"
 							type="button"
 							onClick={() => setExpanded(true)}
 							{...{ [`data-${attrPrefix}-expand-output`]: "" }}
-							className="group/fold my-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xs py-0.5 text-left font-sans text-meta text-subtle outline-none transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
+							className="group/fold my-1.5 gap-2 rounded-xs py-0.5 font-sans text-meta text-subtle transition-colors hover:text-ink"
 						>
 							<span className="h-px flex-1 bg-line-strong/80 transition-colors group-hover/fold:bg-subtle/60" />
 							<span className="shrink-0 rounded-xs bg-page/80 px-2 py-0.5 font-mono text-meta text-muted transition-colors group-hover/fold:bg-page group-hover/fold:text-ink tnum">
@@ -490,8 +471,10 @@ export function ToolCardOutputSection({
 									: `··· ${formatCount(hiddenChars)} chars hidden · Show full output`}
 							</span>
 							<span className="h-px flex-1 bg-line-strong/80 transition-colors group-hover/fold:bg-subtle/60" />
-						</button>
-						<pre className={preClass} {...{ [`data-${attrPrefix}-output-tail`]: "" }}>{tailText}</pre>
+						</Pressable>
+						<pre className={preClass} {...{ [`data-${attrPrefix}-output-tail`]: "" }}>
+							{tailText}
+						</pre>
 					</div>
 				)
 			) : null}

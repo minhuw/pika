@@ -19,11 +19,7 @@ const COLUMNS: readonly { key: string; title: string; statuses: readonly SwarmCa
 
 function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 	return (
-		<li
-			data-board-card={card.id}
-			data-board-status={card.status}
-			className="rounded-sm border border-line bg-raised px-2.5 py-2"
-		>
+		<li data-board-card={card.id} data-board-status={card.status} className="rounded-sm border border-line bg-raised px-2.5 py-2">
 			<div className="flex items-start gap-1.5">
 				<p className="min-w-0 flex-1 text-ui font-medium break-words text-ink">{card.title}</p>
 				{card.status === "failed" && (

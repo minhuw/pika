@@ -216,9 +216,7 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 														Installing{progress.percent !== undefined ? ` ${Math.round(progress.percent)}%` : "…"}
 													</Badge>
 												) : activeServer ? (
-													<Badge variant={activeServer.state === "ready" ? "green" : "neutral"}>
-														{activeServer.state}
-													</Badge>
+													<Badge variant={activeServer.state === "ready" ? "green" : "neutral"}>{activeServer.state}</Badge>
 												) : isAvailable ? (
 													<Badge variant="green">{hasManaged ? "Installed" : "Host detected"}</Badge>
 												) : (
@@ -228,9 +226,7 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 											<div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-meta text-muted">
 												<span>{entry.languageIds.join(", ")}</span>
 												{(activeServer?.version ?? entry.installedVersion) && (
-													<span className="font-mono text-subtle">
-														v{activeServer?.version ?? entry.installedVersion}
-													</span>
+													<span className="font-mono text-subtle">v{activeServer?.version ?? entry.installedVersion}</span>
 												)}
 												{activeServer?.updateAvailable && <span className="text-yellow">update available</span>}
 											</div>
@@ -304,9 +300,7 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 						</div>
 					</div>
 
-					{!isAdmin && (
-						<p className="text-meta text-subtle">Admin access is required to change LSP policies or install/remove servers.</p>
-					)}
+					{!isAdmin && <p className="text-meta text-subtle">Admin access is required to change LSP policies or install/remove servers.</p>}
 				</>
 			) : (
 				<p className="text-meta text-muted">Language server status unavailable.</p>

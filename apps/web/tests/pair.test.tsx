@@ -1,26 +1,26 @@
 import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
 import { NodeChannel } from "../src/nodes/channel";
 import { NodesClient } from "../src/nodes/client";
 import {
 	answerHandshake,
+	type Body,
+	type ClientMessage,
 	fingerprintHexToBase64Url,
 	finishNodeHandshake,
 	formatPairLink,
 	generateIdentity,
-	parseChannelBody,
-	parsePairLink,
-	toBase64Url,
-	verifyPairProof,
-	type Body,
-	type ClientMessage,
 	type Identity,
 	type NodePending,
+	parseChannelBody,
+	parsePairLink,
 	type Session,
+	toBase64Url,
+	verifyPairProof,
 } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
@@ -126,10 +126,7 @@ describe("pair-v2 channel & crypto handshake", () => {
 	let nodeIdentity: Identity;
 
 	beforeEach(async () => {
-		[client, nodeIdentity] = await Promise.all([
-			clientIdentity(new MemoryKeyStore()),
-			generateIdentity({ extractable: true }),
-		]);
+		[client, nodeIdentity] = await Promise.all([clientIdentity(new MemoryKeyStore()), generateIdentity({ extractable: true })]);
 	});
 
 	it("aborts with node_key_mismatch BEFORE sending hs3 when the node key disagrees with expectedNodeFingerprintB64", async () => {
@@ -178,9 +175,7 @@ describe("pair-v2 channel & crypto handshake", () => {
 						nodeSession = fin.session;
 						proofValid = await verifyPairProof(secretBytes, fin.th, parsed.message.pair!.proof);
 						onFrame(
-							(await nodeSession.seal(
-								JSON.stringify({ type: "hs_wait", pid, checkCode: nodeCheckCode, remainingMs }),
-							)) as unknown as Body,
+							(await nodeSession.seal(JSON.stringify({ type: "hs_wait", pid, checkCode: nodeCheckCode, remainingMs }))) as unknown as Body,
 						);
 					}
 				});
@@ -225,7 +220,13 @@ describe("pair-v2 channel & crypto handshake", () => {
 				role: "admin",
 				protocolVersion: 1,
 				capabilities: ["terminal", "files", "pair-v2"],
-				limits: { maxRecordBytes: 1 << 20, maxSnapshotBytes: 512 << 10, maxReadBytes: 512 << 10, maxUploadBytes: 256 << 20, maxUploadChunkBytes: 512 << 10 },
+				limits: {
+					maxRecordBytes: 1 << 20,
+					maxSnapshotBytes: 512 << 10,
+					maxReadBytes: 512 << 10,
+					maxUploadBytes: 256 << 20,
+					maxUploadChunkBytes: 512 << 10,
+				},
 			}),
 		);
 		onFrame(welcomeRec as unknown as Body);
@@ -451,10 +452,22 @@ describe("NodeClientsPanel: pair-v2 QR/approval, N-1 fallback, cooldown, & multi
 		const store = new MemoryKeyStore();
 		const id = await clientIdentity(store);
 		fake1.allowed.add(id.fingerprint);
-		await store.pin({ node: fake1.id, fingerprint: fake1.identity.fingerprint, publicKey: toBase64Url(fake1.identity.spki), name: "Demo", pinnedAt: 1 });
+		await store.pin({
+			node: fake1.id,
+			fingerprint: fake1.identity.fingerprint,
+			publicKey: toBase64Url(fake1.identity.spki),
+			name: "Demo",
+			pinnedAt: 1,
+		});
 		if (fake2) {
 			fake2.allowed.add(id.fingerprint);
-			await store.pin({ node: fake2.id, fingerprint: fake2.identity.fingerprint, publicKey: toBase64Url(fake2.identity.spki), name: "Mac Studio", pinnedAt: 1 });
+			await store.pin({
+				node: fake2.id,
+				fingerprint: fake2.identity.fingerprint,
+				publicKey: toBase64Url(fake2.identity.spki),
+				name: "Mac Studio",
+				pinnedAt: 1,
+			});
 		}
 
 		const client = new NodesClient({
@@ -462,10 +475,7 @@ describe("NodeClientsPanel: pair-v2 QR/approval, N-1 fallback, cooldown, & multi
 			store,
 			label: "Chrome on macOS",
 			socket: {
-				create: multiNodeSocket([
-					{ fake: fake1, name: "Demo" },
-					...(fake2 ? [{ fake: fake2, name: "Mac Studio" }] : []),
-				]),
+				create: multiNodeSocket([{ fake: fake1, name: "Demo" }, ...(fake2 ? [{ fake: fake2, name: "Mac Studio" }] : [])]),
 			},
 		});
 		await client.start();

@@ -25,7 +25,7 @@ import type {
 import { NodeDiagnosticsModal } from "../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
 import { UI_ICON_STROKE, uiIcon } from "./icons";
-import { Badge, Button, cn, ErrorState, Skeleton } from "./ui";
+import { Badge, Button, cn, ErrorState, Pressable, Skeleton } from "./ui";
 
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] };
 const noop = () => () => {};
@@ -198,18 +198,17 @@ function QueryTagsTable({ queryTags }: { queryTags: Record<string, TelemetryQuer
 										className={cn("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
 									>
 										{header.column.getCanSort() ? (
-											<button
-												type="button"
+											<Pressable
 												onClick={header.column.getToggleSortingHandler()}
 												className={cn(
-													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+													"group/th -mx-1 h-6 gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 													isRight && "flex-row-reverse",
 													sorted && "font-semibold text-ink",
 												)}
 											>
 												<table.FlexRender header={header} />
 												<SortGlyph sorted={sorted} />
-											</button>
+											</Pressable>
 										) : (
 											<table.FlexRender header={header} />
 										)}
@@ -343,18 +342,17 @@ function StageLatenciesTable({ latency }: { latency: TelemetryReport["latency"] 
 										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
 										className={cn("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
 									>
-										<button
-											type="button"
+										<Pressable
 											onClick={header.column.getToggleSortingHandler()}
 											className={cn(
-												"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+												"group/th -mx-1 h-6 gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 												isRight && "flex-row-reverse",
 												sorted && "font-semibold text-ink",
 											)}
 										>
 											<table.FlexRender header={header} />
 											<SortGlyph sorted={sorted} />
-										</button>
+										</Pressable>
 									</th>
 								);
 							})}
@@ -474,17 +472,16 @@ function RecentAnomaliesTable({ anomalies }: { anomalies: TelemetryAnomalyRow[] 
 										className={cn("px-2 py-1.5 font-medium", meta?.headerClassName)}
 									>
 										{header.column.getCanSort() ? (
-											<button
-												type="button"
+											<Pressable
 												onClick={header.column.getToggleSortingHandler()}
 												className={cn(
-													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+													"group/th -mx-1 h-6 gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 													sorted && "font-semibold text-ink",
 												)}
 											>
 												<table.FlexRender header={header} />
 												<SortGlyph sorted={sorted} />
-											</button>
+											</Pressable>
 										) : (
 											<table.FlexRender header={header} />
 										)}

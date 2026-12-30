@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
+import { type ReactNode, type RefObject, useLayoutEffect, useState } from "react";
 import { CostDot } from "../components/CostDot";
 import type { GlyphName } from "../components/glyphs";
 import { KindBullet } from "../components/KindBullet";
@@ -9,6 +9,7 @@ import type { Interval } from "./axis";
 import {
 	FAMILY_CLASSES,
 	FAMILY_LABELS,
+	type Family,
 	familyColor,
 	familyTint,
 	recordBadge,
@@ -16,7 +17,6 @@ import {
 	recordGlyph,
 	recordIsError,
 	recordSpan,
-	type Family,
 } from "./kinds";
 
 export { CostDot, KindBullet };
@@ -64,12 +64,7 @@ export function KindBadge({
 	}
 	return (
 		<span className={cn("inline-flex w-[64px] shrink-0 items-center gap-1.5", className)}>
-			<KindBullet
-				family={kind}
-				glyph={resolvedGlyph}
-				model={model ?? (record?.kind === "llm" ? record.model : undefined)}
-				error={failed}
-			/>
+			<KindBullet family={kind} glyph={resolvedGlyph} model={model ?? (record?.kind === "llm" ? record.model : undefined)} error={failed} />
 			{/* The bullet names the kind; the text beside it is the stop's own name (the tool), so it is set as a quiet label. */}
 			<span className={cn("mono min-w-0 truncate text-meta lowercase", failed ? "text-red" : "text-muted")} data-badge={kind}>
 				{text}
@@ -126,14 +121,28 @@ export function DiffStat({ value }: { value: DiffStatValue }) {
 			<span className="font-medium text-red">−{value.removed}</span>
 			<span aria-hidden="true" className="ml-0.5 inline-flex gap-px">
 				{Array.from({ length: 5 }, (_, i) => (
-					<span key={i} className={cn("size-[6px] rounded-[1.5px]", i < green ? "bg-green-glyph" : i < green + red ? "bg-red-glyph" : "bg-line-strong/60")} />
+					<span
+						key={i}
+						className={cn(
+							"size-[6px] rounded-[1.5px]",
+							i < green ? "bg-green-glyph" : i < green + red ? "bg-red-glyph" : "bg-line-strong/60",
+						)}
+					/>
 				))}
 			</span>
 		</span>
 	);
 }
 
-export function Chip({ tone = "neutral", children, title }: { tone?: "neutral" | "red" | "green" | "accent" | "muted"; children: ReactNode; title?: string }) {
+export function Chip({
+	tone = "neutral",
+	children,
+	title,
+}: {
+	tone?: "neutral" | "red" | "green" | "accent" | "muted";
+	children: ReactNode;
+	title?: string;
+}) {
 	return (
 		<span
 			title={title}
@@ -201,7 +210,10 @@ export function Tag({
 export function Gauge({ share, family }: { share: number; family: Family }) {
 	return (
 		<span aria-hidden="true" className="relative h-[6px] w-5 overflow-hidden rounded-full bg-ink/10">
-			<span className="absolute inset-y-0 left-0 rounded-full" style={{ width: `${Math.max(0, Math.min(1, share)) * 100}%`, background: familyColor(family) }} />
+			<span
+				className="absolute inset-y-0 left-0 rounded-full"
+				style={{ width: `${Math.max(0, Math.min(1, share)) * 100}%`, background: familyColor(family) }}
+			/>
 		</span>
 	);
 }
@@ -233,7 +245,17 @@ export function PhaseSwatch({ phase, className }: { phase: "waiting" | "streamin
  * A record's bar on its row's time scale. `tail`, a later time, extends a spawning call with a dashed line to when its
  * child last worked, cut at the window's edge.
  */
-export function WaterfallBar({ record, window, running, tail }: { record: TraceRecord; window?: Interval; running?: boolean; tail?: number }) {
+export function WaterfallBar({
+	record,
+	window,
+	running,
+	tail,
+}: {
+	record: TraceRecord;
+	window?: Interval;
+	running?: boolean;
+	tail?: number;
+}) {
 	const { start, end } = recordSpan(record);
 	if (!window || start === undefined) return <span className="block h-full" />;
 	const span = Math.max(1, window.end - window.start);
@@ -256,7 +278,10 @@ export function WaterfallBar({ record, window, running, tail }: { record: TraceR
 			{tail !== undefined && tail > stop && (
 				<span
 					className="absolute top-1/2 -translate-y-1/2 border-t-2 border-dashed border-k-agent"
-					style={{ left: `${(left + width) * 100}%`, width: `${Math.max(0, Math.min(1, (tail - window.start) / span) - left - width) * 100}%` }}
+					style={{
+						left: `${(left + width) * 100}%`,
+						width: `${Math.max(0, Math.min(1, (tail - window.start) / span) - left - width) * 100}%`,
+					}}
 					data-waterfall-tail=""
 				/>
 			)}
@@ -268,7 +293,9 @@ export function WaterfallBar({ record, window, running, tail }: { record: TraceR
 export function callIn(entry: Entry | null | undefined, callId: string): ToolCall | undefined {
 	const message = entry?.raw.message as { content?: unknown } | undefined;
 	if (!message || !Array.isArray(message.content)) return undefined;
-	return message.content.find((block): block is ToolCall => typeof block === "object" && block !== null && block.type === "toolCall" && block.id === callId);
+	return message.content.find(
+		(block): block is ToolCall => typeof block === "object" && block !== null && block.type === "toolCall" && block.id === callId,
+	);
 }
 
 /** Extracts a failed shell call's exit label from its loaded result entry. */
@@ -278,7 +305,12 @@ export function failedShellExitLabel(entry: Entry | null | undefined): string {
 }
 
 /** Tracks an element's width via ResizeObserver, supporting either a RefObject or a callback-ref element. */
-export function useElementWidth(target: HTMLElement | null | RefObject<HTMLElement | null>, initial: number, fallback: number, preferRect = false): number {
+export function useElementWidth(
+	target: HTMLElement | null | RefObject<HTMLElement | null>,
+	initial: number,
+	fallback: number,
+	preferRect = false,
+): number {
 	const [width, setWidth] = useState(initial);
 	useLayoutEffect(() => {
 		const el = target && "current" in target ? target.current : target;

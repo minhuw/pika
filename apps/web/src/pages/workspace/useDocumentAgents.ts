@@ -2,14 +2,22 @@ import type { AgentRef } from "@pika/documents";
 import { DOCUMENTS_CAPABILITY, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY } from "@pika/protocol";
 import { useCallback, useMemo, useState } from "react";
 import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
-import type { DocumentAgents, DocumentAgentTarget, DocumentMachine, DocumentMachines, DocumentNewAgentOption, MissingDocumentAccess, NodeUpdateRequired } from "../../documents/host";
+import type {
+	DocumentAgents,
+	DocumentAgentTarget,
+	DocumentMachine,
+	DocumentMachines,
+	DocumentNewAgentOption,
+	MissingDocumentAccess,
+	NodeUpdateRequired,
+} from "../../documents/host";
 import type { CloudConversationStatus } from "../../lib/cloud";
+import { isPhoneViewport } from "../../lib/phone";
+import type { NodeChannel } from "../../nodes/channel";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import { agentLabel, isConversationAgent } from "../../nodes/client";
-import type { NodeChannel } from "../../nodes/channel";
 import { sanitize } from "../../nodes/contract";
 import { agentMark, type PaneMark } from "../../nodes/workspace/status";
-import { isPhoneViewport } from "../../lib/phone";
 import { fillActiveChatComposer, focusActiveChatComposer } from "../../nodes/workspace/surfaceContext";
 import { errorMessage } from "./store";
 import type { useSurfaceModes } from "./useSurfaceModes";
@@ -176,7 +184,9 @@ export function useDocumentAgents(params: {
 		targets,
 		dockable,
 		newAgentMachines,
-		...(cloud.enabled && cloud.listError ? { conversationsFailed: { error: errorMessage(cloud.listError), retry: cloud.refreshList } } : {}),
+		...(cloud.enabled && cloud.listError
+			? { conversationsFailed: { error: errorMessage(cloud.listError), retry: cloud.refreshList } }
+			: {}),
 		missingAccess,
 		updateRequired,
 		activeId: activeNodeId && activeAgentId ? targetId(activeNodeId, activeAgentId) : undefined,
@@ -228,7 +238,11 @@ const sameConnected = (a: Connected, b: Connected): boolean =>
 const machinesOf = new WeakMap<NodeChannel, DocumentMachine>();
 
 /** The connected nodes, for documents that are compiled there. The same object until one of them changes. */
-export function useDocumentMachines(client: Pick<NodesClient, "channel" | "capabilities"> | null, snapshot: NodesSnapshot, preferredId: string | undefined): DocumentMachines {
+export function useDocumentMachines(
+	client: Pick<NodesClient, "channel" | "capabilities"> | null,
+	snapshot: NodesSnapshot,
+	preferredId: string | undefined,
+): DocumentMachines {
 	// The snapshot is new with every word an agent writes, and a mode must not start over each time.
 	const now: Connected = {
 		preferredId,

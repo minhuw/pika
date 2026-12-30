@@ -13,8 +13,12 @@ describe("server version", () => {
 	it("shows the server's version and the commit it was built from in the footer, not the band", async () => {
 		renderApp("/", createFakeServer({ revision: "56b7f44" }).fetch);
 		const line = await versionLine();
-		expect([line.textContent, line.title, screen.getByRole("contentinfo").previousElementSibling?.tagName, screen.getByRole("banner").querySelector("[data-server-version]")])
-			.toEqual(["pika 0.4.0 (56b7f44)", "pika 0.4.0, built from commit 56b7f44", "MAIN", null]);
+		expect([
+			line.textContent,
+			line.title,
+			screen.getByRole("contentinfo").previousElementSibling?.tagName,
+			screen.getByRole("banner").querySelector("[data-server-version]"),
+		]).toEqual(["pika 0.4.0 (56b7f44)", "pika 0.4.0, built from commit 56b7f44", "MAIN", null]);
 	});
 	it("shows only the version when the server's build recorded no commit", async () => {
 		renderApp("/", createFakeServer({}).fetch);

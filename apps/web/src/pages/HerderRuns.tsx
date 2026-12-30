@@ -1,19 +1,23 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { useMemo, type ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import { Link, useParams } from "react-router";
 import { Icon, PikaLogo } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { Badge, Button, cn, Disclosure, EmptyState, ErrorState, Page, PageTitle, Properties, Skeleton, SkeletonLines, type Property } from "../components/ui";
 import {
-	buildRunView,
-	label,
-	runStatusTone,
-	shortSha,
-	verdictTone,
-	type CheckRun,
-	type LaunchGroup,
-	type StepView,
-} from "../herder/run";
+	Badge,
+	Button,
+	cn,
+	Disclosure,
+	EmptyState,
+	ErrorState,
+	Page,
+	PageTitle,
+	Properties,
+	type Property,
+	Skeleton,
+	SkeletonLines,
+} from "../components/ui";
+import { buildRunView, type CheckRun, type LaunchGroup, label, runStatusTone, type StepView, shortSha, verdictTone } from "../herder/run";
 import { ApiError, useApi } from "../lib/api";
 import { deviceLabel } from "../lib/devices";
 import { formatDateTime, formatDuration, formatRelative, plural } from "../lib/format";
@@ -73,7 +77,10 @@ export function HerderRunsPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Herder runs</PageTitle>
-			<div className={cn(RUN_COLUMNS, "mt-5 h-7 items-end border-b border-line-strong px-1.5 pb-1.5 text-meta font-medium text-subtle")} aria-hidden="true">
+			<div
+				className={cn(RUN_COLUMNS, "mt-5 h-7 items-end border-b border-line-strong px-1.5 pb-1.5 text-meta font-medium text-subtle")}
+				aria-hidden="true"
+			>
 				<span>Run</span>
 				<span className={WIDE}>Status</span>
 				<span className={cn("text-right", WIDE)}>Steps</span>
@@ -133,10 +140,17 @@ function CheckList({ checks }: { checks: CheckRun[] }) {
 	return (
 		<div>
 			{checks.map((check, index) => (
-				<div key={`${check.id}:${index}`} className="border-b border-line py-1 last:border-b-0" data-check={check.id} data-passed={check.passed}>
+				<div
+					key={`${check.id}:${index}`}
+					className="border-b border-line py-1 last:border-b-0"
+					data-check={check.id}
+					data-passed={check.passed}
+				>
 					<div className="flex min-h-6 flex-wrap items-center gap-2 text-ui">
 						<CheckPill check={check} />
-						<span className={check.passed ? "text-muted" : "text-red"}>{check.passed ? "pass" : check.timedOut ? "timed out" : `fail · exit ${check.exitCode ?? "?"}`}</span>
+						<span className={check.passed ? "text-muted" : "text-red"}>
+							{check.passed ? "pass" : check.timedOut ? "timed out" : `fail · exit ${check.exitCode ?? "?"}`}
+						</span>
 						{check.purpose && <span className="text-muted">{check.purpose}</span>}
 						{check.key && <span className="mono text-meta text-muted">{check.key}</span>}
 						{check.commit && <span className="mono text-meta text-muted">{shortSha(check.commit)}</span>}
@@ -206,7 +220,11 @@ function LaunchBlock({ group }: { group: LaunchGroup }) {
 			</div>
 			{group.error && <div className="mt-1 text-ui text-red">{group.error}</div>}
 			<div>
-				{group.steps.length ? group.steps.map((step) => <StepRow key={step.key} step={step} />) : <div className="py-2 text-ui text-muted">No steps</div>}
+				{group.steps.length ? (
+					group.steps.map((step) => <StepRow key={step.key} step={step} />)
+				) : (
+					<div className="py-2 text-ui text-muted">No steps</div>
+				)}
 			</div>
 		</div>
 	);
@@ -310,10 +328,18 @@ export function HerderRunPage() {
 						<Properties items={runProperties(mergedDetail, view.sessionId)} />
 						<div className="space-y-1 border-y border-line py-2">
 							<Disclosure label={<span className="font-medium">Goal</span>}>
-								{mergedDetail.goal ? <Markdown text={mergedDetail.goal} className="pb-3" /> : <div className="pb-2 text-ui text-muted">No goal uploaded</div>}
+								{mergedDetail.goal ? (
+									<Markdown text={mergedDetail.goal} className="pb-3" />
+								) : (
+									<div className="pb-2 text-ui text-muted">No goal uploaded</div>
+								)}
 							</Disclosure>
 							<Disclosure label={<span className="font-medium">Plan</span>}>
-								{mergedDetail.plan ? <Markdown text={mergedDetail.plan} className="pb-3" /> : <div className="pb-2 text-ui text-muted">No plan uploaded</div>}
+								{mergedDetail.plan ? (
+									<Markdown text={mergedDetail.plan} className="pb-3" />
+								) : (
+									<div className="pb-2 text-ui text-muted">No plan uploaded</div>
+								)}
 							</Disclosure>
 						</div>
 						{mergedDetail.truncated && (
@@ -324,7 +350,8 @@ export function HerderRunPage() {
 							>
 								<span>
 									Showing {mergedDetail.events.length}
-									{mergedDetail.totalEvents !== undefined ? ` of ${mergedDetail.totalEvents}` : ""} journal events; later events are truncated to fit the response budget.
+									{mergedDetail.totalEvents !== undefined ? ` of ${mergedDetail.totalEvents}` : ""} journal events; later events are
+									truncated to fit the response budget.
 								</span>
 								{run.hasNextPage && (
 									<Button
@@ -394,7 +421,11 @@ export function HerderRunPage() {
 								{view.verification.criteria.length > 0 && (
 									<div className="mt-3 border-t border-line-strong">
 										{view.verification.criteria.map((criterion) => (
-											<div key={criterion.id} className="flex gap-3 border-b border-line py-1.5 text-ui last:border-b-0" data-criterion={criterion.id}>
+											<div
+												key={criterion.id}
+												className="flex gap-3 border-b border-line py-1.5 text-ui last:border-b-0"
+												data-criterion={criterion.id}
+											>
 												<span className="mono w-16 shrink-0 pt-px text-meta">{criterion.id}</span>
 												<div className="min-w-0 flex-1">
 													<Badge variant={verdictTone(criterion.status)}>{label(criterion.status)}</Badge>

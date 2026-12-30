@@ -1,7 +1,7 @@
 import { OutputBlock } from "../../components/code";
 import { Icon } from "../../components/icons";
 import { cn, Disclosure } from "../../components/ui";
-import { args, argString, okResult, PendingResult, resultText, ToolErrorCallout, type ToolRenderProps } from "./shared";
+import { argString, args, okResult, PendingResult, resultText, ToolErrorCallout, type ToolRenderProps } from "./shared";
 
 export interface WebLink {
 	url: string;
@@ -81,9 +81,7 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 			rel="noreferrer noopener"
 			className={cn(
 				"flex min-w-0 items-start transition-colors",
-				compact
-					? "gap-2 rounded-xs px-1.5 py-1.5 hover:bg-page/75"
-					: "gap-3 border-b border-line px-1 py-1.5 hover:bg-hover",
+				compact ? "gap-2 rounded-xs px-1.5 py-1.5 hover:bg-page/75" : "gap-3 border-b border-line px-1 py-1.5 hover:bg-hover",
 			)}
 			data-link-card=""
 		>
@@ -92,9 +90,7 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 				<span
 					className={cn(
 						"block truncate font-medium",
-						compact
-							? "font-sans text-meta text-ink"
-							: "text-ui underline decoration-ink/30 underline-offset-[3px]",
+						compact ? "font-sans text-meta text-ink" : "text-ui underline decoration-ink/30 underline-offset-[3px]",
 					)}
 				>
 					{link.title ?? host}
@@ -121,7 +117,13 @@ export function WebTool({ call, result }: ToolRenderProps) {
 					<span className="font-medium">{query}</span>
 				</div>
 			)}
-			{links.length > 0 && <div className="mt-2 grid gap-x-6 border-t border-line sm:grid-cols-2">{links.map((link) => <LinkCard key={link.url} link={link} />)}</div>}
+			{links.length > 0 && (
+				<div className="mt-2 grid gap-x-6 border-t border-line sm:grid-cols-2">
+					{links.map((link) => (
+						<LinkCard key={link.url} link={link} />
+					))}
+				</div>
+			)}
 			{ok && text && (
 				<Disclosure className="mt-2 text-ui" label={<span className="text-muted">Result text</span>}>
 					<OutputBlock text={text} />

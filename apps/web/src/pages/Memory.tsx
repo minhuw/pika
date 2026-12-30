@@ -2,7 +2,20 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { PikaLogo } from "../components/icons";
-import { Badge, Button, ConfirmDialog, cn, Disclosure, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, Skeleton, SkeletonLines } from "../components/ui";
+import {
+	Badge,
+	Button,
+	ConfirmDialog,
+	cn,
+	Disclosure,
+	EmptyState,
+	ErrorState,
+	Page,
+	PageTitle,
+	SegmentedControl,
+	Skeleton,
+	SkeletonLines,
+} from "../components/ui";
 import { ApiError, apiErrorCode, useApi } from "../lib/api";
 import { formatCount, formatDateTime, formatRelative, plural } from "../lib/format";
 import type {
@@ -95,11 +108,7 @@ function scopeCountLabel(scope: MemoryScopeSummary): string {
 
 function ArchivalPill({ tier }: { tier: MemoryTier | undefined }) {
 	if (noteTier(tier) !== "archival") return null;
-	return (
-		<Badge title="Archival note: searchable, not pinned in the prompt index">
-			archival
-		</Badge>
-	);
+	return <Badge title="Archival note: searchable, not pinned in the prompt index">archival</Badge>;
 }
 
 /** A time as a relative phrase, with the exact time on hover. */
@@ -202,7 +211,12 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 function RevisionRow({ revision }: { revision: MemoryRevision }) {
 	const tier = noteTier(revision.tier);
 	return (
-		<li className="border-b border-line py-1.5 last:border-b-0" data-revision={revision.revision} data-action={revision.action} data-tier={tier}>
+		<li
+			className="border-b border-line py-1.5 last:border-b-0"
+			data-revision={revision.revision}
+			data-action={revision.action}
+			data-tier={tier}
+		>
 			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
 				<Badge variant={revision.action === "forget" ? "red" : "neutral"}>{revision.action}</Badge>
 				<span className="tnum">Revision {revision.revision}</span>
@@ -251,7 +265,12 @@ function NoteHistory({ id }: { id: string }) {
 function NoteRow({ note }: { note: MemoryNote }) {
 	const tier = noteTier(note.tier);
 	return (
-		<article className="border-b border-line py-3 last:border-b-0" aria-labelledby={`memory-note-${note.id}`} data-memory-note={note.id} data-tier={tier}>
+		<article
+			className="border-b border-line py-3 last:border-b-0"
+			aria-labelledby={`memory-note-${note.id}`}
+			data-memory-note={note.id}
+			data-tier={tier}
+		>
 			<div className="flex min-w-0 flex-wrap items-center gap-2">
 				<Badge>{note.category}</Badge>
 				<ArchivalPill tier={note.tier} />
@@ -304,7 +323,11 @@ function undoError(batch: MemoryBatch, cause: unknown): string {
 
 function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: boolean; error: string | undefined; onUndo: () => void }) {
 	return (
-		<li className="border-b border-line py-3 last:border-b-0" data-memory-batch={batch.id} data-reverted={batch.revertedAt ? "true" : "false"}>
+		<li
+			className="border-b border-line py-3 last:border-b-0"
+			data-memory-batch={batch.id}
+			data-reverted={batch.revertedAt ? "true" : "false"}
+		>
 			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
 				<Badge title={batch.mode === "auto" ? "Dreamt on its own after the sessions went idle" : "Dreamt on request"}>{batch.mode}</Badge>
 				<When at={batch.at} />
@@ -395,8 +418,9 @@ function ScopeDreams({ scope }: { scope: MemoryScopeSummary }) {
 		try {
 			const result = await api.revertMemoryBatch(batch.id);
 			if (result?.batch) {
-				queryClient.setQueryData<{ batches: MemoryBatch[] }>(queryKey, (data) =>
-					data && { ...data, batches: data.batches.map((item) => (item.id === batch.id ? result.batch : item)) },
+				queryClient.setQueryData<{ batches: MemoryBatch[] }>(
+					queryKey,
+					(data) => data && { ...data, batches: data.batches.map((item) => (item.id === batch.id ? result.batch : item)) },
 				);
 			}
 		} catch (cause) {
@@ -448,9 +472,9 @@ function ScopeDreams({ scope }: { scope: MemoryScopeSummary }) {
 					onCancel={() => setUndoing(null)}
 				>
 					<div data-dialog="undo-dream">
-						This restores the {plural(notes, "note")} it changed to how {notes === 1 ? "it was" : "they were"} before: notes it
-						created are forgotten, notes it updated get their previous text, and notes it forgot come back. Each restore is a new
-						revision, so the history keeps both. The sessions it consolidated are not dreamt again.
+						This restores the {plural(notes, "note")} it changed to how {notes === 1 ? "it was" : "they were"} before: notes it created are
+						forgotten, notes it updated get their previous text, and notes it forgot come back. Each restore is a new revision, so the
+						history keeps both. The sessions it consolidated are not dreamt again.
 					</div>
 				</ConfirmDialog>
 			)}
@@ -473,7 +497,9 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 	const hasArchival = (scope.archivalCount ?? 0) > 0 || loadedArchivalCount > 0;
 	const activeTier: TierFilter = hasArchival ? tierFilter : "all";
 	const visibleNotes = activeTier === "all" ? allNotes : allNotes.filter((note) => noteTier(note.tier) === activeTier);
-	const displayPinnedCount = notes.data ? loadedPinnedCount : (scope.pinnedCount ?? Math.max(0, scope.noteCount - (scope.archivalCount ?? 0)));
+	const displayPinnedCount = notes.data
+		? loadedPinnedCount
+		: (scope.pinnedCount ?? Math.max(0, scope.noteCount - (scope.archivalCount ?? 0)));
 	const displayArchivalCount = notes.data ? loadedArchivalCount : (scope.archivalCount ?? 0);
 	return (
 		<section aria-labelledby="memory-scope-title" data-memory-notes={scope.key}>
@@ -541,7 +567,10 @@ export function MemoryPage() {
 		<Page className="pb-24">
 			<div data-memory-page="">
 				<PageTitle>Memory</PageTitle>
-				<p className="mt-2 max-w-[70ch] text-talk text-muted">Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours and the projects’ from recent sessions; this page shows them and can undo a dream.</p>
+				<p className="mt-2 max-w-[70ch] text-talk text-muted">
+					Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours
+					and the projects’ from recent sessions; this page shows them and can undo a dream.
+				</p>
 				{scopes.isPending ? (
 					<div className="mt-6" aria-busy="true" aria-label="Loading memory">
 						{[0, 1, 2].map((i) => (

@@ -37,7 +37,8 @@ afterEach(() => {
 describe("a cloud message that was typed and not sent, in the app", () => {
 	beforeAll(preloadWorkspace, 60_000);
 
-	const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+	const reply = (status: number, body: unknown) =>
+		new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 	const [A, B, CREATED] = [
 		makeConversation({ id: "cc_a", name: "Alpha" }),
 		makeConversation({ id: "cc_b", name: "Beta" }),
@@ -50,7 +51,8 @@ describe("a cloud message that was typed and not sent, in the app", () => {
 		const view = renderApp(path, async (input, init) => {
 			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
 			const method = init?.method ?? "GET";
-			if (url.pathname.endsWith("/health")) return reply(200, { ok: true, version: "0.4.1", features: ["cloud_conversations"], cloudCapabilities: ["messages", "images"] });
+			if (url.pathname.endsWith("/health"))
+				return reply(200, { ok: true, version: "0.4.1", features: ["cloud_conversations"], cloudCapabilities: ["messages", "images"] });
 			if (url.pathname.endsWith("/cloud/models")) return reply(200, makeController().models);
 			const [, id, part] = /\/cloud\/conversations(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname) ?? [];
 			if (!url.pathname.includes("/cloud/conversations")) return fake.fetch(input, init);
@@ -60,7 +62,7 @@ describe("a cloud message that was typed and not sent, in the app", () => {
 				return reply(201, CREATED);
 			}
 			if (part === "messages") return method === "POST" ? message() : reply(200, { items: [], hasMoreBefore: false });
-			if (method === "DELETE") return all.delete(id), new Response(null, { status: 204 });
+			if (method === "DELETE") return (all.delete(id), new Response(null, { status: 204 }));
 			return all.has(id) ? reply(200, all.get(id)) : reply(404, { error: "not found" });
 		});
 		await waitFor(() => expect(field()).not.toBeNull(), firstRender);
@@ -138,16 +140,31 @@ describe("a cloud message that was typed and not sent, in the app", () => {
 		await type("Half a thought");
 		await select("cc_b");
 		fireEvent.contextMenu(q("[data-cloud-conversation-item=cc_a]")!);
-		const item = await waitFor(() => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((each) => each.textContent?.startsWith("Delete"))!);
+		const item = await waitFor(
+			() => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((each) => each.textContent?.startsWith("Delete"))!,
+		);
 		fireEvent.click(item);
-		const confirm = await waitFor(() => [...document.querySelectorAll("[role=alertdialog] button, [role=dialog] button")].find((each) => each.textContent?.startsWith("Delete"))!);
+		const confirm = await waitFor(
+			() =>
+				[...document.querySelectorAll("[role=alertdialog] button, [role=dialog] button")].find((each) =>
+					each.textContent?.startsWith("Delete"),
+				)!,
+		);
 		await act(async () => void fireEvent.click(confirm));
 		await waitFor(() => expect(draftEntries()).toEqual([]));
 	});
 });
 
 describe("the pictures of a cloud message", () => {
-	const picture: DownscaledCloudImage = { type: "image", name: "a.png", data: "AAAA", mimeType: "image/png", originalBytes: 9_000, encodedBase64Bytes: 4, downscaled: true };
+	const picture: DownscaledCloudImage = {
+		type: "image",
+		name: "a.png",
+		data: "AAAA",
+		mimeType: "image/png",
+		originalBytes: 9_000,
+		encodedBase64Bytes: 4,
+		downscaled: true,
+	};
 	const setup = (overrideDevice?: (base: Device) => Device) => {
 		const base = createMemoryDevice("s");
 		const device = overrideDevice ? overrideDevice(base) : base;
@@ -189,7 +206,9 @@ describe("the pictures of a cloud message", () => {
 		expect(q<HTMLButtonElement>("[data-cloud-send]")!.disabled).toBe(true);
 		await waitFor(() => expect([field().value, chips()]).toEqual(["Look", before]));
 		await send();
-		expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ message: "Look", images: [{ type: "image", data: "AAAA", mimeType: "image/png" }] }));
+		expect(sendMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ message: "Look", images: [{ type: "image", data: "AAAA", mimeType: "image/png" }] }),
+		);
 		await settled();
 		const listed = await device.listAll();
 		expect([chips(), listed.rows.filter((r) => isValidEntry(r) && r.kind === "message").length]).toEqual([[], 0]);

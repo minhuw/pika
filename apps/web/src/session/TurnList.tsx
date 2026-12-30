@@ -1,9 +1,9 @@
 import { useInfiniteQuery, useQueries, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScrollRoot } from "../components/Layout";
 import { Markdown } from "../components/Markdown";
-import { Badge, cn, EmptyState, ErrorState, Skeleton, SkeletonLines } from "../components/ui";
+import { Badge, cn, EmptyState, ErrorState, Pressable, Skeleton, SkeletonLines } from "../components/ui";
 import { useApi } from "../lib/api";
 import { dataId } from "../lib/dataId";
 import { formatCost, formatDateTime, formatDuration, plural } from "../lib/format";
@@ -13,8 +13,8 @@ import { useViewState } from "../lib/viewState";
 import { useScrollMargin } from "../lib/virtual";
 import { turnStart } from "../trace/kinds";
 import { KindBullet } from "../trace/parts";
-import { buildTimeline, type TimelineItem } from "./timeline";
 import { TimelineItemView } from "./TimelineItemView";
+import { buildTimeline, type TimelineItem } from "./timeline";
 import { Chevron } from "./tools/shared";
 
 export const TURN_PAGE_SIZE = 100;
@@ -84,17 +84,17 @@ function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean
 		formatCost(turn.cost),
 	];
 	return (
-		<button
-			type="button"
+		<Pressable
+			variant="row"
 			aria-expanded={expanded}
 			onClick={onToggle}
-			className="tnum -mx-2 mt-2 flex w-[calc(100%+1rem)] items-center gap-1.5 rounded-sm px-2 py-1 text-left text-ui text-muted hover:bg-hover hover:text-ink"
+			className="tnum -mx-2 mt-2 w-[calc(100%+1rem)] gap-1.5 rounded-sm px-2 py-1 text-ui text-muted hover:bg-hover hover:text-ink"
 			data-work-strip={turn.index}
 		>
 			<Chevron open={expanded} />
 			<span className="truncate">{parts.join(" · ")}</span>
 			{turn.toolErrors > 0 && <Badge variant="red">{plural(turn.toolErrors, "error")}</Badge>}
-		</button>
+		</Pressable>
 	);
 }
 
@@ -171,7 +171,11 @@ function ItemShell({
 }) {
 	return (
 		<div
-			className={cn("px-5 transition-colors duration-700", active && "shadow-[inset_2px_0_0_var(--color-accent)]", highlighted && "bg-accent-soft")}
+			className={cn(
+				"px-5 transition-colors duration-700",
+				active && "shadow-[inset_2px_0_0_var(--color-accent)]",
+				highlighted && "bg-accent-soft",
+			)}
 			data-entry-seq={seq}
 			data-highlighted={highlighted || undefined}
 		>
@@ -340,14 +344,17 @@ export function TurnList({
 	});
 	const virtualItems = virtualizer.getVirtualItems();
 
-	const toggle = useCallback((turn: Turn) => {
-		setExpanded((current) => {
-			const next = new Map(current);
-			if (next.has(turn.index)) next.delete(turn.index);
-			else next.set(turn.index, 1);
-			return next;
-		});
-	}, [setExpanded]);
+	const toggle = useCallback(
+		(turn: Turn) => {
+			setExpanded((current) => {
+				const next = new Map(current);
+				if (next.has(turn.index)) next.delete(turn.index);
+				else next.set(turn.index, 1);
+				return next;
+			});
+		},
+		[setExpanded],
+	);
 
 	// Load more turns or entry pages when their placeholder rows come into view.
 	const visibleKeys = virtualItems.map((item) => item.key).join(",");
@@ -422,7 +429,8 @@ export function TurnList({
 	});
 
 	const headRows = useMemo(() => rows.flatMap((row, index) => (row.type === "head" ? [index] : [])), [rows]);
-	const activeTurnIndex = rows[headRows[active] ?? -1]?.type === "head" ? (rows[headRows[active]] as Extract<Row, { type: "head" }>).turn.index : -1;
+	const activeTurnIndex =
+		rows[headRows[active] ?? -1]?.type === "head" ? (rows[headRows[active]] as Extract<Row, { type: "head" }>).turn.index : -1;
 	const move = (delta: number) => {
 		if (headRows.length === 0) return;
 		const next = Math.max(0, Math.min(headRows.length - 1, active + delta));
@@ -453,7 +461,8 @@ export function TurnList({
 				const row = rows[virtual.index];
 				if (!row) return null;
 				const isActive = row.type !== "turns-loader" && row.turn.index === activeTurnIndex;
-				const itemHighlighted = row.type === "item" && highlight !== undefined && highlight !== row.turn.startSeq && itemHasSeq(row.item, highlight);
+				const itemHighlighted =
+					row.type === "item" && highlight !== undefined && highlight !== row.turn.startSeq && itemHasSeq(row.item, highlight);
 				return (
 					<div
 						key={virtual.key}
@@ -470,11 +479,7 @@ export function TurnList({
 								onToggle={() => toggle(row.turn)}
 							/>
 						) : row.type === "item" ? (
-							<ItemShell
-								active={isActive}
-								seq={row.item.seq}
-								highlighted={itemHighlighted}
-							>
+							<ItemShell active={isActive} seq={row.item.seq} highlighted={itemHighlighted}>
 								<TimelineItemView item={row.item} highlighted={itemHighlighted} />
 							</ItemShell>
 						) : row.type === "status" ? (

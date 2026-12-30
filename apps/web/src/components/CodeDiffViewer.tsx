@@ -1,11 +1,11 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Component, type ComponentProps, Suspense, useMemo, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
+import { Component, type ComponentProps, type CSSProperties, type ErrorInfo, type ReactNode, Suspense, useMemo, useState } from "react";
 import { type DiffLine, diffLines, summarizeDiffLines, unifiedDiff, unifiedDiffFromLines } from "../lib/diff";
 import { latePart } from "../lib/onDemand";
 import { useAppliedTheme } from "../lib/theme";
 import { FileTypeIcon } from "./FileTypeIcon";
 import type PierreDiffSurface from "./PierreDiffSurface";
-import { cn } from "./ui";
+import { cn, Pressable } from "./ui";
 
 /** Without it the plain diff stays, which has all lines. The highlighted one takes its place when the connection is back. */
 const LazyPierreDiffSurface = latePart<ComponentProps<typeof PierreDiffSurface> & { plain: ReactNode }>(
@@ -316,8 +316,7 @@ export interface CodeDiffViewerProps {
 	className?: string;
 }
 
-const TOGGLE_BTN_BASE =
-	"inline-flex h-6 items-center rounded-xs px-1.5 text-meta font-medium transition-colors duration-(--dur-fast) ease-(--ease-standard)";
+const TOGGLE_BTN_BASE = "h-6 rounded-xs px-1.5 text-meta font-medium";
 
 /**
  * Shared Graphite diff viewer powered by lazy-loaded `@pierre/diffs` (`shiki-js` + Web Worker pool + Virtualizer)
@@ -365,10 +364,7 @@ export function CodeDiffViewer({
 	}, [after, before, patch, providedStats, providedUnifiedLines]);
 
 	const { stats, unifiedLines } = computed;
-	const hasChanges = Boolean(
-		(before !== undefined && after !== undefined && before !== after) ||
-		(patch && patch.trim().length > 0),
-	);
+	const hasChanges = Boolean((before !== undefined && after !== undefined && before !== after) || (patch && patch.trim().length > 0));
 	const canUsePierre = supportsPierreDiffRuntime();
 
 	const hostThemeVars = useMemo(
@@ -382,25 +378,12 @@ export function CodeDiffViewer({
 	);
 
 	const fallback = (
-		<FallbackDiffView
-			path={path}
-			before={before}
-			after={after}
-			patch={patch}
-			lines={unifiedLines}
-			wrap={wrap}
-			maxHeight={maxHeight}
-			bare
-		/>
+		<FallbackDiffView path={path} before={before} after={after} patch={patch} lines={unifiedLines} wrap={wrap} maxHeight={maxHeight} bare />
 	);
 
 	return (
 		<div
-			className={cn(
-				"overflow-hidden bg-page",
-				!seamless && "rounded-sm border border-line",
-				className,
-			)}
+			className={cn("overflow-hidden bg-page", !seamless && "rounded-sm border border-line", className)}
 			style={hostThemeVars}
 			data-diff=""
 			data-diff-style={diffStyle}
@@ -433,34 +416,31 @@ export function CodeDiffViewer({
 				{hasChanges && (
 					<div className="ml-auto flex shrink-0 items-center gap-1">
 						<div className="inline-flex items-center gap-0.5 rounded-xs bg-sidebar p-0.5" role="group" aria-label="Diff layout">
-							<button
-								type="button"
+							<Pressable
 								onClick={() => setDiffStyle("unified")}
 								aria-pressed={diffStyle === "unified"}
 								data-diff-toggle="unified"
 								className={cn(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Unified
-							</button>
-							<button
-								type="button"
+							</Pressable>
+							<Pressable
 								onClick={() => setDiffStyle("split")}
 								aria-pressed={diffStyle === "split"}
 								data-diff-toggle="split"
 								className={cn(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Split
-							</button>
+							</Pressable>
 						</div>
-						<button
-							type="button"
+						<Pressable
 							onClick={() => setWrap((prev) => !prev)}
 							aria-pressed={wrap}
 							data-diff-toggle="wrap"
 							className={cn(TOGGLE_BTN_BASE, wrap ? "bg-soft text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
 						>
 							Wrap
-						</button>
+						</Pressable>
 					</div>
 				)}
 			</div>

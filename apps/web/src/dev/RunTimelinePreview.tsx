@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../components/icons";
 import { Markdown, MarkdownFileOpenerContext } from "../components/Markdown";
-import { cn } from "../components/ui";
+import { Button, cn, Pressable } from "../components/ui";
 import type { AgentUIResponse, PendingAgentUIRequest, SessionEntryRecord } from "../nodes/contract";
 import { buildResolvedApprovalRecord, type ResolvedApprovalRecord, settleApprovalRecord } from "../nodes/optimistic-ledger";
 import { ApprovalCard } from "../nodes/workspace/AgentThreadView";
@@ -11,9 +11,9 @@ import {
 	type RunActionVisibility,
 	RunCheckpointFooter,
 	RunDirectiveHeader,
+	type RunRailStyle,
 	RunReceiptBar,
 	type RunReceiptPosition,
-	type RunRailStyle,
 	RunSection,
 } from "../nodes/workspace/RunTimeline";
 import { StatusGlyph } from "../nodes/workspace/status";
@@ -46,8 +46,18 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 				thinkingDurationMs: 680,
 				content: [
 					{ type: "thinking", thinking: "Inspecting top-bar and mobile tab-bar rules in global.css before changing anything." },
-					{ type: "toolCall", id: "rt-tc-read1", name: "read", arguments: { path: `${SAMPLE_CWD}/src/styles/global.css`, offset: 265, limit: 35 } },
-					{ type: "toolCall", id: "rt-tc-rg1", name: "bash", arguments: { command: `cd ${SAMPLE_CWD} && rg -n "tab-bar|top-bar" src/styles/global.css` } },
+					{
+						type: "toolCall",
+						id: "rt-tc-read1",
+						name: "read",
+						arguments: { path: `${SAMPLE_CWD}/src/styles/global.css`, offset: 265, limit: 35 },
+					},
+					{
+						type: "toolCall",
+						id: "rt-tc-rg1",
+						name: "bash",
+						arguments: { command: `cd ${SAMPLE_CWD} && rg -n "tab-bar|top-bar" src/styles/global.css` },
+					},
 				],
 			},
 		},
@@ -61,7 +71,12 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 				toolName: "read",
 				isError: false,
 				durationMs: 12,
-				content: [{ type: "text", text: ".top-bar { position: sticky; top: 0; /* placeholder only */ }\n@media (max-width: 640px) { .tab-bar { height: 36px; } }" }],
+				content: [
+					{
+						type: "text",
+						text: ".top-bar { position: sticky; top: 0; /* placeholder only */ }\n@media (max-width: 640px) { .tab-bar { height: 36px; } }",
+					},
+				],
 			},
 		},
 		{
@@ -115,10 +130,28 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 				role: "assistant",
 				thinkingDurationMs: 2_100,
 				content: [
-					{ type: "thinking", thinking: "Spawning focused workers for homepage CSS, Talks map, and /analytics extras, then landing and verifying each patch." },
-					{ type: "toolCall", id: "rt-tc-w1", name: "worker", arguments: { action: "spawn", description: "Fix homepage panels & patent self-highlight" } },
-					{ type: "toolCall", id: "rt-tc-w2", name: "worker", arguments: { action: "spawn", description: "Fix Talks map & mobile tap targets" } },
-					{ type: "toolCall", id: "rt-tc-w3", name: "worker", arguments: { action: "spawn", description: "Implement /analytics chart extras" } },
+					{
+						type: "thinking",
+						thinking: "Spawning focused workers for homepage CSS, Talks map, and /analytics extras, then landing and verifying each patch.",
+					},
+					{
+						type: "toolCall",
+						id: "rt-tc-w1",
+						name: "worker",
+						arguments: { action: "spawn", description: "Fix homepage panels & patent self-highlight" },
+					},
+					{
+						type: "toolCall",
+						id: "rt-tc-w2",
+						name: "worker",
+						arguments: { action: "spawn", description: "Fix Talks map & mobile tap targets" },
+					},
+					{
+						type: "toolCall",
+						id: "rt-tc-w3",
+						name: "worker",
+						arguments: { action: "spawn", description: "Implement /analytics chart extras" },
+					},
 					{
 						type: "toolCall",
 						id: "rt-tc-edit1",
@@ -126,7 +159,8 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 						arguments: {
 							path: `${SAMPLE_CWD}/src/styles/global.css`,
 							oldText: ".top-bar {\n  position: sticky;\n  top: 0;\n}\n@media (max-width: 640px) {\n  .tab-bar { height: 36px; }\n}",
-							newText: ".top-bar {\n  position: sticky;\n  top: 0;\n  background: rgb(255 255 255 / 0.84);\n  backdrop-filter: blur(12px);\n  border-bottom: 1px solid var(--line);\n}\n@media (max-width: 640px) {\n  .tab-bar { height: 40px; }\n}",
+							newText:
+								".top-bar {\n  position: sticky;\n  top: 0;\n  background: rgb(255 255 255 / 0.84);\n  backdrop-filter: blur(12px);\n  border-bottom: 1px solid var(--line);\n}\n@media (max-width: 640px) {\n  .tab-bar { height: 40px; }\n}",
 						},
 					},
 					{
@@ -136,7 +170,8 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 						arguments: {
 							path: `${SAMPLE_CWD}/src/components/HomePage.astro`,
 							oldText: "const highlight = displayAuthor === SELF_NAME;",
-							newText: "const normalized = displayAuthor.replace(/\\u00a0/g, ' ').trim();\nconst highlight = normalized === SELF_NAME && showAccent;",
+							newText:
+								"const normalized = displayAuthor.replace(/\\u00a0/g, ' ').trim();\nconst highlight = normalized === SELF_NAME && showAccent;",
 						},
 					},
 					{
@@ -166,43 +201,92 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 			type: "message",
 			id: "rt-tr-w1",
 			timestamp: ts(68_120),
-			message: { role: "toolResult", toolCallId: "rt-tc-w1", toolName: "worker", isError: false, durationMs: 120, content: [{ type: "text", text: "Worker w-1 finished" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-w1",
+				toolName: "worker",
+				isError: false,
+				durationMs: 120,
+				content: [{ type: "text", text: "Worker w-1 finished" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-w2",
 			timestamp: ts(68_240),
-			message: { role: "toolResult", toolCallId: "rt-tc-w2", toolName: "worker", isError: false, durationMs: 120, content: [{ type: "text", text: "Worker w-2 finished" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-w2",
+				toolName: "worker",
+				isError: false,
+				durationMs: 120,
+				content: [{ type: "text", text: "Worker w-2 finished" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-w3",
 			timestamp: ts(68_360),
-			message: { role: "toolResult", toolCallId: "rt-tc-w3", toolName: "worker", isError: false, durationMs: 120, content: [{ type: "text", text: "Worker w-3 finished" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-w3",
+				toolName: "worker",
+				isError: false,
+				durationMs: 120,
+				content: [{ type: "text", text: "Worker w-3 finished" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-e1",
 			timestamp: ts(68_380),
-			message: { role: "toolResult", toolCallId: "rt-tc-edit1", toolName: "edit", isError: false, durationMs: 6, content: [{ type: "text", text: "Updated global.css" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-edit1",
+				toolName: "edit",
+				isError: false,
+				durationMs: 6,
+				content: [{ type: "text", text: "Updated global.css" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-e2",
 			timestamp: ts(68_390),
-			message: { role: "toolResult", toolCallId: "rt-tc-edit2", toolName: "edit", isError: false, durationMs: 5, content: [{ type: "text", text: "Updated HomePage.astro" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-edit2",
+				toolName: "edit",
+				isError: false,
+				durationMs: 5,
+				content: [{ type: "text", text: "Updated HomePage.astro" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-e3",
 			timestamp: ts(68_400),
-			message: { role: "toolResult", toolCallId: "rt-tc-edit3", toolName: "edit", isError: false, durationMs: 7, content: [{ type: "text", text: "Updated analytics.astro" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-edit3",
+				toolName: "edit",
+				isError: false,
+				durationMs: 7,
+				content: [{ type: "text", text: "Updated analytics.astro" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-e4",
 			timestamp: ts(68_410),
-			message: { role: "toolResult", toolCallId: "rt-tc-edit4", toolName: "edit", isError: false, durationMs: 4, content: [{ type: "text", text: "Updated AGENTS.md" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-edit4",
+				toolName: "edit",
+				isError: false,
+				durationMs: 4,
+				content: [{ type: "text", text: "Updated AGENTS.md" }],
+			},
 		},
 		{
 			type: "message",
@@ -212,11 +296,25 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 				role: "assistant",
 				thinkingDurationMs: 1_450,
 				content: [
-					{ type: "thinking", thinking: "Running verification suite, building Astro bundle, committing verified slices, and confirming the local dev server is live." },
+					{
+						type: "thinking",
+						thinking:
+							"Running verification suite, building Astro bundle, committing verified slices, and confirming the local dev server is live.",
+					},
 					{ type: "toolCall", id: "rt-tc-test", name: "bash", arguments: { command: `cd ${SAMPLE_CWD} && pnpm test` } },
 					{ type: "toolCall", id: "rt-tc-build", name: "bash", arguments: { command: `cd ${SAMPLE_CWD} && pnpm run build` } },
-					{ type: "toolCall", id: "rt-tc-c1", name: "bash", arguments: { command: `cd ${SAMPLE_CWD} && git commit -m "fix: steady homepage panels and patent highlight"` } },
-					{ type: "toolCall", id: "rt-tc-c2", name: "bash", arguments: { command: `cd ${SAMPLE_CWD} && git commit -m "feat: Talks map and /analytics readout"` } },
+					{
+						type: "toolCall",
+						id: "rt-tc-c1",
+						name: "bash",
+						arguments: { command: `cd ${SAMPLE_CWD} && git commit -m "fix: steady homepage panels and patent highlight"` },
+					},
+					{
+						type: "toolCall",
+						id: "rt-tc-c2",
+						name: "bash",
+						arguments: { command: `cd ${SAMPLE_CWD} && git commit -m "feat: Talks map and /analytics readout"` },
+					},
 					{ type: "toolCall", id: "rt-tc-dev", name: "bash", arguments: { command: `curl -sI http://127.0.0.1:4321/ | head -n 1` } },
 				],
 			},
@@ -225,31 +323,66 @@ function buildTimelineEntries(): SessionEntryRecord[] {
 			type: "message",
 			id: "rt-tr-test",
 			timestamp: ts(77_200),
-			message: { role: "toolResult", toolCallId: "rt-tc-test", toolName: "bash", isError: false, durationMs: 3_200, content: [{ type: "text", text: "✓ 24 passed (24)" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-test",
+				toolName: "bash",
+				isError: false,
+				durationMs: 3_200,
+				content: [{ type: "text", text: "✓ 24 passed (24)" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-build",
 			timestamp: ts(81_600),
-			message: { role: "toolResult", toolCallId: "rt-tc-build", toolName: "bash", isError: false, durationMs: 4_400, content: [{ type: "text", text: "Complete! Built in 4.38s." }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-build",
+				toolName: "bash",
+				isError: false,
+				durationMs: 4_400,
+				content: [{ type: "text", text: "Complete! Built in 4.38s." }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-c1",
 			timestamp: ts(81_820),
-			message: { role: "toolResult", toolCallId: "rt-tc-c1", toolName: "bash", isError: false, durationMs: 220, content: [{ type: "text", text: "[main 1ed1f51] fix: steady homepage panels and patent highlight" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-c1",
+				toolName: "bash",
+				isError: false,
+				durationMs: 220,
+				content: [{ type: "text", text: "[main 1ed1f51] fix: steady homepage panels and patent highlight" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-c2",
 			timestamp: ts(82_040),
-			message: { role: "toolResult", toolCallId: "rt-tc-c2", toolName: "bash", isError: false, durationMs: 220, content: [{ type: "text", text: "[main c9c365b] feat: Talks map and /analytics readout" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-c2",
+				toolName: "bash",
+				isError: false,
+				durationMs: 220,
+				content: [{ type: "text", text: "[main c9c365b] feat: Talks map and /analytics readout" }],
+			},
 		},
 		{
 			type: "message",
 			id: "rt-tr-dev",
 			timestamp: ts(82_120),
-			message: { role: "toolResult", toolCallId: "rt-tc-dev", toolName: "bash", isError: false, durationMs: 80, content: [{ type: "text", text: "HTTP/1.1 200 OK — http://127.0.0.1:4321/" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "rt-tc-dev",
+				toolName: "bash",
+				isError: false,
+				durationMs: 80,
+				content: [{ type: "text", text: "HTTP/1.1 200 OK — http://127.0.0.1:4321/" }],
+			},
 		},
 		{
 			type: "message",
@@ -374,10 +507,7 @@ export function RunTimelinePreview() {
 						}
 						receipt={
 							receipt.hasDeliverables ? (
-								<RunReceiptBar
-									receipt={receipt}
-									onOpenFile={(path) => setLastAction(`Open diff → ${path.split("/").pop()}`)}
-								/>
+								<RunReceiptBar receipt={receipt} onOpenFile={(path) => setLastAction(`Open diff → ${path.split("/").pop()}`)} />
 							) : null
 						}
 						briefing={
@@ -467,17 +597,24 @@ export function RunTimelinePreview() {
 						<div key={item.id} className="space-y-1.5 font-reading text-ui text-ink">
 							<Markdown text={item.text} />
 							<div className="flex items-center gap-3 pt-0.5 text-meta text-subtle">
-								<button type="button" onClick={() => setLastAction(`Legacy copy → ${item.id}`)} className="hover:text-ink">Copy</button>
-								<button type="button" onClick={() => setLastAction(`Legacy fork → ${item.id}`)} className="hover:text-ink">Fork here</button>
-								<button type="button" onClick={() => setLastAction(`Legacy branch → ${item.id}`)} className="hover:text-ink">Navigate branch</button>
+								<Button type="button" variant="ghost" size="xs" onClick={() => setLastAction(`Legacy copy → ${item.id}`)}>
+									Copy
+								</Button>
+								<Button type="button" variant="ghost" size="xs" onClick={() => setLastAction(`Legacy fork → ${item.id}`)}>
+									Fork here
+								</Button>
+								<Button type="button" variant="ghost" size="xs" onClick={() => setLastAction(`Legacy branch → ${item.id}`)}>
+									Navigate branch
+								</Button>
 							</div>
 						</div>
 					);
 				}
 				if (item.kind === "entry" && !("oversized" in item.entry)) {
-					const text = item.entry.id === "rt-u1"
-						? "先看一下 src/styles/global.css 的顶栏毛玻璃和移动端 tab 栏高度是怎么写的。"
-						: "把首页面板晃动、专利作者名高亮、Talks 地图和 /analytics 新功能一起修完，跑完验证后汇报结果并把需要我拍板的项列出来。";
+					const text =
+						item.entry.id === "rt-u1"
+							? "先看一下 src/styles/global.css 的顶栏毛玻璃和移动端 tab 栏高度是怎么写的。"
+							: "把首页面板晃动、专利作者名高亮、Talks 地图和 /analytics 新功能一起修完，跑完验证后汇报结果并把需要我拍板的项列出来。";
 					return (
 						<div key={item.id} className="flex justify-end">
 							<div className="w-fit max-w-[82%] rounded-md border border-line/70 bg-soft px-3 py-1.5 font-reading text-ui text-ink">
@@ -496,9 +633,7 @@ export function RunTimelinePreview() {
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-run-timeline-preview="">
 				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 					<div className="flex min-w-0 items-center gap-3">
-						<h1 className="truncate text-ui font-semibold text-ink">
-							Path 1 · Run Timeline Prototype
-						</h1>
+						<h1 className="truncate text-ui font-semibold text-ink">Path 1 · Run Timeline Prototype</h1>
 						{lastAction && (
 							<span
 								className="inline-flex shrink-0 items-center rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue"
@@ -517,30 +652,26 @@ export function RunTimelinePreview() {
 									{ id: "compare", label: "Side-by-Side" },
 								] as const
 							).map((m) => (
-								<button
+								<Pressable
 									key={m.id}
 									type="button"
 									onClick={() => setCompareMode(m.id)}
 									aria-pressed={compareMode === m.id}
 									data-timeline-mode={m.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										compareMode === m.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{m.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 						{resolvedDecision && (
-							<button
-								type="button"
-								onClick={() => setResolvedDecision(undefined)}
-								className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs bg-soft px-2 text-meta font-medium text-ink hover:bg-hover"
-							>
+							<Button type="button" variant="secondary" size="xs" onClick={() => setResolvedDecision(undefined)}>
 								<Icon name="refresh" size={14} />
 								<span>Reset card</span>
-							</button>
+							</Button>
 						)}
 					</div>
 				</div>
@@ -555,45 +686,49 @@ export function RunTimelinePreview() {
 									{ id: "below", label: "Below Briefing" },
 								] as const
 							).map((opt) => (
-								<button
+								<Pressable
 									key={opt.id}
 									type="button"
 									onClick={() => setReceiptPosition(opt.id)}
 									aria-pressed={receiptPosition === opt.id}
 									data-timeline-receipt-pos={opt.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										receiptPosition === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{opt.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					</div>
 
 					<div className="flex items-center gap-1.5">
 						<span className="font-medium text-subtle">Checkpoint icons</span>
-						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Checkpoint action visibility">
+						<div
+							className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5"
+							role="group"
+							aria-label="Checkpoint action visibility"
+						>
 							{(
 								[
 									{ id: "subtle", label: "Subtle Always" },
 									{ id: "hover", label: "Hover Only" },
 								] as const
 							).map((opt) => (
-								<button
+								<Pressable
 									key={opt.id}
 									type="button"
 									onClick={() => setActionVisibility(opt.id)}
 									aria-pressed={actionVisibility === opt.id}
 									data-timeline-actions-vis={opt.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										actionVisibility === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{opt.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					</div>
@@ -607,36 +742,36 @@ export function RunTimelinePreview() {
 									{ id: "clean", label: "Clean Section" },
 								] as const
 							).map((opt) => (
-								<button
+								<Pressable
 									key={opt.id}
 									type="button"
 									onClick={() => setRailStyle(opt.id)}
 									aria-pressed={railStyle === opt.id}
 									data-timeline-rail={opt.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										railStyle === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{opt.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					</div>
 
-					<button
+					<Pressable
 						type="button"
 						onClick={() => setShowLiveRun((v) => !v)}
 						aria-pressed={showLiveRun}
 						data-timeline-live-toggle=""
 						className={cn(
-							"ml-auto inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors",
+							"ml-auto h-6 items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors",
 							showLiveRun ? "bg-blue/10 text-blue" : "bg-sidebar text-subtle hover:text-ink",
 						)}
 					>
 						<span className={cn("size-1.5 rounded-full", showLiveRun ? "bg-blue" : "bg-subtle/60")} aria-hidden="true" />
 						<span>Show Live Run #3</span>
-					</button>
+					</Pressable>
 				</div>
 
 				<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
@@ -658,9 +793,7 @@ export function RunTimelinePreview() {
 							</section>
 						</div>
 					) : (
-						<div className="mx-auto max-w-[760px]">
-							{compareMode === "timeline" ? renderTimelineColumn() : renderCurrentChatColumn()}
-						</div>
+						<div className="mx-auto max-w-[760px]">{compareMode === "timeline" ? renderTimelineColumn() : renderCurrentChatColumn()}</div>
 					)}
 				</div>
 			</div>

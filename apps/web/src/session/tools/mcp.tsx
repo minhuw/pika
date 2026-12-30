@@ -1,9 +1,8 @@
 import { useContext, useMemo, useState } from "react";
 import { CliToolLogo, classifyCliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
-import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { cn } from "../../components/ui";
+import { Button, cn, IconButton, Input, Pressable } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 import { contentImages } from "../timeline";
@@ -170,11 +169,7 @@ function renderTableCell(value: unknown) {
 		return <span className="font-mono text-meta text-ink tnum">{String(value)}</span>;
 	}
 	if (typeof value === "boolean") {
-		return (
-			<span className="inline-flex rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">
-				{String(value)}
-			</span>
-		);
+		return <span className="inline-flex rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">{String(value)}</span>;
 	}
 	if (typeof value === "string") {
 		if (!value.includes("\n") && URL_EXACT_RE.test(value)) {
@@ -192,18 +187,10 @@ function renderTableCell(value: unknown) {
 		}
 		const lower = value.toLowerCase();
 		if (lower === "open" || lower === "merged" || lower === "done" || lower === "passed" || lower === "ok") {
-			return (
-				<span className="inline-flex rounded-xs bg-green-soft px-1.5 py-px font-mono text-meta text-green">
-					{value}
-				</span>
-			);
+			return <span className="inline-flex rounded-xs bg-green-soft px-1.5 py-px font-mono text-meta text-green">{value}</span>;
 		}
 		if (lower === "failed" || lower === "error" || lower === "blocked" || lower === "critical") {
-			return (
-				<span className="inline-flex rounded-xs bg-red-soft px-1.5 py-px font-mono text-meta text-red">
-					{value}
-				</span>
-			);
+			return <span className="inline-flex rounded-xs bg-red-soft px-1.5 py-px font-mono text-meta text-red">{value}</span>;
 		}
 		return (
 			<span className="block max-w-[260px] truncate text-meta text-ink" title={value.length > 36 ? value : undefined}>
@@ -227,9 +214,7 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 	const filteredRows = useMemo(() => {
 		const trimmed = query.trim().toLowerCase();
 		if (!trimmed) return data.rows;
-		return data.rows.filter((row) =>
-			data.columns.some((col) => cellPlainText(row[col]).toLowerCase().includes(trimmed)),
-		);
+		return data.rows.filter((row) => data.columns.some((col) => cellPlainText(row[col]).toLowerCase().includes(trimmed)));
 	}, [data.columns, data.rows, query]);
 
 	const visibleRows = useMemo(() => {
@@ -257,46 +242,45 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 				{showFilter ? (
 					<div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-xs border border-line bg-page/90 px-2 py-0.5">
 						<Icon name="search" size={14} className="shrink-0 text-subtle" />
-						<PlainInput
+						<Input
 							type="text"
 							value={query}
 							onChange={(e) => setQuery(e.target.value)}
 							placeholder="Filter rows…"
 							aria-label="Filter table rows"
 							data-mcp-table-filter=""
-							className="min-w-0 flex-1 bg-transparent font-sans text-meta text-ink outline-none placeholder:text-subtle"
+							className="h-auto min-w-0 flex-1 border-0 bg-transparent px-0 text-meta text-ink shadow-none placeholder:text-subtle focus:border-transparent focus:shadow-none"
 						/>
 						{query && (
 							<>
 								<span className="shrink-0 font-mono text-meta text-subtle tnum">
 									{formatCount(visibleRows.length)}/{formatCount(data.rows.length)}
 								</span>
-								<button
+								<IconButton
+									label="Clear table filter"
 									type="button"
 									onClick={() => setQuery("")}
-									aria-label="Clear table filter"
-									className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+									className="size-4 text-subtle hover:bg-hover hover:text-ink"
 								>
 									<Icon name="close" size={14} />
-								</button>
+								</IconButton>
 							</>
 						)}
 					</div>
 				) : (
 					<span />
 				)}
-				<button
+				<Button
+					variant="ghost"
+					size="xs"
 					type="button"
 					onClick={() => copyCsv(toCsv(data.columns, visibleRows))}
 					data-mcp-table-copy-csv=""
-					className={cn(
-						"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-page",
-						copiedCsv ? "text-green" : "text-subtle hover:text-ink",
-					)}
+					className={cn("gap-1 px-1.5 font-mono text-meta hover:bg-page", copiedCsv ? "text-green" : "text-subtle hover:text-ink")}
 				>
 					<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 					<span>{copiedCsv ? "CSV copied" : "CSV"}</span>
-				</button>
+				</Button>
 			</div>
 
 			<div className="max-h-[340px] overflow-auto rounded-xs border border-line/80 bg-page">
@@ -307,12 +291,12 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 								const activeSort = sort?.column === col ? sort.dir : null;
 								return (
 									<th key={col} className="p-0 font-normal">
-										<button
-											type="button"
+										<Pressable
+											variant="row"
 											onClick={() => toggleSort(col)}
 											data-mcp-table-sort={col}
 											aria-sort={activeSort === "asc" ? "ascending" : activeSort === "desc" ? "descending" : "none"}
-											className="flex w-full cursor-pointer items-center gap-1 whitespace-nowrap px-2.5 py-1.5 font-mono text-meta font-medium text-muted transition-colors hover:text-ink"
+											className="gap-1 px-2.5 py-1.5 font-mono text-meta font-medium text-muted hover:text-ink"
 										>
 											<span>{col}</span>
 											{activeSort && (
@@ -320,7 +304,7 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 													{activeSort === "asc" ? "↑" : "↓"}
 												</span>
 											)}
-										</button>
+										</Pressable>
 									</th>
 								);
 							})}
@@ -374,10 +358,7 @@ function serializeParamCopyValue(value: unknown): string {
 	}
 }
 
-function resolveClickableFilePath(
-	value: string,
-	resolveFile?: (rawPath: string) => string | undefined,
-): string | undefined {
+function resolveClickableFilePath(value: string, resolveFile?: (rawPath: string) => string | undefined): string | undefined {
 	if (!LIKELY_PATH_RE.test(value)) return undefined;
 	if (value.startsWith("/")) return value;
 	return resolveFile?.(value);
@@ -419,24 +400,19 @@ function McpParamRow({
 				const absPath = resolveClickableFilePath(value, resolveFile);
 				if (absPath) {
 					return (
-						<button
-							type="button"
+						<Pressable
 							data-mcp-open-file={absPath}
 							title={`Open ${absPath}`}
 							onClick={() => onOpenFile({ path: absPath, isDir: false })}
-							className="cursor-pointer text-left font-mono text-meta break-all text-blue underline-offset-2 hover:underline"
+							className="font-mono text-meta break-all text-blue underline-offset-2 hover:underline"
 						>
 							{value}
-						</button>
+						</Pressable>
 					);
 				}
 			}
 			if (value.includes("\n")) {
-				return (
-					<pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">
-						{value}
-					</pre>
-				);
+				return <pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">{value}</pre>;
 			}
 			return <span className="font-mono text-meta break-words text-ink">{value}</span>;
 		}
@@ -446,9 +422,7 @@ function McpParamRow({
 		}
 		if (typeof value === "boolean") {
 			return (
-				<span className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta font-medium text-muted">
-					{String(value)}
-				</span>
+				<span className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta font-medium text-muted">{String(value)}</span>
 			);
 		}
 		if (value === null || value === undefined) {
@@ -462,10 +436,7 @@ function McpParamRow({
 				return (
 					<div className="flex flex-wrap items-center gap-1 pt-[1px]" data-mcp-param-chips="">
 						{value.map((item, idx) => (
-							<span
-								key={idx}
-								className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta text-ink"
-							>
+							<span key={idx} className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta text-ink">
 								{String(item)}
 							</span>
 						))}
@@ -482,27 +453,24 @@ function McpParamRow({
 
 	return (
 		<div className="group/mparam flex items-start gap-3 py-1.5" data-mcp-param={name}>
-			<span
-				className="shrink-0 truncate pt-[1px] font-mono text-meta text-subtle"
-				style={{ width: `${keyWidthCh}ch` }}
-				title={name}
-			>
+			<span className="shrink-0 truncate pt-[1px] font-mono text-meta text-subtle" style={{ width: `${keyWidthCh}ch` }} title={name}>
 				{name}
 			</span>
 			<div className="min-w-0 flex-1">{renderValue()}</div>
-			<button
+			<IconButton
+				label={copied ? "Copied value" : `Copy ${name}`}
+				size="icon-xs"
 				type="button"
 				onClick={() => copy(serializeParamCopyValue(value))}
 				data-mcp-copy-param={name}
 				title={copied ? "Copied value" : `Copy ${name}`}
-				aria-label={copied ? "Copied value" : `Copy ${name}`}
 				className={cn(
-					"mt-[1px] inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-opacity duration-100 hover:bg-hover focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-					copied ? "opacity-100 text-green" : "opacity-0 text-subtle hover:text-ink group-hover/mparam:opacity-100",
+					"mt-[1px] hover:bg-hover",
+					copied ? "text-green" : "opacity-0 text-subtle hover:text-ink group-hover/mparam:opacity-100 focus-visible:opacity-100",
 				)}
 			>
 				<Icon name={copied ? "check" : "copy"} size={14} />
-			</button>
+			</IconButton>
 		</div>
 	);
 }
@@ -532,10 +500,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 	const argEntries = useMemo(() => Object.entries(argRecord), [argRecord]);
 	const hasArgs = argEntries.length > 0;
 	const prettyArgs = useMemo(() => (hasArgs ? JSON.stringify(argRecord, null, 2) : "{}"), [argRecord, hasArgs]);
-	const keyWidthCh = useMemo(
-		() => Math.min(18, Math.max(6, ...argEntries.map(([key]) => key.length))),
-		[argEntries],
-	);
+	const keyWidthCh = useMemo(() => Math.min(18, Math.max(6, ...argEntries.map(([key]) => key.length))), [argEntries]);
 
 	const openFile = useContext(MarkdownFileOpenerContext);
 	const resolveFile = useContext(MarkdownFileResolverContext);
@@ -571,8 +536,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 				: "pretty"
 			: "raw";
 
-	const renderedOutputText =
-		jsonOutput && activeJsonMode !== "raw" ? jsonOutput.pretty : rawOutput;
+	const renderedOutputText = jsonOutput && activeJsonMode !== "raw" ? jsonOutput.pretty : rawOutput;
 
 	const outputMetaLabel = (() => {
 		if (hasLinks && activeWebMode === "links") {
@@ -582,9 +546,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 			return `Table · ${formatCount(tabularOutput.totalRows)} rows`;
 		}
 		if (jsonOutput && activeJsonMode === "pretty") {
-			return jsonOutput.isArray
-				? `JSON · ${formatCount(jsonOutput.count)} ${jsonOutput.count === 1 ? "item" : "items"}`
-				: "JSON";
+			return jsonOutput.isArray ? `JSON · ${formatCount(jsonOutput.count)} ${jsonOutput.count === 1 ? "item" : "items"}` : "JSON";
 		}
 		if (showPrettyToggle && activeJsonMode === "raw") {
 			return "Raw";
@@ -649,20 +611,14 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 			<div className="overflow-hidden rounded-sm border border-line bg-page" data-mcp-card="" data-mcp-server={server}>
 				<div className="flex min-h-7 items-center justify-between gap-2 border-b border-line/80 bg-sidebar/70 px-2.5 py-1">
 					<div className="flex min-w-0 items-center gap-1.5">
-						{logoKind ? (
-							<CliToolLogo kind={logoKind} size={14} />
-						) : (
-							<Icon name="plug" size={14} className="shrink-0 text-subtle" />
-						)}
+						{logoKind ? <CliToolLogo kind={logoKind} size={14} /> : <Icon name="plug" size={14} className="shrink-0 text-subtle" />}
 						<span className="shrink-0 font-sans text-meta font-medium text-muted" data-mcp-server-label={server}>
 							{serverLabel}
 						</span>
-						<span className="shrink-0 text-meta text-subtle" aria-hidden="true">/</span>
-						<span
-							className="min-w-0 truncate font-mono text-meta font-medium text-ink"
-							title={call.name}
-							data-mcp-method={parsed.base}
-						>
+						<span className="shrink-0 text-meta text-subtle" aria-hidden="true">
+							/
+						</span>
+						<span className="min-w-0 truncate font-mono text-meta font-medium text-ink" title={call.name} data-mcp-method={parsed.base}>
 							{parsed.base}
 						</span>
 					</div>
@@ -695,22 +651,12 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 				) : argsMode === "params" ? (
 					<div className="divide-y divide-line/60 px-3 py-1" data-mcp-params="">
 						{argEntries.map(([key, value]) => (
-							<McpParamRow
-								key={key}
-								name={key}
-								value={value}
-								keyWidthCh={keyWidthCh}
-								onOpenFile={openFile}
-								resolveFile={resolveFile}
-							/>
+							<McpParamRow key={key} name={key} value={value} keyWidthCh={keyWidthCh} onOpenFile={openFile} resolveFile={resolveFile} />
 						))}
 					</div>
 				) : (
 					<div className="px-3 py-2" data-mcp-raw-args="">
-						<pre
-							data-language="json"
-							className="m-0 overflow-x-auto font-mono text-meta whitespace-pre-wrap break-words text-ink"
-						>
+						<pre data-language="json" className="m-0 overflow-x-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">
 							<code>{prettyArgs}</code>
 						</pre>
 					</div>
@@ -729,9 +675,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 						metaLabel={outputMetaLabel}
 						headerExtra={outputHeaderExtra}
 						statusBadge={
-							!result.isError ? (
-								<ToolCardStatusBadge tone="green" label="ok" dataAttr={{ "data-mcp-status-badge": "" }} />
-							) : undefined
+							!result.isError ? <ToolCardStatusBadge tone="green" label="ok" dataAttr={{ "data-mcp-status-badge": "" }} /> : undefined
 						}
 						customBody={customOutputBody}
 						attrPrefix="mcp"

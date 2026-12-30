@@ -291,12 +291,12 @@ export function NodeSandboxSettingsPanel({
 									disabled={!canChangeDefault}
 									onClick={() =>
 										void run(
-										"config",
-										() => client.nodeSandboxConfig(nodeId, { enabled: null }),
-										`Set the command sandbox default on ${nodeName} back to the platform default.`,
-									)
-								}
-								data-sandbox-action="use-platform-default"
+											"config",
+											() => client.nodeSandboxConfig(nodeId, { enabled: null }),
+											`Set the command sandbox default on ${nodeName} back to the platform default.`,
+										)
+									}
+									data-sandbox-action="use-platform-default"
 								>
 									Use platform default
 								</Button>
@@ -444,8 +444,6 @@ function levelDescription(level: LadderLevel, diagnostic: NodeSandboxDiagnostic,
 				? `Set to ${diagnostic.defaultEnabled ? "on" : "off"} for this node.`
 				: "Not set for this node.";
 		case "platform":
-			return diagnostic.platformSupported
-				? "Defaults to on on this platform."
-				: "This platform has no supported sandbox backend.";
+			return diagnostic.platformSupported ? "Defaults to on on this platform." : "This platform has no supported sandbox backend.";
 	}
 }

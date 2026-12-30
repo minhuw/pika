@@ -1,10 +1,16 @@
 import { useCallback, useMemo, useState } from "react";
-import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../components/CliToolLogo";
+import { CliToolLogo, classifyCliToolLogo, formatMcpServerName } from "../components/CliToolLogo";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
-import { cn } from "../components/ui";
+import { cn, Pressable } from "../components/ui";
 import { cliToneForCommand } from "../lib/shell-commands";
 import type { AgentAttachEntry } from "../nodes/contract";
-import { groupTranscriptEntries, stripCwdPrefix, WorklogGroupView, type WorklogBlock, type WorklogLayout } from "../nodes/workspace/WorklogGroup";
+import {
+	groupTranscriptEntries,
+	stripCwdPrefix,
+	type WorklogBlock,
+	WorklogGroupView,
+	type WorklogLayout,
+} from "../nodes/workspace/WorklogGroup";
 
 const SAMPLE_CWD = "/Users/minhuw/Code/tokenzhang.com";
 const noop = () => {};
@@ -47,13 +53,27 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr1",
 			timestamp: ts(4),
-			message: { role: "toolResult", toolCallId: "tc-edit-1", toolName: "edit", isError: false, durationMs: 4, content: [{ type: "text", text: "Updated AGENTS.md" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-edit-1",
+				toolName: "edit",
+				isError: false,
+				durationMs: 4,
+				content: [{ type: "text", text: "Updated AGENTS.md" }],
+			},
 		},
 		{
 			type: "message",
 			id: "wl-tr2",
 			timestamp: ts(7),
-			message: { role: "toolResult", toolCallId: "tc-edit-2", toolName: "edit", isError: false, durationMs: 3, content: [{ type: "text", text: "Updated AGENTS.md" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-edit-2",
+				toolName: "edit",
+				isError: false,
+				durationMs: 3,
+				content: [{ type: "text", text: "Updated AGENTS.md" }],
+			},
 		},
 		{
 			type: "message",
@@ -65,7 +85,8 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				content: [
 					{
 						type: "thinking",
-						thinking: "F2 has finished and its changes have landed uncommitted in the main checkout. Next I'll check worker status, lint AGENTS.md, and inspect `git diff`.",
+						thinking:
+							"F2 has finished and its changes have landed uncommitted in the main checkout. Next I'll check worker status, lint AGENTS.md, and inspect `git diff`.",
 					},
 					{ type: "toolCall", id: "tc-w1", name: "worker", arguments: { action: "status" } },
 					{ type: "toolCall", id: "tc-lint", name: "agents_md_lint", arguments: {} },
@@ -82,13 +103,27 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr3",
 			timestamp: ts(169),
-			message: { role: "toolResult", toolCallId: "tc-w1", toolName: "worker", isError: false, durationMs: 69, content: [{ type: "text", text: "F2 done · F3 running" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-w1",
+				toolName: "worker",
+				isError: false,
+				durationMs: 69,
+				content: [{ type: "text", text: "F2 done · F3 running" }],
+			},
 		},
 		{
 			type: "message",
 			id: "wl-tr4",
 			timestamp: ts(238),
-			message: { role: "toolResult", toolCallId: "tc-lint", toolName: "agents_md_lint", isError: false, durationMs: 69, content: [{ type: "text", text: "AGENTS.md: no findings" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-lint",
+				toolName: "agents_md_lint",
+				isError: false,
+				durationMs: 69,
+				content: [{ type: "text", text: "AGENTS.md: no findings" }],
+			},
 		},
 		{
 			type: "message",
@@ -111,7 +146,11 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 840,
 				content: [
-					{ type: "thinking", thinking: "**Check global.css diff**\nThe AGENTS.md lint flag is a false positive: `papers/.manifest.json` is an R2 object key. Checking global.css diff next." },
+					{
+						type: "thinking",
+						thinking:
+							"**Check global.css diff**\nThe AGENTS.md lint flag is a false positive: `papers/.manifest.json` is an R2 object key. Checking global.css diff next.",
+					},
 					{
 						type: "toolCall",
 						id: "tc-bash-2",
@@ -177,7 +216,11 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 620,
 				content: [
-					{ type: "thinking", thinking: "Next I'm checking F2's global.css changes: a hero link set to static positioning under mobile layout, and verifying author name escaping." },
+					{
+						type: "thinking",
+						thinking:
+							"Next I'm checking F2's global.css changes: a hero link set to static positioning under mobile layout, and verifying author name escaping.",
+					},
 					{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: `${SAMPLE_CWD}/src/utils/author.ts` } },
 					{
 						type: "toolCall",
@@ -186,7 +229,8 @@ function buildSampleWorklogBlock(): WorklogBlock {
 						arguments: {
 							path: `${SAMPLE_CWD}/src/components/HomePage.astro`,
 							oldText: "const displayAuthor = name.replace(/\\s+/g, ' ');\nconst highlight = displayAuthor === SELF_NAME;",
-							newText: "const displayAuthor = name.replace(/\\u00a0/g, ' ').trim();\nconst isSelf = displayAuthor === SELF_NAME;\nconst highlight = isSelf && showAccent;",
+							newText:
+								"const displayAuthor = name.replace(/\\u00a0/g, ' ').trim();\nconst isSelf = displayAuthor === SELF_NAME;\nconst highlight = isSelf && showAccent;",
 						},
 					},
 				],
@@ -202,14 +246,26 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				toolName: "read",
 				isError: false,
 				durationMs: 3,
-				content: [{ type: "text", text: "export const SELF_NAME = 'Zhishuai Zhang';\nexport function normalize(n: string) {\n  return n.replace(/\\u00a0/g, ' ');\n}\n// 5\n// 6\n// 7\n// 8" }],
+				content: [
+					{
+						type: "text",
+						text: "export const SELF_NAME = 'Zhishuai Zhang';\nexport function normalize(n: string) {\n  return n.replace(/\\u00a0/g, ' ');\n}\n// 5\n// 6\n// 7\n// 8",
+					},
+				],
 			},
 		},
 		{
 			type: "message",
 			id: "wl-tr8",
 			timestamp: ts(808),
-			message: { role: "toolResult", toolCallId: "tc-edit-3", toolName: "edit", isError: false, durationMs: 5, content: [{ type: "text", text: "Replaced 1 block" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-edit-3",
+				toolName: "edit",
+				isError: false,
+				durationMs: 5,
+				content: [{ type: "text", text: "Replaced 1 block" }],
+			},
 		},
 		{
 			type: "message",
@@ -219,12 +275,17 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 910,
 				content: [
-					{ type: "thinking", thinking: "I'm double-checking the escaping on the `Zhishuai` name and the space replacement in the live rendered HTML." },
+					{
+						type: "thinking",
+						thinking: "I'm double-checking the escaping on the `Zhishuai` name and the space replacement in the live rendered HTML.",
+					},
 					{
 						type: "toolCall",
 						id: "tc-bash-3",
 						name: "bash",
-						arguments: { command: `cd ${SAMPLE_CWD} && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai` },
+						arguments: {
+							command: `cd ${SAMPLE_CWD} && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai`,
+						},
 					},
 				],
 			},
@@ -233,7 +294,14 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr9",
 			timestamp: ts(6900),
-			message: { role: "toolResult", toolCallId: "tc-bash-3", toolName: "bash", isError: false, durationMs: 6000, content: [{ type: "text", text: "Matched 4 occurrences" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-bash-3",
+				toolName: "bash",
+				isError: false,
+				durationMs: 6000,
+				content: [{ type: "text", text: "Matched 4 occurrences" }],
+			},
 		},
 		{
 			type: "message",
@@ -243,12 +311,18 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 530,
 				content: [
-					{ type: "thinking", thinking: "Line 534 shows a non-breaking space in the rendered patent inventor list; fetching `/tz-en.html` to verify self-highlight markup." },
+					{
+						type: "thinking",
+						thinking:
+							"Line 534 shows a non-breaking space in the rendered patent inventor list; fetching `/tz-en.html` to verify self-highlight markup.",
+					},
 					{
 						type: "toolCall",
 						id: "tc-bash-4",
 						name: "bash",
-						arguments: { command: `cd ${SAMPLE_CWD} && curl -s http://127.0.0.1:4321/ > /tmp/tz-en.html && rg -c 'is-self' /tmp/tz-en.html` },
+						arguments: {
+							command: `cd ${SAMPLE_CWD} && curl -s http://127.0.0.1:4321/ > /tmp/tz-en.html && rg -c 'is-self' /tmp/tz-en.html`,
+						},
 					},
 				],
 			},
@@ -257,7 +331,14 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr10",
 			timestamp: ts(7284),
-			message: { role: "toolResult", toolCallId: "tc-bash-4", toolName: "bash", isError: false, durationMs: 284, content: [{ type: "text", text: "12" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-bash-4",
+				toolName: "bash",
+				isError: false,
+				durationMs: 284,
+				content: [{ type: "text", text: "12" }],
+			},
 		},
 		{
 			type: "message",
@@ -267,12 +348,18 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 480,
 				content: [
-					{ type: "thinking", thinking: "I've confirmed the patent inventor names now use non-breaking spaces consistently, so committing the verified homepage fixes." },
+					{
+						type: "thinking",
+						thinking:
+							"I've confirmed the patent inventor names now use non-breaking spaces consistently, so committing the verified homepage fixes.",
+					},
 					{
 						type: "toolCall",
 						id: "tc-bash-5",
 						name: "bash",
-						arguments: { command: `cd ${SAMPLE_CWD} && git add src/styles/global.css src/components/PubList.astro src/components/HomePage.astro` },
+						arguments: {
+							command: `cd ${SAMPLE_CWD} && git add src/styles/global.css src/components/PubList.astro src/components/HomePage.astro`,
+						},
 					},
 					{
 						type: "toolCall",
@@ -287,13 +374,27 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr11",
 			timestamp: ts(7546),
-			message: { role: "toolResult", toolCallId: "tc-bash-5", toolName: "bash", isError: false, durationMs: 196, content: [{ type: "text", text: "" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-bash-5",
+				toolName: "bash",
+				isError: false,
+				durationMs: 196,
+				content: [{ type: "text", text: "" }],
+			},
 		},
 		{
 			type: "message",
 			id: "wl-tr12",
 			timestamp: ts(7777),
-			message: { role: "toolResult", toolCallId: "tc-bash-6", toolName: "bash", isError: false, durationMs: 231, content: [{ type: "text", text: "[main a81c4f2] fix: steady homepage panels" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-bash-6",
+				toolName: "bash",
+				isError: false,
+				durationMs: 231,
+				content: [{ type: "text", text: "[main a81c4f2] fix: steady homepage panels" }],
+			},
 		},
 		{
 			type: "message",
@@ -305,8 +406,18 @@ function buildSampleWorklogBlock(): WorklogBlock {
 				content: [
 					{ type: "thinking", thinking: "Now I'm setting up the analytics polish task, spawning a fresh worktree from the base commit." },
 					{ type: "toolCall", id: "tc-b1", name: "board", arguments: { action: "update", cardId: "c8", status: "done" } },
-					{ type: "toolCall", id: "tc-b2", name: "board", arguments: { action: "add", title: "Fix F5: /analytics approved extras (gridlines, touch/keyboard readout, visitor wording)" } },
-					{ type: "toolCall", id: "tc-w2", name: "worker", arguments: { action: "spawn", description: "F5 analytics polish", isolation: "worktree" } },
+					{
+						type: "toolCall",
+						id: "tc-b2",
+						name: "board",
+						arguments: { action: "add", title: "Fix F5: /analytics approved extras (gridlines, touch/keyboard readout, visitor wording)" },
+					},
+					{
+						type: "toolCall",
+						id: "tc-w2",
+						name: "worker",
+						arguments: { action: "spawn", description: "F5 analytics polish", isolation: "worktree" },
+					},
 					{
 						type: "toolCall",
 						id: "tc-mcp-1",
@@ -327,7 +438,8 @@ function buildSampleWorklogBlock(): WorklogBlock {
 							title: "Track F5 analytics extras",
 							priority: 2,
 							labels: ["analytics", "polish"],
-							description: "Follow up on approved /analytics chart extras:\n- gridlines & touch/keyboard readout\n- visitor wording alignment",
+							description:
+								"Follow up on approved /analytics chart extras:\n- gridlines & touch/keyboard readout\n- visitor wording alignment",
 						},
 					},
 				],
@@ -337,19 +449,40 @@ function buildSampleWorklogBlock(): WorklogBlock {
 			type: "message",
 			id: "wl-tr13",
 			timestamp: ts(7855),
-			message: { role: "toolResult", toolCallId: "tc-b1", toolName: "board", isError: false, durationMs: 5, content: [{ type: "text", text: "Marked c8 done" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-b1",
+				toolName: "board",
+				isError: false,
+				durationMs: 5,
+				content: [{ type: "text", text: "Marked c8 done" }],
+			},
 		},
 		{
 			type: "message",
 			id: "wl-tr14",
 			timestamp: ts(7857),
-			message: { role: "toolResult", toolCallId: "tc-b2", toolName: "board", isError: false, durationMs: 2, content: [{ type: "text", text: "Created card c9" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-b2",
+				toolName: "board",
+				isError: false,
+				durationMs: 2,
+				content: [{ type: "text", text: "Created card c9" }],
+			},
 		},
 		{
 			type: "message",
 			id: "wl-tr15",
 			timestamp: ts(8155),
-			message: { role: "toolResult", toolCallId: "tc-w2", toolName: "worker", isError: false, durationMs: 298, content: [{ type: "text", text: "Started background worker w-11" }] },
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-w2",
+				toolName: "worker",
+				isError: false,
+				durationMs: 298,
+				content: [{ type: "text", text: "Started background worker w-11" }],
+			},
 		},
 		{
 			type: "message",
@@ -496,18 +629,93 @@ const SCOPE_OPTIONS: readonly { id: PreviewScope; label: string }[] = [
 ];
 
 const CLI_BINARY_SHOWCASE = [
-	"git", "gh", "glab", "pnpm", "npm", "yarn", "bun", "node", "deno",
-	"cargo", "python3", "pytest", "vitest", "vite", "tsc", "biome", "eslint", "prettier", "turbo", "next", "astro", "electron",
-	"go", "java", "ruby", "php", "swift", "zig", "flutter",
-	"docker", "kubectl", "wrangler", "terraform", "aws", "gcloud", "az", "flyctl", "netlify", "firebase", "nginx", "caddy", "tailscale",
-	"curl", "sqlite3", "redis-cli", "mongosh", "prisma", "ffmpeg", "ollama", "hf", "brew", "playwright",
-	"sed", "rg", "jq", "awk", "e2e.sh",
+	"git",
+	"gh",
+	"glab",
+	"pnpm",
+	"npm",
+	"yarn",
+	"bun",
+	"node",
+	"deno",
+	"cargo",
+	"python3",
+	"pytest",
+	"vitest",
+	"vite",
+	"tsc",
+	"biome",
+	"eslint",
+	"prettier",
+	"turbo",
+	"next",
+	"astro",
+	"electron",
+	"go",
+	"java",
+	"ruby",
+	"php",
+	"swift",
+	"zig",
+	"flutter",
+	"docker",
+	"kubectl",
+	"wrangler",
+	"terraform",
+	"aws",
+	"gcloud",
+	"az",
+	"flyctl",
+	"netlify",
+	"firebase",
+	"nginx",
+	"caddy",
+	"tailscale",
+	"curl",
+	"sqlite3",
+	"redis-cli",
+	"mongosh",
+	"prisma",
+	"ffmpeg",
+	"ollama",
+	"hf",
+	"brew",
+	"playwright",
+	"sed",
+	"rg",
+	"jq",
+	"awk",
+	"e2e.sh",
 ] as const;
 
 const MCP_SERVER_SHOWCASE = [
-	"github", "gitlab", "linear", "notion", "figma", "slack", "supabase", "vercel", "stripe", "sentry",
-	"jira", "confluence", "gdrive", "gmail", "gcal", "gdocs", "gsheets", "gslides",
-	"posthog", "datadog", "grafana", "exa", "firecrawl", "brave", "context7", "postgres", "cloudflare",
+	"github",
+	"gitlab",
+	"linear",
+	"notion",
+	"figma",
+	"slack",
+	"supabase",
+	"vercel",
+	"stripe",
+	"sentry",
+	"jira",
+	"confluence",
+	"gdrive",
+	"gmail",
+	"gcal",
+	"gdocs",
+	"gsheets",
+	"gslides",
+	"posthog",
+	"datadog",
+	"grafana",
+	"exa",
+	"firecrawl",
+	"brave",
+	"context7",
+	"postgres",
+	"cloudflare",
 	"custom_api",
 ] as const;
 
@@ -526,7 +734,10 @@ export function WorklogVariantsPreview() {
 				<div className="flex min-w-0 items-center gap-3">
 					<h1 className="truncate text-ui font-semibold text-ink">Worklog List Variants (15-tool real fixture)</h1>
 					{lastOpened && (
-						<span className="inline-flex min-w-0 items-center gap-1.5 rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue" data-worklog-preview-opened="">
+						<span
+							className="inline-flex min-w-0 items-center gap-1.5 rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue"
+							data-worklog-preview-opened=""
+						>
 							<span className="truncate">
 								Open editor → {stripCwdPrefix(lastOpened.path, SAMPLE_CWD)}
 								{lastOpened.line !== undefined ? `:${lastOpened.line}` : ""}
@@ -534,21 +745,25 @@ export function WorklogVariantsPreview() {
 						</span>
 					)}
 				</div>
-				<div className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Worklog variant view">
+				<div
+					className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-sidebar p-0.5"
+					role="group"
+					aria-label="Worklog variant view"
+				>
 					{SCOPE_OPTIONS.map((opt) => (
-						<button
+						<Pressable
 							key={opt.id}
 							type="button"
 							onClick={() => setScope(opt.id)}
 							aria-pressed={scope === opt.id}
 							data-worklog-preview-scope={opt.id}
 							className={cn(
-								"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
+								"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 								scope === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 							)}
 						>
 							{opt.label}
-						</button>
+						</Pressable>
 					))}
 				</div>
 			</div>
@@ -586,7 +801,10 @@ export function WorklogVariantsPreview() {
 					</div>
 
 					<section
-						className={cn("mx-auto mt-5 space-y-3 rounded-sm border border-line bg-page px-4 py-3", scope === "all" ? "max-w-[1440px]" : "max-w-[780px]")}
+						className={cn(
+							"mx-auto mt-5 space-y-3 rounded-sm border border-line bg-page px-4 py-3",
+							scope === "all" ? "max-w-[1440px]" : "max-w-[780px]",
+						)}
 						data-cli-logo-showcase=""
 					>
 						<div>
@@ -625,7 +843,12 @@ export function WorklogVariantsPreview() {
 											<span>{label}</span>
 										</span>
 									) : (
-										<span key={server} data-mcp-server-chip={server} data-cli-tone={cliToneForCommand(server)} className="cli-chip cli-chip-mcp">
+										<span
+											key={server}
+											data-mcp-server-chip={server}
+											data-cli-tone={cliToneForCommand(server)}
+											className="cli-chip cli-chip-mcp"
+										>
 											{label}
 										</span>
 									);

@@ -11,10 +11,21 @@ import { renderInSession } from "./support/render";
 const call = (id: string, name: string, args: Record<string, unknown>) => toolCall(id, name, args) as ToolCall;
 const result = (...args: Parameters<typeof toolResultMessage>) => toolResultMessage(...args).message as ToolResultMessage;
 const CustomComponent = () => <div>custom</div>;
-const hasTexts = (el: HTMLElement, ...matchers: (string | RegExp)[]) => matchers.forEach((m) => expect(within(el).getByText(m)).toBeTruthy());
+const hasTexts = (el: HTMLElement, ...matchers: (string | RegExp)[]) =>
+	matchers.forEach((m) => expect(within(el).getByText(m)).toBeTruthy());
 
-function renderTool(toolId: string, name: string, args: Record<string, unknown>, output?: string, opts?: Parameters<typeof toolResultMessage>[3], ctx?: Parameters<typeof renderInSession>[1]) {
-	const { container } = renderInSession(<ToolView call={call("c", name, args)} result={output !== undefined ? result("c", name, output, opts) : undefined} />, ctx);
+function renderTool(
+	toolId: string,
+	name: string,
+	args: Record<string, unknown>,
+	output?: string,
+	opts?: Parameters<typeof toolResultMessage>[3],
+	ctx?: Parameters<typeof renderInSession>[1],
+) {
+	const { container } = renderInSession(
+		<ToolView call={call("c", name, args)} result={output !== undefined ? result("c", name, output, opts) : undefined} />,
+		ctx,
+	);
 	const node = container.querySelector<HTMLElement>(`[data-tool="${toolId}"]`);
 	if (!node) throw new Error(`no ${toolId} tool rendered`);
 	return { container, node };
@@ -24,14 +35,35 @@ describe("tool renderer registry", () => {
 	it("matches built-in, MCP, and unknown tool names", () => {
 		expect(parseToolName("mcp__exa__web_search_exa")).toEqual({ full: "mcp__exa__web_search_exa", base: "web_search_exa", server: "exa" });
 		for (const [id, names] of [
-			["bash", ["bash"]], ["read", ["read", "mcp__tools__read"]], ["edit", ["edit"]], ["write", ["write"]], ["codemode", ["codemode"]], ["agent", ["Agent"]],
-			["web", ["web_search", "web_fetch", "fetch_content", "mcp__exa__web_search_exa", "mcp__brave-search__brave_web_search", "mcp__fetch__fetch"]],
+			["bash", ["bash"]],
+			["read", ["read", "mcp__tools__read"]],
+			["edit", ["edit"]],
+			["write", ["write"]],
+			["codemode", ["codemode"]],
+			["agent", ["Agent"]],
+			[
+				"web",
+				[
+					"web_search",
+					"web_fetch",
+					"fetch_content",
+					"mcp__exa__web_search_exa",
+					"mcp__brave-search__brave_web_search",
+					"mcp__fetch__fetch",
+				],
+			],
 			["mcp", ["mcp__github__create_issue", "mcp__linear__create_issue"]],
 			["generic", ["grep"]],
-		] as const) for (const name of names) expect(findToolRenderer(name).id).toBe(id);
+		] as const)
+			for (const name of names) expect(findToolRenderer(name).id).toBe(id);
 	});
 	it("lets later views register renderers that take precedence", () => {
-		const unregister = registerToolRenderer({ id: "custom-agent", icon: "agent", match: (n) => n.base === "Agent", Component: CustomComponent });
+		const unregister = registerToolRenderer({
+			id: "custom-agent",
+			icon: "agent",
+			match: (n) => n.base === "Agent",
+			Component: CustomComponent,
+		});
 		expect(findToolRenderer("Agent").id).toBe("custom-agent");
 		unregister();
 		expect(findToolRenderer("Agent").id).toBe("agent");
@@ -40,14 +72,26 @@ describe("tool renderer registry", () => {
 
 describe("tool renderers", () => {
 	it("bash: command, output, exit status, and truncation note", () => {
-		const { node } = renderTool("bash", "bash", { command: "npm test -- --run", timeout: 120 }, "✓ 42 tests passed\n\n[Showing lines 1-2000 of 4000]", {
-			details: { truncation: { truncated: true, totalLines: 4000, outputLines: 2000 }, fullOutputPath: "/tmp/pi-bash-1.log" },
-		});
+		const { node } = renderTool(
+			"bash",
+			"bash",
+			{ command: "npm test -- --run", timeout: 120 },
+			"✓ 42 tests passed\n\n[Showing lines 1-2000 of 4000]",
+			{
+				details: { truncation: { truncated: true, totalLines: 4000, outputLines: 2000 }, fullOutputPath: "/tmp/pi-bash-1.log" },
+			},
+		);
 		expect(within(node).getByText("npm test -- --run", { selector: "code" })).toBeTruthy();
 		hasTexts(node, /42 tests passed/, "exit 0", /showing 2k of 4k lines; full output in \/tmp\/pi-bash-1.log/, "timeout 120s");
 	});
 	it("bash: a failing command shows its exit code in an error callout", () => {
-		const { node } = renderTool("bash", "bash", { command: "cargo build" }, "error[E0425]: cannot find value `x`\n\nCommand exited with code 101", { isError: true });
+		const { node } = renderTool(
+			"bash",
+			"bash",
+			{ command: "cargo build" },
+			"error[E0425]: cannot find value `x`\n\nCommand exited with code 101",
+			{ isError: true },
+		);
 		const callout = within(node).getByRole("alert");
 		hasTexts(callout, "Exited with code 101", /cannot find value/);
 		expect(within(callout).queryByText(/Command exited with code/)).toBeNull();
@@ -55,7 +99,8 @@ describe("tool renderers", () => {
 	it("bash: decomposes chained & piped commands into structured Steps with clickable file paths and Steps|Raw toggle", () => {
 		const opened: MarkdownFileTarget[] = [];
 		const onOpenFile = vi.fn((target: MarkdownFileTarget) => opened.push(target));
-		const cmd = "cd /Users/minhuw/Code/tokenzhang.com && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai";
+		const cmd =
+			"cd /Users/minhuw/Code/tokenzhang.com && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai";
 		const { container } = renderInSession(
 			<MarkdownFileOpenerContext.Provider value={onOpenFile}>
 				<ToolView call={call("c-chain", "bash", { command: cmd })} result={result("c-chain", "bash", "Matched 4 occurrences")} />
@@ -96,7 +141,9 @@ describe("tool renderers", () => {
 			</MarkdownFileOpenerContext.Provider>,
 		);
 		const node = container.querySelector<HTMLElement>('[data-tool="bash"]')!;
-		expect(node.querySelector("[data-bash-output-head]")?.textContent).toBe("line 1: test output\nline 2: test output\nline 3: test output");
+		expect(node.querySelector("[data-bash-output-head]")?.textContent).toBe(
+			"line 1: test output\nline 2: test output\nline 3: test output",
+		);
 		expect(node.querySelector("[data-bash-output-tail]")?.textContent).toContain("line 30: test output");
 		expect(node.querySelector("[data-bash-expand-output]")?.textContent).toContain("21 lines hidden");
 		expect(node.querySelector("[data-bash-expand-output]")?.textContent).toContain("Show all 30 lines");
@@ -127,7 +174,9 @@ describe("tool renderers", () => {
 
 		// Error long output keeps 10 tail lines visible immediately so stack traces / errors are never hidden.
 		const errLines = Array.from({ length: 24 }, (_, i) => `err-line-${i + 1}`);
-		const errRender = renderTool("bash", "bash", { command: "cargo test" }, `${errLines.join("\n")}\n\nCommand exited with code 101`, { isError: true });
+		const errRender = renderTool("bash", "bash", { command: "cargo test" }, `${errLines.join("\n")}\n\nCommand exited with code 101`, {
+			isError: true,
+		});
 		const errNode = errRender.node;
 		expect(errNode.querySelector("[data-bash-output-head]")?.textContent).toBe("err-line-1\nerr-line-2");
 		expect(errNode.querySelector("[data-bash-output-tail]")?.textContent).toContain("err-line-15");
@@ -135,24 +184,42 @@ describe("tool renderers", () => {
 		expect(errNode.querySelector("[data-bash-expand-output]")?.textContent).toContain("12 lines hidden");
 	});
 	it("read: path, line range, and highlighted content", async () => {
-		const { node } = renderTool("read", "read", { path: "src/lib/api.ts", offset: 10, limit: 20 }, 'export const answer = 42;\nconst name = "pika";');
+		const { node } = renderTool(
+			"read",
+			"read",
+			{ path: "src/lib/api.ts", offset: 10, limit: 20 },
+			'export const answer = 42;\nconst name = "pika";',
+		);
 		expect(within(node).getAllByText("src/lib/api.ts").length).toBeGreaterThan(0);
 		expect(within(node).getByText("lines 10–29")).toBeTruthy();
 		await waitFor(() => expect(node.querySelector(".hljs-keyword")).not.toBeNull());
 		expect(node.querySelector("pre")?.getAttribute("data-language")).toBe("typescript");
 	});
 	it("edit: a unified diff of each oldText → newText edit", () => {
-		const { node } = renderTool("edit", "edit", {
-			path: "src/app.ts",
-			edits: [{ oldText: "const a = 1;\nconst b = 2;\nconst c = 3;", newText: "const a = 1;\nconst b = 20;\nconst c = 3;" }, { oldText: "log(a);", newText: "log(a);\nlog(b);" }],
-		}, "Successfully replaced 2 block(s) in src/app.ts.");
+		const { node } = renderTool(
+			"edit",
+			"edit",
+			{
+				path: "src/app.ts",
+				edits: [
+					{ oldText: "const a = 1;\nconst b = 2;\nconst c = 3;", newText: "const a = 1;\nconst b = 20;\nconst c = 3;" },
+					{ oldText: "log(a);", newText: "log(a);\nlog(b);" },
+				],
+			},
+			"Successfully replaced 2 block(s) in src/app.ts.",
+		);
 		expect(node.querySelectorAll("[data-diff]")).toHaveLength(2);
 		expect([...node.querySelectorAll('[data-diff-line="del"]')].map((l) => l.textContent)).toEqual(["-const b = 2;"]);
 		expect([...node.querySelectorAll('[data-diff-line="add"]')].map((l) => l.textContent)).toEqual(["+const b = 20;", "+log(b);"]);
 		expect(within(node).getByText("2 edits · +2 −1")).toBeTruthy();
 	});
 	it("write: path, then collapsed content", () => {
-		const { node } = renderTool("write", "write", { path: "notes/todo.md", content: "# Todo\n\n- ship pika\n" }, "Successfully wrote 22 bytes to notes/todo.md");
+		const { node } = renderTool(
+			"write",
+			"write",
+			{ path: "notes/todo.md", content: "# Todo\n\n- ship pika\n" },
+			"Successfully wrote 22 bytes to notes/todo.md",
+		);
 		expect(within(node).getAllByText("notes/todo.md").length).toBeGreaterThan(0);
 		expect(within(node).queryByText(/ship pika/)).toBeNull();
 		fireEvent.click(within(node).getByRole("button", { name: /Content · 3 lines/ }));
@@ -165,21 +232,39 @@ describe("tool renderers", () => {
 		expect(within(node).getByText(/Script completed in 0.4s/)).toBeTruthy();
 	});
 	it("web_search: link cards from the result", () => {
-		const { node } = renderTool("web", "web_search", { query: "vite virtual list" }, "1. Vite documentation\nhttps://vite.dev/guide/\n\nSee also [TanStack Virtual](https://tanstack.com/virtual/latest) and https://example.com/a.");
+		const { node } = renderTool(
+			"web",
+			"web_search",
+			{ query: "vite virtual list" },
+			"1. Vite documentation\nhttps://vite.dev/guide/\n\nSee also [TanStack Virtual](https://tanstack.com/virtual/latest) and https://example.com/a.",
+		);
 		expect(within(node).getByText("vite virtual list", { selector: "span.font-medium" })).toBeTruthy();
 		const cards = [...node.querySelectorAll<HTMLAnchorElement>("[data-link-card]")];
-		expect(cards.map((c) => c.getAttribute("href"))).toEqual(["https://tanstack.com/virtual/latest", "https://vite.dev/guide/", "https://example.com/a"]);
+		expect(cards.map((c) => c.getAttribute("href"))).toEqual([
+			"https://tanstack.com/virtual/latest",
+			"https://vite.dev/guide/",
+			"https://example.com/a",
+		]);
 		hasTexts(node, "Vite documentation", "TanStack Virtual");
 		expect(cards[0].getAttribute("rel")).toContain("noopener");
 	});
 	it("fetch_content and MCP web tools: the fetched URL as a card", () => {
 		const { container } = renderInSession(
 			<>
-				<ToolView call={call("c8", "fetch_content", { url: "https://docs.rs/rusqlite" })} result={result("c8", "fetch_content", "# rusqlite\nErgonomic bindings")} />
-				<ToolView call={call("c9", "mcp__exa__web_search_exa", { query: "zstd rust" })} result={result("c9", "mcp__exa__web_search_exa", "Title: zstd crate\nURL: https://crates.io/crates/zstd")} />
+				<ToolView
+					call={call("c8", "fetch_content", { url: "https://docs.rs/rusqlite" })}
+					result={result("c8", "fetch_content", "# rusqlite\nErgonomic bindings")}
+				/>
+				<ToolView
+					call={call("c9", "mcp__exa__web_search_exa", { query: "zstd rust" })}
+					result={result("c9", "mcp__exa__web_search_exa", "Title: zstd crate\nURL: https://crates.io/crates/zstd")}
+				/>
 			</>,
 		);
-		expect([...container.querySelectorAll<HTMLAnchorElement>("[data-link-card]")].map((c) => c.getAttribute("href"))).toEqual(["https://docs.rs/rusqlite", "https://crates.io/crates/zstd"]);
+		expect([...container.querySelectorAll<HTMLAnchorElement>("[data-link-card]")].map((c) => c.getAttribute("href"))).toEqual([
+			"https://docs.rs/rusqlite",
+			"https://crates.io/crates/zstd",
+		]);
 		expect(screen.getByText("zstd crate")).toBeTruthy();
 		// MCP web call renders inside the unified MCP card with Links | Raw toggle.
 		const mcpCard = container.querySelector<HTMLElement>("[data-mcp-card]")!;
@@ -244,14 +329,32 @@ describe("tool renderers", () => {
 	it("Agent: card with type, description, model, status, tokens, duration, and child link", () => {
 		const child = { ...summary("child-1", { parentSessionId: "s1" }), parentToolCallId: "c" };
 		const { container } = renderTool(
-			"agent", "Agent", { subagent_type: "recon", description: "Map the ingest code", prompt: "Find where batches are applied." }, "Batches are applied in `ingest.rs`.",
-			{ details: { displayName: "Recon", description: "Map the ingest code", subagentType: "recon", toolUses: 12, tokens: "48.2k token", durationMs: 95_000, status: "completed", modelName: "anthropic/claude-haiku-4-5" } },
+			"agent",
+			"Agent",
+			{ subagent_type: "recon", description: "Map the ingest code", prompt: "Find where batches are applied." },
+			"Batches are applied in `ingest.rs`.",
+			{
+				details: {
+					displayName: "Recon",
+					description: "Map the ingest code",
+					subagentType: "recon",
+					toolUses: 12,
+					tokens: "48.2k token",
+					durationMs: 95_000,
+					status: "completed",
+					modelName: "anthropic/claude-haiku-4-5",
+				},
+			},
 			{ childrenByToolCall: new Map([["c", child]]) },
 		);
 		const card = container.querySelector<HTMLElement>("[data-agent-card]")!;
 		hasTexts(card, "recon", "Map the ingest code", "claude-haiku-4-5", "completed", "48.2k tokens", "1m 35s", "12 tool uses");
 		expect(within(card).queryByText("anthropic/claude-haiku-4-5")).toBeNull();
-		expect(within(card).getByRole("link", { name: /Open session/ }).getAttribute("href")).toBe("/s/child-1");
+		expect(
+			within(card)
+				.getByRole("link", { name: /Open session/ })
+				.getAttribute("href"),
+		).toBe("/s/child-1");
 	});
 	it("unknown tools: pretty JSON arguments and the text result", () => {
 		const { node } = renderTool("generic", "grep", { pattern: "TODO", path: "src" }, "src/a.ts:3: // TODO");
@@ -273,7 +376,8 @@ describe("tool renderers", () => {
 describe("extractLinks", () => {
 	it("dedupes and strips trailing punctuation", () => {
 		expect(extractLinks({ urls: ["https://a.dev/x"] }, "see https://a.dev/x. and https://b.dev,")).toEqual([
-			{ url: "https://a.dev/x", title: undefined }, { url: "https://b.dev", title: undefined },
+			{ url: "https://a.dev/x", title: undefined },
+			{ url: "https://b.dev", title: undefined },
 		]);
 	});
 });

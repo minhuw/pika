@@ -4,7 +4,11 @@ import { act, fireEvent } from "@testing-library/react";
 type Field = HTMLInputElement | HTMLTextAreaElement;
 
 /** When somebody else writes: not at all, before the first letter is there, or in the middle. */
-export const MEANWHILE = ["nobody else writes", "somebody else writes before the first letter", "somebody else writes between the letters"] as const;
+export const MEANWHILE = [
+	"nobody else writes",
+	"somebody else writes before the first letter",
+	"somebody else writes between the letters",
+] as const;
 export type Meanwhile = (typeof MEANWHILE)[number];
 
 /** Selects all of the field, composes over it, and gives up. */

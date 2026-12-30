@@ -8,7 +8,14 @@ export function isWorkspacePath(pathname: string): boolean {
 
 export function isDashboardPath(pathname: string): boolean {
 	if (isWorkspacePath(pathname)) return false;
-	if (pathname === "/login" || pathname.startsWith("/public") || pathname.startsWith("/docs") || pathname === "/pair" || pathname.startsWith("/pair/")) return false;
+	if (
+		pathname === "/login" ||
+		pathname.startsWith("/public") ||
+		pathname.startsWith("/docs") ||
+		pathname === "/pair" ||
+		pathname.startsWith("/pair/")
+	)
+		return false;
 	return true;
 }
 

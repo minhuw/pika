@@ -33,7 +33,10 @@
 	color-scheme: light;
 	background: var(--docs-ground);
 	color: var(--docs-ink);
-	font: 400 15px/1.7333 "Docs Public Sans", "Aileron", sans-serif;
+	font:
+		400 15px / 1.7333 "Docs Public Sans",
+		"Aileron",
+		sans-serif;
 	min-height: 100dvh;
 	text-rendering: optimizeLegibility;
 	-webkit-font-smoothing: antialiased;
@@ -773,7 +776,13 @@
 	color: var(--docs-ink);
 	border: 0;
 	border-radius: 0;
-	font: 12px/20px ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+	font:
+		12px / 20px ui-monospace,
+		"SF Mono",
+		SFMono-Regular,
+		Menlo,
+		Consolas,
+		monospace;
 	white-space: pre;
 	overflow: visible;
 	width: max-content;
@@ -893,7 +902,7 @@
 	border-right: 1px solid var(--docs-rule);
 }
 
-.docs-guide-item:nth-child(n+2) {
+.docs-guide-item:nth-child(n + 2) {
 	padding-left: 16px;
 }
 
@@ -1387,7 +1396,7 @@
 		grid-template-columns: 1fr;
 	}
 	.docs-guide-item,
-	.docs-guide-item:nth-child(n+2) {
+	.docs-guide-item:nth-child(n + 2) {
 		padding: 12px 0;
 		border-right: 0;
 		border-bottom: 1px solid var(--docs-rule);
@@ -1405,13 +1414,15 @@
 	.docs-app .docs-code .code-block {
 		padding: 10px 14px;
 	}
-
 }
 
 @media (prefers-reduced-motion: no-preference) {
 	.docs-contents-links a,
 	.docs-filter-chip {
-		transition: color 140ms ease-out, background-color 140ms ease-out, border-color 140ms ease-out;
+		transition:
+			color 140ms ease-out,
+			background-color 140ms ease-out,
+			border-color 140ms ease-out;
 	}
 }
 

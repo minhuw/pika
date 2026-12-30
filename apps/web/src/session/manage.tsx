@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { PikaLink as Link } from "../components/PikaLink";
 import { Icon } from "../components/icons";
+import { PikaLink as Link } from "../components/PikaLink";
 import { Badge, ConfirmDialog, IconButton } from "../components/ui";
 import {
 	DropdownMenu,
@@ -94,7 +94,10 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 			{ancestorHidden && (
 				<span className="inline-flex h-7 items-center px-1 text-meta text-muted" data-hidden-by={session.hiddenBy}>
 					Hidden with&nbsp;
-					<Link to={`/s/${encodeURIComponent(session.hiddenBy!)}`} className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+					<Link
+						to={`/s/${encodeURIComponent(session.hiddenBy!)}`}
+						className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					>
 						the session that started it
 					</Link>
 				</span>
@@ -154,13 +157,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 							)}
 							{exportUrl && (
 								<DropdownMenuItem
-									render={
-										<a
-											href={exportUrl}
-											download
-											title={`Export all ${formatCount(session.entryCount)} entries as JSONL`}
-										/>
-									}
+									render={<a href={exportUrl} download title={`Export all ${formatCount(session.entryCount)} entries as JSONL`} />}
 									onClick={() => setMenuOpen(false)}
 								>
 									<DropdownMenuIcon>
@@ -285,15 +282,23 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 					"This deletes the session, its captured requests, and its search entries."
 				) : (
 					<>
-						This deletes {plural(sessions!, "session")}: this one and the {plural(sessions! - 1, "session")} it started (subagents and Herder steps), with their captured requests and search entries.
+						This deletes {plural(sessions!, "session")}: this one and the {plural(sessions! - 1, "session")} it started (subagents and
+						Herder steps), with their captured requests and search entries.
 					</>
 				)}{" "}
-				<strong className="font-medium text-ink">It cannot be undone.</strong> A pi that is still running this session keeps working, but pika discards what it uploads, and deletes the sessions it starts later as they arrive.
+				<strong className="font-medium text-ink">It cannot be undone.</strong> A pi that is still running this session keeps working, but
+				pika discards what it uploads, and deletes the sessions it starts later as they arrive.
 				{cloudConflict && (
-					<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-cloud-session-active-error="">
+					<div
+						role="alert"
+						className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red"
+						data-cloud-session-active-error=""
+					>
 						<p>{cloudConflict.message}</p>
 						<Link
-							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
+							to={
+								cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"
+							}
 							onClick={onCancel}
 							data-cloud-session-active-link=""
 							className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"

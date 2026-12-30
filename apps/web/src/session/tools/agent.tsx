@@ -1,8 +1,8 @@
-import { KindBullet } from "../../components/KindBullet";
-import { PikaLink as Link } from "../../components/PikaLink";
 import { CodeBlock, OutputBlock } from "../../components/code";
+import { KindBullet } from "../../components/KindBullet";
 import { Markdown } from "../../components/Markdown";
 import { ModelMark } from "../../components/ModelName";
+import { PikaLink as Link } from "../../components/PikaLink";
 import { Badge, Disclosure } from "../../components/ui";
 import { formatCount, formatDuration, totalTokens } from "../../lib/format";
 import { bareModelOf } from "../../lib/model";
@@ -71,7 +71,10 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 				{durationMs !== undefined && <span>{formatDuration(durationMs)}</span>}
 				{details.toolUses !== undefined && <span>{details.toolUses} tool uses</span>}
 				{child && (
-					<Link to={`/s/${encodeURIComponent(child.id)}`} className="ml-auto text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+					<Link
+						to={`/s/${encodeURIComponent(child.id)}`}
+						className="ml-auto text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					>
 						Open session →
 					</Link>
 				)}

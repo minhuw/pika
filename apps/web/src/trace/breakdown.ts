@@ -1,7 +1,7 @@
 import type { SessionTrace, TraceRecord } from "../lib/types";
 import { parseToolName } from "../session/tools/shared";
 import type { Interval } from "./axis";
-import { childSpan, FAMILIES, recordDuration, recordFamily, recordSpan, toolName, type Family } from "./kinds";
+import { childSpan, FAMILIES, type Family, recordDuration, recordFamily, recordSpan, toolName } from "./kinds";
 import { childrenOf } from "./rows";
 
 /**
@@ -206,7 +206,12 @@ export function buildBreakdown({ trace, mode, traces, now, window }: BreakdownIn
 	for (const family of FAMILIES) {
 		const list = [...items.values()].filter((item) => item.family === family).sort((a, b) => b.ms - a.ms || b.count - a.count);
 		if (!list.length) continue;
-		families.push({ family, items: list, count: list.reduce((sum, item) => sum + item.count, 0), ms: list.reduce((sum, item) => sum + item.ms, 0) });
+		families.push({
+			family,
+			items: list,
+			count: list.reduce((sum, item) => sum + item.count, 0),
+			ms: list.reduce((sum, item) => sum + item.ms, 0),
+		});
 	}
 	return {
 		families,

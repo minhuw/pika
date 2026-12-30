@@ -3,7 +3,8 @@ import { Callout, cn } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
 import { contentImages, contentText } from "../timeline";
-export { argNumber, args, argString, lineCount } from "./editDiff";
+
+export { argNumber, argString, args, lineCount } from "./editDiff";
 
 export interface ToolName {
 	/** The name as called, e.g. `mcp__exa__web_search_exa`. */
@@ -40,7 +41,11 @@ export function Chevron({ open, size = 14, className }: { open: boolean; size?: 
 			size={size}
 			strokeWidth={1.6}
 			aria-hidden="true"
-			className={cn("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90", className)}
+			className={cn(
+				"shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
+				open && "rotate-90",
+				className,
+			)}
 		/>
 	);
 }
@@ -54,11 +59,26 @@ export function ContentImages({ content, labelPrefix = "Image" }: { content: unk
 				const classified = classifyImageContent(image);
 				const label = `${labelPrefix} ${index + 1}`;
 				if (classified.kind === "allowed") {
-					return <img key={index} src={classified.src} alt={label} referrerPolicy="no-referrer" className="max-h-80 max-w-full rounded-sm border border-line" />;
+					return (
+						<img
+							key={index}
+							src={classified.src}
+							alt={label}
+							referrerPolicy="no-referrer"
+							className="max-h-80 max-w-full rounded-sm border border-line"
+						/>
+					);
 				}
 				if (classified.kind === "external") {
 					return (
-						<a key={index} href={classified.href} target="_blank" rel="noopener noreferrer" data-blocked-external-image="" className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-meta text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink">
+						<a
+							key={index}
+							href={classified.href}
+							target="_blank"
+							rel="noopener noreferrer"
+							data-blocked-external-image=""
+							className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-meta text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink"
+						>
 							[External image: {label}]
 						</a>
 					);
@@ -66,7 +86,11 @@ export function ContentImages({ content, labelPrefix = "Image" }: { content: unk
 				const mime = typeof image.mimeType === "string" && image.mimeType.trim() ? image.mimeType.trim() : "unsupported type";
 				const detail = classified.reason === "disallowed-mime" ? ` (${mime})` : "";
 				return (
-					<div key={index} data-blocked-image="" className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-meta text-muted">
+					<div
+						key={index}
+						data-blocked-image=""
+						className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-meta text-muted"
+					>
 						Blocked image{detail}
 					</div>
 				);

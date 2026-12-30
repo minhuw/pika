@@ -114,5 +114,8 @@ export function spanBetween(start: number | undefined, end: number | undefined):
 /** A prompt's first line without the markdown marks that read as noise in one line. */
 export function plainLine(text: string): string {
 	const line = text.split("\n").find((candidate) => candidate.trim()) ?? "";
-	return line.replace(/\*\*|__|`/g, "").replace(/^#+\s+/, "").trim();
+	return line
+		.replace(/\*\*|__|`/g, "")
+		.replace(/^#+\s+/, "")
+		.trim();
 }

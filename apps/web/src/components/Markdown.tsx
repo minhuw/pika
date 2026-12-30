@@ -1,19 +1,13 @@
 import { createContext, memo, type ReactNode, useContext } from "react";
-import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
+import ReactMarkdown, { type Components, defaultUrlTransform, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useCopyFeedback } from "../lib/clipboard";
 import { findMentions } from "../lib/mentions";
 import { classifyImageSrc } from "../lib/safe-image";
 import { CodeBlock } from "./code";
-import {
-	FileTypeIcon,
-	formatFileLinkTitle,
-	type ParsedFileLink,
-	parseFileLinkHref,
-	parseInlineFileRef,
-} from "./FileTypeIcon";
+import { FileTypeIcon, formatFileLinkTitle, type ParsedFileLink, parseFileLinkHref, parseInlineFileRef } from "./FileTypeIcon";
 import { InteractiveMarkdownTable } from "./InteractiveMarkdownTable";
-import { cn } from "./ui";
+import { cn, Pressable } from "./ui";
 
 export interface MarkdownFileTarget {
 	path: string;
@@ -57,8 +51,7 @@ function InlineCodeChip({ children }: { children: ReactNode }) {
 			...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
 		});
 		return (
-			<button
-				type="button"
+			<Pressable
 				title={`Open ${fullTitle}`}
 				data-file-chip={parsed.path}
 				data-file-chip-target={resolvedPath}
@@ -76,7 +69,7 @@ function InlineCodeChip({ children }: { children: ReactNode }) {
 			>
 				<FileTypeIcon path={parsed.path} size={14} />
 				<span>{children}</span>
-			</button>
+			</Pressable>
 		);
 	}
 
@@ -130,8 +123,7 @@ function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; childr
 	);
 }
 
-const MENTION_CHIP_CLASS =
-	"rounded-full bg-soft px-1.5 py-px font-mono text-meta font-medium text-ink";
+const MENTION_CHIP_CLASS = "rounded-full bg-soft px-1.5 py-px font-mono text-meta font-medium text-ink";
 
 const SKIP_TAGS = new Set(["a", "code", "pre", "script", "style"]);
 

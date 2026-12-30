@@ -8,19 +8,15 @@ import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import { type ClientSettingsSection, ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
-import {
-	getPikaArchiveSectionLabel,
-	type PikaArchiveSection,
-	PikaArchiveSidebar,
-} from "../../nodes/chrome/PikaArchiveView";
+import { getPikaArchiveSectionLabel, type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/PikaArchiveView";
 import type { SidebarColumnState } from "../../nodes/chrome/SidebarColumn";
 import type { NodesSnapshot } from "../../nodes/client";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
 import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import { documentWorkspaceUrl } from "./store";
-import { useOpenSettingsEvent } from "./useNodeWorkspaceHooks";
 import { ChatroomsWorkbenchSidebar, useChatroomsWorkspace } from "./useChatroomsWorkspace";
+import { useOpenSettingsEvent } from "./useNodeWorkspaceHooks";
 import { renderWorkspaceSharedDomain, WorkspaceEmpty, WorkspaceFrame } from "./WorkspaceCanvas";
 
 /** Fallback workspace shell rendered while `/api/health` is loading or gets no answer, or when `PIKA_NODES=off`. */

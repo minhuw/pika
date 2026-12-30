@@ -1,15 +1,16 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ArenaModelMark, ArenaRankings, arenaModelTextClass } from "../components/ArenaRankings";
-import { PlainInput } from "../components/PlainField";
 import { Icon } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
-import { Badge, Button, Callout, cn, EmptyState, ErrorState, Page, PageTitle, Skeleton } from "../components/ui";
+import { Badge, Button, Callout, cn, EmptyState, ErrorState, Input, Page, PageTitle, Pressable, Skeleton } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import {
-	adoptionNote,
 	ARENA_PHASES,
+	type ArenaSide,
+	type ArenaView,
+	adoptionNote,
 	arenaDisagreement,
 	arenaMatchesQuery,
 	arenaModelLabel,
@@ -20,8 +21,6 @@ import {
 	statusLabel,
 	statusTone,
 	verdictNote,
-	type ArenaSide,
-	type ArenaView,
 } from "../lib/arena";
 import { formatCount, formatDateTime, formatDuration, formatRelative, plural } from "../lib/format";
 import { useMediaQuery } from "../lib/hooks";
@@ -71,7 +70,11 @@ function StatusPills({ match }: { match: ArenaView }) {
 		<>
 			<Badge variant={statusTone(match.phase)}>{statusLabel(match)}</Badge>
 			{match.verdict && <Badge title="The judge’s blind verdict">Judge: {match.verdict}</Badge>}
-			{match.adopted && <Badge variant="blue" title="What the coordinator adopted after the reveal">Adopted: {match.adopted}</Badge>}
+			{match.adopted && (
+				<Badge variant="blue" title="What the coordinator adopted after the reveal">
+					Adopted: {match.adopted}
+				</Badge>
+			)}
 		</>
 	);
 }
@@ -79,7 +82,7 @@ function StatusPills({ match }: { match: ArenaView }) {
 function MatchRow({ match, selected, onSelect }: { match: ArenaView; selected: boolean; onSelect: (matchId: string) => void }) {
 	return (
 		<li className="border-b border-line last:border-b-0">
-			<button
+			<Pressable
 				type="button"
 				onClick={() => onSelect(match.matchId)}
 				aria-current={selected ? "true" : undefined}
@@ -93,16 +96,24 @@ function MatchRow({ match, selected, onSelect }: { match: ArenaView; selected: b
 			>
 				<span className="line-clamp-2 text-ui font-medium [overflow-wrap:anywhere]">{taskOf(match)}</span>
 				<span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-muted">
-					<span className="max-w-full truncate" title={match.project ?? undefined}>{match.project ?? "No project"}</span>
-					{match.category && <span className="max-w-full truncate" title={match.category}>{match.category}</span>}
+					<span className="max-w-full truncate" title={match.project ?? undefined}>
+						{match.project ?? "No project"}
+					</span>
+					{match.category && (
+						<span className="max-w-full truncate" title={match.category}>
+							{match.category}
+						</span>
+					)}
 					{match.startedAt && (
-						<span className="tnum whitespace-nowrap" title={formatDateTime(match.startedAt)}>{formatRelative(match.startedAt)}</span>
+						<span className="tnum whitespace-nowrap" title={formatDateTime(match.startedAt)}>
+							{formatRelative(match.startedAt)}
+						</span>
 					)}
 				</span>
 				<span className="flex flex-wrap items-center gap-1">
 					<StatusPills match={match} />
 				</span>
-			</button>
+			</Pressable>
 		</li>
 	);
 }
@@ -118,7 +129,11 @@ function IdentityLine({ identity }: { identity: ArenaIdentity }) {
 				<span className="min-w-0 text-ui font-medium [overflow-wrap:anywhere]">{arenaModelLabel(identity.modelId)}</span>
 				<ArenaModelMark modelId={identity.modelId} size={14} className="shrink-0" />
 			</span>
-			{identity.thinking && <Badge title="Thinking level" className="mono">{identity.thinking}</Badge>}
+			{identity.thinking && (
+				<Badge title="Thinking level" className="mono">
+					{identity.thinking}
+				</Badge>
+			)}
 		</span>
 	);
 }
@@ -147,7 +162,17 @@ function SideHead({ side, match }: { side: ArenaSide; match: ArenaView }) {
 }
 
 /** One side's value of a measurement, with a bar as long as its share of the larger of the two. */
-function Measure({ value, max, format, color }: { value: number | undefined; max: number; format: (value: number) => string; color: string }) {
+function Measure({
+	value,
+	max,
+	format,
+	color,
+}: {
+	value: number | undefined;
+	max: number;
+	format: (value: number) => string;
+	color: string;
+}) {
 	if (value === undefined) return <span className="text-subtle">—</span>;
 	const width = max > 0 && value > 0 ? Math.max(3, Math.round((value / max) * 100)) : 0;
 	return (
@@ -162,13 +187,29 @@ function Measure({ value, max, format, color }: { value: number | undefined; max
 	);
 }
 
-function MeasureRow({ label, a, b, format }: { label: string; a: number | undefined; b: number | undefined; format: (value: number) => string }) {
+function MeasureRow({
+	label,
+	a,
+	b,
+	format,
+}: {
+	label: string;
+	a: number | undefined;
+	b: number | undefined;
+	format: (value: number) => string;
+}) {
 	const max = Math.max(a ?? 0, b ?? 0);
 	return (
 		<tr className="border-t border-line">
-			<th scope="row" className={ROW_HEAD}>{label}</th>
-			<td className={CELL}><Measure value={a} max={max} format={format} color="bg-accent/65" /></td>
-			<td className={CELL}><Measure value={b} max={max} format={format} color="bg-blue/65" /></td>
+			<th scope="row" className={ROW_HEAD}>
+				{label}
+			</th>
+			<td className={CELL}>
+				<Measure value={a} max={max} format={format} color="bg-accent/65" />
+			</td>
+			<td className={CELL}>
+				<Measure value={b} max={max} format={format} color="bg-blue/65" />
+			</td>
 		</tr>
 	);
 }
@@ -190,7 +231,11 @@ function SessionCell({ side, candidate }: { side: ArenaSide; candidate: ArenaCan
 
 function CommitCell({ commit }: { commit: string | undefined }) {
 	if (!commit) return <span className="text-subtle">—</span>;
-	return <span className="mono block truncate text-meta" title={commit}>{shortId(commit)}</span>;
+	return (
+		<span className="mono block truncate text-meta" title={commit}>
+			{shortId(commit)}
+		</span>
+	);
 }
 
 /** The two revealed candidates in aligned columns: the same rows under A and under B. */
@@ -206,23 +251,41 @@ function Comparison({ match }: { match: ArenaView }) {
 			</colgroup>
 			<thead>
 				<tr className="border-b border-line-strong">
-					<th scope="col" className="pb-2 align-bottom"><span className="sr-only">Measurement</span></th>
-					<th scope="col" className="pb-2 pl-2 align-bottom font-normal"><SideHead side="A" match={match} /></th>
-					<th scope="col" className="pb-2 pl-2 align-bottom font-normal"><SideHead side="B" match={match} /></th>
+					<th scope="col" className="pb-2 align-bottom">
+						<span className="sr-only">Measurement</span>
+					</th>
+					<th scope="col" className="pb-2 pl-2 align-bottom font-normal">
+						<SideHead side="A" match={match} />
+					</th>
+					<th scope="col" className="pb-2 pl-2 align-bottom font-normal">
+						<SideHead side="B" match={match} />
+					</th>
 				</tr>
 			</thead>
 			<tbody>
 				<MeasureRow label="Duration" a={A?.durationMs} b={B?.durationMs} format={formatDuration} />
 				<MeasureRow label="Tokens" a={A?.tokens} b={B?.tokens} format={formatCount} />
 				<tr className="border-t border-line">
-					<th scope="row" className={ROW_HEAD}>Session</th>
-					<td className={CELL}><SessionCell side="A" candidate={A} /></td>
-					<td className={CELL}><SessionCell side="B" candidate={B} /></td>
+					<th scope="row" className={ROW_HEAD}>
+						Session
+					</th>
+					<td className={CELL}>
+						<SessionCell side="A" candidate={A} />
+					</td>
+					<td className={CELL}>
+						<SessionCell side="B" candidate={B} />
+					</td>
 				</tr>
 				<tr className="border-t border-line">
-					<th scope="row" className={ROW_HEAD}>Commit</th>
-					<td className={CELL}><CommitCell commit={A?.commit} /></td>
-					<td className={CELL}><CommitCell commit={B?.commit} /></td>
+					<th scope="row" className={ROW_HEAD}>
+						Commit
+					</th>
+					<td className={CELL}>
+						<CommitCell commit={A?.commit} />
+					</td>
+					<td className={CELL}>
+						<CommitCell commit={B?.commit} />
+					</td>
 				</tr>
 			</tbody>
 		</table>
@@ -234,7 +297,11 @@ function PendingSides() {
 	return (
 		<div className="grid grid-cols-2 gap-3" data-arena-comparison="pending">
 			{SIDES.map((side) => (
-				<div key={side} className="flex min-w-0 items-center gap-2 rounded-md border border-line bg-raised px-3 py-2.5" data-arena-side={side}>
+				<div
+					key={side}
+					className="flex min-w-0 items-center gap-2 rounded-md border border-line bg-raised px-3 py-2.5"
+					data-arena-side={side}
+				>
 					<span className={SIDE_BADGE}>{side}</span>
 					<span className="min-w-0 text-meta text-muted">Hidden until the verdict</span>
 				</div>
@@ -247,7 +314,9 @@ function VerdictBlock({ match }: { match: ArenaView }) {
 	const id = useId();
 	return (
 		<section aria-labelledby={id} className="min-w-0 rounded-md border border-line bg-raised p-3" data-arena-verdict="">
-			<h3 id={id} className="text-meta font-medium text-subtle">Blind verdict</h3>
+			<h3 id={id} className="text-meta font-medium text-subtle">
+				Blind verdict
+			</h3>
 			{match.verdict ? (
 				<>
 					<p className="mt-1 text-talk font-medium text-ink">{verdictNote(match.verdict)}</p>
@@ -258,7 +327,9 @@ function VerdictBlock({ match }: { match: ArenaView }) {
 						</div>
 					)}
 					{match.reason && (
-						<blockquote className="mt-2 border-l-2 border-line-strong pl-3 text-talk text-muted [overflow-wrap:anywhere]">{match.reason}</blockquote>
+						<blockquote className="mt-2 border-l-2 border-line-strong pl-3 text-talk text-muted [overflow-wrap:anywhere]">
+							{match.reason}
+						</blockquote>
 					)}
 				</>
 			) : (
@@ -273,14 +344,18 @@ function AdoptionBlock({ match }: { match: ArenaView }) {
 	const disagreement = arenaDisagreement(match);
 	return (
 		<section aria-labelledby={id} className="min-w-0 rounded-md border border-line bg-raised p-3" data-arena-adoption="">
-			<h3 id={id} className="text-meta font-medium text-subtle">Adoption</h3>
+			<h3 id={id} className="text-meta font-medium text-subtle">
+				Adoption
+			</h3>
 			{match.adopted ? (
 				<>
 					<p className="mt-1 text-talk font-medium text-ink">{adoptionNote(match.adopted)}</p>
 					{match.repaired !== undefined && (
 						<div className="mt-1.5 flex flex-wrap items-center gap-1">
 							{match.repaired ? (
-								<Badge variant="yellow" title="The adopted changes needed repair while they were integrated">Repaired</Badge>
+								<Badge variant="yellow" title="The adopted changes needed repair while they were integrated">
+									Repaired
+								</Badge>
 							) : (
 								<Badge title="The adopted changes went in as the worker delivered them">No repairs</Badge>
 							)}
@@ -288,7 +363,9 @@ function AdoptionBlock({ match }: { match: ArenaView }) {
 					)}
 					{disagreement && (
 						<div className="mt-2" data-arena-disagreement="">
-							<Callout tone="yellow" title="Adoption differs from the blind verdict">{disagreement}</Callout>
+							<Callout tone="yellow" title="Adoption differs from the blind verdict">
+								{disagreement}
+							</Callout>
 						</div>
 					)}
 				</>
@@ -344,7 +421,9 @@ function MatchDetail({ match, onBack }: { match: ArenaView; onBack?: () => void 
 						{formatDateTime(match.startedAt)} · {formatRelative(match.startedAt)}
 					</span>
 				)}
-				<span className="mono text-meta" title={`Match ${match.matchId}`} data-arena-match-id={match.matchId}>{shortId(match.matchId)}</span>
+				<span className="mono text-meta" title={`Match ${match.matchId}`} data-arena-match-id={match.matchId}>
+					{shortId(match.matchId)}
+				</span>
 			</div>
 			<div className="mt-2 flex flex-wrap items-center gap-1.5">
 				<StatusPills match={match} />
@@ -422,10 +501,7 @@ export function ArenaPage() {
 
 	// The overview counts what the search leaves, so it shows where the matches that answer to it are.
 	const searched = useMemo(() => loaded.items.filter((match) => arenaMatchesQuery(match, query)), [loaded, query]);
-	const visible = useMemo(
-		() => (status === "all" ? searched : searched.filter((match) => match.phase === status)),
-		[searched, status],
-	);
+	const visible = useMemo(() => (status === "all" ? searched : searched.filter((match) => match.phase === status)), [searched, status]);
 	const selected = visible.find((match) => match.matchId === wanted) ?? (wide ? visible[0] : undefined);
 	// Wide screens show both; a narrow one shows the list, or the selected match in its place.
 	const showDetail = wide || (detailOpen && selected !== undefined);
@@ -480,8 +556,7 @@ export function ArenaPage() {
 		next.focus();
 	};
 
-	const countOf = (key: StatusFilter) =>
-		key === "all" ? searched.length : searched.filter((match) => match.phase === key).length;
+	const countOf = (key: StatusFilter) => (key === "all" ? searched.length : searched.filter((match) => match.phase === key).length);
 
 	return (
 		<Page className="pb-24">
@@ -520,14 +595,10 @@ export function ArenaPage() {
 					<div className="mt-5" data-state="unsupported" data-arena-upgrade="">
 						<EmptyState title="Arena is not available on this server" visual={<Icon name="arena" size={28} className="text-subtle" />}>
 							<p className="mx-auto max-w-[54ch]">
-								This Pika server does not expose the Arena endpoint yet. Upgrade your server to view Foreman Arena standings and match history.
+								This Pika server does not expose the Arena endpoint yet. Upgrade your server to view Foreman Arena standings and match
+								history.
 							</p>
-							<Button
-								type="button"
-								variant="secondary"
-								onClick={() => void matches.refetch()}
-								className="mt-4"
-							>
+							<Button type="button" variant="secondary" onClick={() => void matches.refetch()} className="mt-4">
 								Check again
 							</Button>
 						</EmptyState>
@@ -539,7 +610,8 @@ export function ArenaPage() {
 				) : loaded.items.length === 0 ? (
 					<EmptyState title="No Arena matches yet" visual={<Icon name="arena" size={28} className="text-subtle" />}>
 						<p className="mx-auto max-w-[54ch]">
-							Use <code className="code-chip">/foreman</code> with two or more workers. Matches appear here when your device syncs the session.
+							Use <code className="code-chip">/foreman</code> with two or more workers. Matches appear here when your device syncs the
+							session.
 						</p>
 					</EmptyState>
 				) : (
@@ -553,7 +625,7 @@ export function ArenaPage() {
 								data-arena-overview=""
 							>
 								{STATUSES.map(([key, label]) => (
-									<button
+									<Pressable
 										key={key}
 										type="button"
 										aria-pressed={status === key}
@@ -562,14 +634,12 @@ export function ArenaPage() {
 										data-arena-status={key}
 										className={cn(
 											"flex h-7 min-w-0 items-center justify-between gap-2 rounded-sm px-2.5 text-left transition-colors duration-150",
-											status === key
-												? "bg-accent-soft font-medium text-ink"
-												: "bg-soft text-muted hover:bg-hover hover:text-ink",
+											status === key ? "bg-accent-soft font-medium text-ink" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 										)}
 									>
 										<span className="min-w-0 truncate text-meta">{label}</span>
 										<span className="tnum shrink-0 text-ui font-semibold text-ink">{countOf(key)}</span>
-									</button>
+									</Pressable>
 								))}
 							</div>
 						)}
@@ -586,26 +656,21 @@ export function ArenaPage() {
 								<section aria-label="Matches" className="min-w-0 lg:sticky lg:top-6">
 									<label className="mb-2 flex h-7 min-w-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2.5 text-muted transition-colors duration-150 focus-within:border-blue-glyph">
 										<Icon name="search" size={14} className="shrink-0" />
-										<PlainInput
+										<Input
 											type="search"
 											value={query}
 											onChange={(event) => update({ q: event.target.value || null })}
 											placeholder="Filter by task, project, or model"
 											aria-label="Filter matches by task, project, or model"
 											data-arena-search=""
-											className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
+											className="min-w-0 flex-1 border-0 bg-transparent shadow-none focus:shadow-none"
 										/>
 									</label>
 									{visible.length === 0 ? (
 										<div className="border-t border-line py-10 text-center" data-state="no-results">
 											<p className="text-talk font-medium">No matches match these filters</p>
 											<p className="mx-auto mt-1 max-w-[40ch] text-meta text-muted">Try another status, or clear the search.</p>
-											<Button
-												type="button"
-												variant="secondary"
-												onClick={() => update({ status: null, q: null })}
-												className="mt-3"
-											>
+											<Button type="button" variant="secondary" onClick={() => update({ status: null, q: null })} className="mt-3">
 												Clear filters
 											</Button>
 										</div>
@@ -613,12 +678,7 @@ export function ArenaPage() {
 										<div className="lg:max-h-[max(12rem,calc(100dvh-20rem))] lg:overflow-y-auto">
 											<ul ref={listRef} onKeyDown={onListKeyDown} className="border-t border-line" data-arena-list="">
 												{visible.map((match) => (
-													<MatchRow
-														key={match.matchId}
-														match={match}
-														selected={match.matchId === selected?.matchId}
-														onSelect={select}
-													/>
+													<MatchRow key={match.matchId} match={match} selected={match.matchId === selected?.matchId} onSelect={select} />
 												))}
 											</ul>
 										</div>
@@ -640,13 +700,13 @@ export function ArenaPage() {
 											className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red"
 										>
 											<span className="min-w-0">Couldn’t load matches: {errorMessage(matches.error)}</span>
-											<button
+											<Pressable
 												type="button"
 												onClick={() => void (matches.isFetchNextPageError ? matches.fetchNextPage() : matches.refetch())}
 												className="shrink-0 font-medium underline hover:no-underline"
 											>
 												Try again
-											</button>
+											</Pressable>
 										</div>
 									)}
 									{loaded.unreadable > 0 && (

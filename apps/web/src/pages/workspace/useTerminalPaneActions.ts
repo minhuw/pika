@@ -21,10 +21,10 @@ import { agentsForCheckoutRemoval, type ProjectGroupItem } from "../../nodes/wor
 import { agentIdOfKey, agentInboxKey, splitKey } from "../../nodes/workspace/inbox";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import {
+	type AgentTab,
 	activate,
 	activeTab,
 	addTab,
-	type AgentTab,
 	closeOthers,
 	closeTab,
 	type DiffTab as DiffTabSpec,
@@ -237,7 +237,7 @@ export function useTerminalPaneActions(params: {
 				}
 			}
 
-			const store = visibleHere.size > 0 ? editorFor(node) : (peekEditor ? peekEditor(node) : allOpen.size > 0 ? editorFor(node) : undefined);
+			const store = visibleHere.size > 0 ? editorFor(node) : peekEditor ? peekEditor(node) : allOpen.size > 0 ? editorFor(node) : undefined;
 			if (!store) continue;
 			store.setFiles(files);
 			store.setWorkspaceKeys(new Set(allOpen.keys()));
@@ -287,7 +287,10 @@ export function useTerminalPaneActions(params: {
 				byData("data-tab-body", focus.tabId)?.querySelector("[data-composer-textarea]") ??
 				[...(byData("data-tab-body", focus.tabId)?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown).at(-1),
 			// Never away from somebody who is in the tab already.
-			() => (byData("data-tab-body", focus.tabId)?.contains(document.activeElement) ? undefined : byData("data-tab-id", focus.tabId)?.querySelector("[role='tab']")),
+			() =>
+				byData("data-tab-body", focus.tabId)?.contains(document.activeElement)
+					? undefined
+					: byData("data-tab-id", focus.tabId)?.querySelector("[role='tab']"),
 		);
 		// Each request once, by its serial.
 	}, [focus?.serial]);
@@ -502,7 +505,11 @@ export function useTerminalPaneActions(params: {
 						const current = ws.layout(place);
 						const group = groupOf(current, tabId);
 						const dirtyOther = group?.tabOrder.find(
-							(id) => id !== tabId && !current.tabs[id]?.pinned && editors && ((editors.tab(id) && isDirty(editors.tab(id)!)) || editors.hasDirtyHeldTabs(id)),
+							(id) =>
+								id !== tabId &&
+								!current.tabs[id]?.pinned &&
+								editors &&
+								((editors.tab(id) && isDirty(editors.tab(id)!)) || editors.hasDirtyHeldTabs(id)),
 						);
 						if (dirtyOther) return requestClose(ready.info.id, place, dirtyOther);
 						for (const id of group?.tabOrder ?? []) {
@@ -528,8 +535,7 @@ export function useTerminalPaneActions(params: {
 						if (tab?.kind === "file" && tab.preview) ws.update(place, (current) => promote(current, tabId));
 					},
 					resizeEnd: () => slots.resizeEnd(),
-					renamePane: (terminalId, label) =>
-						void shell.runOptimistic(() => nodeClient().renameTerminal(ready.info.id, terminalId, label)),
+					renamePane: (terminalId, label) => void shell.runOptimistic(() => nodeClient().renameTerminal(ready.info.id, terminalId, label)),
 				}
 			: undefined;
 
@@ -680,7 +686,9 @@ export function useTerminalPaneActions(params: {
 			agentsByKey.set(`${node}\n${current.agentId}`, { node, agent: current });
 		}
 		for (const { node, checkout } of checkouts) {
-			for (const agent of agentsForCheckoutRemoval(viewOf(node), checkout, latest.current.railNodes.get(node), (item) => placeFor(node, item))) {
+			for (const agent of agentsForCheckoutRemoval(viewOf(node), checkout, latest.current.railNodes.get(node), (item) =>
+				placeFor(node, item),
+			)) {
 				agentsByKey.set(`${node}\n${agent.agentId}`, { node, agent });
 			}
 		}
@@ -780,10 +788,7 @@ export function useTerminalPaneActions(params: {
 		if (!activeVisibleSig) return;
 		const touched = activeVisibleSig.split("\0");
 		setRecentTerminalKeys((prev) => {
-			if (
-				prev.length >= touched.length &&
-				touched.every((key, idx) => prev[prev.length - touched.length + idx] === key)
-			) {
+			if (prev.length >= touched.length && touched.every((key, idx) => prev[prev.length - touched.length + idx] === key)) {
 				return prev;
 			}
 			const touchedSet = new Set(touched);
@@ -812,7 +817,18 @@ export function useTerminalPaneActions(params: {
 			}
 		}
 		return selectLayerTerminals(candidates, activePlaceTerminalKeys, recentTerminalKeys, MAX_BACKGROUND_LAYER_TERMINALS);
-	}, [client, snapshot, hub, hubVersion, codeTermOpen, majorMode, ready?.info.id, codeDrawerTerminal, activePlaceTerminalKeys, recentTerminalKeys]);
+	}, [
+		client,
+		snapshot,
+		hub,
+		hubVersion,
+		codeTermOpen,
+		majorMode,
+		ready?.info.id,
+		codeDrawerTerminal,
+		activePlaceTerminalKeys,
+		recentTerminalKeys,
+	]);
 
 	const onLayerFocus = useCallback(
 		(node: string, terminalId: string) => {

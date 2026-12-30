@@ -4,8 +4,8 @@ import { createMemoryDevice, type Device, isValidEntry, Outbox } from "@pika/out
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
 import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
+import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
 import type { DocumentAgents } from "../src/documents/host";
 import type { AgentImage, PendingAgentUIRequest } from "../src/nodes/contract";
 import { type DraftPlace, MessageDrafts, MessageDraftsContext, projectPlace } from "../src/nodes/message-drafts";
@@ -163,7 +163,10 @@ describe("Drafts of messages on this device", () => {
 	it("goes to the agent that was started without its message, and back to the project when none was", async () => {
 		const win = openWindow();
 		const project: DraftPlace = { node: "n1", conversation: "project:a" };
-		win.drafts.field(project).send("One", [picture(PNG)], NONE).failed(ATLAS);
+		win.drafts
+			.field(project)
+			.send("One", [picture(PNG)], NONE)
+			.failed(ATLAS);
 		expect([await shown(win.drafts), win.drafts.has(project)]).toEqual([["One", [PNG], []], false]);
 		win.drafts.move(ATLAS, project);
 		await win.close();
@@ -230,14 +233,37 @@ const compose = async (text: string) => {
 	await type(text);
 };
 
-const AGENTS: DocumentAgents = { targets: [], missingAccess: () => undefined, activeId: "n1:ag-a", openAgents: () => {}, select: () => {}, track: () => {}, ask: () => {} };
+const AGENTS: DocumentAgents = {
+	targets: [],
+	missingAccess: () => undefined,
+	activeId: "n1:ag-a",
+	openAgents: () => {},
+	select: () => {},
+	track: () => {},
+	ask: () => {},
+};
 const KEYS = { current: {} };
 const LOADERS = { text: async () => ({ default: sampleMode }) };
-function Documents({ go, ...props }: Pick<ComponentProps<typeof DocumentsWorkspace>, "client" | "dock"> & { go: { open?: (id: string) => void } }) {
+function Documents({
+	go,
+	...props
+}: Pick<ComponentProps<typeof DocumentsWorkspace>, "client" | "dock"> & { go: { open?: (id: string) => void } }) {
 	const [id, setId] = useState("one");
 	const column = useSidebarColumn();
 	go.open = setId;
-	return <DocumentsWorkspace {...props} loaders={LOADERS} darwinDesktop={false} column={column} activityRail={null} documentId={id} onOpenDocument={(next) => next !== undefined && setId(next)} keysRef={KEYS} agents={AGENTS} />;
+	return (
+		<DocumentsWorkspace
+			{...props}
+			loaders={LOADERS}
+			darwinDesktop={false}
+			column={column}
+			activityRail={null}
+			documentId={id}
+			onOpenDocument={(next) => next !== undefined && setId(next)}
+			keysRef={KEYS}
+			agents={AGENTS}
+		/>
+	);
 }
 
 describe("The composer with a draft", () => {
@@ -390,7 +416,11 @@ describe("Answers to a question", () => {
 
 	it("claim a closed window's answer when nobody answers here", async () => {
 		const there = openWindow();
-		there.drafts.answers.write("ag-a", "ask-1", { answers: { why: { selected: [], otherActive: true, otherText: "Theirs" } }, note: "", noteOpen: false });
+		there.drafts.answers.write("ag-a", "ask-1", {
+			answers: { why: { selected: [], otherActive: true, otherText: "Theirs" } },
+			note: "",
+			noteOpen: false,
+		});
 		await there.close();
 		const here = openWindow();
 		render(card(here.drafts));

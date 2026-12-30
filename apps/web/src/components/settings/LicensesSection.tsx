@@ -68,7 +68,14 @@ export function LicensesSection() {
 				<DialogContent className="flex max-h-[80vh] max-w-[720px] flex-col rounded-md p-4">
 					<div className="flex min-h-7 items-center gap-2">
 						{shown && (
-							<Button type="button" variant="ghost" aria-label="All licenses" onClick={() => setShown(null)} className="px-1.5" data-license-back="">
+							<Button
+								type="button"
+								variant="ghost"
+								aria-label="All licenses"
+								onClick={() => setShown(null)}
+								className="px-1.5"
+								data-license-back=""
+							>
 								<ArrowLeft size={16} strokeWidth={1.5} aria-hidden="true" />
 							</Button>
 						)}
@@ -78,7 +85,13 @@ export function LicensesSection() {
 						<ul className="mt-2 min-h-0 overflow-y-auto">
 							{LICENSE_FILES.map((file) => (
 								<li key={file.name}>
-									<Button type="button" variant="ghost" onClick={() => show(file)} className="w-full justify-start text-ui" data-license-file={file.name}>
+									<Button
+										type="button"
+										variant="ghost"
+										onClick={() => show(file)}
+										className="w-full justify-start text-ui"
+										data-license-file={file.name}
+									>
 										{file.name}
 									</Button>
 								</li>
@@ -94,7 +107,11 @@ export function LicensesSection() {
 						</p>
 					) : (
 						// biome-ignore lint/a11y/noNoninteractiveTabindex: a long text that scrolls has to be reachable with the keyboard
-						<pre tabIndex={0} className="mt-2 min-h-0 overflow-y-auto font-mono text-meta break-words whitespace-pre-wrap text-ink" data-license-text="">
+						<pre
+							tabIndex={0}
+							className="mt-2 min-h-0 overflow-y-auto font-mono text-meta break-words whitespace-pre-wrap text-ink"
+							data-license-text=""
+						>
 							{shown.text}
 						</pre>
 					)}

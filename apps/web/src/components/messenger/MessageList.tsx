@@ -1,7 +1,7 @@
 import {
-	elementScroll,
 	measureElement as defaultMeasureElement,
 	observeElementOffset as defaultObserveElementOffset,
+	elementScroll,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
 import { ArrowDown, Bot, Check, Copy, PanelRight, Reply, Terminal, User } from "lucide-react";
@@ -25,8 +25,9 @@ import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTi
 import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
 import { cn } from "../ui";
-import { Button } from "../ui/button";
-import { formatError, isBotTarget, MAX_BOT_ROOM_HOPS, names, senderName, senderWhere, STICK_PX } from "./helpers";
+import { Button, IconButton } from "../ui/button";
+import { Pressable } from "../ui/pressable";
+import { formatError, isBotTarget, MAX_BOT_ROOM_HOPS, names, STICK_PX, senderName, senderWhere } from "./helpers";
 import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
 
@@ -117,10 +118,7 @@ function MessageRecord({
 		() => (message.notified ? message.notified.filter((target) => !isBotTarget(target)) : []),
 		[message.notified],
 	);
-	const notifiedBots = useMemo(
-		() => (message.notified ? message.notified.filter(isBotTarget) : []),
-		[message.notified],
-	);
+	const notifiedBots = useMemo(() => (message.notified ? message.notified.filter(isBotTarget) : []), [message.notified]);
 
 	const handleCopy = () => {
 		void copy(message.text);
@@ -141,7 +139,10 @@ function MessageRecord({
 			)}
 		>
 			<div className="mx-auto w-full max-w-[780px]">
-				<div data-imessage-msg-head="" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui leading-5 max-sm:flex-nowrap max-sm:gap-x-1.5">
+				<div
+					data-imessage-msg-head=""
+					className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui leading-5 max-sm:flex-nowrap max-sm:gap-x-1.5"
+				>
 					<span
 						data-sender-avatar={message.from.kind}
 						className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm bg-soft text-muted"
@@ -173,11 +174,7 @@ function MessageRecord({
 								data-sender=""
 								data-sender-kind={message.from.kind === "bot" ? "bot" : undefined}
 								title={
-									message.from.kind === "session"
-										? message.from.sessionId
-										: message.from.kind === "bot"
-											? message.from.botId
-											: undefined
+									message.from.kind === "session" ? message.from.sessionId : message.from.kind === "bot" ? message.from.botId : undefined
 								}
 							>
 								{senderName(message.from)}
@@ -209,11 +206,7 @@ function MessageRecord({
 							</span>
 						)}
 						{where && (
-							<span
-								data-sender-where=""
-								className="text-meta text-subtle max-sm:min-w-0 max-sm:shrink-[99] max-sm:truncate"
-								title={where}
-							>
+							<span data-sender-where="" className="text-meta text-subtle max-sm:min-w-0 max-sm:shrink-[99] max-sm:truncate" title={where}>
 								{where}
 							</span>
 						)}
@@ -235,7 +228,10 @@ function MessageRecord({
 										{relayName(message.to)}
 									</Link>
 								) : (
-									<span className={cn("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")} title={message.to.sessionId}>
+									<span
+										className={cn("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")}
+										title={message.to.sessionId}
+									>
 										{relayName(message.to)}
 									</span>
 								)}
@@ -280,39 +276,39 @@ function MessageRecord({
 								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-sm:opacity-100",
 							)}
 						>
-							<button
+							<Button
 								type="button"
 								onClick={() => onReply(message)}
 								data-imessage-reply={message.id}
 								title="Reply to this message"
-								className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 max-sm:px-2.5"
+								variant="ghost"
+								size="xs"
+								className="gap-1 text-muted hover:text-ink max-sm:h-11 max-sm:px-2.5"
 							>
 								<Reply {...uiIcon(14)} />
 								<span className="max-sm:sr-only">Reply</span>
-							</button>
-							<button
+							</Button>
+							<IconButton
 								type="button"
 								onClick={handleCopy}
-								aria-label={copied ? "Copied message" : "Copy message"}
+								label={copied ? "Copied message" : "Copy message"}
 								title={copied ? "Copied" : "Copy message"}
-								className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+								variant="ghost"
+								size="icon-xs"
+								className="text-muted hover:text-ink max-sm:size-11"
 							>
 								{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
-							</button>
+							</IconButton>
 							{readerMode && (
-								<button
-									type="button"
+								<IconButton
+									label={selected ? "Close inspector" : "Inspect message"}
 									onClick={() => onInspect(message.id)}
 									data-imessage-inspect={message.id}
-									aria-label={selected ? "Close inspector" : "Inspect message"}
 									title={selected ? "Close inspector" : "Open in message reader"}
-									className={cn(
-										"inline-flex size-6 items-center justify-center rounded-sm transition-colors duration-[120ms]",
-										selected ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
-									)}
+									className={cn("size-6", selected ? "bg-accent-soft text-ink" : "text-muted hover:text-ink")}
 								>
 									<PanelRight {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							)}
 						</span>
 					</span>
@@ -322,17 +318,17 @@ function MessageRecord({
 					{message.replyTo && (
 						<div className="mt-1.5" data-imessage-reply-context={message.replyTo}>
 							{parentMessage ? (
-								<button
-									type="button"
+								<Pressable
+									variant="row"
 									onClick={() => onJumpToMessage(parentMessage.id)}
-									className="flex w-full items-center gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:min-h-11"
+									className="gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-meta text-muted hover:text-ink max-sm:min-h-11"
 								>
 									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
 									<span className="sr-only">replying to </span>
 									<span className="shrink-0 font-medium text-ink">{senderName(parentMessage.from)}</span>
 									<span className="mono shrink-0 text-meta text-subtle">{shortId(message.replyTo)}</span>
 									<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
-								</button>
+								</Pressable>
 							) : (
 								<div className="flex w-full items-center gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-meta text-muted">
 									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -355,16 +351,14 @@ function MessageRecord({
 					</div>
 
 					{shape.long && (
-						<button
-							type="button"
+						<Pressable
+							variant="row"
 							onClick={() => onRead(message.id)}
 							data-imessage-read={message.id}
 							aria-labelledby={readLabelId}
-							{...(readerMode
-								? { "aria-pressed": selected }
-								: { "aria-expanded": expanded, "aria-controls": bodyId })}
+							{...(readerMode ? { "aria-pressed": selected } : { "aria-expanded": expanded, "aria-controls": bodyId })}
 							className={cn(
-								"mt-2 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11",
+								"mt-2 flex-wrap gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-meta text-muted hover:bg-hover max-sm:min-h-11",
 								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-float",
 							)}
 						>
@@ -379,7 +373,7 @@ function MessageRecord({
 									{shape.sections.join(" · ")}
 								</span>
 							)}
-						</button>
+						</Pressable>
 					)}
 
 					{(message.notified || message.status) && (
@@ -387,9 +381,7 @@ function MessageRecord({
 							{message.status && <DeliveryStatus message={message} />}
 							{message.notified && notifiedBots.length === 0 && (
 								<span data-notified="">
-									{notifiedSessions.length > 0
-										? `Notified ${names(notifiedSessions)}`
-										: "Room history only; no one notified"}
+									{notifiedSessions.length > 0 ? `Notified ${names(notifiedSessions)}` : "Room history only; no one notified"}
 								</span>
 							)}
 							{message.notified && notifiedBots.length > 0 && (
@@ -625,14 +617,16 @@ export function MessageList({
 					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-meta text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t refresh room history: {formatError(roomLoadError)}</span>
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						disabled={retryingRoom}
 						onClick={onRetryRoom}
-						className="shrink-0 font-medium underline hover:no-underline disabled:opacity-45"
+						className="font-medium underline hover:no-underline"
 					>
 						{retryingRoom ? "Retrying…" : "Retry"}
-					</button>
+					</Button>
 				</div>
 			)}
 			{dmLoadError !== null && dmLoadError !== undefined && (
@@ -642,14 +636,16 @@ export function MessageList({
 					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-meta text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load session details: {formatError(dmLoadError)}</span>
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						disabled={retryingDm}
 						onClick={onRetryDm}
-						className="shrink-0 font-medium underline hover:no-underline disabled:opacity-45"
+						className="font-medium underline hover:no-underline"
 					>
 						{retryingDm ? "Retrying…" : "Retry"}
-					</button>
+					</Button>
 				</div>
 			)}
 			<div
@@ -666,11 +662,7 @@ export function MessageList({
 			>
 				{messages.length === 0 ? (
 					roomLoadError !== null && roomLoadError !== undefined ? (
-						<div
-							role="alert"
-							data-imessage-room-error=""
-							className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted"
-						>
+						<div role="alert" data-imessage-room-error="" className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted">
 							<p className="text-talk font-medium text-red">Couldn’t load room history</p>
 							<p className="mt-1">{formatError(roomLoadError)}</p>
 							<Button type="button" variant="outline" disabled={retryingRoom} onClick={onRetryRoom} className="mt-3">
@@ -739,15 +731,17 @@ export function MessageList({
 
 			{showJump && (
 				<div className="flex shrink-0 justify-center py-1">
-					<button
+					<Button
 						type="button"
+						variant="outline"
+						size="sm"
 						data-imessage-jump-latest=""
 						onClick={onJumpLatest}
-						className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-meta font-medium whitespace-nowrap text-ink shadow-float transition-colors duration-[120ms] hover:bg-hover max-sm:h-11"
+						className="rounded-full shadow-float max-sm:h-11"
 					>
 						<ArrowDown {...uiIcon(14)} />
 						Jump to latest
-					</button>
+					</Button>
 				</div>
 			)}
 		</div>

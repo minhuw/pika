@@ -1,6 +1,6 @@
 import { totalTokens } from "../lib/format";
-import type { SessionTree, TreeNode } from "../lib/types";
 import { isLive } from "../lib/liveness";
+import type { SessionTree, TreeNode } from "../lib/types";
 
 /** Above this many sessions the tree starts folded down to the path to the current session. */
 export const EXPAND_ALL_LIMIT = 200;

@@ -1,10 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type FormEvent } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { useGalleryOpen, useMe } from "../components/AuthGate";
 import { PikaLogo } from "../components/icons";
 import { ServerVersion } from "../components/Layout";
-import { Button } from "../components/ui";
+import { Button, Input } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { normalizeBase, withBase } from "../lib/base";
 import { formatWait } from "../lib/format";
@@ -124,14 +124,14 @@ export function LoginPage() {
 				<label className="mt-5 block text-ui font-medium text-ink" htmlFor="pika-password">
 					Password
 				</label>
-				<input
+				<Input
 					id="pika-password"
 					type="password"
 					autoComplete="current-password"
 					autoFocus
 					value={password}
 					onChange={(event) => setPassword(event.target.value)}
-					className="mt-1.5 h-7 w-full rounded-sm border border-line-strong bg-page px-3 text-ui text-ink transition-colors duration-150 outline-none focus:border-blue-glyph"
+					className="mt-1.5 bg-page px-3"
 				/>
 				{error && (
 					<div role="alert" className="mt-2 text-ui text-red">

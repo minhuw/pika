@@ -1,24 +1,37 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
-import { PikaLink as Link } from "../components/PikaLink";
-import { FilterChip, MenuOption, optionLabel, plainOptions, type FilterOption } from "../components/FilterChip";
+import { CostDot } from "../components/CostDot";
+import { FilterChip, type FilterOption, MenuOption, optionLabel, plainOptions } from "../components/FilterChip";
 import { Icon, PikaLogo } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
 import { ModelMark, ModelName } from "../components/ModelName";
-import { Badge, cn, EmptyState, ErrorState, Page, PageTitle, Skeleton } from "../components/ui";
-import { useApi, type SessionFilters } from "../lib/api";
+import { PikaLink as Link } from "../components/PikaLink";
+import {
+	Badge,
+	Checkbox,
+	cn,
+	EmptyState,
+	ErrorState,
+	Input,
+	Page,
+	PageTitle,
+	Pressable,
+	SegmentedControl,
+	SegmentedControlItem,
+	Skeleton,
+} from "../components/ui";
+import { type SessionFilters, useApi } from "../lib/api";
 import { deviceLabel, deviceOptions } from "../lib/devices";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
 import { isLive } from "../lib/liveness";
 import type { Facets, SessionSummary, Tokens } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
-import { useFamily } from "../tree/data";
-import { continuesAt, defaultExpanded, visibleRows, type FamilyNode } from "../tree/model";
-import { CostDot } from "../components/CostDot";
 import { CloudRuntimeBadge, HiddenBadge } from "../session/manage";
-import { Caret, KindIcon, KindPill, lineTones, sessionLabel, TreeLines, TreeStub, type LineTone } from "../tree/parts";
+import { useFamily } from "../tree/data";
+import { continuesAt, defaultExpanded, type FamilyNode, visibleRows } from "../tree/model";
+import { Caret, KindIcon, KindPill, type LineTone, lineTones, sessionLabel, TreeLines, TreeStub } from "../tree/parts";
 
 const PAGE_SIZE = 50;
 /** A family up to this size opens fully under its session; a larger one shows its direct children. */
@@ -60,8 +73,7 @@ function dayEnd(value: string | null): string | undefined {
 
 export function filtersFromParams(params: URLSearchParams): SessionFilters {
 	const rawKind = params.get("kind");
-	const kind: SessionFilters["kind"] =
-		rawKind === "agent" || rawKind === "conversation" || rawKind === "all" ? rawKind : undefined;
+	const kind: SessionFilters["kind"] = rawKind === "agent" || rawKind === "conversation" || rawKind === "all" ? rawKind : undefined;
 	return {
 		device: params.get("device") ?? undefined,
 		project: params.get("project") ?? undefined,
@@ -111,7 +123,9 @@ function TokenMeter({ tokens }: { tokens: Tokens }) {
 				<span className="tnum text-meta whitespace-nowrap text-ink">{formatCount(total)} tokens</span>
 				{total > 0 && (
 					<span className="flex h-[4px] w-8 overflow-hidden rounded-full bg-soft" aria-hidden="true">
-						{TOKEN_PARTS.map(([key, , color]) => (tokens[key] ? <span key={key} className={color} style={{ width: `${(tokens[key] / total) * 100}%` }} /> : null))}
+						{TOKEN_PARTS.map(([key, , color]) =>
+							tokens[key] ? <span key={key} className={color} style={{ width: `${(tokens[key] / total) * 100}%` }} /> : null,
+						)}
 					</span>
 				)}
 			</span>
@@ -155,14 +169,19 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 	const card = (
 		<Link
 			to={`/s/${encodeURIComponent(session.id)}`}
-			className={cn(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-ui transition-colors duration-100 hover:bg-hover")}
+			className={cn(
+				COLUMNS,
+				"min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-ui transition-colors duration-100 hover:bg-hover",
+			)}
 			title={session.title && session.title !== title ? session.title : undefined}
 			data-session-row={nested ? undefined : session.id}
 		>
 			<span className="flex min-w-0 flex-col gap-0.5">
 				<span className="flex min-w-0 items-center gap-2">
 					{tree && <KindIcon kind={kind} />}
-					<span className="min-w-0 text-ui font-medium text-ink max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate">{title}</span>
+					<span className="min-w-0 text-ui font-medium text-ink max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate">
+						{title}
+					</span>
 					<span className="mono shrink-0 text-meta text-subtle max-md:hidden">{session.id.slice(0, 8)}</span>
 					{isLive(session.lastAt) && (
 						<span className="flex shrink-0" data-live="">
@@ -174,7 +193,11 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					{(tree || orphan) && <KindPill kind={kind}>{type}</KindPill>}
 					{orphan && (
 						<span className="flex shrink-0" data-parent-missing="">
-							<Badge variant="yellow" className="max-w-[240px] shrink-0" title="pika has no record of the session that started this one: it was not uploaded, or not yet">
+							<Badge
+								variant="yellow"
+								className="max-w-[240px] shrink-0"
+								title="pika has no record of the session that started this one: it was not uploaded, or not yet"
+							>
 								<Icon name="alert" size={14} className="shrink-0 opacity-75" />
 								<span className="truncate">parent not recorded</span>
 							</Badge>
@@ -227,7 +250,11 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					{session.models.slice(0, 2).map((model, index) => (
 						<ModelName key={model} model={model} className={cn("mono text-meta", index > 0 && "max-sm:hidden")} />
 					))}
-					{session.models.length > 2 && <Context title={session.models.slice(2).join(", ")} className="max-sm:hidden">+{session.models.length - 2}</Context>}
+					{session.models.length > 2 && (
+						<Context title={session.models.slice(2).join(", ")} className="max-sm:hidden">
+							+{session.models.length - 2}
+						</Context>
+					)}
 					{session.childCount > 0 && (
 						<span className="shrink-0" title="Child sessions">
 							{plural(session.childCount, "subagent")}
@@ -286,21 +313,24 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 	// Under the first level's caret, in line with the nested rows' text.
 	const note = "flex min-h-7 items-center gap-2 pl-[46px] text-meta text-muted";
 	if (!family) {
-		const status =
-			tree.isError ? (
-				<div className={note}>
-					The subagents could not be loaded.
-					<button type="button" onClick={() => void tree.refetch()} className="rounded-sm px-1 text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
-						Try again
-					</button>
-				</div>
-			) : (
-				<div className="pb-2 pl-[46px]" aria-busy="true" aria-label="Loading subagents">
-					{Array.from({ length: Math.min(root.childCount, 3) }, (_, i) => (
-						<Skeleton key={i} className="my-2 h-4 w-1/2" />
-					))}
-				</div>
-			);
+		const status = tree.isError ? (
+			<div className={note}>
+				The subagents could not be loaded.
+				<Pressable
+					type="button"
+					onClick={() => void tree.refetch()}
+					className="rounded-sm px-1 text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
+				>
+					Try again
+				</Pressable>
+			</div>
+		) : (
+			<div className="pb-2 pl-[46px]" aria-busy="true" aria-label="Loading subagents">
+				{Array.from({ length: Math.min(root.childCount, 3) }, (_, i) => (
+					<Skeleton key={i} className="my-2 h-4 w-1/2" />
+				))}
+			</div>
+		);
 		return (
 			<>
 				<SessionCard session={root} tree />
@@ -316,8 +346,11 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 		onExpand([...next]);
 	};
 	const caret = (node: FamilyNode | undefined) =>
-		node && node.children.length > 0 ? { open: open.has(node.id), onToggle: () => toggle(node.id), stub: lineTones(family, node).stub } : undefined;
-	const subtree = (node: FamilyNode | undefined) => (node && node.descendants > 0 ? { cost: node.subtreeCost, sessions: node.descendants + 1 } : undefined);
+		node && node.children.length > 0
+			? { open: open.has(node.id), onToggle: () => toggle(node.id), stub: lineTones(family, node).stub }
+			: undefined;
+	const subtree = (node: FamilyNode | undefined) =>
+		node && node.descendants > 0 ? { cost: node.subtreeCost, sessions: node.descendants + 1 } : undefined;
 	const top = family.byId.get(family.rootId);
 	const rows = visibleRows(family, open).filter((node) => node.depth > 0);
 	const shown = full ? rows : rows.slice(0, FAMILY_ROWS);
@@ -343,9 +376,9 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 					))}
 					{rows.length > shown.length && (
 						<li className={note}>
-							<button type="button" onClick={onFull} className={button} data-family-more="">
+							<Pressable type="button" onClick={onFull} className={button} data-family-more="">
 								Show {rows.length - shown.length} more
-							</button>
+							</Pressable>
 							<span aria-hidden="true">·</span>
 							<Link to={`/s/${encodeURIComponent(root.id)}?view=agents`} className={button} data-family-tree-link="">
 								Open the agent tree
@@ -476,8 +509,7 @@ function Filters() {
 	const dateValue = from || to ? `${from || "…"} → ${to || "…"}` : undefined;
 	const includeChildren = params.get("children") === "1";
 	const rawKind = params.get("kind");
-	const kindValue: "all" | "agent" | "conversation" =
-		rawKind === "agent" || rawKind === "conversation" ? rawKind : "all";
+	const kindValue: "all" | "agent" | "conversation" = rawKind === "agent" || rawKind === "conversation" ? rawKind : "all";
 	const active = ["device", "project", "projectKey", "model", "from", "to", "kind"].some((key) => params.get(key));
 
 	const setKind = (nextKind: "all" | "agent" | "conversation") => {
@@ -494,11 +526,13 @@ function Filters() {
 	return (
 		<div className="flex flex-wrap items-center gap-2" aria-label="Filters">
 			{!api.publicView && (
-				<div
-					role="group"
-					aria-label="Session kind"
+				<SegmentedControl
+					label="Session kind"
+					value={kindValue}
+					onChange={setKind}
+					size="xs"
+					className="bg-sidebar"
 					data-session-kind-filter=""
-					className="inline-flex h-7 items-center rounded-sm border border-line bg-sidebar p-0.5 text-meta"
 				>
 					{(
 						[
@@ -506,25 +540,12 @@ function Filters() {
 							{ id: "agent", label: "Coding" },
 							{ id: "conversation", label: "Conversations" },
 						] as const
-					).map((option) => {
-						const selected = kindValue === option.id;
-						return (
-							<button
-								key={option.id}
-								type="button"
-								aria-pressed={selected}
-								data-session-kind-option={option.id}
-								onClick={() => setKind(option.id)}
-								className={cn(
-									"h-6 rounded-xs px-2 transition-colors duration-100",
-									selected ? "bg-page font-medium text-ink shadow-xs" : "text-muted hover:text-ink",
-								)}
-							>
-								{option.label}
-							</button>
-						);
-					})}
-				</div>
+					).map((option) => (
+						<SegmentedControlItem key={option.id} value={option.id} size="xs" data-session-kind-option={option.id} className="h-6">
+							{option.label}
+						</SegmentedControlItem>
+					))}
+				</SegmentedControl>
 			)}
 			{facet("device", "Device", "device", deviceOptions(facets.data?.devices ?? []))}
 			{kindValue !== "conversation" && facet("project", "Project", "folder", plainOptions(facets.data?.projects ?? []))}
@@ -534,38 +555,39 @@ function Filters() {
 					<div className="space-y-2 p-2 text-ui">
 						<label className="flex items-center justify-between gap-3">
 							<span className="text-muted">From</span>
-							<input
+							<Input
 								type="date"
 								value={from}
 								max={to || undefined}
 								onChange={(event) => set("from", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-blue-glyph focus:outline-none"
+								className="w-auto bg-page px-1.5"
 							/>
 						</label>
 						<label className="flex items-center justify-between gap-3">
 							<span className="text-muted">To</span>
-							<input
+							<Input
 								type="date"
 								value={to}
 								min={from || undefined}
 								onChange={(event) => set("to", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-blue-glyph focus:outline-none"
+								className="w-auto bg-page px-1.5"
 							/>
 						</label>
 					</div>
 				)}
 			</FilterChip>
-			<label className="ml-1 flex h-7 cursor-pointer items-center gap-2 rounded-sm px-1.5 text-ui text-ink hover:bg-hover">
-				<input
-					type="checkbox"
+			<span className="ml-1 flex h-7 items-center gap-2 rounded-sm px-1.5 text-ui text-ink hover:bg-hover">
+				<Checkbox
 					checked={includeChildren}
-					onChange={(event) => set("children", event.target.checked ? "1" : undefined)}
-					className="accent-accent"
+					onCheckedChange={(checked) => set("children", checked ? "1" : undefined)}
+					aria-label="Show subagents and steps"
 				/>
-				Show subagents and steps
-			</label>
+				<Pressable type="button" onClick={() => set("children", includeChildren ? undefined : "1")} className="cursor-pointer">
+					Show subagents and steps
+				</Pressable>
+			</span>
 			{active && (
-				<button
+				<Pressable
 					type="button"
 					onClick={() => {
 						const next = new URLSearchParams();
@@ -575,7 +597,7 @@ function Filters() {
 					className="h-7 rounded-sm px-1.5 text-ui text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 				>
 					Clear filters
-				</button>
+				</Pressable>
 			)}
 		</div>
 	);
@@ -634,7 +656,13 @@ export function SessionListPage() {
 		<EmptyState title="No sessions">Nothing matches these filters.</EmptyState>
 	) : items.length === 0 ? (
 		<EmptyState title="No sessions yet" visual={<PikaLogo size={40} />}>
-			{api.publicView ? "No projects have been published yet." : <>Enroll a machine with <code className="code-chip">pika-node join</code> (Settings → Nodes). Sessions appear here as they run.</>}
+			{api.publicView ? (
+				"No projects have been published yet."
+			) : (
+				<>
+					Enroll a machine with <code className="code-chip">pika-node join</code> (Settings → Nodes). Sessions appear here as they run.
+				</>
+			)}
 		</EmptyState>
 	) : (
 		<div ref={listRef} className="relative" style={{ height: virtualizer.getTotalSize() }} data-session-list="">
@@ -651,7 +679,10 @@ export function SessionListPage() {
 						{session ? (
 							// The hairline below a session is part of its measured row. With the tree, it sets each session and its
 							// subagents apart from the next.
-							<div className={cn("border-b border-line", showFamilies && "pb-1")} data-family-divider={showFamilies && row.index > 0 ? "" : undefined}>
+							<div
+								className={cn("border-b border-line", showFamilies && "pb-1")}
+								data-family-divider={showFamilies && row.index > 0 ? "" : undefined}
+							>
 								{showFamilies && session.childCount > 0 ? (
 									<FamilyCards
 										root={session}
@@ -683,7 +714,14 @@ export function SessionListPage() {
 				{browsable && <BrowseIndex facets={facets.data} />}
 				<div className={cn("min-w-0", browseColumn && "min-[1100px]:col-start-2")}>
 					{/* The columns' names over the header rule; the rows below share their widths. */}
-					<div className={cn(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-meta font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
+					<div
+						className={cn(
+							COLUMNS,
+							"h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-meta font-medium text-subtle",
+							showFamilies && "ml-[18px]",
+						)}
+						aria-hidden="true"
+					>
 						<span>Session</span>
 						<span className={cn("text-right", WIDE)}>Tokens</span>
 						<span className="text-right">Cost</span>

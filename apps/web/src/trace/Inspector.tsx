@@ -1,28 +1,38 @@
-import { forwardRef, memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
-import { PikaLink as Link } from "../components/PikaLink";
-import { CodeBlock, OutputBlock } from "../components/code";
+import { type CSSProperties, forwardRef, memo, type ReactNode, useMemo, useState } from "react";
 import { CostDot } from "../components/CostDot";
+import { CodeBlock, OutputBlock } from "../components/code";
 import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { Markdown } from "../components/Markdown";
 import { modelTextClass } from "../components/ModelName";
-import { Callout, cn, Disclosure, ErrorState, SkeletonLines } from "../components/ui";
+import { PikaLink as Link } from "../components/PikaLink";
+import { Button, Callout, cn, Disclosure, ErrorState, Pressable, SkeletonLines } from "../components/ui";
 import { Tabs, TabsList, TabsTab } from "../components/ui/tabs";
 import { ContextView } from "../context/ContextDrawer";
 import { useApi } from "../lib/api";
-import { formatCount, formatDateTime, plural, totalTokens, type CostScale } from "../lib/format";
+import { type CostScale, formatCount, formatDateTime, plural, totalTokens } from "../lib/format";
 import { bareModelOf } from "../lib/model";
-import type { AssistantMessage, ContentBlock, Entry, SessionTrace, ToolResultMessage, TraceChild, TraceRecord, TraceTurn } from "../lib/types";
+import type {
+	AssistantMessage,
+	ContentBlock,
+	Entry,
+	SessionTrace,
+	ToolResultMessage,
+	TraceChild,
+	TraceRecord,
+	TraceTurn,
+} from "../lib/types";
 import { SessionSlotsContext, SessionViewContext, useSessionView } from "../session/context";
 import { contentText } from "../session/timeline";
 import { findToolRenderer } from "../session/tools/registry";
 import { ResultImages } from "../session/tools/shared";
 import { resolveToolCallSummary, TranscriptToolBody } from "../session/transcript";
-import { useEntry } from "./data";
+import { useEntry, useLoadedEntry } from "./data";
 import { formatClockTime, formatElapsed, formatFineCost, formatInstant, formatSpan, spanBetween } from "./format";
 import {
 	cacheHit,
 	FAMILY_LABELS,
+	type Family,
 	familyColor,
 	familyTint,
 	recordDuration,
@@ -36,11 +46,9 @@ import {
 	toolGlyph,
 	toolName,
 	turnStart,
-	type Family,
 } from "./kinds";
-import { useLoadedEntry } from "./data";
 import { Ladder } from "./Ladder";
-import { callIn, Chip, DiffStat, diffStatOf, failedShellExitLabel, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
+import { Chip, callIn, DiffStat, diffStatOf, failedShellExitLabel, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
 
 export type InspectorTab = "rendered" | "input" | "output" | "context" | "raw";
 
@@ -107,7 +115,9 @@ function UsageTable({ record }: { record: Extract<TraceRecord, { kind: "llm" }> 
 		<div data-usage="">
 			<div className="flex h-2 gap-[2px] overflow-hidden rounded-sm bg-soft" aria-hidden="true">
 				{USAGE.map(({ label, key, shade }) =>
-					record[key] > 0 ? <span key={label} style={{ flexGrow: record[key], flexBasis: 0, background: familyTint("llm", shade) }} /> : null,
+					record[key] > 0 ? (
+						<span key={label} style={{ flexGrow: record[key], flexBasis: 0, background: familyTint("llm", shade) }} />
+					) : null,
 				)}
 			</div>
 			<ul className="mt-2 flex flex-wrap gap-1.5" aria-label="Tokens and cost">
@@ -136,7 +146,15 @@ function blocksOf(entry: Entry | null | undefined): ContentBlock[] {
 	return Array.isArray(message?.content) ? message.content : [];
 }
 
-function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRecord, { kind: "llm" }>; entry: Entry | null | undefined; onSelectCall?: (callId: string) => void }) {
+function LlmRendered({
+	record,
+	entry,
+	onSelectCall,
+}: {
+	record: Extract<TraceRecord, { kind: "llm" }>;
+	entry: Entry | null | undefined;
+	onSelectCall?: (callId: string) => void;
+}) {
 	const blocks = blocksOf(entry);
 	const message = entry?.raw.message as AssistantMessage | undefined;
 	const calls = blocks.filter((block) => block.type === "toolCall");
@@ -149,8 +167,16 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 			)}
 			{blocks.map((block, index) =>
 				block.type === "thinking" ? (
-					<Disclosure key={index} className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
-						{block.thinking ? <Markdown text={block.thinking} className="text-talk text-muted" /> : <span className="italic">No visible text</span>}
+					<Disclosure
+						key={index}
+						className="text-ui text-muted"
+						label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}
+					>
+						{block.thinking ? (
+							<Markdown text={block.thinking} className="text-talk text-muted" />
+						) : (
+							<span className="italic">No visible text</span>
+						)}
 					</Disclosure>
 				) : block.type === "text" && block.text.trim() ? (
 					<Markdown key={index} text={block.text} className="text-talk" />
@@ -162,10 +188,10 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 						{calls.map((call) =>
 							call.type === "toolCall" ? (
 								<li key={call.id} className="relative">
-									<button
-										type="button"
+									<Pressable
+										variant="row"
 										onClick={() => onSelectCall?.(call.id)}
-										className="group flex h-7 w-full min-w-0 items-center gap-2 rounded-sm border bg-raised px-2 text-left text-meta transition-colors duration-150 hover:bg-(--tint)"
+										className="group h-7 gap-2 rounded-sm border bg-raised px-2 text-meta transition-colors duration-150 hover:bg-(--tint)"
 										style={tinted(toolFamily(call.name))}
 										title="Inspect this call"
 									>
@@ -173,14 +199,21 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 										<span className="shrink-0 font-medium text-ink">{call.name}</span>
 										<span className="mono min-w-0 truncate text-meta text-muted">{resolveToolCallSummary(call) ?? ""}</span>
 										<Icon name="external" size={14} className="ml-auto shrink-0 text-muted group-hover:text-ink" />
-									</button>
+									</Pressable>
 								</li>
 							) : null,
 						)}
 					</ul>
 				</Section>
 			)}
-			<Section title="Usage" right={message?.thinkingLevel && message.thinkingLevel !== "off" ? <span className="text-meta">thinking {message.thinkingLevel}</span> : undefined}>
+			<Section
+				title="Usage"
+				right={
+					message?.thinkingLevel && message.thinkingLevel !== "off" ? (
+						<span className="text-meta">thinking {message.thinkingLevel}</span>
+					) : undefined
+				}
+			>
 				<UsageTable record={record} />
 			</Section>
 		</div>
@@ -190,7 +223,18 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 const EMPTY_SLOTS = {};
 const EMPTY_EXIT_TARGET: InspectorTarget = {
 	kind: "turn",
-	turn: { index: 0, startSeq: 0, endSeq: 0, durationMs: 0, userText: "", modelCalls: 0, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+	turn: {
+		index: 0,
+		startSeq: 0,
+		endSeq: 0,
+		durationMs: 0,
+		userText: "",
+		modelCalls: 0,
+		toolCalls: 0,
+		toolErrors: 0,
+		cost: 0,
+		tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	},
 	records: [],
 };
 
@@ -284,7 +328,12 @@ const RawEntrySection = memo(function RawEntrySection({ sessionId, entry, index 
 		<Section
 			title={index === 0 ? `Entry #${entry.seq}` : `Result entry #${entry.seq}`}
 			right={
-				<a className="text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
+				<a
+					className="text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					href={api.rawEntryUrl(sessionId, entry.seq)}
+					target="_blank"
+					rel="noreferrer"
+				>
 					{entry.truncated ? "View the verbatim entry" : "Open raw"}
 				</a>
 			}
@@ -370,10 +419,22 @@ function buildHeaderParts({
 				</span>
 			);
 		} else {
-			name = record.kind === "llm" && record.model ? <span className={cn("truncate", modelTextClass(record.model))}>{record.model}</span> : recordName(record);
+			name =
+				record.kind === "llm" && record.model ? (
+					<span className={cn("truncate", modelTextClass(record.model))}>{record.model}</span>
+				) : (
+					recordName(record)
+				);
 			summary =
 				text && !hideTextSummary ? (
-					<div className={cn("line-clamp-3 text-talk [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
+					<div
+						className={cn(
+							"line-clamp-3 text-talk [overflow-wrap:anywhere]",
+							record.kind === "llm" && record.error ? "text-red" : "text-ink/80",
+						)}
+					>
+						{text}
+					</div>
 				) : null;
 		}
 		const { start } = recordSpan(record);
@@ -396,7 +457,9 @@ function buildHeaderParts({
 				{error && <Tag tone="error">{exitLabel ?? "error"}</Tag>}
 				<Tag lead={<Icon name="clock" size={14} />} title={formatInstant(start)}>
 					{formatClockTime(start)}
-					{start !== undefined && target.turn?.at !== undefined && <span className="mono text-meta text-muted">{formatElapsed(start - target.turn.at)}</span>}
+					{start !== undefined && target.turn?.at !== undefined && (
+						<span className="mono text-meta text-muted">{formatElapsed(start - target.turn.at)}</span>
+					)}
 				</Tag>
 				{record.kind === "llm" && (
 					<>
@@ -476,14 +539,15 @@ function buildHeaderParts({
 			<h2 className="flex min-w-0 flex-1 items-center truncate text-ui font-semibold text-ink">{name}</h2>
 			{status}
 			{onClose && (
-				<button
-					type="button"
+				<Button
+					variant="ghost"
+					size="sm"
 					onClick={onClose}
-					className="ml-1 inline-flex h-7 shrink-0 items-center rounded-sm px-2 text-meta font-medium text-muted hover:bg-hover hover:text-ink min-[1200px]:hidden"
+					className="ml-1 text-meta font-medium text-muted hover:text-ink min-[1200px]:hidden"
 					aria-label="Close the inspector"
 				>
 					Close
-				</button>
+				</Button>
 			)}
 		</div>
 	);
@@ -531,145 +595,170 @@ export interface InspectorProps {
 	onSelectCall?: (callId: string) => void;
 }
 
-export const Inspector = memo(forwardRef<HTMLDivElement, InspectorProps>(function Inspector({ target, trace, tab, onTab, preview, live, filterEmpty = false, onClose, onSelectCall }, ref) {
-	const [pane, setPane] = useState<HTMLDivElement | null>(null);
-	const api = useApi();
-	const tabs = useMemo(() => tabsFor(target).filter((item) => !api.publicView || item !== "context"), [target, api.publicView]);
-	const current: InspectorTab = tabs.includes(tab) ? tab : (tabs[0] ?? "rendered");
-	const record = target?.kind === "record" ? target.record : undefined;
-	const sessionId = target?.kind === "record" ? target.sessionId : "";
-	const load = !preview && record !== undefined;
-	const entry = useEntry(sessionId, record?.seq, load);
-	const resultSeq = record?.kind === "tool" ? record.resultSeq : undefined;
-	const resultEntry = useEntry(sessionId, resultSeq, load && resultSeq !== undefined);
-	const call = useMemo(() => (record?.kind === "tool" ? callIn(entry.data, record.callId) : undefined), [entry.data, record]);
-	const result = resultEntry.data?.raw.message as ToolResultMessage | undefined;
-	const stat = useMemo(() => (call ? diffStatOf(call) : undefined), [call]);
-	const rawEntries = useMemo(
-		() => (record?.kind === "tool" ? [entry.data, resultEntry.data] : [entry.data]),
-		[entry.data, record?.kind, resultEntry.data],
-	);
-	const llmBlocks = useMemo(() => blocksOf(entry.data), [entry.data]);
-	const llmInputValue = useMemo(() => {
-		const message = entry.data?.raw.message as AssistantMessage | undefined;
-		return { model: bareModelOf(message?.model), api: message?.api, thinkingLevel: message?.thinkingLevel, usage: message?.usage };
-	}, [entry.data]);
-	const accent = target ? accentOf(target) : undefined;
-	const exitLabel = useExitLabel(target ?? EMPTY_EXIT_TARGET);
-	const hideTextSummary = Boolean(target?.kind === "record" && current === "rendered" && !preview);
-	const headerParts = target
-		? buildHeaderParts({ target, live, stat, hideTextSummary, exitLabel: target.kind === "record" ? exitLabel : undefined, accent, onClose })
-		: undefined;
+export const Inspector = memo(
+	forwardRef<HTMLDivElement, InspectorProps>(function Inspector(
+		{ target, trace, tab, onTab, preview, live, filterEmpty = false, onClose, onSelectCall },
+		ref,
+	) {
+		const [pane, setPane] = useState<HTMLDivElement | null>(null);
+		const api = useApi();
+		const tabs = useMemo(() => tabsFor(target).filter((item) => !api.publicView || item !== "context"), [target, api.publicView]);
+		const current: InspectorTab = tabs.includes(tab) ? tab : (tabs[0] ?? "rendered");
+		const record = target?.kind === "record" ? target.record : undefined;
+		const sessionId = target?.kind === "record" ? target.sessionId : "";
+		const load = !preview && record !== undefined;
+		const entry = useEntry(sessionId, record?.seq, load);
+		const resultSeq = record?.kind === "tool" ? record.resultSeq : undefined;
+		const resultEntry = useEntry(sessionId, resultSeq, load && resultSeq !== undefined);
+		const call = useMemo(() => (record?.kind === "tool" ? callIn(entry.data, record.callId) : undefined), [entry.data, record]);
+		const result = resultEntry.data?.raw.message as ToolResultMessage | undefined;
+		const stat = useMemo(() => (call ? diffStatOf(call) : undefined), [call]);
+		const rawEntries = useMemo(
+			() => (record?.kind === "tool" ? [entry.data, resultEntry.data] : [entry.data]),
+			[entry.data, record?.kind, resultEntry.data],
+		);
+		const llmBlocks = useMemo(() => blocksOf(entry.data), [entry.data]);
+		const llmInputValue = useMemo(() => {
+			const message = entry.data?.raw.message as AssistantMessage | undefined;
+			return { model: bareModelOf(message?.model), api: message?.api, thinkingLevel: message?.thinkingLevel, usage: message?.usage };
+		}, [entry.data]);
+		const accent = target ? accentOf(target) : undefined;
+		const exitLabel = useExitLabel(target ?? EMPTY_EXIT_TARGET);
+		const hideTextSummary = Boolean(target?.kind === "record" && current === "rendered" && !preview);
+		const headerParts = target
+			? buildHeaderParts({
+					target,
+					live,
+					stat,
+					hideTextSummary,
+					exitLabel: target.kind === "record" ? exitLabel : undefined,
+					accent,
+					onClose,
+				})
+			: undefined;
 
-	let body: ReactNode;
-	if (!target) body = <EmptyInspector trace={trace} filterEmpty={filterEmpty} />;
-	else if (target.kind === "child") {
-		body = (
-			<div className="space-y-4 px-5 py-4">
-				<ChildList items={[target.child]} />
-			</div>
-		);
-	} else if (target.kind === "turn") {
-		body = (
-			<div className="px-5 py-4">
-				{/* The trace cuts prompts to 200 characters. */}
-				<Markdown text={target.turn.userText ? `${target.turn.userText}${target.turn.userText.length >= 200 ? "…" : ""}` : "(empty prompt)"} className="text-talk" />
-			</div>
-		);
-	} else if (preview) {
-		body = (
-			<div className="px-5 py-4 text-ui" data-inspector-preview="">
-				<div className="mb-2 inline-flex items-center gap-1.5 text-meta text-muted">
-					<RunningDot /> Replaying
-				</div>
-				{record?.kind === "llm" && record.text ? (
-					<p className="text-talk">{record.text}</p>
-				) : record ? (
-					<p className={cn("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
-						{recordSummary(record) || recordName(record)}
-					</p>
-				) : null}
-			</div>
-		);
-	} else if (entry.isPending && current !== "context") {
-		body = (
-			<div className="px-5 py-4" aria-busy="true">
-				<SkeletonLines lines={5} />
-			</div>
-		);
-	} else if (entry.isError && current !== "context") {
-		body = (
-			<div className="px-5">
-				<ErrorState error={entry.error} onRetry={() => void entry.refetch()} />
-			</div>
-		);
-	} else if (record) {
-		let content: ReactNode = null;
-		if (current === "raw") content = <RawTab sessionId={sessionId} entries={rawEntries} />;
-		else if (current === "context" && record.kind === "llm") {
-			content = (
-				<div data-context-panel={String(record.seq)}>
-					<ContextView target={{ sessionId, seq: record.seq }} scrollPane={pane} />
+		let body: ReactNode;
+		if (!target) body = <EmptyInspector trace={trace} filterEmpty={filterEmpty} />;
+		else if (target.kind === "child") {
+			body = (
+				<div className="space-y-4 px-5 py-4">
+					<ChildList items={[target.child]} />
 				</div>
 			);
-		} else if (record.kind === "llm") {
-			if (current === "rendered") content = <LlmRendered record={record} entry={entry.data} onSelectCall={onSelectCall} />;
-			else if (current === "input") content = <JsonTree value={llmInputValue} />;
-			else content = <JsonTree value={llmBlocks} />;
-		} else if (record.kind === "tool") {
-			if (current === "rendered") {
+		} else if (target.kind === "turn") {
+			body = (
+				<div className="px-5 py-4">
+					{/* The trace cuts prompts to 200 characters. */}
+					<Markdown
+						text={target.turn.userText ? `${target.turn.userText}${target.turn.userText.length >= 200 ? "…" : ""}` : "(empty prompt)"}
+						className="text-talk"
+					/>
+				</div>
+			);
+		} else if (preview) {
+			body = (
+				<div className="px-5 py-4 text-ui" data-inspector-preview="">
+					<div className="mb-2 inline-flex items-center gap-1.5 text-meta text-muted">
+						<RunningDot /> Replaying
+					</div>
+					{record?.kind === "llm" && record.text ? (
+						<p className="text-talk">{record.text}</p>
+					) : record ? (
+						<p className={cn("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
+							{recordSummary(record) || recordName(record)}
+						</p>
+					) : null}
+				</div>
+			);
+		} else if (entry.isPending && current !== "context") {
+			body = (
+				<div className="px-5 py-4" aria-busy="true">
+					<SkeletonLines lines={5} />
+				</div>
+			);
+		} else if (entry.isError && current !== "context") {
+			body = (
+				<div className="px-5">
+					<ErrorState error={entry.error} onRetry={() => void entry.refetch()} />
+				</div>
+			);
+		} else if (record) {
+			let content: ReactNode = null;
+			if (current === "raw") content = <RawTab sessionId={sessionId} entries={rawEntries} />;
+			else if (current === "context" && record.kind === "llm") {
 				content = (
-					<ToolRendered call={call} result={result} resultEntry={resultEntry.data ?? undefined} spawned={target.children} />
+					<div data-context-panel={String(record.seq)}>
+						<ContextView target={{ sessionId, seq: record.seq }} scrollPane={pane} />
+					</div>
 				);
-			} else if (current === "input") content = call ? <JsonTree value={call.arguments} /> : null;
-			else content = resultEntry.isPending && resultSeq !== undefined ? <SkeletonLines lines={4} /> : <OutputTab result={result} />;
-		} else {
-			const raw = entry.data?.raw;
-			content = (
-				<div className="space-y-3">
-					{record.kind === "compaction" && record.tokensBefore !== undefined && (
-						<div className="text-ui text-muted">{formatCount(record.tokensBefore)} tokens summarized</div>
-					)}
-					<Markdown text={typeof raw?.summary === "string" ? raw.summary : ""} className="text-talk" />
-				</div>
-			);
+			} else if (record.kind === "llm") {
+				if (current === "rendered") content = <LlmRendered record={record} entry={entry.data} onSelectCall={onSelectCall} />;
+				else if (current === "input") content = <JsonTree value={llmInputValue} />;
+				else content = <JsonTree value={llmBlocks} />;
+			} else if (record.kind === "tool") {
+				if (current === "rendered") {
+					content = <ToolRendered call={call} result={result} resultEntry={resultEntry.data ?? undefined} spawned={target.children} />;
+				} else if (current === "input") content = call ? <JsonTree value={call.arguments} /> : null;
+				else content = resultEntry.isPending && resultSeq !== undefined ? <SkeletonLines lines={4} /> : <OutputTab result={result} />;
+			} else {
+				const raw = entry.data?.raw;
+				content = (
+					<div className="space-y-3">
+						{record.kind === "compaction" && record.tokensBefore !== undefined && (
+							<div className="text-ui text-muted">{formatCount(record.tokensBefore)} tokens summarized</div>
+						)}
+						<Markdown text={typeof raw?.summary === "string" ? raw.summary : ""} className="text-talk" />
+					</div>
+				);
+			}
+			body = <div className="px-5 py-4">{content}</div>;
 		}
-		body = <div className="px-5 py-4">{content}</div>;
-	}
 
-	const hasSubMeta = Boolean(headerParts?.meta || record?.kind === "llm");
+		const hasSubMeta = Boolean(headerParts?.meta || record?.kind === "llm");
 
-	return (
-		<div ref={ref} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" data-inspector="" data-tab={target?.kind === "record" ? current : undefined}>
-			{/* Shared 40px top header bar + 28px tab bar aligned with Ledger's FilterBar and ColumnHeader. */}
-			{headerParts?.bar}
-			{tabs.length > 0 && !preview && (
-				<Tabs
-					value={current}
-					onValueChange={(value) => {
-						if (typeof value === "string") onTab(value as InspectorTab);
-					}}
-					className="shrink-0"
-					style={{ "--tab-accent": accent ? familyColor(accent) : "var(--color-accent)" } as CSSProperties}
+		return (
+			<div
+				ref={ref}
+				tabIndex={-1}
+				className="flex h-full min-h-0 flex-col outline-none"
+				data-inspector=""
+				data-tab={target?.kind === "record" ? current : undefined}
+			>
+				{/* Shared 40px top header bar + 28px tab bar aligned with Ledger's FilterBar and ColumnHeader. */}
+				{headerParts?.bar}
+				{tabs.length > 0 && !preview && (
+					<Tabs
+						value={current}
+						onValueChange={(value) => {
+							if (typeof value === "string") onTab(value as InspectorTab);
+						}}
+						className="shrink-0"
+						style={{ "--tab-accent": accent ? familyColor(accent) : "var(--color-accent)" } as CSSProperties}
+					>
+						<TabsList variant="underline" aria-label="Record details">
+							{tabs.map((name) => (
+								<TabsTab key={name} value={name} data-tab-button={name}>
+									{TAB_LABELS[name]}
+								</TabsTab>
+							))}
+						</TabsList>
+					</Tabs>
+				)}
+				{target && hasSubMeta && (
+					<div className="shrink-0 space-y-1.5 border-b border-line/75 bg-page px-4 py-2">
+						{headerParts?.meta}
+						{record?.kind === "llm" && <Ladder record={record} />}
+					</div>
+				)}
+				<div
+					ref={setPane}
+					role={tabs.length ? "tabpanel" : undefined}
+					className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+					data-scroll-pane=""
 				>
-					<TabsList variant="underline" aria-label="Record details">
-						{tabs.map((name) => (
-							<TabsTab key={name} value={name} data-tab-button={name}>
-								{TAB_LABELS[name]}
-							</TabsTab>
-						))}
-					</TabsList>
-				</Tabs>
-			)}
-			{target && hasSubMeta && (
-				<div className="shrink-0 space-y-1.5 border-b border-line/75 bg-page px-4 py-2">
-					{headerParts?.meta}
-					{record?.kind === "llm" && <Ladder record={record} />}
+					{body}
 				</div>
-			)}
-			<div ref={setPane} role={tabs.length ? "tabpanel" : undefined} className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-scroll-pane="">
-				{body}
 			</div>
-		</div>
-	);
-}));
+		);
+	}),
+);

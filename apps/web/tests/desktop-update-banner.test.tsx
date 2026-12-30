@@ -82,7 +82,15 @@ describe("DesktopUpdateBanner & About update controls", () => {
 		}
 
 		// Transitions to downloaded -> calm banner appears
-		act(() => emit({ status: "downloaded", currentVersion: "0.10.0", currentBuildNumber: 12, availableVersion: "0.11.0", availableBuildNumber: 13 }));
+		act(() =>
+			emit({
+				status: "downloaded",
+				currentVersion: "0.10.0",
+				currentBuildNumber: 12,
+				availableVersion: "0.11.0",
+				availableBuildNumber: 13,
+			}),
+		);
 		const banner = await waitFor(() => {
 			const el = document.querySelector("[data-desktop-update-banner]");
 			if (!el) throw new Error("banner not shown");
@@ -113,7 +121,15 @@ describe("DesktopUpdateBanner & About update controls", () => {
 		expect(document.querySelector("[data-desktop-update-banner]")).toBeNull();
 
 		// A subsequent newer release v0.12.0 re-shows the banner
-		act(() => emit({ status: "downloaded", currentVersion: "0.10.0", currentBuildNumber: 12, availableVersion: "0.12.0", availableBuildNumber: 14 }));
+		act(() =>
+			emit({
+				status: "downloaded",
+				currentVersion: "0.10.0",
+				currentBuildNumber: 12,
+				availableVersion: "0.12.0",
+				availableBuildNumber: 14,
+			}),
+		);
 		await waitFor(() => expect(document.querySelector("[data-desktop-update-banner]")?.textContent).toContain("v0.12.0"));
 	});
 
@@ -127,7 +143,15 @@ describe("DesktopUpdateBanner & About update controls", () => {
 
 		renderWithDesktop(<DesktopUpdateBanner />, desktop);
 		// Live downloaded event arrives BEFORE initial getState() settles
-		act(() => emit({ status: "downloaded", currentVersion: "0.10.0", currentBuildNumber: 12, availableVersion: "0.11.0", availableBuildNumber: 13 }));
+		act(() =>
+			emit({
+				status: "downloaded",
+				currentVersion: "0.10.0",
+				currentBuildNumber: 12,
+				availableVersion: "0.11.0",
+				availableBuildNumber: 13,
+			}),
+		);
 		await waitFor(() => expect(document.querySelector("[data-desktop-update-banner]")).not.toBeNull());
 
 		// Stale getState() resolves with older idle state -> MUST NOT clobber downloaded banner!
@@ -187,7 +211,15 @@ describe("DesktopUpdateBanner & About update controls", () => {
 		fireEvent.click(document.querySelector("[data-desktop-update-check]")!);
 		await waitFor(() => expect(updater.check).toHaveBeenCalledTimes(1));
 
-		act(() => emit({ status: "downloaded", currentVersion: "0.10.0", currentBuildNumber: 12, availableVersion: "0.11.0", availableBuildNumber: 13 }));
+		act(() =>
+			emit({
+				status: "downloaded",
+				currentVersion: "0.10.0",
+				currentBuildNumber: 12,
+				availableVersion: "0.11.0",
+				availableBuildNumber: 13,
+			}),
+		);
 		const restartBtn = await waitFor(() => {
 			const el = document.querySelector("[data-desktop-update-restart]");
 			if (!el) throw new Error("restart btn not shown");

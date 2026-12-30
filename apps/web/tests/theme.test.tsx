@@ -5,19 +5,25 @@ import { installMatchMedia } from "./support/media";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
-const Toggler = ({ onToggle }: { onToggle: (fn: () => void) => void }) => { onToggle(useTheme().toggle); return null; };
+const Toggler = ({ onToggle }: { onToggle: (fn: () => void) => void }) => {
+	onToggle(useTheme().toggle);
+	return null;
+};
 const Reader = () => <span data-testid="applied">{useAppliedTheme()}</span>;
 
 describe("theme", () => {
-	it.each([[false, "light", "Switch to dark theme"], [true, "dark", "Switch to light theme"]] as const)(
-		"follows system dark=%s as %s until toggled",
-		async (systemDark, theme, button) => {
-			if (systemDark) installMatchMedia(true);
-			renderApp("/", createFakeServer({}).fetch);
-			expect([Boolean(await screen.findByRole("button", { name: button }, firstRender)), document.documentElement.dataset.theme]).toEqual([true, theme]);
-			if (systemDark) expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
-		},
-	);
+	it.each([
+		[false, "light", "Switch to dark theme"],
+		[true, "dark", "Switch to light theme"],
+	] as const)("follows system dark=%s as %s until toggled", async (systemDark, theme, button) => {
+		if (systemDark) installMatchMedia(true);
+		renderApp("/", createFakeServer({}).fetch);
+		expect([Boolean(await screen.findByRole("button", { name: button }, firstRender)), document.documentElement.dataset.theme]).toEqual([
+			true,
+			theme,
+		]);
+		if (systemDark) expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+	});
 	it("toggles and persists the choice across reloads", async () => {
 		const first = renderApp("/", createFakeServer({}).fetch);
 		fireEvent.click(await screen.findByRole("button", { name: "Switch to dark theme" }, firstRender));
@@ -32,7 +38,16 @@ describe("theme", () => {
 	});
 	it("lets a view that only reads the theme follow another component's toggle", async () => {
 		let toggle = () => {};
-		render(<><Toggler onToggle={(fn) => { toggle = fn; }} /><Reader /></>);
+		render(
+			<>
+				<Toggler
+					onToggle={(fn) => {
+						toggle = fn;
+					}}
+				/>
+				<Reader />
+			</>,
+		);
 		expect(screen.getByTestId("applied").textContent).toBe("light");
 		await act(async () => toggle());
 		expect(screen.getByTestId("applied").textContent).toBe("dark");
@@ -53,10 +68,17 @@ describe("theme", () => {
 		Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: () => media });
 		try {
 			localStorage.setItem(THEME_STORAGE_KEY, "dark");
-			render(<><Toggler onToggle={() => {}} /><Reader /></>);
+			render(
+				<>
+					<Toggler onToggle={() => {}} />
+					<Reader />
+				</>,
+			);
 			expect(screen.getByTestId("applied").textContent).toBe("dark");
 
-			await act(async () => { applyThemePreference("system"); });
+			await act(async () => {
+				applyThemePreference("system");
+			});
 			expect([localStorage.getItem(THEME_STORAGE_KEY), screen.getByTestId("applied").textContent]).toEqual([null, "light"]);
 
 			await act(async () => {

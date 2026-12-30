@@ -12,7 +12,8 @@ function viewForLocation(location: Location): VisitorView | null {
 	try {
 		const sessionId = decodeURIComponent(match[1]!);
 		return sessionId && new TextEncoder().encode(sessionId).length <= 1024 && !/[\u0000-\u001f\u007f-\u009f]/u.test(sessionId)
-			? { page: "session", sessionId } : null;
+			? { page: "session", sessionId }
+			: null;
 	} catch {
 		return null;
 	}

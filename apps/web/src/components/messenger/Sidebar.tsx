@@ -9,6 +9,8 @@ import { SidebarSearch } from "../../nodes/workspace/SidebarSearch";
 import { SidebarHeader, ThreadDraft } from "../../nodes/workspace/sidebarShared";
 import { uiIcon } from "../icons";
 import { cn } from "../ui";
+import { Button, IconButton } from "../ui/button";
+import { Pressable } from "../ui/pressable";
 import { formatError, isProjectRoomVisible, projectDisplayName, roomKindOf, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadItem, ThreadSelection } from "./types";
@@ -35,21 +37,17 @@ function ThreadRow({
 		const countMeta = total > 0 ? `${onlineCount}/${total}` : undefined;
 		const logicalProjectId = roomLogicalProjectId(item.room);
 		const logicalProject = logicalProjectId ? projectsById?.get(logicalProjectId) : undefined;
-		const logicalProjectLabel = logicalProjectId
-			? logicalProject
-				? projectDisplayName(logicalProject)
-				: logicalProjectId
-			: null;
+		const logicalProjectLabel = logicalProjectId ? (logicalProject ? projectDisplayName(logicalProject) : logicalProjectId) : null;
 		return (
 			<li>
-				<button
-					type="button"
+				<Pressable
+					variant="row"
 					onClick={onSelect}
 					data-imessage-thread={item.key}
 					data-active={selected ? "true" : undefined}
 					aria-current={selected ? "true" : undefined}
 					className={cn(
-						"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
+						"group flex flex-col gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
 						hasPreview ? "py-1.5" : "h-7 justify-center",
 					)}
 				>
@@ -83,10 +81,8 @@ function ThreadRow({
 							countMeta && <span className="tnum shrink-0 text-meta text-subtle">{countMeta}</span>
 						)}
 					</span>
-					{hasPreview && (
-						<span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">{item.preview}</span>
-					)}
-				</button>
+					{hasPreview && <span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">{item.preview}</span>}
+				</Pressable>
 			</li>
 		);
 	}
@@ -95,14 +91,14 @@ function ThreadRow({
 	const secondary = item.preview || meta;
 	return (
 		<li>
-			<button
-				type="button"
+			<Pressable
+				variant="row"
 				onClick={onSelect}
 				data-imessage-thread={item.key}
 				data-active={selected ? "true" : undefined}
 				aria-current={selected ? "true" : undefined}
 				className={cn(
-					"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
+					"group flex flex-col gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
 					secondary ? "py-1.5" : "h-7 justify-center",
 				)}
 			>
@@ -132,7 +128,7 @@ function ThreadRow({
 						{secondary}
 					</span>
 				)}
-			</button>
+			</Pressable>
 		</li>
 	);
 }
@@ -281,8 +277,8 @@ export function Sidebar({
 	};
 
 	const searchToggle = (
-		<button
-			type="button"
+		<IconButton
+			label="Filter rooms or sessions"
 			onClick={() => {
 				if (searchOpen && !search.trim()) {
 					setSearchOpen(false);
@@ -290,17 +286,17 @@ export function Sidebar({
 					openSearch();
 				}
 			}}
-			aria-label="Filter rooms or sessions"
 			aria-pressed={searchOpen || isSearching}
 			data-imessage-search-toggle=""
 			{...tip("Filter rooms or sessions")}
 			className={cn(
-				"flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost max-sm:size-11",
+				"max-sm:size-11",
+
 				(searchOpen || isSearching) && "bg-hover text-ink",
 			)}
 		>
 			<Search {...uiIcon(14)} />
-		</button>
+		</IconButton>
 	);
 
 	const content = (
@@ -327,27 +323,25 @@ export function Sidebar({
 			/>
 
 			<div className="shrink-0 space-y-0.5 px-2 pb-2">
-				<button
-					type="button"
+				<Pressable
+					variant="row"
 					onClick={onNewRoom}
 					data-imessage-new-room=""
-					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row max-sm:h-11"
+					className="group h-7 gap-2 px-2 text-ui font-medium text-ink ws-nav-row max-sm:h-11"
 				>
 					<Plus {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[120ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New room</span>
-				</button>
-				<button
-					type="button"
+				</Pressable>
+				<Pressable
+					variant="row"
 					onClick={onMessageSession}
 					data-imessage-new-dm=""
-					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-muted transition-colors duration-[120ms] hover:text-ink ws-nav-row max-sm:h-11"
+					className="group h-7 gap-2 px-2 text-ui font-medium text-muted hover:text-ink ws-nav-row max-sm:h-11"
 				>
 					<MessageSquarePlus {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[120ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">Message session</span>
-					{onlineSessionCount > 0 && (
-						<span className="tnum shrink-0 text-meta font-normal text-subtle">{onlineSessionCount}</span>
-					)}
-				</button>
+					{onlineSessionCount > 0 && <span className="tnum shrink-0 text-meta font-normal text-subtle">{onlineSessionCount}</span>}
+				</Pressable>
 			</div>
 
 			{roomsError !== null && roomsError !== undefined && (
@@ -357,23 +351,20 @@ export function Sidebar({
 					className="mx-2 mb-2 flex items-start justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-2 text-meta text-red"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load rooms: {formatError(roomsError)}</span>
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						disabled={retryingRooms}
 						onClick={onRetryRooms}
-						className="shrink-0 font-medium underline hover:no-underline disabled:opacity-45"
+						className="font-medium underline hover:no-underline"
 					>
 						{retryingRooms ? "Retrying…" : "Retry"}
-					</button>
+					</Button>
 				</div>
 			)}
 
-			<nav
-				ref={listRef}
-				aria-label="Conversations"
-				className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-3"
-				data-imessage-threads=""
-			>
+			<nav ref={listRef} aria-label="Conversations" className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-3" data-imessage-threads="">
 				{!hasAnyResults ? (
 					<div className="px-2 py-6 text-meta leading-[1.5] text-subtle" data-imessage-sidebar-empty="">
 						{isSearching

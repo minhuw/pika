@@ -6,7 +6,7 @@ import type { ArenaRanking } from "../lib/types";
 import { inferMaker, MakerLogo } from "../nodes/workspace/hud/modelIcons";
 import { Icon } from "./icons";
 import { ModelMark, modelMaker, modelTextClass } from "./ModelName";
-import { cn } from "./ui";
+import { Button, cn, Pressable } from "./ui";
 
 const PREVIEW_ROWS = 5;
 
@@ -61,24 +61,25 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 		<section aria-labelledby={heading} className="mt-5 rounded-md border border-line bg-raised" data-arena-rankings="">
 			<div className="flex items-center justify-between gap-2 px-3 py-2 sm:px-4">
 				<div className="flex flex-wrap items-baseline gap-x-2">
-					<h2 id={heading} className="text-ui font-semibold text-ink">Overall rankings</h2>
+					<h2 id={heading} className="text-ui font-semibold text-ink">
+						Overall rankings
+					</h2>
 					<span className="tnum text-meta text-muted">{plural(games, "rated match", "rated matches")}</span>
 				</div>
-				<button
-					type="button"
+				<Pressable
 					aria-label="How Elo works"
 					aria-expanded={explain}
 					aria-controls={infoId}
 					onClick={() => setExplain(!explain)}
-					className="-my-1 -mr-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
+					className="-my-1 -mr-1 h-6 gap-1 rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
 				>
 					<Icon name="info" size={14} />
 					<span className="hidden sm:inline">How Elo works</span>
-				</button>
+				</Pressable>
 			</div>
 			<p hidden={!explain} id={infoId} className="max-w-[90ch] px-3 pb-3 text-meta text-muted sm:px-4">
-				Each model starts at 1500 Elo per provider (K = 32). Beating a stronger opponent earns more points.
-				A draw scores half a point. Ratings use blind wins, draws and losses across all projects, regardless of adoption or list filters.
+				Each model starts at 1500 Elo per provider (K = 32). Beating a stronger opponent earns more points. A draw scores half a point.
+				Ratings use blind wins, draws and losses across all projects, regardless of adoption or list filters.
 			</p>
 			{rankings.length === 0 ? (
 				<p className="px-3 pb-3 text-talk text-muted sm:px-4">Rankings appear after the first blind win or draw.</p>
@@ -86,14 +87,30 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 				<table aria-labelledby={heading} className="tnum w-full table-fixed text-right text-meta sm:text-ui">
 					<thead className="border-y border-line bg-soft/60 text-meta text-muted [&_th]:py-1.5 [&_th]:font-medium">
 						<tr>
-							<th scope="col" className="w-8 text-center sm:w-12" aria-label="Rank">#</th>
-							<th scope="col" className="text-left">Model</th>
-							<th scope="col" className="w-11 sm:w-20">Elo</th>
-							<th scope="col" className="w-12 sm:w-20">Games</th>
-							<th scope="col" className="w-6 sm:w-16" aria-label="Wins">W<span className="max-sm:hidden">ins</span></th>
-							<th scope="col" className="w-6 sm:w-16" aria-label="Draws">D<span className="max-sm:hidden">raws</span></th>
-							<th scope="col" className="w-8 pr-3 sm:w-20 sm:pr-4" aria-label="Losses">L<span className="max-sm:hidden">osses</span></th>
-							<th scope="col" className="hidden w-1/5 px-4 text-left lg:table-cell">Results</th>
+							<th scope="col" className="w-8 text-center sm:w-12" aria-label="Rank">
+								#
+							</th>
+							<th scope="col" className="text-left">
+								Model
+							</th>
+							<th scope="col" className="w-11 sm:w-20">
+								Elo
+							</th>
+							<th scope="col" className="w-12 sm:w-20">
+								Games
+							</th>
+							<th scope="col" className="w-6 sm:w-16" aria-label="Wins">
+								W<span className="max-sm:hidden">ins</span>
+							</th>
+							<th scope="col" className="w-6 sm:w-16" aria-label="Draws">
+								D<span className="max-sm:hidden">raws</span>
+							</th>
+							<th scope="col" className="w-8 pr-3 sm:w-20 sm:pr-4" aria-label="Losses">
+								L<span className="max-sm:hidden">osses</span>
+							</th>
+							<th scope="col" className="hidden w-1/5 px-4 text-left lg:table-cell">
+								Results
+							</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -124,14 +141,16 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 				</table>
 			)}
 			{rankings.length > PREVIEW_ROWS && (
-				<button
+				<Button
 					type="button"
+					variant="ghost"
+					size="xs"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(!expanded)}
-					className="w-full rounded-b-md border-t border-line py-1.5 text-meta font-medium text-accent transition-colors duration-150 hover:bg-hover"
+					className="h-auto w-full rounded-t-none rounded-b-md border-t border-line py-1.5 text-meta font-medium text-accent hover:bg-hover"
 				>
 					{expanded ? "Show top 5" : `Show all ${rankings.length} models`}
-				</button>
+				</Button>
 			)}
 		</section>
 	);

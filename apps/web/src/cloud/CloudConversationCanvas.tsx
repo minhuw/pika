@@ -1,6 +1,4 @@
 import type { AgentThinkingLevel, ServiceTier } from "@pika/protocol";
-import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
-import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import {
 	AlertTriangle,
 	ArrowUp,
@@ -35,16 +33,13 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { PlainTextarea } from "../components/PlainField";
 import { uiIcon } from "../components/icons";
 import { KubaiConversationHero } from "../components/KubaiIcons";
 import { Markdown } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
 import { Badge, Callout, ConfirmDialog, cn } from "../components/ui";
-import { Button } from "../components/ui/button";
+import { Button, IconButton } from "../components/ui/button";
 import { ComposerFrame, ComposerSubmitButton } from "../components/ui/composer-frame";
-import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
-import { Switch } from "../components/ui/switch";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -53,7 +48,12 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
+import { FileInput } from "../components/ui/file-input";
 import { Input } from "../components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
+import { Pressable } from "../components/ui/pressable";
+import { Switch } from "../components/ui/switch";
+import { Textarea } from "../components/ui/textarea";
 import {
 	CLOUD_NODE_ID,
 	type CloudConversationDetail,
@@ -66,11 +66,8 @@ import {
 	normalizeCloudMessageEntry,
 	sanitizeCloudModelMetaHints,
 } from "../lib/cloud";
-import { useComposition } from "../lib/composition";
 import { classifyImageContent } from "../lib/safe-image";
 import type { CloudCapability, LogicalProject } from "../lib/types";
-import { ProjectContextSelector } from "../nodes/workspace/ProjectContextSelector";
-import { BAR_BUTTON } from "../nodes/chrome/Chrome";
 import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import { tip } from "../nodes/chrome/Tooltips";
 import type { AgentImage, MagpieQuotaReport } from "../nodes/contract";
@@ -89,9 +86,12 @@ import {
 import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
 import { SERVICE_TIERS, TIER_META } from "../nodes/workspace/hud/types";
+import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
 import { cleanModelLabel, ModelPickerPopover } from "../nodes/workspace/ModelPickerPopover";
 import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadModelPreferences } from "../nodes/workspace/modelPreferences";
+import { ProjectContextSelector } from "../nodes/workspace/ProjectContextSelector";
 import { WorkingRing } from "../nodes/workspace/status";
+import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
 import { useDraftLanguage, useHoverTimers } from "../nodes/workspace/threadCanvasHooks";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
@@ -110,7 +110,6 @@ import {
 	cloudConversationTitle,
 	isActiveCloudStatus,
 } from "./useCloudConversations";
-
 
 const CLOUD_DRAFT_COMPOSER_KEY = "__draft__";
 
@@ -230,15 +229,16 @@ function ThinkingDisclosure({ text, live = false }: { text: string; live?: boole
 	if (!text.trim()) return null;
 	return (
 		<div className="mb-2 rounded-sm border border-line bg-soft/60 text-meta" data-cloud-thinking="">
-			<button
+			<Pressable
+				variant="row"
 				type="button"
 				onClick={() => setOpen((prev) => !prev)}
 				aria-expanded={open}
-				className="flex h-7 w-full items-center gap-1.5 px-2.5 text-left text-ui font-medium text-muted transition-colors duration-[120ms] hover:text-ink"
+				className="h-7 gap-1.5 px-2.5 text-ui font-medium text-muted hover:text-ink"
 			>
 				{open ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 				<span>{live ? "Thinking…" : "Thought process"}</span>
-			</button>
+			</Pressable>
 			{open && <div className="border-t border-line px-3 py-2 text-meta whitespace-pre-wrap text-muted">{text}</div>}
 		</div>
 	);
@@ -315,9 +315,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 					{isError && <Badge variant="red">Error</Badge>}
 				</div>
 				{summary && (
-					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-muted">
-						{summary}
-					</pre>
+					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-muted">{summary}</pre>
 				)}
 			</div>
 		);
@@ -335,11 +333,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 		const toolCalls = blocks.filter((b) => b.kind === "tool_call");
 		if (!thinking && !text && toolCalls.length === 0 && !errorText) return null;
 		return (
-			<div
-				className="min-w-0 space-y-2 text-read text-ink"
-				data-cloud-message-role="assistant"
-				data-cloud-entry-id={entry.id}
-			>
+			<div className="min-w-0 space-y-2 text-read text-ink" data-cloud-message-role="assistant" data-cloud-entry-id={entry.id}>
 				{thinking && <ThinkingDisclosure text={thinking} />}
 				{toolCalls.length > 0 && (
 					<div className="flex flex-wrap gap-1.5">
@@ -523,7 +517,6 @@ export function CloudConversationCanvas({
 	} = useDraftField({ drafts, place: { node: CLOUD_NODE_ID, conversation: isDraft ? "new" : activeComposerKey }, area: textareaRef });
 	// Only this composer writes drafts of cloud conversations, and its pictures come from the downscaler.
 	const images = keptImages as DownscaledCloudImage[];
-	const composition = useComposition();
 	const setText = (next: string) => {
 		setLocalText(next);
 		keepDraft(next, imagesRef.current);
@@ -650,10 +643,7 @@ export function CloudConversationCanvas({
 		openModelPicker(false);
 	}, [closeModelPicker, isReadOnly, modelOpenedByHover, modelPickerOpen, openModelPicker]);
 
-	const hasConfiguredCloudMagpie = useMemo(
-		() => providers.some((p) => p.providerId === "magpie" && p.configured),
-		[providers],
-	);
+	const hasConfiguredCloudMagpie = useMemo(() => providers.some((p) => p.providerId === "magpie" && p.configured), [providers]);
 
 	useEffect(() => {
 		if (!hasConfiguredCloudMagpie) {
@@ -1023,7 +1013,8 @@ export function CloudConversationCanvas({
 	};
 
 	const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+		if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+		if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			void handleSubmit();
 		}
@@ -1059,7 +1050,10 @@ export function CloudConversationCanvas({
 			data-cloud-conversation-id={detail?.id ?? "draft"}
 		>
 			{/* Calm top header bar */}
-			<header className={cn("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-3.5", topBar.className ?? "pl-4")} {...topBar.attrs}>
+			<header
+				className={cn("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-3.5", topBar.className ?? "pl-4")}
+				{...topBar.attrs}
+			>
 				<div className="flex min-w-0 items-center gap-2">
 					<ShowSidebarButton />
 					{detail ? (
@@ -1126,27 +1120,25 @@ export function CloudConversationCanvas({
 					)}
 
 					{onQuickOpen && (
-						<button
+						<IconButton
 							type="button"
-							className={BAR_BUTTON}
-							aria-label="Quick search"
+							label="Quick search"
 							onClick={onQuickOpen}
 							{...tip(actionShortcut("quickOpen") ? `Search conversations… (${actionShortcut("quickOpen")})` : "Search conversations…")}
 						>
 							<Search {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					)}
 
 					{detail && (
 						<DropdownMenu modal={false}>
 							<DropdownMenuTrigger
-								type="button"
-								aria-label="Cloud conversation actions"
-								data-cloud-overflow=""
-								className="inline-flex size-7 items-center justify-center rounded-sm ws-ghost"
-							>
-								<Ellipsis {...uiIcon(14)} />
-							</DropdownMenuTrigger>
+								render={
+									<IconButton label="Cloud conversation actions" data-cloud-overflow="">
+										<Ellipsis {...uiIcon(14)} />
+									</IconButton>
+								}
+							/>
 							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[184px]">
 								<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { pinned: !detail.pinned })}>
 									{detail.pinned ? "Unpin" : "Pin"}
@@ -1322,14 +1314,15 @@ export function CloudConversationCanvas({
 														"Export checksum verification failed. Sealed deletion remains blocked.")
 													: `Export checksum verified for ${activeExportNotice.count ?? 0} records${activeExportNotice.sha256 ? ` · sha256 ${activeExportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
 										</span>
-										<button
+										<IconButton
 											type="button"
+											size="icon-xs"
 											onClick={ctrl.clearExportNotice}
-											aria-label="Dismiss export notice"
-											className="rounded-xs p-1 text-subtle hover:bg-hover hover:text-ink"
+											label="Dismiss export notice"
+											className="text-subtle hover:text-ink"
 										>
 											<X {...uiIcon(14)} />
-										</button>
+										</IconButton>
 									</div>
 								</Callout>
 							</div>
@@ -1371,12 +1364,7 @@ export function CloudConversationCanvas({
 									)}
 									<div className="flex flex-wrap items-center justify-center gap-2">
 										{ctrl.modelsError && (
-											<Button
-												type="button"
-												variant="outline"
-												onClick={() => void ctrl.refreshModels()}
-												data-cloud-retry-models=""
-											>
+											<Button type="button" variant="outline" onClick={() => void ctrl.refreshModels()} data-cloud-retry-models="">
 												<RefreshCw {...uiIcon(14)} />
 												<span>Retry loading models</span>
 											</Button>
@@ -1400,11 +1388,7 @@ export function CloudConversationCanvas({
 							</Button>
 						</div>
 					) : detailLoading ? (
-						<div
-							className="flex items-center justify-center gap-2 py-12 text-ui text-subtle"
-							role="status"
-							data-cloud-loading-detail=""
-						>
+						<div className="flex items-center justify-center gap-2 py-12 text-ui text-subtle" role="status" data-cloud-loading-detail="">
 							<WorkingRing size={14} />
 							<span>Loading conversation…</span>
 						</div>
@@ -1595,7 +1579,11 @@ export function CloudConversationCanvas({
 														data-cloud-image-chip={idx}
 														className="inline-flex items-center gap-2 rounded-sm border border-line bg-soft py-1 pr-1.5 pl-1.5 text-meta"
 													>
-														<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-xs object-cover" />
+														<img
+															src={`data:${img.mimeType};base64,${img.data}`}
+															alt={img.name}
+															className="size-7 rounded-xs object-cover"
+														/>
 														<div className="min-w-0 max-w-[140px]">
 															<div className="truncate font-medium text-ink">{img.name}</div>
 															<div className="text-meta text-subtle tnum">
@@ -1604,14 +1592,14 @@ export function CloudConversationCanvas({
 															</div>
 														</div>
 														<UnkeptPicture image={img} />
-														<button
+														<Pressable
 															type="button"
 															aria-label={`Remove ${img.name}`}
 															onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-															className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+															className="size-5 justify-center rounded-xs text-subtle hover:text-ink"
 														>
 															<X {...uiIcon(14)} />
-														</button>
+														</Pressable>
 													</div>
 												))}
 												<span
@@ -1643,17 +1631,18 @@ export function CloudConversationCanvas({
 									<>
 										{imagesEnabled && (
 											<>
-												<input
+												<FileInput
 													ref={fileInputRef}
-													type="file"
 													accept="image/png,image/jpeg,image/webp"
 													multiple
 													onChange={handleFileChange}
 													className="hidden"
 													data-cloud-image-input=""
 												/>
-												<button
+												<Button
 													type="button"
+													size="sm"
+													variant="ghost"
 													disabled={processingImages || images.length >= CLOUD_MAX_IMAGES}
 													onClick={() => fileInputRef.current?.click()}
 													aria-label="Attach image"
@@ -1663,10 +1652,9 @@ export function CloudConversationCanvas({
 															? `Max ${CLOUD_MAX_IMAGES} images per message`
 															: "Attach image (resized client-side to ≤512 KiB)",
 													)}
-													className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 												>
 													<ImagePlus {...uiIcon(14)} />
-												</button>
+												</Button>
 											</>
 										)}
 
@@ -1687,7 +1675,7 @@ export function CloudConversationCanvas({
 											}}
 											className="relative inline-flex shrink-0 items-center"
 										>
-											<button
+											<Pressable
 												type="button"
 												onClick={handleModelTriggerClick}
 												aria-haspopup="dialog"
@@ -1695,14 +1683,14 @@ export function CloudConversationCanvas({
 												aria-label="Select cloud model"
 												data-cloud-model-trigger=""
 												className={cn(
-													"inline-flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
+													"h-7 max-w-[220px] gap-1.5 px-2 text-ui font-medium text-ink hover:bg-hover",
 													modelPickerOpen && "bg-hover",
 												)}
 											>
 												<MakerLogo maker={activeMaker} size={14} />
 												<span className="truncate">{activeCleanModel.title}</span>
 												<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
-											</button>
+											</Pressable>
 											<ModelPickerPopover
 												providers={providers}
 												{...(activeProvider ? { provider: activeProvider } : {})}
@@ -1733,13 +1721,19 @@ export function CloudConversationCanvas({
 										    The trigger shows a subtle count only while a tool is active. */}
 										<Popover modal={false}>
 											<PopoverTrigger
-												type="button"
-												aria-label={activeToolsCount > 0 ? `Tools (${activeToolsCount} active)` : "Tools"}
-												data-cloud-tools-trigger=""
-												className={cn(
-													"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-popup-open:bg-hover data-popup-open:text-ink",
-													activeToolsCount > 0 ? "font-medium text-ink" : "text-muted",
-												)}
+												render={
+													<Button
+														type="button"
+														size="sm"
+														variant="ghost"
+														aria-label={activeToolsCount > 0 ? `Tools (${activeToolsCount} active)` : "Tools"}
+														data-cloud-tools-trigger=""
+														className={cn(
+															"gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink",
+															activeToolsCount > 0 ? "font-medium text-ink" : "text-muted",
+														)}
+													/>
+												}
 											>
 												<Wrench {...uiIcon(14)} className="shrink-0" />
 												<span>Tools</span>
@@ -1753,7 +1747,13 @@ export function CloudConversationCanvas({
 												)}
 												<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 											</PopoverTrigger>
-											<PopoverContent side="top" align="start" sideOffset={6} className="surface-popover w-[min(320px,calc(100vw-24px))] p-1.5" data-cloud-tools-popover="">
+											<PopoverContent
+												side="top"
+												align="start"
+												sideOffset={6}
+												className="surface-popover w-[min(320px,calc(100vw-24px))] p-1.5"
+												data-cloud-tools-popover=""
+											>
 												<div className="px-2 pt-1 pb-1 text-meta font-medium text-subtle">Tools</div>
 												<div className="space-y-0.5" role="group" aria-label="Cloud tools" data-cloud-tools="">
 													{CLOUD_TOOL_ITEMS.map((item) => {
@@ -1798,14 +1798,15 @@ export function CloudConversationCanvas({
 														<div className="px-2 pb-1 text-meta font-medium text-subtle">Service tier</div>
 														<div className="space-y-0.5">
 															{SERVICE_TIERS.map((tier) => (
-																<button
+																<Pressable
+																	variant="row"
 																	key={tier}
 																	type="button"
 																	onClick={() => handleServiceTierChange(tier)}
 																	aria-pressed={tier === activeServiceTier}
 																	data-cloud-tier-option={tier}
 																	className={cn(
-																		"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui transition-colors duration-[120ms] hover:bg-hover",
+																		"h-7 gap-2 rounded-sm px-2 text-ui hover:bg-hover",
 																		tier === activeServiceTier ? "bg-soft font-medium text-ink" : "text-muted",
 																	)}
 																>
@@ -1813,7 +1814,7 @@ export function CloudConversationCanvas({
 																		{tier === activeServiceTier ? <Check {...uiIcon(14)} /> : <ServiceTierIcon tier={tier} size={14} />}
 																	</span>
 																	<span>{TIER_META[tier].name}</span>
-																</button>
+																</Pressable>
 															))}
 														</div>
 													</>
@@ -1843,10 +1844,16 @@ export function CloudConversationCanvas({
 											<>
 												<DropdownMenu modal={false}>
 													<DropdownMenuTrigger
-														type="button"
-														aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
-														data-cloud-delivery-trigger=""
-														className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
+														render={
+															<Button
+																type="button"
+																size="sm"
+																variant="ghost"
+																aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
+																data-cloud-delivery-trigger=""
+																className="gap-1"
+															/>
+														}
 													>
 														<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
 														<ChevronDown {...uiIcon(14)} />
@@ -1896,10 +1903,7 @@ export function CloudConversationCanvas({
 								}
 								after={
 									isDraft && logicalProjects && logicalProjects.length > 0 ? (
-										<div
-											className="mt-2 flex min-w-0 items-center gap-1 px-0.5 text-meta text-muted"
-											data-cloud-project-rail=""
-										>
+										<div className="mt-2 flex min-w-0 items-center gap-1 px-0.5 text-meta text-muted" data-cloud-project-rail="">
 											<ProjectContextSelector
 												projects={logicalProjects}
 												allowAllWhenUnlinked
@@ -1916,7 +1920,7 @@ export function CloudConversationCanvas({
 									) : undefined
 								}
 							>
-								<PlainTextarea
+								<Textarea
 									ref={textareaRef}
 									rows={2}
 									value={draft}
@@ -1926,14 +1930,11 @@ export function CloudConversationCanvas({
 										}
 										setText(event.target.value);
 									}}
-									{...composition}
-									onCompositionStart={(event) => {
-										composition.onCompositionStart(event);
+									onCompositionStart={() => {
 										composingRef.current = true;
 									}}
-									onCompositionEnd={(event) => {
+									onCompositionEnd={() => {
 										composingRef.current = false;
-										composition.onCompositionEnd(event);
 										writeDraft();
 										followStored();
 									}}
@@ -1944,7 +1945,7 @@ export function CloudConversationCanvas({
 									placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
 									aria-label="Cloud conversation message"
 									data-cloud-composer-input=""
-									className="max-h-[192px] min-h-11 w-full resize-none bg-transparent text-read text-ink outline-none placeholder:text-subtle"
+									className="max-h-[192px] min-h-11 resize-none border-0 bg-transparent px-0 py-0 text-read shadow-none focus:border-transparent focus:shadow-none"
 								/>
 							</ComposerFrame>
 						</>

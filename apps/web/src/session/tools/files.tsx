@@ -1,6 +1,6 @@
 import { useMemo } from "react";
-import { CodeBlock, OutputBlock } from "../../components/code";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { CodeBlock, OutputBlock } from "../../components/code";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { cn, Disclosure } from "../../components/ui";
 import type { DiffLine } from "../../lib/diff";
@@ -8,7 +8,7 @@ import { languageForPath } from "../../lib/highlight";
 import { computeEditPairsDiff, editPairs, readRange, toolPath } from "./editDiff";
 import { argNumber, argString, lineCount, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
-export { countEditDiff, editPairs, readRange, toolPath, type EditPair } from "./editDiff";
+export { countEditDiff, type EditPair, editPairs, readRange, toolPath } from "./editDiff";
 
 function PathLine({ path, detail }: { path: string | undefined; detail?: string }) {
 	return (
@@ -95,10 +95,7 @@ export function EditTool({ call, result }: ToolRenderProps) {
 	const { items, total } = useMemo(() => computeEditPairsDiff(pairs), [pairs]);
 	return (
 		<div>
-			<PathLine
-				path={path}
-				detail={`${pairs.length} edit${pairs.length === 1 ? "" : "s"} · +${total.added} −${total.removed}`}
-			/>
+			<PathLine path={path} detail={`${pairs.length} edit${pairs.length === 1 ? "" : "s"} · +${total.added} −${total.removed}`} />
 			<div className="mt-2 space-y-2">
 				{items.map((item, index) => (
 					<CodeDiffViewer
@@ -126,7 +123,14 @@ export function WriteTool({ call, result }: ToolRenderProps) {
 	return (
 		<div>
 			<PathLine path={path} />
-			<Disclosure className="mt-1 text-ui" label={<span className="text-muted">Content · {lines} line{lines === 1 ? "" : "s"}</span>}>
+			<Disclosure
+				className="mt-1 text-ui"
+				label={
+					<span className="text-muted">
+						Content · {lines} line{lines === 1 ? "" : "s"}
+					</span>
+				}
+			>
 				<CodeBlock code={content} language={languageForPath(path)} />
 			</Disclosure>
 			{ok && resultText(ok) && <div className="mt-1 text-ui text-muted">{resultText(ok)}</div>}

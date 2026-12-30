@@ -17,9 +17,8 @@ import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { Children, isValidElement, type ReactElement, type ReactNode, useDeferredValue, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount } from "../lib/format";
-import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
-import { cn } from "./ui";
+import { Button, cn, IconButton, Input, Pressable } from "./ui";
 
 /** Virtualize `<tbody>` via `@tanstack/react-virtual` once rendered rows exceed this threshold. */
 export const TABLE_VIRTUALIZE_THRESHOLD = 100;
@@ -284,9 +283,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 	const virtualRows = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
 	const paddingTop = shouldVirtualize && virtualRows.length > 0 ? virtualRows[0]!.start : 0;
 	const paddingBottom =
-		shouldVirtualize && virtualRows.length > 0
-			? Math.max(0, rowVirtualizer.getTotalSize() - virtualRows[virtualRows.length - 1]!.end)
-			: 0;
+		shouldVirtualize && virtualRows.length > 0 ? Math.max(0, rowVirtualizer.getTotalSize() - virtualRows[virtualRows.length - 1]!.end) : 0;
 
 	const hasActiveSort = sorting.length > 0;
 	const hasActiveFilter = query.trim().length > 0;
@@ -335,7 +332,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 				>
 					<div className="flex min-w-0 flex-1 items-center gap-2">
 						<Icon name="search" size={14} className="shrink-0 text-subtle" />
-						<PlainInput
+						<Input
 							ref={filterInputRef}
 							type="text"
 							value={query}
@@ -360,55 +357,63 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
 						{hasActiveSort && (
-							<button
+							<Button
 								type="button"
+								variant="ghost"
+								size="xs"
 								onClick={() => table.resetSorting()}
-								className="inline-flex h-5 cursor-pointer items-center rounded-xs px-1.5 font-sans text-meta text-subtle transition-colors hover:bg-hover hover:text-ink"
+								className="rounded-xs px-1.5 font-sans text-meta text-subtle hover:bg-hover hover:text-ink"
 							>
 								Reset
-							</button>
+							</Button>
 						)}
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
 							onClick={() => copyCsv(formatTableAsCsv(parsed.headers, getDisplayRows()))}
 							title="Copy table as CSV"
 							aria-label="Copy CSV"
 							data-md-table-copy-csv=""
 							className={cn(
-								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
+								"gap-1 rounded-xs px-1.5 font-mono text-meta hover:bg-hover",
 								copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 							)}
 						>
 							<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 							<span>CSV</span>
-						</button>
-						<button
+						</Button>
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
 							onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, getDisplayRows()))}
 							title="Copy table as Markdown"
 							aria-label="Copy Markdown"
 							data-md-table-copy-md=""
 							className={cn(
-								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
+								"gap-1 rounded-xs px-1.5 font-mono text-meta hover:bg-hover",
 								copiedMd ? "text-green" : "text-subtle hover:text-ink",
 							)}
 						>
 							<Icon name={copiedMd ? "check" : "copy"} size={14} />
 							<span>MD</span>
-						</button>
-						<button
+						</Button>
+						<IconButton
 							type="button"
+							label="Close table filter"
+							variant="ghost"
+							size="icon-xs"
 							onClick={() => {
 								setQuery("");
 								setFilterOpen(false);
 							}}
-							aria-label="Close table filter"
 							title="Close filter (Esc)"
 							data-md-table-filter-toggle=""
-							className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="shrink-0 rounded-xs text-subtle hover:bg-hover hover:text-ink"
 						>
 							<Icon name="close" size={14} />
-						</button>
+						</IconButton>
 					</div>
 				</div>
 			)}
@@ -424,57 +429,69 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 					data-md-table-actions=""
 				>
 					{hasActiveSort && (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
 							onClick={() => table.resetSorting()}
-							className="inline-flex h-5 cursor-pointer items-center rounded-xs px-1.5 font-sans text-meta text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="rounded-xs px-1.5 font-sans text-meta text-subtle hover:bg-hover hover:text-ink"
 						>
 							Reset
-						</button>
+						</Button>
 					)}
-					<button
+					<IconButton
 						type="button"
+						label="Filter rows"
+						variant="ghost"
+						size="icon-xs"
 						onClick={toggleFilter}
 						aria-pressed={false}
 						title="Filter rows"
-						aria-label="Filter rows"
 						data-md-table-filter-toggle=""
-						className="inline-flex size-5 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
+						className="rounded-xs text-subtle hover:bg-hover hover:text-ink"
 					>
 						<Icon name="search" size={14} />
-					</button>
-					<button
+					</IconButton>
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						onClick={() => copyCsv(formatTableAsCsv(parsed.headers, getDisplayRows()))}
 						title="Copy table as CSV"
 						aria-label="Copy CSV"
 						data-md-table-copy-csv=""
 						className={cn(
-							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
+							"gap-1 rounded-xs px-1.5 font-mono text-meta hover:bg-hover",
 							copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 						)}
 					>
 						<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 						<span>CSV</span>
-					</button>
-					<button
+					</Button>
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, getDisplayRows()))}
 						title="Copy table as Markdown"
 						aria-label="Copy Markdown"
 						data-md-table-copy-md=""
 						className={cn(
-							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
+							"gap-1 rounded-xs px-1.5 font-mono text-meta hover:bg-hover",
 							copiedMd ? "text-green" : "text-subtle hover:text-ink",
 						)}
 					>
 						<Icon name={copiedMd ? "check" : "copy"} size={14} />
 						<span>MD</span>
-					</button>
+					</Button>
 				</div>
 			)}
 
-			<div ref={setScrollContainer} data-markdown-table-scroll="" className={cn("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
+			<div
+				ref={setScrollContainer}
+				data-markdown-table-scroll=""
+				className={cn("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}
+			>
 				<table className="!my-0 !w-full">
 					<thead className={shouldVirtualize ? "sticky top-0 z-[1]" : undefined}>
 						{table.getHeaderGroups().map((headerGroup) => (
@@ -491,13 +508,12 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 											className="!p-0"
 											aria-sort={activeSort === "asc" ? "ascending" : activeSort === "desc" ? "descending" : "none"}
 										>
-											<button
-												type="button"
+											<Pressable
 												onClick={header.column.getToggleSortingHandler()}
 												data-md-table-sort={String(colIdx)}
 												className={cn(
-													"group/th flex w-full cursor-pointer items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left transition-colors hover:bg-hover/40",
-																colIdx === 0 && "pl-0",
+													"group/th flex w-full items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left hover:bg-hover/40",
+													colIdx === 0 && "pl-0",
 													align === "right" && "justify-end",
 													align === "center" && "justify-center",
 												)}
@@ -530,7 +546,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 														aria-hidden="true"
 													/>
 												)}
-											</button>
+											</Pressable>
 										</th>
 									);
 								})}

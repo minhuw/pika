@@ -46,7 +46,15 @@ export function buildManyAgents(like: NodeView, agentLike: AgentInfo, count = 60
 				settings: {},
 				worktrees: [
 					{ path, branch: "main", head: "8fe08da", isMain: true, prunable: false, locked: false, detached: false },
-					{ path: `${path}.sidebar`, branch: "minhuw/docs-sidebar", head: "3bf4a7f", isMain: false, prunable: false, locked: false, detached: false },
+					{
+						path: `${path}.sidebar`,
+						branch: "minhuw/docs-sidebar",
+						head: "3bf4a7f",
+						isMain: false,
+						prunable: false,
+						locked: false,
+						detached: false,
+					},
 				],
 			};
 		});
@@ -69,13 +77,21 @@ export function buildManyAgents(like: NodeView, agentLike: AgentInfo, count = 60
 					runState,
 					pinned: false,
 					pendingRequests:
-						runState === "waiting_approval" ? agentLike.pendingRequests.map((request) => ({ ...request, createdAt: request.createdAt - index * 3 * 3_600_000 })) : [],
+						runState === "waiting_approval"
+							? agentLike.pendingRequests.map((request) => ({ ...request, createdAt: request.createdAt - index * 3 * 3_600_000 }))
+							: [],
 					updatedAt: (agentLike.updatedAt ?? 0) - index * 420_000,
 				};
 			});
 		const node: NodeView = { ...like, info: { ...like.info, id: spec.id, name: spec.name }, agents: own, checkouts };
 		for (const agent of own) {
-			agents.push({ key: `${spec.id}\nagent:${agent.agentId}`, node, agent, place: placeKey(agent.checkoutId!, agent.worktreePath!), where: `main · ${agent.cwd}` });
+			agents.push({
+				key: `${spec.id}\nagent:${agent.agentId}`,
+				node,
+				agent,
+				place: placeKey(agent.checkoutId!, agent.worktreePath!),
+				where: `main · ${agent.cwd}`,
+			});
 		}
 		return node;
 	});

@@ -4,15 +4,9 @@ import { PikaLogo } from "../components/icons";
 import { Callout } from "../components/ui";
 import { Button } from "../components/ui/button";
 import type { NodesSnapshot } from "../nodes/client";
-import { parsePairLink, type ParsedPairLink } from "../nodes/contract";
-import {
-	clearMemoryPendingPair,
-	clearPendingPair,
-	isPairErrorCode,
-	peekMemoryPendingPair,
-	peekPendingPair,
-} from "../nodes/pair";
+import { type ParsedPairLink, parsePairLink } from "../nodes/contract";
 import { PairCommandBox, PairFlow } from "../nodes/PairFlow";
+import { clearMemoryPendingPair, clearPendingPair, isPairErrorCode, peekMemoryPendingPair, peekPendingPair } from "../nodes/pair";
 import { useWorkspaceRuntime } from "../nodes/runtime";
 
 const EMPTY_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
@@ -38,9 +32,7 @@ export function PairPage() {
 	const navigate = useNavigate();
 	const runtime = useWorkspaceRuntime();
 
-	const [parsed, setParsed] = useState<ParsedPairLink | undefined>(() =>
-		readIncomingPairLink(nodeId, location.hash),
-	);
+	const [parsed, setParsed] = useState<ParsedPairLink | undefined>(() => readIncomingPairLink(nodeId, location.hash));
 	const parsedRef = useRef(parsed);
 	parsedRef.current = parsed;
 
@@ -83,21 +75,14 @@ export function PairPage() {
 	}, [runtime]);
 
 	const client = runtime.client;
-	const snapshot = useSyncExternalStore(
-		client?.subscribe ?? noop,
-		client?.getSnapshot ?? (() => EMPTY_SNAPSHOT),
-	);
+	const snapshot = useSyncExternalStore(client?.subscribe ?? noop, client?.getSnapshot ?? (() => EMPTY_SNAPSHOT));
 	const resolvedNodeId = parsed?.nodeId ?? nodeId;
 	const view = snapshot.nodes.find((item) => item.info.id === resolvedNodeId);
 	const isLinkError = Boolean(
 		view?.link.kind === "closed" &&
 			(isPairErrorCode(view.link.code) || view.link.code === "handshake_timeout" || view.link.code === "handshake_failed"),
 	);
-	const stageLabel = !parsed || isLinkError
-		? "Error"
-		: view?.link.kind === "awaiting_approval"
-			? "Waiting"
-			: "Connect";
+	const stageLabel = !parsed || isLinkError ? "Error" : view?.link.kind === "awaiting_approval" ? "Waiting" : "Connect";
 
 	const goWorkspace = () => {
 		if (resolvedNodeId) navigate(`/workspace/${encodeURIComponent(resolvedNodeId)}`, { replace: true });
@@ -120,9 +105,7 @@ export function PairPage() {
 						<h1 className="text-[18px] font-semibold text-ink">This link is incomplete</h1>
 						<div className="mt-4">
 							<Callout tone="red" icon="alert">
-								<p className="text-ui text-red">
-									The pairing token is missing or invalid. Nothing was connected.
-								</p>
+								<p className="text-ui text-red">The pairing token is missing or invalid. Nothing was connected.</p>
 							</Callout>
 						</div>
 						<p className="mt-4 text-ui text-muted">

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/icons";
 import { Markdown, MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
-import { cn } from "../components/ui";
+import { Button, cn, Pressable } from "../components/ui";
 import { StatusGlyph } from "../nodes/workspace/status";
 
 type CadenceId = "coalesced" | "bursty" | "jagged";
@@ -64,8 +64,8 @@ const SCENARIOS: readonly { id: ScenarioId; label: string; markdown: string }[] 
 			"```rust",
 			"pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {",
 			"    tx.execute_batch(CATALOG_SCHEMA_SQL)?;",
-			"    #[cfg(not(target_arch = \"wasm32\"))]",
-			"    tx.execute_batch(\"PRAGMA user_version = 1;\")?;",
+			'    #[cfg(not(target_arch = "wasm32"))]',
+			'    tx.execute_batch("PRAGMA user_version = 1;")?;',
 			"    Ok(())",
 			"}",
 			"```",
@@ -107,11 +107,14 @@ export function StreamingPreview() {
 
 	useEffect(() => {
 		if (paused || fedLen >= fullText.length) return;
-		const timer = setTimeout(() => {
-			const size = cadence.chunkChars[chunkIdxRef.current % cadence.chunkChars.length] ?? 18;
-			chunkIdxRef.current += 1;
-			setFedLen((prev) => Math.min(fullText.length, prev + size));
-		}, fedLen === 0 ? 120 : cadence.intervalMs);
+		const timer = setTimeout(
+			() => {
+				const size = cadence.chunkChars[chunkIdxRef.current % cadence.chunkChars.length] ?? 18;
+				chunkIdxRef.current += 1;
+				setFedLen((prev) => Math.min(fullText.length, prev + size));
+			},
+			fedLen === 0 ? 120 : cadence.intervalMs,
+		);
 		return () => clearTimeout(timer);
 	}, [cadence, fedLen, fullText.length, paused]);
 
@@ -123,9 +126,7 @@ export function StreamingPreview() {
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-streaming-preview="">
 				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 					<div className="flex min-w-0 items-center gap-3">
-						<h1 className="truncate text-ui font-semibold text-ink">
-							Streaming Playback
-						</h1>
+						<h1 className="truncate text-ui font-semibold text-ink">Streaming Playback</h1>
 						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta text-subtle tnum" data-stream-status="">
 							{streaming ? <StatusGlyph mark="working" size={14} /> : <span className="size-1.5 rounded-full bg-green" />}
 							<span>{paused ? "Paused" : streaming ? "Streaming" : "Settled"}</span>
@@ -152,38 +153,27 @@ export function StreamingPreview() {
 									{ id: "smooth", label: "Smooth" },
 								] as const
 							).map((item) => (
-								<button
+								<Pressable
 									key={item.id}
 									type="button"
 									onClick={() => setViewMode(item.id)}
 									aria-pressed={viewMode === item.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										viewMode === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{item.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
-						<button
-							type="button"
-							onClick={() => setPaused((p) => !p)}
-							disabled={!streaming}
-							data-stream-pause=""
-							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-soft px-2.5 text-meta font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
-						>
+						<Button type="button" variant="secondary" onClick={() => setPaused((p) => !p)} disabled={!streaming} data-stream-pause="">
 							{paused ? "Resume" : "Pause"}
-						</button>
-						<button
-							type="button"
-							onClick={restart}
-							data-stream-replay=""
-							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-ink px-2.5 text-meta font-medium text-page transition-opacity hover:opacity-90"
-						>
+						</Button>
+						<Button type="button" variant="default" onClick={restart} data-stream-replay="">
 							<Icon name="refresh" size={14} />
 							<span>Replay</span>
-						</button>
+						</Button>
 					</div>
 				</div>
 
@@ -192,19 +182,19 @@ export function StreamingPreview() {
 						<span className="text-meta font-medium text-subtle">Cadence</span>
 						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Network cadence">
 							{CADENCES.map((item) => (
-								<button
+								<Pressable
 									key={item.id}
 									type="button"
 									onClick={() => setCadenceId(item.id)}
 									aria-pressed={cadenceId === item.id}
 									data-stream-cadence={item.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										cadenceId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{item.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					</div>
@@ -212,19 +202,19 @@ export function StreamingPreview() {
 						<span className="text-meta font-medium text-subtle">Fixture</span>
 						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Scenario">
 							{SCENARIOS.map((item) => (
-								<button
+								<Pressable
 									key={item.id}
 									type="button"
 									onClick={() => setScenarioId(item.id)}
 									aria-pressed={scenarioId === item.id}
 									data-stream-scenario={item.id}
 									className={cn(
-										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
+										"h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										scenarioId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
 									{item.label}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					</div>

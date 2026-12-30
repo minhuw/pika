@@ -1,9 +1,13 @@
 import { Files, GitBranch, Search } from "lucide-react";
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router";
+import { useShallow } from "zustand/react/shallow";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
-import { uiIcon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { Callout, cn } from "../../components/ui";
+import { Button, IconButton } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Pressable } from "../../components/ui/pressable";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
@@ -13,39 +17,35 @@ import { type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import {
-	displayFingerprint,
-	parsePairLink,
 	type AttentionItem,
 	type AttentionResolveRequest,
+	displayFingerprint,
 	type ParsedPairLink,
+	parsePairLink,
 	type TerminalInfo,
 } from "../../nodes/contract";
-import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../../nodes/pair";
-import { PairCommandBox, PairErrorView, PairFlow } from "../../nodes/PairFlow";
-import { Icon } from "../../components/icons";
-import { Button } from "../../components/ui/button";
-import { Input } from "../../components/ui/input";
 import type { EditorStore } from "../../nodes/editor";
 import { ChangesPanel, Explorer, type useChanges } from "../../nodes/FilePanel";
+import { PairCommandBox, PairErrorView, PairFlow } from "../../nodes/PairFlow";
+import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../../nodes/pair";
 import { AgentRail, type AgentRailProps, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
 import { BotsSidebar } from "../../nodes/workspace/BotsView";
-import type { UnreadTurn } from "../../nodes/workspace/inbox";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
-import { SearchPanel } from "../../nodes/workspace/SearchPanel";
-import type { CodeContextSelection } from "../../nodes/workspace/surfaceContext";
+import type { UnreadTurn } from "../../nodes/workspace/inbox";
 import { activeTab, type FileTab as FileTabSpec, type Workspace } from "../../nodes/workspace/model";
 import type { RailNode } from "../../nodes/workspace/places";
+import { SearchPanel } from "../../nodes/workspace/SearchPanel";
+import type { CodeContextSelection } from "../../nodes/workspace/surfaceContext";
+import { selectWorkspaceSidebar } from "./shellSelectors";
 import { enrolCommand, errorMessage } from "./store";
 import type { useAgentWorkspaceActions, useServerWorkspaces } from "./useAgentWorkspaceActions";
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { ChatroomsWorkbenchSidebar, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
 import { DEFAULT_DESKTOP_DISPLAYS, type useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
-import { selectWorkspaceSidebar } from "./shellSelectors";
 import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
-import { useShallow } from "zustand/react/shallow";
 
 export interface WorkspaceSidebarProps {
 	client: NodesClient | null;
@@ -147,10 +147,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 			data-file-panel={isCodeSidebar ? "" : undefined}
 		>
 			{domain === "pika" ? (
-				<PikaArchiveSidebar
-					section={pikaSection}
-					onSelectSection={thenClose(props.onSelectPikaSection)}
-				/>
+				<PikaArchiveSidebar section={pikaSection} onSelectSection={thenClose(props.onSelectPikaSection)} />
 			) : domain === "conversations" ? (
 				<ConversationsSidebar
 					cloudEnabled={props.cloudCtrl.enabled}
@@ -171,24 +168,12 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					isDraft={props.cloudCtrl.draftMode}
 					onSelect={thenClose(props.cloudCtrl.selectConversation)}
 					onNewConversation={thenClose(props.cloudCtrl.startNewDraft)}
-					onTogglePin={(conv) =>
-						void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })
-					}
-					onArchive={(conv) =>
-						void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })
-					}
-					onUnarchive={(conv) =>
-						void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })
-					}
-					onDelete={(conv) =>
-						void props.cloudCtrl.deleteConversation(conv, { allowNonSelected: true })
-					}
-					onRepairArchive={(conv) =>
-						void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })
-					}
-					onExport={(conv) =>
-						void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })
-					}
+					onTogglePin={(conv) => void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })}
+					onArchive={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })}
+					onUnarchive={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })}
+					onDelete={(conv) => void props.cloudCtrl.deleteConversation(conv, { allowNonSelected: true })}
+					onRepairArchive={(conv) => void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })}
+					onExport={(conv) => void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })}
 					commands={shell.commands}
 				/>
 			) : domain === "bots" ? (
@@ -206,11 +191,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					commands={shell.commands}
 				/>
 			) : domain === "chatrooms" ? (
-				<ChatroomsWorkbenchSidebar
-					ctrl={props.chatroomsCtrl}
-					commands={shell.commands}
-					onNavigate={closePhoneSidebar}
-				/>
+				<ChatroomsWorkbenchSidebar ctrl={props.chatroomsCtrl} commands={shell.commands} onNavigate={closePhoneSidebar} />
 			) : isCodeSidebar ? (
 				<CodeSidebar
 					sidebar={layout.sidebar}
@@ -317,7 +298,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 	);
 }
 
-
 /** Mode-native Left Sidebar for Code / Writing modes: Cursor-style single-row icon switcher (Files, Search, Changes). */
 export function CodeSidebar({
 	sidebar,
@@ -364,21 +344,16 @@ export function CodeSidebar({
 	const tabBtn = (active: boolean) =>
 		cn(
 			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-			active
-				? "bg-hover text-ink"
-				: "text-muted hover:bg-hover hover:text-ink",
+			active ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
 		);
 
 	return (
 		<>
-			<div
-				className="flex shrink-0 items-center gap-1 px-2 pb-2"
-				data-rail-header=""
-			>
+			<div className="flex shrink-0 items-center gap-1 px-2 pb-2" data-rail-header="">
 				<div className="flex items-center gap-0.5" role="toolbar" aria-label="Explorer views">
-					<button
+					<IconButton
 						type="button"
-						aria-label="Files"
+						label="Files"
 						aria-pressed={sidebar === "files"}
 						data-active={sidebar === "files" ? "true" : undefined}
 						data-activity="files"
@@ -387,10 +362,10 @@ export function CodeSidebar({
 						className={cn(tabBtn(sidebar === "files"), "w-7")}
 					>
 						<Files {...uiIcon(16)} />
-					</button>
-					<button
+					</IconButton>
+					<IconButton
 						type="button"
-						aria-label="Search"
+						label="Search"
 						aria-pressed={sidebar === "search"}
 						data-active={sidebar === "search" ? "true" : undefined}
 						data-activity="search"
@@ -399,16 +374,16 @@ export function CodeSidebar({
 						className={cn(tabBtn(sidebar === "search"), "w-7")}
 					>
 						<Search {...uiIcon(16)} />
-					</button>
-					<button
+					</IconButton>
+					<IconButton
 						type="button"
-						aria-label={changeCount > 0 ? `Changes (${changeCount})` : "Changes"}
+						label={changeCount > 0 ? `Changes (${changeCount})` : "Changes"}
 						aria-pressed={sidebar === "changes"}
 						data-active={sidebar === "changes" ? "true" : undefined}
 						data-activity="changes"
 						onClick={() => onSidebar("changes")}
 						{...tip("Changes")}
-						className={cn(tabBtn(sidebar === "changes"), changeCount > 0 ? "px-1.5" : "w-7")}
+						className={cn(tabBtn(sidebar === "changes"), changeCount > 0 ? "w-auto px-1.5" : "w-7")}
 					>
 						<GitBranch {...uiIcon(16)} />
 						{changeCount > 0 && (
@@ -416,7 +391,7 @@ export function CodeSidebar({
 								{changeCount.toLocaleString("en")}
 							</span>
 						)}
-					</button>
+					</IconButton>
 				</div>
 			</div>
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-line ws-card">
@@ -477,13 +452,13 @@ function CommandLine({ command }: { command: string }) {
 	return (
 		<div className="mt-2 flex items-stretch rounded-sm border border-line bg-code" data-enrol-command={command}>
 			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-ui whitespace-nowrap select-all">{command}</code>
-			<button
+			<Pressable
 				type="button"
 				className="shrink-0 border-l border-line px-3 text-ui text-muted hover:text-ink"
 				onClick={() => void copy(command)}
 			>
 				{copied ? "Copied" : "Copy"}
-			</button>
+			</Pressable>
 		</div>
 	);
 }
@@ -527,8 +502,7 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 	};
 
 	if (pastedLink) {
-		const targetView =
-			pastedLink.nodeId === view.info.id ? view : snapshot.nodes.find((item) => item.info.id === pastedLink.nodeId);
+		const targetView = pastedLink.nodeId === view.info.id ? view : snapshot.nodes.find((item) => item.info.id === pastedLink.nodeId);
 		return (
 			<Panel>
 				<PairFlow
@@ -908,9 +882,7 @@ export function NodeLinkState({
 					<div className="flex flex-wrap items-center justify-between gap-3">
 						<div className="min-w-0">
 							<div className="text-ui font-medium text-ink">Already have a link or code?</div>
-							<div className="mt-0.5 text-meta text-muted">
-								Useful if {view.info.name} uses a different address than this tab.
-							</div>
+							<div className="mt-0.5 text-meta text-muted">Useful if {view.info.name} uses a different address than this tab.</div>
 						</div>
 						<Button
 							type="button"
@@ -965,14 +937,9 @@ export function NodeLinkState({
 
 				<p className="mt-6 text-meta text-muted">
 					Using an older pika-node?{" "}
-					<button
-						type="button"
-						onClick={() => client.pair(id)}
-						className="font-medium text-blue hover:underline"
-						data-pair-node=""
-					>
+					<Pressable type="button" onClick={() => client.pair(id)} className="font-medium text-blue hover:underline" data-pair-node="">
 						Pair with fingerprint instead
-					</button>
+					</Pressable>
 				</p>
 			</div>
 		);

@@ -54,6 +54,12 @@ it("loads every late part of the app through late.ts", () => {
 	const bare = readdirSync(SRC, { recursive: true, encoding: "utf8" })
 		.filter((file) => /\.tsx?$/.test(file) && !file.endsWith(".d.ts"))
 		.flatMap((file) => bareImports(readFileSync(SRC + file, "utf8")).map((what) => `${file} ${what}`));
-	expect(bare.filter((each) => !(each in EXCEPTIONS)), "load it with late, latePart or onDemand (src/lib/late.ts)").toEqual([]);
-	expect(Object.keys(EXCEPTIONS).filter((each) => !bare.includes(each)), "exceptions that are not needed any more").toEqual([]);
+	expect(
+		bare.filter((each) => !(each in EXCEPTIONS)),
+		"load it with late, latePart or onDemand (src/lib/late.ts)",
+	).toEqual([]);
+	expect(
+		Object.keys(EXCEPTIONS).filter((each) => !bare.includes(each)),
+		"exceptions that are not needed any more",
+	).toEqual([]);
 });

@@ -1,20 +1,20 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, type ReactNode } from "react";
-import { PikaLink as Link } from "../components/PikaLink";
+import { type ReactNode, useMemo } from "react";
 import { CodeBlock } from "../components/code";
 import { Icon } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { Badge, Disclosure } from "../components/ui";
+import { PikaLink as Link } from "../components/PikaLink";
+import { Badge, Disclosure, Pressable } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatDuration, plural } from "../lib/format";
 import { childLabel } from "../lib/labels";
 import type { ChildSession, SessionDetail } from "../lib/types";
 import { useViewState } from "../lib/viewState";
 import { KindBullet } from "../trace/parts";
-import { SessionViewContext, useSessionView, type SessionViewContextValue } from "./context";
+import { SessionViewContext, type SessionViewContextValue, useSessionView } from "./context";
+import { TurnList } from "./TurnList";
 import { registerToolRenderer } from "./tools/registry";
 import { argString, Chevron, okResult, resultText, type ToolRenderProps } from "./tools/shared";
-import { TurnList } from "./TurnList";
 
 const MAX_DEPTH = 8;
 
@@ -88,15 +88,15 @@ function InlineToggle({ child, label }: { child: ChildSession; label: ReactNode 
 	const [open, setOpen] = useViewState(`inline:${sessionId}:${child.id}`, false);
 	return (
 		<div data-inline-toggle={child.id}>
-			<button
-				type="button"
+			<Pressable
+				variant="row"
 				aria-expanded={open}
 				onClick={() => setOpen(!open)}
-				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-sm px-1 py-0.5 text-left text-ui text-muted hover:bg-hover hover:text-ink"
+				className="-mx-1 w-[calc(100%+0.5rem)] gap-1.5 rounded-sm px-1 py-0.5 text-ui text-muted hover:bg-hover hover:text-ink"
 			>
 				<Chevron open={open} />
 				{label}
-			</button>
+			</Pressable>
 			{open && <InlineSession child={child} />}
 		</div>
 	);

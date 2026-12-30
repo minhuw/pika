@@ -1,10 +1,10 @@
 import type { GlyphName } from "../components/glyphs";
 import { formatDuration } from "../lib/format";
-import type { SessionTrace, TraceChild, TraceLlmRecord, TraceRecord, TraceToolRecord, TraceTurn } from "../lib/types";
 import type { Family } from "../lib/turnKinds";
+import type { SessionTrace, TraceChild, TraceLlmRecord, TraceRecord, TraceToolRecord, TraceTurn } from "../lib/types";
 import { parseToolName } from "../session/tools/shared";
 
-export { FAMILIES, FAMILY_CLASSES, FAMILY_GLYPHS, FAMILY_LABELS, familyColor, familyTint, type Family } from "../lib/turnKinds";
+export { FAMILIES, FAMILY_CLASSES, FAMILY_GLYPHS, FAMILY_LABELS, type Family, familyColor, familyTint } from "../lib/turnKinds";
 
 const SHELL = new Set(["bash", "shell", "powershell", "sh", "zsh"]);
 const READ = new Set([
@@ -147,7 +147,8 @@ export function showsToolName(record: TraceRecord): boolean {
 /** The first short string argument, for tools without a summary of their own. */
 export function firstStringArg(args: unknown): string | undefined {
 	if (!args || typeof args !== "object") return undefined;
-	for (const value of Object.values(args as Record<string, unknown>)) if (typeof value === "string" && value.length <= 400) return value.split("\n")[0];
+	for (const value of Object.values(args as Record<string, unknown>))
+		if (typeof value === "string" && value.length <= 400) return value.split("\n")[0];
 	return undefined;
 }
 
@@ -157,7 +158,8 @@ export function recordSummary(record: TraceRecord): string {
 		case "llm":
 			if (record.error) return record.error;
 			if (record.text) return record.text;
-			if (record.toolCalls) return `${record.toolCalls} tool call${record.toolCalls === 1 ? "" : "s"}${record.thinking ? " after thinking" : ""}`;
+			if (record.toolCalls)
+				return `${record.toolCalls} tool call${record.toolCalls === 1 ? "" : "s"}${record.thinking ? " after thinking" : ""}`;
 			return record.thinking ? "Thinking" : "";
 		case "tool":
 			return record.summary ?? "";
@@ -178,7 +180,8 @@ export function recordIsError(record: TraceRecord): boolean {
 export function recordSpan(record: TraceRecord): { start: number | undefined; end: number | undefined } {
 	if (record.kind === "compaction" || record.kind === "branch-summary") return { start: record.at, end: record.at };
 	if (record.kind === "tool") {
-		const end = record.end ?? (record.start !== undefined && record.durationMs !== undefined ? record.start + record.durationMs : undefined);
+		const end =
+			record.end ?? (record.start !== undefined && record.durationMs !== undefined ? record.start + record.durationMs : undefined);
 		return { start: record.start ?? record.end, end };
 	}
 	return { start: record.start ?? record.end, end: record.end ?? record.start };
@@ -249,7 +252,11 @@ export function childSpan(
 }
 
 /** The tool call that spawned a child, if the trace has it. */
-export function spawningCall(trace: Pick<SessionTrace, "records">, child: TraceChild, index?: SpawningCallIndex): TraceToolRecord | undefined {
+export function spawningCall(
+	trace: Pick<SessionTrace, "records">,
+	child: TraceChild,
+	index?: SpawningCallIndex,
+): TraceToolRecord | undefined {
 	return lookupSpawningCall(index ?? cachedSpawningCallIndex(trace.records), child);
 }
 

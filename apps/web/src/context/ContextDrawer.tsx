@@ -1,24 +1,24 @@
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { Badge, Button, Callout, cn, Disclosure, ErrorState, SkeletonLines } from "../components/ui";
 import { Drawer, DrawerContent, DrawerTitle } from "../components/ui/drawer";
-import { useApi, type PikaApi } from "../lib/api";
+import { type PikaApi, useApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount, formatDateTime, plural } from "../lib/format";
 import type { EntriesPage, Entry, ModelRequest } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
 import {
+	type Block,
+	type NormalMessage,
+	type NormalRequest,
 	newMessageStart,
 	normalizeRequest,
 	reconstructContextFromAncestry,
 	SHAPE_LABELS,
 	systemSections,
-	type Block,
-	type NormalMessage,
-	type NormalRequest,
 	type ToolDeclaration,
 } from "./payload";
 
@@ -53,17 +53,19 @@ export function ContextButton({ sessionId, entry }: { sessionId: string; entry: 
 	const open = useContext(ContextDrawerContext);
 	if (!open || !entry.id) return null;
 	return (
-		<button
+		<Button
 			type="button"
+			variant="ghost"
+			size="xs"
 			onClick={() => open({ sessionId, seq: entry.seq })}
-			className="flex shrink-0 items-center gap-1 rounded-sm px-1 text-meta text-muted hover:bg-hover hover:text-ink"
+			className="shrink-0"
 			aria-label="Show what the model saw"
 			title="What the model saw"
 			data-context-button={String(entry.seq)}
 		>
 			<Icon name="eye" size={14} />
 			Context
-		</button>
+		</Button>
 	);
 }
 
@@ -322,9 +324,15 @@ function LongText({ text, mono = false }: { text: string; mono?: boolean }) {
 				{shown || <span className="text-muted italic">(empty)</span>}
 			</div>
 			{long && (
-				<button type="button" onClick={() => setFull(!full)} className="mt-0.5 rounded-sm px-1 text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+				<Button
+					type="button"
+					variant="ghost"
+					size="xs"
+					onClick={() => setFull(!full)}
+					className="mt-0.5 px-1 underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+				>
 					{full ? "Show less" : `Show all ${text.length.toLocaleString("en-US")} characters`}
-				</button>
+				</Button>
 			)}
 		</div>
 	);
@@ -336,7 +344,10 @@ function BlockView({ block }: { block: Block }) {
 			return <LongText text={block.text} />;
 		case "thinking":
 			return (
-				<Disclosure className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+				<Disclosure
+					className="text-ui text-muted"
+					label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}
+				>
 					{block.text ? <LongText text={block.text} /> : <span className="italic">No visible text</span>}
 				</Disclosure>
 			);
@@ -518,9 +529,15 @@ function RawJson({ payload }: { payload: unknown }) {
 				<code>{shown}</code>
 			</pre>
 			{shown.length < text.length && (
-				<button type="button" onClick={() => setAll(true)} className="mt-1 rounded-sm px-1 text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+				<Button
+					type="button"
+					variant="ghost"
+					size="xs"
+					onClick={() => setAll(true)}
+					className="mt-1 px-1 underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+				>
 					Show all {text.length.toLocaleString("en-US")} characters
-				</button>
+				</Button>
 			)}
 		</div>
 	);
@@ -595,7 +612,10 @@ function RequestBody({
 				</Section>
 			) : (
 				<>
-					<Section title="System prompt" meta={normal.system ? <span className="font-normal">· {formatCount(normal.system.length)} chars</span> : undefined}>
+					<Section
+						title="System prompt"
+						meta={normal.system ? <span className="font-normal">· {formatCount(normal.system.length)} chars</span> : undefined}
+					>
 						{normal.systemMissing.map((hash, index) => (
 							<BlockView key={`missing:${index}`} block={{ kind: "missing", hash }} />
 						))}
@@ -623,7 +643,11 @@ function RequestBody({
 						title={`Messages · ${formatCount(normal.messages.length)}`}
 						meta={
 							<span className="font-normal" data-new-count={newCount}>
-								{newFrom !== undefined ? `· ${plural(newCount, "new message")} since the previous request` : previousKnown ? "· first request in this session" : ""}
+								{newFrom !== undefined
+									? `· ${plural(newCount, "new message")} since the previous request`
+									: previousKnown
+										? "· first request in this session"
+										: ""}
 							</span>
 						}
 					>
@@ -654,11 +678,15 @@ export function ContextView({ target, scrollPane }: { target: ContextTarget; scr
 	const previousRequest = reconstructed.data?.previousReconstructed ?? undefined;
 
 	const normal = useMemo(
-		() => (activeRequest ? normalizeRequest(activeRequest.payload, { fidelity: activeRequest.fidelity, api: activeRequest.api }) : undefined),
+		() =>
+			activeRequest ? normalizeRequest(activeRequest.payload, { fidelity: activeRequest.fidelity, api: activeRequest.api }) : undefined,
 		[activeRequest],
 	);
 	const previousNormal = useMemo(
-		() => (previousRequest ? normalizeRequest(previousRequest.payload, { fidelity: previousRequest.fidelity, api: previousRequest.api }) : undefined),
+		() =>
+			previousRequest
+				? normalizeRequest(previousRequest.payload, { fidelity: previousRequest.fidelity, api: previousRequest.api })
+				: undefined,
 		[previousRequest],
 	);
 	const newFrom = useMemo(
@@ -673,15 +701,7 @@ export function ContextView({ target, scrollPane }: { target: ContextTarget; scr
 	}
 	if (!normal || !activeRequest) return null;
 	const previousKnown = reconstructed.isSuccess && reconstructed.data.previousReconstructed === null;
-	return (
-		<RequestBody
-			request={activeRequest}
-			normal={normal}
-			newFrom={newFrom}
-			previousKnown={previousKnown}
-			scrollPane={scrollPane}
-		/>
-	);
+	return <RequestBody request={activeRequest} normal={normal} newFrom={newFrom} previousKnown={previousKnown} scrollPane={scrollPane} />;
 }
 
 export function ContextDrawer({ target, onClose }: { target: ContextTarget; onClose: () => void }) {

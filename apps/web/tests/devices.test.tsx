@@ -2,14 +2,14 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AccountSessionsSection } from "../src/components/settings/AccountSessionsSection";
-import { NodeUpgradeControl } from "../src/components/settings/NodeUpgradeControl";
 import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
+import { NodeUpgradeControl } from "../src/components/settings/NodeUpgradeControl";
 import type { NodeSummary } from "../src/lib/types";
 import { buildPinnedJoinTicket } from "../src/nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../src/nodes/CloneCheckoutDialog";
-import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
 import { NodesClient } from "../src/nodes/client";
 import type { ClientMessage } from "../src/nodes/contract";
+import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
 import { Sha256 } from "../src/nodes/sha256";
 import { FakeNode, nodeCrypto, socketTo } from "./support/fakeNode";
 import { browserSession, SAFARI_MAC } from "./support/fixtures";
@@ -17,23 +17,40 @@ import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse, pinFakeNode, reply } from "./support/workspace";
 
-const makeNode = (id: string, overrides: Partial<NodeSummary> = {}): NodeSummary =>
-	({ id, name: id, online: true, readAccess: false, host: `${id}.local`, lastSeenAt: "2026-12-01T10:00:00Z", ...overrides });
-const signedIn = (extra: Parameters<typeof createFakeServer>[0] = {}) => createFakeServer({ password: "hunter2", authenticated: true, ...extra });
+const makeNode = (id: string, overrides: Partial<NodeSummary> = {}): NodeSummary => ({
+	id,
+	name: id,
+	online: true,
+	readAccess: false,
+	host: `${id}.local`,
+	lastSeenAt: "2026-12-01T10:00:00Z",
+	...overrides,
+});
+const signedIn = (extra: Parameters<typeof createFakeServer>[0] = {}) =>
+	createFakeServer({ password: "hunter2", authenticated: true, ...extra });
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const clickSel = (sel: string, root: ParentNode = document) => fireEvent.click(q(sel, root)!);
 const fillSel = (sel: string, value: string, root: ParentNode = document) => fireEvent.change(q(sel, root)!, { target: { value } });
 const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document, opts?: Parameters<typeof waitFor>[1]) =>
-	waitFor(() => { const el = q<T>(sel, root); if (!el) throw new Error(`missing ${sel}`); return el; }, opts);
-const waitCount = (sel: string, n: number, opts?: Parameters<typeof waitFor>[1]) => waitFor(() => expect(document.querySelectorAll(sel)).toHaveLength(n), opts);
+	waitFor(() => {
+		const el = q<T>(sel, root);
+		if (!el) throw new Error(`missing ${sel}`);
+		return el;
+	}, opts);
+const waitCount = (sel: string, n: number, opts?: Parameters<typeof waitFor>[1]) =>
+	waitFor(() => expect(document.querySelectorAll(sel)).toHaveLength(n), opts);
 async function openAddNode(ui: ReactNode, fetchImpl: typeof fetch) {
 	renderWithApi(ui, fetchImpl, "/settings/nodes");
 	fireEvent.click(await screen.findByRole("button", { name: /Add Node/i }));
 	return screen.findByRole("dialog", { name: "Add Node" });
 }
 
-beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); });
-afterEach(() => { vi.useRealTimers(); });
+beforeAll(() => {
+	vi.stubGlobal("crypto", nodeCrypto);
+});
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 	it("links Settings from the band's More menu and opens /settings/nodes directly", async () => {
@@ -41,7 +58,14 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		const nav = await screen.findByRole("navigation", { name: "Main" }, firstRender);
 		await within(nav).findByRole("link", { name: "Active sessions" });
 		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
-		expect((await screen.findAllByRole("menuitem")).map((el) => el.textContent)).toEqual(["Chatrooms", "Memory", "Extensions", "Arena", "Documentation", "Settings"]);
+		expect((await screen.findAllByRole("menuitem")).map((el) => el.textContent)).toEqual([
+			"Chatrooms",
+			"Memory",
+			"Extensions",
+			"Arena",
+			"Documentation",
+			"Settings",
+		]);
 		fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
 		await waitEl("[data-client-settings='general']", document, firstRender);
 		view.unmount();
@@ -65,10 +89,17 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		fireEvent.click(screen.getByRole("switch", { name: "Agents can use documents on Alpha Mac" }));
 		await waitFor(() => expect(q("[data-document-access]")!.getAttribute("data-document-access")).toBe("on"));
 		expect(q("[data-read-access]")!.getAttribute("data-read-access")).toBe("on");
-		expect(server.mutations).toContainEqual(expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { documentAccess: true } }));
+		expect(server.mutations).toContainEqual(
+			expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { documentAccess: true } }),
+		);
 	});
 	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, and revokes", async () => {
-		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }), makeNode("node-beta", { name: "Beta Linux", online: false, readAccess: true })] });
+		const server = signedIn({
+			nodes: [
+				makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }),
+				makeNode("node-beta", { name: "Beta Linux", online: false, readAccess: true }),
+			],
+		});
 		renderApp("/settings/nodes", server.fetch);
 		await waitCount("[data-node]", 2, firstRender);
 		clickSel("[data-open-node='node-alpha']");
@@ -76,13 +107,18 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		expect(q("[data-read-access]")!.getAttribute("data-read-access")).toBe("off");
 		fireEvent.click(screen.getByRole("switch", { name: "Agents can read on Alpha Mac" }));
 		await waitFor(() => expect(q("[data-read-access]")!.getAttribute("data-read-access")).toBe("on"));
-		expect(server.mutations).toContainEqual(expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { readAccess: true } }));
-		clickSel("[data-rename-node-btn='node-alpha']"); fillSel("[data-rename-node-input]", "Studio Alpha"); clickSel("[data-rename-node-save]");
+		expect(server.mutations).toContainEqual(
+			expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { readAccess: true } }),
+		);
+		clickSel("[data-rename-node-btn='node-alpha']");
+		fillSel("[data-rename-node-input]", "Studio Alpha");
+		clickSel("[data-rename-node-save]");
 		await waitFor(() => expect(screen.getByRole("heading", { name: "Studio Alpha", level: 2 })).toBeTruthy());
 		clickSel("[data-node-detail-back]");
 		fireEvent.click(await waitEl("[data-open-node='node-beta']"));
 		await waitEl("[data-node-detail='node-beta']");
-		clickSel("[data-revoke-node-btn='node-beta']"); clickSel("[data-confirm-revoke-node]");
+		clickSel("[data-revoke-node-btn='node-beta']");
+		clickSel("[data-confirm-revoke-node]");
 		await waitFor(() => expect(q("[data-node='node-beta']")).toBeNull());
 	});
 	it("mints cookie-authenticated join tickets with canonical adminClient.publicKey and appends .sha256_hex(adminSpki)", async () => {
@@ -90,11 +126,21 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		const expectedHash = new Sha256().update(spkiBytes).hex();
 		expect(buildPinnedJoinTicket("pkt_abc", spkiBytes)).toBe(`pkt_abc.${expectedHash}`);
 		const server = signedIn({ nodes: [] });
-		const dialog = await openAddNode(<NodesSettingsSection adminIdentity={{ spki: "AQIDBAUGBwg", spkiBytes, fingerprint: "ff".repeat(32) }} />, server.fetch);
+		const dialog = await openAddNode(
+			<NodesSettingsSection adminIdentity={{ spki: "AQIDBAUGBwg", spkiBytes, fingerprint: "ff".repeat(32) }} />,
+			server.fetch,
+		);
 		fireEvent.change(within(dialog).getByLabelText("Optional node name"), { target: { value: "gpu-box" } });
 		clickSel("[data-mint-join-ticket]", dialog);
-		expect([(await waitEl("[data-pinned-join-ticket]", dialog)).textContent, q("[data-join-command]", dialog)!.textContent, q("[data-install-command]", dialog)!.textContent])
-			.toEqual([`pkt_FakeSecretTokenValueForTesting1234567890abc.${expectedHash}`, expect.stringContaining("pika-node join"), expect.stringContaining("node-stable/install.sh")]);
+		expect([
+			(await waitEl("[data-pinned-join-ticket]", dialog)).textContent,
+			q("[data-join-command]", dialog)!.textContent,
+			q("[data-install-command]", dialog)!.textContent,
+		]).toEqual([
+			`pkt_FakeSecretTokenValueForTesting1234567890abc.${expectedHash}`,
+			expect.stringContaining("pika-node join"),
+			expect.stringContaining("node-stable/install.sh"),
+		]);
 		expect(server.mutations).toContainEqual(
 			expect.objectContaining({
 				method: "POST",
@@ -110,10 +156,19 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 	});
 	it("renders read-only notice instead of error state when /api/v1/nodes and /api/v1/auth/sessions return 403 for Bearer pko_", async () => {
 		const server = signedIn({ nodes: [], browserSessions: [] });
-		renderWithApi(<><NodesSettingsSection /><AccountSessionsSection /></>, (input, init) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			return url.includes("/api/v1/nodes") || url.includes("/api/v1/auth/sessions") ? Promise.resolve(jsonResponse({ error: "forbidden" }, 403)) : server.fetch(input, init);
-		}, "/settings/nodes");
+		renderWithApi(
+			<>
+				<NodesSettingsSection />
+				<AccountSessionsSection />
+			</>,
+			(input, init) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				return url.includes("/api/v1/nodes") || url.includes("/api/v1/auth/sessions")
+					? Promise.resolve(jsonResponse({ error: "forbidden" }, 403))
+					: server.fetch(input, init);
+			},
+			"/settings/nodes",
+		);
 		await waitEl("[data-nodes-fleet-token-notice]");
 		await waitEl("[data-browser-sessions-token-notice]");
 		expect(screen.queryByText("Something went wrong")).toBeNull();
@@ -123,7 +178,13 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		expect((await waitEl("[data-linger-banner]")).textContent).toContain("loginctl enable-linger");
 	});
 	it("lists browser sessions in Settings › Account & Sessions and signs out another browser", async () => {
-		renderApp("/settings/sessions", signedIn({ nodes: [], browserSessions: [browserSession("cur", { current: true }), browserSession("other", { userAgent: SAFARI_MAC, ip: "10.0.0.9" })] }).fetch);
+		renderApp(
+			"/settings/sessions",
+			signedIn({
+				nodes: [],
+				browserSessions: [browserSession("cur", { current: true }), browserSession("other", { userAgent: SAFARI_MAC, ip: "10.0.0.9" })],
+			}).fetch,
+		);
 		await waitCount("[data-browser-session]", 2, firstRender);
 		fireEvent.click(screen.getByRole("button", { name: "Sign out Safari 18 on macOS" }));
 		await waitCount("[data-browser-session]", 1);
@@ -137,7 +198,13 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		const baseWelcome = fake.welcome.bind(fake);
 		fake.welcome = () => ({ ...baseWelcome(), clientRole: "admin" });
 		const baseOnMessage = fake.onMessage;
-		fake.onMessage = (msg, node) => { if ("id" in msg && msg.type in replies) { if (record.includes(msg.type)) calls.push(msg); reply(node, msg.id, replies[msg.type]); } baseOnMessage(msg, node); };
+		fake.onMessage = (msg, node) => {
+			if ("id" in msg && msg.type in replies) {
+				if (record.includes(msg.type)) calls.push(msg);
+				reply(node, msg.id, replies[msg.type]);
+			}
+			baseOnMessage(msg, node);
+		};
 		const { store } = await pinFakeNode(fake);
 		const client = new NodesClient({ socketUrl: "ws://local", store, label: "admin", socket: { create: socketTo(fake) } });
 		await client.start();
@@ -146,10 +213,17 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 	}
 	it("approves pending client with one click (defaulting wire role to admin) and removes allowed client", async () => {
 		const [fpA, fpB] = ["aa".repeat(32), "bb".repeat(32)];
-		const { client, calls } = await connectedClient({
-			"clients.list": { clients: [{ fingerprint: fpA, label: "Admin Laptop", role: "admin", addedAt: 1 }], pending: [{ fingerprint: fpB, label: "New Browser", firstSeen: 2 }] },
-			"clients.allow": { ok: true }, "clients.remove": { ok: true },
-		}, ["clients.allow", "clients.remove"]);
+		const { client, calls } = await connectedClient(
+			{
+				"clients.list": {
+					clients: [{ fingerprint: fpA, label: "Admin Laptop", role: "admin", addedAt: 1 }],
+					pending: [{ fingerprint: fpB, label: "New Browser", firstSeen: 2 }],
+				},
+				"clients.allow": { ok: true },
+				"clients.remove": { ok: true },
+			},
+			["clients.allow", "clients.remove"],
+		);
 		const view = render(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="admin" />);
 		await waitEl(`[data-pending-client='${fpB}']`);
 		expect(q(`[data-pending-role='${fpB}']`)).toBeNull();
@@ -190,7 +264,9 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 			["node.upgrade_status", "node.upgrade_config", "node.upgrade"],
 		);
 		const onFeedback = vi.fn();
-		const firstView = render(<NodeUpgradeControl nodeId="n1" nodeName="mac" currentVersion="0.6.0" client={client} onFeedback={onFeedback} />);
+		const firstView = render(
+			<NodeUpgradeControl nodeId="n1" nodeName="mac" currentVersion="0.6.0" client={client} onFeedback={onFeedback} />,
+		);
 		expect(await screen.findByText("v0.7.0 available")).toBeTruthy();
 
 		fireEvent.click(q("[data-node-upgrade-check='n1']")!);
@@ -224,7 +300,12 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 			baseOnMsg(msg, node);
 		};
 		const { store: legacyStore } = await pinFakeNode(legacyFake);
-		const legacyClient = new NodesClient({ socketUrl: "ws://local", store: legacyStore, label: "admin", socket: { create: socketTo(legacyFake) } });
+		const legacyClient = new NodesClient({
+			socketUrl: "ws://local",
+			store: legacyStore,
+			label: "admin",
+			socket: { create: socketTo(legacyFake) },
+		});
 		await legacyClient.start();
 		await waitFor(() => expect(legacyClient.channel("n2")).toBeDefined());
 		render(<NodeUpgradeControl nodeId="n2" nodeName="old-linux" currentVersion="0.6.0" client={legacyClient} />);
@@ -235,7 +316,9 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		legacyClient.dispose();
 	});
 	it("omits per-node Direct model providers override disclosure in NodesSettingsSection while keeping Cloud control", async () => {
-		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false, cloudAgentV1: true, cloudAgentCapability: "supported" })] });
+		const server = signedIn({
+			nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false, cloudAgentV1: true, cloudAgentCapability: "supported" })],
+		});
 		renderApp("/settings/nodes", server.fetch);
 		await waitCount("[data-node]", 1, firstRender);
 		clickSel("[data-open-node='node-alpha']");

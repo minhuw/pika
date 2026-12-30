@@ -6,7 +6,12 @@ import { useApi } from "../lib/api";
 import { formatCount, formatDateTime, formatRelative } from "../lib/format";
 import type { CommandUsage, ExtensionUsage, ToolUsage } from "../lib/types";
 
-const RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["365", "365 days"]] as const;
+const RANGES = [
+	["7", "7 days"],
+	["30", "30 days"],
+	["90", "90 days"],
+	["365", "365 days"],
+] as const;
 type Range = (typeof RANGES)[number][0];
 
 const TH = "h-7 px-2 pb-1.5 text-left align-bottom text-meta font-medium whitespace-nowrap text-subtle";
@@ -28,7 +33,9 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 	const id = `extension-usage-${title.toLowerCase()}`;
 	return (
 		<section aria-labelledby={id} className="mt-9 min-w-0">
-			<h2 id={id} className="text-heading font-semibold">{title}</h2>
+			<h2 id={id} className="text-heading font-semibold">
+				{title}
+			</h2>
 			<div className="mt-3 overflow-x-auto">{children}</div>
 		</section>
 	);
@@ -40,11 +47,21 @@ function ToolsTable({ tools }: { tools: ToolUsage[] }) {
 		<table className="w-full border-collapse text-ui" data-extension-tools="">
 			<thead>
 				<tr className="border-b border-line-strong">
-					<th scope="col" className={TH}>Tool</th>
-					<th scope="col" className={TH_NUM}>Calls</th>
-					<th scope="col" className={TH_NUM}>Sessions</th>
-					<th scope="col" className={TH_NUM}>Error rate</th>
-					<th scope="col" className={TH}>Last used</th>
+					<th scope="col" className={TH}>
+						Tool
+					</th>
+					<th scope="col" className={TH_NUM}>
+						Calls
+					</th>
+					<th scope="col" className={TH_NUM}>
+						Sessions
+					</th>
+					<th scope="col" className={TH_NUM}>
+						Error rate
+					</th>
+					<th scope="col" className={TH}>
+						Last used
+					</th>
 				</tr>
 			</thead>
 			<tbody>
@@ -53,7 +70,10 @@ function ToolsTable({ tools }: { tools: ToolUsage[] }) {
 						<td className={cn(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>{tool.name}</td>
 						<td className={TD_NUM}>{formatCount(tool.calls)}</td>
 						<td className={TD_NUM}>{formatCount(tool.sessions)}</td>
-						<td className={cn(TD_NUM, tool.errors > 0 ? "font-medium text-red" : "text-subtle")} title={`${tool.errors} of ${tool.calls} calls failed`}>
+						<td
+							className={cn(TD_NUM, tool.errors > 0 ? "font-medium text-red" : "text-subtle")}
+							title={`${tool.errors} of ${tool.calls} calls failed`}
+						>
 							{errorRate(tool)}
 						</td>
 						<LastUsed at={tool.lastAt} />
@@ -70,17 +90,33 @@ function CommandsTable({ commands }: { commands: CommandUsage[] }) {
 		<table className="w-full border-collapse text-ui" data-extension-commands="">
 			<thead>
 				<tr className="border-b border-line-strong">
-					<th scope="col" className={TH}>Command</th>
-					<th scope="col" className={TH}>Kind</th>
-					<th scope="col" className={TH}>Extension</th>
-					<th scope="col" className={TH_NUM}>Uses</th>
-					<th scope="col" className={TH_NUM}>Sessions</th>
-					<th scope="col" className={TH}>Last used</th>
+					<th scope="col" className={TH}>
+						Command
+					</th>
+					<th scope="col" className={TH}>
+						Kind
+					</th>
+					<th scope="col" className={TH}>
+						Extension
+					</th>
+					<th scope="col" className={TH_NUM}>
+						Uses
+					</th>
+					<th scope="col" className={TH_NUM}>
+						Sessions
+					</th>
+					<th scope="col" className={TH}>
+						Last used
+					</th>
 				</tr>
 			</thead>
 			<tbody>
 				{commands.map((command) => (
-					<tr key={`${command.kind}:${command.extension ?? ""}:${command.command}`} className="border-b border-line hover:bg-hover" data-command={command.command}>
+					<tr
+						key={`${command.kind}:${command.extension ?? ""}:${command.command}`}
+						className="border-b border-line hover:bg-hover"
+						data-command={command.command}
+					>
 						<td className={cn(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>/{command.command}</td>
 						<td className={cn(TD, "text-muted")}>{command.kind}</td>
 						<td className={cn(TD, "text-muted [overflow-wrap:anywhere]")}>{command.extension ?? "—"}</td>
@@ -119,11 +155,14 @@ export function ExtensionsPage() {
 		placeholderData: keepPreviousData,
 	});
 	const change = (value: Range) =>
-		setParams((previous) => {
-			const next = new URLSearchParams(previous);
-			next.set("days", value);
-			return next;
-		}, { replace: true });
+		setParams(
+			(previous) => {
+				const next = new URLSearchParams(previous);
+				next.set("days", value);
+				return next;
+			},
+			{ replace: true },
+		);
 	return (
 		<Page className="pb-24">
 			<div data-extensions-page="">
@@ -145,7 +184,10 @@ export function ExtensionsPage() {
 						<ErrorState error={usage.error} onRetry={() => void usage.refetch()} />
 					</div>
 				) : (
-					<div className={cn("transition-opacity duration-150", usage.isPlaceholderData && "opacity-55")} aria-busy={usage.isPlaceholderData || undefined}>
+					<div
+						className={cn("transition-opacity duration-150", usage.isPlaceholderData && "opacity-55")}
+						aria-busy={usage.isPlaceholderData || undefined}
+					>
 						<ExtensionUsageData data={usage.data} />
 					</div>
 				)}

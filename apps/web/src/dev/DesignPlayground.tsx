@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
-import { cn } from "../components/ui";
+import { Button, cn, Pressable } from "../components/ui";
 import type {
 	BotWebhookSecretResponse,
 	CreateBotAutomationRequest,
@@ -37,7 +37,6 @@ import type {
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
-import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
 import { type BotDetailData, BotsCanvas, BotsSidebar, type BotWorkspaceTab } from "../nodes/workspace/BotsView";
 import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
@@ -48,12 +47,13 @@ import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
+import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
 import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { AskUserPreview } from "./AskUserPreview";
-import { buildDesignBotsFixture } from "./designBotsFixtures";
-import { buildManyAgents } from "./designSidebarFixtures";
-import { createDesignCloudController, DESIGN_CLOUD_CONVERSATIONS } from "./designCloudFixtures";
 import { DockedThreadPreview } from "./DockedThreadPreview";
+import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { createDesignCloudController, DESIGN_CLOUD_CONVERSATIONS } from "./designCloudFixtures";
+import { buildManyAgents } from "./designSidebarFixtures";
 import { RunTimelinePreview } from "./RunTimelinePreview";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
@@ -207,7 +207,10 @@ const textBlock = (text: string) => ({ type: "text", text });
 const thinkingBlock = (thinking: string) => ({ type: "thinking", thinking });
 const toolCallBlock = (id: string, name: string, args: Record<string, unknown>) => ({ type: "toolCall", id, name, arguments: args });
 const userMsg = (offsetMs: number, text: string): EntrySeed => ({ offsetMs, message: { role: "user", content: [textBlock(text)] } });
-const assistantMsg = (offsetMs: number, content: Record<string, unknown>[]): EntrySeed => ({ offsetMs, message: { role: "assistant", content } });
+const assistantMsg = (offsetMs: number, content: Record<string, unknown>[]): EntrySeed => ({
+	offsetMs,
+	message: { role: "assistant", content },
+});
 const toolResultMsg = (offsetMs: number, toolCallId: string, toolName: string, durationMs: number, text: string): EntrySeed => ({
 	offsetMs,
 	message: { role: "toolResult", toolCallId, toolName, durationMs, content: [textBlock(text)] },
@@ -258,7 +261,9 @@ const MESSY_ENTRIES = makeEntryChain("m", [
 	assistantMsg(175_000, [textBlock("Hello. What do you want to work on in Carrel?")]),
 	userMsg(120_000, "summarize this project?"),
 	assistantMsg(117_000, [
-		thinkingBlock("Checking README.md and package.json directly so the project overview, Jujutsu branch stack, and upstream version match the checkout instead of relying on stale notes."),
+		thinkingBlock(
+			"Checking README.md and package.json directly so the project overview, Jujutsu branch stack, and upstream version match the checkout instead of relying on stale notes.",
+		),
 		textBlock("I'll pull the project description and current version so the summary matches the repo, not just the standing notes."),
 	]),
 	assistantMsg(114_000, [
@@ -274,7 +279,9 @@ const MESSY_ENTRIES = makeEntryChain("m", [
 const DENSE_ENTRIES = makeEntryChain("d", [
 	userMsg(240_000, "Audit the Graphite surface tokens, collapse the resting composer HUD, and verify zero double-border shadow rings."),
 	assistantMsg(210_000, [
-		thinkingBlock("Scanning styles.css and workspace.css for shadow rings, then checking ComposerDock and FloatingHighlightsCard for redundant surfaces."),
+		thinkingBlock(
+			"Scanning styles.css and workspace.css for shadow rings, then checking ComposerDock and FloatingHighlightsCard for redundant surfaces.",
+		),
 		toolCallBlock("d-tc-1", "grep", { pattern: "0 0 0 1px", path: "apps/web/src" }),
 		toolCallBlock("d-tc-2", "read", { path: "apps/web/src/styles.css" }),
 		toolCallBlock("d-tc-3", "edit", {
@@ -287,7 +294,9 @@ const DENSE_ENTRIES = makeEntryChain("d", [
 	toolResultMsg(209_910, "d-tc-2", "read", 12, "Verified .surface-composer, .surface-popover, and .surface-inspector tokens."),
 	toolResultMsg(209_880, "d-tc-3", "edit", 18, "Updated apps/web/src/styles.css (+1 -1)"),
 	assistantMsg(180_000, [
-		textBlock("Separated shadow elevation from single-layer `1px` borders across `styles.css` and `workspace.css`, promoted `.surface-composer` / `.surface-popover` / `.surface-inspector`, and wired the ratchet gate in `tests/design-system-gate.test.ts`."),
+		textBlock(
+			"Separated shadow elevation from single-layer `1px` borders across `styles.css` and `workspace.css`, promoted `.surface-composer` / `.surface-popover` / `.surface-inspector`, and wired the ratchet gate in `tests/design-system-gate.test.ts`.",
+		),
 	]),
 ]);
 
@@ -315,11 +324,28 @@ const MESSY_TELEMETRY: AgentTelemetrySnapshot = {
 	ttftMs: 2990,
 	contextBreakdown: {
 		window: 500_000,
-		systemPrompt: 3400, toolDefinitions: 4800, userMessages: 1100, assistantText: 1900, toolCalls: 800, toolResults: 6800, thinking: 1600,
+		systemPrompt: 3400,
+		toolDefinitions: 4800,
+		userMessages: 1100,
+		assistantText: 1900,
+		toolCalls: 800,
+		toolResults: 6800,
+		thinking: 1600,
 	},
-	usage: { input: 4200, output: 1420, thinking: 2180, cacheRead: 46200, cacheWrite: 1800, totalTokens: 55800, costUsd: 0.003, cacheSavedUsd: 0.041 },
+	usage: {
+		input: 4200,
+		output: 1420,
+		thinking: 2180,
+		cacheRead: 46200,
+		cacheWrite: 1800,
+		totalTokens: 55800,
+		costUsd: 0.003,
+		cacheSavedUsd: 0.041,
+	},
 	toolStats: {
-		totalCalls: 2, errorCount: 0, totalDurationMs: 16,
+		totalCalls: 2,
+		errorCount: 0,
+		totalDurationMs: 16,
 		byTool: [{ name: "read", calls: 2, errors: 0, totalMs: 16 }],
 		hotspots: [
 			{ callId: "tc-readme", name: "read", summary: "README.md", durationMs: 9 },
@@ -327,8 +353,33 @@ const MESSY_TELEMETRY: AgentTelemetrySnapshot = {
 		],
 	},
 	turns: [
-		{ id: "t-1", turnIndex: 1, ttftMs: 620, thinkingMs: 180, outputMs: 320, toolMs: 0, tokensPerSec: 74, outputTokens: 18, toolCount: 0, costUsd: 0.0004, detail: "hello?" },
-		{ id: "t-2", turnIndex: 2, ttftMs: 2990, thinkingMs: 920, outputMs: 2140, toolMs: 16, tokensPerSec: 67, thinkingTokens: 320, outputTokens: 295, toolCount: 2, costUsd: 0.0026, detail: "summarize this project?" },
+		{
+			id: "t-1",
+			turnIndex: 1,
+			ttftMs: 620,
+			thinkingMs: 180,
+			outputMs: 320,
+			toolMs: 0,
+			tokensPerSec: 74,
+			outputTokens: 18,
+			toolCount: 0,
+			costUsd: 0.0004,
+			detail: "hello?",
+		},
+		{
+			id: "t-2",
+			turnIndex: 2,
+			ttftMs: 2990,
+			thinkingMs: 920,
+			outputMs: 2140,
+			toolMs: 16,
+			tokensPerSec: 67,
+			thinkingTokens: 320,
+			outputTokens: 295,
+			toolCount: 2,
+			costUsd: 0.0026,
+			detail: "summarize this project?",
+		},
 	],
 	chatrooms: [makeChatroom("proj-carrel", 0, 1, "carrel-sync", "Upstream 1.149.0 rebase check ready", 420_000)],
 };
@@ -339,11 +390,28 @@ const DENSE_TELEMETRY: AgentTelemetrySnapshot = {
 	ttftMs: 720,
 	contextBreakdown: {
 		window: 1_000_000,
-		systemPrompt: 6_200, toolDefinitions: 12_200, userMessages: 14_800, assistantText: 34_200, toolCalls: 18_600, toolResults: 227_600, thinking: 29_400,
+		systemPrompt: 6_200,
+		toolDefinitions: 12_200,
+		userMessages: 14_800,
+		assistantText: 34_200,
+		toolCalls: 18_600,
+		toolResults: 227_600,
+		thinking: 29_400,
 	},
-	usage: { input: 52_400, output: 19_200, thinking: 36_800, cacheRead: 418_000, cacheWrite: 24_000, totalTokens: 550_400, costUsd: 0.42, cacheSavedUsd: 3.26 },
+	usage: {
+		input: 52_400,
+		output: 19_200,
+		thinking: 36_800,
+		cacheRead: 418_000,
+		cacheWrite: 24_000,
+		totalTokens: 550_400,
+		costUsd: 0.42,
+		cacheSavedUsd: 3.26,
+	},
 	toolStats: {
-		totalCalls: 9, errorCount: 0, totalDurationMs: 284,
+		totalCalls: 9,
+		errorCount: 0,
+		totalDurationMs: 284,
 		byTool: [
 			{ name: "read", calls: 4, errors: 0, totalMs: 52 },
 			{ name: "edit", calls: 3, errors: 0, totalMs: 88 },
@@ -355,7 +423,20 @@ const DENSE_TELEMETRY: AgentTelemetrySnapshot = {
 		],
 	},
 	turns: [
-		{ id: "dt-1", turnIndex: 1, ttftMs: 720, thinkingMs: 1380, outputMs: 1940, toolMs: 54, tokensPerSec: 184, thinkingTokens: 1240, outputTokens: 610, toolCount: 3, costUsd: 0.42, detail: "Audit Graphite surface tokens" },
+		{
+			id: "dt-1",
+			turnIndex: 1,
+			ttftMs: 720,
+			thinkingMs: 1380,
+			outputMs: 1940,
+			toolMs: 54,
+			tokensPerSec: 184,
+			thinkingTokens: 1240,
+			outputTokens: 610,
+			toolCount: 3,
+			costUsd: 0.42,
+			detail: "Audit Graphite surface tokens",
+		},
 	],
 	chatrooms: [
 		makeChatroom("ws-graphite", 2, 3, "token-verifier", "All 8 core files pass design-system-gate", 90_000, true),
@@ -654,9 +735,31 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 					completedSteps: 2,
 					totalSteps: 3,
 					steps: [
-						{ stepId: "s1", label: "Surface tokens & shadows", role: "builder", status: "completed", running: false, worktreeBranch: "herder/s1-tokens" },
-						{ stepId: "s2", label: "Composer & adaptive picker", role: "builder", status: "completed", running: false, worktreeBranch: "herder/s2-composer" },
-						{ stepId: "s3", label: "Playwright visual verify", role: "verifier", status: "running", running: true, worktreeBranch: "herder/s3-verify", summary: "Capturing light & dark desktop views at 1280×800." },
+						{
+							stepId: "s1",
+							label: "Surface tokens & shadows",
+							role: "builder",
+							status: "completed",
+							running: false,
+							worktreeBranch: "herder/s1-tokens",
+						},
+						{
+							stepId: "s2",
+							label: "Composer & adaptive picker",
+							role: "builder",
+							status: "completed",
+							running: false,
+							worktreeBranch: "herder/s2-composer",
+						},
+						{
+							stepId: "s3",
+							label: "Playwright visual verify",
+							role: "verifier",
+							status: "running",
+							running: true,
+							worktreeBranch: "herder/s3-verify",
+							summary: "Capturing light & dark desktop views at 1280×800.",
+						},
 					],
 				},
 			],
@@ -734,19 +837,19 @@ function ControlGroup<T extends string>({
 	return (
 		<div className="flex items-center gap-0.5" role="group" aria-label={label}>
 			{items.map((item) => (
-				<button
+				<Pressable
 					key={item.id}
 					type="button"
 					onClick={() => onChange(item.id)}
 					aria-pressed={value === item.id}
 					{...{ [attr]: item.id }}
 					className={cn(
-						"inline-flex h-6 items-center rounded-sm px-2 text-meta transition-colors",
+						"h-6 items-center rounded-sm px-2 text-meta transition-colors",
 						value === item.id ? "bg-hover font-medium text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 					)}
 				>
 					{item.label}
-				</button>
+				</Pressable>
 			))}
 		</div>
 	);
@@ -1020,7 +1123,12 @@ export function DesignPlayground() {
 		const id = `bot_${now}`;
 		const bot: BotRecord = {
 			id,
-			slug: input.slug ?? input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+			slug:
+				input.slug ??
+				input.name
+					.toLowerCase()
+					.replace(/[^a-z0-9]+/g, "-")
+					.replace(/^-|-$/g, ""),
 			name: input.name,
 			...(input.description ? { description: input.description } : {}),
 			hostNodeId: input.hostNodeId ?? null,
@@ -1254,24 +1362,19 @@ export function DesignPlayground() {
 		[botDeliveries],
 	);
 
-	const handleDemoResolveNeed = useCallback(
-		async (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => {
-			setBotDetails((prev) => {
-				const cur = prev[botId];
-				if (!cur) return prev;
-				return {
-					...prev,
-					[botId]: {
-						...cur,
-						needs: cur.needs.map((n) =>
-							n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: Date.now() } : n,
-						),
-					},
-				};
-			});
-		},
-		[],
-	);
+	const handleDemoResolveNeed = useCallback(async (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					needs: cur.needs.map((n) => (n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: Date.now() } : n)),
+				},
+			};
+		});
+	}, []);
 
 	const many = useMemo(
 		() => (initialParams.manyAgents ? buildManyAgents(nodeViews[0]!, agentWithRequests) : undefined),
@@ -1366,7 +1469,9 @@ export function DesignPlayground() {
 					updateOrch((cur) => ({
 						...cur,
 						updatedAt: Date.now(),
-						herderRuns: cur.herderRuns.map((r) => (r.runId === command.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r)),
+						herderRuns: cur.herderRuns.map((r) =>
+							r.runId === command.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r,
+						),
 					}));
 				} else if (command.action === "council_stop") {
 					updateOrch((cur) => ({
@@ -1387,7 +1492,9 @@ export function DesignPlayground() {
 				updateOrch((cur) => ({
 					...cur,
 					updatedAt: Date.now(),
-					workers: cur.workers.map((w) => (w.id === workerId || w.parentId === workerId ? { ...w, status: "stopped", finishedAt: Date.now() } : w)),
+					workers: cur.workers.map((w) =>
+						w.id === workerId || w.parentId === workerId ? { ...w, status: "stopped", finishedAt: Date.now() } : w,
+					),
 				}));
 				return { stopped: true, scope: target.kind, abortedIds: [workerId] };
 			}
@@ -1395,7 +1502,9 @@ export function DesignPlayground() {
 				updateOrch((cur) => ({
 					...cur,
 					updatedAt: Date.now(),
-					herderRuns: cur.herderRuns.map((r) => (r.runId === target.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r)),
+					herderRuns: cur.herderRuns.map((r) =>
+						r.runId === target.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r,
+					),
 				}));
 				return { stopped: true, scope: target.kind, abortedIds: [target.runId] };
 			}
@@ -1454,14 +1563,9 @@ export function DesignPlayground() {
 					</div>
 
 					<div className="flex shrink-0 items-center gap-1">
-						<button
-							type="button"
-							onClick={toggleTheme}
-							data-studio-theme-toggle=""
-							className="inline-flex h-6 items-center rounded-sm px-2 font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-						>
+						<Button type="button" variant="ghost" size="xs" onClick={toggleTheme} data-studio-theme-toggle="">
 							{theme === "dark" ? "Dark" : "Light"}
-						</button>
+						</Button>
 					</div>
 				</div>
 			)}
@@ -1476,62 +1580,62 @@ export function DesignPlayground() {
 						onWidthChange: setSidebarWidth,
 						...(inbox.layout.needs.length > 0 ? { waiting: needYou(inbox.layout.needs.length) } : {}),
 					}}
-					activityRail={<ActivityRail
-						domain={domain}
-						onSelectDomain={(next) => setDomain((cur) => (next === "fleet" && cur === "fleet" ? "agents" : next))}
-						socket="open"
-						online={1}
-						nodes={2}
-						working={preset === "dense" ? 1 : 0}
-						needs={pendingRequests.length}
-						botNeeds={totalDemoBotNeeds}
-						onlineSessions={2}
-						settingsOpen={Boolean(settingsSection)}
-						onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
-					/>}
+					activityRail={
+						<ActivityRail
+							domain={domain}
+							onSelectDomain={(next) => setDomain((cur) => (next === "fleet" && cur === "fleet" ? "agents" : next))}
+							socket="open"
+							online={1}
+							nodes={2}
+							working={preset === "dense" ? 1 : 0}
+							needs={pendingRequests.length}
+							botNeeds={totalDemoBotNeeds}
+							onlineSessions={2}
+							settingsOpen={Boolean(settingsSection)}
+							onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
+						/>
+					}
 					sidebar={
-						domain === "fleet" ? undefined : (
-							domain === "conversations" ? (
-								<ConversationsSidebar
-									cloudEnabled
-									conversations={designCloudCtrl.conversations}
-									{...(designCloudCtrl.selectedId ? { selectedId: designCloudCtrl.selectedId } : {})}
-									isDraft={designCloudCtrl.draftMode}
-									onSelect={designCloudCtrl.selectConversation}
-									onNewConversation={designCloudCtrl.startNewDraft}
-									onTogglePin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
-									onRepairArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
-									onExport={(conv) => void designCloudCtrl.exportConversation(conv.id)}
-								/>
-							) : domain === "bots" ? (
-								<BotsSidebar
-									bots={botsList}
-									nodes={nodeViews}
-									{...(selectedBotId ? { selectedBotId } : {})}
-									onSelectBot={setSelectedBotId}
-									onCreateBot={handleDemoCreateBot}
-								/>
-							) : (
-								<AgentRail
-									nodes={many?.nodes ?? [nodeViews[0]!]}
-									agents={railAgentsMap}
-									inbox={inbox}
-									{...(selectedKey ? { selected: selectedKey } : {})}
-									currentNode={scenario.nodeId}
-									currentPlace={place}
-									railNodeOf={(id) => (many ? many.railNodes.get(id) : builtRailNode)}
-									homeOf={() => scenario.home}
-									onHover={setHoveringRail}
-									onAgent={setPickedKey}
-									onNode={noop}
-									onPlace={noop}
-									canClosePane={() => false}
-									onClosePane={noop}
-									onKill={noop}
-									onNewThread={noop}
-									canNewThread
-								/>
-							)
+						domain === "fleet" ? undefined : domain === "conversations" ? (
+							<ConversationsSidebar
+								cloudEnabled
+								conversations={designCloudCtrl.conversations}
+								{...(designCloudCtrl.selectedId ? { selectedId: designCloudCtrl.selectedId } : {})}
+								isDraft={designCloudCtrl.draftMode}
+								onSelect={designCloudCtrl.selectConversation}
+								onNewConversation={designCloudCtrl.startNewDraft}
+								onTogglePin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
+								onRepairArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
+								onExport={(conv) => void designCloudCtrl.exportConversation(conv.id)}
+							/>
+						) : domain === "bots" ? (
+							<BotsSidebar
+								bots={botsList}
+								nodes={nodeViews}
+								{...(selectedBotId ? { selectedBotId } : {})}
+								onSelectBot={setSelectedBotId}
+								onCreateBot={handleDemoCreateBot}
+							/>
+						) : (
+							<AgentRail
+								nodes={many?.nodes ?? [nodeViews[0]!]}
+								agents={railAgentsMap}
+								inbox={inbox}
+								{...(selectedKey ? { selected: selectedKey } : {})}
+								currentNode={scenario.nodeId}
+								currentPlace={place}
+								railNodeOf={(id) => (many ? many.railNodes.get(id) : builtRailNode)}
+								homeOf={() => scenario.home}
+								onHover={setHoveringRail}
+								onAgent={setPickedKey}
+								onNode={noop}
+								onPlace={noop}
+								canClosePane={() => false}
+								onClosePane={noop}
+								onKill={noop}
+								onNewThread={noop}
+								canNewThread
+							/>
 						)
 					}
 					overlays={
@@ -1551,11 +1655,7 @@ export function DesignPlayground() {
 				>
 					<div ref={stageRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
 						{domain === "conversations" ? (
-							<CloudConversationCanvas
-								ctrl={designCloudCtrl}
-								onOpenCloudSettings={() => setSettingsSection("models")}
-								onQuickOpen={noop}
-							/>
+							<CloudConversationCanvas ctrl={designCloudCtrl} onOpenCloudSettings={() => setSettingsSection("models")} onQuickOpen={noop} />
 						) : domain === "bots" ? (
 							<BotsCanvas
 								bots={botsList}
@@ -1620,30 +1720,30 @@ export function DesignPlayground() {
 							<RunTimelinePreview />
 						) : preset === "draft" ? (
 							<>
-							<WorkspaceTopStrip
-								domain="agents"
-								majorMode={majorMode}
-								onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
-								title="pika"
-								place={{ label: "main", detail: "", title: "pika: switch worktree", onOpen: noop }}
-								onQuickOpen={noop}
-							/>
-							<ThreadTabShell
-								mode="draft"
-								mountKey="studio-draft"
-								node={scenario.nodeId}
-								nodeName={scenario.nodeName}
-								home={scenario.home}
-								connected
-								clientRole="admin"
-								providers={effectiveProviders}
-								filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
-								onAttach={noop}
-								onDetach={noop}
-								onCommand={handleCommand}
-								onSubmitDraft={async () => undefined}
-								hideHeader
-							/>
+								<WorkspaceTopStrip
+									domain="agents"
+									majorMode={majorMode}
+									onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
+									title="pika"
+									place={{ label: "main", detail: "", title: "pika: switch worktree", onOpen: noop }}
+									onQuickOpen={noop}
+								/>
+								<ThreadTabShell
+									mode="draft"
+									mountKey="studio-draft"
+									node={scenario.nodeId}
+									nodeName={scenario.nodeName}
+									home={scenario.home}
+									connected
+									clientRole="admin"
+									providers={effectiveProviders}
+									filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
+									onAttach={noop}
+									onDetach={noop}
+									onCommand={handleCommand}
+									onSubmitDraft={async () => undefined}
+									hideHeader
+								/>
 							</>
 						) : preset === "docked" ? (
 							<DockedThreadPreview />
@@ -1655,7 +1755,7 @@ export function DesignPlayground() {
 									onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
 									title={scenario.title}
 									statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
-place={{
+									place={{
 										label: scenario.placeLabel,
 										detail: "",
 										title: `${scenario.checkout.path}: switch worktree`,

@@ -1,4 +1,4 @@
-import { clsx, type ClassValue } from "clsx";
+import { type ClassValue, clsx } from "clsx";
 import { extendTailwindMerge } from "tailwind-merge";
 
 /** The text sizes named in `styles.css`; without this, `text-ui` would count as a colour and drop `text-ink`. */

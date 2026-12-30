@@ -9,10 +9,16 @@ import { session } from "./support/trajectory";
 import { createDeferred, jsonResponse } from "./support/workspace";
 
 const emptySession = (id: string, extra: Partial<SessionDetail>): FakeSession => ({ detail: summary(id, extra), entries: [], turns: [] });
-const waitEl = (sel: string, opts?: Parameters<typeof waitFor>[1]) => waitFor(() => { const el = document.querySelector<HTMLElement>(sel); expect(el).toBeTruthy(); return el!; }, opts);
+const waitEl = (sel: string, opts?: Parameters<typeof waitFor>[1]) =>
+	waitFor(() => {
+		const el = document.querySelector<HTMLElement>(sel);
+		expect(el).toBeTruthy();
+		return el!;
+	}, opts);
 const mutPairs = (s: ReturnType<typeof createFakeServer>) => s.mutations.map((m) => [m.method, m.path]);
 const qDialog = () => screen.queryByRole("dialog");
-const findFixH1 = (opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("heading", { name: "Fix the flaky test", level: 1 }, opts);
+const findFixH1 = (opts?: Parameters<typeof screen.findByRole>[2]) =>
+	screen.findByRole("heading", { name: "Fix the flaky test", level: 1 }, opts);
 const openSessionActions = async () => fireEvent.click(await screen.findByRole("button", { name: "Session actions" }, firstRender));
 async function openDeleteSessionDialog() {
 	await openSessionActions();
@@ -25,14 +31,25 @@ const onSessionList = async (s: ReturnType<typeof createFakeServer>) => {
 };
 function family(hideIdx?: number, hiddenBy?: string): FakeSession[] {
 	const root = session();
-	root.detail = { ...root.detail, childCount: 1, children: [{ ...summary("c1", { parentSessionId: "t1", title: "Child" }), parentToolCallId: "c_bash" }] };
-	const list = [root, emptySession("c1", { parentSessionId: "t1", title: "Child", childCount: 1 }), emptySession("g1", { parentSessionId: "c1", title: "Grandchild" })];
+	root.detail = {
+		...root.detail,
+		childCount: 1,
+		children: [{ ...summary("c1", { parentSessionId: "t1", title: "Child" }), parentToolCallId: "c_bash" }],
+	};
+	const list = [
+		root,
+		emptySession("c1", { parentSessionId: "t1", title: "Child", childCount: 1 }),
+		emptySession("g1", { parentSessionId: "c1", title: "Grandchild" }),
+	];
 	if (hideIdx !== undefined) list[hideIdx]!.detail = { ...list[hideIdx]!.detail, hidden: true, hiddenBy };
 	return list;
 }
 function holdingDeletes(fetchImpl: typeof fetch) {
 	const held = createDeferred();
-	const fetchFn: typeof fetch = async (input, init) => { if (init?.method === "DELETE") await held.promise; return fetchImpl(input, init); };
+	const fetchFn: typeof fetch = async (input, init) => {
+		if (init?.method === "DELETE") await held.promise;
+		return fetchImpl(input, init);
+	};
 	return { fetch: fetchFn, release: () => held.resolve() };
 }
 async function assertLockedWhileDeleting(dialog: HTMLElement, backdrop: Element, release: () => void, confirmBtn?: string) {
@@ -47,7 +64,9 @@ async function assertLockedWhileDeleting(dialog: HTMLElement, backdrop: Element,
 }
 
 let restore: () => void;
-beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
+beforeEach(() => {
+	restore = mockLayout({ viewport: 20_000, rowHeight: 80 });
+});
 afterEach(() => restore());
 
 describe("hiding a session from the public", () => {
@@ -56,24 +75,36 @@ describe("hiding a session from the public", () => {
 		renderApp("/s/t1", server.fetch);
 		const header = await waitEl("[data-session-header]", firstRender);
 		expect(header.querySelector("[data-hidden-badge]")).toBeNull();
-		const toggleMenu = async (label: RegExp) => { fireEvent.click(within(header).getByRole("button", { name: "Session actions" })); fireEvent.click(await screen.findByRole("menuitem", { name: label })); };
+		const toggleMenu = async (label: RegExp) => {
+			fireEvent.click(within(header).getByRole("button", { name: "Session actions" }));
+			fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+		};
 		await toggleMenu(/Hide from public/);
 		await waitFor(() => expect(header.querySelector("[data-hidden-badge]")?.textContent).toBe("Hidden from public"));
 		await toggleMenu(/Show in public/);
 		await waitFor(() => expect(header.querySelector("[data-hidden-badge]")).toBeNull());
-		expect(server.mutations.map((m) => [m.method, m.path, m.body, m.json])).toEqual([["PATCH", "/api/v1/sessions/t1", { hidden: true }, true], ["PATCH", "/api/v1/sessions/t1", { hidden: false }, true]]);
+		expect(server.mutations.map((m) => [m.method, m.path, m.body, m.json])).toEqual([
+			["PATCH", "/api/v1/sessions/t1", { hidden: true }, true],
+			["PATCH", "/api/v1/sessions/t1", { hidden: false }, true],
+		]);
 	});
 	it("says a session hidden with its parent is hidden there, and offers no toggle", async () => {
 		renderApp("/s/g1", createFakeServer({ sessions: family(2, "c1") }).fetch);
 		const badge = await screen.findByText("Hidden from public", {}, firstRender);
 		await openSessionActions();
-		expect([badge.closest("[data-hidden-badge]")?.getAttribute("title"), screen.getByRole("link", { name: "the session that started it" }).getAttribute("href"), screen.queryByRole("menuitem", { name: /Hide from public|Show in public/ })])
-			.toEqual([expect.stringMatching(/with the session that started it/), "/s/c1", null]);
+		expect([
+			badge.closest("[data-hidden-badge]")?.getAttribute("title"),
+			screen.getByRole("link", { name: "the session that started it" }).getAttribute("href"),
+			screen.queryByRole("menuitem", { name: /Hide from public|Show in public/ }),
+		]).toEqual([expect.stringMatching(/with the session that started it/), "/s/c1", null]);
 	});
 	it("marks hidden sessions in the session list", async () => {
 		renderApp("/", createFakeServer({ sessions: family(0, "t1") }).fetch);
 		const row = await waitEl('[data-session-row="t1"]', firstRender);
-		expect([row.querySelector("[data-hidden-badge]")?.textContent, document.querySelectorAll("[data-hidden-badge]").length]).toEqual(["Hidden from public", 1]);
+		expect([row.querySelector("[data-hidden-badge]")?.textContent, document.querySelectorAll("[data-hidden-badge]").length]).toEqual([
+			"Hidden from public",
+			1,
+		]);
 	});
 });
 
@@ -101,8 +132,24 @@ describe("deleting a session", () => {
 
 describe("after deleting a session", () => {
 	it.each([
-		["its parent was never recorded", "o1", "Delete 1 session", [emptySession("o1", { parentSessionId: "never-uploaded", title: "Orphan" })], (s: ReturnType<typeof createFakeServer>) => expect([mutPairs(s), s.calls.includes("/api/v1/sessions/never-uploaded")]).toEqual([[["DELETE", "/api/v1/sessions/o1"]], true])],
-		["its parent went with it in a link cycle", "a1", "Delete 2 sessions", [emptySession("a1", { parentSessionId: "b1", title: "Cycle A", childCount: 1 }), emptySession("b1", { parentSessionId: "a1", title: "Cycle B", childCount: 1 })], () => expect(screen.queryByRole("heading", { name: "Cycle B", level: 1 })).toBeNull()],
+		[
+			"its parent was never recorded",
+			"o1",
+			"Delete 1 session",
+			[emptySession("o1", { parentSessionId: "never-uploaded", title: "Orphan" })],
+			(s: ReturnType<typeof createFakeServer>) =>
+				expect([mutPairs(s), s.calls.includes("/api/v1/sessions/never-uploaded")]).toEqual([[["DELETE", "/api/v1/sessions/o1"]], true]),
+		],
+		[
+			"its parent went with it in a link cycle",
+			"a1",
+			"Delete 2 sessions",
+			[
+				emptySession("a1", { parentSessionId: "b1", title: "Cycle A", childCount: 1 }),
+				emptySession("b1", { parentSessionId: "a1", title: "Cycle B", childCount: 1 }),
+			],
+			() => expect(screen.queryByRole("heading", { name: "Cycle B", level: 1 })).toBeNull(),
+		],
 	])("goes to the session list when %s", async (_label, id, confirmLabel, extra, check) => {
 		const server = createFakeServer({ sessions: [...family(), ...extra] });
 		renderApp(`/s/${id}`, server.fetch);
@@ -132,8 +179,11 @@ describe("public pages", () => {
 		const source = createFakeServer({ sessions: family(0, "t1") });
 		renderApp("/public/s/t1", (input, init) => source.fetch(String(input).replace(/^\/api\/public\//, "/api/v1/"), init));
 		expect([
-			Boolean(await findFixH1(firstRender)), screen.queryByRole("button", { name: "Session actions" }),
-			screen.queryByRole("button", { name: /Hide from public|Show in public|Delete/ }), document.querySelector("[data-hidden-badge]"), screen.queryByText("Hidden from public"),
+			Boolean(await findFixH1(firstRender)),
+			screen.queryByRole("button", { name: "Session actions" }),
+			screen.queryByRole("button", { name: /Hide from public|Show in public|Delete/ }),
+			document.querySelector("[data-hidden-badge]"),
+			screen.queryByText("Hidden from public"),
 		]).toEqual([true, null, null, null, null]);
 	});
 });
@@ -142,8 +192,18 @@ describe("deleting a project", () => {
 	function settingsServer() {
 		const widgetsKey = "repo:https://github.com/org/my-widgets";
 		const pikaKey = "repo:https://github.com/org/pika";
-		const source = createFakeServer({ sessions: [...family().map((s) => ({ ...s, detail: { ...s.detail, projectKey: pikaKey } })), { ...session(), detail: summary("p2", { project: "my widgets", projectKey: widgetsKey }) }] });
-		let settings: PublishingSettings = { projects: [{ project: "my widgets", projectKey: widgetsKey, sessionCount: 1, hiddenCount: 0, published: true }, { project: "pika", projectKey: pikaKey, sessionCount: 3, hiddenCount: 2, published: false }] };
+		const source = createFakeServer({
+			sessions: [
+				...family().map((s) => ({ ...s, detail: { ...s.detail, projectKey: pikaKey } })),
+				{ ...session(), detail: summary("p2", { project: "my widgets", projectKey: widgetsKey }) },
+			],
+		});
+		let settings: PublishingSettings = {
+			projects: [
+				{ project: "my widgets", projectKey: widgetsKey, sessionCount: 1, hiddenCount: 0, published: true },
+				{ project: "pika", projectKey: pikaKey, sessionCount: 3, hiddenCount: 2, published: false },
+			],
+		};
 		const fetchFn: typeof fetch = async (input, init) => {
 			if (String(input) === "/api/v1/settings/publishing") return jsonResponse(settings);
 			const res = await source.fetch(input, init);
@@ -160,8 +220,15 @@ describe("deleting a project", () => {
 	it("asks for the project's name and states what goes", async () => {
 		const server = settingsServer();
 		const dialog = await openProjectDialog("my widgets", server.fetch);
-		expect([document.querySelector('[data-publishing-project="pika"] [data-hidden-count]')?.textContent, dialog.getAttribute("data-dialog")]).toEqual(["2 hidden", "delete-project"]);
-		await waitFor(() => expect(dialog.textContent).toMatch(/This deletes 1 session, .* and 0 Herder runs, and makes the project private\. It cannot be undone\./));
+		expect([
+			document.querySelector('[data-publishing-project="pika"] [data-hidden-count]')?.textContent,
+			dialog.getAttribute("data-dialog"),
+		]).toEqual(["2 hidden", "delete-project"]);
+		await waitFor(() =>
+			expect(dialog.textContent).toMatch(
+				/This deletes 1 session, .* and 0 Herder runs, and makes the project private\. It cannot be undone\./,
+			),
+		);
 		const confirm = within(dialog).getByRole("button", { name: "Delete project" }) as HTMLButtonElement;
 		const input = within(dialog).getByLabelText(/to confirm/);
 		expect(confirm.disabled).toBe(true);
@@ -171,7 +238,11 @@ describe("deleting a project", () => {
 		fireEvent.change(input, { target: { value: "my widgets" } });
 		expect(confirm.disabled).toBe(false);
 		fireEvent.click(confirm);
-		expect([Boolean(await screen.findByText("Deleted my widgets: 1 session and 0 Herder runs.")), qDialog(), mutPairs(server.source)]).toEqual([true, null, [["DELETE", "/api/v1/projects"]]]);
+		expect([
+			Boolean(await screen.findByText("Deleted my widgets: 1 session and 0 Herder runs.")),
+			qDialog(),
+			mutPairs(server.source),
+		]).toEqual([true, null, [["DELETE", "/api/v1/projects"]]]);
 		expect(server.source.calls).toContain(`/api/v1/projects?projectKey=${encodeURIComponent(server.widgetsKey)}`);
 		await waitFor(() => expect(document.querySelector('[data-publishing-project="my widgets"]')).toBeNull());
 	});

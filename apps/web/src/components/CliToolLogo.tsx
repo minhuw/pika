@@ -415,13 +415,25 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 			return (
 				<>
 					<circle cx="8" cy="8" r="6.25" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M5.2 11.8c.7-1.6 1.5-2.7 2.8-3.6 1.1-.7 2-1.7 2.2-3M4.5 7.5c1.5.2 2.9 1.1 3.8 2.6M7.2 4.3c1.6.9 2.7 2.4 3.2 4.3" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+					<path
+						d="M5.2 11.8c.7-1.6 1.5-2.7 2.8-3.6 1.1-.7 2-1.7 2.2-3M4.5 7.5c1.5.2 2.9 1.1 3.8 2.6M7.2 4.3c1.6.9 2.7 2.4 3.2 4.3"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "bun":
 			return (
 				<>
-					<path d="M8 2.2c3.8 0 6.5 2.4 6.5 5.6 0 3-2.6 5.4-6.5 5.4S1.5 10.8 1.5 7.8c0-3.2 2.7-5.6 6.5-5.6Z" fill="currentColor" fillOpacity="0.28" stroke="currentColor" strokeWidth="1.25" />
+					<path
+						d="M8 2.2c3.8 0 6.5 2.4 6.5 5.6 0 3-2.6 5.4-6.5 5.4S1.5 10.8 1.5 7.8c0-3.2 2.7-5.6 6.5-5.6Z"
+						fill="currentColor"
+						fillOpacity="0.28"
+						stroke="currentColor"
+						strokeWidth="1.25"
+					/>
 					<circle cx="5.7" cy="7.6" r="1.05" fill="var(--color-ink)" />
 					<circle cx="10.3" cy="7.6" r="1.05" fill="var(--color-ink)" />
 					<path d="M7 9.4c.55.55 1.45.55 2 0" fill="none" stroke="var(--color-ink)" strokeWidth="1.1" strokeLinecap="round" />
@@ -430,29 +442,64 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "node":
 			return (
 				<>
-					<path d="M8 1.6 13.7 4.9v6.2L8 14.4 2.3 11.1V4.9L8 1.6Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-					<path d="M5.75 10.4V5.6l4.5 4.8V5.6" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M8 1.6 13.7 4.9v6.2L8 14.4 2.3 11.1V4.9L8 1.6Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.3"
+						strokeLinejoin="round"
+					/>
+					<path
+						d="M5.75 10.4V5.6l4.5 4.8V5.6"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.35"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "deno":
 			return (
 				<>
 					<circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.35" />
-					<path d="M4.6 9.8c0-2.5 1.8-4.5 4.3-4.5 1.5 0 2.5.7 2.5 1.8 0 .9-.7 1.5-1.7 1.6l.6 3.5H5.8c-.7-.6-1.2-1.5-1.2-2.4Z" fill="currentColor" />
+					<path
+						d="M4.6 9.8c0-2.5 1.8-4.5 4.3-4.5 1.5 0 2.5.7 2.5 1.8 0 .9-.7 1.5-1.7 1.6l.6 3.5H5.8c-.7-.6-1.2-1.5-1.2-2.4Z"
+						fill="currentColor"
+					/>
 				</>
 			);
 		case "rust":
 			return (
 				<>
-					<circle cx="8" cy="8" r="5.5" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.3" strokeDasharray="2.3 1.15" />
-					<path d="M5.75 10.6V5.55h2.45c1.1 0 1.75.56 1.75 1.48 0 .7-.4 1.18-1.08 1.38l1.28 2.19H8.82l-1.1-2h-.78v2H5.75Zm1.19-2.92h1.1c.48 0 .76-.24.76-.64 0-.38-.28-.6-.76-.6h-1.1v1.24Z" fill="currentColor" />
+					<circle
+						cx="8"
+						cy="8"
+						r="5.5"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.3"
+						strokeDasharray="2.3 1.15"
+					/>
+					<path
+						d="M5.75 10.6V5.55h2.45c1.1 0 1.75.56 1.75 1.48 0 .7-.4 1.18-1.08 1.38l1.28 2.19H8.82l-1.1-2h-.78v2H5.75Zm1.19-2.92h1.1c.48 0 .76-.24.76-.64 0-.38-.28-.6-.76-.6h-1.1v1.24Z"
+						fill="currentColor"
+					/>
 				</>
 			);
 		case "python":
 			return (
 				<>
-					<path d="M7.9 1.75c-2.3 0-2.16 1-2.16 1v1.04h2.2v.32H4.86S3.4 3.94 3.4 6.26s1.28 2.24 1.28 2.24h.76V7.42s-.04-1.28 1.26-1.28h2.16s1.22.02 1.22-1.18V3.02S10.27 1.75 7.9 1.75Zm-1.2.72a.4.4 0 1 1 0 .8.4.4 0 0 1 0-.8Z" fill="currentColor" />
-					<path d="M8.1 14.25c2.3 0 2.16-1 2.16-1v-1.04h-2.2v-.32h3.08s1.46.17 1.46-2.15-1.28-2.24-1.28-2.24h-.76v1.08s.04 1.28-1.26 1.28H7.14s-1.22-.02-1.22 1.18v1.94s-.19 1.27 2.18 1.27Zm1.2-.72a.4.4 0 1 1 0-.8.4.4 0 0 1 0 .8Z" fill="var(--color-cli-amber)" />
+					<path
+						d="M7.9 1.75c-2.3 0-2.16 1-2.16 1v1.04h2.2v.32H4.86S3.4 3.94 3.4 6.26s1.28 2.24 1.28 2.24h.76V7.42s-.04-1.28 1.26-1.28h2.16s1.22.02 1.22-1.18V3.02S10.27 1.75 7.9 1.75Zm-1.2.72a.4.4 0 1 1 0 .8.4.4 0 0 1 0-.8Z"
+						fill="currentColor"
+					/>
+					<path
+						d="M8.1 14.25c2.3 0 2.16-1 2.16-1v-1.04h-2.2v-.32h3.08s1.46.17 1.46-2.15-1.28-2.24-1.28-2.24h-.76v1.08s.04 1.28-1.26 1.28H7.14s-1.22-.02-1.22 1.18v1.94s-.19 1.27 2.18 1.27Zm1.2-.72a.4.4 0 1 1 0-.8.4.4 0 0 1 0 .8Z"
+						fill="var(--color-cli-amber)"
+					/>
 				</>
 			);
 		case "pytest":
@@ -475,28 +522,62 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "vite":
 			return (
 				<>
-					<path d="M14.2 3.1 8.35 13.6a.4.4 0 0 1-.7 0L1.8 3.1a.4.4 0 0 1 .42-.58l5.78 1.03 5.78-1.03a.4.4 0 0 1 .42.58Z" fill="currentColor" fillOpacity="0.22" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
+					<path
+						d="M14.2 3.1 8.35 13.6a.4.4 0 0 1-.7 0L1.8 3.1a.4.4 0 0 1 .42-.58l5.78 1.03 5.78-1.03a.4.4 0 0 1 .42.58Z"
+						fill="currentColor"
+						fillOpacity="0.22"
+						stroke="currentColor"
+						strokeWidth="1.15"
+						strokeLinejoin="round"
+					/>
 					<path d="M9.6 2 6.6 7.5h2.3l-1.1 4.2 3.8-6H9.3L9.6 2Z" fill="var(--color-cli-amber)" />
 				</>
 			);
 		case "typescript":
 			return (
 				<>
-					<rect x="2" y="2" width="12" height="12" rx="2.2" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
-					<path d="M4.2 6.2h3.4v1H6.45v3.6h-1.1V7.2H4.2v-1Zm4.1 3.55c.34.25.8.4 1.32.4.55 0 .88-.2.88-.52 0-.3-.2-.45-.86-.62l-.38-.1c-.82-.22-1.25-.62-1.25-1.3 0-.82.7-1.41 1.76-1.41.64 0 1.18.17 1.56.45l-.44.84c-.33-.22-.72-.35-1.13-.35-.47 0-.75.18-.75.46 0 .27.2.42.82.58l.39.1c.92.24 1.35.64 1.35 1.34 0 .88-.73 1.46-1.88 1.46-.75 0-1.36-.2-1.8-.53l.41-.8Z" fill="currentColor" />
+					<rect
+						x="2"
+						y="2"
+						width="12"
+						height="12"
+						rx="2.2"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
+					<path
+						d="M4.2 6.2h3.4v1H6.45v3.6h-1.1V7.2H4.2v-1Zm4.1 3.55c.34.25.8.4 1.32.4.55 0 .88-.2.88-.52 0-.3-.2-.45-.86-.62l-.38-.1c-.82-.22-1.25-.62-1.25-1.3 0-.82.7-1.41 1.76-1.41.64 0 1.18.17 1.56.45l-.44.84c-.33-.22-.72-.35-1.13-.35-.47 0-.75.18-.75.46 0 .27.2.42.82.58l.39.1c.92.24 1.35.64 1.35 1.34 0 .88-.73 1.46-1.88 1.46-.75 0-1.36-.2-1.8-.53l.41-.8Z"
+						fill="currentColor"
+					/>
 				</>
 			);
 		case "biome":
 			return (
 				<>
-					<path d="M8 2.2 14 12.8H2L8 2.2Z" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+					<path
+						d="M8 2.2 14 12.8H2L8 2.2Z"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinejoin="round"
+					/>
 					<path d="M5.4 10.6c1.2-1.5 3.6-1.8 5.2-.4" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
 				</>
 			);
 		case "eslint":
 			return (
 				<>
-					<path d="M8 1.6 13.7 4.9v6.2L8 14.4 2.3 11.1V4.9L8 1.6Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+					<path
+						d="M8 1.6 13.7 4.9v6.2L8 14.4 2.3 11.1V4.9L8 1.6Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinejoin="round"
+					/>
 					<path d="M8 4.4 11.1 6.2v3.6L8 11.6 4.9 9.8V6.2L8 4.4Z" fill="currentColor" />
 				</>
 			);
@@ -521,7 +602,14 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 			return (
 				<>
 					<circle cx="8" cy="8" r="6.2" fill="currentColor" fillOpacity="0.12" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M5.6 10.8V5.2l5.6 6.8M10.4 5.2v3.7" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M5.6 10.8V5.2l5.6 6.8M10.4 5.2v3.7"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.3"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "astro":
@@ -550,19 +638,46 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "java":
 			return (
 				<>
-					<path d="M3.5 7.4h7.2v2.4a3.2 3.2 0 0 1-3.2 3.2h-.8a3.2 3.2 0 0 1-3.2-3.2V7.4Zm7.2.6h1.3a1.4 1.4 0 0 1 0 2.8h-1.3" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-					<path d="M6.2 5.4c-.6-.9.7-1.6.1-2.6M8.7 5.4c-.6-.9.7-1.6.1-2.6" fill="none" stroke="#e05d2c" strokeWidth="1.2" strokeLinecap="round" />
+					<path
+						d="M3.5 7.4h7.2v2.4a3.2 3.2 0 0 1-3.2 3.2h-.8a3.2 3.2 0 0 1-3.2-3.2V7.4Zm7.2.6h1.3a1.4 1.4 0 0 1 0 2.8h-1.3"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
+					<path
+						d="M6.2 5.4c-.6-.9.7-1.6.1-2.6M8.7 5.4c-.6-.9.7-1.6.1-2.6"
+						fill="none"
+						stroke="#e05d2c"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "ruby":
 			return (
-				<path d="M4.5 2.4h7l2.5 3.3L8 13.8 2 5.7l2.5-3.3Zm-2.5 3.3h12M5.8 5.7 8 13.8l2.2-8.1" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+				<path
+					d="M4.5 2.4h7l2.5 3.3L8 13.8 2 5.7l2.5-3.3Zm-2.5 3.3h12M5.8 5.7 8 13.8l2.2-8.1"
+					fill="currentColor"
+					fillOpacity="0.18"
+					stroke="currentColor"
+					strokeWidth="1.2"
+					strokeLinejoin="round"
+				/>
 			);
 		case "php":
 			return (
 				<>
 					<ellipse cx="8" cy="8" rx="6.4" ry="4.1" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M4.2 9.4 4.8 6.6h1.3c.6 0 .9.3.8.9-.1.6-.5.9-1.1.9H4.5m2.7 1 .6-2.8m.4 1.2h1.2l-.3 1.6m1.8 0 .6-2.8h1.3c.6 0 .9.3.8.9-.1.6-.5.9-1.1.9h-1.3" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M4.2 9.4 4.8 6.6h1.3c.6 0 .9.3.8.9-.1.6-.5.9-1.1.9H4.5m2.7 1 .6-2.8m.4 1.2h1.2l-.3 1.6m1.8 0 .6-2.8h1.3c.6 0 .9.3.8.9-.1.6-.5.9-1.1.9h-1.3"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.15"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "flutter":
@@ -575,7 +690,17 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "docker":
 			return (
 				<>
-					<rect x="2.25" y="7.5" width="11.5" height="5.25" rx="1.6" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2.25"
+						y="7.5"
+						width="11.5"
+						height="5.25"
+						rx="1.6"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<rect x="4" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
 					<rect x="6.9" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
 					<rect x="9.8" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
@@ -586,7 +711,12 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 				<>
 					<circle cx="8" cy="8" r="4.6" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.25" />
 					<circle cx="8" cy="8" r="1.45" fill="currentColor" />
-					<path d="M8 1.5v2.2M8 12.3v2.2M2.3 4.8l1.9 1.1M11.8 10.1l1.9 1.1M13.7 4.8l-1.9 1.1M4.2 10.1l-1.9 1.1" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+					<path
+						d="M8 1.5v2.2M8 12.3v2.2M2.3 4.8l1.9 1.1M11.8 10.1l1.9 1.1M13.7 4.8l-1.9 1.1M4.2 10.1l-1.9 1.1"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "terraform":
@@ -601,8 +731,22 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "aws":
 			return (
 				<>
-					<path d="M3.2 7.8 4.8 3.6h1.1l1.6 4.2M3.8 6.5h3.1M8.3 3.6l.9 4.2 1-3 1 3 .9-4.2" fill="none" stroke="var(--color-ink)" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-					<path d="M2.2 10.5c3.4 2.1 7.9 2.1 11.2 0M11.6 9.8l2 .5-.8 1.9" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M3.2 7.8 4.8 3.6h1.1l1.6 4.2M3.8 6.5h3.1M8.3 3.6l.9 4.2 1-3 1 3 .9-4.2"
+						fill="none"
+						stroke="var(--color-ink)"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
+					<path
+						d="M2.2 10.5c3.4 2.1 7.9 2.1 11.2 0M11.6 9.8l2 .5-.8 1.9"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.35"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "gcloud":
@@ -618,20 +762,44 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 			return (
 				<>
 					<circle cx="8" cy="6.6" r="4.3" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M5.8 6.4c.7-1.6 3.7-1.6 4.4 0M6.4 10.8 7 13.6h2l.6-2.8" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M5.8 6.4c.7-1.6 3.7-1.6 4.4 0M6.4 10.8 7 13.6h2l.6-2.8"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "netlify":
 			return (
 				<>
-					<path d="M8 1.8 14.2 8 8 14.2 1.8 8 8 1.8Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+					<path
+						d="M8 1.8 14.2 8 8 14.2 1.8 8 8 1.8Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinejoin="round"
+					/>
 					<path d="M5.4 8h5.2M8 5.4v5.2" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
 				</>
 			);
 		case "caddy":
 			return (
 				<>
-					<rect x="3.2" y="6.8" width="9.6" height="6.8" rx="1.6" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.25" />
+					<rect
+						x="3.2"
+						y="6.8"
+						width="9.6"
+						height="6.8"
+						rx="1.6"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.25"
+					/>
 					<path d="M5.4 6.8V5a2.6 2.6 0 0 1 5.2 0v1.8" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
 					<circle cx="8" cy="10.2" r="1.05" fill="currentColor" />
 				</>
@@ -652,30 +820,70 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 			);
 		case "curl":
 			return (
-				<path d="M4.8 4.4 2 8l2.8 3.6M11.2 4.4 14 8l-2.8 3.6M9.3 3.2 6.7 12.8" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+				<path
+					d="M4.8 4.4 2 8l2.8 3.6M11.2 4.4 14 8l-2.8 3.6M9.3 3.2 6.7 12.8"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.45"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+				/>
 			);
 		case "sql":
 			return (
 				<>
 					<ellipse cx="8" cy="4.4" rx="4.75" ry="1.8" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
-					<path d="M3.25 4.4v7.2c0 1 2.13 1.8 4.75 1.8s4.75-.8 4.75-1.8V4.4M3.25 8c0 1 2.13 1.8 4.75 1.8s4.75-.8 4.75-1.8" fill="none" stroke="currentColor" strokeWidth="1.2" />
+					<path
+						d="M3.25 4.4v7.2c0 1 2.13 1.8 4.75 1.8s4.75-.8 4.75-1.8V4.4M3.25 8c0 1 2.13 1.8 4.75 1.8s4.75-.8 4.75-1.8"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 				</>
 			);
 		case "redis":
 			return (
 				<>
-					<path d="M8 2.4 13.8 5.2 8 8 2.2 5.2 8 2.4Z" fill="currentColor" fillOpacity="0.28" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-					<path d="M2.2 8.1 8 10.9l5.8-2.8M2.2 10.9 8 13.7l5.8-2.8" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M8 2.4 13.8 5.2 8 8 2.2 5.2 8 2.4Z"
+						fill="currentColor"
+						fillOpacity="0.28"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
+					<path
+						d="M2.2 8.1 8 10.9l5.8-2.8M2.2 10.9 8 13.7l5.8-2.8"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "ffmpeg":
 			return (
-				<path d="M2.5 3.5h5.2l-5.2 5.2v3.8l9-9h2v3.8l-5.2 5.2h5.2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+				<path
+					d="M2.5 3.5h5.2l-5.2 5.2v3.8l9-9h2v3.8l-5.2 5.2h5.2"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.6"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+				/>
 			);
 		case "ollama":
 			return (
 				<>
-					<path d="M5.2 5.5V3.1c0-.7.9-.9 1.2-.3l.8 1.7h1.6l.8-1.7c.3-.6 1.2-.4 1.2.3v2.4c1.2.8 1.9 2.1 1.9 3.6 0 2.5-2.1 4.4-4.7 4.4S3.3 11.6 3.3 9.1c0-1.5.7-2.8 1.9-3.6Z" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+					<path
+						d="M5.2 5.5V3.1c0-.7.9-.9 1.2-.3l.8 1.7h1.6l.8-1.7c.3-.6 1.2-.4 1.2.3v2.4c1.2.8 1.9 2.1 1.9 3.6 0 2.5-2.1 4.4-4.7 4.4S3.3 11.6 3.3 9.1c0-1.5.7-2.8 1.9-3.6Z"
+						fill="currentColor"
+						fillOpacity="0.14"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
 					<circle cx="6.3" cy="8.5" r="0.85" fill="currentColor" />
 					<circle cx="9.7" cy="8.5" r="0.85" fill="currentColor" />
 				</>
@@ -692,28 +900,74 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "brew":
 			return (
 				<>
-					<rect x="3.2" y="5.5" width="7.2" height="7.8" rx="1.4" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M10.4 7.2h1.6a1.4 1.4 0 0 1 0 2.8h-1.6M3.6 5.5c0-1.4 1.2-2.2 2.4-2.2.7 0 1.2.3 1.6.7.5-.4 1-.6 1.7-.5 1 .1 1.6.9 1.6 2" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+					<rect
+						x="3.2"
+						y="5.5"
+						width="7.2"
+						height="7.8"
+						rx="1.4"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.25"
+					/>
+					<path
+						d="M10.4 7.2h1.6a1.4 1.4 0 0 1 0 2.8h-1.6M3.6 5.5c0-1.4 1.2-2.2 2.4-2.2.7 0 1.2.3 1.6.7.5-.4 1-.6 1.7-.5 1 .1 1.6.9 1.6 2"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "playwright":
 			return (
 				<>
-					<path d="M2.2 4.2c1.8-.8 3.8-.8 5.6 0v3.9c0 2-1.3 3.4-2.8 4-1.5-.6-2.8-2-2.8-4V4.2Z" fill="currentColor" fillOpacity="0.22" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
-					<path d="M8.2 5.4c1.8-.8 3.8-.8 5.6 0v3.7c0 2-1.3 3.4-2.8 4-1.5-.6-2.8-2-2.8-4V5.4Z" fill="#d65348" fillOpacity="0.24" stroke="#d65348" strokeWidth="1.15" strokeLinejoin="round" />
+					<path
+						d="M2.2 4.2c1.8-.8 3.8-.8 5.6 0v3.9c0 2-1.3 3.4-2.8 4-1.5-.6-2.8-2-2.8-4V4.2Z"
+						fill="currentColor"
+						fillOpacity="0.22"
+						stroke="currentColor"
+						strokeWidth="1.15"
+						strokeLinejoin="round"
+					/>
+					<path
+						d="M8.2 5.4c1.8-.8 3.8-.8 5.6 0v3.7c0 2-1.3 3.4-2.8 4-1.5-.6-2.8-2-2.8-4V5.4Z"
+						fill="#d65348"
+						fillOpacity="0.24"
+						stroke="#d65348"
+						strokeWidth="1.15"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "linear":
 			return (
 				<>
 					<circle cx="8" cy="8" r="6" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" />
-					<path d="M3.4 9.5 6.5 12.6M2.7 7.1 8.9 13.3M4.4 4.4 11.6 11.6" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+					<path
+						d="M3.4 9.5 6.5 12.6M2.7 7.1 8.9 13.3M4.4 4.4 11.6 11.6"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "notion":
 			return (
 				<>
-					<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2" fill="currentColor" fillOpacity="0.1" stroke="currentColor" strokeWidth="1.25" />
+					<rect
+						x="2.2"
+						y="2.2"
+						width="11.6"
+						height="11.6"
+						rx="2"
+						fill="currentColor"
+						fillOpacity="0.1"
+						stroke="currentColor"
+						strokeWidth="1.25"
+					/>
 					<path d="M5.4 11V5l5.2 6V5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 				</>
 			);
@@ -743,13 +997,36 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "stripe":
 			return (
 				<>
-					<rect x="2" y="2" width="12" height="12" rx="2.4" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
-					<path d="M10.2 6.2c0-.9-.8-1.4-2.1-1.4-1.2 0-2.1.5-2.1 1.4 0 1.9 4.3 1.1 4.3 3.4 0 1.1-1 1.7-2.4 1.7-1.1 0-2-.3-2.5-.8" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+					<rect
+						x="2"
+						y="2"
+						width="12"
+						height="12"
+						rx="2.4"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
+					<path
+						d="M10.2 6.2c0-.9-.8-1.4-2.1-1.4-1.2 0-2.1.5-2.1 1.4 0 1.9 4.3 1.1 4.3 3.4 0 1.1-1 1.7-2.4 1.7-1.1 0-2-.3-2.5-.8"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.4"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "sentry":
 			return (
-				<path fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" d="M8.6 2.8a.7.7 0 0 0-1.2 0L2.3 11.6a.7.7 0 0 0 .6 1.05h2.4a4.2 4.2 0 0 1 4.2-4.2M6.2 7.2a5.5 5.5 0 0 1 5.5 5.45h1.4a.7.7 0 0 0 .6-1.05L8.6 2.8" />
+				<path
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.35"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+					d="M8.6 2.8a.7.7 0 0 0-1.2 0L2.3 11.6a.7.7 0 0 0 .6 1.05h2.4a4.2 4.2 0 0 1 4.2-4.2M6.2 7.2a5.5 5.5 0 0 1 5.5 5.45h1.4a.7.7 0 0 0 .6-1.05L8.6 2.8"
+				/>
 			);
 		case "gdrive":
 			return (
@@ -762,14 +1039,41 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "gmail":
 			return (
 				<>
-					<rect x="1.8" y="3.2" width="12.4" height="9.6" rx="1.6" fill="currentColor" fillOpacity="0.1" stroke="currentColor" strokeWidth="1.2" />
-					<path d="M2.4 4.2 8 8.6l5.6-4.4" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+					<rect
+						x="1.8"
+						y="3.2"
+						width="12.4"
+						height="9.6"
+						rx="1.6"
+						fill="currentColor"
+						fillOpacity="0.1"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
+					<path
+						d="M2.4 4.2 8 8.6l5.6-4.4"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.45"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "gcal":
 			return (
 				<>
-					<rect x="2" y="2.8" width="12" height="11" rx="1.8" fill="currentColor" fillOpacity="0.12" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2"
+						y="2.8"
+						width="12"
+						height="11"
+						rx="1.8"
+						fill="currentColor"
+						fillOpacity="0.12"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path d="M2.2 6h11.6M5.4 1.8v2.2M10.6 1.8v2.2" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
 					<path d="M6.4 8.8h3.2M8 8.8v3" stroke="#ea4335" strokeWidth="1.3" strokeLinecap="round" />
 				</>
@@ -777,21 +1081,42 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "gdocs":
 			return (
 				<>
-					<path d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+					<path
+						d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
 					<path d="M5.5 7.4h5M5.5 9.6h5M5.5 11.8h3.2" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
 				</>
 			);
 		case "gsheets":
 			return (
 				<>
-					<path d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+					<path
+						d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
 					<path d="M5.2 7.5h5.6v4.4H5.2V7.5Zm0 2.2h5.6M8 7.5v4.4" fill="none" stroke="currentColor" strokeWidth="1.1" />
 				</>
 			);
 		case "gslides":
 			return (
 				<>
-					<path d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+					<path
+						d="M4 2h5.2l3 3v9H4a.8.8 0 0 1-.8-.8V2.8A.8.8 0 0 1 4 2Z"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
 					<rect x="5.2" y="7.4" width="5.6" height="4.2" rx="0.5" fill="none" stroke="currentColor" strokeWidth="1.15" />
 				</>
 			);
@@ -806,21 +1131,47 @@ function renderCliLogo(kind: CliToolLogoKind): ReactElement {
 		case "datadog":
 			return (
 				<>
-					<path d="M8 1.8 13.4 4.2v4.3c0 2.9-2.2 4.8-5.4 5.7-3.2-.9-5.4-2.8-5.4-5.7V4.2L8 1.8Z" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+					<path
+						d="M8 1.8 13.4 4.2v4.3c0 2.9-2.2 4.8-5.4 5.7-3.2-.9-5.4-2.8-5.4-5.7V4.2L8 1.8Z"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
 					<path d="M6.2 5.4h1.7a2.5 2.5 0 0 1 0 5H6.2v-5Z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
 				</>
 			);
 		case "grafana":
 			return (
 				<>
-					<circle cx="8" cy="8" r="5.2" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.35" strokeDasharray="3.2 1.8" />
+					<circle
+						cx="8"
+						cy="8"
+						r="5.2"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.35"
+						strokeDasharray="3.2 1.8"
+					/>
 					<circle cx="8" cy="8" r="2.2" fill="currentColor" />
 				</>
 			);
 		case "context7":
 			return (
 				<>
-					<rect x="2" y="2" width="12" height="12" rx="2.4" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2"
+						y="2"
+						width="12"
+						height="12"
+						rx="2.4"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path d="M5.4 5.4h5.2L7.4 11" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
 				</>
 			);

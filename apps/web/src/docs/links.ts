@@ -56,8 +56,9 @@ export function resolveDocHref(href: string, source: string, pages: DocPage[]): 
 	}
 	const target = repositoryTarget(value, source);
 	if (!target) return "";
-	const page = pages.find((candidate) => candidate.source === target.path
-		|| candidate.source === `${target.path ? `${target.path}/` : ""}README.md`);
+	const page = pages.find(
+		(candidate) => candidate.source === target.path || candidate.source === `${target.path ? `${target.path}/` : ""}README.md`,
+	);
 	if (page) return `/docs/${page.slug}${target.suffix}`;
 	return `${repository}/${target.directory ? "tree" : "blob"}/master/${encodePath(target.path)}${target.suffix}`;
 }

@@ -2,7 +2,6 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import { type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { whenIdle } from "../../lib/onDemand";
 import type { AgentReads } from "../../nodes/agentReads";
-import { agentInboxKey, type UnreadTurn } from "../../nodes/workspace/inbox";
 import { countedTitle, type PaneAlert, PaneAlerts, paneCounts } from "../../nodes/alerts";
 import { type Change, ChangesStore } from "../../nodes/changes";
 import { type ClientSettingsSection, isClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
@@ -12,23 +11,28 @@ import { agentLabel, isConversationAgent, type NodesClient, type NodesSnapshot, 
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../../nodes/contract";
 import { type EditorSnapshot, type EditorStore, isDirty } from "../../nodes/editor";
 import type { EditorStores } from "../../nodes/editor-stores";
+import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
 import { sharedFileListCache } from "../../nodes/file-list-cache";
 import { within } from "../../nodes/files";
-import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
 import { currentKeymap, focusOf, type PageCommands, resolveKey } from "../../nodes/keys";
 import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
 import { onScreenChange, SETTLE_MS, threadsOnScreen, windowInFront } from "../../nodes/onScreen";
 import type { CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
+import { agentInboxKey, type UnreadTurn } from "../../nodes/workspace/inbox";
 import { activeTab, type Workspace } from "../../nodes/workspace/model";
 import { placeOfTerminal, placePath, placeWords, type RailNode } from "../../nodes/workspace/places";
 import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
-import { collectKnownReposFromSnapshot, useWorkspaceProjects, type UseWorkspaceProjectsResult } from "../../nodes/workspace/useWorkspaceProjects";
+import {
+	collectKnownReposFromSnapshot,
+	type UseWorkspaceProjectsResult,
+	useWorkspaceProjects,
+} from "../../nodes/workspace/useWorkspaceProjects";
 import { agentAlertUrl, machineWorkspaceUrl } from "./store";
 
-export { collectKnownReposFromSnapshot, useWorkspaceProjects, type UseWorkspaceProjectsResult };
+export { collectKnownReposFromSnapshot, type UseWorkspaceProjectsResult, useWorkspaceProjects };
 
 export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
@@ -338,7 +342,8 @@ export function usePaneAlerts(
 
 	const show = useCallback((alert: PaneAlert) => {
 		const id = alertKey(alert);
-		if ((alert.kind === "done" || alert.kind === "failed") && alert.agentId !== undefined) finished.current.set(id, agentInboxKey(alert.node, alert.agentId));
+		if ((alert.kind === "done" || alert.kind === "failed") && alert.agentId !== undefined)
+			finished.current.set(id, agentInboxKey(alert.node, alert.agentId));
 		else finished.current.delete(id);
 		if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
 		let notification: Notification;

@@ -22,8 +22,24 @@ const ADOPTED = arenaMatch("m-adopted", {
 	phase: "adoption",
 	judge: { provider: "anthropic", modelId: "claude-opus-4-1", thinking: "high" },
 	workers: {
-		A: { provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "medium", durationMs: 180_000, tokens: 120_000, sessionId: "s-worker-a", commit: "aaaaaaaabbbbbbbbccccccccdddddddd" },
-		B: { provider: "openai", modelId: "gpt-5", thinking: "medium", durationMs: 240_000, tokens: 180_000, sessionId: "s-worker-b", commit: "11111111222222223333333344444444" },
+		A: {
+			provider: "anthropic",
+			modelId: "claude-sonnet-4-5",
+			thinking: "medium",
+			durationMs: 180_000,
+			tokens: 120_000,
+			sessionId: "s-worker-a",
+			commit: "aaaaaaaabbbbbbbbccccccccdddddddd",
+		},
+		B: {
+			provider: "openai",
+			modelId: "gpt-5",
+			thinking: "medium",
+			durationMs: 240_000,
+			tokens: 180_000,
+			sessionId: "s-worker-b",
+			commit: "11111111222222223333333344444444",
+		},
 	},
 	verdict: "A",
 	reason: "A kept the keyboard navigation; B dropped the focus ring.",
@@ -41,7 +57,14 @@ const VOTED = arenaMatch("m-voted", {
 	judge: { provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "high" },
 	workers: {
 		A: { provider: "openai", modelId: "gpt-5-mini", thinking: "medium", durationMs: 244_000, tokens: 96_200, sessionId: "s-worker-c" },
-		B: { provider: "anthropic", modelId: "claude-haiku-4-5", thinking: "medium", durationMs: 198_000, tokens: 71_800, sessionId: "s-worker-d" },
+		B: {
+			provider: "anthropic",
+			modelId: "claude-haiku-4-5",
+			thinking: "medium",
+			durationMs: 198_000,
+			tokens: 71_800,
+			sessionId: "s-worker-d",
+		},
 	},
 	verdict: "tie",
 	reason: "Both passed the same checks; neither was faster by more than one run's noise.",
@@ -108,7 +131,9 @@ function rowIds(): (string | undefined)[] {
 }
 
 function currentIds(): (string | undefined)[] {
-	return rows().filter((row) => row.getAttribute("aria-current") === "true").map((row) => row.dataset.arenaMatch);
+	return rows()
+		.filter((row) => row.getAttribute("aria-current") === "true")
+		.map((row) => row.dataset.arenaMatch);
 }
 
 function openMatch(): string | undefined {
@@ -131,14 +156,34 @@ describe("Arena helpers", () => {
 		expect(arenaModelLabel("vertex/anthropic/Claude-Opus-4-1@500k")).toBe("claude-opus-4-1");
 		expect(arenaModelLabel("minimax-cn/DeepSeek-Flash")).toBe("deepseek-flash");
 		expect(() => readArenaPage(null)).toThrow(/not a page of Arena matches/);
-		expect(() => readArenaPage({ items: [], rankings: [{ provider: "a", modelId: "b", elo: 1500.5, wins: 0, draws: 0, losses: 0 }] })).toThrow(/invalid Arena rankings/);
-		expect(arenaDisagreement({ matchId: "1", project: null, description: "", category: "", phase: "adoption", verdict: "neither", adopted: "A" })).toBe(
-			"The judge picked neither candidate. A was adopted.",
-		);
-		expect(arenaDisagreement({ matchId: "2", project: null, description: "", category: "", phase: "adoption", verdict: "A", adopted: "neither" })).toBe(
-			"The judge picked A, but neither side was adopted.",
-		);
-		expect(arenaDisagreement({ matchId: "3", project: null, description: "", category: "", phase: "adoption", verdict: "A", adopted: "both" })).toBeUndefined();
+		expect(() =>
+			readArenaPage({ items: [], rankings: [{ provider: "a", modelId: "b", elo: 1500.5, wins: 0, draws: 0, losses: 0 }] }),
+		).toThrow(/invalid Arena rankings/);
+		expect(
+			arenaDisagreement({
+				matchId: "1",
+				project: null,
+				description: "",
+				category: "",
+				phase: "adoption",
+				verdict: "neither",
+				adopted: "A",
+			}),
+		).toBe("The judge picked neither candidate. A was adopted.");
+		expect(
+			arenaDisagreement({
+				matchId: "2",
+				project: null,
+				description: "",
+				category: "",
+				phase: "adoption",
+				verdict: "A",
+				adopted: "neither",
+			}),
+		).toBe("The judge picked A, but neither side was adopted.");
+		expect(
+			arenaDisagreement({ matchId: "3", project: null, description: "", category: "", phase: "adoption", verdict: "A", adopted: "both" }),
+		).toBeUndefined();
 	});
 });
 
@@ -189,10 +234,13 @@ describe("Arena page", () => {
 			["deepseek-v3@128k", "deepseek-v3", "deepseek"],
 			["router/Qwen3-Coder@128k", "qwen3-coder", "qwen"],
 		] as const;
-		renderApp("/arena", createFakeServer({
-			arenaMatches: [ADOPTED],
-			arenaRankings: models.map(([modelId]) => ({ provider: "magpie", modelId, elo: 1500, wins: 0, draws: 1, losses: 0 })),
-		}).fetch);
+		renderApp(
+			"/arena",
+			createFakeServer({
+				arenaMatches: [ADOPTED],
+				arenaRankings: models.map(([modelId]) => ({ provider: "magpie", modelId, elo: 1500, wins: 0, draws: 1, losses: 0 })),
+			}).fetch,
+		);
 		const table = await screen.findByRole("table", { name: "Overall rankings" }, firstRender);
 		for (const [modelId, label, mark] of models) {
 			const header = within(table).getByRole("rowheader", { name: label });
@@ -213,11 +261,11 @@ describe("Arena page", () => {
 		renderApp("/arena", createFakeServer({ arenaMatches: [ADOPTED], arenaRankings: rankings }).fetch);
 		const table = await screen.findByRole("table", { name: "Overall rankings" }, firstRender);
 		const records = within(table).getAllByRole("row").slice(1);
-		expect(within(table).getAllByRole("rowheader", { name: "claude-sonnet" }).map((header) => header.title)).toEqual([
-			"anthropic/claude-sonnet",
-			"magpie/claude-sonnet",
-			"magpie/claude-sonnet@500k",
-		]);
+		expect(
+			within(table)
+				.getAllByRole("rowheader", { name: "claude-sonnet" })
+				.map((header) => header.title),
+		).toEqual(["anthropic/claude-sonnet", "magpie/claude-sonnet", "magpie/claude-sonnet@500k"]);
 		expect(records.map((row) => row.children[2].textContent)).toEqual(["1532", "1516", "1500"]);
 		expect(records.map((row) => row.children[3].textContent)).toEqual(["2", "2", "2"]);
 		expect(screen.getByText("3 rated matches")).toBeTruthy();
@@ -266,13 +314,16 @@ describe("Arena page", () => {
 	});
 
 	it("keeps the rankings on the mobile list and out of the selected detail", async () => {
-		renderApp("/arena", createFakeServer({
-			arenaMatches: [ADOPTED],
-			arenaRankings: [
-				{ provider: "anthropic", modelId: "claude-sonnet-4-5", elo: 1516, wins: 1, draws: 0, losses: 0 },
-				{ provider: "openai", modelId: "gpt-5", elo: 1484, wins: 0, draws: 0, losses: 1 },
-			],
-		}).fetch);
+		renderApp(
+			"/arena",
+			createFakeServer({
+				arenaMatches: [ADOPTED],
+				arenaRankings: [
+					{ provider: "anthropic", modelId: "claude-sonnet-4-5", elo: 1516, wins: 1, draws: 0, losses: 0 },
+					{ provider: "openai", modelId: "gpt-5", elo: 1484, wins: 0, draws: 0, losses: 1 },
+				],
+			}).fetch,
+		);
 		expect(await screen.findByText("1 rated match", {}, firstRender)).toBeTruthy();
 		fireEvent.click(rows()[0]);
 		await screen.findByRole("table", { name: "Candidates" });
@@ -459,7 +510,14 @@ describe("Arena page", () => {
 				phase: "dispatch",
 				judge: { provider: "leak-provider", modelId: "leak-judge" },
 				workers: {
-					A: { provider: "leak-provider", modelId: "leak-model-a", durationMs: 1, tokens: 1, sessionId: "leak-session-a", commit: "leak-commit" },
+					A: {
+						provider: "leak-provider",
+						modelId: "leak-model-a",
+						durationMs: 1,
+						tokens: 1,
+						sessionId: "leak-session-a",
+						commit: "leak-commit",
+					},
 					B: { provider: "leak-provider", modelId: "leak-model-b", sessionId: "leak-session-b" },
 				},
 				verdict: "A",
@@ -525,7 +583,10 @@ describe("Arena page", () => {
 		];
 		const view = renderWide("/arena", createFakeServer({ arenaMatches: leaky }).fetch);
 		try {
-			await waitFor(() => expect(rowIds()).toEqual(["m-running", "m-ready", "m-failed", "m-unknown", "m-voted", "m-incomplete"]), firstRender);
+			await waitFor(
+				() => expect(rowIds()).toEqual(["m-running", "m-ready", "m-failed", "m-unknown", "m-voted", "m-incomplete"]),
+				firstRender,
+			);
 			expect(screen.getByText("2 entries in the server’s answer carried no match id and are not listed.")).toBeTruthy();
 			for (const id of rowIds()) {
 				fireEvent.click(document.querySelector<HTMLElement>(`[data-arena-match="${id}"]`)!);
@@ -541,9 +602,7 @@ describe("Arena page", () => {
 			fireEvent.click(document.querySelector<HTMLElement>('[data-arena-match="m-failed"]')!);
 			expect(await screen.findByText("The match timed out. No verdict was recorded, and there is no winner.")).toBeTruthy();
 			fireEvent.click(document.querySelector<HTMLElement>('[data-arena-match="m-unknown"]')!);
-			expect(
-				await screen.findByText("This record has an unknown or incomplete status. Candidate details are hidden."),
-			).toBeTruthy();
+			expect(await screen.findByText("This record has an unknown or incomplete status. Candidate details are hidden.")).toBeTruthy();
 			expect(document.querySelector("[data-arena-comparison]")).toBeNull();
 			fireEvent.click(document.querySelector<HTMLElement>('[data-arena-match="m-voted"]')!);
 			const voted = await screen.findByRole("region", { name: "Voted task" });
@@ -687,7 +746,10 @@ describe("Arena page", () => {
 		const state = { fail: true };
 		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
 			if (state.fail && String(input).includes("/arena/matches")) {
-				return new Response(JSON.stringify({ error: "arena_unavailable" }), { status: 500, headers: { "Content-Type": "application/json" } });
+				return new Response(JSON.stringify({ error: "arena_unavailable" }), {
+					status: 500,
+					headers: { "Content-Type": "application/json" },
+				});
 			}
 			return server.fetch(input, init);
 		}) as typeof fetch;

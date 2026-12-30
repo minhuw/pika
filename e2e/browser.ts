@@ -229,12 +229,12 @@ export async function checkViewer(ui: Ui, t: BrowserTargets): Promise<void> {
 	check(!roots.includes(t.childId) && !roots.includes(t.stepId), "the session list shows child sessions without the subagent filter");
 	await shot("02-sessions");
 	// Shown, the subagent and the Herder step nest under the main session, and the list keeps the same root sessions.
-	await click("[aria-label=Filters] input[type=checkbox]");
+	await click("[aria-label=Filters] [role=checkbox]");
 	await visible(`[data-family="${t.mainId}"] [data-family-node="${t.childId}"][data-depth='1']`);
 	await visible(`[data-family="${t.mainId}"] [data-family-node="${t.stepId}"][data-depth='1']`);
 	checkEqual(await listed(), roots, "the root sessions with subagents shown");
 	await shot("02b-sessions-families");
-	await click("[aria-label=Filters] input[type=checkbox]");
+	await click("[aria-label=Filters] [role=checkbox]");
 	await page.waitForSelector("[data-family]", { hidden: true });
 	await click("[aria-label=Filters] button[aria-haspopup]::-p-text(Device)");
 	await click("[role=menu] [role=menuitemradio]::-p-text(desktop)");

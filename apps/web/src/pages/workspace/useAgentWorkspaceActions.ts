@@ -2,14 +2,14 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import type { NavigateFunction, SetURLSearchParams } from "react-router";
 import type { PikaApi } from "../../lib/api";
 import type { WorkspaceSummary } from "../../lib/types";
-import { reviewMessage } from "../../nodes/workspace/fileReview";
 import { NodeRequestError } from "../../nodes/channel";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import type { AgentInfo, ServiceTier, TerminalInfo } from "../../nodes/contract";
-import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
 import { type SendOutcome, useMessageDrafts } from "../../nodes/message-drafts";
 import type { OpenAgentDraftOptions } from "../../nodes/workspace/AgentRail";
+import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
 import type { DraftThreadSubmitParams } from "../../nodes/workspace/DraftThreadView";
+import { reviewMessage } from "../../nodes/workspace/fileReview";
 import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
 import { addTab, agentTab, type DraftTab, draftTab, tabOfAgent, terminalTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode } from "../../nodes/workspace/places";
@@ -208,7 +208,12 @@ export function useAgentWorkspaceActions(params: {
 	placeShown: (node: string) => string;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	openBrowserTab: (node: string, agentId: string) => void;
-	onAssignAgentWorkspace?: (targetNodeId: string, agentId: string, workspaceId: string | null, options?: { retryOnNotFound?: boolean }) => Promise<void>;
+	onAssignAgentWorkspace?: (
+		targetNodeId: string,
+		agentId: string,
+		workspaceId: string | null,
+		options?: { retryOnNotFound?: boolean },
+	) => Promise<void>;
 	/** Remembers the owner's M:N logical `projectId` chosen in DraftThreadView for the newly spawned agent. */
 	onRememberAgentProject?: (targetNodeId: string, agentId: string, projectId: string | null) => void;
 }) {
@@ -428,7 +433,10 @@ export function useAgentWorkspaceActions(params: {
 					profile: { kind: "coding", cwd },
 					...(submitParams.projectId !== undefined ? { projectId: submitParams.projectId } : {}),
 					...optionalModelFields(submitParams),
-					...buildFastSpawnFields(message, { images: submitParams.images, ...(submitParams.messageId ? { messageId: submitParams.messageId } : {}) }),
+					...buildFastSpawnFields(message, {
+						images: submitParams.images,
+						...(submitParams.messageId ? { messageId: submitParams.messageId } : {}),
+					}),
 				});
 			} catch (error) {
 				keepTyped();
@@ -565,7 +573,9 @@ export function useAgentWorkspaceActions(params: {
 					const pendingPlace = targetWs.placeOfAgent(spawn.agentId);
 					if (pendingPlace) {
 						if (created.agentId !== spawn.agentId) {
-							targetWs.replaceDraftWithAgent(pendingPlace, `agent:${spawn.agentId}`, resolvedPlace, created.agentId, { mountKey: surfaceKey });
+							targetWs.replaceDraftWithAgent(pendingPlace, `agent:${spawn.agentId}`, resolvedPlace, created.agentId, {
+								mountKey: surfaceKey,
+							});
 						}
 						const moved = targetWs.moveAgentTabToPlace(created.agentId, resolvedPlace);
 						if (moved.found && moved.wasActive && latest.current.nodeId === node && latest.current.domain === "agents") {
@@ -695,7 +705,19 @@ export function useAgentWorkspaceActions(params: {
 						onError: shell.reportActionError,
 					}
 				: undefined,
-		[client, readyNodeId, canDismiss, dismissInterruptionOn, attachAgentRef, detachAgentRef, shell, archiveAgent, openBrowserTab, newTerminal, place],
+		[
+			client,
+			readyNodeId,
+			canDismiss,
+			dismissInterruptionOn,
+			attachAgentRef,
+			detachAgentRef,
+			shell,
+			archiveAgent,
+			openBrowserTab,
+			newTerminal,
+			place,
+		],
 	);
 
 	return {

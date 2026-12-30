@@ -21,8 +21,33 @@ const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** Shell plumbing builtins dropped when more meaningful commands are present in the same command line. */
 const PLUMBING_BUILTINS = new Set([
-	"cd", "pushd", "popd", "echo", "printf", "true", "false", "export", "local", "declare", "typeset", "readonly",
-	"set", "unset", "shopt", "pwd", "test", "[", "sleep", "wait", "exit", "return", "shift", "read", ":", ".", "source",
+	"cd",
+	"pushd",
+	"popd",
+	"echo",
+	"printf",
+	"true",
+	"false",
+	"export",
+	"local",
+	"declare",
+	"typeset",
+	"readonly",
+	"set",
+	"unset",
+	"shopt",
+	"pwd",
+	"test",
+	"[",
+	"sleep",
+	"wait",
+	"exit",
+	"return",
+	"shift",
+	"read",
+	":",
+	".",
+	"source",
 ]);
 
 /** Pipe-truncation / formatting filters dropped only when downstream of a primary command in a pipeline. */
@@ -112,8 +137,14 @@ function unwrapCommandWords(words: readonly string[]): string[] {
 			idx += 1;
 			while (idx < words.length) {
 				const w = words[idx]!;
-				if (w === "--") { idx += 1; break; }
-				if (ENV_ASSIGNMENT_RE.test(w)) { idx += 1; continue; }
+				if (w === "--") {
+					idx += 1;
+					break;
+				}
+				if (ENV_ASSIGNMENT_RE.test(w)) {
+					idx += 1;
+					continue;
+				}
 				if (w.startsWith("-")) {
 					idx += !w.includes("=") && valuedFlags.has(w) ? 2 : 1;
 					continue;
@@ -193,13 +224,7 @@ function pushUnique(list: string[], label: string): void {
 	if (!list.includes(label)) list.push(label);
 }
 
-function collectFromScript(
-	source: string,
-	primary: string[],
-	fallback: string[],
-	declaredFunctions: Set<string>,
-	depth: number,
-): void {
+function collectFromScript(source: string, primary: string[], fallback: string[], declaredFunctions: Set<string>, depth: number): void {
 	let ast: ReturnType<typeof parse>;
 	try {
 		ast = parse(source);
@@ -347,7 +372,8 @@ export interface BashPlan {
 }
 
 const URL_ARG_RE = /^https?:\/\/\S+$/i;
-const FILE_EXT_PATH_RE = /^[A-Za-z0-9._@-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|go|css|scss|html|astro|md|mdx|json|yaml|yml|toml|sql|sh|bash|zsh|txt|log|xml|svg|lock|env|vue|svelte|c|h|cpp|hpp|java|rb|php|swift|zig|kt|dart|ex|exs)$/i;
+const FILE_EXT_PATH_RE =
+	/^[A-Za-z0-9._@-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|go|css|scss|html|astro|md|mdx|json|yaml|yml|toml|sql|sh|bash|zsh|txt|log|xml|svg|lock|env|vue|svelte|c|h|cpp|hpp|java|rb|php|swift|zig|kt|dart|ex|exs)$/i;
 const SED_RANGE_RE = /^\d+(?:,\d+)?[pdsq]$/;
 
 function formatRedirect(redir: Redirection): string {
@@ -374,9 +400,7 @@ function classifyStepArg(word: Word): BashStepArg {
 	const raw = word.text;
 	const unquoted = wordText(word);
 	const isQuoted =
-		(raw.startsWith('"') && raw.endsWith('"')) ||
-		(raw.startsWith("'") && raw.endsWith("'")) ||
-		(raw.startsWith("$'") && raw.endsWith("'"));
+		(raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith("$'") && raw.endsWith("'"));
 	if (isQuoted) {
 		return { text: raw, kind: "quote" };
 	}

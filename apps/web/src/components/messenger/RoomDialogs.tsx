@@ -8,10 +8,19 @@ import type { LogicalProject, OnlineSession, RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { cn } from "../ui";
-import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../ui/alert-dialog";
+import {
+	AlertDialog,
+	AlertDialogClose,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Pressable } from "../ui/pressable";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { formatError, projectDisplayName, ROOM_NAME_RE, STATE_WORD } from "./helpers";
 import { SessionName, StateDot } from "./primitives";
@@ -87,10 +96,10 @@ export function NewRoomDialog({
 		if (!q) return list;
 		return list.filter(
 			(item) =>
-				item.label.toLowerCase().includes(q)
-				|| (item.title?.toLowerCase().includes(q) ?? false)
-				|| item.id.toLowerCase().includes(q)
-				|| item.project.toLowerCase().includes(q),
+				item.label.toLowerCase().includes(q) ||
+				(item.title?.toLowerCase().includes(q) ?? false) ||
+				item.id.toLowerCase().includes(q) ||
+				item.project.toLowerCase().includes(q),
 		);
 	}, [sessions, recentQuery.data, filter]);
 
@@ -172,17 +181,8 @@ export function NewRoomDialog({
 						<label htmlFor={roomProjectId} className="mb-1 block text-meta font-medium text-ink">
 							Logical project (optional)
 						</label>
-						<Select
-							items={projectItems}
-							value={projectId}
-							onValueChange={(next) => setProjectId(next ?? "")}
-						>
-							<SelectTrigger
-								id={roomProjectId}
-								aria-label="Logical project (optional)"
-								data-imessage-room-project-select=""
-								size="sm"
-							>
+						<Select items={projectItems} value={projectId} onValueChange={(next) => setProjectId(next ?? "")}>
+							<SelectTrigger id={roomProjectId} aria-label="Logical project (optional)" data-imessage-room-project-select="" size="sm">
 								<SelectValue className="data-placeholder:text-ink" />
 							</SelectTrigger>
 							<SelectContent>
@@ -220,13 +220,15 @@ export function NewRoomDialog({
 								className="mt-1.5 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
 							>
 								<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentQuery.error)}</span>
-								<button
+								<Button
 									type="button"
+									variant="ghost"
+									size="xs"
 									onClick={() => void recentQuery.refetch()}
-									className="shrink-0 font-medium underline hover:no-underline"
+									className="font-medium underline hover:no-underline"
 								>
 									Retry
-								</button>
+								</Button>
 							</div>
 						)}
 						{candidates.length === 0 ? (
@@ -238,17 +240,16 @@ export function NewRoomDialog({
 								{candidates.map((s) => (
 									<li key={s.id}>
 										<label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-ui transition-colors duration-[100ms] hover:bg-hover max-sm:min-h-11">
-											<input
-												type="checkbox"
+											<Checkbox
+												aria-label={`${s.label} ${s.title ?? ""}`.trim()}
 												checked={members.has(s.id)}
-												onChange={() =>
+												onCheckedChange={() =>
 													setMembers((prev) => {
 														const next = new Set(prev);
 														if (!next.delete(s.id)) next.add(s.id);
 														return next;
 													})
 												}
-												className="accent-accent"
 											/>
 											<StateDot state={s.state} />
 											<span className={cn("min-w-0 truncate font-medium text-ink", !s.named && "mono")}>
@@ -334,11 +335,11 @@ export function MessageSessionDialog({
 		if (!q) return list;
 		return list.filter(
 			(item) =>
-				item.label.toLowerCase().includes(q)
-				|| (item.title?.toLowerCase().includes(q) ?? false)
-				|| item.id.toLowerCase().includes(q)
-				|| item.project.toLowerCase().includes(q)
-				|| item.device.toLowerCase().includes(q),
+				item.label.toLowerCase().includes(q) ||
+				(item.title?.toLowerCase().includes(q) ?? false) ||
+				item.id.toLowerCase().includes(q) ||
+				item.project.toLowerCase().includes(q) ||
+				item.device.toLowerCase().includes(q),
 		);
 	}, [sessions, recentQuery.data, filter]);
 
@@ -349,11 +350,11 @@ export function MessageSessionDialog({
 		const meta = [c.project !== "—" ? c.project : "", c.device].filter(Boolean).join(" · ");
 		return (
 			<li key={c.id}>
-				<button
-					type="button"
+				<Pressable
+					variant="row"
 					onClick={() => onSelectSession(c.id)}
 					data-imessage-pick-session={c.id}
-					className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left transition-colors duration-[100ms] hover:bg-hover focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
+					className="gap-2 rounded-sm px-2 py-1.5 hover:bg-hover max-sm:min-h-11"
 				>
 					<StateDot state={c.state} />
 					<span className="min-w-0 flex-1">
@@ -368,7 +369,7 @@ export function MessageSessionDialog({
 						)}
 					</span>
 					<span className="shrink-0 text-meta text-subtle">{STATE_WORD[c.state]}</span>
-				</button>
+				</Pressable>
 			</li>
 		);
 	};
@@ -378,7 +379,8 @@ export function MessageSessionDialog({
 			<DialogContent initialFocus={filterRef} className="max-w-[460px]" data-imessage-dm-dialog="">
 				<DialogTitle>Message session</DialogTitle>
 				<DialogDescription className="mt-1">
-					Send a direct relay message to an online or CLI session. Coordinate Cloud Bots via <code className="code-chip">@slug</code> in a <code className="code-chip">#room</code> instead.
+					Send a direct relay message to an online or CLI session. Coordinate Cloud Bots via <code className="code-chip">@slug</code> in a{" "}
+					<code className="code-chip">#room</code> instead.
 				</DialogDescription>
 
 				<div className="mt-4 space-y-3">
@@ -480,8 +482,8 @@ export function DeleteRoomDialog({
 			<AlertDialogContent initialFocus={cancelRef} className="max-w-[440px]" data-dialog="delete-room">
 				<AlertDialogTitle>Delete #{room.name}?</AlertDialogTitle>
 				<AlertDialogDescription>
-					Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room
-					are not stopped.
+					Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room are
+					not stopped.
 				</AlertDialogDescription>
 				{error && (
 					<p role="alert" data-imessage-delete-error="" className="mt-3 text-meta text-red">
@@ -492,13 +494,7 @@ export function DeleteRoomDialog({
 					<AlertDialogClose render={<Button ref={cancelRef} type="button" variant="outline" disabled={deleting} onClick={onCancel} />}>
 						Cancel
 					</AlertDialogClose>
-					<Button
-						type="button"
-						variant="destructive"
-						disabled={deleting}
-						onClick={() => void handleConfirm()}
-						data-imessage-delete-room=""
-					>
+					<Button type="button" variant="destructive" disabled={deleting} onClick={() => void handleConfirm()} data-imessage-delete-room="">
 						{deleting ? "Deleting…" : "Delete room"}
 					</Button>
 				</AlertDialogFooter>

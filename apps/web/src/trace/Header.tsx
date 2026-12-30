@@ -1,15 +1,15 @@
-import { useState, type ReactNode } from "react";
-import { PikaLink as Link } from "../components/PikaLink";
+import { type ReactNode, useState } from "react";
 import { Icon, type IconName } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
-import { Badge, cn } from "../components/ui";
+import { PikaLink as Link } from "../components/PikaLink";
+import { Badge, Button, cn, IconButton, RadioGroup, RadioGroupItem, Tooltip, TooltipContent, TooltipTrigger } from "../components/ui";
 import { useCopyFeedback } from "../lib/clipboard";
 import { deviceLabel } from "../lib/devices";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
-import type { ChildSession, SessionDetail, SessionTrace, Tokens, TraceCompactionRecord } from "../lib/types";
 import { childLabel } from "../lib/labels";
+import type { ChildSession, SessionDetail, SessionTrace, Tokens, TraceCompactionRecord } from "../lib/types";
 import { formatSpan, middleTruncate } from "./format";
-import { contextTokens, FAMILIES, FAMILY_LABELS, recordDuration, recordFamily, recordIsError, type Family } from "./kinds";
+import { contextTokens, FAMILIES, FAMILY_LABELS, type Family, recordDuration, recordFamily, recordIsError } from "./kinds";
 import { KindBullet } from "./parts";
 import { formatTokenRate, sessionPerformance } from "./performance";
 
@@ -27,17 +27,22 @@ function Chip({ icon, children, title, className }: { icon: IconName; children: 
 function CopyPath({ path }: { path: string }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<span className="group inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover" title={path} data-cwd="">
+		<span
+			className="group inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover"
+			title={path}
+			data-cwd=""
+		>
 			<Icon name="terminal" size={14} className="shrink-0 opacity-80" />
 			<span className="mono truncate text-meta text-ink/80">{middleTruncate(path, 44)}</span>
-			<button
+			<IconButton
+				label="Copy the working directory"
+				size="icon-xs"
 				type="button"
 				onClick={() => void copy(path)}
-				className="shrink-0 rounded-sm text-muted opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100"
-				aria-label="Copy the working directory"
+				className="shrink-0 text-muted opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100"
 			>
 				<Icon name={copied ? "check" : "copy"} size={14} />
-			</button>
+			</IconButton>
 		</span>
 	);
 }
@@ -81,7 +86,12 @@ function RepositoryLink({ url }: { url?: string }) {
 			aria-label={repository.github ? `Open ${repository.label} on GitHub` : `Open the repository ${repository.label}`}
 			data-repository=""
 		>
-			<Icon name={repository.github ? "github" : "external"} size={14} className="shrink-0 opacity-80" data-icon={repository.github ? "github" : "external"} />
+			<Icon
+				name={repository.github ? "github" : "external"}
+				size={14}
+				className="shrink-0 opacity-80"
+				data-icon={repository.github ? "github" : "external"}
+			/>
 			<span className="truncate text-ink/80">{repository.label}</span>
 		</a>
 	);
@@ -96,7 +106,10 @@ export function Breadcrumb({ session }: { session?: SessionDetail }) {
 			{session && (
 				<>
 					<span className="text-subtle">/</span>
-					<Link to={`/?project=${encodeURIComponent(session.project)}`} className="rounded-sm px-1 font-medium text-ink/85 hover:bg-hover hover:text-ink">
+					<Link
+						to={`/?project=${encodeURIComponent(session.project)}`}
+						className="rounded-sm px-1 font-medium text-ink/85 hover:bg-hover hover:text-ink"
+					>
 						{session.project}
 					</Link>
 				</>
@@ -128,7 +141,11 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 				<span className="tnum">{formatDuration(session.durationMs)}</span>
 			</Chip>
 			{session.models.map((model) => (
-				<span key={model} className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-meta text-ink/85" title="Model">
+				<span
+					key={model}
+					className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-meta text-ink/85"
+					title="Model"
+				>
 					{model}
 					<ModelMark model={model} size={14} />
 				</span>
@@ -189,13 +206,7 @@ function Tile({
 			title={title}
 		>
 			<span className="shrink-0 text-meta text-muted">{label}</span>
-			<span
-				className={cn(
-					"tnum shrink-0 leading-none font-semibold text-ink",
-					primary ? "text-read" : "text-ui",
-				)}
-				data-kpi-value=""
-			>
+			<span className={cn("tnum shrink-0 leading-none font-semibold text-ink", primary ? "text-read" : "text-ui")} data-kpi-value="">
 				{value}
 			</span>
 			{sub && <span className="tnum shrink-0 text-meta leading-none whitespace-nowrap text-subtle">{sub}</span>}
@@ -228,7 +239,13 @@ function ContextBar({ latest, peak, compactions }: { latest: number; peak: numbe
 			<span className="relative h-[5px] rounded-[2px] bg-line">
 				<span className="absolute inset-y-0 left-0 rounded-[2px] bg-ink/75" style={{ width: at(latest) }} />
 				{compactions.map((record) =>
-					record.tokensBefore ? <span key={record.seq} className="absolute -inset-y-[2px] w-[2px] -translate-x-1/2 bg-k-compaction" style={{ left: at(record.tokensBefore) }} /> : null,
+					record.tokensBefore ? (
+						<span
+							key={record.seq}
+							className="absolute -inset-y-[2px] w-[2px] -translate-x-1/2 bg-k-compaction"
+							style={{ left: at(record.tokensBefore) }}
+						/>
+					) : null,
 				)}
 			</span>
 			<span className="tnum flex justify-between text-meta leading-none text-subtle">
@@ -258,11 +275,19 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 	if (!totalTokens(tokens)) return null;
 	const share = cachedShare(tokens);
 	return (
-		<>
-			<span>({share !== undefined ? `${Math.round(share * 100)}% cached` : `${formatCount(tokens.output)} out`})</span>
-			<span
-				role="tooltip"
-				className="pointer-events-none absolute top-full left-0 z-30 mt-1.5 hidden w-[216px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float group-hover:block"
+		<Tooltip>
+			<TooltipTrigger
+				render={
+					<span className="tnum" tabIndex={0} data-token-trigger="">
+						({share !== undefined ? `${Math.round(share * 100)}% cached` : `${formatCount(tokens.output)} out`})
+					</span>
+				}
+			/>
+			<TooltipContent
+				side="bottom"
+				align="start"
+				sideOffset={6}
+				className="block w-[216px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float"
 				data-token-legend=""
 			>
 				{TOKEN_PARTS.map(([key, label, color]) => (
@@ -272,8 +297,8 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 						<span className="mono tnum ml-auto text-meta text-ink">{tokens[key].toLocaleString("en-US")}</span>
 					</span>
 				))}
-			</span>
-		</>
+			</TooltipContent>
+		</Tooltip>
 	);
 }
 
@@ -298,7 +323,7 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 	const [open, setOpen] = useState(false);
 	const shown = items.slice(0, 1);
 	return (
-		<span className="inline-flex min-w-0 items-center gap-1" data-subagents="">
+		<span className="relative inline-flex min-w-0 items-center gap-1" data-subagents="">
 			{shown.map((child) => {
 				const { type, description } = childLabel(child);
 				return (
@@ -314,16 +339,18 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 				);
 			})}
 			{items.length > shown.length && (
-				<button
+				<Button
 					type="button"
+					variant="ghost"
+					size="xs"
 					onClick={() => setOpen(!open)}
 					aria-expanded={open}
-					className="inline-flex h-5 items-center rounded-sm px-1 text-meta text-muted hover:bg-hover hover:text-ink"
+					className="h-5 min-w-0 px-1 text-meta hover:bg-hover hover:text-ink"
 				>
 					+{items.length - shown.length}
-				</button>
+				</Button>
 			)}
-			{open && (
+			{open && items.length > shown.length && (
 				<span className="absolute top-full right-0 z-30 mt-1.5 flex max-h-[320px] w-[300px] flex-col overflow-y-auto rounded-md border border-line-strong bg-raised p-1 shadow-float">
 					{items.map((child) => {
 						const { type, description } = childLabel(child);
@@ -370,33 +397,65 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 			className="mt-2.5 -mx-6 flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1.5 overflow-visible border-y border-line bg-sidebar/55 px-6 py-1.5"
 			data-kpi-strip=""
 		>
-			<Tile kpi="cost" primary label="Cost" value={formatCost(session.cost)} sub={turns.length > 1 && session.cost > 0 ? `${formatCost(session.cost / turns.length)}/turn` : undefined} />
+			<Tile
+				kpi="cost"
+				primary
+				label="Cost"
+				value={formatCost(session.cost)}
+				sub={turns.length > 1 && session.cost > 0 ? `${formatCost(session.cost / turns.length)}/turn` : undefined}
+			/>
 			<Tile kpi="tokens" primary label="Tokens" value={formatCount(total)} detail={<TokenDetail tokens={session.tokens} />} />
-			<Tile kpi="turns" primary label="Turns" value={trace ? formatCount(turns.length) : "—"} detail={turns.length > 1 && longest ? `max ${formatSpan(longest)}` : undefined} />
+			<Tile
+				kpi="turns"
+				primary
+				label="Turns"
+				value={trace ? formatCount(turns.length) : "—"}
+				detail={turns.length > 1 && longest ? `max ${formatSpan(longest)}` : undefined}
+			/>
 			<span aria-hidden="true" className="hidden h-4 w-px bg-line-strong/60 sm:inline-block" />
-			<Tile kpi="llm" label="Model calls" value={trace ? formatCount(llm.length) : "—"} sub={average !== undefined ? `avg ${formatSpan(average)}` : undefined} />
+			<Tile
+				kpi="llm"
+				label="Model calls"
+				value={trace ? formatCount(llm.length) : "—"}
+				sub={average !== undefined ? `avg ${formatSpan(average)}` : undefined}
+			/>
 			<Tile
 				kpi="tools"
 				label="Tool calls"
 				value={trace ? formatCount(tools.length) : "—"}
-				sub={errors > 0 ? <span className="font-medium text-red" data-kpi-errors="">{plural(errors, "error")}</span> : undefined}
+				sub={
+					errors > 0 ? (
+						<span className="font-medium text-red" data-kpi-errors="">
+							{plural(errors, "error")}
+						</span>
+					) : undefined
+				}
 				detail={<FamilyCounts counts={families} />}
 			/>
-			<Tile kpi="performance" label="Performance" value={performance.tokensPerSecond === undefined ? "—" : `${formatTokenRate(performance.tokensPerSecond)} tok/s`} sub={performance.ttftMs === undefined ? "TTFT unavailable" : `avg TTFT ${formatSpan(performance.ttftMs)}`} detail={performance.ttftCalls > 0 ? `${performance.ttftCalls}/${llm.length} timed` : undefined} title="Average request-to-first-token time (including thinking); calls without captured timing are omitted. Output tok/s is total output over the calls' whole time, from each request to its last token, since many responses arrive in one burst; tool and idle time are excluded." />
+			<Tile
+				kpi="performance"
+				label="Performance"
+				value={performance.tokensPerSecond === undefined ? "—" : `${formatTokenRate(performance.tokensPerSecond)} tok/s`}
+				sub={performance.ttftMs === undefined ? "TTFT unavailable" : `avg TTFT ${formatSpan(performance.ttftMs)}`}
+				detail={performance.ttftCalls > 0 ? `${performance.ttftCalls}/${llm.length} timed` : undefined}
+				title="Average request-to-first-token time (including thinking); calls without captured timing are omitted. Output tok/s is total output over the calls' whole time, from each request to its last token, since many responses arrive in one burst; tool and idle time are excluded."
+			/>
 			<Tile
 				kpi="subagents"
 				label="Subagents"
 				value={
 					children.length > 0 && onOpenTree ? (
-						<button
+						<Button
+							variant="ghost"
+							size="xs"
 							type="button"
 							onClick={onOpenTree}
-							className="-mx-1 rounded-sm px-1 underline decoration-ink/30 underline-offset-4 hover:bg-hover hover:decoration-ink"
+							className="-mx-1 h-5 px-1 underline decoration-ink/30 underline-offset-4 hover:decoration-ink"
 							title="Show the agent tree"
 							data-open-agent-tree=""
 						>
 							{formatCount(children.length)}
-						</button>
+						</Button>
 					) : (
 						formatCount(children.length)
 					)
@@ -436,36 +495,46 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 	);
 }
 
-/** The view choice; "Agents" is offered only for a session with a parent or children. */
-export function ViewSwitch({ view, onChange, agents = false }: { view: SessionViewMode; onChange: (view: SessionViewMode) => void; agents?: boolean }) {
-	const options: [SessionViewMode, string][] = [
-		["trajectory", "Trajectory"],
-		["transcript", "Transcript"],
-		...(agents ? [["agents", "Agents"] as [SessionViewMode, string]] : []),
+/**
+ * The view choice; "Agents" is offered only for a session with a parent or children.
+ * Built on the canonical RadioGroup (Base UI): native radiogroup semantics with arrow-key
+ * navigation and roving focus, each option a radio exposing aria-checked.
+ */
+export function ViewSwitch({
+	view,
+	onChange,
+	agents = false,
+}: {
+	view: SessionViewMode;
+	onChange: (view: SessionViewMode) => void;
+	agents?: boolean;
+}) {
+	const options: { value: SessionViewMode; label: string }[] = [
+		{ value: "trajectory", label: "Trajectory" },
+		{ value: "transcript", label: "Transcript" },
+		...(agents ? [{ value: "agents" as SessionViewMode, label: "Agents" }] : []),
 	];
 	return (
-		<div
-			className="inline-flex h-7 shrink-0 items-stretch gap-0.5 rounded-sm border border-line bg-soft p-0.5"
-			role="radiogroup"
+		<RadioGroup
 			aria-label="View"
+			value={view}
+			onValueChange={(next) => onChange(next as SessionViewMode)}
+			className="inline-flex h-7 shrink-0 flex-row items-stretch gap-0.5 rounded-sm border border-line bg-soft p-0.5"
 			data-view-switch={view}
 		>
-			{options.map(([value, label]) => (
-				<button
-					key={value}
-					type="button"
-					role="radio"
-					aria-checked={view === value}
-					onClick={() => onChange(value)}
+			{options.map(({ value: optionValue, label }) => (
+				<RadioGroupItem
+					key={optionValue}
+					value={optionValue}
+					data-view={optionValue}
 					className={cn(
-						"inline-flex items-center justify-center rounded-xs px-3 text-ui font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph",
-						view === value ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
+						"inline-flex h-auto w-auto items-center justify-center rounded-xs border-0 bg-transparent px-3 text-ui font-medium whitespace-nowrap shadow-none transition-colors duration-150",
+						view === optionValue ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 					)}
-					data-view={value}
 				>
 					{label}
-				</button>
+				</RadioGroupItem>
 			))}
-		</div>
+		</RadioGroup>
 	);
 }

@@ -11,7 +11,7 @@ import { Icon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { Callout, ErrorState, SkeletonLines } from "../ui";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 
 export const BROWSER_SESSIONS_KEY = ["browser-sessions"] as const;
 
@@ -275,17 +275,18 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 												</div>
 											</div>
 										</div>
-										<button
+										<IconButton
 											type="button"
+											size="icon-xs"
 											disabled={busy}
 											onClick={() => void signOutBrowser(session)}
 											title={session.current ? "Sign out this browser" : `Sign out ${label}`}
-											aria-label={session.current ? "Sign out this browser" : `Sign out ${label}`}
+											label={session.current ? "Sign out this browser" : `Sign out ${label}`}
 											data-sign-out-browser={session.id}
-											className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
+											className="shrink-0 text-muted hover:bg-red-soft hover:text-red"
 										>
 											<Icon name="signOut" size={14} />
-										</button>
+										</IconButton>
 									</li>
 								);
 							})}

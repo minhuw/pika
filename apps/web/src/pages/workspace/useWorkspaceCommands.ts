@@ -1,5 +1,6 @@
 import { type MutableRefObject, useCallback, useRef } from "react";
 import type { NavigateFunction } from "react-router";
+import type { DocumentKeys } from "../../documents/host";
 import { isPhoneViewport } from "../../lib/phone";
 import type { WorkspaceSummary } from "../../lib/types";
 import { type MenuEntry, menuBelow, type useMenu } from "../../nodes/chrome/Menu";
@@ -7,9 +8,8 @@ import type { PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { homePath, type NodesClient, type NodeView } from "../../nodes/client";
 import { type AgentInfo, sanitize } from "../../nodes/contract";
 import { diffControlAt } from "../../nodes/FilePanel";
-import type { DocumentKeys } from "../../documents/host";
-import { requestSearchFocus } from "../../nodes/search-helpers";
 import { focusNext, focusPrevious } from "../../nodes/panes/pane-tree";
+import { requestSearchFocus } from "../../nodes/search-helpers";
 import type { useInbox } from "../../nodes/workspace/AgentRail";
 import { agentIdOfKey, flatLayout, nextNeeding, splitKey, stepKey } from "../../nodes/workspace/inbox";
 import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
@@ -426,7 +426,9 @@ export function useWorkspaceCommands(params: {
 	page["focus.terminal"] = () => {
 		const id = onScreen;
 		if (ready && id) {
-			const textarea = byData("data-layer-terminal", layerKey(ready.info.id, id))?.querySelector<HTMLElement>("[data-terminal-host] textarea");
+			const textarea = byData("data-layer-terminal", layerKey(ready.info.id, id))?.querySelector<HTMLElement>(
+				"[data-terminal-host] textarea",
+			);
 			if (textarea && shown(textarea.closest("[data-layer-terminal]"))) return void textarea.focus();
 		}
 		return focusFirst("[data-layer-terminal][data-visible] [data-terminal-host] textarea");
@@ -445,7 +447,8 @@ export function useWorkspaceCommands(params: {
 	page["focus.editor"] = () => {
 		const group = workspace && document.querySelector(`[data-group-id="${CSS.escape(workspace.activeGroupId)}"]`);
 		const inGroup = [...(group?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown);
-		const editor = inGroup.at(-1) ?? [...(document.querySelector("[data-workspace]")?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown).at(-1);
+		const editor =
+			inGroup.at(-1) ?? [...(document.querySelector("[data-workspace]")?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown).at(-1);
 		if (editor) return void editor.focus();
 		return false;
 	};
@@ -462,7 +465,7 @@ export function useWorkspaceCommands(params: {
 	};
 	const openSearchInFiles = (replace: boolean) => {
 		if (!ready || domain === "documents") return false;
-		const rawSelection = typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
+		const rawSelection = typeof window !== "undefined" ? (window.getSelection()?.toString() ?? "") : "";
 		const seeded = rawSelection.trim();
 		const singleLineSeed = seeded && !seeded.includes("\n") && seeded.length <= 200 ? seeded : undefined;
 		openCodeSidebar("search");

@@ -1,30 +1,8 @@
-import {
-	ArrowBigUp,
-	ArrowDown,
-	ArrowLeft,
-	ArrowRight,
-	ArrowUp,
-	ChevronUp,
-	Command,
-	CornerDownLeft,
-	Delete,
-	Option,
-} from "lucide-react";
+import { ArrowBigUp, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronUp, Command, CornerDownLeft, Delete, Option } from "lucide-react";
 import { IS_MAC } from "../nodes/keys";
 import { cn } from "./ui";
 
-export type KeycapToken =
-	| "cmd"
-	| "opt"
-	| "ctrl"
-	| "shift"
-	| "enter"
-	| "left"
-	| "right"
-	| "up"
-	| "down"
-	| "backspace"
-	| (string & {});
+export type KeycapToken = "cmd" | "opt" | "ctrl" | "shift" | "enter" | "left" | "right" | "up" | "down" | "backspace" | (string & {});
 
 export type KeycapTone = "subtle" | "solid" | "ghost" | "inverted" | "plain";
 export type KeycapSize = "sm" | "xs";
@@ -282,16 +260,7 @@ export function Keycap({
 				"inline-flex shrink-0 select-none items-center justify-center font-sans text-meta font-medium leading-none transition-colors tnum",
 				tone === "plain"
 					? "h-4 min-w-[12px] text-current"
-					: cn(
-							"rounded-xs",
-							size === "xs"
-								? wide
-									? "h-4 px-1"
-									: "h-4 min-w-4 px-[3px]"
-								: wide
-									? "h-5 px-1.5"
-									: "h-5 min-w-[18px] px-1",
-						),
+					: cn("rounded-xs", size === "xs" ? (wide ? "h-4 px-1" : "h-4 min-w-4 px-[3px]") : wide ? "h-5 px-1.5" : "h-5 min-w-[18px] px-1"),
 				tone === "solid" && "bg-page/15 text-page/85",
 				tone === "inverted" && "bg-tip-ink/15 text-tip-ink/90",
 				tone === "ghost" && "border border-line/80 bg-page/75 text-muted",

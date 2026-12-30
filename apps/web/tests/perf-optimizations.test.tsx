@@ -1,12 +1,12 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CodeBlock, CODE_DISPLAY_LIMIT, STREAM_HIGHLIGHT_MAX_CHARS } from "../src/components/code";
+import { loadDocsData } from "../docs/content";
 import { CodeDiffViewer, FALLBACK_VIRTUALIZE_THRESHOLD } from "../src/components/CodeDiffViewer";
+import { CODE_DISPLAY_LIMIT, CodeBlock, STREAM_HIGHLIGHT_MAX_CHARS } from "../src/components/code";
+import { TABLE_VIRTUALIZE_THRESHOLD } from "../src/components/InteractiveMarkdownTable";
 import { BandNav } from "../src/components/Layout";
 import { Markdown } from "../src/components/Markdown";
-import { TABLE_VIRTUALIZE_THRESHOLD } from "../src/components/InteractiveMarkdownTable";
 import { StreamingMarkdown, splitMarkdownBlocks } from "../src/components/StreamingMarkdown";
-import { loadDocsData } from "../docs/content";
 import { searchDocs } from "../src/docs/search";
 import { diffLines, summarizeDiffLines, unifiedDiff } from "../src/lib/diff";
 import {
@@ -39,9 +39,7 @@ function lcsEditDistance(a: readonly string[], b: readonly string[]): number {
 	for (let i = n - 1; i >= 0; i--) {
 		for (let j = m - 1; j >= 0; j--) {
 			dp[i * (m + 1) + j] =
-				a[i] === b[j]
-					? dp[(i + 1) * (m + 1) + (j + 1)]! + 1
-					: Math.max(dp[(i + 1) * (m + 1) + j]!, dp[i * (m + 1) + (j + 1)]!);
+				a[i] === b[j] ? dp[(i + 1) * (m + 1) + (j + 1)]! + 1 : Math.max(dp[(i + 1) * (m + 1) + j]!, dp[i * (m + 1) + (j + 1)]!);
 		}
 	}
 	return n + m - 2 * dp[0]!;
@@ -191,9 +189,45 @@ describe("Area 4: Trace two-pointer breakdown and ViewportChannel", () => {
 	it("computes betweenCalls identically to an O(T*R) reference across overlapping and unsorted turns", () => {
 		const T0 = 1_800_000_000_000;
 		const turns: TraceTurn[] = [
-			{ index: 2, startSeq: 20, endSeq: 29, at: T0 + 2_000, durationMs: 1_000, userText: "t2", modelCalls: 1, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-			{ index: 0, startSeq: 1, endSeq: 9, at: T0, durationMs: 1_500, userText: "t0", modelCalls: 1, toolCalls: 1, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-			{ index: 1, startSeq: 10, endSeq: 19, at: T0 + 1_200, durationMs: 1_000, userText: "t1", modelCalls: 1, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+			{
+				index: 2,
+				startSeq: 20,
+				endSeq: 29,
+				at: T0 + 2_000,
+				durationMs: 1_000,
+				userText: "t2",
+				modelCalls: 1,
+				toolCalls: 0,
+				toolErrors: 0,
+				cost: 0,
+				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+			{
+				index: 0,
+				startSeq: 1,
+				endSeq: 9,
+				at: T0,
+				durationMs: 1_500,
+				userText: "t0",
+				modelCalls: 1,
+				toolCalls: 1,
+				toolErrors: 0,
+				cost: 0,
+				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+			{
+				index: 1,
+				startSeq: 10,
+				endSeq: 19,
+				at: T0 + 1_200,
+				durationMs: 1_000,
+				userText: "t1",
+				modelCalls: 1,
+				toolCalls: 0,
+				toolErrors: 0,
+				cost: 0,
+				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
 		];
 		const records: TraceRecord[] = [
 			{ kind: "llm", seq: 2, turn: 0, start: T0 + 100, end: T0 + 600, input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0 },

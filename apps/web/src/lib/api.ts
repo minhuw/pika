@@ -57,12 +57,12 @@ import type {
 	NodePatchResult,
 	NodeSummary,
 	OfflineBotNode,
+	OnlineSession,
 	OwnerNodeAssignRequest,
 	OwnerNodeAssignResult,
 	OwnerNodeTakeOverRequest,
 	OwnerNodeTakeOverResult,
 	Page,
-	OnlineSession,
 	ProjectRepoLink,
 	ProviderKind,
 	ProviderModelEntry,
@@ -150,8 +150,12 @@ export function apiErrorCode(cause: unknown): string | undefined {
 
 function retryAfterOf(body: unknown, header: string | null): number | undefined {
 	const details =
-		body && typeof body === "object" && "details" in body && (body as { details?: unknown }).details && typeof (body as { details?: unknown }).details === "object"
-			? ((body as { details: Record<string, unknown> }).details)
+		body &&
+		typeof body === "object" &&
+		"details" in body &&
+		(body as { details?: unknown }).details &&
+		typeof (body as { details?: unknown }).details === "object"
+			? (body as { details: Record<string, unknown> }).details
 			: undefined;
 	const fromBody = details && "retryAfter" in details ? details.retryAfter : undefined;
 	const rawHeader = header?.trim() || undefined;
@@ -606,17 +610,11 @@ export class PikaApi {
 					: typeof rec?.code === "string" && rec.code.trim()
 						? rec.code.trim()
 						: undefined;
-			const humanMessage =
-				typeof rec?.message === "string" && rec.message.trim() ? rec.message.trim() : undefined;
-			const detail =
-				humanMessage ??
-				(rec && "error" in rec && rec.error != null ? String(rec.error) : undefined) ??
-				response.statusText;
+			const humanMessage = typeof rec?.message === "string" && rec.message.trim() ? rec.message.trim() : undefined;
+			const detail = humanMessage ?? (rec && "error" in rec && rec.error != null ? String(rec.error) : undefined) ?? response.statusText;
 			if (response.status === 401 && path !== "login") for (const listener of this.unauthorizedListeners) listener();
 			const retryAfter =
-				response.status === 429 || response.status === 503
-					? retryAfterOf(body, response.headers.get("Retry-After"))
-					: undefined;
+				response.status === 429 || response.status === 503 ? retryAfterOf(body, response.headers.get("Retry-After")) : undefined;
 			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId, machineCode);
 		}
 		return response;
@@ -702,7 +700,11 @@ export class PikaApi {
 		return this.send(`nodes/${encodeURIComponent(nodeId)}/agents/${encodeURIComponent(agentId)}/take-over`, "POST", body);
 	}
 
-	syncAgentReads(batch: { uid: string; after: number; reads: AgentRead[] }): Promise<{ items: (AgentRead & { revision: number })[]; more: boolean }> {
+	syncAgentReads(batch: {
+		uid: string;
+		after: number;
+		reads: AgentRead[];
+	}): Promise<{ items: (AgentRead & { revision: number })[]; more: boolean }> {
 		return this.send("agent-reads", "POST", batch);
 	}
 
@@ -765,7 +767,9 @@ export class PikaApi {
 	}
 
 	/** Unified tenant-wide Needs-you items (`GET /api/v1/attention`, supporting `sinceSeq` delta sync). */
-	attention(params: { sinceSeq?: number; state?: string; kind?: string; botId?: string; limit?: number } = {}): Promise<AttentionListResponse> {
+	attention(
+		params: { sinceSeq?: number; state?: string; kind?: string; botId?: string; limit?: number } = {},
+	): Promise<AttentionListResponse> {
 		return this.request("attention", params);
 	}
 
@@ -834,7 +838,10 @@ export class PikaApi {
 		return this.request(`sessions/${encodeURIComponent(id)}/turns`, { cursor, limit });
 	}
 
-	entries(id: string, range: { from?: number; to?: number; limit?: number }): Promise<{ items: Entry[]; nextFrom?: number; truncatedByBudget?: boolean }> {
+	entries(
+		id: string,
+		range: { from?: number; to?: number; limit?: number },
+	): Promise<{ items: Entry[]; nextFrom?: number; truncatedByBudget?: boolean }> {
 		return this.request(`sessions/${encodeURIComponent(id)}/entries`, range);
 	}
 
@@ -959,7 +966,15 @@ export class PikaApi {
 	}
 
 	/** Sends a message from the user to a session or a chatroom; a refusal is an `ApiError` whose message is the reason. */
-	sendRelayMessage(body: { id?: string; to?: string; room?: string; mentions?: string[]; text: string; urgent: boolean; replyTo?: string }): Promise<RelaySendResult> {
+	sendRelayMessage(body: {
+		id?: string;
+		to?: string;
+		room?: string;
+		mentions?: string[];
+		text: string;
+		urgent: boolean;
+		replyTo?: string;
+	}): Promise<RelaySendResult> {
 		return this.send("relay/messages", "POST", body);
 	}
 
@@ -995,7 +1010,12 @@ export class PikaApi {
 	}
 
 	/** Lists server-tracked root Agents and/or Conversations (`GET /api/v1/agents`). */
-	agents(params?: { kind?: SessionKind | "all"; workspaceId?: string; nodeId?: string; includeArchived?: boolean }): Promise<{ items: NodeAgentSummary[] }> {
+	agents(params?: {
+		kind?: SessionKind | "all";
+		workspaceId?: string;
+		nodeId?: string;
+		includeArchived?: boolean;
+	}): Promise<{ items: NodeAgentSummary[] }> {
 		return this.request("agents", {
 			...(params?.kind ? { kind: params.kind } : {}),
 			...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
@@ -1012,7 +1032,13 @@ export class PikaApi {
 		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}/boards`);
 	}
 
-	saveRelayRoom(body: { name: string; topic?: string | null; members?: string[]; projectId?: string | null; projectKey?: string | null }): Promise<RelayRoomDetail> {
+	saveRelayRoom(body: {
+		name: string;
+		topic?: string | null;
+		members?: string[];
+		projectId?: string | null;
+		projectKey?: string | null;
+	}): Promise<RelayRoomDetail> {
 		return this.send("relay/rooms", "POST", body);
 	}
 
@@ -1077,7 +1103,10 @@ export class PikaApi {
 	}
 
 	/** Links a canonical `repo:` or `local:` key to a logical Project (`POST /api/v1/projects/:id/repos`). */
-	linkProjectRepo(id: string, body: { repoKey: string; isLegacyDefault?: boolean }): Promise<{ projectId: string; repoKey: string; repos: ProjectRepoLink[] }> {
+	linkProjectRepo(
+		id: string,
+		body: { repoKey: string; isLegacyDefault?: boolean },
+	): Promise<{ projectId: string; repoKey: string; repos: ProjectRepoLink[] }> {
 		return this.send(`projects/${encodeURIComponent(id)}/repos`, "POST", body);
 	}
 

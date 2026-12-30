@@ -2,12 +2,11 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { FilterChip, MenuOption, optionLabel, plainOptions } from "../components/FilterChip";
-import { PlainInput } from "../components/PlainField";
 import { Icon, type IconName } from "../components/icons";
 import { Keycap } from "../components/Keycap";
 import { PikaLink as Link } from "../components/PikaLink";
-import { Button, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, SkeletonLines } from "../components/ui";
-import { useApi, type SearchSort } from "../lib/api";
+import { Button, EmptyState, ErrorState, Input, Page, PageTitle, Pressable, SegmentedControl, SkeletonLines } from "../components/ui";
+import { type SearchSort, useApi } from "../lib/api";
 import { deviceOptions } from "../lib/devices";
 import { formatRelative } from "../lib/format";
 import { useShortcuts } from "../lib/keyboard";
@@ -181,8 +180,7 @@ export function SearchPage() {
 
 	const sessionResults = useInfiniteQuery({
 		queryKey: ["search", "session", query, device, project, sort],
-		queryFn: ({ pageParam }) =>
-			api.searchSessions({ q: query, device, project, sort: sortParam, cursor: pageParam, limit: SESSION_LIMIT }),
+		queryFn: ({ pageParam }) => api.searchSessions({ q: query, device, project, sort: sortParam, cursor: pageParam, limit: SESSION_LIMIT }),
 		initialPageParam: undefined as string | undefined,
 		getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
 		enabled: hasQuery && group === "session",
@@ -190,8 +188,7 @@ export function SearchPage() {
 
 	const entryResults = useInfiniteQuery({
 		queryKey: ["search", "entry", query, device, project, sort],
-		queryFn: ({ pageParam }) =>
-			api.searchEntries({ q: query, device, project, sort: sortParam, cursor: pageParam, limit: ENTRY_LIMIT }),
+		queryFn: ({ pageParam }) => api.searchEntries({ q: query, device, project, sort: sortParam, cursor: pageParam, limit: ENTRY_LIMIT }),
 		initialPageParam: undefined as string | undefined,
 		getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
 		enabled: hasQuery && group === "entry",
@@ -246,7 +243,7 @@ export function SearchPage() {
 			<PageTitle>Search</PageTitle>
 			<label className="mt-5 flex h-11 items-center gap-2.5 rounded-md border border-line-strong bg-raised px-3.5 transition-colors duration-150 focus-within:border-blue-glyph">
 				<Icon name="search" className="shrink-0 text-muted" />
-				<PlainInput
+				<Input
 					ref={inputRef}
 					type="search"
 					value={input}
@@ -254,7 +251,7 @@ export function SearchPage() {
 					onChange={(event) => setInput(event.target.value)}
 					placeholder="Search prompts, answers, and tool calls"
 					aria-label="Search"
-					className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
+					className="min-w-0 flex-1 border-0 bg-transparent shadow-none focus:shadow-none"
 				/>
 				<Keycap token="/" tone="subtle" />
 			</label>
@@ -329,17 +326,18 @@ export function SearchPage() {
 					) : (
 						groups.length === SESSION_LIMIT && (
 							<p className="mt-4 px-1.5 text-meta text-muted">
-								Showing the {SESSION_LIMIT} most {sort === "relevance" ? "relevant" : "recent"} sessions. Add words or a filter to narrow the search
+								Showing the {SESSION_LIMIT} most {sort === "relevance" ? "relevant" : "recent"} sessions. Add words or a filter to narrow
+								the search
 								{sort === "newest" && (
 									<>
 										, or{" "}
-										<button
+										<Pressable
 											type="button"
 											onClick={() => setGroup("entry")}
 											className="font-medium text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
 										>
 											view all matches
-										</button>
+										</Pressable>
 									</>
 								)}
 								.
@@ -377,9 +375,7 @@ export function SearchPage() {
 							</Link>
 						);
 					})}
-					{entryResults.isFetchNextPageError && (
-						<ErrorState error={entryResults.error} onRetry={() => void entryResults.fetchNextPage()} />
-					)}
+					{entryResults.isFetchNextPageError && <ErrorState error={entryResults.error} onRetry={() => void entryResults.fetchNextPage()} />}
 					{entryResults.hasNextPage ? (
 						<Button
 							type="button"

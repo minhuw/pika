@@ -26,7 +26,11 @@ interface Step {
 }
 
 const MOST = 200;
-const selectionOf = (field: Field): Selected => ({ start: field.selectionStart ?? 0, end: field.selectionEnd ?? 0, direction: field.selectionDirection ?? "none" });
+const selectionOf = (field: Field): Selected => ({
+	start: field.selectionStart ?? 0,
+	end: field.selectionEnd ?? 0,
+	direction: field.selectionDirection ?? "none",
+});
 const TYPED = /^insert(Text|LineBreak|Paragraph)$/;
 const DELETED = /^delete(Content|Word|SoftLine|HardLine)/;
 
@@ -158,7 +162,12 @@ export class FieldHistory {
 		} else {
 			this.steps.length = this.at + 1;
 			const { start } = reached;
-			this.steps.push({ value, reached, left: reached, ...((kind === "back" || kind === "forward") && { gone: { start, end: start + last.value.length - value.length } }) });
+			this.steps.push({
+				value,
+				reached,
+				left: reached,
+				...((kind === "back" || kind === "forward") && { gone: { start, end: start + last.value.length - value.length } }),
+			});
 			if (this.steps.length > MOST) this.steps.shift();
 			this.at = this.steps.length - 1;
 		}
@@ -246,7 +255,8 @@ export class FieldHistory {
 		else if (!always) return;
 		this.open = undefined;
 		const { value, left, reached } = this.steps[this.at]!;
-		if (!step && this.blank !== undefined) return this.write(this.blank, { start: this.blank.length, end: this.blank.length, direction: "none" });
+		if (!step && this.blank !== undefined)
+			return this.write(this.blank, { start: this.blank.length, end: this.blank.length, direction: "none" });
 		this.write(value, step && gone ? { ...gone, direction: "none" } : by < 0 ? left : reached);
 		this.signalRedo();
 	}
@@ -272,7 +282,13 @@ export class FieldHistory {
 	 */
 	private signalRedo(): void {
 		const { field } = this;
-		if (this.at === this.steps.length - 1 || document.activeElement !== field || !document.execCommand || document.queryCommandEnabled("redo")) return;
+		if (
+			this.at === this.steps.length - 1 ||
+			document.activeElement !== field ||
+			!document.execCommand ||
+			document.queryCommandEnabled("redo")
+		)
+			return;
 		const { value } = field;
 		const { start, end, direction } = selectionOf(field);
 		this.busy = "signal";

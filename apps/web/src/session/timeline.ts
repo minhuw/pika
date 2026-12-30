@@ -1,3 +1,4 @@
+import { bareModelOf } from "../lib/model";
 import type {
 	AssistantMessage,
 	BashExecutionMessage,
@@ -8,7 +9,6 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../lib/types";
-import { bareModelOf } from "../lib/model";
 
 interface Base {
 	key: string;
@@ -169,7 +169,14 @@ export function buildTimeline(entries: Entry[], promptSeq?: number): TimelineIte
 				break;
 			}
 			case "thinking_level_change":
-				items.push({ kind: "note", key, seq, entry, icon: "sparkle", text: `Thinking level set to ${str(raw.thinkingLevel) ?? "default"}` });
+				items.push({
+					kind: "note",
+					key,
+					seq,
+					entry,
+					icon: "sparkle",
+					text: `Thinking level set to ${str(raw.thinkingLevel) ?? "default"}`,
+				});
 				break;
 			case "compaction":
 				items.push({

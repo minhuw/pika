@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { Pressable } from "../components/ui";
 import { readLocal, writeLocal } from "../lib/storage";
 import type { TraceLlmRecord } from "../lib/types";
 import { Chevron } from "../session/tools/shared";
@@ -82,12 +83,11 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 	)}; done after ${formatPhase(end - request)}.`;
 	return (
 		<div className="shrink-0" data-ladder="" data-open={open ? "true" : "false"}>
-			<button
-				type="button"
+			<Pressable
 				onClick={toggle}
 				aria-expanded={open}
 				aria-controls={diagramId}
-				className="-mx-1.5 inline-flex h-6 max-w-[calc(100%+0.75rem)] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
+				className="-mx-1.5 h-6 max-w-[calc(100%+0.75rem)] min-w-0 gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
 				data-ladder-toggle=""
 			>
 				<Chevron open={open} size={14} className="text-current" />
@@ -98,7 +98,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 						{rate !== undefined && ` · ${formatTokenRate(rate)} tok/s`}
 					</span>
 				)}
-			</button>
+			</Pressable>
 			{open && (
 				<div id={diagramId} className="flex flex-wrap items-start gap-x-6 gap-y-2 pt-0.5">
 					<svg width={WIDTH} height={height} viewBox={`0 0 ${WIDTH} ${height}`} role="img" aria-label={label} className="shrink-0 text-ink">
@@ -113,7 +113,14 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 						<line x1={PI_X} x2={PI_X} y1={18} y2={height - 2} stroke="var(--color-muted)" strokeWidth={1} />
 						<line x1={PROVIDER_X} x2={PROVIDER_X} y1={18} y2={height - 2} stroke="var(--color-muted)" strokeWidth={1} />
 						{/* The provider working before the first token, pale as on the timeline; the streaming between the lifelines. */}
-						<rect x={PROVIDER_X - 2.5} y={arrows[0].y + SLANT} width={5} height={Math.max(0, first.y - arrows[0].y - SLANT)} fill={color} opacity={0.3} />
+						<rect
+							x={PROVIDER_X - 2.5}
+							y={arrows[0].y + SLANT}
+							width={5}
+							height={Math.max(0, first.y - arrows[0].y - SLANT)}
+							fill={color}
+							opacity={0.3}
+						/>
 						<polygon
 							points={`${PROVIDER_X},${first.y} ${PI_X},${first.y + SLANT} ${PI_X},${done.y + SLANT} ${PROVIDER_X},${done.y}`}
 							fill={color}
@@ -126,14 +133,28 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 							<line x1={PI_X - 15} x2={PI_X - 9} y1={arrows[0].y} y2={arrows[0].y} />
 							<line x1={PI_X - 15} x2={PI_X - 9} y1={first.y + SLANT} y2={first.y + SLANT} />
 						</g>
-						<text x={PI_X - 17} y={(arrows[0].y + first.y + SLANT) / 2 + 3.5} fontSize="10" fontWeight={600} textAnchor="end" fill="currentColor">
+						<text
+							x={PI_X - 17}
+							y={(arrows[0].y + first.y + SLANT) / 2 + 3.5}
+							fontSize="10"
+							fontWeight={600}
+							textAnchor="end"
+							fill="currentColor"
+						>
 							TTFT
 						</text>
 						{arrows.map((arrow) => {
 							const [x0, x1] = arrow.up ? [PROVIDER_X, PI_X] : [PI_X, PROVIDER_X];
 							return (
 								<g key={arrow.name} data-ladder-arrow={arrow.name}>
-									<line x1={x0} y1={arrow.y} x2={x1} y2={arrow.y + SLANT} stroke="currentColor" strokeWidth={arrow.name === "first token" ? 1.5 : 1} />
+									<line
+										x1={x0}
+										y1={arrow.y}
+										x2={x1}
+										y2={arrow.y + SLANT}
+										stroke="currentColor"
+										strokeWidth={arrow.name === "first token" ? 1.5 : 1}
+									/>
 									<Head x={x1} y={arrow.y + SLANT} left={arrow.up} />
 									<text x={PROVIDER_X + 10} y={arrow.y + SLANT / 2 + 3.5} fontSize="10.5" fill="var(--color-muted)">
 										{arrow.name}
@@ -162,7 +183,9 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 						<dd>{formatPhase(streaming)}</dd>
 						{rate !== undefined && (
 							<>
-								<dt className="text-muted" title="Output tokens over the whole call, from the request to the last token">Output</dt>
+								<dt className="text-muted" title="Output tokens over the whole call, from the request to the last token">
+									Output
+								</dt>
 								<dd>{formatTokenRate(rate)} tok/s</dd>
 							</>
 						)}

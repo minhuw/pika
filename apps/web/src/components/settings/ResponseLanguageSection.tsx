@@ -99,8 +99,8 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 									</>
 								) : (
 									<>
-										Follows your prompt language (or the node&apos;s <code className="code-chip">language.json</code> if set). Switch
-										per thread with <code className="code-chip">/language</code>.
+										Follows your prompt language (or the node&apos;s <code className="code-chip">language.json</code> if set). Switch per
+										thread with <code className="code-chip">/language</code>.
 									</>
 								)}
 							</div>

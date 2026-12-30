@@ -14,7 +14,7 @@ function undoOf({ key, metaKey, ctrlKey, altKey, shiftKey }: KeyboardEvent): -1 
 
 /**
  * A composition that ends without a result, by Escape or by Backspace, changes nothing: the text it began over is there
- * again, and selected. The browser alone leaves it deleted. Spread the result on an `<input>` or `<textarea>`, controlled
+ * again, and selected. The browser alone leaves it deleted. Spread the result on an input or textarea element, controlled
  * or not; a field with handlers of its own for these events calls both.
  *
  * Undo and redo of the field are its own (see `FieldHistory`), and never go on to those of the document around it.
@@ -64,14 +64,3 @@ export function useComposition(onEnd?: () => void) {
 	};
 }
 
-/** A browser tells and sets the selection in these alone. Not among them: a password, whose texts nobody shall keep. */
-const WORDS = new Set(["text", "search", "url", "tel"]);
-
-/**
- * `useComposition` for a shared field, by its props; nothing for one that holds no words, such as a number, or that cannot
- * be written. Spread it before the props: a field that brings its own `useComposition` then takes that one instead.
- */
-export function useTextField({ type = "text", readOnly }: { type?: string; readOnly?: boolean }): Partial<ReturnType<typeof useComposition>> {
-	const composition = useComposition();
-	return WORDS.has(type) && !readOnly ? composition : {};
-}

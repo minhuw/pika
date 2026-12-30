@@ -2,15 +2,10 @@ import { useContext, useMemo, useState } from "react";
 import { OutputBlock } from "../../components/code";
 import { Icon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { Badge, Callout, cn } from "../../components/ui";
+import { Badge, Callout, cn, IconButton, Pressable } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
-import {
-	type BashStepArg,
-	type BashStepGroup,
-	type BashStepStage,
-	parseBashPlan,
-} from "../../lib/shell-commands";
+import { type BashStepArg, type BashStepGroup, type BashStepStage, parseBashPlan } from "../../lib/shell-commands";
 import { ToolCardOutputSection, ToolCardSegmentedToggle, ToolCardStatusBadge, ToolCopyIconButton } from "./card";
 import { argNumber, argString, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
@@ -75,26 +70,21 @@ function BashTruncationFooter({
 			{info.prefix}
 			{info.prefix ? "; " : null}
 			{"full output in "}
-			<button
-				type="button"
+			<Pressable
 				data-bash-open-log={pathValue}
 				title={`Open ${pathValue}`}
 				onClick={() => onOpenFile!({ path: pathValue!, isDir: false })}
-				className="cursor-pointer font-mono not-italic text-blue underline-offset-2 hover:underline"
+				className="font-mono not-italic text-blue underline-offset-2 hover:underline"
 			>
 				{pathValue}
-			</button>
+			</Pressable>
 		</div>
 	);
 }
 
 function BashExitBadge({ exitCode }: { exitCode: number }) {
 	return (
-		<ToolCardStatusBadge
-			tone={exitCode === 0 ? "green" : "red"}
-			label={`exit ${exitCode}`}
-			dataAttr={{ "data-bash-exit-badge": "" }}
-		/>
+		<ToolCardStatusBadge tone={exitCode === 0 ? "green" : "red"} label={`exit ${exitCode}`} dataAttr={{ "data-bash-exit-badge": "" }} />
 	);
 }
 
@@ -106,11 +96,7 @@ function resolveStepFilePath(pathValue: string, baseCwd?: string): string | unde
 	const cleaned = pathValue.replace(/\\/g, "/").trim();
 	if (!cleaned) return undefined;
 	const normBase = baseCwd?.replace(/\\/g, "/").replace(/\/+$/, "");
-	const combined = cleaned.startsWith("/")
-		? cleaned
-		: normBase?.startsWith("/")
-			? `${normBase}/${cleaned}`
-			: "";
+	const combined = cleaned.startsWith("/") ? cleaned : normBase?.startsWith("/") ? `${normBase}/${cleaned}` : "";
 	if (!combined.startsWith("/")) return undefined;
 	const parts: string[] = [];
 	for (const seg of combined.split("/")) {
@@ -189,15 +175,14 @@ function BashArgToken({
 		const absPath = onOpenFile ? (resolveStepFilePath(arg.pathValue, baseCwd) ?? resolveFile?.(arg.pathValue)) : undefined;
 		if (onOpenFile && absPath) {
 			return (
-				<button
-					type="button"
+				<Pressable
 					data-bash-open-file={absPath}
 					title={`Open ${absPath}`}
 					onClick={() => onOpenFile({ path: absPath, isDir: false })}
-					className="cursor-pointer break-all rounded-xs font-mono text-meta text-blue underline-offset-2 outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+					className="break-all rounded-xs font-mono text-meta text-blue underline-offset-2 hover:underline"
 				>
 					{arg.text}
-				</button>
+				</Pressable>
 			);
 		}
 		return <span className="break-all font-mono text-meta text-ink">{arg.text}</span>;
@@ -242,13 +227,7 @@ function BashStageLine({
 				{stage.commandText}
 			</span>
 			{stage.args.map((arg, idx) => (
-				<BashArgToken
-					key={`${arg.text}-${idx}`}
-					arg={arg}
-					baseCwd={baseCwd}
-					onOpenFile={onOpenFile}
-					resolveFile={resolveFile}
-				/>
+				<BashArgToken key={`${arg.text}-${idx}`} arg={arg} baseCwd={baseCwd} onOpenFile={onOpenFile} resolveFile={resolveFile} />
 			))}
 			{stage.redirects.map((redir, idx) => (
 				<span key={`${redir}-${idx}`} className="rounded-xs bg-sidebar px-1.5 py-px font-mono text-meta text-subtle">
@@ -300,19 +279,20 @@ function BashStepRow({
 				))}
 			</div>
 			{showIndex && step.rawCommand && (
-				<button
+				<IconButton
+					label={copied ? "Copied step" : `Copy step ${index + 1}`}
+					size="icon-xs"
 					type="button"
 					onClick={() => copy(step.rawCommand)}
 					data-bash-copy-step={String(index + 1)}
 					title={copied ? "Copied step" : "Copy step command"}
-					aria-label={copied ? "Copied step" : `Copy step ${index + 1}`}
 					className={cn(
-						"mt-[2px] inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1 py-0.5 font-sans text-meta text-subtle transition-opacity duration-100 hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-						copied ? "opacity-100 text-green" : "opacity-0 group-hover/bstep:opacity-100",
+						"mt-[2px] text-subtle hover:bg-hover hover:text-ink",
+						copied ? "text-green" : "opacity-0 group-hover/bstep:opacity-100 focus-visible:opacity-100",
 					)}
 				>
 					<Icon name={copied ? "check" : "copy"} size={14} />
-				</button>
+				</IconButton>
 			)}
 		</div>
 	);
@@ -367,7 +347,9 @@ export function BashTool({ call, result }: ToolRenderProps) {
 			plan.steps[0]!.stages[0]!.redirects.length > 0);
 	const [mode, setMode] = useState<"steps" | "raw">("steps");
 	const activeMode = canShowSteps ? mode : "raw";
-	const hasOutputSection = Boolean(result && parsed && (result.isError || parsed.output.trim().length > 0 || truncation || parsed.exitCode !== null));
+	const hasOutputSection = Boolean(
+		result && parsed && (result.isError || parsed.output.trim().length > 0 || truncation || parsed.exitCode !== null),
+	);
 
 	return (
 		<div className="space-y-2">
@@ -387,9 +369,7 @@ export function BashTool({ call, result }: ToolRenderProps) {
 								<span className="font-mono text-meta text-subtle">bash</span>
 							</>
 						)}
-						{timeout !== undefined && (
-							<span className="shrink-0 font-mono text-meta text-subtle tnum">timeout {timeout}s</span>
-						)}
+						{timeout !== undefined && <span className="shrink-0 font-mono text-meta text-subtle tnum">timeout {timeout}s</span>}
 					</div>
 					<div className="flex shrink-0 items-center gap-2">
 						{canShowSteps && (
@@ -414,12 +394,7 @@ export function BashTool({ call, result }: ToolRenderProps) {
 				</div>
 
 				{activeMode === "steps" ? (
-					<BashStepsView
-						steps={plan.steps}
-						baseCwd={plan.cwd}
-						onOpenFile={openFile}
-						resolveFile={resolveFile}
-					/>
+					<BashStepsView steps={plan.steps} baseCwd={plan.cwd} onOpenFile={openFile} resolveFile={resolveFile} />
 				) : (
 					<div className="px-3 py-2" data-bash-raw="">
 						<pre className="m-0 overflow-x-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">

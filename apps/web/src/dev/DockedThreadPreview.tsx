@@ -107,7 +107,9 @@ export function dockedThread({ documentId, now, messy = false }: { documentId: s
 				role: "assistant",
 				content: [
 					text(
-						"代码里有两个条件，满足任意一个就会合并：\n\n| 条件 | 触发 | 说明 |\n| --- | --- | --- |\n| 日志大小 | **256 KB** | 累计超过即合并 |\n| 更新条数 | **500 条** | 达到上限即合并 |\n\n" + (messy ? "- 日志累计超过 **256 KB**\n- update 达到 **500 条**\n\n" : "") + "`COMPACT_BYTES` 与 `COMPACT_UPDATES` 就在 `log.ts` 里。我已经把这句话改准确，等你确认。",
+						"代码里有两个条件，满足任意一个就会合并：\n\n| 条件 | 触发 | 说明 |\n| --- | --- | --- |\n| 日志大小 | **256 KB** | 累计超过即合并 |\n| 更新条数 | **500 条** | 达到上限即合并 |\n\n" +
+							(messy ? "- 日志累计超过 **256 KB**\n- update 达到 **500 条**\n\n" : "") +
+							"`COMPACT_BYTES` 与 `COMPACT_UPDATES` 就在 `log.ts` 里。我已经把这句话改准确，等你确认。",
 					),
 				],
 			},

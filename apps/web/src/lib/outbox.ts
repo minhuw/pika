@@ -147,9 +147,7 @@ function createLocalStorageDevice(scope: string): Device {
 			const { rows } = readRows(address);
 			const copies = mirror.readAddress(address);
 			const canPrune = openOptions.canPruneRemoved ? openOptions.canPruneRemoved() : true;
-			const hasOther =
-				rows.some((r) => isHolderRow(r) && r.holderId !== holderId) ||
-				copies.some((c) => c.holderId !== holderId);
+			const hasOther = rows.some((r) => isHolderRow(r) && r.holderId !== holderId) || copies.some((c) => c.holderId !== holderId);
 			if (canPrune && !hasOther) {
 				for (const r of rows) {
 					if (isRemovedRow(r)) delRow(address, r.id);
@@ -181,7 +179,7 @@ function createLocalStorageDevice(scope: string): Device {
 			if (!writeOptions.ensureRow && !isHolderRow(getRow(address, holderRowId(holderId)))) {
 				return { ok: false, holderGone: true };
 			}
-			const toApply: typeof ops[number][] = [];
+			const toApply: (typeof ops)[number][] = [];
 			for (const op of ops) {
 				const cur = getRow(address, op.id);
 				const verdict = op.checkCas
@@ -255,7 +253,12 @@ function createLocalStorageDevice(scope: string): Device {
 			}
 			mirror.cleanUpClaimed(address, oldHolderId);
 			notify(address);
-			return { ok: true, claimed: taken.claimed, rows: taken.rows, ...(claimOptions.ensureRow && taken.puts.length > 0 && { rowWritten: true }) };
+			return {
+				ok: true,
+				claimed: taken.claimed,
+				rows: taken.rows,
+				...(claimOptions.ensureRow && taken.puts.length > 0 && { rowWritten: true }),
+			};
 		},
 		removeAllAddress: async (address, removerId, clock) => {
 			const targetHolders = new Set(mirror.holderIdsFor(address));

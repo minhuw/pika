@@ -8,12 +8,7 @@ import {
 	parseFileLinkHref,
 	parseInlineFileRef,
 } from "../src/components/FileTypeIcon";
-import {
-	Markdown,
-	MarkdownFileOpenerContext,
-	MarkdownFileResolverContext,
-	type MarkdownFileTarget,
-} from "../src/components/Markdown";
+import { Markdown, MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../src/components/Markdown";
 import { StreamingMarkdown } from "../src/components/StreamingMarkdown";
 
 afterEach(() => cleanup());
@@ -188,9 +183,7 @@ describe("Markdown & StreamingMarkdown file links and inline code chips", () => 
 		expect(rustLink.title).toContain("/repo/crates/pika-core/src/catalog/schema.rs:15-25");
 
 		fireEvent.click(rustLink);
-		expect(opened).toEqual([
-			{ path: "/repo/crates/pika-core/src/catalog/schema.rs", isDir: false, line: 15, endLine: 25 },
-		]);
+		expect(opened).toEqual([{ path: "/repo/crates/pika-core/src/catalog/schema.rs", isDir: false, line: 15, endLine: 25 }]);
 
 		const tsxLink = container.querySelector<HTMLAnchorElement>("[data-file-link='/repo/apps/web/src/AgentRail.tsx']")!;
 		expect(tsxLink.querySelector("[data-file-icon='react']")).not.toBeNull();

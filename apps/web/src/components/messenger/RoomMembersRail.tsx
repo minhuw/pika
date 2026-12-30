@@ -9,7 +9,7 @@ import type { OnlineSession, RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { cn } from "../ui";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { Input } from "../ui/input";
 import { botPresetLabel, formatError, isBotPaused, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
@@ -100,11 +100,11 @@ export function RoomMembersRail({
 		if (!q) return list;
 		return list.filter(
 			(c) =>
-				c.label.toLowerCase().includes(q)
-				|| (c.title?.toLowerCase().includes(q) ?? false)
-				|| c.id.toLowerCase().includes(q)
-				|| c.project.toLowerCase().includes(q)
-				|| c.device.toLowerCase().includes(q),
+				c.label.toLowerCase().includes(q) ||
+				(c.title?.toLowerCase().includes(q) ?? false) ||
+				c.id.toLowerCase().includes(q) ||
+				c.project.toLowerCase().includes(q) ||
+				c.device.toLowerCase().includes(q),
 		);
 	}, [onlineSessions, recentSessionsQuery.data, memberIds, filter]);
 
@@ -146,21 +146,16 @@ export function RoomMembersRail({
 			onKeyDown={(event) => {
 				if (event.key === "Escape") onClose();
 			}}
-			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[360px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-float xl:w-[340px] xl:shrink-0 xl:border-l xl:border-line"
+			className="flex h-full min-h-0 w-full flex-col bg-sidebar xl:w-[340px] xl:shrink-0 xl:border-l xl:border-line"
 		>
 			<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
 				<div className="flex min-w-0 items-baseline gap-2">
 					<h2 className="text-ui font-semibold text-ink">Members</h2>
 					<span className="tnum text-meta text-subtle">{room.members.length}</span>
 				</div>
-				<button
-					type="button"
-					onClick={onClose}
-					aria-label="Close members"
-					className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
-				>
+				<IconButton label="Close members" type="button" onClick={onClose} className="text-muted hover:text-ink max-sm:size-11">
 					<X {...uiIcon(14)} />
-				</button>
+				</IconButton>
 			</div>
 
 			{memberError && (
@@ -170,14 +165,16 @@ export function RoomMembersRail({
 					className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red"
 				>
 					<span className="min-w-0 flex-1">{memberError}</span>
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						onClick={() => setMemberError(null)}
 						aria-label="Dismiss member error"
-						className="shrink-0 font-medium underline hover:no-underline"
+						className="font-medium underline hover:no-underline"
 					>
 						Dismiss
-					</button>
+					</Button>
 				</div>
 			)}
 
@@ -233,28 +230,28 @@ export function RoomMembersRail({
 											</div>
 										</div>
 										<div className="flex shrink-0 items-center gap-1">
-											<button
-												type="button"
+											<Button
+												variant="ghost"
+												size="xs"
 												disabled={memberBusyId === m.sessionId}
 												onClick={() => void handleRepresentativeToggle(m.sessionId, isRep)}
 												data-imessage-represent-member={m.sessionId}
-												className={cn(
-													"h-6 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] disabled:cursor-default disabled:opacity-45 max-sm:h-11",
-													isRep ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
-												)}
+												className={cn("text-meta font-medium max-sm:h-11", isRep ? "bg-accent-soft text-ink" : "text-muted hover:text-ink")}
 											>
 												{isRep ? "Clear rep" : "Make rep"}
-											</button>
+											</Button>
 											{!managed && (
-												<button
+												<Button
 													type="button"
 													disabled={memberBusyId === m.sessionId}
 													onClick={() => void handleMemberToggle(m.sessionId, true)}
 													data-imessage-toggle-member={m.sessionId}
-													className="h-6 rounded-sm px-2 text-meta font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:cursor-default disabled:opacity-45 max-sm:h-11"
+													variant="ghost"
+													size="xs"
+													className="text-meta font-medium text-muted hover:bg-red-soft hover:text-red max-sm:h-11"
 												>
 													Remove
-												</button>
+												</Button>
 											)}
 										</div>
 									</li>
@@ -271,8 +268,8 @@ export function RoomMembersRail({
 							<span className="tnum text-meta text-subtle">{sortedBots.length}</span>
 						</div>
 						<p className="mb-2 px-1 text-meta leading-[1.45] text-subtle">
-							Mention with <code className="code-chip">@slug</code> to wake. <code className="code-chip">@all</code> never wakes
-							Bots; logical room coordination is separate from physical checkouts.
+							Mention with <code className="code-chip">@slug</code> to wake. <code className="code-chip">@all</code> never wakes Bots;
+							logical room coordination is separate from physical checkouts.
 						</p>
 						<ul className="space-y-0.5">
 							{sortedBots.map((bot) => {
@@ -288,9 +285,7 @@ export function RoomMembersRail({
 										<Bot {...uiIcon(14)} className="shrink-0 text-muted" />
 										<div className="min-w-0 flex-1">
 											<div className="flex min-w-0 items-center gap-1.5">
-												<span className="min-w-0 truncate font-medium text-ink">
-													{bot.name || (slug ? `@${slug}` : botKey)}
-												</span>
+												<span className="min-w-0 truncate font-medium text-ink">{bot.name || (slug ? `@${slug}` : botKey)}</span>
 												<span
 													className={cn(
 														"inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium",
@@ -309,15 +304,17 @@ export function RoomMembersRail({
 											</div>
 										</div>
 										{onMentionBot && slug && (
-											<button
+											<Button
 												type="button"
 												onClick={() => onMentionBot(slug)}
 												data-imessage-mention-bot={slug}
 												aria-label={`Mention @${slug}`}
-												className="h-6 shrink-0 rounded-sm px-2 text-meta font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-raised hover:text-ink max-sm:h-11"
+												variant="ghost"
+												size="xs"
+												className="text-meta font-medium text-muted hover:bg-raised hover:text-ink max-sm:h-11"
 											>
 												@{slug}
-											</button>
+											</Button>
 										)}
 									</li>
 								);
@@ -355,13 +352,15 @@ export function RoomMembersRail({
 									className="mt-2 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
 								>
 									<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentSessionsQuery.error)}</span>
-									<button
+									<Button
 										type="button"
+										variant="ghost"
+										size="xs"
 										onClick={() => void recentSessionsQuery.refetch()}
-										className="shrink-0 font-medium underline hover:no-underline"
+										className="font-medium underline hover:no-underline"
 									>
 										Retry
-									</button>
+									</Button>
 								</div>
 							)}
 
@@ -385,15 +384,17 @@ export function RoomMembersRail({
 													{[c.project !== "—" ? c.project : "", c.device, STATE_WORD[c.state]].filter(Boolean).join(" · ")}
 												</div>
 											</div>
-											<button
+											<Button
 												type="button"
 												disabled={memberBusyId === c.id}
 												onClick={() => void handleMemberToggle(c.id, false)}
 												data-imessage-toggle-member={c.id}
-												className="h-6 shrink-0 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-raised hover:text-ink disabled:cursor-default disabled:opacity-45 max-sm:h-11"
+												variant="ghost"
+												size="xs"
+												className="text-meta font-medium text-muted hover:bg-raised hover:text-ink max-sm:h-11"
 											>
 												Add
-											</button>
+											</Button>
 										</li>
 									))}
 								</ul>

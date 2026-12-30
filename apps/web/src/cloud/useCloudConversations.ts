@@ -34,16 +34,12 @@ import {
 	triggerCloudExportDownload,
 	verifyCloudExportResult,
 } from "../lib/cloud";
-import { estimateCloudMessageWireBytes } from "./imageDownscaler";
-import {
-	canSealCloudConversations,
-	invalidateHealthOnDegradedStatus,
-	isCloudDrainMode,
-} from "../lib/relay";
+import { canSealCloudConversations, invalidateHealthOnDegradedStatus, isCloudDrainMode } from "../lib/relay";
 import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
 import type { MagpieQuotaReport } from "../nodes/contract";
 import { useMessageDrafts } from "../nodes/message-drafts";
+import { estimateCloudMessageWireBytes } from "./imageDownscaler";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
 export const CLOUD_MODELS_KEY = ["cloud", "models"] as const;
@@ -199,10 +195,7 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export function mergeCloudMessages(
-	existing: readonly CloudMessageEntry[],
-	incoming: readonly CloudMessageEntry[],
-): CloudMessageEntry[] {
+export function mergeCloudMessages(existing: readonly CloudMessageEntry[], incoming: readonly CloudMessageEntry[]): CloudMessageEntry[] {
 	if (incoming.length === 0) return existing as CloudMessageEntry[];
 	const map = new Map<string, CloudMessageEntry>();
 	for (const item of existing) {
@@ -339,10 +332,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const showArchivedRef = useRef(showArchived);
 	showArchivedRef.current = showArchived;
 
-	const listQueryKey = useMemo(
-		() => [...CLOUD_CONVERSATIONS_KEY, showArchived ? "archived" : "active"] as const,
-		[showArchived],
-	);
+	const listQueryKey = useMemo(() => [...CLOUD_CONVERSATIONS_KEY, showArchived ? "archived" : "active"] as const, [showArchived]);
 
 	const listQuery = useInfiniteQuery({
 		queryKey: listQueryKey,
@@ -466,12 +456,15 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const setErrorFromCause = useCallback((cause: unknown) => {
 		setActionError(errorMessage(cause));
 		const body =
-			cause && typeof cause === "object" && "body" in cause && (cause as { body?: unknown }).body && typeof (cause as { body?: unknown }).body === "object"
-				? ((cause as { body: Record<string, unknown> }).body)
+			cause &&
+			typeof cause === "object" &&
+			"body" in cause &&
+			(cause as { body?: unknown }).body &&
+			typeof (cause as { body?: unknown }).body === "object"
+				? (cause as { body: Record<string, unknown> }).body
 				: undefined;
 		const code =
-			apiErrorCode(cause) ??
-			(typeof body?.code === "string" ? body.code : typeof body?.error === "string" ? body.error : undefined);
+			apiErrorCode(cause) ?? (typeof body?.code === "string" ? body.code : typeof body?.error === "string" ? body.error : undefined);
 		setActionErrorCode(code);
 	}, []);
 
@@ -587,18 +580,13 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const observeEntryId = useCallback((entryId: number | undefined) => {
 		if (entryId === undefined || !Number.isSafeInteger(entryId)) return;
 		latestObservedEntryIdRef.current =
-			latestObservedEntryIdRef.current !== undefined
-				? Math.max(latestObservedEntryIdRef.current, entryId)
-				: entryId;
+			latestObservedEntryIdRef.current !== undefined ? Math.max(latestObservedEntryIdRef.current, entryId) : entryId;
 	}, []);
 
 	const markUnfilledGap = useCallback((gapFrom: number | undefined) => {
 		hasUnfilledGapRef.current = true;
 		if (gapFrom !== undefined && Number.isSafeInteger(gapFrom)) {
-			gapResumeCursorRef.current =
-				gapResumeCursorRef.current !== undefined
-					? Math.min(gapResumeCursorRef.current, gapFrom)
-					: gapFrom;
+			gapResumeCursorRef.current = gapResumeCursorRef.current !== undefined ? Math.min(gapResumeCursorRef.current, gapFrom) : gapFrom;
 		}
 	}, []);
 
@@ -672,11 +660,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					passIndex++;
 					catchUpActiveRef.current = true;
 
-					const cursorCandidates = [
-						contiguousConfirmedEntryIdRef.current,
-						gapResumeCursorRef.current,
-						requestedGap,
-					].filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v));
+					const cursorCandidates = [contiguousConfirmedEntryIdRef.current, gapResumeCursorRef.current, requestedGap].filter(
+						(v): v is number => typeof v === "number" && Number.isSafeInteger(v),
+					);
 					const startCursor = cursorCandidates.length > 0 ? Math.min(...cursorCandidates) : undefined;
 
 					const detailSettledPromise = cloudApi.getConversation(id).then(
@@ -784,13 +770,10 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							gapResumeCursorRef.current = cursor;
 							if (
 								cursor > startCursor &&
-								(contiguousConfirmedEntryIdRef.current === undefined ||
-									startCursor <= contiguousConfirmedEntryIdRef.current)
+								(contiguousConfirmedEntryIdRef.current === undefined || startCursor <= contiguousConfirmedEntryIdRef.current)
 							) {
 								contiguousConfirmedEntryIdRef.current =
-									contiguousConfirmedEntryIdRef.current !== undefined
-										? Math.max(contiguousConfirmedEntryIdRef.current, cursor)
-										: cursor;
+									contiguousConfirmedEntryIdRef.current !== undefined ? Math.max(contiguousConfirmedEntryIdRef.current, cursor) : cursor;
 							}
 						}
 
@@ -854,9 +837,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 			if (frame.event === "snapshot" && payload) {
 				const convPayload =
-					payload.conversation && typeof payload.conversation === "object"
-						? (payload.conversation as CloudConversationDetail)
-						: undefined;
+					payload.conversation && typeof payload.conversation === "object" ? (payload.conversation as CloudConversationDetail) : undefined;
 				if (convPayload) {
 					setActiveDetail((prev) => {
 						const merged = { ...(prev ?? convPayload), ...convPayload };
@@ -871,7 +852,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						const updated: CloudConversationDetail = {
 							...prev,
 							status: payload.status as CloudConversationStatus,
-							...(typeof payload.archiveState === "string" ? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] } : {}),
+							...(typeof payload.archiveState === "string"
+								? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] }
+								: {}),
 							...(typeof payload.dataAccessMode === "string"
 								? { dataAccessMode: payload.dataAccessMode as CloudConversationDetail["dataAccessMode"] }
 								: {}),
@@ -900,15 +883,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				}
 
 				const explicitGapFrom =
-					typeof payload.gapFromEntry === "number" &&
-					Number.isSafeInteger(payload.gapFromEntry) &&
-					payload.gapFromEntry >= 0
+					typeof payload.gapFromEntry === "number" && Number.isSafeInteger(payload.gapFromEntry) && payload.gapFromEntry >= 0
 						? payload.gapFromEntry
 						: undefined;
 				const snapshotTruncated = payload.snapshotTruncated === true;
 				const hasExplicitGap = snapshotTruncated || explicitGapFrom !== undefined;
-				const beforeNum =
-					typeof payload.before === "number" && Number.isSafeInteger(payload.before) ? payload.before : undefined;
+				const beforeNum = typeof payload.before === "number" && Number.isSafeInteger(payload.before) ? payload.before : undefined;
 				const confirmedCursor = contiguousConfirmedEntryIdRef.current;
 				const oldestNormalizedId = normalized.length > 0 ? normalized[0]!.id : undefined;
 				const hasInferredGap =
@@ -937,9 +917,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						setMessages((prev) => mergeCloudMessages(prev, normalized));
 						if (snapMax !== undefined) {
 							contiguousConfirmedEntryIdRef.current =
-								contiguousConfirmedEntryIdRef.current !== undefined
-									? Math.max(contiguousConfirmedEntryIdRef.current, snapMax)
-									: snapMax;
+								contiguousConfirmedEntryIdRef.current !== undefined ? Math.max(contiguousConfirmedEntryIdRef.current, snapMax) : snapMax;
 						}
 					}
 				}
@@ -986,7 +964,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					const updated: CloudConversationDetail = {
 						...prev,
 						...(nextStatus ? { status: nextStatus } : {}),
-						...(typeof payload.archiveState === "string" ? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] } : {}),
+						...(typeof payload.archiveState === "string"
+							? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] }
+							: {}),
 						...(typeof payload.lifecycleState === "string"
 							? { lifecycleState: payload.lifecycleState as CloudConversationDetail["lifecycleState"] }
 							: {}),
@@ -1045,18 +1025,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 			if (frame.event === "tool_execution_end" && payload) {
 				const toolId = String(payload.toolCallId ?? payload.id ?? "");
-				const toolName =
-					typeof payload.toolName === "string"
-						? payload.toolName
-						: typeof payload.name === "string"
-							? payload.name
-							: "tool";
+				const toolName = typeof payload.toolName === "string" ? payload.toolName : typeof payload.name === "string" ? payload.name : "tool";
 				const isError =
 					Boolean(payload.isError) ||
 					payload.status === "error" ||
-					(typeof payload.result === "object" &&
-						payload.result !== null &&
-						Boolean((payload.result as { isError?: unknown }).isError));
+					(typeof payload.result === "object" && payload.result !== null && Boolean((payload.result as { isError?: unknown }).isError));
 				const detailText = typeof payload.error === "string" ? payload.error : undefined;
 				const nextStatus: CloudStreamingTool["status"] = isError ? "error" : "done";
 				setStreaming((prev) => {
@@ -1065,9 +1038,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						return {
 							...prev,
 							activeTools: prev.activeTools.map((t) =>
-								t.id === toolId
-									? { ...t, name: toolName || t.name, status: nextStatus, ...(detailText ? { detail: detailText } : {}) }
-									: t,
+								t.id === toolId ? { ...t, name: toolName || t.name, status: nextStatus, ...(detailText ? { detail: detailText } : {}) } : t,
 							),
 						};
 					}
@@ -1099,9 +1070,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					} else {
 						setMessages((prev) => mergeCloudMessages(prev, [entry]));
 						contiguousConfirmedEntryIdRef.current =
-							contiguousConfirmedEntryIdRef.current !== undefined
-								? Math.max(contiguousConfirmedEntryIdRef.current, entry.id)
-								: entry.id;
+							contiguousConfirmedEntryIdRef.current !== undefined ? Math.max(contiguousConfirmedEntryIdRef.current, entry.id) : entry.id;
 					}
 					const role = entry.role ?? (entry.message?.role as string | undefined);
 					if (role === "assistant") {
@@ -1132,7 +1101,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			}
 
 			if (frame.event === "error" && payload) {
-				const msg = typeof payload.message === "string" ? payload.message : typeof payload.error === "string" ? payload.error : "Cloud run error";
+				const msg =
+					typeof payload.message === "string" ? payload.message : typeof payload.error === "string" ? payload.error : "Cloud run error";
 				setActionError(msg);
 				setStreaming(EMPTY_CLOUD_STREAMING);
 				void hydrateIncremental(id);
@@ -1405,10 +1375,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				const prev = pendingSubmissionRef.current;
 
 				const sameContent =
-					prev !== null &&
-					prev.normalizedText === normalizedText &&
-					prev.delivery === delivery &&
-					prev.imageDigest === imageDigest;
+					prev !== null && prev.normalizedText === normalizedText && prev.delivery === delivery && prev.imageDigest === imageDigest;
 				const sameCreateDraft =
 					prev !== null &&
 					prev.createConfigKey === createConfigKey &&
@@ -1590,9 +1557,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						prevDetail.status === "running" && res?.queued
 							? "running"
 							: (res?.status ?? (isActiveCloudStatus(prevDetail.status) ? prevDetail.status : "running"));
-					const nextPendingCount = res?.queued
-						? (prevDetail.pendingInboxCount ?? 0) + 1
-						: prevDetail.pendingInboxCount;
+					const nextPendingCount = res?.queued ? (prevDetail.pendingInboxCount ?? 0) + 1 : prevDetail.pendingInboxCount;
 					const updated: CloudConversationDetail = {
 						...prevDetail,
 						status: nextStatus,
@@ -1787,9 +1752,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			try {
 				const result = await cloudApi.exportConversation(id);
 				let known: CloudConversationSummary | undefined =
-					detailRef.current?.id === id
-						? detailRef.current
-						: conversationsRef.current.find((item) => item.id === id);
+					detailRef.current?.id === id ? detailRef.current : conversationsRef.current.find((item) => item.id === id);
 				if (known?.lifecycleState === "sealed" && (known.sealedEntryId == null || !known.sealedSha256)) {
 					try {
 						known = await cloudApi.getConversation(id);

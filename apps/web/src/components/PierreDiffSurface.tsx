@@ -3,12 +3,12 @@ import {
 	FileDiff,
 	MultiFileDiff,
 	Virtualizer,
-	WorkerPoolContextProvider,
 	type WorkerInitializationRenderOptions,
+	WorkerPoolContextProvider,
 	type WorkerPoolOptions,
 } from "@pierre/diffs/react";
 import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
-import { useMemo, type ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import type { DiffLine } from "../lib/diff";
 import { isBundledShikiLanguage } from "../lib/shiki-langs";
 import { FallbackDiffView, normalizeUnifiedPatch } from "./CodeDiffViewer";
@@ -165,10 +165,12 @@ export default function PierreDiffSurface({
 		try {
 			const normalized = normalizeUnifiedPatch(patch, fileName);
 			const parsed = parsePatchFiles(normalized);
-			const files = parsed.flatMap((entry) => entry.files).map((fileDiff) => {
-				const detected = fileDiff.lang ?? getFiletypeFromFileName(fileDiff.name || fileName);
-				return isBundledShikiLanguage(detected) ? fileDiff : { ...fileDiff, lang: "text" as const };
-			});
+			const files = parsed
+				.flatMap((entry) => entry.files)
+				.map((fileDiff) => {
+					const detected = fileDiff.lang ?? getFiletypeFromFileName(fileDiff.name || fileName);
+					return isBundledShikiLanguage(detected) ? fileDiff : { ...fileDiff, lang: "text" as const };
+				});
 			return files.length > 0 ? files : null;
 		} catch {
 			return null;

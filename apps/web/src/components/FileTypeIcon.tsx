@@ -259,17 +259,7 @@ const KNOWN_LOCKFILES = new Set([
 	"composer.lock",
 	"pdm.lock",
 ]);
-const NON_FILE_RECEIVER_PREFIXES = new Set([
-	"this",
-	"self",
-	"super",
-	"process",
-	"window",
-	"document",
-	"console",
-	"globalthis",
-	"import",
-]);
+const NON_FILE_RECEIVER_PREFIXES = new Set(["this", "self", "super", "process", "window", "document", "console", "globalthis", "import"]);
 
 function classifyExactKnownFile(lowerName: string): FileIconKind | null {
 	const exact = EXACT_NAME_KIND[lowerName];
@@ -433,11 +423,7 @@ export function createWorkspaceRecentIndex(normRoot: string, recentFilePaths?: r
 }
 
 /** Resolves an inline Markdown file reference against a prebuilt `WorkspaceFileIndex` and optional `WorkspaceRecentFileIndex`. */
-export function resolveWorkspaceFile(
-	index: WorkspaceFileIndex,
-	rawPath: string,
-	recent?: WorkspaceRecentFileIndex,
-): string | undefined {
+export function resolveWorkspaceFile(index: WorkspaceFileIndex, rawPath: string, recent?: WorkspaceRecentFileIndex): string | undefined {
 	if (!rawPath) return undefined;
 	if (rawPath.startsWith("/") || /^[A-Za-z]:\//.test(rawPath)) return rawPath;
 	const clean = rawPath.replace(/^\.\//, "");
@@ -524,7 +510,16 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "rust":
 			return (
 				<>
-					<circle cx="8" cy="8" r="5.5" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" strokeDasharray="2.3 1.15" />
+					<circle
+						cx="8"
+						cy="8"
+						r="5.5"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.25"
+						strokeDasharray="2.3 1.15"
+					/>
 					<path
 						d="M5.75 10.6V5.55h2.45c1.1 0 1.75.56 1.75 1.48 0 .7-.4 1.18-1.08 1.38l1.28 2.19H8.82l-1.1-2h-.78v2H5.75Zm1.19-2.92h1.1c.48 0 .76-.24.76-.64 0-.38-.28-.6-.76-.6h-1.1v1.24Z"
 						fill="currentColor"
@@ -534,7 +529,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "typescript":
 			return (
 				<>
-					<rect x="2" y="2" width="12" height="12" rx="2.2" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2"
+						y="2"
+						width="12"
+						height="12"
+						rx="2.2"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path
 						d="M4.2 6.2h3.4v1H6.45v3.6h-1.1V7.2H4.2v-1Zm4.1 3.55c.34.25.8.4 1.32.4.55 0 .88-.2.88-.52 0-.3-.2-.45-.86-.62l-.38-.1c-.82-.22-1.25-.62-1.25-1.3 0-.82.7-1.41 1.76-1.41.64 0 1.18.17 1.56.45l-.44.84c-.33-.22-.72-.35-1.13-.35-.47 0-.75.18-.75.46 0 .27.2.42.82.58l.39.1c.92.24 1.35.64 1.35 1.34 0 .88-.73 1.46-1.88 1.46-.75 0-1.36-.2-1.8-.53l.41-.8Z"
 						fill="currentColor"
@@ -553,7 +558,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "javascript":
 			return (
 				<>
-					<rect x="2" y="2" width="12" height="12" rx="2.2" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2"
+						y="2"
+						width="12"
+						height="12"
+						rx="2.2"
+						fill="currentColor"
+						fillOpacity="0.18"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path
 						d="M7.15 6.1v3.2c0 1.05-.58 1.65-1.6 1.65-.56 0-1.02-.17-1.33-.45l.47-.82c.2.18.45.3.74.3.42 0 .64-.24.64-.73V6.1h1.08Zm1.25 3.65c.34.25.8.4 1.32.4.55 0 .88-.2.88-.52 0-.3-.2-.45-.86-.62l-.38-.1c-.82-.22-1.25-.62-1.25-1.3 0-.82.7-1.41 1.76-1.41.64 0 1.18.17 1.56.45l-.44.84c-.33-.22-.72-.35-1.13-.35-.47 0-.75.18-.75.46 0 .27.2.42.82.58l.39.1c.92.24 1.35.64 1.35 1.34 0 .88-.73 1.46-1.88 1.46-.75 0-1.36-.2-1.8-.53l.41-.8Z"
 						fill="currentColor"
@@ -577,7 +592,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "go":
 			return (
 				<>
-					<rect x="1.75" y="3.5" width="12.5" height="9" rx="2.5" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="1.75"
+						y="3.5"
+						width="12.5"
+						height="9"
+						rx="2.5"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path
 						d="M6.85 8.1v1.45c-.38.28-.86.44-1.42.44-1.22 0-2.08-.8-2.08-1.99 0-1.2.88-2 2.13-2 .66 0 1.18.2 1.54.54l-.56.68c-.24-.22-.56-.34-.94-.34-.68 0-1.15.46-1.15 1.12 0 .67.45 1.13 1.12 1.13.24 0 .45-.05.61-.14V8.7h-.72v-.6h1.47Zm3.7 1.89c-1.2 0-2.03-.8-2.03-1.99s.83-2 2.03-2 2.03.8 2.03 2-.83 1.99-2.03 1.99Zm0-.88c.6 0 1.02-.45 1.02-1.11s-.42-1.12-1.02-1.12-1.02.46-1.02 1.12.42 1.11 1.02 1.11Z"
 						fill="currentColor"
@@ -601,7 +626,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "markdown":
 			return (
 				<>
-					<rect x="1.75" y="3.25" width="12.5" height="9.5" rx="2" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="1.75"
+						y="3.25"
+						width="12.5"
+						height="9.5"
+						rx="2"
+						fill="currentColor"
+						fillOpacity="0.14"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path
 						d="M4 10.25v-4.5h1.1l1.25 1.75 1.25-1.75h1.1v4.5H7.65V7.5L6.35 9.2 5.05 7.5v2.75H4Zm6.35-4.5h1.1v2.55h.95L10.9 10.3l-1.5-2h.95V5.75Z"
 						fill="currentColor"
@@ -636,7 +671,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "shell":
 			return (
 				<>
-					<rect x="2" y="2.75" width="12" height="10.5" rx="2" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2"
+						y="2.75"
+						width="12"
+						height="10.5"
+						rx="2"
+						fill="currentColor"
+						fillOpacity="0.14"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<path
 						d="M4.75 6 7 8l-2.25 2M8.25 10h3"
 						fill="none"
@@ -675,7 +720,17 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 		case "docker":
 			return (
 				<>
-					<rect x="2.25" y="7.5" width="11.5" height="5.25" rx="1.6" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2.25"
+						y="7.5"
+						width="11.5"
+						height="5.25"
+						rx="1.6"
+						fill="currentColor"
+						fillOpacity="0.16"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<rect x="4" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
 					<rect x="6.9" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
 					<rect x="9.8" y="4.5" width="2.2" height="2" rx="0.4" fill="currentColor" />
@@ -687,15 +742,38 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 					<circle cx="5.25" cy="4.25" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.3" />
 					<circle cx="10.75" cy="11.75" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.3" />
 					<circle cx="5.25" cy="11.75" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.3" />
-					<path d="M5.25 5.7v4.6M6.5 4.8c2.25.55 4.25 1.85 4.25 5.5" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+					<path
+						d="M5.25 5.7v4.6M6.5 4.8c2.25.55 4.25 1.85 4.25 5.5"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.3"
+						strokeLinecap="round"
+					/>
 				</>
 			);
 		case "image":
 			return (
 				<>
-					<rect x="2.25" y="3" width="11.5" height="10" rx="1.8" fill="currentColor" fillOpacity="0.12" stroke="currentColor" strokeWidth="1.2" />
+					<rect
+						x="2.25"
+						y="3"
+						width="11.5"
+						height="10"
+						rx="1.8"
+						fill="currentColor"
+						fillOpacity="0.12"
+						stroke="currentColor"
+						strokeWidth="1.2"
+					/>
 					<circle cx="5.75" cy="6.25" r="1.05" fill="currentColor" />
-					<path d="m3.5 11.5 3.1-3.1 2.15 2.15 1.65-1.65 2.1 2.6" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="m3.5 11.5 3.1-3.1 2.15 2.15 1.65-1.65 2.1 2.6"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		case "code":
@@ -709,7 +787,14 @@ function renderGlyph(kind: FileIconKind): ReactElement {
 						strokeWidth="1.2"
 						strokeLinejoin="round"
 					/>
-					<path d="M6.35 8 5.1 9.25 6.35 10.5M9.65 8l1.25 1.25-1.25 1.25" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+					<path
+						d="M6.35 8 5.1 9.25 6.35 10.5M9.65 8l1.25 1.25-1.25 1.25"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+					/>
 				</>
 			);
 		default:

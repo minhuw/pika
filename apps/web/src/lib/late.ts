@@ -78,7 +78,9 @@ const whyNow = () =>
 /** What a browser says when a chunk, or Vite when its style sheet, did not come. For libraries that load parts of their own. */
 const LOAD_FAILURE = /dynamically imported module|importing a module script|unable to preload css/i;
 export async function explainLoad(error: unknown): Promise<unknown> {
-	return error instanceof Error && !(error instanceof LateError) && LOAD_FAILURE.test(error.message) ? new LateError(await whyNow(), error) : error;
+	return error instanceof Error && !(error instanceof LateError) && LOAD_FAILURE.test(error.message)
+		? new LateError(await whyNow(), error)
+		: error;
 }
 
 // --- The connection ------------------------------------------------------------------------------------------------

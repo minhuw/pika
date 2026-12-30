@@ -37,11 +37,7 @@ const RUN_STATUS_RANK: Readonly<Record<BotRunRecord["status"], number>> = {
  * Merges server-authoritative `primary` runs with live node `incoming` runs without letting a
  * stale `"queued"` or `"running"` live record revert a finished run (e.g. failed on node restart).
  */
-export function mergeBotRuns(
-	primary: readonly BotRunRecord[],
-	incoming: readonly BotRunRecord[],
-	cap = 100,
-): BotRunRecord[] {
+export function mergeBotRuns(primary: readonly BotRunRecord[], incoming: readonly BotRunRecord[], cap = 100): BotRunRecord[] {
 	const map = new Map<string, BotRunRecord>();
 	for (const item of primary) map.set(item.id, item);
 	for (const item of incoming) {
@@ -65,20 +61,14 @@ export function mergeBotRuns(
 		}
 		map.set(item.id, item);
 	}
-	return [...map.values()]
-		.sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
-		.slice(0, cap);
+	return [...map.values()].sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id)).slice(0, cap);
 }
 
 /**
  * Merges server-authoritative `primary` needs with live node `incoming` needs without letting a
  * stale `"open"` live record revert a `"resolved"` or `"dismissed"` server record.
  */
-export function mergeBotNeeds(
-	primary: readonly BotNeedRecord[],
-	incoming: readonly BotNeedRecord[],
-	cap = 200,
-): BotNeedRecord[] {
+export function mergeBotNeeds(primary: readonly BotNeedRecord[], incoming: readonly BotNeedRecord[], cap = 200): BotNeedRecord[] {
 	const map = new Map<string, BotNeedRecord>();
 	for (const item of primary) map.set(item.id, item);
 	for (const item of incoming) {
@@ -106,9 +96,7 @@ export function mergeBotNeeds(
 		}
 		map.set(item.id, item);
 	}
-	return [...map.values()]
-		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-		.slice(0, cap);
+	return [...map.values()].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id)).slice(0, cap);
 }
 
 function toConversationSummary(conv: CloudConversationDetail, botId: string): BotConversationSummary {
@@ -376,10 +364,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		};
 	}, [detail, snapshot.nodes]);
 
-	const totalBotNeeds = useMemo(
-		() => bots.reduce((sum, bot) => sum + (bot.openNeedsCount ?? 0), 0),
-		[bots],
-	);
+	const totalBotNeeds = useMemo(() => bots.reduce((sum, bot) => sum + (bot.openNeedsCount ?? 0), 0), [bots]);
 
 	// --- Mutations -------------------------------------------------------------------------------------------
 
@@ -459,9 +444,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			const res = await api.resumeBot(botId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, paused: false, botEpoch: res.botEpoch } : b)));
 			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, bot: { ...prev.bot, paused: false, botEpoch: res.botEpoch }, pauseStatus: null }
-					: prev,
+				prev && prev.bot.id === botId ? { ...prev, bot: { ...prev.bot, paused: false, botEpoch: res.botEpoch }, pauseStatus: null } : prev,
 			);
 			return res;
 		},
@@ -488,9 +471,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			const res = await api.grantBotProject(botId, projectId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, projectIds: res.projectIds } : b)));
 			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } }
-					: prev,
+				prev && prev.bot.id === botId ? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } } : prev,
 			);
 		},
 		[api],
@@ -502,9 +483,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			const res = await api.revokeBotProject(botId, projectId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, projectIds: res.projectIds } : b)));
 			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } }
-					: prev,
+				prev && prev.bot.id === botId ? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } } : prev,
 			);
 		},
 		[api],
@@ -535,9 +514,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const updated = await api.updateBotAutomation(botId, autoId, input);
 			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, automations: prev.automations.map((a) => (a.id === autoId ? updated : a)) }
-					: prev,
+				prev && prev.bot.id === botId ? { ...prev, automations: prev.automations.map((a) => (a.id === autoId ? updated : a)) } : prev,
 			);
 		},
 		[api],
@@ -579,9 +556,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		async (botId: string, hookId: string) => {
 			setError(null);
 			await api.deleteBotWebhook(botId, hookId);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, webhooks: prev.webhooks.filter((w) => w.id !== hookId) } : prev,
-			);
+			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, webhooks: prev.webhooks.filter((w) => w.id !== hookId) } : prev));
 			setDeliveriesByWebhook((prev) => {
 				if (!prev.has(hookId)) return prev;
 				const next = new Map(prev);
@@ -641,11 +616,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			});
 			const item = res?.item;
 			const nextStatus: BotNeedRecord["status"] =
-				item?.state === "open"
-					? "open"
-					: item?.state === "dismissed" || item?.state === "denied"
-						? "dismissed"
-						: status;
+				item?.state === "open" ? "open" : item?.state === "dismissed" || item?.state === "denied" ? "dismissed" : status;
 			const resolved: BotNeedRecord = {
 				...(existingNeed ?? {
 					id: item?.id ?? needId,
@@ -678,16 +649,12 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		async (botId: string, input: BotChatSpawnInput): Promise<CloudConversationDetail> => {
 			setError(null);
 			const targetBot =
-				(detailRef.current?.bot.id === botId ? detailRef.current.bot : undefined) ??
-				botsRef.current.find((b) => b.id === botId);
+				(detailRef.current?.bot.id === botId ? detailRef.current.bot : undefined) ?? botsRef.current.find((b) => b.id === botId);
 			const fallbackModel =
-				!input.provider && !input.model
-					? resolveBotChatModelSelection(targetBot?.defaultModel, cloudProvidersRef.current, undefined)
-					: {};
+				!input.provider && !input.model ? resolveBotChatModelSelection(targetBot?.defaultModel, cloudProvidersRef.current, undefined) : {};
 			const resolvedProvider = input.provider ?? fallbackModel.provider;
 			const resolvedModel = input.model ?? fallbackModel.modelId;
-			const resolvedThinking =
-				input.thinking ?? (isThinkingLevel(targetBot?.defaultThinking) ? targetBot.defaultThinking : undefined);
+			const resolvedThinking = input.thinking ?? (isThinkingLevel(targetBot?.defaultThinking) ? targetBot.defaultThinking : undefined);
 			const created = await cloudClient.createConversation({
 				ownerKind: "bot_persistent",
 				botId,
@@ -730,13 +697,16 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	const handleTriggerRun = useCallback(
 		async (
 			botId: string,
-			input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string; webhookAgain?: { needId: string; deliveryId: string } },
+			input: {
+				automationId?: string;
+				triggerKind?: BotRunTriggerKind;
+				prompt?: string;
+				webhookAgain?: { needId: string; deliveryId: string };
+			},
 		) => {
 			setError(null);
 			const current = detailRef.current;
-			const targetBot =
-				(current && current.bot.id === botId ? current.bot : undefined) ??
-				botsRef.current.find((b) => b.id === botId);
+			const targetBot = (current && current.bot.id === botId ? current.bot : undefined) ?? botsRef.current.find((b) => b.id === botId);
 			const auto =
 				current && current.bot.id === botId && input.automationId
 					? current.automations.find((a) => a.id === input.automationId)

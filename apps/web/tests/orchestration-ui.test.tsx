@@ -1,14 +1,8 @@
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-	AgentAttachEntry,
-	AgentCommand,
-	NodeMessage,
-	OrchestrationStateSnapshot,
-	StopTaskTarget,
-} from "../src/nodes/contract";
 import { ApiContext, PikaApi } from "../src/lib/api";
 import type { Turn } from "../src/lib/types";
+import type { AgentAttachEntry, AgentCommand, NodeMessage, OrchestrationStateSnapshot, StopTaskTarget } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
@@ -17,12 +11,12 @@ import { parseOrchestrationView } from "../src/nodes/workspace/orchestration";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender } from "./support/render";
 import {
+	makeAgent as baseAgent,
+	makeThread as baseThread,
 	connectFakeClient,
 	DEFAULT_HOME,
 	jsonResponse,
-	makeAgent as baseAgent,
 	makeAgentEntry,
-	makeThread as baseThread,
 } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
@@ -448,12 +442,16 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 		const orchSection = q('[data-highlights-section="orchestration"]', card)!;
 		expect(q("[data-highlights-orchestration-summary]", orchSection)?.textContent).toContain("1 blocked");
 		expect(q("[data-highlights-orchestration-summary]", orchSection)?.textContent).toContain("1 conflict");
-		expect(q('[data-highlights-swarm-card="c-blocked"] [data-worker-worktree-status="conflict"]', orchSection)?.textContent).toBe("conflict");
+		expect(q('[data-highlights-swarm-card="c-blocked"] [data-worker-worktree-status="conflict"]', orchSection)?.textContent).toBe(
+			"conflict",
+		);
 		expect(q('[data-highlights-swarm-card="c-doing"] [data-worker-worktree-status="active"]', orchSection)?.textContent).toBe("worktree");
 		expect(q('[data-highlights-swarm-card="c-done"] [data-worker-worktree-status="merged"]', orchSection)?.textContent).toBe("merged");
 
 		// Clicking blocked card emits swarm_card selection with linked live worker
-		fireEvent.click(within(q('[data-highlights-swarm-card="c-blocked"]', orchSection)!).getByRole("button", { name: /Rebase auth middleware/ }));
+		fireEvent.click(
+			within(q('[data-highlights-swarm-card="c-blocked"]', orchSection)!).getByRole("button", { name: /Rebase auth middleware/ }),
+		);
 		expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "swarm_card" }));
 
 		// Clicking Clear calls onClearSwarmSettled
@@ -542,7 +540,8 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 			agents: [agent],
 			initialPath: "/workspace/n1/agent:ag-top",
 			fetchOverride: (url) => {
-				if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc", basePath: "/", features: ["nodes", "relay"] });
+				if (url.includes("/api/health"))
+					return jsonResponse({ ok: true, version: "0.4.0", revision: "abc", basePath: "/", features: ["nodes", "relay"] });
 				if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
 				if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
 				if (url.includes("/api/v1/chatrooms")) return jsonResponse({ rooms: [] });
@@ -690,9 +689,7 @@ describe("Interactive OrchestrationInspector (Worktree, Steer, Stop & Read-only 
 		expect(input.value).toBe("Focus on styles.css");
 
 		fireEvent.click(q<HTMLButtonElement>("[data-stop-task='worker']", container)!);
-		await waitFor(() =>
-			expect(orchCommands).toContainEqual({ type: "orchestration", action: "worker_stop", workerId: "w-root" }),
-		);
+		await waitFor(() => expect(orchCommands).toContainEqual({ type: "orchestration", action: "worker_stop", workerId: "w-root" }));
 	});
 
 	it("wires AgentThreadView end-to-end: opening Swarm card drawer, steering worker, and dispatching typed set_swarm / board_clear RPCs", async () => {

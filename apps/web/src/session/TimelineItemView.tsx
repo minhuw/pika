@@ -1,24 +1,24 @@
-import { useEffect, type ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
+import { CostDot } from "../components/CostDot";
 import { CodeBlock } from "../components/code";
 import { Icon, type IconName } from "../components/icons";
 import { Markdown } from "../components/Markdown";
 import { Badge, Callout, cn, Disclosure } from "../components/ui";
 import { useApi } from "../lib/api";
+import { parseEpochMs } from "../lib/epoch";
 import { costStep, formatCount, formatTime } from "../lib/format";
 import { bareModelOf } from "../lib/model";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
 import { useViewState } from "../lib/viewState";
-import { formatFineCost } from "../trace/format";
-import { recordBadge, showsToolName } from "../trace/kinds";
-import { CostDot } from "../components/CostDot";
-import { KindBadge } from "../trace/parts";
-import { useSessionSlots, useSessionView } from "./context";
 import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
 import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
+import { formatFineCost } from "../trace/format";
+import { recordBadge, showsToolName } from "../trace/kinds";
+import { KindBadge } from "../trace/parts";
+import { useSessionSlots, useSessionView } from "./context";
 import { contentText, type TimelineItem } from "./timeline";
 import { BashOutput, parseBashOutput } from "./tools/bash";
 import { ContentImages, ToolErrorCallout } from "./tools/shared";
-import { parseEpochMs } from "../lib/epoch";
 import { resolveToolDurationMs, TranscriptToolRow } from "./transcript";
 
 /**
@@ -112,7 +112,10 @@ function ModelCall({ item }: { item: Extract<TimelineItem, { kind: "model-call" 
 			{message.thinkingLevel && message.thinkingLevel !== "off" && <span className="shrink-0">thinking {message.thinkingLevel}</span>}
 			<span className="ml-auto flex shrink-0 items-center gap-2.5">
 				{usage && (
-					<span className="tnum text-meta" title={`${formatCount(usage.input)} input · ${formatCount(usage.cacheRead ?? 0)} cache read · ${formatCount(usage.output)} output`}>
+					<span
+						className="tnum text-meta"
+						title={`${formatCount(usage.input)} input · ${formatCount(usage.cacheRead ?? 0)} cache read · ${formatCount(usage.output)} output`}
+					>
 						{formatCount(prompt)}→{formatCount(usage.output)}
 					</span>
 				)}
@@ -144,7 +147,10 @@ function RawEntry({ item }: { item: Extract<TimelineItem, { kind: "raw" }> }) {
 		>
 			<CodeBlock code={JSON.stringify(item.entry.raw, null, 2)} language="json" />
 			{item.entry.truncated && (
-				<a className="text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, item.seq)}>
+				<a
+					className="text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					href={api.rawEntryUrl(sessionId, item.seq)}
+				>
 					View the full entry
 				</a>
 			)}
@@ -159,7 +165,12 @@ function TruncatedNote({ entry }: { entry: Entry }) {
 	return (
 		<div className="mt-1 text-meta text-muted">
 			Long strings were shortened.{" "}
-			<a className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
+			<a
+				className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+				href={api.rawEntryUrl(sessionId, entry.seq)}
+				target="_blank"
+				rel="noreferrer"
+			>
 				View the verbatim entry
 			</a>
 		</div>
@@ -180,12 +191,28 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 			);
 		case "thinking":
 			return (
-				<Disclosure className="text-ui text-muted" label={<span className="italic">{item.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
-					{item.text ? <Markdown text={item.text} className="max-w-[760px] text-read text-muted" /> : <span className="italic">No visible text</span>}
+				<Disclosure
+					className="text-ui text-muted"
+					label={<span className="italic">{item.redacted ? "Thinking (redacted)" : "Thinking"}</span>}
+				>
+					{item.text ? (
+						<Markdown text={item.text} className="max-w-[760px] text-read text-muted" />
+					) : (
+						<span className="italic">No visible text</span>
+					)}
 				</Disclosure>
 			);
 		case "tool":
-			return <ToolView call={item.call} result={item.result} resultEntry={item.resultEntry} callEntry={item.entry} defaultOpen={item.result?.isError === true} reveal={highlighted} />;
+			return (
+				<ToolView
+					call={item.call}
+					result={item.result}
+					resultEntry={item.resultEntry}
+					callEntry={item.entry}
+					defaultOpen={item.result?.isError === true}
+					reveal={highlighted}
+				/>
+			);
 		case "tool-result":
 			return (
 				<div>
@@ -233,7 +260,9 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 							output={parsed.output}
 							exitCode={exitCode}
 							isError={exitCode !== null && exitCode !== 0}
-							note={message.truncated ? `Output truncated${message.fullOutputPath ? `; full output in ${message.fullOutputPath}` : ""}` : null}
+							note={
+								message.truncated ? `Output truncated${message.fullOutputPath ? `; full output in ${message.fullOutputPath}` : ""}` : null
+							}
 						/>
 					</div>
 				</div>
@@ -244,9 +273,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 		case "compaction":
 			return (
 				<Callout icon="compress" title="Context compacted">
-					{item.tokensBefore !== undefined && (
-						<div className="text-ui text-muted">{formatCount(item.tokensBefore)} tokens summarized</div>
-					)}
+					{item.tokensBefore !== undefined && <div className="text-ui text-muted">{formatCount(item.tokensBefore)} tokens summarized</div>}
 					<Disclosure className="mt-1 text-ui" label={<span className="text-muted">Summary</span>}>
 						<Markdown text={item.summary} className="max-w-[760px] text-read" />
 					</Disclosure>

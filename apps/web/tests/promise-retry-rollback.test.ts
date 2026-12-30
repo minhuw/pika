@@ -19,7 +19,10 @@ interface FakeDb {
 	close: ReturnType<typeof vi.fn>;
 	onclose: (() => void) | null;
 	onversionchange: (() => void) | null;
-	transaction: (name: string, mode: IDBTransactionMode) => { objectStore: (storeName: string) => { getAll: () => IDBRequest<PinnedNode[]> } };
+	transaction: (
+		name: string,
+		mode: IDBTransactionMode,
+	) => { objectStore: (storeName: string) => { getAll: () => IDBRequest<PinnedNode[]> } };
 }
 
 const makeFakeDb = (pins: PinnedNode[]): FakeDb => ({
@@ -39,7 +42,14 @@ const makeFakeDb = (pins: PinnedNode[]): FakeDb => ({
 	}),
 });
 
-const makeOpenRequest = (): FakeOpenRequest => ({ result: undefined, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null });
+const makeOpenRequest = (): FakeOpenRequest => ({
+	result: undefined,
+	error: null,
+	onupgradeneeded: null,
+	onsuccess: null,
+	onerror: null,
+	onblocked: null,
+});
 const stubIdb = (open: () => FakeOpenRequest) => Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: { open } });
 
 describe("IndexedDbKeyStore.#open retry cache", () => {
@@ -56,8 +66,13 @@ describe("IndexedDbKeyStore.#open retry cache", () => {
 		stubIdb(() => {
 			opens++;
 			const req = makeOpenRequest();
-			if (opens === 1) { req.error = new Error("transient open failure"); queueMicrotask(() => req.onerror?.()); }
-			else { req.result = db; queueMicrotask(() => req.onsuccess?.()); }
+			if (opens === 1) {
+				req.error = new Error("transient open failure");
+				queueMicrotask(() => req.onerror?.());
+			} else {
+				req.result = db;
+				queueMicrotask(() => req.onsuccess?.());
+			}
 			return req;
 		});
 		const store = new IndexedDbKeyStore();
@@ -76,8 +91,13 @@ describe("IndexedDbKeyStore.#open retry cache", () => {
 		stubIdb(() => {
 			opens++;
 			const req = makeOpenRequest();
-			if (opens === 1) { firstReq = req; queueMicrotask(() => req.onblocked?.()); }
-			else { req.result = freshDb; queueMicrotask(() => req.onsuccess?.()); }
+			if (opens === 1) {
+				firstReq = req;
+				queueMicrotask(() => req.onblocked?.());
+			} else {
+				req.result = freshDb;
+				queueMicrotask(() => req.onsuccess?.());
+			}
 			return req;
 		});
 		const store = new IndexedDbKeyStore();
@@ -139,7 +159,12 @@ describe("loadHighlighter retry cache", () => {
 		const highlightFn = vi.fn((code: string) => `<span class="tok">${code}</span>`);
 		vi.doMock("../src/lib/highlight-languages", () => {
 			if (++attempts === 1) throw new Error("chunk load failed");
-			return { default: { getLanguage: (lang: string) => (lang === "typescript" ? {} : undefined), highlight: (code: string) => ({ value: highlightFn(code) }) } };
+			return {
+				default: {
+					getLanguage: (lang: string) => (lang === "typescript" ? {} : undefined),
+					highlight: (code: string) => ({ value: highlightFn(code) }),
+				},
+			};
 		});
 		const { loadHighlighter } = await import("../src/lib/highlight");
 		const firstError = await loadHighlighter().catch((error: unknown) => error);
@@ -162,7 +187,10 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	const key = "repo:https://example.invalid/org/app";
 	const initial: WorkspaceProjectRow = { key, name: "Initial", collapsed: false, updatedAt: "2026-11-12T00:00:00Z" };
 	const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
-	const loadStore = async (patch: () => Promise<WorkspaceProjectRow>, remove: () => Promise<{ deleted: boolean }> = async () => ({ deleted: true })) => {
+	const loadStore = async (
+		patch: () => Promise<WorkspaceProjectRow>,
+		remove: () => Promise<{ deleted: boolean }> = async () => ({ deleted: true }),
+	) => {
 		const store = new WorkspaceProjects({ list: async () => ({ projects: [initial] }), patch, remove });
 		await store.load();
 		return store;
@@ -210,7 +238,9 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	});
 
 	it("rolls back a standalone failed patch to the previous row (or deletes if none existed) and notifies listeners", async () => {
-		const store = await loadStore(async () => { throw new Error("server rejected"); });
+		const store = await loadStore(async () => {
+			throw new Error("server rejected");
+		});
 		const listener = vi.fn();
 		store.subscribe(listener);
 
@@ -228,9 +258,17 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	it("rolls back a standalone failed remove, but does not overwrite a newer change or newer remove", async () => {
 		const [remA, patchB, remC] = [deferred<{ deleted: boolean }>(), deferred<WorkspaceProjectRow>(), deferred<{ deleted: boolean }>()];
 		let removes = 0;
-		const store = await loadStore(() => patchB.promise, () => (++removes === 1 ? remA.promise : remC.promise));
+		const store = await loadStore(
+			() => patchB.promise,
+			() => (++removes === 1 ? remA.promise : remC.promise),
+		);
 
-		const failingOnly = await loadStore(async () => initial, async () => { throw new Error("remove failed"); });
+		const failingOnly = await loadStore(
+			async () => initial,
+			async () => {
+				throw new Error("remove failed");
+			},
+		);
 		const standaloneListener = vi.fn();
 		failingOnly.subscribe(standaloneListener);
 		await expect(failingOnly.rename(key, null)).rejects.toThrow("remove failed");

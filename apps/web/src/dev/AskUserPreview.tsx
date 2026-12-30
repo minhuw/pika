@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Icon } from "../components/icons";
 import { Keycap, KeycapGroup } from "../components/Keycap";
+import { Button } from "../components/ui/button";
 import type { AgentUIResponse, PendingAgentUIRequest } from "../nodes/contract";
 import { buildResolvedApprovalRecord, type ResolvedApprovalRecord, settleApprovalRecord } from "../nodes/optimistic-ledger";
 import { ApprovalCard } from "../nodes/workspace/AgentThreadView";
@@ -26,7 +27,8 @@ const MULTI_QUESTION_REQUEST: Extract<PendingAgentUIRequest, { method: "ask_user
 					{
 						id: "table_toggle",
 						label: "Auto-detect Table | JSON | Raw",
-						description: "Render homogeneous object arrays as a sortable, filterable Graphite table by default with instant JSON/Raw toggle.",
+						description:
+							"Render homogeneous object arrays as a sortable, filterable Graphite table by default with instant JSON/Raw toggle.",
 						badge: "Zero LLM trips",
 						recommended: true,
 					},
@@ -120,7 +122,10 @@ function buildSampleAskWorklog(): WorklogBlock {
 				role: "assistant",
 				thinkingDurationMs: 410,
 				content: [
-					{ type: "thinking", thinking: "**Clarify storage & rollout**\nNeed confirmation on storage backend and output controls before editing." },
+					{
+						type: "thinking",
+						thinking: "**Clarify storage & rollout**\nNeed confirmation on storage backend and output controls before editing.",
+					},
 					{
 						type: "toolCall",
 						id: "tc-ask-1",
@@ -273,10 +278,7 @@ export function AskUserPreview() {
 	const [resetSeq, setResetSeq] = useState(0);
 
 	const handleRespond =
-		(
-			req: PendingAgentUIRequest,
-			setResolved: (next: ResolvedApprovalRecord | undefined) => void,
-		) =>
+		(req: PendingAgentUIRequest, setResolved: (next: ResolvedApprovalRecord | undefined) => void) =>
 		async (requestId: string, response: AgentUIResponse) => {
 			setLastPayload({ requestId, response });
 			const record = settleApprovalRecord(
@@ -331,15 +333,10 @@ export function AskUserPreview() {
 						</span>
 					</span>
 				</div>
-				<button
-					type="button"
-					onClick={resetAll}
-					data-ask-preview-reset=""
-					className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-soft px-2.5 text-meta font-medium text-ink transition-colors hover:bg-hover"
-				>
+				<Button type="button" variant="secondary" onClick={resetAll} data-ask-preview-reset="">
 					<Icon name="refresh" size={14} />
 					<span>Reset cards</span>
-				</button>
+				</Button>
 			</div>
 
 			<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">

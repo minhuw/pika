@@ -1,7 +1,8 @@
 import { Check, ChevronDown } from "lucide-react";
-import { type ButtonHTMLAttributes, type ReactNode, useState } from "react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { useState } from "react";
 import { Icon, type IconName, UI_ICON_STROKE, uiIcon } from "./icons";
-import { cn } from "./ui";
+import { cn, Pressable } from "./ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
 
 /**
@@ -140,7 +141,7 @@ export function MenuCheck({
 			closeOnClick={false}
 			onClick={onToggle}
 			nativeButton
-			render={<button type="button" {...rest} />}
+			render={<Pressable {...rest} />}
 			className={cn("h-7 gap-2.5 px-2 text-ui", className)}
 		>
 			<span

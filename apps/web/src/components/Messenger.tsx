@@ -1,5 +1,5 @@
 import { AlertCircle, ArrowLeft, MessageSquarePlus, MessagesSquare, Plus } from "lucide-react";
-import type { MutableRefObject } from "react";
+import { type MutableRefObject, useRef } from "react";
 import type { OnlineSession, RelayEvent } from "../lib/types";
 import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import type { PageCommands } from "../nodes/keys";
@@ -15,7 +15,7 @@ import { DmHeader, RoomHeader } from "./messenger/ThreadHeader";
 import type { ThreadSelection } from "./messenger/types";
 import { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
 import { RoomBoard } from "./RoomBoard";
-import { cn } from "./ui";
+import { cn, Sheet, SheetContent } from "./ui";
 import { Button } from "./ui/button";
 
 export type { ThreadSelection } from "./messenger/types";
@@ -67,15 +67,11 @@ export function MessengerSidebarView({
 	);
 }
 
-export function MessengerCanvasView({
-	ctrl,
-	embeddedInShell = false,
-}: {
-	ctrl: MessengerController;
-	embeddedInShell?: boolean;
-}) {
+export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: MessengerController; embeddedInShell?: boolean }) {
 	const { data, composer, topicEditor } = ctrl;
 	const { resolvedSelection, activeRoom, activeDm, messages, messagesById } = data;
+	const canvasRef = useRef<HTMLDivElement>(null);
+	const wide = ctrl.readerMode;
 	const topBar = useTopBar();
 	const fallbackBar = embeddedInShell ? (
 		<header
@@ -95,27 +91,22 @@ export function MessengerCanvasView({
 					Nothing posted in <span className="mono">#{activeRoom.name}</span> yet
 				</p>
 				<p className="mt-1">
-					Choose who to notify below to wake those agents, or type <code className="code-chip">@</code> in your message. Posts
-					that notify no one stay in the room’s history for <code className="code-chip">relay_room</code>.
+					Choose who to notify below to wake those agents, or type <code className="code-chip">@</code> in your message. Posts that notify
+					no one stay in the room’s history for <code className="code-chip">relay_room</code>.
 				</p>
 			</div>
 		) : resolvedSelection?.kind === "dm" && activeDm ? (
 			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted">
 				<p className="text-talk font-medium text-ink">No messages with {activeDm.label} yet</p>
-				<p className="mt-1">
-					What you send starts a turn in this session. Messages it exchanges with other sessions show up here too.
-				</p>
+				<p className="mt-1">What you send starts a turn in this session. Messages it exchanges with other sessions show up here too.</p>
 			</div>
 		) : null;
 
 	return (
-		<div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
+		<div ref={canvasRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
 			{/* Center Conversation Sheet */}
 			<div
-				className={cn(
-					"flex min-h-0 min-w-0 flex-1 flex-col bg-page",
-					!embeddedInShell && ctrl.mobileView === "list" && "max-md:hidden",
-				)}
+				className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-page", !embeddedInShell && ctrl.mobileView === "list" && "max-md:hidden")}
 			>
 				{data.missingRoomName ? (
 					<>
@@ -131,9 +122,7 @@ export function MessengerCanvasView({
 							<p className="mt-3 text-talk font-medium text-ink">
 								Room <span className="mono">#{data.missingRoomName}</span> does not exist
 							</p>
-							<p className="mt-1 max-w-[46ch] text-ui text-muted">
-								It may have been deleted, or hasn’t been created yet.
-							</p>
+							<p className="mt-1 max-w-[46ch] text-ui text-muted">It may have been deleted, or hasn’t been created yet.</p>
 							{ROOM_NAME_RE.test(data.missingRoomName) && (
 								<Button type="button" onClick={() => ctrl.setNewRoomPrefill(data.missingRoomName)} className="mt-4">
 									<Plus {...uiIcon(14)} />
@@ -270,32 +259,67 @@ export function MessengerCanvasView({
 				)}
 			</div>
 
-			{/* Right Unified Inspector Rail (slide-over backdrop on <xl, docked 3rd column on xl+) */}
-			{ctrl.inspectorOpen && (
-				<div
-					className="fixed inset-0 z-20 bg-black/25 dark:bg-black/50 xl:hidden"
-					onClick={ctrl.closeInspector}
-					aria-hidden="true"
-				/>
-			)}
-			{ctrl.managingMembers && activeRoom ? (
-				<RoomMembersRail
-					room={activeRoom}
-					onlineSessions={ctrl.sessions}
-					bots={data.bots}
-					memberBusyId={data.memberBusyId}
-					onToggleMember={data.handleToggleRoomMember}
-					onToggleRepresentative={data.handleToggleRepresentative}
-					onMentionBot={composer.appendMentionToken}
-					onClose={() => ctrl.setManagingMembers(false)}
-				/>
+			{/* Right Unified Inspector Rail: docked 3rd column on wide screens, Sheet slide-over below xl. */}
+			{wide ? (
+				ctrl.managingMembers && activeRoom ? (
+					<RoomMembersRail
+						room={activeRoom}
+						onlineSessions={ctrl.sessions}
+						bots={data.bots}
+						memberBusyId={data.memberBusyId}
+						onToggleMember={data.handleToggleRoomMember}
+						onToggleRepresentative={data.handleToggleRepresentative}
+						onMentionBot={composer.appendMentionToken}
+						onClose={() => ctrl.setManagingMembers(false)}
+					/>
+				) : ctrl.readerMessage ? (
+					<MessageReader
+						message={ctrl.readerMessage}
+						onClose={() => ctrl.setReaderId(null)}
+						onJumpToMessage={ctrl.jumpToMessage}
+						hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
+					/>
+				) : null
+			) : ctrl.managingMembers && activeRoom ? (
+				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && ctrl.setManagingMembers(false)}>
+					<SheetContent
+						side="right"
+						container={canvasRef}
+						aria-label="Room members"
+						aria-modal={false}
+						onBackdropClick={() => ctrl.setManagingMembers(false)}
+						className="top-11 bottom-11 h-auto w-[min(360px,100vw)] max-w-[360px] border-l border-line-strong p-0"
+					>
+						<RoomMembersRail
+							room={activeRoom}
+							onlineSessions={ctrl.sessions}
+							bots={data.bots}
+							memberBusyId={data.memberBusyId}
+							onToggleMember={data.handleToggleRoomMember}
+							onToggleRepresentative={data.handleToggleRepresentative}
+							onMentionBot={composer.appendMentionToken}
+							onClose={() => ctrl.setManagingMembers(false)}
+						/>
+					</SheetContent>
+				</Sheet>
 			) : ctrl.readerMessage ? (
-				<MessageReader
-					message={ctrl.readerMessage}
-					onClose={() => ctrl.setReaderId(null)}
-					onJumpToMessage={ctrl.jumpToMessage}
-					hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
-				/>
+				<Sheet open modal={false} disablePointerDismissal onOpenChange={(open) => !open && ctrl.setReaderId(null)}>
+					<SheetContent
+						side="right"
+						container={canvasRef}
+						aria-label="Message reader"
+						aria-modal={false}
+						onBackdropClick={() => ctrl.setReaderId(null)}
+						className="top-11 bottom-11 h-auto w-[min(400px,100vw)] max-w-[400px] border-l border-line-strong p-0"
+					>
+						<MessageReader
+							message={ctrl.readerMessage}
+							onClose={() => ctrl.setReaderId(null)}
+							onJumpToMessage={ctrl.jumpToMessage}
+							hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
+						/>
+					</SheetContent>
+				</Sheet>
 			) : null}
 
 			{ctrl.newRoomPrefill !== null && (
@@ -324,11 +348,7 @@ export function MessengerCanvasView({
 			)}
 
 			{ctrl.confirmingDelete && activeRoom && !isManagedRoom(activeRoom) && (
-				<DeleteRoomDialog
-					room={activeRoom}
-					onCancel={() => ctrl.setConfirmingDelete(false)}
-					onDelete={data.handleDeleteRoom}
-				/>
+				<DeleteRoomDialog room={activeRoom} onCancel={() => ctrl.setConfirmingDelete(false)} onDelete={data.handleDeleteRoom} />
 			)}
 		</div>
 	);

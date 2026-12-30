@@ -1,24 +1,41 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { type CSSProperties, type KeyboardEvent, type ReactNode, useId, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ModelName, modelMaker, type ModelMaker } from "../components/ModelName";
+import { type ModelMaker, ModelName, modelMaker } from "../components/ModelName";
 import { SystemCostView } from "../components/SystemCostView";
-import { VisitorOriginsSection } from "../components/VisitorOrigins";
-import { Button, cn, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, Skeleton } from "../components/ui";
 import { cacheReadShare, completionShare, UsageBreakdowns } from "../components/UsageBreakdowns";
+import { Button, Checkbox, cn, EmptyState, ErrorState, Page, PageTitle, Pressable, SegmentedControl, Skeleton, TooltipSurface } from "../components/ui";
+import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { useApi } from "../lib/api";
-import { bareModel } from "../lib/model";
 import { formatCost, formatCount, plural, totalTokens } from "../lib/format";
+import { bareModel } from "../lib/model";
 import type { Tokens, UsageDay, UsageGroup, UsagePeriod, UsageReport, UsageRequestMetrics, UsageStatistics } from "../lib/types";
 
-const RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["all", "All time"]] as const;
-const TELEMETRY_RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"]] as const;
-const VIEWS = [["usage", "Model Usage"], ["system", "System & Cost"], ["visitors", "Visitors"]] as const;
+const RANGES = [
+	["7", "7 days"],
+	["30", "30 days"],
+	["90", "90 days"],
+	["all", "All time"],
+] as const;
+const TELEMETRY_RANGES = [
+	["7", "7 days"],
+	["30", "30 days"],
+	["90", "90 days"],
+] as const;
+const VIEWS = [
+	["usage", "Model Usage"],
+	["system", "System & Cost"],
+	["visitors", "Visitors"],
+] as const;
 type Range = (typeof RANGES)[number][0];
 type StatsView = (typeof VIEWS)[number][0];
 
 type Metric = "tokens" | "requests" | "cost";
-const METRICS = [["tokens", "Tokens"], ["requests", "Requests"], ["cost", "Cost"]] as const;
+const METRICS = [
+	["tokens", "Tokens"],
+	["requests", "Requests"],
+	["cost", "Cost"],
+] as const;
 
 const exact = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 0 });
 const percent = (share: number | undefined) => (share === undefined ? "—" : `${(share * 100).toFixed(1)}%`);
@@ -31,21 +48,30 @@ const exactText = (n: number, metric: Metric) => (metric === "cost" ? formatCost
 
 /** `Aug 6 – Nov 3, 2026`, naming the year once when both ends share it. */
 export function formatDateRange(from: string, to: string): string {
-	const a = utcDay(from), b = utcDay(to);
+	const a = utcDay(from),
+		b = utcDay(to);
 	if (from === to) return `${shortDate(to)}, ${b.getUTCFullYear()}`;
 	return a.getUTCFullYear() === b.getUTCFullYear()
 		? `${shortDate(from)} – ${shortDate(to)}, ${b.getUTCFullYear()}`
 		: `${shortDate(from)}, ${a.getUTCFullYear()} – ${shortDate(to)}, ${b.getUTCFullYear()}`;
 }
 
-export interface Bucket { from: string; to: string; value: number }
+export interface Bucket {
+	from: string;
+	to: string;
+	value: number;
+}
 /** Bound chart density: at most 90 bars, each covering the same number of UTC days. */
 export function usageBuckets(daily: UsageDay[], metric: Metric): { buckets: Bucket[]; size: number } {
 	const size = Math.max(1, Math.ceil(daily.length / 90));
 	const buckets: Bucket[] = [];
 	for (let i = 0; i < daily.length; i += size) {
 		const days = daily.slice(i, i + size);
-		buckets.push({ from: days[0].date, to: days[days.length - 1].date, value: days.reduce((sum, day) => sum + metricValue(day, metric), 0) });
+		buckets.push({
+			from: days[0].date,
+			to: days[days.length - 1].date,
+			value: days.reduce((sum, day) => sum + metricValue(day, metric), 0),
+		});
 	}
 	return { buckets, size };
 }
@@ -68,7 +94,8 @@ export function axisTicks(peak: number, whole = true): number[] {
 function dateTicks(buckets: Bucket[], days: number): { index: number; text: string }[] {
 	const ticks: { index: number; text: string }[] = [];
 	buckets.forEach((bucket, index) => {
-		const from = utcDay(bucket.from), to = utcDay(bucket.to);
+		const from = utcDay(bucket.from),
+			to = utcDay(bucket.to);
 		if (days <= 14) ticks.push({ index, text: shortDate(bucket.from) });
 		else if (days <= 45) {
 			if (from.getUTCDay() === 1) ticks.push({ index, text: shortDate(bucket.from) });
@@ -81,7 +108,8 @@ function dateTicks(buckets: Bucket[], days: number): { index: number; text: stri
 			}
 		}
 	});
-	if (buckets.length && (ticks.length === 0 || ticks[0].index > buckets.length * 0.12)) ticks.unshift({ index: 0, text: shortDate(buckets[0].from) });
+	if (buckets.length && (ticks.length === 0 || ticks[0].index > buckets.length * 0.12))
+		ticks.unshift({ index: 0, text: shortDate(buckets[0].from) });
 	return ticks;
 }
 
@@ -101,7 +129,11 @@ export interface Series {
 }
 
 export type Split = "total" | "model" | "project";
-const SPLITS = [["total", "Total"], ["model", "By model"], ["project", "By project"]] as const;
+const SPLITS = [
+	["total", "Total"],
+	["model", "By model"],
+	["project", "By project"],
+] as const;
 export const OTHER = "\u0000other";
 export const UNNAMED = "\u0000none";
 /** Layers before the rest go together: models each have a colour of their own, projects share one ink scale. */
@@ -162,7 +194,9 @@ export function modelFamily(model: string): Family | undefined {
 export function modelOrder(report: UsageReport): string[] {
 	const seen = new Set<string>();
 	for (const period of report.periods) {
-		const fresh = (period.groups ?? []).flatMap((group) => (group.name !== null && !seen.has(group.name) && group.tokens > 0 ? [group.name] : []));
+		const fresh = (period.groups ?? []).flatMap((group) =>
+			group.name !== null && !seen.has(group.name) && group.tokens > 0 ? [group.name] : [],
+		);
 		for (const name of fresh.toSorted()) seen.add(name);
 	}
 	return [...seen];
@@ -221,7 +255,8 @@ export function splitSeries(groups: UsageGroup[], by: "model" | "project", publi
 		});
 	}
 	const rest = named.length - limit;
-	if (rest > 0) series.push({ id: OTHER, label: `${rest} other ${by === "model" ? "model" : "project"}${rest === 1 ? "" : "s"}`, fill: tint(INK, 8) });
+	if (rest > 0)
+		series.push({ id: OTHER, label: `${rest} other ${by === "model" ? "model" : "project"}${rest === 1 ? "" : "s"}`, fill: tint(INK, 8) });
 	if (groups.some((group) => group.name === null && used(group))) {
 		const label = by === "model" ? "No model recorded" : publicView ? "Unpublished & hidden" : "No project";
 		series.push({ id: UNNAMED, label, fill: HATCH });
@@ -290,7 +325,19 @@ const CARD_WIDTH = 288;
  * gives its value per layer; hovering, clicking, or the arrow keys move it. While the pointer or focus is on a stacked
  * bar, a card beside the pin lists its layers, top first, with their share of the bar.
  */
-function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay[]; split: Split; onSplit: (split: Split) => void; report?: UsageReport; series: Series[] }) {
+function UsageChart({
+	daily,
+	split,
+	onSplit,
+	report,
+	series,
+}: {
+	daily: UsageDay[];
+	split: Split;
+	onSplit: (split: Split) => void;
+	report?: UsageReport;
+	series: Series[];
+}) {
 	const [metric, setMetric] = useState<Metric>("tokens");
 	const { buckets } = useMemo(() => usageBuckets(daily, metric), [daily, metric]);
 	// Total tokens stack by token type; a split stacks by its groups; requests and cost in Total stay one black column.
@@ -316,10 +363,12 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 	const cardId = useId();
 	const activeSum = activeParts?.reduce((total, value) => total + value, 0) ?? 0;
 	const cardRows = inspecting
-		? layers.flatMap((layer, k) => {
-				const value = activeParts?.[k] ?? 0;
-				return value > 0 ? [{ layer, value }] : [];
-			}).reverse()
+		? layers
+				.flatMap((layer, k) => {
+					const value = activeParts?.[k] ?? 0;
+					return value > 0 ? [{ layer, value }] : [];
+				})
+				.reverse()
 		: [];
 	const card = cardRows.length > 0;
 	const peak = buckets.reduce((top, bucket) => Math.max(top, bucket.value), 0);
@@ -328,10 +377,20 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 	const height = (value: number) => Math.min(100, (value / top) * 100);
 	const at = (i: number) => ((i + 0.5) / buckets.length) * 100;
 	const dates = useMemo(() => dateTicks(buckets, daily.length), [buckets, daily.length]);
-	const label = (bucket: Bucket) => (bucket.from === bucket.to ? shortDate(bucket.from) : `${shortDate(bucket.from)} – ${shortDate(bucket.to)}`);
+	const label = (bucket: Bucket) =>
+		bucket.from === bucket.to ? shortDate(bucket.from) : `${shortDate(bucket.from)} – ${shortDate(bucket.to)}`;
 	const tickText = (value: number) => (metric === "cost" ? formatCost(value) : formatCount(value));
 	const move = (event: KeyboardEvent<HTMLButtonElement>, i: number) => {
-		const next = event.key === "ArrowRight" ? Math.min(buckets.length - 1, i + 1) : event.key === "ArrowLeft" ? Math.max(0, i - 1) : event.key === "Home" ? 0 : event.key === "End" ? buckets.length - 1 : undefined;
+		const next =
+			event.key === "ArrowRight"
+				? Math.min(buckets.length - 1, i + 1)
+				: event.key === "ArrowLeft"
+					? Math.max(0, i - 1)
+					: event.key === "Home"
+						? 0
+						: event.key === "End"
+							? buckets.length - 1
+							: undefined;
 		if (next === undefined) return;
 		event.preventDefault();
 		choose(next);
@@ -341,7 +400,9 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 	return (
 		<section aria-labelledby="usage-chart-title" className="min-w-0" data-usage-chart="">
 			<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-				<h2 id="usage-chart-title" className="text-heading font-semibold">Usage over time</h2>
+				<h2 id="usage-chart-title" className="text-heading font-semibold">
+					Usage over time
+				</h2>
 				<div className="flex flex-wrap items-center gap-2">
 					<SegmentedControl size="sm" label="Chart metric" value={metric} options={METRICS} onChange={setMetric} />
 					<SegmentedControl size="sm" label="Split" value={split} options={SPLITS} onChange={onSplit} />
@@ -357,11 +418,20 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 				</div>
 				<div className="relative h-44 border-b border-line-strong sm:h-52 lg:h-60">
 					{ticks.slice(1).map((tick) => (
-						<span key={tick} className="pointer-events-none absolute inset-x-0 border-t border-line" style={{ bottom: `${height(tick)}%` }} aria-hidden="true" />
+						<span
+							key={tick}
+							className="pointer-events-none absolute inset-x-0 border-t border-line"
+							style={{ bottom: `${height(tick)}%` }}
+							aria-hidden="true"
+						/>
 					))}
 					{active && (
 						<>
-							<span className="pointer-events-none absolute -top-2 z-[2] w-px -translate-x-1/2 bg-accent/55" style={{ left: `${at(selected)}%`, bottom: `${height(active.value)}%` }} aria-hidden="true" />
+							<span
+								className="pointer-events-none absolute -top-2 z-[2] w-px -translate-x-1/2 bg-accent/55"
+								style={{ left: `${at(selected)}%`, bottom: `${height(active.value)}%` }}
+								aria-hidden="true"
+							/>
 							<span
 								className="pointer-events-none absolute bottom-[calc(100%+8px)] z-[2] flex items-baseline gap-2 rounded-sm border border-line-strong bg-raised px-2 py-1 text-meta whitespace-nowrap text-ink shadow-xs"
 								style={hang(at(selected), 12)}
@@ -375,10 +445,9 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						</>
 					)}
 					{card && (
-						<div
+						<TooltipSurface
 							id={cardId}
-							role="tooltip"
-							className="pointer-events-none absolute top-2 z-[3] max-w-full rounded-md border border-line-strong bg-raised px-3 py-2 text-meta shadow-float"
+							className="absolute top-2 z-[3] max-w-full rounded-md border border-line-strong bg-raised px-3 py-2 text-meta shadow-float"
 							// Beside the pin, toward the wider side of the plot, and never past its edges.
 							style={{
 								width: CARD_WIDTH,
@@ -390,13 +459,17 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 								{cardRows.map(({ layer, value }) => (
 									<li key={layer.id} className="flex h-5 min-w-0 items-center gap-1.5" data-tooltip-layer={layer.label}>
 										<span className={SWATCH} style={{ background: layer.fill }} aria-hidden="true" />
-										{layer.model ? <ModelName model={layer.model} keepName className="mono flex-1" /> : <span className="min-w-0 flex-1 truncate">{layer.label}</span>}
+										{layer.model ? (
+											<ModelName model={layer.model} keepName className="mono flex-1" />
+										) : (
+											<span className="min-w-0 flex-1 truncate">{layer.label}</span>
+										)}
 										<span className="tnum shrink-0 pl-2 font-semibold">{valueText(value)}</span>
 										<span className="tnum w-11 shrink-0 text-right text-muted">{percent(value / activeSum)}</span>
 									</li>
 								))}
 							</ul>
-						</div>
+						</TooltipSurface>
 					)}
 					<div
 						className={cn("absolute inset-0 flex items-end", gap)}
@@ -407,7 +480,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						onBlur={(event) => setInspecting(event.currentTarget.contains(event.relatedTarget))}
 					>
 						{buckets.map((bucket, i) => (
-							<button
+							<Pressable
 								key={bucket.from}
 								ref={(el) => {
 									buttons.current[i] = el;
@@ -433,33 +506,69 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 									const barHeight = bucket.value > 0 ? `max(1px, ${height(bucket.value)}%)` : 0;
 									// Unsplit, or without a breakdown (an older server, or still loading), the bar is one calm accent column.
 									if (!stack || sum <= 0)
-										return <span className="w-full max-w-10 rounded-t-[2px] bg-accent/78 transition-colors duration-100 group-hover/bar:bg-accent" style={{ height: barHeight }} />;
+										return (
+											<span
+												className="w-full max-w-10 rounded-t-[2px] bg-accent/78 transition-colors duration-100 group-hover/bar:bg-accent"
+												style={{ height: barHeight }}
+											/>
+										);
 									return (
-										<span className="flex w-full max-w-10 flex-col-reverse gap-px overflow-hidden rounded-t-[2px]" style={{ height: barHeight }} data-usage-stack="">
+										<span
+											className="flex w-full max-w-10 flex-col-reverse gap-px overflow-hidden rounded-t-[2px]"
+											style={{ height: barHeight }}
+											data-usage-stack=""
+										>
 											{stack.map((value, k) =>
-												value > 0 ? <span key={layers[k].id} className="w-full shrink-0" style={{ height: `${(value / sum) * 100}%`, background: layers[k].fill }} data-usage-part={layers[k].label} /> : null,
+												value > 0 ? (
+													<span
+														key={layers[k].id}
+														className="w-full shrink-0"
+														style={{ height: `${(value / sum) * 100}%`, background: layers[k].fill }}
+														data-usage-part={layers[k].label}
+													/>
+												) : null,
 											)}
 										</span>
 									);
 								})()}
-							</button>
+							</Pressable>
 						))}
 					</div>
 				</div>
 				<span />
 				<div className="relative h-6 text-meta text-subtle" aria-hidden="true">
 					{dates.map((tick, n) => (
-						<span key={tick.index} className={cn("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")} style={hang(at(tick.index), 4)}>
-							<span className={cn("h-1.5 w-px bg-line-strong", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
+						<span
+							key={tick.index}
+							className={cn("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")}
+							style={hang(at(tick.index), 4)}
+						>
+							<span
+								className={cn(
+									"h-1.5 w-px bg-line-strong",
+									at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center",
+								)}
+							/>
 							<span className="mt-1 leading-none whitespace-nowrap">{tick.text}</span>
 						</span>
 					))}
 				</div>
 			</div>
 			{layers.length > 0 && activeParts && (
-				<ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-meta" aria-label={active ? `${label(active)} by ${byType ? "token type" : split}` : "Layers"} data-chart-legend="">
+				<ul
+					className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-meta"
+					aria-label={active ? `${label(active)} by ${byType ? "token type" : split}` : "Layers"}
+					data-chart-legend=""
+				>
 					{layers.map((s, k) => (
-						<li key={s.id} className={cn("flex min-w-0 items-center gap-1.5 transition-opacity duration-150", activeParts && !activeParts[k] && "opacity-45")} data-legend={s.label}>
+						<li
+							key={s.id}
+							className={cn(
+								"flex min-w-0 items-center gap-1.5 transition-opacity duration-150",
+								activeParts && !activeParts[k] && "opacity-45",
+							)}
+							data-legend={s.label}
+						>
 							<span className={SWATCH} style={{ background: s.fill }} aria-hidden="true" />
 							{s.model ? <ModelName model={s.model} keepName className="mono" /> : <span className="text-muted">{s.label}</span>}
 							<span className="tnum text-muted">{activeParts ? valueText(activeParts[k]) : "—"}</span>
@@ -474,22 +583,39 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 /**
  * One figure of the totals strip: muted label above, tabular figure below, and a secondary qualifier.
  */
-function Figure({ kpi, label, value, sub, detail, title }: { kpi: string; label: string; value: ReactNode; sub?: ReactNode; detail?: ReactNode; title?: string }) {
+function Figure({
+	kpi,
+	label,
+	value,
+	sub,
+	detail,
+	title,
+}: {
+	kpi: string;
+	label: string;
+	value: ReactNode;
+	sub?: ReactNode;
+	detail?: ReactNode;
+	title?: string;
+}) {
 	return (
 		<div className="grid min-w-0 content-start border-line px-5 py-4" data-kpi={kpi} title={title}>
 			<dt className="row-start-1 text-meta leading-none font-medium text-muted">{label}</dt>
 			<dd className="row-start-2 mt-2 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-				<span className="tnum text-title leading-none font-semibold text-ink" data-kpi-value="">{value}</span>
+				<span className="tnum text-title leading-none font-semibold text-ink" data-kpi-value="">
+					{value}
+				</span>
 				{sub && <span className="tnum text-meta leading-none whitespace-nowrap">{sub}</span>}
 			</dd>
-			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-meta leading-none text-subtle" aria-hidden={detail ? undefined : true}>{detail}</dd>
+			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-meta leading-none text-subtle" aria-hidden={detail ? undefined : true}>
+				{detail}
+			</dd>
 		</div>
 	);
 }
 
 /** Symmetric 2- or 4-up raised KPI strip with internal hairlines and even cell padding. */
-const FIGURE_GRID =
-	"grid-cols-2 lg:grid-cols-4 [&>*]:max-lg:even:border-l [&>*]:max-lg:nth-[n+3]:border-t [&>*]:lg:not-first:border-l";
+const FIGURE_GRID = "grid-cols-2 lg:grid-cols-4 [&>*]:max-lg:even:border-l [&>*]:max-lg:nth-[n+3]:border-t [&>*]:lg:not-first:border-l";
 
 function Figures({ data }: { data: UsageStatistics }) {
 	const { totals, daily } = data;
@@ -504,25 +630,72 @@ function Figures({ data }: { data: UsageStatistics }) {
 		estimated > 0 ? `, except ${formatCost(estimated)} pika estimated from models.dev prices for calls that recorded no cost` : "",
 		unpriced > 0 ? `. No price is known for ${plural(unpriced, "call")} that recorded no cost` : "",
 	].join("");
-	const costDetail = estimated > 0 ? `incl. ${formatCost(estimated)} estimated` : totals.activeDays > 0 && totals.cost > 0 ? `${formatCost(totals.cost / totals.activeDays)} / active day` : undefined;
+	const costDetail =
+		estimated > 0
+			? `incl. ${formatCost(estimated)} estimated`
+			: totals.activeDays > 0 && totals.cost > 0
+				? `${formatCost(totals.cost / totals.activeDays)} / active day`
+				: undefined;
 	return (
 		<dl className={cn("mt-6 grid overflow-hidden rounded-md border border-line bg-raised", FIGURE_GRID)} data-usage-totals="">
-			<Figure kpi="tokens" label="Tokens" value={formatCount(tokens)} detail={cached !== undefined && tokens > 0 ? `${Math.round(cached * 100)}% cache reads` : undefined} title={`${exact(tokens)} tokens: input, output, cache read, and cache write. Cache reads are a share of recorded prompt tokens.`} />
-			<Figure kpi="cost" label={estimated > 0 ? "Cost" : "Recorded cost"} value={formatCost(totals.cost)} detail={costDetail} title={costTitle} />
+			<Figure
+				kpi="tokens"
+				label="Tokens"
+				value={formatCount(tokens)}
+				detail={cached !== undefined && tokens > 0 ? `${Math.round(cached * 100)}% cache reads` : undefined}
+				title={`${exact(tokens)} tokens: input, output, cache read, and cache write. Cache reads are a share of recorded prompt tokens.`}
+			/>
+			<Figure
+				kpi="cost"
+				label={estimated > 0 ? "Cost" : "Recorded cost"}
+				value={formatCost(totals.cost)}
+				detail={costDetail}
+				title={costTitle}
+			/>
 			<Figure
 				kpi="requests"
 				label="Model requests"
 				value={formatCount(totals.requests)}
-				sub={metrics && metrics.failed > 0 ? <span className="text-red" data-kpi-errors="">{formatCount(metrics.failed)} failed</span> : undefined}
+				sub={
+					metrics && metrics.failed > 0 ? (
+						<span className="text-red" data-kpi-errors="">
+							{formatCount(metrics.failed)} failed
+						</span>
+					) : undefined
+				}
 				detail={completed !== undefined ? `${percent(completed)} completed` : undefined}
-				title={metrics ? `${exact(totals.requests)} recorded assistant calls: ${exact(metrics.completed)} completed, ${exact(metrics.failed)} failed, ${exact(metrics.aborted)} aborted, ${exact(metrics.unknown)} with an unknown outcome (left out of the percentage)` : `${exact(totals.requests)} recorded assistant calls, including failed calls`}
+				title={
+					metrics
+						? `${exact(totals.requests)} recorded assistant calls: ${exact(metrics.completed)} completed, ${exact(metrics.failed)} failed, ${exact(metrics.aborted)} aborted, ${exact(metrics.unknown)} with an unknown outcome (left out of the percentage)`
+						: `${exact(totals.requests)} recorded assistant calls, including failed calls`
+				}
 			/>
-			<Figure kpi="trajectories" label="Trajectories" value={formatCount(totals.sessions)} detail={`${totals.activeDays} of ${plural(daily.length, "day")} active`} title={`${exact(totals.sessions)} trajectories with activity in the period; subagents count as their own trajectories`} />
+			<Figure
+				kpi="trajectories"
+				label="Trajectories"
+				value={formatCount(totals.sessions)}
+				detail={`${totals.activeDays} of ${plural(daily.length, "day")} active`}
+				title={`${exact(totals.sessions)} trajectories with activity in the period; subagents count as their own trajectories`}
+			/>
 		</dl>
 	);
 }
 
-function StatisticsData({ data, split, onSplit, report, order, scope }: { data: UsageStatistics; split: Split; onSplit: (split: Split) => void; report?: UsageReport; order?: string[]; scope: ReactNode }) {
+function StatisticsData({
+	data,
+	split,
+	onSplit,
+	report,
+	order,
+	scope,
+}: {
+	data: UsageStatistics;
+	split: Split;
+	onSplit: (split: Split) => void;
+	report?: UsageReport;
+	order?: string[];
+	scope: ReactNode;
+}) {
 	const api = useApi();
 	const { totals, daily } = data;
 	const breakdowns = totals.sessions > 0 && data.projects !== undefined && data.models !== undefined;
@@ -542,7 +715,8 @@ function StatisticsData({ data, split, onSplit, report, order, scope }: { data: 
 				<div className="min-w-0">
 					{empty ? (
 						<EmptyState title="No activity in this range">
-							Try a longer range{data.excludeUnpublished ? " or include unpublished trajectories" : ""}. Usage will appear as trajectories are uploaded.
+							Try a longer range{data.excludeUnpublished ? " or include unpublished trajectories" : ""}. Usage will appear as trajectories
+							are uploaded.
 						</EmptyState>
 					) : (
 						<UsageChart daily={daily} split={split} onSplit={onSplit} report={current} series={series} />
@@ -581,7 +755,8 @@ export function StatisticsPage() {
 	const api = useApi();
 	const [params, setParams] = useSearchParams();
 	const rawView = params.get("view");
-	const view: StatsView = !api.publicView && rawView === "system" ? "system" : !api.publicView && rawView === "visitors" ? "visitors" : "usage";
+	const view: StatsView =
+		!api.publicView && rawView === "system" ? "system" : !api.publicView && rawView === "visitors" ? "visitors" : "usage";
 	const rawDays = params.get("days") ?? "30";
 	const days: Range = RANGES.find(([value]) => value === rawDays)?.[0] ?? "30";
 	const telemetryDays: 7 | 30 | 90 = days === "7" ? 7 : days === "90" ? 90 : 30;
@@ -599,7 +774,8 @@ export function StatisticsPage() {
 	// The same range split for the chart's layers, only when asked for.
 	const usage = useQuery({
 		queryKey: ["usage", api.publicView, days, exclude, split],
-		queryFn: () => api.usage({ days: days === "all" ? "all" : Number(days), by: split === "total" ? undefined : split, excludeUnpublished: exclude }),
+		queryFn: () =>
+			api.usage({ days: days === "all" ? "all" : Number(days), by: split === "total" ? undefined : split, excludeUnpublished: exclude }),
 		enabled: view === "usage" && split !== "total",
 		refetchInterval: 60_000,
 	});
@@ -612,12 +788,15 @@ export function StatisticsPage() {
 		staleTime: 10 * 60_000,
 	});
 	const change = (key: string, value: string | undefined) =>
-		setParams((previous) => {
-			const next = new URLSearchParams(previous);
-			if (value) next.set(key, value);
-			else next.delete(key);
-			return next;
-		}, { replace: true });
+		setParams(
+			(previous) => {
+				const next = new URLSearchParams(previous);
+				if (value) next.set(key, value);
+				else next.delete(key);
+				return next;
+			},
+			{ replace: true },
+		);
 	const data = statistics.data;
 	return (
 		<Page className="pb-24">
@@ -634,9 +813,7 @@ export function StatisticsPage() {
 								Owner-only DO SQLite runway, R2 efficiency, QueryTag hot paths, WebSocket &amp; WebRTC accounting, and gross USD estimates.
 							</p>
 						) : (
-							<p className="mt-1.5 text-talk text-muted">
-								Owner-only public gallery and trajectory traffic over the last 30 UTC days.
-							</p>
+							<p className="mt-1.5 text-talk text-muted">Owner-only public gallery and trajectory traffic over the last 30 UTC days.</p>
 						)}
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
@@ -650,7 +827,13 @@ export function StatisticsPage() {
 						)}
 						{view === "usage" ? (
 							<>
-								<Button type="button" variant="ghost" disabled={statistics.isFetching} onClick={() => void statistics.refetch()} title="Statistics also refresh every minute">
+								<Button
+									type="button"
+									variant="ghost"
+									disabled={statistics.isFetching}
+									onClick={() => void statistics.refetch()}
+									title="Statistics also refresh every minute"
+								>
 									{statistics.isFetching && !statistics.isPending ? "Refreshing…" : "Refresh"}
 								</Button>
 								<SegmentedControl label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
@@ -678,7 +861,10 @@ export function StatisticsPage() {
 						<ErrorState error={statistics.error} onRetry={() => void statistics.refetch()} />
 					</div>
 				) : (
-					<div className={cn("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-55")} aria-busy={statistics.isPlaceholderData || undefined}>
+					<div
+						className={cn("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-55")}
+						aria-busy={statistics.isPlaceholderData || undefined}
+					>
 						<StatisticsData
 							data={statistics.data}
 							split={split}
@@ -688,11 +874,17 @@ export function StatisticsPage() {
 							scope={
 								<div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-ui" data-usage-scope="">
 									<label className="flex cursor-pointer items-center gap-2 font-medium">
-										<input type="checkbox" checked={exclude} onChange={(event) => change("excludeUnpublished", event.target.checked ? "true" : undefined)} className="size-3.5 accent-accent" />
+										<Checkbox
+											checked={exclude}
+											onCheckedChange={(checked) => change("excludeUnpublished", checked ? "true" : undefined)}
+											aria-label="Exclude unpublished trajectories"
+										/>
 										Exclude unpublished trajectories
 									</label>
 									<span className="text-meta text-muted">
-										{exclude ? "Showing published, visible trajectories only." : "Includes unpublished and hidden trajectories. Only aggregate usage is public; their contents stay private."}
+										{exclude
+											? "Showing published, visible trajectories only."
+											: "Includes unpublished and hidden trajectories. Only aggregate usage is public; their contents stay private."}
 									</span>
 								</div>
 							}

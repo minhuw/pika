@@ -4,10 +4,12 @@ import { formatBytes, MAX_TEXT_BYTES, relayName, relayTitle, shortId } from "../
 import type { RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { KeycapGroup } from "../Keycap";
-import { PlainTextarea } from "../PlainField";
 import { cn } from "../ui";
+import { Button, IconButton } from "../ui/button";
 import { ComposerFrame, ComposerSubmitButton } from "../ui/composer-frame";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
+import { Pressable } from "../ui/pressable";
+import { Textarea } from "../ui/textarea";
 import { formatBotRoutingSummary, memberDevice } from "./helpers";
 import { RepBadge } from "./primitives";
 import type { DmThread, ReplyDraft, ThreadSelection } from "./types";
@@ -60,14 +62,14 @@ export function Composer({
 				const kind = candidate.kind ?? "agent";
 				return (
 					<li key={`${kind}-${candidate.token}-${index}`} role="option" aria-selected={active}>
-						<button
-							type="button"
+						<Pressable
+							variant="row"
 							onMouseDown={(e) => e.preventDefault()}
 							onClick={() => composer.onInsertMention(candidate)}
 							data-imessage-mention-option={candidate.token}
 							data-imessage-mention-kind={kind}
 							className={cn(
-								"flex h-7 w-full items-center gap-2 rounded-sm px-2.5 text-left text-meta transition-colors duration-[100ms] max-sm:h-11",
+								"h-7 gap-2 rounded-sm px-2.5 text-meta max-sm:h-11",
 								active ? "bg-menu-hi text-ink" : "text-ink hover:bg-hover",
 							)}
 						>
@@ -94,7 +96,7 @@ export function Composer({
 								) : (
 									<span className="ml-auto shrink-0 truncate text-meta text-subtle">{candidate.detail}</span>
 								))}
-						</button>
+						</Pressable>
 					</li>
 				);
 			})}
@@ -110,28 +112,30 @@ export function Composer({
 	const notifyControls = selection.kind === "room" && activeRoom && (
 		<Popover open={notifyOpen} onOpenChange={setNotifyOpen} modal={false}>
 			<PopoverTrigger
-				type="button"
-				aria-haspopup="dialog"
-				aria-expanded={notifyOpen}
-				aria-label={notifyActiveCount > 0 ? `Notify ${notifyActiveCount} selected` : "Notify"}
-				data-imessage-notify-trigger=""
-				className={cn(
-					"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
-					notifyActiveCount > 0 ? "font-medium text-ink" : "text-muted",
-					notifyOpen && "bg-hover text-ink",
-				)}
-			>
-				<Bell {...uiIcon(14)} className="shrink-0" />
-				<span>Notify</span>
-				{notifyActiveCount > 0 && (
-					<span
-						data-imessage-notify-count=""
-						className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent px-1 text-meta leading-none font-semibold text-on-accent tnum"
+				render={
+					<Button
+						type="button"
+						variant="ghost"
+						size="sm"
+						aria-haspopup="dialog"
+						aria-expanded={notifyOpen}
+						aria-label={notifyActiveCount > 0 ? `Notify ${notifyActiveCount} selected` : "Notify"}
+						data-imessage-notify-trigger=""
+						className={cn("gap-1.5", notifyActiveCount > 0 ? "font-medium text-ink" : "text-muted", notifyOpen && "bg-hover text-ink")}
 					>
-						{notifyActiveCount}
-					</span>
-				)}
-			</PopoverTrigger>
+						<Bell {...uiIcon(14)} className="shrink-0" />
+						<span>Notify</span>
+						{notifyActiveCount > 0 && (
+							<span
+								data-imessage-notify-count=""
+								className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent px-1 text-meta leading-none font-semibold text-on-accent tnum"
+							>
+								{notifyActiveCount}
+							</span>
+						)}
+					</Button>
+				}
+			/>
 			<PopoverContent
 				side="top"
 				align="start"
@@ -139,16 +143,13 @@ export function Composer({
 				className="surface-popover w-[min(320px,calc(100vw-24px))] p-2 text-meta"
 				data-imessage-notify-popover=""
 			>
-				<div
-					className="flex flex-wrap items-center gap-1 max-sm:flex-nowrap max-sm:overflow-x-auto"
-					data-imessage-mention-bar=""
-				>
+				<div className="flex flex-wrap items-center gap-1 max-sm:flex-nowrap max-sm:overflow-x-auto" data-imessage-mention-bar="">
 					<span id={notifyId} className="mr-1 text-meta font-medium text-subtle max-sm:shrink-0">
 						Notify
 					</span>
 					<div role="group" aria-labelledby={notifyId} className="flex flex-wrap items-center gap-1 max-sm:shrink-0 max-sm:flex-nowrap">
-						<button
-							type="button"
+						<Pressable
+							variant="chip"
 							onClick={() => composer.onToggleMention("all")}
 							data-imessage-mention="all"
 							data-imessage-notify-chip="all"
@@ -158,28 +159,31 @@ export function Composer({
 						>
 							<span>All</span>
 							<span className="mono text-meta opacity-75">@all</span>
-						</button>
+						</Pressable>
 
 						{activeRoom.representative && activeRoom.members.some((m) => m.sessionId === activeRoom.representative) && (
-							<button
-								type="button"
+							<Pressable
+								variant="chip"
 								onClick={() => composer.onToggleMention(activeRoom.representative!)}
 								data-imessage-notify-rep={activeRoom.representative}
 								aria-pressed={composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)}
 								title="Notify the room's representative"
-								className={cn(notifyChipClass(composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)), "max-w-none")}
+								className={cn(
+									notifyChipClass(composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)),
+									"max-w-none",
+								)}
 							>
 								Rep
-							</button>
+							</Pressable>
 						)}
 
 						{activeRoom.members.map((m) => {
 							const active = composer.selectedMentions.has("all") || composer.selectedMentions.has(m.sessionId);
 							const isRep = m.sessionId === activeRoom.representative;
 							return (
-								<button
+								<Pressable
+									variant="chip"
 									key={m.sessionId}
-									type="button"
 									onClick={() => composer.onToggleMention(m.sessionId)}
 									data-imessage-mention={m.sessionId}
 									data-imessage-notify-chip={m.sessionId}
@@ -189,7 +193,7 @@ export function Composer({
 								>
 									<span className="truncate">{relayName(m)}</span>
 									{isRep && <RepBadge inverted={active} />}
-								</button>
+								</Pressable>
 							);
 						})}
 					</div>
@@ -214,15 +218,16 @@ export function Composer({
 						<span className="shrink-0 font-semibold text-ink">{replyTo.sender}</span>
 						<span className="mono shrink-0 text-meta text-subtle">{shortId(replyTo.id)}</span>
 						<span className="min-w-0 flex-1 truncate text-muted">{replyTo.preview}</span>
-						<button
+						<IconButton
+							label="Cancel reply"
+							size="icon-xs"
 							type="button"
 							onClick={onClearReply}
-							aria-label="Cancel reply"
 							data-imessage-cancel-reply=""
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+							className="text-muted hover:text-ink max-sm:size-11"
 						>
 							<X {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 				)}
 
@@ -235,10 +240,7 @@ export function Composer({
 							botRouting.suppressedBots.length > 0 ? "bg-yellow-soft text-ink" : "bg-soft text-ink",
 						)}
 					>
-						<Bot
-							{...uiIcon(14)}
-							className={cn("mt-0.5 shrink-0", botRouting.suppressedBots.length > 0 ? "text-yellow" : "text-blue")}
-						/>
+						<Bot {...uiIcon(14)} className={cn("mt-0.5 shrink-0", botRouting.suppressedBots.length > 0 ? "text-yellow" : "text-blue")} />
 						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5">
 							{routingSummary.wokenText && (
 								<span data-imessage-routing-woken="" className="font-medium text-ink">
@@ -251,15 +253,16 @@ export function Composer({
 								</span>
 							)}
 						</div>
-						<button
+						<IconButton
+							label="Dismiss routing feedback"
+							size="icon-xs"
 							type="button"
 							onClick={() => composer.dismissBotRoutingFeedback?.()}
-							aria-label="Dismiss routing feedback"
 							data-imessage-dismiss-routing=""
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+							className="text-muted hover:text-ink max-sm:size-11"
 						>
 							<X {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					</div>
 				)}
 
@@ -268,20 +271,22 @@ export function Composer({
 					controlsLeft={
 						<>
 							{notifyControls}
-							<button
+							<Button
 								type="button"
+								variant="ghost"
+								size="sm"
 								onClick={composer.onToggleUrgent}
 								aria-pressed={composer.urgent}
 								data-imessage-urgent=""
 								title="Steer into a busy session's current turn instead of waiting for it to finish"
 								className={cn(
-									"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui font-medium whitespace-nowrap transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11",
+									"gap-1.5 px-2 text-ui font-medium max-sm:h-11",
 									composer.urgent ? "bg-red-soft text-red" : "text-muted hover:text-ink",
 								)}
 							>
 								<AlertCircle {...uiIcon(14)} />
 								Urgent
-							</button>
+							</Button>
 							<span className="inline-flex items-center gap-1.5 text-meta text-subtle max-sm:hidden">
 								<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
 								<span>to send</span>
@@ -317,9 +322,7 @@ export function Composer({
 					}
 					after={
 						<>
-							{composer.tooLong && (
-								<p className="mt-1.5 text-meta text-red">The message is over the 32 KB limit. Shorten it to send.</p>
-							)}
+							{composer.tooLong && <p className="mt-1.5 text-meta text-red">The message is over the 32 KB limit. Shorten it to send.</p>}
 							{composer.sendFeedback && (
 								<p
 									data-imessage-feedback={composer.sendFeedback.tone}
@@ -335,7 +338,7 @@ export function Composer({
 					<label htmlFor={composerId} className="sr-only">
 						Message
 					</label>
-					<PlainTextarea
+					<Textarea
 						{...composer.fieldProps}
 						ref={composer.inputRef}
 						id={composerId}

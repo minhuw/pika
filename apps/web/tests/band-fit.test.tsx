@@ -5,7 +5,17 @@ function box(left: number, right: number, children: HTMLElement[] = [], end = fa
 	const el = document.createElement("div");
 	if (end) el.setAttribute("data-band-end", "");
 	el.append(...children);
-	el.getBoundingClientRect = () => ({ left, right, width: right - left, top: 0, bottom: 48, height: 48, x: left, y: 0, toJSON: () => ({}) });
+	el.getBoundingClientRect = () => ({
+		left,
+		right,
+		width: right - left,
+		top: 0,
+		bottom: 48,
+		height: 48,
+		x: left,
+		y: 0,
+		toJSON: () => ({}),
+	});
 	el.getClientRects = () => [el.getBoundingClientRect()] as unknown as DOMRectList;
 	return el;
 }

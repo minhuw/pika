@@ -1,7 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type CloudBotRecord, type PikaApi, useApi } from "../../lib/api";
-import { hasCloudBotsFeature, isBotsCloudRequired, isRelayDisabled, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayRoomKey, useHealth } from "../../lib/relay";
+import {
+	hasCloudBotsFeature,
+	isBotsCloudRequired,
+	isRelayDisabled,
+	RELAY_POLL_MS,
+	RELAY_ROOMS_KEY,
+	relayRoomKey,
+	useHealth,
+} from "../../lib/relay";
 import type { LogicalProject, OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
 import { threadPlace, useMessageDrafts } from "../../nodes/message-drafts";
 import { useSigningOut } from "../Layout";
@@ -88,10 +96,7 @@ export function useMessengerData({
 		retry: false,
 	});
 	const projects = projectsQuery.data ?? [];
-	const projectsById = useMemo<ReadonlyMap<string, LogicalProject>>(
-		() => new Map(projects.map((p) => [p.id, p])),
-		[projects],
-	);
+	const projectsById = useMemo<ReadonlyMap<string, LogicalProject>>(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
 	// Resolve deep-linked DM session from recorded sessions if it isn't online or in recent events.
 	const requestedDmId = activeThread?.kind === "dm" ? activeThread.sessionId : null;
@@ -100,9 +105,9 @@ export function useMessengerData({
 		if (sessions.some((s) => s.id === requestedDmId)) return true;
 		return events.some(
 			(ev) =>
-				!ev.room
-				&& !ev.to.sessionId.startsWith("#")
-				&& (ev.to.sessionId === requestedDmId || (ev.from.kind === "session" && ev.from.sessionId === requestedDmId)),
+				!ev.room &&
+				!ev.to.sessionId.startsWith("#") &&
+				(ev.to.sessionId === requestedDmId || (ev.from.kind === "session" && ev.from.sessionId === requestedDmId)),
 		);
 	}, [requestedDmId, sessions, events]);
 
@@ -114,34 +119,19 @@ export function useMessengerData({
 	});
 
 	const selectedRoomHint = activeThread?.kind === "room" ? activeThread.room : undefined;
-	const visibleRooms = useMemo(
-		() => rooms.filter((r) => isProjectRoomVisible(r, selectedRoomHint)),
-		[rooms, selectedRoomHint],
-	);
+	const visibleRooms = useMemo(() => rooms.filter((r) => isProjectRoomVisible(r, selectedRoomHint)), [rooms, selectedRoomHint]);
 
 	const threads = useMemo(
 		() => buildThreads({ sessions, events, rooms: visibleRooms, allRooms: rooms, requestedDmId, dmSession: dmSessionQuery.data }),
 		[sessions, events, visibleRooms, rooms, requestedDmId, dmSessionQuery.data],
 	);
 
-	const roomThreads = useMemo(
-		() => threads.filter((item): item is RoomThread => item.kind === "room"),
-		[threads],
-	);
-	const allDmThreads = useMemo(
-		() => threads.filter((item): item is DmThread => item.kind === "dm"),
-		[threads],
-	);
-	const activeDmThreads = useMemo(
-		() => allDmThreads.filter((dm) => isActiveDmThread(dm, requestedDmId)),
-		[allDmThreads, requestedDmId],
-	);
+	const roomThreads = useMemo(() => threads.filter((item): item is RoomThread => item.kind === "room"), [threads]);
+	const allDmThreads = useMemo(() => threads.filter((item): item is DmThread => item.kind === "dm"), [threads]);
+	const activeDmThreads = useMemo(() => allDmThreads.filter((dm) => isActiveDmThread(dm, requestedDmId)), [allDmThreads, requestedDmId]);
 	const restingThreads = useMemo(() => [...roomThreads, ...activeDmThreads], [roomThreads, activeDmThreads]);
 
-	const searchMatchedThreads = useMemo(
-		() => filterThreads(threads, search, projectsById),
-		[threads, search, projectsById],
-	);
+	const searchMatchedThreads = useMemo(() => filterThreads(threads, search, projectsById), [threads, search, projectsById]);
 	const roomMatches = useMemo(
 		() => searchMatchedThreads.filter((item): item is RoomThread => item.kind === "room"),
 		[searchMatchedThreads],
@@ -158,10 +148,7 @@ export function useMessengerData({
 		[search, searchMatchedThreads, requestedDmId],
 	);
 
-	const visibleThreads = useMemo(
-		() => [...roomMatches, ...dmMatches],
-		[roomMatches, dmMatches],
-	);
+	const visibleThreads = useMemo(() => [...roomMatches, ...dmMatches], [roomMatches, dmMatches]);
 
 	const resolvedSelection = useMemo<ThreadSelection | null>(() => {
 		if (activeThread) {
@@ -183,11 +170,11 @@ export function useMessengerData({
 		enabled: enabled && Boolean(activeRoomName) && !signingOut,
 		staleTime: 0,
 		refetchInterval: (query) =>
-			!enabled
-			|| signingOut
-			|| !activeRoomName
-			|| isRelayDisabled(query.state.error)
-			|| (query.state.error instanceof ApiError && query.state.error.status === 404)
+			!enabled ||
+			signingOut ||
+			!activeRoomName ||
+			isRelayDisabled(query.state.error) ||
+			(query.state.error instanceof ApiError && query.state.error.status === 404)
 				? false
 				: RELAY_POLL_MS,
 	});
@@ -271,22 +258,20 @@ export function useMessengerData({
 	const roomsError = roomsQuery.isError && !isRelayDisabled(roomsQuery.error) ? roomsQuery.error : null;
 	const roomDetailIs404 = roomDetailQuery.error instanceof ApiError && roomDetailQuery.error.status === 404;
 	const roomLoadError =
-		resolvedSelection?.kind === "room" && roomDetailQuery.isError && !isRelayDisabled(roomDetailQuery.error)
-			? roomDetailQuery.error
-			: null;
+		resolvedSelection?.kind === "room" && roomDetailQuery.isError && !isRelayDisabled(roomDetailQuery.error) ? roomDetailQuery.error : null;
 	const dmLoadError =
-		resolvedSelection?.kind === "dm"
-		&& dmSessionQuery.isError
-		&& !(dmSessionQuery.error instanceof ApiError && dmSessionQuery.error.status === 404)
+		resolvedSelection?.kind === "dm" &&
+		dmSessionQuery.isError &&
+		!(dmSessionQuery.error instanceof ApiError && dmSessionQuery.error.status === 404)
 			? dmSessionQuery.error
 			: null;
 
 	const missingRoomName =
-		resolvedSelection?.kind === "room"
-		&& !activeRoom
-		&& !roomsQuery.isPending
-		&& !roomDetailQuery.isPending
-		&& (!roomLoadError || roomDetailIs404)
+		resolvedSelection?.kind === "room" &&
+		!activeRoom &&
+		!roomsQuery.isPending &&
+		!roomDetailQuery.isPending &&
+		(!roomLoadError || roomDetailIs404)
 			? resolvedSelection.room
 			: null;
 

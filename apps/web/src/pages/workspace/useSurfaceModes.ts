@@ -1,16 +1,27 @@
-import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+	type Dispatch,
+	type MutableRefObject,
+	type SetStateAction,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
+import { isPhoneViewport } from "../../lib/phone";
 import type { CodeEditorSelection } from "../../nodes/CodeEditor";
 import type { ModeActivityMap } from "../../nodes/chrome/ModeArcSwitcher";
 import type { NodesSnapshot, NodeView } from "../../nodes/client";
-import { isPhoneViewport } from "../../lib/phone";
 import { type AgentImage, sanitize } from "../../nodes/contract";
 import type { NodeFiles } from "../../nodes/files";
 import { createMemoryMessageDrafts, type DraftPlace, useMessageDrafts } from "../../nodes/message-drafts";
-import { fileChip, liveFileChip } from "../../nodes/workspace/fileReview";
 import type { BrowserController, BrowserInspectPinPayload, BrowserLiveState } from "../../nodes/panes/BrowserTab";
 import type { DesktopController, DesktopLiveState, DesktopSnapshotCapturePayload } from "../../nodes/panes/DesktopTab";
 import type { BrowserConsoleError, BrowserPageItem, BrowserPinnedElement } from "../../nodes/workspace/BrowserModeSidebar";
 import type { DesktopSidebarDisplay, DesktopSidebarSnapshot } from "../../nodes/workspace/DesktopModeSidebar";
+import { fileChip, liveFileChip } from "../../nodes/workspace/fileReview";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import type { ReviewComment } from "../../nodes/workspace/reviewComments";
 import {
@@ -151,8 +162,18 @@ export function useSurfaceModes(params: {
 	/** The conversation of the composer that is shown. What is pinned belongs to its draft. */
 	draftPlace?: DraftPlace | undefined;
 }) {
-	const { shell, snapshot, ready, domain, majorMode, companionOpen, changedFileCount, resolvedBoundAgentId, boundAgentRunning, agentActions } =
-		params;
+	const {
+		shell,
+		snapshot,
+		ready,
+		domain,
+		majorMode,
+		companionOpen,
+		changedFileCount,
+		resolvedBoundAgentId,
+		boundAgentRunning,
+		agentActions,
+	} = params;
 
 	const [codeSelection, setCodeSelection] = useState<CodeEditorSelection | null>(null);
 	const [documentSelection, setDocumentSelection] = useState<SurfaceContextChip | null>(null);
@@ -318,9 +339,12 @@ export function useSurfaceModes(params: {
 		[pinSurfaceChip, params.files, reviewAgent, shell],
 	);
 
-	const consumeSurfaceChips = useCallback((consumed: readonly SurfaceContextChip[]) => {
-		if (consumed.length > 0) dropPinned(...consumed.map((chip) => chip.id));
-	}, [dropPinned]);
+	const consumeSurfaceChips = useCallback(
+		(consumed: readonly SurfaceContextChip[]) => {
+			if (consumed.length > 0) dropPinned(...consumed.map((chip) => chip.id));
+		},
+		[dropPinned],
+	);
 
 	const handleBrowserInspectPin = useCallback(
 		(payload: BrowserInspectPinPayload) => {
@@ -536,28 +560,31 @@ export function useSurfaceModes(params: {
 		pinnedSurfaceChips,
 	]);
 
-	const dismissSurfaceChip = useCallback((id: string) => {
-		if (id === "code-selection") {
-			setCodeSelection(null);
-			return;
-		}
-		if (id === documentSelection?.id) setDocumentSelection(null);
-		if (id.startsWith("browser-url:") || id.startsWith("desktop-display:")) {
-			setDismissedAutoChipKeys((current) => {
-				if (current.has(id)) return current;
-				const next = new Set(current);
-				next.add(id);
-				while (next.size > MAX_DISMISSED_AUTO_CHIPS) {
-					const oldest = next.values().next().value;
-					if (oldest === undefined) break;
-					next.delete(oldest);
-				}
-				return next;
-			});
-			return;
-		}
-		dropPinned(id);
-	}, [documentSelection?.id, dropPinned]);
+	const dismissSurfaceChip = useCallback(
+		(id: string) => {
+			if (id === "code-selection") {
+				setCodeSelection(null);
+				return;
+			}
+			if (id === documentSelection?.id) setDocumentSelection(null);
+			if (id.startsWith("browser-url:") || id.startsWith("desktop-display:")) {
+				setDismissedAutoChipKeys((current) => {
+					if (current.has(id)) return current;
+					const next = new Set(current);
+					next.add(id);
+					while (next.size > MAX_DISMISSED_AUTO_CHIPS) {
+						const oldest = next.values().next().value;
+						if (oldest === undefined) break;
+						next.delete(oldest);
+					}
+					return next;
+				});
+				return;
+			}
+			dropPinned(id);
+		},
+		[documentSelection?.id, dropPinned],
+	);
 
 	const modeActivity: ModeActivityMap = useMemo(
 		() => ({

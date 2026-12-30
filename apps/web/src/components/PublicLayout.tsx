@@ -5,21 +5,36 @@ import { ApiContext, ApiError, useApi } from "../lib/api";
 import { inGuestView, setGuestView } from "../lib/guestView";
 import { useTheme } from "../lib/theme";
 import { Icon } from "./icons";
+import {
+	BAND_CONTROL,
+	BAND_NAV_END,
+	BandNav,
+	BandSearch,
+	NavItem,
+	ScrollRootContext,
+	SignBand,
+	ThemeToggle,
+	useBandSearchShortcut,
+} from "./Layout";
 import { useVisitorView } from "./useVisitorView";
-import { BAND_CONTROL, BAND_NAV_END, BandNav, BandSearch, NavItem, ScrollRootContext, SignBand, ThemeToggle, useBandSearchShortcut } from "./Layout";
 
 /** Anonymous pages have their own client and cache, even when the browser is also signed in. */
 export function PublicLayout() {
 	const ownerApi = useApi();
 	const [api] = useState(() => ownerApi.forPublic());
-	const [queryClient] = useState(() => new QueryClient({
-		defaultOptions: { queries: {
-			staleTime: 0,
-			gcTime: 0,
-			refetchOnWindowFocus: true,
-			retry: (failures, error) => failures < 1 && !(error instanceof ApiError && error.status < 500),
-		} },
-	}));
+	const [queryClient] = useState(
+		() =>
+			new QueryClient({
+				defaultOptions: {
+					queries: {
+						staleTime: 0,
+						gcTime: 0,
+						refetchOnWindowFocus: true,
+						retry: (failures, error) => failures < 1 && !(error instanceof ApiError && error.status < 500),
+					},
+				},
+			}),
+	);
 	const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null);
 	const { theme, toggle } = useTheme();
 	// Signing in opens the owner's view of this page; a browser that is already signed in goes straight there, which is
@@ -57,15 +72,21 @@ export function PublicLayout() {
 							<NavItem to="/public" icon="sessions" end within={["/public/s/"]}>
 								Public trajectories
 							</NavItem>
-							<NavItem to="/public/statistics" icon="statistics">Statistics</NavItem>
-							<NavItem to="/docs" icon="file">Documentation</NavItem>
+							<NavItem to="/public/statistics" icon="statistics">
+								Statistics
+							</NavItem>
+							<NavItem to="/docs" icon="file">
+								Documentation
+							</NavItem>
 							<div className={BAND_NAV_END} data-band-end="">
 								<BandSearch path="/public/search" label="Search published trajectories" inputRef={searchRef} />
 							</div>
 						</BandNav>
 					</SignBand>
 					<main ref={setScrollRoot} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto" data-scroll-root="">
-						<ScrollRootContext.Provider value={scrollRoot}><Outlet /></ScrollRootContext.Provider>
+						<ScrollRootContext.Provider value={scrollRoot}>
+							<Outlet />
+						</ScrollRootContext.Provider>
 					</main>
 				</div>
 			</QueryClientProvider>

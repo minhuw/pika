@@ -1,11 +1,20 @@
+import type { DocumentsClient } from "@pika/documents";
+import { useQuery } from "@tanstack/react-query";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { Navigate, useHref, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { useCloudConversations } from "../cloud/useCloudConversations";
-import { useSignOut } from "../components/Layout";
+import { useShallow } from "zustand/react/shallow";
+import { cloudConversationTitle, useCloudConversations } from "../cloud/useCloudConversations";
+import { LateFailure } from "../components/LateFailure";
+import { useSigningOut, useSignOut } from "../components/Layout";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
+import { isProjectRoomVisible } from "../components/messenger/helpers";
+import { Callout } from "../components/ui";
+import type { DocumentKeys } from "../documents/host";
 import { useApi } from "../lib/api";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
+import { late } from "../lib/late";
+import { latePart, useLate } from "../lib/onDemand";
 import {
 	cloudCapabilitiesOf,
 	cloudModeOf,
@@ -14,22 +23,20 @@ import {
 	hasNodesFeature,
 	hasWorkspaceFeature,
 	RELAY_BADGE_POLL_MS,
+	RELAY_ROOMS_KEY,
 	useDocumentsReachable,
 	useHealth,
 	useOnlineSessions,
 } from "../lib/relay";
-import { useAppliedTheme, useTheme } from "../lib/theme";
-import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
-import { useMenu } from "../nodes/chrome/Menu";
-import { useQuery } from "@tanstack/react-query";
-import { cloudConversationTitle } from "../cloud/useCloudConversations";
-import { useSigningOut } from "../components/Layout";
-import { isProjectRoomVisible } from "../components/messenger/helpers";
-import { RELAY_ROOMS_KEY } from "../lib/relay";
-import { applyThemePreference, readThemePreference } from "../lib/theme";
+import { applyThemePreference, readThemePreference, useAppliedTheme, useTheme } from "../lib/theme";
+import { AgentReadContext, useAgentReads } from "../nodes/agentReads";
+import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
 import { needYou } from "../nodes/chrome/ActivityRail";
+import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
+import { CLIENT_SETTINGS_SECTIONS } from "../nodes/chrome/ClientSettingsView";
 import { CommandPalette, toggleCommandPalette } from "../nodes/chrome/CommandPalette";
 import {
+	type CommandPaletteItem,
 	GROUP_ACTIONS,
 	GROUP_AGENTS,
 	GROUP_BOTS,
@@ -38,57 +45,70 @@ import {
 	GROUP_NODES,
 	GROUP_ROOMS,
 	GROUP_SETTINGS,
-	type CommandPaletteItem,
 } from "../nodes/chrome/commandPaletteItems";
-import { CLIENT_SETTINGS_SECTIONS } from "../nodes/chrome/ClientSettingsView";
-import { shortAgo } from "../nodes/workspace/inbox";
-import { agentMark, markLabel } from "../nodes/workspace/status";
-import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
+import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
+import { useMenu } from "../nodes/chrome/Menu";
 import type { SwitcherEntry } from "../nodes/chrome/ModeArcSwitcher";
 import { agentLabel, nodeHasCapability, paneSession } from "../nodes/client";
 import { comesBack } from "../nodes/client/trust";
-import type { FileAgents, FileAgentTarget } from "../nodes/workspace/fileAgents";
-import { fileChip } from "../nodes/workspace/fileReview";
-import { chatComposerShown, fillActiveChatComposer } from "../nodes/workspace/surfaceContext";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../nodes/contract";
-import { getLspBridge, subscribeLspBridge } from "../nodes/lsp-bridge-handle";
 import { KeptTextBar } from "../nodes/KeptTextBar";
+import { getLspBridge, subscribeLspBridge } from "../nodes/lsp-bridge-handle";
 import { projectPlace, useMessageDrafts } from "../nodes/message-drafts";
 import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from "../nodes/runtime";
 import { railAgents, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentStreamProvider } from "../nodes/workspace/AgentStreamContext";
 import { DEFAULT_COMPANION_WIDTH } from "../nodes/workspace/CompanionAgentPane";
-import { AgentReadContext, useAgentReads } from "../nodes/agentReads";
-import { agentInboxKey, inboxKey } from "../nodes/workspace/inbox";
-import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
-import { type AgentTab, activeTab, addTab, closeTab, diffTab, fileTab, lspTargetTab, terminalTab, type WorkspaceTab } from "../nodes/workspace/model";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
-import { placeKey, placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
-import { SlotRegistry } from "../nodes/workspace/slots";
-import { OTHER } from "../nodes/workspace/store";
-import { cloudConversationWorkspaceUrl, documentWorkspaceUrl, enrolCommand, isAgentRunning, type WorkspaceRouteView, WorkspaceShellStore, workspaceUrl } from "./workspace/store";
-import { useAlertLinks } from "./workspace/useAlertLinks";
+import type { FileAgents, FileAgentTarget } from "../nodes/workspace/fileAgents";
+import { fileChip } from "../nodes/workspace/fileReview";
+import { agentInboxKey, inboxKey, shortAgo } from "../nodes/workspace/inbox";
+import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
 import {
-	type LatestWorkspaceRefs,
-	useAgentWorkspaceActions,
-	useServerWorkspaces,
-} from "./workspace/useAgentWorkspaceActions";
-import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
+	type AgentTab,
+	activeTab,
+	addTab,
+	closeTab,
+	diffTab,
+	fileTab,
+	lspTargetTab,
+	terminalTab,
+	type WorkspaceTab,
+} from "../nodes/workspace/model";
 import { ProjectManagerDialog } from "../nodes/workspace/ProjectManagerDialog";
+import { placeKey, placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
 import { loadAgentProjectBindings, saveAgentProjectBinding } from "../nodes/workspace/projectContext";
+import { SlotRegistry } from "../nodes/workspace/slots";
+import { agentMark, markLabel } from "../nodes/workspace/status";
+import { OTHER } from "../nodes/workspace/store";
+import { chatComposerShown, fillActiveChatComposer } from "../nodes/workspace/surfaceContext";
+import { selectWorkspaceContent } from "./workspace/shellSelectors";
+import {
+	cloudConversationWorkspaceUrl,
+	documentWorkspaceUrl,
+	enrolCommand,
+	isAgentRunning,
+	type WorkspaceRouteView,
+	WorkspaceShellStore,
+	workspaceUrl,
+} from "./workspace/store";
+import { type LatestWorkspaceRefs, useAgentWorkspaceActions, useServerWorkspaces } from "./workspace/useAgentWorkspaceActions";
+import { useAlertLinks } from "./workspace/useAlertLinks";
 import { useBotsWorkspace } from "./workspace/useBotsWorkspace";
+import { useChatroomsWorkspace } from "./workspace/useChatroomsWorkspace";
+import { useDocumentAgents, useDocumentMachines } from "./workspace/useDocumentAgents";
 import {
 	buildCompanionSessions,
 	buildDesktopSidebarNodes,
 	collectKnownReposFromSnapshot,
 	EMPTY_EDITORS_SNAPSHOT,
+	filesInFront,
 	focusedAgent,
 	focusedTerminal,
 	hasDirtyEditorTab,
 	NO_PLACES,
 	noopSubscribe,
 	resolvePlaceHeaderLabel,
-	filesInFront,
 	shownPlace,
 	useEditors,
 	useKeyDispatch,
@@ -103,28 +123,21 @@ import {
 	useWorkspaceProjects,
 } from "./workspace/useNodeWorkspaceHooks";
 import { useSurfaceModes } from "./workspace/useSurfaceModes";
-import { useChatroomsWorkspace } from "./workspace/useChatroomsWorkspace";
 import { useTerminalPaneActions } from "./workspace/useTerminalPaneActions";
 import { useWorkspaceCommands } from "./workspace/useWorkspaceCommands";
 import { CompanionDock, WorkspaceFrame, WorkspaceMainCanvas } from "./workspace/WorkspaceCanvas";
-import { selectWorkspaceContent } from "./workspace/shellSelectors";
 import { useSidebarColumn, useWorkspaceShell, useWorkspaceShellSelector, WorkspaceShellProvider } from "./workspace/WorkspaceContext";
 import { ClientSettingsOverlay, WorkspaceDialogsLayer } from "./workspace/WorkspaceDialogsLayer";
 import { WorkspaceConnectionError, WorkspaceFallback } from "./workspace/WorkspaceFallback";
 import { WorkspaceSidebar } from "./workspace/WorkspaceSidebars";
 import { PaneHeading, WorkspaceActivityRail, WorkspaceTopBar } from "./workspace/WorkspaceTopBar";
-import { useShallow } from "zustand/react/shallow";
-import type { DocumentsClient } from "@pika/documents";
-import { LateFailure } from "../components/LateFailure";
-import { Callout } from "../components/ui";
-import { late } from "../lib/late";
-import { latePart, useLate } from "../lib/onDemand";
-import type { DocumentKeys } from "../documents/host";
-import { useDocumentAgents, useDocumentMachines } from "./workspace/useDocumentAgents";
 
 // The document engine and every mode load with the first document, not with the workspace.
 const documents = late(() =>
-	Promise.all([import("../documents/client"), import("../documents/DocumentsWorkspace")]).then(([{ documentsClientFor }, view]) => ({ documentsClientFor, ...view })),
+	Promise.all([import("../documents/client"), import("../documents/DocumentsWorkspace")]).then(([{ documentsClientFor }, view]) => ({
+		documentsClientFor,
+		...view,
+	})),
 );
 // The clients of documents load on their own outside the documents view, for the command palette.
 const loadDocumentsClient = late(() => import("../documents/client"));
@@ -156,7 +169,8 @@ function WorkspacePageInner() {
 					: pathname === "/workspace/documents" || pathname.startsWith("/workspace/documents/")
 						? "documents"
 						: "workspace";
-	const isFallback = (routeView === "workspace" || routeView === "cloud" || (routeView === "documents" && !documents)) && !hasWorkspaceFeature(health.data);
+	const isFallback =
+		(routeView === "workspace" || routeView === "cloud" || (routeView === "documents" && !documents)) && !hasWorkspaceFeature(health.data);
 	if (isFallback) return <WorkspaceFallback documents={documents} failure={failure} />;
 	if (routeView === "documents" && !documents) return <Navigate to="/workspace" replace />;
 	if (routeView === "workspace" && documents && !hasNodesFeature(health.data) && !hasCloudConversationsFeature(health.data)) {
@@ -219,16 +233,21 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	// machine is online. Use only sessions still present in the snapshot:
 	// removing a machine or archiving the session must release the binding.
 	const [attached, setAttached] = useState<{ documentId: string; node: string; agent: string }>();
-	const retained = attached && attached.documentId === documentId && routeView === "documents"
-		? snapshot.nodes.find((item) => item.info.id === attached.node && item.agents?.some((a) => a.agentId === attached.agent && !a.archived))
-		: undefined;
+	const retained =
+		attached && attached.documentId === documentId && routeView === "documents"
+			? snapshot.nodes.find(
+					(item) => item.info.id === attached.node && item.agents?.some((a) => a.agentId === attached.agent && !a.archived),
+				)
+			: undefined;
 	const lastNodeIdRef = useRef(routeNodeId);
 	if (routeNodeId) lastNodeIdRef.current = routeNodeId;
 	const isReady = (id: string | undefined) => snapshot.nodes.some((item) => item.info.id === id && item.link.kind === "ready");
 	const nodeId =
 		routeNodeId ??
 		(routeView === "documents"
-			? retained?.info.id ?? [documentNodeId, lastNodeIdRef.current].find(isReady) ?? snapshot.nodes.find((item) => item.link.kind === "ready")?.info.id
+			? (retained?.info.id ??
+				[documentNodeId, lastNodeIdRef.current].find(isReady) ??
+				snapshot.nodes.find((item) => item.link.kind === "ready")?.info.id)
 			: undefined);
 	const selected = snapshot.nodes.find((item) => item.info.id === nodeId);
 
@@ -294,10 +313,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		const key = `${targetNodeId}:${agentId}`;
 		setAgentProjectByKey((prev) => (prev[key] === projectId ? prev : saveAgentProjectBinding(prev, key, projectId)));
 	}, []);
-	const knownProjectRepos = useMemo(
-		() => collectKnownReposFromSnapshot(snapshot, keys),
-		[snapshot, keys, keysVersion],
-	);
+	const knownProjectRepos = useMemo(() => collectKnownReposFromSnapshot(snapshot, keys), [snapshot, keys, keysVersion]);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
 	const cloudCtrl = useCloudConversations({
 		enabled: cloudEnabled,
@@ -375,10 +391,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		if (cloudEnabled) void cloudCtrl.refreshModels();
 	}, [cloudCtrl, cloudEnabled, refreshModels, snapshot.nodes]);
 
-	const handleConnectProvider = useCallback(
-		(_targetNodeId?: string, _providerId?: string) => shell.openClientSettings("models"),
-		[shell],
-	);
+	const handleConnectProvider = useCallback((_targetNodeId?: string, _providerId?: string) => shell.openClientSettings("models"), [shell]);
 
 	const latest = useRef<LatestWorkspaceRefs>({ snapshot, railNodes, nodeId: routeNodeId, routeTerminal, domain });
 	latest.current = { snapshot, railNodes, nodeId: routeNodeId, routeTerminal, domain };
@@ -464,7 +477,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	// A document on the screen stays while its node is away: what is typed is kept, and saved when the node is back.
 	const lastReadyRef = useRef(connected);
 	if (connected) lastReadyRef.current = connected;
-	const held = !connected && lastReadyRef.current?.info.id === nodeId && selected && comesBack(selected.link) ? lastReadyRef.current : undefined;
+	const held =
+		!connected && lastReadyRef.current?.info.id === nodeId && selected && comesBack(selected.link) ? lastReadyRef.current : undefined;
 	// Not beside a cloud document, where no file is on the screen: its dock has a draft of its own for a machine that is away.
 	const holdsDocument =
 		held !== undefined &&
@@ -649,7 +663,10 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	}, [activeSessionKey, layout.majorMode, shell]);
 
 	const drafts = useMessageDrafts();
-	const answersKept = useSyncExternalStore(drafts?.answers.all.subscribe ?? noopSubscribe, () => (drafts?.answers.all.get().length ?? 0) > 0);
+	const answersKept = useSyncExternalStore(
+		drafts?.answers.all.subscribe ?? noopSubscribe,
+		() => (drafts?.answers.all.get().length ?? 0) > 0,
+	);
 	// Answers go with their question, also when it was answered in another place.
 	useEffect(() => {
 		if (!answersKept) return;
@@ -657,12 +674,21 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		drafts?.answers.settle(
 			listed.flatMap((view) => view.agents ?? []),
 			(agentId, requestId) =>
-				listed.some((view) => view.agentThreads?.get(agentId)?.resolvedApprovals?.some((item) => item.requestId === requestId && item.phase === "in_flight")),
+				listed.some((view) =>
+					view.agentThreads?.get(agentId)?.resolvedApprovals?.some((item) => item.requestId === requestId && item.phase === "in_flight"),
+				),
 		);
 	}, [answersKept, drafts, snapshot]);
 
 	const front = domain === "agents" && layout.majorMode === "agent" && workspace ? activeTab(workspace) : undefined;
-	const composerAgent = front?.kind === "draft" ? undefined : front?.kind === "agent" ? front.agentId : agentCtrl.companionDraft ? undefined : boundAgentInfo?.agentId;
+	const composerAgent =
+		front?.kind === "draft"
+			? undefined
+			: front?.kind === "agent"
+				? front.agentId
+				: agentCtrl.companionDraft
+					? undefined
+					: boundAgentInfo?.agentId;
 	const composerPlace =
 		ready &&
 		(composerAgent
@@ -751,8 +777,16 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 
 	// After the tabs were brought in line with the node's list, which would close the tab again.
 	const attentionLink = useAlertLinks({
-		params: searchParams, routeNodeId, routeTerminal, client, snapshot, shell, navigate, revealed,
-		showAgent: agentCtrl.showAgent, keepArchived: terminalCtrl.keepArchived,
+		params: searchParams,
+		routeNodeId,
+		routeTerminal,
+		client,
+		snapshot,
+		shell,
+		navigate,
+		revealed,
+		showAgent: agentCtrl.showAgent,
+		keepArchived: terminalCtrl.keepArchived,
 	});
 	usePaneAlerts(snapshot, navigate, inbox.layout.working.length, reads.store, reads.unread);
 	useBotAlerts(snapshot, client, navigate);
@@ -926,9 +960,10 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		const items: CommandPaletteItem[] = [];
 		const themePref = readThemePreference();
 		const needsCount = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, attentionCtrl.openItems.length);
-		const newThreadNode = ready && client?.capabilities(ready.info.id).has("agent")
-			? ready.info.id
-			: snapshot.nodes.find((view) => view.link.kind === "ready" && client?.capabilities(view.info.id).has("agent"))?.info.id;
+		const newThreadNode =
+			ready && client?.capabilities(ready.info.id).has("agent")
+				? ready.info.id
+				: snapshot.nodes.find((view) => view.link.kind === "ready" && client?.capabilities(view.info.id).has("agent"))?.info.id;
 		const newThread = () => {
 			if (!newThreadNode) return;
 			shell.closeClientSettings();
@@ -949,25 +984,45 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		};
 		items.push(
 			...(newThreadNode
-				? [{ id: "action:new-thread", group: GROUP_ACTIONS, title: "New thread", subtitle: "Agent", hint: "Agent", run: newThread } satisfies CommandPaletteItem]
+				? [
+						{
+							id: "action:new-thread",
+							group: GROUP_ACTIONS,
+							title: "New thread",
+							subtitle: "Agent",
+							hint: "Agent",
+							run: newThread,
+						} satisfies CommandPaletteItem,
+					]
 				: []),
 			...(cloudCtrl.enabled
-				? [{
-						id: "action:new-conversation",
-						group: GROUP_ACTIONS,
-						title: "New Cloud conversation",
-						subtitle: "Conversation",
-						hint: "Conversation",
-						run: () => {
-							shell.closeClientSettings();
-							cloudCtrl.startNewDraft();
-							if (domain !== "conversations") cmd.handleSelectDomain("conversations");
-							navigate(cloudConversationWorkspaceUrl());
-						},
-					} satisfies CommandPaletteItem]
+				? [
+						{
+							id: "action:new-conversation",
+							group: GROUP_ACTIONS,
+							title: "New Cloud conversation",
+							subtitle: "Conversation",
+							hint: "Conversation",
+							run: () => {
+								shell.closeClientSettings();
+								cloudCtrl.startNewDraft();
+								if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+								navigate(cloudConversationWorkspaceUrl());
+							},
+						} satisfies CommandPaletteItem,
+					]
 				: []),
 			...(documentsEnabled
-				? [{ id: "action:new-document", group: GROUP_ACTIONS, title: "New Document", subtitle: "Document", hint: "Document", run: newDocument } satisfies CommandPaletteItem]
+				? [
+						{
+							id: "action:new-document",
+							group: GROUP_ACTIONS,
+							title: "New Document",
+							subtitle: "Document",
+							hint: "Document",
+							run: newDocument,
+						} satisfies CommandPaletteItem,
+					]
 				: []),
 			{
 				id: "action:open-needs",
@@ -983,9 +1038,27 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 					if (first) void cmd.goKey(first, agentMap.get(first)?.place);
 				},
 			},
-			{ id: "action:theme-light", group: GROUP_ACTIONS, title: "Switch theme: Light", hint: themePref === "light" ? "Current" : undefined, run: () => applyThemePreference("light") },
-			{ id: "action:theme-dark", group: GROUP_ACTIONS, title: "Switch theme: Dark", hint: themePref === "dark" ? "Current" : undefined, run: () => applyThemePreference("dark") },
-			{ id: "action:theme-system", group: GROUP_ACTIONS, title: "Switch theme: System", hint: themePref === "system" ? "Current" : undefined, run: () => applyThemePreference("system") },
+			{
+				id: "action:theme-light",
+				group: GROUP_ACTIONS,
+				title: "Switch theme: Light",
+				hint: themePref === "light" ? "Current" : undefined,
+				run: () => applyThemePreference("light"),
+			},
+			{
+				id: "action:theme-dark",
+				group: GROUP_ACTIONS,
+				title: "Switch theme: Dark",
+				hint: themePref === "dark" ? "Current" : undefined,
+				run: () => applyThemePreference("dark"),
+			},
+			{
+				id: "action:theme-system",
+				group: GROUP_ACTIONS,
+				title: "Switch theme: System",
+				hint: themePref === "system" ? "Current" : undefined,
+				run: () => applyThemePreference("system"),
+			},
 		);
 		for (const agent of agents) {
 			const mark = agentMark(agent.agent);
@@ -995,7 +1068,16 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 				title: agentLabel(agent.agent),
 				...(agent.where ? { subtitle: agent.where } : {}),
 				hint: agent.node.info.name,
-				tone: mark === "waiting" ? "yellow" : mark === "working" || mark === "stale" ? "blue" : mark === "error" ? "red" : mark === "done" ? "green" : "neutral",
+				tone:
+					mark === "waiting"
+						? "yellow"
+						: mark === "working" || mark === "stale"
+							? "blue"
+							: mark === "error"
+								? "red"
+								: mark === "done"
+									? "green"
+									: "neutral",
 				statusLabel: markLabel(mark),
 				run: () => {
 					shell.closeClientSettings();
@@ -1036,7 +1118,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			});
 		}
 		const docTypeLabel = (type: string): string =>
-			({ text: "Text", latex: "LaTeX", typst: "LaTeX", slides: "Slides", table: "Table", diagram: "Diagram", web: "Web page" })[type] ?? type;
+			({ text: "Text", latex: "LaTeX", typst: "LaTeX", slides: "Slides", table: "Table", diagram: "Diagram", web: "Web page" })[type] ??
+			type;
 		for (const doc of paletteDocumentsQuery.data?.items ?? []) {
 			items.push({
 				id: `document:${doc.id}`,
@@ -1113,9 +1196,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		snapshot.nodes,
 		attentionCtrl.openItems.length,
 	]);
-	const commandPalette = (
-		<CommandPalette open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen} items={paletteItems} />
-	);
+	const commandPalette = <CommandPalette open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen} items={paletteItems} />;
 	const wantsDocuments = domain === "documents" && documentsEnabled && api !== undefined;
 	const documentsPart = useLate(documents, wantsDocuments);
 	const documentsModule = documentsPart.value?.is;
@@ -1147,9 +1228,11 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		if (!documentId || routeView !== "documents" || agentCtrl.companionDraft) {
 			setAttached(undefined);
 		} else if (layout.companionOpen && readyId && dockAgentId) {
-			setAttached((old) => old?.documentId === documentId && old.node === readyId && old.agent === dockAgentId
-				? old
-				: { documentId, node: readyId, agent: dockAgentId });
+			setAttached((old) =>
+				old?.documentId === documentId && old.node === readyId && old.agent === dockAgentId
+					? old
+					: { documentId, node: readyId, agent: dockAgentId },
+			);
 		} else if (!stillAttached) {
 			setAttached(undefined);
 		}
@@ -1176,9 +1259,20 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		targets: documentAgents.targets.map((target): FileAgentTarget => {
 			const { id, label, detail, mark, ref } = target;
 			const reason =
-				ref.nodeId === ready.info.id ? undefined : ref.nodeId ? `Runs on ${detail ?? "another machine"}, which does not have this file` : "Runs in the cloud, where this file does not exist";
+				ref.nodeId === ready.info.id
+					? undefined
+					: ref.nodeId
+						? `Runs on ${detail ?? "another machine"}, which does not have this file`
+						: "Runs in the cloud, where this file does not exist";
 			// On one machine its name tells nothing.
-			return { id, label, agentId: ref.agentId, sessionId: ref.sessionId, ...(mark ? { mark } : {}), ...(reason ? { disabledReason: reason } : {}) };
+			return {
+				id,
+				label,
+				agentId: ref.agentId,
+				sessionId: ref.sessionId,
+				...(mark ? { mark } : {}),
+				...(reason ? { disabledReason: reason } : {}),
+			};
 		}),
 		activeId: documentAgents.activeId,
 		ask: async (targetId, selection, remark) => {
@@ -1205,7 +1299,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const unifiedAttentionCount = attentionCtrl.openItems.length;
 	const waitingAgents = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, unifiedAttentionCount);
 	const failedAgents = inbox.layout.failed.length;
-	const column = useSidebarColumn([waitingAgents > 0 && needYou(waitingAgents), failedAgents > 0 && `${failedAgents} failed`].filter(Boolean).join(", "));
+	const column = useSidebarColumn(
+		[waitingAgents > 0 && needYou(waitingAgents), failedAgents > 0 && `${failedAgents} failed`].filter(Boolean).join(", "),
+	);
 	const activityRail = (
 		<WorkspaceActivityRail
 			snapshot={snapshot}
@@ -1226,32 +1322,32 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	if (domain === "agents" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
 			<>
-			<WorkspaceConnectionError
-				domain={domain}
-				majorMode={layout.majorMode}
-				darwinDesktop={darwinDesktop}
-				activityRail={activityRail}
-				column={column}
-				snapshot={snapshot}
-				overlays={
-					<ClientSettingsOverlay
-						client={client}
-						snapshot={snapshot}
-						darwinDesktop={darwinDesktop}
-						aggregatedModelProviders={aggregatedModelProviders}
-						refreshAllModels={refreshAllModels}
-						permission={permission}
-						requestPermission={requestPermission}
-						rendererFallback={rendererFallback}
-						healthVersion={health.data?.version}
-						healthRevision={health.data?.revision}
+				<WorkspaceConnectionError
+					domain={domain}
+					majorMode={layout.majorMode}
+					darwinDesktop={darwinDesktop}
+					activityRail={activityRail}
+					column={column}
+					snapshot={snapshot}
+					overlays={
+						<ClientSettingsOverlay
+							client={client}
+							snapshot={snapshot}
+							darwinDesktop={darwinDesktop}
+							aggregatedModelProviders={aggregatedModelProviders}
+							refreshAllModels={refreshAllModels}
+							permission={permission}
+							requestPermission={requestPermission}
+							rendererFallback={rendererFallback}
+							healthVersion={health.data?.version}
+							healthRevision={health.data?.revision}
 							navigate={navigate}
-						signOut={signOut}
-					/>
-				}
-			/>
-			{commandPalette}
-		</>
+							signOut={signOut}
+						/>
+					}
+				/>
+				{commandPalette}
+			</>
 		);
 	}
 
@@ -1302,8 +1398,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const desktopSidebarNodes = buildDesktopSidebarNodes(snapshot, client);
 	const { currentPlacePath, currentPlaceLabel } = resolvePlaceHeaderLabel(place, rail);
 	const codeBranch =
-		(changesView.status === "ready" ? changesView.branch : undefined) ??
-		(place ? rail?.places.get(place)?.worktree.meta : undefined);
+		(changesView.status === "ready" ? changesView.branch : undefined) ?? (place ? rail?.places.get(place)?.worktree.meta : undefined);
 	const codeChangedCount = changedFiles?.count ?? 0;
 
 	const overlays = (
@@ -1394,7 +1489,12 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			>
 				{documentsPart.error && (
 					<div className="p-5">
-						<LateFailure name="Documents" reason={documentsPart.error.reason} loading={documentsPart.loading} onRetry={documentsPart.retry} />
+						<LateFailure
+							name="Documents"
+							reason={documentsPart.error.reason}
+							loading={documentsPart.loading}
+							onRetry={documentsPart.retry}
+						/>
 					</div>
 				)}
 				{actionError && (
@@ -1408,299 +1508,315 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		);
 		if (!documentsClient) return waiting;
 		return (
-			<AgentReadContext.Provider value={reads.store}><AgentStreamProvider value={client}>
-				<Suspense fallback={waiting}>
-					<DocumentsWorkspace
-						client={documentsClient}
-						darwinDesktop={darwinDesktop}
-						activityRail={activityRail}
-						column={column}
-						overlays={overlays}
-						{...(documentId ? { documentId } : {})}
-						onOpenDocument={(id) => navigate(documentWorkspaceUrl(id))}
-						keysRef={documentKeysRef}
-						agents={{ ...documentAgents, openAgents: () => cmd.handleSelectDomain("agents") }}
-						machines={documentMachines}
-						{...(dockUpdate ? { dockUpdate } : {})}
-						{...(dockAccess ? { dockAccess } : {})}
-						dock={
-							dockNode && (canAgent || boundAgentInfo || offlineAgent)
-								? (notice) => (
-								<CompanionDock
-									atWindowTop
-									notice={notice}
-									client={client}
-									ready={dockNode}
-									readyFiles={readyFiles}
-									readyListFolders={readyListFolders}
-									readyDraftPickNative={readyDraftPickNative}
-									home={home}
-									place={place}
-									placeRoot={placeRoot}
-									modelCatalogs={modelCatalogs}
-									canAgent={canAgent}
-									onSelectChatroom={cmd.handleSelectChatroom}
-									onConnectProvider={handleConnectProvider}
-									resolvedBoundAgentId={offlineAgent?.agentId ?? resolvedBoundAgentId}
-									boundAgentInfo={offlineAgent ?? boundAgentInfo}
-									boundAgentThread={offlineAgent ? dockNode.agentThreads?.get(offlineAgent.agentId) : boundAgentThread}
-									companionWidth={companionWidth}
-									setCompanionWidth={setCompanionWidth}
-									companionSessions={companionSessions}
-									selectMajorMode={cmd.selectMajorMode}
-									agentCtrl={agentCtrl}
-									surfaces={surfaces}
-									bots={botsCtrl.bots}
-									logicalProjects={logicalProjects}
-									agentProjectByKey={agentProjectByKey}
-									onOpenProjectManager={() => setProjectManagerOpen(true)}
-									sessionChoice={{ sessions: documentAgents.dockable, activeId: documentAgents.activeId, onSelect: documentAgents.select }}
-								/>
-							) : undefined
-						}
-					/>
-				</Suspense>
-			</AgentStreamProvider></AgentReadContext.Provider>
+			<AgentReadContext.Provider value={reads.store}>
+				<AgentStreamProvider value={client}>
+					<Suspense fallback={waiting}>
+						<DocumentsWorkspace
+							client={documentsClient}
+							darwinDesktop={darwinDesktop}
+							activityRail={activityRail}
+							column={column}
+							overlays={overlays}
+							{...(documentId ? { documentId } : {})}
+							onOpenDocument={(id) => navigate(documentWorkspaceUrl(id))}
+							keysRef={documentKeysRef}
+							agents={{ ...documentAgents, openAgents: () => cmd.handleSelectDomain("agents") }}
+							machines={documentMachines}
+							{...(dockUpdate ? { dockUpdate } : {})}
+							{...(dockAccess ? { dockAccess } : {})}
+							dock={
+								dockNode && (canAgent || boundAgentInfo || offlineAgent)
+									? (notice) => (
+											<CompanionDock
+												atWindowTop
+												notice={notice}
+												client={client}
+												ready={dockNode}
+												readyFiles={readyFiles}
+												readyListFolders={readyListFolders}
+												readyDraftPickNative={readyDraftPickNative}
+												home={home}
+												place={place}
+												placeRoot={placeRoot}
+												modelCatalogs={modelCatalogs}
+												canAgent={canAgent}
+												onSelectChatroom={cmd.handleSelectChatroom}
+												onConnectProvider={handleConnectProvider}
+												resolvedBoundAgentId={offlineAgent?.agentId ?? resolvedBoundAgentId}
+												boundAgentInfo={offlineAgent ?? boundAgentInfo}
+												boundAgentThread={offlineAgent ? dockNode.agentThreads?.get(offlineAgent.agentId) : boundAgentThread}
+												companionWidth={companionWidth}
+												setCompanionWidth={setCompanionWidth}
+												companionSessions={companionSessions}
+												selectMajorMode={cmd.selectMajorMode}
+												agentCtrl={agentCtrl}
+												surfaces={surfaces}
+												bots={botsCtrl.bots}
+												logicalProjects={logicalProjects}
+												agentProjectByKey={agentProjectByKey}
+												onOpenProjectManager={() => setProjectManagerOpen(true)}
+												sessionChoice={{
+													sessions: documentAgents.dockable,
+													activeId: documentAgents.activeId,
+													onSelect: documentAgents.select,
+												}}
+											/>
+										)
+									: undefined
+							}
+						/>
+					</Suspense>
+				</AgentStreamProvider>
+			</AgentReadContext.Provider>
 		);
 	}
 
 	return (
-		<AgentReadContext.Provider value={reads.store}><AgentStreamProvider value={client}>
-			<MarkdownFileOpenerContext.Provider value={ready ? onOpenMarkdownFile : undefined}>
-				<WorkspaceFrame
-				darwinDesktop={darwinDesktop}
-				activityRail={activityRail}
-				column={column}
-				sidebar={
-					domain !== "fleet" ? (
-						<WorkspaceSidebar
+		<AgentReadContext.Provider value={reads.store}>
+			<AgentStreamProvider value={client}>
+				<MarkdownFileOpenerContext.Provider value={ready ? onOpenMarkdownFile : undefined}>
+					<WorkspaceFrame
+						darwinDesktop={darwinDesktop}
+						activityRail={activityRail}
+						column={column}
+						sidebar={
+							domain !== "fleet" ? (
+								<WorkspaceSidebar
+									client={client}
+									snapshot={snapshot}
+									ready={ready}
+									readyFiles={readyFiles}
+									editors={editors}
+									workspace={workspace}
+									nodeId={nodeId}
+									place={place}
+									home={home}
+									root={root}
+									roots={roots}
+									changesView={changesView}
+									activeId={cmd.activeId}
+									railNodes={railNodes}
+									homeOf={homeOf}
+									agentMap={agentMap}
+									inbox={inbox}
+									selectedKey={selectedKey}
+									canAgent={canAgent}
+									agentCtrl={agentCtrl}
+									surfaces={surfaces}
+									terminalCtrl={terminalCtrl}
+									serverWorkspaces={serverWorkspaces}
+									botsCtrl={botsCtrl}
+									unreadBotChats={reads.botChats}
+									cloudCtrl={cloudCtrl}
+									chatroomsCtrl={chatroomsCtrl}
+									onSelectPikaSection={cmd.handleSelectPikaSection}
+									onRoot={(next) => setPicked({ key: rootKey, root: next })}
+									onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
+									onRefreshChanges={() => void changes?.refresh()}
+									onOpenFile={(path, how) =>
+										ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true })
+									}
+									onOpenSearchMatch={(path, at, how) =>
+										ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true, at })
+									}
+									onAddToChat={(selection) => surfaces.addCodeSelectionToChat(selection)}
+									desktopSidebarNodes={desktopSidebarNodes}
+									onSelectDesktopNode={(nextNodeId) => {
+										surfaces.setDesktopNodeId(nextNodeId);
+										if (latest.current.nodeId !== nextNodeId) navigate(workspaceUrl(nextNodeId));
+									}}
+									onHoverInbox={setHovering}
+									onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
+									onSelectNode={openMachineOverview}
+									onSelectPlace={(node, next) => {
+										shell.setMachineOverviewNodeId(null);
+										hub.get(node).setActive(next);
+										revealed.current = undefined;
+										navigate(workspaceUrl(node));
+									}}
+									onClosePane={(key) => {
+										const found = terminalCtrl.paneTabOf(key);
+										if (found?.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
+									}}
+									onKillAgentOrTerminal={(key, confirm) => {
+										const agent = agentMap.get(key);
+										if (!agent) return;
+										if (confirm) shell.setKilling({ node: agent.node.info.id, agent: agent.agent });
+										else void shell.runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent.agentId));
+									}}
+									onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
+									attentionItems={attentionCtrl.openItems}
+									attentionLink={attentionLink}
+									onResolveAttention={attentionCtrl.resolve}
+									onAckAttention={attentionCtrl.ack}
+									onOpenAttentionDocument={(docId) => navigate(documentWorkspaceUrl(docId))}
+									onOpenAttentionBot={(botId) => {
+										shell.setDomain("bots");
+										botsCtrl.openBot(botId);
+									}}
+									onOpenAttentionConversation={(convId) => {
+										cloudCtrl.selectConversation(convId);
+										if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+									}}
+									logicalProjects={logicalProjects}
+									onOpenProjectManager={() => setProjectManagerOpen(true)}
+								/>
+							) : undefined
+						}
+						topStrip={
+							domain === "bots" || domain === "chatrooms" || (domain === "conversations" && cloudCtrl.enabled) ? undefined : (
+								<WorkspaceTopBar
+									client={client}
+									onSelectMajorMode={selectSwitcherEntry}
+									documentsEnabled={documentsEnabled}
+									ready={ready}
+									place={place}
+									home={home}
+									currentPlaceLabel={currentPlaceLabel}
+									currentPlacePath={currentPlacePath}
+									placeMenuOpen={placeMenu.openFor === "Worktrees"}
+									openPlaceMenu={cmd.openPlaceMenu}
+									activeWorkspaceTab={activeWorkspaceTab}
+									activeAgentInfo={activeAgentInfo}
+									activeAgentThread={activeAgentThread}
+									activeAgentRunState={activeAgentRunState}
+									activeAgentRunning={activeAgentRunning}
+									projectTerminals={projectTerminals}
+									onScreenInfo={onScreenInfo}
+									canAgent={canAgent}
+									canRtc={canRtc}
+									isSingleGroupCode={isSingleGroupCode}
+									singleGroupTabs={singleGroupTabs}
+									activeId={cmd.activeId}
+									editorSnapshot={editorSnapshot}
+									resolvedBoundAgentId={resolvedBoundAgentId}
+									surfaces={surfaces}
+									agentCtrl={agentCtrl}
+									cloudCtrl={cloudCtrl}
+									terminalCtrl={terminalCtrl}
+									openBrowserTab={openBrowserTab}
+									openDesktopTab={openDesktopTab}
+									newTerminal={newTerminal}
+									bots={botsCtrl.bots}
+								/>
+							)
+						}
+						overlays={overlays}
+					>
+						<KeptTextBar
+							kept={kept}
+							nodes={snapshot.nodes.map(({ info, link }) => ({
+								id: info.id,
+								name: info.name,
+								connected: link.kind === "ready",
+								canSave: client?.capabilities(info.id).has("safe-write") ?? false,
+							}))}
+							{...(nodeId ? { returning: { node: nodeId, paths: frontFiles.split("\n") } } : {})}
+							{...(ready ? { shown: ready.info.id } : {})}
+							onOpen={(text) => {
+								if (domain !== "agents") shell.setDomain("agents");
+								terminalCtrl.openEditor(text.node, fileTab(text.path, false), { focus: true });
+							}}
+							onDiscard={(id) => void editorStores.kept.discard(id)}
+						/>
+						<WorkspaceMainCanvas
 							client={client}
 							snapshot={snapshot}
+							selected={selected}
 							ready={ready}
 							readyFiles={readyFiles}
-							editors={editors}
-							workspace={workspace}
-							nodeId={nodeId}
-							place={place}
+							readyListFolders={readyListFolders}
+							readyDraftPickNative={readyDraftPickNative}
 							home={home}
-							root={root}
-							roots={roots}
-							changesView={changesView}
-							activeId={cmd.activeId}
-							railNodes={railNodes}
-							homeOf={homeOf}
-							agentMap={agentMap}
-							inbox={inbox}
-							selectedKey={selectedKey}
+							place={place}
+							placeRoot={placeRoot}
+							workspace={workspace}
+							activeWorkspaceTab={activeWorkspaceTab}
+							editors={editors}
+							editorSnapshot={editorSnapshot}
+							slots={slots}
+							registry={registry}
+							agentsMap={agentsMap}
+							modelCatalogs={modelCatalogs}
+							theme={theme}
+							lingerWarning={lingerWarning}
 							canAgent={canAgent}
+							workspaces={serverWorkspaces.workspaces}
+							logicalProjects={logicalProjects}
+							agentProjectByKey={agentProjectByKey}
+							onOpenProjectManager={() => setProjectManagerOpen(true)}
+							onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
+							changedFileItems={changedFileItems}
+							projectTerminals={projectTerminals}
+							onNewProjectTerminal={ready && place ? () => newTerminal(ready.info.id, place) : undefined}
+							onSelectChangedFile={onSelectChangedFile}
+							onOpenChangesSidebar={() => openCodeSidebar("changes")}
+							onShowFiles={() => openCodeSidebar("files")}
+							{...(place ? { onOpenPlaceMenu: cmd.openPlaceMenu } : {})}
+							{...(fileAgents ? { fileAgents } : {})}
+							documentMachines={documentMachines}
+							appSidebarVisible={domain === "agents" && layout.railOpen && (layout.majorMode === "code" || layout.majorMode === "writing")}
+							onSelectSurfaceChip={(chip) => {
+								if (!ready || !chip.file) return;
+								if (layout.majorMode !== "code") openCodeSidebar("files");
+								terminalCtrl.openEditor(ready.info.id, fileTab(chip.file, false), {
+									focus: true,
+									...(chip.startLine ? { at: { line: chip.startLine, column: 1 } } : {}),
+								});
+							}}
+							{...(codeBranch ? { codeBranch } : {})}
+							codeChangedCount={codeChangedCount}
+							onSelectChatroom={cmd.handleSelectChatroom}
+							onOpenMemory={cmd.handleOpenMemory}
+							onConnectProvider={handleConnectProvider}
+							onRefreshChanges={() => void changes?.refresh()}
+							onLayout={onLayout}
+							mintIceServers={mintIceServers}
+							resolvedBoundAgentId={resolvedBoundAgentId}
+							boundAgentInfo={boundAgentInfo}
+							boundAgentThread={boundAgentThread}
+							boundAgentRunning={boundAgentRunning}
+							codeDrawerTerminal={codeDrawerTerminal}
+							companionWidth={companionWidth}
+							setCompanionWidth={setCompanionWidth}
+							companionSessions={companionSessions}
+							selectMajorMode={cmd.selectMajorMode}
 							agentCtrl={agentCtrl}
-							surfaces={surfaces}
-							terminalCtrl={terminalCtrl}
-							serverWorkspaces={serverWorkspaces}
 							botsCtrl={botsCtrl}
-							unreadBotChats={reads.botChats}
 							cloudCtrl={cloudCtrl}
 							chatroomsCtrl={chatroomsCtrl}
-							onSelectPikaSection={cmd.handleSelectPikaSection}
-							onRoot={(next) => setPicked({ key: rootKey, root: next })}
-							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
-							onRefreshChanges={() => void changes?.refresh()}
-							onOpenFile={(path, how) => ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true })}
-							onOpenSearchMatch={(path, at, how) =>
-								ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true, at })
-							}
-							onAddToChat={(selection) => surfaces.addCodeSelectionToChat(selection)}
-							desktopSidebarNodes={desktopSidebarNodes}
-							onSelectDesktopNode={(nextNodeId) => {
-								surfaces.setDesktopNodeId(nextNodeId);
-								if (latest.current.nodeId !== nextNodeId) navigate(workspaceUrl(nextNodeId));
-							}}
-							onHoverInbox={setHovering}
-							onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
-							onSelectNode={openMachineOverview}
-							onSelectPlace={(node, next) => {
-								shell.setMachineOverviewNodeId(null);
-								hub.get(node).setActive(next);
-								revealed.current = undefined;
-								navigate(workspaceUrl(node));
-							}}
-							onClosePane={(key) => {
-								const found = terminalCtrl.paneTabOf(key);
-								if (found?.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
-							}}
-							onKillAgentOrTerminal={(key, confirm) => {
-								const agent = agentMap.get(key);
-								if (!agent) return;
-								if (confirm) shell.setKilling({ node: agent.node.info.id, agent: agent.agent });
-								else void shell.runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent.agentId));
-							}}
-							onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
-							attentionItems={attentionCtrl.openItems}
-							attentionLink={attentionLink}
-							onResolveAttention={attentionCtrl.resolve}
-							onAckAttention={attentionCtrl.ack}
-							onOpenAttentionDocument={(docId) => navigate(documentWorkspaceUrl(docId))}
-							onOpenAttentionBot={(botId) => {
-								shell.setDomain("bots");
-								botsCtrl.openBot(botId);
-							}}
-							onOpenAttentionConversation={(convId) => {
-								cloudCtrl.selectConversation(convId);
-								if (domain !== "conversations") cmd.handleSelectDomain("conversations");
-							}}
-							logicalProjects={logicalProjects}
-							onOpenProjectManager={() => setProjectManagerOpen(true)}
-						/>
-					) : undefined
-				}
-				topStrip={
-					domain === "bots" || domain === "chatrooms" || (domain === "conversations" && cloudCtrl.enabled) ? undefined : (
-						<WorkspaceTopBar
-							client={client}
-							onSelectMajorMode={selectSwitcherEntry}
-							documentsEnabled={documentsEnabled}
-							ready={ready}
-							place={place}
-							home={home}
-							currentPlaceLabel={currentPlaceLabel}
-							currentPlacePath={currentPlacePath}
-							placeMenuOpen={placeMenu.openFor === "Worktrees"}
-							openPlaceMenu={cmd.openPlaceMenu}
-							activeWorkspaceTab={activeWorkspaceTab}
-							activeAgentInfo={activeAgentInfo}
-							activeAgentThread={activeAgentThread}
-							activeAgentRunState={activeAgentRunState}
-							activeAgentRunning={activeAgentRunning}
-							projectTerminals={projectTerminals}
-							onScreenInfo={onScreenInfo}
-							canAgent={canAgent}
-							canRtc={canRtc}
-							isSingleGroupCode={isSingleGroupCode}
-							singleGroupTabs={singleGroupTabs}
-							activeId={cmd.activeId}
-							editorSnapshot={editorSnapshot}
-							resolvedBoundAgentId={resolvedBoundAgentId}
 							surfaces={surfaces}
-							agentCtrl={agentCtrl}
-							cloudCtrl={cloudCtrl}
 							terminalCtrl={terminalCtrl}
-							openBrowserTab={openBrowserTab}
-							openDesktopTab={openDesktopTab}
-							newTerminal={newTerminal}
-							bots={botsCtrl.bots}
+							relayOn={relayOn}
+							needs={inbox.layout.needs.length}
+							failed={inbox.layout.failed.length}
+							working={inbox.layout.working.length}
+							{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
+							rendererFallback={rendererFallback}
+							healthVersion={health.data?.version}
+							healthRevision={health.data?.revision}
+							onSelectNode={openMachineOverview}
+							onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
+							onStopAgent={(targetNodeId, targetAgentId) => {
+								if (!client) return;
+								void shell.runOptimistic(() => client.stopAgent(targetNodeId, targetAgentId));
+							}}
+							onNewTerminal={(targetNodeId, targetPlace) => {
+								const resolvedPlace = targetPlace ?? hub.get(targetNodeId).active ?? OTHER;
+								newTerminal(targetNodeId, resolvedPlace);
+							}}
+							onSelectCheckout={(targetNodeId, checkout) => {
+								const mainWt = checkout.worktrees?.find((w) => w.isMain) ?? checkout.worktrees?.[0];
+								const targetPlace = mainWt ? placeKey(checkout.id, mainWt.path) : OTHER;
+								shell.setMachineOverviewNodeId(null);
+								hub.get(targetNodeId).setActive(targetPlace);
+								revealed.current = undefined;
+								navigate(workspaceUrl(targetNodeId));
+							}}
 						/>
-					)
-				}
-				overlays={overlays}
-			>
-				<KeptTextBar
-					kept={kept}
-					nodes={snapshot.nodes.map(({ info, link }) => ({ id: info.id, name: info.name, connected: link.kind === "ready", canSave: client?.capabilities(info.id).has("safe-write") ?? false }))}
-					{...(nodeId ? { returning: { node: nodeId, paths: frontFiles.split("\n") } } : {})}
-					{...(ready ? { shown: ready.info.id } : {})}
-					onOpen={(text) => {
-						if (domain !== "agents") shell.setDomain("agents");
-						terminalCtrl.openEditor(text.node, fileTab(text.path, false), { focus: true });
-					}}
-					onDiscard={(id) => void editorStores.kept.discard(id)}
-				/>
-				<WorkspaceMainCanvas
-					client={client}
-					snapshot={snapshot}
-					selected={selected}
-					ready={ready}
-					readyFiles={readyFiles}
-					readyListFolders={readyListFolders}
-					readyDraftPickNative={readyDraftPickNative}
-					home={home}
-					place={place}
-					placeRoot={placeRoot}
-					workspace={workspace}
-					activeWorkspaceTab={activeWorkspaceTab}
-					editors={editors}
-					editorSnapshot={editorSnapshot}
-					slots={slots}
-					registry={registry}
-					agentsMap={agentsMap}
-					modelCatalogs={modelCatalogs}
-					theme={theme}
-					lingerWarning={lingerWarning}
-					canAgent={canAgent}
-					workspaces={serverWorkspaces.workspaces}
-					logicalProjects={logicalProjects}
-					agentProjectByKey={agentProjectByKey}
-					onOpenProjectManager={() => setProjectManagerOpen(true)}
-					onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
-					changedFileItems={changedFileItems}
-					projectTerminals={projectTerminals}
-					onNewProjectTerminal={ready && place ? () => newTerminal(ready.info.id, place) : undefined}
-					onSelectChangedFile={onSelectChangedFile}
-					onOpenChangesSidebar={() => openCodeSidebar("changes")}
-					onShowFiles={() => openCodeSidebar("files")}
-					{...(place ? { onOpenPlaceMenu: cmd.openPlaceMenu } : {})}
-					{...(fileAgents ? { fileAgents } : {})}
-					documentMachines={documentMachines}
-					appSidebarVisible={domain === "agents" && layout.railOpen && (layout.majorMode === "code" || layout.majorMode === "writing")}
-					onSelectSurfaceChip={(chip) => {
-						if (!ready || !chip.file) return;
-						if (layout.majorMode !== "code") openCodeSidebar("files");
-						terminalCtrl.openEditor(ready.info.id, fileTab(chip.file, false), {
-							focus: true,
-							...(chip.startLine ? { at: { line: chip.startLine, column: 1 } } : {}),
-						});
-					}}
-					{...(codeBranch ? { codeBranch } : {})}
-					codeChangedCount={codeChangedCount}
-					onSelectChatroom={cmd.handleSelectChatroom}
-					onOpenMemory={cmd.handleOpenMemory}
-					onConnectProvider={handleConnectProvider}
-					onRefreshChanges={() => void changes?.refresh()}
-					onLayout={onLayout}
-					mintIceServers={mintIceServers}
-					resolvedBoundAgentId={resolvedBoundAgentId}
-					boundAgentInfo={boundAgentInfo}
-					boundAgentThread={boundAgentThread}
-					boundAgentRunning={boundAgentRunning}
-					codeDrawerTerminal={codeDrawerTerminal}
-					companionWidth={companionWidth}
-					setCompanionWidth={setCompanionWidth}
-					companionSessions={companionSessions}
-					selectMajorMode={cmd.selectMajorMode}
-					agentCtrl={agentCtrl}
-					botsCtrl={botsCtrl}
-					cloudCtrl={cloudCtrl}
-					chatroomsCtrl={chatroomsCtrl}
-					surfaces={surfaces}
-					terminalCtrl={terminalCtrl}
-					relayOn={relayOn}
-					needs={inbox.layout.needs.length}
-					failed={inbox.layout.failed.length}
-					working={inbox.layout.working.length}
-					{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
-					rendererFallback={rendererFallback}
-					healthVersion={health.data?.version}
-					healthRevision={health.data?.revision}
-					onSelectNode={openMachineOverview}
-					onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
-					onStopAgent={(targetNodeId, targetAgentId) => {
-						if (!client) return;
-						void shell.runOptimistic(() => client.stopAgent(targetNodeId, targetAgentId));
-					}}
-					onNewTerminal={(targetNodeId, targetPlace) => {
-						const resolvedPlace = targetPlace ?? hub.get(targetNodeId).active ?? OTHER;
-						newTerminal(targetNodeId, resolvedPlace);
-					}}
-					onSelectCheckout={(targetNodeId, checkout) => {
-						const mainWt = checkout.worktrees?.find((w) => w.isMain) ?? checkout.worktrees?.[0];
-						const targetPlace = mainWt ? placeKey(checkout.id, mainWt.path) : OTHER;
-						shell.setMachineOverviewNodeId(null);
-						hub.get(targetNodeId).setActive(targetPlace);
-						revealed.current = undefined;
-						navigate(workspaceUrl(targetNodeId));
-					}}
-				/>
-			</WorkspaceFrame>
-			</MarkdownFileOpenerContext.Provider>
-		</AgentStreamProvider></AgentReadContext.Provider>
+					</WorkspaceFrame>
+				</MarkdownFileOpenerContext.Provider>
+			</AgentStreamProvider>
+		</AgentReadContext.Provider>
 	);
 }

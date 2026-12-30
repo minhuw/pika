@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { type CloudBotRecord, useApi } from "../../lib/api";
 import { isComposing } from "../../lib/composition";
 import { plural } from "../../lib/format";
@@ -94,7 +94,9 @@ export function useComposer({
 		setUrgent(Boolean(meta?.urgent));
 	}
 
-	const buildMeta = (next: { mentions?: ReadonlySet<string>; urgent?: boolean; reply?: ReplyDraft | null } = {}): ThreadDraftMeta | undefined => {
+	const buildMeta = (
+		next: { mentions?: ReadonlySet<string>; urgent?: boolean; reply?: ReplyDraft | null } = {},
+	): ThreadDraftMeta | undefined => {
 		const m = [...(next.mentions ?? selectedMentions)];
 		const u = next.urgent ?? urgent;
 		const r = next.reply !== undefined ? next.reply : replyTo;
@@ -238,10 +240,7 @@ export function useComposer({
 					onReplySent(replyTo);
 					setSendFeedback({
 						tone: sent.status === "delivered" ? "ok" : "queued",
-						message:
-							sent.status === "delivered"
-								? "Delivered"
-								: "Queued: delivered when the session takes it, or dropped after 5 minutes",
+						message: sent.status === "delivered" ? "Delivered" : "Queued: delivered when the session takes it, or dropped after 5 minutes",
 					});
 				}
 				await queryClient.invalidateQueries({ queryKey: RELAY_EVENTS_KEY });
@@ -285,11 +284,9 @@ export function useComposer({
 					setSendFeedback({
 						tone: "ok",
 						message:
-							summaryLead
-							+ (unmatched.length > 0
-								? `. Not members: ${unmatched.map((token) => `@${token.replace(/^@/, "")}`).join(", ")}`
-								: "")
-							+ ambiguous.map((item) => `. @${item.token.replace(/^@/, "")} could be ${names(item.members)}`).join(""),
+							summaryLead +
+							(unmatched.length > 0 ? `. Not members: ${unmatched.map((token) => `@${token.replace(/^@/, "")}`).join(", ")}` : "") +
+							ambiguous.map((item) => `. @${item.token.replace(/^@/, "")} could be ${names(item.members)}`).join(""),
 					});
 				}
 				await Promise.all([

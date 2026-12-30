@@ -19,7 +19,15 @@ export function callPerformance(record: TraceLlmRecord): CallPerformance {
 	const first = record.firstTokenAt;
 	const end = record.end;
 	const ttftMs = finite(first) && finite(request) && first >= request && !(finite(end) && end < first) ? first - request : undefined;
-	const measurable = finite(request) && finite(end) && end > request && !record.error && record.stopReason !== "error" && record.stopReason !== "aborted" && Number.isFinite(record.output) && record.output > 0;
+	const measurable =
+		finite(request) &&
+		finite(end) &&
+		end > request &&
+		!record.error &&
+		record.stopReason !== "error" &&
+		record.stopReason !== "aborted" &&
+		Number.isFinite(record.output) &&
+		record.output > 0;
 	if (!measurable) return { ttftMs };
 	const elapsedMs = end - request;
 	return { ttftMs, elapsedMs, tokensPerSecond: (record.output * 1000) / elapsedMs };
@@ -27,14 +35,30 @@ export function callPerformance(record: TraceLlmRecord): CallPerformance {
 
 /** Arithmetic mean TTFT; the rate is total output over total call time, not the mean of per-call rates. */
 export function sessionPerformance(records: TraceRecord[]) {
-	let ttft = 0, ttftCalls = 0, output = 0, elapsed = 0, rateCalls = 0;
+	let ttft = 0,
+		ttftCalls = 0,
+		output = 0,
+		elapsed = 0,
+		rateCalls = 0;
 	for (const record of records) {
 		if (record.kind !== "llm") continue;
 		const timing = callPerformance(record);
-		if (timing.ttftMs !== undefined) { ttft += timing.ttftMs; ttftCalls++; }
-		if (timing.elapsedMs !== undefined) { output += record.output; elapsed += timing.elapsedMs; rateCalls++; }
+		if (timing.ttftMs !== undefined) {
+			ttft += timing.ttftMs;
+			ttftCalls++;
+		}
+		if (timing.elapsedMs !== undefined) {
+			output += record.output;
+			elapsed += timing.elapsedMs;
+			rateCalls++;
+		}
 	}
-	return { ttftMs: ttftCalls ? ttft / ttftCalls : undefined, tokensPerSecond: elapsed ? output * 1000 / elapsed : undefined, ttftCalls, rateCalls };
+	return {
+		ttftMs: ttftCalls ? ttft / ttftCalls : undefined,
+		tokensPerSecond: elapsed ? (output * 1000) / elapsed : undefined,
+		ttftCalls,
+		rateCalls,
+	};
 }
 
 export function formatTokenRate(rate: number | undefined): string {

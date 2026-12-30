@@ -9,7 +9,13 @@ import { type DecodedImage, imageSteps, readAsDataUrl, type ShrinkDeps, shrinkIm
 import { type AgentImage, type ClientMessage, LIMITS, maxInnerJsonForFrame, utf8Length } from "../src/nodes/contract";
 import { type DraftPlace, MessageDrafts, MessageDraftsContext } from "../src/nodes/message-drafts";
 import { ComposerDock, type ComposerSent, type ComposerSubmitPayload } from "../src/nodes/workspace/ComposerDock";
-import { ENVELOPE_BYTES, MessagePictures, PICTURE_JSON_BYTES, type PicturePlan, roomForPictures } from "../src/nodes/workspace/messagePictures";
+import {
+	ENVELOPE_BYTES,
+	MessagePictures,
+	PICTURE_JSON_BYTES,
+	type PicturePlan,
+	roomForPictures,
+} from "../src/nodes/workspace/messagePictures";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { nodeCrypto } from "./support/fakeNode";
 import { makeAgent, reply } from "./support/workspace";
@@ -19,7 +25,10 @@ const KiB = 1024;
 const MAX = LIMITS.maxAgentCommandBytes;
 
 /** A picture of the test. Its bytes say its size in px and how well it can be packed; `length` is that of its base64. */
-function picture(name: string, { width = 3024, height = 1964, density = 0.2, length = 4_000_000, mimeType = "image/png" } = {}): AgentImage {
+function picture(
+	name: string,
+	{ width = 3024, height = 1964, density = 0.2, length = 4_000_000, mimeType = "image/png" } = {},
+): AgentImage {
 	const head = btoa(`${width},${height},${density},${name}`.padEnd(48, " "));
 	return { type: "image", data: head.padEnd(length, "A"), mimeType };
 }
@@ -37,9 +46,19 @@ function fakeBrowser({ webp = true, gate }: { webp?: boolean; gate?: Promise<voi
 	const deps: Required<ShrinkDeps> = {
 		decode: async (blob) => {
 			await gate;
-			const [width, height, density, name] = atob(splitDataUrl(await readAsDataUrl(blob)).data.slice(0, 64)).split(",") as [string, string, string, string];
+			const [width, height, density, name] = atob(splitDataUrl(await readAsDataUrl(blob)).data.slice(0, 64)).split(",") as [
+				string,
+				string,
+				string,
+				string,
+			];
 			if (!Number(width)) throw new Error("not a picture");
-			return { width: Number(width), height: Number(height), source: { density: Number(density), name: name.trim() } as unknown as CanvasImageSource, cleanup: () => {} };
+			return {
+				width: Number(width),
+				height: Number(height),
+				source: { density: Number(density), name: name.trim() } as unknown as CanvasImageSource,
+				cleanup: () => {},
+			};
 		},
 		render: async (source, width, height, wanted, quality) => {
 			const { density, name } = source as unknown as { density: number; name: string };
@@ -52,7 +71,11 @@ function fakeBrowser({ webp = true, gate }: { webp?: boolean; gate?: Promise<voi
 	return { deps, rendered };
 }
 
-async function settle(own: AgentImage[], room: number, { chips = [] as AgentImage[], deps = fakeBrowser().deps, empty = room, store = new MessagePictures(deps) } = {}): Promise<PicturePlan> {
+async function settle(
+	own: AgentImage[],
+	room: number,
+	{ chips = [] as AgentImage[], deps = fakeBrowser().deps, empty = room, store = new MessagePictures(deps) } = {},
+): Promise<PicturePlan> {
 	for (;;) {
 		const plan = store.plan(own, chips, room, empty, "light");
 		if (plan.ready) return plan;
@@ -82,18 +105,26 @@ describe("The steps of the encoder", () => {
 		expect(imageSteps(900, 600, { smallest: 1024 }).map(({ width, height }) => [width, height])).toEqual(Array(4).fill([900, 600]));
 	});
 	it("end at 384 for the cloud", () => {
-		expect(imageSteps(3024, 1964, { largest: 2048, smallest: 384 }).map(({ width }) => width)).toEqual([2048, 1792, 1568, 1568, 1568, 1568, 1280, 1152, 1024, 1024, 768, 512, 384]);
+		expect(imageSteps(3024, 1964, { largest: 2048, smallest: 384 }).map(({ width }) => width)).toEqual([
+			2048, 1792, 1568, 1568, 1568, 1568, 1280, 1152, 1024, 1024, 768, 512, 384,
+		]);
 	});
 	it("take JPEG where the browser cannot write WebP, and ask for WebP once", async () => {
 		const { deps, rendered } = fakeBrowser({ webp: false });
 		const { data } = picture("a");
-		const made = await shrinkImage(await (async () => new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]))(), { limit: 200 * KiB, smallest: 1024 }, deps);
+		const made = await shrinkImage(
+			await (async () => new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]))(),
+			{ limit: 200 * KiB, smallest: 1024 },
+			deps,
+		);
 		expect([made?.mimeType, made!.data.length <= 200 * KiB]).toEqual(["image/jpeg", true]);
 		expect(rendered.filter(({ mimeType }) => mimeType === "image/webp")).toHaveLength(1);
 	});
 	it("refuse nothing in the cloud that 384 px can carry", async () => {
 		const { deps } = fakeBrowser();
-		const file = new File([Uint8Array.from(atob(picture("a", { density: 9 }).data), (c) => c.charCodeAt(0))], "a.png", { type: "image/png" });
+		const file = new File([Uint8Array.from(atob(picture("a", { density: 9 }).data), (c) => c.charCodeAt(0))], "a.png", {
+			type: "image/png",
+		});
 		expect((await downscaleCloudImage(file, deps)).width).toBeLessThan(1024);
 	});
 });
@@ -149,7 +180,11 @@ describe("The room of a message", () => {
 		expect([(await settle(own, 700 * KiB, { store })).images, rendered.length]).toEqual([wide.images, count]);
 	});
 
-	it.each([["N-1", -1, true], ["N", 0, true], ["N+1", 1, false]] as const)("at %s of the frame", async (_name, more, asItIs) => {
+	it.each([
+		["N-1", -1, true],
+		["N", 0, true],
+		["N+1", 1, false],
+	] as const)("at %s of the frame", async (_name, more, asItIs) => {
 		const message = '说 "hi"\n\t\\ 🎉'.repeat(3_000);
 		const frame = 1024 * KiB;
 		const one = picture("one", { length: 200 * KiB });
@@ -161,8 +196,18 @@ describe("The room of a message", () => {
 		const size = (request: object) => utf8Length(JSON.stringify(request));
 		const command = { type: "agent.command", id: "r123456", agentId: "a".repeat(64), command: { type: "follow_up", message, images } };
 		const spawn = {
-			type: "agent.spawn", id: "r123456", agentId: "a".repeat(64), profile: { kind: "coding", cwd: `/${"x".repeat(4_095)}` }, provider: "p".repeat(128), model: "m".repeat(256),
-			thinking: "medium", serviceTier: "standard", language: "Simplified Chinese", autoAttach: true, deferHydration: true, initialPrompt: { message, images },
+			type: "agent.spawn",
+			id: "r123456",
+			agentId: "a".repeat(64),
+			profile: { kind: "coding", cwd: `/${"x".repeat(4_095)}` },
+			provider: "p".repeat(128),
+			model: "m".repeat(256),
+			thinking: "medium",
+			serviceTier: "standard",
+			language: "Simplified Chinese",
+			autoAttach: true,
+			deferHydration: true,
+			initialPrompt: { message, images },
 		};
 		expect(Math.max(size(command), size(spawn))).toBeLessThanOrEqual(maxInnerJsonForFrame(frame));
 		if (more === 0) expect(maxInnerJsonForFrame(frame) - size(command)).toBeLessThanOrEqual(ENVELOPE_BYTES);
@@ -171,7 +216,8 @@ describe("The room of a message", () => {
 
 describe("The first bytes of a picture", () => {
 	const STILL_GIF = "R0lGODlhAgACAPAAAP8AAAAAACH5BAAAAAAALAAAAAACAAIAAAIChFEAOw==";
-	const GIF = "R0lGODlhAgACAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAAgACAAACAoRRACH5BAAAAAAALAAAAAACAAIAgAAA/wAAAAIChFEAOw==";
+	const GIF =
+		"R0lGODlhAgACAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAAgACAAACAoRRACH5BAAAAAAALAAAAAACAAIAgAAA/wAAAAIChFEAOw==";
 	const APNG =
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAAAAAAAAQCEeRdzAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAIYWNUTAAAAAIAAAABhIqj5gAAABpmY1RMAAAAAAAAAAIAAAACAAAAAAAAAAAAAQABAADkATPhAAAAEElEQVR4nGP8zwACLGCSAQANKwEFFy/MTAAAABpmY1RMAAAAAQAAAAIAAAACAAAAAAAAAAAAAQABAAB/ctk1AAAAFmZkQVQAAAACeJxjZGD4z8DAwMIABgALLQEFLYPCMgAAAABJRU5ErkJggg==";
 	const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==";
@@ -190,9 +236,18 @@ describe("The first bytes of a picture", () => {
 	])("of a %s", (_name, data, mimeType, moves) => expect(lookAtImage(data)).toEqual({ mimeType, moves, turned: false }));
 
 	it("send the first frame of an animation that would fit, and leave its still sister alone", async () => {
-		const decode = async (): Promise<DecodedImage> => ({ width: 2, height: 2, source: { density: 1, name: "x" } as unknown as CanvasImageSource, cleanup: () => {} });
+		const decode = async (): Promise<DecodedImage> => ({
+			width: 2,
+			height: 2,
+			source: { density: 1, name: "x" } as unknown as CanvasImageSource,
+			cleanup: () => {},
+		});
 		const deps = { ...fakeBrowser().deps, decode };
-		for (const [data, mimeType] of [[GIF, "image/gif"], [APNG, "image/png"], [WEBP, "image/webp"]] as const) {
+		for (const [data, mimeType] of [
+			[GIF, "image/gif"],
+			[APNG, "image/png"],
+			[WEBP, "image/webp"],
+		] as const) {
 			const plan = await settle([{ type: "image", data, mimeType }], 700 * KiB, { deps });
 			expect([[...plan.stills], plan.images[0]!.data === data]).toEqual([[data], false]);
 		}
@@ -258,7 +313,15 @@ describe("A picture that its EXIF turns", () => {
 	});
 
 	// The browser decodes it upright, as the fake one here does.
-	const deps = { ...fakeBrowser().deps, decode: async (): Promise<DecodedImage> => ({ width: 8, height: 16, source: { density: 1, name: "x" } as unknown as CanvasImageSource, cleanup: () => {} }) };
+	const deps = {
+		...fakeBrowser().deps,
+		decode: async (): Promise<DecodedImage> => ({
+			width: 8,
+			height: 16,
+			source: { density: 1, name: "x" } as unknown as CanvasImageSource,
+			cleanup: () => {},
+		}),
+	};
 	const turned = jpeg(SIGN + tiff("MM", 6));
 	const upright = jpeg(SIGN + tiff("MM", 1));
 
@@ -285,7 +348,12 @@ const sendable = () => !document.querySelector<HTMLButtonElement>("[data-compose
 const ready = () => waitFor(() => expect(sendable()).toBe(true));
 const problems = () => [...document.querySelectorAll("[data-picture-problem]")].map((item) => item.textContent);
 const tiles = () => document.querySelectorAll("[data-composer-image-chip]").length;
-const chipWith = (id: string, image: AgentImage): SurfaceContextChip => ({ id, kind: "desktop-frame", label: id, image: { mimeType: image.mimeType, data: `data:${image.mimeType};base64,${image.data}` } });
+const chipWith = (id: string, image: AgentImage): SurfaceContextChip => ({
+	id,
+	kind: "desktop-frame",
+	label: id,
+	image: { mimeType: image.mimeType, data: `data:${image.mimeType};base64,${image.data}` },
+});
 
 describe("The composer with large pictures", () => {
 	let drafts: MessageDrafts;
@@ -330,7 +398,9 @@ describe("The composer with large pictures", () => {
 		const onSubmit = vi.fn();
 		render(composer({ onSubmit, shrink: fakeBrowser().deps }));
 		await type("Look");
-		fireEvent.change(document.querySelector("[data-composer-file-input]")!, { target: { files: [new File([new Uint8Array(9)], "a.png", { type: "image/png" })] } });
+		fireEvent.change(document.querySelector("[data-composer-file-input]")!, {
+			target: { files: [new File([new Uint8Array(9)], "a.png", { type: "image/png" })] },
+		});
 		fireEvent.keyDown(area(), { key: "Enter" });
 		expect(onSubmit).not.toHaveBeenCalled();
 		await ready();
@@ -378,10 +448,15 @@ describe("The composer with large pictures", () => {
 	it("says at the tile what does not fit, before what is not kept, and goes on when it is removed", async () => {
 		const onSubmit = vi.fn();
 		vi.spyOn(drafts, "isUnkept").mockReturnValue(true);
-		drafts.field(ATLAS).write("Look", ["a", "b", "c"].map((name) => picture(name, { density: 1.2 })));
+		drafts.field(ATLAS).write(
+			"Look",
+			["a", "b", "c"].map((name) => picture(name, { density: 1.2 })),
+		);
 		render(composer({ onSubmit, shrink: fakeBrowser().deps }));
 		await waitFor(() => expect(problems()).toEqual(["Does not fit in this message"]));
-		expect(document.querySelector("[data-composer-image-chip='2']")!.textContent).toBe("PNGDoes not fit in this messageWill not be kept if you leave");
+		expect(document.querySelector("[data-composer-image-chip='2']")!.textContent).toBe(
+			"PNGDoes not fit in this messageWill not be kept if you leave",
+		);
 		await enter();
 		expect([onSubmit.mock.calls.length, area().value]).toEqual([0, "Look"]);
 		await act(async () => void fireEvent.click(document.querySelector("[data-remove-image='2']")!));
@@ -418,7 +493,10 @@ describe("The composer with large pictures", () => {
 
 	it("keeps a picture above 16 and says so, also when kept ones were still loading", async () => {
 		const small = (name: string) => picture(name, { length: 400 });
-		drafts.field(ATLAS).write("Look", Array.from({ length: 16 }, (_, i) => small(`kept ${i}`)));
+		drafts.field(ATLAS).write(
+			"Look",
+			Array.from({ length: 16 }, (_, i) => small(`kept ${i}`)),
+		);
 		await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 0))));
 		drafts.closeHolders();
 		await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 0))));
@@ -445,11 +523,18 @@ describe("The composer with large pictures", () => {
 	});
 
 	it("says it at the chip when that is above 16", async () => {
-		drafts.field(ATLAS).write("Look", Array.from({ length: 16 }, (_, i) => picture(`own ${i}`, { length: 400 })));
+		drafts.field(ATLAS).write(
+			"Look",
+			Array.from({ length: 16 }, (_, i) => picture(`own ${i}`, { length: 400 })),
+		);
 		const shrink = fakeBrowser().deps;
 		const view = render(composer({ shrink }));
 		view.rerender(composer({ shrink, surfaceChips: [chipWith("Frame", picture("chip", { length: 400 }))] }));
-		await waitFor(() => expect(document.querySelector("[data-surface-chip=Frame] [data-picture-problem]")?.textContent).toBe("Only 16 pictures fit in one message"));
+		await waitFor(() =>
+			expect(document.querySelector("[data-surface-chip=Frame] [data-picture-problem]")?.textContent).toBe(
+				"Only 16 pictures fit in one message",
+			),
+		);
 	});
 });
 
@@ -491,18 +576,25 @@ describe("A large picture on its way to the node, in the app", () => {
 	const attach = async () => {
 		await waitFor(() => expect(area()?.disabled).toBe(false));
 		await type("Look");
-		fireEvent.change(document.querySelector("[data-composer-file-input]")!, { target: { files: [new File([new Uint8Array(3_000_000)], "a.png", { type: "image/png" })] } });
+		fireEvent.change(document.querySelector("[data-composer-file-input]")!, {
+			target: { files: [new File([new Uint8Array(3_000_000)], "a.png", { type: "image/png" })] },
+		});
 		await waitFor(() => expect(tiles()).toBe(1));
 		await ready();
 	};
 	const press = () => act(async () => void fireEvent.click(document.querySelector("[data-composer-send]")!));
 
-	it.each([["steer", "light", "#ffffff"], ["follow_up", "dark", "#181816"]] as const)("as %s, on the ground of the %s page", async (delivery, theme, ground) => {
+	it.each([
+		["steer", "light", "#ffffff"],
+		["follow_up", "dark", "#181816"],
+	] as const)("as %s, on the ground of the %s page", async (delivery, theme, ground) => {
 		const { got, fills } = await page(theme, "running");
 		await attach();
 		if (delivery === "follow_up") {
 			fireEvent.click(document.querySelector("[data-composer-delivery]")!);
-			fireEvent.click(await waitFor(() => document.querySelector("[data-delivery-option=follow_up]") ?? Promise.reject(new Error("no menu"))));
+			fireEvent.click(
+				await waitFor(() => document.querySelector("[data-delivery-option=follow_up]") ?? Promise.reject(new Error("no menu"))),
+			);
 		}
 		await press();
 		await waitFor(() => expect(got).toHaveLength(1));

@@ -17,15 +17,7 @@ import type {
 	RelayTarget,
 	SessionSummary,
 } from "../../lib/types";
-import type {
-	ChatMessage,
-	DmThread,
-	MentionCandidate,
-	PeerState,
-	RoomThread,
-	ThreadItem,
-	ThreadSelection,
-} from "./types";
+import type { ChatMessage, DmThread, MentionCandidate, PeerState, RoomThread, ThreadItem, ThreadSelection } from "./types";
 
 export const ROOM_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 /** Room history window fetched from the server; auto-scroll must keep firing once a room stays at this cap. */
@@ -93,15 +85,10 @@ export function formatBotRoutingSummary(
 	wokenBots: readonly RelayBotTarget[],
 	suppressedBots: readonly RelaySuppressedBot[],
 ): { wokenText: string | null; suppressedText: string | null } {
-	const wokenText =
-		wokenBots.length > 0
-			? `Woke ${wokenBots.map((bot) => `@${bot.slug.replace(/^@/, "")}`).join(", ")}`
-			: null;
+	const wokenText = wokenBots.length > 0 ? `Woke ${wokenBots.map((bot) => `@${bot.slug.replace(/^@/, "")}`).join(", ")}` : null;
 	const suppressedText =
 		suppressedBots.length > 0
-			? `Suppressed ${suppressedBots
-					.map((bot) => `@${bot.slug.replace(/^@/, "")} (${suppressedBotReasonLabel(bot.reason)})`)
-					.join(", ")}`
+			? `Suppressed ${suppressedBots.map((bot) => `@${bot.slug.replace(/^@/, "")} (${suppressedBotReasonLabel(bot.reason)})`).join(", ")}`
 			: null;
 	return { wokenText, suppressedText };
 }
@@ -148,7 +135,7 @@ export function memberDevice(target: { device?: string; deviceName?: string }): 
 
 export function targetDisplayName(target: RelayTarget): string {
 	if (isBotTarget(target)) {
-		const slug = target.slug ? `@${target.slug}` : target.botId ?? "bot";
+		const slug = target.slug ? `@${target.slug}` : (target.botId ?? "bot");
 		return target.name ? `${target.name} (${slug})` : slug;
 	}
 	return relayName(target);
@@ -296,9 +283,7 @@ export function buildThreads({
 		key: `room:${r.name}`,
 		room: r,
 		lastAt: Date.parse(r.lastMessage?.at ?? r.updatedAt) || Date.parse(r.createdAt) || 0,
-		preview: r.lastMessage
-			? `${senderName(r.lastMessage.from)}: ${plainLine(r.lastMessage.text)}`
-			: r.topic || "",
+		preview: r.lastMessage ? `${senderName(r.lastMessage.from)}: ${plainLine(r.lastMessage.text)}` : r.topic || "",
 	}));
 	return [...roomThreads.sort(byRecent), ...[...dmMap.values()].sort(byRecent)];
 }
@@ -316,24 +301,24 @@ export function filterThreads(
 			const project = pid ? projectsById?.get(pid) : undefined;
 			const projectName = project ? projectDisplayName(project) : pid;
 			return (
-				item.room.name.toLowerCase().includes(q)
-				|| (item.room.topic?.toLowerCase().includes(q) ?? false)
-				|| (projectName?.toLowerCase().includes(q) ?? false)
-				|| item.room.members.some(
+				item.room.name.toLowerCase().includes(q) ||
+				(item.room.topic?.toLowerCase().includes(q) ?? false) ||
+				(projectName?.toLowerCase().includes(q) ?? false) ||
+				item.room.members.some(
 					(m) =>
-						m.sessionId.toLowerCase().includes(q)
-						|| (m.handle?.toLowerCase().includes(q) ?? false)
-						|| sessionLabel(m).toLowerCase().includes(q)
-						|| (m.project?.toLowerCase().includes(q) ?? false),
+						m.sessionId.toLowerCase().includes(q) ||
+						(m.handle?.toLowerCase().includes(q) ?? false) ||
+						sessionLabel(m).toLowerCase().includes(q) ||
+						(m.project?.toLowerCase().includes(q) ?? false),
 				)
 			);
 		}
 		return (
-			item.label.toLowerCase().includes(q)
-			|| (item.title?.toLowerCase().includes(q) ?? false)
-			|| item.sessionId.toLowerCase().includes(q)
-			|| item.project.toLowerCase().includes(q)
-			|| item.device.toLowerCase().includes(q)
+			item.label.toLowerCase().includes(q) ||
+			(item.title?.toLowerCase().includes(q) ?? false) ||
+			item.sessionId.toLowerCase().includes(q) ||
+			item.project.toLowerCase().includes(q) ||
+			item.device.toLowerCase().includes(q)
 		);
 	});
 }
@@ -366,9 +351,9 @@ export function buildChatMessages({
 	return events
 		.filter(
 			(ev) =>
-				!ev.room
-				&& !ev.to.sessionId.startsWith("#")
-				&& (ev.to.sessionId === sid || (ev.from.kind === "session" && ev.from.sessionId === sid)),
+				!ev.room &&
+				!ev.to.sessionId.startsWith("#") &&
+				(ev.to.sessionId === sid || (ev.from.kind === "session" && ev.from.sessionId === sid)),
 		)
 		.map((ev) => ({
 			id: ev.id,
@@ -396,11 +381,7 @@ export function detectActiveMention(
 	return { query: mention.query, atIndex: mention.index };
 }
 
-export function buildMentionCandidates(
-	room: RelayRoom,
-	query: string,
-	bots: readonly CloudBotRecord[] = [],
-): MentionCandidate[] {
+export function buildMentionCandidates(room: RelayRoom, query: string, bots: readonly CloudBotRecord[] = []): MentionCandidate[] {
 	const q = query.toLowerCase();
 	const botCandidates: MentionCandidate[] = [...bots]
 		.filter((bot) => Boolean(bot.slug?.trim()))
@@ -443,11 +424,6 @@ export function buildMentionCandidates(
 		return 1;
 	};
 	return all
-		.filter(
-			(item) =>
-				item.token.toLowerCase().includes(q)
-				|| item.label.toLowerCase().includes(q)
-				|| item.detail.toLowerCase().includes(q),
-		)
+		.filter((item) => item.token.toLowerCase().includes(q) || item.label.toLowerCase().includes(q) || item.detail.toLowerCase().includes(q))
 		.sort((a, b) => rank(a) - rank(b));
 }

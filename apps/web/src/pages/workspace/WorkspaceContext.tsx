@@ -55,6 +55,7 @@ export function useCompanionOpen(): { open: boolean; setOpen: (open: boolean) =>
 	return {
 		open,
 		setOpen: (next) => (phone ? shell.setPhoneSheet(next ? "agent" : null) : shell.setLayout({ companionOpen: next })),
-		toggle: () => (phone ? shell.setPhoneSheet(phoneSheet === "agent" ? null : "agent") : shell.setLayout({ companionOpen: !companionOpen })),
+		toggle: () =>
+			phone ? shell.setPhoneSheet(phoneSheet === "agent" ? null : "agent") : shell.setLayout({ companionOpen: !companionOpen }),
 	};
 }

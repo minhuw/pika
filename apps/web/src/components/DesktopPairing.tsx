@@ -1,9 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PlainInput } from "./PlainField";
+import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type DesktopConfig, desktopConfigChanged, type PikaDesktopBridge, useDesktop } from "../lib/desktop";
 import { PikaLogo } from "./icons";
-import { Button, Callout } from "./ui";
-import { desktopConfigChanged, useDesktop, type DesktopConfig, type PikaDesktopBridge } from "../lib/desktop";
+import { Button, Callout, Input } from "./ui";
 
 function initialServerUrl(config?: DesktopConfig): string {
 	if (!config?.origin) return "";
@@ -55,10 +54,13 @@ export function DesktopPairing({
 		if (nextUrl && !pairing) setServerUrl((current) => current || nextUrl);
 	}, [config.origin, config.basePath, pairing]);
 
-	const warning = config.storageWarning || (config.persistenceRefused ? "OS encrypted credential storage is unavailable. Your sign-in will stay in memory for this session only." : undefined);
+	const warning =
+		config.storageWarning ||
+		(config.persistenceRefused
+			? "OS encrypted credential storage is unavailable. Your sign-in will stay in memory for this session only."
+			: undefined);
 
-	const isActive = (seq: number) =>
-		mountedRef.current && submitSeqRef.current === seq && cancelledSeqRef.current < seq;
+	const isActive = (seq: number) => mountedRef.current && submitSeqRef.current === seq && cancelledSeqRef.current < seq;
 
 	const transitionConfig = (next: DesktopConfig) => {
 		if (desktopConfigChanged(latestConfigRef.current, next)) {
@@ -112,10 +114,7 @@ export function DesktopPairing({
 				setPairing(false);
 				return;
 			}
-			if (
-				latestConfigRef.current.paired &&
-				(!result.config?.paired || desktopConfigChanged(latestConfigRef.current, result.config))
-			) {
+			if (latestConfigRef.current.paired && (!result.config?.paired || desktopConfigChanged(latestConfigRef.current, result.config))) {
 				return;
 			}
 			if (result.config) {
@@ -175,7 +174,7 @@ export function DesktopPairing({
 				<label className="mt-5 block text-ui font-medium text-ink" htmlFor="pika-server-url">
 					Server URL
 				</label>
-				<PlainInput
+				<Input
 					id="pika-server-url"
 					type="url"
 					placeholder="https://pika.example.com"

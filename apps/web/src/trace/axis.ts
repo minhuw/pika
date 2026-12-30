@@ -3,14 +3,14 @@
 import type { SessionTrace, TraceRecord } from "../lib/types";
 import {
 	childSpan,
+	type Family,
 	indexSpawningCalls,
+	type LlmPhases,
 	llmPhases,
 	recordFamily,
 	recordIsError,
 	recordKey,
 	recordSpan,
-	type Family,
-	type LlmPhases,
 	type SpawningCallIndex,
 } from "./kinds";
 
@@ -44,7 +44,8 @@ export function foldGaps(intervals: Interval[], gapMs = GAP_MS): Axis {
 		.filter((item) => Number.isFinite(item.start) && Number.isFinite(item.end))
 		.map((item) => ({ start: Math.min(item.start, item.end), end: Math.max(item.start, item.end) }))
 		.sort((a, b) => a.start - b.start);
-	if (sorted.length === 0) return { origin: 0, segments: [{ start: 0, end: MIN_SEGMENT_MS, offset: 0 }], gaps: [], activeMs: MIN_SEGMENT_MS };
+	if (sorted.length === 0)
+		return { origin: 0, segments: [{ start: 0, end: MIN_SEGMENT_MS, offset: 0 }], gaps: [], activeMs: MIN_SEGMENT_MS };
 	const clusters: Interval[] = [];
 	let current = { ...sorted[0] };
 	for (let i = 1; i < sorted.length; i++) {
@@ -80,7 +81,8 @@ export function traceIntervals(trace: SessionTrace): Interval[] {
 	for (const turn of trace.turns) if (turn.at !== undefined) out.push({ start: turn.at, end: turn.at + Math.max(0, turn.durationMs || 0) });
 	let spawning: SpawningCallIndex | undefined;
 	for (const child of trace.children) {
-		const index = child.startedAt === undefined || child.lastAt === undefined ? (spawning ??= indexSpawningCalls(trace.records)) : undefined;
+		const index =
+			child.startedAt === undefined || child.lastAt === undefined ? (spawning ??= indexSpawningCalls(trace.records)) : undefined;
 		const { start, end } = childSpan(trace, child, index);
 		if (start !== undefined) out.push({ start, end: end ?? start });
 	}
@@ -296,7 +298,9 @@ export interface Tick {
 
 /** The round elapsed-time step ticks are at, at least `minSpacing` pixels apart and no finer than `minStep`. */
 export function tickStep(scale: Scale, minSpacing = 72, minStep = 1_000): number {
-	return TICK_STEPS.find((candidate) => candidate >= minStep && candidate * scale.pxPerMs >= minSpacing) ?? TICK_STEPS[TICK_STEPS.length - 1];
+	return (
+		TICK_STEPS.find((candidate) => candidate >= minStep && candidate * scale.pxPerMs >= minSpacing) ?? TICK_STEPS[TICK_STEPS.length - 1]
+	);
 }
 
 /**
@@ -314,7 +318,8 @@ export function axisTicks(scale: Scale, minSpacing = 72, minStep = 1_000): Tick[
 		const cut = index === 0 && segment.start !== axis.origin;
 		const candidates = cut ? [] : [first];
 		// Integer steps, so a tenth of a second does not drift.
-		for (let n = Math.ceil(first / step); n * step <= segment.end - axis.origin; n++) if (n * step !== first || cut) candidates.push(n * step);
+		for (let n = Math.ceil(first / step); n * step <= segment.end - axis.origin; n++)
+			if (n * step !== first || cut) candidates.push(n * step);
 		candidates.forEach((elapsed, i) => {
 			const x = scale.x(axis.origin + elapsed);
 			if (x - lastX < minSpacing * 0.7) {
@@ -385,7 +390,8 @@ function packChildrenIndexed(trace: Pick<SessionTrace, "records" | "children">, 
 	let index = spawning;
 	const spans = trace.children
 		.map((child) => {
-			const lookup = child.startedAt === undefined || child.lastAt === undefined ? (index ??= indexSpawningCalls(trace.records)) : undefined;
+			const lookup =
+				child.startedAt === undefined || child.lastAt === undefined ? (index ??= indexSpawningCalls(trace.records)) : undefined;
 			return { child, ...childSpan(trace, child, lookup) };
 		})
 		.filter((span): span is typeof span & { start: number } => span.start !== undefined && Number.isFinite(span.start))
@@ -531,7 +537,20 @@ export function layoutOverview(
 			if (phases && !outside(phases.request, phases.end)) {
 				const px0 = scale.x(phases.request);
 				const px1 = Math.max(px0 + 2, scale.x(phases.end));
-				items.push({ key, lane: "provider", family, error, x0: px0, x1: px1, y0: box.provider.y0, y1: box.provider.y1, start, end, record, phases });
+				items.push({
+					key,
+					lane: "provider",
+					family,
+					error,
+					x0: px0,
+					x1: px1,
+					y0: box.provider.y0,
+					y1: box.provider.y1,
+					start,
+					end,
+					record,
+					phases,
+				});
 			}
 		} else if (record.kind === "tool") {
 			// Overlapping calls stack in up to three sub-rows.

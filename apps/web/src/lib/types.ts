@@ -699,7 +699,16 @@ export interface OnlineSession {
 }
 
 export type RelaySender =
-	| { kind: "session"; sessionId: string; handle?: string; device: string; deviceName?: string; name?: string; title?: string; project?: string }
+	| {
+			kind: "session";
+			sessionId: string;
+			handle?: string;
+			device: string;
+			deviceName?: string;
+			name?: string;
+			title?: string;
+			project?: string;
+	  }
 	| { kind: "bot"; botId: string; slug?: string; name?: string }
 	| { kind: "web" };
 

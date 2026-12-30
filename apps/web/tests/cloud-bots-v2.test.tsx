@@ -16,14 +16,8 @@ import {
 	type LogicalProject,
 	PikaApi,
 } from "../src/lib/api";
-import { CloudApiClient, type CloudConversationDetail, type CloudSseEvent } from "../src/lib/cloud";
-import {
-	type BotDetailData,
-	BotsCanvas,
-	type BotsCanvasProps,
-	BotsSidebar,
-	NewBotDialog,
-} from "../src/nodes/workspace/BotsView";
+import type { CloudApiClient, CloudConversationDetail, CloudSseEvent } from "../src/lib/cloud";
+import { type BotDetailData, BotsCanvas, type BotsCanvasProps, BotsSidebar, NewBotDialog } from "../src/nodes/workspace/BotsView";
 import { BotChatTab, resolveBotChatModelSelection } from "../src/nodes/workspace/bots/BotChatTab";
 import { useBotsWorkspace } from "../src/pages/workspace/useBotsWorkspace";
 import { nodeCrypto } from "./support/fakeNode";
@@ -276,7 +270,16 @@ describe("Cloud Bot v2 — Creation with 0 nodes, reserved slugs, 8 KiB SOUL.md,
 			makeCloudBot({ id: "b2", name: "Proposer Bot", slug: "proposer-bot", preset: "proposer", paused: true }),
 			makeCloudBot({ id: "b3", name: "Operator Bot", slug: "operator-bot", preset: "operator", paused: false }),
 		];
-		render(<BotsSidebar bots={bots} nodes={[]} projects={SAMPLE_PROJECTS} selectedBotId="b1" onSelectBot={() => {}} onCreateBot={async () => {}} />);
+		render(
+			<BotsSidebar
+				bots={bots}
+				nodes={[]}
+				projects={SAMPLE_PROJECTS}
+				selectedBotId="b1"
+				onSelectBot={() => {}}
+				onCreateBot={async () => {}}
+			/>,
+		);
 
 		expect(q("[data-bot-row='b1']")?.textContent).toContain("@reader-bot");
 		expect(q("[data-bot-row='b1']")?.textContent).toContain("Reader");
@@ -853,10 +856,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		await waitFor(() =>
 			expect(
 				calls.some(
-					(c) =>
-						c.method === "POST" &&
-						c.url.endsWith("/api/v1/cloud/conversations/cc_direct_1/commands") &&
-						c.body?.type === "abort",
+					(c) => c.method === "POST" && c.url.endsWith("/api/v1/cloud/conversations/cc_direct_1/commands") && c.body?.type === "abort",
 				),
 			).toBe(true),
 		);
@@ -877,7 +877,16 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			requests.push(`${method} ${url}`);
 			if (method === "GET" && url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [bot] });
 			if (method === "GET" && url.endsWith("/api/v1/bots/bot_cloud_1")) {
-				return jsonResponse({ bot, projectIds: ["proj_pika"], slugs: [], automations: [], webhooks: [], conversations: [], runs: [], needs: [] });
+				return jsonResponse({
+					bot,
+					projectIds: ["proj_pika"],
+					slugs: [],
+					automations: [],
+					webhooks: [],
+					conversations: [],
+					runs: [],
+					needs: [],
+				});
 			}
 			if (method === "POST" && url.endsWith("/api/v1/cloud/conversations")) {
 				return jsonResponse(
@@ -928,9 +937,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 
 		// Static regression check: zero "coming soon" strings in useBotsWorkspace.ts or BotChatTab.tsx
 		const cwd = process.cwd();
-		const webDir = existsSync(path.join(cwd, "src/pages/workspace/useBotsWorkspace.ts"))
-			? cwd
-			: path.join(cwd, "apps/web");
+		const webDir = existsSync(path.join(cwd, "src/pages/workspace/useBotsWorkspace.ts")) ? cwd : path.join(cwd, "apps/web");
 		const workspaceHookSrc = readFileSync(path.join(webDir, "src/pages/workspace/useBotsWorkspace.ts"), "utf8");
 		const chatTabSrc = readFileSync(path.join(webDir, "src/nodes/workspace/bots/BotChatTab.tsx"), "utf8");
 		expect(workspaceHookSrc.toLowerCase()).not.toContain("coming soon");
@@ -1010,9 +1017,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		expect(q<HTMLButtonElement>("[data-bot-need-resolve='att_q_1']")!.disabled).toBe(true);
 		fireEvent.change(answerInput, { target: { value: "Yes, tag v0.11.0-rc1" } });
 		fireEvent.click(q("[data-bot-need-resolve='att_q_1']")!);
-		await waitFor(() =>
-			expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "resolved", "Yes, tag v0.11.0-rc1"),
-		);
+		await waitFor(() => expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "resolved", "Yes, tag v0.11.0-rc1"));
 
 		// Hook-level verification: useBotsWorkspace calls POST /api/v1/attention/:id/resolve (NEVER /bots/:id/needs/:id/resolve)
 		const resolvedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -1022,7 +1027,16 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			if (url.includes("/needs/")) throw new Error(`Retired route called: ${url}`);
 			if (method === "GET" && url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [bot] });
 			if (method === "GET" && url.endsWith(`/api/v1/bots/${bot.id}`)) {
-				return jsonResponse({ bot, projectIds: ["proj_pika"], slugs: [], automations: [], webhooks: [], conversations: [], runs: [], needs: v2Needs });
+				return jsonResponse({
+					bot,
+					projectIds: ["proj_pika"],
+					slugs: [],
+					automations: [],
+					webhooks: [],
+					conversations: [],
+					runs: [],
+					needs: v2Needs,
+				});
 			}
 			if (method === "POST" && url.includes("/api/v1/attention/")) {
 				const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -1080,9 +1094,10 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			},
 		];
 		// Stale local-only lastModel is ignored in favor of configured Cloud catalog when defaultModel is unset
-		expect(
-			resolveBotChatModelSelection(null, cloudProviders, { provider: "local-ollama", modelId: "llama3" }),
-		).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
+		expect(resolveBotChatModelSelection(null, cloudProviders, { provider: "local-ollama", modelId: "llama3" })).toEqual({
+			provider: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		});
 
 		// handleTriggerRun forwards bot.defaultModel & defaultThinking and opens the created conversation
 		const bot = makeCloudBot({ defaultModel: "anthropic/claude-sonnet-4-5", defaultThinking: "high" });
@@ -1191,9 +1206,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			createdAt: NOW_MS,
 			updatedAt: NOW_MS,
 		};
-		let messages = [
-			{ id: 1, type: "message", message: { role: "user", content: [{ type: "text", text: "Check deploys" }] } },
-		];
+		let messages = [{ id: 1, type: "message", message: { role: "user", content: [{ type: "text", text: "Check deploys" }] } }];
 		let emitSse!: (evt: CloudSseEvent) => void;
 		let refreshCalls = 0;
 
@@ -1337,25 +1350,13 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		];
 
 		const { rerender } = render(
-			<BotChatTab
-				bot={bot}
-				cloudClient={fakeCloudClient}
-				selectedConversationId="conv_A"
-				sseSupported
-				conversations={conversations}
-			/>,
+			<BotChatTab bot={bot} cloudClient={fakeCloudClient} selectedConversationId="conv_A" sseSupported conversations={conversations} />,
 		);
 		await waitFor(() => expect(emitters.has("conv_A")).toBe(true));
 
 		// Switch immediately from A -> B before conv_A's fetch settles
 		rerender(
-			<BotChatTab
-				bot={bot}
-				cloudClient={fakeCloudClient}
-				selectedConversationId="conv_B"
-				sseSupported
-				conversations={conversations}
-			/>,
+			<BotChatTab bot={bot} cloudClient={fakeCloudClient} selectedConversationId="conv_B" sseSupported conversations={conversations} />,
 		);
 		await waitFor(() => expect(q("[data-bot-chat-transcript]")?.textContent).toContain("Fresh reply in B"));
 
@@ -1479,9 +1480,9 @@ describe("QA regressions — long project keys (#5) and standalone Bots UX (#6)"
 		expect(result.current.cloudUnavailableMessage).not.toContain("bots_cloud_required");
 		expect(result.current.error).toBeNull();
 
-		await expect(
-			result.current.handleCreateBot({ name: "Standalone Bot", slug: "standalone-bot", preset: "proposer" }),
-		).rejects.toThrow(/Cloud Bots require/i);
+		await expect(result.current.handleCreateBot({ name: "Standalone Bot", slug: "standalone-bot", preset: "proposer" })).rejects.toThrow(
+			/Cloud Bots require/i,
+		);
 		expect(createCalls).not.toHaveBeenCalled();
 		unmount();
 	});
@@ -1524,13 +1525,7 @@ describe("QA regressions — long project keys (#5) and standalone Bots UX (#6)"
 		});
 
 		const { unmount: unmountSidebar } = render(
-			<BotsSidebar
-				bots={[]}
-				nodes={[]}
-				cloudUnavailable
-				onSelectBot={() => {}}
-				onCreateBot={onCreateBot}
-			/>,
+			<BotsSidebar bots={[]} nodes={[]} cloudUnavailable onSelectBot={() => {}} onCreateBot={onCreateBot} />,
 		);
 		const sidebarNewBot = q<HTMLButtonElement>("[data-new-bot]")!;
 		expect(sidebarNewBot.disabled).toBe(true);

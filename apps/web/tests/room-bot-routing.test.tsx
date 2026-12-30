@@ -1,14 +1,7 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CloudBotRecord } from "../src/lib/api";
-import type {
-	LogicalProject,
-	RelayBotTarget,
-	RelayRoom,
-	RelayRoomMember,
-	RelayRoomMessage,
-	RelaySuppressedBot,
-} from "../src/lib/types";
+import type { LogicalProject, RelayBotTarget, RelayRoom, RelayRoomMember, RelayRoomMessage, RelaySuppressedBot } from "../src/lib/types";
 import { onlineSession } from "./support/fixtures";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -126,7 +119,9 @@ function createRoutingFetch({
 			postedRooms.push(parsed);
 			const custom = onSaveRoom?.(parsed);
 			if (custom) return custom;
-			const name = String(parsed.name ?? "").trim().replace(/^#/, "");
+			const name = String(parsed.name ?? "")
+				.trim()
+				.replace(/^#/, "");
 			const projectId = typeof parsed.projectId === "string" ? parsed.projectId : undefined;
 			const topic = typeof parsed.topic === "string" ? parsed.topic : undefined;
 			const at = nowIso();

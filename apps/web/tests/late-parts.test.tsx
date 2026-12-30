@@ -2,10 +2,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { type ComponentType, Suspense, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectionIsBack, explainLoad, keepLoading, late, LateError } from "../src/lib/late";
+import { connectionIsBack, explainLoad, keepLoading, LateError, late } from "../src/lib/late";
 import { latePart, onDemand } from "../src/lib/onDemand";
 
-const PAGE = (entry: string) => `<!doctype html><script src="./boot.js"></script><script type="module" src="/u/a/assets/${entry}"></script>`;
+const PAGE = (entry: string) =>
+	`<!doctype html><script src="./boot.js"></script><script type="module" src="/u/a/assets/${entry}"></script>`;
 const page = (entry: string, status = 200) => vi.fn(async () => new Response(PAGE(entry), { status }));
 const gone = () => new TypeError("Failed to fetch dynamically imported module: http://x/assets/a.js");
 const failure = () => document.querySelector<HTMLElement>("[data-late-failure]")?.dataset.lateFailure;
@@ -61,9 +62,15 @@ describe("why a part did not load", () => {
 		expect(vi.mocked(fetch).mock.calls[0]![0].toString()).toBe(`${location.origin}/u/a/`);
 		vi.stubGlobal("fetch", page("index-two.js", 502));
 		expect(await reason()).toBe("offline");
-		vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Failed to fetch"))));
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Promise.reject(new TypeError("Failed to fetch"))),
+		);
 		expect(await reason()).toBe("offline");
-		vi.stubGlobal("fetch", vi.fn(async () => new Response("<!doctype html><h1>Sign in</h1>")));
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response("<!doctype html><h1>Sign in</h1>")),
+		);
 		expect(await reason()).toBe("failed");
 	});
 	it("asks a server on this machine also without a network, once", async () => {
@@ -83,7 +90,12 @@ describe("a part in its place", () => {
 	it("leaves what is beside it alone, and Try again loads it", async () => {
 		const { load, mounts } = parts("fails", "works");
 		const Part = onDemand(load, <i>wait</i>, { name: "The code editor" });
-		render(<><textarea defaultValue="typed" /><Part label="here" /></>);
+		render(
+			<>
+				<textarea defaultValue="typed" />
+				<Part label="here" />
+			</>,
+		);
 		expect(screen.getByText("wait")).toBeTruthy();
 		await settle();
 		expect(failure()).toBe("failed");
@@ -97,7 +109,11 @@ describe("a part in its place", () => {
 
 	it("offers a reload, and no Try again, once trying again did not help", async () => {
 		const Part = latePart(parts("fails", "fails").load);
-		render(<Suspense><Part label="" /></Suspense>);
+		render(
+			<Suspense>
+				<Part label="" />
+			</Suspense>,
+		);
 		await settle();
 		fireEvent.click(screen.getByText("Try again"));
 		await settle();
@@ -110,7 +126,11 @@ describe("a part in its place", () => {
 		vi.stubGlobal("fetch", page("index-two.js"));
 		const { load } = parts("fails", "works");
 		const Part = latePart(load);
-		render(<Suspense><Part label="" /></Suspense>);
+		render(
+			<Suspense>
+				<Part label="" />
+			</Suspense>,
+		);
 		await settle();
 		expect(screen.getByText("Pika was updated")).toBeTruthy();
 		expect(screen.getByText("Reload")).toBeTruthy();
@@ -119,31 +139,40 @@ describe("a part in its place", () => {
 		expect(load).toHaveBeenCalledTimes(1);
 	});
 
-	it.each([["the browser is online", () => window.dispatchEvent(new Event("online"))], ["the server is connected", connectionIsBack]])(
-		"loads by itself when %s, once each time, and never in between",
-		async (_name, back) => {
-			online = false;
-			const { load } = parts("fails", "fails", "works");
-			const Part = latePart(load);
-			render(<Suspense><Part label="here" /></Suspense>);
-			await settle();
-			expect(failure()).toBe("offline");
-			await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 300))));
-			expect(load).toHaveBeenCalledTimes(1);
-			act(() => void back());
-			await settle();
-			expect([load.mock.calls.length, failure()]).toEqual([2, "offline"]);
-			act(() => void back());
-			await settle();
-			expect(load).toHaveBeenCalledTimes(3);
-			expect(screen.getByText("here")).toBeTruthy();
-		},
-	);
+	it.each([
+		["the browser is online", () => window.dispatchEvent(new Event("online"))],
+		["the server is connected", connectionIsBack],
+	])("loads by itself when %s, once each time, and never in between", async (_name, back) => {
+		online = false;
+		const { load } = parts("fails", "fails", "works");
+		const Part = latePart(load);
+		render(
+			<Suspense>
+				<Part label="here" />
+			</Suspense>,
+		);
+		await settle();
+		expect(failure()).toBe("offline");
+		await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 300))));
+		expect(load).toHaveBeenCalledTimes(1);
+		act(() => void back());
+		await settle();
+		expect([load.mock.calls.length, failure()]).toEqual([2, "offline"]);
+		act(() => void back());
+		await settle();
+		expect(load).toHaveBeenCalledTimes(3);
+		expect(screen.getByText("here")).toBeTruthy();
+	});
 
 	it("has one attempt for all who show it, and all get it", async () => {
 		const { load } = parts("fails", "works");
 		const Part = onDemand(load);
-		render(<><Part label="one" /><Part label="two" /></>);
+		render(
+			<>
+				<Part label="one" />
+				<Part label="two" />
+			</>,
+		);
 		await settle();
 		expect(document.querySelectorAll("[data-late-failure]")).toHaveLength(2);
 		act(connectionIsBack);

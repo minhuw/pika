@@ -1,6 +1,6 @@
-import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { type QueryClient, skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { useApi, type PikaApi } from "../lib/api";
+import { type PikaApi, useApi } from "../lib/api";
 import { dataId } from "../lib/dataId";
 import type { Entry, SessionTrace, TraceRecord, TraceTurn } from "../lib/types";
 import { recordSpan } from "./kinds";
@@ -112,7 +112,11 @@ export function useDescendantTraces(root: SessionTrace, enabled: boolean): Desce
 	const queryClient = useQueryClient();
 	const [ids, setIds] = useState<string[]>([]);
 	const queries = useQueries({
-		queries: (enabled ? ids : []).map((id) => ({ queryKey: traceKey(id), queryFn: () => fetchTrace(api, id, queryClient), staleTime: 60_000 })),
+		queries: (enabled ? ids : []).map((id) => ({
+			queryKey: traceKey(id),
+			queryFn: () => fetchTrace(api, id, queryClient),
+			staleTime: 60_000,
+		})),
 	});
 	const signature = queries.map((query) => `${query.status}:${dataId(query.data)}`).join(",");
 	const loaded = useMemo(() => {

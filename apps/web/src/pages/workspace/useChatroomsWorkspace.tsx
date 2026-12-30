@@ -2,8 +2,8 @@ import { type MutableRefObject, useCallback, useMemo } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useSigningOut } from "../../components/Layout";
 import {
-	type MessengerController,
 	MessengerCanvasView,
+	type MessengerController,
 	MessengerSidebarView,
 	type ThreadSelection,
 	useMessengerController,
@@ -107,14 +107,7 @@ export function ChatroomsWorkbenchSidebar({
 			</div>
 		);
 	}
-	return (
-		<MessengerSidebarView
-			ctrl={ctrl.messenger}
-			embeddedInShell
-			commands={commands}
-			onNavigate={onNavigate}
-		/>
-	);
+	return <MessengerSidebarView ctrl={ctrl.messenger} embeddedInShell commands={commands} onNavigate={onNavigate} />;
 }
 
 export function ChatroomsWorkbenchCanvas({ ctrl }: { ctrl: ChatroomsWorkspaceController }) {

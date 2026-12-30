@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ShortcutKeys } from "../components/Keycap";
+import { Button } from "../components/ui/button";
 import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../components/ui/preview-card";
 import { FAMILIES, FAMILY_LABELS } from "./kinds";
 import { KindBullet } from "./parts";
@@ -31,10 +32,10 @@ export function LedgerHelp() {
 				<PreviewCardTrigger
 					delay={0}
 					closeDelay={150}
-					render={<button type="button" />}
+					render={<Button type="button" variant="outline" size="xs" />}
 					aria-label="Keyboard shortcuts and colors"
 					aria-describedby={open ? "ledger-help" : undefined}
-					className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-meta leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-blue-glyph focus-visible:text-ink"
+					className="border-line bg-raised text-meta leading-none text-muted hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-blue-glyph focus-visible:text-ink"
 				>
 					?
 				</PreviewCardTrigger>

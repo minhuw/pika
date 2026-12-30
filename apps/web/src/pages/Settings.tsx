@@ -5,7 +5,7 @@ import type { SettingsWorkspaceContext } from "../components/settings/SettingsSe
 import { useDesktop } from "../lib/desktop";
 import { useHealth } from "../lib/relay";
 import { useWorkspaceMode } from "../lib/workspaceMode";
-import { ClientSettingsView, type ClientSettingsSection, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
+import { type ClientSettingsSection, ClientSettingsView, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 
 export { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../components/settings/SettingsSections";
 
@@ -16,8 +16,10 @@ export interface SettingsPageProps {
 	workspace?: SettingsWorkspaceContext;
 }
 
-
-function resolveInitialSection(routeSection: string | undefined, initialTab: SettingsTab | ClientSettingsSection | undefined): ClientSettingsSection {
+function resolveInitialSection(
+	routeSection: string | undefined,
+	initialTab: SettingsTab | ClientSettingsSection | undefined,
+): ClientSettingsSection {
 	if (routeSection && isClientSettingsSection(routeSection)) return routeSection;
 	if (initialTab && isClientSettingsSection(initialTab)) return initialTab;
 	return "general";
@@ -57,7 +59,8 @@ export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) 
 				selectedNodeId={activeNodeId}
 				onSelectNodeId={(nodeId) => {
 					setLocalNodeId(nodeId);
-					if (hasRouteParams || !initialTab) navigate(nodeId ? `/settings/nodes/${encodeURIComponent(nodeId)}` : "/settings/nodes", { replace: true });
+					if (hasRouteParams || !initialTab)
+						navigate(nodeId ? `/settings/nodes/${encodeURIComponent(nodeId)}` : "/settings/nodes", { replace: true });
 				}}
 				onClose={() =>
 					navigate(

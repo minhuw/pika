@@ -5,7 +5,9 @@ import { CLI_TONES, cliToneForCommand, extractBashCommands, parseBashPlan } from
 describe("extractBashCommands static POSIX analyzer", () => {
 	it("extracts deduplicated binary-level tool names from real chained commands while stripping cd, pipes, redirects, and quotes", () => {
 		expect(
-			extractBashCommands("cd /Users/minhuw/Code/tokenzhang.com && git status --short && git diff --stat && git diff src/styles/global.css"),
+			extractBashCommands(
+				"cd /Users/minhuw/Code/tokenzhang.com && git status --short && git diff --stat && git diff src/styles/global.css",
+			),
 		).toEqual(["git"]);
 
 		expect(
@@ -13,23 +15,29 @@ describe("extractBashCommands static POSIX analyzer", () => {
 		).toEqual(["git"]);
 
 		expect(
-			extractBashCommands("cd /Users/minhuw/Code/tokenzhang.com && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai"),
+			extractBashCommands(
+				"cd /Users/minhuw/Code/tokenzhang.com && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai",
+			),
 		).toEqual(["sed", "curl", "rg"]);
 
 		expect(
-			extractBashCommands("cd /Users/minhuw/Code/tokenzhang.com && curl -s http://127.0.0.1:4321/ > /tmp/tz-en.html && rg -c 'is-self' /tmp/tz-en.html"),
+			extractBashCommands(
+				"cd /Users/minhuw/Code/tokenzhang.com && curl -s http://127.0.0.1:4321/ > /tmp/tz-en.html && rg -c 'is-self' /tmp/tz-en.html",
+			),
 		).toEqual(["curl", "rg"]);
 
-		expect(
-			extractBashCommands('cd /Users/minhuw/Code/tokenzhang.com && git commit -q -m "fix: a && b | c; echo nope"'),
-		).toEqual(["git"]);
+		expect(extractBashCommands('cd /Users/minhuw/Code/tokenzhang.com && git commit -q -m "fix: a && b | c; echo nope"')).toEqual(["git"]);
 	});
 
 	it("unwraps env vars, sudo/timeout wrappers, exec/uv runners, and python -m invocations down to the binary name", () => {
 		expect(extractBashCommands("PIKA_PRICES=off cargo test --workspace")).toEqual(["cargo"]);
 		expect(extractBashCommands("pnpm --filter @pika/web run typecheck")).toEqual(["pnpm"]);
 		expect(extractBashCommands("pnpm --filter @pika/web exec vitest run tests/worklog-group.test.tsx")).toEqual(["vitest"]);
-		expect(extractBashCommands("git -C /repo status && sudo timeout 30 wrangler deploy && gh pr view 12")).toEqual(["git", "wrangler", "gh"]);
+		expect(extractBashCommands("git -C /repo status && sudo timeout 30 wrangler deploy && gh pr view 12")).toEqual([
+			"git",
+			"wrangler",
+			"gh",
+		]);
 		expect(extractBashCommands("python3 -m pytest -q tests/")).toEqual(["pytest"]);
 		expect(extractBashCommands("uv run pytest -q")).toEqual(["pytest"]);
 		expect(extractBashCommands("bash scripts/e2e.sh")).toEqual(["e2e.sh"]);
@@ -42,30 +50,16 @@ describe("extractBashCommands static POSIX analyzer", () => {
 	});
 
 	it("skips heredoc bodies and fd redirections without inventing spurious commands", () => {
-		expect(
-			extractBashCommands("python3 - <<'PY'\nimport sys\nprint('hello')\nPY\nrg -n foo src/ 2>&1"),
-		).toEqual(["python3", "rg"]);
-		expect(
-			extractBashCommands("cat <<-EOF > /tmp/out.txt\n\tline one\n\tEOF"),
-		).toEqual(["cat"]);
+		expect(extractBashCommands("python3 - <<'PY'\nimport sys\nprint('hello')\nPY\nrg -n foo src/ 2>&1")).toEqual(["python3", "rg"]);
+		expect(extractBashCommands("cat <<-EOF > /tmp/out.txt\n\tline one\n\tEOF")).toEqual(["cat"]);
 	});
 
 	it("handles compound Bash syntax (for/if/subshell), bash -c inline scripts, assignment command substitutions, and ignores commit-message $(cat <<EOF)", () => {
-		expect(
-			extractBashCommands('git commit -m "$(cat <<\'EOF\'\nfix: steady homepage panels\nEOF\n)"'),
-		).toEqual(["git"]);
-		expect(
-			extractBashCommands('HTML=$(curl -s http://127.0.0.1:4321/) && printf "%s" "$HTML" | rg is-self'),
-		).toEqual(["curl", "rg"]);
-		expect(
-			extractBashCommands('for f in src/*.ts; do rg "foo" "$f" | head -n 5; done'),
-		).toEqual(["rg"]);
-		expect(
-			extractBashCommands("if git diff --quiet; then (cd apps/web && pnpm typecheck); else git status; fi"),
-		).toEqual(["git", "pnpm"]);
-		expect(
-			extractBashCommands('bash -lc "cd /repo && pnpm --filter @pika/web exec vitest run"'),
-		).toEqual(["vitest"]);
+		expect(extractBashCommands("git commit -m \"$(cat <<'EOF'\nfix: steady homepage panels\nEOF\n)\"")).toEqual(["git"]);
+		expect(extractBashCommands('HTML=$(curl -s http://127.0.0.1:4321/) && printf "%s" "$HTML" | rg is-self')).toEqual(["curl", "rg"]);
+		expect(extractBashCommands('for f in src/*.ts; do rg "foo" "$f" | head -n 5; done')).toEqual(["rg"]);
+		expect(extractBashCommands("if git diff --quiet; then (cd apps/web && pnpm typecheck); else git status; fi")).toEqual(["git", "pnpm"]);
+		expect(extractBashCommands('bash -lc "cd /repo && pnpm --filter @pika/web exec vitest run"')).toEqual(["vitest"]);
 	});
 
 	it("maps known CLI binaries & MCP servers (including -mcp/-server suffixes) to logos and canonical MCP names, falling back cleanly otherwise", () => {

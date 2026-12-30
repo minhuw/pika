@@ -12,7 +12,15 @@ import { createFakeServer } from "./support/server";
 const $ = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
 const at = "2026-12-24T09:00:00Z";
 const room = (name: string, lastAt = at) => ({
-	room: { name, createdAt: at, updatedAt: lastAt, messageCount: 0, members: [{ sessionId: "s-web", name: "Frontend", project: "pika", device: "mini", state: "idle" as const, online: true, joinedAt: at }] },
+	room: {
+		name,
+		createdAt: at,
+		updatedAt: lastAt,
+		messageCount: 0,
+		members: [
+			{ sessionId: "s-web", name: "Frontend", project: "pika", device: "mini", state: "idle" as const, online: true, joinedAt: at },
+		],
+	},
 	messages: [],
 });
 const draftEntries = () =>
@@ -26,7 +34,8 @@ const draftEntries = () =>
 			}
 		})
 		.filter((row): row is Record<string, unknown> => Boolean(row && isValidEntry(row) && row.kind === "message"));
-const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const reply = (body: unknown, status = 200) =>
+	new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const posted = () => reply({ id: "m1", status: "delivered", notified: [] });
 
 /** Each message waits for `answer`. */
@@ -173,7 +182,18 @@ describe.each(["/chatrooms", "/workspace/chatrooms"])("a message typed in %s", (
 		const other = first === "room:beta" ? "alpha" : "beta";
 		const entry = server.state.relayRooms.find((item) => item.room.name === other)!;
 		const now = new Date(Date.now() + 60_000).toISOString();
-		const message = { id: "m9", seq: 1, room: other, from: { kind: "web" as const }, text: "news", mentions: [], notified: [], urgent: false, hops: 0, at: now };
+		const message = {
+			id: "m9",
+			seq: 1,
+			room: other,
+			from: { kind: "web" as const },
+			text: "news",
+			mentions: [],
+			notified: [],
+			urgent: false,
+			hops: 0,
+			at: now,
+		};
 		Object.assign(entry.room, { updatedAt: now, lastMessage: message });
 		entry.messages.push(message);
 		await act(() => vi.advanceTimersByTimeAsync(12_000));
@@ -195,7 +215,13 @@ describe("a reply typed in the inspector", () => {
 		const card = (agentId: string) => (
 			<ApiContext.Provider value={api}>
 				<MessageDraftsContext.Provider value={drafts}>
-					<FloatingHighlightsCard open onClose={() => {}} streamTarget={{ nodeId: "n", agentId } as never} chatrooms={[{ room: "alpha", unread: 0, peerCount: 1 }]} onSelectChatroom={() => {}} />
+					<FloatingHighlightsCard
+						open
+						onClose={() => {}}
+						streamTarget={{ nodeId: "n", agentId } as never}
+						chatrooms={[{ room: "alpha", unread: 0, peerCount: 1 }]}
+						onSelectChatroom={() => {}}
+					/>
 				</MessageDraftsContext.Provider>
 			</ApiContext.Provider>
 		);

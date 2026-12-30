@@ -4,7 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { AgentInfo, PendingAgentUIRequest } from "../src/nodes/contract";
 import { nodeCrypto } from "./support/fakeNode";
 import { makeAgent, reply, replyError } from "./support/workspace";
-import { mountWorkspacePage, type MountWorkspacePageOptions } from "./support/workspaceMount";
+import { type MountWorkspacePageOptions, mountWorkspacePage } from "./support/workspaceMount";
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
@@ -23,7 +23,15 @@ const QUESTION: Extract<PendingAgentUIRequest, { method: "ask_user" }> = {
 	createdAt: 1_796_650_000_000,
 	payload: {
 		questions: [
-			{ id: "where", prompt: "Which backend?", kind: "single", options: [{ id: "sqlite", label: "SQLite" }, { id: "pg", label: "Postgres" }] },
+			{
+				id: "where",
+				prompt: "Which backend?",
+				kind: "single",
+				options: [
+					{ id: "sqlite", label: "SQLite" },
+					{ id: "pg", label: "Postgres" },
+				],
+			},
 			{ id: "why", prompt: "Why?", kind: "text", required: false },
 		],
 	},
@@ -57,7 +65,11 @@ const reload = async (page: Awaited<ReturnType<typeof mount>>, options?: MountWo
 	page.view.unmount();
 	return mount(options, agentId);
 };
-const code = () => localStorage.setItem("pika.nodes.layout", JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }));
+const code = () =>
+	localStorage.setItem(
+		"pika.nodes.layout",
+		JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }),
+	);
 
 describe("a message that was typed and not sent", () => {
 	it("is there after another agent was opened", async () => {
@@ -172,7 +184,14 @@ describe("answers that were typed and not sent", () => {
 			agents,
 			onMessage: (msg, node) => {
 				if (msg.type !== "agent.attach" || msg.agentId !== "ag-a") return;
-				reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "waiting_approval", pendingRequests: [QUESTION] });
+				reply(node, msg.id, {
+					entries: [],
+					hasMoreBefore: false,
+					resync: false,
+					generation: 1,
+					runState: "waiting_approval",
+					pendingRequests: [QUESTION],
+				});
 				return true;
 			},
 		};

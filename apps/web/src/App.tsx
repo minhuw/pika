@@ -1,16 +1,26 @@
 import { QueryClient, QueryClientContext, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, type ReactNode, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { AuthGate } from "./components/AuthGate";
 import { DesktopPairing } from "./components/DesktopPairing";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
-import { Skeleton, SkeletonLines } from "./components/ui";
+import { Button, Skeleton, SkeletonLines } from "./components/ui";
 import { PortalContainer } from "./components/ui/portal";
 import { AppToastProvider } from "./components/ui/toast";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
-import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
+import {
+	type DesktopConfig,
+	DesktopContext,
+	type DesktopState,
+	desktopConfigChanged,
+	getDesktopBridge,
+	parseApiBaseMeta,
+	setApiBaseMeta,
+	syncDesktopMeta,
+	useDesktop as useDesktopState,
+} from "./lib/desktop";
 import { latePart } from "./lib/onDemand";
 import { hasWorkspaceFeature, useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
@@ -20,7 +30,9 @@ import type { SettingsPageProps } from "./pages/Settings";
 
 // Route-level code splitting: every primary page loads on demand so the initial `index.js` entry stays lean.
 // One that does not load says so in its own place (`latePart`).
-const ActiveSessionsPage = latePart(() => import("./pages/ActiveSessions").then((module) => module.ActiveSessionsPage), { name: "The list of active sessions" });
+const ActiveSessionsPage = latePart(() => import("./pages/ActiveSessions").then((module) => module.ActiveSessionsPage), {
+	name: "The list of active sessions",
+});
 const ArenaPage = latePart(() => import("./pages/Arena").then((module) => module.ArenaPage), { name: "Arena" });
 const ChatroomsPage = latePart(() => import("./pages/Chatrooms").then((module) => module.ChatroomsPage), { name: "The chatrooms" });
 const DocsPage = latePart(() => import("./pages/Docs").then((module) => module.DocsPage), { name: "The documentation" });
@@ -29,9 +41,13 @@ const HerderRunPage = latePart(() => import("./pages/HerderRuns").then((module) 
 const HerderRunsPage = latePart(() => import("./pages/HerderRuns").then((module) => module.HerderRunsPage), { name: "The Herder runs" });
 const MemoryPage = latePart(() => import("./pages/Memory").then((module) => module.MemoryPage), { name: "Memory" });
 const SearchPage = latePart(() => import("./pages/Search").then((module) => module.SearchPage), { name: "Search" });
-const SessionListPage = latePart(() => import("./pages/SessionList").then((module) => module.SessionListPage), { name: "The list of sessions" });
+const SessionListPage = latePart(() => import("./pages/SessionList").then((module) => module.SessionListPage), {
+	name: "The list of sessions",
+});
 const SessionViewPage = latePart(() => import("./pages/SessionView").then((module) => module.SessionViewPage), { name: "The session" });
-const SettingsPage = latePart<SettingsPageProps>(() => import("./pages/Settings").then((module) => module.SettingsPage), { name: "Settings" });
+const SettingsPage = latePart<SettingsPageProps>(() => import("./pages/Settings").then((module) => module.SettingsPage), {
+	name: "Settings",
+});
 const StatisticsPage = latePart(() => import("./pages/Statistics").then((module) => module.StatisticsPage), { name: "Statistics" });
 // Workspace bundles Ghostty VT and its renderers; it loads on demand too.
 const WorkspacePage = latePart(() => import("./pages/Workspace").then((module) => module.WorkspacePage), { name: "Workspace" });
@@ -87,20 +103,12 @@ function WorkspaceErrorFallback({ error, reset }: { error: unknown; reset: () =>
 				<h1 className="text-ui font-semibold text-ink">Workspace failed to render</h1>
 				<p className="mt-1.5 break-words font-mono text-meta text-muted">{detail}</p>
 				<div className="mt-4 flex items-center gap-2">
-					<button
-						type="button"
-						onClick={reset}
-						className="inline-flex h-7 items-center rounded-sm bg-ink px-3 text-meta font-medium text-page transition-opacity hover:opacity-85"
-					>
+					<Button type="button" onClick={reset}>
 						Try again
-					</button>
-					<button
-						type="button"
-						onClick={() => window.location.reload()}
-						className="inline-flex h-7 items-center rounded-sm border border-line bg-soft px-3 text-meta font-medium text-ink transition-colors hover:bg-hover"
-					>
+					</Button>
+					<Button type="button" variant="secondary" onClick={() => window.location.reload()}>
 						Reload window
-					</button>
+					</Button>
 				</div>
 			</div>
 		</div>
@@ -300,13 +308,54 @@ export function AppRoutes() {
 	return (
 		<WorkspaceModeBridge>
 			<Routes>
-				<Route path="docs/*" element={<Suspense fallback={<main className="p-8" role="status">Loading documentation…</main>}><DocsPage /></Suspense>} />
+				<Route
+					path="docs/*"
+					element={
+						<Suspense
+							fallback={
+								<main className="p-8" role="status">
+									Loading documentation…
+								</main>
+							}
+						>
+							<DocsPage />
+						</Suspense>
+					}
+				/>
 				<Route path="login" element={isDesktop ? <Navigate to="/workspace" replace /> : <LoginPage />} />
 				<Route path="public" element={<PublicLayout />}>
-					<Route index element={<Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
-					<Route path="s/:id" element={<Suspense fallback={<SessionPageLoading />}><SessionViewPage /></Suspense>} />
-					<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
-					<Route path="search" element={<Suspense fallback={<PageLoading />}><SearchPage /></Suspense>} />
+					<Route
+						index
+						element={
+							<Suspense fallback={<PageLoading />}>
+								<SessionListPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="s/:id"
+						element={
+							<Suspense fallback={<SessionPageLoading />}>
+								<SessionViewPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="statistics"
+						element={
+							<Suspense fallback={<SessionPageLoading />}>
+								<StatisticsPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="search"
+						element={
+							<Suspense fallback={<PageLoading />}>
+								<SearchPage />
+							</Suspense>
+						}
+					/>
 					<Route path="*" element={<NotFoundPage />} />
 				</Route>
 				<Route element={<AuthGate />}>
@@ -320,14 +369,60 @@ export function AppRoutes() {
 					<Route path="workspace/cloud/:conversationId?" element={<WorkspaceRoute />} />
 					<Route path="workspace/documents/:documentId?" element={<WorkspaceRoute />} />
 					<Route path="workspace/:node?/:terminal?" element={<WorkspaceRoute />} />
-					<Route path="pair/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><PairPage /></Suspense>} />
+					<Route
+						path="pair/:nodeId"
+						element={
+							<Suspense fallback={<WorkspaceLoading />}>
+								<PairPage />
+							</Suspense>
+						}
+					/>
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
-					<Route path="settings" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
-					<Route path="settings/nodes/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage initialTab="nodes" /></Suspense>} />
-					<Route path="settings/:section" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
+					<Route
+						path="settings"
+						element={
+							<Suspense fallback={<WorkspaceLoading />}>
+								<SettingsPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="settings/nodes/:nodeId"
+						element={
+							<Suspense fallback={<WorkspaceLoading />}>
+								<SettingsPage initialTab="nodes" />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="settings/:section"
+						element={
+							<Suspense fallback={<WorkspaceLoading />}>
+								<SettingsPage />
+							</Suspense>
+						}
+					/>
 					<Route element={<Layout />}>
-						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
-						<Route path="sessions" element={<Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
+						<Route
+							index
+							element={
+								isDesktop ? (
+									<Navigate to="/workspace" replace />
+								) : (
+									<Suspense fallback={<PageLoading />}>
+										<SessionListPage />
+									</Suspense>
+								)
+							}
+						/>
+						<Route
+							path="sessions"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<SessionListPage />
+								</Suspense>
+							}
+						/>
 						<Route
 							path="s/:id"
 							element={
@@ -336,16 +431,86 @@ export function AppRoutes() {
 								</Suspense>
 							}
 						/>
-						<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
-						<Route path="extensions" element={<Suspense fallback={<PageLoading />}><ExtensionsPage /></Suspense>} />
-						<Route path="arena" element={<Suspense fallback={<PageLoading />}><ArenaPage /></Suspense>} />
-						<Route path="runs" element={<Suspense fallback={<PageLoading />}><HerderRunsPage /></Suspense>} />
-						<Route path="runs/:id" element={<Suspense fallback={<PageLoading />}><HerderRunPage /></Suspense>} />
-						<Route path="active" element={<Suspense fallback={<PageLoading />}><ActiveSessionsPage /></Suspense>} />
-						<Route path="chatrooms" element={<Suspense fallback={<PageLoading />}><ChatroomsPage /></Suspense>} />
-						<Route path="chatrooms/:room" element={<Suspense fallback={<PageLoading />}><ChatroomsPage /></Suspense>} />
-						<Route path="memory" element={<Suspense fallback={<PageLoading />}><MemoryPage /></Suspense>} />
-						<Route path="search" element={<Suspense fallback={<PageLoading />}><SearchPage /></Suspense>} />
+						<Route
+							path="statistics"
+							element={
+								<Suspense fallback={<SessionPageLoading />}>
+									<StatisticsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="extensions"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<ExtensionsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="arena"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<ArenaPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="runs"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<HerderRunsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="runs/:id"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<HerderRunPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="active"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<ActiveSessionsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="chatrooms"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<ChatroomsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="chatrooms/:room"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<ChatroomsPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="memory"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<MemoryPage />
+								</Suspense>
+							}
+						/>
+						<Route
+							path="search"
+							element={
+								<Suspense fallback={<PageLoading />}>
+									<SearchPage />
+								</Suspense>
+							}
+						/>
 						<Route path="*" element={<NotFoundPage />} />
 					</Route>
 				</Route>

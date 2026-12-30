@@ -12,12 +12,7 @@ import {
 } from "../src/components/settings/UnifiedProvidersSection";
 import { ApiContext, PikaApi } from "../src/lib/api";
 import { HEALTH_KEY } from "../src/lib/relay";
-import type {
-	ProviderNodeSyncView,
-	ProviderSettingsEntry,
-	ProvidersSettingsResponse,
-	PutProviderInput,
-} from "../src/lib/types";
+import type { ProviderNodeSyncView, ProviderSettingsEntry, ProvidersSettingsResponse, PutProviderInput } from "../src/lib/types";
 import { NodeRequestError } from "../src/nodes/channel";
 import { ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import type { NodesClient } from "../src/nodes/client";
@@ -85,10 +80,7 @@ function makeResponse(overrides: Partial<ProvidersSettingsResponse> = {}): Provi
 	};
 }
 
-function renderSection(
-	fetchImpl: typeof fetch,
-	props: Partial<React.ComponentProps<typeof UnifiedProvidersSection>> = {},
-) {
+function renderSection(fetchImpl: typeof fetch, props: Partial<React.ComponentProps<typeof UnifiedProvidersSection>> = {}) {
 	const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	const api = new PikaApi("/", fetchImpl);
 	const view = render(
@@ -220,7 +212,18 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		let state = makeResponse({
 			revision: 0,
 			snapshotRev: 0,
-			nodes: [makeNodeSync({ nodeId: "n1", name: "Studio Mac", online: true, cloudAgentV1: true, syncedRevision: null, snapshotRev: null, providerCount: null, modelCount: null })],
+			nodes: [
+				makeNodeSync({
+					nodeId: "n1",
+					name: "Studio Mac",
+					online: true,
+					cloudAgentV1: true,
+					syncedRevision: null,
+					snapshotRev: null,
+					providerCount: null,
+					modelCount: null,
+				}),
+			],
 		});
 		const puts: PutProviderInput[][] = [];
 		let deletes = 0;
@@ -240,11 +243,7 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 					providers: body.providers.map((p) => {
 						const prev = state.providers.find((x) => x.id === p.id);
 						const hasApiKey = p.clearApiKey ? false : Boolean(p.apiKey) || Boolean(prev?.hasApiKey);
-						const keyHint = p.clearApiKey
-							? null
-							: p.apiKey
-								? `••••${p.apiKey.slice(-4)}`
-								: (prev?.keyHint ?? null);
+						const keyHint = p.clearApiKey ? null : p.apiKey ? `••••${p.apiKey.slice(-4)}` : (prev?.keyHint ?? null);
 						const isHttps = Boolean(p.baseUrl?.startsWith("https://"));
 						const cloudReady = Boolean(p.enabled !== false && isHttps && hasApiKey);
 						return {
@@ -421,18 +420,12 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 			expect(sameOrigin.payload[0]!.headers).toEqual({ "OpenAI-Organization": "org-1" });
 		}
 		// Origin change without new API key or clearApiKey rejected
-		expect(
-			serializeProvidersForSave([{ ...baseRow, baseUrl: "https://proxy.other.example.com/v1" }]),
-		).toMatchObject({
+		expect(serializeProvidersForSave([{ ...baseRow, baseUrl: "https://proxy.other.example.com/v1" }])).toMatchObject({
 			ok: false,
 			error: expect.stringMatching(/origin changed.*API key/i),
 		});
 		// Origin change with new API key but unconfirmed headers rejected
-		expect(
-			serializeProvidersForSave([
-				{ ...baseRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new" },
-			]),
-		).toMatchObject({
+		expect(serializeProvidersForSave([{ ...baseRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new" }])).toMatchObject({
 			ok: false,
 			error: expect.stringMatching(/origin changed.*custom headers/i),
 		});
@@ -756,7 +749,9 @@ describe("Astra 6.3 regressions — docked SaveBar & model chip overflow", () =>
 		const initial = makeResponse({
 			revision: 1,
 			snapshotRev: 1,
-			providers: [makeProvider({ id: "qa-local", name: "QA Local", kind: "direct", baseUrl: "https://api.openai.com/v1", hasApiKey: true })],
+			providers: [
+				makeProvider({ id: "qa-local", name: "QA Local", kind: "direct", baseUrl: "https://api.openai.com/v1", hasApiKey: true }),
+			],
 		});
 		renderWithApi(
 			<ClientSettingsView section="models" onSelectSection={() => {}} onClose={() => {}} />,
@@ -807,7 +802,7 @@ describe("Astra 6.3 regressions — docked SaveBar & model chip overflow", () =>
 		// Models block is full width, outside the two-column field grid.
 		const modelsBlock = chip.closest("[data-provider-models]")!;
 		expect(modelsBlock.className).toContain("w-full");
-		expect(chip.closest(".sm\:grid-cols-2")).toBeNull();
+		expect(chip.closest(".sm:grid-cols-2")).toBeNull();
 		// Chip text truncates inside a capped chip; Remove stays shrink-0 and visible.
 		expect(chip.className).toContain("max-w-full");
 		expect(chip.className).toContain("min-w-0");

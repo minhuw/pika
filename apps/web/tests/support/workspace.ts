@@ -1,7 +1,7 @@
 import { act, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import type { WorkspaceSummary } from "../../src/lib/types";
-import { NodesClient, type AgentThreadState, type NodeView } from "../../src/nodes/client";
+import { type AgentThreadState, NodesClient, type NodeView } from "../../src/nodes/client";
 import type {
 	AgentAttachEntry,
 	AgentInfo,
@@ -435,9 +435,7 @@ export async function connectFakeClient(options: ConnectFakeClientOptions = {}) 
 	const wired = wireFakeNodeRpc(fake, { ...options, checkouts });
 
 	const baseCreate = socketTo(fake, nodeName);
-	const create = options.latencyController
-		? () => wrapWebSocketWithLatency(baseCreate(), options.latencyController!)
-		: baseCreate;
+	const create = options.latencyController ? () => wrapWebSocketWithLatency(baseCreate(), options.latencyController!) : baseCreate;
 
 	const store = options.pairFlow ? new MemoryKeyStore() : (await pinFakeNode(fake, nodeName)).store;
 	const client = new NodesClient({

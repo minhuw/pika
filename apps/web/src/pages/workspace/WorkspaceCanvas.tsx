@@ -1,17 +1,20 @@
 import { type ReactNode, useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { Icon } from "../../components/icons";
-import { Button, Callout } from "../../components/ui";
+import { Button, Callout, IconButton, Pressable } from "../../components/ui";
 import { PortalContainer } from "../../components/ui/portal";
+import type { DocumentMachines } from "../../documents/host";
+import { usePhoneViewport } from "../../lib/phone";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "../../nodes/chrome/SidebarColumn";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
-import { agentLabel, type AgentThreadState, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
+import { type AgentThreadState, agentLabel, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
 import type { AgentInfo, AgentModelProviderCatalog, Checkout, TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
@@ -19,25 +22,25 @@ import { DesktopTab } from "../../nodes/panes/DesktopTab";
 import type { Renderer } from "../../nodes/renderer";
 import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
-import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
-import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
-import { resolveAgentMemoryScope } from "../../nodes/workspace/projectContext";
+import { BotsCanvas } from "../../nodes/workspace/BotsView";
+import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
+import type { FileAgents } from "../../nodes/workspace/fileAgents";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { MachineCanvas } from "../../nodes/workspace/MachineCanvas";
-import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
+import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
-import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
+import { resolveAgentMemoryScope } from "../../nodes/workspace/projectContext";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
-import type { DocumentMachines } from "../../documents/host";
-import type { FileAgents } from "../../nodes/workspace/fileAgents";
-import type { CodeContextSelection, SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
 import type { SlotRegistry } from "../../nodes/workspace/slots";
+import type { CodeContextSelection, SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
 import { TerminalLayer } from "../../nodes/workspace/TerminalLayer";
 import { ThreadTabShell } from "../../nodes/workspace/ThreadTabShell";
 import { WorkspaceView } from "../../nodes/workspace/WorkspaceView";
+import { selectWorkspaceCanvas } from "./shellSelectors";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { ChatroomsWorkbenchCanvas, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
@@ -45,10 +48,7 @@ import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import type { SelectMajorModeTarget } from "./useWorkspaceCommands";
-import { usePhoneViewport } from "../../lib/phone";
-import { selectWorkspaceCanvas } from "./shellSelectors";
 import { useCompanionOpen, useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
-import { useShallow } from "zustand/react/shallow";
 import { NodeGate } from "./WorkspaceSidebars";
 
 /** Shared non-node workspace domain canvases (`pika`, `fleet`, `chatrooms`) reused by connected & fallback shells. */
@@ -310,7 +310,9 @@ export function CompanionDock({
 			width={companionWidth}
 			onWidthChange={setCompanionWidth}
 			sessions={sessionChoice?.sessions ?? companionSessions}
-			{...(offline && boundAgentInfo ? { fallbackTitle: agentLabel(boundAgentInfo, ready.link.kind === "ready" ? ready.link.welcome?.home : undefined) } : {})}
+			{...(offline && boundAgentInfo
+				? { fallbackTitle: agentLabel(boundAgentInfo, ready.link.kind === "ready" ? ready.link.welcome?.home : undefined) }
+				: {})}
 			{...(sessionChoice
 				? sessionChoice.activeId && !agentCtrl.companionDraft
 					? { activeSessionId: sessionChoice.activeId }
@@ -340,9 +342,9 @@ export function CompanionDock({
 					{companionMode === "agent" && boundAgentInfo && (
 						<ActorBadge actor={deriveAgentActor(boundAgentInfo, botNameOf)} explicit className="shrink-0" />
 					)}
-					<button
+					<IconButton
 						type="button"
-						aria-label="Open in Agent view"
+						label="Open in Agent view"
 						data-companion-expand=""
 						onClick={() =>
 							selectMajorMode(
@@ -353,7 +355,7 @@ export function CompanionDock({
 							)
 						}
 						{...tip("Open in Agent view", "mode.agent")}
-						className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="shrink-0 text-muted"
 					>
 						<svg
 							width="16"
@@ -371,10 +373,12 @@ export function CompanionDock({
 							<path d="M21 3l-7 7" />
 							<path d="M3 21l7-7" />
 						</svg>
-					</button>
+					</IconButton>
 				</>
 			}
-			{...(atWindowTop && !phone ? { atWindowTop } : { ...(atWindowTop ? { atWindowTop } : {}), onCollapse: () => companion.setOpen(false) })}
+			{...(atWindowTop && !phone
+				? { atWindowTop }
+				: { ...(atWindowTop ? { atWindowTop } : {}), onCollapse: () => companion.setOpen(false) })}
 		>
 			{notice}
 			<ThreadTabShell
@@ -734,7 +738,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									<span className="font-medium sm:truncate">This browser is now connected to {ready.info.name}.</span>
 								</div>
 								<div className="flex shrink-0 items-center gap-2">
-									<button
+									<Pressable
 										type="button"
 										onClick={() => {
 											client.dismissJustPaired(ready.info.id);
@@ -744,15 +748,16 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 										data-pair-manage-settings=""
 									>
 										Manage in Settings
-									</button>
-									<button
+									</Pressable>
+									<IconButton
 										type="button"
-										aria-label="Dismiss"
+										label="Dismiss"
+										size="icon-xs"
 										onClick={() => client.dismissJustPaired(ready.info.id)}
-										className="inline-flex size-6 items-center justify-center rounded-xs text-green/80 hover:bg-hover hover:text-green"
+										className="rounded-xs text-green/80 hover:text-green"
 									>
 										<Icon name="close" size={14} />
-									</button>
+									</IconButton>
 								</div>
 							</div>
 						</div>
@@ -824,112 +829,112 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									nodeView={ready}
 									client={client}
 									home={home}
-								ws={workspace}
-								majorMode={layout.majorMode}
-								highlightsOpen={layout.highlightsOpen}
-								onOpenHighlights={() => shell.setLayout({ highlightsOpen: true })}
-								onCloseHighlights={() => shell.setLayout({ highlightsOpen: false })}
-								{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
-								{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
-								checkouts={ready.checkouts ?? []}
-								activeWorktreePath={placeRoot}
-								availableNodes={availableAgentNodes}
-								onSelectDraftNode={(nextNodeId, opts) => agentCtrl.openDraftThread(nextNodeId, undefined, opts)}
-								{...(workspaces !== undefined ? { workspaces } : {})}
-								{...(logicalProjects !== undefined ? { logicalProjects } : {})}
-								{...(props.agentProjectByKey !== undefined ? { agentProjectByKey: props.agentProjectByKey } : {})}
-								{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
-								bots={botsCtrl.bots}
-								{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
-								{...(readyFiles ? { files: readyFiles } : {})}
-								{...(readyListFolders ? { listFolders: readyListFolders } : {})}
-								{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
-								modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
-								{...(changedFileItems ? { changedFileItems } : {})}
-								{...(projectTerminals ? { projectTerminals } : {})}
-								onSelectTerminal={(terminalId) => terminalCtrl.showPane(ready.info.id, terminalId)}
-								{...(onNewProjectTerminal ? { onNewProjectTerminal } : {})}
-								onKillTerminal={(terminal) => terminalCtrl.killInspectorTerminal(ready.info.id, terminal)}
-								onRestartTerminal={(terminal) => terminalCtrl.restartInspectorTerminal(ready.info.id, terminal)}
-								onSelectChangedFile={onSelectChangedFile}
-								onSelectChatroom={onSelectChatroom}
-								{...(onOpenMemory ? { onOpenMemory } : {})}
-								{...(() => {
-									const memScope = resolveAgentMemoryScope({
-										agent: boundAgentInfo,
-										nodeId: ready.info.id,
-										agentProjectByKey: props.agentProjectByKey,
-										logicalProjects,
-										fallbackRoot: placeRoot,
-									});
-									return {
-										...(memScope.projectKey ? { projectKey: memScope.projectKey } : {}),
-										...(memScope.projectName ? { projectName: memScope.projectName } : {}),
-									};
-								})()}
-								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
-								onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
-								onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}
-								onOpenSpawnDialog={(ctx) =>
-									shell.setSpawningAgent({
-										node: ready.info.id,
-										place: place!,
-										...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
-										...(ctx && ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
-										...(ctx?.projectLabel ? { projectLabel: ctx.projectLabel } : {}),
-										...(ctx?.repoKey !== undefined ? { repoKey: ctx.repoKey } : {}),
-									})
-								}
-								terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
-								agents={agentsMap}
-								agentThreads={ready.agentThreads}
-								{...(ready.agentMutationMeta ? { agentMutationMeta: ready.agentMutationMeta } : {})}
-								learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
-								agentConnected={Boolean(client?.channel(ready.info.id))}
-								storeOwnedOptimistic={Boolean(client)}
-								{...(agentActions ? { agentActions } : {})}
-								editors={editors}
-								editorSnapshot={editorSnapshot}
-								editorKeys={editorSnapshot.tabs.map((tab) => tab.key)}
-								slots={slots}
-								theme={theme}
-								diffInline={layout.diffInline}
-								onDiffInline={(diffInline) => shell.setLayout({ diffInline })}
-								onEditorSelectionChange={surfaces.setCodeSelection}
-								onAddToChat={(selection: CodeContextSelection) => surfaces.addCodeSelectionToChat(selection)}
-								onAddToNewChat={(selection: CodeContextSelection) => {
-									agentCtrl.setCompanionDraftKeyByNode((prev) => ({
-										...prev,
-										[ready.info.id]: `companion-draft:${ready.info.id}:${newId("cd-")}`,
-									}));
-									agentCtrl.setCompanionDraft(true);
-									surfaces.addCodeSelectionToChat(selection);
-								}}
-								onFindInFiles={(query: string) => {
-									shell.setDomain("agents");
-									shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "search" });
-									requestSearchFocus({ replace: false, query });
-								}}
-								surfaceChips={surfaces.activeSurfaceChips}
-								onDismissSurfaceChip={surfaces.dismissSurfaceChip}
-								onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
-								{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
-								{...(props.fileAgents ? { fileAgents: props.fileAgents } : {})}
-								{...(props.documentMachines ? { documentMachines: props.documentMachines } : {})}
-								{...(props.appSidebarVisible !== undefined ? { appSidebarVisible: props.appSidebarVisible } : {})}
-								reviewComments={surfaces.reviewComments}
-								onAddReviewComment={(comment) => surfaces.setReviewComments((prev) => [...prev, comment])}
-								onRemoveReviewComment={(id) => surfaces.setReviewComments((prev) => prev.filter((item) => item.id !== id))}
-								onClearReviewComments={() => surfaces.setReviewComments([])}
-								onSendReviewComments={surfaces.handleSendReviewComments}
-								sendingReviewComments={surfaces.sendingReviewComments}
-								onRefreshChanges={onRefreshChanges}
-								{...(readyFiles ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
-								{...(readyFiles && props.onShowFiles ? { onShowFiles: props.onShowFiles } : {})}
-								actions={terminalCtrl.actions}
-								onLayout={onLayout}
-							/>
-							<LspReferenceDrawer home={home} />
+									ws={workspace}
+									majorMode={layout.majorMode}
+									highlightsOpen={layout.highlightsOpen}
+									onOpenHighlights={() => shell.setLayout({ highlightsOpen: true })}
+									onCloseHighlights={() => shell.setLayout({ highlightsOpen: false })}
+									{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
+									{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+									checkouts={ready.checkouts ?? []}
+									activeWorktreePath={placeRoot}
+									availableNodes={availableAgentNodes}
+									onSelectDraftNode={(nextNodeId, opts) => agentCtrl.openDraftThread(nextNodeId, undefined, opts)}
+									{...(workspaces !== undefined ? { workspaces } : {})}
+									{...(logicalProjects !== undefined ? { logicalProjects } : {})}
+									{...(props.agentProjectByKey !== undefined ? { agentProjectByKey: props.agentProjectByKey } : {})}
+									{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
+									bots={botsCtrl.bots}
+									{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
+									{...(readyFiles ? { files: readyFiles } : {})}
+									{...(readyListFolders ? { listFolders: readyListFolders } : {})}
+									{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
+									modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
+									{...(changedFileItems ? { changedFileItems } : {})}
+									{...(projectTerminals ? { projectTerminals } : {})}
+									onSelectTerminal={(terminalId) => terminalCtrl.showPane(ready.info.id, terminalId)}
+									{...(onNewProjectTerminal ? { onNewProjectTerminal } : {})}
+									onKillTerminal={(terminal) => terminalCtrl.killInspectorTerminal(ready.info.id, terminal)}
+									onRestartTerminal={(terminal) => terminalCtrl.restartInspectorTerminal(ready.info.id, terminal)}
+									onSelectChangedFile={onSelectChangedFile}
+									onSelectChatroom={onSelectChatroom}
+									{...(onOpenMemory ? { onOpenMemory } : {})}
+									{...(() => {
+										const memScope = resolveAgentMemoryScope({
+											agent: boundAgentInfo,
+											nodeId: ready.info.id,
+											agentProjectByKey: props.agentProjectByKey,
+											logicalProjects,
+											fallbackRoot: placeRoot,
+										});
+										return {
+											...(memScope.projectKey ? { projectKey: memScope.projectKey } : {}),
+											...(memScope.projectName ? { projectName: memScope.projectName } : {}),
+										};
+									})()}
+									onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
+									onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
+									onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}
+									onOpenSpawnDialog={(ctx) =>
+										shell.setSpawningAgent({
+											node: ready.info.id,
+											place: place!,
+											...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
+											...(ctx && ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+											...(ctx?.projectLabel ? { projectLabel: ctx.projectLabel } : {}),
+											...(ctx?.repoKey !== undefined ? { repoKey: ctx.repoKey } : {}),
+										})
+									}
+									terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
+									agents={agentsMap}
+									agentThreads={ready.agentThreads}
+									{...(ready.agentMutationMeta ? { agentMutationMeta: ready.agentMutationMeta } : {})}
+									learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
+									agentConnected={Boolean(client?.channel(ready.info.id))}
+									storeOwnedOptimistic={Boolean(client)}
+									{...(agentActions ? { agentActions } : {})}
+									editors={editors}
+									editorSnapshot={editorSnapshot}
+									editorKeys={editorSnapshot.tabs.map((tab) => tab.key)}
+									slots={slots}
+									theme={theme}
+									diffInline={layout.diffInline}
+									onDiffInline={(diffInline) => shell.setLayout({ diffInline })}
+									onEditorSelectionChange={surfaces.setCodeSelection}
+									onAddToChat={(selection: CodeContextSelection) => surfaces.addCodeSelectionToChat(selection)}
+									onAddToNewChat={(selection: CodeContextSelection) => {
+										agentCtrl.setCompanionDraftKeyByNode((prev) => ({
+											...prev,
+											[ready.info.id]: `companion-draft:${ready.info.id}:${newId("cd-")}`,
+										}));
+										agentCtrl.setCompanionDraft(true);
+										surfaces.addCodeSelectionToChat(selection);
+									}}
+									onFindInFiles={(query: string) => {
+										shell.setDomain("agents");
+										shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "search" });
+										requestSearchFocus({ replace: false, query });
+									}}
+									surfaceChips={surfaces.activeSurfaceChips}
+									onDismissSurfaceChip={surfaces.dismissSurfaceChip}
+									onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
+									{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
+									{...(props.fileAgents ? { fileAgents: props.fileAgents } : {})}
+									{...(props.documentMachines ? { documentMachines: props.documentMachines } : {})}
+									{...(props.appSidebarVisible !== undefined ? { appSidebarVisible: props.appSidebarVisible } : {})}
+									reviewComments={surfaces.reviewComments}
+									onAddReviewComment={(comment) => surfaces.setReviewComments((prev) => [...prev, comment])}
+									onRemoveReviewComment={(id) => surfaces.setReviewComments((prev) => prev.filter((item) => item.id !== id))}
+									onClearReviewComments={() => surfaces.setReviewComments([])}
+									onSendReviewComments={surfaces.handleSendReviewComments}
+									sendingReviewComments={surfaces.sendingReviewComments}
+									onRefreshChanges={onRefreshChanges}
+									{...(readyFiles ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
+									{...(readyFiles && props.onShowFiles ? { onShowFiles: props.onShowFiles } : {})}
+									actions={terminalCtrl.actions}
+									onLayout={onLayout}
+								/>
+								<LspReferenceDrawer home={home} />
 							</>
 						) : client && selected ? (
 							<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />

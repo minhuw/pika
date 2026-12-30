@@ -199,11 +199,14 @@ export async function pickDesktopDirectory(options?: PickDirectoryOptions): Prom
 	return picked || null;
 }
 
-export function parseApiBaseMeta(doc: Document | undefined = typeof document !== "undefined" ? document : undefined): { origin: string; basePath: string } | undefined {
+export function parseApiBaseMeta(
+	doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
+): { origin: string; basePath: string } | undefined {
 	const raw = doc?.querySelector('meta[name="pika-api-base"]')?.getAttribute("content")?.trim();
 	if (!raw) return undefined;
 	try {
-		const fallbackOrigin = typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol) ? window.location.href : "http://localhost";
+		const fallbackOrigin =
+			typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol) ? window.location.href : "http://localhost";
 		const parsed = new URL(raw, fallbackOrigin);
 		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
 		return { origin: parsed.origin, basePath: normalizeBase(parsed.pathname) };
@@ -212,7 +215,10 @@ export function parseApiBaseMeta(doc: Document | undefined = typeof document !==
 	}
 }
 
-export function setStorageBaseMeta(basePath: string, doc: Document | undefined = typeof document !== "undefined" ? document : undefined): void {
+export function setStorageBaseMeta(
+	basePath: string,
+	doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
+): void {
 	if (!doc?.head) return;
 	const normalized = normalizeBase(basePath);
 	let meta = doc.querySelector<HTMLMetaElement>('meta[name="pika-storage-base"]');
@@ -310,7 +316,10 @@ function parseMajorMinor(version: string | undefined): [number, number] | undefi
 
 /** Formats actionable local-node connection diagnostics when the daemon is running but cannot connect to the server. */
 export function describeLocalNodeLinkIssue(
-	status: Pick<DesktopLocalNodeStatus, "running" | "daemonVersion" | "serverUrl" | "linkState" | "linkUrl" | "linkError"> | null | undefined,
+	status:
+		| Pick<DesktopLocalNodeStatus, "running" | "daemonVersion" | "serverUrl" | "linkState" | "linkUrl" | "linkError">
+		| null
+		| undefined,
 	context: { serverVersion?: string; currentOrigin?: string; currentBasePath?: string } = {},
 ): LocalNodeLinkIssue | null {
 	if (!status?.running) return null;

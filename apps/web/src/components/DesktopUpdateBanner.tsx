@@ -62,13 +62,7 @@ export function DesktopUpdateBanner() {
 				)}
 			</div>
 			<div className="flex shrink-0 items-center gap-1.5">
-				<Button
-					type="button"
-					size="sm"
-					disabled={restarting}
-					onClick={() => void restart()}
-					data-desktop-update-banner-restart=""
-				>
+				<Button type="button" size="sm" disabled={restarting} onClick={() => void restart()} data-desktop-update-banner-restart="">
 					{restarting ? "Restarting…" : "Restart"}
 				</Button>
 				<Button

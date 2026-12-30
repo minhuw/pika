@@ -225,7 +225,8 @@ export class WorkspaceShellStore {
 	setSpawningAgent = (spawningAgent: SpawningAgentTarget | null): void => this.patch({ spawningAgent });
 	setDeletingAgent = (deletingAgent: { node: string; agent: AgentInfo } | null): void => this.patch({ deletingAgent });
 	setRepairing = (repairing: string | null): void => this.patch({ repairing });
-	setCreatingWorkspace = (creatingWorkspace: boolean): void => this.patch({ creatingWorkspace, ...(creatingWorkspace ? { phoneSheet: null } : {}) });
+	setCreatingWorkspace = (creatingWorkspace: boolean): void =>
+		this.patch({ creatingWorkspace, ...(creatingWorkspace ? { phoneSheet: null } : {}) });
 	setRenamingWorkspace = (renamingWorkspace: WorkspaceSummary | null): void => this.patch({ renamingWorkspace });
 	setDeletingWorkspace = (deletingWorkspace: WorkspaceSummary | null): void => this.patch({ deletingWorkspace });
 	setNotice = (notice: UndoNotice | null): void => this.patch({ notice });

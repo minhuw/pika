@@ -12,9 +12,10 @@ import { tip } from "../../nodes/chrome/Tooltips";
 import { uiIcon } from "../icons";
 import { ModelMark } from "../ModelName";
 import { cn } from "../ui";
-import { Button } from "../ui/button";
-import { SegmentedControl } from "../ui/segmented-control";
+import { Button, IconButton } from "../ui/button";
+import { Pressable } from "../ui/pressable";
 import { Input } from "../ui/input";
+import { SegmentedControl } from "../ui/segmented-control";
 import { formatError, isManagedRoom, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
@@ -123,42 +124,38 @@ export function RoomHeader({
 }) {
 	const topBar = useTopBar();
 	const onlineMemberCount = room.members.filter((m) => m.online || m.state !== "offline").length;
-	const repMember = room.representative
-		? room.members.find((m) => m.sessionId === room.representative)
-		: undefined;
+	const repMember = room.representative ? room.members.find((m) => m.sessionId === room.representative) : undefined;
 	const managed = isManagedRoom(room);
 	const logicalProjectId = roomLogicalProjectId(room);
 	const logicalProject = logicalProjectId ? projectsById?.get(logicalProjectId) : undefined;
-	const logicalProjectLabel = logicalProjectId
-		? logicalProject
-			? projectDisplayName(logicalProject)
-			: logicalProjectId
-		: null;
+	const logicalProjectLabel = logicalProjectId ? (logicalProject ? projectDisplayName(logicalProject) : logicalProjectId) : null;
 
 	return (
 		<div data-imessage-header="" className="@container/room-hdr shrink-0">
 			<header
-				className={cn("flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+				className={cn(
+					"flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3",
+					embeddedInShell && topBar.className,
+				)}
 				{...(embeddedInShell ? topBar.attrs : {})}
 			>
 				{embeddedInShell && <ShowSidebarButton />}
 				{onBack && (
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="sm"
 						onClick={onBack}
 						data-imessage-back=""
-						className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 md:hidden"
+						className="gap-1 text-meta font-medium max-sm:h-11 md:hidden"
 					>
 						<ArrowLeft {...uiIcon(14)} />
 						Threads
-					</button>
+					</Button>
 				)}
 
 				<div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-					<h2
-						className="min-w-0 shrink truncate text-ui leading-5 font-semibold text-ink"
-						data-imessage-active-title=""
-					>
+					<h2 className="min-w-0 shrink truncate text-ui leading-5 font-semibold text-ink" data-imessage-active-title="">
 						#{room.name}
 					</h2>
 
@@ -185,24 +182,25 @@ export function RoomHeader({
 									</span>
 								) : (
 									<>
-										<span
+										<Pressable
+											type="button"
 											onClick={() => topicEditor.startEdit(room.topic)}
 											data-imessage-topic=""
 											title="Click to edit topic"
-											className="min-w-0 cursor-pointer truncate text-meta text-muted transition-colors duration-[120ms] hover:text-ink"
+											className="block min-w-0 shrink truncate text-meta text-muted transition-colors duration-[120ms] hover:text-ink"
 										>
 											{room.topic}
-										</span>
-										<button
-											type="button"
+										</Pressable>
+										<IconButton
+											label="Edit topic"
+											size="icon-xs"
 											onClick={() => topicEditor.startEdit(room.topic)}
 											data-imessage-edit-topic=""
-											aria-label="Edit topic"
 											{...tip("Edit topic")}
-											className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+											className="text-subtle hover:text-ink"
 										>
 											<Pencil {...uiIcon(14)} />
-										</button>
+										</IconButton>
 									</>
 								)
 							) : managed ? (
@@ -210,16 +208,18 @@ export function RoomHeader({
 									{room.kind === "workspace" ? "Workspace room" : "Project peer room"}
 								</span>
 							) : (
-								<button
+								<Button
 									type="button"
+									variant="ghost"
+									size="xs"
 									onClick={() => topicEditor.startEdit(room.topic)}
 									data-imessage-edit-topic=""
 									aria-label="Add topic"
-									className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+									className="gap-1 px-1.5 text-subtle hover:text-ink"
 								>
 									<Plus {...uiIcon(14)} />
 									<span>Add topic</span>
-								</button>
+								</Button>
 							)}
 						</div>
 					)}
@@ -253,33 +253,31 @@ export function RoomHeader({
 						className="text-meta max-sm:h-11 [&_[data-slot=toggle-group-item]]:max-sm:h-full"
 					/>
 
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="sm"
 						onClick={onToggleMembers}
 						data-imessage-manage-members=""
 						aria-expanded={managingMembers}
 						{...tip("Room members")}
-						className={cn(
-							"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] max-sm:h-11",
-							managingMembers ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
-						)}
+						className={cn("gap-1.5 text-meta font-medium max-sm:h-11", managingMembers ? "bg-hover text-ink" : "text-muted")}
 					>
 						<Users {...uiIcon(14)} />
 						<span className="max-sm:sr-only">Members</span>
 						<span className="tnum text-meta text-subtle">{room.members.length}</span>
-					</button>
+					</Button>
 
 					{!managed && (
-						<button
-							type="button"
+						<IconButton
+							label={`Delete room #${room.name}`}
 							onClick={onAskDelete}
 							data-imessage-delete-room-ask=""
-							aria-label={`Delete room #${room.name}`}
 							{...tip("Delete room")}
-							className="inline-flex size-7 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-red-soft hover:text-red max-sm:size-11"
+							className="text-subtle hover:bg-red-soft hover:text-red max-sm:size-11"
 						>
 							<Trash2 {...uiIcon(14)} />
-						</button>
+						</IconButton>
 					)}
 				</div>
 			</header>
@@ -328,15 +326,7 @@ export function RoomHeader({
 	);
 }
 
-export function DmHeader({
-	dm,
-	onBack,
-	embeddedInShell = false,
-}: {
-	dm: DmThread;
-	onBack?: () => void;
-	embeddedInShell?: boolean;
-}) {
+export function DmHeader({ dm, onBack, embeddedInShell = false }: { dm: DmThread; onBack?: () => void; embeddedInShell?: boolean }) {
 	const topBar = useTopBar();
 	const { copied: copiedDmId, copy: copyDmId, reset: resetCopy } = useCopyFeedback(1_600);
 	useEffect(() => {
@@ -346,35 +336,34 @@ export function DmHeader({
 	return (
 		<header
 			data-imessage-header=""
-			className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+			className={cn(
+				"flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3",
+				embeddedInShell && topBar.className,
+			)}
 			{...(embeddedInShell ? topBar.attrs : {})}
 		>
 			{embeddedInShell && <ShowSidebarButton />}
 			{onBack && (
-				<button
+				<Button
 					type="button"
+					variant="ghost"
+					size="sm"
 					onClick={onBack}
 					data-imessage-back=""
-					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 md:hidden"
+					className="gap-1 text-meta font-medium max-sm:h-11 md:hidden"
 				>
 					<ArrowLeft {...uiIcon(14)} />
 					Threads
-				</button>
+				</Button>
 			)}
 
 			<StateDot state={dm.state} />
 
-			<h2
-				className="flex min-w-0 items-center gap-1.5 text-ui leading-5 font-semibold text-ink"
-				data-imessage-active-title=""
-			>
+			<h2 className="flex min-w-0 items-center gap-1.5 text-ui leading-5 font-semibold text-ink" data-imessage-active-title="">
 				{dm.recorded ? (
 					<Link
 						to={`/s/${encodeURIComponent(dm.sessionId)}`}
-						className={cn(
-							"min-w-0 truncate underline decoration-line underline-offset-[3px] hover:decoration-accent",
-							!dm.named && "mono",
-						)}
+						className={cn("min-w-0 truncate underline decoration-line underline-offset-[3px] hover:decoration-accent", !dm.named && "mono")}
 					>
 						<SessionName label={dm.label} title={dm.title} />
 					</Link>
@@ -397,16 +386,18 @@ export function DmHeader({
 				)}
 			</div>
 
-			<button
+			<Button
 				type="button"
-				onClick={() => void copyDmId(dm.sessionId)}
+				variant="ghost"
+				size="sm"
 				title={`Copy session ID ${dm.sessionId}`}
 				aria-label={copiedDmId ? "Copied session ID" : `Copy session ID ${dm.sessionId}`}
-				className="mono ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+				onClick={() => void copyDmId(dm.sessionId)}
+				className="mono ml-auto gap-1 text-meta text-subtle hover:text-ink max-sm:h-11"
 			>
 				<span>{shortId(dm.sessionId)}</span>
 				{copiedDmId ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
-			</button>
+			</Button>
 		</header>
 	);
 }

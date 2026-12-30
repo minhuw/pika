@@ -98,7 +98,12 @@ function hub(nodes: { fake: FakeNode; name: string }[], opts: { refuse?: string;
 			queueMicrotask(() => {
 				(s as { readyState: number }).readyState = 1;
 				s.onopen?.(new Event("open"));
-				emit({ type: "welcome", serverVersion: "1", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 1 << 20, maxChannels: 9 } });
+				emit({
+					type: "welcome",
+					serverVersion: "1",
+					transportVersion: 2,
+					limits: { heartbeatSeconds: 20, maxFrameBytes: 1 << 20, maxChannels: 9 },
+				});
 				h.list(nodes.map((n) => ({ id: n.fake.id, name: n.name, online: true })));
 			});
 		}
@@ -222,7 +227,10 @@ describe("B1 & S7: machine naming and cross-machine paste", () => {
 		]);
 		const { client } = await started(h);
 		b.allowed.add(client.identityFingerprint()!);
-		renderWithApi(<NodeGate client={client} view={client.getSnapshot().nodes.find((n) => n.info.id === "node-a")!} />, createFakeServer({}).fetch);
+		renderWithApi(
+			<NodeGate client={client} view={client.getSnapshot().nodes.find((n) => n.info.id === "node-a")!} />,
+			createFakeServer({}).fetch,
+		);
 		fireEvent.click(screen.getByRole("button", { name: "Paste link" }));
 		fireEvent.change(screen.getByLabelText("Paste pair link"), { target: { value: linkText(b) } });
 		fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -314,7 +322,10 @@ describe("S3 & Item 1: clock skew immunity and direct-link hs_wait rejection", (
 			await settle();
 			return ch;
 		};
-		expect((await run("direct", { checkCode: "4829", remainingMs: 290_000 })).state).toMatchObject({ kind: "closed", code: "protocol_error" });
+		expect((await run("direct", { checkCode: "4829", remainingMs: 290_000 })).state).toMatchObject({
+			kind: "closed",
+			code: "protocol_error",
+		});
 		const ch = await run("confirm_on_approver", { checkCode: "4829", remainingMs: 290_000 });
 		expect(ch.state).toMatchObject({ kind: "awaiting_approval", checkCode: "4829" });
 		await new Promise((r) => setTimeout(r, 1_500));
@@ -323,12 +334,21 @@ describe("S3 & Item 1: clock skew immunity and direct-link hs_wait rejection", (
 });
 
 function panelClient(view: object, over: object = {}) {
-	let snap = { status: "open", nodes: ["n1", "n9"].map((id) => ({ info: { id, name: id, online: true }, link: { kind: "ready" }, ...view })) };
+	let snap = {
+		status: "open",
+		nodes: ["n1", "n9"].map((id) => ({ info: { id, name: id, online: true }, link: { kind: "ready" }, ...view })),
+	};
 	const subs = new Set<() => void>();
 	const calls: string[] = [];
 	let on: (n: string, e: object) => void = () => {};
 	const list = {
-		clients: ["22", "55"].map((x) => ({ fingerprint: x.repeat(32), label: `Phone ${x}`, addedAt: Date.now(), publicKey: "k", role: "admin" })),
+		clients: ["22", "55"].map((x) => ({
+			fingerprint: x.repeat(32),
+			label: `Phone ${x}`,
+			addedAt: Date.now(),
+			publicKey: "k",
+			role: "admin",
+		})),
 		pending: [],
 	};
 	const client = {
@@ -419,7 +439,9 @@ describe("S7: a second link in the same tab replaces the first", () => {
 				api={new PikaApi("/", createFakeServer({}).fetch)}
 				queryClient={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
 			>
-				<NodesClientFactory.Provider value={(o) => new NodesClient({ ...o, store: new MemoryKeyStore(), socket: { create: socketTo(fake, "Mac") } })}>
+				<NodesClientFactory.Provider
+					value={(o) => new NodesClient({ ...o, store: new MemoryKeyStore(), socket: { create: socketTo(fake, "Mac") } })}
+				>
 					<MemoryRouter initialEntries={[`/pair/n1${link1.slice(link1.indexOf("#"))}`]}>
 						<Nav />
 						<AppRoutes />

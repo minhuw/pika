@@ -3,14 +3,7 @@
 import { createMemoryDevice, type Device, type Holder, Outbox } from "@pika/outbox";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-	discardFieldEntry,
-	finishFields,
-	OutboxField,
-	returnedFieldEntries,
-	settleFieldEntry,
-	useField,
-} from "../src/lib/useField";
+import { discardFieldEntry, finishFields, OutboxField, returnedFieldEntries, settleFieldEntry, useField } from "../src/lib/useField";
 
 const ADDRESS = "doc:field-test";
 
@@ -215,7 +208,12 @@ describe("useField over OpenField", () => {
 		expect(returnedFieldEntries(holder, ["title"])).toEqual([]);
 
 		// Discard removes an arbitrary returned field entry.
-		const f3 = new OutboxField(holder, () => ({ key: "f3", label: "Note", write: () => "gone" }), "a", () => {});
+		const f3 = new OutboxField(
+			holder,
+			() => ({ key: "f3", label: "Note", write: () => "gone" }),
+			"a",
+			() => {},
+		);
 		f3.open();
 		f3.typed("b");
 		f3.leave();

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type RefObject } from "react";
+import { type RefObject, useLayoutEffect, useState } from "react";
 
 /** Distance from the top of the scroll content to `ref`, for a virtualizer's `scrollMargin`. */
 export function useScrollMargin(ref: RefObject<HTMLElement | null>, scrollRoot: HTMLElement | null): number {

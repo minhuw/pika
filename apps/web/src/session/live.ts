@@ -1,4 +1,4 @@
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { type InfiniteData, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { useApi } from "../lib/api";
 import { isLive, TRACE_REFRESH_MS } from "../lib/liveness";
@@ -42,7 +42,8 @@ export function applySessionUpdates(
 	const detail = queryClient.getQueryData<SessionDetail>(["session", sessionId]);
 	if (detail && update.session) {
 		queryClient.setQueryData<SessionDetail>(["session", sessionId], { ...detail, ...update.session, children: detail.children });
-		if (update.session.childCount !== detail.childCount) void queryClient.invalidateQueries({ queryKey: ["session", sessionId], exact: true });
+		if (update.session.childCount !== detail.childCount)
+			void queryClient.invalidateQueries({ queryKey: ["session", sessionId], exact: true });
 	}
 	if (update.truncated) {
 		void queryClient.invalidateQueries({ queryKey: ["turns", sessionId], exact: true });
