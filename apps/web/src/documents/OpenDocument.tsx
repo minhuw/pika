@@ -6,7 +6,7 @@ import { type MutableRefObject, type ReactNode, type RefObject, useCallback, use
 import { LateFailure } from "../components/LateFailure";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
-import { Callout, ConfirmDialog, cn } from "../components/ui";
+import { Callout, ConfirmDialog, cn, useToast } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../lib/phone";
@@ -21,6 +21,7 @@ import { pendingDecision } from "./changeDescription";
 import { ChangeMenu, type ChangePlace, useWaiting } from "./ChangeMenu";
 import { proposalMarks } from "./canvas/ProposedMarks";
 import { StripBeside, useStripBeside } from "./canvas/Strip";
+import { HistoryDiffView, isLineDiffType } from "./HistoryDiffView";
 import { HistoryPanel, versionTitle } from "./HistoryPanel";
 import { postDraft } from "./DraftNote";
 import { draftsOfSession } from "./drafts";
@@ -38,6 +39,7 @@ import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } f
 import { authorName, AuthorNamesContext, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
 import { CHANGED_STAYS, keptNothing, placesText, revertedText } from "./revertedText";
 import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions } from "./ReviewControls";
+import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
 import { type ModeLoaders, typeInfo } from "./registry";
 import { focusAfterChoice, returnFocusTo } from "./returnFocus";
 import { type CommentDraft, NewDocumentComment, SelectionActions } from "./SelectionActions";
@@ -502,6 +504,9 @@ function DocumentView({
 	const revealing = useRef(false);
 	const [historyRevision, setHistoryRevision] = useState(0);
 	const [restoring, setRestoring] = useState(false);
+	const [confirmRestore, setConfirmRestore] = useState(false);
+	const [historyView, setHistoryView] = useState<"diff" | "preview">("diff");
+	const toast = useToast();
 	const handles = useRef<ModeHandle[]>([]);
 	/** The live view, as state: the notes have to move when another view takes its place. Never the view of an old version. */
 	const [liveView, setLiveView] = useState<ModeHandle>();
@@ -1023,6 +1028,7 @@ function DocumentView({
 		previewRequest.current += 1;
 		setPreview(null);
 		setWanted(undefined);
+		setConfirmRestore(false);
 	}, []);
 	// A version that arrives after the document was closed must be closed too.
 	useEffect(
@@ -1032,6 +1038,15 @@ function DocumentView({
 		[],
 	);
 	useEffect(() => () => preview?.session.close(), [preview]);
+	// A live edit while the restore confirmation stands makes the confirmed snapshot stale; ask again.
+	useEffect(() => {
+		if (!confirmRestore) return;
+		const invalidate = () => setConfirmRestore(false);
+		session.doc.on("update", invalidate);
+		return () => {
+			session.doc.off("update", invalidate);
+		};
+	}, [confirmRestore, session.doc]);
 	// Its rows were on the server, and it would stand over what is left on this device.
 	const isEmptied = isGone && mode.rejected !== undefined;
 	useEffect(() => {
@@ -1048,6 +1063,8 @@ function DocumentView({
 			setSelection(null);
 			setDraft(null);
 			setPreview({ version, session: old });
+			setHistoryView(isLineDiffType(summary.type) ? "diff" : "preview");
+			setConfirmRestore(false);
 			if (rootRef.current && rootRef.current.clientWidth < PANEL_OVER_CANVAS_PX) setPanel(null);
 		} catch (error) {
 			if (mine !== previewRequest.current) return;
@@ -1061,11 +1078,12 @@ function DocumentView({
 			await session.restoreVersion(version.id);
 			closePreview();
 			setHistoryRevision((n) => n + 1);
-			notify("Restored. What was there before is in the history.", "info");
+			toast.show(`Restored version from ${versionTitle(version)}`);
 		} catch (error) {
 			notify(`The version was not restored: ${errorText(error)}`, "error");
 		} finally {
 			setRestoring(false);
+			setConfirmRestore(false);
 		}
 	};
 
@@ -1587,25 +1605,62 @@ function DocumentView({
 								<span className="min-w-0 flex-1 truncate text-ui text-muted">
 									Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
 								</span>
+								{isLineDiffType(summary.type) && (
+									<SegmentedControl
+										label="Version view"
+										value={historyView}
+										onChange={setHistoryView}
+									size="sm"
+									variant="quiet"
+										data-history-view-toggle=""
+									>
+										<SegmentedControlItem value="diff" size="sm" data-history-view="diff">
+											Changes from this version
+										</SegmentedControlItem>
+										<SegmentedControlItem value="preview" size="sm" data-history-view="preview">
+											Preview snapshot
+										</SegmentedControlItem>
+									</SegmentedControl>
+								)}
 								<Button type="button" size="sm" variant="ghost" onClick={closePreview} data-close-version="">
 									Back to current
 								</Button>
-								<Button
-									type="button"
-									size="sm"
-									disabled={restoring || rejected || wanted !== preview.version.id}
-									onClick={() => void restore(preview.version)}
-									data-restore-version=""
-								>
-									{restoring ? "Restoring…" : "Restore"}
-								</Button>
+								{(!isLineDiffType(summary.type) || historyView === "preview") && (
+									<Button
+										type="button"
+										size="sm"
+										variant="primary"
+										disabled={restoring || rejected || wanted !== preview.version.id}
+										onClick={() => setConfirmRestore(true)}
+										data-restore-version=""
+									>
+										{restoring ? "Restoring…" : "Restore this version"}
+									</Button>
+								)}
 							</div>
 						)}
 						<div className="relative flex min-h-0 min-w-0 flex-1">
 							{/* Shortcuts pressed in here reach the canvas before the app (`useKeyDispatch`). */}
-							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-document-canvas={summary.type}>
-								{part("the document", <Canvas key={proposals.preview ? "proposal-" + proposals.preview.generation : (preview?.version.id ?? "live")} {...shown} />)}
-							</div>
+							{preview && isLineDiffType(summary.type) && historyView === "diff" ? (
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-document-diff="">
+									{part(
+										"the version changes",
+										<HistoryDiffView
+											oldDoc={preview.session.doc}
+											currentDoc={session.doc}
+											type={summary.type}
+											versionTitle={versionTitle(preview.version)}
+											readOnly={rejected}
+											restoring={restoring || wanted !== preview.version.id}
+											onRestore={() => setConfirmRestore(true)}
+										/>,
+									)}
+								</div>
+							) : (
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-document-canvas={summary.type}>
+									{part("the document", <Canvas key={proposals.preview ? "proposal-" + proposals.preview.generation : (preview?.version.id ?? "live")} {...shown} />)}
+								</div>
+							)}
 							{marginWidth > 0 && (
 								<div
 									data-document-margin=""
@@ -1686,6 +1741,19 @@ function DocumentView({
 								onAsk={askAboutSelection}
 								{...(SelectionTools ? { tools: part("the formatting", <SelectionTools {...shown} />), onLeave: () => liveHandle()?.focus() } : {})}
 							/>
+						)}
+						{preview && confirmRestore && (
+							<ConfirmDialog
+								title="Restore this version?"
+								confirmLabel="Restore this version"
+								busy={restoring}
+								locked={restoring}
+								label="restore-version"
+								onCancel={() => setConfirmRestore(false)}
+								onConfirm={() => void restore(preview.version)}
+							>
+								Restoring writes a new revision with the content of {versionTitle(preview.version)}. Your current version stays in the history, and the restore can be undone by restoring it.
+							</ConfirmDialog>
 						)}
 						{closing && (
 							<ConfirmDialog

@@ -356,6 +356,7 @@ describe("The bar at a selection", () => {
 		await click("[data-document-panel-toggle='history']");
 		await click("[data-document-version] [data-show-version]");
 		await el("[data-version-preview]");
+		await click("[data-history-view='preview']");
 		const old = await waitFor(() => {
 			const found = q<HTMLElement & { pmViewDesc?: unknown }>("[data-version-preview] ~ * [data-document-canvas] .doc-prose");
 			if (!found) throw new Error("no version");

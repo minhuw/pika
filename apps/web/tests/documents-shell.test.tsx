@@ -912,11 +912,16 @@ describe("Agent changes and history", () => {
 
 		await click(`[data-document-version='${version}'] [data-show-version]`);
 		await el("[data-version-preview]");
+		await click("[data-history-view='preview']");
 		await waitFor(async () => {
 			const old = await field();
 			expect([old.value, old.readOnly]).toEqual([SOURCE, true]);
 		});
 		await click("[data-restore-version]");
+		await el("[data-dialog='restore-version']");
+		await act(async () => {
+			fireEvent.click([...document.querySelectorAll<HTMLButtonElement>("[data-dialog='restore-version'] button")].find((button) => button.textContent === "Restore this version")!);
+		});
 		await waitFor(() => expect(body(backend)).toBe(SOURCE));
 		await waitFor(() => expect(q("[data-version-preview]")).toBeNull());
 		const { items } = await backend.client.open("doc").listVersions();
@@ -928,6 +933,7 @@ describe("Agent changes and history", () => {
 			return found;
 		});
 		await click(`[data-document-version='${row.getAttribute("data-document-version")}'] [data-show-version]`);
+		await click("[data-history-view='preview']");
 		await waitFor(async () => expect((await field()).value).toContain("first line moved"));
 	});
 });
@@ -1478,6 +1484,7 @@ describe("Versions", () => {
 		expect(shown()).toBe(b);
 		// Back to the version still on screen, while another one loads.
 		await show(a);
+		await click("[data-history-view='preview']");
 		expect(q<HTMLButtonElement>("[data-restore-version]")!.disabled).toBe(true);
 		await show(b);
 		await arrive(a);
@@ -1510,6 +1517,7 @@ describe("Versions", () => {
 		const { a, arrive, show } = await withVersions();
 		await show(a);
 		await arrive(a);
+		await click("[data-history-view='preview']");
 		await select("second line");
 		await click("[data-close-version]");
 		expect(q("[data-comment-selection]")).toBeNull();
@@ -1994,6 +2002,7 @@ describe("Notes beside the text", () => {
 		await toggleHistory();
 		await click("[data-show-version]");
 		await el("[data-version-preview]");
+		await click("[data-history-view='preview']");
 		await el("[data-host]");
 		expect(document.querySelectorAll("[data-note], [data-proposal], [data-document-thread]")).toHaveLength(0);
 		await click("[data-close-version]");
