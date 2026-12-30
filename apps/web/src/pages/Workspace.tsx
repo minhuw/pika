@@ -126,6 +126,8 @@ import { useDocumentAgents, useDocumentMachines } from "./workspace/useDocumentA
 const documents = late(() =>
 	Promise.all([import("../documents/client"), import("../documents/DocumentsWorkspace")]).then(([{ documentsClientFor }, view]) => ({ documentsClientFor, ...view })),
 );
+// The clients of documents load on their own outside the documents view, for the command palette.
+const loadDocumentsClient = late(() => import("../documents/client"));
 // Drawn only after `documents` has loaded, so a failure is told inside the frame of the workspace.
 const DocumentsWorkspace = latePart(() => documents().then((module) => module.DocumentsWorkspace));
 
@@ -914,7 +916,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const paletteDocumentsQuery = useQuery({
 		queryKey: ["documents", "palette", api.url("")],
 		queryFn: async () => {
-			const { documentsClientFor } = await import("../documents/client");
+			const { documentsClientFor } = await loadDocumentsClient();
 			return documentsClientFor(api).list({ limit: 50 });
 		},
 		enabled: commandPaletteOpen && documentsEnabled,
@@ -935,7 +937,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		const newDocument = () => {
 			void (async () => {
 				try {
-					const { documentsClientFor } = await import("../documents/client");
+					const { documentsClientFor } = await loadDocumentsClient();
 					const client = documentsClientFor(api);
 					const created = await client.create({ type: "text", title: "Untitled document", idempotencyKey: crypto.randomUUID() });
 					shell.closeClientSettings();

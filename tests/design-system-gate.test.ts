@@ -240,10 +240,10 @@ const BACKTICK_INLINE_RE = /`[^`\s\r\n][^`\r\n]*`/;
  * Wave B and all subsequent PRs may ONLY drive these numbers DOWN — never upward.
  */
 const COMPONENT_BYPASS_CEILINGS = {
-	rawButton: 625,
-	rawInput: 32,
+	rawButton: 575,
+	rawInput: 30,
 	rawTextarea: 9,
-	customRoleTablist: 4,
+	customRoleTablist: 3,
 	customRoleDialog: 5,
 	customRoleSwitch: 0,
 } as const;
