@@ -87,7 +87,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 **Hard bans (enforced by `tests/design-system-gate.test.ts`):**
 - **NO** direct `@base-ui/react` imports outside `apps/web/src/components/ui/`.
 - **NO** raw `<select>` elements outside `apps/web/src/components/ui/` (always use `Select`).
-- **NO** parallel `ui*.tsx`, `ui-shadcn/`, or private toast, switch, segmented-control, or settings-row wrappers.
+- **NO** parallel `ui*.tsx` files or private toast, switch, segmented-control, or settings-row wrappers. Do not restore the retired ui-shadcn directory.
 - **NO** `BUTTON` class maps, duplicate `cx` helpers, or `.ui-button` / `--ws-*` CSS overrides.
 - **NO** literal Markdown backtick identifiers (e.g. ``(`foo.bar`)``) inside user-facing UI copy strings or JSX text.
 - **NO** bumping `tests/design-system-gate.test.ts` ceilings or `tests/design-scale-baseline.json` upward — every ratchet is strictly non-increasing.
