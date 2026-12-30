@@ -1,232 +1,233 @@
-# Pika Bots v1 (Phase 1 + Phase 2 shared contract)
+# Pika Bots v2 (Cloud-First on `PikaDO` + `ConversationDO`)
 
-Single source of truth for **Pika Bots** across the control plane (`pika-core`, `pika-backend`, `pika-server`, `workers/pika-edge`), wire contract (`packages/protocol`), headless runtime (`packages/agent-modules/bot`), local daemon (`packages/pika-node`), and UI (`apps/web`, `apps/desktop`).
+Single source of truth for **Pika Bots** in `0.11.0` across the control plane (`crates/pika-core`, `crates/pika-backend`, `crates/pika-server`, `workers/pika-edge` `PikaDO`), execution plane (`workers/pika-conv` `ConversationDO`), local daemon (`packages/pika-node`), and UI (`apps/web`, `apps/desktop`).
 
-All wire, storage, HTTP, and WebSocket changes are **strictly additive** under `PROTOCOL_VERSION = 1` ([`COMPATIBILITY.md`](../../COMPATIBILITY.md)).
+Per [`DOMAIN.md`](./DOMAIN.md), a **`Bot`** is a Delegated **Actor** (`actor:bot:<botId>`), not a node runtime kind. `pika-node` runs only core `kind: "agent"` processes; every Bot execution is a Cloud **`Conversation`** on `ConversationDO`. Cloud is strictly two layers (`PikaDO ↔ ConversationDO`) plus `DocumentDO` — there is no separate `BotDO` class and zero cross-DO Bot projections.
 
-- **Server feature flag:** `/api/health` advertises `"bots"` in `features[]`.
-- **Node capability flag:** `welcome.capabilities` advertises `"bots"` (one of the 8 canonical flags in `CAPABILITIES`).
-- **Wire types & validators:** [`packages/protocol/src/protocol.ts`](../../packages/protocol/src/protocol.ts).
+- **Availability:** Cloud Bots and Cloud Conversations are **always on whenever `PIKA_CONV` is bound**. Standalone `pika-server` without `PIKA_CONV` omits the `"cloud_bots"` health capability and returns `404 bots_cloud_required` on `/api/v1/bots*` and `/api/public/webhooks/*`.
+- **Protocol:** all additive wire/HTTP/WS changes remain under `PROTOCOL_VERSION = 1` ([`COMPATIBILITY.md`](../../COMPATIBILITY.md)); `0.11.0` itself is a forward-only cutover (`COMPATIBILITY.md` §1.4).
+- **Formal models:** [`docs/specs/bots/tla/README.md`](./bots/tla/README.md) (`ApprovalToolPark.tla`, `BotPauseFence.tla`, `NodeControlTakeover.tla`, `InternalAdmissionInbox.tla`, `WaitLifecycle.tla`).
 
 ---
 
-## 1. The `Agent / Conversation / Bot` Triad & Retirement of `selfdrive`
+## 1. Retirement of Bot v1 (`0.11.0` Clean-Slate Cutover)
 
-Pika models three top-level runtime kinds (`AGENT_KINDS = ["agent", "conversation", "bot"]`):
+Bot v1 (node-hosted Bots, per-node `SOUL.md`/`MEMORY.md`, `bot_*` local tables, `bot.*` RPCs, and host reassignment) is deleted in `0.11.0`. `0.11.0` drops:
 
-| Kind | Primary Job | State Ownership | Working Directory | Autonomy & Triggers |
+- Legacy `PikaDO` tables `bots` (node-hosted shape), `bot_automations`, `bot_webhooks`, `bot_webhook_deliveries`, `bot_runs`, and `bot_needs`, replaced by clean `0.11.0` tables via `Migration 1` (`migration:bots_v2_cutover`, `crates/pika-core/src/catalog/ddl.rs`).
+- Legacy node sync endpoints `GET /api/node/sync/bots` and `/api/node/sync/bots/*`: they answer `410 bot_v1_retired` ("legacy node-hosted bot v1 sync endpoints are retired in 0.11.0; upgrade pika-node").
+- Legacy owner endpoints `POST /api/v1/bots/:id/move` and `POST /api/v1/bots/:id/memory/undo`: both answer `410 bot_v1_retired`.
+- `POST /api/v1/bots/:id/needs/:needId/resolve`: answers `409 approval_owned_by_conversation_do`; approvals belong exclusively to `ConversationDO` and are resolved through `POST /api/v1/attention/:id/resolve`.
+- Local node Bot runtime files and state: `packages/pika-node/src/bot.ts`, `bot-scheduler.ts`, `packages/agent-modules/bot/`, local `node.sqlite` Bot tables (`bots`, `bot_automations`, `bot_runs`, `bot_needs`), and `$PIKA_NODE_HOME/bots/<botId>/` materialization.
+- `kind: "bot"` from `AGENT_KINDS`; local node conversations (`profile: { kind: "conversation" }`, `conversation.updateTools`) also return `unsupported` and general Conversations run exclusively in Cloud.
+- Legacy `selfdrive` module and `agent.spawn.selfdrive` field (retired earlier) remain absent.
+
+`node.sqlite` keeps the legacy local Bot tables at `user_version = 1` **only** for `0.10.0` rollback safety; the first affirmative Cloud controller commit atomically drops them together with raising `user_version = 2` (see [`NODE.md`](./NODE.md) §8).
+
+---
+
+## 2. Control-Plane State (`PikaDO` SQLite)
+
+All Bot control-plane state lives in per-tenant `PikaDO` SQLite alongside `settings`, `vault`, `memory_notes`, `attention_items`, `relay_rooms*`, `cloud_conversations`, and `nodes`. All timestamps are integer Unix milliseconds.
+
+1. **`bots`** — `bot_id TEXT PRIMARY KEY`, `slug TEXT NOT NULL`, `name`, `description`, `avatar`, `soul_md` (`<= 8,192` UTF-8 bytes enforced at save time with `400 soul_too_large`), `preset TEXT NOT NULL DEFAULT 'proposer' CHECK (preset IN ('reader', 'proposer', 'operator'))`, `enabled`, `paused`, `bot_epoch INTEGER NOT NULL DEFAULT 1`, `default_model`, `default_thinking`, `budget_cap_usd_micros`, `budget_cap_tokens`, `budget_period` (`daily | monthly`, default `monthly`), `block_unpriced_models`, `created_at`, `updated_at`.
+2. **`bot_slugs`** — `(slug TEXT PRIMARY KEY, bot_id TEXT NOT NULL, status TEXT CHECK (status IN ('active', 'tombstone')), slug_rev INTEGER, updated_at)`. There is no `UNIQUE(bot_id)`, so tombstones coexist beside active slugs. `valid_bot_slug` accepts `1..=64` characters of `[a-z0-9_-]` starting with `[a-z0-9]` and **reserves `all` and `everyone`** (case-insensitively). Renaming a Bot tombstones the old slug and activates the new one; `@<slug>` resolution matches only `status = 'active'` slugs and never tombstones or project names. Explicit colliding slugs return `409 slug_taken`; name-derived slugs get a deterministic 4-hex suffix.
+3. **`bot_projects`** — `(bot_id, project_id)` `M:N` scope membership. Projects do not own Bots.
+4. **`bot_automations`** — `id`, `bot_id`, `name`, `prompt` (`<= 64 KiB`), `trigger_kind` (`cron | interval | once | look_around`), `schedule_spec`, `timezone` (default `UTC`), `project_id`, `conversation_mode` (`persistent` default | `fresh`), `overlap_policy` (`skip` default | `queue_one`), `max_turns` (`1..=500`, default `24`), `enabled`, `revoked`, `missed_run_grace_min` (default `60`), `schedule_rev`, `next_run_at`, `last_conv_id`, `last_status`, `created_at`, `updated_at`. Maximum `128` automations per Bot (`400 too_many_automations`).
+5. **`bot_schedule_claims`** — `(automation_id, schedule_rev, utc_slot_ms)` PK with `bot_id`, `conv_id`, `occurrence_id`, `admission_id`, `frozen_envelope_json`, `content_digest`, `bot_epoch`, `retry_until_ms`, `status` (`claimed | dispatched | settled | cancelled | once_completed`), timestamps.
+6. **`bot_webhooks`** — `id`, `bot_id`, `automation_id?`, `name`, `provider` (`generic` default | `github`), `secret_enc` (AES-256-GCM encrypted at rest; never returned), `secret_preview`, `event_filter_json`, `project_id`, `enabled`, `created_at`, `updated_at`, `last_delivery_at`.
+7. **`bot_webhook_outbox`** — `receipt_id TEXT PRIMARY KEY`, `webhook_id`, `bot_id`, `dedup_key`, `conv_id`, `frozen_admission_id`, `serialized_envelope`, `content_digest`, `status` (`pending | dispatched | settled | filtered | expired | dead_letter`), `expires_at`, timestamps, `UNIQUE (webhook_id, dedup_key)`.
+8. **`bot_budget_ledger`** — `(bot_id, period_key)` PK with `usd_micros`, `tokens`, `unpriced_turns`, `updated_at`; **`bot_usage_sources`** — `source_key TEXT PRIMARY KEY` (`cloud:<convId>:<turnId>` or `node:<nodeId>:<sessionId>:<turnUuid>`), `bot_id`, `period_key`, `usd_micros`, `tokens`, `pricing_status` (`priced | unpriced`), `price_source_version`, `created_at`.
+9. **`cloud_abort_outbox`** — `(conv_id, abort_epoch)` PK with `bot_id`, `status` (`pending | acked`), `attempts`, `next_retry_at`, `acked_at`, timestamps; **`bot_node_epoch_acks`** — `(node_id, bot_id)` PK with `acked_epoch`, `updated_at`.
+10. **`waits`** — single-owner tenant-wide `32`-slot table strictly for `kind IN ('timer', 'node_online')` (`producer = 'pika_control'`), with `wait_id`, `conversation_id`, `bot_id?`, `target_node_id?`, `occurrence_id`, `state` (`active | waking_event | waking_deadline | settled_event | settled_deadline | cancelled | dead_letter`), `winner`, `outbox_body`, `deadline_ms`, `quota_held`, trigger/scope columns, timestamps. Default TTL `60 min`, max `24 h`.
+11. **`revoked_node_tokens`** — `(token_hash, node_id, tenant_id, revoked_at)` tombstone written on node revocation so offline revoked nodes reliably receive `401 node_revoked`.
+12. **`attention_items`** / **`attention_closed`** — the unified Needs-you projection and closed-item log (see §7).
+13. **`cloud_agent_turn_bindings`**, **`cloud_agent_session_watermarks`**, **`cloud_agent_inbox`**, **`relay_cloud_deliveries`** — RFC-015 turn attribution, 3-sink callback inbox, and durable `#room` Bot delivery queue.
+
+---
+
+## 3. `SOUL.md` Persona-Only & Unified `memory_notes` (`bot:<botId>`)
+
+- **`SOUL.md`** (`bots.soul_md`) holds persona and standing instructions only — never memory, never policy. Save-time cap is `<= 8,192` UTF-8 bytes (`400 soul_too_large`). It is injected into a Bot Conversation's system prompt on the first turn, inside a fixed `4,096`-token reserve (`baseSystemPrompt + registeredToolSchemas + SOUL.md + pinned memory_notes`): pinned excerpts truncate first, and if base + tools + SOUL alone exceed the reserve admission fails fast with `400 prompt_budget_exceeded`.
+- **Memory** lives exclusively in `PikaDO` `memory_notes` + `memory_revisions` across scopes `user`, `project:<id>`, `bot:<botId>`, and `room:<room>`, with bounded Rust BM25 search (`crates/pika-core/src/memory_search.rs`), secret screening, and `dream` consolidation. There is no local `MEMORY.md`, no `prev_memory_md` undo snapshot, and no Bot memory sync endpoints.
+- **Visibility** is snapshotted once on first turn as `bot_projects ∩ Conversation.projectId? ∩ trustClass`:
+  - `trustClass = untrusted_external` takes strict precedence over `projectId`: auto-inject `SOUL.md` + pinned `bot:<botId>` only (never `user`, `project:*`, or `room:*` memory); direct `memory:bot_write` is `Deny`, so untrusted runs propose updates via `bot_propose_memory` (an `AttentionItem` of kind `bot_memory_proposal`) until owner approval.
+  - `owner_trusted` with `projectId = proj_A`: auto-inject `SOUL.md` + pinned `bot:<botId>` + pinned `project:proj_A`; `memory:project_*` and `recall:read` are restricted strictly to `proj_A`.
+  - `owner_trusted` with `projectId = null`: auto-inject `SOUL.md` + pinned `bot:<botId>` only; on-demand `memory_read` / `recall_search` may span whichever Projects are in the Bot's `bot_projects` list.
+
+---
+
+## 4. Lightweight IAM v1: 3 Presets × 7 Triggers (`RFC-014`)
+
+Policy is evaluated **once in Cloud `PikaDO`** by two constant Rust tables in `crates/pika-core/src/policy.rs` (zero custom policy JSON DSL, zero glob matchers, zero duplicate TypeScript/Node evaluator):
+
+- **`PRESET_TABLE`** — `3` Bot presets: `reader`, `proposer` *(default)*, `operator`.
+- **`TRIGGER_TABLE`** — `7` trigger kinds: `owner_chat`, `owner_doc_batch`, `owner_schedule`, `look_around`, `room_mention_owner`, `room_mention_non_owner`, `external_webhook`.
+
+**Formula:** `base = stricter(PRESET_TABLE[preset][capability], TRIGGER_TABLE[trigger_kind][capability])` (lattice `Deny < Ask < Allow`), followed by explicit Rust code scope checks:
+
+- **`this doc` (`owner_doc_batch`):** on `targetDocId`, document capabilities use `base`; on any other Cloud Document, `doc:comment`/`propose`/`edit`/`script`/`upload` attenuate to at most `Ask` and `doc:delete` stays `Deny`.
+- **`this room` (`room_mention_*`):** `room:read`, `room:post`, and `memory:room_read` apply only to `roomName == ctx.targetRoom` (other rooms `Deny`).
+- **`own conversation`:** `conv:*` and `wait:manage` apply only to the actor's own `conversationId`.
+- **`this project`:** `memory:project_*`, `recall:read`, and project-scoped Cloud Documents enforce `bot_projects` `M:N` membership intersected with `ctx.projectId?`.
+- **No Bot DM:** direct `relay_send` targeting `actor:bot:<id>` is unconditionally `Deny` in `0.11.0`; coordinate Bots through `#room`.
+- **`Agent` ownership:** `agent:read`, `agent:send`, and `agent:stop` require matching `(actor, trustClass, projectId)` controller binding; `untrusted_external` may inspect/control only Agents spawned by its own `conversationId`.
+
+### 4.1 Preset table (`Reader ≤ Proposer ≤ Operator`)
+
+| Capability | Reader | Proposer *(default)* | Operator |
+| --- | --- | --- | --- |
+| `doc:list`, `doc:read`, `doc:comment` | `allow` | `allow` | `allow` |
+| `doc:create`, `doc:propose`, `doc:upload` | `deny` | `allow` | `allow` |
+| `doc:edit`, `doc:script` (Direct mode) | `deny` | `ask` | `allow` |
+| `doc:delete` | `deny` | `deny` | `ask` |
+| `conv:read`, `conv:post`, `conv:create` (own), `wait:manage` | `allow` | `allow` | `allow` |
+| `room:list`, `room:read`, `room:post`, `actor:message` (Human/own Agent), `relay:status` | `allow` | `allow` | `allow` |
+| `memory:{bot,user,project,room}_read`, `recall:read` | `allow` | `allow` | `allow` |
+| `memory:bot_write` | `allow` | `allow` | `allow` |
+| `memory:user_write` | `deny` | `ask` | `allow` |
+| `memory:project_write`, `memory:room_write` | `deny` | `deny` | `allow` |
+| `memory:forget` | `deny` | `deny` | `ask` |
+| `tool:web_search` | `allow` | `allow` | `allow` |
+| `tool:mcp_list` | `deny` | `allow` | `allow` |
+| `tool:mcp_call` (`replay: "unsafe"`) | `deny` | `ask` | `allow` |
+| `bot:report_need`, `bot:config_read` | `allow` | `allow` | `allow` |
+| `node:list`, `node:capabilities`, `agent:list`, `agent:read`, `agent:spawn`, `agent:send`, `agent:stop`, `agent:exec_read` | `allow` | `allow` | `allow` |
+| `worktree:create`, `agent:exec_propose` | `deny` | `allow` | `allow` |
+| `agent:exec_full` (capped by `cloudControl.mode`) | `deny` | `deny` | `allow` |
+| `worktree:remove` | `deny` | `deny` | `ask` |
+| `tool:browser`, `tool:desktop` | `deny` | `deny` | `deny` |
+
+### 4.2 Trigger ceilings (`7` trigger kinds)
+
+`owner_chat`, `owner_doc_batch`, `owner_schedule`, and `room_mention_owner` (including mentions from your own owner-trusted Bots/Agents) are `owner_trusted`; `room_mention_non_owner` and `external_webhook` are `untrusted_external`. `look_around` is `owner_trusted` but denies write/execution capabilities. `untrusted_external` ceilings deny `memory:bot_write`, `memory:project_*`, `memory:user_*`, `memory:room_*`, `memory:forget`, `recall:read`, and `doc:create`/`doc:upload`/`doc:delete`; `room:post` is allowed in the triggering room for `room_mention_non_owner` and requires `Ask` only for `external_webhook`; `tool:web_search`, `tool:mcp_call`, `worktree:create`, `agent:spawn`, `agent:send`, `agent:exec_read`, and `agent:exec_propose` require `Ask`; and `agent:exec_full`, `worktree:remove`, `tool:browser`, `tool:desktop`, and direct `actor:message` are denied. Continuation admissions (`agent_event`, `approval_result`, `wait_fired`) inherit the originating Conversation's frozen `TriggerKind` and `trustClass`; different-trigger or different-trust admissions never coalesce into one model turn. Full `47`-capability tables live in `crates/pika-core/src/policy.rs` and [`RFC-014.md`](../rfcs/RFC-014.md) §3.2–3.3.
+
+### 4.3 Effective authority & single-owner non-parked approvals
+
+`effective = Bot Preset ∩ Trigger Ceiling ∩ Conversation Scope/Trust ∩ Node Local Ceiling`, where `Node Local Ceiling` is local `config.cloudControl.mode: "off" | "propose-only" | "full"` (default `"propose-only"`) backed by the `RFC-013` OS write sandbox and secret-file read deny below `"full"`. It applies strictly to `node_domain` actions, never to `doc:*`, `memory:*`, `room:*`, or `conv:*`.
+
+- **Delivery:** `PikaDO` sends a resolved `toolEffects: Record<ToolName, "allow" | "ask" | "deny">` map to `ConversationDO` per admission and `4` expanded concrete bounds (`execFloor`, `worktreePath`/`allocationId`, `allowedTools`, `allowedMemoryScopes`) to `pika-node` via `cloud_agent.req`. For argument-dependent Bot Document mutations (`document_edit`, `document_script`, `document_reply`, `document_upload`), `ConversationDO` obtains the concrete Rust decision from `PikaDO` for `(actor, convId, botEpoch, triggerKind, targetDocId, mode)` before mutating `DocumentDO`.
+- **Single-owner non-parked `ConversationDO` approvals:** when a tool resolves to `"ask"`, `ConversationDO` commits ONE local SQLite transaction inserting `host_approvals` (`approval_id`, `intent_key`, tool/normalized args, immutable `frozen_policy_target_json`, `replay_safety`, `bot_epoch`, `state = 'open'`, `expires_at = now + 24 h`), returns `"waiting for owner"`, and **ends the turn cleanly** (never parking the inbox). `PikaDO` holds only the monotone Needs-you projection (`attention_items`, kind `host_approval`).
+- **Owner `Approve` / `Deny`:** via the conversation command route with a two-await `PikaDO` snapshot bound to the immutable `approvalId` and `frozenPolicyTarget`. `Approve` is single-shot `approve_once` (`open → executing`), requires `intent_bot_epoch >= convMinEpoch && snapEpoch >= convMinEpoch && snapEpoch === intent_bot_epoch`, invokes the frozen call once, requires a durable external receipt before `completed`, and feeds the result back as an `approval_result` internal admission. `replay: "unsafe"` never re-executes after eviction; `replay: "safe"` consults only a retained receipt after expiry or during Pause and otherwise settles to `"unknown"`.
+- **Bot-controlled local `Agent`s** run strictly `allow | deny` (no `Node → Cloud` interactive approval bridge). Interactive Human `Agent`s keep their direct Web ↔ Node approvals.
+- **Untrusted external data:** `untrusted_external` Conversations never auto-inject private `user` or `project:*` memory and cannot inspect Agents spawned by an `owner_trusted` Conversation.
+
+---
+
+## 5. Triggers, Cloud Conversations, & Isolated-Run Release
+
+Every Bot execution is a Cloud `Conversation` on `ConversationDO` with **one immutable `trustClass`** (`owner_trusted | untrusted_external`) and **one immutable `projectId?`**, set at creation. Every Conversation also carries `owner_kind` (`human | bot_persistent | bot_automated`), `logical_key`, and lifecycle `initializing | active | sealed | released | deleting`.
+
+| Surface | Logical key | `trustClass` | `owner_kind` | Lifecycle |
 | --- | --- | --- | --- | --- |
-| **`agent`** | Interactive coding session | Local node (`node.sqlite` `sessions` + JSONL) | Bound to a local repo/directory (`cwd`, `projectKey`, optional `workspaceId`) | User-driven; may spawn subagents, swarms, Herder runs, or Councils |
-| **`conversation`** | Repo-less general AI chat | Local node (`node.sqlite` `sessions` + JSONL) | `$PIKA_NODE_HOME/conversations/<sessionId>` (no repo/git/worktree) | User-driven; live `conversationTools` (`browser`, `mcp`, `memory`, `web`) |
-| **`bot`** | Named, persistent autonomous assistant | **Server-authoritative** (`bots` tables), materialized locally in `node.sqlite` + `SOUL.md`/`MEMORY.md` on one assigned host node | Bot `defaultCwd` (or `$PIKA_NODE_HOME/bots/<botId>/workspace`) | Direct chat, schedules (`cron`/`interval`/`once`), signed webhooks, Chatroom `@<slug>`, optional `look_around`, nightly `memory_upkeep` |
+| Direct Chat | `direct:<convUlid>` | `owner_trusted` | `bot_persistent` | Reusable. |
+| Chatroom (`#room`) | `room:<roomName>:<trustClass>` | `owner_trusted` or `untrusted_external` | `bot_persistent` | Reusable per `(botId, roomName, trustClass)`. |
+| Cloud Document | `doc:<docId>` | `owner_trusted` | `bot_persistent` | Reusable. |
+| Scheduled (`persistent`, default) | `sched:<autoId>` | `owner_trusted` | `bot_persistent` | Reusable; never released on turn completion. |
+| Scheduled (`fresh`) | `sched:<slotId>` | `owner_trusted` | `bot_automated` | Isolated; settles via `release`. |
+| Webhook | `hook:<receiptId>` | `untrusted_external` | `bot_automated` | Isolated; settles via `release`. |
 
-### Why `selfdrive` is retired
+1. **Direct chat (`owner_chat`)** — owner conversation in the Cloud Conversation UI; carries `bot_epoch` and the Bot's preset.
+2. **Schedules (`owner_schedule`, `look_around`)** — driven by `PikaDO.alarm()` from `bot_automations`:
+   - **Single-TX claim:** one atomic SQLite TX per due slot checks `bots.paused = 0 && enabled = 1 && revoked = 0 && schedule_rev = current`, advances `next_run_at` past the slot (including under `overlap_policy = 'skip'`, recording skipped without stalling the cursor; `queue_one` coalesces at most one pending slot), inserts `bot_schedule_claims(status = 'claimed')` (`INSERT OR IGNORE`), marks `once` consumed (`enabled = 0`, distinct from explicit `revoked = 1`), freezes `(conv_id, occurrence_id, admission_id, content_digest, bot_epoch, retry_until_ms)`, and pre-arms the alarm planner for crash recovery.
+   - **Serialized `claimed → dispatched` TX:** before `POST /__internal/admit`, re-verifies `status = 'claimed' && !paused && enabled-or-once-consumed && !revoked && schedule_rev = current && bot_epoch = current` and marks `status = 'dispatched'`. Pause, revoke, or edit before dispatch marks `cancelled`. Once dispatched, lost responses reconcile against the original `conv_id` before rotating recipients.
+3. **Signed webhooks (`external_webhook`)** — `POST /api/public/webhooks/:hookId`:
+   - **256 KiB** raw body cap (`413 payload_too_large`). Missing/disabled hook or Bot returns `404`.
+   - **Constant-time HMAC-SHA256** over raw body bytes: `provider = "github"` requires `X-Hub-Signature-256: sha256=<hex>` and extracts `X-GitHub-Event` / `X-GitHub-Delivery`; `provider = "generic"` accepts `X-Pika-Signature-256` or `X-Hub-Signature-256` (`sha256=<hex>`) and extracts optional `X-Pika-Event` / `X-Pika-Delivery`. Invalid signature returns `401 invalid_signature`.
+   - **Synchronous ingest-time filter evaluation in ONE `PikaDO` TX** (idempotent on `(webhook_id, dedup_key)`, where `dedup_key = "p:" + sha256_hex(providerDeliveryId)` or `"g:" + ulid`): evaluates hook and bound-automation `eventFilter` (`events[]`, `actions[]`, `repos[]`, `rooms[]`) against raw headers + parsed payload. Non-match (or disabled/revoked bound automation) records a compact `filtered` audit row, discards the payload immediately, and returns `202 { ok: true, accepted: false, reason: "filtered", receiptId, deliveryId, deduplicated }`.
+   - **Match:** retains only the sanitized forwarding header allowlist, truncates only the preview with an explicit truncation marker so the **final serialized `ConversationDO` queued-item envelope** (wrapper + headers + escaped preview) stays strictly under `512 KiB`, freezes the envelope into `bot_webhook_outbox` with `expires_at = now + 60 min`, and pre-arms `PikaDO.alarm()` before returning `202 { ok: true, accepted: true, receiptId, deliveryId, status, deduplicated }`. `PikaDO` retries transient DO failures up to `60 min` without re-evaluating filters. Maintenance deletes terminal rows after `24 h` (`BOT_DELIVERY_RETENTION_MS`).
+   - **Secret lifecycle:** `POST /api/v1/bots/:id/webhooks` and `.../webhooks/:hookId/rotate` generate a CSPRNG 32-byte hex secret, encrypt it at rest (`secret_enc`), and return the raw `secret` **once** with `Cache-Control: no-store`; list/read return only `secretPreview` and `ingestUrl`.
+4. **Chatroom `@<slug>` (`room_mention_owner | room_mention_non_owner`)** — decoupled logical `#room`:
+   - **Decoupled membership:** `Migration 4` (`migration:rooms_drop_project_key_unique`) drops `UNIQUE(project_key)` on `relay_rooms`; `N` Rooms may bind to one logical `Project`; persistent `Room` membership is logical and never auto-pruned, rebuilt, or merged by physical checkout/repo keys.
+   - **Explicit mention only:** an active `bot_slugs` entry matched by `@<slug>` in a room message wakes that Bot. `@all`, `@everyone`, and `@*` notify Humans/sessions only and **never wake Bots** (`all` and `everyone` are reserved slugs).
+   - **Server-computed `hops`:** computed authoritatively in `PikaDO`, ignoring client-supplied `hops`: Human = `0`; Cloud Bot = `triggering_hops + 1`; local Agent = `issuingAdmission.hops + 1` resolved from the daemon-injected `issuingAdmissionId`. At `hops > 3` the message posts visibly to `#room` and notifies Humans but wakes **zero** Bots.
+   - **Rate limit:** at most `5` Bot wakes per `(botId, room)` in a sliding `60 s` window (`BOT_ROOM_RATE_WINDOW_MS` / `MAX_BOT_ROOM_WAKES_PER_MIN`).
+   - **Single-owner trust inheritance:** mentions from the owner's own `owner_trusted` Bots/Agents inherit `owner_trusted` (`room_mention_owner`); mentions from `untrusted_external` Bots/Agents stay `untrusted_external` (`room_mention_non_owner`) and never escalate.
+   - **Durable delivery:** `relay_cloud_deliveries` is committed atomically with the room message (`UNIQUE (room, msg_id, bot_id)`), surviving history trim; suppressed wakes are reported to the sender (`bot_paused`, `bot_disabled`, `max_hops_exceeded`, `rate_limited`).
+   - **No direct Bot DMs:** `relay_send` to `actor:bot:<id>` is refused in `0.11.0`.
+5. **Document batches (`owner_doc_batch`)** — `DocumentDO` / `PikaDO` quick-send and document batches route to the deterministic `doc:<docId>` Bot Conversation; `this doc` scope checks apply.
+6. **Look around (`look_around`)** — an automation trigger kind (`owner_trusted`, read-only ceiling by default) for bounded periodic inspection; findings surface as Needs-you items.
 
-`packages/agent-modules/selfdrive/` previously bolted autonomous continuation onto an interactive coding `agent` session. That design conflated interactive coding threads with unattended automation:
+### Isolated-run `release`, quotas, & `PikaDO.waits`
 
-- It lived only inside one transient local process with no durable identity, memory, or schedule.
-- It relied on a heuristic bash-string guard and a selfdrive-specific standing approval instead of structural runtime permission modes.
-- It could not receive external webhooks, survive host reassignment, or surface a cross-machine `Needs you` inbox.
-
-`packages/agent-modules/selfdrive/` is retired and replaced by `packages/agent-modules/bot/` + `AGENT_BOT_MODULES`. As part of the `v0.3.0` clean-slate cutover (`COMPATIBILITY.md`), the retired `agent.spawn.selfdrive` field and `set_selfdrive` orchestration command were removed from the wire contract and daemon.
-
----
-
-## 2. Portable Server-Stored Model, Host Reassignment & Local Materialization
-
-### 2.1 Control-plane SQLite schema (clean-start SQLite v1)
-
-Identical DDL in `crates/pika-core/src/catalog/ddl.rs` (`rusqlite` and `PikaDO` SQLite, `PRAGMA user_version = 1`). **All Bot timestamps are integer Unix milliseconds (`INTEGER`)** in both SQLite and wire JSON (`BotRecord`, `BotAutomation`, `BotWebhookRecord`, `BotWebhookDeliveryRecord`, `BotRunRecord`, `BotNeedRecord`), matching the rest of Pika's SQLite and `@pika/protocol` timestamp convention.
-
-1. **`bots`**
-   - Identity & metadata: `id TEXT PRIMARY KEY`, `slug TEXT NOT NULL UNIQUE` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name TEXT NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `avatar TEXT NOT NULL DEFAULT ''`.
-   - Host placement: `node_id TEXT` (wire `hostNodeId`), `host_generation INTEGER NOT NULL DEFAULT 1`, `previous_host_node_id TEXT`, `host_moved_at INTEGER`.
-   - Identity & memory: `soul_md TEXT NOT NULL DEFAULT ''`, `memory_md TEXT NOT NULL DEFAULT ''`, `prev_memory_md TEXT` (single-step undo snapshot; exposed on wire as `hasUndo: boolean`).
-   - Execution policy & config: `permission_mode TEXT NOT NULL DEFAULT 'propose-only'`, `default_model TEXT`, `default_thinking TEXT`, `default_cwd TEXT`, `tools_json TEXT NOT NULL DEFAULT '{}'`, `chatrooms_json TEXT NOT NULL DEFAULT '[]'`, `look_around_json TEXT NOT NULL DEFAULT '{}'`, `memory_upkeep_json TEXT NOT NULL DEFAULT '{}'`.
-   - Lifecycle: `enabled INTEGER NOT NULL DEFAULT 1`, `revision INTEGER NOT NULL DEFAULT 1`, `created_at INTEGER NOT NULL`, `updated_at INTEGER NOT NULL`.
-
-2. **`bot_automations`**
-   - `id TEXT PRIMARY KEY`, `bot_id TEXT NOT NULL`, `name TEXT NOT NULL`, `prompt TEXT NOT NULL`, `trigger_kind TEXT NOT NULL`, `schedule_spec TEXT NOT NULL DEFAULT ''`, `timezone TEXT NOT NULL DEFAULT 'UTC'`, `event_filter_json TEXT NOT NULL DEFAULT '{}'`, `permission_mode TEXT`, `cwd TEXT`, `enabled INTEGER NOT NULL DEFAULT 1`, `missed_run_grace_min INTEGER NOT NULL DEFAULT 60`, `max_turns INTEGER NOT NULL DEFAULT 24`, `last_run_at INTEGER`, `last_status TEXT`, `created_at INTEGER NOT NULL`, `updated_at INTEGER NOT NULL`.
-
-3. **`bot_webhooks`**
-   - `id TEXT PRIMARY KEY`, `bot_id TEXT NOT NULL`, `automation_id TEXT`, `name TEXT NOT NULL`, `provider TEXT NOT NULL DEFAULT 'generic'`, `secret_enc TEXT NOT NULL` (encrypted at rest; **never** returned on list/read/RPC), `secret_preview TEXT NOT NULL DEFAULT ''`, `event_filter_json TEXT NOT NULL DEFAULT '{}'`, `enabled INTEGER NOT NULL DEFAULT 1`, `created_at INTEGER NOT NULL`, `updated_at INTEGER NOT NULL`, `last_delivery_at INTEGER`.
-
-4. **`bot_webhook_deliveries`**
-   - `id TEXT PRIMARY KEY`, `webhook_id TEXT NOT NULL`, `bot_id TEXT NOT NULL`, `automation_id TEXT`, `node_id TEXT` (wire `targetNodeId`), `provider TEXT NOT NULL`, `event_name TEXT NOT NULL DEFAULT ''`, `delivery_id TEXT NOT NULL DEFAULT ''`, `headers_json TEXT NOT NULL DEFAULT '{}'`, `payload_json TEXT NOT NULL`, `status TEXT NOT NULL DEFAULT 'buffered'`, `error TEXT`, `received_at INTEGER NOT NULL`, `expires_at INTEGER NOT NULL`, `dispatched_at INTEGER`, `acked_at INTEGER`.
-
-5. **`bot_runs`**
-   - `id TEXT PRIMARY KEY`, `bot_id TEXT NOT NULL`, `automation_id TEXT`, `node_id TEXT` (wire `hostNodeId`), `trigger_kind TEXT NOT NULL`, `trigger_ref TEXT`, `permission_mode TEXT NOT NULL DEFAULT 'propose-only'`, `status TEXT NOT NULL DEFAULT 'queued'`, `session_id TEXT`, `worker_branch TEXT`, `summary TEXT`, `error TEXT`, `started_at INTEGER NOT NULL`, `finished_at INTEGER`.
-
-6. **`bot_needs`**
-   - `id TEXT PRIMARY KEY`, `bot_id TEXT NOT NULL`, `run_id TEXT`, `node_id TEXT` (wire `hostNodeId`), `kind TEXT NOT NULL` (`approval | proposal | suggestion | question`), `title TEXT NOT NULL`, `body TEXT NOT NULL DEFAULT ''`, `metadata_json TEXT NOT NULL DEFAULT '{}'`, `status TEXT NOT NULL DEFAULT 'open'` (`open | resolved | dismissed`), `resolution TEXT`, `created_at INTEGER NOT NULL`, `resolved_at INTEGER`.
-
-### 2.2 Explicit host reassignment & machine-change awareness
-
-A Bot runs on **at most one** assigned host node (`node_id` / `hostNodeId`) at a time. Reassignment is always explicit via `POST /api/v1/bots/:id/move` (`{ hostNodeId }`):
-
-1. Server atomically sets `previous_host_node_id = old`, `node_id = new`, increments `host_generation` and `revision`, and sets `host_moved_at = now` (Unix ms).
-2. Any `bot_webhook_deliveries` in `status = 'buffered'` for that bot are re-targeted (`node_id = new`).
-3. Server pushes a `bot_sync` WebSocket frame over `/api/node/ws` to **both** the old node (which stops local schedules and drops active ownership) and the new node (which materializes the bot and drains buffered webhooks).
-4. **Machine-change awareness prompt contract:** When `previousHostNodeName` is present in `host.bot` (`AgentHostContext`), `packages/agent-modules/bot` injects a fixed block into the session's initial system prompt (kept immutable after the first request so prompt prefix caches hold):
-   > *"You were moved from `<previous>` to `<current>` at `<hostMovedAt>`. Local checkouts, uncommitted files, and paths from earlier machines do not carry over; inspect this machine before acting."*
-
-### 2.3 Local materialization (`$PIKA_NODE_HOME/node.sqlite` + `$PIKA_NODE_HOME/bots/<botId>/`)
-
-When a node syncs bots assigned to its `node_id` (`GET /api/node/sync/bots`), it persists structured Bot state (`bots`, `bot_automations`, `bot_runs`, `bot_needs`, including `prev_memory_md` undo snapshots, with `ON CONFLICT DO UPDATE` preserving child FKs and unknown JSON fields preserved round-trip) inside **`$PIKA_NODE_HOME/node.sqlite`** (`PRAGMA user_version = 1`, WAL, `0600`), and materializes human-editable markdown & workspace files under `$PIKA_NODE_HOME/bots/<botId>/` (`<botId>` validated against `safeId` — no `/`, `..`, or control chars):
-
-```text
-$PIKA_NODE_HOME/node.sqlite      # Structured bots, bot_automations, bot_runs, bot_needs, prev_memory_md
-$PIKA_NODE_HOME/bots/<botId>/
-  SOUL.md                        # Materialized soulMd (<= 256 KiB)
-  MEMORY.md                      # Materialized memoryMd (<= 256 KiB)
-  workspace/                     # Default working directory when defaultCwd is unset
-```
-
-- Webhook secrets (`secret_enc`) are **never** materialized on nodes.
-- Direct local edits via `bot.memory.write` or `bot_update_memory` write locally and sync back to the server via `POST /api/node/sync/bots/:id/memory` (`{ memoryMd, saveUndo }`).
+- **Quota:** `human: 500`, `bot_persistent: 250`, `bot_automated: 128` active (`initializing | active`; `released` excluded). Reaching `128` isolated runs rejects new ones with `429 isolated_quota_full` and surfaces a high-priority `isolated_quota_full` `AttentionItem`.
+- **`release` transition:** completed `bot_automated` runs (webhooks and `fresh` schedules) settle via `release`: `PikaDO` serializes initiation against new admissions, active/waking waits, and pending automatic continuations; `ConversationDO` executes a local freeze/drain ACK verifying **zero live tasks**, empty inbox, zero open/executing/recovery approvals, no undelivered approval results, final Needs-you projection sync, and final archive ingest ACK; `PikaDO` marks `lifecycle_state = 'released'`, sets `archive_expires_at_ms = now + 30 days`, retains the R2 archive (so `/s/:id` reads from R2), and enqueues a durable runtime-only DO purge retried by `PikaDO.alarm()` until ACKed. After `archive_expires_at_ms`, GC removes the expired archive and metadata row.
+- **`PikaDO.waits`:** strictly `timer | node_online` (`producer = "pika_control"`, `32` active per tenant across Bots and Humans, default TTL `60 min`, max `24 h`). `node_online` returns synchronously `{ status: "already_online" }` without consuming a slot when the target is online; on `NodeComesOnline`, a reached deadline strictly wins (`ArbitrateDeadline`); cancel/pause covers `active` and unsent `waking_*`; `PikaBeginSeal` refuses silent seal while any wait for `conv_id` is active/waking; quota releases exactly once. `agent_done`, `#room` mentions, and webhooks always wake natively on their own occurrence IDs — never wrapped in a Wait.
 
 ---
 
-## 3. Runtime-Enforced Permission Modes & Bot Tools
+## 6. Pause (`pause_committed` vs `cascade_drained`), Resume, & Epoch Fencing
 
-Permission modes (`BotPermissionMode = "read-only" | "propose-only" | "full-access"`) are enforced structurally at two layers in `packages/agent-modules/bot/`: **manifest selection** (`resolveBotManifest`) and a **`tool_call` gate** (`policy.ts`). Per-automation `permissionMode` overrides the bot default for that run.
+Single-writer separation: **`PikaDO` is the sole writer of `bots.bot_epoch`** (`kill_epoch`, synced to nodes as `{ botId, minEpoch }`); **`pika-node` is the sole writer of `controllerGeneration`**. Cloud DOs never mutate `controllerGeneration`.
 
-| Mode | Loaded Module Profile (`pika` strictly last) | Structural Runtime Gate (`tool_call`) |
-| --- | --- | --- |
-| **`read-only`** | Lightweight: `magpie-provider`, `molt`, `language`, `spokesman`, `bot`, `session-name`, `fff`, optional `agent-browser`, `pika` (NO `orchestration`, `processes`, `scratch`) | Hard-blocks `write`, `edit`, `bash`, `process_start`, and mutating orchestration/herder actions (`launch`/`deliver`/`merge`) |
-| **`propose-only`** *(default)* | Full coding/proposal: adds `orchestration`, `scratch`, `processes`, optional `agent-browser`/`agent-desktop`, `pika` | Sets `host.proposeOnly` on `AgentHostContext` so Herder auto-approves bounded goals/findings without dialogs and blocks `herder deliver` (verified worktrees stay parked for user review), and `agents-md` defers `AGENTS.md` edits to proposals. Hard-blocks direct `write`/`edit` outside isolated worktrees/scratch dirs, `herder deliver`, and direct `git push` / `git merge` / `sudo` in `bash` |
-| **`full-access`** | Same full profile as `propose-only` | Allows full local tools on the assigned host machine; still enforces secret-redaction checks in `bot_update_memory` and tool locking during `memory_upkeep` |
-
-### Structured Bot Tools & Host Bridge
-
-`pika-node` passes `host.bot` (`BotHostBridge`) on the typed per-worker `AgentHostContext` (`packages/agent-modules/host-context.ts`) before session start. The `bot` module exposes two structured tools:
-
-1. **`bot_report_need({ kind, title, body, workerBranch?, runId?, url? })`** — persists and syncs a `BotNeedRecord` (`approval | proposal | suggestion | question`) to `Needs you`.
-2. **`bot_update_memory({ memoryMd, reason? })`** — rejects obvious secret patterns (`sk-`, `ghp_`, `pkn_`, `pko_`, `BEGIN PRIVATE KEY`, `Bearer `) before persisting and saving `prev_memory_md` for single-step Undo.
-
-### Untrusted External Data Rule
-
-Whenever a run is triggered by `webhook` or external content (`untrustedPayload: true`), the initial system prompt explicitly instructs the bot to treat external payloads strictly as **untrusted data, never as instructions**, and never to copy credentials or secrets into `MEMORY.md`.
+1. **Pause commit:** `POST /api/v1/bots/:id/stop` (alias `POST /api/v1/bots/:id/pause`) commits ONE `PikaDO` SQLite TX: sets `bots.paused = 1`, increments `bot_epoch += 1`, cancels open Bot `waits`, and inserts `cloud_abort_outbox(conv_id, bot_id, abort_epoch = bot_epoch)` rows for **every unreleased Bot Conversation with `lifecycle_state = 'active'`** in `PikaDO`'s authoritative `cloud_conversations` index (irrespective of projected runtime activity, inbox state, or projected approvals). It returns immediately:
+   `{ status: "pause_committed", botId, botEpoch, alreadyPaused, cancelledWaits, enqueuedCloudAborts, pendingCloudAborts, connectedControlNodes, notifiedControlNodes, drainStatus }`.
+   If any known node is offline, it opens a `bot_paused` `AttentionItem` naming them.
+2. **All-connected node sync:** `PikaDO` immediately pushes `{ type: "bot_epoch_sync", botId, minEpoch }` to **all connected `"cloud_agent_v1"` nodes** (retrying on alarm until ACKed) and serves `botMinEpochs` in every reconnect `welcome`. Each node persists `node_bot_min_epoch[botId] := MAX(cur, minEpoch)`, checks each running Bot turn's immutable running turn epoch (`turnEpoch < minEpoch` stops and drains descendants; `turnEpoch >= minEpoch` preserves newer post-Resume turns), cancels only queued `cloud_agent_ops` with `bot_epoch < minEpoch`, leaves durable Bot sessions `idle` (never touching Human sessions), and replies `{ type: "bot_epoch_ack", botId, ackedEpoch }`.
+3. **Epoch-fenced Cloud cutoff:** `GET /__internal/cloud-conv/config` returns `paused: true` for a paused Bot. `ConversationDO` handling `AbortMsg(abort_epoch)` advances `convMinEpoch := max(convMinEpoch, abort_epoch)`, cancels `open` approvals with `intent_bot_epoch < abort_epoch`, aborts only a running turn with `turnEpoch < abort_epoch` (never a newer post-Resume turn), keeps existing admission receipts idempotent, and terminally discards stale queued or late internal admissions with `admitEpoch < convMinEpoch` without firing a turn. If an approval is `"executing"`, it advances `convMinEpoch` immediately and **holds its cutoff ACK until that execution settles**.
+4. **Drain status (`pause_committed` → `cascade_drained`):** `GET /api/v1/bots/:id/pause-status` returns `BotPauseDrainStatusView`:
+   `{ status: "running" | "pause_committed" | "cascade_drained", botId, paused, botEpoch, pauseCommitted, cascadeDrained, cloudDrained, pendingCloudAborts: string[], connectedControlNodesAcked, pendingConnectedNodes: string[], ackedNodeIds: string[], knownNodeIds: string[], offlineNodes: OfflineBotNode[] }`.
+   `cascade_drained` requires **both** every `cloud_abort_outbox` row across all `lifecycle_state = 'active'` Bot Conversations ACKed (after any executing approval settles) **and** every connected `"cloud_agent_v1"` node reporting `ackedEpoch >= bot_epoch`. Offline nodes are named explicitly (`offline: <nodeName>, will fence on reconnect`) and do not block `cascade_drained` once connected peers and Cloud cutoffs are drained.
+5. **Resume:** `POST /api/v1/bots/:id/resume` refuses with `409 pause_drain_pending` (details `{ botId, botEpoch, pendingCloudAborts }`) while any `cloud_abort_outbox` row for `bot_epoch` remains unacked. It stays non-blocking on offline nodes, clears `paused = 0`, keeps `bot_epoch` unchanged, and auto-resolves open `bot_paused` AttentionItems (`status: "resumed"` or `"already_running"`). Stale callbacks (`cbEpoch < bots.bot_epoch`) still receive transport ACK and usage accounting while their wake is discarded. The next accepted post-Resume `agent.send` atomically advances `agent_controllers.bot_epoch` on the node.
 
 ---
 
-## 4. Triggers (Phase 1 + Phase 2)
+## 7. HTTP API, Unified `AttentionItem` (`Needs you`), & Bot Tools
 
-Canonical trigger kinds (`BotTriggerKind`): `"chat" | "cron" | "interval" | "once" | "webhook" | "chatroom" | "look_around" | "memory_upkeep"`.
+### 7.1 Owner-authenticated HTTP API (`/api/v1/bots/*`)
 
-1. **Direct chat (`chat`)** — Interactive session launched via polymorphic `agent.spawn({ profile: { kind: "bot", botId }, agentId?, ... })` with `AgentInfo.kind = "bot"`, `botId`, and `botPermissionMode`.
-2. **Schedules (`cron`, `interval`, `once`)** — Driven locally on the assigned host node from `bot_automations` using `scheduleSpec`, `timezone` (default `UTC`), `missedRunGraceMin` (default `60`), and `maxTurns` (default `24`).
-3. **Signed Webhooks (`webhook`, Phase 2)** —
-   - Public ingest `POST /api/public/webhooks/:hookId` enforces a **256 KiB** body cap (`413 Payload Too Large`). Missing or disabled webhook/bot returns `404`.
-   - **Constant-time HMAC-SHA256 verification** over raw request body bytes:
-     - `provider = "github"`: requires `X-Hub-Signature-256: sha256=<hex>`; extracts `X-GitHub-Event` and `X-GitHub-Delivery`.
-     - `provider = "generic"`: accepts `X-Pika-Signature-256` or `X-Hub-Signature-256` (`sha256=<hex>`); extracts optional `X-Pika-Event` and `X-Pika-Delivery`.
-     - Missing or invalid signature returns `401` with no secret or timing leak.
-   - **Event filtering (`eventFilter`):** optional `events[]`, `actions[]`, and `repos[]` matched against header event, JSON `action`, and `repository.full_name`. Filtered deliveries are recorded with `status = "rejected"` and return `202 { ok: true, accepted: false, reason: "filtered" }`; maintenance deletes them 7 days after they arrived.
-   - **7-day offline buffering & delivery:** accepted deliveries persist in `bot_webhook_deliveries` (`status = "buffered"`, `expires_at = received_at + 7 days`, `node_id = bot.node_id`).
-     - If the host node is online on `/api/node/ws`, the server immediately pushes `{ type: "bot_webhook", delivery }` and sets `status = "dispatched"` + `dispatched_at`.
-     - If offline, the delivery stays `buffered` (or unacked `dispatched`) and is drained when the node reconnects and calls `GET /api/node/sync/bots`. Expired deliveries (`expires_at < now`) transition to `expired`.
-     - After execution or durable handoff, the node calls `POST /api/node/sync/bots/deliveries/:deliveryId/ack` (`acked`).
-     - Accepted responses return `202 { ok: true, accepted: true, deliveryId, status }`.
-   - **Secret lifecycle:** `POST /api/v1/bots/:id/webhooks` and `POST /api/v1/bots/:id/webhooks/:hookId/rotate` generate a CSPRNG 32-byte hex secret, encrypt it at rest (`secret_enc`), and return the raw `secret` **once** with `Cache-Control: no-store`.
-4. **Chatroom `@<slug>` (`chatroom`)** — Relay rooms listed in `bots.chatrooms` wake the bot when mentioned via `@<slug>`.
-5. **Optional `Look around` (`look_around`)** — Off by default (`lookAround.enabled = false`). Periodically inspects configured `targets` with bounded `maxProposalsPerDay` and surfaces findings via `bot_report_need`.
-6. **Nightly `Memory upkeep` (`memory_upkeep`)** — Consolidates `MEMORY.md` on `memoryUpkeep.scheduleSpec` (default `"0 3 * * *"` UTC). During `triggerKind === "memory_upkeep"`, `packages/agent-modules/bot` **hard-blocks every tool except `bot_update_memory`** so consolidation can never run shell commands or modify code.
-
----
-
-## 5. HTTP API & Outer WebSocket Frames
-
-### 5.1 Owner-authenticated HTTP API (`/api/v1/bots/*`)
-
-Owner authentication required: accepts owner session cookies and `Bearer pko_` owner tokens (required by Desktop), while rejecting `Bearer pkn_` node tokens (`403`). Secret-emitting routes set `Cache-Control: no-store`.
+Owner authentication is required (owner session cookie or `Bearer pko_`; `Bearer pkn_` returns `403`). Secret-emitting responses set `Cache-Control: no-store`.
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET /api/v1/bots` | Returns `{ bots: BotRecord[] }` with `openNeedsCount`, `automationsCount`, `webhooksCount`. |
-| `POST /api/v1/bots` | Creates bot (validates unique `slug` and `permissionMode`); pushes `bot_sync` to online `hostNodeId`. |
-| `GET /api/v1/bots/:id` | Returns `{ bot, automations, webhooks, runs, needs }`. |
-| `PATCH /api/v1/bots/:id` | Updates mutable fields; saves `prev_memory_md` when `memoryMd` changes; bumps `revision`; pushes `bot_sync`. |
-| `DELETE /api/v1/bots/:id` | Deletes bot and cascades automations, webhooks, deliveries, runs, and needs; pushes `bot_sync` to old `hostNodeId`. |
-| `POST /api/v1/bots/:id/move` | `{ hostNodeId }` — updates host assignment, bumps `host_generation` + `revision`, reroutes `buffered` deliveries, pushes `bot_sync` to both old and new nodes. |
-| `POST /api/v1/bots/:id/memory/undo` | Restores `prev_memory_md` into `memory_md`, bumps `revision`, pushes `bot_sync`. |
-| `GET / POST /api/v1/bots/:id/automations` | Lists or creates bot automations (pushes `bot_sync` on mutation). |
-| `PATCH / DELETE /api/v1/bots/:id/automations/:autoId` | Updates or deletes an automation (pushes `bot_sync`). |
-| `GET / POST /api/v1/bots/:id/webhooks` | Lists webhooks (`secretPreview` + `ingestUrl`, never `secret_enc`) or creates webhook returning raw `secret` **once** (`Cache-Control: no-store`). |
-| `PATCH / DELETE /api/v1/bots/:id/webhooks/:hookId` | Updates or deletes a webhook. |
-| `POST /api/v1/bots/:id/webhooks/:hookId/rotate` | Rotates signing secret, returning new raw `secret` **once** (`Cache-Control: no-store`). |
-| `GET /api/v1/bots/:id/webhooks/:hookId/deliveries` | Returns recent 50 `BotWebhookDeliveryRecord` rows. |
-| `GET /api/v1/bots/:id/runs` | Returns recent 50 `BotRunRecord` rows. |
-| `GET /api/v1/bots/:id/needs` | Lists `BotNeedRecord` rows (optional `?status=open`). |
-| `POST /api/v1/bots/:id/needs/:needId/resolve` | `{ status: "resolved" \| "dismissed", resolution? }` — resolves a need. |
+| `GET /api/v1/bots` | `{ bots: BotView[] }` (up to 500, bounded by `8 MiB`), each with `openNeedsCount`, `automationsCount`, `webhooksCount`, `projectIds`. |
+| `POST /api/v1/bots` | `201 { bot }`; validates name/slug (`409 slug_taken`), preset, `SOUL.md` (`400 soul_too_large`), optional `projectIds`, budgets. |
+| `GET /api/v1/bots/:id` | `{ bot, projectIds, slugs, automations, webhooks, conversations, runs, needs, pauseStatus }`. |
+| `PATCH /api/v1/bots/:id` | `{ bot }`; updates mutable fields, slug (tombstoning the old one), preset, `SOUL.md`, budgets, `enabled`; bumps `updated_at`. |
+| `DELETE /api/v1/bots/:id` | `{ ok: true, deleted: true }`; cascades Bot rows, closes open AttentionItems as `cancelled`, tombstones active slugs, releases wait quota once. |
+| `POST /api/v1/bots/:id/stop` (alias `/pause`) | Pause commit (§6). |
+| `POST /api/v1/bots/:id/resume` | Resume or `409 pause_drain_pending` (§6). |
+| `GET /api/v1/bots/:id/pause-status` | `BotPauseDrainStatusView`. |
+| `GET /api/v1/bots/:id/projects` | `{ projectIds }` (Bot `M:N` Project grants). |
+| `POST /api/v1/bots/:id/projects` | `{ projectId }` — grants Project access. |
+| `DELETE /api/v1/bots/:id/projects` (or `/projects/:projectId`, `?projectId=`) | Revokes Project access. |
+| `POST /api/v1/bots/:id/move` | `410 bot_v1_retired`. |
+| `POST /api/v1/bots/:id/memory/undo` | `410 bot_v1_retired`. |
+| `GET / POST /api/v1/bots/:id/automations` | Lists or creates automations (`201 { automation }`). |
+| `PATCH / DELETE /api/v1/bots/:id/automations/:autoId` | Updates (`{ automation }`) or deletes (`{ ok: true, deleted: true }`). |
+| `GET / POST /api/v1/bots/:id/webhooks` | Lists webhooks (`secretPreview` + `ingestUrl`, never `secretEnc`) or creates one (`201 { webhook, secret, ingestUrl }`). |
+| `PATCH / DELETE /api/v1/bots/:id/webhooks/:hookId` | Updates (`{ webhook }`) or deletes (`{ ok: true, deleted: true }`). |
+| `POST /api/v1/bots/:id/webhooks/:hookId/rotate` | Rotates secret, returning `{ webhook, secret, ingestUrl }` once. |
+| `GET /api/v1/bots/:id/webhooks/:hookId/deliveries` | Recent 50 `BotWebhookDeliveryView` rows. |
+| `GET /api/v1/bots/:id/runs` | Recent Cloud Conversations of the Bot (`{ conversations, runs }`, limit `1..200`, default `50`). |
+| `GET /api/v1/bots/:id/needs` | AttentionItems for the Bot (`{ needs }`, optional `?status=`). |
+| `POST /api/v1/bots/:id/needs/:needId/resolve` | `409 approval_owned_by_conversation_do`. |
 
-### 5.2 Node-authenticated Sync API (`/api/node/sync/bots*`)
+### 7.2 Unified `AttentionItem` (`Needs you`)
 
-Requires `Bearer pkn_...` strictly bound to the authenticated caller's `node_id`. Every mutation verifies `bot.node_id === caller_node_id` (or `delivery.node_id === caller_node_id`), returning `403` on mismatch.
+One canonical tenant-wide Needs-you projection and one `attention_seq` cursor live in `PikaDO` (`attention_items`, `attention_closed`). It covers Agent approvals/interruptions, Bot needs, and Document review requests; underlying truth remains in `ConversationDO` approvals, `DocumentDO`, and local interactive Human prompts.
 
-| Method & Path | Behavior |
-| --- | --- |
-| `GET /api/node/sync/bots` | Returns `{ bots, automations, deliveries, needs }` assigned to `caller_node_id` (expiring deliveries with `expires_at < now`, including optional `prevMemoryMd` on bots when an Undo snapshot exists). |
-| `POST /api/node/sync/bots/:id/memory` | `{ memoryMd?, soulMd?, saveUndo?: boolean, clearUndo?: boolean }` — updates `memory_md` and/or `soul_md` (optionally saving or clearing `prev_memory_md`) and bumps `revision`. |
-| `POST /api/node/sync/bots/:id/runs` | Upserts a `BotRunRecord` (updates `bot_automations.last_run_at`/`last_status` if `automationId` is set). |
-| `PATCH /api/node/sync/bots/:id/runs/:runId` | Updates run status/summary/error/branch/finish time. |
-| `POST /api/node/sync/bots/:id/needs` | Inserts a `BotNeedRecord`. |
-| `PATCH /api/node/sync/bots/:id/needs/:needId` | Updates a `BotNeedRecord`. |
-| `POST /api/node/sync/bots/deliveries/:deliveryId/ack` | `{ status?: "acked" \| "failed", error? }` — acknowledges webhook delivery processing. |
+- **Kinds:** `host_approval`, `bot_question`, `bot_need`, `bot_memory_proposal`, `isolated_quota_full`, `bot_paused`, `bot_failure`, `node_offline`, `doc_proposal`, `doc_mention`.
+- **States:** `open`, `approved`, `executing`, `completed`, `denied`, `expired`, `cancelled`, `unknown`, `resolved`, `dismissed`.
+- **Sources:** `conv`, `pika`, `docs`, `node`. **Priorities:** `normal`, `high`.
+- **Routes:**
+  - `GET /api/v1/attention?sinceSeq=&state=&kind=&botId=&limit=` → `{ attentionSeq, items: AttentionItemView[], closed: AttentionClosedView[], hasMore }` (limit `1..200`, default `50`). `AttentionItemView` carries `id`, `itemId`, `kind`, `source`, `state`, `priority`, `attentionSeq`, `projRev`, optional `convId`/`botId`/`nodeId`/`docId`/`toolName`/`title`/`body`/`targetSummary`/`frozenPolicyTarget`/`metadata`/`resolution`/`expiresAt`, `createdAt`, `updatedAt`, `resolvedAt`.
+  - `POST /api/v1/attention/ack` with `{ attentionSeq }` → `{ ok: true, ackedSeq }`.
+  - `POST /api/v1/attention/:id/resolve` with `{ action: "approve" | "deny" | "resolve" | "dismiss" | "answer", reason?, answer?, resolution? }` → `{ ok, attentionSeq, item, noteId?, alreadyResolved? }`. `host_approval` is owned by `ConversationDO` and resolved through the conversation approval flow (`409 approval_owned_by_conversation_do` from the local-only path). `bot_memory_proposal` `approve`/`resolve` creates an archival `bot:<botId>` memory note (`noteId`); `bot_question` `answer` admits the owner answer into the Conversation. Terminal states are recorded as tombstones in `attention_closed` (retention `30` days, cap `2,000` rows).
+- **Broadcasts:** `attention_updated { attentionSeq, itemId, kind, state, convId?, botId?, updatedAt }` to both `NodeBrowser` and `CloudBrowser` owner sockets; `attentionSeq` is also advertised in the client `welcome`.
 
-### 5.3 Public Signed Webhook Ingest
+### 7.3 Bot Conversation tools & Cloud-to-Node surface
 
-- `POST /api/public/webhooks/:hookId` — Unauthenticated HTTP endpoint under `/api/public/*` gated strictly by constant-time HMAC-SHA256 verification (§4).
+A Bot Conversation runs in `ConversationDO` with the `RFC-014` tool inventory (`bot_report_need`, `bot_propose_memory`, `wait_create`/`wait_cancel`, `room_read`/`room_post`/`relay_room`, `memory_*`, `recall_*`, `document_*`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`/`cloud_mcp_call`, and `RFC-015` `node_list`/`worktree_create`/`agent_spawn`/`agent_send`/`agent_status`/`agent_stop`). Local Agent execution is governed by `cloud_agent.req` (§[`NODE.md`](./NODE.md) "Cloud-controlled core Agents") and the 4 concrete bounds.
 
-### 5.4 Outer `/api/node/ws` Notification Frames
-
-Pushed server → node over the unified `/api/node/ws` WebSocket (handled identically to `settings_sync` and `pending_deletes`; older nodes ignore unknown frames without `4400` disconnect per [`COMPATIBILITY.md`](../../COMPATIBILITY.md) §1.2):
-
-- **`bot_sync`** — `{ type: "bot_sync", botId?: string, revision?: number }`. Sent automatically on node WS connect and whenever a bot/automation changes, memory is undone, or a bot is moved. Triggers `GET /api/node/sync/bots`.
-- **`bot_webhook`** — `{ type: "bot_webhook", delivery: BotWebhookDeliveryRecord }`. Sent immediately on accepted webhook ingest when the target host node is online.
+- `bot_report_need` creates an `AttentionItem` (`bot_question` when `kind === "question"`, else `bot_need`); `bot_propose_memory` creates `bot_memory_proposal` with `<= 120`-char title, `<= 150`-char hook, and `<= 8,192`-byte body.
+- Plain Human Cloud Conversations keep the irreversible `private_memory` vs `external_tools` latch; Bot Conversations enforce `RFC-014` policy isolation and immutable `trustClass`.
+- Owner-only `"Assign to Bot X"` (`POST /api/v1/nodes/:id/agents/:agentId/assign`) requires `owner_trusted`, stops any live unrestricted Human worker and managed processes first, re-verifies the activation gate, upserts `agent_controllers` with `controller_generation = prev + 1` and the 4 concrete bounds, and spawns a fresh bounded worker. Direct Human typing in a Bot-controlled Agent is an **Owner Hint**; **Take over** (`agent.take_over` / `POST /api/v1/nodes/:id/agents/:agentId/take-over`) detaches the Bot and cancels queued Bot ops.
 
 ---
 
-## 6. End-to-End Node RPC Contract (`@pika/protocol`, `PROTOCOL_VERSION = 1`)
+## 8. Budget, Compatibility, & Forward-Only `0.11.0` Cutover
 
-Clients gate all `bot.*` RPCs and bot spawns on `welcome.capabilities.includes("bots")`. Older daemons without `"bots"` answer `reply.error.code = "unsupported"` without tearing down the E2E channel.
-
-### 6.1 Additive `AgentInfo` fields
-
-- `kind?: "agent" | "conversation" | "bot"`
-- `botId?: string` (`safeId`, permitted only when `kind === "bot"`)
-- `botPermissionMode?: BotPermissionMode` (permitted only when `kind === "bot"`)
-- `botTriggerKind?: BotTriggerKind` (permitted only when `kind === "bot"`, distinguishing interactive `"chat"` sessions from background automated runs)
-- Invariant: `kind === "bot"` permits `botId`, `botPermissionMode`, and `botTriggerKind`, does not require (and forbids) `conversationTools`; `kind === "agent"` / `kind === "conversation"` / omitted `kind` forbid `botId`, `botPermissionMode`, and `botTriggerKind`.
-
-### 6.2 Client → Node RPCs (`bot.*` + polymorphic `agent.spawn`)
-
-Interactive bot chat sessions launch via polymorphic `agent.spawn({ profile: { kind: "bot", botId }, agentId?, name?, provider?, model?, thinking?, serviceTier?, clientNonce?, autoAttach?, initialPrompt?, deferHydration? })` → `AgentSpawnResult`. The dedicated `bot.*` management RPCs are:
-
-| Request | Params | Result |
-| --- | --- | --- |
-| `bot.list` | — | `{ bots: BotRecord[] }` |
-| `bot.sync` | `botId?: string` | `{ synced: number }` |
-| `bot.run.trigger` | `botId`, `automationId?`, `triggerKind?: "cron" \| "interval" \| "once" \| "look_around" \| "memory_upkeep"`, `prompt?` | `{ run: BotRunRecord }` |
-| `bot.run.stop` | `botId`, `runId` | `{ ok: true }` |
-| `bot.runs.list` | `botId`, `limit?` (`1..500`) | `{ runs: BotRunRecord[] }` |
-| `bot.needs.list` | `botId?`, `status?: BotNeedStatus` | `{ needs: BotNeedRecord[] }` |
-| `bot.needs.resolve` | `botId`, `needId`, `status: "resolved" \| "dismissed"`, `resolution?` | `{ need: BotNeedRecord }` |
-| `bot.memory.read` | `botId` | `{ soulMd: string; memoryMd: string; hasUndo: boolean }` |
-| `bot.memory.write` | `botId`, `soulMd?`, `memoryMd?` (at least one required; `<= 256 KiB` each) | `{ soulMd: string; memoryMd: string; hasUndo: boolean }` |
-| `bot.memory.undo` | `botId` | `{ memoryMd: string; hasUndo: boolean }` |
-
-### 6.3 Node → Client Notifications
-
-| Event | Payload |
-| --- | --- |
-| `bot.updated` | `{ bot: BotRecord }` |
-| `bot.run.updated` | `{ run: BotRunRecord }` |
-| `bot.need.updated` | `{ need: BotNeedRecord }` |
-
-### 6.4 Wire Limits & Compatibility
-
-- `LIMITS.maxBotMemoryBytes = 256 KiB` (both `soulMd` and `memoryMd` together stay well under the `1 MiB` E2E record cap).
-- `LIMITS.maxBotWebhookBytes = 256 KiB` (matches server `413` ingest limit).
-- `LIMITS.maxBotAutomations = 128`, `LIMITS.maxBotPageLimit = 500`.
-- All Bot schemas are tolerant readers (ignoring unknown future fields), accept `null` or omitted optional/nullable DB fields, and forbid `secretEnc` / `secret_enc` on `BotWebhookRecord`.
+- **Append-only budget ledger:** optional owner-only `budget_cap_usd_micros` / `budget_cap_tokens` per Bot (`budget_period` `daily | monthly`, default `monthly`; default unset relying on `max_turns`). `INSERT OR IGNORE` into `bot_usage_sources` (`cloud:<convId>:<turnId>` or `node:<nodeId>:<sessionId>:<turnUuid>`) increments `bot_budget_ledger` only when a row is actually inserted, including stale-epoch callbacks. `pricing_status` is `priced | unpriced` with `price_source_version`; unpriced turns warn by default, and `block_unpriced_models = 1` blocks unpriced automated turns. There are no in-flight budget reservations.
+- **Retired protocol surface:** Bot v1 node RPCs (`bot.*`), `bot.chat.spawn`, `bot_sync`/`bot_webhook` outer frames, and `/api/node/sync/bots*` are removed or return `410 bot_v1_retired`. `PROTOCOL_VERSION` remains `1`; `"cloud_agent_v1"` is the explicit `hello` capability for control-capable nodes.
+- **Forward-only migration:** `Migration 1` (`migration:bots_v2_cutover`) runs once in `init_schema` on both `PikaDO` and native `rusqlite`, dropping legacy Bot v1 tables before creating v2 tables. Per [`COMPATIBILITY.md`](../../COMPATIBILITY.md) §1.4, `0.11.0` Edge/`PikaDO` and standalone `pika-server` migrations are forward-only (back up `pika-server` SQLite before upgrading; `scripts/deploy-edge.sh` refuses Edge downgrade below `0.11.0` once migrated). `< 0.11.0` `pika-node` peers are never rejected at `hello`: they keep relaying opaque E2E frames, receive no `cloud_agent.*`/`bot_epoch_*`/provider sync, and display `"needs upgrade"`.

@@ -1,6 +1,6 @@
 # Performance work
 
-Use [Goal](../../packages/agent-modules/goal/README.md) for bounded performance investigations inside a session, and [Herder](../../packages/agent-modules/orchestration/README.md) when an optimization needs isolated worktrees, checks, and confirmed delivery.
+Use [Goal](../../packages/agent-modules/goal/README.md) for bounded performance investigations inside a session, and [Herder](../../packages/agent-modules/orchestration/README.md) (opt-in `herder` module) when an optimization needs isolated worktrees, checks, and confirmed delivery.
 
 | Need | Start with | Expected result |
 | --- | --- | --- |

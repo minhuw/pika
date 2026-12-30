@@ -14,7 +14,7 @@ Choose delegation by the task’s scope and how long its state needs to last. An
 
 Give each agent a goal, relevant paths, permission to make specific changes, and the evidence it must return. Foreground execution is the default. Custom definitions may override the embedded roles and their models; read-only role instructions are not an operating-system sandbox.
 
-For difficult architectural, design, or tradeoff questions where a single advisor (`expert`) has been retired, convene the three-model [Council](../../packages/agent-modules/orchestration/README.md) via `/council <topic>` or the `council` tool (`caspar` on `magpie/gemini-4-carbon`, `melchior` on `magpie/gpt-6.2-astra`, and `balthasar` on `magpie/claude-fable-5-2`). Council runs an independent proposal round in parallel followed by an anonymized, position-counterbalanced cross-examination round before the main session synthesizes the result.
+For difficult architectural, design, or tradeoff questions where a single advisor (`expert`) has been retired, enable the opt-in `council` module (`optionalModules` in `$PIKA_NODE_HOME/config.json` or `PIKA_OPTIONAL_MODULES=council`) and convene the three-model [Council](../../packages/agent-modules/orchestration/README.md) via `/council <topic>` or the `council` tool (`caspar` on `magpie/gemini-4-carbon`, `melchior` on `magpie/gpt-6.2-astra`, and `balthasar` on `magpie/claude-fable-5-2`). Council runs an independent proposal round in parallel followed by an anonymized, position-counterbalanced cross-examination round before the main session synthesizes the result. `Herder` and `Foreman Arena` are likewise opt-in modules (`herder`, `arena`); core orchestration is `Worker` + `Board`.
 
 For a small implementation, verify the worker's changes with tests and checks; use `analyst` only when you explicitly want an independent read-only audit or review. Wait for the writer before auditing or testing its result. Keep the main session responsible for resolving findings and checking the final change.
 
@@ -34,7 +34,7 @@ Workflow children share the run's working directory and current files by default
 
 ## Keep a run across sessions
 
-Choose [Herder](../../packages/agent-modules/orchestration/README.md) when you need to resume work across sessions and keep implementation isolated until delivery:
+Choose [Herder](../../packages/agent-modules/orchestration/README.md) (after enabling the opt-in `herder` module) when you need to resume work across sessions and keep implementation isolated until delivery:
 
 ```text
 /herder add a --json flag to the export command

@@ -735,3 +735,92 @@ describe("command parity helpers", () => {
 		);
 	});
 });
+
+function walkMarkdownFiles(dir: string): string[] {
+	const out: string[] = [];
+	if (!existsSync(dir)) return out;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...walkMarkdownFiles(full));
+		else if (entry.isFile() && entry.name.endsWith(".md")) out.push(full);
+	}
+	return out.sort();
+}
+
+function parseRustStringArray(source: string, constName: string): string[] {
+	const match = source.match(new RegExp(`${constName}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`));
+	if (!match) throw new Error(`missing ${constName} in ddl.rs`);
+	return [...(match[1] ?? "").matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]!);
+}
+
+describe("doc-rot guards", () => {
+	it("lists every top-level crate, package, worker, and app directory in README.md", () => {
+		const readme = readFileSync(path.join(repoRoot, "README.md"), "utf8");
+		const missing: string[] = [];
+		for (const root of ["crates", "packages", "workers", "apps"]) {
+			const rootDir = path.join(repoRoot, root);
+			if (!existsSync(rootDir)) continue;
+			for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+				if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+				const rel = `${root}/${entry.name}`;
+				if (!readme.includes(rel)) missing.push(rel);
+			}
+		}
+		expect(missing, `Top-level directories missing from README.md:\n${missing.join("\n")}`).toEqual([]);
+	});
+
+	it("keeps ddl.rs table classification, counts, and SPEC.md totals in parity", () => {
+		const ddl = readFileSync(path.join(repoRoot, "crates/pika-core/src/catalog/ddl.rs"), "utf8");
+		const nonDerived = parseRustStringArray(ddl, "NON_DERIVED_TABLES");
+		const derived = parseRustStringArray(ddl, "REINDEX_CLEAR_TABLES");
+		const rawStorage = ["streams", "tail_chunks", "segments", "object_intents", "retired_objects"];
+		const ddlTables = [
+			...new Set([...ddl.matchAll(/CREATE TABLE IF NOT EXISTS ([a-z0-9_]+)/g)].map((m) => m[1]!)),
+		].sort();
+
+		expect(new Set(nonDerived).size, "duplicate entries in NON_DERIVED_TABLES").toBe(nonDerived.length);
+		expect(new Set(derived).size, "duplicate entries in REINDEX_CLEAR_TABLES").toBe(derived.length);
+		const overlap = nonDerived.filter((t) => derived.includes(t));
+		expect(overlap, "tables in both NON_DERIVED_TABLES and REINDEX_CLEAR_TABLES").toEqual([]);
+
+		const known = new Set([...nonDerived, ...derived, ...rawStorage]);
+		expect(
+			ddlTables.filter((t) => !known.has(t)),
+			"ddl.rs tables missing from NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES, or raw storage",
+		).toEqual([]);
+		expect(
+			[...known].filter((t) => !ddlTables.includes(t)),
+			"classified tables missing from ddl.rs CREATE TABLE statements",
+		).toEqual([]);
+
+		expect(nonDerived).toHaveLength(59);
+		expect(derived).toHaveLength(22);
+		expect(rawStorage).toHaveLength(5);
+		expect(ddlTables).toHaveLength(86);
+
+		const spec = readFileSync(path.join(repoRoot, "docs/specs/SPEC.md"), "utf8");
+		expect(spec).toContain("86 catalog tables");
+		expect(spec).toContain("59 `NON_DERIVED_TABLES`");
+		expect(spec).toContain("22 `REINDEX_CLEAR_TABLES`");
+	});
+
+	it("forbids legacy Deck local-at-node keys in living docs", () => {
+		const files = [
+			...walkMarkdownFiles(path.join(repoRoot, "docs")).filter((file) => {
+				const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
+				return !rel.startsWith("docs/rfcs/") && rel !== "docs/specs/DOMAIN.md";
+			}),
+			path.join(repoRoot, "README.md"),
+			path.join(repoRoot, "COMPATIBILITY.md"),
+		];
+		const legacy = /local:[^\s`]+@node:/;
+		const offenders: string[] = [];
+		for (const file of files) {
+			const lines = readFileSync(file, "utf8").split("\n");
+			for (const [index, line] of lines.entries()) {
+				if (legacy.test(line)) offenders.push(`${path.relative(repoRoot, file)}:${index + 1}: ${line.trim()}`);
+			}
+		}
+		expect(offenders, `Legacy Deck keys in living docs:\n${offenders.join("\n")}`).toEqual([]);
+	});
+});
