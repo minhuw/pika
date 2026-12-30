@@ -303,10 +303,11 @@ describe("Upgraded AgentSpawnDialog", () => {
 });
 
 describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers modal", () => {
-	it("opens zero-modal DraftThreadView, creates isolated worktree, spawns agent, sends prompt, and refreshes models on provider login", async () => {
+	it("opens zero-modal DraftThreadView, creates isolated worktree, spawns agent, sends prompt, and refreshes models on unified provider save", async () => {
 		const newWorktreePath = `${HOME}/worktrees/repo-feat-auth`;
 		let catalogCalls = 0;
 		let openAiConfigured = false;
+		let providersRevision = 0;
 		let spawnedAgent: AgentInfo | undefined;
 		const repo = gitCheckout("a", `${HOME}/repo`);
 
@@ -314,22 +315,51 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 			role: "admin",
 			checkouts: [repo],
 			capabilities: ["terminal", "files", "agent"],
+			fetchOverride: (url, init) => {
+				if (!url.includes("/api/v1/settings/providers")) return undefined;
+				if (init?.method === "PUT") {
+					openAiConfigured = true;
+					providersRevision += 1;
+					return jsonResponse({
+						vaultConfigured: true,
+						revision: providersRevision,
+						snapshotRev: providersRevision,
+						updatedAt: Date.now(),
+						providers: [
+							{
+								id: "openai",
+								name: "OpenAI",
+								kind: "direct",
+								api: "openai-completions",
+								baseUrl: "https://api.openai.com/v1",
+								hasApiKey: true,
+								keyHint: "••••1234",
+								enabled: true,
+								cloudReady: true,
+								cloudIssue: null,
+								headers: {},
+								models: [],
+								updatedAt: Date.now(),
+							},
+						],
+						nodes: [],
+					});
+				}
+				return jsonResponse({
+					vaultConfigured: true,
+					revision: providersRevision,
+					snapshotRev: providersRevision,
+					updatedAt: null,
+					providers: [],
+					nodes: [],
+				});
+			},
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
 				if (msg.type === "agent.list") { reply(node, msg.id, { agents: spawnedAgent ? [spawnedAgent] : [] }); return true; }
 				if (msg.type === "agent.models") {
 					catalogCalls++;
 					reply(node, msg.id, { providers: SAMPLE_CATALOG.map((p) => (p.providerId === "openai" ? { ...p, configured: openAiConfigured } : p)) });
-					return true;
-				}
-				if (msg.type === "models.status") {
-					reply(node, msg.id, { providers: [{ providerId: "anthropic", name: "Anthropic", configured: true, authTypes: ["api_key"] }, { providerId: "openai", name: "OpenAI", configured: openAiConfigured, authTypes: ["api_key"] }] });
-					return true;
-				}
-				if (msg.type === "models.login_start") {
-					openAiConfigured = true;
-					reply(node, msg.id, { loginId: "login-1", providerId: msg.providerId, authType: msg.authType });
-					void node.send({ type: "models.login_event", loginId: "login-1", event: { type: "complete", providerId: msg.providerId, authType: msg.authType } } as NodeMessage);
 					return true;
 				}
 				if (msg.type === "worktree.create") {
@@ -363,9 +393,14 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.click(q("[data-model-picker-trigger]", draftEl)!);
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-model-connect-provider]"));
 		const modelsSettings = await waitForEl("[data-client-settings='models']");
-		const callsBeforeLogin = catalogCalls;
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-provider-login='openai']", modelsSettings));
-		await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeLogin));
+		expect(q("[data-direct-providers-section]", modelsSettings)).toBeNull();
+		const callsBeforeSave = catalogCalls;
+		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-provider-add-direct]", modelsSettings));
+		fireEvent.change(q("[data-provider-id='0']", modelsSettings)!, { target: { value: "openai" } });
+		fireEvent.change(q("[data-provider-url='0']", modelsSettings)!, { target: { value: "https://api.openai.com/v1" } });
+		fireEvent.change(q("[data-provider-key='0']", modelsSettings)!, { target: { value: "sk-test-1234" } });
+		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]", modelsSettings)!);
+		await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeSave));
 
 		fireEvent.keyDown(window, { key: "Escape" });
 		await waitFor(() => expect(q("[data-client-settings]")).toBeNull());

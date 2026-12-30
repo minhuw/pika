@@ -1,0 +1,565 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, type AttentionAckResponse, type AttentionResolveResponse, type PikaApi } from "../lib/api";
+import type { NodesClient } from "./client";
+import {
+	isAttentionItemState,
+	type AttentionItem,
+	type AttentionItemKind,
+	type AttentionItemState,
+	type AttentionListResponse,
+	type AttentionResolveRequest,
+	type AttentionUpdated,
+} from "./contract";
+
+const TERMINAL_ATTENTION_STATES: ReadonlySet<AttentionItemState> = new Set([
+	"completed",
+	"denied",
+	"expired",
+	"cancelled",
+	"unknown",
+	"resolved",
+	"dismissed",
+]);
+
+/** Whether an attention item state is terminal (closed; cannot regress back to open). */
+export function isTerminalAttentionState(state: AttentionItemState | string): boolean {
+	return TERMINAL_ATTENTION_STATES.has(state as AttentionItemState);
+}
+
+/** Whether an attention item currently waits for the owner ("Needs you"). */
+export function isOpenAttentionItem(item: Pick<AttentionItem, "state">): boolean {
+	return item.state === "open";
+}
+
+/** Deterministic longest-wait-first ordering: smallest `createdAt` first, tie-broken by `itemId`. */
+export function sortAttentionItems(items: readonly AttentionItem[]): AttentionItem[] {
+	return [...items].sort((a, b) => {
+		const diff = a.createdAt - b.createdAt;
+		if (diff !== 0) return diff;
+		return a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0;
+	});
+}
+
+/** Count of items currently open and waiting for the owner. */
+export function countOpenAttention(items: readonly AttentionItem[]): number {
+	let count = 0;
+	for (const item of items) {
+		if (isOpenAttentionItem(item)) count += 1;
+	}
+	return count;
+}
+
+export interface AttentionStoreState {
+	items: readonly AttentionItem[];
+	attentionSeq: number;
+	/** Highest closed tombstone `attentionSeq` observed per `itemId` to reject stale resurrections. */
+	closedSeqs?: ReadonlyMap<string, number>;
+}
+
+export function emptyAttentionState(): AttentionStoreState {
+	return { items: [], attentionSeq: 0, closedSeqs: new Map() };
+}
+
+function shouldAcceptAttentionItem(
+	existing: AttentionItem | undefined,
+	incoming: AttentionItem,
+	closedSeq: number | undefined,
+): boolean {
+	if (closedSeq !== undefined && incoming.attentionSeq <= closedSeq) {
+		return false;
+	}
+	if (!existing) return true;
+	if (incoming.projRev < existing.projRev) return false;
+	if (incoming.projRev === existing.projRev && incoming.attentionSeq < existing.attentionSeq) return false;
+	if (isTerminalAttentionState(existing.state) && !isTerminalAttentionState(incoming.state)) return false;
+	return true;
+}
+
+const MAX_ATTENTION_PAGES = 100;
+
+/**
+ * Computes the largest contiguous `attention_seq` cursor guaranteed to skip ZERO unseen rows across
+ * separately capped `items` and `closed` server lists (`attention_routes.rs:328-336`):
+ * - When `hasMore` is false, all rows up to `resp.attentionSeq` have been delivered.
+ * - When `hasMore` is true and BOTH `items` and `closed` are non-empty, one list may have hit its
+ *   `limit` cap before the other; advancing to `min(max(items.seq), max(closed.seq))` guarantees
+ *   strict monotone progress (`>= sinceSeq + 1`) while never jumping past unseen rows in the capped list.
+ */
+export function computeSafeNextAttentionSeq(sinceSeq: number, resp: AttentionListResponse): number {
+	let itemsMax: number | undefined;
+	for (const item of resp.items) {
+		if (itemsMax === undefined || item.attentionSeq > itemsMax) itemsMax = item.attentionSeq;
+	}
+	let closedMax: number | undefined;
+	for (const entry of resp.closed ?? []) {
+		if (closedMax === undefined || entry.attentionSeq > closedMax) closedMax = entry.attentionSeq;
+	}
+	if (!resp.hasMore) {
+		return Math.max(sinceSeq, resp.attentionSeq, itemsMax ?? 0, closedMax ?? 0);
+	}
+	if (itemsMax !== undefined && closedMax !== undefined) {
+		return Math.max(sinceSeq, Math.min(itemsMax, closedMax));
+	}
+	if (itemsMax !== undefined) {
+		return Math.max(sinceSeq, itemsMax);
+	}
+	if (closedMax !== undefined) {
+		return Math.max(sinceSeq, closedMax);
+	}
+	return sinceSeq;
+}
+
+/**
+ * Pure reducer merging a `GET /api/v1/attention` (initial or `sinceSeq` delta) response into local state:
+ * - Upserts returned `items`, ignoring stale `projRev` / `attentionSeq` regressions and terminal regressions.
+ * - Removes any `closed` tombstones (recording closed `attentionSeq` so stale items cannot resurrect).
+ * - Advances `attentionSeq` monotonically using the contiguous safe cursor bound when `hasMore` is true.
+ */
+export function mergeAttentionDelta(current: AttentionStoreState, delta: AttentionListResponse): AttentionStoreState {
+	const map = new Map<string, AttentionItem>();
+	for (const item of current.items) {
+		map.set(item.itemId, item);
+	}
+	const closedSeqs = new Map<string, number>(current.closedSeqs ?? []);
+
+	for (const item of delta.items) {
+		const existing = map.get(item.itemId);
+		const closedSeq = closedSeqs.get(item.itemId);
+		if (!shouldAcceptAttentionItem(existing, item, closedSeq)) continue;
+		map.set(item.itemId, item);
+		if (isTerminalAttentionState(item.state)) {
+			const prevClosed = closedSeqs.get(item.itemId);
+			if (prevClosed === undefined || item.attentionSeq > prevClosed) {
+				closedSeqs.set(item.itemId, item.attentionSeq);
+			}
+		}
+	}
+
+	for (const entry of delta.closed ?? []) {
+		const prevClosed = closedSeqs.get(entry.itemId);
+		if (prevClosed === undefined || entry.attentionSeq >= prevClosed) {
+			closedSeqs.set(entry.itemId, entry.attentionSeq);
+		}
+		const existing = map.get(entry.itemId);
+		if (existing && existing.attentionSeq <= entry.attentionSeq) {
+			map.delete(entry.itemId);
+		}
+	}
+
+	const nextSeq = computeSafeNextAttentionSeq(current.attentionSeq, delta);
+
+	return {
+		items: sortAttentionItems([...map.values()]),
+		attentionSeq: nextSeq,
+		closedSeqs,
+	};
+}
+
+/** Applies a `POST /api/v1/attention/:id/resolve` response (either PikaDO or ConversationDO approval command shape). */
+export function applyAttentionResolveResult(
+	current: AttentionStoreState,
+	itemId: string,
+	req: AttentionResolveRequest,
+	result: AttentionResolveResponse | Record<string, unknown> | undefined,
+): AttentionStoreState {
+	const map = new Map<string, AttentionItem>();
+	for (const item of current.items) {
+		map.set(item.itemId, item);
+	}
+	const closedSeqs = new Map<string, number>(current.closedSeqs ?? []);
+	let nextSeq = current.attentionSeq;
+
+	if (result && typeof result === "object" && "item" in result && result.item && typeof result.item === "object") {
+		const res = result as AttentionResolveResponse;
+		const incoming = res.item;
+		if (shouldAcceptAttentionItem(map.get(incoming.itemId), incoming, closedSeqs.get(incoming.itemId))) {
+			map.set(incoming.itemId, incoming);
+		}
+		if (isTerminalAttentionState(incoming.state)) {
+			const prevClosed = closedSeqs.get(incoming.itemId);
+			if (prevClosed === undefined || incoming.attentionSeq > prevClosed) {
+				closedSeqs.set(incoming.itemId, incoming.attentionSeq);
+			}
+		}
+		if (typeof res.attentionSeq === "number" && res.attentionSeq > nextSeq) {
+			nextSeq = res.attentionSeq;
+		}
+		if (incoming.attentionSeq > nextSeq) {
+			nextSeq = incoming.attentionSeq;
+		}
+		return { items: sortAttentionItems([...map.values()]), attentionSeq: nextSeq, closedSeqs };
+	}
+
+	const existing = map.get(itemId);
+	if (existing) {
+		const rec = result && typeof result === "object" ? (result as Record<string, unknown>) : undefined;
+		const rawState = rec?.state;
+		const inferredState: AttentionItemState = isAttentionItemState(rawState)
+			? rawState
+			: req.action === "deny"
+				? "denied"
+				: req.action === "dismiss"
+					? "dismissed"
+					: req.action === "approve"
+						? "approved"
+						: "resolved";
+		const rawProjRev = typeof rec?.projRev === "number" ? rec.projRev : existing.projRev;
+		const rawSeq = typeof rec?.attentionSeq === "number" ? rec.attentionSeq : existing.attentionSeq;
+		const now = Date.now();
+		const updated: AttentionItem = {
+			...existing,
+			state: inferredState,
+			projRev: Math.max(existing.projRev, rawProjRev),
+			attentionSeq: Math.max(existing.attentionSeq, rawSeq),
+			updatedAt: now,
+			...(isTerminalAttentionState(inferredState) ? { resolvedAt: existing.resolvedAt ?? now } : {}),
+		};
+		map.set(itemId, updated);
+		if (isTerminalAttentionState(updated.state)) {
+			const prevClosed = closedSeqs.get(itemId);
+			if (prevClosed === undefined || updated.attentionSeq > prevClosed) {
+				closedSeqs.set(itemId, updated.attentionSeq);
+			}
+		}
+		if (updated.attentionSeq > nextSeq) nextSeq = updated.attentionSeq;
+	}
+
+	return { items: sortAttentionItems([...map.values()]), attentionSeq: nextSeq, closedSeqs };
+}
+
+export type AttentionApiLike = Pick<PikaApi, "attention" | "resolveAttention" | "ackAttention">;
+export type AttentionClientLike = Pick<NodesClient, "attentionSeq" | "onAttentionUpdated"> & {
+	subscribe?: NodesClient["subscribe"];
+};
+
+export interface UseAttentionOptions {
+	api: AttentionApiLike | null | undefined;
+	client?: AttentionClientLike | null | undefined;
+	enabled?: boolean;
+	botId?: string;
+	kind?: AttentionItemKind;
+}
+
+export interface UseAttentionResult {
+	items: readonly AttentionItem[];
+	openItems: readonly AttentionItem[];
+	openCount: number;
+	attentionSeq: number;
+	ackedSeq: number;
+	loading: boolean;
+	unsupported: boolean;
+	error: string | null;
+	refresh: () => Promise<void>;
+	syncDelta: () => Promise<void>;
+	resolve: (itemId: string, req: AttentionResolveRequest) => Promise<AttentionResolveResponse>;
+	ack: (attentionSeq: number) => Promise<AttentionAckResponse>;
+}
+
+function isUnsupportedAttentionError(error: unknown): boolean {
+	return error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501);
+}
+
+function formatError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Unified Needs-you (`AttentionItem` + `attention_seq`) controller hook.
+ *
+ * - Loads open items via `GET /api/v1/attention?state=open` (degrading silently on 404/N-1 servers).
+ * - Tracks monotone `attentionSeq` initialized from HTTP and `client.attentionSeq` (`welcome.attentionSeq`).
+ * - Subscribes to `client.onAttentionUpdated` and socket reconnect `welcome.attentionSeq` changes, triggering
+ *   serialized `GET /api/v1/attention?sinceSeq=<cursor>` delta syncs whenever the server cursor advances.
+ */
+export function useAttention({
+	api,
+	client = null,
+	enabled = true,
+	botId,
+	kind,
+}: UseAttentionOptions): UseAttentionResult {
+	const [state, setState] = useState<AttentionStoreState>(emptyAttentionState);
+	const [ackedSeq, setAckedSeq] = useState(0);
+	const [loading, setLoading] = useState(false);
+	const [unsupported, setUnsupported] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+
+	const mountedRef = useRef(true);
+	const generationRef = useRef(0);
+	const initializedRef = useRef(false);
+	const unsupportedRef = useRef(false);
+	const syncedCursorRef = useRef<number | null>(null);
+	const targetSeqRef = useRef(0);
+	const deltaInFlightRef = useRef(false);
+
+	const apiRef = useRef(api);
+	apiRef.current = api;
+	const filterRef = useRef({ botId, kind });
+	filterRef.current = { botId, kind };
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	const runDeltaSync = useCallback(async (gen: number) => {
+		const currentApi = apiRef.current;
+		if (!currentApi || unsupportedRef.current || !initializedRef.current || deltaInFlightRef.current) return;
+		if (syncedCursorRef.current === null) return;
+		deltaInFlightRef.current = true;
+		try {
+			let pages = 0;
+			while (
+				mountedRef.current &&
+				gen === generationRef.current &&
+				!unsupportedRef.current &&
+				pages < MAX_ATTENTION_PAGES
+			) {
+				pages += 1;
+				const sinceSeq: number | null = syncedCursorRef.current;
+				if (sinceSeq === null) break;
+				const { botId: curBotId, kind: curKind } = filterRef.current;
+				const resp = await currentApi.attention({
+					sinceSeq,
+					...(curBotId ? { botId: curBotId } : {}),
+					...(curKind ? { kind: curKind } : {}),
+				});
+				if (!mountedRef.current || gen !== generationRef.current) break;
+
+				const nextCursor: number = computeSafeNextAttentionSeq(sinceSeq, resp);
+				syncedCursorRef.current = nextCursor;
+				if (nextCursor > targetSeqRef.current) targetSeqRef.current = nextCursor;
+
+				setState((prev) => mergeAttentionDelta(prev, resp));
+				setError(null);
+
+				if (resp.hasMore && nextCursor > sinceSeq) continue;
+				if (!resp.hasMore && targetSeqRef.current > nextCursor) continue;
+				break;
+			}
+		} catch (err) {
+			if (!mountedRef.current || gen !== generationRef.current) return;
+			if (isUnsupportedAttentionError(err)) {
+				unsupportedRef.current = true;
+				setUnsupported(true);
+				setError(null);
+			} else {
+				setError(formatError(err));
+			}
+		} finally {
+			deltaInFlightRef.current = false;
+		}
+	}, []);
+
+	const loadInitial = useCallback(
+		async (gen: number, filterBotId?: string, filterKind?: AttentionItemKind) => {
+			const currentApi = apiRef.current;
+			if (!currentApi) return;
+			setLoading(true);
+			setError(null);
+			try {
+				const resp = await currentApi.attention({
+					state: "open",
+					...(filterBotId ? { botId: filterBotId } : {}),
+					...(filterKind ? { kind: filterKind } : {}),
+				});
+				if (!mountedRef.current || gen !== generationRef.current) return;
+
+				let nextState: AttentionStoreState = {
+					items: sortAttentionItems(resp.items),
+					attentionSeq: resp.hasMore ? 0 : resp.attentionSeq,
+					closedSeqs: new Map(),
+				};
+				let initialCursor = resp.attentionSeq;
+
+				// When >limit (default 100) open items exist, the initial `state=open` query only returns
+				// the newest slice ordered by `updated_at DESC`. Drain all open items in ascending
+				// `attention_seq` order (`sinceSeq=0&state=open`) using safe lower-bound pagination so
+				// older open items are never skipped.
+				if (resp.hasMore) {
+					let cursor = 0;
+					let drained = false;
+					for (let page = 0; page < MAX_ATTENTION_PAGES; page += 1) {
+						const pageResp = await currentApi.attention({
+							sinceSeq: cursor,
+							state: "open",
+							...(filterBotId ? { botId: filterBotId } : {}),
+							...(filterKind ? { kind: filterKind } : {}),
+						});
+						if (!mountedRef.current || gen !== generationRef.current) return;
+
+						nextState = mergeAttentionDelta(nextState, pageResp);
+						const prevCursor = cursor;
+						const nextCursor = computeSafeNextAttentionSeq(prevCursor, pageResp);
+						cursor = nextCursor;
+						if (!pageResp.hasMore) {
+							drained = true;
+							initialCursor = Math.max(cursor, pageResp.attentionSeq, resp.attentionSeq);
+							nextState = { ...nextState, attentionSeq: initialCursor };
+							break;
+						}
+						if (nextCursor <= prevCursor) {
+							break;
+						}
+					}
+					if (!drained) {
+						initialCursor = cursor;
+						nextState = { ...nextState, attentionSeq: initialCursor };
+					}
+				}
+
+				syncedCursorRef.current = initialCursor;
+				initializedRef.current = true;
+				unsupportedRef.current = false;
+				setUnsupported(false);
+
+				setState(nextState);
+				setLoading(false);
+
+				if (targetSeqRef.current > initialCursor) {
+					void runDeltaSync(gen);
+				}
+			} catch (err) {
+				if (!mountedRef.current || gen !== generationRef.current) return;
+				if (isUnsupportedAttentionError(err)) {
+					unsupportedRef.current = true;
+					initializedRef.current = false;
+					setUnsupported(true);
+					setError(null);
+				} else {
+					setError(formatError(err));
+				}
+				setLoading(false);
+			}
+		},
+		[runDeltaSync],
+	);
+
+	useEffect(() => {
+		const gen = ++generationRef.current;
+		initializedRef.current = false;
+		unsupportedRef.current = false;
+		syncedCursorRef.current = null;
+		deltaInFlightRef.current = false;
+		setUnsupported(false);
+
+		if (!enabled || !api) {
+			setLoading(false);
+			return;
+		}
+		if (typeof client?.attentionSeq === "number" && client.attentionSeq > targetSeqRef.current) {
+			targetSeqRef.current = client.attentionSeq;
+			const seq = client.attentionSeq;
+			setState((prev) => (seq > prev.attentionSeq ? { ...prev, attentionSeq: seq } : prev));
+		}
+		void loadInitial(gen, botId, kind);
+	}, [enabled, api, client, botId, kind, loadInitial]);
+
+	useEffect(() => {
+		if (!enabled || !api || !client) return;
+		const observeSeq = (seq: number | undefined) => {
+			if (typeof seq !== "number" || !Number.isFinite(seq) || seq < 0) return;
+			if (seq > targetSeqRef.current) {
+				targetSeqRef.current = seq;
+			}
+			if (!initializedRef.current && syncedCursorRef.current === null) {
+				setState((prev) => (seq > prev.attentionSeq ? { ...prev, attentionSeq: seq } : prev));
+				return;
+			}
+			if (syncedCursorRef.current !== null && seq > syncedCursorRef.current) {
+				void runDeltaSync(generationRef.current);
+			}
+		};
+
+		observeSeq(client.attentionSeq);
+		const offUpdated =
+			typeof client.onAttentionUpdated === "function"
+				? client.onAttentionUpdated((event: AttentionUpdated) => {
+						observeSeq(event.attentionSeq);
+					})
+				: undefined;
+		const offSub = client.subscribe?.(() => {
+			observeSeq(client.attentionSeq);
+		});
+		return () => {
+			offUpdated?.();
+			offSub?.();
+		};
+	}, [enabled, api, client, runDeltaSync]);
+
+	const refresh = useCallback(async () => {
+		if (!enabled || !apiRef.current) return;
+		const gen = ++generationRef.current;
+		initializedRef.current = false;
+		unsupportedRef.current = false;
+		syncedCursorRef.current = null;
+		deltaInFlightRef.current = false;
+		const { botId: curBotId, kind: curKind } = filterRef.current;
+		await loadInitial(gen, curBotId, curKind);
+	}, [enabled, loadInitial]);
+
+	const syncDelta = useCallback(async () => {
+		if (!enabled || !apiRef.current || unsupportedRef.current) return;
+		if (!initializedRef.current) {
+			const { botId: curBotId, kind: curKind } = filterRef.current;
+			await loadInitial(generationRef.current, curBotId, curKind);
+			return;
+		}
+		await runDeltaSync(generationRef.current);
+	}, [enabled, loadInitial, runDeltaSync]);
+
+	const resolve = useCallback(
+		async (itemId: string, req: AttentionResolveRequest): Promise<AttentionResolveResponse> => {
+			const currentApi = apiRef.current;
+			if (!currentApi) throw new Error("Attention API is unavailable");
+			const res = await currentApi.resolveAttention(itemId, req);
+			if (mountedRef.current) {
+				setState((prev) => applyAttentionResolveResult(prev, itemId, req, res));
+				if (
+					res &&
+					typeof res === "object" &&
+					typeof res.attentionSeq === "number" &&
+					syncedCursorRef.current !== null
+				) {
+					if (res.attentionSeq === syncedCursorRef.current + 1) {
+						syncedCursorRef.current = res.attentionSeq;
+					}
+					if (res.attentionSeq > targetSeqRef.current) {
+						targetSeqRef.current = res.attentionSeq;
+					}
+				}
+			}
+			return res;
+		},
+		[],
+	);
+
+	const ack = useCallback(async (attentionSeq: number): Promise<AttentionAckResponse> => {
+		const currentApi = apiRef.current;
+		if (!currentApi) throw new Error("Attention API is unavailable");
+		const res = await currentApi.ackAttention(attentionSeq);
+		if (mountedRef.current && typeof res.ackedSeq === "number") {
+			setAckedSeq((prev) => Math.max(prev, res.ackedSeq));
+		}
+		return res;
+	}, []);
+
+	const openItems = useMemo(() => sortAttentionItems(state.items.filter(isOpenAttentionItem)), [state.items]);
+
+	return {
+		items: state.items,
+		openItems,
+		openCount: openItems.length,
+		attentionSeq: state.attentionSeq,
+		ackedSeq,
+		loading,
+		unsupported,
+		error,
+		refresh,
+		syncDelta,
+		resolve,
+		ack,
+	};
+}

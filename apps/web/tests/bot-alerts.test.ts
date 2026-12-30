@@ -1,8 +1,15 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BotAlerts, useBotAlerts } from "../src/nodes/bot-alerts";
+import {
+	AttentionAlerts,
+	attentionAlertKey,
+	attentionWorkspaceUrl,
+	BotAlerts,
+	useAttentionAlerts,
+	useBotAlerts,
+} from "../src/nodes/bot-alerts";
 import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
-import type { BotNeedRecord } from "../src/nodes/contract";
+import type { AttentionItem, BotNeedRecord } from "../src/nodes/contract";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => vi.unstubAllGlobals());
@@ -83,5 +90,89 @@ describe("useBotAlerts", () => {
 		Fake.permission = "granted";
 		view.rerender({ snap: snapshot(1, need("x")) });
 		expect(shown).toEqual(["Release Shepherd"]);
+	});
+});
+
+describe("AttentionAlerts & useAttentionAlerts", () => {
+	const attentionItem = (
+		itemId: string,
+		attentionSeq: number,
+		over: Partial<AttentionItem> = {},
+	): AttentionItem => ({
+		id: itemId,
+		itemId,
+		kind: "bot_failure",
+		source: "pika",
+		state: "open",
+		priority: "normal",
+		attentionSeq,
+		projRev: 1,
+		botId: "b1",
+		title: "Nightly sweep failed",
+		body: "The model provider could not be reached.",
+		createdAt: 1_000,
+		updatedAt: 1_000,
+		...over,
+	});
+
+	it("deduplicates across tabs by itemId + attentionSeq and resolves target routes cleanly", () => {
+		const tab1 = new AttentionAlerts();
+		const tab2 = new AttentionAlerts();
+		const item = attentionItem("att_1", 7);
+
+		expect(attentionAlertKey(item)).toBe("att_1@7");
+		expect(attentionWorkspaceUrl({ docId: "d1", convId: "c1", botId: "b1", nodeId: "n1" })).toBe("/workspace/documents/d1");
+		expect(attentionWorkspaceUrl({ convId: "c1", botId: "b1" })).toBe("/workspace/cloud/c1");
+		expect(attentionWorkspaceUrl({ botId: "b1" })).toBe("/workspace?bot=b1");
+		expect(attentionWorkspaceUrl({ nodeId: "n1" })).toBe("/workspace/n1");
+		expect(attentionWorkspaceUrl({})).toBe("/workspace");
+
+		expect(tab1.update([item])).toEqual([
+			{
+				key: "att_1@7",
+				itemId: "att_1",
+				attentionSeq: 7,
+				kind: "bot_failure",
+				title: "Nightly sweep failed",
+				body: "The model provider could not be reached.",
+				route: "/workspace?bot=b1",
+			},
+		]);
+		// Same tab, second tab, and reloaded tab all deduplicate
+		expect(tab1.update([item])).toEqual([]);
+		expect(tab2.update([item])).toEqual([]);
+		expect(new AttentionAlerts().update([item])).toEqual([]);
+
+		// Closed items are ignored; bumped attentionSeq notifies once
+		expect(tab2.update([attentionItem("att_1", 8, { state: "resolved" })])).toEqual([]);
+		expect(tab2.update([attentionItem("att_1", 9)])).toHaveLength(1);
+		expect(tab1.update([attentionItem("att_1", 9)])).toEqual([]);
+	});
+
+	it("shows a notification once per open AttentionItem and opens its route on click", () => {
+		const shown: { title: string; body?: string; tag?: string; onclick?: () => void }[] = [];
+		class FakeNotification {
+			static permission = "granted";
+			onclick?: () => void;
+			body?: string;
+			tag?: string;
+			constructor(readonly title: string, options?: NotificationOptions) {
+				this.body = options?.body;
+				this.tag = options?.tag;
+				shown.push(this);
+			}
+			close() {}
+		}
+		vi.stubGlobal("Notification", FakeNotification);
+		const open = vi.fn();
+		const first = attentionItem("att_q", 4, { kind: "bot_question", convId: "conv_7", title: "Need your input" });
+		const view = renderHook(({ items }) => useAttentionAlerts(items, open), {
+			initialProps: { items: [] as AttentionItem[] },
+		});
+		view.rerender({ items: [first] });
+		view.rerender({ items: [first] });
+		expect(shown.map((n) => [n.title, n.tag])).toEqual([["Need your input", "pika-attention:att_q@4"]]);
+		shown[0]!.onclick!();
+		expect(open).toHaveBeenCalledWith("/workspace/cloud/conv_7");
 	});
 });

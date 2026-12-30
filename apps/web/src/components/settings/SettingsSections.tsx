@@ -7,14 +7,12 @@ import { formatCount, plural } from "../../lib/format";
 import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../../lib/theme";
 import type { AdoptLocalCandidate } from "../../lib/types";
 import type { NodesClient, NodeView } from "../../nodes/client";
-import { ModelsPanel } from "../../nodes/ModelsPanel";
 import type { HarnessModelProvider } from "../../nodes/workspace/modelPreferences";
-import { errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
+import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
 import { Icon } from "../icons";
 import { Callout, cx, Dialog, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "../ui-shadcn/toggle-group";
 
 /**
@@ -221,105 +219,6 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 					</li>
 				))}
 			</ul>
-		</section>
-	);
-}
-
-export function DirectProvidersSection({
-	workspace,
-	defaultOpen = false,
-	initialNodeId,
-	onFeedback,
-}: {
-	workspace?: SettingsWorkspaceContext;
-	defaultOpen?: boolean;
-	initialNodeId?: string;
-	onFeedback?: (message: string) => void;
-}) {
-	const nodeSelectId = useId();
-	const readyNodes = useMemo(() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"), [workspace?.nodes]);
-	const readyNodeItems = useMemo(() => readyNodes.map((node) => ({ value: node.info.id, label: node.info.name })), [readyNodes]);
-	const [open, setOpen] = useState(defaultOpen || Boolean(initialNodeId));
-	const [selectedNodeId, setSelectedNodeId] = useState(() => initialNodeId || readyNodes[0]?.info.id || "");
-
-	useEffect(() => {
-		if (defaultOpen || initialNodeId) setOpen(true);
-		if (initialNodeId) setSelectedNodeId(initialNodeId);
-	}, [defaultOpen, initialNodeId]);
-
-	useEffect(() => {
-		if (readyNodes.length > 0 && !readyNodes.some((n) => n.info.id === selectedNodeId)) setSelectedNodeId(readyNodes[0]!.info.id);
-	}, [readyNodes, selectedNodeId]);
-
-	if (!workspace?.client) return null;
-	const activeNode = readyNodes.find((n) => n.info.id === selectedNodeId) ?? readyNodes[0];
-
-	return (
-		<section className="mt-8 border-t border-line pt-5" aria-labelledby="direct-providers-title" data-direct-providers-section="">
-			<SettingsDisclosure
-				open={open}
-				onToggle={() => setOpen((v) => !v)}
-				iconSize={14}
-				title={
-					<h2 id="direct-providers-title" className="text-ui font-semibold text-ink">
-						Direct providers (per-node)
-					</h2>
-				}
-				titleClassName=""
-				subtitle="Optional local OAuth or API-key logins stored only on an individual node over E2E RPC."
-				badge={<span className="text-meta text-subtle">Advanced</span>}
-				buttonClassName="gap-3"
-				buttonAttrs={{ "data-direct-providers-toggle": "" }}
-				panelClassName="mt-3 pl-5"
-			>
-				{!activeNode ? (
-					<p className="text-meta text-muted">
-						Connect at least one online node in Workspace to configure direct per-node provider logins. Global Magpie settings above work even while nodes are offline.
-					</p>
-				) : (
-					<>
-						{readyNodes.length > 1 && (
-							<div className="mb-2.5 flex items-center justify-between gap-2">
-								<label htmlFor={nodeSelectId} className="text-meta text-muted">
-									Target node
-								</label>
-								<Select
-									items={readyNodeItems}
-									value={activeNode.info.id}
-									onValueChange={(next) => {
-										if (next) setSelectedNodeId(next);
-									}}
-								>
-									<SelectTrigger
-										id={nodeSelectId}
-										size="sm"
-										aria-label="Select node for direct providers"
-										className="w-auto min-w-[140px]"
-									>
-										<SelectValue />
-									</SelectTrigger>
-									<SelectContent>
-										{readyNodes.map((node) => (
-											<SelectItem key={node.info.id} value={node.info.id}>
-												{node.info.name}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-							</div>
-						)}
-						<ModelsPanel
-							key={activeNode.info.id}
-							nodeId={activeNode.info.id}
-							nodeName={activeNode.info.name}
-							client={workspace.client}
-							embedded
-							onChanged={workspace.onRefreshAllModels}
-							onFeedback={onFeedback}
-						/>
-					</>
-				)}
-			</SettingsDisclosure>
 		</section>
 	);
 }

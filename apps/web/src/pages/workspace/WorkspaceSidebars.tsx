@@ -12,7 +12,14 @@ import type { Change } from "../../nodes/changes";
 import { type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/PikaArchiveView";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
-import { displayFingerprint, parsePairLink, type ParsedPairLink, type TerminalInfo } from "../../nodes/contract";
+import {
+	displayFingerprint,
+	parsePairLink,
+	type AttentionItem,
+	type AttentionResolveRequest,
+	type ParsedPairLink,
+	type TerminalInfo,
+} from "../../nodes/contract";
 import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../../nodes/pair";
 import { PairCommandBox, PairErrorView, PairFlow } from "../../nodes/PairFlow";
 import { Icon } from "../../components/icons";
@@ -84,6 +91,12 @@ export interface WorkspaceSidebarProps {
 	onClosePane: (key: string) => void;
 	onKillAgentOrTerminal: (key: string, confirm: boolean) => void;
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
+	attentionItems?: readonly AttentionItem[];
+	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
+	onAckAttention?: (attentionSeq: number) => unknown;
+	onOpenAttentionDocument?: (docId: string) => void;
+	onOpenAttentionBot?: (botId: string) => void;
+	onOpenAttentionConversation?: (convId: string) => void;
 }
 
 /** What the sidebar lists in each place and studio mode; the frame draws the column around it. */
@@ -282,6 +295,12 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						void props.serverWorkspaces.handleAssignAgentWorkspace(targetNodeId, agentId, wid)
 					}
 					onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
+					{...(props.attentionItems ? { attentionItems: props.attentionItems } : {})}
+					{...(props.onResolveAttention ? { onResolveAttention: props.onResolveAttention } : {})}
+					{...(props.onAckAttention ? { onAckAttention: props.onAckAttention } : {})}
+					{...(props.onOpenAttentionDocument ? { onOpenAttentionDocument: thenClose(props.onOpenAttentionDocument) } : {})}
+					{...(props.onOpenAttentionBot ? { onOpenAttentionBot: thenClose(props.onOpenAttentionBot) } : {})}
+					{...(props.onOpenAttentionConversation ? { onOpenAttentionConversation: thenClose(props.onOpenAttentionConversation) } : {})}
 					ops={props.terminalCtrl.ops}
 					commands={shell.commands}
 				/>

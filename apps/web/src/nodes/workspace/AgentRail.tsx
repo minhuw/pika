@@ -17,8 +17,10 @@ import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, type NodeView } from "../client";
-import { sanitize, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
+import { sanitize, type AgentInfo, type AttentionItem, type AttentionResolveRequest, type Checkout, type TerminalInfo } from "../contract";
+import { countOpenAttention, isOpenAttentionItem } from "../useAttention";
 import { actionShortcut, type PageCommands } from "../keys";
+import { AttentionSidebarRow, attentionMatchesFilter } from "./AttentionFeed";
 import {
 	AGENT_GROUP_BY_OPTIONS, effectiveWorkspaceId, groupAgentsByDirectory, groupAgentsByMachine, groupAgentsByProject,
 	groupAgentsByWorkspace, groupByLabel, isAgentGroupBy, type AgentGroupBy, type DirectoryGroupItem, type ProjectGroupItem,
@@ -240,6 +242,12 @@ export interface AgentRailProps {
 	onOpenWorkspaceChatroom?: (workspace: WorkspaceSummary) => void;
 	onAssignAgentWorkspace?: (nodeId: string, agentId: string, workspaceId: string | null) => void;
 	onPrefetchAgent?: (nodeId: string, agentId: string) => void;
+	attentionItems?: readonly AttentionItem[];
+	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
+	onAckAttention?: (attentionSeq: number) => unknown;
+	onOpenAttentionDocument?: (docId: string) => void;
+	onOpenAttentionBot?: (botId: string) => void;
+	onOpenAttentionConversation?: (convId: string) => void;
 	ops?: RailOps;
 	commands?: MutableRefObject<PageCommands>;
 }
@@ -786,15 +794,24 @@ export function AgentRail(props: AgentRailProps) {
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
 	const allAgents = useMemo(() => [...agents.values()], [agents]);
 	const botNameOf = useMemo(() => createBotNameLookup(props.bots), [props.bots]);
+	const trimmedFilter = filter.trim();
+	const visibleAttentionItems = useMemo(
+		() =>
+			(props.attentionItems ?? []).filter(
+				(item) => isOpenAttentionItem(item) && (!trimmedFilter || attentionMatchesFilter(item, trimmedFilter)),
+			),
+		[props.attentionItems, trimmedFilter],
+	);
 	const viewProps: ViewProps = {
-		...props, prefs, setPrefs, order, allAgents, botNameOf, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
+		...props, prefs, setPrefs, order, allAgents, botNameOf, visibleAttentionItems, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
 		onWorktreeMenu, onOtherMenu, onNodeMenu, onWorkspaceMenu, onUngroupedWorkspaceMenu, onDirectoryMenu,
 		pickAgentNodeForWorkspace,
 		onSchedulePrefetch: schedulePrefetch, onCancelPrefetch: cancelPrefetch, isCollapsed, toggleProject, fold,
-		commitRename, renaming, setRenaming, filter: filter.trim(), onlyNeeds,
+		commitRename, renaming, setRenaming, filter: trimmedFilter, onlyNeeds,
 	};
 	const newThreadShortcut = actionShortcut("agent.new");
-	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length;
+	const openAttentionCount = useMemo(() => countOpenAttention(props.attentionItems ?? []), [props.attentionItems]);
+	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length + openAttentionCount;
 	const newAgentEnabled = Boolean(onNewThread && canNewThread !== false);
 	const showNewAgentRow = Boolean(onNewThread || canNewThread !== undefined);
 	const hasOptionsItems = Boolean(onManageNodes || nodes.length > 0 || agents.size > 0);
@@ -909,6 +926,7 @@ type ViewProps = AgentRailProps & {
 	order: ReadonlyMap<string, number>;
 	allAgents: readonly RailAgent[];
 	botNameOf: (botId: string) => string | undefined;
+	visibleAttentionItems: readonly AttentionItem[];
 	onRowMenu: (key: string, at: MenuAt) => void;
 	onProjectMenu: (node: string, project: RailProject, at: MenuAt) => void;
 	onCanonicalProjectMenu: (group: ProjectGroupItem, at: MenuAt) => void;
@@ -1092,14 +1110,41 @@ function NeedsCount({ count }: { count: number }) {
 	);
 }
 
-interface NeedsFold {
-	shown: readonly RailAgent[];
+type UnifiedNeedItem =
+	| { kind: "agent"; key: string; waitSince: number; agent: RailAgent }
+	| { kind: "attention"; key: string; waitSince: number; item: AttentionItem };
+
+function mergeUnifiedNeeds(
+	agents: readonly RailAgent[],
+	attentionItems: readonly AttentionItem[],
+	inbox: Inbox,
+): UnifiedNeedItem[] {
+	const agentEntries: UnifiedNeedItem[] = agents.map((agent) => ({
+		kind: "agent",
+		key: agent.key,
+		waitSince: inbox.placements.get(agent.key)?.since ?? agent.agent.createdAt ?? 0,
+		agent,
+	}));
+	if (attentionItems.length === 0) return agentEntries;
+	const attentionEntries: UnifiedNeedItem[] = attentionItems.map((item) => ({
+		kind: "attention",
+		key: `attention:${item.itemId}`,
+		waitSince: item.createdAt,
+		item,
+	}));
+	return [...agentEntries, ...attentionEntries].sort(
+		(a, b) => a.waitSince - b.waitSince || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+	);
+}
+
+interface NeedsFold<T> {
+	shown: readonly T[];
 	/** Undefined when nothing is hidden, open or closed. */
 	more: { hidden: number; open: boolean; toggle: () => void; listId: string; button: RefObject<HTMLButtonElement | null> } | undefined;
 }
 
 /** Folds all but the first few that need the owner. Opening moves the focus to the first row that came in. */
-function useNeedsFold(needs: readonly RailAgent[], selected: string | undefined): NeedsFold {
+function useNeedsFold<T extends { key: string }>(needs: readonly T[], selected: string | undefined): NeedsFold<T> {
 	const [open, setOpen] = useState(false);
 	const button = useRef<HTMLButtonElement>(null);
 	const listId = useId();
@@ -1123,12 +1168,15 @@ function useNeedsFold(needs: readonly RailAgent[], selected: string | undefined)
 	};
 }
 
-function NeedsMoreRow({ more, parent }: { more: NeedsFold["more"]; parent?: string }) {
+function NeedsMoreRow({ more, parent, hasAttention = false }: { more: NeedsFold<unknown>["more"]; parent?: string; hasAttention?: boolean }) {
 	if (!more) return null;
+	const noun = hasAttention
+		? more.hidden === 1 ? "item that needs" : "items that need"
+		: more.hidden === 1 ? "agent that needs" : "agents that need";
 	return (
 		<button
 			ref={more.button} type="button" aria-expanded={more.open} aria-controls={more.listId} onClick={more.toggle}
-			aria-label={more.open ? "Fewer agents that need you" : `${more.hidden} more ${more.hidden === 1 ? "agent that needs" : "agents that need"} you`}
+			aria-label={more.open ? (hasAttention ? "Fewer items that need you" : "Fewer agents that need you") : `${more.hidden} more ${noun} you`}
 			data-sidebar-row="needs-more" data-sidebar-parent={parent} data-needs-more=""
 			className={cx("mt-0.5 flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-meta text-subtle ws-nav-row", RING_INSIDE)}
 		>
@@ -1139,10 +1187,14 @@ function NeedsMoreRow({ more, parent }: { more: NeedsFold["more"]; parent?: stri
 }
 
 function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNodeBadge: boolean; secondaryTagOf: ((agent: RailAgent) => string | undefined) | undefined }) {
-	const { needs, showNodeBadge, secondaryTagOf, prefs, setPrefs, filter, selected } = props;
-	const { shown, more } = useNeedsFold(needs, selected);
+	const { needs, visibleAttentionItems, showNodeBadge, secondaryTagOf, prefs, setPrefs, filter, selected, inbox } = props;
+	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
+	const unified = useMemo(() => mergeUnifiedNeeds(needs, visibleAttentionItems, inbox), [needs, visibleAttentionItems, inbox]);
+	const activeKey = selected ?? (expandedAttentionId ? `attention:${expandedAttentionId}` : undefined);
+	const { shown, more } = useNeedsFold(unified, activeKey);
 	const open = Boolean(filter) || !prefs.collapsed.includes("needs");
 	const id = "section:needs";
+	const hasAttention = visibleAttentionItems.length > 0;
 	return (
 		<section aria-label={SECTION_LABELS.needs} data-rail-section="needs" className={cx("overflow-hidden ws-card", NEEDS_GROUND)}>
 			<button
@@ -1151,12 +1203,46 @@ function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNode
 			>
 				<Chevron open={open} />
 				<span className="flex-1 truncate text-muted">{SECTION_LABELS.needs}</span>
-				<NeedsCount count={needs.length} />
+				<NeedsCount count={unified.length} />
 			</button>
 			{open && (
 				<div className="p-1">
-					<AgentRowList id={more?.listId} viewProps={props} agents={shown} parent={id} className="space-y-0.5" showNodeBadge={showNodeBadge} secondaryTagOf={secondaryTagOf} />
-					<NeedsMoreRow more={more} parent={id} />
+					<ul id={more?.listId} className="space-y-0.5">
+						{shown.map((entry) => {
+							if (entry.kind === "attention") {
+								const item = entry.item;
+								return (
+									<AttentionSidebarRow
+										key={entry.key}
+										item={item}
+										now={inbox.now}
+										expanded={expandedAttentionId === item.itemId}
+										onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
+										parent={id}
+										{...(props.onResolveAttention ? { onResolve: props.onResolveAttention } : {})}
+										{...(props.onAckAttention ? { onAck: props.onAckAttention } : {})}
+										{...(props.onOpenAttentionDocument ? { onOpenDocument: props.onOpenAttentionDocument } : {})}
+										{...(props.onOpenAttentionBot ? { onOpenBot: props.onOpenAttentionBot } : {})}
+										{...(props.onOpenAttentionConversation ? { onOpenConversation: props.onOpenAttentionConversation } : {})}
+									/>
+								);
+							}
+							const placement = inbox.placements.get(entry.agent.key);
+							return placement ? (
+								<AgentRow
+									key={entry.key}
+									{...props}
+									agent={entry.agent}
+									placement={placement}
+									parent={id}
+									indent="flat"
+									showNodeBadge={showNodeBadge}
+									secondaryTag={secondaryTagOf?.(entry.agent)}
+								/>
+							) : null;
+						})}
+					</ul>
+					<NeedsMoreRow more={more} parent={id} hasAttention={hasAttention} />
 				</div>
 			)}
 		</section>
@@ -1164,18 +1250,23 @@ function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNode
 }
 
 function StatusView(props: ViewProps) {
-	const { inbox, prefs, setPrefs, filter, nodes } = props;
+	const { inbox, prefs, setPrefs, filter, nodes, visibleAttentionItems } = props;
 	const multiNode = nodes.length > 1;
 	const secondaryTagOf = !multiNode ? compactProjectTag : undefined;
-	const matching = SECTIONS.reduce((count, section) => count + inbox.layout[section].filter((key) => shownByFilter(props, props.agents.get(key))).length, 0);
+	const matching =
+		SECTIONS.reduce((count, section) => count + inbox.layout[section].filter((key) => shownByFilter(props, props.agents.get(key))).length, 0) +
+		visibleAttentionItems.length;
 	return (
 		<>
 			<NodeStrip {...props} />
 			<RailEmptyNotice filter={filter} empty={matching === 0} showNoThreads />
 			{SECTIONS.map((section) => {
 				const sectionAgents = inbox.layout[section].map((key) => props.agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
+				if (section === "needs") {
+					if (sectionAgents.length === 0 && visibleAttentionItems.length === 0) return null;
+					return <NeedsSection key={section} {...props} needs={sectionAgents} showNodeBadge={multiNode} secondaryTagOf={secondaryTagOf} />;
+				}
 				if (sectionAgents.length === 0) return null;
-				if (section === "needs") return <NeedsSection key={section} {...props} needs={sectionAgents} showNodeBadge={multiNode} secondaryTagOf={secondaryTagOf} />;
 				const open = Boolean(filter) || !prefs.collapsed.includes(section);
 				const id = `section:${section}`;
 				return (
@@ -1243,19 +1334,41 @@ function sessionTip(
 }
 
 function PinnedNeedsYou(props: ViewProps) {
-	const { inbox, agents, selected, onAgent, onRowMenu, nodes } = props;
+	const { inbox, agents, selected, onAgent, onRowMenu, nodes, visibleAttentionItems } = props;
+	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
 	const needs = inbox.layout.needs.map((key) => agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
-	const { shown, more } = useNeedsFold(needs, selected);
-	if (needs.length === 0) return null;
+	const unified = useMemo(() => mergeUnifiedNeeds(needs, visibleAttentionItems, inbox), [needs, visibleAttentionItems, inbox]);
+	const activeKey = selected ?? (expandedAttentionId ? `attention:${expandedAttentionId}` : undefined);
+	const { shown, more } = useNeedsFold(unified, activeKey);
+	if (unified.length === 0) return null;
 	const multiNode = nodes.length > 1;
+	const hasAttention = visibleAttentionItems.length > 0;
 	return (
 		<section aria-label="Needs you" className={NEEDS_GROUND} data-pinned-needs-you="">
 			<div className="flex h-7 items-center justify-between gap-2 px-2">
 				<span className="text-meta font-medium text-muted">Needs you</span>
-				<NeedsCount count={needs.length} />
+				<NeedsCount count={unified.length} />
 			</div>
 			<ul id={more?.listId} className="mt-0.5 space-y-0.5">
-				{shown.map((agent) => {
+				{shown.map((entry) => {
+					if (entry.kind === "attention") {
+						const item = entry.item;
+						return (
+							<AttentionSidebarRow
+								key={entry.key}
+								item={item}
+								now={inbox.now}
+								expanded={expandedAttentionId === item.itemId}
+								onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
+								{...(props.onResolveAttention ? { onResolve: props.onResolveAttention } : {})}
+								{...(props.onAckAttention ? { onAck: props.onAckAttention } : {})}
+								{...(props.onOpenAttentionDocument ? { onOpenDocument: props.onOpenAttentionDocument } : {})}
+								{...(props.onOpenAttentionBot ? { onOpenBot: props.onOpenAttentionBot } : {})}
+								{...(props.onOpenAttentionConversation ? { onOpenConversation: props.onOpenAttentionConversation } : {})}
+							/>
+						);
+					}
+					const { agent } = entry;
 					const { key } = agent;
 					const placement = inbox.placements.get(key);
 					if (!placement) return null;
@@ -1281,7 +1394,7 @@ function PinnedNeedsYou(props: ViewProps) {
 					);
 				})}
 			</ul>
-			<NeedsMoreRow more={more} />
+			<NeedsMoreRow more={more} hasAttention={hasAttention} />
 		</section>
 	);
 }

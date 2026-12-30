@@ -20,7 +20,6 @@ import {
 } from "../../nodes/chrome/folderPickerWiring";
 import { type NodeView, nodeHasCapability } from "../../nodes/client";
 import { clientIdentity, IndexedDbKeyStore } from "../../nodes/identity";
-import { ModelsPanel } from "../../nodes/ModelsPanel";
 import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
@@ -119,7 +118,6 @@ export function NodesSettingsSection({
 	const [savingAccess, setSavingAccess] = useState<Readonly<Record<string, boolean>>>({});
 	const [savingDocuments, setSavingDocuments] = useState<Readonly<Record<string, boolean>>>({});
 	const documentsEnabled = hasDocumentsFeature(useHealth().data);
-	const [providersOpen, setProvidersOpen] = useState(false);
 	const [lspOpen, setLspOpen] = useState(false);
 	const [sandboxOpen, setSandboxOpen] = useState(false);
 	const [cloudOpen, setCloudOpen] = useState(false);
@@ -182,7 +180,6 @@ export function NodesSettingsSection({
 		setRenaming(false);
 		setRenameError(null);
 		setConfirmRevoke(false);
-		setProvidersOpen(false);
 		setLspOpen(false);
 		setCloudOpen(false);
 	}, [selectedNodeId]);
@@ -510,34 +507,10 @@ export function NodesSettingsSection({
 
 					<div>
 						<h3 className="text-ui font-semibold text-ink">Management</h3>
+						<p className="mt-1 text-meta text-muted" data-node-providers-sync-note="">
+							Model providers sync automatically from Settings › Models &amp; Providers.
+						</p>
 						<div className="mt-3 border-t border-line">
-							<div className="border-b border-line py-2.5">
-								<SettingsDisclosure
-									open={providersOpen}
-									onToggle={() => setProvidersOpen((o) => !o)}
-									title="Direct model providers"
-									badge={<span className="text-meta text-muted">Local OAuth / API keys</span>}
-									buttonAttrs={{ "data-toggle-node-providers": "" }}
-									panelAttrs={{ "data-node-providers-container": "" }}
-								>
-									{activeConnected && client ? (
-										<ModelsPanel
-											key={activeNode.id}
-											nodeId={activeNode.id}
-											nodeName={activeNode.name}
-											client={client}
-											embedded
-											onChanged={workspace?.onRefreshAllModels}
-											onFeedback={onFeedback}
-										/>
-									) : (
-										<p className="py-1 text-meta text-muted">
-											Connect this node over an active E2E channel to manage direct per-node provider logins.
-										</p>
-									)}
-								</SettingsDisclosure>
-							</div>
-
 							<div className="border-b border-line py-2.5">
 								<SettingsDisclosure
 									open={lspOpen}
@@ -760,7 +733,7 @@ export function NodesSettingsSection({
 					<p className="mt-0.5 text-meta text-muted tnum">
 						{items.length > 0
 							? `${onlineCount} of ${items.length} ${items.length === 1 ? "node" : "nodes"} online · click a node to manage permissions, clients, or tools.`
-							: "Machines paired to your Pika account automatically pull synced Magpie settings on connect."}
+							: "Machines paired to your Pika account automatically pull synced tenant model providers on connect."}
 					</p>
 				</div>
 				{restricted && desktopBridge && manageInBrowserUrl ? (

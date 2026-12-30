@@ -107,6 +107,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentTakeOverResult,
 	type AgentUIResponse,
+	type AttentionUpdated,
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
@@ -252,6 +253,7 @@ export class NodesClient {
 	#lastNotifiedThread = new Map<string, AgentThreadState | undefined>();
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
+	#attentionUpdatedListeners = new Set<(event: AttentionUpdated) => void>();
 	#optPromptSeq = 0;
 	#priorityNode: string | undefined;
 	#startupTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; channel: NodeChannel }>();
@@ -341,6 +343,9 @@ export class NodesClient {
 		this.#socket.onCloudConvStatus((event) => {
 			for (const listener of this.#cloudStatusListeners) listener(event);
 		});
+		this.#socket.onAttentionUpdated((event) => {
+			for (const listener of this.#attentionUpdatedListeners) listener(event);
+		});
 		this.#sync();
 	}
 
@@ -364,6 +369,7 @@ export class NodesClient {
 		this.#lastNotifiedThread.clear();
 		this.#loadedEntriesLru.clear();
 		this.#cloudStatusListeners.clear();
+		this.#attentionUpdatedListeners.clear();
 		this.#socket?.dispose();
 	}
 
@@ -561,6 +567,17 @@ export class NodesClient {
 	onCloudConvStatus(listener: (event: CloudConvStatus) => void): () => void {
 		this.#cloudStatusListeners.add(listener);
 		return () => this.#cloudStatusListeners.delete(listener);
+	}
+
+	/** Latest `attentionSeq` observed from `welcome` or `attention_updated` WS frames. */
+	get attentionSeq(): number | undefined {
+		return this.#socket?.attentionSeq;
+	}
+
+	/** Subscribes to unified `attention_updated` WS notifications pushed over `/api/v1/node/connect`. */
+	onAttentionUpdated(listener: (event: AttentionUpdated) => void): () => void {
+		this.#attentionUpdatedListeners.add(listener);
+		return () => this.#attentionUpdatedListeners.delete(listener);
 	}
 
 	// --- Pairing & TOFU Pins ---------------------------------------------------------------------------------

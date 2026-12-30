@@ -1339,3 +1339,87 @@ export interface AdoptLocalResult {
 	reboundHerderRuns: number;
 	reboundMemoryScopes: number;
 }
+
+// RFC-016 Phase C — Unified tenant-level Model Providers (`vault:providers`, `/api/v1/settings/providers`).
+
+export type ProviderKind = "magpie" | "direct";
+
+export interface ProviderModelEntry {
+	id: string;
+	name?: string;
+	api?: string;
+	reasoning?: boolean;
+	contextWindow?: number;
+	maxTokens?: number;
+	cost?: Record<string, unknown>;
+}
+
+export interface ProviderSettingsEntry {
+	id: string;
+	name?: string | null;
+	kind: ProviderKind;
+	api: string;
+	baseUrl: string;
+	hasApiKey: boolean;
+	keyHint: string | null;
+	enabled: boolean;
+	cloudReady: boolean;
+	cloudIssue: string | null;
+	headers: Record<string, string>;
+	models: ProviderModelEntry[];
+	contextWindow?: number;
+	maxTokens?: number;
+	updatedAt: number | null;
+}
+
+export interface ProviderNodeSyncView {
+	nodeId: string;
+	name: string;
+	online: boolean;
+	cloudAgentV1: boolean;
+	syncedRevision: number | null;
+	snapshotRev: number | null;
+	pairingGen: number | null;
+	syncedAt: number | null;
+	providerCount: number | null;
+	modelCount: number | null;
+	error: string | null;
+}
+
+export interface ProvidersSettingsResponse {
+	vaultConfigured: boolean;
+	revision: number;
+	snapshotRev: number;
+	updatedAt: number | null;
+	providers: ProviderSettingsEntry[];
+	nodes: ProviderNodeSyncView[];
+}
+
+export interface PutProviderModelInput {
+	id: string;
+	name?: string;
+	api?: string;
+	reasoning?: boolean;
+	contextWindow?: number;
+	maxTokens?: number;
+	cost?: Record<string, unknown>;
+}
+
+export interface PutProviderInput {
+	id: string;
+	name?: string;
+	kind?: ProviderKind;
+	api?: string;
+	baseUrl?: string;
+	apiKey?: string;
+	clearApiKey?: boolean;
+	enabled?: boolean;
+	headers?: Record<string, string>;
+	models?: PutProviderModelInput[];
+	contextWindow?: number;
+	maxTokens?: number;
+}
+
+export interface PutProvidersSettingsRequest {
+	providers: PutProviderInput[];
+}

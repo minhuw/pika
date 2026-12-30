@@ -1159,7 +1159,7 @@ export function ModelPickerPopover({
 									<p className="mt-0.5 text-meta text-muted" data-model-picker-error={modelsError ? "" : undefined}>
 										{modelsError
 											? modelsError
-											: "Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider."}
+											: "Configure model providers once in Settings to sync models across Cloud and all paired nodes."}
 									</p>
 									<div className="mt-2 flex flex-wrap items-center gap-1.5">
 										{modelsError && onRetryModels && (
@@ -1182,7 +1182,7 @@ export function ModelPickerPopover({
 												}}
 												className="inline-flex h-7 items-center rounded-sm bg-ink px-2.5 text-ui font-medium text-page transition-opacity hover:opacity-90"
 											>
-												Configure Magpie &amp; Models →
+												Configure Model Providers →
 											</button>
 										)}
 									</div>
@@ -1261,13 +1261,14 @@ export function ModelPickerPopover({
 													<button
 														type="button"
 														data-connect-provider={entry.providerId}
+														title="Configure in tenant Model Providers settings"
 														onClick={() => {
 															closePopover(false);
 															onConnectProvider?.(entry.providerId);
 														}}
 														className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-ink transition-colors hover:bg-hover"
 													>
-														Connect
+														Configure
 													</button>
 												)}
 											</div>
@@ -1301,13 +1302,14 @@ export function ModelPickerPopover({
 							<button
 								type="button"
 								data-model-connect-provider=""
+								title="Open unified tenant Model Providers settings"
 								onClick={() => {
 									closePopover(false);
 									onConnectProvider();
 								}}
 								className="rounded-sm px-2 py-1 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 							>
-								Connect provider…
+								Configure providers…
 							</button>
 						) : (
 							<span />

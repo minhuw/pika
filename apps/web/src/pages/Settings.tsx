@@ -7,7 +7,7 @@ import { useHealth } from "../lib/relay";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { ClientSettingsView, type ClientSettingsSection, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 
-export { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../components/settings/SettingsSections";
+export { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../components/settings/SettingsSections";
 
 export type SettingsTab = "models" | "nodes" | "appearance" | "publishing";
 

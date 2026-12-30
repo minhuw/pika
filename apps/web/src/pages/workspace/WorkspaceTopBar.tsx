@@ -43,6 +43,7 @@ export interface WorkspaceActivityRailProps {
 	botNeeds?: number;
 	botFailed?: number;
 	botUnread?: number;
+	attentionCount?: number;
 	needs: number;
 	failed: number;
 	working: number;
@@ -57,6 +58,7 @@ export function WorkspaceActivityRail({
 	botNeeds = 0,
 	botFailed = 0,
 	botUnread = 0,
+	attentionCount = 0,
 	needs,
 	failed,
 	working,
@@ -77,6 +79,7 @@ export function WorkspaceActivityRail({
 			botNeeds={botNeeds}
 			botFailed={botFailed}
 			botUnread={botUnread}
+			attentionCount={attentionCount}
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}

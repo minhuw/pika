@@ -8,14 +8,14 @@ import { useMe } from "../../components/AuthGate";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext } from "../../components/Layout";
-import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
-import { CloudMcpSettingsSection, CloudProvidersSettingsSection } from "../../components/settings/CloudSettingsSections";
+import { CloudMcpSettingsSection } from "../../components/settings/CloudSettingsSections";
 import { LicensesSection } from "../../components/settings/LicensesSection";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
-import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
+import { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
+import { UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
 import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
@@ -90,7 +90,6 @@ interface SearchEntry {
 	desktopOnly?: boolean;
 	sessionsOnly?: boolean;
 	cloudOnly?: boolean;
-	expandDirectProviders?: boolean;
 }
 
 const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
@@ -101,11 +100,9 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
-	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Unified gateway URL and API key for nodes and Cloud Conversations", keywords: "magpie cloud gateway api key vault sync url conversations" },
+	{ id: "magpie", section: "models", title: "Model Providers", description: "Unified tenant-level Magpie Gateway and direct providers for Cloud and paired nodes", keywords: "model providers magpie cloud gateway direct anthropic openai google api key vault sync url conversations nodes" },
 	{ id: "magpie-quota", section: "models", title: "Magpie Subscription Quota", description: "Live remaining provider and subscription quota windows and reset times", keywords: "magpie quota subscription limit remaining reset usage allowance" },
-	{ id: "cloud-providers", section: "models", cloudOnly: true, title: "Direct Cloud Providers", description: "Origin-bound direct HTTPS providers stored in vault:cloud_providers", keywords: "cloud providers direct anthropic openai google https" },
 	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
-	{ id: "direct-providers", section: "models", title: "Direct providers (per-node)", description: "Optional local OAuth or API-key logins stored per machine", keywords: "anthropic openai google oauth direct provider login", expandDirectProviders: true },
 	{ id: "nodes-fleet", section: "nodes", title: "Paired nodes", description: "Add, rename, revoke, read access, clients, diagnostics, clone", keywords: "devices machines fleet pair add node rename revoke read access diagnostics clone adopt" },
 	{ id: "shortcuts", section: "shortcuts", title: "Keyboard shortcuts", description: "Click-to-record workspace keybindings or edit JSON", keywords: "keys hotkeys keybindings shortcuts rebind json" },
 	{ id: "local-node", section: "desktop", desktopOnly: true, title: "Local node service", description: "Start/stop local pika-node daemon and stop-on-quit", keywords: "daemon service quit local node desktop" },
@@ -141,7 +138,7 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 	appearance: { title: "Appearance", subtitle: "Color theme and display preferences for this client." },
 	shortcuts: { title: "Keyboard Shortcuts", subtitle: "Click any keybinding to record a new shortcut, or toggle raw JSON." },
 	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
-	models: { title: "Models & Providers", subtitle: "New thread defaults, fleet-wide Magpie gateway sync, and optional per-node provider logins." },
+	models: { title: "Models & Providers", subtitle: "New thread defaults and unified tenant-level model providers synced across Cloud and paired nodes." },
 	nodes: { title: "Nodes", subtitle: "Machines paired to your account, permissions, authorized clients, and node tools." },
 	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, project deletion, and adopting local repositories." },
 	sessions: { title: "Account & Sessions", subtitle: "Desktop server pairing and active browser sessions." },
@@ -321,7 +318,7 @@ function MagpieQuotaSection({
 				</div>
 			) : errorCode === "magpie_unconfigured" ? (
 				<div className="mt-3 border-y border-line py-3 text-meta text-muted" data-magpie-quota-unconfigured="">
-					Magpie is not configured on {activeNode.info.name}. Save your Magpie Gateway settings above to view subscription quota.
+					Magpie is not configured on {activeNode.info.name}. Configure a Magpie Gateway provider in Model Providers above to view subscription quota.
 				</div>
 			) : errorText ? (
 				<div className="mt-3" data-magpie-quota-error="">
@@ -1064,6 +1061,7 @@ export interface ClientSettingsViewProps {
 	workspace?: SettingsWorkspaceContext;
 	selectedNodeId?: string | null;
 	onSelectNodeId?: (nodeId: string | null) => void;
+	/** @deprecated Ignored in 0.11.0 — model providers are unified at tenant level. */
 	initialDirectProvidersNodeId?: string;
 	notificationPermission?: NotificationPermission | "unsupported";
 	onEnableNotifications?: () => void;
@@ -1087,7 +1085,7 @@ export function ClientSettingsView({
 	workspace,
 	selectedNodeId: controlledNodeId,
 	onSelectNodeId,
-	initialDirectProvidersNodeId,
+	initialDirectProvidersNodeId: _ignoredInitialDirectProvidersNodeId,
 	notificationPermission,
 	onEnableNotifications,
 	version,
@@ -1113,7 +1111,6 @@ export function ClientSettingsView({
 	const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 	const [internalNodeId, setInternalNodeId] = useState<string | null>(null);
 	const [magpieQuotaRefreshTick, setMagpieQuotaRefreshTick] = useState(0);
-	const [directProvidersOpen, setDirectProvidersOpen] = useState(Boolean(initialDirectProvidersNodeId));
 	const [toast, setToast] = useState<string | null>(null);
 	const toastTimerRef = useRef<number | null>(null);
 
@@ -1138,10 +1135,6 @@ export function ClientSettingsView({
 		},
 		[],
 	);
-
-	useEffect(() => {
-		if (initialDirectProvidersNodeId) setDirectProvidersOpen(true);
-	}, [initialDirectProvidersNodeId]);
 
 	const visibleSections = useMemo(
 		() => CLIENT_SETTINGS_SECTIONS.filter((item) => (!item.desktopOnly || hasDesktopBridge) && (!item.sessionsOnly || showSessionsSection)),
@@ -1198,7 +1191,6 @@ export function ClientSettingsView({
 	};
 
 	const jumpToSearchResult = (entry: SearchEntry) => {
-		if (entry.expandDirectProviders) setDirectProvidersOpen(true);
 		setActiveNodeId(null);
 		onSelectSection(entry.section);
 		setSearchQuery("");
@@ -1414,7 +1406,7 @@ export function ClientSettingsView({
 								) : activeSection === "models" ? (
 									<div className="space-y-8" data-client-settings-panel="models">
 										<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
-										<MagpieSettingsSection
+										<UnifiedProvidersSection
 											onSynced={() => {
 												workspace?.onRefreshAllModels?.();
 												setMagpieQuotaRefreshTick((n) => n + 1);
@@ -1423,13 +1415,7 @@ export function ClientSettingsView({
 											cloudEnabled={cloudEnabled}
 										/>
 										<MagpieQuotaSection workspace={workspace} refreshSignal={magpieQuotaRefreshTick} />
-										{cloudEnabled && (
-											<>
-												<CloudProvidersSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />
-												<CloudMcpSettingsSection onFeedback={showFeedback} />
-											</>
-										)}
-										<DirectProvidersSection workspace={workspace} defaultOpen={directProvidersOpen} initialNodeId={initialDirectProvidersNodeId} onFeedback={showFeedback} />
+										{cloudEnabled && <CloudMcpSettingsSection onFeedback={showFeedback} />}
 									</div>
 								) : activeSection === "nodes" ? (
 									<div data-client-settings-panel="nodes">

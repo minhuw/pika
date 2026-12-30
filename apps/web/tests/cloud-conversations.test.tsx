@@ -18,16 +18,17 @@ import {
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
 import { canContinueCloudStatus, isActiveCloudStatus, useCloudConversations } from "../src/cloud/useCloudConversations";
 import {
-	CloudMagpieSettingsSection,
 	CloudMcpSettingsSection,
-	CloudProvidersSettingsSection,
 	mapCloudMcpServerToEditable,
-	mapCloudProviderToEditable,
-	normalizeCloudProviderApi,
 	serializeCloudMcpServersForSave,
-	serializeCloudProvidersForSave,
 } from "../src/components/settings/CloudSettingsSections";
 import { PublishingDataSection } from "../src/components/settings/SettingsSections";
+import {
+	mapProviderEntryToEditable,
+	normalizeProviderApi,
+	serializeProvidersForSave,
+	UnifiedProvidersSection,
+} from "../src/components/settings/UnifiedProvidersSection";
 import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
 import {
 	CLOUD_NODE_ID,
@@ -337,6 +338,7 @@ describe("RFC-010 physical node isolation and CloudBrowser WS wakeup", () => {
 				{ id: CLOUD_NODE_ID, name: "Cloud", online: true },
 				{ id: "mac-1", name: "MacBook", online: true },
 			],
+			cloudPresenceOf: () => undefined,
 		} as unknown as NodeSocket;
 		const snap = buildNodesSnapshot({
 			socket: fakeSocket,
@@ -754,10 +756,10 @@ describe("Session Manager Cloud badges, Resume routing, and 409 cloud_session_ac
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// 6. Cloud Settings UI (Origin-bound Cloud Magpie + Stage 4 Direct Providers + Remote MCP)
+// 6. Unified Model Providers + Remote Cloud MCP Settings UI
 
-describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud MCP)", () => {
-	it("enforces zero-fallback copy, origin-bound key requirement, and Stage 4 provider/MCP CRUD", async () => {
+describe("Cloud Settings UI (Unified Model Providers + Remote Cloud MCP)", () => {
+	it("saves unified Magpie + Direct providers via /api/v1/settings/providers, invalidates health, and supports Remote MCP CRUD", async () => {
 		const calls: Array<{ method: string; url: string; body?: unknown }> = [];
 		const mockFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -765,38 +767,50 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
 			calls.push({ method, url, body });
 
-			if (url.includes("/settings/magpie-cloud")) {
+			if (url.includes("/settings/providers")) {
 				if (method === "PUT") {
 					return jsonResponse(200, {
 						vaultConfigured: true,
-						configured: true,
 						revision: 2,
-						baseUrl: body.baseUrl,
-						hasApiKey: true,
-						keyHint: "…1234",
+						snapshotRev: 2,
 						updatedAt: 1_798_000_000_000,
+						providers: (body.providers as Array<Record<string, unknown>>).map((p) => ({
+							...p,
+							hasApiKey: true,
+							keyHint: "…abcd",
+							cloudReady: true,
+							cloudIssue: null,
+							headers: p.headers ?? {},
+							models: p.models ?? [],
+							updatedAt: 1_798_000_000_000,
+						})),
+						nodes: [],
 					});
 				}
 				return jsonResponse(200, {
 					vaultConfigured: true,
-					configured: true,
 					revision: 1,
-					baseUrl: "https://magpie-a.example.com",
-					hasApiKey: true,
-					keyHint: "…9999",
+					snapshotRev: 1,
 					updatedAt: 1_798_000_000_000,
+					providers: [
+						{
+							id: "magpie",
+							name: "Magpie",
+							kind: "magpie",
+							api: "openai-completions",
+							baseUrl: "https://magpie-a.example.com",
+							hasApiKey: true,
+							keyHint: "…9999",
+							enabled: true,
+							cloudReady: true,
+							cloudIssue: null,
+							headers: {},
+							models: [],
+							updatedAt: 1_798_000_000_000,
+						},
+					],
+					nodes: [],
 				});
-			}
-			if (url.includes("/settings/cloud-providers")) {
-				if (method === "PUT") {
-					return jsonResponse(200, {
-						vaultConfigured: true,
-						revision: 1,
-						updatedAt: 1_798_000_000_000,
-						providers: body.providers.map((p: Record<string, unknown>) => ({ ...p, hasApiKey: true, keyHint: "…abcd" })),
-					});
-				}
-				return jsonResponse(200, { vaultConfigured: true, revision: 0, updatedAt: null, providers: [] });
 			}
 			if (url.includes("/settings/cloud-mcp")) {
 				if (method === "PUT") {
@@ -819,52 +833,41 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 		render(
 			<ApiContext.Provider value={api}>
 				<QueryClientProvider client={qc}>
-					<CloudMagpieSettingsSection />
-					<CloudProvidersSettingsSection />
+					<UnifiedProvidersSection />
 					<CloudMcpSettingsSection />
 				</QueryClientProvider>
 			</ApiContext.Provider>,
 		);
 
-		// Cloud Magpie loads and displays zero-fallback notice
-		const urlInput = await screen.findByLabelText("Cloud Magpie Gateway URL");
-		expect(screen.getAllByText(/Zero fallback to node Magpie/i).length).toBeGreaterThan(0);
+		// Unified Magpie loads from /api/v1/settings/providers
+		await waitFor(() => expect(document.querySelector("[data-provider-row='magpie']")).not.toBeNull());
 
 		// Changing origin without a new API key shows inline validation error and skips PUT
-		fireEvent.change(urlInput, { target: { value: "https://magpie-b.example.com" } });
-		fireEvent.click(document.querySelector("[data-cloud-magpie-save]")!);
-		expect(await screen.findByText(/API key is required/i)).toBeTruthy();
-		expect(calls.filter((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toHaveLength(0);
+		fireEvent.change(document.querySelector("[data-provider-url='0']")!, { target: { value: "https://magpie-b.example.com" } });
+		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		expect((await screen.findByRole("alert")).textContent).toMatch(/origin changed.*API key/i);
+		expect(calls.filter((c) => c.method === "PUT" && c.url.includes("settings/providers"))).toHaveLength(0);
 
-		// Providing new API key saves and invalidates /api/health
-		fireEvent.change(screen.getByLabelText("Cloud Magpie API Key"), { target: { value: "sk-cloud-1234" } });
-		fireEvent.click(document.querySelector("[data-cloud-magpie-save]")!);
-		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toBe(true));
-		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
-
-		// Stage 4 Direct Cloud Providers (preserving URL paths like /v1 + selecting API protocol)
-		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
-		const addBtn = await waitFor(() => {
-			const el = document.querySelector("[data-cloud-provider-add]");
-			if (!el) throw new Error("missing add provider button");
-			return el;
-		});
-		fireEvent.click(addBtn);
-		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "openrouter" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, { target: { value: "https://openrouter.ai/api/v1" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-or-1" } });
-		// Select anthropic-messages via API Protocol picker
-		const apiTrigger = document.querySelector("[data-cloud-provider-api='0']")!;
+		// Providing new API key + adding direct OpenRouter provider saves unified snapshot and invalidates /api/health
+		fireEvent.change(document.querySelector("[data-provider-key='0']")!, { target: { value: "sk-cloud-1234" } });
+		fireEvent.click(document.querySelector("[data-provider-add-direct]")!);
+		fireEvent.change(document.querySelector("[data-provider-id='1']")!, { target: { value: "openrouter" } });
+		fireEvent.change(document.querySelector("[data-provider-url='1']")!, { target: { value: "https://openrouter.ai/api/v1" } });
+		fireEvent.change(document.querySelector("[data-provider-key='1']")!, { target: { value: "sk-or-1" } });
+		const apiTrigger = document.querySelector("[data-provider-api='1']")!;
 		fireEvent.click(apiTrigger);
 		const anthropicOpt = await screen.findByRole("option", { name: "Anthropic Messages" });
 		fireEvent.pointerDown(anthropicOpt);
 		fireEvent.click(anthropicOpt);
 		await waitFor(() => expect(apiTrigger.textContent).toContain("Anthropic Messages"));
-		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
-		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-providers"))).toBe(true));
-		const providerPut = calls.find((c) => c.method === "PUT" && c.url.includes("cloud-providers"));
-		const providerBody = providerPut?.body as { providers?: Array<{ baseUrl: string; api: string }> } | undefined;
-		expect(providerBody?.providers?.[0]).toMatchObject({
+
+		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("settings/providers"))).toBe(true));
+		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
+		const providerPut = calls.find((c) => c.method === "PUT" && c.url.includes("settings/providers"));
+		const providerBody = providerPut?.body as { providers?: Array<{ id: string; baseUrl: string; api: string }> } | undefined;
+		expect(providerBody?.providers?.[1]).toMatchObject({
+			id: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			api: "anthropic-messages",
 		});
@@ -2823,63 +2826,69 @@ describe("RFC-010 R2 dual-review regressions", () => {
 			api: "anthropic-messages",
 		});
 
-		// 3) Direct Cloud Providers settings form validates and persists optional contextWindow & maxTokens
+		// 3) Unified Providers settings form validates and persists optional contextWindow & maxTokens
 		cleanup();
 		const providerPuts: Array<Record<string, unknown>> = [];
 		const settingsFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			const method = init?.method ?? "GET";
 			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
-			if (url.includes("/settings/cloud-providers") && method === "PUT" && body) {
+			if (url.includes("/settings/providers") && method === "PUT" && body) {
 				providerPuts.push(body);
 				return jsonResponse(200, {
 					vaultConfigured: true,
 					revision: 1,
+					snapshotRev: 1,
 					updatedAt: 1_798_000_000_000,
 					providers: (body.providers as Array<Record<string, unknown>>).map((p) => ({
 						...p,
 						hasApiKey: true,
 						keyHint: "…1234",
+						cloudReady: true,
+						cloudIssue: null,
+						headers: p.headers ?? {},
+						models: p.models ?? [],
+						updatedAt: 1_798_000_000_000,
 					})),
+					nodes: [],
 				});
 			}
-			return jsonResponse(200, { vaultConfigured: true, revision: 0, updatedAt: null, providers: [] });
+			return jsonResponse(200, { vaultConfigured: true, revision: 0, snapshotRev: 0, updatedAt: null, providers: [], nodes: [] });
 		};
 
 		const settingsQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		render(
 			<ApiContext.Provider value={new PikaApi("/", settingsFetch)}>
 				<QueryClientProvider client={settingsQc}>
-					<CloudProvidersSettingsSection />
+					<UnifiedProvidersSection />
 				</QueryClientProvider>
 			</ApiContext.Provider>,
 		);
-		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
 		const addBtn = await waitFor(() => {
-			const el = document.querySelector("[data-cloud-provider-add]");
-			if (!el) throw new Error("missing add provider button");
+			const el = document.querySelector("[data-provider-add-direct]");
+			if (!el) throw new Error("missing add direct provider button");
 			return el;
 		});
 		fireEvent.click(addBtn);
-		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "local-vllm" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, {
+		fireEvent.change(document.querySelector("[data-provider-id='0']")!, { target: { value: "local-vllm" } });
+		fireEvent.change(document.querySelector("[data-provider-url='0']")!, {
 			target: { value: "https://llm.example.com/v1" },
 		});
-		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-vllm-1" } });
+		fireEvent.change(document.querySelector("[data-provider-key='0']")!, { target: { value: "sk-vllm-1" } });
 
 		// Invalid maxTokens >= contextWindow is rejected inline before PUT
-		fireEvent.change(document.querySelector("[data-cloud-provider-context-window='0']")!, { target: { value: "8192" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-max-tokens='0']")!, { target: { value: "8192" } });
-		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		fireEvent.change(document.querySelector("[data-provider-context-window='0']")!, { target: { value: "8192" } });
+		fireEvent.change(document.querySelector("[data-provider-max-tokens='0']")!, { target: { value: "8192" } });
+		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
 		expect(await screen.findByText(/smaller than context window/i)).toBeTruthy();
 		expect(providerPuts).toHaveLength(0);
 
-		// Valid optional contextWindow & maxTokens are saved in PUT /settings/cloud-providers
-		fireEvent.change(document.querySelector("[data-cloud-provider-context-window='0']")!, {
+		// Valid optional contextWindow & maxTokens are saved in PUT /settings/providers
+		fireEvent.change(document.querySelector("[data-provider-context-window='0']")!, {
 			target: { value: "32768" },
 		});
-		fireEvent.change(document.querySelector("[data-cloud-provider-max-tokens='0']")!, { target: { value: "4096" } });
-		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		fireEvent.change(document.querySelector("[data-provider-max-tokens='0']")!, { target: { value: "4096" } });
+		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
 		await waitFor(() => expect(providerPuts).toHaveLength(1));
 		expect((providerPuts[0]?.providers as Array<Record<string, unknown>>)?.[0]).toMatchObject({
 			id: "local-vllm",
@@ -2895,9 +2904,9 @@ describe("RFC-010 R2 dual-review regressions", () => {
 describe("RFC-010 R3 dual-review Web regressions", () => {
 	it("Astra P1-04 + P2-02: preserves MCP allowedTools tri-state (undefined, [], ['a,b']), Provider openai-responses, and custom headers on same vs changed origin", async () => {
 		// 1) Pure serializer round-trip checks
-		expect(normalizeCloudProviderApi("openai-responses")).toBe("openai-responses");
-		expect(normalizeCloudProviderApi("openai-codex-responses")).toBe("openai-codex-responses");
-		expect(normalizeCloudProviderApi(undefined)).toBe("openai-completions");
+		expect(normalizeProviderApi("openai-responses")).toBe("openai-responses");
+		expect(normalizeProviderApi("openai-codex-responses")).toBe("openai-codex-responses");
+		expect(normalizeProviderApi(undefined)).toBe("openai-completions");
 
 		const mcpRows = [
 			mapCloudMcpServerToEditable({
@@ -2941,17 +2950,22 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		}
 
 		// Provider openai-responses + custom headers same origin vs changed origin
-		const provRow = mapCloudProviderToEditable({
+		const provRow = mapProviderEntryToEditable({
 			id: "oai-resp",
 			name: "OpenAI Responses",
+			kind: "direct",
 			api: "openai-responses",
 			baseUrl: "https://api.openai.com/v1",
 			hasApiKey: true,
 			keyHint: "…9999",
 			enabled: true,
+			cloudReady: true,
+			cloudIssue: null,
 			headers: { "OpenAI-Organization": "org-123", "X-Custom": "val" },
+			models: [],
+			updatedAt: 1_798_000_000_000,
 		});
-		const sameOriginSave = serializeCloudProvidersForSave([{ ...provRow, baseUrl: "https://api.openai.com/v2" }]);
+		const sameOriginSave = serializeProvidersForSave([{ ...provRow, baseUrl: "https://api.openai.com/v2" }]);
 		expect(sameOriginSave.ok).toBe(true);
 		if (sameOriginSave.ok) {
 			expect(sameOriginSave.payload[0]!.api).toBe("openai-responses");
@@ -2962,7 +2976,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		}
 
 		// Changed origin WITHOUT clearing or confirming headers MUST be blocked!
-		const changedOriginBlocked = serializeCloudProvidersForSave([
+		const changedOriginBlocked = serializeProvidersForSave([
 			{ ...provRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new-origin" },
 		]);
 		expect(changedOriginBlocked.ok).toBe(false);
@@ -2971,7 +2985,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		}
 
 		// Changed origin WITH headers cleared omits headers!
-		const changedOriginCleared = serializeCloudProvidersForSave([
+		const changedOriginCleared = serializeProvidersForSave([
 			{ ...provRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new-origin", headersCleared: true },
 		]);
 		expect(changedOriginCleared.ok).toBe(true);
@@ -2980,7 +2994,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		}
 
 		// Changed origin WITH explicit re-confirmation forwards headers intentionally!
-		const changedOriginConfirmed = serializeCloudProvidersForSave([
+		const changedOriginConfirmed = serializeProvidersForSave([
 			{
 				...provRow,
 				baseUrl: "https://proxy.other.example.com/v1",
@@ -2996,7 +3010,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			});
 		}
 
-		// 2) Full rendered UI round-trip for CloudProvidersSettingsSection + CloudMcpSettingsSection
+		// 2) Full rendered UI round-trip for UnifiedProvidersSection + CloudMcpSettingsSection
 		const putPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
 		const mockFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -3004,16 +3018,23 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
 			if (method === "PUT" && body) {
 				putPayloads.push({ url, body });
-				if (url.includes("cloud-providers")) {
+				if (url.includes("settings/providers")) {
 					return jsonResponse(200, {
 						vaultConfigured: true,
 						revision: 2,
+						snapshotRev: 2,
 						updatedAt: 1_798_000_000_000,
 						providers: (body.providers as Array<Record<string, unknown>>).map((p) => ({
 							...p,
 							hasApiKey: true,
 							keyHint: "…9999",
+							cloudReady: true,
+							cloudIssue: null,
+							headers: p.headers ?? {},
+							models: p.models ?? [],
+							updatedAt: 1_798_000_000_000,
 						})),
+						nodes: [],
 					});
 				}
 				return jsonResponse(200, {
@@ -3027,23 +3048,30 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 					})),
 				});
 			}
-			if (url.includes("cloud-providers")) {
+			if (url.includes("settings/providers")) {
 				return jsonResponse(200, {
 					vaultConfigured: true,
 					revision: 1,
+					snapshotRev: 1,
 					updatedAt: 1_798_000_000_000,
 					providers: [
 						{
 							id: "oai-resp",
 							name: "OpenAI Responses",
+							kind: "direct",
 							api: "openai-responses",
 							baseUrl: "https://api.openai.com/v1",
 							hasApiKey: true,
 							keyHint: "…9999",
 							enabled: true,
+							cloudReady: true,
+							cloudIssue: null,
 							headers: { "X-Org": "pika" },
+							models: [],
+							updatedAt: 1_798_000_000_000,
 						},
 					],
+					nodes: [],
 				});
 			}
 			if (url.includes("cloud-mcp")) {
@@ -3072,19 +3100,19 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		render(
 			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
 				<QueryClientProvider client={qc}>
-					<CloudProvidersSettingsSection />
+					<UnifiedProvidersSection />
 					<CloudMcpSettingsSection />
 				</QueryClientProvider>
 			</ApiContext.Provider>,
 		);
 
 		// Provider loads with "OpenAI Responses" and preserved headers bar on same origin
-		await waitFor(() => expect(document.querySelector("[data-cloud-provider-api='0']")?.textContent).toContain("OpenAI Responses"));
-		expect(document.querySelector("[data-cloud-provider-headers-preserved='0']")).not.toBeNull();
-		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
-		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("cloud-providers"))).toBe(true));
+		await waitFor(() => expect(document.querySelector("[data-provider-api='0']")?.textContent).toContain("OpenAI Responses"));
+		expect(document.querySelector("[data-provider-headers-preserved='0']")).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-providers-save]")!);
+		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("settings/providers"))).toBe(true));
 		const savedProvider = (
-			putPayloads.find((p) => p.url.includes("cloud-providers"))!.body.providers as Array<Record<string, unknown>>
+			putPayloads.find((p) => p.url.includes("settings/providers"))!.body.providers as Array<Record<string, unknown>>
 		)[0]!;
 		expect(savedProvider.api).toBe("openai-responses");
 		expect(savedProvider.headers).toEqual({ "X-Org": "pika" });

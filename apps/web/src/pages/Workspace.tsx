@@ -51,7 +51,8 @@ import {
 	useAgentWorkspaceActions,
 	useServerWorkspaces,
 } from "./workspace/useAgentWorkspaceActions";
-import { useBotAlerts } from "../nodes/bot-alerts";
+import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
+import { useAttention } from "../nodes/useAttention";
 import { useBotsWorkspace } from "./workspace/useBotsWorkspace";
 import {
 	buildCompanionSessions,
@@ -251,6 +252,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
 	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain });
+	const attentionCtrl = useAttention({ api, client });
 	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
 	// `?bot=` opens a bot's overview (an alert's click, a link in a room). It is taken out again, so the next one counts.
 	const linkedBot = searchParams.get("bot");
@@ -320,7 +322,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	}, [cloudCtrl, cloudEnabled, refreshModels, snapshot.nodes]);
 
 	const handleConnectProvider = useCallback(
-		(targetNodeId: string, providerId?: string) => shell.openClientSettings("models", providerId === "magpie" ? undefined : targetNodeId),
+		(_targetNodeId?: string, _providerId?: string) => shell.openClientSettings("models"),
 		[shell],
 	);
 
@@ -699,6 +701,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	});
 	usePaneAlerts(snapshot, navigate, inbox.layout.working.length, reads.store, reads.unread);
 	useBotAlerts(snapshot, client, navigate);
+	useAttentionAlerts(attentionCtrl.openItems, navigate);
 
 	const cmd = useWorkspaceCommands({
 		shell,
@@ -932,7 +935,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 
 	const agentsMap = useMemo(() => new Map((ready?.agents ?? []).map((item) => [item.agentId, item])), [ready?.agents]);
 
-	const waitingAgents = inbox.layout.needs.length + botsCtrl.totalBotNeeds;
+	const unifiedAttentionCount = attentionCtrl.openItems.length;
+	const waitingAgents = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, unifiedAttentionCount);
 	const failedAgents = inbox.layout.failed.length;
 	const column = useSidebarColumn([waitingAgents > 0 && needYou(waitingAgents), failedAgents > 0 && `${failedAgents} failed`].filter(Boolean).join(", "));
 	const activityRail = (
@@ -947,6 +951,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			botNeeds={botsCtrl.totalBotNeeds}
 			botFailed={reads.botFailed}
 			botUnread={reads.botUnread}
+			attentionCount={unifiedAttentionCount}
 			onSelectDomain={cmd.handleSelectDomain}
 		/>
 	);
@@ -1242,6 +1247,18 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 								else void shell.runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent.agentId));
 							}}
 							onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
+							attentionItems={attentionCtrl.openItems}
+							onResolveAttention={attentionCtrl.resolve}
+							onAckAttention={attentionCtrl.ack}
+							onOpenAttentionDocument={(docId) => navigate(documentWorkspaceUrl(docId))}
+							onOpenAttentionBot={(botId) => {
+								shell.setDomain("bots");
+								botsCtrl.openBot(botId);
+							}}
+							onOpenAttentionConversation={(convId) => {
+								cloudCtrl.selectConversation(convId);
+								if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+							}}
 						/>
 					) : undefined
 				}

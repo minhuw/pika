@@ -98,7 +98,6 @@ export function ClientSettingsOverlay({
 				onRefreshAllModels: refreshAllModels,
 				onAddNode: () => shell.setAddNodeOpen(true),
 			}}
-			{...(clientSettingsSection === "models" && settingsDirectNodeId ? { initialDirectProvidersNodeId: settingsDirectNodeId } : {})}
 			notificationPermission={permission}
 			onEnableNotifications={requestPermission}
 			socket={snapshot.status}
@@ -154,7 +153,8 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	onSelectChatroom?: (roomName: string) => void;
 	onOpenChatrooms?: () => void;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
-	handleConnectProvider: (nodeId: string, providerId?: string) => void;
+	/** @deprecated Retained for prop compatibility; model providers now open unified tenant settings. */
+	handleConnectProvider?: (nodeId: string, providerId?: string) => void;
 	refreshWorkspaces: () => Promise<void>;
 	workspaceSyncSeqRef: MutableRefObject<number>;
 	setAgentWorkspaceOverrides: Dispatch<SetStateAction<Map<string, string | null>>>;
@@ -195,7 +195,6 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		onOpenChatrooms,
 		relayOn = false,
 		newTerminal,
-		handleConnectProvider,
 		refreshWorkspaces,
 		workspaceSyncSeqRef,
 		setAgentWorkspaceOverrides,
@@ -364,7 +363,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
 					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
 					sandboxSupported={nodeHasCapability(viewOf(spawningAgent.node), "sandbox")}
-					onConnectProvider={(providerId) => handleConnectProvider(spawningAgent.node, providerId)}
+					onConnectProvider={() => shell.openClientSettings("models")}
 					onSpawn={async (params) => {
 						const { node, place: targetPlace } = spawningAgent;
 						const ws = hub.get(node);

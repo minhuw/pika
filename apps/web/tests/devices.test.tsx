@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AccountSessionsSection } from "../src/components/settings/AccountSessionsSection";
@@ -7,12 +7,11 @@ import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSe
 import type { NodeSummary } from "../src/lib/types";
 import { buildPinnedJoinTicket } from "../src/nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../src/nodes/CloneCheckoutDialog";
-import { ModelsPanel } from "../src/nodes/ModelsPanel";
 import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
 import { NodesClient } from "../src/nodes/client";
 import type { ClientMessage } from "../src/nodes/contract";
 import { Sha256 } from "../src/nodes/sha256";
-import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
+import { FakeNode, nodeCrypto, socketTo } from "./support/fakeNode";
 import { browserSession, SAFARI_MAC } from "./support/fixtures";
 import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -235,42 +234,16 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		await waitFor(() => expect(legacyCalls).toContainEqual(expect.objectContaining({ type: "node.upgrade" })));
 		legacyClient.dispose();
 	});
-	it("runs cancelable Models & Providers login flow (events + prompt + cancel)", async () => {
-		const { fake, client, calls } = await connectedClient({
-			"models.status": { providers: [{ providerId: "anthropic", name: "Anthropic", authTypes: ["oauth", "api_key"], configured: false }] },
-			"models.login_start": { loginId: "login-9" }, "models.login_respond": {}, "models.login_cancel": {},
-		}, ["models.login_start", "models.login_respond", "models.login_cancel"]);
-		render(<ModelsPanel nodeId="n1" nodeName="mac" client={client} />);
-		await waitEl("[data-model-provider='anthropic']");
-		clickSel("[data-provider-login='anthropic']");
-		await waitEl("[data-models-login-flow='login-9']");
-		await act(async () => {
-			await fake.send({ type: "models.login_event", loginId: "login-9", event: { type: "device_code", userCode: "ABCD-1234", verificationUri: "https://auth.example.com" } });
-			await fake.send({
-				type: "models.login_prompt",
-				loginId: "login-9",
-				promptId: "p-sel",
-				prompt: { type: "select", message: "Choose account", options: [{ id: "work", label: "Work account" }] },
-			});
-			await settle(20);
-		});
-		const selectTrigger = screen.getByRole("combobox", { name: "Choose account" });
-		expect(selectTrigger.textContent).toContain("Choose…");
-		fireEvent.click(selectTrigger);
-		const workOpt = await screen.findByRole("option", { name: "Work account" });
-		fireEvent.pointerDown(workOpt);
-		fireEvent.click(workOpt);
-		expect(selectTrigger.textContent).toContain("Work account");
-		fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "models.login_respond", loginId: "login-9", promptId: "p-sel", value: "work" })));
-		await act(async () => {
-			await fake.send({ type: "models.login_prompt", loginId: "login-9", promptId: "p-1", prompt: { type: "secret", message: "Paste API key" } });
-			await settle(20);
-		});
-		expect([Boolean(screen.getByText("ABCD-1234")), q("[data-models-login-prompt='p-1']") !== null]).toEqual([true, true]);
-		clickSel("[data-models-login-cancel]");
-		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "models.login_cancel", loginId: "login-9" })));
-		client.dispose();
+	it("omits per-node Direct model providers override disclosure in NodesSettingsSection while keeping Cloud control", async () => {
+		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false, cloudAgentV1: true, cloudAgentCapability: "supported" })] });
+		renderApp("/settings/nodes", server.fetch);
+		await waitCount("[data-node]", 1, firstRender);
+		clickSel("[data-open-node='node-alpha']");
+		await waitEl("[data-node-detail='node-alpha']");
+		expect(q("[data-toggle-node-providers]")).toBeNull();
+		expect(q("[data-node-providers-container]")).toBeNull();
+		expect(q("[data-node-providers-sync-note]")?.textContent).toContain("Model providers sync automatically");
+		expect(q("[data-toggle-node-cloud-control]")).not.toBeNull();
 	});
 	it("validates clone URLs in CloneCheckoutDialog and rejects unsafe protocols/flag-injection", async () => {
 		const onClone = vi.fn(async () => {});

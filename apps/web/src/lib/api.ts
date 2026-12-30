@@ -1,5 +1,11 @@
 import type {
 	AgentThinkingLevel,
+	AttentionClosedEntry,
+	AttentionItem,
+	AttentionItemKind,
+	AttentionItemState,
+	AttentionListResponse,
+	AttentionResolveRequest,
 	BotAutomation,
 	BotEventFilter,
 	BotLookAroundConfig,
@@ -51,6 +57,14 @@ import type {
 	OwnerNodeTakeOverResult,
 	Page,
 	OnlineSession,
+	ProviderKind,
+	ProviderModelEntry,
+	ProviderNodeSyncView,
+	ProviderSettingsEntry,
+	ProvidersSettingsResponse,
+	PutProviderInput,
+	PutProviderModelInput,
+	PutProvidersSettingsRequest,
 	RelayEvent,
 	RelayRoom,
 	RelayRoomBoards,
@@ -203,6 +217,36 @@ export interface PutMagpieSettingsRequest {
 	baseUrl?: string;
 	apiKey?: string;
 	clearApiKey?: boolean;
+}
+
+export type {
+	AttentionClosedEntry,
+	AttentionItem,
+	AttentionItemKind,
+	AttentionItemState,
+	AttentionListResponse,
+	AttentionResolveRequest,
+	ProviderKind,
+	ProviderModelEntry,
+	ProviderNodeSyncView,
+	ProviderSettingsEntry,
+	ProvidersSettingsResponse,
+	PutProviderInput,
+	PutProviderModelInput,
+	PutProvidersSettingsRequest,
+};
+
+export interface AttentionResolveResponse {
+	ok: boolean;
+	attentionSeq: number;
+	item: AttentionItem;
+	noteId?: string;
+	alreadyResolved?: boolean;
+}
+
+export interface AttentionAckResponse {
+	ok: boolean;
+	ackedSeq: number;
 }
 
 /** What a deletion removed, or would remove. */
@@ -600,6 +644,36 @@ export class PikaApi {
 	/** Clears Magpie settings and pushes a clear revision to all nodes (`DELETE /api/v1/settings/magpie`). */
 	deleteMagpieSettings(): Promise<MagpieSettingsResponse> {
 		return this.send("settings/magpie", "DELETE");
+	}
+
+	/** Unified tenant-level model providers & read-only node snapshot sync (`GET /api/v1/settings/providers`). */
+	providersSettings(): Promise<ProvidersSettingsResponse> {
+		return this.request("settings/providers");
+	}
+
+	/** Encrypts and saves unified tenant-level providers (`PUT /api/v1/settings/providers`). */
+	saveProvidersSettings(body: PutProvidersSettingsRequest): Promise<ProvidersSettingsResponse> {
+		return this.send("settings/providers", "PUT", body);
+	}
+
+	/** Clears unified tenant-level providers (`DELETE /api/v1/settings/providers`). */
+	deleteProvidersSettings(): Promise<ProvidersSettingsResponse> {
+		return this.send("settings/providers", "DELETE");
+	}
+
+	/** Unified tenant-wide Needs-you items (`GET /api/v1/attention`, supporting `sinceSeq` delta sync). */
+	attention(params: { sinceSeq?: number; state?: string; kind?: string; botId?: string; limit?: number } = {}): Promise<AttentionListResponse> {
+		return this.request("attention", params);
+	}
+
+	/** Resolves, approves, denies, answers, or dismisses an `AttentionItem` (`POST /api/v1/attention/:id/resolve`). */
+	resolveAttention(id: string, body: AttentionResolveRequest): Promise<AttentionResolveResponse> {
+		return this.send(`attention/${encodeURIComponent(id)}/resolve`, "POST", body);
+	}
+
+	/** Advances the tenant-wide `attention_seq` ack cursor (`POST /api/v1/attention/ack`). */
+	ackAttention(attentionSeq: number): Promise<AttentionAckResponse> {
+		return this.send("attention/ack", "POST", { attentionSeq });
 	}
 
 	setPublished(projectKey: string, published: boolean): Promise<PublishingSettings> {

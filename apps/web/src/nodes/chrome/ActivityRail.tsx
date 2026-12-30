@@ -36,6 +36,8 @@ export interface ActivityRailProps {
 	nodes: number;
 	/** Agents waiting for user input or approval. */
 	needs?: number;
+	/** Unified Cloud `AttentionItem` count waiting for the owner. */
+	attentionCount?: number;
 	/** Failed agents or panes. */
 	failed?: number;
 	/** Currently working agents or panes. */
@@ -87,13 +89,15 @@ export function ActivityRail({
 	online,
 	nodes,
 	needs = 0,
+	attentionCount = 0,
 	failed = 0,
 	working = 0,
 	onSettings,
 	settingsOpen = false,
 }: ActivityRailProps) {
 	const connected = socket === "open";
-	const healthTone = resolveFleetHealthTone(socket, needs, failed);
+	const totalNeeds = needs + attentionCount;
+	const healthTone = resolveFleetHealthTone(socket, totalNeeds, failed);
 	const statusText = connectionLabel(socket);
 	const settingsShortcut = actionShortcut("settings");
 
@@ -108,7 +112,7 @@ export function ActivityRail({
 		statusText,
 		connected && nodes > 0 ? nodesText : undefined,
 		onlineSessions > 0 ? `${onlineSessions} active` : working > 0 ? `${working} working` : undefined,
-		needs > 0 ? needYou(needs) : undefined,
+		totalNeeds > 0 ? needYou(totalNeeds) : undefined,
 		failed > 0 ? `${failed} failed` : undefined,
 	]
 		.filter(Boolean)
@@ -119,7 +123,7 @@ export function ActivityRail({
 		healthTone === "failed"
 			? `${failed} failed`
 			: healthTone === "needs"
-				? needYou(needs)
+				? needYou(totalNeeds)
 				: connected && nodes > 0
 					? `${online === nodes ? online : `${online} of ${nodes}`} online`
 					: statusText;
@@ -133,7 +137,19 @@ export function ActivityRail({
 	return (
 		<>
 			<nav className="flex shrink-0 flex-col gap-0.5 px-2 py-3" aria-label="Workbench domains">
-				<RailRow icon={Sparkles} label="Agents" {...place("agents")} />
+				<RailRow
+					icon={Sparkles}
+					label="Agents"
+					{...place("agents")}
+					{...(attentionCount > 0 ? { "aria-label": `Agents (${needYou(attentionCount)})`, ...tip(needYou(attentionCount)) } : {})}
+				>
+					{attentionCount > 0 && (
+						<span className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum" aria-hidden="true" data-rail-attention-count="">
+							<span className={cx(DOT, "bg-yellow-glyph")} data-rail-dot="attention" />
+							{attentionCount}
+						</span>
+					)}
+				</RailRow>
 				{showConversations && <RailRow icon={MessageSquare} label="Conversations" {...place("conversations")} />}
 				<RailRow icon={Bot} label="Bots" {...place("bots")} aria-label={botCount ? `Bots (${botSummary})` : "Bots"} {...tip(botCount ? botSummary : undefined)}>
 					{botCount > 0 && (
