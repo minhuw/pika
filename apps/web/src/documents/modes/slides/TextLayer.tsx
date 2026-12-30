@@ -1,7 +1,7 @@
-import { layoutElementText, layoutTable, type SlideElement, type TableElement, textBox, type Theme } from "@pika/docs-slides";
+import { layoutElementText, layoutTable, type SlideElement, type TableElement, type Theme, textBox } from "@pika/docs-slides";
 import { TextField, type TextPlace } from "../../canvas/TextField";
-import { type Editing, editedStyle, type SlidesView } from "./view";
 import type { Box } from "./geometry";
+import { type Editing, editedStyle, type SlidesView } from "./view";
 
 /** Where the text of an element, or of one cell, is laid out. */
 export function textPlace(el: SlideElement, cell: string | undefined, theme: Theme): TextPlace | null {

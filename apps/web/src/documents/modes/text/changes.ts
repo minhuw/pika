@@ -229,7 +229,8 @@ interface Placed {
  * Several differences inside the same atom share one replacement. */
 function* wholePieces(flat: Flat, pair: EditPair, start: number) {
 	const pieces = piecesOf(pair);
-	const inside = (at: number) => at > 0 && at < flat.text.length && flat.starts[at - 1] === flat.starts[at] && flat.ends[at] === flat.starts[at]! + 1;
+	const inside = (at: number) =>
+		at > 0 && at < flat.text.length && flat.starts[at - 1] === flat.starts[at] && flat.ends[at] === flat.starts[at]! + 1;
 	for (let i = 0; i < pieces.length; i++) {
 		let piece = pieces[i]!;
 		let first = start + piece.from;
@@ -264,7 +265,8 @@ function draw(flat: Flat, pair: EditPair, start: number, proposed = false): Pick
 }
 
 /** Shown as a formula or a picture; its source is hidden, and words drawn in it would be too. */
-const isDrawing = ({ type, attrs }: Node): boolean => type.name === "math_block" || (type.name === "code_block" && /^mermaid\b/.test(attrs.info));
+const isDrawing = ({ type, attrs }: Node): boolean =>
+	type.name === "math_block" || (type.name === "code_block" && /^mermaid\b/.test(attrs.info));
 
 /**
  * What changed about words that are the same. The record holds no formatting, so it cannot tell which; where a link is, its
@@ -438,7 +440,14 @@ function placeBySection(doc: Node, pair: EditPair): Placed | undefined {
 	});
 	const { text = "", cut: short = false } = pair.before ?? {};
 	return ends.length === 1
-		? { units: [], cell: false, marks: [], olds: [{ at: ends[0]!, text, cut: short }], gone: ends[0]!, ...(saysNothing(pair) && { unknown: true }) }
+		? {
+				units: [],
+				cell: false,
+				marks: [],
+				olds: [{ at: ends[0]!, text, cut: short }],
+				gone: ends[0]!,
+				...(saysNothing(pair) && { unknown: true }),
+			}
 		: undefined;
 }
 
@@ -460,7 +469,9 @@ export function planChanges(
 		const end = gone ?? units.at(-1)!.to;
 		// What shares a paragraph shares its block, and joins blocks that were apart.
 		const shared = blocks.filter(
-			(block) => block.kind === kind && (gone !== undefined ? block.end === end : block.units[0]!.from < end && block.units.at(-1)!.to > units[0]!.from),
+			(block) =>
+				block.kind === kind &&
+				(gone !== undefined ? block.end === end : block.units[0]!.from < end && block.units.at(-1)!.to > units[0]!.from),
 		);
 		const block: PlannedBlock = { kind, units: [], end, changes: [], marks: [], olds: [] };
 		for (const other of shared) {
@@ -535,7 +546,12 @@ export function planChanges(
 					// An empty document has no character on which to hang an anchor.
 					const first = doc.firstChild;
 					if (first?.isTextblock && !doc.textContent)
-						add(change, index, { units: [unitAt(doc, 0, first)], cell: false, marks: [], olds: [{ at: 1, text: pair.after.text, cut: !!pair.after.cut }] }, pair);
+						add(
+							change,
+							index,
+							{ units: [unitAt(doc, 0, first)], cell: false, marks: [], olds: [{ at: 1, text: pair.after.text, cut: !!pair.after.cut }] },
+							pair,
+						);
 					else {
 						const placed = placeBySection(doc, mirror);
 						if (placed) add(change, index, placed, pair);
@@ -554,7 +570,12 @@ export function planChanges(
 	}
 	for (const block of blocks) {
 		const first = (id: string) =>
-			Math.min(...[...block.marks.filter((mark) => mark.id === id).map((mark) => mark.from), ...block.olds.filter((old) => old.id === id).map((old) => old.at)]);
+			Math.min(
+				...[
+					...block.marks.filter((mark) => mark.id === id).map((mark) => mark.from),
+					...block.olds.filter((old) => old.id === id).map((old) => old.at),
+				],
+			);
 		const order = new Map(block.changes.map(({ id }) => [id, first(id)]));
 		block.changes.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
 	}
@@ -659,7 +680,8 @@ export function changeDecorations(doc: Node, blocks: readonly PlannedBlock[], ho
 			// What shows no text of its own inside a longer range, such as a divider or a formula.
 			doc.nodesBetween(from, to, (child, pos) => {
 				if (isDrawing(child)) found.push(Decoration.node(pos, pos + child.nodeSize, attrs));
-				if (child.isBlock && child.isLeaf && pos >= from && pos + child.nodeSize <= to) found.push(Decoration.node(pos, pos + child.nodeSize, attrs));
+				if (child.isBlock && child.isLeaf && pos >= from && pos + child.nodeSize <= to)
+					found.push(Decoration.node(pos, pos + child.nodeSize, attrs));
 			});
 		}
 		for (const old of block.olds) {

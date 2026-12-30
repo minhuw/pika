@@ -6,10 +6,11 @@ import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
 import { Button } from "../../../components/ui/button";
 import { Input } from "../../../components/ui/input";
-import { useField } from "../../../lib/useField";
+import { Pressable } from "../../../components/ui/pressable";
 import { useAppliedTheme } from "../../../lib/theme";
-import { darkInk } from "../../canvas/darkInk";
+import { useField } from "../../../lib/useField";
 import { Tool } from "../../canvas/controls";
+import { darkInk } from "../../canvas/darkInk";
 import { markWords, pictureClass, StripDot, StripFrame } from "../../canvas/Strip";
 import { isComposing, useComposition } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -64,12 +65,9 @@ export function Strip({ session, shell }: ModeProps) {
 							onPointerLeave={() => shell.highlightPlace?.()}
 						>
 							{removed && (
-								<span
-									aria-hidden="true"
-									className="pointer-events-none absolute inset-x-2 top-1/2 z-10 h-px -rotate-[24deg] bg-red"
-								/>
+								<span aria-hidden="true" className="pointer-events-none absolute inset-x-2 top-1/2 z-10 h-px -rotate-[24deg] bg-red" />
 							)}
-							<button
+							<Pressable
 								type="button"
 								aria-current={page.id === pageId}
 								aria-label={`Open ${name}` + (removed ? ", Proposed deletion" : "")}
@@ -84,15 +82,12 @@ export function Strip({ session, shell }: ModeProps) {
 										<Figure elements={page.elements} theme={theme} assets={assets} dark={dark} />
 									</svg>
 								</span>
-							</button>
+							</Pressable>
 							<div className="flex h-7 items-center gap-1 pr-1 pl-2">
 								{renaming === page.id ? (
 									<PageName session={session} page={page} onEnd={() => setRenaming(null)} />
 								) : (
-									<span
-										className="min-w-0 flex-1 truncate text-ui text-ink"
-										onDoubleClick={() => !readOnly && setRenaming(page.id)}
-									>
+									<span className="min-w-0 flex-1 truncate text-ui text-ink" onDoubleClick={() => !readOnly && setRenaming(page.id)}>
 										{name}
 									</span>
 								)}
@@ -109,7 +104,15 @@ export function Strip({ session, shell }: ModeProps) {
 	);
 }
 
-function PageName({ session, page: { id, name }, onEnd }: { session: DocumentSession; page: { id: string; name: string }; onEnd: () => void }) {
+function PageName({
+	session,
+	page: { id, name },
+	onEnd,
+}: {
+	session: DocumentSession;
+	page: { id: string; name: string };
+	onEnd: () => void;
+}) {
 	const view = viewOf(session);
 	/** Somebody else may rename the page meanwhile. */
 	const [began] = useState(name);

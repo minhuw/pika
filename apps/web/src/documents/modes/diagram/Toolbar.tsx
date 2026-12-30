@@ -4,7 +4,9 @@ import { useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
 import { cn } from "../../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
+import { FileInput } from "../../../components/ui/file-input";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
+import { Pressable } from "../../../components/ui/pressable";
 import { useAppliedTheme } from "../../../lib/theme";
 import { CHOSEN, Divider, Tool } from "../../canvas/controls";
 import type { ModeProps } from "../../mode";
@@ -76,9 +78,8 @@ export function Toolbar({ session, shell }: ModeProps) {
 					data-diagram-paper=""
 				/>
 			)}
-			<input
+			<FileInput
 				ref={file}
-				type="file"
 				accept={IMAGE_TYPES.join(",")}
 				hidden
 				onChange={(event) => {
@@ -122,7 +123,7 @@ export function Toolbar({ session, shell }: ModeProps) {
 					aria-label="Theme"
 				>
 					{THEMES.map((theme) => (
-						<button
+						<Pressable
 							key={theme.id}
 							type="button"
 							aria-pressed={diagram.theme.id === theme.id}
@@ -140,7 +141,7 @@ export function Toolbar({ session, shell }: ModeProps) {
 									<span key={token} className="size-3 rounded-full" style={{ background: theme.colors[token] }} />
 								))}
 							</span>
-						</button>
+						</Pressable>
 					))}
 				</PopoverContent>
 			</Popover>

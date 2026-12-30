@@ -30,7 +30,11 @@ function anchorPlace(anchor: DocAnchor): string | undefined {
  * The update has no name of its own. But the server sends it, then the change as reverted, in one step and on one connection. So it is
  * the last update of nobody named before the change is told as reverted, and what others wrote before or after it is not it.
  */
-function undoOf<T>(session: DocumentSession, changeId: string, read: (transaction: Y.Transaction) => T): { found: Promise<T | undefined>; stop(): void } {
+function undoOf<T>(
+	session: DocumentSession,
+	changeId: string,
+	read: (transaction: Y.Transaction) => T,
+): { found: Promise<T | undefined>; stop(): void } {
 	let last: T | undefined;
 	let stop = () => {};
 	const isReverted = () => session.changes.get().some(({ id, status }) => id === changeId && status === "reverted");
@@ -69,7 +73,12 @@ export interface UndoneView {
 
 /** One for each time that the owner presses Undo. `deleted`: places of rows that the decision deleted. */
 export function followUndo(
-	{ session, mode, handle, openProposals }: {
+	{
+		session,
+		mode,
+		handle,
+		openProposals,
+	}: {
 		session: DocumentSession;
 		mode: DocumentMode;
 		handle: () => ModeHandle | undefined;
@@ -94,10 +103,14 @@ export function followUndo(
 		async revertChange(changeId) {
 			const anchors = session.changes.get().find(({ id }) => id === changeId)?.anchors ?? [];
 			const wasReverted = session.changes.get().some(({ id, status }) => id === changeId && status === "reverted");
-			const { found, stop } = undoOf(session, changeId, (transaction): Found => ({
-				changed: handle()?.readChange?.(transaction),
-				anchors: mode.changedPlaces?.(transaction) ?? [],
-			}));
+			const { found, stop } = undoOf(
+				session,
+				changeId,
+				(transaction): Found => ({
+					changed: handle()?.readChange?.(transaction),
+					anchors: mode.changedPlaces?.(transaction) ?? [],
+				}),
+			);
 			let result: RevertResult | undefined;
 			try {
 				result = await session.revertChange(changeId);
@@ -134,7 +147,14 @@ export function followUndo(
 					const view = handle();
 					const changes = undone.flatMap(({ changed }) => changed ?? []);
 					if (changes.length > 0) view?.showChange?.(changes);
-					else if (view) await showFirst(session, mode, view, undone.flatMap(({ anchors }) => anchors), isFree);
+					else if (view)
+						await showFirst(
+							session,
+							mode,
+							view,
+							undone.flatMap(({ anchors }) => anchors),
+							isFree,
+						);
 				})
 				// The undo itself is done, and its message must stay.
 				.catch((error: unknown) => console.error("pika: the undone change could not be shown", error))
@@ -154,7 +174,13 @@ function visibleBounds(element: HTMLElement | null | undefined): DOMRect | undef
 }
 
 /** The first in the document of the places that are still there. Nothing when one of them is already in view. */
-async function showFirst(session: DocumentSession, mode: DocumentMode, view: ModeHandle, anchors: readonly DocAnchor[], isFree: () => boolean): Promise<void> {
+async function showFirst(
+	session: DocumentSession,
+	mode: DocumentMode,
+	view: ModeHandle,
+	anchors: readonly DocAnchor[],
+	isFree: () => boolean,
+): Promise<void> {
 	if (anchors.length === 0) return;
 	const places = () => anchors.map((anchor) => ({ anchor, place: resolvePlace(session, mode, anchor) }));
 	await new Promise<void>((resolve) => {

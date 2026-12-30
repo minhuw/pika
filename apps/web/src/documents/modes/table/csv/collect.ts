@@ -1,5 +1,8 @@
 /** The whole export in one Blob, or an error: a part of a file is never given out. */
-export async function collectCsv(parts: AsyncIterable<Uint8Array>, { signal, onBytes }: { signal: AbortSignal; onBytes: (bytes: number) => void }): Promise<Blob> {
+export async function collectCsv(
+	parts: AsyncIterable<Uint8Array>,
+	{ signal, onBytes }: { signal: AbortSignal; onBytes: (bytes: number) => void },
+): Promise<Blob> {
 	const iterator = parts[Symbol.asyncIterator]();
 	// The contract has no signal: a cancel must not wait for a server that does not answer.
 	const stopped = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -28,7 +31,10 @@ const TITLE_BYTES = 120;
 const VIEW_BYTES = 80;
 /** Without what file names do not allow, what nobody sees, and dots at the start, which hide a file. */
 function namePart(text: string, bytes: number, otherwise: string): string {
-	const clean = text.replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "").replace(/[\s\u0000-\u001f\u007f-\u009f\\/:*?"<>|]+/g, " ").replace(/^[ .]+/, "");
+	const clean = text
+		.replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "")
+		.replace(/[\s\u0000-\u001f\u007f-\u009f\\/:*?"<>|]+/g, " ")
+		.replace(/^[ .]+/, "");
 	const encoder = new TextEncoder();
 	let name = "";
 	let size = 0;

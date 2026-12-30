@@ -3,8 +3,8 @@ import type { CellValue } from "@pika/documents/table";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GridController } from "../src/documents/modes/table/controller";
-import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { Grid } from "../src/documents/modes/table/Grid";
+import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
 
 const FAR = 1500;
@@ -36,7 +36,9 @@ const notice = () => document.querySelector("[data-status] [data-notice]")?.text
 const key = (name: string, init: KeyboardEventInit = {}) => act(async () => void fireEvent.keyDown(field(), { key: name, ...init }));
 const shows = (value: string, inputType: string, isComposing = false) =>
 	act(async () => {
-		const goesOn = field().dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: !inputType.startsWith("history"), inputType, isComposing }));
+		const goesOn = field().dispatchEvent(
+			new InputEvent("beforeinput", { bubbles: true, cancelable: !inputType.startsWith("history"), inputType, isComposing }),
+		);
 		if (!goesOn) return;
 		field().value = value;
 		field().setSelectionRange(value.length, value.length);

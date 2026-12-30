@@ -19,7 +19,11 @@ const stores = new WeakMap<DocumentSession, StoreApi<RowPageState>>();
 
 export function rowPageOf(session: DocumentSession): StoreApi<RowPageState> {
 	let store = stores.get(session);
-	if (!store) stores.set(session, (store = createStore<RowPageState>(() => ({ rowId: null, field: null, content: undefined, full: false, attempt: 0 }))));
+	if (!store)
+		stores.set(
+			session,
+			(store = createStore<RowPageState>(() => ({ rowId: null, field: null, content: undefined, full: false, attempt: 0 }))),
+		);
 	return store;
 }
 export function openRowPage(session: DocumentSession, rowId: RowId, { again = false }: { again?: boolean } = {}): void {
@@ -50,7 +54,8 @@ export async function revealRowPage(
 			const check = () => {
 				const row = open.row.get();
 				if (row !== undefined) resolve(row !== null);
-				else if (connection.get().state !== "live" && connection.get().state !== "connecting") reject(new Error("The row cannot be found without a connection."));
+				else if (connection.get().state !== "live" && connection.get().state !== "connecting")
+					reject(new Error("The row cannot be found without a connection."));
 			};
 			stops.push(open.row.subscribe(check), connection.subscribe(check));
 			check();
@@ -100,7 +105,12 @@ export function openRowOf(session: DocumentSession, rowId: RowId): OpenRow {
 }
 
 /** The next or previous row in the order of a query, across its groups; folded ones are passed over. "none" at the end, "hidden" when the query does not have the row. */
-export async function rowBeside(table: TableSession, query: TableQuery, rowId: RowId, step: 1 | -1): Promise<{ rowId: RowId } | "none" | "hidden"> {
+export async function rowBeside(
+	table: TableSession,
+	query: TableQuery,
+	rowId: RowId,
+	step: 1 | -1,
+): Promise<{ rowId: RowId } | "none" | "hidden"> {
 	for (let attempt = 0; ; attempt += 1) {
 		const at = await query.indexOf(rowId);
 		if (!at) return "hidden";

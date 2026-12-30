@@ -33,6 +33,7 @@ import {
 	DropdownMenuSeparator,
 } from "../../../components/ui/dropdown-menu";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
+import { Pressable } from "../../../components/ui/pressable";
 import { ColorTool, Divider, Stepper, Tool } from "../../canvas/controls";
 import { IconPicker } from "./IconPicker";
 import { DRAWN, HEAD_NAMES, ROUTE_NAMES, SHAPE_NAMES, ShapeIcon } from "./shapes";
@@ -223,7 +224,7 @@ export function FormatBar({ view }: { view: DiagramView }) {
 						<div key={key} role="group" aria-label={key === "startHead" ? "Start" : "End"} className="flex flex-col items-stretch">
 							<span className="px-1.5 pb-1 text-[12px] text-subtle">{key === "startHead" ? "Start" : "End"}</span>
 							{HEADS.map((head) => (
-								<button
+								<Pressable
 									key={head}
 									type="button"
 									aria-pressed={edge?.[key] === head}
@@ -232,7 +233,7 @@ export function FormatBar({ view }: { view: DiagramView }) {
 									data-head={`${key}:${head}`}
 								>
 									{HEAD_NAMES[head]}
-								</button>
+								</Pressable>
 							))}
 						</div>
 					))}

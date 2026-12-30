@@ -13,12 +13,13 @@ import { ChevronsLeft, ChevronsRight } from "lucide-react";
 import { createContext, type ReactNode, type RefObject, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import { useMediaQuery } from "../../lib/hooks";
 import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import { readLocal, writeLocal } from "../../lib/storage";
 import { tip } from "../../nodes/chrome/Tooltips";
-import { isComposing } from "../hooks";
 import { SIDEBAR_NARROW_PX, SIDEBAR_WIDE_PX } from "../../nodes/layout";
+import { isComposing } from "../hooks";
 import type { ModeShell } from "../mode";
 
 const MAC = typeof navigator !== "undefined" && /Mac|iP(hone|ad)/.test(navigator.platform);
@@ -212,14 +213,15 @@ export function StripFrame({
 	};
 	if (phone) {
 		const toggleButton = (
-			<button
+			<Button
 				ref={button}
 				type="button"
+				variant="ghost"
 				aria-expanded={open}
 				aria-label={name}
 				onMouseDown={(event) => event.preventDefault()}
 				onClick={toggle}
-				className="flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2.5 text-ui text-ink ws-ghost"
+				className="h-11 shrink-0 px-2.5 text-ink"
 				{...tip(name)}
 				data-toggle-strip=""
 			>
@@ -230,7 +232,7 @@ export function StripFrame({
 						{place.at}/{place.of}
 					</span>
 				)}
-			</button>
+			</Button>
 		);
 		if (!open) {
 			return (
@@ -280,20 +282,22 @@ export function StripFrame({
 		>
 			<div className="flex shrink-0 items-center p-1">
 				{open && <h2 className="min-w-0 flex-1 truncate pl-2 text-meta text-subtle">{label}</h2>}
-				<button
+				<Button
 					ref={button}
 					type="button"
+					variant="ghost"
+					size="sm"
 					aria-expanded={open}
 					aria-label={name}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={toggle}
-					className={cn("flex min-h-7 w-7 shrink-0 flex-col items-center justify-center gap-1.5 rounded-sm ws-ghost", !open && "py-1.5")}
+					className={cn("min-h-7 w-7 flex-col px-0", !open && "py-1.5")}
 					{...tip(name)}
 					data-toggle-strip=""
 				>
 					{open ? <ChevronsLeft {...uiIcon()} /> : <ChevronsRight {...uiIcon()} />}
 					{!open && <span className="text-meta [writing-mode:vertical-rl]">{label}</span>}
-				</button>
+				</Button>
 			</div>
 			{!open && place.at > 0 && place.of > 0 && (
 				<p className="text-center text-meta text-subtle tnum" data-strip-place="">

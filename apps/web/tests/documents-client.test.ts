@@ -68,8 +68,10 @@ describe("documentsClientFor", () => {
 	});
 
 	it("tracks Trash capability from GET /api/v1/documents/trash and probes once", async () => {
-		let status = 200;
-		const { client, requests } = connect(() => (status === 200 ? jsonResponse({ items: [] }) : jsonResponse({ error: "not_found" }, status)));
+		const status = 200;
+		const { client, requests } = connect(() =>
+			status === 200 ? jsonResponse({ items: [] }) : jsonResponse({ error: "not_found" }, status),
+		);
 		expect(client.trashCapability.get()).toBe("unknown");
 		expect(await client.probeTrash()).toBe("supported");
 		expect(client.trashCapability.get()).toBe("supported");
@@ -94,7 +96,11 @@ describe("documentsClientFor", () => {
 		expect(requests.map(({ url }) => url)).toEqual(["/u/alice/api/v1/documents?query=a+b&limit=5", "/u/alice/api/v1/documents/doc%2F1"]);
 		expect(requests.map(({ init }) => init.credentials)).toEqual(["same-origin", "same-origin"]);
 		const write = requests[1]!;
-		expect([write.init.method, write.init.body, write.headers.get("content-type")]).toEqual(["PATCH", '{"title":"New"}', "application/json"]);
+		expect([write.init.method, write.init.body, write.headers.get("content-type")]).toEqual([
+			"PATCH",
+			'{"title":"New"}',
+			"application/json",
+		]);
 		expect(write.headers.get("x-pika-req-id")).toMatch(/^[A-Za-z0-9_-]{8,24}$/);
 	});
 
@@ -120,7 +126,11 @@ describe("documentsClientFor", () => {
 	it("reaches the server from the desktop app, with a socket that carries binary", async () => {
 		const createWebSocket = vi.fn();
 		window.electronAPI = { createWebSocket } as unknown as NonNullable<typeof window.electronAPI>;
-		const { client, requests } = connect(() => jsonResponse({ items: [] }), { base: "/u/alice", origin: "https://pika.example.com", desktop: true });
+		const { client, requests } = connect(() => jsonResponse({ items: [] }), {
+			base: "/u/alice",
+			origin: "https://pika.example.com",
+			desktop: true,
+		});
 		await client.list();
 		expect(requests[0]!.url).toBe("https://pika.example.com/u/alice/api/v1/documents");
 		expect(requests[0]!.init.credentials).toBe("omit");
@@ -154,6 +164,9 @@ describe("documentsClientFor", () => {
 		const gateway = connect(() => new Response("<html>", { status: 502 }));
 		await expect(gateway.client.get("doc_1")).rejects.toMatchObject({ code: "unavailable", message: "The server answered 502" });
 		const down = connect(() => Promise.reject(new TypeError("Failed to fetch")));
-		await expect(down.client.get("doc_1")).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("Failed to fetch") });
+		await expect(down.client.get("doc_1")).rejects.toMatchObject({
+			code: "unavailable",
+			message: expect.stringContaining("Failed to fetch"),
+		});
 	});
 });

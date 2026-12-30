@@ -1,21 +1,22 @@
 /** What the shell and the table say while something of the owner is only on this device. */
-import { createMemoryDevice, type Device, Holder } from "@pika/outbox";
+
 import type { MemoryTables } from "@pika/docs-table/memory";
 import { sourceOf } from "@pika/docs-text";
-import { CLOSE_UNAUTHORIZED, DocumentError, type DocumentsClient, type DocumentSession } from "@pika/documents";
+import { CLOSE_UNAUTHORIZED, DocumentError, type DocumentSession, type DocumentsClient } from "@pika/documents";
 import { createMemoryLocalStore, docAddress, entryForItem, type LocalStore, type UnsavedItem } from "@pika/documents/browser";
 import type { MemoryClient } from "@pika/documents/memory";
 import { rowAnchor, type TableColumn, type TableOp } from "@pika/documents/table";
+import { createMemoryDevice, type Device, Holder } from "@pika/outbox";
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cellDraftsOf, keepCellDraft as keepDraft } from "../src/documents/modes/table/cells";
 import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
+import type { ModeProps } from "../src/documents/mode";
 import tableMode from "../src/documents/modes/table";
+import { cellDraftsOf, keepCellDraft as keepDraft } from "../src/documents/modes/table/cells";
 import type { GridController } from "../src/documents/modes/table/controller";
 import { openRowPage } from "../src/documents/modes/table/page";
 import { change, tableStore } from "../src/documents/modes/table/state";
-import type { ModeProps } from "../src/documents/mode";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { memoryTables, TABLE } from "./support/memory-table";
@@ -36,7 +37,12 @@ const failingDevice = (): Device => {
 			if (copy) {
 				for (const op of copy.ops) {
 					if (op.op === "put") {
-						const entry = { ...op.entry, holder: op.entry.state === "returned" ? undefined : newHolderId, lastBy: newHolderId, rev: clock.next() };
+						const entry = {
+							...op.entry,
+							holder: op.entry.state === "returned" ? undefined : newHolderId,
+							lastBy: newHolderId,
+							rev: clock.next(),
+						};
 						if (entry.holder === undefined) delete (entry as { holder?: string }).holder;
 						claimed.push(entry);
 						expectedById.set(entry.id, null);
@@ -55,7 +61,8 @@ const failingDevice = (): Device => {
 		},
 	};
 };
-const entriesOf = async (store: LocalStore, id = TABLE) => (await store.outbox.list()).find((l) => l.address === docAddress(id))?.entries ?? [];
+const entriesOf = async (store: LocalStore, id = TABLE) =>
+	(await store.outbox.list()).find((l) => l.address === docAddress(id))?.entries ?? [];
 async function seedDraft(store: LocalStore, draft: Parameters<typeof keepDraft>[1], id = TABLE): Promise<void> {
 	const h = store.outbox.open(docAddress(id));
 	await h.ready;
@@ -149,7 +156,13 @@ async function backendWithRows(columns: TableColumn[] = []): Promise<MemoryTable
 	});
 	backend.table(TABLE).edit({
 		changeId: "chg_seed",
-		ops: [{ op: "rows.insert", rows: ["Library", "Signs", "Control"].map((name, i) => ({ rowId: `row_${i}`, cells: { col_name: name } })), place: "start" }],
+		ops: [
+			{
+				op: "rows.insert",
+				rows: ["Library", "Signs", "Control"].map((name, i) => ({ rowId: `row_${i}`, cells: { col_name: name } })),
+				place: "start",
+			},
+		],
 	});
 	return backend;
 }
@@ -168,7 +181,8 @@ afterEach(async () => {
 });
 
 describe("a table that was deleted elsewhere", () => {
-	const left = () => [...document.querySelectorAll("[data-left]")].map((item) => [...item.querySelectorAll("p")].map((line) => line.textContent));
+	const left = () =>
+		[...document.querySelectorAll("[data-left]")].map((item) => [...item.querySelectorAll("p")].map((line) => line.textContent));
 	const banner = () => q("[data-document-rejected]")?.textContent;
 	beforeEach(async () => {
 		await leave((session) => {
@@ -237,7 +251,12 @@ describe("a table that was deleted elsewhere", () => {
 		await type("Still open");
 		await backend.client.delete(TABLE);
 		await act(async () => own.setOnline(true));
-		await waitFor(() => expect(left()).toEqual([["Cell in Name", "Written"], ["Cell in Name", "Still open"]]));
+		await waitFor(() =>
+			expect(left()).toEqual([
+				["Cell in Name", "Written"],
+				["Cell in Name", "Still open"],
+			]),
+		);
 		await wait();
 		expect(left()).toHaveLength(2);
 		expect(banner()).toContain("The 2 edits below are only on this device.");
@@ -252,7 +271,8 @@ describe("everything at once that is only on this device", () => {
 	const LISTED = ["Desk晚班", "- 第 1 项 item", "Late reply", "Who opens?"];
 	/** How often each text stands in the document, with those in its fields. */
 	const times = () => {
-		const shown = (q("[data-document-canvas-area]")?.textContent ?? "") + [...document.querySelectorAll("textarea")].map(({ value }) => value).join();
+		const shown =
+			(q("[data-document-canvas-area]")?.textContent ?? "") + [...document.querySelectorAll("textarea")].map(({ value }) => value).join();
 		return LISTED.map((text) => shown.split(text).length - 1);
 	};
 	/** A cell, a page and a reply that will be refused, and a comment on a row that stays. */
@@ -578,7 +598,9 @@ describe("text that did not fit its cell, after a reload", () => {
 		await wait(250);
 		expect(status()).toBe("Saved");
 		// What the next page finds in the shared outbox. This one cannot be ended here without writing the cell.
-		expect(await cellEntries()).toMatchObject([{ state: "open", words: "A note that was never finished", data: { rowId: "row_0", column: "Note" } }]);
+		expect(await cellEntries()).toMatchObject([
+			{ state: "open", words: "A note that was never finished", data: { rowId: "row_0", column: "Note" } },
+		]);
 	});
 
 	it.each(["Enter", "Escape"])("is gone after %s", async (key) => {
@@ -612,7 +634,12 @@ describe("text that did not fit its cell, after a reload", () => {
 	});
 
 	it("keeps the name of an option that was being written when the page ends", async () => {
-		backend.table(TABLE).edit({ changeId: "chg_kind", ops: [{ op: "column.add", column: { id: "col_kind", name: "Kind", type: "select", options: { options: [] } } }] });
+		backend
+			.table(TABLE)
+			.edit({
+				changeId: "chg_kind",
+				ops: [{ op: "column.add", column: { id: "col_kind", name: "Kind", type: "select", options: { options: [] } } }],
+			});
 		open();
 		await enter();
 		await write(await cellOf(3), "Urgent");
@@ -654,11 +681,19 @@ describe("an edit that is refused after its table was left", () => {
 			input.value = "Desk晚班";
 			fireEvent.input(input);
 			fireEvent.keyDown(input, { key: "Enter" });
-			void change({ session, shell: { notify: () => {} } } as unknown as ModeProps, [{ op: "column.update", columnId: "col_count", name: "Number of keys" }]);
+			void change({ session, shell: { notify: () => {} } } as unknown as ModeProps, [
+				{ op: "column.update", columnId: "col_count", name: "Number of keys" },
+			]);
 		});
 		await click("[data-close-document]");
 		await el("[data-documents-list]");
-		backend.table(TABLE).edit({ changeId: "chg_gone", ops: [{ op: "rows.delete", rowIds: ["row_0"] }, { op: "column.delete", columnId: "col_count" }] });
+		backend.table(TABLE).edit({
+			changeId: "chg_gone",
+			ops: [
+				{ op: "rows.delete", rowIds: ["row_0"] },
+				{ op: "column.delete", columnId: "col_count" },
+			],
+		});
 		return own;
 	};
 	const listed = () => [...document.querySelectorAll("[data-refused-edit]")].map((item) => item.textContent);
@@ -728,7 +763,9 @@ describe("a paste that the server refused", () => {
 		expect([entries(), status()]).toEqual([words, "1 edit not saved"]);
 		expect(await copied("[data-copy-edit]")).toEqual([[TSV]]);
 		await click("[data-discard-edit]");
-		expect(q("[role=alertdialog], [role=dialog]")!.textContent).toContain("2 rows, 2 columns, from Name: the text is stored only on this device.");
+		expect(q("[role=alertdialog], [role=dialog]")!.textContent).toContain(
+			"2 rows, 2 columns, from Name: the text is stored only on this device.",
+		);
 		await press("Discard the paste");
 		await waitFor(() => expect([entries(), status()]).toEqual([[], "Saved"]));
 		await wait();
@@ -737,7 +774,10 @@ describe("a paste that the server refused", () => {
 
 	it("says what a single cell was, and how far one value was to go, and is no text of a cell", async () => {
 		const { session } = await pasteRefused("one");
-		expect([entries(), cellDraftsOf(session.holder)]).toEqual([[`“one” in Name was not saved: ${why}. The text is only on this device.`], []]);
+		expect([entries(), cellDraftsOf(session.holder)]).toEqual([
+			[`“one” in Name was not saved: ${why}. The text is only on this device.`],
+			[],
+		]);
 		cleanup();
 		backend = await backendWithRows();
 		local = createMemoryLocalStore();
@@ -760,7 +800,13 @@ describe("a paste that the server refused", () => {
 		const paste = { rows: 1, columns: 2, column: "Name" };
 		const h = local.outbox.open(docAddress(TABLE));
 		await h.ready;
-		await h.put(entryForItem("refused:chg_1", { refused: { changeId: "chg_1", message: "No", rows: [], paste } }, { state: "returned", reason: "No" }));
+		await h.put(
+			entryForItem(
+				"refused:chg_1",
+				{ refused: { changeId: "chg_1", message: "No", rows: [], paste } },
+				{ state: "returned", reason: "No" },
+			),
+		);
 		await h.close();
 		mount(backend.addClient({ local }), TABLE);
 		await el("[data-refused-edit]");
@@ -888,7 +934,12 @@ describe("what is only on this device can be found and kept", () => {
 		await click("[data-document-menu]");
 		await click("[data-document-panel-toggle=history]");
 		await el("[data-document-history] button");
-		await act(async () => void fireEvent.click([...document.querySelectorAll<HTMLElement>("[data-document-history] button")].find((b) => b.textContent!.includes("Before"))!));
+		await act(
+			async () =>
+				void fireEvent.click(
+					[...document.querySelectorAll<HTMLElement>("[data-document-history] button")].find((b) => b.textContent!.includes("Before"))!,
+				),
+		);
 		await el("[data-version-preview]");
 		own.setOnline(false);
 		own.client.open(TABLE).table?.edit(set("row_0", { col_note: "Desk晚班" }));
@@ -921,7 +972,9 @@ describe("what is only on this device can be found and kept", () => {
 		const notes: string[] = [];
 		const session = own.client.open(TABLE);
 		await waitFor(() => expect(session.connection.get().state).not.toBe("connecting"));
-		const done = change({ session, shell: { notify: (text: string) => notes.push(text) } } as never, [{ op: "column.update", columnId: "col_note", name: "Remarks" }]);
+		const done = change({ session, shell: { notify: (text: string) => notes.push(text) } } as never, [
+			{ op: "column.update", columnId: "col_note", name: "Remarks" },
+		]);
 		await backend.client.delete(TABLE);
 		await act(async () => own.setOnline(true));
 		await done;

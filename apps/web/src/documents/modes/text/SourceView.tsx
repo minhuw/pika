@@ -189,11 +189,19 @@ export default function SourceView({ session, shell }: ModeProps) {
 		const mark = () => {
 			if (held) return;
 			const { threads, changes } = shellRef.current;
-			const items = [...changes.map((item) => ({ ...item, kind: "change" as const })), ...threads.map((item) => ({ ...item, kind: "thread" as const }))].flatMap((item) => {
+			const items = [
+				...changes.map((item) => ({ ...item, kind: "change" as const })),
+				...threads.map((item) => ({ ...item, kind: "thread" as const })),
+			].flatMap((item) => {
 				const range = anchorRange(item.anchor);
 				return range ? [{ ...item, range }] : [];
 			});
-			const ids = marks.set(items.map(({ range, kind, active }) => ({ range, options: { className: `doc-mark doc-mark-${kind}${active ? " doc-mark-active" : ""}` } })));
+			const ids = marks.set(
+				items.map(({ range, kind, active }) => ({
+					range,
+					options: { className: `doc-mark doc-mark-${kind}${active ? " doc-mark-active" : ""}` },
+				})),
+			);
 			owners.clear();
 			for (const [index, { kind, id }] of items.entries()) owners.set(ids[index], { kind, id });
 		};
@@ -228,7 +236,14 @@ export default function SourceView({ session, shell }: ModeProps) {
 			editor.onKeyDown((event) => {
 				if (event.browserEvent.isComposing || event.keyCode === monaco.KeyCode.KEY_IN_COMPOSITION) return;
 				const mod = event.metaKey || event.ctrlKey;
-				const step = mod && event.keyCode === monaco.KeyCode.KeyZ ? (event.shiftKey ? "redo" : "undo") : mod && event.keyCode === monaco.KeyCode.KeyY ? "redo" : undefined;
+				const step =
+					mod && event.keyCode === monaco.KeyCode.KeyZ
+						? event.shiftKey
+							? "redo"
+							: "undo"
+						: mod && event.keyCode === monaco.KeyCode.KeyY
+							? "redo"
+							: undefined;
 				if (!step) return;
 				event.preventDefault();
 				event.stopPropagation();
@@ -253,7 +268,9 @@ export default function SourceView({ session, shell }: ModeProps) {
 			const images = await uploadImages(session, shellRef.current, files);
 			const selection = editor.getSelection();
 			if (images.length === 0 || !selection || model.isDisposed()) return;
-			editor.executeEdits("image", [{ range: selection, text: images.map(({ src, alt }) => `![${alt.replace(/[[\]\\]/g, "\\$&")}](${src})`).join("\n") }]);
+			editor.executeEdits("image", [
+				{ range: selection, text: images.map(({ src, alt }) => `![${alt.replace(/[[\]\\]/g, "\\$&")}](${src})`).join("\n") },
+			]);
 		};
 		const onPaste = (event: ClipboardEvent) => {
 			const files = [...(event.clipboardData?.files ?? [])].filter(isImage);

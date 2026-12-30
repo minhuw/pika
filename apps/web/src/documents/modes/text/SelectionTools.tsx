@@ -5,7 +5,7 @@ import type { MarkType } from "prosemirror-model";
 import type { Command, EditorState } from "prosemirror-state";
 import { isInTable } from "prosemirror-tables";
 import { uiIcon } from "../../../components/icons";
-import { cn } from "../../../components/ui";
+import { Button, cn } from "../../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -23,7 +23,7 @@ import { useView, viewStore } from "./state";
 
 const { marks } = schema;
 const BUTTON =
-	"inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-ui ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
+	"inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-ui disabled:opacity-45 disabled:hover:bg-transparent";
 const LINE = <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-line" />;
 
 const hasMark = (state: EditorState, type: MarkType): boolean =>
@@ -55,7 +55,7 @@ export function SelectionTools({ session, shell }: ModeProps) {
 		<div className="flex items-center gap-0.5" data-selection-tools={linkOpen ? "busy" : ""}>
 			<DropdownMenu>
 				<DropdownMenuTrigger
-					type="button"
+					render={<Button variant="ghost" />}
 					aria-label={`Paragraph style: ${style.label}`}
 					disabled={isInTable(state) || !state.selection.$from.parent.isTextblock}
 					className={cn(BUTTON, "px-2")}
@@ -113,8 +113,9 @@ function Tool({
 	onClick: () => void;
 }) {
 	return (
-		<button
-			type="button"
+		<Button
+			variant="ghost"
+			size="icon-sm"
 			aria-label={label}
 			aria-pressed={pressed}
 			disabled={disabled}
@@ -125,6 +126,6 @@ function Tool({
 			data-tip-keys={keys}
 		>
 			<Icon {...uiIcon(14)} />
-		</button>
+		</Button>
 	);
 }

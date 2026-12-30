@@ -1,12 +1,13 @@
 /** The running page in its locked frame, and the layer above it for selecting, commenting, and editing text. */
-import type { DocumentSession } from "@pika/documents";
+
 import { type PageElement, type PageTree, resolveInsideWebFolder, textOffsetToSource } from "@pika/docs-source";
+import type { DocumentSession } from "@pika/documents";
 import { ArrowLeft } from "lucide-react";
 import { type PointerEvent, type Ref, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
 import { Button } from "../../../components/ui/button";
-import { withBase, readBasePath } from "../../../lib/base";
+import { readBasePath, withBase } from "../../../lib/base";
 import { usePhoneViewport } from "../../../lib/phone";
 import { sanitize } from "../../../nodes/contract";
 import { isFolderSession } from "../../files/folder";
@@ -65,7 +66,10 @@ const sourceOffset = (tree: PageTree, caret: FrameHit["caret"]): number | null =
 
 /** The direct children of an element with `plainText`: its texts, and null for a `<br>`. */
 const partsOf = (tree: PageTree, element: PageElement): (string | null)[] =>
-	[...element.texts.map(({ start, value }) => ({ start, part: value })), ...element.children.map((id) => ({ start: tree.elements[id]!.start, part: null }))]
+	[
+		...element.texts.map(({ start, value }) => ({ start, part: value })),
+		...element.children.map((id) => ({ start: tree.elements[id]!.start, part: null })),
+	]
 		.sort((a, b) => a.start - b.start)
 		.map(({ part }) => part);
 /** Whether the page shows exactly the source's text. The answer may be written by the page itself. */
@@ -210,13 +214,23 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 			case "error": {
 				const line = event.line - PAGE_HEAD_LINES;
 				const { source } = controller.state.get().tree;
-				const start = line >= 1 ? source.split("\n").slice(0, line - 1).join("\n").length + (line > 1 ? 1 : 0) : -1;
+				const start =
+					line >= 1
+						? source
+								.split("\n")
+								.slice(0, line - 1)
+								.join("\n").length + (line > 1 ? 1 : 0)
+						: -1;
 				const place = start >= 0 && start <= source.length ? { path: "", start, end: start } : undefined;
 				controller.report({ severity: "error", message: event.message, hints: [], ...(place && { place }) });
 				return;
 			}
 			case "blocked":
-				if (isFolderSession(session) && event.directive.startsWith("connect-src") && matchesFolderBlocked(event.address, folderBlocked.current)) {
+				if (
+					isFolderSession(session) &&
+					event.directive.startsWith("connect-src") &&
+					matchesFolderBlocked(event.address, folderBlocked.current)
+				) {
 					return;
 				}
 				controller.report({
@@ -272,7 +286,13 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 				return;
 			}
 			if (msg.type !== "folder-blocked") return;
-			const rawRef = typeof msg.ref === "string" ? msg.ref.slice(0, 200).replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim() : "";
+			const rawRef =
+				typeof msg.ref === "string"
+					? msg.ref
+							.slice(0, 200)
+							.replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+							.trim()
+					: "";
 			if (!rawRef) return;
 			for (const key of folderBlockedKeys(rawRef, iframeEl.src)) folderBlocked.current.add(key);
 			const fromPath = controller.state.get().previewPath ?? webMainPath(folder);
@@ -396,24 +416,32 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 		return () => observer.disconnect();
 	}, []);
 	const fillPhone = phone && view === "preview";
-	const width = fillPhone ? Math.max(1, size.width || (typeof window !== "undefined" ? window.innerWidth : DEVICES.phone)) : DEVICES[device];
+	const width = fillPhone
+		? Math.max(1, size.width || (typeof window !== "undefined" ? window.innerWidth : DEVICES.phone))
+		: DEVICES[device];
 	const gap = fillPhone || device === "desktop" ? 0 : 16;
 	const scale = fillPhone ? 1 : Math.min(1, Math.max(0.1, (size.width - 2 * gap) / width));
 	const height = fillPhone ? Math.max(100, size.height) : Math.max(100, (size.height - 2 * gap) / scale);
 
-	useImperativeHandle(ref, () => ({
-		rectOf(element) {
-			const rect = rects.get(element);
-			const box = holder.current?.getBoundingClientRect();
-			if (!rect || !box || box.width === 0) return null;
-			const top = Math.max(0, rect.y);
-			const bottom = Math.min(height, rect.y + rect.height);
-			return bottom <= top ? null : new DOMRect(box.left + rect.x * scale, box.top + top * scale, rect.width * scale, (bottom - top) * scale);
-		},
-		reveal(element) {
-			void frame.current?.ask("reveal", { id: element });
-		},
-	}), [height, rects, scale]);
+	useImperativeHandle(
+		ref,
+		() => ({
+			rectOf(element) {
+				const rect = rects.get(element);
+				const box = holder.current?.getBoundingClientRect();
+				if (!rect || !box || box.width === 0) return null;
+				const top = Math.max(0, rect.y);
+				const bottom = Math.min(height, rect.y + rect.height);
+				return bottom <= top
+					? null
+					: new DOMRect(box.left + rect.x * scale, box.top + top * scale, rect.width * scale, (bottom - top) * scale);
+			},
+			reveal(element) {
+				void frame.current?.ask("reveal", { id: element });
+			},
+		}),
+		[height, rects, scale],
+	);
 
 	const pointOf = (event: { clientX: number; clientY: number }) => {
 		const box = holder.current!.getBoundingClientRect();
@@ -460,10 +488,17 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 		const isPresent = () => upToDate() && controller.state.get().tree === tree;
 		const element = id === null || !isPresent() ? undefined : tree.elements[id];
 		if (!element) return;
-		const [answer, places] = await Promise.all([frame.current?.ask("text", { id: element.id }), frame.current?.ask("rects", { ids: [element.id] })]);
+		const [answer, places] = await Promise.all([
+			frame.current?.ask("text", { id: element.id }),
+			frame.current?.ask("rects", { ids: [element.id] }),
+		]);
 		// Editable here only when the page shows exactly this text and a script did not change it.
 		if (!shell.readOnly && element.plainText && showsParts(answer, partsOf(tree, element)) && isPresent())
-			start(tree, element, readRect((places as { rects?: unknown[] } | undefined)?.rects?.[0]) ?? { ...pointOf(event), width: 0, height: 0 });
+			start(
+				tree,
+				element,
+				readRect((places as { rects?: unknown[] } | undefined)?.rects?.[0]) ?? { ...pointOf(event), width: 0, height: 0 },
+			);
 		else {
 			// Only a caret: the next key would delete a selection.
 			const clicked = sourceOffset(tree, caret);
@@ -480,92 +515,131 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 	return (
 		<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
 			{showingSecondary && shownPreviewPath && (
-				<div className="flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-meta text-muted" data-web-preview-bar="">
-					<button
+				<div
+					className="flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-meta text-muted"
+					data-web-preview-bar=""
+				>
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						onClick={() => controller.backPreview()}
-						className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+						className="shrink-0 text-ink"
 						data-web-preview-back=""
 					>
 						<ArrowLeft {...uiIcon(14)} className="shrink-0" />
 						<span>Back</span>
-					</button>
+					</Button>
 					<span className="min-w-0 truncate font-mono text-meta text-ink" data-web-preview-path={shownPreviewPath}>
 						{sanitize(shownPreviewPath)}
 					</span>
 				</div>
 			)}
-			<div ref={pane} className="relative flex min-h-0 flex-1 justify-center overflow-hidden bg-sidebar" style={{ padding: `${gap}px 0` }} data-web-preview={pointer}>
-			<div ref={holder} className={cn("relative shrink-0 overflow-hidden bg-white", gap > 0 && "shadow-composer")} style={{ width: width * scale, height: height * scale }}>
-				{!stopped && <iframe
-					key={restarts}
-					ref={iframe}
-					title="Page preview"
-					onLoad={onFrameLoad}
-					src={withBase(readBasePath(), FRAME_PATH)}
-					sandbox={FRAME_SANDBOX}
-					referrerPolicy="no-referrer"
-					className="origin-top-left border-0"
-					style={{ width, height, transform: `scale(${scale})` }}
-				/>}
-				{pointer === "select" && (
-					// With the keyboard, the element tree in the sidebar is the way.
-					<div
-						className="absolute inset-0 cursor-default overflow-hidden"
-						onPointerMove={onMove}
-						onPointerLeave={() => setHovered(null)}
-						onPointerDown={onDown}
-						onPointerUp={onUp}
-						onDoubleClick={onDoubleClick}
-						onWheel={(event) => {
-							const unit = event.deltaMode === 1 ? 16 : 1;
-							frame.current?.tell("wheel", { ...pointOf(event), dx: (event.deltaX * unit) / scale, dy: (event.deltaY * unit) / scale });
-						}}
-						data-web-layer=""
+			<div
+				ref={pane}
+				className="relative flex min-h-0 flex-1 justify-center overflow-hidden bg-sidebar"
+				style={{ padding: `${gap}px 0` }}
+				data-web-preview={pointer}
+			>
+				<div
+					ref={holder}
+					className={cn("relative shrink-0 overflow-hidden bg-white", gap > 0 && "shadow-composer")}
+					style={{ width: width * scale, height: height * scale }}
+				>
+					{!stopped && (
+						<iframe
+							key={restarts}
+							ref={iframe}
+							title="Page preview"
+							onLoad={onFrameLoad}
+							src={withBase(readBasePath(), FRAME_PATH)}
+							sandbox={FRAME_SANDBOX}
+							referrerPolicy="no-referrer"
+							className="origin-top-left border-0"
+							style={{ width, height, transform: `scale(${scale})` }}
+						/>
+					)}
+					{pointer === "select" && (
+						// With the keyboard, the element tree in the sidebar is the way.
+						<div
+							className="absolute inset-0 cursor-default overflow-hidden"
+							onPointerMove={onMove}
+							onPointerLeave={() => setHovered(null)}
+							onPointerDown={onDown}
+							onPointerUp={onUp}
+							onDoubleClick={onDoubleClick}
+							onWheel={(event) => {
+								const unit = event.deltaMode === 1 ? 16 : 1;
+								frame.current?.tell("wheel", { ...pointOf(event), dx: (event.deltaX * unit) / scale, dy: (event.deltaY * unit) / scale });
+							}}
+							data-web-layer=""
+						>
+							{marks.map((mark) => {
+								const at = box(mark.element);
+								// A change can cover the whole page, so it has no fill that would falsify the colours.
+								const color = mark.kind === "thread" ? "border-yellow-glyph bg-yellow-glyph/10" : "border-green-glyph";
+								return (
+									at && (
+										<div
+											key={`${mark.kind}:${mark.id}:${mark.element}`}
+											className={cn("absolute rounded-xs border", color, mark.active && "border-2")}
+											style={at}
+											data-web-mark={mark.kind}
+											data-doc-change={mark.kind === "change" ? mark.id : undefined}
+											data-doc-thread={mark.kind === "thread" ? mark.id : undefined}
+										/>
+									)
+								);
+							})}
+							{hovered !== null && hovered !== selected && box(hovered) && (
+								<div className="absolute rounded-xs border border-dashed border-blue-glyph" style={box(hovered)} data-web-hover="" />
+							)}
+							{box(selected) && (
+								<div className="absolute rounded-xs border-2 border-blue-glyph" style={box(selected)} data-web-selected="" />
+							)}
+						</div>
+					)}
+					{field && (
+						<TextField
+							key={field.held.content.start}
+							kept={field.kept}
+							refused={field.refused}
+							style={fieldStyle(field.place, scale, { width: width * scale, height: height * scale }, field.refused !== undefined)}
+							onDone={finish}
+						/>
+					)}
+				</div>
+				{enclosed === false && (
+					<p role="status" className="surface-popover absolute bottom-4 px-3 py-1.5 text-meta text-muted" data-web-still="">
+						Scripts are off: this browser cannot block the network.
+					</p>
+				)}
+				{stopped && (
+					<p role="status" className="surface-popover absolute top-4 px-3 py-1.5 text-ui text-ink" data-web-restarting="">
+						Restarting the page. This takes about 12 seconds.
+					</p>
+				)}
+				{unreachable && (
+					<p
+						role="status"
+						className="absolute inset-0 flex items-center justify-center bg-sidebar px-6 text-center text-talk text-muted"
+						data-web-unreachable=""
 					>
-						{marks.map((mark) => {
-							const at = box(mark.element);
-							// A change can cover the whole page, so it has no fill that would falsify the colours.
-							const color = mark.kind === "thread" ? "border-yellow-glyph bg-yellow-glyph/10" : "border-green-glyph";
-							return at && <div key={`${mark.kind}:${mark.id}:${mark.element}`} className={cn("absolute rounded-xs border", color, mark.active && "border-2")} style={at} data-web-mark={mark.kind} data-doc-change={mark.kind === "change" ? mark.id : undefined} data-doc-thread={mark.kind === "thread" ? mark.id : undefined} />;
-						})}
-						{hovered !== null && hovered !== selected && box(hovered) && <div className="absolute rounded-xs border border-dashed border-blue-glyph" style={box(hovered)} data-web-hover="" />}
-						{box(selected) && <div className="absolute rounded-xs border-2 border-blue-glyph" style={box(selected)} data-web-selected="" />}
+						The preview needs a connection. It loads by itself when the connection is back.
+					</p>
+				)}
+				{hung && (
+					<div
+						role="alert"
+						className="surface-popover absolute top-4 flex items-center gap-3 py-1.5 pr-1.5 pl-3 text-ui text-ink"
+						data-web-hung=""
+					>
+						The page does not respond.
+						<Button size="sm" variant="outline" onClick={restart}>
+							Restart it
+						</Button>
 					</div>
 				)}
-				{field && (
-					<TextField
-						key={field.held.content.start}
-						kept={field.kept}
-						refused={field.refused}
-						style={fieldStyle(field.place, scale, { width: width * scale, height: height * scale }, field.refused !== undefined)}
-						onDone={finish}
-					/>
-				)}
-			</div>
-			{enclosed === false && (
-				<p role="status" className="surface-popover absolute bottom-4 px-3 py-1.5 text-meta text-muted" data-web-still="">
-					Scripts are off: this browser cannot block the network.
-				</p>
-			)}
-			{stopped && (
-				<p role="status" className="surface-popover absolute top-4 px-3 py-1.5 text-ui text-ink" data-web-restarting="">
-					Restarting the page. This takes about 12 seconds.
-				</p>
-			)}
-			{unreachable && (
-				<p role="status" className="absolute inset-0 flex items-center justify-center bg-sidebar px-6 text-center text-talk text-muted" data-web-unreachable="">
-					The preview needs a connection. It loads by itself when the connection is back.
-				</p>
-			)}
-			{hung && (
-				<div role="alert" className="surface-popover absolute top-4 flex items-center gap-3 py-1.5 pr-1.5 pl-3 text-ui text-ink" data-web-hung="">
-					The page does not respond.
-					<Button size="sm" variant="outline" onClick={restart}>
-						Restart it
-					</Button>
-				</div>
-			)}
 			</div>
 		</div>
 	);

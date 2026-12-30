@@ -1,55 +1,96 @@
 /** One open document: its mode's sidebar, controls, and canvas in the workspace frame, with everything the modes share. */
-import type { AgentChange, DocAnchor, DocumentSession, DocumentSummary, DocumentsClient, DocumentVersion, RevertKept } from "@pika/documents";
+import type {
+	AgentChange,
+	DocAnchor,
+	DocumentSession,
+	DocumentSummary,
+	DocumentsClient,
+	DocumentVersion,
+	RevertKept,
+} from "@pika/documents";
 import { rangeIdsOfAnchor } from "@pika/documents/table";
 import { Check, ChevronLeft, Download, History, MessageSquare, MoreHorizontal, X } from "lucide-react";
-import { type MutableRefObject, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { LateFailure } from "../components/LateFailure";
+import {
+	type MutableRefObject,
+	type ReactNode,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
-import { Callout, ConfirmDialog, cn, useToast } from "../components/ui";
+import { LateFailure } from "../components/LateFailure";
+import { Callout, ConfirmDialog, cn, IconButton, Pressable, useToast } from "../components/ui";
 import { Button } from "../components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger,
+	DropdownMenuTrigger,
+} from "../components/ui/dropdown-menu";
+import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
 import { usePhoneViewport } from "../lib/phone";
-import { BAR_BUTTON } from "../nodes/chrome/Chrome";
+import { settleFieldEntry } from "../lib/useField";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { SIDEBAR_NARROW_PX } from "../nodes/layout";
 import { type DocumentLinks, DocumentLinksContext, type TranscriptEdit } from "../nodes/workspace/documentLinks";
 import type { SurfaceContextChip } from "../nodes/workspace/surfaceContext";
 import { useWorkspaceShellSelector } from "../pages/workspace/WorkspaceContext";
-import { pendingDecision } from "./changeDescription";
 import { ChangeMenu, type ChangePlace, useWaiting } from "./ChangeMenu";
 import { proposalMarks } from "./canvas/ProposedMarks";
 import { StripBeside, useStripBeside } from "./canvas/Strip";
-import { HistoryDiffView, isLineDiffType } from "./HistoryDiffView";
-import { HistoryPanel, versionTitle } from "./HistoryPanel";
+import { pendingDecision } from "./changeDescription";
 import { postDraft } from "./DraftNote";
 import { draftsOfSession } from "./drafts";
+import { HistoryDiffView, isLineDiffType } from "./HistoryDiffView";
+import { HistoryPanel, versionTitle } from "./HistoryPanel";
 import { discardEdits, edits, losesEdits } from "./held";
-import { useComposing } from "./modes/table/composing";
-import { dropCellDraft, useCellDrafts } from "./modes/table/cells";
-import { addressOf, errorText, onPlacesChange, resolvePlace, useDocumentSession, useMode, usePlaced, useSteadyConnection, useStore, useStorePart } from "./hooks";
+import {
+	addressOf,
+	errorText,
+	onPlacesChange,
+	resolvePlace,
+	useDocumentSession,
+	useMode,
+	usePlaced,
+	useSteadyConnection,
+	useStore,
+	useStorePart,
+} from "./hooks";
 import type { DocumentAgents, DocumentKeys, DocumentMachines } from "./host";
 import type { DocumentMode, ModeExport, ModeHandle, ModeSelection, ModeShell } from "./mode";
+import { dropCellDraft, useCellDrafts } from "./modes/table/cells";
+import { useComposing } from "./modes/table/composing";
 import { Notes, type NotesProps, useWide } from "./Notes";
-import { settleFieldEntry } from "../lib/useField";
-import { sessionHolderOf } from "./sessionHolder";
-import { TitleField } from "./TitleField";
 import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } from "./OnlyHere";
-import { authorName, AuthorNamesContext, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
-import { CHANGED_STAYS, keptNothing, placesText, revertedText } from "./revertedText";
+import { AuthorNamesContext, authorName, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
 import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions } from "./ReviewControls";
-import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
 import { type ModeLoaders, typeInfo } from "./registry";
 import { focusAfterChoice, returnFocusTo } from "./returnFocus";
+import { CHANGED_STAYS, keptNothing, placesText, revertedText } from "./revertedText";
 import { type CommentDraft, NewDocumentComment, SelectionActions } from "./SelectionActions";
+import { sessionHolderOf } from "./sessionHolder";
 import { ConnectionStatus, PresenceMarks, useOnlyHere } from "./status";
 import { hasUnsent, sameAgent, UnsentComments, waitsForOwner } from "./ThreadNote";
+import { TitleField } from "./TitleField";
 import { downloadBlob } from "./transfer";
+import { followUndo } from "./undoneView";
 import { useDraftCards } from "./useDraftCards";
 import { useProposalQuestion } from "./useProposalQuestion";
 import { useReview } from "./useReview";
-import { followUndo } from "./undoneView";
 
 /** The parts of the frame a document fills. */
 export interface DocumentRegions {
@@ -114,14 +155,9 @@ function NoticeButtons({ notice, last, dismiss, onLost }: { notice: Notice; last
 					Undo
 				</Button>
 			)}
-			<button
-				type="button"
-				aria-label="Dismiss"
-				onClick={dismiss}
-				className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs ws-ghost"
-			>
+			<IconButton type="button" label="Dismiss" size="icon-xs" variant="ghost" className="rounded-xs" onClick={dismiss}>
 				<X {...uiIcon()} />
-			</button>
+			</IconButton>
 		</div>
 	);
 }
@@ -194,7 +230,9 @@ function useNarrowBar(
 			if (nowTight !== tight || nowCrowded !== crowded) return;
 			const shown = identity?.parentElement?.querySelector("[data-compare-view]")?.parentElement;
 			if (shown) switchWidth.current = shown.getBoundingClientRect().width;
-			const cut = (title && title.clientWidth < Math.min(title.scrollWidth, crowded ? TITLE_KEEPS_CROWDED_PX : TITLE_KEEPS_PX)) || (saved && !tight && saved.clientWidth < saved.scrollWidth);
+			const cut =
+				(title && title.clientWidth < Math.min(title.scrollWidth, crowded ? TITLE_KEEPS_CROWDED_PX : TITLE_KEEPS_PX)) ||
+				(saved && !tight && saved.clientWidth < saved.scrollWidth);
 			// Give up the comparison switch before moving the mode controls to another row.
 			if (cut && compare && !compact) compactAt.current = Math.max(compactAt.current, width);
 			// A count can take space from the title and presence, never a new
@@ -244,7 +282,13 @@ function useCompactMargin(root: RefObject<HTMLElement | null>, minimum: number) 
 }
 
 /** Whether the canvas would be too narrow between the open side panel and the docked agent, whose width can be dragged. */
-function useDockGivesWay(rootRef: RefObject<HTMLElement | null>, stripRef: RefObject<HTMLElement | null>, foldedWidth: number | undefined, sidePx: number, canvasMinPx: number): boolean {
+function useDockGivesWay(
+	rootRef: RefObject<HTMLElement | null>,
+	stripRef: RefObject<HTMLElement | null>,
+	foldedWidth: number | undefined,
+	sidePx: number,
+	canvasMinPx: number,
+): boolean {
 	const [tight, setTight] = useState(false);
 	const givesWay = sidePx > 0 && tight;
 	const dockWidth = useRef(0);
@@ -270,26 +314,30 @@ function useDockGivesWay(rootRef: RefObject<HTMLElement | null>, stripRef: RefOb
 }
 
 /** A control of the bar that says a number. */
-const BAR_PILL = "inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap tnum";
+const BAR_PILL =
+	"inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap tnum";
 const PRESSED = "bg-active text-ink";
 
 const backButton = (onClose: () => void, phone = false) =>
 	phone ? (
-		<button
+		<IconButton
 			type="button"
-			className="inline-flex size-11 shrink-0 items-center justify-center rounded-sm text-ink ws-ghost"
-			aria-label="All documents"
+			label="All documents"
+			variant="ghost"
+			className="size-11 shrink-0 rounded-sm text-ink max-sm:size-11"
 			onClick={onClose}
 			{...tip("All documents")}
 			data-close-document=""
 		>
 			<ChevronLeft {...uiIcon()} />
-		</button>
+		</IconButton>
 	) : (
 		<span className="flex shrink-0 items-center gap-1.5 text-subtle">
-			<button
+			<Button
 				type="button"
-				className="-ml-1.5 inline-flex h-7 items-center gap-1 rounded-sm px-1.5 text-ui ws-ghost"
+				size="sm"
+				variant="ghost"
+				className="-ml-1.5 px-1.5"
 				aria-label="All documents"
 				onClick={onClose}
 				{...tip("All documents")}
@@ -297,7 +345,7 @@ const backButton = (onClose: () => void, phone = false) =>
 			>
 				<ChevronLeft {...uiIcon(14)} />
 				Documents
-			</button>
+			</Button>
 			<span aria-hidden="true" className="text-meta">
 				/
 			</span>
@@ -359,7 +407,11 @@ function SessionView({ session, ...props }: OpenDocumentProps & { session: Docum
 			</UnpostedContext.Provider>
 		);
 		const problem =
-			!summary && connection.state === "rejected" ? (connection.error?.message ?? "The server refused the document.") : mode.state === "failed" ? mode.error : undefined;
+			!summary && connection.state === "rejected"
+				? (connection.error?.message ?? "The server refused the document.")
+				: mode.state === "failed"
+					? mode.error
+					: undefined;
 		return children({
 			title: (
 				<>
@@ -436,7 +488,7 @@ function DocumentView({
 		if (!session.openedWithCards) return false;
 		if (
 			session.threads.get().some((t) => t.status === "open") ||
-			!!session.review?.entries.get().some(({ edit }) => edit.status === "open") ||
+			session.review?.entries.get().some(({ edit }) => edit.status === "open") ||
 			!session.changes.get().some((c) => c.status === "pending")
 		) {
 			return true;
@@ -688,10 +740,7 @@ function DocumentView({
 				if (failures.length) {
 					notify(`Reverted ${undone.length}. ${failures[0]}`, "error", redo);
 				} else if (session.table) {
-					const text =
-						undone.length === 1
-							? revertedText(lastKept)
-							: `Reverted ${undone.length}.${left ? ` ${CHANGED_STAYS}` : ""}`;
+					const text = undone.length === 1 ? revertedText(lastKept) : `Reverted ${undone.length}.${left ? ` ${CHANGED_STAYS}` : ""}`;
 					notify(text, "info", redo);
 				} else {
 					notify(
@@ -776,7 +825,16 @@ function DocumentView({
 		},
 		[mode, session, summary.id, summary.title, summary.type, title],
 	);
-	const selectionChip = useCallback((picked: ModeSelection) => chipFor([picked.anchor, ...(picked.more ?? [])], picked.label, picked.about ? `${picked.about}\n\n${picked.quote}` : picked.quote, picked.image), [chipFor]);
+	const selectionChip = useCallback(
+		(picked: ModeSelection) =>
+			chipFor(
+				[picked.anchor, ...(picked.more ?? [])],
+				picked.label,
+				picked.about ? `${picked.about}\n\n${picked.quote}` : picked.quote,
+				picked.image,
+			),
+		[chipFor],
+	);
 
 	// The chip in the docked composer follows the selection, and names the document while nothing is selected.
 	const { track } = agents;
@@ -946,11 +1004,20 @@ function DocumentView({
 		[proposals.enabled, groups, busy, decide, rejected, setShow],
 	);
 	const threadMarks = useMemo(
-		() => openThreads.map((thread) => ({ id: thread.id, anchor: thread.anchor, active: thread.id === activeThread || thread.id === hoverThread, waiting: waitsForOwner(thread) })),
+		() =>
+			openThreads.map((thread) => ({
+				id: thread.id,
+				anchor: thread.anchor,
+				active: thread.id === activeThread || thread.id === hoverThread,
+				waiting: waitsForOwner(thread),
+			})),
 		[openThreads, activeThread, hoverThread],
 	);
 	const proposedMarks = useMemo(
-		() => (mode.module.type === "table" || mode.module.reviewPlaces ? proposalMarks(groups, activeChange, highlight ?? focusedPart, hoverChange) : []),
+		() =>
+			mode.module.type === "table" || mode.module.reviewPlaces
+				? proposalMarks(groups, activeChange, highlight ?? focusedPart, hoverChange)
+				: [],
 		[mode.module, groups, activeChange, highlight, focusedPart, hoverChange],
 	);
 	const [onlyChanged, setOnlyChanged] = useState(false);
@@ -1097,12 +1164,13 @@ function DocumentView({
 		liveHandle()?.focus();
 	};
 
-	const proposalCount = preview ? 0 : proposals.groups.reduce(
-		(total, group) => group.edits.reduce((n, edit) => n + (edit.parts?.length ?? 1), total), 0,
-	);
-	const output = proposalCount && mode.module.type !== "table"
-		? { current: session, count: proposalCount, openProposed: proposals.openProposed }
-		: undefined;
+	const proposalCount = preview
+		? 0
+		: proposals.groups.reduce((total, group) => group.edits.reduce((n, edit) => n + (edit.parts?.length ?? 1), total), 0);
+	const output =
+		proposalCount && mode.module.type !== "table"
+			? { current: session, count: proposalCount, openProposed: proposals.openProposed }
+			: undefined;
 	const proposedFormats = output ? mode.exports?.filter((format) => !format.needsOpen) : undefined;
 	const runExport = async (format: ModeExport, proposed = false) => {
 		setNotice((now) => (now?.ofExport ? null : now));
@@ -1173,27 +1241,32 @@ function DocumentView({
 				: anchors.find((anchor) => resolvePlace(session, mode, anchor)?.state !== "detached");
 		if (available) void reveal(available, false);
 		else if (anchors.length) notify("What this change touched is no longer in the document.", "info");
-		else if (mode.module.type !== "table" && "edit" in item && item.edit.state === "open") notify("Compare the proposed document to see this place.", "info");
+		else if (mode.module.type !== "table" && "edit" in item && item.edit.state === "open")
+			notify("Compare the proposed document to see this place.", "info");
 	};
 	// One card may own many independent decisions. Keep the card id
 	// for the stack, and a stable place key for the cursor within it.
-	const stops = useMemo(() => waiting.flatMap((item): ChangePlace[] => {
-		if (!("edit" in item)) {
-			if (comparingPlaces) return [];
-			if (!item.group || item.group.length <= 1) return [item];
-			return item.group.map((member) => ({
-				...item,
-				change: member,
-				...(member.anchors[0] && { anchor: member.anchors[0] }),
-			}));
-		}
-		if (!item.edit.parts?.length) return [item];
-		return item.edit.parts.map((part) => ({
-			...item,
-			edit: { ...item.edit, ...part, state: part.why ? "outdated" as const : "open" as const },
-			...(part.anchor && { anchor: part.anchor }),
-		}));
-	}), [waiting, comparingPlaces]);
+	const stops = useMemo(
+		() =>
+			waiting.flatMap((item): ChangePlace[] => {
+				if (!("edit" in item)) {
+					if (comparingPlaces) return [];
+					if (!item.group || item.group.length <= 1) return [item];
+					return item.group.map((member) => ({
+						...item,
+						change: member,
+						...(member.anchors[0] && { anchor: member.anchors[0] }),
+					}));
+				}
+				if (!item.edit.parts?.length) return [item];
+				return item.edit.parts.map((part) => ({
+					...item,
+					edit: { ...item.edit, ...part, state: part.why ? ("outdated" as const) : ("open" as const) },
+					...(part.anchor && { anchor: part.anchor }),
+				}));
+			}),
+		[waiting, comparingPlaces],
+	);
 	const keyOfStop = (item: ChangePlace) =>
 		"edit" in item && "key" in item.edit && typeof item.edit.key === "string"
 			? item.edit.key
@@ -1263,12 +1336,20 @@ function DocumentView({
 	const changeOf = ({ summary: words, at }: TranscriptEdit): { change: AgentChange; anchor: DocAnchor; label: string } | undefined => {
 		const [change] = session.changes
 			.get()
-			.filter(({ author, summary, createdAt }) => author.agent.sessionId === dockedSession && summary === words && Math.abs(createdAt - at) < SAME_EDIT_MS)
+			.filter(
+				({ author, summary, createdAt }) =>
+					author.agent.sessionId === dockedSession && summary === words && Math.abs(createdAt - at) < SAME_EDIT_MS,
+			)
 			.sort((a, b) => Math.abs(a.createdAt - at) - Math.abs(b.createdAt - at));
 		const places = (change?.anchors ?? []).map((anchor) => ({ anchor, place: resolvePlace(session, mode, anchor) }));
 		// A place that is not known yet is worth a try: the mode asks for it.
 		const found = places.find(({ place }) => place?.state === "attached") ?? places.find(({ place }) => place === undefined);
-		if (found) return { change: change!, anchor: found.anchor, label: sanitize(found.place?.state === "attached" ? found.place.label : found.anchor.label) };
+		if (found)
+			return {
+				change: change!,
+				anchor: found.anchor,
+				label: sanitize(found.place?.state === "attached" ? found.place.label : found.anchor.label),
+			};
 		return undefined;
 	};
 	const linksRef = useRef({ changeOf, reveal });
@@ -1287,8 +1368,7 @@ function DocumentView({
 		}),
 		[notify, session, summary.id, title],
 	);
-	const compare =
-		mode.module.type !== "table" && !preview && proposals.enabled && (proposals.count > 0 || !!proposals.preview);
+	const compare = mode.module.type !== "table" && !preview && proposals.enabled && (proposals.count > 0 || !!proposals.preview);
 	const oneBarPx = mode.smallToolbar ? 0 : (mode.toolbarMinPx ?? ONE_BAR_MIN_PX);
 	// The owner's unsent-comments action still gets its own room when
 	// they close the column. Incoming review counts stay on the same row.
@@ -1328,7 +1408,10 @@ function DocumentView({
 		menuTo.current = "button";
 		return returnFocusTo(() => {
 			if (to === "canvas") liveHandle()?.focus();
-			else (to === "panel" ? rootRef.current?.querySelector<HTMLElement>("[data-document-panel]") : menuButton.current)?.focus({ preventScroll: true });
+			else
+				(to === "panel" ? rootRef.current?.querySelector<HTMLElement>("[data-document-panel]") : menuButton.current)?.focus({
+					preventScroll: true,
+				});
 		})();
 	};
 	/** With the pointer one goes on writing beside the history; with the keyboard one goes into it. */
@@ -1338,7 +1421,11 @@ function DocumentView({
 		else menuTo.current = "panel";
 	};
 	const part = (label: string, node: ReactNode) => (
-		<ErrorBoundary label={label} resetKey={shown.session} fallback={({ error, reset }) => <PartFailed label={label} error={error} reset={reset} />}>
+		<ErrorBoundary
+			label={label}
+			resetKey={shown.session}
+			fallback={({ error, reset }) => <PartFailed label={label} error={error} reset={reset} />}
+		>
 			{node}
 		</ErrorBoundary>
 	);
@@ -1391,7 +1478,7 @@ function DocumentView({
 						onLost={(message) => notify(message, "error")}
 					/>
 				) : (
-					<button
+					<Pressable
 						ref={titleRef}
 						type="button"
 						onClick={() => setRenaming(true)}
@@ -1404,14 +1491,16 @@ function DocumentView({
 						data-document-title=""
 					>
 						{title}
-					</button>
+					</Pressable>
 				)}
 				<ConnectionStatus session={session} onShow={showOnlyHere} brief={phone || tight} whole={phone || crowded} />
 			</>
 		),
 		actions: (
 			<>
-				{!phone && !tight && !crowded && <PresenceMarks session={session} agents={agents} onFollow={(entry) => entry.anchor && void reveal(entry.anchor)} />}
+				{!phone && !tight && !crowded && (
+					<PresenceMarks session={session} agents={agents} onFollow={(entry) => entry.anchor && void reveal(entry.anchor)} />
+				)}
 				{!phone && proposals.enabled && summary.agentWrites && (
 					<AgentWritesMenu
 						onShow={compare && compact ? showDocument : undefined}
@@ -1435,14 +1524,17 @@ function DocumentView({
 						notify={notify}
 					/>
 				)}
-				<button
+				<Button
 					type="button"
-					className={cn(BAR_PILL, "ws-ghost max-sm:h-11 max-sm:min-w-11", pressed && PRESSED)}
+					size="sm"
+					variant="ghost"
+					className={cn(BAR_PILL, "max-sm:h-11 max-sm:min-w-11", pressed && PRESSED)}
 					aria-label={openThreads.length > 0 ? `Comments (${openThreads.length})` : "Comments"}
 					aria-pressed={pressed}
 					disabled={comparing}
 					onClick={() => {
-						if (!pressed && !threads.length && !cards.length && !draftCards.length) notify("Select a place in the document to add a comment.", "info");
+						if (!pressed && !threads.length && !cards.length && !draftCards.length)
+							notify("Select a place in the document to add a comment.", "info");
 						setNotesHidden(pressed);
 						setActiveThread(null);
 						setActiveChange(null);
@@ -1452,10 +1544,18 @@ function DocumentView({
 				>
 					<MessageSquare {...uiIcon(14)} />
 					{openThreads.length > 0 && openThreads.length}
-				</button>
+				</Button>
 				{!phone &&
 					(unsentInBar ? (
-						<UnsentComments brief={tight || crowded} session={session} threads={unsentThreads} agents={agents} lastAgent={lastAgent} notify={notify} onFocusLost={() => liveHandle()?.focus()} />
+						<UnsentComments
+							brief={tight || crowded}
+							session={session}
+							threads={unsentThreads}
+							agents={agents}
+							lastAgent={lastAgent}
+							notify={notify}
+							onFocusLost={() => liveHandle()?.focus()}
+						/>
 					) : (
 						BAR_LINE
 					))}
@@ -1463,11 +1563,12 @@ function DocumentView({
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						ref={menuButton}
-						type="button"
 						aria-label="More"
-						className={cn(BAR_BUTTON, "max-sm:size-11", panel === "history" && PRESSED)}
 						{...tip("More")}
 						data-document-menu=""
+						render={
+							<Button type="button" variant="ghost" size="icon-sm" className={cn("max-sm:size-11", panel === "history" && PRESSED)} />
+						}
 					>
 						<MoreHorizontal {...uiIcon()} />
 					</DropdownMenuTrigger>
@@ -1542,9 +1643,7 @@ function DocumentView({
 									<DropdownMenuIcon />
 									Export as proposed
 								</DropdownMenuSubTrigger>
-								<DropdownMenuSubContent>
-									{proposedFormats.map((format) => exportItem(format, true))}
-								</DropdownMenuSubContent>
+								<DropdownMenuSubContent>{proposedFormats.map((format) => exportItem(format, true))}</DropdownMenuSubContent>
 							</DropdownMenuSub>
 						)}
 					</DropdownMenuContent>
@@ -1561,7 +1660,9 @@ function DocumentView({
 				<div ref={rootRef} className="@container relative flex min-h-0 min-w-0 flex-1 max-sm:flex-col">
 					{Strip && (
 						<div ref={stripRef} className="flex max-w-2/5 shrink-0 max-sm:contents" data-document-strip={summary.type}>
-							<StripBeside value={{ agentOpen, fold: !!foldedWidth && !dockGivesWay, setUnfolded }}>{!presenting && part("the strip beside the canvas", <Strip {...shown} />)}</StripBeside>
+							<StripBeside value={{ agentOpen, fold: !!foldedWidth && !dockGivesWay, setUnfolded }}>
+								{!presenting && part("the strip beside the canvas", <Strip {...shown} />)}
+							</StripBeside>
 						</div>
 					)}
 					<div
@@ -1599,9 +1700,19 @@ function DocumentView({
 							</div>
 						)}
 						{/* A table lists the rest itself. */}
-						{!presenting && !comparing && <OnlyHere session={session} fieldsOnly={mode.module.type === "table"} readOnly={rejected} onEmpty={() => liveHandle()?.focus()} />}
+						{!presenting && !comparing && (
+							<OnlyHere
+								session={session}
+								fieldsOnly={mode.module.type === "table"}
+								readOnly={rejected}
+								onEmpty={() => liveHandle()?.focus()}
+							/>
+						)}
 						{preview && (
-							<div className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-soft px-4" data-version-preview={preview.version.id}>
+							<div
+								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-soft px-4"
+								data-version-preview={preview.version.id}
+							>
 								<span className="min-w-0 flex-1 truncate text-ui text-muted">
 									Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
 								</span>
@@ -1610,8 +1721,8 @@ function DocumentView({
 										label="Version view"
 										value={historyView}
 										onChange={setHistoryView}
-									size="sm"
-									variant="quiet"
+										size="sm"
+										variant="quiet"
 										data-history-view-toggle=""
 									>
 										<SegmentedControlItem value="diff" size="sm" data-history-view="diff">
@@ -1658,7 +1769,13 @@ function DocumentView({
 								</div>
 							) : (
 								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-document-canvas={summary.type}>
-									{part("the document", <Canvas key={proposals.preview ? "proposal-" + proposals.preview.generation : (preview?.version.id ?? "live")} {...shown} />)}
+									{part(
+										"the document",
+										<Canvas
+											key={proposals.preview ? "proposal-" + proposals.preview.generation : (preview?.version.id ?? "live")}
+											{...shown}
+										/>,
+									)}
 								</div>
 							)}
 							{marginWidth > 0 && (
@@ -1666,14 +1783,24 @@ function DocumentView({
 									data-document-margin=""
 									style={{ width: marginWidth, ...(overlay && marginTop > 0 ? { top: marginTop } : {}) }}
 									data-overlay={overlay ? "" : undefined}
-									className={cn("max-w-2/5 shrink-0 overflow-y-auto px-2 py-3",
-										overlay && "pointer-events-none absolute inset-y-0 right-0 z-10 [&_button]:pointer-events-auto")}
+									className={cn(
+										"max-w-2/5 shrink-0 overflow-y-auto px-2 py-3",
+										overlay && "pointer-events-none absolute inset-y-0 right-0 z-10 [&_button]:pointer-events-auto",
+									)}
 									ref={setMargin}
 								/>
 							)}
 						</div>
 						{questions.question && hasFields && !presenting && (
-							<CloudAsk key={questions.question.edit.id} drafts={drafts} session={session} question={questions.question} readOnly={rejected} onClose={questions.close} notify={notify} />
+							<CloudAsk
+								key={questions.question.edit.id}
+								drafts={drafts}
+								session={session}
+								question={questions.question}
+								readOnly={rejected}
+								onClose={questions.close}
+								notify={notify}
+							/>
 						)}
 						{notesView && (
 							<Notes
@@ -1683,7 +1810,9 @@ function DocumentView({
 								changes={comparingPlaces ? cards.filter((c) => "edit" in c) : cards}
 								allChanges={changes}
 								{...(!isGone && { drafts })}
-								draftCards={draftCards.filter(({ item }) => item.draft.kind !== "ask" || item.draft.proposalId !== questions.question?.edit.id)}
+								draftCards={draftCards.filter(
+									({ item }) => item.draft.kind !== "ask" || item.draft.proposalId !== questions.question?.edit.id,
+								)}
 								flow={separate}
 								wide={notesWide}
 								overlay={overlay}
@@ -1732,16 +1861,24 @@ function DocumentView({
 								}}
 							/>
 						)}
-						{!presenting && !draft && !comparing && selection && !selection.quiet && !selection.ownActions && JSON.stringify(selection.anchor.data) !== commented && (
-							<SelectionActions
-								selection={selection}
-								revision={layoutRevision}
-								canComment={!rejected}
-								onComment={startComment}
-								onAsk={askAboutSelection}
-								{...(SelectionTools ? { tools: part("the formatting", <SelectionTools {...shown} />), onLeave: () => liveHandle()?.focus() } : {})}
-							/>
-						)}
+						{!presenting &&
+							!draft &&
+							!comparing &&
+							selection &&
+							!selection.quiet &&
+							!selection.ownActions &&
+							JSON.stringify(selection.anchor.data) !== commented && (
+								<SelectionActions
+									selection={selection}
+									revision={layoutRevision}
+									canComment={!rejected}
+									onComment={startComment}
+									onAsk={askAboutSelection}
+									{...(SelectionTools
+										? { tools: part("the formatting", <SelectionTools {...shown} />), onLeave: () => liveHandle()?.focus() }
+										: {})}
+								/>
+							)}
 						{preview && confirmRestore && (
 							<ConfirmDialog
 								title="Restore this version?"
@@ -1752,7 +1889,8 @@ function DocumentView({
 								onCancel={() => setConfirmRestore(false)}
 								onConfirm={() => void restore(preview.version)}
 							>
-								Restoring writes a new revision with the content of {versionTitle(preview.version)}. Your current version stays in the history, and the restore can be undone by restoring it.
+								Restoring writes a new revision with the content of {versionTitle(preview.version)}. Your current version stays in the
+								history, and the restore can be undone by restoring it.
 							</ConfirmDialog>
 						)}
 						{closing && (
@@ -1833,8 +1971,7 @@ function KeptEdits({ session }: { session: DocumentSession }) {
 	const left = useLeft(session);
 	return (
 		<>
-			{isTyped && " Edits that were not sent stay here until you discard them in the list of documents."}{" "}
-			<LeftCount left={left} />
+			{isTyped && " Edits that were not sent stay here until you discard them in the list of documents."} <LeftCount left={left} />
 		</>
 	);
 }

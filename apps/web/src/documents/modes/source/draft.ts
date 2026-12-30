@@ -96,7 +96,8 @@ export class Draft {
 				restored = { from: restored?.from ?? written, to: written + length };
 				written += length;
 			} else if (kind === "cut") toDocument.push({ at: written, remove: length, insert: "" });
-			else if (kind === "theirs") toScreen.push({ from: onScreen, to: onScreen, text: documentText.slice(inDocument, inDocument + length) });
+			else if (kind === "theirs")
+				toScreen.push({ from: onScreen, to: onScreen, text: documentText.slice(inDocument, inDocument + length) });
 			else if (kind === "gone") toScreen.push({ from: onScreen, to: onScreen + length, text: "" });
 			if (kind === "both" || kind === "theirs") written += length;
 			if (ON_SCREEN[kind]) onScreen += length;

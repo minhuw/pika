@@ -30,10 +30,12 @@ export type FrameEvent =
 
 type Fields = Record<string, unknown>;
 const object = (value: unknown): Fields | null => (typeof value === "object" && value !== null ? (value as Fields) : null);
-const number = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 1e7 ? value : null);
+const number = (value: unknown): number | null =>
+	typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 1e7 ? value : null;
 const index = (value: unknown): number | null => (Number.isInteger(value) && (value as number) >= 0 ? (value as number) : null);
 /** One line without control characters, since it ends up in front of the owner and of agents. */
-const text = (value: unknown, limit: number): string => (typeof value === "string" ? value.slice(0, limit).replace(/[\p{Cc}\p{Cf}]+/gu, " ") : "");
+const text = (value: unknown, limit: number): string =>
+	typeof value === "string" ? value.slice(0, limit).replace(/[\p{Cc}\p{Cf}]+/gu, " ") : "";
 
 export function readRect(value: unknown): FrameRect | null {
 	const rect = object(value);

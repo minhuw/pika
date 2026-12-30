@@ -17,7 +17,11 @@ export function keyAt(before: string): { kind: keyof SourceKeys; written: string
 	return kind && { kind, written: /[^\s,]*$/.exec(inside)![0] };
 }
 
-export function registerKeys({ languages, Range }: typeof monaco, model: monaco.editor.ITextModel, read: () => SourceKeys): monaco.IDisposable {
+export function registerKeys(
+	{ languages, Range }: typeof monaco,
+	model: monaco.editor.ITextModel,
+	read: () => SourceKeys,
+): monaco.IDisposable {
 	return languages.registerCompletionItemProvider(model.getLanguageId(), {
 		triggerCharacters: ["{", ",", " "],
 		provideCompletionItems(asked, position) {
@@ -28,8 +32,20 @@ export function registerKeys({ languages, Range }: typeof monaco, model: monaco.
 			if (!found) return null;
 			// The whole key is replaced, also the part after the caret.
 			const rest = /^[^\s,{}\\%]*/.exec(model.getLineContent(position.lineNumber).slice(position.column - 1))![0];
-			const range = new Range(position.lineNumber, position.column - found.written.length, position.lineNumber, position.column + rest.length);
-			return { suggestions: read()[found.kind].map((key) => ({ label: key, insertText: key, kind: languages.CompletionItemKind.Reference, range })) };
+			const range = new Range(
+				position.lineNumber,
+				position.column - found.written.length,
+				position.lineNumber,
+				position.column + rest.length,
+			);
+			return {
+				suggestions: read()[found.kind].map((key) => ({
+					label: key,
+					insertText: key,
+					kind: languages.CompletionItemKind.Reference,
+					range,
+				})),
+			};
 		},
 	});
 }

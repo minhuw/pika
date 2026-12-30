@@ -12,7 +12,8 @@ export const KEEP_WITHIN = 4000;
 export const bitmapResolution = (scale: number, devicePixelRatio: number): number => Math.ceil(scale * devicePixelRatio * 2) / 2;
 
 /** What `createPageDrawer` takes as the hash: a bitmap is another image at another resolution. */
-export const imageKey = (hash: string, resolution: number | undefined): string => (resolution === undefined ? hash : `${hash}@${resolution}`);
+export const imageKey = (hash: string, resolution: number | undefined): string =>
+	resolution === undefined ? hash : `${hash}@${resolution}`;
 
 export interface PageDrawer {
 	/** Call it after every compile and when `near` or the resolution changes. */
@@ -25,7 +26,12 @@ export interface PageDrawer {
  * Keeps the image of one page equal to its hash. An image is asked for only when the shown one has another hash. One
  * that was dropped or failed is asked for again at the next update, even when the hash is the same.
  */
-export function createPageDrawer({ load, isCurrent, show, fail }: {
+export function createPageDrawer({
+	load,
+	isCurrent,
+	show,
+	fail,
+}: {
 	load(signal: AbortSignal): Promise<Blob | null>;
 	/** Whether the layout in use still has this hash for the page. */
 	isCurrent(hash: string): boolean;

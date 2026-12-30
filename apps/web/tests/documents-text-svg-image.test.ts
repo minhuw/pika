@@ -45,13 +45,16 @@ describe("viewBox-only SVG images in text documents", () => {
 	it("handles percentage dimensions, XML prolog, non-zero origins, commas, and height-only SVGs, while leaving explicit width+height SVGs and rasters untouched", async () => {
 		const session = await setupSession();
 
-		const pctSvg = '<?xml version="1.0"?><!-- banner --><svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="-10, -20, 360, 120"><rect width="360" height="120"/></svg>';
+		const pctSvg =
+			'<?xml version="1.0"?><!-- banner --><svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="-10, -20, 360, 120"><rect width="360" height="120"/></svg>';
 		const { id: pctId } = await session.assets.upload(enc(pctSvg), "image/svg+xml");
 
-		const heightOnlySvg = '<svg xmlns="http://www.w3.org/2000/svg" height="100" viewBox="0 0 400 200"><rect width="400" height="200"/></svg>';
+		const heightOnlySvg =
+			'<svg xmlns="http://www.w3.org/2000/svg" height="100" viewBox="0 0 400 200"><rect width="400" height="200"/></svg>';
 		const { id: hId } = await session.assets.upload(enc(heightOnlySvg), "image/svg+xml");
 
-		const sizedSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80" viewBox="0 0 400 200"><rect width="400" height="200"/></svg>';
+		const sizedSvg =
+			'<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80" viewBox="0 0 400 200"><rect width="400" height="200"/></svg>';
 		const { id: sizedId } = await session.assets.upload(enc(sizedSvg), "image/svg+xml");
 
 		const { id: pngId } = await session.assets.upload(new Uint8Array([137, 80, 78, 71]), "image/png");

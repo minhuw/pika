@@ -2,10 +2,28 @@
  * Review proposals, decisions, undo, and Proposed-folder read-only session for local LaTeX, Typst, and web folders.
  * Reuses the text merge / hunk / plan primitives from `./proposals` across every changed file in a folder copy.
  */
-import { addSourceFile, cleanPath, fileAnchor, lineOf, type SourceFile, sourceAnchor, sourceFiles, webAssets, webSource } from "@pika/docs-source";
+import {
+	addSourceFile,
+	cleanPath,
+	fileAnchor,
+	lineOf,
+	type SourceFile,
+	sourceAnchor,
+	sourceFiles,
+	webAssets,
+	webSource,
+} from "@pika/docs-source";
 import { localImageLinks } from "@pika/docs-text";
 import { applyChanges, conflictsIn, editState, holds, hunks, merge, pick, type TextChange } from "@pika/docs-text/merge";
-import { anchorsOf, createStore, type DocAnchor, type Proposal, type ProposalDecision, type ProposalEdit, type ProposalRef } from "@pika/documents";
+import {
+	anchorsOf,
+	createStore,
+	type DocAnchor,
+	type Proposal,
+	type ProposalDecision,
+	type ProposalEdit,
+	type ProposalRef,
+} from "@pika/documents";
 import { LIMITS } from "@pika/protocol";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
@@ -251,11 +269,7 @@ async function statCopyAssets(files: NodeFiles, copyRoot: string, assetPaths: re
 }
 
 /** Reads open folder proposals and every changed file's base/copy/owner version from the node. */
-export async function readFolderProposals(
-	files: NodeFiles,
-	folderRoot: string,
-	last?: FolderSnapshot,
-): Promise<FolderSnapshot> {
+export async function readFolderProposals(files: NodeFiles, folderRoot: string, last?: FolderSnapshot): Promise<FolderSnapshot> {
 	const list = await files.request("review.list", { path: folderRoot });
 	if ("documents" in list) throw new Error("The node did not return the folder’s proposals.");
 	const copies: FolderCopy[] = [];
@@ -428,7 +442,8 @@ export function describeFolderCopy(copy: FolderCopy, session: FolderSession, nod
 	for (const fc of copy.files) {
 		if (fc.kind === "added") {
 			const existing = liveOf(fc.path).yText?.toString() ?? fc.owner?.text;
-			const why = info.issue ?? (existing !== undefined && existing !== fc.proposed.text ? "A file with this name already exists." : undefined);
+			const why =
+				info.issue ?? (existing !== undefined && existing !== fc.proposed.text ? "A file with this name already exists." : undefined);
 			edits.push({
 				id: fc.changes[0]!.id,
 				revision,
@@ -516,12 +531,7 @@ export function describeFolderCopy(copy: FolderCopy, session: FolderSession, nod
 
 const LATEX_GRAPHIC_EXTS = ["", ".pdf", ".png", ".jpg", ".jpeg"] as const;
 
-function extractFolderFigureRefs(
-	folderPrefix: string,
-	textRelPath: string,
-	text: string,
-	candidates: ReadonlySet<string>,
-): Set<string> {
+function extractFolderFigureRefs(folderPrefix: string, textRelPath: string, text: string, candidates: ReadonlySet<string>): Set<string> {
 	const found = new Set<string>();
 	const textDir = textRelPath.includes("/") ? textRelPath.slice(0, textRelPath.lastIndexOf("/")) : "";
 
@@ -742,12 +752,7 @@ async function replaceFolderFile(
 	return saved.hash;
 }
 
-async function verifyFolderFile(
-	target: FolderReviewTarget,
-	copy: FolderCopy,
-	fc: FolderFileCopy,
-	accepting: boolean,
-): Promise<void> {
+async function verifyFolderFile(target: FolderReviewTarget, copy: FolderCopy, fc: FolderFileCopy, accepting: boolean): Promise<void> {
 	const { files, session } = target;
 	const list = await files.request("review.list", { path: session.root });
 	if ("documents" in list) throw new Error(revisedMessage);
@@ -941,7 +946,8 @@ export async function decideFolderFiles(
 						diskOwner = await readVersion(files, fc.file.ownerPath);
 					} catch (error) {
 						const nonFatal =
-							(error instanceof NodeRequestError && (error.code === "not_found" || error.code === "too_large" || error.code === "invalid")) ||
+							(error instanceof NodeRequestError &&
+								(error.code === "not_found" || error.code === "too_large" || error.code === "invalid")) ||
 							(error instanceof Error && /not UTF-8|not text/i.test(error.message));
 						if (!nonFatal) throw error;
 						for (const id of ids) {
@@ -981,10 +987,7 @@ export async function decideFolderFiles(
 				const prior =
 					diskOwner?.text === text
 						? history.find(
-								(entry) =>
-									entry.file === fc.path &&
-									entry.pending?.length === count &&
-									entry.pending.every((id) => selectedIds.has(id)),
+								(entry) => entry.file === fc.path && entry.pending?.length === count && entry.pending.every((id) => selectedIds.has(id)),
 							)
 						: undefined;
 				const entry: FolderDecision = {
@@ -1071,10 +1074,7 @@ export async function decideFolderFiles(
 			const prior =
 				owner?.text === text
 					? history.find(
-							(entry) =>
-								entry.file === fc.path &&
-								entry.pending?.length === count &&
-								entry.pending.every((id) => selectedIds.has(id)),
+							(entry) => entry.file === fc.path && entry.pending?.length === count && entry.pending.every((id) => selectedIds.has(id)),
 						)
 					: undefined;
 			const entry: FolderDecision = {
@@ -1365,7 +1365,9 @@ export function createProposedFolderSession(
 		if (modeType === "web") {
 			if (
 				relPath.split("/").some((part) => part.startsWith(".") || part === "node_modules") ||
-				!/\.(?:html?|css|m?js|cjs|svg|json|csv|txt|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|oga|ogv|wav|m4a|m4v|flac|aac|vtt)$/i.test(relPath)
+				!/\.(?:html?|css|m?js|cjs|svg|json|csv|txt|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|oga|ogv|wav|m4a|m4v|flac|aac|vtt)$/i.test(
+					relPath,
+				)
 			) {
 				throw new NodeRequestError({ code: "permission_denied", message: `${relPath} is not allowed in a page preview.` });
 			}

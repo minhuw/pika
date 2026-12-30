@@ -2,18 +2,27 @@
 import type { DocAnchor } from "@pika/documents";
 import { rangeOfAnchor } from "@pika/documents/table";
 import { MessageSquarePlus, Sparkles } from "lucide-react";
-import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+	type KeyboardEvent as ReactKeyboardEvent,
+	type ReactNode,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { uiIcon } from "../components/icons";
 import { cn } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
+import { DraftCommentField } from "./DraftNote";
+import type { Draft, DraftBook } from "./drafts";
 import { MARGIN } from "./floating";
 import { isComposing } from "./hooks";
 import type { ModeSelection } from "./mode";
-import { DraftCommentField } from "./DraftNote";
-import type { Draft, DraftBook } from "./drafts";
 import { useSteadyPlace } from "./useSteadyPlace";
 
 const AREA = "[data-document-canvas-area]";
@@ -122,10 +131,12 @@ function Floating({
 		if (blockedBar || passThrough.current) {
 			if (blockedBar) node.style.pointerEvents = "none";
 			const controls = [...node.querySelectorAll<HTMLElement>("button")];
-			const clear = blockedBar && controls.map((control) => {
-				const r = control.getBoundingClientRect();
-				return !blockedBar.some((b) => r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top);
-			});
+			const clear =
+				blockedBar &&
+				controls.map((control) => {
+					const r = control.getBoundingClientRect();
+					return !blockedBar.some((b) => r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top);
+				});
 			for (const [i, control] of controls.entries()) control.style.pointerEvents = clear && clear[i] ? "auto" : "";
 			passThrough.current = !!blockedBar;
 		}
@@ -215,7 +226,14 @@ export function SelectionActions({
 	const hidden = dismissed === place;
 	useToolbarKeys(row, hidden, (hide) => setDismissed(hide ? place : undefined));
 	return (
-		<Floating rect={selection.rect} keep={selection.avoid} of={place} revision={revision} label="Selection" className={cn(tools ? "rounded-md has-data-[selection-tools=busy]:invisible" : "rounded-sm", hidden && "invisible")}>
+		<Floating
+			rect={selection.rect}
+			keep={selection.avoid}
+			of={place}
+			revision={revision}
+			label="Selection"
+			className={cn(tools ? "rounded-md has-data-[selection-tools=busy]:invisible" : "rounded-sm", hidden && "invisible")}
+		>
 			{/* A press must not take the focus, and with it the selection, from the canvas. */}
 			<div
 				ref={row}
@@ -225,12 +243,24 @@ export function SelectionActions({
 			>
 				{tools}
 				{canComment && (
-					<Button type="button" variant="ghost" onClick={onComment} data-comment-selection="" {...tip("Comment on the selection", "doc.comment")}>
+					<Button
+						type="button"
+						variant="ghost"
+						onClick={onComment}
+						data-comment-selection=""
+						{...tip("Comment on the selection", "doc.comment")}
+					>
 						<MessageSquarePlus {...uiIcon()} />
 						Comment
 					</Button>
 				)}
-				<Button type="button" variant="ghost" onClick={onAsk} data-ask-selection="" {...tip("Ask the agent to change it", "chat.addSelection")}>
+				<Button
+					type="button"
+					variant="ghost"
+					onClick={onAsk}
+					data-ask-selection=""
+					{...tip("Ask the agent to change it", "chat.addSelection")}
+				>
 					<Sparkles {...uiIcon()} />
 					Request change
 				</Button>
@@ -292,11 +322,23 @@ export interface CommentDraft {
 const COMMENT_WORDS = { title: "New comment", placeholder: "Add a comment…", submit: "Comment" };
 
 /** The field beside the place it is about. */
-export function AtPlace({ draft, revision, title, children }: { draft: CommentDraft; revision: number; title: string; children: ReactNode }) {
+export function AtPlace({
+	draft,
+	revision,
+	title,
+	children,
+}: {
+	draft: CommentDraft;
+	revision: number;
+	title: string;
+	children: ReactNode;
+}) {
 	return (
 		<Floating rect={draft.rect} revision={revision} width={280} label={title}>
 			<div className="p-2" data-new-comment="">
-				<p className={cn("mb-1.5 text-meta text-subtle", rangeOfAnchor(draft.anchor) === undefined ? "truncate" : "break-words")}>{sanitize(draft.label)}</p>
+				<p className={cn("mb-1.5 text-meta text-subtle", rangeOfAnchor(draft.anchor) === undefined ? "truncate" : "break-words")}>
+					{sanitize(draft.label)}
+				</p>
 				{children}
 			</div>
 		</Floating>

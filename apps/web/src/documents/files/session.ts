@@ -4,7 +4,15 @@
  */
 import { sourceOf } from "@pika/docs-text";
 import { hunks, type TextChange } from "@pika/docs-text/merge";
-import { type AgentChange, type ConnectionState, createStore, type DocumentSession, type DocumentSummary, type LocalOrigin, type RemoteOrigin } from "@pika/documents";
+import {
+	type AgentChange,
+	type ConnectionState,
+	createStore,
+	type DocumentSession,
+	type DocumentSummary,
+	type LocalOrigin,
+	type RemoteOrigin,
+} from "@pika/documents";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { choiceAfter } from "../../nodes/document-sync";
@@ -118,7 +126,10 @@ export function createFileSession(editors: EditorStore, tab: FileTab): FileSessi
 		keepMarks(ids) {
 			const marks = (current()?.document?.marks ?? []).filter(({ id }) => ids?.includes(id) ?? true);
 			if (marks.length === 0) return;
-			editors.keepMarks(key, marks.map(({ id }) => id));
+			editors.keepMarks(
+				key,
+				marks.map(({ id }) => id),
+			);
 		},
 		keepChange: (id) => session.keepMarks(marksOf(id)),
 		revertChange: async (id) => {

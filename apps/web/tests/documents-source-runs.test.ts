@@ -64,7 +64,10 @@ function fakeEngine(stoppable: boolean) {
 
 async function mount(stoppable: boolean, { engine, runs, outline } = fakeEngine(stoppable)) {
 	const id = `runs-${++ids}`;
-	const session = createMemoryDocuments({ modules: [latexModule], seed: [{ id, type: "latex", title: "Paper", source: "first" }] }).client.open(id);
+	const session = createMemoryDocuments({
+		modules: [latexModule],
+		seed: [{ id, type: "latex", title: "Paper", source: "first" }],
+	}).client.open(id);
 	await vi.waitFor(() => expect(session.doc.getMap("files").size).toBe(1));
 	const diskVersion = createStore(0);
 	let disk: string | undefined;
@@ -112,7 +115,8 @@ async function mount(stoppable: boolean, { engine, runs, outline } = fakeEngine(
 	/** Adds a figure that loads until the test gives it. */
 	const addSlowFigure = () => {
 		let give = () => {};
-		session.assets.get = () => new Promise((resolve) => (give = () => resolve({ bytes: new Uint8Array(1), mimeType: "image/png" } as never)));
+		session.assets.get = () =>
+			new Promise((resolve) => (give = () => resolve({ bytes: new Uint8Array(1), mimeType: "image/png" } as never)));
 		session.doc.transact(() => {
 			const file = new Y.Map<unknown>();
 			file.set("path", "z.png");
@@ -121,7 +125,11 @@ async function mount(stoppable: boolean, { engine, runs, outline } = fakeEngine(
 		}, session.localOrigin);
 		return () => give();
 	};
-	const remove = (path: string) => session.doc.transact(() => session.doc.getMap("files").delete(sourceFiles(session.doc).find((file) => file.path === path)!.id), session.localOrigin);
+	const remove = (path: string) =>
+		session.doc.transact(
+			() => session.doc.getMap("files").delete(sourceFiles(session.doc).find((file) => file.path === path)!.id),
+			session.localOrigin,
+		);
 	const close = async () => {
 		release();
 		await vi.waitFor(() => expect(controller.engine).toBeUndefined(), { timeout: 1_000 });
@@ -192,7 +200,9 @@ describe.each([
 		const give = addSlowFigure();
 		await vi.waitFor(() => expect(controller.state.get().phase).toBe("working"));
 		remove("main.tex");
-		await vi.waitFor(() => expect(controller.state.get()).toMatchObject({ phase: "ready", current: false, problems: [{ message: "No main file." }] }));
+		await vi.waitFor(() =>
+			expect(controller.state.get()).toMatchObject({ phase: "ready", current: false, problems: [{ message: "No main file." }] }),
+		);
 		give();
 		await new Promise((resolve) => setTimeout(resolve, 5 * PAUSE_MS));
 		expect(runs).toHaveLength(1);
@@ -361,7 +371,9 @@ describe("while the outline of a run is read", () => {
 		await view.begun(before + 1);
 		expect(view.runs.at(-1)!.text).toBe("third");
 		view.runs.at(-1)!.finish();
-		await vi.waitFor(() => expect(view.controller.state.get()).toMatchObject({ phase: "ready", current: true, pages: [{ hash: "third" }] }));
+		await vi.waitFor(() =>
+			expect(view.controller.state.get()).toMatchObject({ phase: "ready", current: true, pages: [{ hash: "third" }] }),
+		);
 		await pause();
 		expect(view.runs).toHaveLength(before + 1);
 	});
@@ -397,7 +409,13 @@ it("Typst draws the page of each run before the next compile, with a change duri
 		if (request.op === "compile") layout = texts.get(request.path)!;
 		if (["compile", "outline", "svg"].includes(request.op)) order.push(`${request.op} ${layout}`);
 		const value =
-			request.op === "compile" ? { ok: true, pages: [{ width: 1, height: 1, hash: layout }], diagnostics: [], milliseconds: 1 } : request.op === "outline" ? [] : request.op === "svg" ? new Uint8Array() : null;
+			request.op === "compile"
+				? { ok: true, pages: [{ width: 1, height: 1, hash: layout }], diagnostics: [], milliseconds: 1 }
+				: request.op === "outline"
+					? []
+					: request.op === "svg"
+						? new Uint8Array()
+						: null;
 		worker.onmessage?.({ data: { id: request.id, value } as WorkerResponse });
 	};
 	const work = () => {
@@ -414,7 +432,12 @@ it("Typst draws the page of each run before the next compile, with a change duri
 	const compile = engine.compile.bind(engine);
 	engine.compile = (input) => {
 		const content = input.files[0]!.content;
-		runs.push({ text: "text" in content ? content.text : "", paths: input.files.map((file) => file.path), finish: () => void compiling().then(finish), fail() {} });
+		runs.push({
+			text: "text" in content ? content.text : "",
+			paths: input.files.map((file) => file.path),
+			finish: () => void compiling().then(finish),
+			fail() {},
+		});
 		return compile(input);
 	};
 	const { controller, type } = await mount(false, { engine, runs, outline: { read: async () => [] } });
@@ -430,7 +453,11 @@ it("Typst draws the page of each run before the next compile, with a change duri
 
 	order.length = 0;
 	type("a");
-	for (const [now, next] of [["a", "b"], ["b", "c"], ["c", "d"]] as const) {
+	for (const [now, next] of [
+		["a", "b"],
+		["b", "c"],
+		["c", "d"],
+	] as const) {
 		await compiling();
 		type(next);
 		finish();
@@ -446,7 +473,10 @@ describe("a figure that never loads", () => {
 	async function mountWithAssets(stoppable: boolean, getAsset: (id: string) => Promise<{ bytes: Uint8Array; mimeType: string }>) {
 		const engineState = fakeEngine(stoppable);
 		const id = `runs-asset-${++ids}`;
-		const session = createMemoryDocuments({ modules: [latexModule], seed: [{ id, type: "latex", title: "Paper", source: "first" }] }).client.open(id);
+		const session = createMemoryDocuments({
+			modules: [latexModule],
+			seed: [{ id, type: "latex", title: "Paper", source: "first" }],
+		}).client.open(id);
 		for (let i = 0; i < 50 && !session.doc.getMap("files").size; i++) await vi.advanceTimersByTimeAsync(20);
 		session.assets.get = getAsset as never;
 		const folder = Object.assign(session, {
@@ -494,52 +524,55 @@ describe("a figure that never loads", () => {
 	it.each([
 		["stoppable", true],
 		["non-stoppable", false],
-	])("times out, names the figure in problems, compiles the rest, and lets later edits compile immediately (%s)", async (_label, stoppable) => {
-		vi.useFakeTimers();
-		const stuckId = "b".repeat(64);
-		const goodId = "c".repeat(64);
-		let deliverStuck: (() => void) | undefined;
-		const { controller, runs, type, putFigure } = await mountWithAssets(stoppable, (id) => {
-			if (id === goodId) return Promise.resolve({ bytes: new Uint8Array([1, 2]), mimeType: "image/png" });
-			return new Promise((resolve) => {
-				deliverStuck = () => resolve({ bytes: new Uint8Array([3, 4]), mimeType: "image/png" });
+	])(
+		"times out, names the figure in problems, compiles the rest, and lets later edits compile immediately (%s)",
+		async (_label, stoppable) => {
+			vi.useFakeTimers();
+			const stuckId = "b".repeat(64);
+			const goodId = "c".repeat(64);
+			let deliverStuck: (() => void) | undefined;
+			const { controller, runs, type, putFigure } = await mountWithAssets(stoppable, (id) => {
+				if (id === goodId) return Promise.resolve({ bytes: new Uint8Array([1, 2]), mimeType: "image/png" });
+				return new Promise((resolve) => {
+					deliverStuck = () => resolve({ bytes: new Uint8Array([3, 4]), mimeType: "image/png" });
+				});
 			});
-		});
 
-		putFigure("good", "ok.png", goodId);
-		putFigure("stuck", "stuck.png", stuckId);
-		type("second");
-		// Wait past the asset time limit: stuck.png times out, ok.png + main.tex still compile.
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(runs).toHaveLength(2);
-		expect(runs[1]!.text).toBe("second");
-		expect(runs[1]!.paths).toEqual(expect.arrayContaining(["main.tex", "ok.png"]));
-		expect(runs[1]!.paths).not.toContain("stuck.png");
-		runs[1]!.finish();
-		await vi.advanceTimersByTimeAsync(20);
-		expect(controller.state.get().phase).toBe("ready");
-		expect(controller.state.get().pages[0]?.hash).toBe("second");
-		expect(controller.state.get().problems.some((p) => p.severity === "error" && p.message.includes("stuck.png"))).toBe(true);
+			putFigure("good", "ok.png", goodId);
+			putFigure("stuck", "stuck.png", stuckId);
+			type("second");
+			// Wait past the asset time limit: stuck.png times out, ok.png + main.tex still compile.
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(runs).toHaveLength(2);
+			expect(runs[1]!.text).toBe("second");
+			expect(runs[1]!.paths).toEqual(expect.arrayContaining(["main.tex", "ok.png"]));
+			expect(runs[1]!.paths).not.toContain("stuck.png");
+			runs[1]!.finish();
+			await vi.advanceTimersByTimeAsync(20);
+			expect(controller.state.get().phase).toBe("ready");
+			expect(controller.state.get().pages[0]?.hash).toBe("second");
+			expect(controller.state.get().problems.some((p) => p.severity === "error" && p.message.includes("stuck.png"))).toBe(true);
 
-		// A later edit compiles right away without waiting another timeout.
-		type("third");
-		await vi.advanceTimersByTimeAsync(100);
-		expect(runs).toHaveLength(3);
-		expect(runs[2]!.text).toBe("third");
-		runs[2]!.finish();
-		await vi.advanceTimersByTimeAsync(20);
-		expect(controller.state.get().pages[0]?.hash).toBe("third");
-		expect(controller.state.get().problems.some((p) => p.severity === "error" && p.message.includes("stuck.png"))).toBe(true);
+			// A later edit compiles right away without waiting another timeout.
+			type("third");
+			await vi.advanceTimersByTimeAsync(100);
+			expect(runs).toHaveLength(3);
+			expect(runs[2]!.text).toBe("third");
+			runs[2]!.finish();
+			await vi.advanceTimersByTimeAsync(20);
+			expect(controller.state.get().pages[0]?.hash).toBe("third");
+			expect(controller.state.get().problems.some((p) => p.severity === "error" && p.message.includes("stuck.png"))).toBe(true);
 
-		// If the stuck figure finally arrives late, it is compiled in and the problem clears.
-		deliverStuck!();
-		await vi.advanceTimersByTimeAsync(100);
-		expect(runs).toHaveLength(4);
-		expect(runs[3]!.paths).toContain("stuck.png");
-		runs[3]!.finish();
-		await vi.advanceTimersByTimeAsync(20);
-		expect(controller.state.get().problems).toEqual([]);
-	});
+			// If the stuck figure finally arrives late, it is compiled in and the problem clears.
+			deliverStuck!();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(runs).toHaveLength(4);
+			expect(runs[3]!.paths).toContain("stuck.png");
+			runs[3]!.finish();
+			await vi.advanceTimersByTimeAsync(20);
+			expect(controller.state.get().problems).toEqual([]);
+		},
+	);
 
 	it("stops waiting immediately when a hung figure is deleted or replaced, and retries timed-out figures when connection returns", async () => {
 		vi.useFakeTimers();

@@ -17,7 +17,8 @@ const MOSTLY_SAME = 0.5;
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 /** A word with its inner marks, as "don't" and "3.5"; or anything else, which is taken by character. */
-const WORDS = /(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}\p{M}_])+(?:['’.](?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}\p{M}_])+)*/gu;
+const WORDS =
+	/(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}\p{M}_])+(?:['’.](?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}\p{M}_])+)*/gu;
 const SENTENCES = /[\s\S]*?(?:[。！？]+[”’」』）》"')]*|[.!?]+(?=\s)[^\S\n]*|\n|$)/g;
 
 function tokensOf(text: string): string[] {
@@ -40,7 +41,9 @@ const sentencesOf = (text: string): string[] => (text.match(SENTENCES) ?? []).fi
 /** How much of a text one reads: a word counts as two characters of Chinese, spaces and punctuation not at all. */
 function weight(tokens: readonly string[]): number {
 	let sum = 0;
-	for (const token of tokens) if (/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(token)) sum += /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(token) ? 1 : 2;
+	for (const token of tokens)
+		if (/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(token))
+			sum += /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(token) ? 1 : 2;
 	return sum;
 }
 
@@ -69,7 +72,10 @@ function hunksOf(a: readonly string[], b: readonly string[]): Hunk[] {
 	const common = new Uint16Array((rows + 1) * width);
 	for (let i = rows - 1; i >= 0; i--) {
 		for (let j = columns - 1; j >= 0; j--) {
-			common[i * width + j] = a[start + i] === b[start + j] ? common[(i + 1) * width + j + 1]! + 1 : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
+			common[i * width + j] =
+				a[start + i] === b[start + j]
+					? common[(i + 1) * width + j + 1]! + 1
+					: Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
 		}
 	}
 	const hunks: Hunk[] = [];
@@ -147,7 +153,8 @@ export function compareTexts(before: string, after: string): TextPiece[] {
 		for (; next < hunk.b[0]; next++) base += b[next]!.length;
 		const [old, now] = [a.slice(...hunk.a), b.slice(...hunk.b)];
 		// As many sentences as before: each is compared with its own. Otherwise all of them as one text.
-		const pairs = old.length === now.length ? old.map((text, index) => [text, now[index]!] as const) : [[old.join(""), now.join("")] as const];
+		const pairs =
+			old.length === now.length ? old.map((text, index) => [text, now[index]!] as const) : [[old.join(""), now.join("")] as const];
 		for (const [was, is] of pairs) {
 			for (const piece of compareWords(was, is, base)) add(piece);
 			base += is.length;

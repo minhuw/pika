@@ -23,6 +23,7 @@ import type { DocAnchor } from "@pika/documents";
 import { resolveTextRange } from "@pika/documents";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
+import { Pressable } from "../../../components/ui/pressable";
 import { ProposedMarks } from "../../canvas/ProposedMarks";
 import { TypedAway } from "../../canvas/typedAway";
 import { useCanvasClipboard } from "../../canvas/useClipboard";
@@ -1044,7 +1045,7 @@ function Marks({
 		}
 	});
 	const mark = (key: string, kind: "thread" | "change", entry: ThreadMark | ChangeMark, onClick: () => void) => (
-		<button
+		<Pressable
 			key={key}
 			ref={(node) => {
 				if (node) refs.current.set(key, node);
@@ -1067,7 +1068,7 @@ function Marks({
 				onPointerDown={(event) => event.stopPropagation()}
 				onClick={onClick}
 			/>
-		</button>
+		</Pressable>
 	);
 	return (
 		<>

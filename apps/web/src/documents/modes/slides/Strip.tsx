@@ -217,10 +217,7 @@ function SlideList({
 						onPointerLeave={() => shell.highlightPlace?.()}
 					>
 						{removed && (
-							<span
-								aria-hidden="true"
-								className="pointer-events-none absolute inset-x-2 top-1/2 z-10 h-px -rotate-[24deg] bg-red"
-							/>
+							<span aria-hidden="true" className="pointer-events-none absolute inset-x-2 top-1/2 z-10 h-px -rotate-[24deg] bg-red" />
 						)}
 						{drop === i && <span className="absolute inset-x-1 -top-px h-0.5 rounded-full bg-ink" />}
 						{drop === slides.length && i === slides.length - 1 && (
@@ -234,7 +231,13 @@ function SlideList({
 							className={`pointer-events-none min-w-0 flex-1 ${pictureClass({ current: slide.id === slideId, chosen: picked.includes(slide.id) })}`}
 							style={{ aspectRatio: `${deck.size.w} / ${deck.size.h}` }}
 						>
-							<Scene deck={deck} slide={slide} assets={assets} scope="thumb" label={number ? `Preview of slide ${number}` : "Preview of deleted slide"} />
+							<Scene
+								deck={deck}
+								slide={slide}
+								assets={assets}
+								scope="thumb"
+								label={number ? `Preview of slide ${number}` : "Preview of deleted slide"}
+							/>
 						</div>
 					</div>
 				);

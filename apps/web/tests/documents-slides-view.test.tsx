@@ -1,12 +1,12 @@
-import { caretAt, plainText, readRich, slidesModule, type SlideElement, textAt } from "@pika/docs-slides";
+import { caretAt, plainText, readRich, type SlideElement, slidesModule, textAt } from "@pika/docs-slides";
 import { type AgentOp, type AgentRef, anchorsOf } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { useStore } from "zustand";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Present } from "../src/documents/modes/slides/Present";
 import { fromLocal } from "../src/documents/modes/slides/geometry";
+import { Present } from "../src/documents/modes/slides/Present";
 import { TextLayer, textPlace } from "../src/documents/modes/slides/TextLayer";
 import { type SlidesView, viewOf } from "../src/documents/modes/slides/view";
 import { isOnScreen } from "../src/nodes/onScreen";

@@ -11,8 +11,8 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DocumentMachine, DocumentMachines, LatexRequest } from "../src/documents/host";
 import { readFolderProposals } from "../src/documents/files/folderReview";
+import type { DocumentMachine, DocumentMachines, LatexRequest } from "../src/documents/host";
 import type { PdfReader } from "../src/documents/modes/latex/engine/pdf";
 import type { EngineInput, EngineResult, TypesetEngine } from "../src/documents/modes/typst/engine/engine";
 import OpenFile from "../src/documents/OpenFile";
@@ -45,7 +45,12 @@ vi.mock("../src/documents/modes/typst/engine/typst", () => ({
 	createTypstEngine: (): TypesetEngine => ({
 		async compile(input) {
 			typstCompiledInputs.push(input);
-			return { ok: true, pages: [{ width: 595, height: 842, hash: `typst:${input.main}:${typstCompiledInputs.length}` }], diagnostics: [], milliseconds: 3 } satisfies EngineResult;
+			return {
+				ok: true,
+				pages: [{ width: 595, height: 842, hash: `typst:${input.main}:${typstCompiledInputs.length}` }],
+				diagnostics: [],
+				milliseconds: 3,
+			} satisfies EngineResult;
 		},
 		async pageImage() {
 			return new Blob(["<svg/>"], { type: "image/svg+xml" });
@@ -174,7 +179,11 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 					}
 					const bin = binaryFiles.get(path);
 					if (bin !== undefined) {
-						return { encoding: "base64", data: Buffer.from(bin).toString("base64url"), stat: { size: bin.length, mtimeMs: mtime, hash: sha(bin) } } as Results[K];
+						return {
+							encoding: "base64",
+							data: Buffer.from(bin).toString("base64url"),
+							stat: { size: bin.length, mtimeMs: mtime, hash: sha(bin) },
+						} as Results[K];
 					}
 					throw new NodeRequestError({ code: "not_found", message: "not found" });
 				}
@@ -252,7 +261,9 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 						// Settle once base === copy.
 						currentProposals = currentProposals.filter((p) => {
 							if (p.id !== proposalId) return true;
-							const remaining = (p.files ?? []).filter((f) => (f.basePath ? textFiles.get(f.basePath) : undefined) !== (f.copyPath ? textFiles.get(f.copyPath) : undefined));
+							const remaining = (p.files ?? []).filter(
+								(f) => (f.basePath ? textFiles.get(f.basePath) : undefined) !== (f.copyPath ? textFiles.get(f.copyPath) : undefined),
+							);
 							p.files = remaining;
 							return remaining.length > 0;
 						});
@@ -485,7 +496,9 @@ describe("Folder Review UI in OpenFile", () => {
 		fireEvent.click(await screen.findByRole("menuitem", { name: /Accept all/i }));
 		await waitFor(
 			() =>
-				expect(reviewSets.some((r) => r.path === LATEX_ROOT && r.change.kind === "accept" && r.change.file === "sections/intro.tex")).toBe(true),
+				expect(reviewSets.some((r) => r.path === LATEX_ROOT && r.change.kind === "accept" && r.change.file === "sections/intro.tex")).toBe(
+					true,
+				),
 			{ timeout: 10_000 },
 		);
 		expect(textFiles.get(LATEX_INTRO)).toBe(INTRO_PROPOSED);
@@ -511,7 +524,9 @@ describe("Folder Review UI in OpenFile", () => {
 		fireEvent.click(await screen.findByRole("menuitem", { name: /Reject all/i }));
 		await waitFor(
 			() =>
-				expect(reviewSets.some((r) => r.path === LATEX_ROOT && r.change.kind === "reject" && r.change.file === "sections/intro.tex")).toBe(true),
+				expect(reviewSets.some((r) => r.path === LATEX_ROOT && r.change.kind === "reject" && r.change.file === "sections/intro.tex")).toBe(
+					true,
+				),
 			{ timeout: 10_000 },
 		);
 		expect(textFiles.get(LATEX_INTRO)).toBe(INTRO_OWNER);
@@ -610,7 +625,8 @@ describe("Folder Review UI in OpenFile", () => {
 	}, 20_000);
 
 	it("keeps modified edit ids stable across readFolderProposals reloads and accepts all 9 proposals right after a branch switch and back", async () => {
-		const mainBase = '= Plan\n\nThe gate opens at 08:00.\n\nMiddle.\n\nFigures here.\n\n#include "parts/one.typ"\n#include "parts/two.typ"\n';
+		const mainBase =
+			'= Plan\n\nThe gate opens at 08:00.\n\nMiddle.\n\nFigures here.\n\n#include "parts/one.typ"\n#include "parts/two.typ"\n';
 		const mainProp = mainBase.replace("08:00", "09:30").replace("Figures here.", 'Figures here.\n\n#image("fig/new.png")');
 		const oneBase = "First of one.\n\nWe print 120 maps.\n\nLast of one.\n";
 		const oneProp = oneBase.replace("120 maps", "96 maps");
@@ -635,13 +651,41 @@ describe("Folder Review UI in OpenFile", () => {
 			updatedAt: 2,
 			state: "open",
 			files: [
-				{ path: "main.typ", basePath: `${TYPST_BASE_DIR}/main.typ`, copyPath: `${TYPST_COPY_ROOT}/main.typ`, ownerPath: TYPST_MAIN, kind: "modified" },
-				{ path: "parts/one.typ", basePath: `${TYPST_BASE_DIR}/parts/one.typ`, copyPath: `${TYPST_COPY_ROOT}/parts/one.typ`, ownerPath: `${TYPST_ROOT}/parts/one.typ`, kind: "modified" },
-				{ path: "parts/two.typ", basePath: `${TYPST_BASE_DIR}/parts/two.typ`, copyPath: `${TYPST_COPY_ROOT}/parts/two.typ`, ownerPath: `${TYPST_ROOT}/parts/two.typ`, kind: "modified" },
+				{
+					path: "main.typ",
+					basePath: `${TYPST_BASE_DIR}/main.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/main.typ`,
+					ownerPath: TYPST_MAIN,
+					kind: "modified",
+				},
+				{
+					path: "parts/one.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/one.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/parts/one.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/one.typ`,
+					kind: "modified",
+				},
+				{
+					path: "parts/two.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/two.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/parts/two.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/two.typ`,
+					kind: "modified",
+				},
 				{ path: "parts/new.typ", copyPath: `${TYPST_COPY_ROOT}/parts/new.typ`, ownerPath: `${TYPST_ROOT}/parts/new.typ`, kind: "added" },
 				{ path: "parts/old.typ", basePath: `${TYPST_BASE_DIR}/parts/old.typ`, ownerPath: `${TYPST_ROOT}/parts/old.typ`, kind: "deleted" },
-				{ path: "parts/name.typ", basePath: `${TYPST_BASE_DIR}/parts/name.typ`, ownerPath: `${TYPST_ROOT}/parts/name.typ`, kind: "deleted" },
-				{ path: "parts/moved.typ", copyPath: `${TYPST_COPY_ROOT}/parts/moved.typ`, ownerPath: `${TYPST_ROOT}/parts/moved.typ`, kind: "added" },
+				{
+					path: "parts/name.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/name.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/name.typ`,
+					kind: "deleted",
+				},
+				{
+					path: "parts/moved.typ",
+					copyPath: `${TYPST_COPY_ROOT}/parts/moved.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/moved.typ`,
+					kind: "added",
+				},
 			],
 		};
 
@@ -711,7 +755,8 @@ describe("Folder Review UI in OpenFile", () => {
 	}, 20_000);
 
 	it("steps Next change through all 9 folder proposals (including unopened files) with real pointer events and displays '3 of 9'", async () => {
-		const mainBase = '= Plan\n\nThe gate opens at 08:00.\n\nMiddle.\n\nFigures here.\n\n#include "parts/one.typ"\n#include "parts/two.typ"\n';
+		const mainBase =
+			'= Plan\n\nThe gate opens at 08:00.\n\nMiddle.\n\nFigures here.\n\n#include "parts/one.typ"\n#include "parts/two.typ"\n';
 		const mainProp = mainBase.replace("08:00", "09:30").replace("Figures here.", 'Figures here.\n\n#image("fig/new.png")');
 		const oneBase = "First of one.\n\nWe print 120 maps.\n\nLast of one.\n";
 		const oneProp = oneBase.replace("120 maps", "96 maps");
@@ -734,13 +779,41 @@ describe("Folder Review UI in OpenFile", () => {
 			updatedAt: 2,
 			state: "open",
 			files: [
-				{ path: "main.typ", basePath: `${TYPST_BASE_DIR}/main.typ`, copyPath: `${TYPST_COPY_ROOT}/main.typ`, ownerPath: TYPST_MAIN, kind: "modified" },
-				{ path: "parts/one.typ", basePath: `${TYPST_BASE_DIR}/parts/one.typ`, copyPath: `${TYPST_COPY_ROOT}/parts/one.typ`, ownerPath: `${TYPST_ROOT}/parts/one.typ`, kind: "modified" },
-				{ path: "parts/two.typ", basePath: `${TYPST_BASE_DIR}/parts/two.typ`, copyPath: `${TYPST_COPY_ROOT}/parts/two.typ`, ownerPath: `${TYPST_ROOT}/parts/two.typ`, kind: "modified" },
+				{
+					path: "main.typ",
+					basePath: `${TYPST_BASE_DIR}/main.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/main.typ`,
+					ownerPath: TYPST_MAIN,
+					kind: "modified",
+				},
+				{
+					path: "parts/one.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/one.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/parts/one.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/one.typ`,
+					kind: "modified",
+				},
+				{
+					path: "parts/two.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/two.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/parts/two.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/two.typ`,
+					kind: "modified",
+				},
 				{ path: "parts/new.typ", copyPath: `${TYPST_COPY_ROOT}/parts/new.typ`, ownerPath: `${TYPST_ROOT}/parts/new.typ`, kind: "added" },
 				{ path: "parts/old.typ", basePath: `${TYPST_BASE_DIR}/parts/old.typ`, ownerPath: `${TYPST_ROOT}/parts/old.typ`, kind: "deleted" },
-				{ path: "parts/name.typ", basePath: `${TYPST_BASE_DIR}/parts/name.typ`, ownerPath: `${TYPST_ROOT}/parts/name.typ`, kind: "deleted" },
-				{ path: "parts/moved.typ", copyPath: `${TYPST_COPY_ROOT}/parts/moved.typ`, ownerPath: `${TYPST_ROOT}/parts/moved.typ`, kind: "added" },
+				{
+					path: "parts/name.typ",
+					basePath: `${TYPST_BASE_DIR}/parts/name.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/name.typ`,
+					kind: "deleted",
+				},
+				{
+					path: "parts/moved.typ",
+					copyPath: `${TYPST_COPY_ROOT}/parts/moved.typ`,
+					ownerPath: `${TYPST_ROOT}/parts/moved.typ`,
+					kind: "added",
+				},
 			],
 		};
 
@@ -818,8 +891,20 @@ describe("Folder Review UI in OpenFile", () => {
 			updatedAt: 2,
 			state: "open",
 			files: [
-				{ path: "main.tex", basePath: `${LATEX_BASE_DIR}/main.tex`, copyPath: `${LATEX_COPY_ROOT}/main.tex`, ownerPath: LATEX_MAIN, kind: "modified" },
-				{ path: "sections/intro.tex", basePath: `${LATEX_BASE_DIR}/sections/intro.tex`, copyPath: `${LATEX_COPY_ROOT}/sections/intro.tex`, ownerPath: LATEX_INTRO, kind: "modified" },
+				{
+					path: "main.tex",
+					basePath: `${LATEX_BASE_DIR}/main.tex`,
+					copyPath: `${LATEX_COPY_ROOT}/main.tex`,
+					ownerPath: LATEX_MAIN,
+					kind: "modified",
+				},
+				{
+					path: "sections/intro.tex",
+					basePath: `${LATEX_BASE_DIR}/sections/intro.tex`,
+					copyPath: `${LATEX_COPY_ROOT}/sections/intro.tex`,
+					ownerPath: LATEX_INTRO,
+					kind: "modified",
+				},
 			],
 		};
 		await mountFolderReview({
@@ -1014,8 +1099,20 @@ describe("Folder Review UI in OpenFile", () => {
 			state: "open",
 			pictures: [{ path: "paper/route.png" }],
 			files: [
-				{ path: "main.tex", basePath: `${LATEX_BASE_DIR}/main.tex`, copyPath: `${LATEX_COPY_ROOT}/main.tex`, ownerPath: LATEX_MAIN, kind: "modified" },
-				{ path: "refs.bib", basePath: `${LATEX_BASE_DIR}/refs.bib`, copyPath: `${LATEX_COPY_ROOT}/refs.bib`, ownerPath: bibPath, kind: "modified" },
+				{
+					path: "main.tex",
+					basePath: `${LATEX_BASE_DIR}/main.tex`,
+					copyPath: `${LATEX_COPY_ROOT}/main.tex`,
+					ownerPath: LATEX_MAIN,
+					kind: "modified",
+				},
+				{
+					path: "refs.bib",
+					basePath: `${LATEX_BASE_DIR}/refs.bib`,
+					copyPath: `${LATEX_COPY_ROOT}/refs.bib`,
+					ownerPath: bibPath,
+					kind: "modified",
+				},
 			],
 		};
 
@@ -1097,7 +1194,13 @@ describe("Folder Review UI in OpenFile", () => {
 			state: "open",
 			pictures: [{ path: "report/fig/route.png" }],
 			files: [
-				{ path: "main.typ", basePath: `${TYPST_BASE_DIR}/main.typ`, copyPath: `${TYPST_COPY_ROOT}/main.typ`, ownerPath: TYPST_MAIN, kind: "modified" },
+				{
+					path: "main.typ",
+					basePath: `${TYPST_BASE_DIR}/main.typ`,
+					copyPath: `${TYPST_COPY_ROOT}/main.typ`,
+					ownerPath: TYPST_MAIN,
+					kind: "modified",
+				},
 			],
 		};
 

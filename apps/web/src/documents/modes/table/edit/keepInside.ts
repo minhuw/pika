@@ -18,7 +18,11 @@ export interface Surroundings {
 	cell: { width: number; height: number };
 }
 
-export function useKeptInside(field: RefObject<HTMLTextAreaElement | null>, open: boolean, find: (field: HTMLTextAreaElement) => Surroundings | null): void {
+export function useKeptInside(
+	field: RefObject<HTMLTextAreaElement | null>,
+	open: boolean,
+	find: (field: HTMLTextAreaElement) => Surroundings | null,
+): void {
 	const latest = useRef(find);
 	const placing = useRef<(() => void) | undefined>(undefined);
 	useLayoutEffect(() => {

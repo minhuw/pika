@@ -4,8 +4,8 @@ import { createMemoryDocuments } from "@pika/documents/memory";
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
 import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
+import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
 import type { DocumentAgents } from "../src/documents/host";
 import type { DocumentMode } from "../src/documents/mode";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
@@ -44,16 +44,24 @@ function start(at: string | null = "doc", mode: DocumentMode = sampleMode) {
 		const [id, setId] = useState(at ?? undefined);
 		return (
 			<WorkspaceShellProvider store={store}>
-				<DocumentsWorkspace client={own.client} loaders={{ text: async () => ({ default: mode }) }} darwinDesktop={false} column={{ open: true, onOpenChange() {}, width: null, onWidthChange() {} }} activityRail={null} {...(id ? { documentId: id } : {})} onOpenDocument={setId} keysRef={{ current: {} }} agents={agents} />
+				<DocumentsWorkspace
+					client={own.client}
+					loaders={{ text: async () => ({ default: mode }) }}
+					darwinDesktop={false}
+					column={{ open: true, onOpenChange() {}, width: null, onWidthChange() {} }}
+					activityRail={null}
+					{...(id ? { documentId: id } : {})}
+					onOpenDocument={setId}
+					keysRef={{ current: {} }}
+					agents={agents}
+				/>
 			</WorkspaceShellProvider>
 		);
 	}
 	renderWithApi(<Page />, (async () => new Response("{}")) as typeof fetch);
 	const title = async () => (await backend.client.list()).items[0]!.title;
 	const titleEntries = async () =>
-		(await local.outbox.list())
-			.filter((l) => l.address === docAddress("doc"))
-			.flatMap((l) => l.entries.filter((e) => e.kind === "title"));
+		(await local.outbox.list()).filter((l) => l.address === docAddress("doc")).flatMap((l) => l.entries.filter((e) => e.kind === "title"));
 	return { backend: { ...backend, ...own }, local, title, titleEntries };
 }
 beforeEach(() => {
@@ -61,14 +69,22 @@ beforeEach(() => {
 	Element.prototype.scrollIntoView = () => {};
 	vi.stubGlobal("innerWidth", 1_512);
 	vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1_200);
-	vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+			unobserve() {}
+		},
+	);
 });
 afterEach(() => {
 	cleanup();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
-const refuse = (client: ReturnType<typeof start>["backend"]["client"]) => vi.spyOn(client, "rename").mockRejectedValueOnce(new Error("This needs a connection."));
+const refuse = (client: ReturnType<typeof start>["backend"]["client"]) =>
+	vi.spyOn(client, "rename").mockRejectedValueOnce(new Error("This needs a connection."));
 
 describe("the title of an open document", () => {
 	it("that is not taken stays in its field with the reason, and Enter tries again", async () => {
@@ -98,7 +114,9 @@ describe("the title of an open document", () => {
 		await waitFor(() => expect(reason()).not.toBe(""));
 		await click("[data-close-document]");
 		await click("[data-open-document='doc']");
-		await waitFor(() => expect(listed()).toEqual([expect.stringMatching(/Title of the document was not saved: This needs a connection\..*Plan/s)]));
+		await waitFor(() =>
+			expect(listed()).toEqual([expect.stringMatching(/Title of the document was not saved: This needs a connection\..*Plan/s)]),
+		);
 		await click("[data-document-title]");
 		expect([field()!.value, listed()]).toEqual(["Plan", []]);
 		await press("Escape");
@@ -126,7 +144,11 @@ describe("the title of an open document", () => {
 		// Closing and returning lists the refused title in "Only here" without silently overwriting.
 		await click("[data-close-document]");
 		await click("[data-open-document='doc']");
-		await waitFor(() => expect(listed()).toEqual([expect.stringMatching(/Title of the document was not saved: The title changed while you were editing\..*My Title/s)]));
+		await waitFor(() =>
+			expect(listed()).toEqual([
+				expect.stringMatching(/Title of the document was not saved: The title changed while you were editing\..*My Title/s),
+			]),
+		);
 		expect(await title()).toBe("Other Title");
 	});
 	it("lists the unsaved title in Only here when the document is deleted elsewhere while renaming (case A19)", async () => {
@@ -179,7 +201,10 @@ describe("a rename in the list", () => {
 	};
 	it("is done while an export runs", async () => {
 		let finish!: () => void;
-		const slow: DocumentMode = { ...sampleMode, exports: [{ id: "txt", label: "Text", run: () => new Promise<void>((done) => (finish = done)) }] };
+		const slow: DocumentMode = {
+			...sampleMode,
+			exports: [{ id: "txt", label: "Text", run: () => new Promise<void>((done) => (finish = done)) }],
+		};
 		const { title } = start(null, slow);
 		await click("[data-document-actions='doc']");
 		await click("[data-export-document='txt']");

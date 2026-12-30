@@ -32,7 +32,9 @@ export async function importIntoNew(files: File[], { table }: Pick<DocumentSessi
 		const [question] = questionsOf(preview, targets, schema);
 		if (question) {
 			const what = question.about === "dateOrder" ? "dates" : "numbers";
-			throw new Error(`"${question.column}" has ${what} that can be read in two ways, such as ${question.example}. ${ELSEWHERE}: it asks how to read them.`);
+			throw new Error(
+				`"${question.column}" has ${what} that can be read in two ways, such as ${question.example}. ${ELSEWHERE}: it asks how to read them.`,
+			);
 		}
 		const job = table.importCsv({
 			chunks: utf8Chunks(source),
@@ -50,6 +52,9 @@ export async function importIntoNew(files: File[], { table }: Pick<DocumentSessi
 	} catch (error) {
 		const { message, cells } = problemOf(error);
 		const [first] = cells;
-		throw new Error(first ? `${message} Line ${first.line}, ${first.column}: ${first.refusal.message}. ${ELSEWHERE} to leave such cells empty.` : message, { cause: error });
+		throw new Error(
+			first ? `${message} Line ${first.line}, ${first.column}: ${first.refusal.message}. ${ELSEWHERE} to leave such cells empty.` : message,
+			{ cause: error },
+		);
 	}
 }

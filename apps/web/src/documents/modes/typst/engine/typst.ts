@@ -1,6 +1,7 @@
 /** The Typst engine: keeps a worker's files equal to the input and typesets only the newest input. */
-import type { EngineHeading, EngineHit, EngineInput, EngineRect, EngineResult, TypesetEngine } from "./engine";
+
 import { LoadError } from "./download";
+import type { EngineHeading, EngineHit, EngineInput, EngineRect, EngineResult, TypesetEngine } from "./engine";
 import { fontsFor } from "./fonts";
 import type { WorkerRequest, WorkerResponse } from "./worker";
 
@@ -104,7 +105,13 @@ export function createTypstEngine(startWorker: () => Worker, limitMs = COMPILE_L
 		done.catch(() => {});
 		// A new worker always loads fonts, and it answers that only once it has the compiler too.
 		await Promise.all(downloads);
-		const timer = setTimeout(() => stop(`Typesetting took longer than ${limitMs / 1000} seconds and was stopped. A busy computer can cause this too, so you can try again.`), limitMs);
+		const timer = setTimeout(
+			() =>
+				stop(
+					`Typesetting took longer than ${limitMs / 1000} seconds and was stopped. A busy computer can cause this too, so you can try again.`,
+				),
+			limitMs,
+		);
 		try {
 			await done;
 		} finally {

@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import OpenFile from "../src/documents/OpenFile";
 import { loadMode, MODE_LOADERS } from "../src/documents/registry";
-import type { FileProposal, FileReview, NodeEvent, RequestType, Requests, Results } from "../src/nodes/contract";
+import type { FileProposal, FileReview, NodeEvent, Requests, RequestType, Results } from "../src/nodes/contract";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
 import { NodeFiles } from "../src/nodes/files";
 import { Disk } from "./support/disk";
@@ -43,10 +43,25 @@ afterEach(() => {
 
 function View({ store, root = ROOT }: { store: EditorStore; root?: string }) {
 	const { tabs, offline } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-	return <OpenFile store={store} tab={tabs[0] as FileTab} nodeName="Studio" connected={!offline} root={root} branch="main" comparison={null} onOpenCode={() => {}} />;
+	return (
+		<OpenFile
+			store={store}
+			tab={tabs[0] as FileTab}
+			nodeName="Studio"
+			connected={!offline}
+			root={root}
+			branch="main"
+			comparison={null}
+			onOpenCode={() => {}}
+		/>
+	);
 }
 
-async function openMarkdown(md: string, files: Record<string, Buffer> = {}, extra?: { path?: string; root?: string; review?: FileReview; disk?: Disk }) {
+async function openMarkdown(
+	md: string,
+	files: Record<string, Buffer> = {},
+	extra?: { path?: string; root?: string; review?: FileReview; disk?: Disk },
+) {
 	const path = extra?.path ?? PATH;
 	const root = extra?.root ?? ROOT;
 	const disk = extra?.disk ?? new Disk();

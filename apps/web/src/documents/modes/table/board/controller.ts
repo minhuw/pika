@@ -25,19 +25,30 @@ import {
 	type ViewId,
 	type ViewSettings,
 } from "@pika/documents/table";
-import type { HolderRef } from "../cells";
 import { createStore, type StoreApi } from "zustand";
 import { errorText } from "../../../hooks";
 import { shownText } from "../CellView";
-import { clipped, type Described, describeCards, type RowsView } from "../describe";
-import type { RangeOutcome } from "../ranges";
+import type { HolderRef } from "../cells";
 import { isEditable, type ShownColumn, shownColumns } from "../columns";
+import { clipped, type Described, describeCards, type RowsView } from "../describe";
 import { sendEdit, takeBack } from "../edit/send";
 import type { AuthorOf } from "../edit/value";
 import { chosenOptions, hasOptions, optionsOf } from "../options";
 import { orderDecision } from "../order";
+import type { RangeOutcome } from "../ranges";
 import { followIndex } from "../selection";
-import { CARD_GAP, COLUMN_WIDTH, cardHeight, type List, listOffsets, listsBetween, listsOf, stepGap, visibleCards, windowAround } from "./layout";
+import {
+	CARD_GAP,
+	COLUMN_WIDTH,
+	cardHeight,
+	type List,
+	listOffsets,
+	listsBetween,
+	listsOf,
+	stepGap,
+	visibleCards,
+	windowAround,
+} from "./layout";
 
 /** A card and where it was seen last. */
 export interface CardRef {
@@ -230,7 +241,14 @@ export class BoardController implements RowsView {
 		const { primary } = this.state;
 		const value = primary && row?.cells[primary.id];
 		if (!primary || value === undefined || value === null) return "Untitled";
-		return (hasOptions(primary) ? chosenOptions(primary, value).map(({ name }) => name).join(", ") : shownText(primary, value)).slice(0, 300) || "Untitled";
+		return (
+			(hasOptions(primary)
+				? chosenOptions(primary, value)
+						.map(({ name }) => name)
+						.join(", ")
+				: shownText(primary, value)
+			).slice(0, 300) || "Untitled"
+		);
 	}
 	nameOf({ value }: Pick<List, "value">): string {
 		const { group } = this.state;
@@ -262,7 +280,12 @@ export class BoardController implements RowsView {
 		const input: TableQueryInput = {
 			timeZone: HERE,
 			...this.options.input,
-			definition: { ...(filter && { filter }), ...(sorts && { sorts }), group: { ...view.group, showEmptyGroups: true, ...(this.folded && { collapsed: [...this.folded] }) }, columnIds },
+			definition: {
+				...(filter && { filter }),
+				...(sorts && { sorts }),
+				group: { ...view.group, showEmptyGroups: true, ...(this.folded && { collapsed: [...this.folded] }) },
+				columnIds,
+			},
 		};
 		const asked = JSON.stringify(input);
 		if (asked === this.asked) return this.update({});
@@ -282,7 +305,12 @@ export class BoardController implements RowsView {
 		if (JSON.stringify(input ?? {}) === JSON.stringify(this.options.input ?? {})) return;
 		if (input) this.options.input = input;
 		else delete this.options.input;
-		this.update({ tops: new Map(), scroll: new Map(this.state.lists.map(({ key }) => [key, { to: 0 }])), selected: new Map(), editing: undefined });
+		this.update({
+			tops: new Map(),
+			scroll: new Map(this.state.lists.map(({ key }) => [key, { to: 0 }])),
+			selected: new Map(),
+			editing: undefined,
+		});
 		this.viewChanged();
 	}
 	/** After an error. */
@@ -325,7 +353,10 @@ export class BoardController implements RowsView {
 			if (list.collapsed || (!isShown && !focused)) return;
 			const span = isShown ? visibleCards(state.tops.get(list.key) ?? 0, state.listHeight, pitch, list.count) : { from: 0, to: 0 };
 			const [from, to] = [Math.max(0, span.from - 3), Math.min(list.count, span.to + 3)];
-			const cards = Array.from({ length: Math.max(0, to - from) }, (_, i): DrawnCard => ({ index: from + i, row: this.rowAt(list.key, from + i) }));
+			const cards = Array.from(
+				{ length: Math.max(0, to - from) },
+				(_, i): DrawnCard => ({ index: from + i, row: this.rowAt(list.key, from + i) }),
+			);
 			if (focused && state.focusRow) {
 				const { focusRow } = state;
 				if (focused.index < from || focused.index >= to) cards.push({ index: focused.index, row: focusRow });
@@ -343,7 +374,8 @@ export class BoardController implements RowsView {
 		const query = this.opened;
 		if (this.disposed || !query) return;
 		const { editing, composing, drag, selected, focus, lists, tops, listHeight, left, width } = this.state;
-		const held = orderDecision({ editing: editing !== undefined, composing, dragging: drag !== undefined, selectedCells: selected.size }) === "hold";
+		const held =
+			orderDecision({ editing: editing !== undefined, composing, dragging: drag !== undefined, selectedCells: selected.size }) === "hold";
 		if (held) this.release ??= query.hold();
 		const pin = focus?.rowId ?? null;
 		if (pin !== this.pinned) {
@@ -407,7 +439,8 @@ export class BoardController implements RowsView {
 			const found = this.locate(card.rowId);
 			if (found) return found;
 			const { pinned } = change ?? {};
-			if (pinned?.rowId === card.rowId) return pinned.index === null ? null : { rowId: card.rowId, key: pinned.groupKey ?? card.key, index: pinned.index };
+			if (pinned?.rowId === card.rowId)
+				return pinned.index === null ? null : { rowId: card.rowId, key: pinned.groupKey ?? card.key, index: pinned.index };
 			const splices = splicesOf(card.key);
 			const index = splices && followIndex(card.index, splices);
 			return typeof index === "number" ? { ...card, index } : undefined;
@@ -455,7 +488,11 @@ export class BoardController implements RowsView {
 		if (sought.size > 0) void this.find(sought);
 	}
 	/** The focus never goes to a card nobody chose: to one that is still selected, or nowhere, which is said. */
-	private withoutLost(before: Pick<BoardState, "focus" | "selected">, focus: CardRef | undefined, selected: ReadonlyMap<RowId, CardRef>): Partial<BoardState> {
+	private withoutLost(
+		before: Pick<BoardState, "focus" | "selected">,
+		focus: CardRef | undefined,
+		selected: ReadonlyMap<RowId, CardRef>,
+	): Partial<BoardState> {
 		const next = focus ?? [...selected.values()].at(-1);
 		if (before.focus && !next) this.left = before.focus;
 		const isLost = before.focus !== undefined && !next && before.selected.size > 0;
@@ -472,7 +509,9 @@ export class BoardController implements RowsView {
 				if (!sought.has(card.rowId)) return card;
 				const place = this.locate(card.rowId) ?? found.get(card.rowId);
 				const key = place ? ("key" in place ? place.key : place.groupKey) : undefined;
-				return place && key !== undefined && this.list(key)?.collapsed === false ? { rowId: card.rowId, key, index: place.index } : undefined;
+				return place && key !== undefined && this.list(key)?.collapsed === false
+					? { rowId: card.rowId, key, index: place.index }
+					: undefined;
 			};
 			const { focus, selected } = this.state;
 			const rest = new Map([...selected.values()].flatMap((card) => now(card) ?? []).map((card) => [card.rowId, card]));
@@ -645,7 +684,9 @@ export class BoardController implements RowsView {
 	}
 	rectOfSelection(): DOMRect | null {
 		// Only what is drawn has a place, and no more is ever drawn than fits.
-		const drawn = [...this.state.drawn.values()].flatMap((cards) => cards.flatMap(({ row }) => (row && this.state.selected.has(row.id) ? [row.id] : [])));
+		const drawn = [...this.state.drawn.values()].flatMap((cards) =>
+			cards.flatMap(({ row }) => (row && this.state.selected.has(row.id) ? [row.id] : [])),
+		);
 		return this.rectOfCards(drawn);
 	}
 	rectOf(place: TablePlace): DOMRect | null {
@@ -662,7 +703,8 @@ export class BoardController implements RowsView {
 	}
 	async reveal(rowId: RowId, columnId?: string): Promise<boolean> {
 		const { primary, group, properties } = this.state;
-		const isShown = columnId === undefined || columnId === primary?.id || columnId === group?.id || properties.some((column) => column.id === columnId);
+		const isShown =
+			columnId === undefined || columnId === primary?.id || columnId === group?.id || properties.some((column) => column.id === columnId);
 		if (!this.opened || !isShown) return false;
 		this.cancelDrag();
 		const mine = ++this.focusCount;
@@ -698,7 +740,9 @@ export class BoardController implements RowsView {
 			if (query.state.get().revision !== revision) continue;
 			const cards = found.flatMap((card): CardRef[] => {
 				const key = card && ("key" in card ? card.key : card.groupKey);
-				return card && typeof key === "string" && !(this.list(key)?.collapsed ?? true) ? [{ rowId: card.rowId, key, index: card.index }] : [];
+				return card && typeof key === "string" && !(this.list(key)?.collapsed ?? true)
+					? [{ rowId: card.rowId, key, index: card.index }]
+					: [];
 			});
 			const [first] = cards;
 			if (!first || cards.length < rowIds.length) return "rows-hidden";
@@ -787,7 +831,8 @@ export class BoardController implements RowsView {
 	insertCard({ key, value, count: size }: List): void {
 		const { group, lists } = this.state;
 		if (!group || !this.canRegroup) return this.say(this.readOnly ? READ_ONLY : this.fixed());
-		if (lists.reduce((sum, list) => sum + list.count, 0) >= TABLE_LIMITS.rows) return this.say(`A table has at most ${count.format(TABLE_LIMITS.rows)} rows.`);
+		if (lists.reduce((sum, list) => sum + list.count, 0) >= TABLE_LIMITS.rows)
+			return this.say(`A table has at most ${count.format(TABLE_LIMITS.rows)} rows.`);
 		const rowId = newId("row");
 		const cells = value === null ? {} : { [group.id]: value };
 		const card = { rowId, key, index: size };
@@ -824,7 +869,9 @@ export class BoardController implements RowsView {
 			notice: undefined,
 		});
 		const what = cards.length > 1 ? `${cards.length} cards` : this.title(this.state.focusRow);
-		this.announce(`${what} picked up, ${this.placeText({ key: card.key, index: card.index })}. Arrow keys move, Enter drops, Escape cancels.`);
+		this.announce(
+			`${what} picked up, ${this.placeText({ key: card.key, index: card.index })}. Arrow keys move, Enter drops, Escape cancels.`,
+		);
 		return true;
 	}
 	private placeText({ key, index }: Gap): string {
@@ -868,10 +915,14 @@ export class BoardController implements RowsView {
 			const line = index - Math.round((tops.get(key) ?? 0) / this.pitch);
 			over = { key: next.key, index: Math.max(0, Math.min(next.count, Math.round((tops.get(next.key) ?? 0) / this.pitch) + line)) };
 		}
-		this.update({ drag: { ...drag, over }, ...this.showing(over.key, Math.max(0, Math.min(over.index, (this.list(over.key)?.count ?? 1) - 1))) });
+		this.update({
+			drag: { ...drag, over },
+			...this.showing(over.key, Math.max(0, Math.min(over.index, (this.list(over.key)?.count ?? 1) - 1))),
+		});
 		this.announce(this.placeText(over));
 	}
-	private sortedText = (names: string): string => `The cards are sorted by ${names}, so they cannot be arranged by hand within a column. Remove the sort first.`;
+	private sortedText = (names: string): string =>
+		`The cards are sorted by ${names}, so they cannot be arranged by hand within a column. Remove the sort first.`;
 	/** Why the carried cards cannot be put down in the column. */
 	refusalFor(key: string): string | undefined {
 		const { drag } = this.state;
@@ -894,7 +945,10 @@ export class BoardController implements RowsView {
 		const list = this.list(over.key);
 		const refusal = this.refusalFor(over.key);
 		const own = new Set(drag.cards.map((card) => card.rowId));
-		const unmoved = drag.cards.length === 1 && drag.cards[0]!.key === over.key && (over.index === drag.cards[0]!.index || over.index === drag.cards[0]!.index + 1);
+		const unmoved =
+			drag.cards.length === 1 &&
+			drag.cards[0]!.key === over.key &&
+			(over.index === drag.cards[0]!.index || over.index === drag.cards[0]!.index + 1);
 		if (!list || unmoved || refusal !== undefined) {
 			this.update({ drag: undefined, notice: unmoved ? undefined : refusal });
 			return this.announce(refusal ?? "Dropped at its old place.");
@@ -932,7 +986,12 @@ export class BoardController implements RowsView {
 		if (stay.length === 0) return [{ op: "rows.move", rowIds: ids(come), place, set }];
 		return [
 			{ op: "rows.move", rowIds: ids(stay), place },
-			{ op: "rows.move", rowIds: ids(come), place: { after: stay.at(-1)!.rowId, before: typeof place === "object" ? place.before : null }, set },
+			{
+				op: "rows.move",
+				rowIds: ids(come),
+				place: { after: stay.at(-1)!.rowId, before: typeof place === "object" ? place.before : null },
+				set,
+			},
 		];
 	}
 	/** The nearest cards around a gap that stay where they are. */
@@ -942,7 +1001,10 @@ export class BoardController implements RowsView {
 		// Enough to pass over all that move or were deleted near it.
 		const reach = own.size + 20;
 		const [from, to] = [Math.max(0, gap - reach), Math.min(list.count, gap + reach)];
-		const near = (before: readonly RowId[], after: readonly RowId[]): RowPlace => ({ after: before.findLast(usable) ?? null, before: after.find(usable) ?? null });
+		const near = (before: readonly RowId[], after: readonly RowId[]): RowPlace => ({
+			after: before.findLast(usable) ?? null,
+			before: after.find(usable) ?? null,
+		});
 		const look = (index: number, step: 1 | -1): RowId | null | undefined => {
 			for (let i = index; i >= from && i < to; i += step) {
 				const row = this.rowAt(list.key, i);
@@ -985,8 +1047,10 @@ export class BoardController implements RowsView {
 		const descending = this.view?.group?.direction === "desc";
 		const ids = optionsOf(group).map(({ id }) => id);
 		const others = (descending ? lists.slice(gap) : lists.slice(0, gap).reverse()).filter((item) => item !== list);
-		const after = others.map(({ value }) => value).find((value): value is string => typeof value === "string" && ids.includes(value)) ?? null;
-		if (this.send([{ op: "option.move", columnId: group.id, optionId: list.value as string, after }])) this.announce(`${this.nameOf(list)} moved.`);
+		const after =
+			others.map(({ value }) => value).find((value): value is string => typeof value === "string" && ids.includes(value)) ?? null;
+		if (this.send([{ op: "option.move", columnId: group.id, optionId: list.value as string, after }]))
+			this.announce(`${this.nameOf(list)} moved.`);
 	}
 
 	/** Settings of the view are for everybody who opens it. */

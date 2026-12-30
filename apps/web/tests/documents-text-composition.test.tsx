@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** An input method's letters stay on the screen: only what it commits is written, as one step that can be undone. */
 import { createTextAnchor, resolveAnchorRange, sourceOf, textModule } from "@pika/docs-text";
-import type { DocumentsClient, DocumentSession } from "@pika/documents";
+import type { DocumentSession, DocumentsClient } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
 import { act, render } from "@testing-library/react";
 import { NodeSelection, type Selection, TextSelection } from "prosemirror-state";
@@ -57,7 +57,7 @@ describe("a composition in the rich view", () => {
 
 	it("is a step apart from the typing around it", async () => {
 		const { select, find, compose, both, undo, view } = await openRich("One.\n");
-		select(find(".") );
+		select(find("."));
 		view.dispatch(view.state.tr.insertText("a"));
 		await compose("中文", 0);
 		view.dom.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "b", keyCode: 66 }));
@@ -117,7 +117,8 @@ describe("a composition in the rich view", () => {
 	});
 
 	it("keeps what others write in the same paragraph, on both sides of it", async () => {
-		const { select, find, begin, show, end, remote, both, undo, seen, view, caretBehind, errors } = await openRich("One two three.\n\nEnd.\n");
+		const { select, find, begin, show, end, remote, both, undo, seen, view, caretBehind, errors } =
+			await openRich("One two three.\n\nEnd.\n");
 		select(find("two") + 3);
 		begin();
 		show("zhong");
@@ -201,7 +202,14 @@ describe("a composition in the rich view", () => {
 		select(find("two"));
 		begin();
 		show("zhong");
-		const undoKey = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "z", metaKey: true, isComposing: true, keyCode: 229 });
+		const undoKey = new KeyboardEvent("keydown", {
+			bubbles: true,
+			cancelable: true,
+			key: "z",
+			metaKey: true,
+			isComposing: true,
+			keyCode: 229,
+		});
 		view.dom.dispatchEvent(undoKey);
 		expect(undoKey.defaultPrevented).toBe(true);
 		expect(view.state.doc.textContent).toBe("One zhongtwo.");
@@ -226,14 +234,19 @@ describe("a composition in the rich view", () => {
 });
 
 type Rich = Awaited<ReturnType<typeof openRich>>;
-const words = (from: string, to: string) => ({ view, find }: Rich) => TextSelection.create(view.state.doc, find(from), find(to) + to.length);
-const node = (type: string) => ({ view }: Rich) => {
-	let at = -1;
-	view.state.doc.descendants((each, pos) => {
-		if (each.type.name === type) at = pos;
-	});
-	return NodeSelection.create(view.state.doc, at);
-};
+const words =
+	(from: string, to: string) =>
+	({ view, find }: Rich) =>
+		TextSelection.create(view.state.doc, find(from), find(to) + to.length);
+const node =
+	(type: string) =>
+	({ view }: Rich) => {
+		let at = -1;
+		view.state.doc.descendants((each, pos) => {
+			if (each.type.name === type) at = pos;
+		});
+		return NodeSelection.create(view.state.doc, at);
+	};
 const TABLE = "| a | b |\n| - | - |\n| c | d |\n";
 const SELECTED: readonly (readonly [string, string, (rich: Rich) => Selection])[] = [
 	["a word", "One two three.\n", words("two", "two")],
@@ -313,7 +326,11 @@ describe("a cancelled composition over a selection in the rich view", () => {
 	}
 
 	it("does not bring back what others deleted meanwhile, and selects the rest", async () => {
-		for (const [gone, rest, kept] of [["two three ", "One four.", ""], ["two ", "One three four.", "three "], ["wo thr", "One tee four.", "tee "]]) {
+		for (const [gone, rest, kept] of [
+			["two three ", "One four.", ""],
+			["two ", "One three four.", "three "],
+			["wo thr", "One tee four.", "tee "],
+		]) {
 			const { view, find, select, begin, show, end, remote, both, undo } = await openRich("One two three four.\n");
 			select(find("two"), find("four"));
 			begin();
@@ -364,7 +381,12 @@ describe("a cancelled composition over a selection in the rich view", () => {
 					if (typed) field.value = `${opened} more`;
 					await act(async () => void (await remote(old, theirs)));
 					if (typed) field.value = opened;
-					act(() => void field.dispatchEvent(way === "blur" ? new FocusEvent("blur") : new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })));
+					act(
+						() =>
+							void field.dispatchEvent(
+								way === "blur" ? new FocusEvent("blur") : new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }),
+							),
+					);
 					await act(() => wait(50));
 					await both(source.replace(old, theirs));
 					expect(text()).toBe(source.replace(old, theirs));
@@ -387,7 +409,10 @@ describe("a cancelled composition over a selection in the rich view", () => {
 	});
 
 	it("counts a commit as a result, also when it equals the selection or a part of it", async () => {
-		for (const [result, expected] of [["two", "One two three.\n"], ["tw", "One tw three.\n"]]) {
+		for (const [result, expected] of [
+			["two", "One two three.\n"],
+			["tw", "One tw three.\n"],
+		]) {
 			const { view, find, select, compose, both } = await openRich("One two three.\n");
 			select(find("two"), find("two") + 3);
 			await compose(result, 0);
@@ -459,7 +484,10 @@ describe("a cancelled composition over a selection in the rich view", () => {
 	});
 
 	it("does not trust the page when it lost more than the selection", async () => {
-		for (const [result, expected] of [["", "One two **three** four.\n"], ["中文", "One 中文 four.\n"]]) {
+		for (const [result, expected] of [
+			["", "One two **three** four.\n"],
+			["中文", "One 中文 four.\n"],
+		]) {
 			const { view, find, select, begin, show, both, undo, local } = await openRich("One two **three** four.\n");
 			select(find("two"), find("three") + 5);
 			begin();
@@ -524,7 +552,13 @@ describe("a cancelled composition over a selection in the rich view", () => {
 
 describe("a composition in the Markdown source", () => {
 	beforeAll(() => {
-		vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }));
+		vi.stubGlobal("matchMedia", () => ({
+			matches: false,
+			addEventListener() {},
+			removeEventListener() {},
+			addListener() {},
+			removeListener() {},
+		}));
 		vi.stubGlobal(
 			"ResizeObserver",
 			class {
@@ -555,7 +589,8 @@ describe("a composition in the Markdown source", () => {
 		const editor = monaco.editor.getEditors().find((each) => !known.has(each));
 		const model = editor?.getModel();
 		if (!editor || !model) throw new Error("no editor");
-		const caret = (from: number, to = from) => editor.setSelection(monaco.Range.fromPositions(model.getPositionAt(from), model.getPositionAt(to)));
+		const caret = (from: number, to = from) =>
+			editor.setSelection(monaco.Range.fromPositions(model.getPositionAt(from), model.getPositionAt(to)));
 		let shown = 0;
 		const begin = () => {
 			editor.trigger("keyboard", "compositionStart", {});
@@ -564,7 +599,13 @@ describe("a composition in the Markdown source", () => {
 		const show = (letters: string) => {
 			// As Monaco itself: the first letters are typed over the selection.
 			if (shown === 0) editor.trigger("keyboard", "type", { text: letters });
-			else editor.trigger("keyboard", "compositionType", { text: letters, replacePrevCharCnt: shown, replaceNextCharCnt: 0, positionDelta: 0 });
+			else
+				editor.trigger("keyboard", "compositionType", {
+					text: letters,
+					replacePrevCharCnt: shown,
+					replaceNextCharCnt: 0,
+					positionDelta: 0,
+				});
 			shown = letters.length;
 		};
 		const end = (result: string) => {
@@ -578,7 +619,20 @@ describe("a composition in the Markdown source", () => {
 			end(result);
 		};
 		const head = () => model.getOffsetAt(editor.getPosition() ?? { lineNumber: 1, column: 1 });
-		return { ...two, editor, model, caret, begin, show, end, compose, head, undo: undoOf(two.session), close: () => act(() => close()), shell };
+		return {
+			...two,
+			editor,
+			model,
+			caret,
+			begin,
+			show,
+			end,
+			compose,
+			head,
+			undo: undoOf(two.session),
+			close: () => act(() => close()),
+			shell,
+		};
 	}
 
 	it("writes only the result, as one step", async () => {
@@ -661,9 +715,15 @@ describe("a composition in the Markdown source", () => {
 
 	for (const kind of ["rich", "source"] as const) {
 		it(`keeps what is seen when the document is left in the middle, in the ${kind} view`, async () => {
-			const memory = createMemoryDocuments({ modules: [textModule], seed: [{ id: "doc_1", type: "text", title: "T", source: "One two.\n" }] });
+			const memory = createMemoryDocuments({
+				modules: [textModule],
+				seed: [{ id: "doc_1", type: "text", title: "T", source: "One two.\n" }],
+			});
 			const { monaco } = await import("../src/nodes/monaco/setup");
-			const View = kind === "rich" ? (await import("../src/documents/modes/text/RichView")).RichView : (await import("../src/documents/modes/text/SourceView")).default;
+			const View =
+				kind === "rich"
+					? (await import("../src/documents/modes/text/RichView")).RichView
+					: (await import("../src/documents/modes/text/SourceView")).default;
 			const known = new Set(monaco.editor.getEditors());
 			const { unmount: leave, container } = render(<Page client={memory.client} View={View} />);
 			await vi.waitFor(() => expect(container.querySelector("[data-text-view]")).not.toBeNull());
@@ -732,7 +792,11 @@ describe("a composition in the Markdown source", () => {
 	});
 
 	it("does not bring back what others deleted meanwhile, and selects the rest", async () => {
-		for (const [gone, rest, kept] of [["two three ", "One four.\n", ""], ["two ", "One three four.\n", "three "], ["wo thr", "One tee four.\n", "tee "]]) {
+		for (const [gone, rest, kept] of [
+			["two three ", "One four.\n", ""],
+			["two ", "One three four.\n", "three "],
+			["wo thr", "One tee four.\n", "tee "],
+		]) {
 			const { caret, begin, show, end, remote, both, undo, model, editor } = await openSource("One two three four.\n");
 			caret(4, 14);
 			begin();

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import type { DocumentSession, RevertResult } from "@pika/documents";
+
 import { textModule } from "@pika/docs-text";
+import type { DocumentSession, RevertResult } from "@pika/documents";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import * as Y from "yjs";

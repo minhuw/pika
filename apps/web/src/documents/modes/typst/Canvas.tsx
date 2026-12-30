@@ -1,7 +1,9 @@
 /** Source beside typeset pages, for every mode with a `SourceController`. Nothing here may load an engine. */
-import { createStore, type DocAnchor } from "@pika/documents";
+
 import { fileAnchor, lineOf, resolveFileAnchor, type SourceFile } from "@pika/docs-source";
+import { createStore, type DocAnchor } from "@pika/documents";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable } from "../../../components/ui/pressable";
 import { usePhoneViewport } from "../../../lib/phone";
 import { sanitize } from "../../../nodes/contract";
 import { clearDocumentProblems, setDocumentProblems } from "../../../nodes/editor-status";
@@ -49,10 +51,7 @@ function AbsentFileView({
 	onOpen: (id: string) => void;
 }) {
 	return (
-		<div
-			className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 text-ui text-ink"
-			data-absent-file={path}
-		>
+		<div className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 text-ui text-ink" data-absent-file={path}>
 			<div className="flex flex-col gap-1">
 				<p className="font-mono text-meta text-subtle">{sanitize(path)}</p>
 				<p className="text-ui text-ink" role="status">
@@ -65,14 +64,13 @@ function AbsentFileView({
 					<ul className="flex flex-col gap-px">
 						{files.map((file) => (
 							<li key={file.id}>
-								<button
-									type="button"
+								<Pressable
 									className="flex h-7 items-center rounded-sm px-2 text-left text-ui text-blue hover:bg-hover hover:underline"
 									onClick={() => onOpen(file.id)}
 									data-absent-open={file.path}
 								>
 									{sanitize(file.path)}
-								</button>
+								</Pressable>
 							</li>
 						))}
 					</ul>
@@ -104,7 +102,9 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 	const state = useStore(controller.state);
 	const phone = usePhoneViewport();
 	const folderBranch = useStore(isFolderSession(session) ? session.branch : NO_BRANCH);
-	const waitingPaths = useStore(isFolderSession(session) && !session.readOnly && session.compile.waitingPaths ? session.compile.waitingPaths : NO_WAITING);
+	const waitingPaths = useStore(
+		isFolderSession(session) && !session.readOnly && session.compile.waitingPaths ? session.compile.waitingPaths : NO_WAITING,
+	);
 	const editor = useRef<SourceHandle>(null);
 	const overlay = useRef<HTMLDivElement>(null);
 	const follow = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -227,9 +227,7 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 				return place ? [{ kind, id, from: place.from, to: place.to, active: on }] : [];
 			});
 		const proposals = (shell.review?.groups ?? []).flatMap((proposal) =>
-			proposal.edits.flatMap((edit) =>
-				edit.anchor ? [{ id: edit.id, anchor: edit.anchor, active: edit.id === shell.activeChange }] : [],
-			),
+			proposal.edits.flatMap((edit) => (edit.anchor ? [{ id: edit.id, anchor: edit.anchor, active: edit.id === shell.activeChange }] : [])),
 		);
 		return [...of("change", shell.changes), ...of("change", proposals), ...of("thread", shell.threads)];
 	}, [files, shell.activeChange, shell.changes, shell.review, shell.threads, state.activeId]);
@@ -251,9 +249,15 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 	const fix = (items: readonly EngineProblem[]) => {
 		const [first] = items;
 		const file = first?.place && state.files.find((item) => item.path === first.place!.path);
-		const anchor = items.length === 1 && file?.text ? fileAnchor(file, first!.place!.start, Math.max(first!.place!.end, first!.place!.start + 1)) : undefined;
+		const anchor =
+			items.length === 1 && file?.text
+				? fileAnchor(file, first!.place!.start, Math.max(first!.place!.end, first!.place!.start + 1))
+				: undefined;
 		const list = items.map((item) => `- ${[lineLabel(item), item.message, ...item.hints].filter(Boolean).join(": ")}`).join("\n");
-		askAgent({ prompt: `${words.broken}. Fix ${items.length === 1 ? "this error" : "these errors"}:\n${list}`, ...(anchor && { anchor, quote: anchor.quote }) });
+		askAgent({
+			prompt: `${words.broken}. Fix ${items.length === 1 ? "this error" : "these errors"}:\n${list}`,
+			...(anchor && { anchor, quote: anchor.quote }),
+		});
 	};
 
 	const problemsInPreview = phone && state.view === "preview";

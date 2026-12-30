@@ -13,7 +13,11 @@ export function registerLatex({ languages }: typeof monaco): void {
 	languages.setLanguageConfiguration("latex", {
 		wordPattern: WORD,
 		comments: { lineComment: "%" },
-		brackets: [["{", "}"], ["[", "]"], ["(", ")"]],
+		brackets: [
+			["{", "}"],
+			["[", "]"],
+			["(", ")"],
+		],
 		autoClosingPairs: [
 			{ open: "{", close: "}" },
 			{ open: "[", close: "]" },
@@ -25,10 +29,19 @@ export function registerLatex({ languages }: typeof monaco): void {
 		tokenizer: {
 			root: [
 				{ include: "@common" },
-				[/(\\begin\s*)(\{)((?:[vV]erbatim|lstlisting|minted|comment)\*?)(\})/, ["keyword", "@brackets", "type", { token: "@brackets", next: "@verbatim.$3" }]],
-				[/(\\begin\s*)(\{)((?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath|math)\*?)(\})/, ["keyword", "@brackets", "type", { token: "@brackets", next: "@formula.$3" }]],
+				[
+					/(\\begin\s*)(\{)((?:[vV]erbatim|lstlisting|minted|comment)\*?)(\})/,
+					["keyword", "@brackets", "type", { token: "@brackets", next: "@verbatim.$3" }],
+				],
+				[
+					/(\\begin\s*)(\{)((?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath|math)\*?)(\})/,
+					["keyword", "@brackets", "type", { token: "@brackets", next: "@formula.$3" }],
+				],
 				[/(\\(?:begin|end)\s*)(\{)([^{}]*)(\})/, ["keyword", "@brackets", "type", "@brackets"]],
-				[/(\\(?!href|hyperref)(?:label|bibitem|[a-zA-Z]*ref|[a-zA-Z]*[cC]ite[a-zA-Z]*)\*?)((?:\[[^\]]*\])*)(\{)([^{}]*)(\})/, ["keyword", "", "@brackets", "tag", "@brackets"]],
+				[
+					/(\\(?!href|hyperref)(?:label|bibitem|[a-zA-Z]*ref|[a-zA-Z]*[cC]ite[a-zA-Z]*)\*?)((?:\[[^\]]*\])*)(\{)([^{}]*)(\})/,
+					["keyword", "", "@brackets", "tag", "@brackets"],
+				],
 				[/\\verb\*?([^\sa-zA-Z*]).*?\1/, "string"],
 				[/\\\[/, "number", "@display"],
 				[/\\\(/, "number", "@inline"],
@@ -54,12 +67,7 @@ export function registerLatex({ languages }: typeof monaco): void {
 				[/^\s*$/, "", "@pop"],
 				{ include: "@symbols" },
 			],
-			symbols: [
-				{ include: "@common" },
-				[/\\[a-zA-Z@]+\*?/, "type"],
-				[/\\./, "number"],
-				[/[^\\%$]+|\$/, "number"],
-			],
+			symbols: [{ include: "@common" }, [/\\[a-zA-Z@]+\*?/, "type"], [/\\./, "number"], [/[^\\%$]+|\$/, "number"]],
 			verbatim: [
 				[/\\end\s*\{([^{}]*)\}/, { cases: { "$1==$S2": { token: "@rematch", next: "@pop" }, "@default": "string" } }],
 				[/[^\\]+|\\/, "string"],
@@ -71,7 +79,10 @@ export function registerLatex({ languages }: typeof monaco): void {
 	languages.setLanguageConfiguration("bibtex", {
 		wordPattern: WORD,
 		comments: { lineComment: "%" },
-		brackets: [["{", "}"], ["(", ")"]],
+		brackets: [
+			["{", "}"],
+			["(", ")"],
+		],
 		autoClosingPairs: [
 			{ open: "{", close: "}" },
 			{ open: "(", close: ")" },
@@ -103,17 +114,8 @@ export function registerLatex({ languages }: typeof monaco): void {
 				[/[^\s,{}()"#]+/, "variable"],
 				[/[\s#(]+/, ""],
 			],
-			braces: [
-				[/\{/, "string", "@push"],
-				[/\}/, "string", "@pop"],
-				{ include: "@words" },
-			],
-			quoted: [
-				[/\{/, "string", "@braces"],
-				[/"/, "string", "@pop"],
-				{ include: "@words" },
-				[/\}/, "string"],
-			],
+			braces: [[/\{/, "string", "@push"], [/\}/, "string", "@pop"], { include: "@words" }],
+			quoted: [[/\{/, "string", "@braces"], [/"/, "string", "@pop"], { include: "@words" }, [/\}/, "string"]],
 			words: [
 				[/\\(?:[a-zA-Z]+|.)/, "string.escape"],
 				[/[^{}"\\]+|["\\]/, "string"],

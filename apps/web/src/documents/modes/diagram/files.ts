@@ -73,7 +73,10 @@ function openPage(session: DocumentSession, displayed = session) {
 }
 
 /** The open page, cut to the figure, with its images inside. */
-export async function svgOf(session: DocumentSession, displayed = session): Promise<{ markup: string; w: number; h: number; name: string }> {
+export async function svgOf(
+	session: DocumentSession,
+	displayed = session,
+): Promise<{ markup: string; w: number; h: number; name: string }> {
 	const { diagram, page, name } = openPage(session, displayed);
 	const images = new Map<string, string>();
 	for (const id of imagesOf({ ...diagram, pages: [page] })) {

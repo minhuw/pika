@@ -1,7 +1,7 @@
 /** The rich view: ProseMirror on the Markdown source. */
 import { createTextAnchor, resolveAnchorRange, sourceOf } from "@pika/docs-text";
-import type { DocAnchor } from "@pika/documents";
 import { RichDocument, schema, toMarkdown } from "@pika/docs-text/rich";
+import type { DocAnchor } from "@pika/documents";
 import { dropCursor } from "prosemirror-dropcursor";
 import { gapCursor } from "prosemirror-gapcursor";
 import { keymap } from "prosemirror-keymap";
@@ -13,10 +13,10 @@ import { type MouseEvent, useEffect, useLayoutEffect, useMemo, useRef, useState 
 import { finishFields } from "../../../lib/useField";
 import type { ModeProps } from "../../mode";
 import { FROM_SOURCE, RichBinding } from "./binding";
-import { atClosedEnd, baseKeymap, enterInTable, KEYS } from "./commands";
 import { changeDecorations, type InlineChange, inlineProposals, planChanges } from "./changes";
-import { besideOldWords, codePlugin, drawnWords, type MarkRange, marksKey, marksPlugin } from "./decorations";
+import { atClosedEnd, baseKeymap, enterInTable, KEYS } from "./commands";
 import { cursorsKey, cursorsPlugin, readCursors, writeCursor } from "./cursors";
+import { besideOldWords, codePlugin, drawnWords, type MarkRange, marksKey, marksPlugin } from "./decorations";
 import { insertImages, isImage, pickImages, storeDataImages } from "./images";
 import { nodeViews } from "./nodeViews";
 import { BlockHandle, BlockMenu, caretAnchor, LinkField, SlashMenu } from "./Overlays";
@@ -33,7 +33,9 @@ export function RichView({ session, shell }: ModeProps) {
 	const changePlaces = useRef(new Map<string, { inline: boolean; look?: string; order: number }>());
 	/** Old words that the owner opened. */
 	const opened = useRef(new Set<string>());
-	const live = useRef<{ view: EditorView; binding: RichBinding; rangeOf: (anchor: DocAnchor) => { from: number; to: number } | null } | undefined>(undefined);
+	const live = useRef<
+		{ view: EditorView; binding: RichBinding; rangeOf: (anchor: DocAnchor) => { from: number; to: number } | null } | undefined
+	>(undefined);
 	const shellRef = useRef(shell);
 	shellRef.current = shell;
 
@@ -61,7 +63,8 @@ export function RichView({ session, shell }: ModeProps) {
 			undoStep(session, step);
 			return true;
 		};
-		const writeOnBelow = (state: EditorState) => atClosedEnd(state) && (state.selection instanceof NodeSelection || view.endOfTextblock("down")) && binding.writeOn();
+		const writeOnBelow = (state: EditorState) =>
+			atClosedEnd(state) && (state.selection instanceof NodeSelection || view.endOfTextblock("down")) && binding.writeOn();
 		const writeOnAfterTable = (state: EditorState) => isInTable(state) && atClosedEnd(state) && binding.writeOn();
 		const view: EditorView = new EditorView(place.current, {
 			state: EditorState.create({
@@ -76,7 +79,9 @@ export function RichView({ session, shell }: ModeProps) {
 						},
 						// With something selected, the shell has taken it for the bar at the selection.
 						"Alt-F10": (state) => {
-							store.setState(isInTable(state) ? { tableMenu: true } : { blockMenu: caretAnchor(view, state.selection.head).getBoundingClientRect() });
+							store.setState(
+								isInTable(state) ? { tableMenu: true } : { blockMenu: caretAnchor(view, state.selection.head).getBoundingClientRect() },
+							);
 							return true;
 						},
 					}),
@@ -143,7 +148,8 @@ export function RichView({ session, shell }: ModeProps) {
 							handleClick(_view, _pos, event) {
 								const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
 								const href = link?.getAttribute("href") ?? "";
-								if (!link || !(event.metaKey || event.ctrlKey || shellRef.current.readOnly) || !/^(?:https?|mailto):/i.test(href)) return false;
+								if (!link || !(event.metaKey || event.ctrlKey || shellRef.current.readOnly) || !/^(?:https?|mailto):/i.test(href))
+									return false;
 								window.open(href, "_blank", "noopener,noreferrer");
 								return true;
 							},
@@ -217,17 +223,30 @@ export function RichView({ session, shell }: ModeProps) {
 		window.addEventListener("dragend", release, true);
 		const detach = binding.attach(view);
 		live.current = { view, binding, rangeOf };
-		store.setState({ editor: view, editorState: view.state, goTo, addImage: () => pickImages((files) => addFiles(files)), finish: () => binding.finish() });
+		store.setState({
+			editor: view,
+			editorState: view.state,
+			goTo,
+			addImage: () => pickImages((files) => addFiles(files)),
+			finish: () => binding.finish(),
+		});
 		const showCursors = () => {
 			if (!binding.current) return;
-			const cursors = readCursors(session).map((cursor) => ({ ...cursor, start: binding.rich.toPos(cursor.start, -1), end: binding.rich.toPos(cursor.end, -1) }));
+			const cursors = readCursors(session).map((cursor) => ({
+				...cursor,
+				start: binding.rich.toPos(cursor.start, -1),
+				end: binding.rich.toPos(cursor.end, -1),
+			}));
 			view.dispatch(view.state.tr.setMeta(cursorsKey, cursors));
 		};
 		session.awareness.on("change", showCursors);
 		binding.onSettled = () => {
 			// It became read-only during the composition.
 			if (shellRef.current.readOnly) view.setProps({});
-			store.setState({ editorState: view.state, slash: slashAfter(view.state.tr.setSelection(view.state.selection), view, store.getState().slash) });
+			store.setState({
+				editorState: view.state,
+				slash: slashAfter(view.state.tr.setSelection(view.state.selection), view, store.getState().slash),
+			});
 			select();
 			showCursors();
 		};
@@ -239,7 +258,11 @@ export function RichView({ session, shell }: ModeProps) {
 				const { doc: shown, tr } = view.state;
 				const node = shown.nodeAt(range.from);
 				const whole = node && !node.isText && range.from + node.nodeSize === range.to && NodeSelection.isSelectable(node);
-				view.dispatch(tr.setSelection(whole ? NodeSelection.create(shown, range.from) : TextSelection.between(shown.resolve(range.from), shown.resolve(range.to))));
+				view.dispatch(
+					tr.setSelection(
+						whole ? NodeSelection.create(shown, range.from) : TextSelection.between(shown.resolve(range.from), shown.resolve(range.to)),
+					),
+				);
 				if (focus) view.focus();
 				const rect = rectOfRange(view, range);
 				const box = scroller.current;
@@ -311,13 +334,22 @@ export function RichView({ session, shell }: ModeProps) {
 		const dom = live.current?.view.dom;
 		const last = dom?.lastElementChild;
 		// The text itself or a box around it, not a note beside it.
-		return dom !== undefined && last !== null && last !== undefined && (target as Node).contains(dom) && clientY > last.getBoundingClientRect().bottom;
+		return (
+			dom !== undefined &&
+			last !== null &&
+			last !== undefined &&
+			(target as Node).contains(dom) &&
+			clientY > last.getBoundingClientRect().bottom
+		);
 	};
 	const pressedBelow = useRef(false);
 
 	const { threads, pending: applied, readOnly } = shell;
 	const groups = shell.review?.groups;
-	const pending = useMemo<readonly InlineChange[]>(() => (groups?.length ? [...applied, ...inlineProposals(groups)] : applied), [applied, groups]);
+	const pending = useMemo<readonly InlineChange[]>(
+		() => (groups?.length ? [...applied, ...inlineProposals(groups)] : applied),
+		[applied, groups],
+	);
 	useEffect(() => {
 		// Asks `editable` again, which lets a composition end first.
 		live.current?.view.setProps({});
@@ -343,7 +375,8 @@ export function RichView({ session, shell }: ModeProps) {
 					const first = block.marks.find((mark) => mark.id === change.id)?.from ?? block.olds.find((old) => old.id === change.id)?.at;
 					const order = now.binding.toSource(first ?? block.units[0]?.from ?? block.end, 1);
 					const previous = locations.get(change.id);
-					if (!previous || (inline && !previous.inline)) locations.set(change.id, { inline, order, ...(change.look && { look: change.look }) });
+					if (!previous || (inline && !previous.inline))
+						locations.set(change.id, { inline, order, ...(change.look && { look: change.look }) });
 				}
 			}
 			// A missing key means this change is still waiting for the next plan.

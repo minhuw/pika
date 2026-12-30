@@ -1,5 +1,5 @@
 import type { SvgNode } from "@pika/docs-canvas";
-import { createElement, type CSSProperties, type ReactNode } from "react";
+import { type CSSProperties, createElement, type ReactNode } from "react";
 
 /** `font-family` to `fontFamily`; `data-` and `aria-` stay as they are. */
 const PROP_NAMES = new Map<string, string>();

@@ -126,7 +126,9 @@ describe("canvas clipboard in Firefox (body-targeted events)", () => {
 			standby.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
 			standby.value = "Hello世界";
 			standby.setSelectionRange(7, 7);
-			standby.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "世界", isComposing: true }));
+			standby.dispatchEvent(
+				new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "世界", isComposing: true }),
+			);
 			standby.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "世界" }));
 		});
 		await turn();
@@ -174,7 +176,10 @@ describe("canvas clipboard in Firefox (body-targeted events)", () => {
 		expect(view.slide()!.elements).toHaveLength(countBeforeCut);
 
 		// 4. Multi-select copy, paste, and cut (one undo step)
-		const allIds = view.slide()!.elements.filter((el) => el.parent === null).map((el) => el.id);
+		const allIds = view
+			.slide()!
+			.elements.filter((el) => el.parent === null)
+			.map((el) => el.id);
 		expect(allIds.length).toBeGreaterThan(1);
 		act(() => view.select(allIds));
 		stage.focus();
@@ -265,7 +270,9 @@ describe("canvas clipboard in Firefox (body-targeted events)", () => {
 			standby.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
 			standby.value = "Node中文";
 			standby.setSelectionRange(6, 6);
-			standby.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "中文", isComposing: true }));
+			standby.dispatchEvent(
+				new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "中文", isComposing: true }),
+			);
 			standby.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中文" }));
 		});
 		await turn();

@@ -14,7 +14,10 @@ export function Split({ view, source, preview, onMove }: { view: SplitView; sour
 	};
 	return (
 		<div ref={box} className="flex min-h-0 min-w-0 flex-1" data-split={view}>
-			<div className={cn("min-h-0 min-w-0 flex-col", view === "preview" ? "hidden" : "flex")} style={{ flex: view === "split" ? `${share} 1 0` : "1 1 0" }}>
+			<div
+				className={cn("min-h-0 min-w-0 flex-col", view === "preview" ? "hidden" : "flex")}
+				style={{ flex: view === "split" ? `${share} 1 0` : "1 1 0" }}
+			>
 				{source}
 			</div>
 			{view === "split" && (
@@ -59,4 +62,5 @@ const VIEWS: readonly { id: SplitView; label: string }[] = [
 	{ id: "split", label: "Split" },
 	{ id: "preview", label: "Preview" },
 ];
+
 export { VIEWS };

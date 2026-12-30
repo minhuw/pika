@@ -1,6 +1,7 @@
 /** The controller of a Typst document. It loads the compiler and the fonts, so only the Typst mode may import it. */
-import type { DocumentSession } from "@pika/documents";
+
 import { deleteTypstFile, setTypstMain, typstMain } from "@pika/docs-source";
+import type { DocumentSession } from "@pika/documents";
 import { FilesController, useSourceController } from "../source/controller";
 import { LoadError } from "./engine/download";
 import type { EngineFile, EnginePlace, EngineProblem, TypesetEngine } from "./engine/engine";

@@ -6,6 +6,7 @@
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useStore } from "zustand";
 import { cn } from "../../../components/ui";
+import { Textarea } from "../../../components/ui/textarea";
 import { historyOf } from "../../../lib/fieldHistory";
 import { isComposing, useComposition } from "../../hooks";
 import type { GridController } from "./controller";
@@ -54,7 +55,12 @@ export function CellField({
 		const { left: x, top: y } = scroller.getBoundingClientRect();
 		const { clientWidth, clientHeight } = scroller;
 		// The summaries lie at the lower edge; those of a short table follow its rows, and there the field lies over them.
-		const area = { left: x + (col === 0 ? 0 : offsets[1]!), top: y + HEADER_HEIGHT, right: x + clientWidth, bottom: y + clientHeight - SUMMARY_HEIGHT };
+		const area = {
+			left: x + (col === 0 ? 0 : offsets[1]!),
+			top: y + HEADER_HEIGHT,
+			right: x + clientWidth,
+			bottom: y + clientHeight - SUMMARY_HEIGHT,
+		};
 		return { scroller, area, cell: { width: least, height: ROW_HEIGHT } };
 	});
 
@@ -136,7 +142,7 @@ export function CellField({
 			className="pointer-events-none absolute"
 			style={{ top: line * ROW_HEIGHT, left, zIndex: editing ? (col === 0 ? 25 : 8) : 0 }}
 		>
-			<textarea
+			<Textarea
 				ref={ref}
 				rows={1}
 				spellCheck={false}
@@ -198,12 +204,16 @@ export function CellField({
 					else void grid.paste(event.clipboardData.getData("text/plain"));
 				}}
 				className={cn(
-					"block resize-none overflow-hidden px-2 py-1 text-ui text-ink",
+					"block min-h-0 w-auto resize-none overflow-hidden border-0 bg-transparent px-2 py-1 text-ui text-ink shadow-none placeholder:text-transparent focus:border-0 focus:shadow-none",
 					editing
-						? "field-sizing-content max-h-[240px] overflow-y-auto pointer-events-auto bg-raised shadow-float outline-2 -outline-offset-2 outline-accent"
+						? "field-sizing-content pointer-events-auto max-h-[240px] overflow-y-auto bg-raised shadow-float outline-2 -outline-offset-2 outline-accent"
 						: "opacity-0 outline-none",
 				)}
-				style={editing ? { minWidth: least, maxWidth: Math.max(least, Math.min(480, room)), minHeight: ROW_HEIGHT } : { width, height: ROW_HEIGHT }}
+				style={
+					editing
+						? { minWidth: least, maxWidth: Math.max(least, Math.min(480, room)), minHeight: ROW_HEIGHT }
+						: { width, height: ROW_HEIGHT }
+				}
 				data-cell-field={editing ? "open" : "idle"}
 			/>
 		</div>

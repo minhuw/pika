@@ -55,7 +55,9 @@ export function changeDescription(edits: readonly Words[], summary?: string, loo
 export function readChange(edits: readonly Words[]) {
 	return edits
 		.map((edit) =>
-			[edit.before && "Old text: “" + sanitize(edit.before.text) + "”.", edit.after && "New text: “" + sanitize(edit.after.text) + "”."].filter(Boolean).join(" "),
+			[edit.before && "Old text: “" + sanitize(edit.before.text) + "”.", edit.after && "New text: “" + sanitize(edit.after.text) + "”."]
+				.filter(Boolean)
+				.join(" "),
 		)
 		.join(" ");
 }

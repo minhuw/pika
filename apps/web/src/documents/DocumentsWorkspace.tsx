@@ -6,8 +6,8 @@ import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import type { SidebarColumnState } from "../nodes/chrome/SidebarColumn";
 import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { useCompanionOpen, useWorkspaceShellSelector } from "../pages/workspace/WorkspaceContext";
-import { DocumentsList } from "./DocumentsList";
 import { DocumentAccessHint, NodeUpdateHint } from "./DocumentAccessHint";
+import { DocumentsList } from "./DocumentsList";
 import type { DocumentAgents, DocumentKeys, DocumentMachines, MissingDocumentAccess, NodeUpdateRequired } from "./host";
 import { type DocumentRegions, OpenDocument } from "./OpenDocument";
 import { MODE_LOADERS, type ModeLoaders } from "./registry";
@@ -81,13 +81,7 @@ export function DocumentsWorkspace({
 
 	const frame = ({ sidebar, title, actions, canvas, showDock }: DocumentRegions) => {
 		return (
-			<WorkspaceFrame
-				darwinDesktop={darwinDesktop}
-				activityRail={activityRail}
-				overlays={overlays}
-				column={column}
-				sidebar={sidebar}
-			>
+			<WorkspaceFrame darwinDesktop={darwinDesktop} activityRail={activityRail} overlays={overlays} column={column} sidebar={sidebar}>
 				{/* The bar belongs to the document and ends at the agent, whose header goes on with the same line. */}
 				<div className="flex min-h-0 min-w-0 flex-1" data-workspace-subview="documents">
 					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -98,12 +92,14 @@ export function DocumentsWorkspace({
 							studioLeft={title}
 							studioActions={actions}
 							{...(documentId && dock
-								? { companion: {
+								? {
+										companion: {
 											open: companion.open && !showDock,
 											onToggle: () => {
 												if (!showDock?.()) companion.toggle();
 											},
-										} }
+										},
+									}
 								: {})}
 						/>
 						<section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Documents">

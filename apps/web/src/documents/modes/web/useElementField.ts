@@ -1,6 +1,15 @@
 /** The open field for the text of one element: which element it is for, where it stands, and what becomes of its words. */
+
+import {
+	elementLabel,
+	findHeldElement,
+	type HeldElement,
+	holdElement,
+	type PageElement,
+	type PageTree,
+	setElementText,
+} from "@pika/docs-source";
 import type { DocumentSession } from "@pika/documents";
-import { elementLabel, findHeldElement, type HeldElement, holdElement, type PageElement, type PageTree, setElementText } from "@pika/docs-source";
 import type { Entry } from "@pika/outbox";
 import { useCallback, useRef, useState } from "react";
 import { type FieldEntryData, isFieldEntryData, OutboxField, resolveHolder } from "../../../lib/useField";
@@ -83,13 +92,25 @@ export function useElementField(controller: WebController, session: DocumentSess
 				const now = findHeldElement(session.doc, of, entry.data.held as HeldElement);
 				return now.state !== "gone" && now.element.id === element.id;
 			});
-			const options = { key: `element:${held.content.start}`, label: `Text of ${elementLabel(element)}`, held, check: () => check(held), write: (words: string) => write(held, words) };
+			const options = {
+				key: `element:${held.content.start}`,
+				label: `Text of ${elementLabel(element)}`,
+				held,
+				check: () => check(held),
+				write: (words: string) => write(held, words),
+			};
 			const where = sessionPlaceOf(session);
-			const kept = new OutboxField(holderRef, () => options, held.text, () => finish(kept.words), {
-				owner: session,
-				...(where !== undefined && { where }),
-				...(before !== undefined && { resumed: before }),
-			});
+			const kept = new OutboxField(
+				holderRef,
+				() => options,
+				held.text,
+				() => finish(kept.words),
+				{
+					owner: session,
+					...(where !== undefined && { where }),
+					...(before !== undefined && { resumed: before }),
+				},
+			);
 			show({ held, place, words: kept.words, refused: before?.reason, kept });
 		},
 		moveTo,

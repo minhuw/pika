@@ -30,7 +30,14 @@ function transportOf(machine: DocumentMachine): LatexTransport {
 	let transport = transports.get(machine);
 	if (!transport) {
 		const { id, name } = machine;
-		transports.set(machine, (transport = { machine: { id, name }, request: (type, params) => machine.request(type, params), onProgress: (listener) => machine.onProgress(listener) }));
+		transports.set(
+			machine,
+			(transport = {
+				machine: { id, name },
+				request: (type, params) => machine.request(type, params),
+				onProgress: (listener) => machine.onProgress(listener),
+			}),
+		);
 	}
 	return transport;
 }
@@ -149,13 +156,18 @@ export class LatexController extends FilesController {
 	/** The PDF of the present source; compiles first when the one shown is older. */
 	async currentPdf(): Promise<Blob> {
 		if (!this.engine) throw new Error("The document is not open.");
-		const isCurrent = () => this.state.get().phase === "ready" && this.state.get().current && this.state.get().pages.length > 0 && !this.status.get().stale;
+		const isCurrent = () =>
+			this.state.get().phase === "ready" && this.state.get().current && this.state.get().pages.length > 0 && !this.status.get().stale;
 		if (!isCurrent()) await this.typeset();
 		const { problems, failure } = this.state.get();
 		const error = failure ?? problems.find((problem) => problem.severity === "error")?.message;
 		if (error) throw new Error(`The document has an error, so there is no PDF: ${error}`);
 		if (!isCurrent()) {
-			throw new Error(this.#transport ? "The document changed while it was compiled. Try again." : "No machine that can compile LaTeX is online, so there is no PDF of the present source.");
+			throw new Error(
+				this.#transport
+					? "The document changed while it was compiled. Try again."
+					: "No machine that can compile LaTeX is online, so there is no PDF of the present source.",
+			);
 		}
 		return this.engine.pdf();
 	}

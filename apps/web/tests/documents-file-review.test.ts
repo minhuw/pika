@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { holds } from "@pika/docs-text/merge";
+
 import { sourceOf } from "@pika/docs-text";
+import { holds } from "@pika/docs-text/merge";
 import { afterEach, expect, it } from "vitest";
 import { type Decision, decideFiles, undoFileDecision } from "../src/documents/files/decisions";
 import { describeCopy, makeCopy, plan, readProposals, reviewHunks } from "../src/documents/files/proposals";
@@ -408,10 +409,13 @@ it("History reports a refusal or actually removes the paragraph after a title ed
 	const f = await open(before, after);
 	await f.decide("accept");
 	f.store.editDocument(f.key, mine);
-	const refused = await undoFileDecision(f.target, f.history[0]!).then(() => false, (e) => {
-		expect(e.message).toMatch(/changed/);
-		return true;
-	});
+	const refused = await undoFileDecision(f.target, f.history[0]!).then(
+		() => false,
+		(e) => {
+			expect(e.message).toMatch(/changed/);
+			return true;
+		},
+	);
 	expect(f.disk.text()).toBe(refused ? mine : before.replace("# T", "# Title"));
 });
 
@@ -435,7 +439,10 @@ it("checks uneven gaps and repeated neighbours against a line-by-line model, in 
 			if (at >= 0) rows[at] = rows[at]!.replace(/Before|After|Same|End|# T/, "Owner" + i);
 			return rows.join("");
 		};
-		for (const [old, next] of [[before, after], [after, before]] as const) {
+		for (const [old, next] of [
+			[before, after],
+			[after, before],
+		] as const) {
 			const base = render(old, -1);
 			const sent = render(next, -1);
 			const copy = makeCopy(info, version(base), version(sent));

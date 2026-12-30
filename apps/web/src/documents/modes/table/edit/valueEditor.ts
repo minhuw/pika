@@ -2,15 +2,31 @@
  * One open cell outside of the grid: the title of a card, a field of a row's page. The rules are those of the grid's own editor:
  * nothing unfinished is ever written, leaving counts as finishing, and a text that does not fit is not thrown away.
  */
-import type { CellValue, OpenRow, RowId, TableColumn, TableSession } from "@pika/documents/table";
+
 import { docAddress } from "@pika/documents/browser";
+import type { CellValue, OpenRow, RowId, TableColumn, TableSession } from "@pika/documents/table";
 import { type Holder, Outbox } from "@pika/outbox";
 import { createStore, type StoreApi } from "zustand";
-import { takesText } from "../columns";
 import { type HolderRef, keepCellDraft, type NewCellDraft, OpenCell } from "../cells";
+import { takesText } from "../columns";
 import { hasOptions } from "../options";
 import { isTakingBack, sendEdit } from "./send";
-import { type AuthorOf, type Editing, entriesOf, type Entry, isUntouched, noticed, type Picker, rawText, sameValue, shorten, startEditing, toggleEntry, editedValue, writeOps } from "./value";
+import {
+	type AuthorOf,
+	type Editing,
+	type Entry,
+	editedValue,
+	entriesOf,
+	isUntouched,
+	noticed,
+	type Picker,
+	rawText,
+	sameValue,
+	shorten,
+	startEditing,
+	toggleEntry,
+	writeOps,
+} from "./value";
 
 export interface FieldHandle {
 	write(text: string): void;
@@ -192,10 +208,15 @@ export class ValueEditor implements Picker {
 		try {
 			this.openText.commit(({ id, replaces }) => {
 				// The session already returned the non-empty cell edit in place under its own id.
-				refused = sendEdit(table, ops, (notice, reason) => (text.trim() ? this.sayKept(this.draftOf(editing, reason)) : this.cell.notify(notice, "error")), {
-					changeId: id,
-					...(replaces !== undefined && { replaces }),
-				});
+				refused = sendEdit(
+					table,
+					ops,
+					(notice, reason) => (text.trim() ? this.sayKept(this.draftOf(editing, reason)) : this.cell.notify(notice, "error")),
+					{
+						changeId: id,
+						...(replaces !== undefined && { replaces }),
+					},
+				);
 				return refused === undefined;
 			});
 		} finally {

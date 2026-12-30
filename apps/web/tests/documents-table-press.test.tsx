@@ -30,7 +30,17 @@ beforeEach(() => {
 	};
 	vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(HEIGHT);
 	vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(2000);
-	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, x: 0, y: 0, right: 2000, bottom: HEIGHT, width: 2000, height: HEIGHT, toJSON: () => ({}) });
+	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+		left: 0,
+		top: 0,
+		x: 0,
+		y: 0,
+		right: 2000,
+		bottom: HEIGHT,
+		width: 2000,
+		height: HEIGHT,
+		toJSON: () => ({}),
+	});
 });
 afterEach(() => {
 	cleanup();
@@ -43,13 +53,24 @@ const SORTED: Partial<TableView> = { sorts: [{ columnId: "col_1", direction: "as
 async function open(view: Partial<TableView> = {}) {
 	source = await openTestTable({ rows: 60, view }, () => vi.advanceTimersByTimeAsync(0));
 	await tick(600);
-	const shell = { readOnly: false, notify: () => {}, threads: [], changes: [], setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		notify: () => {},
+		threads: [],
+		changes: [],
+		setSelection: () => {},
+		layoutChanged: () => {},
+		bind: () => () => {},
+	} as unknown as ModeShell;
 	const props: ModeProps = { session: source.session, shell };
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(<Canvas {...props} />);
 	await tick(50);
 }
-const set = (row: number, columnId: string, value: string | number | null): TableOp => ({ op: "cells.set", rows: [{ rowId: id(row), cells: { [columnId]: value } }] });
+const set = (row: number, columnId: string, value: string | number | null): TableOp => ({
+	op: "cells.set",
+	rows: [{ rowId: id(row), cells: { [columnId]: value } }],
+});
 const other = async (...ops: TableOp[]) => {
 	act(() => source.other(ops));
 	await tick(1500);
@@ -70,7 +91,10 @@ const scrollTo = (top: number) =>
 		fireEvent.scroll(scroller());
 	});
 /** Where a row is seen, `from` pixels below its upper edge. */
-const at = (row: number, from = 14) => ({ clientX: GUTTER_WIDTH + 20, clientY: HEADER_HEIGHT + row * ROW_HEIGHT + from - scroller().scrollTop });
+const at = (row: number, from = 14) => ({
+	clientX: GUTTER_WIDTH + 20,
+	clientY: HEADER_HEIGHT + row * ROW_HEIGHT + from - scroller().scrollTop,
+});
 type Point = ReturnType<typeof at>;
 const down = (target: Element, point: Point, detail = 1) =>
 	act(async () => {

@@ -2,7 +2,16 @@
 /** The undo of a decision in Review leads to what it changed. The server makes it, so it arrives like an edit of somebody else. */
 import { diagramModule } from "@pika/docs-diagram";
 import { slidesModule } from "@pika/docs-slides";
-import { addSourceFile, latexModule, resolveFileAnchor, resolveWebAnchor, sourceFiles, typstModule, webModule, webSource } from "@pika/docs-source";
+import {
+	addSourceFile,
+	latexModule,
+	resolveFileAnchor,
+	resolveWebAnchor,
+	sourceFiles,
+	typstModule,
+	webModule,
+	webSource,
+} from "@pika/docs-source";
 import { resolveAnchorRange, sourceOf, textModule } from "@pika/docs-text";
 import type { AgentOp, AgentRef, DocAnchor, DocumentSession, DocumentTypeModule } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
@@ -32,7 +41,10 @@ afterEach(() => {
 });
 
 async function open(module: DocumentTypeModule, mode: Pick<DocumentMode, "changedPlaces">, source?: string) {
-	const backend = createMemoryDocuments({ modules: [module], seed: [{ id: "a", type: module.type, title: "A", ...(source !== undefined && { source }) }] });
+	const backend = createMemoryDocuments({
+		modules: [module],
+		seed: [{ id: "a", type: module.type, title: "A", ...(source !== undefined && { source }) }],
+	});
 	const session = backend.client.open("a");
 	await waitFor(() => expect(session.connection.get().state).toBe("live"));
 	const other = backend.addClient().client.open("a");
@@ -84,7 +96,13 @@ async function open(module: DocumentTypeModule, mode: Pick<DocumentMode, "change
 			await act(() => session.review!.setMode("review"));
 			for (const ops of proposals) backend.agent(ATLAS).edit("a", ops, { turnId: `turn-${++edits}`, changeId: `chg-${edits}` });
 			await waitFor(() => expect(result.current.groups.flatMap((group) => group.edits)).toHaveLength(proposals.length));
-			await act(async () => void (await result.current.decide(action, result.current.groups.flatMap((group) => group.edits))));
+			await act(
+				async () =>
+					void (await result.current.decide(
+						action,
+						result.current.groups.flatMap((group) => group.edits),
+					)),
+			);
 			await waitFor(() => expect(result.current.count).toBe(0));
 		},
 		/** From the notice of the decision, or from History. */
@@ -98,7 +116,8 @@ async function open(module: DocumentTypeModule, mode: Pick<DocumentMode, "change
 	};
 }
 
-const element = (slide: string, text: string): AgentOp => ({ op: "add", slide, element: { type: "text", x: 10, y: 600, w: 300, h: 40, text } }) as AgentOp;
+const element = (slide: string, text: string): AgentOp =>
+	({ op: "add", slide, element: { type: "text", x: 10, y: 600, w: 300, h: 40, text } }) as AgentOp;
 
 async function slides(count = 6) {
 	const all = await open(slidesModule, {});

@@ -23,7 +23,16 @@ it("remembers the layout of each document on this device", async () => {
 });
 
 it("is not disturbed by what it does not know", async () => {
-	for (const value of ["", "{", "null", "7", '{"a":{"view":"preview"}}', '[null,3,["a"],["a",null]]', '[["a",{"view":"grid","device":["phone"]}]]', '[["a","preview"]]']) {
+	for (const value of [
+		"",
+		"{",
+		"null",
+		"7",
+		'{"a":{"view":"preview"}}',
+		'[null,3,["a"],["a",null]]',
+		'[["a",{"view":"grid","device":["phone"]}]]',
+		'[["a","preview"]]',
+	]) {
 		localStorage.setItem(KEY, value);
 		const { readLayout, rememberLayout } = await reload();
 		expect(readLayout("a"), value).toEqual({});

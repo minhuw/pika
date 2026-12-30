@@ -21,7 +21,16 @@ function mountWebPreview(source = "<h1>Hello</h1><script>window.x = 1</script>")
 	const doc = new Y.Doc();
 	webModule.initialize(doc, { title: "Web test", source });
 	const session = { id: `web-still-${++docIds}`, doc, localOrigin: {}, assets: {} } as unknown as DocumentSession;
-	const shell = { readOnly: false, threads: [], changes: [], bind: () => () => {}, setSelection() {}, layoutChanged() {}, notify() {}, askAgent() {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		threads: [],
+		changes: [],
+		bind: () => () => {},
+		setSelection() {},
+		layoutChanged() {},
+		notify() {},
+		askAgent() {},
+	} as unknown as ModeShell;
 	const { Toolbar } = webMode;
 	function Harness() {
 		const controller = useWeb(session);
@@ -88,13 +97,21 @@ describe("web preview still-first rendering", () => {
 		const pf = new PageFrame(element, () => {});
 		expect(pf.started).toBe(false);
 
-		window.dispatchEvent(new MessageEvent("message", { source: element.contentWindow, origin: "null", data: { pika: "doc-frame", type: "ready" } }));
+		window.dispatchEvent(
+			new MessageEvent("message", { source: element.contentWindow, origin: "null", data: { pika: "doc-frame", type: "ready" } }),
+		);
 		expect(pf.started).toBe(true);
 		await expect(Promise.race([pf.ready.then(() => "ready"), Promise.resolve().then(() => "pending")])).resolves.toBe("ready");
 		await expect(Promise.race([pf.enclosed, Promise.resolve().then(() => "pending")])).resolves.toBe("pending");
 		expect(pf.enclosedState).toBeUndefined();
 
-		window.dispatchEvent(new MessageEvent("message", { source: element.contentWindow, origin: "null", data: { pika: "doc-frame", type: "shell", enclosed: false } }));
+		window.dispatchEvent(
+			new MessageEvent("message", {
+				source: element.contentWindow,
+				origin: "null",
+				data: { pika: "doc-frame", type: "shell", enclosed: false },
+			}),
+		);
 		await expect(pf.enclosed).resolves.toBe(false);
 		expect(pf.enclosedState).toBe(false);
 

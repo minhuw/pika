@@ -6,12 +6,12 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { type Ref, useImperativeHandle } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { resolveHolder, returnedFieldEntries } from "../src/lib/useField";
-import { bindSessionHolder, sessionHolderOf } from "../src/documents/sessionHolder";
 import type { ModeShell } from "../src/documents/mode";
 import type { SourceHandle } from "../src/documents/modes/source/SourceEditor";
 import webMode from "../src/documents/modes/web";
 import type { FrameEvent } from "../src/documents/modes/web/frame";
+import { bindSessionHolder, sessionHolderOf } from "../src/documents/sessionHolder";
+import { resolveHolder, returnedFieldEntries } from "../src/lib/useField";
 import { composeOver } from "./support/composition";
 
 /** An element stands 100px below the one before it. `hidden` have no box, and `drawn` false is a page that is still being drawn. */
@@ -21,12 +21,16 @@ vi.mock("../src/documents/modes/web/frame", async (original) => ({
 	PageFrame: class {
 		started = true;
 		enclosed = Promise.resolve(true);
-		constructor(_frame: unknown, private onEvent: (event: FrameEvent) => void) {}
+		constructor(
+			_frame: unknown,
+			private onEvent: (event: FrameEvent) => void,
+		) {}
 		render({ version }: { version: number }) {
 			if (page.drawn) this.onEvent({ type: "shown", version });
 		}
 		async ask(type: string, { ids }: { ids?: number[] } = {}) {
-			if (type === "rects") return { rects: ids!.map((id) => (page.hidden.has(id) ? null : { x: 0, y: id * 100, width: 200, height: 20 })) };
+			if (type === "rects")
+				return { rects: ids!.map((id) => (page.hidden.has(id) ? null : { x: 0, y: id * 100, width: 200, height: 20 })) };
 			return type === "text" ? page.text : type === "hit" ? page.hit : {};
 		}
 		tell() {}
@@ -56,7 +60,16 @@ async function mount(source: string) {
 	const holder = outbox.open(`doc:${session.id}`);
 	bindSessionHolder(session, holder);
 	const notify = vi.fn();
-	const shell = { readOnly: false, threads: [], changes: [], bind: () => () => {}, setSelection() {}, layoutChanged() {}, notify, askAgent() {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		threads: [],
+		changes: [],
+		bind: () => () => {},
+		setSelection() {},
+		layoutChanged() {},
+		notify,
+		askAgent() {},
+	} as unknown as ModeShell;
 	const { Canvas } = webMode;
 	const Whole = ({ shown }: { shown: boolean }) => (shown ? <Canvas session={session} shell={shell} /> : null);
 	const view = render(<Whole shown />);
@@ -92,8 +105,25 @@ async function mount(source: string) {
 		await pass(300);
 	};
 	const listed = () => returnedFieldEntries(resolveHolder(sessionHolderOf(session))).map((item) => [item.text, item.reason]);
-	const kept = () => holder.entries.get().filter((e) => e.kind === "field").map((e) => e.words);
-	return { doc, text, start, write, listed, kept, other, enter, notify, leave: () => view.rerender(<Whole shown={false} />), comeBack: async () => (view.rerender(<Whole shown />), pass(300)), unmount: view.unmount };
+	const kept = () =>
+		holder.entries
+			.get()
+			.filter((e) => e.kind === "field")
+			.map((e) => e.words);
+	return {
+		doc,
+		text,
+		start,
+		write,
+		listed,
+		kept,
+		other,
+		enter,
+		notify,
+		leave: () => view.rerender(<Whole shown={false} />),
+		comeBack: async () => (view.rerender(<Whole shown />), pass(300)),
+		unmount: view.unmount,
+	};
 }
 
 beforeEach(() => {
@@ -101,14 +131,17 @@ beforeEach(() => {
 	localStorage.clear();
 	Object.assign(page, { text: {}, hit: {}, hidden: new Set(), drawn: true });
 	// Half the width of the page of a desktop.
-	vi.stubGlobal("ResizeObserver", class {
-		constructor(private tell: (entries: unknown[]) => void) {}
-		observe() {
-			this.tell([{ contentRect: { width: 1280 * SCALE, height: 2000 } }]);
-		}
-		disconnect() {}
-		unobserve() {}
-	});
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			constructor(private tell: (entries: unknown[]) => void) {}
+			observe() {
+				this.tell([{ contentRect: { width: 1280 * SCALE, height: 2000 } }]);
+			}
+			disconnect() {}
+			unobserve() {}
+		},
+	);
 	Element.prototype.setPointerCapture = () => {};
 });
 afterEach(() => {

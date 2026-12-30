@@ -27,7 +27,15 @@ export function UndoKeys({
 			else undoStep(session, which);
 		};
 		const onKey = (event: KeyboardEvent) => {
-			if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || !(IS_MAC ? event.metaKey : event.ctrlKey) || isField(event.target)) return;
+			if (
+				event.defaultPrevented ||
+				event.isComposing ||
+				event.keyCode === 229 ||
+				event.altKey ||
+				!(IS_MAC ? event.metaKey : event.ctrlKey) ||
+				isField(event.target)
+			)
+				return;
 			const key = event.key.toLowerCase();
 			if (key === "z") step(event, event.shiftKey ? "redo" : "undo");
 			else if (key === "y" && !IS_MAC) step(event, "redo");

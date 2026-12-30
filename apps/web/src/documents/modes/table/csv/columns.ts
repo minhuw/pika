@@ -14,7 +14,15 @@ import {
 } from "@pika/documents/table";
 import { optionsOf } from "../options";
 
-const TYPE_LABELS = { text: "Text", number: "Number", date: "Date", checkbox: "Checkbox", link: "Link", select: "Select", multi_select: "Multi-select" } as const;
+const TYPE_LABELS = {
+	text: "Text",
+	number: "Number",
+	date: "Date",
+	checkbox: "Checkbox",
+	link: "Link",
+	select: "Select",
+	multi_select: "Multi-select",
+} as const;
 export type CsvType = keyof typeof TYPE_LABELS;
 const isCsvType = (type: string): type is CsvType => Object.hasOwn(TYPE_LABELS, type);
 
@@ -26,12 +34,21 @@ const takesOptions = (type: string): type is "select" | "multi_select" => type =
 export const NEW_TYPES = Object.entries(TYPE_LABELS).map(([value, label]) => ({ value: value as CsvType, label }));
 
 /** A select begins with the options found at the start of the file; the import adds the others when it is told to. */
-export function newColumn(suggested: TableColumn, index: number, type: CsvType | undefined = isCsvType(suggested.type) ? suggested.type : "text"): TableColumn {
+export function newColumn(
+	suggested: TableColumn,
+	index: number,
+	type: CsvType | undefined = isCsvType(suggested.type) ? suggested.type : "text",
+): TableColumn {
 	const name = suggested.name.trim().slice(0, TABLE_LIMITS.nameChars) || `Column ${index + 1}`;
 	const { id } = suggested;
 	if (type === suggested.type) return { ...suggested, name };
 	if (!takesOptions(type)) return { id, name, type, options: {} };
-	return { id, name, type, options: { options: takesOptions(suggested.type) ? optionsOf(suggested).map((option) => ({ ...option })) : [] } };
+	return {
+		id,
+		name,
+		type,
+		options: { options: takesOptions(suggested.type) ? optionsOf(suggested).map((option) => ({ ...option })) : [] },
+	};
 }
 
 /** For every attempt: the ids of an import that was undone or cancelled are never taken again. */
@@ -39,7 +56,9 @@ export function withNewIds(targets: readonly CsvColumnTarget[]): CsvColumnTarget
 	return targets.map((target) => {
 		if (target.to !== "new") return target;
 		const { column } = target;
-		const options = takesOptions(column.type) ? { options: optionsOf(column).map((option) => ({ ...option, id: newId("opt") })) } : column.options;
+		const options = takesOptions(column.type)
+			? { options: optionsOf(column).map((option) => ({ ...option, id: newId("opt") })) }
+			: column.options;
 		return { to: "new", column: { ...column, id: newId("col"), options } as TableColumn };
 	});
 }
@@ -120,10 +139,13 @@ export function questionsOf(preview: CsvPreview, targets: readonly CsvColumnTarg
 			const column = columnOf(targets[i]!, schema);
 			if (column?.type !== type) return false;
 			// The type can be another one than the server looked at.
-			return ambiguous === about || texts(i).some((text) => {
-				const read = parseCell(column, text, preview.format.conventions);
-				return !read.ok && read.refusal.reason === "ambiguous";
-			});
+			return (
+				ambiguous === about ||
+				texts(i).some((text) => {
+					const read = parseCell(column, text, preview.format.conventions);
+					return !read.ok && read.refusal.reason === "ambiguous";
+				})
+			);
 		});
 		if (index < 0) return [];
 		const meaningsOf = (text: string) => Object.keys(values).map((value) => meaning(text, about, value));
@@ -133,7 +155,10 @@ export function questionsOf(preview: CsvPreview, targets: readonly CsvColumnTarg
 				about,
 				column: columnOf(targets[index]!, schema)!.name,
 				example,
-				readings: Object.entries(values).map(([value, label]) => ({ value, label: `${label}: ${example ? (meaning(example, about, value) ?? "cannot be read") : "no example"}` })),
+				readings: Object.entries(values).map(([value, label]) => ({
+					value,
+					label: `${label}: ${example ? (meaning(example, about, value) ?? "cannot be read") : "no example"}`,
+				})),
 			},
 		];
 	});

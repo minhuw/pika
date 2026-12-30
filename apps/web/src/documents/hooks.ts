@@ -59,7 +59,10 @@ export function useMode(loaders: ModeLoaders, type: DocumentType | undefined): L
 			() => loadMode(loaders, type).then((value) => current && setResult({ type, loaded: { state: "ready", value } })),
 			(error) => {
 				console.error(`pika: the mode for ${type} documents did not load`, error);
-				setResult({ type, loaded: { state: "failed", error: errorText(error), ...(error instanceof LateError ? { reason: error.reason } : {}) } });
+				setResult({
+					type,
+					loaded: { state: "failed", error: errorText(error), ...(error instanceof LateError ? { reason: error.reason } : {}) },
+				});
 			},
 		);
 		return () => {

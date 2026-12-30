@@ -4,9 +4,9 @@ import { createTextAnchor, sourceOf, textModule } from "@pika/docs-text";
 import type { DocumentSession } from "@pika/documents";
 import { createIndexedDbLocalStore } from "@pika/documents/browser";
 import { createMemoryDocuments } from "@pika/documents/memory";
+import { FakeBrowser } from "@pika/outbox/testing";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type * as Y from "yjs";
-import { FakeBrowser } from "@pika/outbox/testing";
 import { postDraft } from "../src/documents/DraftNote";
 import { draftsOfSession } from "../src/documents/drafts";
 
@@ -39,7 +39,10 @@ const end = (page: { end(): void }) => {
 };
 
 it("a comment that was posted from a draft, with the words typed before it", async () => {
-	const backend = createMemoryDocuments({ modules: [textModule], seed: [{ id: "doc", type: "text", title: "T", source: "First line.\n" }] });
+	const backend = createMemoryDocuments({
+		modules: [textModule],
+		seed: [{ id: "doc", type: "text", title: "T", source: "First line.\n" }],
+	});
 	const first = await device(backend);
 	const anchor = createTextAnchor(first.session.doc, 0, 5);
 	first.client.setOnline(false);

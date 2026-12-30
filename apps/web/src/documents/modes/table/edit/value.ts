@@ -1,7 +1,15 @@
 /** What an open editor would write. The cell of the grid, the title of a card, and a field of a row's page follow the same rules. */
 import { cellToText, parseCell } from "@pika/docs-table";
 import type { Author } from "@pika/documents";
-import { type CellValue, type RowId, type SelectOption, TABLE_LIMITS, type TableColumn, type TableOp, type TableRow } from "@pika/documents/table";
+import {
+	type CellValue,
+	type RowId,
+	type SelectOption,
+	TABLE_LIMITS,
+	type TableColumn,
+	type TableOp,
+	type TableRow,
+} from "@pika/documents/table";
 import { authorName } from "../../../parts";
 import { shownName } from "../CellView";
 import { takesText } from "../columns";
@@ -9,7 +17,8 @@ import { filterOptions, hasOptions, idsOf, newOption, optionsOf, withOptions } f
 
 /** The name of an agent, or null: the owner, in another window. */
 export type By = string | null;
-export const byOf = (author: Author | undefined): By => (author?.kind === "owner" ? null : author ? shownName(authorName(author)) : "An agent");
+export const byOf = (author: Author | undefined): By =>
+	author?.kind === "owner" ? null : author ? shownName(authorName(author)) : "An agent";
 /** The author of a pending change, which the mark of a cell names. */
 export type AuthorOf = (changeId: string) => Author | undefined;
 
@@ -57,19 +66,38 @@ export interface Picker {
 
 const TOO_MANY = `A column has at most ${TABLE_LIMITS.optionsPerColumn} options.`;
 
-export const sameValue = (a: CellValue | undefined, b: CellValue | undefined): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+export const sameValue = (a: CellValue | undefined, b: CellValue | undefined): boolean =>
+	JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 export { shorten } from "../../../shorten";
 /** The text the field starts with. Options are chosen, so their field only filters. */
 export const rawText = (column: TableColumn, value: CellValue | undefined): string =>
 	hasOptions(column) || !takesText(column) ? "" : cellToText(column, value ?? null);
 
-export function startEditing(column: TableColumn, value: CellValue | undefined, mode: Editing["mode"], text: string): Omit<Editing, "rowId"> {
+export function startEditing(
+	column: TableColumn,
+	value: CellValue | undefined,
+	mode: Editing["mode"],
+	text: string,
+): Omit<Editing, "rowId"> {
 	const chosen = hasOptions(column) ? idsOf(value) : [];
 	const active = mode === "edit" && column.type === "select" ? optionsOf(column).findIndex((option) => option.id === chosen[0]) : -1;
-	return { columnId: column.id, mode, text, active, chosen, created: [], began: { value: value ?? null, text: rawText(column, value), active, chosen }, last: { value: value ?? null, mine: false, mark: undefined } };
+	return {
+		columnId: column.id,
+		mode,
+		text,
+		active,
+		chosen,
+		created: [],
+		began: { value: value ?? null, text: rawText(column, value), active, chosen },
+		last: { value: value ?? null, mine: false, mark: undefined },
+	};
 }
 /** Looks at the cell under an open editor again. `own`: this window has a step under way that can change it without a sign on the cell. */
-export function noticed(editing: Editing, row: Pick<TableRow, "cells" | "marks" | "unconfirmed"> | null | undefined, own: boolean): Editing {
+export function noticed(
+	editing: Editing,
+	row: Pick<TableRow, "cells" | "marks" | "unconfirmed"> | null | undefined,
+	own: boolean,
+): Editing {
 	const { columnId, began, last } = editing;
 	if (!row) return editing;
 	const now = { value: row.cells[columnId] ?? null, mine: row.unconfirmed?.includes(columnId) ?? false, mark: row.marks?.[columnId] };
@@ -78,7 +106,14 @@ export function noticed(editing: Editing, row: Pick<TableRow, "cells" | "marks" 
 	if (same) return { ...editing, last: now };
 	// An own edit that is gone without another writer was refused.
 	const isMine = own || now.mine || (last.mine && now.mark === last.mark);
-	return { ...editing, last: now, theirs: isMine || sameValue(now.value, began.value) ? undefined : { value: now.value, change: now.mark, ...(editing.reopened && { unsure: true }) } };
+	return {
+		...editing,
+		last: now,
+		theirs:
+			isMine || sameValue(now.value, began.value)
+				? undefined
+				: { value: now.value, change: now.mark, ...(editing.reopened && { unsure: true }) },
+	};
 }
 /** Nothing was done to the text and the options, or it was all taken back: such an edit writes nothing, whatever others wrote meanwhile. */
 export const isUntouched = ({ began, text, active, chosen }: Editing): boolean =>

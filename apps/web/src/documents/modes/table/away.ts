@@ -16,6 +16,8 @@ export function useAway(session: DocumentSession): Away | undefined {
 	const { waiting = 0 } = useOnlyHere(session);
 	if (state !== "offline" && state !== "reconnecting" && !isSignedOut) return undefined;
 	const back = `They come back ${isSignedOut ? "after you sign in" : "with the connection"}.`;
-	const mine = isStored ? `${edits(waiting)} ${waiting === 1 ? "waits on this device and is" : "wait on this device and are"} safe.` : `${edits(waiting)} could not be stored. Keep this tab open.`;
+	const mine = isStored
+		? `${edits(waiting)} ${waiting === 1 ? "waits on this device and is" : "wait on this device and are"} safe.`
+		: `${edits(waiting)} could not be stored. Keep this tab open.`;
 	return { title: "The rows are not on this device", detail: waiting > 0 ? `${back} ${mine}` : back };
 }

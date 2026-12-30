@@ -1,6 +1,6 @@
+import { typstFiles, typstMain, typstModule, webModule, webSource } from "@pika/docs-source";
 import { type DocumentSession, type DocumentTypeModule, type KnownDocumentType, toBase64 } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
-import { typstFiles, typstMain, typstModule, webModule, webSource } from "@pika/docs-source";
 import { describe, expect, it, vi } from "vitest";
 import type { DocumentMode, ModeShell } from "../src/documents/mode";
 import { importDocument } from "../src/documents/transfer";
@@ -39,7 +39,9 @@ describe.each(cases)("importing a %s document", (type, mode, module, name, conte
 		const second = await live(docs.addClient().client.open(created.id));
 		expect(textOf(second.doc)).toBe(expected);
 		// Exported and imported again, the bytes are the same.
-		const written = await mode.exports!.find((item) => item.id === (type === "web" ? "html" : "typ"))!.run({ session: second, shell: {} as ModeShell });
+		const written = await mode
+			.exports!.find((item) => item.id === (type === "web" ? "html" : "typ"))!
+			.run({ session: second, shell: {} as ModeShell });
 		const exported = new Uint8Array(await written!.blob.arrayBuffer());
 		expect(toBase64(exported)).toBe(toBase64(new TextEncoder().encode(expected)));
 		const again = await importDocument(docs.client, type, format, [new File([exported], name)]);

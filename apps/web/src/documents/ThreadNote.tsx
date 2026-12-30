@@ -4,7 +4,7 @@ import { rangeIdsOfAnchor, rangeOfAnchor } from "@pika/documents/table";
 import { Check, ChevronDown, Clock, MessageSquareDashed, Plus, RotateCcw, Settings } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cn } from "../components/ui";
+import { cn, IconButton, Pressable } from "../components/ui";
 import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
@@ -90,10 +90,26 @@ function CommentText({ text }: { text: string }): ReactNode {
 		);
 	});
 }
-const WORD_BUTTON = "inline-flex h-6 items-center rounded-xs px-1 text-meta ws-ghost max-sm:h-11 max-sm:px-2";
-const ON_HOVER = "opacity-0 group-focus-within/note:opacity-100 group-hover/note:opacity-100 max-sm:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100";
+const WORD_BUTTON = "h-6 rounded-xs px-1 text-meta max-sm:h-11 max-sm:px-2";
+const ON_HOVER =
+	"opacity-0 group-focus-within/note:opacity-100 group-hover/note:opacity-100 max-sm:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100";
 
-export function ThreadNote({ thread, drafts, place, batch, active, readOnly, session, agents, withPlace = false, plain = false, onReveal, onActivate, onFocusLost = nothing, notify }: ThreadNoteProps) {
+export function ThreadNote({
+	thread,
+	drafts,
+	place,
+	batch,
+	active,
+	readOnly,
+	session,
+	agents,
+	withPlace = false,
+	plain = false,
+	onReveal,
+	onActivate,
+	onFocusLost = nothing,
+	notify,
+}: ThreadNoteProps) {
 	const nameOf = useAuthorName();
 	const phone = usePhoneViewport();
 	const ref = useRef<HTMLDivElement>(null);
@@ -134,7 +150,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 			}}
 		>
 			<div data-note-heading="" className="mb-2 flex min-h-6 min-w-0 items-center gap-1 border-b border-line pb-1">
-				<button
+				<Pressable
 					type="button"
 					onClick={onReveal}
 					disabled={!canReveal}
@@ -148,7 +164,11 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 							{range}
 						</span>
 					)}
-					{detached && !range && <span className="block text-meta text-subtle" data-thread-removed="">Text removed</span>}
+					{detached && !range && (
+						<span className="block text-meta text-subtle" data-thread-removed="">
+							Text removed
+						</span>
+					)}
 					{!range && withPlace && label && quote && label !== quote && <span className="block truncate text-muted">{label}</span>}
 					<span className={cn("block truncate", detached && !range && "line-through")} data-thread-quote="">
 						{quote || label || "Comment"}
@@ -158,18 +178,20 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 							{firstNow}
 						</span>
 					)}
-				</button>
+				</Pressable>
 				{!readOnly && (
-					<button
+					<IconButton
 						type="button"
-						aria-label={thread.status === "open" ? "Resolve" : "Reopen"}
+						label={thread.status === "open" ? "Resolve" : "Reopen"}
 						{...tip(thread.status === "open" ? "Resolve" : "Reopen")}
 						onClick={() => (thread.status === "open" ? session.resolve(thread.id) : session.reopen(thread.id))}
-						className="-mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-xs ws-ghost max-sm:size-11"
+						size="icon-xs"
+						variant="ghost"
+						className="-mr-1 max-sm:size-11"
 						{...(thread.status === "open" ? { "data-resolve-thread": "" } : { "data-reopen-thread": "" })}
 					>
 						{thread.status === "open" ? <Check {...uiIcon(14)} /> : <RotateCcw {...uiIcon(14)} />}
-					</button>
+					</IconButton>
 				)}
 			</div>
 			<ol className="flex flex-col gap-2">
@@ -186,9 +208,16 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 								</span>
 								<span className="ml-auto flex shrink-0 items-center gap-1">
 									{!phone && showEdit && (
-										<button type="button" onClick={() => setEditing(message.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-edit-message="">
+										<Button
+											type="button"
+											size="xs"
+											variant="ghost"
+											onClick={() => setEditing(message.id)}
+											className={cn(WORD_BUTTON, ON_HOVER)}
+											data-edit-message=""
+										>
 											Edit
-										</button>
+										</Button>
 									)}
 									<Time at={message.createdAt} />
 								</span>
@@ -216,38 +245,63 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 								{writes && isUnsent(message) && editing !== message.id && (
 									<EditNotPosted drafts={drafts} thread={thread} message={message} onContinue={() => setEditing(message.id)} />
 								)}
-								{phone ? (
-									(message === lastUnsent || showEdit) && (
-										<div className="flex h-11 items-center gap-1 text-meta text-subtle" data-not-sent={message === lastUnsent ? "" : undefined} data-comment-actions="">
-											{message === lastUnsent && <span>Not sent</span>}
-											{(showEdit || showDelete) && (
-												<span className="ml-auto flex shrink-0 items-center gap-1">
-													{showEdit && (
-														<button type="button" onClick={() => setEditing(message.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-edit-message="">
-															Edit
-														</button>
-													)}
-													{showDelete && (
-														<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-delete-thread="">
-															Delete
-														</button>
-													)}
-												</span>
-											)}
-										</div>
-									)
-								) : (
-									message === lastUnsent && (
-										<div className="flex h-6 items-center text-meta text-subtle" data-not-sent="">
-											Not sent
-											{neverSent && !readOnly && (
-												<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cn(WORD_BUTTON, ON_HOVER, "ml-auto")} data-delete-thread="">
-													Delete
-												</button>
-											)}
-										</div>
-									)
-								)}
+								{phone
+									? (message === lastUnsent || showEdit) && (
+											<div
+												className="flex h-11 items-center gap-1 text-meta text-subtle"
+												data-not-sent={message === lastUnsent ? "" : undefined}
+												data-comment-actions=""
+											>
+												{message === lastUnsent && <span>Not sent</span>}
+												{(showEdit || showDelete) && (
+													<span className="ml-auto flex shrink-0 items-center gap-1">
+														{showEdit && (
+															<Button
+																type="button"
+																size="xs"
+																variant="ghost"
+																onClick={() => setEditing(message.id)}
+																className={cn(WORD_BUTTON, ON_HOVER)}
+																data-edit-message=""
+															>
+																Edit
+															</Button>
+														)}
+														{showDelete && (
+															<Button
+																type="button"
+																size="xs"
+																variant="ghost"
+																aria-label="Delete comment"
+																onClick={() => session.deleteThread(thread.id)}
+																className={cn(WORD_BUTTON, ON_HOVER)}
+																data-delete-thread=""
+															>
+																Delete
+															</Button>
+														)}
+													</span>
+												)}
+											</div>
+										)
+									: message === lastUnsent && (
+											<div className="flex h-6 items-center text-meta text-subtle" data-not-sent="">
+												Not sent
+												{neverSent && !readOnly && (
+													<Button
+														type="button"
+														size="xs"
+														variant="ghost"
+														aria-label="Delete comment"
+														onClick={() => session.deleteThread(thread.id)}
+														className={cn(WORD_BUTTON, ON_HOVER, "ml-auto")}
+														data-delete-thread=""
+													>
+														Delete
+													</Button>
+												)}
+											</div>
+										)}
 							</div>
 						</li>
 					);
@@ -255,9 +309,11 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 			</ol>
 			<div className="pl-7">
 				{thread.status === "resolved" ? (
-					<p className="text-meta text-subtle" data-comment-resolved="">Resolved</p>
-				) : batch && !answered && (
-					<BatchState batch={batch} session={session} agents={agents} readOnly={readOnly} notify={notify} />
+					<p className="text-meta text-subtle" data-comment-resolved="">
+						Resolved
+					</p>
+				) : (
+					batch && !answered && <BatchState batch={batch} session={session} agents={agents} readOnly={readOnly} notify={notify} />
 				)}
 			</div>
 			{/* Also at rest where an agent wrote last: the next step is the owner's. */}
@@ -291,10 +347,22 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 const editOf = (thread: Thread, message: ThreadMessage) =>
 	({ kind: "edit", threadId: thread.id, messageId: message.id, anchor: thread.anchor, prefilled: message.text }) as const;
 
-function EditNotPosted({ drafts, thread, message, onContinue }: { drafts: DraftBook; thread: Thread; message: ThreadMessage; onContinue: () => void }) {
+function EditNotPosted({
+	drafts,
+	thread,
+	message,
+	onContinue,
+}: {
+	drafts: DraftBook;
+	thread: Thread;
+	message: ThreadMessage;
+	onContinue: () => void;
+}) {
 	const target = editOf(thread, message);
 	const text = useStorePart(drafts.all, () => drafts.find(target)?.text);
-	return text === undefined ? null : <NotPosted text={text} onContinue={onContinue} onDiscard={() => drafts.remove(drafts.find(target)!.id)} />;
+	return text === undefined ? null : (
+		<NotPosted text={text} onContinue={onContinue} onDiscard={() => drafts.remove(drafts.find(target)!.id)} />
+	);
 }
 
 function BatchState({
@@ -330,7 +398,10 @@ function BatchState({
 	const missingAccess = undelivered && !updateRequired ? agents.missingAccess(batch.to) : undefined;
 	return (
 		<>
-			<p className="flex min-h-6 flex-wrap items-center gap-x-1 text-meta text-subtle" data-batch-state={batch.readAt ? "read" : batch.delivery}>
+			<p
+				className="flex min-h-6 flex-wrap items-center gap-x-1 text-meta text-subtle"
+				data-batch-state={batch.readAt ? "read" : batch.delivery}
+			>
 				{waiting ? (
 					<span className="inline-flex min-w-0 max-w-full items-center gap-1 whitespace-nowrap" {...tip(name)}>
 						<Clock {...uiIcon(14)} className="shrink-0" />
@@ -344,15 +415,17 @@ function BatchState({
 					<span className="min-w-0 text-yellow [overflow-wrap:anywhere]">Not delivered to {name}</span>
 				)}
 				{undelivered && !updateRequired && !missingAccess && (
-					<button
+					<Button
 						type="button"
+						size="xs"
+						variant="ghost"
 						disabled={busy}
 						onClick={() => void again()}
 						className={cn(WORD_BUTTON, "shrink-0 text-ink")}
 						data-announce-batch=""
 					>
 						{busy ? "Sending…" : "Send again"}
-					</button>
+					</Button>
 				)}
 			</p>
 			{updateRequired && <NodeUpdateHint update={updateRequired} />}
@@ -375,9 +448,17 @@ function ConversationsFailed({ error, retry }: { error: string; retry: () => Pro
 	return (
 		<p role="status" title={error} className="flex items-start gap-1 text-meta text-muted" data-conversations-failed="">
 			<span className="min-w-0 flex-1">The Cloud Conversations could not be loaded.</span>
-			<button type="button" disabled={busy} onClick={() => void again()} className={cn(WORD_BUTTON, "shrink-0 text-ink")} data-retry-conversations="">
+			<Button
+				type="button"
+				size="xs"
+				variant="ghost"
+				disabled={busy}
+				onClick={() => void again()}
+				className={cn(WORD_BUTTON, "shrink-0 text-ink")}
+				data-retry-conversations=""
+			>
 				{busy ? "Loading…" : "Try again"}
-			</button>
+			</Button>
 		</p>
 	);
 }
@@ -401,20 +482,22 @@ export function UnsentComments({ onFocusLost, brief = false, ...batch }: BatchBa
 	const button = useRef<HTMLButtonElement>(null);
 	return (
 		<>
-			<button
+			<Button
 				ref={button}
 				type="button"
+				size="sm"
+				variant="ghost"
 				aria-haspopup="dialog"
 				aria-expanded={open}
 				onClick={() => setOpen(!open)}
 				aria-label={`${batch.threads.length} not sent`}
 				{...tip("No agent has these comments yet")}
-				className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-dashed border-line-strong px-2 text-meta font-medium whitespace-nowrap tnum ws-ghost"
+				className="shrink-0 rounded-sm border border-dashed border-line-strong font-medium whitespace-nowrap tnum"
 				data-unsent-comments=""
 			>
 				{brief && <UnsentGlyph {...uiIcon(14)} />}
 				{brief ? batch.threads.length : `${batch.threads.length} not sent`}
-			</button>
+			</Button>
 			<Popover
 				open={open}
 				onOpenChange={(next, { event }) => {
@@ -423,7 +506,14 @@ export function UnsentComments({ onFocusLost, brief = false, ...batch }: BatchBa
 					setOpen(next);
 				}}
 			>
-				<PopoverContent anchor={button} align="end" className="w-auto max-w-[288px] p-2" aria-label="Comments not sent" finalFocus={button} data-unsent-popover="">
+				<PopoverContent
+					anchor={button}
+					align="end"
+					className="w-auto max-w-[288px] p-2"
+					aria-label="Comments not sent"
+					finalFocus={button}
+					data-unsent-popover=""
+				>
 					<BatchOnItsOwn {...batch} onFocusLost={onFocusLost} />
 				</PopoverContent>
 			</Popover>
@@ -445,14 +535,7 @@ function BatchOnItsOwn({ onFocusLost, ...batch }: BatchBarProps & { onFocusLost:
 /** Agents that were started for comments that did not reach them yet, by machine. The bar can be mounted anew before the next attempt. */
 const startedFor = new WeakMap<DocumentSession, Map<string, AgentRef>>();
 
-export function BatchBar({
-	session,
-	threads,
-	agents,
-	lastAgent,
-	notify,
-	counted = false,
-}: BatchBarProps) {
+export function BatchBar({ session, threads, agents, lastAgent, notify, counted = false }: BatchBarProps) {
 	const [chosen, setChosen] = useState<string>();
 	const [sending, setSending] = useState(false);
 	// The last agent may have no session on a connected node now; the comments wait for it with the document.
@@ -514,7 +597,8 @@ export function BatchBar({
 				started.set(nodeId, ref);
 				const batch = await session.sendThreads({ threadIds: threads.map((thread) => thread.id), to: ref });
 				started.delete(nodeId);
-				if (batch.delivery === "stored") notify(`${sanitize(ref.name)} could not be reached. The comments are stored with the document.`, "error");
+				if (batch.delivery === "stored")
+					notify(`${sanitize(ref.name)} could not be reached. The comments are stored with the document.`, "error");
 			} catch (error) {
 				notify(`The comments were not sent: ${errorText(error)}`, "error");
 			} finally {
@@ -526,7 +610,8 @@ export function BatchBar({
 		setSending(true);
 		try {
 			const batch = await session.sendThreads({ threadIds: threads.map((thread) => thread.id), to: existingTarget.ref });
-			if (batch.delivery === "stored") notify(`${existingTarget.label} could not be reached. The comments are stored with the document.`, "error");
+			if (batch.delivery === "stored")
+				notify(`${existingTarget.label} could not be reached. The comments are stored with the document.`, "error");
 			else if (agents.targets.some((option) => option.id === existingTarget.id)) agents.select(existingTarget.id);
 		} catch (error) {
 			notify(`The comments were not sent: ${errorText(error)}`, "error");
@@ -581,7 +666,11 @@ export function BatchBar({
 											data-comment-receiver-option={option.id}
 										>
 											<DropdownMenuIcon className={cn(stacked && "mt-0.5")}>
-												{option.id === existingTarget?.id ? <Check {...uiIcon()} /> : option.mark ? <StatusGlyph mark={option.mark} size={14} /> : null}
+												{option.id === existingTarget?.id ? (
+													<Check {...uiIcon()} />
+												) : option.mark ? (
+													<StatusGlyph mark={option.mark} size={14} />
+												) : null}
 											</DropdownMenuIcon>
 											{option.disabledReason !== undefined ? (
 												<span className="min-w-0">
@@ -609,14 +698,8 @@ export function BatchBar({
 								})}
 								{options.length > 0 && newOptions.length > 0 && <DropdownMenuSeparator />}
 								{newOptions.map((option) => (
-									<DropdownMenuItem
-										key={option.id}
-										onClick={() => setChosen(option.id)}
-										data-comment-receiver-option={option.id}
-									>
-										<DropdownMenuIcon>
-											{option.id === newTarget?.id ? <Check {...uiIcon()} /> : <Plus {...uiIcon()} />}
-										</DropdownMenuIcon>
+									<DropdownMenuItem key={option.id} onClick={() => setChosen(option.id)} data-comment-receiver-option={option.id}>
+										<DropdownMenuIcon>{option.id === newTarget?.id ? <Check {...uiIcon()} /> : <Plus {...uiIcon()} />}</DropdownMenuIcon>
 										<span className="min-w-0 truncate">{option.menuLabel}</span>
 									</DropdownMenuItem>
 								))}

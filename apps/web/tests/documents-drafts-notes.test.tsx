@@ -108,7 +108,12 @@ describe("a text for another file than the one that is shown", () => {
 		await act(async () => void fireEvent.click(document.querySelector("[data-document-draft] [data-note-heading] button")!));
 		expect(onReveal).toHaveBeenCalledWith(other.anchor);
 		await act(async () => void fireEvent.keyDown(document.querySelector("[data-document-draft] textarea")!, { key: "Enter" }));
-		expect(session.reply).toHaveBeenCalledWith("thr_1", "My reply", expect.any(String), expect.objectContaining({ id: expect.any(String) }));
+		expect(session.reply).toHaveBeenCalledWith(
+			"thr_1",
+			"My reply",
+			expect.any(String),
+			expect.objectContaining({ id: expect.any(String) }),
+		);
 	});
 
 	it("leaves other comments of another file out, and shows a reply once in its own file", () => {

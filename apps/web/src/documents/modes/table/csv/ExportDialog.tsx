@@ -79,7 +79,11 @@ export function ExportDialog({ table, query, title, onClose, save = downloadBlob
 	return (
 		<Dialog open onOpenChange={(open) => !open && arrived === undefined && onClose()}>
 			<Sheet title="Export CSV" className="max-w-[480px]">
-				{proposals > 0 && <p className="text-ui text-subtle">Current version, without {proposals} {proposals === 1 ? "proposal" : "proposals"}</p>}
+				{proposals > 0 && (
+					<p className="text-ui text-subtle">
+						Current version, without {proposals} {proposals === 1 ? "proposal" : "proposals"}
+					</p>
+				)}
 				{arrived !== undefined ? (
 					<>
 						<Progress label={`Reading the table: ${formatBytes(arrived)}`} />
@@ -92,7 +96,13 @@ export function ExportDialog({ table, query, title, onClose, save = downloadBlob
 				) : (
 					<>
 						<div className="flex flex-col gap-2">
-							<ToggleGroup<Scope> aria-label="What to export" size="sm" value={[scope]} onValueChange={([next]) => next && setScope(next)} className="self-start rounded-sm">
+							<ToggleGroup<Scope>
+								aria-label="What to export"
+								size="sm"
+								value={[scope]}
+								onValueChange={([next]) => next && setScope(next)}
+								className="self-start rounded-sm"
+							>
 								<ToggleGroupItem size="sm" value="view" className="rounded-xs" data-csv-scope="view">
 									This view
 								</ToggleGroupItem>
@@ -101,7 +111,10 @@ export function ExportDialog({ table, query, title, onClose, save = downloadBlob
 								</ToggleGroupItem>
 							</ToggleGroup>
 							<p className="text-meta text-muted">
-								{scope === "view" ? "The rows and shown columns of this view, in its order." : "Every row and every column, also those the view hides."} Files and automatic columns are written as text, which an import cannot read back.
+								{scope === "view"
+									? "The rows and shown columns of this view, in its order."
+									: "Every row and every column, also those the view hides."}{" "}
+								Files and automatic columns are written as text, which an import cannot read back.
 							</p>
 							{!notCounted && (
 								<p role="status" className="tnum" data-csv-rows="">
@@ -118,7 +131,8 @@ export function ExportDialog({ table, query, title, onClose, save = downloadBlob
 								<>
 									{info && info.formulaCells > 0 && (
 										<span className="block text-ink tnum" data-csv-formulas="">
-											{info.formulaCells === 1 ? "1 text begins" : `${info.formulaCells.toLocaleString("en-US")} texts begin`} like a formula.
+											{info.formulaCells === 1 ? "1 text begins" : `${info.formulaCells.toLocaleString("en-US")} texts begin`} like a
+											formula.
 										</span>
 									)}
 									Puts an apostrophe before texts that a spreadsheet would run as a formula. They then differ from the table.

@@ -25,9 +25,15 @@ function undone(before: string, after: string): string {
 
 describe("comparing the old and the new text of a change", () => {
 	it("marks whole words, never letters of a word", () => {
-		expect(drawn("The quick fox jumps over the lazy dog.", "The quiet fox jumps over the lazy dog.")).toBe("The [-quick-]{+quiet+} fox jumps over the lazy dog.");
-		expect(drawn("It took 3.5 s, don't wait for it.", "It took 3.6 s, don't wait for it.")).toBe("It took [-3.5-]{+3.6+} s, don't wait for it.");
-		expect(drawn("Größe und Länge bleiben hier gleich.", "Größen und Länge bleiben hier gleich.")).toBe("[-Größe-]{+Größen+} und Länge bleiben hier gleich.");
+		expect(drawn("The quick fox jumps over the lazy dog.", "The quiet fox jumps over the lazy dog.")).toBe(
+			"The [-quick-]{+quiet+} fox jumps over the lazy dog.",
+		);
+		expect(drawn("It took 3.5 s, don't wait for it.", "It took 3.6 s, don't wait for it.")).toBe(
+			"It took [-3.5-]{+3.6+} s, don't wait for it.",
+		);
+		expect(drawn("Größe und Länge bleiben hier gleich.", "Größen und Länge bleiben hier gleich.")).toBe(
+			"[-Größe-]{+Größen+} und Länge bleiben hier gleich.",
+		);
 	});
 
 	it("marks single characters of Chinese", () => {
@@ -36,24 +42,36 @@ describe("comparing the old and the new text of a change", () => {
 	});
 
 	it("shows only what was added, or only what went, however much it is", () => {
-		expect(drawn("断网时照常编辑，恢复连接后自动合并。", "断网时照常编辑，本地暂存全部增量，恢复连接后自动合并。")).toBe("断网时照常编辑，{+本地暂存全部增量，+}恢复连接后自动合并。");
+		expect(drawn("断网时照常编辑，恢复连接后自动合并。", "断网时照常编辑，本地暂存全部增量，恢复连接后自动合并。")).toBe(
+			"断网时照常编辑，{+本地暂存全部增量，+}恢复连接后自动合并。",
+		);
 		expect(drawn("Two very long.", "Two long.")).toMatch(/^Two (\[-very -\])long\.$/);
-		expect(drawn("Short.", `Short${" and much longer than before".repeat(5)}.`)).toBe(`Short{+${" and much longer than before".repeat(5)}+}.`);
+		expect(drawn("Short.", `Short${" and much longer than before".repeat(5)}.`)).toBe(
+			`Short{+${" and much longer than before".repeat(5)}+}.`,
+		);
 	});
 
 	it("joins pieces that are close, instead of a scatter", () => {
-		expect(drawn("I like the red car and the old house on the hill.", "I like the blue car or the old house on the hill.")).toBe("I like the [-red car and-]{+blue car or+} the old house on the hill.");
-		expect(drawn("服务端会按时清理旧的日志，客户端不需要做任何事情。", "服务端会定时清除旧的日志，客户端不需要做任何事情。")).toBe("服务端会[-按时清理-]{+定时清除+}旧的日志，客户端不需要做任何事情。");
+		expect(drawn("I like the red car and the old house on the hill.", "I like the blue car or the old house on the hill.")).toBe(
+			"I like the [-red car and-]{+blue car or+} the old house on the hill.",
+		);
+		expect(drawn("服务端会按时清理旧的日志，客户端不需要做任何事情。", "服务端会定时清除旧的日志，客户端不需要做任何事情。")).toBe(
+			"服务端会[-按时清理-]{+定时清除+}旧的日志，客户端不需要做任何事情。",
+		);
 	});
 
 	it("strikes the whole sentence and marks the whole new one when most of it differs", () => {
 		const [before, after] = ["日志过长时，服务端会清理。", "日志超过 256 KB 或 500 条时，服务端合并出一份新快照，再删除旧的 update。"];
 		expect(compareTexts(before, after)).toEqual([{ from: 0, to: after.length, old: before }]);
-		expect(drawn("We ship it on Friday.", "The release waits for the review of the team.")).toBe("[-We ship it on Friday.-]{+The release waits for the review of the team.+}");
+		expect(drawn("We ship it on Friday.", "The release waits for the review of the team.")).toBe(
+			"[-We ship it on Friday.-]{+The release waits for the review of the team.+}",
+		);
 	});
 
 	it("judges each sentence alone, and leaves the others", () => {
-		expect(drawn("第一句不变。日志过长时会清理。最后一句也不变。", "第一句不变。每五百条合并出一份快照。最后一句也不变。")).toBe("第一句不变。[-日志过长时会清理。-]{+每五百条合并出一份快照。+}最后一句也不变。");
+		expect(drawn("第一句不变。日志过长时会清理。最后一句也不变。", "第一句不变。每五百条合并出一份快照。最后一句也不变。")).toBe(
+			"第一句不变。[-日志过长时会清理。-]{+每五百条合并出一份快照。+}最后一句也不变。",
+		);
 		expect(drawn("Alpha one.\nBeta two.\nGamma three.", "Alpha one.\nGamma three.")).toBe("Alpha one.\n[-Beta two.\n-]Gamma three.");
 	});
 
@@ -65,7 +83,9 @@ describe("comparing the old and the new text of a change", () => {
 
 	it("keeps characters of two units and of several parts whole", () => {
 		expect(drawn("Mood of the whole team 😀 now.", "Mood of the whole team 😁 now.")).toBe("Mood of the whole team [-😀-]{+😁+} now.");
-		expect(drawn("The family 👨‍👩‍👧 is here today.", "The family 👨‍👩‍👦 is here today.")).toBe("The family [-👨‍👩‍👧-]{+👨‍👩‍👦+} is here today.");
+		expect(drawn("The family 👨‍👩‍👧 is here today.", "The family 👨‍👩‍👦 is here today.")).toBe(
+			"The family [-👨‍👩‍👧-]{+👨‍👩‍👦+} is here today.",
+		);
 	});
 
 	it("always gives the old text back, and leaves no tiny piece between two changes", () => {

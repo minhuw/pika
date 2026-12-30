@@ -1,8 +1,17 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createMemoryDocuments } from "@pika/documents/memory";
+import {
+	addSourceFile,
+	deleteLatexFile,
+	latexKeys,
+	latexMain,
+	latexModule,
+	renameSourceFile,
+	setLatexMain,
+	sourceFiles,
+} from "@pika/docs-source";
 import type { DocumentSession } from "@pika/documents";
-import { addSourceFile, deleteLatexFile, latexKeys, latexMain, latexModule, renameSourceFile, setLatexMain, sourceFiles } from "@pika/docs-source";
+import { createMemoryDocuments } from "@pika/documents/memory";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModeShell } from "../src/documents/mode";
@@ -33,12 +42,27 @@ function fakeEngine(result: EngineResult = GOOD) {
 
 /** The smallest second mode: what a LaTeX controller has to supply. */
 function open(engine: TypesetEngine, options: Partial<FilesControllerOptions> = {}, source = "\\section{One}\\label{sec:one}\n") {
-	const session: DocumentSession = createMemoryDocuments({ modules: [latexModule], seed: [{ id: "doc", type: "latex", title: "Paper", source }] }).client.open("doc");
+	const session: DocumentSession = createMemoryDocuments({
+		modules: [latexModule],
+		seed: [{ id: "doc", type: "latex", title: "Paper", source }],
+	}).client.open("doc");
 	const controller = () =>
 		new FilesController(session, {
-			words: { loading: "Loading LaTeX…", broken: "This LaTeX document does not compile", noMain: "The document has no .tex file.", addFiles: "Figure or file", accept: ".tex,.bib,.png", extension: ".tex" },
+			words: {
+				loading: "Loading LaTeX…",
+				broken: "This LaTeX document does not compile",
+				noMain: "The document has no .tex file.",
+				addFiles: "Figure or file",
+				accept: ".tex,.bib,.png",
+				extension: ".tex",
+			},
 			files: {
-				settingsRoot: "latex", mainOf: latexMain, remove: deleteLatexFile, setMain: setLatexMain, language: latexLanguage, keys: latexKeys,
+				settingsRoot: "latex",
+				mainOf: latexMain,
+				remove: deleteLatexFile,
+				setMain: setLatexMain,
+				language: latexLanguage,
+				keys: latexKeys,
 				canBeMain: (name) => name.endsWith(".tex"),
 				isText: (name) => /\.(tex|bib)$/.test(name),
 			},
@@ -55,7 +79,20 @@ async function opened(engine: TypesetEngine, options?: Partial<FilesControllerOp
 	return { session, controller: controller() };
 }
 const shellOf = (): ModeShell => ({
-	readOnly: false, setSelection: vi.fn(), threads: [], changes: [], pending: [], activeChange: null, showHistory: vi.fn(), activateThread: vi.fn(), activateChange: vi.fn(), bind: () => () => {}, notify: vi.fn(), askAgent: vi.fn(), layoutChanged: vi.fn(), setPresenting: vi.fn(),
+	readOnly: false,
+	setSelection: vi.fn(),
+	threads: [],
+	changes: [],
+	pending: [],
+	activeChange: null,
+	showHistory: vi.fn(),
+	activateThread: vi.fn(),
+	activateChange: vi.fn(),
+	bind: () => () => {},
+	notify: vi.fn(),
+	askAgent: vi.fn(),
+	layoutChanged: vi.fn(),
+	setPresenting: vi.fn(),
 });
 
 afterEach(cleanup);
@@ -72,7 +109,10 @@ describe("the shared source controller", () => {
 		expect(controller.state.get()).toMatchObject({ phase: "ready", current: false });
 		session.doc.transact(() => addSourceFile(session.doc, "refs.bib", "@book{a, }"), session.localOrigin);
 		await waitFor(() => expect(engine.compile).toHaveBeenCalledTimes(2));
-		expect(engine.compile.mock.calls[1]![0]).toMatchObject({ main: "main.tex", files: [{ path: "main.tex" }, { path: "refs.bib", content: { text: "@book{a, }" } }] });
+		expect(engine.compile.mock.calls[1]![0]).toMatchObject({
+			main: "main.tex",
+			files: [{ path: "main.tex" }, { path: "refs.bib", content: { text: "@book{a, }" } }],
+		});
 		controller.undo.undo();
 		expect(sourceFiles(session.doc)).toHaveLength(1);
 		release();
@@ -116,8 +156,18 @@ describe("the shared source controller", () => {
 		const { session, controller } = await opened(fakeEngine());
 		const release = controller.use();
 		const part = addSourceFile(session.doc, "part.tex", "Hello part");
-		const type = (id: string, words: string) => session.doc.transact(() => sourceFiles(session.doc).find((file) => file.id === id)!.text!.insert(0, words), session.localOrigin);
-		const text = (id: string) => sourceFiles(session.doc).find((file) => file.id === id)!.text!.toString();
+		const type = (id: string, words: string) =>
+			session.doc.transact(
+				() =>
+					sourceFiles(session.doc)
+						.find((file) => file.id === id)!
+						.text!.insert(0, words),
+				session.localOrigin,
+			);
+		const text = (id: string) =>
+			sourceFiles(session.doc)
+				.find((file) => file.id === id)!
+				.text!.toString();
 		controller.open(part);
 		type(part, "Mine ");
 		controller.open("main");
@@ -159,7 +209,12 @@ describe("pages that are bitmaps", () => {
 	it("keep the old image until the one of the new resolution is there", async () => {
 		const requests: ((image: Blob) => void)[] = [];
 		const shown: (Blob | undefined)[] = [];
-		const drawer = createPageDrawer({ load: () => new Promise((resolve) => requests.push(resolve)), isCurrent: () => true, show: (image) => shown.push(image), fail: () => {} });
+		const drawer = createPageDrawer({
+			load: () => new Promise((resolve) => requests.push(resolve)),
+			isCurrent: () => true,
+			show: (image) => shown.push(image),
+			fail: () => {},
+		});
 		const [small, large] = [new Blob(["1"]), new Blob(["2"])];
 		drawer.update(imageKey("a", 1), true);
 		requests[0]!(small);
@@ -174,21 +229,27 @@ describe("pages that are bitmaps", () => {
 describe("the shared components with another mode", () => {
 	beforeEach(() => {
 		// Every page is near, and the pane is 648 pixels wide.
-		vi.stubGlobal("IntersectionObserver", class {
-			constructor(private readonly seen: (entries: { isIntersecting: boolean }[]) => void) {}
-			observe() {
-				queueMicrotask(() => this.seen([{ isIntersecting: true }]));
-			}
-			disconnect() {}
-		});
-		vi.stubGlobal("ResizeObserver", class {
-			constructor(private readonly seen: (entries: { contentRect: { width: number } }[]) => void) {}
-			observe() {
-				queueMicrotask(() => this.seen([{ contentRect: { width: 648 } }]));
-			}
-			unobserve() {}
-			disconnect() {}
-		});
+		vi.stubGlobal(
+			"IntersectionObserver",
+			class {
+				constructor(private readonly seen: (entries: { isIntersecting: boolean }[]) => void) {}
+				observe() {
+					queueMicrotask(() => this.seen([{ isIntersecting: true }]));
+				}
+				disconnect() {}
+			},
+		);
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(private readonly seen: (entries: { contentRect: { width: number } }[]) => void) {}
+				observe() {
+					queueMicrotask(() => this.seen([{ contentRect: { width: 648 } }]));
+				}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 		vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(500);
 		vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:page", revokeObjectURL: () => {} }));
 	});
@@ -201,14 +262,21 @@ describe("the shared components with another mode", () => {
 		const engine = fakeEngine();
 		const { session, controller } = await opened(engine);
 		const release = controller.use();
-		const view = render(<SourceCanvas session={session} shell={shellOf()} controller={controller} notice={<p>Installing 120 of 401 packages</p>} />);
+		const view = render(
+			<SourceCanvas session={session} shell={shellOf()} controller={controller} notice={<p>Installing 120 of 401 packages</p>} />,
+		);
 		view.getByText("Installing 120 of 401 packages");
 		const asked = () => engine.pageImage.mock.calls.map(([page, , resolution]) => [page, resolution]);
 		await waitFor(() => expect(asked()).toEqual([[0, 1]]));
 		await waitFor(() => expect(view.container.querySelector("img")).not.toBeNull());
 		await act(async () => controller.patch({ zoom: 2 }));
 		expect(view.container.querySelector("img")).not.toBeNull();
-		await waitFor(() => expect(asked()).toEqual([[0, 1], [0, 3]]));
+		await waitFor(() =>
+			expect(asked()).toEqual([
+				[0, 1],
+				[0, 3],
+			]),
+		);
 		// The image has the new resolution also after a compile that changed nothing.
 		await act(async () => controller.typeset());
 		expect(asked()).toHaveLength(2);
@@ -227,13 +295,22 @@ describe("the shared components with another mode", () => {
 		release();
 	});
 	it("ask the agent in its words", async () => {
-		const engine = fakeEngine({ ...GOOD, ok: false, pages: [], diagnostics: [{ severity: "error", message: "Undefined control sequence", hints: [], place: { path: "main.tex", start: 0, end: 3 } }] });
+		const engine = fakeEngine({
+			...GOOD,
+			ok: false,
+			pages: [],
+			diagnostics: [{ severity: "error", message: "Undefined control sequence", hints: [], place: { path: "main.tex", start: 0, end: 3 } }],
+		});
 		const { session, controller } = await opened(engine);
 		const release = controller.use();
 		const shell = shellOf();
 		const view = render(<SourceCanvas session={session} shell={shell} controller={controller} />);
 		fireEvent.click(await view.findByText("Fix with agent"));
-		expect(shell.askAgent).toHaveBeenCalledWith(expect.objectContaining({ prompt: "This LaTeX document does not compile. Fix this error:\n- main.tex:1: Undefined control sequence" }));
+		expect(shell.askAgent).toHaveBeenCalledWith(
+			expect.objectContaining({
+				prompt: "This LaTeX document does not compile. Fix this error:\n- main.tex:1: Undefined control sequence",
+			}),
+		);
 		view.unmount();
 		release();
 	});
@@ -245,9 +322,18 @@ describe("the shared components with another mode", () => {
 		const view = render(<SourceSidebar session={session} shell={shell} controller={controller} />);
 		const input = view.container.querySelector<HTMLInputElement>("input[type=file]")!;
 		expect(input.accept).toBe(".tex,.bib,.png");
-		const file = (name: string, bytes: Uint8Array<ArrayBuffer>, type = "") => Object.assign(new File([bytes], name, { type }), { arrayBuffer: async () => bytes.buffer });
+		const file = (name: string, bytes: Uint8Array<ArrayBuffer>, type = "") =>
+			Object.assign(new File([bytes], name, { type }), { arrayBuffer: async () => bytes.buffer });
 		await act(async () => {
-			fireEvent.change(input, { target: { files: [file("refs.bib", new TextEncoder().encode("@book{ä}")), file("old.tex", new Uint8Array([0x63, 0xe9])), file("plot.png", new Uint8Array(3), "image/png")] } });
+			fireEvent.change(input, {
+				target: {
+					files: [
+						file("refs.bib", new TextEncoder().encode("@book{ä}")),
+						file("old.tex", new Uint8Array([0x63, 0xe9])),
+						file("plot.png", new Uint8Array(3), "image/png"),
+					],
+				},
+			});
 		});
 		await waitFor(() => expect(sourceFiles(session.doc).map((item) => item.path)).toEqual(["main.tex", "plot.png", "refs.bib"]));
 		expect(sourceFiles(session.doc)[2]!.text!.toString()).toBe("@book{ä}");
@@ -283,7 +369,9 @@ describe("the shared components with another mode", () => {
 		fireEvent.click(view.getByLabelText("Actions for main.tex"));
 		fireEvent.click(await view.findByRole("menuitem", { name: "Rename" }));
 		const field = (await view.findByLabelText("File name")) as HTMLInputElement;
-		await cancelComposition(field, when, () => act(() => session.doc.transact(() => renameSourceFile(session.doc, "main", "theirs.tex"), "somebody else")));
+		await cancelComposition(field, when, () =>
+			act(() => session.doc.transact(() => renameSourceFile(session.doc, "main", "theirs.tex"), "somebody else")),
+		);
 		expect([field.value, selected(field)]).toEqual(["main.tex", "main.tex"]);
 		fireEvent.blur(field);
 		const now = when === MEANWHILE[0] ? "main.tex" : "theirs.tex";
@@ -318,7 +406,8 @@ describe("the shared files", () => {
 				return false;
 			}
 		};
-		for (const name of ["typst/Canvas.tsx", "typst/Preview.tsx", "typst/Sidebar.tsx", "source/Toolbar.tsx", "source/controller.ts"]) walk(path.join(modes, name));
+		for (const name of ["typst/Canvas.tsx", "typst/Preview.tsx", "typst/Sidebar.tsx", "source/Toolbar.tsx", "source/controller.ts"])
+			walk(path.join(modes, name));
 		const names = [...seen].map((file) => path.relative(modes, file));
 		expect(names).toContain("source/SourceEditor.tsx");
 		expect(names.filter((name) => /engine\/|controller/.test(name))).toEqual(["source/controller.ts"]);

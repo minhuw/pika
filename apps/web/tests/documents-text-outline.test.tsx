@@ -14,7 +14,12 @@ const TITLED = "# Plan\n\nWhat it is about.\n\n## 1. Goal\n\nThe goal.\n\n### 1.
 async function show(source: string, ...edits: string[]) {
 	const memory = createMemoryDocuments({ modules: [textModule], seed: [{ id: "doc", type: "text", title: "Plan", source }] });
 	const changes = edits.map((expected) => {
-		const blocks = [...memory.agent(AGENT).read("doc").content.matchAll(/^@(\S+) ~\S+\n([\s\S]*?)(?=\n\n@b|$(?![\s\S]))/gm)];
+		const blocks = [
+			...memory
+				.agent(AGENT)
+				.read("doc")
+				.content.matchAll(/^@(\S+) ~\S+\n([\s\S]*?)(?=\n\n@b|$(?![\s\S]))/gm),
+		];
 		const address = blocks.find((block) => block[2]!.includes(expected))![1]!;
 		return memory.agent(AGENT).edit("doc", [{ op: "replace_text", address, expected, content: "new" }]).change;
 	});
@@ -30,7 +35,14 @@ async function show(source: string, ...edits: string[]) {
 }
 const buttons = () => [...document.querySelectorAll<HTMLElement>("nav button")];
 const rows = () => buttons().map((row) => row.title);
-const waiting = () => Object.fromEntries(buttons().flatMap((row) => row.querySelector<HTMLElement>("[data-outline-changes]")?.dataset.outlineChanges ? [[row.title, row.querySelector<HTMLElement>("[data-outline-changes]")!.dataset.outlineChanges]] : []));
+const waiting = () =>
+	Object.fromEntries(
+		buttons().flatMap((row) =>
+			row.querySelector<HTMLElement>("[data-outline-changes]")?.dataset.outlineChanges
+				? [[row.title, row.querySelector<HTMLElement>("[data-outline-changes]")!.dataset.outlineChanges]]
+				: [],
+		),
+	);
 const current = () => document.querySelector<HTMLElement>("[aria-current]")?.title;
 const left = () => buttons().map((row) => row.style.paddingLeft);
 

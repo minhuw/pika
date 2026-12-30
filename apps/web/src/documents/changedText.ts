@@ -5,7 +5,9 @@ import type * as Y from "yjs";
  * nearest one with words. Undefined when the text did not change or is blank.
  */
 export function changedRange({ changedParentTypes }: Y.Transaction, text: Y.Text): { from: number; to: number } | undefined {
-	const event = changedParentTypes.get(text as unknown as Y.AbstractType<Y.YEvent<any>>)?.find(({ target }) => target === text) as Y.YTextEvent | undefined;
+	const event = changedParentTypes.get(text as unknown as Y.AbstractType<Y.YEvent<any>>)?.find(({ target }) => target === text) as
+		| Y.YTextEvent
+		| undefined;
 	if (!event) return undefined;
 	const { delta } = event;
 	let from = delta[0]?.retain ?? 0;

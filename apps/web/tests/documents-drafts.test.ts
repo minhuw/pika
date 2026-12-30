@@ -85,7 +85,13 @@ describe("drafts on this device", () => {
 		const field = first.drafts.field(reply());
 		field.write("something");
 		field.write("  ");
-		const ask = first.drafts.field({ kind: "ask", proposalId: "p", agent: { sessionId: "s", name: "A" }, anchor, prefilled: "Please update" });
+		const ask = first.drafts.field({
+			kind: "ask",
+			proposalId: "p",
+			agent: { sessionId: "s", name: "A" },
+			anchor,
+			prefilled: "Please update",
+		});
 		expect(ask.text).toBe("Please update");
 		ask.write("Please update it");
 		ask.write("Please update");
@@ -264,7 +270,14 @@ describe("a storage that does not take the text", () => {
 
 	it("leaves an entry with an unknown version untouched", async () => {
 		const dbName = `pika-outbox:${ALICE}`;
-		browser.injectRaw(dbName, "entries", { v: 2, address: docAddress("doc"), id: "drf_future", kind: "draft", state: "returned", words: "Future" });
+		browser.injectRaw(dbName, "entries", {
+			v: 2,
+			address: docAddress("doc"),
+			id: "drf_future",
+			kind: "draft",
+			state: "returned",
+			words: "Future",
+		});
 		const { drafts } = await openOnBrowser();
 		expect(textsOf(drafts)).toEqual([]);
 		expect(browser.rawEntries(dbName).some((r) => (r as { id?: string }).id === "drf_future")).toBe(true);

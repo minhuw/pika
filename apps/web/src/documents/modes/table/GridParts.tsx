@@ -19,10 +19,12 @@ import {
 } from "lucide-react";
 import { type MouseEvent, memo } from "react";
 import { cn } from "../../../components/ui";
+import { IconButton } from "../../../components/ui/button";
+import { Pressable } from "../../../components/ui/pressable";
 import { CellView, formatNumber, GroupName, SummaryView, shownText } from "./CellView";
 import type { ShownColumn } from "./columns";
-import { GUTTER_WIDTH, ROW_HEIGHT, type Span } from "./geometry";
 import { UploadMark } from "./files";
+import { GUTTER_WIDTH, ROW_HEIGHT, type Span } from "./geometry";
 import { ICON } from "./icons";
 import { MarkButtons, markLook, RowNumber, useColumnMark, useRowMarks } from "./marks";
 
@@ -85,19 +87,19 @@ export function HeaderCell({
 			<span className="min-w-0 flex-1 truncate">{column.name}</span>
 			<MarkButtons mark={mark} of={column.name} className={onMenu && (selected ? "mr-6" : "group-hover/header:mr-6")} />
 			{onMenu && (
-				<button
-					type="button"
+				<IconButton
+					label={`Menu of ${column.name}`}
+					size="icon-xs"
 					tabIndex={-1}
-					aria-label={`Menu of ${column.name}`}
 					onClick={(event: MouseEvent<HTMLElement>) => onMenu(column.id, event.currentTarget)}
 					className={cn(
-						"absolute right-2 flex size-6 items-center justify-center rounded-xs bg-soft hover:text-ink focus-visible:opacity-100",
+						"absolute right-2 rounded-xs bg-soft hover:text-ink focus-visible:opacity-100",
 						selected ? "opacity-100" : "opacity-0 group-hover/header:opacity-100",
 					)}
 					data-menu=""
 				>
 					<ChevronDown {...ICON} />
-				</button>
+				</IconButton>
 			)}
 			<span className="absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize" data-resize="" />
 		</div>
@@ -162,13 +164,12 @@ export const GridRow = memo(function GridRow({
 				{column.type === "file" && row && <UploadMark rowId={row.id} columnId={column.id} />}
 				{mark && <MarkButtons mark={mark} stale={stale} of={`${column.name}, row ${index + 1}`} className="-mr-1.5 ml-auto pl-1" />}
 				{col === 0 && row && !row.deleted && (
-					<button
-						type="button"
+					<Pressable
 						tabIndex={-1}
 						aria-label={`Open the page of row ${index + 1}`}
 						onClick={(event) => onOpen(row, event.detail)}
 						className={cn(
-							"absolute h-6 rounded-xs border border-line bg-raised px-1 text-meta text-muted hover:text-ink",
+							"absolute h-6 gap-0 rounded-xs border border-line bg-raised px-1 text-meta text-muted hover:text-ink",
 							mark?.thread && mark.change ? "right-[52px]" : mark ? "right-7" : "right-0.5",
 							caret < 0 && "opacity-0 group-hover/row:opacity-100",
 						)}
@@ -176,7 +177,7 @@ export const GridRow = memo(function GridRow({
 						data-open-row=""
 					>
 						Open
-					</button>
+					</Pressable>
 				)}
 			</div>
 		);
@@ -208,17 +209,16 @@ export const GridRow = memo(function GridRow({
 				>
 					<RowNumber mark={marks.row} index={index} />
 					{rowSelected && onRowMenu && row && !row.deleted && (
-						<button
-							type="button"
-							tabIndex={-1}
-							aria-label={`Menu of row ${index + 1}`}
+						<IconButton
+							label={`Menu of row ${index + 1}`}
+							size="icon-xs"
 							onClick={(event: MouseEvent<HTMLElement>) => onRowMenu(event.currentTarget)}
-							className="absolute inset-y-0.5 right-0.5 flex size-6 items-center justify-center rounded-xs bg-soft text-muted hover:text-ink"
+							className="absolute inset-y-0.5 right-0.5 rounded-xs bg-soft text-muted hover:text-ink"
 							data-menu=""
 							data-row-menu=""
 						>
 							<ChevronDown {...ICON} />
-						</button>
+						</IconButton>
 					)}
 				</div>
 				{columns[0] && cell(0)}
@@ -255,17 +255,16 @@ export const GroupLine = memo(function GroupLine({
 				className="sticky left-0 z-10 flex h-full items-center bg-soft px-2"
 				style={{ width: offsets[1] }}
 			>
-				<button
-					type="button"
+				<Pressable
 					tabIndex={-1}
 					aria-expanded={!group.collapsed}
 					onClick={() => onToggle(group)}
-					className="flex h-7 min-w-0 items-center gap-2 text-ui font-medium text-ink"
+					className="h-7 max-w-full gap-2 text-ui font-medium text-ink"
 				>
 					<Chevron {...ICON} className="shrink-0 text-muted" />
 					{groupedBy ? <GroupName column={groupedBy} value={group.value} /> : <span>Group</span>}
 					<span className="text-meta font-normal text-subtle tnum">{formatNumber(group.count)}</span>
-				</button>
+				</Pressable>
 			</div>
 			<SummaryCells columns={columns} offsets={offsets} from={from} to={to} summaries={group.summaries} />
 		</div>
@@ -306,12 +305,11 @@ export function SummaryCell({
 	if (!onMenu) return <SummaryView column={column} summary={summary} />;
 	const empty = Object.keys(summary ?? {}).length === 0;
 	return (
-		<button
-			type="button"
+		<Pressable
 			tabIndex={-1}
 			aria-label={`Summary of ${column.name}`}
 			onClick={(event) => onMenu(column.id, event.currentTarget)}
-			className="group/summary flex min-w-0 flex-1 items-center"
+			className="group/summary min-w-0 flex-1"
 			data-menu=""
 		>
 			{empty ? (
@@ -321,7 +319,7 @@ export function SummaryCell({
 			) : (
 				<SummaryView column={column} summary={summary} />
 			)}
-		</button>
+		</Pressable>
 	);
 }
 

@@ -4,6 +4,7 @@ import { MessageSquareMore } from "lucide-react";
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from "react";
 import { cn } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { Pressable } from "../components/ui/pressable";
 import { useCopyFeedback } from "../lib/clipboard";
 import { sanitize } from "../nodes/contract";
 import { type Draft, type DraftBook, type DraftTarget, draftName } from "./drafts";
@@ -17,11 +18,7 @@ type Notify = (message: string, tone: "info" | "error") => void;
 export const DraftGlyph = MessageSquareMore;
 
 /** Hands the text to the session as the comment it was written for, atomically replacing any prior draft in one write. Throws when the session does not take it. */
-export function postDraft(
-	session: DocumentSession,
-	draft: Draft,
-	write?: { id: string; replaces?: string },
-): void {
+export function postDraft(session: DocumentSession, draft: Draft, write?: { id: string; replaces?: string }): void {
 	const { kind, threadId, messageId, anchor, text } = draft;
 	if (kind === "reply") session.reply(threadId, text, messageId, write);
 	else if (kind === "edit") session.editMessage(threadId, messageId, text, write);
@@ -29,18 +26,19 @@ export function postDraft(
 }
 
 /** Posts a question about a proposal, and sends it to its author at once. Throws like `postDraft`, before anything is sent. */
-export function postQuestion(
-	session: DocumentSession,
-	draft: Draft,
-	notify: Notify,
-	write?: { id: string; replaces?: string },
-): void {
+export function postQuestion(session: DocumentSession, draft: Draft, notify: Notify, write?: { id: string; replaces?: string }): void {
 	const { agent, proposalId, threadId } = draft;
 	if (!agent || !proposalId) throw new Error(`draft ${draft.id} is no question`);
 	postDraft(session, draft, write);
 	void sendQuestion(session, threadId, agent, proposalId, notify);
 }
-async function sendQuestion(session: DocumentSession, threadId: string, agent: AgentRef, proposalId: string, notify: Notify): Promise<void> {
+async function sendQuestion(
+	session: DocumentSession,
+	threadId: string,
+	agent: AgentRef,
+	proposalId: string,
+	notify: Notify,
+): Promise<void> {
 	try {
 		const batch = await session.sendThreads({
 			threadIds: [threadId],
@@ -209,17 +207,17 @@ export function DraftNote({
 			}}
 		>
 			<div data-note-heading="" className="mb-2 flex min-h-6 min-w-0 items-center border-b border-line pb-1">
-				<button
+				<Pressable
 					type="button"
 					onClick={onReveal}
 					disabled={detached}
 					aria-label={detached ? undefined : `Show in document: ${quote || label}`}
 					title={quote || label}
-					className="min-w-0 flex-1 rounded-xs text-left text-meta text-subtle not-disabled:hover:text-ink"
+					className="min-w-0 flex-1 shrink flex-col items-stretch gap-0 rounded-xs text-left text-meta text-subtle not-disabled:hover:text-ink"
 				>
 					{withPlace && label && label !== quote && <span className="block truncate text-muted">{label}</span>}
 					<span className={cn("block truncate", detached && "line-through")}>{quote || label || name}</span>
-				</button>
+				</Pressable>
 			</div>
 			<p className="mb-1 text-meta font-medium text-ink">{name}</p>
 			{why === undefined ? (

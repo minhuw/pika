@@ -5,8 +5,8 @@
 import {
 	createStore,
 	DocumentError,
-	type DocumentsClient,
 	type DocumentSummary,
+	type DocumentsClient,
 	type DocumentType,
 	type KnownDocumentType,
 	type LocalDocument,
@@ -18,7 +18,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { ChevronDown, FileQuestion, MoreHorizontal, Plus, Search, Trash2, Upload } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { Callout, Checkbox, ConfirmDialog, cn, SkeletonLines, useToast } from "../components/ui";
+import { Callout, Checkbox, ConfirmDialog, cn, FileInput, Input, SkeletonLines, useToast } from "../components/ui";
 import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
@@ -29,17 +29,18 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
+import { Pressable } from "../components/ui/pressable";
 import { useFailure } from "../lib/hooks";
 import { sanitize } from "../nodes/contract";
+import { DocumentTrashView } from "./DocumentTrashView";
 import { edits, editsAtRisk, notSaved, takeHeld } from "./held";
-import { errorText, isComposing, useComposition, useStore } from "./hooks";
+import { errorText, isComposing, useStore } from "./hooks";
 import type { DocumentMode, ModeExport } from "./mode";
 import { type DocumentOutboxCounts, useDocumentOutboxCounts } from "./OnlyHere";
 import { authorName, Time } from "./parts";
-import { DocumentTrashView } from "./DocumentTrashView";
-import { TitleField } from "./TitleField";
 import { creatableTypes, DOCUMENT_TYPE_INFO, learnTypes, loadMode, type ModeLoaders, typeInfo } from "./registry";
 import { returnFocusTo } from "./returnFocus";
+import { TitleField } from "./TitleField";
 import { exportDocument, exportsUnopened, formatFor, importDocument } from "./transfer";
 import { type TrashCapability, trashOf } from "./trash";
 
@@ -64,7 +65,8 @@ const GOOD_FOR: Readonly<Record<KnownDocumentType, string>> = {
 
 /** One of this device. `count`: how many edits only this device has, as the title of the open document says it; undefined for typed text. */
 type DeviceDocument = LocalDocument & { isOnlyHere?: boolean; count?: number | undefined };
-const titleOf = ({ summary, deleted }: LocalDocument): string => (deleted && !summary ? "Title not known" : sanitize(summary?.title ?? "") || "Untitled");
+const titleOf = ({ summary, deleted }: LocalDocument): string =>
+	deleted && !summary ? "Title not known" : sanitize(summary?.title ?? "") || "Untitled";
 const waitingFirst = (a: LocalDocument, b: LocalDocument): number =>
 	Number(b.waiting > 0) - Number(a.waiting > 0) || (b.summary?.updatedAt ?? 0) - (a.summary?.updatedAt ?? 0);
 
@@ -125,8 +127,16 @@ function LocalEditsGoToo({ counts, atRisk }: { counts: DocumentOutboxCounts; atR
 	return (
 		<>
 			{atRisk && <> Edits in an open window that are stored nowhere else will be lost for good.</>}
-			{unsynced > 0 && <> {unsynced === 1 ? "1 edit that was" : `${unsynced} edits that were`} not saved on the server will be lost for good.</>}
-			{refused > 0 && <> {refused === 1 ? "1 reply or edit that could not be saved" : `${refused} replies or edits that could not be saved`} will be lost for good.</>}
+			{unsynced > 0 && (
+				<> {unsynced === 1 ? "1 edit that was" : `${unsynced} edits that were`} not saved on the server will be lost for good.</>
+			)}
+			{refused > 0 && (
+				<>
+					{" "}
+					{refused === 1 ? "1 reply or edit that could not be saved" : `${refused} replies or edits that could not be saved`} will be lost
+					for good.
+				</>
+			)}
 			{count > 0 && <> {count === 1 ? "1 comment that was" : `${count} comments that were`} not posted will be lost for good.</>}
 			{cells > 0 && <> {cells === 1 ? "1 cell text that was" : `${cells} cell texts that were`} not saved will be lost for good.</>}
 			{fields > 0 && <> {fields === 1 ? "1 text that was" : `${fields} texts that were`} not saved will be lost for good.</>}
@@ -151,7 +161,6 @@ export function DocumentsList({
 	const atRisk = useStore(editsAtRisk(client));
 	const creatable = useStore(creatableTypes(client));
 	const [search, setSearch] = useState("");
-	const searchComposition = useComposition();
 	const [query, setQuery] = useState("");
 	const [renaming, setRenaming] = useState<string | null>(null);
 	const [deleting, setDeleting] = useState<LocalDocument | null>(null);
@@ -209,7 +218,13 @@ export function DocumentsList({
 		networkMode: "always",
 	});
 	const deletingCounts = useDocumentOutboxCounts(client.outbox, deleting?.id ?? "");
-	const localList = useQuery({ queryKey: LOCAL_KEY, queryFn: () => client.listLocal(), refetchOnMount: "always", networkMode: "always", retry: false });
+	const localList = useQuery({
+		queryKey: LOCAL_KEY,
+		queryFn: () => client.listLocal(),
+		refetchOnMount: "always",
+		networkMode: "always",
+		retry: false,
+	});
 	const failure = useFailure(list);
 	const localFailure = useFailure(localList);
 	const deletingAtRisk = deleting ? atRisk.find((session) => session.id === deleting.id) : undefined;
@@ -224,7 +239,9 @@ export function DocumentsList({
 		const found = local.filter((item) => titleOf(item).toLowerCase().includes(query.toLowerCase()));
 		if (onDevice) return found.sort(waitingFirst);
 		const known = new Map(local.map((item) => [item.id, item]));
-		const listed = (list.data?.pages ?? []).flatMap((page) => page.items).map((summary) => ({ ...(known.get(summary.id) ?? withCount({ id: summary.id, waiting: 0 })), summary }));
+		const listed = (list.data?.pages ?? [])
+			.flatMap((page) => page.items)
+			.map((summary) => ({ ...(known.get(summary.id) ?? withCount({ id: summary.id, waiting: 0 })), summary }));
 		const ids = new Set(listed.map(({ id }) => id));
 		// The server's answer decides which documents there are, except for those with edits it does not have.
 		return [...found.filter(({ id, isOnlyHere, deleted }) => (isOnlyHere || deleted) && !ids.has(id)).sort(waitingFirst), ...listed];
@@ -287,7 +304,9 @@ export function DocumentsList({
 	};
 	const exportAs = (item: DocumentSummary, format: ModeExport) =>
 		void act("Exporting…", `"${sanitize(item.title) || "Untitled"}" was not exported`, () =>
-			exportDocument(client, item.id, format, (message, tone) => (tone === "error" ? setError(message) : setNotes((known) => [...known, message]))),
+			exportDocument(client, item.id, format, (message, tone) =>
+				tone === "error" ? setError(message) : setNotes((known) => [...known, message]),
+			),
 		);
 	const formats = (modes ?? [])
 		.filter((mode) => creatable.includes(mode.module.type))
@@ -345,7 +364,7 @@ export function DocumentsList({
 				<div className="flex items-center gap-2 max-sm:flex-col max-sm:items-stretch" data-documents-controls="">
 					<div className="relative min-w-0 flex-1">
 						<Search {...uiIcon(14)} className="pointer-events-none absolute top-1/2 left-[13px] -translate-y-1/2 text-subtle" />
-						<input
+						<Input
 							ref={searchRef}
 							// Not type="search": a browser clears that on Escape, also when the key only cancels a composition.
 							type="text"
@@ -355,7 +374,6 @@ export function DocumentsList({
 							placeholder="Search by title"
 							aria-label="Search documents by title"
 							spellCheck={false}
-							{...searchComposition}
 							onChange={(event) => setSearch(event.target.value)}
 							onKeyDown={(event) => {
 								if (isComposing(event)) return;
@@ -368,12 +386,16 @@ export function DocumentsList({
 								}
 							}}
 							// The icon and the words stand over those of the rows.
-							className="h-7 w-full rounded-sm border border-line bg-soft pr-2.5 pl-[39px] text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph focus-visible:bg-page max-sm:h-11"
+							className="h-7 w-full rounded-sm border border-line bg-soft pr-2.5 pl-[39px] text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph focus-visible:bg-page focus:shadow-none max-sm:h-11"
 							data-search-documents=""
 						/>
 					</div>
 					<DropdownMenu onOpenChange={(open) => open && loadFormats()}>
-						<DropdownMenuTrigger render={<Button type="button" size="md" className="max-sm:h-11 max-sm:w-full" disabled={busy !== null} data-new-document="" />}>
+						<DropdownMenuTrigger
+							render={
+								<Button type="button" size="md" className="max-sm:h-11 max-sm:w-full" disabled={busy !== null} data-new-document="" />
+							}
+						>
 							<Plus {...uiIcon(14)} />
 							{busy ?? "New document"}
 							<ChevronDown {...uiIcon(14)} />
@@ -402,9 +424,8 @@ export function DocumentsList({
 							)}
 						</DropdownMenuContent>
 					</DropdownMenu>
-					<input
+					<FileInput
 						ref={fileRef}
-						type="file"
 						multiple
 						hidden
 						accept={formats.map(({ format }) => format.accept).join(",")}
@@ -429,7 +450,10 @@ export function DocumentsList({
 				)}
 				{onDevice ? (
 					<div className="mt-4" role="status" data-documents-on-device="">
-						<Callout tone={unreachable ? "neutral" : "yellow"} title={unreachable ? "The server cannot be reached" : "The documents could not be loaded"}>
+						<Callout
+							tone={unreachable ? "neutral" : "yellow"}
+							title={unreachable ? "The server cannot be reached" : "The documents could not be loaded"}
+						>
 							{!unreachable && `${errorText(failure)} `}These are the documents on this device.
 							{tryAgain(list.refetch)}
 						</Callout>
@@ -476,7 +500,9 @@ export function DocumentsList({
 					</div>
 				) : documents.length === 0 ? (
 					<div className="py-20 text-center" data-documents-empty="">
-						<h2 className="text-read font-semibold break-words text-ink">{query ? `No document${onDevice ? " on this device" : ""} is called "${query}"` : "No documents yet"}</h2>
+						<h2 className="text-read font-semibold break-words text-ink">
+							{query ? `No document${onDevice ? " on this device" : ""} is called "${query}"` : "No documents yet"}
+						</h2>
 						{query ? (
 							<Button
 								type="button"
@@ -495,7 +521,14 @@ export function DocumentsList({
 								<p className="mt-1 text-talk text-muted">Write alone or with your agents. They edit the same live document.</p>
 								<div className="mt-4 flex flex-wrap justify-center gap-2" role="group" aria-label="Create the first document">
 									{available.map((info) => (
-										<Button key={info.type} type="button" variant="outline" disabled={busy !== null} onClick={() => create(info.type)} data-create-first={info.type}>
+										<Button
+											key={info.type}
+											type="button"
+											variant="outline"
+											disabled={busy !== null}
+											onClick={() => create(info.type)}
+											data-create-first={info.type}
+										>
 											<info.icon {...uiIcon(14)} className="text-muted" />
 											{info.label}
 										</Button>
@@ -537,19 +570,25 @@ export function DocumentsList({
 										</div>
 									) : (
 										<>
-											<button
+											<Pressable
+												variant="row"
 												type="button"
 												disabled={!canOpen}
 												onClick={() => onOpen(item.id)}
-												className="flex h-12 w-full items-center gap-3 rounded-sm px-3 text-left not-disabled:group-hover:bg-hover focus-visible:-outline-offset-2"
+												className="h-12 gap-3 rounded-sm px-3 text-left not-disabled:group-hover:bg-hover focus-visible:-outline-offset-2"
 												data-open-document={item.id}
 											>
 												<Icon {...uiIcon()} className="shrink-0 text-muted" />
 												<span className="min-w-0 flex-1">
-													<span className={cn("block truncate text-ui font-medium", canOpen ? "text-ink" : "text-muted")} title={title}>{title}</span>
+													<span className={cn("block truncate text-ui font-medium", canOpen ? "text-ink" : "text-muted")} title={title}>
+														{title}
+													</span>
 													<span className="block truncate text-meta text-subtle">
 														{mark && (
-															<span className={item.deleted ? "text-red" : "text-yellow"} data-document-mark={item.deleted ? "deleted" : "waiting"}>
+															<span
+																className={item.deleted ? "text-red" : "text-yellow"}
+																data-document-mark={item.deleted ? "deleted" : "waiting"}
+															>
 																{mark}
 															</span>
 														)}
@@ -568,21 +607,30 @@ export function DocumentsList({
 												<span className="flex min-w-7 shrink-0 justify-end group-hover:opacity-0 group-has-[[data-document-actions]:focus-visible]:opacity-0 group-has-[[data-document-actions][data-popup-open]]:opacity-0">
 													{summary && <Time at={summary.updatedAt} />}
 												</span>
-											</button>
+											</Pressable>
 											<DropdownMenu onOpenChange={(open) => open && type && loadExports(type)}>
 												<DropdownMenuTrigger
-													type="button"
-													aria-label={`Actions for ${title}`}
-													className="absolute top-1/2 right-2 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded-sm opacity-0 ws-ghost group-hover:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 max-sm:size-11"
-													data-document-actions={item.id}
-												>
-													<MoreHorizontal {...uiIcon()} />
-												</DropdownMenuTrigger>
+													render={
+														<Button
+															type="button"
+															variant="ghost"
+															size="icon"
+															aria-label={`Actions for ${title}`}
+															className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 max-sm:size-11"
+															data-document-actions={item.id}
+														>
+															{" "}
+															<MoreHorizontal {...uiIcon()} />{" "}
+														</Button>
+													}
+												/>
 												<DropdownMenuContent
 													align="end"
 													className="min-w-[140px]"
 													// The menu goes away with its row on "Rename", and would give the focus to what had it before.
-													finalFocus={returnFocusTo(() => listRef.current?.querySelector<HTMLElement>(`[data-document-actions="${CSS.escape(item.id)}"]`)?.focus())}
+													finalFocus={returnFocusTo(() =>
+														listRef.current?.querySelector<HTMLElement>(`[data-document-actions="${CSS.escape(item.id)}"]`)?.focus(),
+													)}
 												>
 													{!item.deleted && (
 														<DropdownMenuItem onClick={() => setRenaming(item.id)} data-rename-document="">
@@ -592,7 +640,12 @@ export function DocumentsList({
 													{type && !exports[type] && <DropdownMenuItem disabled>Export…</DropdownMenuItem>}
 													{summary &&
 														exports[summary.type]?.map((format) => (
-															<DropdownMenuItem key={format.id} disabled={busy !== null} onClick={() => exportAs(summary, format)} data-export-document={format.id}>
+															<DropdownMenuItem
+																key={format.id}
+																disabled={busy !== null}
+																onClick={() => exportAs(summary, format)}
+																data-export-document={format.id}
+															>
 																Export as {format.label}
 															</DropdownMenuItem>
 														))}
@@ -652,37 +705,41 @@ export function DocumentsList({
 						const discardLocal = deletingHasLocalLoss && acknowledged;
 						setAcknowledged(false);
 						setDeleting(null);
-						void act(trashable ? "Moving to Trash…" : "Deleting…", trashable ? "The document was not moved to Trash" : "The document was not deleted", async () => {
-							await client.delete(id, discardLocal ? { discardLocal: true } : undefined);
-							takeHeld(client, id)?.close();
-							void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
-							if (trashable && trashClient) {
-								toast.show(`"${title}" was moved to Trash.`, {
-									timeout: 8_000,
-									data: {
-										actionLabel: "Restore",
-										actionAttrs: { "data-restore-trashed": id },
-										onAction: (toastId, manager) => {
-											void trashClient
-												.restoreDocument(id)
-												.then(() => {
-													manager.close(toastId);
-													void queryClient.invalidateQueries({ queryKey: LIST_KEY });
-													void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
-													toast.show(`"${title}" was restored.`);
-												})
-												.catch((reason: unknown) => {
-													manager.update(toastId, {
-														title: `Restore failed: ${errorText(reason)}`,
-														type: "failed",
-														timeout: 8_000,
+						void act(
+							trashable ? "Moving to Trash…" : "Deleting…",
+							trashable ? "The document was not moved to Trash" : "The document was not deleted",
+							async () => {
+								await client.delete(id, discardLocal ? { discardLocal: true } : undefined);
+								takeHeld(client, id)?.close();
+								void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
+								if (trashable && trashClient) {
+									toast.show(`"${title}" was moved to Trash.`, {
+										timeout: 8_000,
+										data: {
+											actionLabel: "Restore",
+											actionAttrs: { "data-restore-trashed": id },
+											onAction: (toastId, manager) => {
+												void trashClient
+													.restoreDocument(id)
+													.then(() => {
+														manager.close(toastId);
+														void queryClient.invalidateQueries({ queryKey: LIST_KEY });
+														void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
+														toast.show(`"${title}" was restored.`);
+													})
+													.catch((reason: unknown) => {
+														manager.update(toastId, {
+															title: `Restore failed: ${errorText(reason)}`,
+															type: "failed",
+															timeout: 8_000,
+														});
 													});
-												});
+											},
 										},
-									},
-								});
-							}
-						});
+									});
+								}
+							},
+						);
 					}}
 				>
 					{trashable
@@ -691,11 +748,7 @@ export function DocumentsList({
 					<LocalEditsGoToo counts={deletingCounts} atRisk={Boolean(deletingAtRisk)} />
 					{deletingHasLocalLoss && (
 						<label className="mt-3 flex items-start gap-2 text-ui text-ink">
-							<Checkbox
-								checked={acknowledged}
-								onCheckedChange={(checked) => setAcknowledged(checked === true)}
-								data-ack-local-edits=""
-							/>
+							<Checkbox checked={acknowledged} onCheckedChange={(checked) => setAcknowledged(checked === true)} data-ack-local-edits="" />
 							<span>I understand these edits only on this device will be lost for good.</span>
 						</label>
 					)}
@@ -716,7 +769,8 @@ export function DocumentsList({
 					}}
 				>
 					It was deleted elsewhere.{" "}
-					{discarding.count === undefined ? "Your edits that were never sent" : `${edits(discarding.count)} only on this device`} will be lost for good.
+					{discarding.count === undefined ? "Your edits that were never sent" : `${edits(discarding.count)} only on this device`} will be
+					lost for good.
 				</ConfirmDialog>
 			)}
 		</div>

@@ -9,16 +9,15 @@ import { TextSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import { StrictMode, useState, useSyncExternalStore } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useReview } from "../src/documents/useReview";
 import { useWaiting } from "../src/documents/ChangeMenu";
-import { Notes } from "../src/documents/Notes";
-import { stackNotes } from "../src/documents/noteStacks";
-import type { DocumentMode } from "../src/documents/mode";
 import type { DocumentAgents } from "../src/documents/host";
-import type { ModeHandle, ModeShell } from "../src/documents/mode";
+import type { DocumentMode, ModeHandle, ModeShell } from "../src/documents/mode";
 import { planChanges, shortened } from "../src/documents/modes/text/changes";
 import { RichView } from "../src/documents/modes/text/RichView";
 import { undoOf, viewStore } from "../src/documents/modes/text/state";
+import { Notes } from "../src/documents/Notes";
+import { stackNotes } from "../src/documents/noteStacks";
+import { useReview } from "../src/documents/useReview";
 import { cleanup, SHELL, wait } from "./support/text-document";
 
 const ATLAS = { sessionId: "s1", name: "Atlas", nodeId: "n", agentId: "atlas" };
@@ -91,9 +90,12 @@ describe("where a change is drawn", () => {
 	});
 	it("draws one block over neighbouring paragraphs, but only over those that differ", () => {
 		const source = "One stays as it is.\n\n- first point of it\n- second point of it\n";
-		expect(line(source, ["first", (address, base) => ({ op: "replace", address, base, content: "- first point of that\n- second point of that" })])).toContain(
-			"<first point of [-it-]{+that+}|second point of [-it-]{+that+}>#1",
-		);
+		expect(
+			line(source, [
+				"first",
+				(address, base) => ({ op: "replace", address, base, content: "- first point of that\n- second point of that" }),
+			]),
+		).toContain("<first point of [-it-]{+that+}|second point of [-it-]{+that+}>#1");
 	});
 	it("knows a heading, a list item, and code", () => {
 		expect(line("## The old name of it\n\nText.\n", say("old", "new"))).toContain("<The [-old-]{+new+} name of it>#1");
@@ -107,7 +109,9 @@ describe("where a change is drawn", () => {
 		const { blocks, text } = drawn(table, [say("long", "short")]);
 		expect(blocks.map((block) => block.kind)).toEqual(["cell"]);
 		expect(text).toContain("one [-long-]{+short+} cell");
-		const whole = drawn(table, [["one", (address, base) => ({ op: "replace", address, base, content: table.replace("two", "2").replace("one", "1") })]]);
+		const whole = drawn(table, [
+			["one", (address, base) => ({ op: "replace", address, base, content: table.replace("two", "2").replace("one", "1") })],
+		]);
 		expect(whole.blocks).toMatchObject([{ kind: "text", units: [{ table: true }] }]);
 	});
 	it("has the old source of a formula above it, and marks the new formula as a whole", () => {
@@ -121,30 +125,37 @@ describe("where a change is drawn", () => {
 		expect(blocks).toHaveLength(2);
 	});
 	it("strikes each change of one sentence alone, also one that took words out, and one over another", () => {
-		expect(line(PLAN, say(" lazy", ""), by(NOVA, say("quick", "quiet")))).toContain("<The [-quick-]{+quiet+} fox jumps over the [-lazy -]dog today.>#2");
-		expect(line(PLAN, say("quick fox", "quiet old fox"), by(NOVA, say("old fox", "red fox")))).toMatch(/<The \[-quick-\].*\{\+.*red.*\+\} fox jumps over/);
+		expect(line(PLAN, say(" lazy", ""), by(NOVA, say("quick", "quiet")))).toContain(
+			"<The [-quick-]{+quiet+} fox jumps over the [-lazy -]dog today.>#2",
+		);
+		expect(line(PLAN, say("quick fox", "quiet old fox"), by(NOVA, say("old fox", "red fox")))).toMatch(
+			/<The \[-quick-\].*\{\+.*red.*\+\} fox jumps over/,
+		);
 	});
-	it.each(["中文quiet", "qui中文et", "quiet中文", "中文qui中文et中文", "quieXX"])("strikes only the replacement after the owner writes %s", (typed) => {
-		const { doc, changes } = open(PLAN, [say("quick", "quiet")]);
-		const source = sourceOf(doc);
-		const at = source.toString().indexOf("quiet");
-		source.insert(source.toString().indexOf("today"), "right ");
-		if (typed === "quieXX") {
-			source.delete(at + 4, 1);
-			source.insert(at + 4, "XX");
-		} else {
-			if (typed.endsWith("中文")) source.insert(at + 5, "中文");
-			if (typed.includes("qui中文")) source.insert(at + 3, "中文");
-			if (typed.startsWith("中文")) source.insert(at, "中文");
-		}
-		const rich = RichDocument.parse(source.toString());
-		const [block] = planChanges(rich.doc, changes, (anchor) => {
-			const range = resolveAnchorRange(doc, anchor)!;
-			return { from: rich.toPos(range.from, 1), to: rich.toPos(range.to, -1) };
-		});
-		expect(block!.olds.map(({ text }) => text)).toEqual(["quick"]);
-		expect(block!.marks.map(({ from, to }) => rich.doc.textBetween(from, to)).join("")).toBe(typed === "quieXX" ? "quie" : "quiet");
-	});
+	it.each(["中文quiet", "qui中文et", "quiet中文", "中文qui中文et中文", "quieXX"])(
+		"strikes only the replacement after the owner writes %s",
+		(typed) => {
+			const { doc, changes } = open(PLAN, [say("quick", "quiet")]);
+			const source = sourceOf(doc);
+			const at = source.toString().indexOf("quiet");
+			source.insert(source.toString().indexOf("today"), "right ");
+			if (typed === "quieXX") {
+				source.delete(at + 4, 1);
+				source.insert(at + 4, "XX");
+			} else {
+				if (typed.endsWith("中文")) source.insert(at + 5, "中文");
+				if (typed.includes("qui中文")) source.insert(at + 3, "中文");
+				if (typed.startsWith("中文")) source.insert(at, "中文");
+			}
+			const rich = RichDocument.parse(source.toString());
+			const [block] = planChanges(rich.doc, changes, (anchor) => {
+				const range = resolveAnchorRange(doc, anchor)!;
+				return { from: rich.toPos(range.from, 1), to: rich.toPos(range.to, -1) };
+			});
+			expect(block!.olds.map(({ text }) => text)).toEqual(["quick"]);
+			expect(block!.marks.map(({ from, to }) => rich.doc.textBetween(from, to)).join("")).toBe(typed === "quieXX" ? "quie" : "quiet");
+		},
+	);
 	it("marks the place of a record without edits, and of one that changed no words", () => {
 		const { text, blocks } = drawn(PLAN, [say("quick", "quiet")], ({ edits: _edits, ...change }) => change);
 		expect(text).toContain("<The {+quiet+} fox");
@@ -159,11 +170,14 @@ describe("where a change is drawn", () => {
 		expect(seen(PLAN, say("quick", "**quick**"))).toEqual([[[true], "Formatting changed"]]);
 		expect(seen(PLAN, say("quick", "quiet"))).toEqual([[[false], undefined]]);
 		// Which language code is in is no formatting: the summary tells more.
-		expect(seen("```js\na\n```\n", ["a", (address, base) => ({ op: "replace", address, base, content: "```ts\na\n```" })])).toEqual([[[false], undefined]]);
+		expect(seen("```js\na\n```\n", ["a", (address, base) => ({ op: "replace", address, base, content: "```ts\na\n```" })])).toEqual([
+			[[false], undefined],
+		]);
 	});
 	it("starts new words on a line of their own when the old ones before them fill more than one", () => {
 		const long = "很长的一段旧的文字，".repeat(5);
-		const breaks = (source: string, ...steps: Step[]) => drawn(source, steps).blocks.flatMap(({ olds }) => olds.map((old) => old.breaks === true));
+		const breaks = (source: string, ...steps: Step[]) =>
+			drawn(source, steps).blocks.flatMap(({ olds }) => olds.map((old) => old.breaks === true));
 		const replace = (needle: string, content: string): Step => [needle, (address, base) => ({ op: "replace", address, base, content })];
 		expect(breaks(`${long}\n`, replace("很长", "New words."))).toEqual([true]);
 		expect(breaks(MAIN, say(OLD, NEW))).toEqual([false]);
@@ -241,7 +255,10 @@ function Shell({ session, watch, readOnly }: { session: DocumentSession; watch: 
 					}}
 				/>
 			)}
-			<RichView session={session} shell={{ ...stable, readOnly, review: controls, pending: waiting, activeChange, activateChange } as unknown as ModeShell} />
+			<RichView
+				session={session}
+				shell={{ ...stable, readOnly, review: controls, pending: waiting, activeChange, activateChange } as unknown as ModeShell}
+			/>
 		</>
 	);
 }
@@ -295,16 +312,25 @@ describe("the block in the text", () => {
 	});
 
 	it("marks a new formula, a changed one and one in a new passage", async () => {
-		const { view } = await show("Text.\n\n$$\nx^2\n$$\n\nLast.\n", [say("x^2", "x^3"), ["Last", (after) => ({ op: "insert", after, content: "One.\n\n$$\ny\n$$" })]]);
+		const { view } = await show("Text.\n\n$$\nx^2\n$$\n\nLast.\n", [
+			say("x^2", "x^3"),
+			["Last", (after) => ({ op: "insert", after, content: "One.\n\n$$\ny\n$$" })],
+		]);
 		expect([...view.dom.querySelectorAll(".doc-code")].map((node) => node.classList.contains("doc-add"))).toEqual([true, true]);
 	});
 
 	it("breaks the line after long old words without adding anything to the text", async () => {
 		const long = "很长的旧文字，".repeat(30);
-		const { view, text } = await show(`${long}\n`, [["很长", (address, base) => ({ op: "replace", address, base, content: "New words." })]]);
+		const { view, text } = await show(`${long}\n`, [
+			["很长", (address, base) => ({ op: "replace", address, base, content: "New words." })],
+		]);
 		expect(view.dom.querySelector("[data-old-words]")!.classList.contains("doc-old-breaks")).toBe(true);
 		expect(view.dom.querySelector("p br")).toBeNull();
-		expect([view.dom.querySelector("p")!.textContent!.replace("Show all", ""), view.state.doc.textContent, text()]).toEqual(["New words.", "New words.", "New words.\n"]);
+		expect([view.dom.querySelector("p")!.textContent!.replace("Show all", ""), view.state.doc.textContent, text()]).toEqual([
+			"New words.",
+			"New words.",
+			"New words.\n",
+		]);
 		const at = caret(view, "New");
 		press(view, "ArrowRight");
 		press(view, "ArrowLeft");
@@ -312,7 +338,11 @@ describe("the block in the text", () => {
 	});
 
 	it("leaves only the words in the document, including changes in neighbouring list items", async () => {
-		const { view } = await show("- one old\n- two old\n- three\n- four old\n", [say("one old", "one new"), say("two old", "two new"), say("four old", "four new")]);
+		const { view } = await show("- one old\n- two old\n- three\n- four old\n", [
+			say("one old", "one new"),
+			say("two old", "two new"),
+			say("four old", "four new"),
+		]);
 		expect(view.dom.querySelector(".doc-change,.doc-change-footer,[data-keep-change]")).toBeNull();
 		expect(view.dom.querySelectorAll("[data-doc-change]")).toHaveLength(3);
 	});
@@ -495,7 +525,11 @@ describe("a proposal in the editable paragraph", () => {
 		const card = blocks()[0]!;
 		expect(card.textContent).toContain("Proposed");
 		fireEvent.click(card.querySelector("[data-ask-proposal]")!);
-		expect(watch.ask).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: session.review!.entries.get()[0]!.edit.id, revision: 1 }), false);
+		expect(watch.ask).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ id: session.review!.entries.get()[0]!.edit.id, revision: 1 }),
+			false,
+		);
 		fireEvent.click(card.querySelector("[data-proposal-action=accept]")!);
 		await waitFor(() => expect(text()).toBe(PLAN.replace("quick", "slow")));
 		await waitFor(() => expect(blocks()).toHaveLength(0));
@@ -529,7 +563,8 @@ describe("a proposal in the editable paragraph", () => {
 	});
 
 	it("keeps a quote and inline math in the right direction for both kinds of change", async () => {
-		const source = "> The first motion was slow.\n\nEnergy follows $x^2$ here.\n\n> The second motion was uncertain.\n\nThe next case uses $y^2$ instead.\n";
+		const source =
+			"> The first motion was slow.\n\nEnergy follows $x^2$ here.\n\n> The second motion was uncertain.\n\nThe next case uses $y^2$ instead.\n";
 		const { session, view, text, edit, blocks } = await show(source, [say("slow", "fast"), say("x^2", "x^3")]);
 		await act(async () => session.review!.setMode("review"));
 		await edit(say("uncertain", "clear"));

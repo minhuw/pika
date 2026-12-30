@@ -1,5 +1,5 @@
 /** One open web document: its element tree, the page in the frame, and the view state its parts share. */
-import { anchorsOf, createStore, type DocumentSession, toBase64 } from "@pika/documents";
+
 import {
 	annotate,
 	bundleWebFolderHtml,
@@ -12,11 +12,12 @@ import {
 	webSource,
 	withoutConnections,
 } from "@pika/docs-source";
+import { anchorsOf, createStore, type DocumentSession, toBase64 } from "@pika/documents";
 import { useEffect, useState } from "react";
 import * as Y from "yjs";
 import { type FolderSession, isFolderSession } from "../../files/folder";
-import type { Problem } from "../source/Problems";
 import { type Device, readLayout, rememberLayout } from "../source/layout";
+import type { Problem } from "../source/Problems";
 import type { SplitView } from "../source/Split";
 import { frameHead, type PageFrame } from "./frame";
 
@@ -189,9 +190,7 @@ export class WebController {
 				}
 
 				const activePresent =
-					activeFileId === "main"
-						? !mainAbsent
-						: nextFiles.some((file) => file.id === activeFileId && Boolean(file.text));
+					activeFileId === "main" ? !mainAbsent : nextFiles.some((file) => file.id === activeFileId && Boolean(file.text));
 				if (!activePresent) {
 					const gonePath = this.#activePath ?? mainPath ?? activeFileId;
 					const nextAbsent = { id: activeFileId, path: gonePath };
@@ -208,9 +207,7 @@ export class WebController {
 
 				const nextActiveId = undoChange?.fileId ?? activeFileId;
 				const nextPath =
-					nextActiveId === "main"
-						? mainPath
-						: nextFiles.find((file) => file.id === nextActiveId)?.path ?? this.#activePath;
+					nextActiveId === "main" ? mainPath : (nextFiles.find((file) => file.id === nextActiveId)?.path ?? this.#activePath);
 				this.#activePath = nextPath;
 				if (nextActiveId !== activeFileId) folder.setActiveFileId(nextActiveId);
 				this.patch({
@@ -469,7 +466,12 @@ export class WebController {
 		await Promise.all(
 			[...webAssets(this.session.doc).entries()]
 				.filter(([name]) => tree.source.includes(name))
-				.map(([name, ref]) => this.#dataUrl(ref.id).then((url) => urls.set(name, url), () => failed.push(name))),
+				.map(([name, ref]) =>
+					this.#dataUrl(ref.id).then(
+						(url) => urls.set(name, url),
+						() => failed.push(name),
+					),
+				),
 		);
 		const hasReady = "ready" in frame && frame.ready instanceof Promise;
 		const enclosed = hasReady ? (await frame.ready, frame.enclosedState) : await frame.enclosed;
@@ -480,7 +482,9 @@ export class WebController {
 			...(enclosed !== undefined ? { enclosed } : {}),
 			...(!allowScripts && { pointer: "select" as const }),
 			reports: [],
-			missing: missing.map((name) => (failed.includes(name) ? `The image assets/${name} could not be loaded.` : `The image assets/${name} does not exist.`)),
+			missing: missing.map((name) =>
+				failed.includes(name) ? `The image assets/${name} could not be loaded.` : `The image assets/${name} does not exist.`,
+			),
 		});
 		frame.render({ html, still: !allowScripts, version, ...scroll });
 		return tree;

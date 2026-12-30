@@ -3,12 +3,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import OpenFile from "../src/documents/OpenFile";
+import { loadMode, MODE_LOADERS } from "../src/documents/registry";
 import type { Requests, RequestType, Results } from "../src/nodes/contract";
 import { DocumentDiskBar } from "../src/nodes/DocumentDiskBar";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
 import { NodeFiles } from "../src/nodes/files";
-import OpenFile from "../src/documents/OpenFile";
-import { MODE_LOADERS, loadMode } from "../src/documents/registry";
 import type { FileAgents } from "../src/nodes/workspace/fileAgents";
 import { Disk } from "./support/disk";
 import "./support/text-document";
@@ -29,7 +29,9 @@ async function open(agents?: FileAgents, disk = "# Plan\n\nThe lazy dog.\n") {
 			if (type === "fs.write") disk = (params as Requests["fs.write"]).data;
 			if (type === "fs.read") return { encoding: "utf8", data: disk, stat: { size: disk.length, mtimeMs: 1, hash: disk } } as Results[K];
 			if (type === "fs.write") return { stat: { size: 1, mtimeMs: 1, hash: disk } } as Results[K];
-			return (type === "fs.watch" ? { watch: "w" } : type === "git.status" ? { top: "/r", branch: "main", entries: [], truncated: false } : {}) as Results[K];
+			return (
+				type === "fs.watch" ? { watch: "w" } : type === "git.status" ? { top: "/r", branch: "main", entries: [], truncated: false } : {}
+			) as Results[K];
 		},
 		onEvent: (listener) => {
 			listeners.add(listener as (event: never) => void);
@@ -40,7 +42,19 @@ async function open(agents?: FileAgents, disk = "# Plan\n\nThe lazy dog.\n") {
 	await store.open(PATH);
 	function View() {
 		const { tabs, offline } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-		return <OpenFile store={store} tab={tabs[0] as FileTab} nodeName="Mac Studio" connected={!offline} root="/r" branch="main" {...(agents ? { agents } : {})} comparison={null} onOpenCode={() => {}} />;
+		return (
+			<OpenFile
+				store={store}
+				tab={tabs[0] as FileTab}
+				nodeName="Mac Studio"
+				connected={!offline}
+				root="/r"
+				branch="main"
+				{...(agents ? { agents } : {})}
+				comparison={null}
+				onOpenCode={() => {}}
+			/>
+		);
 	}
 	render(<View />);
 	await waitFor(() => expect(document.querySelector(".doc-prose")).toBeTruthy());
@@ -59,7 +73,7 @@ const state = () => document.querySelector("[data-file-state]")!.textContent;
 describe("the bar", () => {
 	it("explains why Review is unavailable on an older node and does not try to switch it", async () => {
 		await open();
-		const trigger=screen.getByRole("button",{name:"Agent edits: Direct"});
+		const trigger = screen.getByRole("button", { name: "Agent edits: Direct" });
 		fireEvent.click(trigger);
 		expect(await screen.findByText("Update this node to use Review.")).toBeTruthy();
 		expect(document.querySelector('[data-set-writes="review"]')?.getAttribute("aria-disabled")).toBe("true");
@@ -95,12 +109,20 @@ it("offers what fits what happened, and nothing for a file in order", async () =
 	expect(bar({})).toEqual([]);
 	const unsaved = { body: { ...tab.body, text: "mine" } as FileTab["body"] };
 	expect(bar({ ...unsaved, disk: { kind: "changed", stat, text: "x" } })).toEqual(["Compare", "Use the file's", "Use mine"]);
-	expect(bar({ disk: { kind: "changed", stat, text: "x", why: "branch", branch: "feature" } })).toEqual(["Compare", "Use the file's", "Use mine"]);
-	expect(screen.getByRole("alert").textContent).toContain("The branch is now feature. Your unsaved words in plan.md were typed on main, and the file is different now.");
+	expect(bar({ disk: { kind: "changed", stat, text: "x", why: "branch", branch: "feature" } })).toEqual([
+		"Compare",
+		"Use the file's",
+		"Use mine",
+	]);
+	expect(screen.getByRole("alert").textContent).toContain(
+		"The branch is now feature. Your unsaved words in plan.md were typed on main, and the file is different now.",
+	);
 	const { saved } = tab.body as { saved: string };
 	const typed = { ...tab.document!, branch: "main" };
 	bar({ document: typed, disk: { kind: "changed", stat, text: saved, why: "branch", branch: "feature" } });
-	expect(screen.getByRole("alert").textContent).toContain("The branch is now feature. Your unsaved words in plan.md were typed on main. Nothing is saved");
+	expect(screen.getByRole("alert").textContent).toContain(
+		"The branch is now feature. Your unsaved words in plan.md were typed on main. Nothing is saved",
+	);
 	bar({ document: typed, disk: { kind: "changed", stat, text: saved, why: "branch" } });
 	expect(screen.getByRole("alert").textContent).toContain("The branch may have changed.");
 	bar({ document: typed, disk: { kind: "changed", stat, text: saved, why: "branch", branch: `HEAD ${"b".repeat(40)}` } });
@@ -120,7 +142,9 @@ it("offers what fits what happened, and nothing for a file in order", async () =
 	}
 	const { branch: _, ...nowhere } = back;
 	bar({ ...unsaved, document: nowhere, disk: { kind: "changed", stat, text: "x", why: "branch", branch: "feature" } });
-	expect(words()).toContain("The branch may have changed. Your unsaved words in plan.md were typed on Dec 25, 21:00, and the file is different now.");
+	expect(words()).toContain(
+		"The branch may have changed. Your unsaved words in plan.md were typed on Dec 25, 21:00, and the file is different now.",
+	);
 	bar({ ...unsaved, document: back, disk: { kind: "deleted" } });
 	expect(words()).toContain("Your words, typed on Dec 25, 21:00, are still here.");
 	expect(document.querySelector("[data-text-restored]")).toBeNull();
@@ -156,7 +180,9 @@ it("hands a remark over with path, lines, and quote, and does not offer agents t
 	expect(nova.closest("[role=menuitem]")!.getAttribute("aria-disabled")).toBe("true");
 	expect(screen.getByText("Runs on Linux box, which does not have this file")).toBeTruthy();
 	fireEvent.click(document.querySelector('[data-new-comment] button[type="submit"]')!);
-	await waitFor(() => expect(ask).toHaveBeenCalledWith("here", { path: PATH, startLine: 3, endLine: 3, snippet: "lazy dog" }, "Which dog?"));
+	await waitFor(() =>
+		expect(ask).toHaveBeenCalledWith("here", { path: PATH, startLine: 3, endLine: 3, snippet: "lazy dog" }, "Which dog?"),
+	);
 });
 
 describe("the changes on the disk", () => {
@@ -176,7 +202,8 @@ describe("the changes on the disk", () => {
 		await waitFor(() => expect(q(".doc-prose")).toBeTruthy());
 		return { disk };
 	}
-	const changed = (count: number) => waitFor(() => expect(q("[data-file-changes]")?.dataset.fileChanges).toBe(String(count)), { timeout: 5_000 });
+	const changed = (count: number) =>
+		waitFor(() => expect(q("[data-file-changes]")?.dataset.fileChanges).toBe(String(count)), { timeout: 5_000 });
 	const press = (selector: string) => act(async () => void fireEvent.click(q(selector)!));
 	const none = () => waitFor(() => expect([q("[data-file-changes]"), q("[data-document-change]")]).toEqual([null, null]));
 

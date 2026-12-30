@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** Writing on behind a last block that takes no text: the empty paragraph there is only in the view until it has content. */
 import { sourceOf } from "@pika/docs-text";
-import { cleanup, act, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { NodeSelection, Selection } from "prosemirror-state";
 import { describe, expect, it, vi } from "vitest";
 import { atClosedEnd, insertBlock, newTable } from "../src/documents/modes/text/commands";
@@ -199,7 +199,12 @@ describe("clicks and keys in the rich view", () => {
 	it("takes a click on the page around the text, and none in the column of the notes", async () => {
 		// The press reaches the editor itself, which asks for the place under the pointer; jsdom has none.
 		document.elementFromPoint = () => null;
-		for (const [selector, blocks] of [[".doc-view", 2], [".doc-page", 2], [".doc-prose", 2], [".doc-notes", 1]] as const) {
+		for (const [selector, blocks] of [
+			[".doc-view", 2],
+			[".doc-page", 2],
+			[".doc-prose", 2],
+			[".doc-notes", 1],
+		] as const) {
 			const { container, view, click } = await openView(`${TABLE}\n`);
 			act(() => click(400, 400, container.querySelector(selector)!));
 			expect([selector, view.state.doc.childCount]).toEqual([selector, blocks]);

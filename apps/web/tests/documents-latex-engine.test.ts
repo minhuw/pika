@@ -6,7 +6,16 @@ import { DOCUMENT_LIMITS, type DocumentOutputReport, type DocumentOutputs } from
 import { LATEX_LIMITS, type LatexCompileResult, type LatexDiagnostic, type LatexFile } from "@pika/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { carryOffset, createLatexEngine, inputRevision, type LatexInput, type LatexProgress, type LatexStatus, type LatexTransport, lineRange } from "../src/documents/modes/latex/engine/latex";
+import {
+	carryOffset,
+	createLatexEngine,
+	inputRevision,
+	type LatexInput,
+	type LatexProgress,
+	type LatexStatus,
+	type LatexTransport,
+	lineRange,
+} from "../src/documents/modes/latex/engine/latex";
 import type { PdfReader, PdfResources } from "../src/documents/modes/latex/engine/pdf";
 import { reportOf } from "../src/documents/modes/latex/engine/report";
 import { packStored, unpackStored } from "../src/documents/modes/latex/engine/stored";
@@ -76,7 +85,16 @@ class Machine implements LatexTransport {
 			this.outputs.set(sha(bytes), bytes);
 			return { hash: sha(bytes), size: bytes.length };
 		};
-		return { state: "done", ok: true, milliseconds: 5, diagnostics: this.diagnostics, log: "", pdf: store(pdf), ...(this.synctex && { synctex: store(this.synctex) }), ...(provisional && { provisional }) };
+		return {
+			state: "done",
+			ok: true,
+			milliseconds: 5,
+			diagnostics: this.diagnostics,
+			log: "",
+			pdf: store(pdf),
+			...(this.synctex && { synctex: store(this.synctex) }),
+			...(provisional && { provisional }),
+		};
 	}) as LatexTransport["request"];
 }
 
@@ -117,12 +135,25 @@ function setup({ stored, transport = new Machine() }: { stored?: Uint8Array; tra
 	const { reader, seen } = fakeReader();
 	const files = outputsOf(stored);
 	const connection: { now: Machine | undefined } = { now: transport ?? undefined };
-	const engine = createLatexEngine({ documentId: "doc", transport: () => connection.now, outputs: files.outputs, onStatus: (status) => statuses.push(status), onPreview: (pages) => previews.push(pages.map((page) => page.hash)) }, reader);
+	const engine = createLatexEngine(
+		{
+			documentId: "doc",
+			transport: () => connection.now,
+			outputs: files.outputs,
+			onStatus: (status) => statuses.push(status),
+			onPreview: (pages) => previews.push(pages.map((page) => page.hash)),
+		},
+		reader,
+	);
 	return { engine, statuses, previews, seen, connection, machine: transport ?? new Machine(), ...files };
 }
-const inputOf = (text: string, more: LatexInput["files"] = []): LatexInput => ({ main: "main.tex", files: [{ path: "main.tex", content: { text } }, ...more] });
+const inputOf = (text: string, more: LatexInput["files"] = []): LatexInput => ({
+	main: "main.tex",
+	files: [{ path: "main.tex", content: { text } }, ...more],
+});
 const asset = (path: string, bytes: Uint8Array): LatexInput["files"][number] => ({ path, content: { id: sha(bytes), bytes } });
-const storedOf = (text: string, revision: string) => packStored({ revision, at: 7, engine: "Tectonic test", pdf: utf8(text), synctex: undefined })!;
+const storedOf = (text: string, revision: string) =>
+	packStored({ revision, at: 7, engine: "Tectonic test", pdf: utf8(text), synctex: undefined })!;
 const fixture = (name: string) => readFileSync(path.join(import.meta.dirname, "documents-latex-fixtures", name));
 const never = new AbortController().signal;
 
@@ -153,8 +184,14 @@ describe("the LaTeX engine", () => {
 		latexModule.initialize(doc, { title: "T", source: "main" });
 		addSourceFile(doc, "Zeta.tex", "z");
 		addSourceFile(doc, "a.pdf", { id: "a".repeat(64), mimeType: "application/pdf", size: 1 });
-		const files = [asset("a.pdf", utf8("")), { path: "main.tex", content: { text: "main" } }, { path: "Zeta.tex", content: { text: "z" } }] as const;
-		expect(inputRevision({ main: "main.tex", files: [{ path: "a.pdf", content: { id: "a".repeat(64), bytes: utf8("") } }, ...files.slice(1)] })).toBe(latexModule.outputRevision!(doc));
+		const files = [
+			asset("a.pdf", utf8("")),
+			{ path: "main.tex", content: { text: "main" } },
+			{ path: "Zeta.tex", content: { text: "z" } },
+		] as const;
+		expect(
+			inputRevision({ main: "main.tex", files: [{ path: "a.pdf", content: { id: "a".repeat(64), bytes: utf8("") } }, ...files.slice(1)] }),
+		).toBe(latexModule.outputRevision!(doc));
 	});
 
 	it("answers null when newer input or another window took over", async () => {
@@ -295,13 +332,25 @@ describe("the LaTeX engine", () => {
 	it("keeps the last good pages after an error, and places the problem", async () => {
 		const { engine, machine, statuses, reports, seen } = setup();
 		await engine.compile(inputOf("good"));
-		machine.answer = () => ({ state: "done", ok: false, milliseconds: 1, log: "", diagnostics: [{ severity: "error", message: "Undefined", hints: ["h"], file: "main.tex", line: 2 }] });
+		machine.answer = () => ({
+			state: "done",
+			ok: false,
+			milliseconds: 1,
+			log: "",
+			diagnostics: [{ severity: "error", message: "Undefined", hints: ["h"], file: "main.tex", line: 2 }],
+		});
 		const result = await engine.compile(inputOf("a\n  \\nope  \nb"));
-		expect(result).toMatchObject({ ok: false, pages: [], diagnostics: [{ message: "Undefined", place: { path: "main.tex", start: 4, end: 9 } }] });
+		expect(result).toMatchObject({
+			ok: false,
+			pages: [],
+			diagnostics: [{ message: "Undefined", place: { path: "main.tex", start: 4, end: 9 } }],
+		});
 		expect(statuses.at(-1)).toMatchObject({ phase: "idle", stale: true });
 		expect(seen.map((entry) => entry.closed)).toEqual([false]);
 		expect(await (await engine.pageImage(0, never, 3))!.text()).toBe("good@3");
-		await vi.waitFor(() => expect(reports.at(-1)).toMatchObject({ ok: false, engine: "Tectonic test", problems: [{ address: "main.tex:2" }] }));
+		await vi.waitFor(() =>
+			expect(reports.at(-1)).toMatchObject({ ok: false, engine: "Tectonic test", problems: [{ address: "main.tex:2" }] }),
+		);
 	});
 
 	it("sends again what the machine lost meanwhile", async () => {
@@ -378,11 +427,16 @@ describe("the LaTeX engine", () => {
 		machine.hold();
 		const result = engine.compile(inputOf("x"));
 		await vi.waitFor(() => expect(machine.calls.filter((call) => call === "latex.compile")).toHaveLength(2));
-		const say = (progress: LatexProgress) => { for (const listener of machine.listeners) listener(progress); };
+		const say = (progress: LatexProgress) => {
+			for (const listener of machine.listeners) listener(progress);
+		};
 		say({ document: "other", step: "fetch", name: "no.sty" });
 		say({ document: "doc", step: "packages", done: 1, total: 9 });
 		say({ document: "doc", step: "fetch", name: "tikz.sty", done: 2 });
-		expect(statuses.slice(-2)).toMatchObject([{ phase: "installing", step: "packages", done: 1, total: 9 }, { phase: "fetching", name: "tikz.sty", done: 2 }]);
+		expect(statuses.slice(-2)).toMatchObject([
+			{ phase: "installing", step: "packages", done: 1, total: 9 },
+			{ phase: "fetching", name: "tikz.sty", done: 2 },
+		]);
 		machine.release();
 		await result;
 		expect(machine.listeners.size).toBe(0);
@@ -419,13 +473,22 @@ describe("the LaTeX engine", () => {
 		const waiting = lost.engine.compile(inputOf("x"));
 		await vi.waitFor(() => expect(lost.machine.calls.filter((call) => call === "latex.compile")).toHaveLength(2));
 		lost.connection.now = undefined;
-		lost.machine.answer = () => { throw new Error("channel closed"); };
+		lost.machine.answer = () => {
+			throw new Error("channel closed");
+		};
 		lost.machine.release();
 		await expect(waiting).rejects.toThrow(/connection to Studio was lost/);
 		expect(lost.statuses.at(-1)?.phase).toBe("offline");
 
 		const forgot = setup();
-		forgot.machine.answer = () => ({ state: "done", ok: true, milliseconds: 1, diagnostics: [], log: "", pdf: { hash: "f".repeat(64), size: 9 } });
+		forgot.machine.answer = () => ({
+			state: "done",
+			ok: true,
+			milliseconds: 1,
+			diagnostics: [],
+			log: "",
+			pdf: { hash: "f".repeat(64), size: 9 },
+		});
 		await expect(forgot.engine.compile(inputOf("x"))).rejects.toThrow(/Studio no longer has the output/);
 
 		const amnesia = setup();
@@ -464,7 +527,6 @@ describe("the LaTeX engine", () => {
 		expect([0, 3, 4, 7].map((offset) => carryOffset("abc def", "abc XYZdef", offset))).toEqual([0, 3, 4, 10]);
 		expect([5, 6, 10].map((offset) => carryOffset("abc XYZdef", "abc def", offset))).toEqual([4, 4, 7]);
 	});
-
 
 	it("tells the reader which figures and fonts a page can show", async () => {
 		const { engine, seen } = setup();
@@ -558,12 +620,16 @@ describe("storing the output", () => {
 	it("says when the PDF is too large or cannot be stored", async () => {
 		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 		const failing = setup();
-		failing.outputs.save = async () => { throw new Error("no room"); };
+		failing.outputs.save = async () => {
+			throw new Error("no room");
+		};
 		await failing.engine.compile(inputOf("x"));
 		await vi.advanceTimersByTimeAsync(1);
 		expect(failing.statuses.at(-1)?.saveProblem).toMatch(/no room/);
 		expect(errors).toHaveBeenCalled();
-		expect(packStored({ revision: "r", at: 1, engine: "e", pdf: new Uint8Array(DOCUMENT_LIMITS.outputBytes), synctex: undefined })).toBeNull();
+		expect(
+			packStored({ revision: "r", at: 1, engine: "e", pdf: new Uint8Array(DOCUMENT_LIMITS.outputBytes), synctex: undefined }),
+		).toBeNull();
 	});
 
 	it("reads back what it packed, and rejects damaged bytes", () => {
@@ -571,12 +637,28 @@ describe("storing the output", () => {
 		const bytes = packStored(output)!;
 		expect(new DataView(bytes.buffer).getUint32(0)).toBe(bytes.length - 4 - 7);
 		const back = unpackStored(bytes);
-		expect([back.revision, back.at, back.engine, new TextDecoder().decode(back.pdf), new TextDecoder().decode(back.synctex)]).toEqual(["r", 5, "e", "pdf", "sync"]);
-		for (const damaged of [new Uint8Array(2), bytes.subarray(0, 20), new Uint8Array(40).fill(255), bytes.subarray(0, bytes.length - 6)]) expect(() => unpackStored(damaged)).toThrow(/cannot be read/);
+		expect([back.revision, back.at, back.engine, new TextDecoder().decode(back.pdf), new TextDecoder().decode(back.synctex)]).toEqual([
+			"r",
+			5,
+			"e",
+			"pdf",
+			"sync",
+		]);
+		for (const damaged of [new Uint8Array(2), bytes.subarray(0, 20), new Uint8Array(40).fill(255), bytes.subarray(0, bytes.length - 6)])
+			expect(() => unpackStored(damaged)).toThrow(/cannot be read/);
 	});
 
 	it("bounds the report", () => {
-		const many = Array.from({ length: 100 }, (_, i): LatexDiagnostic => ({ severity: "error", message: "é".repeat(1_000), hints: ["x".repeat(900)], file: "main.tex", line: i + 1 }));
+		const many = Array.from(
+			{ length: 100 },
+			(_, i): LatexDiagnostic => ({
+				severity: "error",
+				message: "é".repeat(1_000),
+				hints: ["x".repeat(900)],
+				file: "main.tex",
+				line: i + 1,
+			}),
+		);
 		const report = reportOf({ revision: "r", ok: false, at: 1, engine: "e" }, many);
 		expect(utf8(JSON.stringify(report)).length).toBeLessThanOrEqual(DOCUMENT_LIMITS.outputReportBytes);
 		expect(report.problems[0]!.address).toBe("main.tex:1");

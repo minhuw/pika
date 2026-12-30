@@ -1,10 +1,12 @@
+import type { ProposalPart } from "@pika/documents";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useLayoutEffect, useRef } from "react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
+import { Pressable } from "../../../components/ui/pressable";
+import { Textarea } from "../../../components/ui/textarea";
 import { compareTexts } from "../../compareTexts";
 import type { ChangeMark } from "../../mode";
-import type { ProposalPart } from "@pika/documents";
 import { TextSession } from "./text-session";
 import type { SlidesView } from "./view";
 
@@ -23,7 +25,7 @@ export function NotesStrip({ view, readOnly, changes }: { view: SlidesView; read
 				className="shrink-0 border-t border-line bg-page has-[textarea:focus-visible]:border-blue-glyph"
 				data-slide-notes=""
 			>
-				<button
+				<Pressable
 					type="button"
 					aria-expanded={open}
 					onClick={() => view.set({ notes: !open })}
@@ -31,22 +33,30 @@ export function NotesStrip({ view, readOnly, changes }: { view: SlidesView; read
 				>
 					Speaker notes
 					{open ? <ChevronDown {...uiIcon(14)} /> : <ChevronUp {...uiIcon(14)} />}
-				</button>
+				</Pressable>
 				{open && <NotesField key={slideId} view={view} slideId={slideId} readOnly={readOnly} notes={notes} />}
 			</section>
 		</>
 	);
 }
 
-function NotesField({ view, slideId, readOnly, notes }: { view: SlidesView; slideId: string; readOnly: boolean; notes: ProposalPart["notes"] }) {
+function NotesField({
+	view,
+	slideId,
+	readOnly,
+	notes,
+}: {
+	view: SlidesView;
+	slideId: string;
+	readOnly: boolean;
+	notes: ProposalPart["notes"];
+}) {
 	const mirror = useRef<HTMLDivElement>(null);
 	const shown = useZustand(view.store, (state) => state.deck?.slides.find((slide) => slide.id === slideId)?.notes);
 	const text = readOnly ? notes?.after : notes?.before;
 	// A textarea cannot style a range. Paint the changed background in a
 	// matching, non-selectable layer behind the actual editable text.
-	const pieces = notes && shown === text && text !== undefined
-		? compareTexts(readOnly ? notes.before : notes.after, text)
-		: [];
+	const pieces = notes && shown === text && text !== undefined ? compareTexts(readOnly ? notes.before : notes.after, text) : [];
 	const field = useRef<HTMLTextAreaElement>(null);
 	useLayoutEffect(() => {
 		const session = new TextSession({
@@ -72,29 +82,41 @@ function NotesField({ view, slideId, readOnly, notes }: { view: SlidesView; slid
 	return (
 		<div className="relative">
 			{pieces.length > 0 && text !== undefined && (
-				<div aria-hidden="true" ref={mirror} className="pointer-events-none absolute inset-0 overflow-hidden px-4 pb-3 text-ui whitespace-pre-wrap text-transparent select-none [overflow-wrap:break-word]" data-notes-review="">
-					{pieces.map(({ from, to }, i) => <span key={from}>
-						{text.slice(pieces[i - 1]?.to ?? 0, from)}
-						<mark className={readOnly ? "bg-green-soft text-transparent" : "bg-del text-transparent"}>{text.slice(from, to)}</mark>
-					</span>)}
+				<div
+					aria-hidden="true"
+					ref={mirror}
+					className="pointer-events-none absolute inset-0 overflow-hidden px-4 pb-3 text-ui whitespace-pre-wrap text-transparent select-none [overflow-wrap:break-word]"
+					data-notes-review=""
+				>
+					{pieces.map(({ from, to }, i) => (
+						<span key={from}>
+							{text.slice(pieces[i - 1]?.to ?? 0, from)}
+							<mark className={readOnly ? "bg-green-soft text-transparent" : "bg-del text-transparent"}>{text.slice(from, to)}</mark>
+						</span>
+					))}
 					{text.slice(pieces.at(-1)!.to)}
 				</div>
 			)}
-		<textarea
-			onScroll={(event) => { if (mirror.current) mirror.current.scrollTop = event.currentTarget.scrollTop; }}
-			ref={field}
-			aria-label="Speaker notes"
-			placeholder="What to say on this slide"
-			readOnly={readOnly}
-			onKeyDown={(event) => {
-				if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
-					event.preventDefault();
-					if (event.shiftKey) view.undo.redo();
-					else view.undo.undo();
-				}
-			}}
-			className="relative block h-[72px] w-full resize-none bg-transparent px-4 pb-3 text-ui text-ink outline-none placeholder:text-subtle"
-		/>
+			<Textarea
+				onScroll={(event) => {
+					if (mirror.current) mirror.current.scrollTop = event.currentTarget.scrollTop;
+				}}
+				ref={field}
+				aria-label="Speaker notes"
+				placeholder="What to say on this slide"
+				readOnly={readOnly}
+				onKeyDownCapture={(event) => {
+					// The notes undo is the document undo below; claiming the key in capture keeps the
+					// field-history undo of the shared Textarea primitive from swallowing it first.
+					if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+						event.preventDefault();
+						event.stopPropagation();
+						if (event.shiftKey) view.undo.redo();
+						else view.undo.undo();
+					}
+				}}
+				className="relative block h-[72px] w-full resize-none bg-transparent px-4 pb-3 text-ui text-ink outline-none placeholder:text-subtle"
+			/>
 		</div>
 	);
 }

@@ -5,13 +5,16 @@
  * a new object there and sends the window the event `pika-machines`. `?conversation` docks a thread with tool calls;
  * `?darwin` leaves room for the window buttons of the macOS app.
  */
-import type { AgentOp, AgentRef, DocumentTypeModule } from "@pika/documents";
+
 import type { MemoryTables } from "@pika/docs-table/memory";
-import type { AgentRowEdit } from "@pika/documents/table";
+import type { AgentOp, AgentRef, DocumentTypeModule } from "@pika/documents";
 import { createMemoryDocuments, type MemoryDocuments } from "@pika/documents/memory";
+import type { AgentRowEdit } from "@pika/documents/table";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "../../components/ui";
 import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { DockedThread } from "../../dev/DockedThreadPreview";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
@@ -20,7 +23,6 @@ import { ComposerDock } from "../../nodes/workspace/ComposerDock";
 import { fillActiveChatComposer, focusActiveChatComposer, type SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
 import { WorkspaceShellStore } from "../../pages/workspace/store";
 import { useSidebarColumn, useWorkspaceShellSelector, WorkspaceShellProvider } from "../../pages/workspace/WorkspaceContext";
-import { DockedThread } from "../../dev/DockedThreadPreview";
 import { DocumentsWorkspace } from "../DocumentsWorkspace";
 import { errorText } from "../hooks";
 import type { DocumentAgents, DocumentAgentTarget, DocumentKeys, DocumentMachines } from "../host";
@@ -75,21 +77,26 @@ export function DocumentsDev({ type }: { type: string }) {
 		const types = DOCUMENT_TYPE_INFO.filter((info) => loaders[info.type]);
 		const first = types.find((info) => info.type === type) ?? types[0];
 		if (!first) return setError(`No mode is registered for "${type}". Try /__documents/sample.`);
-		Promise.all(types.map((info) => loadMode(loaders, info.type))).then(
-			async (modes) => {
+		Promise.all(types.map((info) => loadMode(loaders, info.type)))
+			.then(async (modes) => {
 				const modules = modes.flatMap(({ module }) => (module.type === "table" ? [] : [module]));
 				if (type === "table") return setBackend((window.pikaDocuments = await tablesInMemory(modules)));
 				const memory = createMemoryDocuments({
 					modules,
 					seed: [
 						{ id: "doc-empty", type: first.type, title: "Empty document" },
-						{ id: "doc-dev", type: first.type, title: "Pika 文档：设计说明", ...(type === "sample" || type === "text" ? { source: SAMPLE_TEXT } : {}) },
+						{
+							id: "doc-dev",
+							type: first.type,
+							title: "Pika 文档：设计说明",
+							...(type === "sample" || type === "text" ? { source: SAMPLE_TEXT } : {}),
+						},
 					],
 				});
 				window.pikaDocuments = memory;
 				setBackend(memory);
-			},
-		).catch((reason: unknown) => setError(errorText(reason)));
+			})
+			.catch((reason: unknown) => setError(errorText(reason)));
 	}, [loaders, type]);
 	const [store] = useState(() => new WorkspaceShellStore({ routeView: "documents", hasNodeTarget: false }));
 	if (error) return <p className="p-8 text-[13px] text-red">{error}</p>;
@@ -134,9 +141,9 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 						? keysRef.current.askAgent?.()
 						: action === "sidebar.left"
 							? (store.setLayout({ railOpen: !store.getState().layout.railOpen }), true)
-						: action === "companion.toggle"
-							? (store.setLayout({ companionOpen: !store.getState().layout.companionOpen }), true)
-							: false;
+							: action === "companion.toggle"
+								? (store.setLayout({ companionOpen: !store.getState().layout.companionOpen }), true)
+								: false;
 			if (done) event.preventDefault();
 		};
 		window.addEventListener("keydown", onKeyDown);
@@ -147,7 +154,13 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 	const conversation = options.has("conversation");
 	const noAgent = options.has("noAgent");
 	const offline = options.has("offlineAgent");
-	const targets = AGENTS.map((ref, index) => ({ id: `${ref.nodeId}:${ref.agentId}`, label: ref.name, detail: ref.nodeId!, ref, ...(conversation && index === 0 ? { mark: "working" as const } : {}) }));
+	const targets = AGENTS.map((ref, index) => ({
+		id: `${ref.nodeId}:${ref.agentId}`,
+		label: ref.name,
+		detail: ref.nodeId!,
+		ref,
+		...(conversation && index === 0 ? { mark: "working" as const } : {}),
+	}));
 	const agents: DocumentAgents = {
 		targets: noAgent || offline ? [CLOUD] : [...targets, CLOUD],
 		openAgents: () => setDocumentId(undefined),
@@ -171,56 +184,69 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 					client={backend.client}
 					loaders={loaders}
 					darwinDesktop={new URLSearchParams(window.location.search).has("darwin")}
-					activityRail={<ActivityRail domain="documents" onSelectDomain={() => setDocumentId(undefined)} showDocuments socket="open" online={0} nodes={0} />}
+					activityRail={
+						<ActivityRail
+							domain="documents"
+							onSelectDomain={() => setDocumentId(undefined)}
+							showDocuments
+							socket="open"
+							online={0}
+							nodes={0}
+						/>
+					}
 					column={column}
 					{...(documentId ? { documentId } : {})}
 					onOpenDocument={setDocumentId}
 					keysRef={keysRef}
 					agents={agents}
 					machines={machines}
-					{...(!noAgent && { dock: () => (
-						<CompanionAgentPane
-							open={companionOpen}
-							width={width}
-							onWidthChange={setWidth}
-							sessions={targets}
-							activeSessionId={activeAgent}
-							onSelectSession={setActiveAgent}
-							onNewSession={() => setSent((items) => [...items, "New thread"])}
-							atWindowTop
-						>
-							{conversation && documentId && activeAgent === "mac:atlas" ? (
-								<DockedThread
-									documentId={documentId}
-									chips={chips}
-									onDismissChip={(id) => {
-										if (tracked?.id === id) setTracked(null);
-										setPinned((items) => items.filter((item) => item.id !== id));
-									}}
-								/>
-							) : (
-							<>
-							<div className="min-h-0 flex-1 overflow-y-auto p-3 text-[12px] whitespace-pre-wrap text-muted" data-dev-sent="">
-								{sent.join("\n\n")}
-							</div>
-							<div className="px-3 pb-3 pt-1">
-								<ComposerDock
-									compact
-									disabled={offline}
-									offlineDraft={offline}
-									surfaceChips={chips}
-									onDismissSurfaceChip={(id) => {
-										if (tracked?.id === id) setTracked(null);
-										setPinned((items) => items.filter((item) => item.id !== id));
-									}}
-									onConsumeSurfaceChips={(used) => setPinned((items) => items.filter((item) => !used.some((chip) => chip.id === item.id)))}
-									onSubmit={({ message }) => setSent((items) => [...items, message])}
-								/>
-							</div>
-							</>
-							)}
-						</CompanionAgentPane>
-					) })}
+					{...(!noAgent && {
+						dock: () => (
+							<CompanionAgentPane
+								open={companionOpen}
+								width={width}
+								onWidthChange={setWidth}
+								sessions={targets}
+								activeSessionId={activeAgent}
+								onSelectSession={setActiveAgent}
+								onNewSession={() => setSent((items) => [...items, "New thread"])}
+								atWindowTop
+							>
+								{conversation && documentId && activeAgent === "mac:atlas" ? (
+									<DockedThread
+										documentId={documentId}
+										chips={chips}
+										onDismissChip={(id) => {
+											if (tracked?.id === id) setTracked(null);
+											setPinned((items) => items.filter((item) => item.id !== id));
+										}}
+									/>
+								) : (
+									<>
+										<div className="min-h-0 flex-1 overflow-y-auto p-3 text-[12px] whitespace-pre-wrap text-muted" data-dev-sent="">
+											{sent.join("\n\n")}
+										</div>
+										<div className="px-3 pb-3 pt-1">
+											<ComposerDock
+												compact
+												disabled={offline}
+												offlineDraft={offline}
+												surfaceChips={chips}
+												onDismissSurfaceChip={(id) => {
+													if (tracked?.id === id) setTracked(null);
+													setPinned((items) => items.filter((item) => item.id !== id));
+												}}
+												onConsumeSurfaceChips={(used) =>
+													setPinned((items) => items.filter((item) => !used.some((chip) => chip.id === item.id)))
+												}
+												onSubmit={({ message }) => setSent((items) => [...items, message])}
+											/>
+										</div>
+									</>
+								)}
+							</CompanionAgentPane>
+						),
+					})}
 				/>
 			</div>
 			<AgentBar backend={backend} {...(documentId ? { documentId } : {})} agent={targets.find((item) => item.id === activeAgent)!.ref} />
@@ -228,7 +254,8 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 	);
 }
 
-const SAMPLE_OPS = '[{"op":"replace","expected":"every change of theirs can be reverted","text":"you can keep or revert each change of theirs"}]';
+const SAMPLE_OPS =
+	'[{"op":"replace","expected":"every change of theirs can be reverted","text":"you can keep or revert each change of theirs"}]';
 
 /** A table takes rows to change, such as `[{"insert":{"Name":"New"}}]`. */
 function agentEdits(backend: MemoryDocuments, agent: AgentRef, documentId: string, ops: string): unknown {
@@ -257,14 +284,26 @@ function AgentBar({ backend, documentId, agent }: { backend: MemoryDocuments; do
 		() => document.documentElement.dataset.theme ?? "light",
 	);
 	return (
-		<div className="flex h-9 shrink-0 items-center gap-1.5 border-t border-line bg-sidebar pr-20 pl-2" {...WORKSPACE_ROOT} data-documents-dev-bar="" hidden={!new URLSearchParams(location.search).has("devbar")}>
-			<input
+		<div
+			className="flex h-9 shrink-0 items-center gap-1.5 border-t border-line bg-sidebar pr-20 pl-2"
+			{...WORKSPACE_ROOT}
+			data-documents-dev-bar=""
+			hidden={!new URLSearchParams(location.search).has("devbar")}
+		>
+			<Input
+				mono
 				aria-label="Agent operations"
 				value={ops}
 				onChange={(event) => setOps(event.target.value)}
-				className="h-6 min-w-0 flex-1 rounded-[4px] border border-line bg-page px-1.5 font-mono text-[11px] text-ink outline-none"
+				className="h-6 min-w-0 flex-1 border-line bg-page px-1.5 text-[11px] shadow-none"
 			/>
-			<Button size="sm" variant="outline" disabled={!documentId} onClick={() => run(() => agentEdits(backend, agent, documentId!, ops))} data-dev-agent-edit="">
+			<Button
+				size="sm"
+				variant="outline"
+				disabled={!documentId}
+				onClick={() => run(() => agentEdits(backend, agent, documentId!, ops))}
+				data-dev-agent-edit=""
+			>
 				Agent edits
 			</Button>
 			<Button

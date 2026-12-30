@@ -248,13 +248,18 @@ describe("the preview keeps room for the bars above page 1", () => {
 					this.#changed = changed;
 				}
 				observe(target: Element) {
-					observed.set(target, () => this.#changed([{ target, contentRect: { width: 600 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver));
+					observed.set(target, () =>
+						this.#changed([{ target, contentRect: { width: 600 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver),
+					);
 				}
 				unobserve() {}
 				disconnect() {}
 			},
 		);
-		const raw = createMemoryDocuments({ modules: [typstModule], seed: [{ id: "typst-bars", type: "typst", title: "Paper", source: "= Intro" }] }).client.open("typst-bars");
+		const raw = createMemoryDocuments({
+			modules: [typstModule],
+			seed: [{ id: "typst-bars", type: "typst", title: "Paper", source: "= Intro" }],
+		}).client.open("typst-bars");
 		await waitFor(() => expect(raw.doc.getMap("files").size).toBe(1));
 		const Canvas = typstMode.Canvas;
 		const { folder, waitingPaths } = asFolder(raw, "typst");
@@ -304,71 +309,74 @@ describe("preview page position stays fixed while status bars appear and disappe
 	it.each([
 		["LaTeX folder", true],
 		["LaTeX cloud document", false],
-	])("%s keeps page 1 at the exact same vertical position through idle, Updating…, waiting choice, and offline", async (_label, isFolder) => {
-		const id = `latex-pos-${++docSeq}`;
-		const raw = createMemoryDocuments({
-			modules: [latexModule],
-			seed: [{ id, type: "latex", title: "Paper", source: "\\documentclass{article}\\begin{document}One\\end{document}" }],
-		}).client.open(id);
-		await waitFor(() => expect(raw.doc.getMap("files").size).toBe(1));
-		const wrapped = isFolder ? asFolder(raw, "latex") : undefined;
-		const session = wrapped ? wrapped.folder : raw;
-		const machine = makeLatexMachine();
-		const Canvas = latexMode.Canvas;
+	])(
+		"%s keeps page 1 at the exact same vertical position through idle, Updating…, waiting choice, and offline",
+		async (_label, isFolder) => {
+			const id = `latex-pos-${++docSeq}`;
+			const raw = createMemoryDocuments({
+				modules: [latexModule],
+				seed: [{ id, type: "latex", title: "Paper", source: "\\documentclass{article}\\begin{document}One\\end{document}" }],
+			}).client.open(id);
+			await waitFor(() => expect(raw.doc.getMap("files").size).toBe(1));
+			const wrapped = isFolder ? asFolder(raw, "latex") : undefined;
+			const session = wrapped ? wrapped.folder : raw;
+			const machine = makeLatexMachine();
+			const Canvas = latexMode.Canvas;
 
-		const { rerender } = render(<Canvas session={session} shell={makeShell(machine.machines)} />);
-		await waitFor(() => expect(document.querySelector('[data-typst-page="1"]')).toBeTruthy());
-		if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
-		else await waitFor(() => expect(document.querySelector("[data-latex-machine]")).toBeTruthy());
+			const { rerender } = render(<Canvas session={session} shell={makeShell(machine.machines)} />);
+			await waitFor(() => expect(document.querySelector('[data-typst-page="1"]')).toBeTruthy());
+			if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
+			else await waitFor(() => expect(document.querySelector("[data-latex-machine]")).toBeTruthy());
 
-		const atIdle = measurePageTop();
-		expect(atIdle.inFlowAbovePreview).toEqual([]);
-		expect(atIdle.previewOffsetPx).toBe(0);
-		expect(atIdle.pageTopPx).toBeGreaterThanOrEqual(28);
+			const atIdle = measurePageTop();
+			expect(atIdle.inFlowAbovePreview).toEqual([]);
+			expect(atIdle.previewOffsetPx).toBe(0);
+			expect(atIdle.pageTopPx).toBeGreaterThanOrEqual(28);
 
-		// Edit text to trigger "Updating…" while a compilation runs.
-		machine.holdNext();
-		const text = sourceFiles(session.doc)[0]!.text!;
-		act(() => {
-			session.doc.transact(() => text.insert(text.length, " two"), session.localOrigin);
-		});
-		await waitFor(() => expect(machine.hasPending()).toBe(true));
-		await waitFor(() => expect(document.querySelector('[data-latex-status="compiling"]')?.textContent).toContain("Updating…"));
-		const bar = document.querySelector<HTMLElement>('[data-latex-status="compiling"]');
-		expect(hasToken(bar?.closest("[data-preview-overlay]") ?? null, "absolute")).toBe(true);
-		expect(hasToken(bar, "pointer-events-auto")).toBe(true);
+			// Edit text to trigger "Updating…" while a compilation runs.
+			machine.holdNext();
+			const text = sourceFiles(session.doc)[0]!.text!;
+			act(() => {
+				session.doc.transact(() => text.insert(text.length, " two"), session.localOrigin);
+			});
+			await waitFor(() => expect(machine.hasPending()).toBe(true));
+			await waitFor(() => expect(document.querySelector('[data-latex-status="compiling"]')?.textContent).toContain("Updating…"));
+			const bar = document.querySelector<HTMLElement>('[data-latex-status="compiling"]');
+			expect(hasToken(bar?.closest("[data-preview-overlay]") ?? null, "absolute")).toBe(true);
+			expect(hasToken(bar, "pointer-events-auto")).toBe(true);
 
-		const whileUpdating = measurePageTop();
-		expect(whileUpdating.inFlowAbovePreview).toEqual([]);
-		expect(whileUpdating.pageTopPx).toBe(atIdle.pageTopPx);
+			const whileUpdating = measurePageTop();
+			expect(whileUpdating.inFlowAbovePreview).toEqual([]);
+			expect(whileUpdating.pageTopPx).toBe(atIdle.pageTopPx);
 
-		// Finish compilation: status returns to idle and page stays at the exact same position.
-		act(() => machine.releaseNext("page-v2"));
-		if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
-		else await waitFor(() => expect(document.querySelector('[data-latex-status="idle"]')?.textContent).toContain("Up to date"));
+			// Finish compilation: status returns to idle and page stays at the exact same position.
+			act(() => machine.releaseNext("page-v2"));
+			if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
+			else await waitFor(() => expect(document.querySelector('[data-latex-status="idle"]')?.textContent).toContain("Up to date"));
 
-		const afterCompile = measurePageTop();
-		expect(afterCompile.inFlowAbovePreview).toEqual([]);
-		expect(afterCompile.pageTopPx).toBe(atIdle.pageTopPx);
+			const afterCompile = measurePageTop();
+			expect(afterCompile.inFlowAbovePreview).toEqual([]);
+			expect(afterCompile.pageTopPx).toBe(atIdle.pageTopPx);
 
-		// Waiting choice banner (folders) also overlays without moving the page.
-		if (wrapped) {
-			act(() => wrapped.waitingPaths.set(["sections/intro.tex"]));
-			await waitFor(() => expect(document.querySelector("[data-preview-waiting]")).toBeTruthy());
-			const waitingBar = document.querySelector<HTMLElement>("[data-preview-waiting]");
-			expect(hasToken(waitingBar?.closest("[data-preview-overlay]") ?? null, "absolute")).toBe(true);
+			// Waiting choice banner (folders) also overlays without moving the page.
+			if (wrapped) {
+				act(() => wrapped.waitingPaths.set(["sections/intro.tex"]));
+				await waitFor(() => expect(document.querySelector("[data-preview-waiting]")).toBeTruthy());
+				const waitingBar = document.querySelector<HTMLElement>("[data-preview-waiting]");
+				expect(hasToken(waitingBar?.closest("[data-preview-overlay]") ?? null, "absolute")).toBe(true);
+				expect(measurePageTop().pageTopPx).toBe(atIdle.pageTopPx);
+				act(() => wrapped.waitingPaths.set([]));
+			}
+
+			// Going offline overlays the offline notice without moving the page.
+			rerender(<Canvas session={session} shell={makeShell(machine.offlineMachines)} />);
+			await waitFor(() => expect(document.querySelector('[data-latex-status="offline"]')).toBeTruthy());
+			expect(measurePageTop().inFlowAbovePreview).toEqual([]);
 			expect(measurePageTop().pageTopPx).toBe(atIdle.pageTopPx);
-			act(() => wrapped.waitingPaths.set([]));
-		}
 
-		// Going offline overlays the offline notice without moving the page.
-		rerender(<Canvas session={session} shell={makeShell(machine.offlineMachines)} />);
-		await waitFor(() => expect(document.querySelector('[data-latex-status="offline"]')).toBeTruthy());
-		expect(measurePageTop().inFlowAbovePreview).toEqual([]);
-		expect(measurePageTop().pageTopPx).toBe(atIdle.pageTopPx);
-
-		raw.close();
-	});
+			raw.close();
+		},
+	);
 
 	it.each([
 		["Typst folder", true],

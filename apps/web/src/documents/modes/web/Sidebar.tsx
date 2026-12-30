@@ -1,9 +1,12 @@
-import { createStore } from "@pika/documents";
 import { cleanAssetName, type PageElement, textOf, webAssets } from "@pika/docs-source";
+import { createStore } from "@pika/documents";
 import { ChevronRight, Plus, X } from "lucide-react";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
+import { Button, IconButton } from "../../../components/ui/button";
+import { FileInput } from "../../../components/ui/file-input";
+import { Pressable } from "../../../components/ui/pressable";
 import { isFolderSession } from "../../files/folder";
 import { errorText, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -76,11 +79,14 @@ export function WebSidebar({ session, shell }: ModeProps) {
 				const words = element.name || (open && inner.length > 0 ? "" : textOf(tree, element).slice(0, 60));
 				return (
 					<li key={path} className="group relative" data-web-element={element.id}>
-						<button
+						<IconButton
 							type="button"
-							aria-label={open ? "Collapse" : "Expand"}
+							label={open ? "Collapse" : "Expand"}
 							aria-expanded={open}
-							className={cn("absolute top-0.5 z-10 flex size-6 items-center justify-center rounded-xs text-subtle hover:text-ink focus-visible:-outline-offset-2", inner.length === 0 && "invisible")}
+							className={cn(
+								"absolute top-0.5 z-10 flex size-6 items-center justify-center rounded-xs text-subtle hover:text-ink focus-visible:-outline-offset-2",
+								inner.length === 0 && "invisible",
+							)}
 							style={{ left: 3 + 12 * depth }}
 							onClick={() => {
 								const next = new Set(toggled);
@@ -89,20 +95,26 @@ export function WebSidebar({ session, shell }: ModeProps) {
 							}}
 						>
 							<ChevronRight {...uiIcon(14)} className={cn("transition-transform duration-[120ms]", open && "rotate-90")} />
-						</button>
-						<button
+						</IconButton>
+						<Pressable
 							type="button"
 							aria-current={isSelected ? "location" : undefined}
-							className={cn("flex h-7 w-full items-center gap-1.5 rounded-sm pr-2 text-left text-meta group-hover:bg-hover group-hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11", isSelected ? "text-ink" : "text-muted")}
+							className={cn(
+								"flex h-7 w-full items-center gap-1.5 rounded-sm pr-2 text-left text-meta group-hover:bg-hover group-hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11",
+								isSelected ? "text-ink" : "text-muted",
+							)}
 							style={{ paddingLeft: 26 + 12 * depth }}
 							onClick={() => {
 								if (folder) controller.open("main");
-								controller.patch({ target: { fileId: "main", from: element.start, to: element.end }, selected: { from: element.start, to: element.end, element: true } });
+								controller.patch({
+									target: { fileId: "main", from: element.start, to: element.end },
+									selected: { from: element.start, to: element.end, element: true },
+								});
 							}}
 						>
 							<span className="shrink-0 font-mono">{element.tag}</span>
 							<span className="truncate text-subtle">{words}</span>
-						</button>
+						</Pressable>
 					</li>
 				);
 			})}
@@ -116,7 +128,7 @@ export function WebSidebar({ session, shell }: ModeProps) {
 					<ul className="flex flex-col gap-px" aria-label="Files in this folder">
 						{!mainAbsent && (
 							<li data-web-file={mainPath}>
-								<button
+								<Pressable
 									type="button"
 									aria-current={activeFileId === "main" ? "location" : undefined}
 									className={cn(ROW, "hover:bg-hover", activeFileId === "main" ? "font-medium text-ink" : "text-muted hover:text-ink")}
@@ -127,14 +139,14 @@ export function WebSidebar({ session, shell }: ModeProps) {
 									<span className="shrink-0 text-meta font-normal text-subtle">
 										Main<span className="sr-only"> file</span>
 									</span>
-								</button>
+								</Pressable>
 							</li>
 						)}
 						{siblingFiles.map((file) => {
 							const active = file.id === activeFileId;
 							return (
 								<li key={file.id} data-web-file={file.path}>
-									<button
+									<Pressable
 										type="button"
 										aria-current={active ? "location" : undefined}
 										className={cn(
@@ -147,7 +159,7 @@ export function WebSidebar({ session, shell }: ModeProps) {
 										onClick={() => controller.open(file.id)}
 									>
 										<span className="truncate">{file.path}</span>
-									</button>
+									</Pressable>
 								</li>
 							);
 						})}
@@ -165,31 +177,51 @@ export function WebSidebar({ session, shell }: ModeProps) {
 					<section aria-label="Images">
 						<h3 className="flex h-7 items-center px-2 text-meta text-subtle">Images</h3>
 						<ul className="flex flex-col gap-px">
-							{names.split("\n").filter(Boolean).map((name) => (
-								<li key={name} className="group flex h-7 items-center rounded-sm pr-0.5 pl-2 text-ui text-muted hover:bg-hover max-sm:h-11">
-									<span className="min-w-0 flex-1 truncate" title={`assets/${name}`}>
-										{name}
-									</span>
-									{!shell.readOnly && (
-										<button
-											type="button"
-											aria-label={`Remove ${name}`}
-											className="flex size-6 shrink-0 items-center justify-center rounded-xs opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:-outline-offset-2 focus-visible:opacity-100"
-											onClick={() => session.doc.transact(() => assets.delete(name), session.localOrigin)}
-										>
-											<X {...uiIcon(14)} />
-										</button>
-									)}
-								</li>
-							))}
+							{names
+								.split("\n")
+								.filter(Boolean)
+								.map((name) => (
+									<li
+										key={name}
+										className="group flex h-7 items-center rounded-sm pr-0.5 pl-2 text-ui text-muted hover:bg-hover max-sm:h-11"
+									>
+										<span className="min-w-0 flex-1 truncate" title={`assets/${name}`}>
+											{name}
+										</span>
+										{!shell.readOnly && (
+											<IconButton
+												type="button"
+												label={`Remove ${name}`}
+												size="icon-xs"
+												variant="ghost"
+												aria-label={`Remove ${name}`}
+												className="flex size-6 shrink-0 items-center justify-center rounded-xs opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:-outline-offset-2 focus-visible:opacity-100"
+												onClick={() => session.doc.transact(() => assets.delete(name), session.localOrigin)}
+											>
+												<X {...uiIcon(14)} />
+											</IconButton>
+										)}
+									</li>
+								))}
 						</ul>
 						{!shell.readOnly && (
-							<button type="button" className="flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-ui text-subtle hover:bg-hover hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11" onClick={() => picker.current?.click()}>
+							<Button
+								type="button"
+								variant="ghost"
+								className="h-7 w-full justify-start px-2 font-normal text-subtle hover:text-ink max-sm:h-11"
+								onClick={() => picker.current?.click()}
+							>
 								<Plus {...uiIcon(14)} />
 								Add image
-							</button>
+							</Button>
 						)}
-						<input ref={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml" multiple hidden onChange={(event) => void upload(event.target.files)} />
+						<FileInput
+							ref={picker}
+							accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
+							multiple
+							hidden
+							onChange={(event) => void upload(event.target.files)}
+						/>
 					</section>
 				</>
 			)}

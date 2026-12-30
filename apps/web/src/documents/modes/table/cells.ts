@@ -46,7 +46,8 @@ interface CellData {
 }
 
 /** The reason of a value that cannot be read quotes all of it, and the text stands beside it already. */
-const withoutText = (reason: string, text: string): string => [text, text.trim()].reduce((words, quoted) => words.replace(JSON.stringify(quoted), "It"), reason);
+const withoutText = (reason: string, text: string): string =>
+	[text, text.trim()].reduce((words, quoted) => words.replace(JSON.stringify(quoted), "It"), reason);
 
 const isCellData = (value: unknown): value is CellData => {
 	if (typeof value !== "object" || value === null) return false;
@@ -164,7 +165,9 @@ export function useCellDrafts(ref: HolderRef | undefined, schema?: TableSchema):
 export function keepCellDraft(ref: HolderRef | undefined, draft: NewCellDraft, id?: string): void {
 	const holder = currentHolder(ref);
 	if (!holder) return;
-	const same = cellDraftsOf(holder).find((item) => item.rowId === draft.rowId && item.columnId === draft.columnId && item.text === draft.text);
+	const same = cellDraftsOf(holder).find(
+		(item) => item.rowId === draft.rowId && item.columnId === draft.columnId && item.text === draft.text,
+	);
 	const existing = id ? holder.get(id) : undefined;
 	// Rule 3: if an identical returned draft already exists under this id (or same cell+text with no open/pending id), keep it without an illegal returned->returned put.
 	if (!existing && same) return;
@@ -264,7 +267,9 @@ export class OpenCell {
 		if (!draft.text.trim() && !this.#field.isReopened) return;
 		if (
 			!this.#field.isOpen &&
-			cellDraftsOf(this.#field.holder).some((item) => item.rowId === draft.rowId && item.columnId === draft.columnId && item.text === draft.text)
+			cellDraftsOf(this.#field.holder).some(
+				(item) => item.rowId === draft.rowId && item.columnId === draft.columnId && item.text === draft.text,
+			)
 		) {
 			this.#field.discard();
 			return;

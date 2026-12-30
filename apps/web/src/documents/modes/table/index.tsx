@@ -17,7 +17,11 @@ const tableMode: DocumentMode = {
 		const connection = session.connection.get();
 		if (isDeleted(connection)) return <DeletedNotice session={session} table={session.table!} />;
 		// The canvas says where the rows and the waiting edits are.
-		return connection.error?.code === "unauthorized" ? <Callout tone="yellow" title="You are signed out">Sign in again to go on with this table.</Callout> : null;
+		return connection.error?.code === "unauthorized" ? (
+			<Callout tone="yellow" title="You are signed out">
+				Sign in again to go on with this table.
+			</Callout>
+		) : null;
 	},
 	imports: [
 		{ id: "csv", label: "CSV file (.csv)", accept: ".csv,.tsv,.txt", run: (files, _doc, session) => importIntoNew(files, session) },

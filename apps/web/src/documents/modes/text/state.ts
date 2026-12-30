@@ -46,7 +46,20 @@ export function viewStore(session: DocumentSession): StoreApi<TextViewState> {
 	if (!store) {
 		const saved = readLocal(VIEW_KEY);
 		const kind: ViewKind = saved === "split" || saved === "source" ? saved : "rich";
-		store = createStore<TextViewState>(() => ({ kind, editor: undefined, editorState: undefined, goTo: undefined, top: 0, reading: 0, linkOpen: false, blockMenu: undefined, tableMenu: false, addImage: undefined, slash: undefined, finish: undefined }));
+		store = createStore<TextViewState>(() => ({
+			kind,
+			editor: undefined,
+			editorState: undefined,
+			goTo: undefined,
+			top: 0,
+			reading: 0,
+			linkOpen: false,
+			blockMenu: undefined,
+			tableMenu: false,
+			addImage: undefined,
+			slash: undefined,
+			finish: undefined,
+		}));
 		stores.set(session, store);
 	}
 	return store;
@@ -100,7 +113,9 @@ const undoManagers = new WeakMap<DocumentSession, Y.UndoManager>();
 export function undoOf(session: DocumentSession): Y.UndoManager {
 	let manager = undoManagers.get(session);
 	if (!manager) {
-		manager = new Y.UndoManager([sourceOf(session.doc), anchorsOf(session.doc)] as Y.AbstractType<unknown>[], { trackedOrigins: new Set([session.localOrigin]) });
+		manager = new Y.UndoManager([sourceOf(session.doc), anchorsOf(session.doc)] as Y.AbstractType<unknown>[], {
+			trackedOrigins: new Set([session.localOrigin]),
+		});
 		keepAnchors(session.doc, manager);
 		undoManagers.set(session, manager);
 	}

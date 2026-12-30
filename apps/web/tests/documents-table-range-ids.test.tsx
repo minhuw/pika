@@ -69,7 +69,11 @@ async function open(view: Partial<TableView> = {}, rows = 40, shell: Partial<Mod
 	render(<Canvas {...props({})} />);
 	await tick(20);
 }
-const BOARD: Partial<TableView> = { type: "board", group: { columnId: "col_2", showEmptyGroups: true }, columns: [{ columnId: "col_0" }, { columnId: "col_1" }] };
+const BOARD: Partial<TableView> = {
+	type: "board",
+	group: { columnId: "col_2", showEmptyGroups: true },
+	columns: [{ columnId: "col_0" }, { columnId: "col_1" }],
+};
 
 const at = { quote: "", label: "" };
 /** Presses a key in the root, so that the owner counts as having used the view. */
@@ -84,7 +88,6 @@ const reveal = async (anchor: Parameters<ModeHandle["reveal"]>[0]) => {
 	await tick(100);
 	return answer;
 };
-
 
 const ids = () => rangeIdsOfAnchor(selected!.anchor);
 const n = (...rows: number[]) => rows.map(id);
@@ -250,7 +253,12 @@ describe("a jump to a comment on a range", () => {
 	it("finds the same rows after a sort and a move of all of them, in another order and with the columns turned round", async () => {
 		await open();
 		const anchor = await comment();
-		await change(settings({ sorts: [{ columnId: "col_1", direction: "desc" }], columns: ["col_2", "col_1", "col_0"].map((columnId) => ({ columnId })) }));
+		await change(
+			settings({
+				sorts: [{ columnId: "col_1", direction: "desc" }],
+				columns: ["col_2", "col_1", "col_0"].map((columnId) => ({ columnId })),
+			}),
+		);
 		const now = await whole(anchor);
 		expect(now).toEqual({ kind: "cells", rows: n(5, 4, 3), columns: ["col_1", "col_0"] });
 	});
@@ -296,7 +304,12 @@ describe("a jump to a comment on a range", () => {
 		await open();
 		const anchor = await comment("columns");
 		await change(settings({ filter: LESS }));
-		await first(anchor, "This view does not show all rows.", "Only the first column is selected.", "This comment was on: Task to Estimate, 2 columns, view “Tests”.");
+		await first(
+			anchor,
+			"This view does not show all rows.",
+			"Only the first column is selected.",
+			"This comment was on: Task to Estimate, 2 columns, view “Tests”.",
+		);
 	});
 
 	it("says how many rows and columns are deleted, and goes to one that is left", async () => {
@@ -322,10 +335,37 @@ describe("a jump to a comment on a range", () => {
 		const [cells, rows] = [await comment(), await comment("rows")];
 		cleanup();
 		await change(settings({}));
-		source.other([{ op: "view.add", view: { ...source.table.schema.get()!.views.find((view) => view.id === VIEW)!, ...BOARD, id: "viw_board", name: "Board" } as TableView }]);
+		source.other([
+			{
+				op: "view.add",
+				view: {
+					...source.table.schema.get()!.views.find((view) => view.id === VIEW)!,
+					...BOARD,
+					id: "viw_board",
+					name: "Board",
+				} as TableView,
+			},
+		]);
 		await tick(900);
 		tableStore(source.session).setState({ viewId: "viw_board" });
-		render(<Canvas session={source.session} shell={{ ...({ readOnly: false, threads: [], changes: [], pending: [], activeChange: null, layoutChanged: () => {} } as unknown as ModeShell), notify, setSelection, bind: (next) => ((handle = next), () => {}) }} />);
+		render(
+			<Canvas
+				session={source.session}
+				shell={{
+					...({
+						readOnly: false,
+						threads: [],
+						changes: [],
+						pending: [],
+						activeChange: null,
+						layoutChanged: () => {},
+					} as unknown as ModeShell),
+					notify,
+					setSelection,
+					bind: (next) => ((handle = next), () => {}),
+				}}
+			/>,
+		);
 		await tick(300);
 		const { board } = tableStore(source.session).getState();
 		expect(await reveal(rows)).toBe(true);
@@ -393,12 +433,15 @@ describe("a jump to a comment on a range", () => {
 		const sending = source.session.sendThreads({ threadIds: [thread.id], to: agent });
 		await tick(1_000);
 		await sending;
-		const read = () => source.memory.tableAgent(agent).comments("doc_table") as unknown as { threads: { place: string; rangeIds: object }[] };
+		const read = () =>
+			source.memory.tableAgent(agent).comments("doc_table") as unknown as { threads: { place: string; rangeIds: object }[] };
 		expect(read().threads[0]!.rangeIds).toEqual({ rows: n(3, 4, 5), columns: ["col_0", "col_1"] });
 		await change(settings({ sorts: [{ columnId: "col_1", direction: "desc" }] }));
 		expect(read().threads[0]!.rangeIds).toEqual({ rows: n(3, 4, 5), columns: ["col_0", "col_1"] });
 		const tool = DOCUMENT_TOOLS.find(({ name }) => name === "document_comments")!;
-		expect(tool.format(JSON.parse(JSON.stringify(read())), {})).toContain(`By id it is on rows ${n(3, 4, 5).join(" ")}, and columns col_0 col_1.`);
+		expect(tool.format(JSON.parse(JSON.stringify(read())), {})).toContain(
+			`By id it is on rows ${n(3, 4, 5).join(" ")}, and columns col_0 col_1.`,
+		);
 		await change({ op: "rows.delete", rowIds: n(4) });
 		expect(read().threads[0]!.rangeIds).toEqual({ rows: n(3, 5), columns: ["col_0", "col_1"], deletedRows: n(4) });
 	});

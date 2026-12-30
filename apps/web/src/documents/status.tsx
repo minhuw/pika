@@ -1,7 +1,9 @@
 /** Who is in the document, and whether what was written is safe. */
 import { type ConnectionState, createStore, type DocumentSession, type PresenceEntry, type Store } from "@pika/documents";
+import { PanelRight } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { cn } from "../components/ui";
+import { uiIcon } from "../components/icons";
+import { cn, IconButton, Pressable } from "../components/ui";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { edits, losesEdits, notSaved } from "./held";
@@ -9,8 +11,6 @@ import { useStore } from "./hooks";
 import type { DocumentAgents } from "./host";
 import { useCellDrafts } from "./modes/table/cells";
 import { useLeft, useOutboxErrors } from "./OnlyHere";
-import { PanelRight } from "lucide-react";
-import { uiIcon } from "../components/icons";
 import { AuthorMark } from "./parts";
 import { sameAgent } from "./ThreadNote";
 
@@ -83,7 +83,10 @@ export function connectionWords(
 		return {
 			text: "Not saved: keep this tab open",
 			tone: "error",
-			detail: unsaved > 0 ? `${edits(unsaved)} could be stored neither on the server nor on this device.` : "Your edits could be stored neither on the server nor on this device.",
+			detail:
+				unsaved > 0
+					? `${edits(unsaved)} could be stored neither on the server nor on this device.`
+					: "Your edits could be stored neither on the server nor on this device.",
 		};
 	}
 	const refused = listed > 0 ? ` ${notSaved(listed)}. Press to see.` : "";
@@ -101,7 +104,12 @@ export function connectionWords(
 		case "offline":
 			return { text: "Offline", tone: "warn", detail: kept };
 		case "live":
-			if (listed > 0) return { text: notSaved(listed), tone: errors > 0 ? "error" : "warn", detail: `${edits(listed)} only on this device. Press to see.${elsewhere}` };
+			if (listed > 0)
+				return {
+					text: notSaved(listed),
+					tone: errors > 0 ? "error" : "warn",
+					detail: `${edits(listed)} only on this device. Press to see.${elsewhere}`,
+				};
 			if (unsaved > 0) return { text: "Saving…", tone: "quiet", detail: `${edits(unsaved)} on the way to the server.${elsewhere}` };
 			if (otherCount > 0) return { text: inAnotherWindow(otherCount), tone: "warn", detail: `${inAnotherWindow(otherCount)}.` };
 			return { text: "", tone: "quiet", detail: "Everything is saved." };
@@ -109,7 +117,17 @@ export function connectionWords(
 }
 
 /** `onShow` leads to what is only on this device, where the document lists it. `brief`: in a bar without room for it, "Saved" is said to screen readers only. What needs attention is always seen. `whole`: the title is cut before these words. */
-export function ConnectionStatus({ session, onShow, brief = false, whole = false }: { session: DocumentSession; onShow: () => void; brief?: boolean; whole?: boolean }) {
+export function ConnectionStatus({
+	session,
+	onShow,
+	brief = false,
+	whole = false,
+}: {
+	session: DocumentSession;
+	onShow: () => void;
+	brief?: boolean;
+	whole?: boolean;
+}) {
 	const connection = useStore(session.connection);
 	const onlyHere = useOnlyHere(session);
 	const saving = connection.state === "live" && connection.unsavedUpdates > 0 && connection.persistedLocally;
@@ -121,19 +139,30 @@ export function ConnectionStatus({ session, onShow, brief = false, whole = false
 	}, [saving]);
 	const { text, tone, detail } = connectionWords(connection, onlyHere);
 	// Until it is slow, an edit is kept on this device, and "Saved" stays: words that change with every key are noise.
-	const saved = connection.state === "live" && onlyHere.listed === 0 && (onlyHere.otherCount ?? 0) === 0 && (text === "" || (saving && !slow));
+	const saved =
+		connection.state === "live" && onlyHere.listed === 0 && (onlyHere.otherCount ?? 0) === 0 && (text === "" || (saving && !slow));
 	return (
 		<span
 			role="status"
-			className={cn("text-meta", brief && saved && "sr-only", tone === "quiet" && !whole ? "min-w-0 shrink-[100] truncate" : "shrink-0", tone === "error" ? "font-medium text-red" : tone === "warn" ? "text-yellow" : "text-subtle")}
+			className={cn(
+				"text-meta",
+				brief && saved && "sr-only",
+				tone === "quiet" && !whole ? "min-w-0 shrink-[100] truncate" : "shrink-0",
+				tone === "error" ? "font-medium text-red" : tone === "warn" ? "text-yellow" : "text-subtle",
+			)}
 			data-document-connection={connection.state}
 			data-unsaved={connection.unsavedUpdates}
 			{...(text ? tip(detail) : {})}
 		>
 			{onlyHere.listed > 0 ? (
-				<button type="button" onClick={onShow} className="-mx-1 rounded-xs px-1 hover:bg-hover max-sm:inline-flex max-sm:min-h-11 max-sm:items-center" data-show-only-here="">
+				<Pressable
+					type="button"
+					onClick={onShow}
+					className="-mx-1 rounded-xs px-1 hover:bg-hover max-sm:inline-flex max-sm:min-h-11 max-sm:items-center"
+					data-show-only-here=""
+				>
 					{text}
-				</button>
+				</Pressable>
 			) : saved ? (
 				"Saved"
 			) : (
@@ -146,11 +175,20 @@ export function ConnectionStatus({ session, onShow, brief = false, whole = false
 const SHOWN = 4;
 
 /** The owner first, then who else is here. An agent has the blue dot only while its session is known to work. */
-export function PresenceMarks({ session, agents, onFollow }: { session: DocumentSession; agents: DocumentAgents; onFollow: (entry: PresenceEntry) => void }) {
+export function PresenceMarks({
+	session,
+	agents,
+	onFollow,
+}: {
+	session: DocumentSession;
+	agents: DocumentAgents;
+	onFollow: (entry: PresenceEntry) => void;
+}) {
 	const self = String(session.awareness.clientID);
 	const others = useStore(session.presence).filter((entry) => entry.clientId !== self);
 	if (others.length === 0) return null;
-	const working = ({ author }: PresenceEntry) => author.kind === "agent" && agents.targets.some(({ ref, mark }) => mark === "working" && sameAgent(ref, author.agent));
+	const working = ({ author }: PresenceEntry) =>
+		author.kind === "agent" && agents.targets.some(({ ref, mark }) => mark === "working" && sameAgent(ref, author.agent));
 	const words = (entry: PresenceEntry) => {
 		const who = entry.author.kind === "owner" ? "You, in another window" : `${sanitize(entry.label)}${working(entry) ? ", working" : ""}`;
 		return entry.anchor ? `${who}: ${sanitize(entry.anchor.label)}` : who;
@@ -163,24 +201,29 @@ export function PresenceMarks({ session, agents, onFollow }: { session: Document
 			</li>
 			{others.slice(0, SHOWN).map((entry) => (
 				<li key={entry.clientId}>
-					<button
+					<IconButton
 						type="button"
+						label={words(entry)}
+						size="icon-sm"
+						variant="ghost"
 						disabled={!entry.anchor}
-						aria-label={words(entry)}
 						{...tip(words(entry))}
 						onClick={() => onFollow(entry)}
-						className="flex h-7 w-6 items-center justify-center rounded-sm not-disabled:hover:bg-hover"
+						className="w-6 rounded-sm not-disabled:hover:bg-hover"
 						data-presence={entry.author.kind}
 					>
 						<span className="relative inline-flex">
 							<AuthorMark author={entry.author} working={working(entry)} />
 							{entry.author.kind === "owner" && (
-								<span className="absolute -right-1 -bottom-1 grid size-3.5 place-content-center rounded-full bg-page text-subtle" aria-hidden="true">
+								<span
+									className="absolute -right-1 -bottom-1 grid size-3.5 place-content-center rounded-full bg-page text-subtle"
+									aria-hidden="true"
+								>
 									<PanelRight {...uiIcon(14)} className="size-2.5" />
 								</span>
 							)}
 						</span>
-					</button>
+					</IconButton>
 				</li>
 			))}
 			{others.length > SHOWN && <li className="px-1 text-meta text-subtle tnum">+{others.length - SHOWN}</li>}

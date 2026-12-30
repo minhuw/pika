@@ -26,7 +26,10 @@ describe("the machines of a document", () => {
 		capabilities: (id: string) => new Set(id === "a" ? ["latex"] : []),
 	};
 	const mount = (from: typeof client | null, ...ids: string[]) =>
-		renderHook(({ snapshot, preferred }: { snapshot: NodesSnapshot; preferred?: string }) => useDocumentMachines(from, snapshot, preferred), { initialProps: { snapshot: snapshotOf(...ids) } as { snapshot: NodesSnapshot; preferred?: string } });
+		renderHook(
+			({ snapshot, preferred }: { snapshot: NodesSnapshot; preferred?: string }) => useDocumentMachines(from, snapshot, preferred),
+			{ initialProps: { snapshot: snapshotOf(...ids) } as { snapshot: NodesSnapshot; preferred?: string } },
+		);
 
 	it("are none before the nodes are known", () => {
 		const { result } = mount(null, "a");
@@ -37,7 +40,10 @@ describe("the machines of a document", () => {
 		channels.set("a", fakeChannel()).set("b", fakeChannel());
 		const { result, rerender } = mount(client, "a", "b", "offline");
 		const first = result.current;
-		expect(first.list).toEqual([{ id: "a", name: "Node a", canCompileLatex: true }, { id: "b", name: "Node b", canCompileLatex: false }]);
+		expect(first.list).toEqual([
+			{ id: "a", name: "Node a", canCompileLatex: true },
+			{ id: "b", name: "Node b", canCompileLatex: false },
+		]);
 		rerender({ snapshot: snapshotOf("a", "b", "offline") });
 		expect(result.current).toBe(first);
 		rerender({ snapshot: snapshotOf("a", "b"), preferred: "b" });

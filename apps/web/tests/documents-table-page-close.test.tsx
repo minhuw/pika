@@ -5,7 +5,6 @@ import { createMemoryLocalStore } from "@pika/documents/browser";
 import { cellAnchor, rowAnchor } from "@pika/documents/table";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sessionHolderOf } from "../src/documents/sessionHolder";
 import { useDocumentSession } from "../src/documents/hooks";
 import type { ModeHandle, ModeShell } from "../src/documents/mode";
 import { Canvas } from "../src/documents/modes/table/Canvas";
@@ -14,6 +13,7 @@ import { openRowPage } from "../src/documents/modes/table/page";
 import PageText from "../src/documents/modes/table/page/PageText";
 import { rowPageOf } from "../src/documents/modes/table/page/store";
 import { tableStore } from "../src/documents/modes/table/state";
+import { sessionHolderOf } from "../src/documents/sessionHolder";
 import { COLUMNS, id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
 
 const ROW = id(3);
@@ -136,12 +136,29 @@ const WAYS: Record<string, { go: () => Promise<unknown>; now: string | undefined
 	"the button X of a page over the whole canvas": { go: () => click("[data-close-row-page]"), now: undefined, full: true },
 	"the next row": { go: () => click("[data-next-row]"), now: AFTER },
 	"the previous row": { go: () => click("[data-previous-row]"), now: BEFORE },
-	"another row opened from the grid": { go: () => act(async () => tableStore(session).getState().grid!.openRow(tableStore(session).getState().grid!.rowAt(4))), now: AFTER },
-	"another row opened from the board": { go: () => act(async () => void fireEvent.doubleClick(q(`[data-card="${AFTER}"]`)!)), now: AFTER, board: true },
+	"another row opened from the grid": {
+		go: () => act(async () => tableStore(session).getState().grid!.openRow(tableStore(session).getState().grid!.rowAt(4))),
+		now: AFTER,
+	},
+	"another row opened from the board": {
+		go: () => act(async () => void fireEvent.doubleClick(q(`[data-card="${AFTER}"]`)!)),
+		now: AFTER,
+		board: true,
+	},
 	"the same row opened anew": { go: () => act(async () => openRowPage(session, ROW, { again: true })), now: ROW },
-	"a comment on another row, with the page over the canvas": { go: () => act(async () => void (await handle.reveal(rowAnchor(AFTER, { quote: "", label: "" })))), now: AFTER, full: true },
-	"a comment on another row, with the page at the side": { go: () => act(async () => void (await handle.reveal(cellAnchor(AFTER, "col_1", { quote: "", label: "" })))), now: AFTER },
-	"another view": { go: () => act(async () => tableStore(session).setState({ viewId: session.table!.schema.get()!.views[0]!.id })), now: ROW },
+	"a comment on another row, with the page over the canvas": {
+		go: () => act(async () => void (await handle.reveal(rowAnchor(AFTER, { quote: "", label: "" })))),
+		now: AFTER,
+		full: true,
+	},
+	"a comment on another row, with the page at the side": {
+		go: () => act(async () => void (await handle.reveal(cellAnchor(AFTER, "col_1", { quote: "", label: "" })))),
+		now: AFTER,
+	},
+	"another view": {
+		go: () => act(async () => tableStore(session).setState({ viewId: session.table!.schema.get()!.views[0]!.id })),
+		now: ROW,
+	},
 	"the page put to the side": { go: () => click("[data-fill-canvas]"), now: ROW, full: true },
 	"the page over the canvas": { go: () => click("[data-fill-canvas]"), now: ROW },
 	"another document": { go: () => act(async () => show("doc_other")), now: undefined },
@@ -150,19 +167,23 @@ const WAYS: Record<string, { go: () => Promise<unknown>; now: string | undefined
 
 describe("letters of a composition in the text of a row", () => {
 	describe.each(Object.entries(WAYS))("and %s", (_name, { go, now, board = false, full = false }) => {
-		it.each(["open", "just ended"])("are written while it is %s", async (state) => {
-			await start(board);
-			await compose(full);
-			if (state === "just ended") end();
-			await go();
-			await tick(300);
-			expect(page()).toBe(now);
-			// Where the page stays, the input method goes on.
-			if (now === ROW && state === "open" && prose().textContent!.includes("zhong")) end();
-			await tick(1200);
-			expect(await stored(ROW)).toBe("Words zhong");
-			for (const row of [BEFORE, AFTER]) expect(await stored(row)).toBe("");
-		}, 30_000);
+		it.each(["open", "just ended"])(
+			"are written while it is %s",
+			async (state) => {
+				await start(board);
+				await compose(full);
+				if (state === "just ended") end();
+				await go();
+				await tick(300);
+				expect(page()).toBe(now);
+				// Where the page stays, the input method goes on.
+				if (now === ROW && state === "open" && prose().textContent!.includes("zhong")) end();
+				await tick(1200);
+				expect(await stored(ROW)).toBe("Words zhong");
+				for (const row of [BEFORE, AFTER]) expect(await stored(row)).toBe("");
+			},
+			30_000,
+		);
 	});
 
 	it("belong to the input method at the first Escape, and are written with the page that the second one closes", async () => {
@@ -236,7 +257,16 @@ describe("letters of a composition in the text of a row", () => {
 		const openRowText = vi.fn(() => {
 			throw new Error("refused");
 		});
-		const drawn = render(<PageText table={{ ...session.table!, openRowText }} text={refused} shell={shell} readOnly holder={sessionHolderOf(session)} place={() => ""} />);
+		const drawn = render(
+			<PageText
+				table={{ ...session.table!, openRowText }}
+				text={refused}
+				shell={shell}
+				readOnly
+				holder={sessionHolderOf(session)}
+				place={() => ""}
+			/>,
+		);
 		await tick(50);
 		drawn.unmount();
 		expect(openRowText).not.toHaveBeenCalled();

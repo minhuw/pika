@@ -2,8 +2,8 @@
 import type { Node } from "prosemirror-model";
 import { type EditorState, Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
-import { keepLoading } from "../../../lib/late";
 import { highlightCodeSync, isHighlighterLoaded, loadHighlighter } from "../../../lib/highlight";
+import { keepLoading } from "../../../lib/late";
 
 /** The place of a comment. */
 export interface MarkRange {
@@ -66,7 +66,10 @@ function moved(old: DecorationSet, tr: Transaction): DecorationSet {
 	const lost = new Set<unknown>();
 	const next = old.map(tr.mapping, tr.doc, { onRemove: (spec) => spec.oldWords && lost.add(spec) });
 	if (lost.size === 0) return next;
-	return next.add(tr.doc, old.find(undefined, undefined, (spec) => lost.has(spec)).map((words) => words.spec.redraw(tr.mapping.map(words.from, -1))));
+	return next.add(
+		tr.doc,
+		old.find(undefined, undefined, (spec) => lost.has(spec)).map((words) => words.spec.redraw(tr.mapping.map(words.from, -1))),
+	);
 }
 
 /** Where the old words of an edit are drawn now: they move along with the text. */
@@ -82,11 +85,19 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
  * left to it, the caret needs two steps to pass them, and Backspace takes the drawing instead of a letter.
  */
 export function besideOldWords(): Plugin {
-	const isAt = (state: EditorState, pos: number): boolean => (marksKey.getState(state)?.find(pos, pos, (spec) => spec.oldWords !== undefined).length ?? 0) > 0;
+	const isAt = (state: EditorState, pos: number): boolean =>
+		(marksKey.getState(state)?.find(pos, pos, (spec) => spec.oldWords !== undefined).length ?? 0) > 0;
 	/** Puts the caret of the page behind the old words, where the document has it and where the next letter goes. */
 	const settle = (view: EditorView) => {
 		const { selection } = view.state;
-		if (view.composing || !view.hasFocus() || !(selection instanceof TextSelection) || !selection.empty || !isAt(view.state, selection.head)) return;
+		if (
+			view.composing ||
+			!view.hasFocus() ||
+			!(selection instanceof TextSelection) ||
+			!selection.empty ||
+			!isAt(view.state, selection.head)
+		)
+			return;
 		const shown = view.dom.ownerDocument.getSelection();
 		const { node, offset } = view.domAtPos(selection.head, 1);
 		if (!shown?.isCollapsed || (shown.anchorNode === node && shown.anchorOffset === offset)) return;
@@ -169,7 +180,8 @@ const codeKey = new PluginKey<DecorationSet>("pika-code");
 function codeDecorations(doc: Node): DecorationSet {
 	const all: Decoration[] = [];
 	doc.descendants((node, pos) => {
-		if (node.type.name === "code_block") for (const token of tokens(node)) all.push(Decoration.inline(pos + 1 + token.from, pos + 1 + token.to, { class: token.className }));
+		if (node.type.name === "code_block")
+			for (const token of tokens(node)) all.push(Decoration.inline(pos + 1 + token.from, pos + 1 + token.to, { class: token.className }));
 		return !node.isTextblock;
 	});
 	return DecorationSet.create(doc, all);
@@ -185,7 +197,11 @@ export function codePlugin(): Plugin {
 				if (!tr.docChanged) return old;
 				// Text outside of code leaves the code nodes identical; then moving the colors along is enough.
 				const start = before.doc.content.findDiffStart(after.doc.content);
-				if (start !== null && !after.doc.resolve(Math.min(start, after.doc.content.size)).parent.type.spec.code && after.doc.childCount === before.doc.childCount) {
+				if (
+					start !== null &&
+					!after.doc.resolve(Math.min(start, after.doc.content.size)).parent.type.spec.code &&
+					after.doc.childCount === before.doc.childCount
+				) {
 					return old.map(tr.mapping, tr.doc);
 				}
 				return codeDecorations(after.doc);

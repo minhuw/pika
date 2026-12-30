@@ -83,7 +83,16 @@ function codeView(store: EditorStore, shared?: ModelRegistry, scope = "n1"): Vie
 			expect(at, from).toBeGreaterThanOrEqual(0);
 			const [start, end] = [model.getPositionAt(at), model.getPositionAt(at + from.length)];
 			model.pushStackElement();
-			model.pushEditOperations([], [{ range: { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column }, text: to }], () => null);
+			model.pushEditOperations(
+				[],
+				[
+					{
+						range: { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column },
+						text: to,
+					},
+				],
+				() => null,
+			);
 			model.pushStackElement();
 		},
 		undo: () => model.undo(),
@@ -464,7 +473,8 @@ it("takes only the choice as a step of undo when an edit reaches the document to
 	const page = await openPage("code");
 	let edits = 0;
 	const stop = page.store.subscribe(() => {
-		if (page.tab().document!.step === 1 && edits++ === 0) page.store.editDocument(KEY, toLf((page.tab().body as { text: string }).text).replace("sunny", "rainy"));
+		if (page.tab().document!.step === 1 && edits++ === 0)
+			page.store.editDocument(KEY, toLf((page.tab().body as { text: string }).text).replace("sunny", "rainy"));
 	});
 	const document = documentView(page.store);
 	page.view.own("lazy", "tired");
@@ -569,7 +579,7 @@ describe("at random", () => {
 	it.each(Array.from({ length: SEEDS }, (_, n) => FROM + n))("words of others stay unless the owner decided on them (%i)", async (seed) => {
 		const next = random(seed);
 		const below = (n: number) => Math.floor(next() * n);
-		const one = <T,>(all: readonly T[]): T => all[below(all.length)]!;
+		const one = <T>(all: readonly T[]): T => all[below(all.length)]!;
 		disk.put(Array.from({ length: 4 }, (_, n) => `The base${10 + 2 * n} is beside the base${11 + 2 * n} here.\n`).join("\n"));
 		const page = await openPage("document");
 		const compare = comparison(page.store);
@@ -626,7 +636,11 @@ describe("at random", () => {
 				was = disk.text()!;
 			},
 			both() {
-				const from = one(words(view.text()).filter((word) => disk.text()!.includes(word)).concat("base10"));
+				const from = one(
+					words(view.text())
+						.filter((word) => disk.text()!.includes(word))
+						.concat("base10"),
+				);
 				if (!view.text().includes(from) || !disk.text()!.includes(from)) return;
 				look();
 				const [mine, them] = [`mine${++count}`, `them${++count}`];
@@ -659,19 +673,38 @@ describe("at random", () => {
 				void page.store.setFiles(disk.connect());
 			},
 		};
-		const names = [...Object.keys(steps), "keep", "keep", "own", "agent", "both", "both", "both", "undo", "undo", "undo", "redo", "theirs", "theirs", "mine"];
+		const names = [
+			...Object.keys(steps),
+			"keep",
+			"keep",
+			"own",
+			"agent",
+			"both",
+			"both",
+			"both",
+			"undo",
+			"undo",
+			"undo",
+			"redo",
+			"theirs",
+			"theirs",
+			"mine",
+		];
 		for (let n = 0; n < 30; n++) {
 			const name = one(names);
 			log.push(name);
 			await steps[name]!();
 			await pass(one([0, 10, 200, 1_300, 4_000]));
 			look();
-			log.push(`    ${disk.silent ? "silent " : ""}${page.tab().disk ? "asks " : ""}disk ${words(disk.text()!)} | buffer ${words(buffer())}`);
+			log.push(
+				`    ${disk.silent ? "silent " : ""}${page.tab().disk ? "asks " : ""}disk ${words(disk.text()!)} | buffer ${words(buffer())}`,
+			);
 		}
 		await steps.connect!();
 		await pass(10_000);
 		look();
-		if (!page.tab().disk && (disk.text() !== view.text() || storage.records.size > 0)) throw new Error(`not settled\n${log.join("\n")}\n${disk.text()}\n${view.text()}\n${JSON.stringify([...storage.records.values()])}`);
+		if (!page.tab().disk && (disk.text() !== view.text() || storage.records.size > 0))
+			throw new Error(`not settled\n${log.join("\n")}\n${disk.text()}\n${view.text()}\n${JSON.stringify([...storage.records.values()])}`);
 		view.close();
 		compare.close();
 	});

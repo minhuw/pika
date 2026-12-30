@@ -3,15 +3,15 @@ import { TextSession } from "@pika/docs-canvas/editor";
 import {
 	contentOf,
 	diagramModule,
-	elementAnchor,
-	textAnchor,
 	type EdgeElement,
+	elementAnchor,
 	ICON_NAMES,
 	layoutLabel,
 	layoutNode,
 	type NodeElement,
 	setBox,
 	setParent,
+	textAnchor,
 	wordsOf,
 } from "@pika/docs-diagram";
 import { createMemoryDocuments } from "@pika/documents/memory";
@@ -908,9 +908,15 @@ describe("what the bar of a selection leaves free", () => {
 		const vertical = line(a, shape(100, 600), "12:30");
 		const ids = [horizontal, vertical];
 		act(() => view.select([]));
-		setChanges(ids.map((id) => ({
-			id, active: false, proposed: "replaced", author: { kind: "owner" }, anchor: elementAnchor(view.session.doc, id),
-		})));
+		setChanges(
+			ids.map((id) => ({
+				id,
+				active: false,
+				proposed: "replaced",
+				author: { kind: "owner" },
+				anchor: elementAnchor(view.session.doc, id),
+			})),
+		);
 		const paths = ids.map((id) => {
 			const d = canvas.querySelector(`[data-diagram-figure] [data-el="${id}"] path`)!.getAttribute("d")!;
 			expect(d.match(/M/g)).toHaveLength(2);
@@ -921,7 +927,9 @@ describe("what the bar of a selection leaves free", () => {
 		expect(canvas.querySelector("[data-diagram-selection] path")!.getAttribute("d")).toBe(paths[0]);
 		expect(canvas.querySelectorAll("[data-proposed-element]")).toHaveLength(1);
 		act(() => view.select(ids));
-		expect([...canvas.querySelectorAll("[data-diagram-selection] path")].map((p) => p.getAttribute("d"))).toEqual(expect.arrayContaining(paths));
+		expect([...canvas.querySelectorAll("[data-diagram-selection] path")].map((p) => p.getAttribute("d"))).toEqual(
+			expect.arrayContaining(paths),
+		);
 		expect(canvas.querySelectorAll("[data-proposed-element]")).toHaveLength(0);
 	});
 

@@ -1,7 +1,15 @@
 /** Filters as the editor changes them: a list of conditions and of groups of conditions, joined by "and" or "or". */
 import { columnType } from "@pika/docs-table";
 import type { JsonValue } from "@pika/documents";
-import { type AgentFilter, type FilterCondition, type FilterGroup, type FilterNode, isFilterGroup, type TableColumn, type TableSchema } from "@pika/documents/table";
+import {
+	type AgentFilter,
+	type FilterCondition,
+	type FilterGroup,
+	type FilterNode,
+	isFilterGroup,
+	type TableColumn,
+	type TableSchema,
+} from "@pika/documents/table";
 import { hasOptions, optionsOf } from "./options";
 
 const OPERATOR_NAMES: Record<string, string> = {
@@ -95,7 +103,10 @@ export function filterForAgent(schema: TableSchema, node: FilterNode): AgentFilt
 	const column = schema.columns.find(({ id }) => id === node.columnId);
 	const unique = column && schema.columns.filter(({ name }) => name === column.name).length === 1;
 	const value = node.value as JsonValue | undefined;
-	const names = column && hasOptions(column) && Array.isArray(value) ? value.map((id) => optionsOf(column).find((option) => option.id === id)?.name ?? id) : value;
+	const names =
+		column && hasOptions(column) && Array.isArray(value)
+			? value.map((id) => optionsOf(column).find((option) => option.id === id)?.name ?? id)
+			: value;
 	return { column: unique ? column.name : node.columnId, op, ...(names !== undefined && names !== null && { value: names }) };
 }
 export const countConditions = (node: FilterNode | undefined): number =>

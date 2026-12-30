@@ -601,7 +601,10 @@ describe("createFolderSession", () => {
 
 		// Make main.tex dirty with >512 KiB UTF-8 content -> overlay warning, never silent.
 		const mainFile = sourceFiles(session.doc).find((f) => f.id === "main")!;
-		session.doc.transact(() => mainFile.text!.insert(mainFile.text!.length, "中".repeat(Math.ceil(LIMITS.maxReadBytes / 3) + 10)), session.localOrigin);
+		session.doc.transact(
+			() => mainFile.text!.insert(mainFile.text!.length, "中".repeat(Math.ceil(LIMITS.maxReadBytes / 3) + 10)),
+			session.localOrigin,
+		);
 		const overlayRes = session.compile.overlays();
 		expect(overlayRes.overlays).toEqual([]);
 		expect(overlayRes.warnings).toHaveLength(1);
@@ -1032,7 +1035,11 @@ describe("createFolderSession", () => {
 		expect(repo.writes).toHaveLength(0);
 		expect(repo.files.get(`${root}/main.tex`)?.data).toBe(original);
 		expect((store.tab(`file:${root}/main.tex`) as FileTab).disk).toBeUndefined();
-		expect(sourceFiles(session.doc).find((f) => f.path === "main.tex")?.text?.toString()).toBe(original);
+		expect(
+			sourceFiles(session.doc)
+				.find((f) => f.path === "main.tex")
+				?.text?.toString(),
+		).toBe(original);
 		expect(session.doc.getMap<string>("latex").get("main")).toBe("main");
 
 		session.close();
@@ -1141,7 +1148,13 @@ describe("SourceChanges", () => {
 		const doc = new Y.Doc();
 		const filesMap = doc.getMap<Y.Map<unknown>>("files");
 		const text = new Y.Text("line one\nline three\n");
-		filesMap.set("f1", new Y.Map<unknown>([["path", "sec.tex"], ["text", text]]));
+		filesMap.set(
+			"f1",
+			new Y.Map<unknown>([
+				["path", "sec.tex"],
+				["text", text],
+			]),
+		);
 		const file = sourceFiles(doc)[0]!;
 		const marks = afterOtherEdit("line one\nline two\nline three\n", [], [{ from: 9, to: 18, insert: "" }], 10);
 

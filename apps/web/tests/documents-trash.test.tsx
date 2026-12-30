@@ -9,8 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocumentsList } from "../src/documents/DocumentsList";
 import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
 import type { ModeLoaders } from "../src/documents/registry";
-import { ApiError } from "../src/lib/api";
 import type { DocumentTrashClient, TrashCapability, TrashedDocument } from "../src/documents/trash";
+import { ApiError } from "../src/lib/api";
 import { renderWithApi } from "./support/render";
 
 const SOURCE = "The first line stays.\nThe second line will change.";
@@ -113,7 +113,15 @@ function CaptureQueryClient() {
 	return null;
 }
 
-function Page({ backend, trash, onTrashed }: { backend: MemoryDocuments; trash: DocumentTrashClient; onTrashed?: (item: TrashedDocument) => void }) {
+function Page({
+	backend,
+	trash,
+	onTrashed,
+}: {
+	backend: MemoryDocuments;
+	trash: DocumentTrashClient;
+	onTrashed?: (item: TrashedDocument) => void;
+}) {
 	const [opened] = useState<string[]>([]);
 	const client = Object.assign(backend.client, trash);
 	if (onTrashed) {
@@ -138,7 +146,12 @@ function mount({
 	trashed: initial = [],
 	backend: given,
 	trash: trashOptions,
-}: { seed?: { id: string; title: string }[]; trashed?: TrashedDocument[]; backend?: MemoryDocuments; trash?: FakeTrashOptions } = {}) {
+}: {
+	seed?: { id: string; title: string }[];
+	trashed?: TrashedDocument[];
+	backend?: MemoryDocuments;
+	trash?: FakeTrashOptions;
+} = {}) {
 	const backend = given ?? memory(seed);
 	const trash = fakeTrash(backend, initial, trashOptions);
 	queryClient = undefined;
@@ -172,14 +185,20 @@ beforeEach(() => {
 			unobserve() {}
 		},
 	);
-	vi.stubGlobal("IntersectionObserver", class {
-		constructor(private cb: IntersectionObserverCallback) {}
-		observe(el: Element) {
-			this.cb([{ target: el, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
-		}
-		unobserve() {}
-		disconnect() {}
-	});
+	vi.stubGlobal(
+		"IntersectionObserver",
+		class {
+			constructor(private cb: IntersectionObserverCallback) {}
+			observe(el: Element) {
+				this.cb(
+					[{ target: el, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() } as IntersectionObserverEntry],
+					this as unknown as IntersectionObserver,
+				);
+			}
+			unobserve() {}
+			disconnect() {}
+		},
+	);
 });
 afterEach(() => {
 	cleanup();
@@ -193,7 +212,7 @@ describe("Documents Trash", () => {
 		await el("[data-open-document='doc']");
 		await click("[data-document-actions='doc']");
 		await click("[data-delete-document]");
-		expect(document.body.textContent).toContain("Move \"Notes\" to Trash?");
+		expect(document.body.textContent).toContain('Move "Notes" to Trash?');
 		expect(document.body.textContent).toContain("stay recoverable for 30 days");
 		await act(async () => {
 			fireEvent.click(confirmButton("Move to Trash")!);
@@ -272,7 +291,11 @@ describe("Documents Trash", () => {
 			fireEvent.click(document.querySelector<HTMLButtonElement>("[aria-label='Actions for Gone soon']")!);
 		});
 		await act(async () => {
-			fireEvent.click([...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((item) => item.textContent?.includes("Delete permanently"))!);
+			fireEvent.click(
+				[...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((item) =>
+					item.textContent?.includes("Delete permanently"),
+				)!,
+			);
 		});
 		await el("[data-dialog='purge-document']");
 		await act(async () => {
@@ -438,7 +461,11 @@ describe("Documents Trash", () => {
 			fireEvent.click(document.querySelector<HTMLButtonElement>("[aria-label='Actions for Gone soon']")!);
 		});
 		await act(async () => {
-			fireEvent.click([...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((entry) => entry.textContent?.includes("Delete permanently"))!);
+			fireEvent.click(
+				[...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((entry) =>
+					entry.textContent?.includes("Delete permanently"),
+				)!,
+			);
 		});
 		await el("[data-dialog='purge-document']");
 		await act(async () => {
@@ -452,7 +479,9 @@ describe("Documents Trash", () => {
 	it("handles a stale purge conflict with a toast and a list refresh", async () => {
 		const item = trashedDoc({ id: "gone", title: "Gone soon" });
 		const { shape } = mount({ trashed: [item] });
-		shape.purgeDocument.mockRejectedValueOnce(new ApiError(409, "This document changed in Trash; refresh the list and try again", { error: "conflict" }));
+		shape.purgeDocument.mockRejectedValueOnce(
+			new ApiError(409, "This document changed in Trash; refresh the list and try again", { error: "conflict" }),
+		);
 		await el("[data-open-document='doc']");
 		await click("[data-open-trash]");
 		await el("[data-trashed-document='gone']");
@@ -460,7 +489,11 @@ describe("Documents Trash", () => {
 			fireEvent.click(document.querySelector<HTMLButtonElement>("[aria-label='Actions for Gone soon']")!);
 		});
 		await act(async () => {
-			fireEvent.click([...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((entry) => entry.textContent?.includes("Delete permanently"))!);
+			fireEvent.click(
+				[...document.querySelectorAll<HTMLElement>("[role='menuitem'], [data-slot='dropdown-menu-item']")].find((entry) =>
+					entry.textContent?.includes("Delete permanently"),
+				)!,
+			);
 		});
 		await el("[data-dialog='purge-document']");
 		await act(async () => {

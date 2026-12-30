@@ -28,8 +28,7 @@ function ownsEvent(host: HTMLElement, event: ClipboardEvent, ignore?: (element: 
 	const doc = host.ownerDocument;
 	const target = event.target;
 	const active = doc.activeElement;
-	const activeIsElsewhere =
-		active instanceof Element && active !== doc.body && active !== doc.documentElement && !host.contains(active);
+	const activeIsElsewhere = active instanceof Element && active !== doc.body && active !== doc.documentElement && !host.contains(active);
 	if (target instanceof Node && host.contains(target)) {
 		if (activeIsElsewhere) return false;
 		const element = target instanceof Element ? target : target.parentElement;

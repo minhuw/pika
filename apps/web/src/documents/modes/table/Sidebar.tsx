@@ -1,8 +1,9 @@
 /** The views of the table, and the columns the open one shows, which lead to their headers. */
 import { useRef } from "react";
 import { cn } from "../../../components/ui";
-import { GroupHeading } from "../../parts";
+import { Pressable } from "../../../components/ui/pressable";
 import type { ModeProps } from "../../mode";
+import { GroupHeading } from "../../parts";
 import { shownColumns, viewColumns } from "./columns";
 import { typeIcon } from "./GridParts";
 import { ICON } from "./icons";
@@ -10,7 +11,7 @@ import { tableStore, useSchema } from "./state";
 import { typeName } from "./views";
 
 /** The ring is inset, because the list scrolls and would cut it. */
-const ROW = "flex h-7 w-full items-center rounded-sm px-2 text-left hover:bg-hover hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11";
+const ROW = "h-7 rounded-sm px-2 hover:bg-hover hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11";
 /** Below the names: past the sign of the type and the gap after it. */
 const BELOW_NAMES = "pl-8 text-subtle";
 
@@ -43,17 +44,14 @@ export function Sidebar({ session, shell }: ModeProps) {
 			<ul className="px-2" aria-label="Views">
 				{schema.views.map(({ id, name }) => (
 					<li key={id}>
-						<button
-							type="button"
+						<Pressable
+							variant="row"
 							aria-current={id === view.id ? "true" : undefined}
 							onClick={() => tableStore(session).setState({ viewId: id })}
-							className={cn(
-								ROW,
-								id === view.id ? "bg-nav-active font-medium text-ink" : "text-muted",
-							)}
+							className={cn(ROW, id === view.id ? "bg-nav-active font-medium text-ink" : "text-muted")}
 						>
 							<span className="truncate">{name}</span>
-						</button>
+						</Pressable>
 					</li>
 				))}
 			</ul>
@@ -76,8 +74,8 @@ export function Sidebar({ session, shell }: ModeProps) {
 					return (
 						<li key={id}>
 							{hasHeaders ? (
-								<button
-									type="button"
+								<Pressable
+									variant="row"
 									aria-label={`Go to column ${name}`}
 									aria-description={typeName(type)}
 									onClick={() => tableStore(session).getState().goToColumn?.(id)}
@@ -85,7 +83,7 @@ export function Sidebar({ session, shell }: ModeProps) {
 									data-go-to-column={id}
 								>
 									{content}
-								</button>
+								</Pressable>
 							) : (
 								<div className="flex h-7 items-center gap-2 px-2 text-muted">{content}</div>
 							)}
@@ -97,8 +95,8 @@ export function Sidebar({ session, shell }: ModeProps) {
 						{shell.readOnly ? (
 							<div className={cn("flex h-7 items-center pr-2", BELOW_NAMES)}>{hiddenText}</div>
 						) : (
-							<button
-								type="button"
+							<Pressable
+								variant="row"
 								aria-label={`${hidden.length} hidden ${hidden.length === 1 ? "column" : "columns"}. Show the list`}
 								aria-haspopup="dialog"
 								onClick={() => showHidden(firstHidden.columnId)}
@@ -106,7 +104,7 @@ export function Sidebar({ session, shell }: ModeProps) {
 								data-hidden-columns=""
 							>
 								{hiddenText}
-							</button>
+							</Pressable>
 						)}
 					</li>
 				)}

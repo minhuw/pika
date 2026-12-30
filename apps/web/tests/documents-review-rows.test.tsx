@@ -18,7 +18,15 @@ const proposal: Proposal = {
 };
 function card(parts: ProposalPart[], revision = 1, highlighted?: string) {
 	const edit: ProposalEdit = { id: "change", revision, label: "Places", kind: "replaced", state: "open", parts };
-	return <ProposalCard proposal={proposal} edit={edit} actions={{ busy: false, decide: vi.fn(), ask: vi.fn(), highlighted }} primary onReveal={vi.fn()} />;
+	return (
+		<ProposalCard
+			proposal={proposal}
+			edit={edit}
+			actions={{ busy: false, decide: vi.fn(), ask: vi.fn(), highlighted }}
+			primary
+			onReveal={vi.fn()}
+		/>
+	);
 }
 const cell = (key: string, before = "120", after = "96"): ProposalPart => ({
 	key,
@@ -93,7 +101,9 @@ it("keeps the next record focused when the group heading vanishes", () => {
 it("cuts History at a whole word and keeps the full decision in the tip and accessible name", () => {
 	const label = "Accepted 1 of 3 places from Atlas · " + "Before registration ".repeat(14) + "go to Room Q.";
 	const change = { id: "accepted", createdAt: 12, accepted: true, status: "kept", revertible: true, summary: label } as AgentChange;
-	const { container } = render(<RecentDecisions review={{ entries: [], busy: false } as unknown as ReviewState} changes={[change]} disabled={false} />);
+	const { container } = render(
+		<RecentDecisions review={{ entries: [], busy: false } as unknown as ReviewState} changes={[change]} disabled={false} />,
+	);
 	const tip = container.querySelector<HTMLElement>("[data-recent-decisions] [title]")!;
 	expect(tip.title).toBe(label);
 	expect(tip.getAttribute("aria-label")).toBe(label);

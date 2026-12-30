@@ -1,54 +1,53 @@
 import {
 	attrsAt,
-	bounds,
 	type Box,
+	bounds,
 	commonAttrs,
-	isEmptyRich,
-	ordersBetween,
+	findMaths,
 	formatParagraphs,
 	formatRuns,
-	findMaths,
+	insertRich,
+	isEmptyRich,
+	ordersBetween,
 	type ParaAttrs,
-	plainText,
 	type Point,
-	readRich,
+	plainText,
 	type RichText,
-	richFromPlain,
 	type RunAttrs,
+	readRich,
+	richFromPlain,
 	setField,
 	sliceRich,
-	insertRich,
 	unionBounds,
 } from "@pika/docs-canvas";
 import { type Guide, rangeEnd, rangeStart, type TextRange, type TextSession, type TextState } from "@pika/docs-canvas/editor";
 import {
-	layoutLabel,
-	courseOf,
 	addPage,
 	applyBoxes,
 	arrangePage,
 	type Bend,
 	contentOf,
-	deleteElements,
+	courseOf,
 	type Diagram,
 	type DiagramElement,
 	DiagramReader,
+	deleteElements,
 	dissolve,
 	type EdgeElement,
 	type EdgeEnd,
 	elsOf,
 	extentOf,
-	placeLabels,
+	type Flow,
 	findElement,
 	findPage,
-	type Flow,
 	type GroupElement,
 	groupElements,
+	growLabels,
 	hintsOf,
 	insertEdge,
 	insertNode,
-	growLabels,
 	labelGrowth,
+	layoutLabel,
 	layoutNode,
 	moveElements,
 	type NodeElement,
@@ -56,22 +55,23 @@ import {
 	type Page,
 	pagesOf,
 	pinEnds,
+	placeLabels,
 	readElement,
+	type ShapeKind,
 	setBox,
 	setParent,
 	settle,
-	type ShapeKind,
 	sizeFor,
 	themeById,
 	touchedLines,
 	withInside,
 } from "@pika/docs-diagram";
 import { anchorsOf, type DocumentSession } from "@pika/documents";
-import { type Changed, changedPaths, changedPlace, NOWHERE, type Place, type Step } from "../../canvas/changedPlace";
-import { nearestPage } from "../../canvas/nearestPage";
-import { alongPoints, freeSpot } from "../../canvas/freeSpot";
 import * as Y from "yjs";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { type Changed, changedPaths, changedPlace, NOWHERE, type Place, type Step } from "../../canvas/changedPlace";
+import { alongPoints, freeSpot } from "../../canvas/freeSpot";
+import { nearestPage } from "../../canvas/nearestPage";
 import { type Clip, copyPart, pastePart } from "./clip";
 
 /** What a drag does to an element, before it is written. */
@@ -245,10 +245,17 @@ export class DiagramView {
 		this.reveal(boxes[0]!);
 	}
 	/** For the undo of a decision, which the server makes: call it before the next change. In a comparison, the document is another one. */
-	readChange = ({ changedParentTypes, doc }: Y.Transaction): Changed => ({ paths: changedPaths(changedParentTypes, contentOf(doc)), was: this.#was });
+	readChange = ({ changedParentTypes, doc }: Y.Transaction): Changed => ({
+		paths: changedPaths(changedParentTypes, contentOf(doc)),
+		was: this.#was,
+	});
 	/** Of what `readChange` gave. */
 	showChange = (changes: readonly Changed[]): void =>
-		this.#showStep(changes.flatMap(({ paths }) => paths), NOWHERE, (changes[0]?.was ?? []) as readonly Page[]);
+		this.#showStep(
+			changes.flatMap(({ paths }) => paths),
+			NOWHERE,
+			(changes[0]?.was ?? []) as readonly Page[],
+		);
 	#inkBox(el: DiagramElement): Box {
 		return el.type === "group" ? el : extentOf({ ...this.page()!, elements: [el] }, this.get().diagram!.theme);
 	}
@@ -1084,7 +1091,7 @@ export function shownPage(page: Page, state: Pick<ViewState, "preview" | "editin
 	if (composing) {
 		const edited = page.elements.find((el) => el.id === composing);
 		if (edited?.type === "node") {
-			const elements = page.elements.map((el) => el === edited ? { ...edited, text: text!.rich, raw: true as const } : el);
+			const elements = page.elements.map((el) => (el === edited ? { ...edited, text: text!.rich, raw: true as const } : el));
 			const limit = state.editWidth && 2 * state.editWidth;
 			const { boxes, moves } = labelGrowth({ ...page, elements }, diagram!.theme, new Set([composing]), limit);
 			const box = boxes.get(composing);

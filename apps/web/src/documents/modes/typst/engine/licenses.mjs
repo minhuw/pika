@@ -19,16 +19,24 @@ const cargo = (...args) => execFileSync("cargo", [...args, "--offline", "--locke
 const target = "wasm32-unknown-unknown";
 // Procedural macros and build scripts run while compiling and are not in the binary.
 const tree = cargo("tree", "--target", target, "--edges", "normal,no-proc-macro", "--prefix", "none", "--no-dedupe", "--format", "{p}");
-const used = new Set(tree.split("\n").filter(Boolean).map((line) => /^(\S+) v(\S+)/.exec(line).slice(1).join(" ")));
-const crates = JSON.parse(cargo("metadata", "--format-version", "1", "--filter-platform", target)).packages
-	.filter(({ name, version, source }) => source && used.has(`${name} ${version}`))
+const used = new Set(
+	tree
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => /^(\S+) v(\S+)/.exec(line).slice(1).join(" ")),
+);
+const crates = JSON.parse(cargo("metadata", "--format-version", "1", "--filter-platform", target))
+	.packages.filter(({ name, version, source }) => source && used.has(`${name} ${version}`))
 	.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.version < b.version ? -1 : 1));
 if (crates.length !== used.size - 1) throw new Error(`cargo names ${used.size - 1} crates but describes ${crates.length}`);
 
 /** Every different text once, in the order of first use; `users` says who refers to it. */
 const texts = new Map();
 function numberOf(text, user) {
-	const clean = text.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").replace(/^\n+|\n+$/g, "");
+	const clean = text
+		.replace(/\r\n?/g, "\n")
+		.replace(/[ \t]+$/gm, "")
+		.replace(/^\n+|\n+$/g, "");
 	// Copies that differ only in how their lines are broken are the same text.
 	const key = clean.replace(/\s+/g, " ");
 	if (!texts.has(key)) texts.set(key, { text: clean, number: texts.size + 1, users: [] });
@@ -80,16 +88,28 @@ const entries = crates.map((item) => {
 	const own = files.some((file) => !file.includes("/") && !/notice/i.test(file));
 	if (!own) {
 		// These carry no licence file. Apache-2.0 needs its text only, and 0BSD needs nothing.
-		if (/Apache-2\.0/.test(license)) parts.unshift(`[${numberOf(apache, id)}] Apache-2.0, of the licences declared; the crate has no licence file`);
+		if (/Apache-2\.0/.test(license))
+			parts.unshift(`[${numberOf(apache, id)}] Apache-2.0, of the licences declared; the crate has no licence file`);
 		else if (/0BSD/.test(license)) parts.unshift("0BSD, of the licences declared, asks for no notice; the crate has no licence file");
 		else throw new Error(`${id} (${license}) has no licence file; decide what to ship for it`);
 	}
 	if (name === "typst") parts.push(`[${numberOf(typstNotice, id)}] NOTICE of the Typst repository`);
-	if (name === "two-face") for (const { text, file } of syntaxLicences(directory)) parts.push(`[${numberOf(text, `${id}, ${file}`)}] ${file}`);
-	return [`${name} ${version}`, `  Licence: ${license ?? "see its licence file"}`, ...(home ? [`  Source: ${home}`] : []), ...parts.map((part) => `  ${part}`)].join("\n");
+	if (name === "two-face")
+		for (const { text, file } of syntaxLicences(directory)) parts.push(`[${numberOf(text, `${id}, ${file}`)}] ${file}`);
+	return [
+		`${name} ${version}`,
+		`  Licence: ${license ?? "see its licence file"}`,
+		...(home ? [`  Source: ${home}`] : []),
+		...parts.map((part) => `  ${part}`),
+	].join("\n");
 });
 entries.push(
-	["The Rust standard library", "  Licence: MIT OR Apache-2.0", "  Source: https://github.com/rust-lang/rust", `  [${numberOf(apache, "The Rust standard library")}] Apache-2.0, of the licences declared`].join("\n"),
+	[
+		"The Rust standard library",
+		"  Licence: MIT OR Apache-2.0",
+		"  Source: https://github.com/rust-lang/rust",
+		`  [${numberOf(apache, "The Rust standard library")}] Apache-2.0, of the licences declared`,
+	].join("\n"),
 );
 
 const compiler = `The Typst compiler that Pika runs in the browser (typst.wasm) contains the ${crates.length} Rust crates below.

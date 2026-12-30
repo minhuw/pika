@@ -96,7 +96,11 @@
 		/** The live texts of an element, and null for a <br>, to find out whether a script changed it. */
 		text({ id }) {
 			const nodes = [...(byId(id)?.childNodes ?? [])];
-			return { parts: nodes.every((node) => node.nodeType === 3 || node.localName === "br") ? nodes.map((node) => (node.nodeType === 3 ? node.data : null)) : null };
+			return {
+				parts: nodes.every((node) => node.nodeType === 3 || node.localName === "br")
+					? nodes.map((node) => (node.nodeType === 3 ? node.data : null))
+					: null,
+			};
 		},
 		reveal({ id }) {
 			const element = byId(id);
@@ -158,39 +162,45 @@
 		else if (name === "" || name.toLowerCase() === "top") window.scrollTo(0, 0);
 	};
 	// The policy blocks every address, and a blocked navigation would replace the page with an error page.
-	addEventListener("click", (event) => {
-		const link = event.composedPath().find((node) => node.nodeType === 1 && ["a", "area"].includes(node.localName) && linkOf(node) !== null);
-		if (!link) return;
-		const href = linkOf(link).trim();
-		if (href.toLowerCase().startsWith("javascript:")) return;
-		if (!href.startsWith("#")) {
-			event.preventDefault();
-			post("link", {});
-			return;
-		}
-		// A place in this page: the browser would look for it in the address of the outer frame, and leave. The page's
-		// own handlers come first and may cancel the click, so this waits for the end of the event.
-		const finish = (last) => {
-			if (last !== event || event.defaultPrevented) return;
-			event.preventDefault();
-			jump(href.slice(1));
-		};
-		addEventListener("click", finish, { once: true });
-		// A handler that stops the event keeps it from getting there.
-		for (const name of ["stopPropagation", "stopImmediatePropagation"]) {
-			event[name] = () => {
-				Event.prototype[name].call(event);
-				removeEventListener("click", finish);
-				if (event.defaultPrevented) return;
+	addEventListener(
+		"click",
+		(event) => {
+			const link = event
+				.composedPath()
+				.find((node) => node.nodeType === 1 && ["a", "area"].includes(node.localName) && linkOf(node) !== null);
+			if (!link) return;
+			const href = linkOf(link).trim();
+			if (href.toLowerCase().startsWith("javascript:")) return;
+			if (!href.startsWith("#")) {
 				event.preventDefault();
-				let canceled = false;
-				event.preventDefault = () => {
-					canceled = true;
-				};
-				setTimeout(() => canceled || jump(href.slice(1)));
+				post("link", {});
+				return;
+			}
+			// A place in this page: the browser would look for it in the address of the outer frame, and leave. The page's
+			// own handlers come first and may cancel the click, so this waits for the end of the event.
+			const finish = (last) => {
+				if (last !== event || event.defaultPrevented) return;
+				event.preventDefault();
+				jump(href.slice(1));
 			};
-		}
-	}, true);
+			addEventListener("click", finish, { once: true });
+			// A handler that stops the event keeps it from getting there.
+			for (const name of ["stopPropagation", "stopImmediatePropagation"]) {
+				event[name] = () => {
+					Event.prototype[name].call(event);
+					removeEventListener("click", finish);
+					if (event.defaultPrevented) return;
+					event.preventDefault();
+					let canceled = false;
+					event.preventDefault = () => {
+						canceled = true;
+					};
+					setTimeout(() => canceled || jump(href.slice(1)));
+				};
+			}
+		},
+		true,
+	);
 
 	addEventListener("error", (event) => {
 		if (event.message) post("error", { message: String(event.message).slice(0, 500), line: event.lineno });

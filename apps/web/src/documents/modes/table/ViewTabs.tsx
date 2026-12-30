@@ -14,6 +14,7 @@ import {
 } from "../../../components/ui/alert-dialog";
 import { Button } from "../../../components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
+import { Tabs, TabsList, TabsTab } from "../../../components/ui/tabs";
 import type { ModeProps } from "../../mode";
 import { Rename } from "../../parts";
 import { RING_INSIDE } from "./focusRing";
@@ -62,8 +63,13 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 	};
 	const at = menu ? views.findIndex((item) => item.id === menu.view.id) : -1;
 	return (
-		<div className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2" data-view-tabs="">
-			<div role="tablist" aria-label="Views" className={cn("flex min-w-0 items-center gap-1 overflow-x-auto", RING_INSIDE)}>
+		<Tabs
+			value={view.id}
+			onValueChange={(next) => next && open(next)}
+			className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2"
+			data-view-tabs=""
+		>
+			<TabsList aria-label="Views" className={cn("flex shrink min-w-0 items-center gap-1 overflow-x-auto", RING_INSIDE)}>
 				{views.map((item, i) =>
 					renaming === item.id ? (
 						<Rename
@@ -75,12 +81,9 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 							onCommit={(name) => rename(item.id, name)}
 						/>
 					) : (
-						<button
+						<TabsTab
 							key={item.id}
-							type="button"
-							role="tab"
-							aria-selected={item.id === view.id}
-							tabIndex={item.id === view.id ? 0 : -1}
+							value={item.id}
 							draggable={!shell.readOnly}
 							onDragStart={(event) => {
 								event.dataTransfer?.setData("text/plain", item.id);
@@ -100,17 +103,17 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 								setMenu({ view: item, anchor: event.currentTarget });
 							}}
 							className={cn(
-								"flex h-7 max-w-[200px] shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink",
+								"h-7 max-w-[200px] gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink",
 								item.id === view.id && "bg-hover font-medium text-ink",
 							)}
 							data-view={item.id}
 						>
 							<span className="truncate">{item.name}</span>
 							{item.id === view.id && !shell.readOnly && <ChevronDown {...INLINE_ICON} className="shrink-0 text-muted" />}
-						</button>
+						</TabsTab>
 					),
 				)}
-			</div>
+			</TabsList>
 			{!shell.readOnly && (
 				<Button
 					variant="ghost"
@@ -189,6 +192,6 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 					</AlertDialogContent>
 				</AlertDialog>
 			)}
-		</div>
+		</Tabs>
 	);
 }

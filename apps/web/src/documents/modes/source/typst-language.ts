@@ -6,7 +6,11 @@ export function registerTypst({ languages }: typeof monaco): void {
 	languages.register({ id: "typst", extensions: [".typ"] });
 	languages.setLanguageConfiguration("typst", {
 		comments: { lineComment: "//", blockComment: ["/*", "*/"] },
-		brackets: [["{", "}"], ["[", "]"], ["(", ")"]],
+		brackets: [
+			["{", "}"],
+			["[", "]"],
+			["(", ")"],
+		],
 		autoClosingPairs: [
 			{ open: "{", close: "}" },
 			{ open: "[", close: "]" },
@@ -16,7 +20,30 @@ export function registerTypst({ languages }: typeof monaco): void {
 		],
 	});
 	languages.setMonarchTokensProvider("typst", {
-		keywords: ["let", "set", "show", "if", "else", "for", "in", "while", "break", "continue", "return", "import", "include", "as", "context", "none", "auto", "true", "false", "and", "or", "not"],
+		keywords: [
+			"let",
+			"set",
+			"show",
+			"if",
+			"else",
+			"for",
+			"in",
+			"while",
+			"break",
+			"continue",
+			"return",
+			"import",
+			"include",
+			"as",
+			"context",
+			"none",
+			"auto",
+			"true",
+			"false",
+			"and",
+			"or",
+			"not",
+		],
 		tokenizer: {
 			root: [
 				[/^\s*=+\s.*$/, "keyword"],

@@ -6,7 +6,16 @@ import { type ColumnId, isStaleRevision, type RowId, rowAnchor, type TablePlace,
 export const MOST_RANGE_IDS = 500;
 
 /** `overtaken`: the owner went elsewhere meanwhile. `none`: this view has nothing to select for such a range. */
-export type RangeOutcome = "selected" | "overtaken" | "none" | "unknown" | "some-rows" | "rows-hidden" | "columns-hidden" | "rows-apart" | "columns-apart";
+export type RangeOutcome =
+	| "selected"
+	| "overtaken"
+	| "none"
+	| "unknown"
+	| "some-rows"
+	| "rows-hidden"
+	| "columns-hidden"
+	| "rows-apart"
+	| "columns-apart";
 export const REASONS: Partial<Record<RangeOutcome, string>> = {
 	unknown: "The rest of it could not be found.",
 	"some-rows": "This view does not show all rows.",
@@ -35,7 +44,10 @@ export interface RowPlaces {
 }
 const TRIES = 3;
 /** All rows as one block of one revision. Asks for the place of two rows and the ids around one of them at most, however many there are. */
-export async function findBlock(places: RowPlaces, rowIds: readonly RowId[]): Promise<{ from: number; ids: readonly RowId[] } | RangeOutcome> {
+export async function findBlock(
+	places: RowPlaces,
+	rowIds: readonly RowId[],
+): Promise<{ from: number; ids: readonly RowId[] } | RangeOutcome> {
 	for (let n = 0; n < TRIES; n++) {
 		const { revision } = places;
 		try {
@@ -59,7 +71,8 @@ async function blockNow(places: RowPlaces, rowIds: readonly RowId[]): Promise<{ 
 		if (one === null) return "rows-hidden";
 		const from = Math.max(0, one - rowIds.length + 1);
 		const wanted = new Set(rowIds);
-		for (const [i, { rowId }] of (await places.read(from, Math.min(places.rows, one + rowIds.length))).entries()) if (wanted.has(rowId)) at.set(rowId, from + i);
+		for (const [i, { rowId }] of (await places.read(from, Math.min(places.rows, one + rowIds.length))).entries())
+			if (wanted.has(rowId)) at.set(rowId, from + i);
 	}
 	const missing = rowIds.find(isMissing);
 	if (missing !== undefined) {
@@ -77,7 +90,12 @@ export interface Gone {
 	columnIds: ReadonlySet<ColumnId>;
 }
 /** `wake` gets a function that ends the waiting when `superseded` has changed. */
-export async function goneOf(session: DocumentSession, { rowIds = [], columnIds = [] }: TableRangeIds, superseded: () => boolean, wake: (check: () => void) => void): Promise<Gone> {
+export async function goneOf(
+	session: DocumentSession,
+	{ rowIds = [], columnIds = [] }: TableRangeIds,
+	superseded: () => boolean,
+	wake: (check: () => void) => void,
+): Promise<Gone> {
 	const { anchors, connection, table } = session;
 	const present = new Set(table!.schema.get()?.columns.map(({ id }) => id));
 	const answers = () => rowIds.map((rowId) => anchors?.resolve(rowAnchor(rowId, { quote: "", label: "" })));
@@ -96,17 +114,27 @@ export async function goneOf(session: DocumentSession, { rowIds = [], columnIds 
 		check();
 	});
 	const now = answers();
-	return { rowIds: new Set(rowIds.filter((_, i) => now[i]?.state === "detached")), columnIds: new Set(columnIds.filter((id) => !present.has(id))) };
+	return {
+		rowIds: new Set(rowIds.filter((_, i) => now[i]?.state === "detached")),
+		columnIds: new Set(columnIds.filter((id) => !present.has(id))),
+	};
 }
 /** "2 of its 3 rows are deleted." Empty when nothing is. */
 export function goneText({ rowIds = [], columnIds = [] }: TableRangeIds, gone: Gone): string {
-	const part = (count: number, all: number, what: string) => (count === 0 ? [] : [`${count} of its ${all} ${what} ${count === 1 ? "is" : "are"} deleted.`]);
+	const part = (count: number, all: number, what: string) =>
+		count === 0 ? [] : [`${count} of its ${all} ${what} ${count === 1 ? "is" : "are"} deleted.`];
 	return [...part(gone.rowIds.size, rowIds.length, "rows"), ...part(gone.columnIds.size, columnIds.length, "columns")].join(" ");
 }
 /** The place itself, or the first of the range that is left; undefined when nothing is. */
 export function firstLeft(place: TablePlace, { rowIds = [], columnIds = [] }: TableRangeIds, gone: Gone): TablePlace | undefined {
-	const rowId = place.kind === "column" ? undefined : gone.rowIds.has(place.rowId) ? rowIds.find((id) => !gone.rowIds.has(id)) : place.rowId;
-	const columnId = place.kind === "row" ? undefined : gone.columnIds.has(place.columnId) ? columnIds.find((id) => !gone.columnIds.has(id)) : place.columnId;
+	const rowId =
+		place.kind === "column" ? undefined : gone.rowIds.has(place.rowId) ? rowIds.find((id) => !gone.rowIds.has(id)) : place.rowId;
+	const columnId =
+		place.kind === "row"
+			? undefined
+			: gone.columnIds.has(place.columnId)
+				? columnIds.find((id) => !gone.columnIds.has(id))
+				: place.columnId;
 	if (place.kind === "row") return rowId === undefined ? undefined : { kind: "row", rowId };
 	if (columnId === undefined) return undefined;
 	if (place.kind === "column") return { kind: "column", columnId };

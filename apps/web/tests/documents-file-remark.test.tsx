@@ -31,12 +31,31 @@ const shown = (words: string) => waitFor(() => expect(field()?.value).toBe(words
 const reason = () => document.querySelector("[data-new-comment] [role=alert]")?.textContent;
 const send = () => act(async () => void fireEvent.keyDown(field()!, { key: "Enter" }));
 const kept = () => Object.entries({ ...localStorage }).filter(([, value]) => String(value).includes("Which dog?"));
-const taking = (ask: FileAgents["ask"] = async () => true): FileAgents => ({ targets: [{ id: "here", label: "Atlas" }], activeId: "here", ask });
+const taking = (ask: FileAgents["ask"] = async () => true): FileAgents => ({
+	targets: [{ id: "here", label: "Atlas" }],
+	activeId: "here",
+	ask,
+});
 
 /** A window of the app with the file open in the document editor. */
-async function open({ disk = new Disk(), scope = ALICE, node = "mac", path = PATH, agents = taking() }: { disk?: Disk; scope?: string; node?: string; path?: string; agents?: FileAgents } = {}) {
+async function open({
+	disk = new Disk(),
+	scope = ALICE,
+	node = "mac",
+	path = PATH,
+	agents = taking(),
+}: {
+	disk?: Disk;
+	scope?: string;
+	node?: string;
+	path?: string;
+	agents?: FileAgents;
+} = {}) {
 	if (disk.text(path) === undefined) disk.put(TEXT, path);
-	const stores = new EditorStores(scope, () => new KeptTexts(createMemoryKeptStorage(), { take: async () => () => {}, taken: async () => new Set() }));
+	const stores = new EditorStores(
+		scope,
+		() => new KeptTexts(createMemoryKeptStorage(), { take: async () => () => {}, taken: async () => new Set() }),
+	);
 	opened.push(stores);
 	const files = disk.connect({ safeWrite: true });
 	const client = { files: () => files, subscribe: () => () => {}, getSnapshot: () => ({ nodes: [] }) } as unknown as NodesClient;
@@ -46,8 +65,19 @@ async function open({ disk = new Disk(), scope = ALICE, node = "mac", path = PAT
 		const { tabs } = useSyncExternalStore(store.subscribe, store.getSnapshot);
 		const tab = tabs[0] as FileTab;
 		if (is === "away") return null;
-		const now: FileTab = is === "comparing" ? { ...tab, compare: true, disk: { kind: "changed", stat: { size: 1, mtimeMs: 1 }, text: "x" } } : tab;
-		return <OpenFile store={store} tab={now} nodeName="Mac Studio" connected {...(by ? { agents: by } : {})} comparison={<p data-comparison="" />} onOpenCode={() => {}} />;
+		const now: FileTab =
+			is === "comparing" ? { ...tab, compare: true, disk: { kind: "changed", stat: { size: 1, mtimeMs: 1 }, text: "x" } } : tab;
+		return (
+			<OpenFile
+				store={store}
+				tab={now}
+				nodeName="Mac Studio"
+				connected
+				{...(by ? { agents: by } : {})}
+				comparison={<p data-comparison="" />}
+				onOpenCode={() => {}}
+			/>
+		);
 	}
 	const view = render(<View is="document" by={agents} />);
 	const ready = () => waitFor(() => expect(document.querySelector(".doc-prose")).toBeTruthy());
@@ -264,7 +294,10 @@ describe("out of the way", () => {
 		expect(button()!.textContent).toBe("Remark not sent");
 		await press();
 		await send();
-		expect(asked.sort()).toEqual([["item", "How many?"], ["lazy dog", "Which dog?"]]);
+		expect(asked.sort()).toEqual([
+			["item", "How many?"],
+			["lazy dog", "Which dog?"],
+		]);
 		expect([field(), button()]).toEqual([null, null]);
 	});
 	it("goes on with its text when the same words are selected again", async () => {
@@ -286,7 +319,10 @@ describe("out of the way", () => {
 		const [[key, raw]] = kept() as [[string, string]];
 		const row = JSON.parse(raw) as { address: string; id: string; rev: number };
 		await act(async () => {
-			localStorage.setItem(key, JSON.stringify({ v: 1, address: row.address, id: row.id, rev: row.rev + 1, lastBy: "other", removed: true, at: Date.now() }));
+			localStorage.setItem(
+				key,
+				JSON.stringify({ v: 1, address: row.address, id: row.id, rev: row.rev + 1, lastBy: "other", removed: true, at: Date.now() }),
+			);
 			window.dispatchEvent(new StorageEvent("storage", { key }));
 		});
 		await waitFor(() => expect([field(), button()]).toEqual([null, null]));

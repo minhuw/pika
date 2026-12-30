@@ -15,7 +15,9 @@ import {
 	textProposalPlace,
 } from "@pika/documents";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import * as Y from "yjs";
+import type * as Y from "yjs";
+import { Pressable } from "../../components/ui/pressable";
+import { Textarea } from "../../components/ui/textarea";
 import type { DocumentMode, ModeProps } from "../mode";
 
 const bodyOf = (doc: Y.Doc): Y.Text => doc.getText("body");
@@ -41,7 +43,8 @@ export const sampleModule: DocumentTypeModule & { readonly type: "text" } = {
 	apply(doc, ops: AgentOp[]) {
 		const anchors: DocAnchor[] = [];
 		for (const op of ops) {
-			if (op.op !== "replace" || typeof op.text !== "string") throw new DocumentError("invalid_operation", "Use { op: \"replace\", expected, text }.");
+			if (op.op !== "replace" || typeof op.text !== "string")
+				throw new DocumentError("invalid_operation", 'Use { op: "replace", expected, text }.');
 			const body = bodyOf(doc);
 			const from = findUnique(body.toString(), op.expected ?? "", { address: "body" });
 			replaceText(body, from, from + (op.expected ?? "").length, op.text);
@@ -54,7 +57,13 @@ export const sampleModule: DocumentTypeModule & { readonly type: "text" } = {
 		if (!range) return { state: "detached" };
 		const text = bodyOf(doc).toString();
 		const line = text.slice(0, range.from).split("\n").length;
-		return { state: "attached", order: range.from, address: `chars:${range.from}-${range.to}`, label: `Line ${line}`, excerpt: text.slice(range.from, range.to) };
+		return {
+			state: "attached",
+			order: range.from,
+			address: `chars:${range.from}-${range.to}`,
+			label: `Line ${line}`,
+			excerpt: text.slice(range.from, range.to),
+		};
 	},
 	exportFormats: [],
 	export: () => Promise.reject(new DocumentError("invalid_request", "No format")),
@@ -97,7 +106,8 @@ function SampleCanvas({ session, shell }: ModeProps) {
 		const read = (event?: Y.YTextEvent) => {
 			count += 1;
 			if (event && !event.transaction.local) base.current.since.push({ at: count, delta: event.delta });
-			if (event && !event.transaction.local) caret.current = [shifted(event.delta, caret.current[0]), shifted(event.delta, caret.current[1])];
+			if (event && !event.transaction.local)
+				caret.current = [shifted(event.delta, caret.current[0]), shifted(event.delta, caret.current[1])];
 			setShown({ text: body.toString(), seen: count });
 		};
 		read();
@@ -179,10 +189,26 @@ function SampleCanvas({ session, shell }: ModeProps) {
 				{text}
 			</div>
 			{shell.threads.map((thread) => (
-				<Mark key={thread.id} name="thread" id={thread.id} rect={() => rectOf(thread.anchor)} text={text} color="bg-yellow-glyph/20" onClick={() => shell.activateThread(thread.id)} />
+				<Mark
+					key={thread.id}
+					name="thread"
+					id={thread.id}
+					rect={() => rectOf(thread.anchor)}
+					text={text}
+					color="bg-yellow-glyph/20"
+					onClick={() => shell.activateThread(thread.id)}
+				/>
 			))}
 			{shell.changes.map((change, index) => (
-				<Mark key={`${change.id}:${index}`} name="change" id={change.id} rect={() => rectOf(change.anchor)} text={text} color="bg-green-glyph/20" onClick={() => shell.activateChange(change.id)} />
+				<Mark
+					key={`${change.id}:${index}`}
+					name="change"
+					id={change.id}
+					rect={() => rectOf(change.anchor)}
+					text={text}
+					color="bg-green-glyph/20"
+					onClick={() => shell.activateChange(change.id)}
+				/>
 			))}
 			{(shell.review?.groups ?? []).flatMap((proposal) =>
 				proposal.edits.flatMap((edit, index) =>
@@ -196,10 +222,12 @@ function SampleCanvas({ session, shell }: ModeProps) {
 							color="bg-green-glyph/20"
 							onClick={() => shell.activateChange(edit.id)}
 						/>
-					) : [],
+					) : (
+						[]
+					),
 				),
 			)}
-			<textarea
+			<Textarea
 				ref={field}
 				aria-label="Document text"
 				value={draft ?? text}
@@ -219,22 +247,51 @@ function SampleCanvas({ session, shell }: ModeProps) {
 					write(value);
 				}}
 				onSelect={select}
-				className={`${box} resize-none bg-transparent text-ink outline-none`}
+				className={`${box} min-h-0 resize-none border-0 bg-transparent text-ink shadow-none outline-none focus:shadow-none`}
 			/>
 		</div>
 	);
 }
 
-function Mark({ name, id, rect, text, color, onClick }: { name: string; id: string; rect: () => DOMRect | null; text: string; color: string; onClick: () => void }) {
+function Mark({
+	name,
+	id,
+	rect,
+	text,
+	color,
+	onClick,
+}: {
+	name: string;
+	id: string;
+	rect: () => DOMRect | null;
+	text: string;
+	color: string;
+	onClick: () => void;
+}) {
 	const ref = useRef<HTMLButtonElement>(null);
 	useLayoutEffect(() => {
 		void text;
 		const at = rect();
 		const parent = ref.current?.offsetParent?.getBoundingClientRect();
 		if (!at || !parent || !ref.current) return;
-		Object.assign(ref.current.style, { left: `${at.left - parent.left}px`, top: `${at.top - parent.top}px`, width: `${at.width}px`, height: `${at.height}px` });
+		Object.assign(ref.current.style, {
+			left: `${at.left - parent.left}px`,
+			top: `${at.top - parent.top}px`,
+			width: `${at.width}px`,
+			height: `${at.height}px`,
+		});
 	});
-	return <button ref={ref} type="button" aria-label={`Open ${name}`} onClick={onClick} className={`absolute rounded-[2px] ${color}`} data-sample-mark={name} data-mark-id={id} />;
+	return (
+		<Pressable
+			ref={ref}
+			type="button"
+			aria-label={`Open ${name}`}
+			onClick={onClick}
+			className={`absolute rounded-[2px] ${color}`}
+			data-sample-mark={name}
+			data-mark-id={id}
+		/>
+	);
 }
 
 function SampleSidebar({ session }: ModeProps) {
@@ -266,7 +323,13 @@ export const sampleMode: DocumentMode = {
 			},
 		},
 	],
-	exports: [{ id: "txt", label: "Plain text (.txt)", run: async ({ session }) => ({ filename: "document.txt", blob: new Blob([bodyOf(session.doc).toString()]) }) }],
+	exports: [
+		{
+			id: "txt",
+			label: "Plain text (.txt)",
+			run: async ({ session }) => ({ filename: "document.txt", blob: new Blob([bodyOf(session.doc).toString()]) }),
+		},
+	],
 };
 
 export default sampleMode;

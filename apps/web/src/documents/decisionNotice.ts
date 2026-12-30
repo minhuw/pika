@@ -11,7 +11,9 @@ export function decisionNotice(
 	const done = decided.length + (places?.reduce((sum, p) => sum + p.count - 1, 0) ?? 0);
 	const outcome = done
 		? (action === "accept" ? "Accepted " : "Rejected ") + done + "."
-		: action === "accept" ? "Not accepted." : "Not rejected.";
+		: action === "accept"
+			? "Not accepted."
+			: "Not rejected.";
 	if (!left.length) return outcome;
 	const edits = new Map(groups.flatMap((group) => group.edits.map((edit) => [edit.id, edit] as const)));
 	const failures = new Map(left.map(({ id, why }) => [id, why]));
@@ -20,7 +22,8 @@ export function decisionNotice(
 	for (const item of items) {
 		const edit = edits.get(item.id);
 		// Never count a newer revision that arrived while the menu was open.
-		if (!edit || edit.revision !== item.revision) return outcome + " " + (left.length === 1 ? left[0]!.why : "Review the remaining proposals.");
+		if (!edit || edit.revision !== item.revision)
+			return outcome + " " + (left.length === 1 ? left[0]!.why : "Review the remaining proposals.");
 		const selected = item.places && new Set(item.places);
 		requested += selected?.size ?? edit.parts?.length ?? 1;
 		const why = failures.get(item.id);
@@ -36,7 +39,8 @@ export function decisionNotice(
 	}
 	const remaining = requested - done;
 	if (remaining > 0 && changedWords === remaining) {
-		const words = remaining === 1 ? "1 place left open, because its words have changed." : remaining + " left open, because their words have changed.";
+		const words =
+			remaining === 1 ? "1 place left open, because its words have changed." : remaining + " left open, because their words have changed.";
 		return outcome + " " + words;
 	}
 	// With just one failure, the authority already gives the number of

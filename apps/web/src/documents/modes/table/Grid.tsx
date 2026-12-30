@@ -16,10 +16,11 @@ import { useStore } from "zustand";
 import { cn } from "../../../components/ui";
 import { Button } from "../../../components/ui/button";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
-import type { Away } from "./away";
-import { CellField } from "./CellField";
 import { DRAG_THRESHOLD } from "../../dragging";
 import { errorText } from "../../hooks";
+import type { Away } from "./away";
+import { CellField } from "./CellField";
+import type { HolderRef } from "./cells";
 import { GridController, type GridOptions } from "./controller";
 import { CellNotes, CellPopover } from "./Editors";
 import { FileList, hasFiles, useAuthorOf } from "./files";
@@ -36,9 +37,8 @@ import {
 	visibleColumns,
 } from "./geometry";
 import { atLine, lineOfRow } from "./lines";
-import { type CellRef, cellCount, contains, type PressedCell, rangeOf } from "./selection";
-import type { HolderRef } from "./cells";
 import { type CellActions, StatusLine } from "./StatusLine";
+import { type CellRef, cellCount, contains, type PressedCell, rangeOf } from "./selection";
 
 type Anchor = Element | { getBoundingClientRect(): DOMRect };
 export interface GridMenus {
@@ -68,7 +68,22 @@ export interface GridProps {
 	onReady?: (grid: GridController | undefined) => void;
 }
 
-export function Grid({ table, documentId, holder, viewId, input, readOnly = false, away, notify, openRow, addFiles, label, actions, menus, onReady }: GridProps) {
+export function Grid({
+	table,
+	documentId,
+	holder,
+	viewId,
+	input,
+	readOnly = false,
+	away,
+	notify,
+	openRow,
+	addFiles,
+	label,
+	actions,
+	menus,
+	onReady,
+}: GridProps) {
 	const [opened, setOpened] = useState<GridController | { failure: string }>();
 	const [attempt, setAttempt] = useState(0);
 	const authorOf = useAuthorOf();
@@ -122,10 +137,7 @@ const Retry = ({ onClick }: { onClick: () => void }) => (
 /** In place of the rows, so that nothing ever looks like an empty table that is not one. */
 export function Message({ title, detail, action }: { title: string; detail?: string; action?: ReactNode }) {
 	return (
-		<div
-			className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 bg-page p-8 text-center text-talk"
-			data-message=""
-		>
+		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 bg-page p-8 text-center text-talk" data-message="">
 			<p className="font-medium text-ink">{title}</p>
 			{detail && <p className="max-w-[480px] text-muted">{detail}</p>}
 			{action}
@@ -149,7 +161,19 @@ export const isSecond = ({ detail }: { detail: number }): boolean => detail > 0 
 /** What a press means besides its cell. */
 type Pressed = PressedCell & { part: "cell" | "check" | "gutter" };
 
-function GridView({ grid, label, away, actions, menus }: { grid: GridController; label: string; away: Away | undefined; actions: CellActions | undefined; menus: GridMenus | undefined }) {
+function GridView({
+	grid,
+	label,
+	away,
+	actions,
+	menus,
+}: {
+	grid: GridController;
+	label: string;
+	away: Away | undefined;
+	actions: CellActions | undefined;
+	menus: GridMenus | undefined;
+}) {
 	const authorOf = useAuthorOf();
 	const id = useId();
 	const scroller = useRef<HTMLDivElement>(null);
@@ -167,7 +191,10 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 	/** The cell that would take the files the pointer carries. */
 	const [dropCell, setDropCell] = useState<CellRef | null>(null);
 	const files = useStore(grid.store, (state) => state.files);
-	const fileValue = useStore(grid.store, (state) => state.files && grid.query.rows.get().byId(state.files.rowId)?.cells[state.files.columnId]);
+	const fileValue = useStore(
+		grid.store,
+		(state) => state.files && grid.query.rows.get().byId(state.files.rowId)?.cells[state.files.columnId],
+	);
 	/** The line above which carried rows would come to stand. */
 	const [gap, setGap] = useState<number | null>(null);
 	const columns = useStore(grid.store, (state) => state.columns);
@@ -368,7 +395,13 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 
 	const onPointerDown = (event: PointerEvent) => {
 		if (event.pointerType === "touch") {
-			touchDown.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false, target: event.target as HTMLElement };
+			touchDown.current = {
+				pointerId: event.pointerId,
+				x: event.clientX,
+				y: event.clientY,
+				moved: false,
+				target: event.target as HTMLElement,
+			};
 			pressing.current = { pointerId: event.pointerId, waits: false };
 			return;
 		}
@@ -414,7 +447,12 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 		if (!second || before) first.current = at;
 		if (at.part === "gutter") {
 			const row = { row: at.row, rowId: at.rowId, col: focus.col };
-			const carried = here?.part === "gutter" && here.rowId === at.rowId && selection.kind === "rows" && here.row >= range.top && here.row <= range.bottom;
+			const carried =
+				here?.part === "gutter" &&
+				here.rowId === at.rowId &&
+				selection.kind === "rows" &&
+				here.row >= range.top &&
+				here.row <= range.bottom;
 			if (event.shiftKey || !carried) {
 				if (!grid.press("rows", row, event.shiftKey)) return;
 			} else if (!grid.finish("stay")) return;
@@ -466,7 +504,8 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 		if (!target.closest("[data-row]")) return;
 		const { cell } = place(event.clientX, event.clientY);
 		const gutter = target.closest("[data-gutter]") !== null;
-		const inside = !grid.lost && (gutter ? selection.kind === "rows" && cell.row >= range.top && cell.row <= range.bottom : contains(range, cell));
+		const inside =
+			!grid.lost && (gutter ? selection.kind === "rows" && cell.row >= range.top && cell.row <= range.bottom : contains(range, cell));
 		if (inside || grid.press(gutter ? "rows" : "cells", gutter ? { row: cell.row, col: focus.col } : cell, false, false)) menus.row(point);
 	};
 
@@ -644,7 +683,14 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 							</>
 						)}
 						{dropCell && (
-							<Highlight lines={lineSpan(dropCell.row, dropCell.row)} left={dropCell.col} right={dropCell.col} offsets={offsets} frozen={dropCell.col === 0} caret />
+							<Highlight
+								lines={lineSpan(dropCell.row, dropCell.row)}
+								left={dropCell.col}
+								right={dropCell.col}
+								offsets={offsets}
+								frozen={dropCell.col === 0}
+								caret
+							/>
 						)}
 						{gap !== null && (
 							<div

@@ -12,7 +12,9 @@ const plain = (text: string): string => text.replace(/\.$/, "");
 
 function presentText(table: TableSession, refusal: RowRefusal | undefined): string {
 	const column = table.schema.get()?.columns.find((item) => item.id === refusal?.columnId);
-	return column && refusal?.current !== undefined ? ` ${column.name} is now “${shorten(formatCell(column, refusal.current)) || "empty"}”.` : "";
+	return column && refusal?.current !== undefined
+		? ` ${column.name} is now “${shorten(formatCell(column, refusal.current)) || "empty"}”.`
+		: "";
 }
 /** What was not changed, with what the first cell holds now. */
 export function refusalText(table: TableSession, refused: Refused, message: string): string {
@@ -30,7 +32,12 @@ function keptText(kept: number, named: Refused): string {
 	const [who, ...others] = new Set(named.map(({ author }) => (author ? (byOf(author) ?? "you") : "somebody")));
 	const [part, ...parts] = new Set(named.map((refusal) => refusal.part));
 	const by = who !== undefined && all && others.length === 0 ? who : "somebody";
-	const did = !all || parts.length > 0 ? `wrote in ${one ? "it" : "them"}` : part === "page" ? `wrote on ${one ? "its page" : "their pages"}` : `edited ${one ? "it" : "them"}`;
+	const did =
+		!all || parts.length > 0
+			? `wrote in ${one ? "it" : "them"}`
+			: part === "page"
+				? `wrote on ${one ? "its page" : "their pages"}`
+				: `edited ${one ? "it" : "them"}`;
 	return `${formatNumber(kept)} ${one ? "row" : "rows"} kept: ${by} ${did}.`;
 }
 /** What an undo or redo left out: cells with their number, because the rest was taken back. How many rows went is not said: `undone` counts cells too. */
@@ -38,10 +45,17 @@ export function leftOutText(table: TableSession, way: "undo" | "redo", { undone,
 	const did = way === "undo" ? "undone" : "redone";
 	const Did = way === "undo" ? "Undone" : "Redone";
 	const refused = kept > 0 ? all.filter(({ part }) => part === undefined) : all;
-	const rows = kept > 0 ? keptText(kept, all.filter(({ part }) => part !== undefined)) : "";
+	const rows =
+		kept > 0
+			? keptText(
+					kept,
+					all.filter(({ part }) => part !== undefined),
+				)
+			: "";
 	if (refused.length === 0) return `${undone > 0 ? Did : `Not ${did}`}. ${rows}`;
 	const and = rows && ` ${rows}`;
-	if (!refused.every(({ rowId, columnId }) => rowId !== undefined && columnId !== undefined)) return `${refusalText(table, refused, "Changed since")}${and}`;
+	if (!refused.every(({ rowId, columnId }) => rowId !== undefined && columnId !== undefined))
+		return `${refusalText(table, refused, "Changed since")}${and}`;
 	const count = `${all.length >= NAMED ? "at least " : ""}${formatNumber(refused.length)} ${refused.length === 1 ? "cell" : "cells"}`;
 	const what = undone > 0 ? `${Did}, except for ${count}.` : `Not ${did}: ${count}.`;
 	const [first] = refused;

@@ -24,8 +24,13 @@ interface Letters {
 
 /** What a step wrote, also where undo or redo has written it again since: Yjs makes new letters then, and links the old ones (`redone`) to them. */
 function written({ insertions }: Steps[number], redone: readonly Y.Item[]): Letters[] {
-	const all: Letters[] = [...insertions.clients].flatMap(([client, ranges]) => ranges.map(({ clock, len }) => ({ client, clock, length: len })));
-	const meets = (item: Y.Item) => all.some(({ client, clock, length }) => client === item.id.client && clock < item.id.clock + item.length && item.id.clock < clock + length);
+	const all: Letters[] = [...insertions.clients].flatMap(([client, ranges]) =>
+		ranges.map(({ clock, len }) => ({ client, clock, length: len })),
+	);
+	const meets = (item: Y.Item) =>
+		all.some(
+			({ client, clock, length }) => client === item.id.client && clock < item.id.clock + item.length && item.id.clock < clock + length,
+		);
 	for (let left = redone, found = true; found; ) {
 		const next = left.filter((item) => !meets(item) || !all.push({ ...item.redone!, length: item.length }));
 		found = next.length < left.length;
@@ -55,14 +60,20 @@ export function dropOverwritten(undo: Y.UndoManager, text: Y.Text, { from, to, i
 		at += item.length;
 	}
 	const inserted = from === to;
-	const letters = shown.flatMap(({ client, clock, length }) => Array.from({ length: inserted ? length : 1 }, (_, i) => ({ client, clock: clock + i, length: inserted ? 1 : length })));
+	const letters = shown.flatMap(({ client, clock, length }) =>
+		Array.from({ length: inserted ? length : 1 }, (_, i) => ({ client, clock: clock + i, length: inserted ? 1 : length })),
+	);
 	const hit = ({ insertions, deletions }: Steps[number], wrote: Letters[]): boolean => {
-		const own = letters.filter((each) => wrote.some(({ client, clock, length }) => client === each.client && clock < each.clock + each.length && each.clock < clock + length)).length;
+		const own = letters.filter((each) =>
+			wrote.some(({ client, clock, length }) => client === each.client && clock < each.clock + each.length && each.clock < clock + length),
+		).length;
 		if (inserted ? own === 2 : own > 0) return true;
 		const back = deleted.filter(({ client, clock }) => has(deletions, client, clock, 1) && !has(insertions, client, clock, 1));
 		if (back.some(({ place }) => place === "inside")) return true;
 		if (insert === "") return false;
-		const [before, after] = (["before", "after"] as const).map((side) => back.flatMap(({ letter, place }) => (place === side ? [letter] : [])).join("")) as [string, string];
+		const [before, after] = (["before", "after"] as const).map((side) =>
+			back.flatMap(({ letter, place }) => (place === side ? [letter] : [])).join(""),
+		) as [string, string];
 		// Others write where the owner took words out: both would stand there.
 		if (inserted) return before.trim() !== "";
 		// At the edge it would come back as a part of the new word, which Yjs puts behind all that was deleted there.
@@ -76,7 +87,11 @@ export function dropOverwritten(undo: Y.UndoManager, text: Y.Text, { from, to, i
 		const gone: Steps = [];
 		for (const step of [...stack].reverse()) {
 			const wrote = written(step, redone);
-			if (hit(step, wrote) || gone.some(({ deletions }) => wrote.some(({ client, clock, length }) => has(deletions, client, clock, length)))) gone.push(step);
+			if (
+				hit(step, wrote) ||
+				gone.some(({ deletions }) => wrote.some(({ client, clock, length }) => has(deletions, client, clock, length)))
+			)
+				gone.push(step);
 		}
 		if (gone.length === 0) continue;
 		dropped = true;

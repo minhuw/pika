@@ -28,7 +28,10 @@ interface Compiler {
 }
 
 // Only a build has addresses that change with the content. Electron has the files on disk, and its app:// cannot be cached.
-const downloads = createDownloads(import.meta.env.PROD && location.protocol.startsWith("http") ? self.caches : undefined, [wasmUrl, ...FONTS]);
+const downloads = createDownloads(import.meta.env.PROD && location.protocol.startsWith("http") ? self.caches : undefined, [
+	wasmUrl,
+	...FONTS,
+]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -117,7 +120,8 @@ self.onmessage = ({ data: request }: MessageEvent<WorkerRequest>) => {
 			const fatal = !(error instanceof Failure);
 			let message = error instanceof Error ? error.message : String(error);
 			// After a trap, the compiler's own panic message is still there.
-			if (error instanceof WebAssembly.RuntimeError) message = `The Typst compiler crashed: ${decoder.decode(answerOf(await started)) || message}`;
+			if (error instanceof WebAssembly.RuntimeError)
+				message = `The Typst compiler crashed: ${decoder.decode(answerOf(await started)) || message}`;
 			self.postMessage({ id: request.id, error: message, fatal, load: error instanceof LoadError } satisfies WorkerResponse);
 		}
 	});

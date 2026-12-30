@@ -20,8 +20,11 @@ export async function exportDocx(session: DocumentSession, shell: Pick<ModeShell
 			missing.push(src);
 		}
 	}
-	if (missing.length > 0) shell.notify(`${missing.length === 1 ? "One image is" : `${missing.length} images are`} in the Word file as an address only.`, "info");
-	return new Blob([toDocx(doc, images) as Uint8Array<ArrayBuffer>], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
+	if (missing.length > 0)
+		shell.notify(`${missing.length === 1 ? "One image is" : `${missing.length} images are`} in the Word file as an address only.`, "info");
+	return new Blob([toDocx(doc, images) as Uint8Array<ArrayBuffer>], {
+		type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	});
 }
 
 async function load(session: DocumentSession, id: string): Promise<DocxImage> {

@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { useStore as useZustand } from "zustand";
+import { ModalSurface } from "../../../components/ui/modal-surface";
+import { Sheet, SheetContent } from "../../../components/ui/sheet";
 import { useCoversThreads } from "../../../nodes/onScreen";
 import { Scene } from "./Scene";
 import type { SlidesView } from "./view";
 
-/** The slide show: full screen where the browser allows it, and otherwise over the whole window. */
+/** The slide show: full screen where the browser allows it, and otherwise a fullscreen Sheet over the whole window. */
 export function Present({ view, owner = view }: { view: SlidesView; owner?: SlidesView }) {
 	useCoversThreads();
 	const root = useRef<HTMLDivElement>(null);
 	const { deck, slideId, assets } = useZustand(view.store);
 	const [black, setBlack] = useState(false);
 	const [number, setNumber] = useState("");
+	const [failsFullscreen, setFailsFullscreen] = useState(false);
 	const slides = deck!.slides;
 	const index = Math.max(
 		0,
@@ -21,15 +23,20 @@ export function Present({ view, owner = view }: { view: SlidesView; owner?: Slid
 	useEffect(() => {
 		const node = root.current!;
 		const before = document.activeElement as HTMLElement | null;
-		node.focus();
+		node.focus?.();
 		let entered = false;
-		// Refused inside some frames and by a setting of the system. The show then fills the window instead.
-		node.requestFullscreen?.().then(
-			() => {
-				entered = true;
-			},
-			() => {},
-		);
+		// Refused inside some frames, by a setting of the system, or without the API. The show then fills the window as a Sheet.
+		const request = node.requestFullscreen?.bind(node);
+		if (request) {
+			void request().then(
+				() => {
+					entered = true;
+				},
+				() => setFailsFullscreen(true),
+			);
+		} else {
+			setFailsFullscreen(true);
+		}
 		const onChange = () => {
 			if (entered && document.fullscreenElement !== node) owner.set({ presenting: false });
 		};
@@ -37,7 +44,8 @@ export function Present({ view, owner = view }: { view: SlidesView; owner?: Slid
 		return () => {
 			document.removeEventListener("fullscreenchange", onChange);
 			if (document.fullscreenElement === node) void document.exitFullscreen();
-			before?.focus();
+			setFailsFullscreen(false);
+			before?.focus?.();
 		};
 	}, [owner]);
 
@@ -65,22 +73,8 @@ export function Present({ view, owner = view }: { view: SlidesView; owner?: Slid
 		if (run()) event.preventDefault();
 	};
 	const slide = slides[index];
-	return createPortal(
-		<div
-			ref={root}
-			role="dialog"
-			aria-modal="true"
-			aria-label="Slide show"
-			// biome-ignore lint/a11y/noNoninteractiveTabindex: the show takes the keyboard
-			tabIndex={0}
-			onKeyDown={onKeyDown}
-			onClick={(event) => {
-				if ((event.target as Element).closest("a")) return;
-				go(index + (event.clientX < window.innerWidth / 4 ? -1 : 1));
-			}}
-			className="fixed inset-0 z-[100] flex cursor-none items-center justify-center bg-black outline-none"
-			data-slide-show={index + 1}
-		>
+	const frame = (
+		<>
 			{slide && !black && (
 				<div
 					className="slide-show-frame"
@@ -90,7 +84,44 @@ export function Present({ view, owner = view }: { view: SlidesView; owner?: Slid
 				</div>
 			)}
 			<span className="sr-only" aria-live="polite">{`Slide ${index + 1} of ${slides.length}`}</span>
-		</div>,
-		document.body,
+		</>
+	);
+	const onClick = (event: React.MouseEvent) => {
+		if ((event.target as Element).closest("a")) return;
+		go(index + (event.clientX < window.innerWidth / 4 ? -1 : 1));
+	};
+	const close = () => owner.set({ presenting: false });
+	if (!failsFullscreen) {
+		return (
+			<ModalSurface
+				ref={root}
+				aria-label="Slide show"
+				// biome-ignore lint/a11y/noNoninteractiveTabindex: the show takes the keyboard
+				tabIndex={0}
+				onKeyDown={onKeyDown}
+				onClick={onClick}
+				className="fixed inset-0 z-[100] flex cursor-none items-center justify-center bg-black outline-none"
+				data-slide-show={index + 1}
+			>
+				{frame}
+			</ModalSurface>
+		);
+	}
+	return (
+		<Sheet open onOpenChange={(open) => !open && close()}>
+			<SheetContent
+				side="fullscreen"
+				showBackdrop={false}
+				aria-label="Slide show"
+				onKeyDown={onKeyDown}
+				onClick={onClick}
+				className="z-[100] cursor-none items-center justify-center bg-black text-white"
+				data-slide-show={index + 1}
+			>
+				<div ref={root} tabIndex={0} className="flex h-full w-full items-center justify-center outline-none">
+					{frame}
+				</div>
+			</SheetContent>
+		</Sheet>
 	);
 }

@@ -30,13 +30,31 @@ afterEach(() => {
 
 const ROW = id(4);
 const BOARD_VIEW = "viw_board";
-const set = (columnId: string, value: CellValue, rowId = ROW): TableOp[] => [{ op: "cells.set", rows: [{ rowId, cells: { [columnId]: value } }] }];
+const set = (columnId: string, value: CellValue, rowId = ROW): TableOp[] => [
+	{ op: "cells.set", rows: [{ rowId, cells: { [columnId]: value } }] },
+];
 const BOARD = { type: "board", group: { columnId: "col_2", showEmptyGroups: true } } as Partial<TableView>;
-async function open({ view = {}, before = set("col_0", "East gate"), rows = 40 }: { view?: Partial<TableView>; before?: TableOp[]; rows?: number } = {}) {
+async function open({
+	view = {},
+	before = set("col_0", "East gate"),
+	rows = 40,
+}: {
+	view?: Partial<TableView>;
+	before?: TableOp[];
+	rows?: number;
+} = {}) {
 	source = await openTestTable({ rows, view }, () => vi.advanceTimersByTimeAsync(0));
 	source.other([{ op: "view.add", view: { id: BOARD_VIEW, name: "Board", columns: [], ...BOARD } as TableView }, ...before]);
 	await tick(600);
-	const shell = { readOnly: false, notify, threads: [], changes: [], setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		notify,
+		threads: [],
+		changes: [],
+		setSelection: () => {},
+		layoutChanged: () => {},
+		bind: () => () => {},
+	} as unknown as ModeShell;
 	const props: ModeProps = { session: source.session, shell };
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(<Canvas {...props} />);

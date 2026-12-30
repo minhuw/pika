@@ -10,10 +10,22 @@ import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker&url";
 // The page's policy allows no `data:` requests, so nothing is inlined.
 const urls: Record<string, string> = {
 	...import.meta.glob<string>("/node_modules/pdfjs-dist/cmaps/*.bcmap", { query: "?url&no-inline", import: "default", eager: true }),
-	...import.meta.glob<string>("/node_modules/pdfjs-dist/standard_fonts/*.{pfb,ttf}", { query: "?url&no-inline", import: "default", eager: true }),
-	...import.meta.glob<string>("/node_modules/pdfjs-dist/wasm/{jbig2,openjpeg}.wasm", { query: "?url&no-inline", import: "default", eager: true }),
+	...import.meta.glob<string>("/node_modules/pdfjs-dist/standard_fonts/*.{pfb,ttf}", {
+		query: "?url&no-inline",
+		import: "default",
+		eager: true,
+	}),
+	...import.meta.glob<string>("/node_modules/pdfjs-dist/wasm/{jbig2,openjpeg}.wasm", {
+		query: "?url&no-inline",
+		import: "default",
+		eager: true,
+	}),
 	// Not asked for, but served beside what they are about, as they demand.
-	...import.meta.glob<string>(["/node_modules/pdfjs-dist/LICENSE", "/node_modules/pdfjs-dist/{standard_fonts,wasm}/LICENSE_*"], { query: "?url&no-inline", import: "default", eager: true }),
+	...import.meta.glob<string>(["/node_modules/pdfjs-dist/LICENSE", "/node_modules/pdfjs-dist/{standard_fonts,wasm}/LICENSE_*"], {
+		query: "?url&no-inline",
+		import: "default",
+		eager: true,
+	}),
 };
 const byName = new Map(Object.entries(urls).map(([path, url]) => [path.slice(path.lastIndexOf("/") + 1), url]));
 

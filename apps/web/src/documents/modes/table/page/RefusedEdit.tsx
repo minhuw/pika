@@ -20,7 +20,12 @@ export function RefusedEditNotice({
 		const name = page.title ? `“${shorten(sanitize(page.title))}”` : "a row";
 		const text = sanitize(page.text);
 		return (
-			<RefusedNotice id={edit.changeId} text={text || undefined} folded={text && shorten(text) !== text ? text : undefined} onDiscard={onDiscard}>
+			<RefusedNotice
+				id={edit.changeId}
+				text={text || undefined}
+				folded={text && shorten(text) !== text ? text : undefined}
+				onDiscard={onDiscard}
+			>
 				Page of {name} was not saved: {why}.
 			</RefusedNotice>
 		);
@@ -28,7 +33,8 @@ export function RefusedEditNotice({
 	if (paste) {
 		return (
 			<RefusedNotice id={edit.changeId} text={paste.text} onDiscard={onDiscard}>
-				{pastedWords(paste)} {paste.rows * paste.columns === 1 ? "was" : "were"} not saved: {why}.{paste.text === undefined && ` ${TEXT_TOO_LARGE}`}
+				{pastedWords(paste)} {paste.rows * paste.columns === 1 ? "was" : "were"} not saved: {why}.
+				{paste.text === undefined && ` ${TEXT_TOO_LARGE}`}
 			</RefusedNotice>
 		);
 	}

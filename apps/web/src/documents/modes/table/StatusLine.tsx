@@ -4,7 +4,7 @@ import { type MouseEvent, type ReactNode, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { cn } from "../../../components/ui";
-import { Button } from "../../../components/ui/button";
+import { Button, IconButton } from "../../../components/ui/button";
 import { useCopyFeedback } from "../../../lib/clipboard";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { WorkingRing } from "../../../nodes/workspace/status";
@@ -21,7 +21,13 @@ export const keepFocus = (event: MouseEvent): void => event.preventDefault();
 
 /** Short enough that the column and the reason stand beside it. */
 const START = 24;
-const startOf = (text: string): string => (text.length > START ? `${text.slice(0, START).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…` : text);
+const startOf = (text: string): string =>
+	text.length > START
+		? `${text
+				.slice(0, START)
+				.replace(/[\uD800-\uDBFF]$/, "")
+				.trimEnd()}…`
+		: text;
 
 const PARTS = { filter: "Filter", quickFilter: "Quick filter", sort: "Sort", group: "Grouping", summary: "Summary" } as const;
 
@@ -32,7 +38,15 @@ export interface CellActions {
 }
 
 /** `isAway`: how many rows there are is not known, and a new one could not be seen. */
-export function StatusLine({ grid, actions, isAway = false }: { grid: GridController; actions: CellActions | undefined; isAway?: boolean }) {
+export function StatusLine({
+	grid,
+	actions,
+	isAway = false,
+}: {
+	grid: GridController;
+	actions: CellActions | undefined;
+	isAway?: boolean;
+}) {
 	const { waiting, total, ignored } = useStore(grid.store, (state) => state.query);
 	const notice = useStore(grid.store, (state) => state.notice);
 	const busy = useStore(grid.store, (state) => state.busy);
@@ -60,7 +74,13 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 	const cells = total > 0 && !lost ? cellCount(range) : 0;
 	const room = busy || notice || lost || draft || names.length > 0 ? ROOM.sentence : waiting.count > 0 ? ROOM.waiting : ROOM.quiet;
 	return (
-		<div className={cn("@container flex min-h-7 shrink-0 flex-wrap items-center gap-x-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-status="">
+		<div
+			className={cn(
+				"@container flex min-h-7 shrink-0 flex-wrap items-center gap-x-2 border-t border-line bg-page px-2 text-meta text-muted",
+				RING_INSIDE,
+			)}
+			data-status=""
+		>
 			{!grid.readOnly && !isAway && (
 				<Button
 					variant="ghost"
@@ -87,12 +107,26 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 						{cells === 1 ? "1 cell" : `${formatNumber(cells)} cells`}
 					</span>
 					{actions?.comment && (
-						<CellAction grid={grid} name="Comment" word={room.word} run={actions.comment} data-comment-selection="" {...tip("Comment on the selection", "doc.comment")}>
+						<CellAction
+							grid={grid}
+							name="Comment"
+							word={room.word}
+							run={actions.comment}
+							data-comment-selection=""
+							{...tip("Comment on the selection", "doc.comment")}
+						>
 							<MessageSquarePlus {...INLINE_ICON} />
 						</CellAction>
 					)}
 					{actions?.ask && (
-						<CellAction grid={grid} name="Request change" word={room.word} run={actions.ask} data-ask-selection="" {...tip("Ask the agent to change it", "chat.addSelection")}>
+						<CellAction
+							grid={grid}
+							name="Request change"
+							word={room.word}
+							run={actions.ask}
+							data-ask-selection=""
+							{...tip("Ask the agent to change it", "chat.addSelection")}
+						>
 							<Sparkles {...INLINE_ICON} />
 						</CellAction>
 					)}
@@ -120,7 +154,13 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 				</span>
 			)}
 			{/* Where it is narrow, a notice or a text of the owner gets lines of its own. */}
-			<span role="status" className={cn("flex min-w-0 flex-1 items-center gap-1", (notice !== null || lostText !== undefined || (draft && !isBehind)) && "@max-[760px]:order-last @max-[760px]:basis-full")}>
+			<span
+				role="status"
+				className={cn(
+					"flex min-w-0 flex-1 items-center gap-1",
+					(notice !== null || lostText !== undefined || (draft && !isBehind)) && "@max-[760px]:order-last @max-[760px]:basis-full",
+				)}
+			>
 				{!asked && (
 					<>
 						{busy && (
@@ -132,15 +172,9 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 						{/* Beside the sentence about the selection, except for an undo that takes the selected rows away and keeps some of them. */}
 						{notice && (
 							<Failed text={notice}>
-								<button
-									type="button"
-									aria-label="Dismiss"
-									className="flex size-6 shrink-0 items-center justify-center rounded-xs hover:bg-hover"
-									onMouseDown={keepFocus}
-									onClick={() => grid.say(null)}
-								>
+								<IconButton label="Dismiss" size="icon-xs" onMouseDown={keepFocus} onClick={() => grid.say(null)}>
 									<X {...INLINE_ICON} />
-								</button>
+								</IconButton>
 							</Failed>
 						)}
 						{lostText && <Failed text={lostText} />}
@@ -156,7 +190,11 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 						data-only-here=""
 					>
 						{!isBehind && (
-							<Failed text={`${draft.unkept ? "Keep this tab open: this device cannot store the text. " : ""}“${startOf(draft.text)}” in ${draft.column} was not saved: ${draft.reason}`} title={`${draft.reason}\n${draft.text}`} ownLine>
+							<Failed
+								text={`${draft.unkept ? "Keep this tab open: this device cannot store the text. " : ""}“${startOf(draft.text)}” in ${draft.column} was not saved: ${draft.reason}`}
+								title={`${draft.reason}\n${draft.text}`}
+								ownLine
+							>
 								<Button
 									variant="ghost"
 									size="sm"
@@ -170,7 +208,12 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 								>
 									Correct it
 								</Button>
-								<Button variant="ghost" size="sm" onMouseDown={keepFocus} onClick={() => void copy(draft.text).then((done) => done || grid.say("The text could not be copied."))}>
+								<Button
+									variant="ghost"
+									size="sm"
+									onMouseDown={keepFocus}
+									onClick={() => void copy(draft.text).then((done) => done || grid.say("The text could not be copied."))}
+								>
 									{copied ? "Copied" : "Copy text"}
 								</Button>
 								<Button
@@ -201,7 +244,9 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 				)}
 			</span>
 			<StepsRunning table={grid.table} />
-			{!isAway && <span className={cn("shrink-0 text-subtle tnum", room.rest)}>{total === 1 ? "1 row" : `${formatNumber(total)} rows`}</span>}
+			{!isAway && (
+				<span className={cn("shrink-0 text-subtle tnum", room.rest)}>{total === 1 ? "1 row" : `${formatNumber(total)} rows`}</span>
+			)}
 		</div>
 	);
 }
@@ -226,7 +271,10 @@ function CellAction({
 	run,
 	children,
 	...rest
-}: { grid: GridController; name: string; word: string; run: () => void; children: ReactNode } & Record<`data-${string}`, string | undefined>) {
+}: { grid: GridController; name: string; word: string; run: () => void; children: ReactNode } & Record<
+	`data-${string}`,
+	string | undefined
+>) {
 	return (
 		<Button
 			variant="ghost"
@@ -251,7 +299,17 @@ function CellAction({
 }
 
 /** `ownLine`: where it is narrow, with what can be done below it. */
-function Failed({ text, title = text, ownLine = false, children }: { text: string; title?: string; ownLine?: boolean; children?: ReactNode }) {
+function Failed({
+	text,
+	title = text,
+	ownLine = false,
+	children,
+}: {
+	text: string;
+	title?: string;
+	ownLine?: boolean;
+	children?: ReactNode;
+}) {
 	return (
 		<>
 			<X {...INLINE_ICON} className="shrink-0 text-red" />

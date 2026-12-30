@@ -3,7 +3,8 @@ import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
 import { useStore } from "zustand";
 import { cn } from "../../../../components/ui";
-import { Button } from "../../../../components/ui/button";
+import { Button, IconButton } from "../../../../components/ui/button";
+import { Pressable } from "../../../../components/ui/pressable";
 import { formatNumber, GroupName } from "../CellView";
 import { INLINE_ICON } from "../icons";
 import { Card } from "./Card";
@@ -44,12 +45,11 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 	if (collapsed) {
 		return (
 			<section aria-label={name} className={frame} style={{ left, width: COLLAPSED_WIDTH }} data-column={key}>
-				<button
-					type="button"
+				<Pressable
 					aria-expanded={false}
 					aria-label={`Open the column ${name}, ${formatNumber(count)}`}
 					title={`Open ${name}`}
-					className="flex min-h-0 flex-1 flex-col items-center gap-2 rounded-md py-2 text-ui text-muted hover:bg-hover"
+					className="min-h-0 flex-1 flex-col items-center gap-2 self-stretch rounded-md py-2 text-ui text-muted hover:bg-hover"
 					onClick={() => board.toggleList(list)}
 					onKeyDown={onHeadKey}
 					data-column-head={key}
@@ -60,7 +60,7 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 					<span className="flex min-h-0 max-h-[240px] [writing-mode:vertical-rl]">
 						<GroupName column={group} value={value} />
 					</span>
-				</button>
+				</Pressable>
 			</section>
 		);
 	}
@@ -74,19 +74,19 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 					{formatNumber(count)}
 				</span>
 				{known && (
-					<button
-						type="button"
-						aria-expanded
-						aria-label={`Fold the column ${name}`}
+					<IconButton
+						label={`Fold the column ${name}`}
 						title={movable ? "Fold. Alt+Left and Alt+Right move the column" : "Fold"}
+						aria-expanded
 						aria-keyshortcuts={movable ? "Alt+ArrowLeft Alt+ArrowRight" : undefined}
-						className="ml-auto flex size-6 shrink-0 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
+						size="icon-xs"
+						className="ml-auto rounded-xs text-muted hover:bg-hover hover:text-ink"
 						onClick={() => board.toggleList(list)}
 						onKeyDown={onHeadKey}
 						data-toggle-column=""
 					>
 						<ChevronLeft {...INLINE_ICON} />
-					</button>
+					</IconButton>
 				)}
 			</div>
 			<div
@@ -97,7 +97,15 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 			>
 				<ul className="relative" style={{ height: Math.max(0, count * pitch) }}>
 					{cards?.map(({ index, row }) => (
-						<Card key={row?.id ?? index} board={board} listKey={key} index={index} row={row} top={index * pitch} describedBy={describedBy} />
+						<Card
+							key={row?.id ?? index}
+							board={board}
+							listKey={key}
+							index={index}
+							row={row}
+							top={index * pitch}
+							describedBy={describedBy}
+						/>
 					))}
 					{over !== undefined && !refused && !sorted && (
 						<li
@@ -110,7 +118,12 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 				</ul>
 			</div>
 			{board.canRegroup && (
-				<Button variant="ghost" className="mx-1 mb-1 shrink-0 justify-start gap-1 rounded-sm" onClick={() => board.insertCard(list)} data-new-card="">
+				<Button
+					variant="ghost"
+					className="mx-1 mb-1 shrink-0 justify-start gap-1 rounded-sm"
+					onClick={() => board.insertCard(list)}
+					data-new-card=""
+				>
 					<Plus {...INLINE_ICON} />
 					New
 				</Button>

@@ -1,6 +1,17 @@
+import {
+	elementAnchor,
+	elementAt,
+	fileAnchor,
+	lineOf,
+	type PageElement,
+	resolveFileAnchor,
+	resolveWebAnchor,
+	sourceAnchor,
+	webSource,
+} from "@pika/docs-source";
 import { createStore, type DocAnchor } from "@pika/documents";
-import { elementAnchor, elementAt, fileAnchor, lineOf, type PageElement, resolveFileAnchor, resolveWebAnchor, sourceAnchor, webSource } from "@pika/docs-source";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Button } from "../../../components/ui/button";
 import { sanitize } from "../../../nodes/contract";
 import { clearDocumentProblems, setDocumentProblems } from "../../../nodes/editor-status";
 import { isFolderSession } from "../../files/folder";
@@ -37,10 +48,7 @@ function AbsentWebFileView({
 	onOpen: (id: string) => void;
 }) {
 	return (
-		<div
-			className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 text-ui text-ink"
-			data-absent-file={path}
-		>
+		<div className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 text-ui text-ink" data-absent-file={path}>
 			<div className="flex flex-col gap-1">
 				<p className="font-mono text-meta text-subtle">{sanitize(path)}</p>
 				<p className="text-ui text-ink" role="status">
@@ -53,14 +61,15 @@ function AbsentWebFileView({
 					<ul className="flex flex-col gap-px">
 						{files.map((file) => (
 							<li key={file.id}>
-								<button
+								<Button
 									type="button"
-									className="flex h-7 items-center rounded-sm px-2 text-left text-ui text-blue hover:bg-hover hover:underline"
+									variant="ghost"
+									className="h-7 justify-start px-2 font-normal text-blue hover:underline"
 									onClick={() => onOpen(file.id)}
 									data-absent-open={file.path}
 								>
 									{sanitize(file.path)}
-								</button>
+								</Button>
 							</li>
 						))}
 					</ul>
@@ -116,10 +125,13 @@ export function WebCanvas({ session, shell }: ModeProps) {
 	const quietNow = useRef(quiet);
 	const picked = useRef<ModeSelection>(null);
 	const tellShell = shell.setSelection;
-	const setSelection = useCallback((selection: ModeSelection | null) => {
-		picked.current = selection;
-		if (!quietNow.current) tellShell(selection);
-	}, [tellShell]);
+	const setSelection = useCallback(
+		(selection: ModeSelection | null) => {
+			picked.current = selection;
+			if (!quietNow.current) tellShell(selection);
+		},
+		[tellShell],
+	);
 	useLayoutEffect(() => {
 		quietNow.current = quiet;
 		if (quiet) tellShell(null);
@@ -128,12 +140,15 @@ export function WebCanvas({ session, shell }: ModeProps) {
 		layoutChanged();
 	}, [layoutChanged, quiet, tellShell]);
 
-	const holderOf = useCallback((from: number, to: number): number | null => {
-		const now = controller.state.get().tree;
-		let element = elementAt(now, from);
-		while (element && element.end < to) element = element.parent === null ? null : (now.elements[element.parent] ?? null);
-		return element?.id ?? null;
-	}, [controller]);
+	const holderOf = useCallback(
+		(from: number, to: number): number | null => {
+			const now = controller.state.get().tree;
+			let element = elementAt(now, from);
+			while (element && element.end < to) element = element.parent === null ? null : (now.elements[element.parent] ?? null);
+			return element?.id ?? null;
+		},
+		[controller],
+	);
 	const rectOf = useCallback(
 		(anchor: DocAnchor): DOMRect | null => {
 			const nowState = controller.state.get();
@@ -147,31 +162,40 @@ export function WebCanvas({ session, shell }: ModeProps) {
 			if (!place) return null;
 			const element = place.element?.id ?? holderOf(place.from, place.to);
 			const inPreview = shown !== "source" && element !== null ? preview.current?.rectOf(element) : null;
-			const inSource = shown !== "preview" && nowState.activeFileId === "main" ? (editor.current?.rectOf(place.from, place.to) ?? null) : null;
+			const inSource =
+				shown !== "preview" && nowState.activeFileId === "main" ? (editor.current?.rectOf(place.from, place.to) ?? null) : null;
 			return inPreview ?? inSource;
 		},
 		[controller, doc, folder, holderOf],
 	);
 
-	const select = useCallback((anchor: DocAnchor | null, from: number, to: number, quiet = false) => {
-		controller.patch({ selected: anchor ? { from, to, element: anchor.kind === "element" } : null });
-		setSelection(anchor && { anchor, quote: anchor.quote, label: anchor.label, rect: () => (quietNow.current ? null : rectOf(anchor)), quiet });
-	}, [controller, rectOf, setSelection]);
+	const select = useCallback(
+		(anchor: DocAnchor | null, from: number, to: number, quiet = false) => {
+			controller.patch({ selected: anchor ? { from, to, element: anchor.kind === "element" } : null });
+			setSelection(
+				anchor && { anchor, quote: anchor.quote, label: anchor.label, rect: () => (quietNow.current ? null : rectOf(anchor)), quiet },
+			);
+		},
+		[controller, rectOf, setSelection],
+	);
 	const showInSource = useCallback((from: number, to: number) => {
 		following.current = true;
 		editor.current?.reveal(from, to, false);
 		following.current = false;
 	}, []);
-	const pick = useCallback((element: PageElement) => {
-		const nowState = controller.state.get();
-		if (folder && nowState.activeFileId !== "main") {
-			controller.open("main");
-			controller.patch({ target: { fileId: "main", from: element.start, to: element.end, focus: false } });
-		} else {
-			showInSource(element.start, element.end);
-		}
-		select(elementAnchor(doc, nowState.tree, element), element.start, element.end);
-	}, [controller, doc, folder, select, showInSource]);
+	const pick = useCallback(
+		(element: PageElement) => {
+			const nowState = controller.state.get();
+			if (folder && nowState.activeFileId !== "main") {
+				controller.open("main");
+				controller.patch({ target: { fileId: "main", from: element.start, to: element.end, focus: false } });
+			} else {
+				showInSource(element.start, element.end);
+			}
+			select(elementAnchor(doc, nowState.tree, element), element.start, element.end);
+		},
+		[controller, doc, folder, select, showInSource],
+	);
 
 	useEffect(() => {
 		const notesHost = folder && view !== "preview" ? editor.current?.notesHost : null;
@@ -192,7 +216,13 @@ export function WebCanvas({ session, shell }: ModeProps) {
 						showInSource(place.from, place.to);
 					}
 					controller.patch({ selected: null });
-					setSelection({ anchor, quote: anchor.quote, label: anchor.label, rect: () => (quietNow.current ? null : rectOf(anchor)), quiet: false });
+					setSelection({
+						anchor,
+						quote: anchor.quote,
+						label: anchor.label,
+						rect: () => (quietNow.current ? null : rectOf(anchor)),
+						quiet: false,
+					});
 					return true;
 				}
 				const place = resolveWebAnchor(doc, anchor, nowState.tree);
@@ -257,7 +287,9 @@ export function WebCanvas({ session, shell }: ModeProps) {
 			items.flatMap(({ id, anchor, active }) => {
 				if (folder && isFileAnchor(anchor)) return [];
 				const place = resolveWebAnchor(doc, anchor, tree);
-				return place ? [{ kind, id, active, from: place.from, to: place.to, element: place.element?.id ?? holderOf(place.from, place.to) }] : [];
+				return place
+					? [{ kind, id, active, from: place.from, to: place.to, element: place.element?.id ?? holderOf(place.from, place.to) }]
+					: [];
 			});
 		return [...of("change", shell.changes), ...of("change", proposals), ...of("thread", shell.threads)];
 	}, [doc, folder, holderOf, proposals, shell.changes, shell.threads, tree]);
@@ -273,7 +305,10 @@ export function WebCanvas({ session, shell }: ModeProps) {
 		return [...of("change", shell.changes), ...of("change", proposals), ...of("thread", shell.threads)];
 	}, [activeFile, doc, proposals, shell.changes, shell.threads]);
 
-	const previewMarks = useMemo(() => placed.filter((mark): mark is typeof mark & { element: number } => mark.element !== null) satisfies PreviewMark[], [placed]);
+	const previewMarks = useMemo(
+		() => placed.filter((mark): mark is typeof mark & { element: number } => mark.element !== null) satisfies PreviewMark[],
+		[placed],
+	);
 
 	const problems: Problem[] = useMemo(
 		() => [...state.reports, ...state.missing.map((message) => ({ severity: "warning" as const, message, hints: [] }))],
@@ -363,12 +398,7 @@ export function WebCanvas({ session, shell }: ModeProps) {
 			source={
 				<>
 					{folder && absent ? (
-						<AbsentWebFileView
-							path={absent.path}
-							branch={folderBranch}
-							files={otherPresentFiles}
-							onOpen={(id) => controller.open(id)}
-						/>
+						<AbsentWebFileView path={absent.path} branch={folderBranch} files={otherPresentFiles} onOpen={(id) => controller.open(id)} />
 					) : (
 						<div className="min-h-0 flex-1 overflow-hidden">
 							<SourceEditor
@@ -394,7 +424,13 @@ export function WebCanvas({ session, shell }: ModeProps) {
 										} else {
 											const anchor = fileAnchor(activeFile, from, to);
 											controller.patch({ selected: null });
-											setSelection({ anchor, quote: anchor.quote, label: anchor.label, rect: () => (quietNow.current ? null : rectOf(anchor)), quiet: found });
+											setSelection({
+												anchor,
+												quote: anchor.quote,
+												label: anchor.label,
+												rect: () => (quietNow.current ? null : rectOf(anchor)),
+												quiet: found,
+											});
 										}
 										return;
 									}
@@ -410,7 +446,9 @@ export function WebCanvas({ session, shell }: ModeProps) {
 									else activate();
 								}}
 								onScroll={layoutChanged}
-								{...(folder && { notes: (shell.notesVisible ?? shell.threads.length > 0) ? (shell.notesOverlay ? "overlay" : "shown") : "hidden" })}
+								{...(folder && {
+									notes: (shell.notesVisible ?? shell.threads.length > 0) ? (shell.notesOverlay ? "overlay" : "shown") : "hidden",
+								})}
 							/>
 						</div>
 					)}

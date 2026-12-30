@@ -19,7 +19,10 @@ export function reportOf(about: Omit<DocumentOutputReport, "problems">, diagnost
 		const left = problems.length - kept;
 		const report: DocumentOutputReport = {
 			...about,
-			problems: left === 0 ? problems : [...problems.slice(0, kept), { severity: "warning", message: `${left} more problems are not listed here.`, hints: [] }],
+			problems:
+				left === 0
+					? problems
+					: [...problems.slice(0, kept), { severity: "warning", message: `${left} more problems are not listed here.`, hints: [] }],
 		};
 		if (kept === 0 || encoder.encode(JSON.stringify(report)).length <= DOCUMENT_LIMITS.outputReportBytes) return report;
 	}

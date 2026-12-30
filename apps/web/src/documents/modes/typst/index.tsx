@@ -24,7 +24,8 @@ function TypstMenuItems({ session, shell, toCanvas }: ModeProps & { toCanvas: ()
 	);
 }
 
-const fileName = ({ session }: ModeProps, extension: string) => `${session.summary.get()?.title.replace(/[\\/:*?"<>|]/g, "-") || "document"}.${extension}`;
+const fileName = ({ session }: ModeProps, extension: string) =>
+	`${session.summary.get()?.title.replace(/[\\/:*?"<>|]/g, "-") || "document"}.${extension}`;
 
 const typstMode: DocumentMode = {
 	module: typstModule,
@@ -69,7 +70,10 @@ const typstMode: DocumentMode = {
 		{
 			id: "typ",
 			label: "Typst source of the main file (.typ)",
-			run: async (props) => ({ filename: fileName(props, "typ"), blob: new Blob([typstMain(props.session.doc)?.text?.toString() ?? ""], { type: "text/plain" }) }),
+			run: async (props) => ({
+				filename: fileName(props, "typ"),
+				blob: new Blob([typstMain(props.session.doc)?.text?.toString() ?? ""], { type: "text/plain" }),
+			}),
 		},
 	],
 };

@@ -54,13 +54,7 @@ export function FileChangesList({
 			{pending.length > 1 && !readOnly && (
 				<div className="flex shrink-0 items-center justify-between border-t border-line p-2 pl-4">
 					<span className="text-meta text-subtle tnum">{pending.length} changes</span>
-					<Button
-						type="button"
-						variant="outline"
-						className={DECISION}
-						onClick={() => session.keepMarks()}
-						data-keep-all-changes=""
-					>
+					<Button type="button" variant="outline" className={DECISION} onClick={() => session.keepMarks()} data-keep-all-changes="">
 						<Check {...uiIcon(14)} />
 						Keep all
 					</Button>

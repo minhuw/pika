@@ -2,7 +2,13 @@ import type { DocumentSession } from "@pika/documents";
 import { Check, Play, Printer, Redo2, Undo2 } from "lucide-react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
+import {
+	DropdownMenuGroup,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+} from "../../../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../../../lib/phone";
 import { errorText } from "../../hooks";
 import type { ModeProps } from "../../mode";

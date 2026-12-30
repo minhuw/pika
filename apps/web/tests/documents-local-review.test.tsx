@@ -3,10 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useSyncExternalStore } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import OpenFile from "../src/documents/OpenFile";
-import { ReviewCopies } from "../src/nodes/ReviewCopies";
-import type { FileProposal, FileReview, NodeEvent, RequestType, Requests, Results } from "../src/nodes/contract";
+import type { FileProposal, FileReview, NodeEvent, Requests, RequestType, Results } from "../src/nodes/contract";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
 import { NodeFiles } from "../src/nodes/files";
+import { ReviewCopies } from "../src/nodes/ReviewCopies";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
 import { liveFileChip } from "../src/nodes/workspace/fileReview";
 import { Disk } from "./support/disk";
@@ -20,7 +20,17 @@ Range.prototype.getBoundingClientRect ??= () => new DOMRect(0, 0, 10, 10);
 
 function View({ store, branch = "main" }: { store: EditorStore; branch?: string }) {
 	const { tabs, offline } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-	return <OpenFile store={store} tab={tabs[0] as FileTab} nodeName="Studio" connected={!offline} branch={branch} comparison={null} onOpenCode={() => {}} />;
+	return (
+		<OpenFile
+			store={store}
+			tab={tabs[0] as FileTab}
+			nodeName="Studio"
+			connected={!offline}
+			branch={branch}
+			comparison={null}
+			onOpenCode={() => {}}
+		/>
+	);
 }
 
 async function setup(gate?: Promise<void>) {
@@ -129,7 +139,12 @@ it("sends the automatic Markdown chip to the existing agent with only that agent
 	const { files, list, item, commands } = await setup();
 	list.mode = "review";
 	list.proposals = [item];
-	const chip = liveFileChip(files, { path, startLine: 3, snippet: "Seats 120" }, { agentId: item.agentId, sessionId: item.sessionId }, vi.fn());
+	const chip = liveFileChip(
+		files,
+		{ path, startLine: 3, snippet: "Seats 120" },
+		{ agentId: item.agentId, sessionId: item.sessionId },
+		vi.fn(),
+	);
 	const onSubmit = vi.fn();
 	render(<ComposerDock onSubmit={onSubmit} surfaceChips={[chip]} />);
 	const field = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;

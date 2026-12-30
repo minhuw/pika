@@ -1,10 +1,10 @@
-import { act, cleanup, fireEvent, type RenderResult, render, screen } from "@testing-library/react";
 import type { CellValue, SelectOption, TableRow, ViewSettings } from "@pika/documents/table";
+import { act, cleanup, fireEvent, type RenderResult, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GridController } from "../src/documents/modes/table/controller";
+import { Grid, type GridProps } from "../src/documents/modes/table/Grid";
 import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
-import { Grid, type GridProps } from "../src/documents/modes/table/Grid";
 
 let source: TestTable;
 let grid: GridController;
@@ -42,7 +42,16 @@ const cell = (rowId: string, columnId: string): CellValue => {
 	return shown ? (shown.cells[columnId] ?? null) : source.seen(rowId, columnId);
 };
 const table = (more: Partial<GridProps> = {}) => (
-	<Grid table={source.table} holder={source.session.holder} documentId={source.session.id} viewId={VIEW} label="Tasks" onReady={ready} notify={notify} {...more} />
+	<Grid
+		table={source.table}
+		holder={source.session.holder}
+		documentId={source.session.id}
+		viewId={VIEW}
+		label="Tasks"
+		onReady={ready}
+		notify={notify}
+		{...more}
+	/>
 );
 const rowAt = (index: number): TableRow | undefined => grid.rowAt(index);
 const options = (col: number) => (source.table.schema.get()!.columns[col]!.options as { options: SelectOption[] }).options;
@@ -269,7 +278,9 @@ describe("table grid", () => {
 			fireEvent.paste(field(), { clipboardData: { files: [], getData: () => "one" } });
 			await tick(100);
 			expect(screen.getByRole("status").textContent).toContain("Nothing was pasted: Not now.");
-			expect(source.table.refusedEdits!.get()).toMatchObject([{ message: "Not now.", paste: { text: "one", rows: 1, columns: 1, column: "Task", over: rows } }]);
+			expect(source.table.refusedEdits!.get()).toMatchObject([
+				{ message: "Not now.", paste: { text: "one", rows: 1, columns: 1, column: "Task", over: rows } },
+			]);
 			expect(last()).toBe(before);
 			fireEvent.paste(field(), { clipboardData: { files: [], getData: () => "one" } });
 			await tick(100);
@@ -446,28 +457,35 @@ describe("input methods", () => {
 		expect(cell(row, "col_0")).toBe("中文");
 	});
 
-	it.each(["sleeps", "loses the order"])("writes a composition into the row it was begun in when another comes in above and the server %s", async (what) => {
-		await open();
-		goTo(4, 0);
-		const row = caretRow()!;
-		const element = field();
-		compose("zhong");
-		const insert = (rowId: string) => act(() => source.other([{ op: "rows.insert", rows: [{ rowId, cells: {} }], place: "start" }]));
-		insert("row_before");
-		await tick(600);
-		if (what === "sleeps") source.forget();
-		else source.loseOrder();
-		insert("row_after");
-		await tick(1500);
-		expect([field() === element, document.activeElement === element, element.value, caretRow()]).toEqual([true, true, "zhong", row]);
-		expect(focus().row).toBe(what === "sleeps" ? 4 : 6);
-		endComposition("中文");
-		key("Enter");
-		await tick(1500);
-		expect([source.stored(row, "col_0"), source.stored(id(3), "col_0"), source.stored(id(5), "col_0"), source.stored("row_before", "col_0"), source.stored("row_after", "col_0")]).toEqual([
-			"中文", "Task 3", "Task 5", null, null,
-		]);
-	});
+	it.each(["sleeps", "loses the order"])(
+		"writes a composition into the row it was begun in when another comes in above and the server %s",
+		async (what) => {
+			await open();
+			goTo(4, 0);
+			const row = caretRow()!;
+			const element = field();
+			compose("zhong");
+			const insert = (rowId: string) => act(() => source.other([{ op: "rows.insert", rows: [{ rowId, cells: {} }], place: "start" }]));
+			insert("row_before");
+			await tick(600);
+			if (what === "sleeps") source.forget();
+			else source.loseOrder();
+			insert("row_after");
+			await tick(1500);
+			expect([field() === element, document.activeElement === element, element.value, caretRow()]).toEqual([true, true, "zhong", row]);
+			expect(focus().row).toBe(what === "sleeps" ? 4 : 6);
+			endComposition("中文");
+			key("Enter");
+			await tick(1500);
+			expect([
+				source.stored(row, "col_0"),
+				source.stored(id(3), "col_0"),
+				source.stored(id(5), "col_0"),
+				source.stored("row_before", "col_0"),
+				source.stored("row_after", "col_0"),
+			]).toEqual(["中文", "Task 3", "Task 5", null, null]);
+		},
+	);
 
 	it("keeps the text when the row under a composition is gone", async () => {
 		await open();

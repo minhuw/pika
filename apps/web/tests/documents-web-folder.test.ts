@@ -3,7 +3,6 @@ import { bundleWebFolderHtml, resolveFileAnchor, resolveWebAnchor, sourceFiles, 
 import { isSafeId, toBase64Url } from "@pika/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFolderSession, isFolderSession, resolveFolderRoot } from "../src/documents/files/folder";
-import { WebController } from "../src/documents/modes/web/controller";
 import {
 	ABSENT_HASH,
 	createProposedFolderSession,
@@ -14,6 +13,7 @@ import {
 	readFolderProposals,
 	undoFolderDecision,
 } from "../src/documents/files/folderReview";
+import { WebController } from "../src/documents/modes/web/controller";
 import { sha256TextHex } from "../src/lib/sha256";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { FileReview, NodeEvent, Requests, RequestType, Results } from "../src/nodes/contract";
@@ -49,7 +49,12 @@ class MockWebNode {
 
 	putText(path: string, data: string, options: { realPath?: string } = {}): string {
 		const prev = this.files.get(path);
-		this.files.set(path, { kind: "text", data, ...(options.realPath ? { realPath: options.realPath } : {}), mtimeMs: (prev?.mtimeMs ?? 0) + 1 });
+		this.files.set(path, {
+			kind: "text",
+			data,
+			...(options.realPath ? { realPath: options.realPath } : {}),
+			mtimeMs: (prev?.mtimeMs ?? 0) + 1,
+		});
 		return sha256TextHex(data);
 	}
 
@@ -447,7 +452,11 @@ describe("createFolderSession for web folders", () => {
 		// Revert CSS mark restores original CSS text!
 		const rev = await session.revertChange(cssChange.id);
 		expect(rev.ok).toBe(true);
-		expect(sourceFiles(session.doc).find((f) => f.path === "styles.css")?.text?.toString()).toBe(cssV1);
+		expect(
+			sourceFiles(session.doc)
+				.find((f) => f.path === "styles.css")
+				?.text?.toString(),
+		).toBe(cssV1);
 
 		session.close();
 	});
@@ -498,7 +507,11 @@ describe("createFolderSession for web folders", () => {
 
 		node.putText(`${ROOT}/temp.js`, "const x = 2;\n");
 		await session.refresh();
-		expect(sourceFiles(session.doc).find((f) => f.path === "temp.js")?.text?.toString()).toBe("const x = 2;\n");
+		expect(
+			sourceFiles(session.doc)
+				.find((f) => f.path === "temp.js")
+				?.text?.toString(),
+		).toBe("const x = 2;\n");
 
 		// Dirty deletion of 样式.css keeps entry + attentionTabs + folderNotice.
 		session.doc.transact(() => cssY.insert(cssY.length, "/* unsaved */\n"), session.localOrigin);
@@ -552,9 +565,27 @@ describe("createFolderSession for web folders", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "index.html", basePath: `${BASE_DIR}/index.html`, copyPath: `${COPY_DIR}/index.html`, ownerPath: `${ROOT}/index.html`, kind: "modified" },
-					{ path: "styles.css", basePath: `${BASE_DIR}/styles.css`, copyPath: `${COPY_DIR}/styles.css`, ownerPath: `${ROOT}/styles.css`, kind: "modified" },
-					{ path: "img/logo.svg", basePath: `${BASE_DIR}/img/logo.svg`, copyPath: `${COPY_DIR}/img/logo.svg`, ownerPath: `${ROOT}/img/logo.svg`, kind: "modified" },
+					{
+						path: "index.html",
+						basePath: `${BASE_DIR}/index.html`,
+						copyPath: `${COPY_DIR}/index.html`,
+						ownerPath: `${ROOT}/index.html`,
+						kind: "modified",
+					},
+					{
+						path: "styles.css",
+						basePath: `${BASE_DIR}/styles.css`,
+						copyPath: `${COPY_DIR}/styles.css`,
+						ownerPath: `${ROOT}/styles.css`,
+						kind: "modified",
+					},
+					{
+						path: "img/logo.svg",
+						basePath: `${BASE_DIR}/img/logo.svg`,
+						copyPath: `${COPY_DIR}/img/logo.svg`,
+						ownerPath: `${ROOT}/img/logo.svg`,
+						kind: "modified",
+					},
 					{ path: "extras/widget.js", copyPath: `${COPY_DIR}/extras/widget.js`, ownerPath: `${ROOT}/extras/widget.js`, kind: "added" },
 				],
 			},
@@ -598,8 +629,16 @@ describe("createFolderSession for web folders", () => {
 		expect(isSafeId(proposed.compile.compileId)).toBe(true);
 		expect(proposed.entryById("main")?.path).toBe("index.html");
 		expect(webSource(proposed.doc).toString()).toBe(htmlCopy.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n"));
-		expect(sourceFiles(proposed.doc).find((f) => f.path === "styles.css")?.text?.toString()).toBe(cssCopy);
-		expect(sourceFiles(proposed.doc).find((f) => f.path === "extras/widget.js")?.text?.toString()).toBe(addedJs);
+		expect(
+			sourceFiles(proposed.doc)
+				.find((f) => f.path === "styles.css")
+				?.text?.toString(),
+		).toBe(cssCopy);
+		expect(
+			sourceFiles(proposed.doc)
+				.find((f) => f.path === "extras/widget.js")
+				?.text?.toString(),
+		).toBe(addedJs);
 		const heroAsset = sourceFiles(proposed.doc).find((f) => f.path === "img/hero.png")?.asset;
 		expect(heroAsset?.id).toBe(`local:img/hero.png@${copy.revision}`);
 
@@ -681,7 +720,9 @@ describe("createFolderSession for web folders", () => {
 		await vi.advanceTimersByTimeAsync(100);
 
 		// X3 / W1 / W2: none of the symlinks outside/to .git/to ignored or dotfiles or .xml enter Y.Doc; .txt is allowed data!
-		const docPaths = sourceFiles(session.doc).map((f) => f.path).sort();
+		const docPaths = sourceFiles(session.doc)
+			.map((f) => f.path)
+			.sort();
 		expect(docPaths).toEqual(["app.js", "img/logo.png", "notes.txt", "styles.css"]);
 		expect(store.tab(`file:${ROOT}/up.js`)).toBeUndefined();
 		expect(store.tab(`file:${ROOT}/abs.css`)).toBeUndefined();
@@ -842,7 +883,12 @@ describe("createFolderSession for web folders", () => {
 		const renderHtml = async () => {
 			let out = "";
 			await ctrl.render(
-				{ enclosed: Promise.resolve(true), render: (m: { html: string }) => { out = m.html; } } as never,
+				{
+					enclosed: Promise.resolve(true),
+					render: (m: { html: string }) => {
+						out = m.html;
+					},
+				} as never,
 				1,
 				{ x: 0, y: 0 },
 				() => true,
@@ -954,7 +1000,12 @@ describe("createFolderSession for web folders", () => {
 		const ctrl = new WebController(proposed);
 		let out = "";
 		await ctrl.render(
-			{ enclosed: Promise.resolve(true), render: (m: { html: string }) => { out = m.html; } } as never,
+			{
+				enclosed: Promise.resolve(true),
+				render: (m: { html: string }) => {
+					out = m.html;
+				},
+			} as never,
 			1,
 			{ x: 0, y: 0 },
 			() => true,

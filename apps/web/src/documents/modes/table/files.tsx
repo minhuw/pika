@@ -11,8 +11,8 @@ import { errorText, useStore as useSessionStore } from "../../hooks";
 import type { ModeShell } from "../../mode";
 import { downloadBlob } from "../../transfer";
 import { shownName } from "./CellView";
-import type { AuthorOf } from "./edit/value";
 import { sendEdit } from "./edit/send";
+import type { AuthorOf } from "./edit/value";
 import { INLINE_ICON } from "./icons";
 import { openRowOf } from "./page/store";
 
@@ -21,7 +21,8 @@ export interface FileCell {
 	column: Pick<TableColumn, "id" | "name">;
 }
 type Notify = ModeShell["notify"];
-export const filesIn = (value: CellValue | undefined): readonly FileValue[] => (Array.isArray(value) ? (value as unknown as FileValue[]) : []);
+export const filesIn = (value: CellValue | undefined): readonly FileValue[] =>
+	Array.isArray(value) ? (value as unknown as FileValue[]) : [];
 
 const sizes = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
 /** Non-breaking, so that a number and its unit stay on one line. */
@@ -48,7 +49,8 @@ const anyFileOf = (session: DocumentSession) => session.table?.takesAnyFile ?? N
 function refusalOf(session: DocumentSession, file: File): string | undefined {
 	if (file.size === 0) return "it is empty";
 	if (!isKnownType(file.type) && !anyFileOf(session).get()) return `${file.type || "files of this type"} cannot be stored`;
-	if (file.size > DOCUMENT_LIMITS.assetBytes) return `it has ${sizeText(file.size)}, and a file has at most ${limitText(DOCUMENT_LIMITS.assetBytes)}`;
+	if (file.size > DOCUMENT_LIMITS.assetBytes)
+		return `it has ${sizeText(file.size)}, and a file has at most ${limitText(DOCUMENT_LIMITS.assetBytes)}`;
 	return undefined;
 }
 
@@ -80,7 +82,8 @@ export async function addFiles(session: DocumentSession, notify: Notify, cell: F
 	if (store.getState()[key])
 		return void notify(`${cell.column.name} still takes the files from before. Try again when they are there.`, "error");
 	const problems: string[] = [];
-	const refuse = (file: { name: string }, reason: string) => problems.push(`${shownName(file.name) || "A file"} was not added: ${reason.replace(/\.$/, "")}.`);
+	const refuse = (file: { name: string }, reason: string) =>
+		problems.push(`${shownName(file.name) || "A file"} was not added: ${reason.replace(/\.$/, "")}.`);
 	const say = (text: string | undefined) =>
 		store.setState(({ [key]: _old, ...others }) => (text === undefined ? others : { ...others, [key]: text }), true);
 	const added: FileValue[] = [];
@@ -110,8 +113,10 @@ export async function addFiles(session: DocumentSession, notify: Notify, cell: F
 			for (const file of added.splice(room)) refuse(file, `a cell has at most ${TABLE_LIMITS.filesPerCell} files`);
 			if (added.length > 0) {
 				const value = [...present, ...added] as unknown as CellValue;
-				const problem = sendEdit(session.table!, [{ op: "cells.set", rows: [{ rowId: cell.rowId, cells: { [cell.column.id]: value } }] }], (notice) =>
-					notify(notice, "error"),
+				const problem = sendEdit(
+					session.table!,
+					[{ op: "cells.set", rows: [{ rowId: cell.rowId, cells: { [cell.column.id]: value } }] }],
+					(notice) => notify(notice, "error"),
 				);
 				if (problem) throw new Error(problem);
 			}
@@ -133,8 +138,10 @@ export async function removeFile(session: DocumentSession, notify: Notify, cell:
 		if (at < 0) return;
 		const rest = present.filter((_, i) => i !== at);
 		const value = rest.length > 0 ? (rest as unknown as CellValue) : null;
-		const problem = sendEdit(session.table!, [{ op: "cells.set", rows: [{ rowId: cell.rowId, cells: { [cell.column.id]: value } }] }], (notice) =>
-			notify(notice, "error"),
+		const problem = sendEdit(
+			session.table!,
+			[{ op: "cells.set", rows: [{ rowId: cell.rowId, cells: { [cell.column.id]: value } }] }],
+			(notice) => notify(notice, "error"),
 		);
 		if (problem) throw new Error(problem);
 	} catch (error) {
@@ -220,7 +227,11 @@ function Thumbnail({ session, file }: { session: DocumentSession; file: FileValu
 			current = false;
 		};
 	}, [session, file.id, file.mimeType, file.name, small]);
-	return src ? <img src={src} alt="" className="size-5 shrink-0 rounded-xs object-cover" /> : <Paperclip {...INLINE_ICON} className="mx-[3px] shrink-0 text-subtle" />;
+	return src ? (
+		<img src={src} alt="" className="size-5 shrink-0 rounded-xs object-cover" />
+	) : (
+		<Paperclip {...INLINE_ICON} className="mx-[3px] shrink-0 text-subtle" />
+	);
 }
 
 /** All files of a cell with what can be done with them; in the grid it opens below the cell, on the page of a row it is the field. */
@@ -250,7 +261,13 @@ export function FileList({ cell, value, closed }: { cell: FileCell; value: CellV
 							{shownName(file.name)}
 						</span>
 						<span className="shrink-0 text-meta text-subtle tnum">{sizeText(file.size)}</span>
-						<Button variant="ghost" size="sm" aria-label={`Download ${shownName(file.name)}`} onClick={() => void download(file)} data-download-file="">
+						<Button
+							variant="ghost"
+							size="sm"
+							aria-label={`Download ${shownName(file.name)}`}
+							onClick={() => void download(file)}
+							data-download-file=""
+						>
 							Download
 						</Button>
 						{!closed && (

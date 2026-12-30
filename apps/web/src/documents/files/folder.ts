@@ -8,8 +8,8 @@ import { addSourceFile, chooseLatexMain, cleanPath, sourceFiles, webAssets, webS
 import { hunks, type TextChange } from "@pika/docs-text/merge";
 import {
 	type AgentChange,
-	anchorsOf,
 	type AssetRef,
+	anchorsOf,
 	type ConnectionState,
 	createStore,
 	type DocumentSession,
@@ -27,7 +27,7 @@ import { toLf } from "../../nodes/document-text";
 import { type EditorStore, type FileTab, isDirty, splitLeadingBom, synthesizeDiskText } from "../../nodes/editor";
 import { baseName, dirName, joinPath, type NodeFiles, normalizePosixPath, READ_LIMIT_LABEL, within } from "../../nodes/files";
 import type { FileSession } from "./session";
-import { type SourceFileChange, type SourceFileMarksInput, SourceChanges } from "./sourceChanges";
+import { SourceChanges, type SourceFileChange, type SourceFileMarksInput } from "./sourceChanges";
 import { dropOverwritten } from "./undo";
 
 export type FolderModeType = "latex" | "typst" | "web";
@@ -223,14 +223,12 @@ function isMainDocumentClass(source: string): boolean {
 // Deterministic synchronous SHA-256 for `safeId`-valid `compileId`
 
 const SHA256_K = new Uint32Array([
-	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+	0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+	0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+	0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+	0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+	0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
 function sha256Hex(input: string): string {
@@ -347,7 +345,8 @@ export async function resolveFolderRoot(
 		const cached = listCache.get(norm);
 		if (cached) return cached;
 		const res = await files.request("fs.list", { root: norm });
-		const realRoot = typeof (res as { realRoot?: unknown }).realRoot === "string" ? normalizePosixPath((res as { realRoot: string }).realRoot) : undefined;
+		const realRoot =
+			typeof (res as { realRoot?: unknown }).realRoot === "string" ? normalizePosixPath((res as { realRoot: string }).realRoot) : undefined;
 		const entry = { paths: res.paths, truncated: Boolean(res.truncated), ...(realRoot ? { realRoot } : {}) };
 		listCache.set(norm, entry);
 		return entry;
@@ -527,7 +526,11 @@ function classifyPaths(
 		if (isSkippedPath(modeType, rel, hasBib, mainPdfLower) && !isPinned) continue;
 		if (isTextSourcePath(modeType, rel) || isPinned) {
 			textPaths.push(rel);
-		} else if (modeType === "latex" || (modeType === "typst" && TYPST_BINARY_EXT.test(rel)) || (modeType === "web" && WEB_BINARY_EXT.test(rel))) {
+		} else if (
+			modeType === "latex" ||
+			(modeType === "typst" && TYPST_BINARY_EXT.test(rel)) ||
+			(modeType === "web" && WEB_BINARY_EXT.test(rel))
+		) {
 			assetPaths.push(rel);
 		}
 	}
@@ -1024,10 +1027,7 @@ export function createFolderSession(
 			const current = editors.tab(state.entry.key);
 			if (current?.kind !== "file" || current.disk === undefined) continue;
 			nextWaiting.push(state.entry.path);
-			const diskSig =
-				current.disk.kind === "deleted"
-					? "deleted"
-					: `changed:${current.disk.stat?.hash ?? current.disk.text ?? ""}`;
+			const diskSig = current.disk.kind === "deleted" ? "deleted" : `changed:${current.disk.stat?.hash ?? current.disk.text ?? ""}`;
 			waitingParts.push(`${state.entry.path}\0${diskSig}`);
 		}
 		nextWaiting.sort();
@@ -1389,7 +1389,10 @@ export function createFolderSession(
 		let listed: { paths: string[]; truncated: boolean; realRoot?: string };
 		try {
 			const res = await files.request("fs.list", { root });
-			const realRoot = typeof (res as { realRoot?: unknown }).realRoot === "string" ? normalizePosixPath((res as { realRoot: string }).realRoot) : undefined;
+			const realRoot =
+				typeof (res as { realRoot?: unknown }).realRoot === "string"
+					? normalizePosixPath((res as { realRoot: string }).realRoot)
+					: undefined;
 			listed = { paths: res.paths, truncated: Boolean(res.truncated), ...(realRoot ? { realRoot } : {}) };
 		} catch {
 			return;
@@ -1404,9 +1407,7 @@ export function createFolderSession(
 			if (safe) listedPathSet.add(safe);
 		}
 
-		truncatedWarning = listed.truncated
-			? "This folder has too many files to list completely. Some files may not appear here."
-			: undefined;
+		truncatedWarning = listed.truncated ? "This folder has too many files to list completely. Some files may not appear here." : undefined;
 
 		const changedDirs = new Set(dirtyAssetDirs);
 		dirtyAssetDirs.clear();
@@ -1887,15 +1888,7 @@ export function createFolderSession(
 		if (key) applyYTextWrite(key, webHtmlText, transaction);
 	};
 
-	const onStackItemAdded = ({
-		stackItem,
-		origin,
-		type,
-	}: {
-		stackItem: UndoStackItem;
-		origin: unknown;
-		type: "undo" | "redo";
-	}) => {
+	const onStackItemAdded = ({ stackItem, origin, type }: { stackItem: UndoStackItem; origin: unknown; type: "undo" | "redo" }) => {
 		if (origin === undo && refused) {
 			refused = false;
 			(type === "redo" ? undo.redoStack : undo.undoStack).pop();

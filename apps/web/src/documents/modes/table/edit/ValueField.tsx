@@ -5,6 +5,7 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { cn } from "../../../../components/ui";
+import { Textarea } from "../../../../components/ui/textarea";
 import { historyOf } from "../../../../lib/fieldHistory";
 import { isComposing, useComposition } from "../../../hooks";
 import { fits } from "../CellView";
@@ -52,7 +53,11 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 		if (!scroller) return null;
 		const { left, top } = scroller.getBoundingClientRect();
 		const { width, height } = element.parentElement!.getBoundingClientRect();
-		return { scroller, area: { left, top, right: left + scroller.clientWidth, bottom: top + scroller.clientHeight }, cell: { width, height } };
+		return {
+			scroller,
+			area: { left, top, right: left + scroller.clientWidth, bottom: top + scroller.clientHeight },
+			cell: { width, height },
+		};
 	});
 	// Someone else changed the value, or the edit was taken back; an open field keeps what is written in it.
 	useLayoutEffect(() => {
@@ -129,7 +134,7 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 			<div aria-hidden="true" className={cn("flex min-h-7 min-w-0 flex-1 items-start px-2 py-1", textClass, editing && "invisible")}>
 				{children}
 			</div>
-			<textarea
+			<Textarea
 				ref={field}
 				rows={1}
 				defaultValue={raw}
@@ -141,7 +146,9 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 				aria-label={label}
 				aria-invalid={editing?.problem ? true : undefined}
 				aria-activedescendant={active}
-				{...(editing && options ? { role: "combobox", "aria-expanded": true, "aria-controls": listId, "aria-autocomplete": "list" as const } : {})}
+				{...(editing && options
+					? { role: "combobox", "aria-expanded": true, "aria-controls": listId, "aria-autocomplete": "list" as const }
+					: {})}
 				onFocus={() => !settling.current && editor.open()}
 				onClick={() => editor.open()}
 				{...composition}
@@ -169,7 +176,7 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 					if (document.activeElement !== event.currentTarget && !settling.current) editor.leave();
 				}}
 				className={cn(
-					"absolute inset-x-0 top-0 block w-full resize-none rounded-xs px-2 py-1 text-ink",
+					"absolute inset-x-0 top-0 block min-h-0 w-full resize-none rounded-xs border-0 bg-transparent px-2 py-1 text-ink shadow-none focus:border-0 focus:shadow-none",
 					textClass,
 					editing
 						? "z-10 field-sizing-content max-h-[240px] min-h-full overflow-y-auto bg-raised shadow-float outline-2 -outline-offset-2 outline-accent"
@@ -177,9 +184,7 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 				)}
 				data-value-input={editing ? "open" : "idle"}
 			/>
-			{editing && (
-				<CellPopover editor={editor} column={column} editing={editing} anchor={anchor} listId={listId} />
-			)}
+			{editing && <CellPopover editor={editor} column={column} editing={editing} anchor={anchor} listId={listId} />}
 			{editing && <CellNotes editing={editing} column={column} authorOf={authorOf} anchor={anchor} />}
 		</div>
 	);

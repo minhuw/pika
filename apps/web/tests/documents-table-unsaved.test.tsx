@@ -176,16 +176,20 @@ describe.each(WAYS)("%s", (_name, go) => {
 		it.each([
 			["that covers the grid", true],
 			["at the side", false],
-		])("writes the long text of a page %s", async (_where, full) => {
-			await openPage(full);
-			const { stored, close } = await writeText(text, composing);
-			await go();
-			await tick(1200);
-			expect(stored()).toBe(`Words ${text}`);
-			expect(q("[data-row-page]") === null).toBe(full);
-			arrived();
-			close();
-		}, 30_000);
+		])(
+			"writes the long text of a page %s",
+			async (_where, full) => {
+				await openPage(full);
+				const { stored, close } = await writeText(text, composing);
+				await go();
+				await tick(1200);
+				expect(stored()).toBe(`Words ${text}`);
+				expect(q("[data-row-page]") === null).toBe(full);
+				arrived();
+				close();
+			},
+			30_000,
+		);
 	});
 
 	it("keeps a value that does not fit in a cell, and offers it below the rows", async () => {

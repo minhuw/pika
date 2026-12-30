@@ -9,7 +9,7 @@ import { TriangleAlert, X } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { cn } from "../../../../components/ui";
-import { Button } from "../../../../components/ui/button";
+import { Button, IconButton } from "../../../../components/ui/button";
 import { DRAG_THRESHOLD, edgeScroll } from "../../../dragging";
 import { errorText, isComposing, useStore as useSessionStore } from "../../../hooks";
 import type { ModeShell } from "../../../mode";
@@ -17,14 +17,14 @@ import type { Away } from "../away";
 import { formatNumber } from "../CellView";
 import { StepsRunning } from "../edit/StepsRunning";
 import { addFiles, type FileCell, hasFiles } from "../files";
-import { isSecond, Message } from "../Grid";
 import { RING_INSIDE } from "../focusRing";
+import { isSecond, Message } from "../Grid";
 import { INLINE_ICON } from "../icons";
 import { waitingText } from "../order";
 import { openRowPage } from "../page/store";
 import { Column } from "./Column";
 import { BoardController, type BoardOptions, type CardRef, type Gap } from "./controller";
-import { cardGapAt, COLUMN_CHROME, gapAt, listAt, listOffsets, listsBetween } from "./layout";
+import { COLUMN_CHROME, cardGapAt, gapAt, listAt, listOffsets, listsBetween } from "./layout";
 
 export interface BoardProps {
 	session: DocumentSession;
@@ -77,7 +77,9 @@ export function Board({ session, shell, viewId, input, away, onReady }: BoardPro
 	}, [opened, input]);
 	if (!opened) return null;
 	if (!(opened instanceof BoardController)) {
-		return <Message title="The cards cannot be shown" detail={opened.failure} action={<Retry onClick={() => setAttempt((n) => n + 1)} />} />;
+		return (
+			<Message title="The cards cannot be shown" detail={opened.failure} action={<Retry onClick={() => setAttempt((n) => n + 1)} />} />
+		);
 	}
 	return (
 		<BoardView
@@ -98,13 +100,31 @@ const Retry = ({ onClick }: { onClick: () => void }) => (
 
 type OnFiles = (cell: FileCell, files: File[]) => void;
 
-function BoardView({ board, table, away, onOpen, onFiles }: { board: BoardController; table: TableSession; away: Away | undefined; onOpen: (rowId: string) => void; onFiles: OnFiles }) {
+function BoardView({
+	board,
+	table,
+	away,
+	onOpen,
+	onFiles,
+}: {
+	board: BoardController;
+	table: TableSession;
+	away: Away | undefined;
+	onOpen: (rowId: string) => void;
+	onFiles: OnFiles;
+}) {
 	const group = useStore(board.store, (state) => state.group);
 	const query = useStore(board.store, (state) => state.query);
 	if (!group || !query) return <ChooseGroup board={board} table={table} />;
 	if (away && !query.groups) return <Message {...away} />;
 	if (query.status === "error" && !query.groups)
-		return <Message title="The cards cannot be shown" detail={query.error?.message ?? "The server did not say why."} action={<Retry onClick={() => board.retry()} />} />;
+		return (
+			<Message
+				title="The cards cannot be shown"
+				detail={query.error?.message ?? "The server did not say why."}
+				action={<Retry onClick={() => board.retry()} />}
+			/>
+		);
 	const ignored = query.ignored.find((part) => part.part === "group");
 	if (ignored) return <Message title={`The cards cannot be grouped by ${group.name}`} detail={ignored.message} />;
 	if (!query.groups) return <Message title="Loading the cards…" />;
@@ -129,11 +149,21 @@ function ChooseGroup({ board, table }: { board: BoardController; table: TableSes
 			action={
 				<div className="flex max-w-[480px] flex-wrap justify-center gap-2" data-choose-group="">
 					{ordered.map((column) => (
-						<Button key={column.id} variant="outline" disabled={board.readOnly} onClick={() => board.groupBy(column.id)} data-group-by={column.id}>
+						<Button
+							key={column.id}
+							variant="outline"
+							disabled={board.readOnly}
+							onClick={() => board.groupBy(column.id)}
+							data-group-by={column.id}
+						>
 							{column.name}
 						</Button>
 					))}
-					{notice && <p role="alert" className="w-full text-red">{notice}</p>}
+					{notice && (
+						<p role="alert" className="w-full text-red">
+							{notice}
+						</p>
+					)}
 				</div>
 			}
 		/>
@@ -147,6 +177,11 @@ const ARROWS = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight
 const cardOf = (target: EventTarget | null): CardRef | undefined => {
 	const element = target instanceof Element ? target.closest<HTMLElement>("[data-card]") : null;
 	return element ? { rowId: element.dataset.card!, key: element.dataset.list!, index: Number(element.dataset.index) } : undefined;
+};
+/** A button inside the board that is not the card itself (edit title, marks, toolbar). */
+const controlButton = (target: Element): boolean => {
+	const button = target.closest("button");
+	return Boolean(button && !button.hasAttribute("data-card"));
 };
 
 function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (rowId: string) => void; onFiles: OnFiles }) {
@@ -196,7 +231,9 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 		const pressed = (event: globalThis.MouseEvent) => {
 			if (isSecond(event) && first.current) return;
 			const target = event.target as Element;
-			first.current = { card: root.current?.contains(target) && !target.closest("textarea, button") ? cardOf(target) : undefined };
+			first.current = {
+				card: root.current?.contains(target) && !target.closest("textarea") && !controlButton(target) ? cardOf(target) : undefined,
+			};
 		};
 		// After a key a new one begins.
 		const forget = () => {
@@ -245,7 +282,8 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 		if (ghost.current) ghost.current.style.transform = `translate(${x + 8}px, ${y + 8}px)`;
 		const now = board.state.drag;
 		const element = root.current!;
-		if (now?.kind === "column") board.dragColumn(now.key, gapAt(listOffsets(board.state.lists), x - element.getBoundingClientRect().left + element.scrollLeft));
+		if (now?.kind === "column")
+			board.dragColumn(now.key, gapAt(listOffsets(board.state.lists), x - element.getBoundingClientRect().left + element.scrollLeft));
 		else if (now) {
 			const gap = gapUnder(x, y);
 			if (gap) board.dragOver(gap);
@@ -293,7 +331,7 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 	const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
 		const target = event.target as Element;
 		// A finger scrolls.
-		if (event.button !== 0 || event.pointerType === "touch" || target.closest("textarea, button")) return;
+		if (event.button !== 0 || event.pointerType === "touch" || target.closest("textarea") || controlButton(target)) return;
 		const card = cardOf(target);
 		const head = target.closest<HTMLElement>("[data-column-head]");
 		const at = { x: event.clientX, y: event.clientY };
@@ -310,7 +348,11 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 		if (!board.state.drag) {
 			if (Math.hypot(event.clientX - now.x, event.clientY - now.y) <= DRAG_THRESHOLD) return;
 			event.currentTarget.setPointerCapture(event.pointerId);
-			if ("column" in now) board.dragColumn(now.column, lists.findIndex((list) => list.key === now.column));
+			if ("column" in now)
+				board.dragColumn(
+					now.column,
+					lists.findIndex((list) => list.key === now.column),
+				);
 			else if (!board.pickUp(board.locate(now.card.rowId) ?? now.card, "pointer")) {
 				press.current = undefined;
 				return;
@@ -358,7 +400,7 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 			board.takeBack(event.shiftKey ? "redo" : "undo");
 			return;
 		}
-		if (mod || event.altKey || target.closest("button")) return;
+		if (mod || event.altKey || controlButton(target)) return;
 		const arrow = key in ARROWS ? ARROWS[key as keyof typeof ARROWS] : undefined;
 		const { drag: carried, focus: card } = board.state;
 		if (carried) {
@@ -409,7 +451,7 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 				}}
 				onClick={onClick}
 				onDoubleClick={(event) => {
-					if ((event.target as Element).closest("textarea, button")) return;
+					if ((event.target as Element).closest("textarea") || controlButton(event.target as Element)) return;
 					const card = first.current ? first.current.card : cardOf(event.target);
 					if (card) onOpen(card.rowId);
 				}}
@@ -427,7 +469,12 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 						) : null,
 					)}
 					{drag?.kind === "column" && (
-						<div aria-hidden="true" className="absolute inset-y-4 w-0.5 rounded-full bg-accent" style={{ left: offsets[drag.gap]! - 7 }} data-column-line="" />
+						<div
+							aria-hidden="true"
+							className="absolute inset-y-4 w-0.5 rounded-full bg-accent"
+							style={{ left: offsets[drag.gap]! - 7 }}
+							data-column-line=""
+						/>
 					)}
 				</div>
 			</div>
@@ -438,7 +485,11 @@ function Columns({ board, onOpen, onFiles }: { board: BoardController; onOpen: (
 				{said}
 			</p>
 			{carried && (
-				<div ref={ghost} className="pointer-events-none fixed top-0 left-0 z-50 max-w-[240px] rounded-sm border border-line-strong bg-float px-2 py-1 text-ui shadow-float" data-ghost="">
+				<div
+					ref={ghost}
+					className="pointer-events-none fixed top-0 left-0 z-50 max-w-[240px] rounded-sm border border-line-strong bg-float px-2 py-1 text-ui shadow-float"
+					data-ghost=""
+				>
 					<span className="block truncate font-medium">
 						{carried.cards.length > 1 ? `${formatNumber(carried.cards.length)} cards` : board.title(board.state.focusRow)}
 					</span>
@@ -460,9 +511,21 @@ function BoardStatus({ board }: { board: BoardController }) {
 	if (!query) return null;
 	const { waiting, total, ignored } = query;
 	return (
-		<div className={cn("@container flex min-h-7 shrink-0 items-center gap-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-board-status="">
+		<div
+			className={cn(
+				"@container flex min-h-7 shrink-0 items-center gap-2 border-t border-line bg-page px-2 text-meta text-muted",
+				RING_INSIDE,
+			)}
+			data-board-status=""
+		>
 			{waiting.count > 0 && (
-				<Button variant="ghost" size="sm" className="gap-2 text-yellow not-disabled:hover:text-yellow" onClick={() => board.apply()} data-waiting="">
+				<Button
+					variant="ghost"
+					size="sm"
+					className="gap-2 text-yellow not-disabled:hover:text-yellow"
+					onClick={() => board.apply()}
+					data-waiting=""
+				>
 					<span className="size-2 shrink-0 rounded-full bg-yellow-glyph" />
 					{waitingText(waiting)}
 				</Button>
@@ -470,7 +533,9 @@ function BoardStatus({ board }: { board: BoardController }) {
 			{ignored.length > 0 && (
 				<span className="flex min-w-0 items-center gap-1" title={ignored.map(({ message }) => message).join("\n")} data-ignored="">
 					<TriangleAlert {...INLINE_ICON} className="shrink-0" />
-					<span className="truncate">{ignored.length === 1 ? `Not applied: ${ignored[0]!.message}` : `${ignored.length} settings are not applied`}</span>
+					<span className="truncate">
+						{ignored.length === 1 ? `Not applied: ${ignored[0]!.message}` : `${ignored.length} settings are not applied`}
+					</span>
 				</span>
 			)}
 			<span role="status" className="flex min-w-0 flex-1 items-center gap-1">
@@ -480,9 +545,9 @@ function BoardStatus({ board }: { board: BoardController }) {
 						<span className="truncate text-ink" title={notice} data-notice="">
 							{notice}
 						</span>
-						<button type="button" aria-label="Dismiss" className="flex size-6 shrink-0 items-center justify-center rounded-xs hover:bg-hover" onClick={() => board.say(undefined)}>
+						<IconButton label="Dismiss" size="icon-xs" onClick={() => board.say(undefined)}>
 							<X {...INLINE_ICON} />
-						</button>
+						</IconButton>
 					</>
 				)}
 			</span>
@@ -490,7 +555,9 @@ function BoardStatus({ board }: { board: BoardController }) {
 			{carrying ? (
 				<span className="shrink-0 text-ink">Arrow keys move, Enter drops, Escape cancels</span>
 			) : (
-				selected > 0 && idle && !board.readOnly && <span className="shrink-0 text-subtle">Space moves the {selected > 1 ? "cards" : "card"}</span>
+				selected > 0 &&
+				idle &&
+				!board.readOnly && <span className="shrink-0 text-subtle">Space moves the {selected > 1 ? "cards" : "card"}</span>
 			)}
 			{selected > 1 && <span className="shrink-0 tnum">{formatNumber(selected)} selected</span>}
 			<span className="shrink-0 text-subtle tnum">{total === 1 ? "1 card" : `${formatNumber(total)} cards`}</span>

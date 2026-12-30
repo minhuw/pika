@@ -91,10 +91,18 @@ export function keptUnposted(draft: Draft): Kept {
 export const useRefusedComments = (session: DocumentSession): readonly RefusedComment[] =>
 	useStore<readonly RefusedComment[]>(session.refusedComments ?? NONE);
 
-const keptLost = ({ text }: LostText): Kept => ({ label: "Text in something that was deleted elsewhere", place: "in something that was deleted elsewhere", text: sanitize(text) });
+const keptLost = ({ text }: LostText): Kept => ({
+	label: "Text in something that was deleted elsewhere",
+	place: "in something that was deleted elsewhere",
+	text: sanitize(text),
+});
 const useLostTexts = (session: DocumentSession): readonly LostText[] => useStore<readonly LostText[]>(session.lostTexts ?? NONE);
 
-const keptField = ({ label, text }: Pick<ReturnedFieldEntry, "label" | "text">): Kept => ({ label: sanitize(label), place: `as “${sanitize(label)}”`, text: sanitize(text) });
+const keptField = ({ label, text }: Pick<ReturnedFieldEntry, "label" | "text">): Kept => ({
+	label: sanitize(label),
+	place: `as “${sanitize(label)}”`,
+	text: sanitize(text),
+});
 
 const NO_ERRORS: readonly OutboxError[] = [];
 export function useOutboxErrors(session: DocumentSession): readonly OutboxError[] {
@@ -294,7 +302,17 @@ export const REFUSED_FRAME =
 
 /** Over the content of a document that has no list of its own. */
 /** `fieldsOnly`: the words that their fields could not write, for a document that lists the rest. */
-export function OnlyHere({ session, readOnly, onEmpty, fieldsOnly = false }: { session: DocumentSession; readOnly: boolean; onEmpty: () => void; fieldsOnly?: boolean }) {
+export function OnlyHere({
+	session,
+	readOnly,
+	onEmpty,
+	fieldsOnly = false,
+}: {
+	session: DocumentSession;
+	readOnly: boolean;
+	onEmpty: () => void;
+	fieldsOnly?: boolean;
+}) {
 	const left = useLeft(session);
 	const isGone = useStorePart(session.connection, isDeleted);
 	const composing = useComposing(isGone);
@@ -312,7 +330,15 @@ export function OnlyHere({ session, readOnly, onEmpty, fieldsOnly = false }: { s
 	return (
 		<div ref={list} tabIndex={-1} className={REFUSED_FRAME} data-only-here="">
 			{comments.map((comment) => (
-				<RefusedCommentNotice key={comment.id} comment={comment} onDiscard={readOnly ? undefined : () => setAsking({ kept: keptComment(comment), discard: () => session.discardRefusedComment?.(comment.id) })} />
+				<RefusedCommentNotice
+					key={comment.id}
+					comment={comment}
+					onDiscard={
+						readOnly
+							? undefined
+							: () => setAsking({ kept: keptComment(comment), discard: () => session.discardRefusedComment?.(comment.id) })
+					}
+				/>
 			))}
 			{lost.map((text) => (
 				<RefusedNotice
@@ -331,7 +357,11 @@ export function OnlyHere({ session, readOnly, onEmpty, fieldsOnly = false }: { s
 					id={err.id}
 					text={err.words}
 					folded={sanitize(err.words || err.id)}
-					onDiscard={readOnly ? undefined : () => setAsking({ kept: keptOutboxError(err), discard: () => session.holder?.get().dismissError(err.id) })}
+					onDiscard={
+						readOnly
+							? undefined
+							: () => setAsking({ kept: keptOutboxError(err), discard: () => session.holder?.get().dismissError(err.id) })
+					}
 				>
 					Entry {sanitize(err.id)} could not be saved: {sanitize(err.reason)}.
 				</RefusedNotice>
@@ -418,7 +448,10 @@ export function DiscardQuestion({ kept, onCancel, onConfirm }: { kept: Kept; onC
 		return (
 			<ConfirmDialog title="Discard this paste?" confirmLabel="Discard the paste" onCancel={onCancel} onConfirm={onConfirm}>
 				<span className="break-words">
-					{paste.what}: {paste.text === undefined ? "only this entry is left, without the text." : "the text is stored only on this device. After this it is gone."}
+					{paste.what}:{" "}
+					{paste.text === undefined
+						? "only this entry is left, without the text."
+						: "the text is stored only on this device. After this it is gone."}
 				</span>
 			</ConfirmDialog>
 		);

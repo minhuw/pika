@@ -16,7 +16,10 @@ export interface Layout {
 const KEY = "pika-document-layouts";
 /** The documents laid out last; older ones open as new ones do. */
 const MAX_DOCUMENTS = 200;
-const VALUES: { [K in keyof Layout]: readonly Layout[K][] } = { view: ["split", "source", "preview"], device: ["desktop", "tablet", "phone"] };
+const VALUES: { [K in keyof Layout]: readonly Layout[K][] } = {
+	view: ["split", "source", "preview"],
+	device: ["desktop", "tablet", "phone"],
+};
 
 /** What this page has set, for a browser that stores nothing. */
 const known = new Map<string, Partial<Layout>>();
@@ -32,7 +35,9 @@ function readable(value: unknown): Partial<Layout> {
 function stored(): [string, unknown][] {
 	try {
 		const value: unknown = JSON.parse(readLocal(KEY) ?? "[]");
-		return Array.isArray(value) ? value.filter((item): item is [string, unknown] => Array.isArray(item) && typeof item[0] === "string") : [];
+		return Array.isArray(value)
+			? value.filter((item): item is [string, unknown] => Array.isArray(item) && typeof item[0] === "string")
+			: [];
 	} catch {
 		// Not written by this version of pika, so there is nothing to go by.
 		return [];

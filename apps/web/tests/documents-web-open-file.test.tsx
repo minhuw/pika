@@ -5,8 +5,8 @@ import type { FileProposal } from "@pika/protocol";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import OpenFile from "../src/documents/OpenFile";
 import type { FrameEvent } from "../src/documents/modes/web/frame";
+import OpenFile from "../src/documents/OpenFile";
 import { loadMode, MODE_LOADERS } from "../src/documents/registry";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { Requests, RequestType, Results } from "../src/nodes/contract";
@@ -414,7 +414,7 @@ describe("Web folders in OpenFile", () => {
 			const beforeCount = frameState.rendered.length;
 			fireEvent.click(cssButton);
 			await waitFor(() => {
-				expect(document.querySelector('[data-file-path]')?.textContent).toContain("styles.css");
+				expect(document.querySelector("[data-file-path]")?.textContent).toContain("styles.css");
 			});
 			const cssModel = monaco.editor.getModels().find((m) => m.getValue().includes("#111111"));
 			expect(cssModel).toBeDefined();
@@ -530,7 +530,7 @@ describe("Web folders in OpenFile", () => {
 			const cssButton = document.querySelector<HTMLButtonElement>('[data-web-file="styles.css"] button')!;
 			fireEvent.click(cssButton);
 			await waitFor(() => {
-				expect(document.querySelector('[data-file-path]')?.textContent).toContain("styles.css");
+				expect(document.querySelector("[data-file-path]")?.textContent).toContain("styles.css");
 			});
 			const cssModel = monaco.editor.getModels().find((m) => m.getValue().includes("#334455"));
 			expect(cssModel).toBeDefined();
@@ -794,11 +794,14 @@ describe("Web folders in OpenFile", () => {
 				h.emitDirChange(SITE_ROOT);
 			});
 
-			const absentCss = await waitFor(() => {
-				const el = document.querySelector<HTMLElement>('[data-absent-file="styles.css"]');
-				expect(el).not.toBeNull();
-				return el!;
-			}, { timeout: 10_000 });
+			const absentCss = await waitFor(
+				() => {
+					const el = document.querySelector<HTMLElement>('[data-absent-file="styles.css"]');
+					expect(el).not.toBeNull();
+					return el!;
+				},
+				{ timeout: 10_000 },
+			);
 			expect(document.querySelector("[data-file-path]")?.textContent).toContain("styles.css");
 			expect(document.querySelector("[data-file-bar]")?.textContent).toContain("feature-no-css");
 			expect(document.querySelector("[data-file-state]")).toBeNull();
@@ -832,11 +835,14 @@ describe("Web folders in OpenFile", () => {
 				h.emitDirChange(SITE_ROOT);
 			});
 
-			const absentHtml = await waitFor(() => {
-				const el = document.querySelector<HTMLElement>('[data-absent-file="index.html"]');
-				expect(el).not.toBeNull();
-				return el!;
-			}, { timeout: 10_000 });
+			const absentHtml = await waitFor(
+				() => {
+					const el = document.querySelector<HTMLElement>('[data-absent-file="index.html"]');
+					expect(el).not.toBeNull();
+					return el!;
+				},
+				{ timeout: 10_000 },
+			);
 			expect(document.querySelector("[data-file-path]")?.textContent).toContain("index.html");
 			expect(absentHtml.textContent).toContain("This file is not on the branch feature-no-html.");
 			expect(document.querySelector("[data-source-editor]")).toBeNull();
@@ -861,11 +867,14 @@ describe("Web folders in OpenFile", () => {
 			act(() => {
 				h.emitDirChange(SITE_ROOT);
 			});
-			const bar = await waitFor(() => {
-				const el = document.querySelector<HTMLElement>('[data-disk-change="deleted"]');
-				expect(el).not.toBeNull();
-				return el!;
-			}, { timeout: 10_000 });
+			const bar = await waitFor(
+				() => {
+					const el = document.querySelector<HTMLElement>('[data-disk-change="deleted"]');
+					expect(el).not.toBeNull();
+					return el!;
+				},
+				{ timeout: 10_000 },
+			);
 			expect(bar.querySelector("[data-disk-overwrite]")?.textContent).toBe("Write it again");
 			expect(htmlEditorBack.getOption(monaco.editor.EditorOption.readOnly)).toBe(true);
 		} finally {

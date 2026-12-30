@@ -14,150 +14,555 @@
 }
 /* The larger margin of two neighbours holds, whatever hidden thing is between them. Only what needs more room than the block before
    leaves has a margin above, so that below a heading the heading's own holds, for every kind of block. */
-.doc-prose > * { margin: 0 0 10px; }
-.doc-prose > h1 { margin: 24px 0 10px; }
-.doc-prose > h2 { margin: 20px 0 6px; }
-.doc-prose > :is(h3, h4, h5, h6) { margin: 22px 0 8px; }
-.doc-prose > table { margin-bottom: 12px; }
-.doc-prose > .doc-code { margin-bottom: 14px; }
-.doc-prose > .doc-code[data-kind="math"] { margin: 12px 0; }
-.doc-prose > :is(h1, h2, h3, h4, h5, h6) + .doc-code { margin-top: 0; }
-.doc-prose > :first-child { margin-top: 0; }
+.doc-prose > * {
+	margin: 0 0 10px;
+}
+.doc-prose > h1 {
+	margin: 24px 0 10px;
+}
+.doc-prose > h2 {
+	margin: 20px 0 6px;
+}
+.doc-prose > :is(h3, h4, h5, h6) {
+	margin: 22px 0 8px;
+}
+.doc-prose > table {
+	margin-bottom: 12px;
+}
+.doc-prose > .doc-code {
+	margin-bottom: 14px;
+}
+.doc-prose > .doc-code[data-kind="math"] {
+	margin: 12px 0;
+}
+.doc-prose > :is(h1, h2, h3, h4, h5, h6) + .doc-code {
+	margin-top: 0;
+}
+.doc-prose > :first-child {
+	margin-top: 0;
+}
 /* The text face, not the display face: that one is drawn tighter, and "1." then sticks to the Chinese after it. */
-.doc-prose :is(h1, h2, h3, h4, h5, h6) { font-weight: 600; }
-.doc-prose h1 { font-size: var(--text-title); line-height: var(--text-title--line-height); }
-.doc-prose h2 { font-size: var(--text-heading); line-height: var(--text-heading--line-height); }
-.doc-prose strong { font-weight: 600; }
-.doc-prose a { color: var(--color-ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--color-subtle); }
-.doc-prose :not(pre) > code { font-family: var(--font-mono); font-size: var(--text-ui); line-height: 1; padding: 1px 5px; border-radius: var(--radius-xs); background: var(--color-soft); }
-.doc-prose :is(h1, h2) > code { font-size: 0.86em; }
-.doc-prose :is(th, td) > code { font-size: var(--text-ui); }
-.doc-prose blockquote { border-left: 2px solid var(--color-line-strong); padding-left: 14px; color: var(--color-muted); }
+.doc-prose :is(h1, h2, h3, h4, h5, h6) {
+	font-weight: 600;
+}
+.doc-prose h1 {
+	font-size: var(--text-title);
+	line-height: var(--text-title--line-height);
+}
+.doc-prose h2 {
+	font-size: var(--text-heading);
+	line-height: var(--text-heading--line-height);
+}
+.doc-prose strong {
+	font-weight: 600;
+}
+.doc-prose a {
+	color: var(--color-ink);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+	text-decoration-color: var(--color-subtle);
+}
+.doc-prose :not(pre) > code {
+	font-family: var(--font-mono);
+	font-size: var(--text-ui);
+	line-height: 1;
+	padding: 1px 5px;
+	border-radius: var(--radius-xs);
+	background: var(--color-soft);
+}
+.doc-prose :is(h1, h2) > code {
+	font-size: 0.86em;
+}
+.doc-prose :is(th, td) > code {
+	font-size: var(--text-ui);
+}
+.doc-prose blockquote {
+	border-left: 2px solid var(--color-line-strong);
+	padding-left: 14px;
+	color: var(--color-muted);
+}
 .doc-prose blockquote > * + *,
-.doc-prose .doc-item > * + * { margin-top: 8px; }
-.doc-prose .doc-item > :is(ul, ol) { margin-top: 4px; }
-.doc-prose hr { border: 0; border-top: 1px solid var(--color-line-strong); margin: 24px 0; }
-.doc-prose hr.ProseMirror-selectednode { border-top-color: var(--color-blue-glyph); outline: none; }
-.doc-prose:not(:focus-within) hr.ProseMirror-selectednode { border-top-color: var(--color-subtle); }
-.doc-prose ul { list-style: disc; padding-left: 20px; }
-.doc-prose ul ul { list-style: circle; }
-.doc-prose ol { list-style: decimal; padding-left: 20px; }
-.doc-prose li + li { margin-top: 8px; }
-.doc-prose [data-tight] > li + li { margin-top: 4px; }
-.doc-prose li::marker { color: var(--color-subtle); font-variant-numeric: tabular-nums; }
-.doc-prose .doc-task-item { list-style: none; position: relative; }
-.doc-prose .doc-task { position: absolute; left: -20px; top: 6px; width: 14px; height: 14px; accent-color: var(--color-accent); }
-.doc-prose .doc-task-item[data-done] > .doc-item > p:first-child { color: var(--color-subtle); text-decoration: line-through; }
+.doc-prose .doc-item > * + * {
+	margin-top: 8px;
+}
+.doc-prose .doc-item > :is(ul, ol) {
+	margin-top: 4px;
+}
+.doc-prose hr {
+	border: 0;
+	border-top: 1px solid var(--color-line-strong);
+	margin: 24px 0;
+}
+.doc-prose hr.ProseMirror-selectednode {
+	border-top-color: var(--color-blue-glyph);
+	outline: none;
+}
+.doc-prose:not(:focus-within) hr.ProseMirror-selectednode {
+	border-top-color: var(--color-subtle);
+}
+.doc-prose ul {
+	list-style: disc;
+	padding-left: 20px;
+}
+.doc-prose ul ul {
+	list-style: circle;
+}
+.doc-prose ol {
+	list-style: decimal;
+	padding-left: 20px;
+}
+.doc-prose li + li {
+	margin-top: 8px;
+}
+.doc-prose [data-tight] > li + li {
+	margin-top: 4px;
+}
+.doc-prose li::marker {
+	color: var(--color-subtle);
+	font-variant-numeric: tabular-nums;
+}
+.doc-prose .doc-task-item {
+	list-style: none;
+	position: relative;
+}
+.doc-prose .doc-task {
+	position: absolute;
+	left: -20px;
+	top: 6px;
+	width: 14px;
+	height: 14px;
+	accent-color: var(--color-accent);
+}
+.doc-prose .doc-task-item[data-done] > .doc-item > p:first-child {
+	color: var(--color-subtle);
+	text-decoration: line-through;
+}
 
-.doc-prose .doc-code { position: relative; border-radius: var(--radius-sm); background: var(--color-soft); }
-.doc-prose .doc-code pre { font-family: var(--font-mono); font-size: var(--text-ui); line-height: var(--text-ui--line-height); white-space: pre; overflow-x: auto; padding: 12px 14px; }
-.doc-prose .doc-code-language { display: block; width: calc(var(--chars) * 1ch + 40px); max-width: 100%; height: 28px; padding: 0 8px 0 10px; border-radius: var(--radius-xs); font-family: var(--font-mono); font-size: var(--text-meta); color: var(--color-subtle); background: var(--color-soft); }
-.doc-prose .doc-code-language:not(:disabled):hover { color: var(--color-ink); }
-.doc-prose .doc-code-language + pre { border-top: 1px solid var(--color-line); }
+.doc-prose .doc-code {
+	position: relative;
+	border-radius: var(--radius-sm);
+	background: var(--color-soft);
+}
+.doc-prose .doc-code pre {
+	font-family: var(--font-mono);
+	font-size: var(--text-ui);
+	line-height: var(--text-ui--line-height);
+	white-space: pre;
+	overflow-x: auto;
+	padding: 12px 14px;
+}
+.doc-prose .doc-code-language {
+	display: block;
+	width: calc(var(--chars) * 1ch + 40px);
+	max-width: 100%;
+	height: 28px;
+	padding: 0 8px 0 10px;
+	border-radius: var(--radius-xs);
+	font-family: var(--font-mono);
+	font-size: var(--text-meta);
+	color: var(--color-subtle);
+	background: var(--color-soft);
+}
+.doc-prose .doc-code-language:not(:disabled):hover {
+	color: var(--color-ink);
+}
+.doc-prose .doc-code-language + pre {
+	border-top: 1px solid var(--color-line);
+}
 /* A drawn diagram has no head of its own. */
-.doc-prose .doc-code[data-kind="diagram"]:not(.doc-focus) > .doc-code-language { position: absolute; z-index: 1; top: 4px; right: 4px; height: 24px; opacity: 0; }
+.doc-prose .doc-code[data-kind="diagram"]:not(.doc-focus) > .doc-code-language {
+	position: absolute;
+	z-index: 1;
+	top: 4px;
+	right: 4px;
+	height: 24px;
+	opacity: 0;
+}
 .doc-prose .doc-code:hover > .doc-code-language,
-.doc-prose .doc-code > .doc-code-language:focus { opacity: 1 !important; }
-.doc-prose .doc-code-preview:empty { display: none; }
-.doc-prose .doc-code-preview { padding: 14px 16px; overflow-x: auto; cursor: default; text-align: center; }
+.doc-prose .doc-code > .doc-code-language:focus {
+	opacity: 1 !important;
+}
+.doc-prose .doc-code-preview:empty {
+	display: none;
+}
+.doc-prose .doc-code-preview {
+	padding: 14px 16px;
+	overflow-x: auto;
+	cursor: default;
+	text-align: center;
+}
 /* Diagrams only: KaTeX draws roots, wide accents, and braces as SVG whose height it sets itself. */
-.doc-prose .doc-code[data-kind="diagram"] > .doc-code-preview svg { max-width: 100%; height: auto; margin: 0 auto; }
-.doc-prose .doc-code-preview .katex-display { margin: 0; }
-.doc-prose .doc-code-preview .katex { font-size: var(--text-heading); }
-.doc-prose .doc-problem { font-size: var(--text-meta); text-align: left; white-space: pre-wrap; color: var(--color-red); }
+.doc-prose .doc-code[data-kind="diagram"] > .doc-code-preview svg {
+	max-width: 100%;
+	height: auto;
+	margin: 0 auto;
+}
+.doc-prose .doc-code-preview .katex-display {
+	margin: 0;
+}
+.doc-prose .doc-code-preview .katex {
+	font-size: var(--text-heading);
+}
+.doc-prose .doc-problem {
+	font-size: var(--text-meta);
+	text-align: left;
+	white-space: pre-wrap;
+	color: var(--color-red);
+}
 
 /* The table itself scrolls; the rows inside it take the whole column, or more where words need it. */
-.doc-prose table { display: block; overflow-x: auto; font-size: var(--text-talk); line-height: var(--text-talk--line-height); font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
-.doc-prose table > tbody { display: table; width: 100%; border-collapse: collapse; }
-.doc-prose :is(th, td) { border: 0; border-bottom: 1px solid var(--color-line); padding: 7px 10px; text-align: left; vertical-align: middle; min-width: 48px; }
-.doc-prose th { padding-block: 6px; font-size: var(--text-meta); line-height: var(--text-meta--line-height); font-weight: 500; color: var(--color-subtle); border-bottom-color: var(--color-line-strong); }
-.doc-prose :is(th, td):first-child { padding-left: 0; font-weight: 500; }
-.doc-prose :is(th, td):last-child { padding-right: 0; }
-.doc-prose .selectedCell::after { background: var(--selection); }
+.doc-prose table {
+	display: block;
+	overflow-x: auto;
+	font-size: var(--text-talk);
+	line-height: var(--text-talk--line-height);
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: break-word;
+}
+.doc-prose table > tbody {
+	display: table;
+	width: 100%;
+	border-collapse: collapse;
+}
+.doc-prose :is(th, td) {
+	border: 0;
+	border-bottom: 1px solid var(--color-line);
+	padding: 7px 10px;
+	text-align: left;
+	vertical-align: middle;
+	min-width: 48px;
+}
+.doc-prose th {
+	padding-block: 6px;
+	font-size: var(--text-meta);
+	line-height: var(--text-meta--line-height);
+	font-weight: 500;
+	color: var(--color-subtle);
+	border-bottom-color: var(--color-line-strong);
+}
+.doc-prose :is(th, td):first-child {
+	padding-left: 0;
+	font-weight: 500;
+}
+.doc-prose :is(th, td):last-child {
+	padding-right: 0;
+}
+.doc-prose .selectedCell::after {
+	background: var(--selection);
+}
 
-.doc-prose .doc-image { display: inline-block; max-width: 100%; }
-.doc-prose .doc-image img { max-width: 100%; height: auto; border-radius: var(--radius-sm); }
-.doc-prose .doc-image-note { font-size: 12px; color: var(--color-subtle); }
-.doc-prose .doc-image-note:not(:empty) { display: inline-block; padding: 4px 8px; border-radius: var(--radius-sm); background: var(--color-soft); }
-.doc-prose .doc-inline-source[data-kind="raw_inline"] { font-family: var(--font-mono); font-size: 0.8em; color: var(--color-subtle); }
-.doc-prose .doc-block-source pre { font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; padding: 8px 12px; border-radius: var(--radius-sm); color: var(--color-muted); background: var(--color-soft); }
-.doc-prose .doc-source-field { font-family: var(--font-mono); font-size: 13px; line-height: 1.5; min-width: 180px; padding: 4px 8px; border: 1px solid var(--color-line-strong); border-radius: var(--radius-sm); background: var(--color-raised); color: var(--color-ink); }
-.doc-prose .doc-block-source .doc-source-field { width: 100%; }
-.doc-prose .ProseMirror-selectednode { outline: 2px solid var(--color-blue-glyph); outline-offset: 2px; border-radius: var(--radius-xs); }
+.doc-prose .doc-image {
+	display: inline-block;
+	max-width: 100%;
+}
+.doc-prose .doc-image img {
+	max-width: 100%;
+	height: auto;
+	border-radius: var(--radius-sm);
+}
+.doc-prose .doc-image-note {
+	font-size: 12px;
+	color: var(--color-subtle);
+}
+.doc-prose .doc-image-note:not(:empty) {
+	display: inline-block;
+	padding: 4px 8px;
+	border-radius: var(--radius-sm);
+	background: var(--color-soft);
+}
+.doc-prose .doc-inline-source[data-kind="raw_inline"] {
+	font-family: var(--font-mono);
+	font-size: 0.8em;
+	color: var(--color-subtle);
+}
+.doc-prose .doc-block-source pre {
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	padding: 8px 12px;
+	border-radius: var(--radius-sm);
+	color: var(--color-muted);
+	background: var(--color-soft);
+}
+.doc-prose .doc-source-field {
+	font-family: var(--font-mono);
+	font-size: 13px;
+	line-height: 1.5;
+	min-width: 180px;
+	padding: 4px 8px;
+	border: 1px solid var(--color-line-strong);
+	border-radius: var(--radius-sm);
+	background: var(--color-raised);
+	color: var(--color-ink);
+}
+.doc-prose .doc-block-source .doc-source-field {
+	width: 100%;
+}
+.doc-prose .ProseMirror-selectednode {
+	outline: 2px solid var(--color-blue-glyph);
+	outline-offset: 2px;
+	border-radius: var(--radius-xs);
+}
 /* As in the code editor, what is selected turns grey while the keyboard is elsewhere. */
-.doc-prose:not(:focus-within) .ProseMirror-selectednode { outline-color: var(--color-subtle); }
+.doc-prose:not(:focus-within) .ProseMirror-selectednode {
+	outline-color: var(--color-subtle);
+}
 
 /* The text column holds 40 Chinese characters. With notes there is a column of them, or in a narrow view a strip of marks. */
-.doc-view { container-type: inline-size; }
-.doc-page { position: relative; max-width: 712px; margin: 0 auto; padding: 24px 72px 40vh 32px; }
-.doc-notes { position: absolute; top: 0; bottom: 0; right: 8px; width: 48px; }
-.doc-page:not([data-notes]) > .doc-notes { visibility: hidden; }
+.doc-view {
+	container-type: inline-size;
+}
+.doc-page {
+	position: relative;
+	max-width: 712px;
+	margin: 0 auto;
+	padding: 24px 72px 40vh 32px;
+}
+.doc-notes {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	right: 8px;
+	width: 48px;
+}
+.doc-page:not([data-notes]) > .doc-notes {
+	visibility: hidden;
+}
 @media (max-width: 639px) {
-	.doc-page { padding: 16px 16px 40vh 16px; }
-	.doc-page[data-notes] { padding-right: 48px; }
-	.doc-notes { right: 6px; width: 36px; }
+	.doc-page {
+		padding: 16px 16px 40vh 16px;
+	}
+	.doc-page[data-notes] {
+		padding-right: 48px;
+	}
+	.doc-notes {
+		right: 6px;
+		width: 36px;
+	}
 }
 /* An agent may add the first card while the owner is typing. Reserve the
    same room before and after it arrives, even with the dock open. */
 @media (width > 1280px) {
-@container (min-width: 816px) {
-	.doc-page { max-width: 916px; padding-right: 276px; }
-	.doc-page > .doc-notes { width: 244px; }
-}
+	@container (min-width: 816px) {
+		.doc-page {
+			max-width: 916px;
+			padding-right: 276px;
+		}
+		.doc-page > .doc-notes {
+			width: 244px;
+		}
+	}
 }
 
 /* A comment is amber with a thin line; the card beside it says who has the word. The source modes have marks of the
    same name and other colours, and their styles stay loaded: these name their own parent and leave nothing open. */
-.doc-prose .doc-mark { cursor: pointer; border-radius: 2px; box-shadow: none; border: 0; text-underline-offset: 5px; }
-.doc-prose .doc-mark-thread { background: var(--color-mark-wait); text-decoration: underline solid 1px var(--color-mark-line); }
-.doc-prose .doc-mark-thread:is(.doc-mark-active, :hover) { background: var(--color-mark-wait-active); }
+.doc-prose .doc-mark {
+	cursor: pointer;
+	border-radius: 2px;
+	box-shadow: none;
+	border: 0;
+	text-underline-offset: 5px;
+}
+.doc-prose .doc-mark-thread {
+	background: var(--color-mark-wait);
+	text-decoration: underline solid 1px var(--color-mark-line);
+}
+.doc-prose .doc-mark-thread:is(.doc-mark-active, :hover) {
+	background: var(--color-mark-wait-active);
+}
 /* Inline code that is commented on as a whole: the mark covers its chip, padding and all. */
-.doc-prose :not(pre) > code:has(> .doc-mark-chip) { background: none; }
-.doc-prose .doc-mark-thread.doc-mark-chip { margin: 0 -5px; padding: 1px 5px; border-radius: var(--radius-xs); text-decoration: none; box-shadow: inset 0 -1px 0 var(--color-mark-line); }
+.doc-prose :not(pre) > code:has(> .doc-mark-chip) {
+	background: none;
+}
+.doc-prose .doc-mark-thread.doc-mark-chip {
+	margin: 0 -5px;
+	padding: 1px 5px;
+	border-radius: var(--radius-xs);
+	text-decoration: none;
+	box-shadow: inset 0 -1px 0 var(--color-mark-line);
+}
 /* Hover and caret deepen the word colours without moving the text. */
 @media (prefers-reduced-motion: no-preference) {
-	.doc-prose :is([data-doc-thread], [data-doc-change], [data-old-words] [data-old]) { transition: background-color 120ms; }
+	.doc-prose :is([data-doc-thread], [data-doc-change], [data-old-words] [data-old]) {
+		transition: background-color 120ms;
+	}
 }
 /* Generated words stay outside selection, clipboard and document search. */
-.doc-prose :is(.doc-del, .doc-suggested)::before { content: attr(data-old); }
-.doc-prose .doc-add.doc-suggested { background: transparent; color: var(--color-green); text-decoration: underline solid 1px var(--color-add-line); text-underline-offset: 3px; }
-.doc-prose .doc-replaced { cursor: pointer; }
-.doc-prose :is(.doc-add, .doc-del).doc-suggested { padding-inline: 0; }
-.doc-prose :is(.doc-add, .doc-look) { --active-words: #b4e6c7; --active-ink: #10512a; }
-.doc-prose .doc-del { --active-words: #f9c1bc; --active-ink: #8c201b; }
-[data-theme="dark"] .doc-prose :is(.doc-add, .doc-look) { --active-words: #214e37; --active-ink: #a7f3c2; }
-[data-theme="dark"] .doc-prose .doc-del { --active-words: #622e32; --active-ink: #ffc6c6; }
-.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-replaced { outline: 2px solid var(--color-del); outline-offset: 2px; }
-.doc-prose .doc-old { user-select: none; cursor: text; }
-.doc-prose .doc-old-breaks::after, .doc-prose .doc-new-breaks::before { content: "\A"; white-space: pre; }
-.doc-prose .doc-del { padding: 0 3px; margin-right: 3px; border-radius: var(--radius-xs); background: var(--color-del); color: var(--color-on-del); text-decoration: line-through; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, var(--color-on-del) 70%, transparent); white-space: pre-wrap; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-.doc-prose .doc-old:not(.doc-old-block) { font: inherit; }
-.doc-prose .doc-old-block { font-family: var(--font-reading); }
-.doc-prose .doc-old-more { margin: 0 4px; border-radius: var(--radius-xs); font-family: var(--font-sans); font-size: var(--text-meta); font-weight: 400; color: var(--color-muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-.doc-prose .doc-old-more:hover { color: var(--color-ink); }
-.doc-prose .doc-old-more:focus-visible { outline: 2px solid var(--color-blue-glyph); outline-offset: 2px; }
-.doc-prose .doc-add { padding: 0 3px; border-radius: var(--radius-xs); background: var(--color-add); color: var(--color-on-add); cursor: pointer; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-.doc-prose pre :is(.doc-add, .doc-del) { padding: 0 2px; margin: 0; }
-.doc-prose pre .doc-del { margin-right: 2px; }
-.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-add { outline: 2px solid var(--color-add); outline-offset: 2px; }
-.doc-prose .doc-inline-source[data-kind="math_inline"]:is(.doc-add, .doc-replaced) { display: inline-block; outline: none; line-height: normal; }
+.doc-prose :is(.doc-del, .doc-suggested)::before {
+	content: attr(data-old);
+}
+.doc-prose .doc-add.doc-suggested {
+	background: transparent;
+	color: var(--color-green);
+	text-decoration: underline solid 1px var(--color-add-line);
+	text-underline-offset: 3px;
+}
+.doc-prose .doc-replaced {
+	cursor: pointer;
+}
+.doc-prose :is(.doc-add, .doc-del).doc-suggested {
+	padding-inline: 0;
+}
+.doc-prose :is(.doc-add, .doc-look) {
+	--active-words: #b4e6c7;
+	--active-ink: #10512a;
+}
+.doc-prose .doc-del {
+	--active-words: #f9c1bc;
+	--active-ink: #8c201b;
+}
+[data-theme="dark"] .doc-prose :is(.doc-add, .doc-look) {
+	--active-words: #214e37;
+	--active-ink: #a7f3c2;
+}
+[data-theme="dark"] .doc-prose .doc-del {
+	--active-words: #622e32;
+	--active-ink: #ffc6c6;
+}
+.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-replaced {
+	outline: 2px solid var(--color-del);
+	outline-offset: 2px;
+}
+.doc-prose .doc-old {
+	user-select: none;
+	cursor: text;
+}
+.doc-prose .doc-old-breaks::after,
+.doc-prose .doc-new-breaks::before {
+	content: "\A";
+	white-space: pre;
+}
+.doc-prose .doc-del {
+	padding: 0 3px;
+	margin-right: 3px;
+	border-radius: var(--radius-xs);
+	background: var(--color-del);
+	color: var(--color-on-del);
+	text-decoration: line-through;
+	text-decoration-thickness: 1px;
+	text-decoration-color: color-mix(in srgb, var(--color-on-del) 70%, transparent);
+	white-space: pre-wrap;
+	box-decoration-break: clone;
+	-webkit-box-decoration-break: clone;
+}
+.doc-prose .doc-old:not(.doc-old-block) {
+	font: inherit;
+}
+.doc-prose .doc-old-block {
+	font-family: var(--font-reading);
+}
+.doc-prose .doc-old-more {
+	margin: 0 4px;
+	border-radius: var(--radius-xs);
+	font-family: var(--font-sans);
+	font-size: var(--text-meta);
+	font-weight: 400;
+	color: var(--color-muted);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+	cursor: pointer;
+}
+.doc-prose .doc-old-more:hover {
+	color: var(--color-ink);
+}
+.doc-prose .doc-old-more:focus-visible {
+	outline: 2px solid var(--color-blue-glyph);
+	outline-offset: 2px;
+}
+.doc-prose .doc-add {
+	padding: 0 3px;
+	border-radius: var(--radius-xs);
+	background: var(--color-add);
+	color: var(--color-on-add);
+	cursor: pointer;
+	box-decoration-break: clone;
+	-webkit-box-decoration-break: clone;
+}
+.doc-prose pre :is(.doc-add, .doc-del) {
+	padding: 0 2px;
+	margin: 0;
+}
+.doc-prose pre .doc-del {
+	margin-right: 2px;
+}
+.doc-prose :is(hr, .doc-image, .doc-block-source, .doc-inline-source).doc-add {
+	outline: 2px solid var(--color-add);
+	outline-offset: 2px;
+}
+.doc-prose .doc-inline-source[data-kind="math_inline"]:is(.doc-add, .doc-replaced) {
+	display: inline-block;
+	outline: none;
+	line-height: normal;
+}
 /* Text decoration stops at inline blocks. Draw the same strike over
    rendered math and images without adding text or intercepting a click. */
-.doc-prose :is(.doc-replaced, .doc-replaced *):is(.doc-inline-source[data-kind="math_inline"], .doc-image, .doc-code-preview) { position: relative; }
-.doc-prose :is(.doc-replaced, .doc-replaced *):is(.doc-inline-source[data-kind="math_inline"], .doc-image, .doc-code-preview)::after { content: ""; position: absolute; inset: 50% 0 auto; height: 1px; background: var(--color-on-del); pointer-events: none; }
+.doc-prose :is(.doc-replaced, .doc-replaced *):is(.doc-inline-source[data-kind="math_inline"], .doc-image, .doc-code-preview) {
+	position: relative;
+}
+.doc-prose :is(.doc-replaced, .doc-replaced *):is(.doc-inline-source[data-kind="math_inline"], .doc-image, .doc-code-preview)::after {
+	content: "";
+	position: absolute;
+	inset: 50% 0 auto;
+	height: 1px;
+	background: var(--color-on-del);
+	pointer-events: none;
+}
 /* A formula or a diagram is marked itself, not the box around it. */
-.doc-prose .doc-code.doc-add:not([data-kind="code"]) { padding: 0; border-radius: var(--radius-sm); background: var(--color-soft); color: inherit; }
-.doc-prose .doc-code.doc-add[data-kind="math"] .katex-display > .katex { display: inline-block; padding: 4px 10px; border-radius: var(--radius-xs); background: var(--color-add); color: var(--color-on-add); }
-.doc-prose .doc-code.doc-add[data-kind="diagram"] > .doc-code-preview svg { outline: 2px solid var(--color-add); outline-offset: 4px; border-radius: var(--radius-xs); }
+.doc-prose .doc-code.doc-add:not([data-kind="code"]) {
+	padding: 0;
+	border-radius: var(--radius-sm);
+	background: var(--color-soft);
+	color: inherit;
+}
+.doc-prose .doc-code.doc-add[data-kind="math"] .katex-display > .katex {
+	display: inline-block;
+	padding: 4px 10px;
+	border-radius: var(--radius-xs);
+	background: var(--color-add);
+	color: var(--color-on-add);
+}
+.doc-prose .doc-code.doc-add[data-kind="diagram"] > .doc-code-preview svg {
+	outline: 2px solid var(--color-add);
+	outline-offset: 4px;
+	border-radius: var(--radius-xs);
+}
 /* The same words that only look different. */
-.doc-prose .doc-look { border-bottom: 1px dashed var(--color-muted); cursor: pointer; }
+.doc-prose .doc-look {
+	border-bottom: 1px dashed var(--color-muted);
+	cursor: pointer;
+}
 /* Commented on and changed: the ground says that it is new, the line that there is a comment. */
-.doc-prose .doc-mark-thread.doc-add { background: var(--color-add); }
-.doc-prose .ProseMirror-widget { font-family: var(--font-sans); font-variant-ligatures: normal; }
-.doc-prose .ProseMirror-widget:empty { display: none; }
+.doc-prose .doc-mark-thread.doc-add {
+	background: var(--color-add);
+}
+.doc-prose .ProseMirror-widget {
+	font-family: var(--font-sans);
+	font-variant-ligatures: normal;
+}
+.doc-prose .ProseMirror-widget:empty {
+	display: none;
+}
 
 /* A drawn formula or diagram hides its source until the caret is in it. */
-.doc-prose .doc-code:not([data-kind="code"]):not(.doc-focus):has(> .doc-code-preview:not(:empty)) > pre { position: absolute; inset: 0; height: 1px; padding: 0; overflow: hidden; opacity: 0; pointer-events: none; }
-.doc-cursor { display: inline-block; width: 0; height: 1.1em; margin: 0 -1px; border-left: 2px solid var(--color-blue); vertical-align: text-bottom; }
+.doc-prose .doc-code:not([data-kind="code"]):not(.doc-focus):has(> .doc-code-preview:not(:empty)) > pre {
+	position: absolute;
+	inset: 0;
+	height: 1px;
+	padding: 0;
+	overflow: hidden;
+	opacity: 0;
+	pointer-events: none;
+}
+.doc-cursor {
+	display: inline-block;
+	width: 0;
+	height: 1.1em;
+	margin: 0 -1px;
+	border-left: 2px solid var(--color-blue);
+	vertical-align: text-bottom;
+}
 /* Grey: blue is what is selected here. */
-.doc-cursor-range { background: var(--color-accent-soft); }
+.doc-cursor-range {
+	background: var(--color-accent-soft);
+}

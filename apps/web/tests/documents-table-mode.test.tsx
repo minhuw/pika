@@ -32,7 +32,18 @@ afterEach(() => {
 
 async function open(view: Partial<TableView> = {}, rows = 40, readOnly = false) {
 	source = await openTestTable({ rows, view }, () => vi.advanceTimersByTimeAsync(0));
-	props = { session: source.session, shell: { readOnly, notify, threads: [], changes: [], setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell };
+	props = {
+		session: source.session,
+		shell: {
+			readOnly,
+			notify,
+			threads: [],
+			changes: [],
+			setSelection: () => {},
+			layoutChanged: () => {},
+			bind: () => () => {},
+		} as unknown as ModeShell,
+	};
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(
 		<>
@@ -114,7 +125,11 @@ describe("views", () => {
 		fireEvent.dragOver(tabs[1]!);
 		fireEvent.drop(tabs[1]!, { clientX: 190 });
 		await tick();
-		expect(schema().views.map((v) => v.id).slice(0, 2)).toEqual([before[1], before[0]]);
+		expect(
+			schema()
+				.views.map((v) => v.id)
+				.slice(0, 2),
+		).toEqual([before[1], before[0]]);
 	});
 
 	it("change nothing in an old version", async () => {
@@ -271,7 +286,11 @@ describe("what a view shows", () => {
 		const last = screen.getByRole("switch", { name: "Show Task" });
 		expect(last.getAttribute("aria-disabled") ?? last.getAttribute("disabled")).not.toBeNull();
 		await click(last);
-		expect(view().columns.filter((column) => !column.hidden).map((column) => column.columnId)).toEqual(["col_0"]);
+		expect(
+			view()
+				.columns.filter((column) => !column.hidden)
+				.map((column) => column.columnId),
+		).toEqual(["col_0"]);
 	});
 
 	it("adds up a column with what is chosen at the bottom", async () => {
@@ -287,7 +306,12 @@ describe("what a view shows", () => {
 describe("the columns in the sidebar", () => {
 	const list = () => document.querySelector<HTMLElement>('ul[aria-label="Columns"]')!;
 	const names = () => [...list().querySelectorAll("[data-go-to-column]")].map((element) => element.getAttribute("aria-label"));
-	const HIDDEN: Partial<TableView> = { columns: ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5", "col_6"].map((columnId) => ({ columnId, hidden: ["col_1", "col_3"].includes(columnId) })) };
+	const HIDDEN: Partial<TableView> = {
+		columns: ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5", "col_6"].map((columnId) => ({
+			columnId,
+			hidden: ["col_1", "col_3"].includes(columnId),
+		})),
+	};
 	const selected = () => {
 		const { selection, columns } = grid().state;
 		return [selection.kind, columns[selection.focus.col]!.id];

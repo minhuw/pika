@@ -1,6 +1,15 @@
 /** How the value of a cell looks while it is not edited. */
 import { type ColumnLike, columnType, fits, shownValue } from "@pika/docs-table";
-import type { CellValue, FileValue, LinkValue, SelectColor, SelectOption, Summaries, SummaryKind, TableColumn } from "@pika/documents/table";
+import type {
+	CellValue,
+	FileValue,
+	LinkValue,
+	SelectColor,
+	SelectOption,
+	Summaries,
+	SummaryKind,
+	TableColumn,
+} from "@pika/documents/table";
 import { Check, Paperclip } from "lucide-react";
 import { cn } from "../../../components/ui";
 import { sanitize } from "../../../nodes/contract";
@@ -23,17 +32,14 @@ const TONES: Record<string, string> = {
 export const toneOf = (color: SelectColor): string => TONES[color] ?? TONES.gray!;
 
 export function OptionTag({ option }: { option: Pick<SelectOption, "name" | "color"> }) {
-	return (
-		<span className={cn("max-w-full shrink-0 truncate rounded-xs px-1 text-meta", toneOf(option.color))}>
-			{option.name}
-		</span>
-	);
+	return <span className={cn("max-w-full shrink-0 truncate rounded-xs px-1 text-meta", toneOf(option.color))}>{option.name}</span>;
 }
 
 /** The whole of a very long text would cost layout for what is cut off anyway. */
 const SHOWN_CHARACTERS = 300;
 /** Moments are shown in the zone of the device. Dates have none and are never shifted. */
 const HERE = { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+
 export { fits };
 export const shownText = (column: ColumnLike, value: CellValue): string => shownValue(column, value, HERE);
 
@@ -41,7 +47,10 @@ const numbers = new Intl.NumberFormat("en-US", { maximumFractionDigits: 10 });
 export const formatNumber = (value: number): string => numbers.format(value);
 
 /** Without signs that turn the direction of the text: they can make "x.html" read as "x.jpg". */
-export const shownName = (name: string): string => sanitize(name).replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ");
+export const shownName = (name: string): string =>
+	sanitize(name)
+		.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+		.replace(/\s+/g, " ");
 
 export function CellView({ column, value }: { column: TableColumn; value: CellValue | undefined }) {
 	if (column.type === "checkbox") {
@@ -58,7 +67,8 @@ export function CellView({ column, value }: { column: TableColumn; value: CellVa
 		);
 	}
 	if (value === undefined || value === null) return null;
-	if (!fits(column, value)) return <span className="truncate">{shownText(column, value).slice(0, SHOWN_CHARACTERS).replaceAll("\n", " ")}</span>;
+	if (!fits(column, value))
+		return <span className="truncate">{shownText(column, value).slice(0, SHOWN_CHARACTERS).replaceAll("\n", " ")}</span>;
 	if (hasOptions(column)) {
 		return (
 			<span className="flex min-w-0 gap-1 overflow-hidden">
@@ -129,10 +139,7 @@ export function SummaryView({ column, summary }: { column: TableColumn; summary:
 	const shown = Object.entries(summary ?? {}) as [SummaryKind, CellValue][];
 	const text = shown.map(([kind, value]) => `${SUMMARY_NAMES[kind]} ${summaryText(column, kind, value)}`).join(", ");
 	return (
-		<span
-			className="flex min-w-0 flex-1 items-center justify-end gap-2 overflow-hidden text-meta"
-			title={text || undefined}
-		>
+		<span className="flex min-w-0 flex-1 items-center justify-end gap-2 overflow-hidden text-meta" title={text || undefined}>
 			{shown.map(([kind, value]) => (
 				<span key={kind} className="flex min-w-0 gap-1">
 					<span className="shrink-0 text-subtle">{SUMMARY_NAMES[kind]}</span>

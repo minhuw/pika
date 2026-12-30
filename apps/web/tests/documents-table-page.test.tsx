@@ -4,10 +4,10 @@ import { createMemoryLocalStore, docAddress, entryForItem } from "@pika/document
 import { rowAnchor, type TableQuery } from "@pika/documents/table";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ModeShell } from "../src/documents/mode";
 import { Canvas } from "../src/documents/modes/table/Canvas";
 import { cellDraftsOf, dropCellDraft as dropDraft } from "../src/documents/modes/table/cells";
-import { closeRowPage, openRowPage, revealRowPage, RowPageFrame } from "../src/documents/modes/table/page";
-import type { ModeShell } from "../src/documents/mode";
+import { closeRowPage, openRowPage, RowPageFrame, revealRowPage } from "../src/documents/modes/table/page";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
 
 let source: TestTable;
@@ -50,7 +50,13 @@ beforeEach(async () => {
 	Element.prototype.scrollIntoView = () => {};
 	// The view hides all but the title, and has only the first 20 rows.
 	source = await openTestTable(
-		{ rows: 30, view: { columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }], filter: { columnId: "col_1", type: "number", op: "lt", value: 200 } } },
+		{
+			rows: 30,
+			view: {
+				columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }],
+				filter: { columnId: "col_1", type: "number", op: "lt", value: 200 },
+			},
+		},
 		() => vi.advanceTimersByTimeAsync(0),
 	);
 	query = source.table.openQuery({ viewId: VIEW });
@@ -223,7 +229,8 @@ describe("page of a row", () => {
 			open.close();
 			await tick();
 		}
-		const pressed = (text: string) => act(async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === text)!));
+		const pressed = (text: string) =>
+			act(async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === text)!));
 
 		it("is accepted for a deleted row while its page exists, and present when the row is restored (decision 8)", async () => {
 			const text = source.table.openRowText(id(3));
@@ -342,7 +349,10 @@ describe("page of a row", () => {
 		await click("[data-refused-edit=chg_b] [data-copy-edit]");
 		expect(writeText).toHaveBeenCalledWith("Kept\t5\nLost");
 		await click("[data-refused-edit=chg_a] [data-discard-edit]");
-		await act(async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!));
+		await act(
+			async () =>
+				void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!),
+		);
 		expect(said()).toHaveLength(1);
 		cleanup();
 		session.close();
@@ -369,7 +379,9 @@ describe("page of a row", () => {
 		cleanup();
 		render(<Canvas session={session} shell={{ ...shell, readOnly: true }} />);
 		expect(document.body.textContent).not.toContain("The table cannot be shown");
-		expect([...document.querySelectorAll("[data-left]")].map((element) => [...element.querySelectorAll("p")].map((line) => line.textContent))).toEqual([
+		expect(
+			[...document.querySelectorAll("[data-left]")].map((element) => [...element.querySelectorAll("p")].map((line) => line.textContent)),
+		).toEqual([
 			["Cell", "Typed"],
 			["Page of a row", "On the page"],
 			["Comment on “Task 3”", "A comment"],

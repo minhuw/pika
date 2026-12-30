@@ -1,12 +1,13 @@
 /** The grid on the real session of `@pika/documents`, with a pretended server: what the order of its answers does to the caret. */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+
 import type { DocumentSession } from "@pika/documents";
-import { type CellValue, type TableSchema, TABLE_LIMITS } from "@pika/documents/table";
+import { type CellValue, TABLE_LIMITS, type TableSchema } from "@pika/documents/table";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectTo, type FakeClient, FakeTable } from "../../../packages/documents/tests/fake-table-server.ts";
 import type { GridController } from "../src/documents/modes/table/controller";
-import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { Grid, type GridProps } from "../src/documents/modes/table/Grid";
+import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 
 const schema = (): TableSchema => ({
 	revision: 1,

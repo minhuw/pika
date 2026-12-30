@@ -20,6 +20,7 @@ import type { DocumentSession } from "@pika/documents";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
 import { type StoreApi, useStore as useZustand } from "zustand";
+import { Textarea } from "../../components/ui/textarea";
 import { isComposing } from "../hooks";
 
 export interface TextPlace {
@@ -160,10 +161,11 @@ export function TextField({
 		const session = new TextSession({
 			text,
 			field: node,
-			write: (edit, composed) => host.run(() => {
-				edit();
-				host.textWritten?.(textKey, text);
-			}, !composed),
+			write: (edit, composed) =>
+				host.run(() => {
+					edit();
+					host.textWritten?.(textKey, text);
+				}, !composed),
 			isLocal: (origin) => origin === host.session.localOrigin || origin === host.undo,
 			changed: () => (waits.current ? setWaiting(session.state) : host.set({ text: session.state })),
 			// Without a range the caret is behind the text.
@@ -377,12 +379,12 @@ export function TextField({
 					transformOrigin: "0 0",
 				}}
 			>
-				<textarea
+				<Textarea
 					ref={field}
 					aria-label={label}
 					spellCheck={false}
 					autoComplete="off"
-					className="absolute resize-none overflow-hidden border-0 bg-transparent p-0 whitespace-pre outline-none"
+					className="absolute min-h-0 resize-none overflow-hidden border-0 bg-transparent p-0 whitespace-pre shadow-none outline-none focus:shadow-none"
 					style={{
 						font,
 						letterSpacing: 0,

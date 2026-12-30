@@ -1,27 +1,35 @@
 // @vitest-environment jsdom
 /** Version history: the diff of a snapshot against the document now, and restoring it in one click. */
+
+import { diagramModule } from "@pika/docs-diagram";
+import { slidesModule } from "@pika/docs-slides";
+import { addSourceFile, setLatexMain } from "@pika/docs-source";
+import { sourceOf } from "@pika/docs-text";
 import type { AgentRef } from "@pika/documents";
 import { createMemoryDocuments, type MemoryDocuments } from "@pika/documents/memory";
-import { addSourceFile, setLatexMain } from "@pika/docs-source";
-import { slidesModule } from "@pika/docs-slides";
-import { diagramModule } from "@pika/docs-diagram";
-import slidesMode from "../src/documents/modes/slides";
-import tableMode from "../src/documents/modes/table";
-import { TABLE, memoryTables } from "./support/memory-table";
-import diagramMode from "../src/documents/modes/diagram";
-import { sourceOf } from "@pika/docs-text";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { type ReactNode, type RefObject, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { DiffLines, HistoryDiffView, MAX_DIFF_ROWS, diffLines, fileDiffs, isLineDiffType, plainFilesOf } from "../src/documents/HistoryDiffView";
 import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
 import { sampleMode, sampleModule } from "../src/documents/dev/sampleMode";
-import type { DocumentKeys } from "../src/documents/host";
+import {
+	DiffLines,
+	diffLines,
+	fileDiffs,
+	HistoryDiffView,
+	isLineDiffType,
+	MAX_DIFF_ROWS,
+	plainFilesOf,
+} from "../src/documents/HistoryDiffView";
+import type { DocumentAgents, DocumentAgentTarget, DocumentKeys } from "../src/documents/host";
+import diagramMode from "../src/documents/modes/diagram";
+import slidesMode from "../src/documents/modes/slides";
+import tableMode from "../src/documents/modes/table";
 import type { ModeLoaders } from "../src/documents/registry";
-import { WorkspaceShellProvider, useSidebarColumn } from "../src/pages/workspace/WorkspaceContext";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
-import type { DocumentAgentTarget, DocumentAgents } from "../src/documents/host";
+import { useSidebarColumn, WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
+import { memoryTables, TABLE } from "./support/memory-table";
 import { renderWithApi } from "./support/render";
 
 const ATLAS: AgentRef = { sessionId: "s-atlas", name: "Atlas", nodeId: "n1", agentId: "atlas" };
@@ -69,7 +77,17 @@ describe("diffLines", () => {
 		expect(rows).toHaveLength(2001);
 		expect(rows.every((row) => row.kind === "context")).toBe(true);
 		cleanup();
-		render(<HistoryDiffView oldDoc={docWith(text)} currentDoc={docWith(text)} type="text" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={docWith(text)}
+				currentDoc={docWith(text)}
+				type="text"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-identical]")).not.toBeNull();
 		expect(document.querySelectorAll("[data-diff-row]")).toHaveLength(0);
 	});
@@ -98,24 +116,56 @@ describe("diffLines", () => {
 		const groups = fileDiffs(blank, docWith("First words."), "text");
 		expect(groups).toHaveLength(1);
 		expect([groups[0]!.added, groups[0]!.removed]).toEqual([1, 0]);
-		render(<HistoryDiffView oldDoc={blank} currentDoc={docWith("First words.")} type="text" versionTitle="Blank" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={blank}
+				currentDoc={docWith("First words.")}
+				type="text"
+				versionTitle="Blank"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(document.body.textContent).toContain("First words.");
 	});
 
 	it("recomputes the diff when the live document changes under it", async () => {
 		const oldDoc = docWith("alpha");
 		const currentDoc = docWith("alpha");
-		render(<HistoryDiffView oldDoc={oldDoc} currentDoc={currentDoc} type="text" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={oldDoc}
+				currentDoc={currentDoc}
+				type="text"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-identical]")).not.toBeNull();
 		await act(async () => {
 			sourceOf(currentDoc).insert(sourceOf(currentDoc).length, "\nbeta");
 		});
-		await waitFor(() => expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent).join(" ")).toContain("beta"));
+		await waitFor(() =>
+			expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent).join(" ")).toContain("beta"),
+		);
 	});
 
 	it("folds long unchanged runs and unfolds them on request", () => {
 		const middle = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
-		render(<HistoryDiffView oldDoc={docWith("start\n" + middle + "\nend old")} currentDoc={docWith("start\n" + middle + "\nend new")} type="text" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={docWith("start\n" + middle + "\nend old")}
+				currentDoc={docWith("start\n" + middle + "\nend new")}
+				type="text"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-fold]")).not.toBeNull();
 		expect(document.body.textContent).not.toContain("line 5");
 	});
@@ -137,20 +187,58 @@ describe("HistoryDiffView", () => {
 	it("shows a rich text diff and the identical state", () => {
 		const oldDoc = docWith("Alpha stays.\nBeta was here.\nGamma stays.");
 		const currentDoc = docWith("Alpha stays.\nBeta changed.\nGamma stays.\nDelta arrived.");
-		render(<HistoryDiffView oldDoc={oldDoc} currentDoc={currentDoc} type="text" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
-		expect([...document.querySelectorAll("[data-diff-row='removed']")].map((row) => row.textContent)).toContainEqual(expect.stringContaining("Beta was here."));
-		expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent)).toContainEqual(expect.stringContaining("Delta arrived."));
+		render(
+			<HistoryDiffView
+				oldDoc={oldDoc}
+				currentDoc={currentDoc}
+				type="text"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
+		expect([...document.querySelectorAll("[data-diff-row='removed']")].map((row) => row.textContent)).toContainEqual(
+			expect.stringContaining("Beta was here."),
+		);
+		expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent)).toContainEqual(
+			expect.stringContaining("Delta arrived."),
+		);
 		expect(document.body.textContent).toContain("2 added · 1 removed");
 		cleanup();
-		render(<HistoryDiffView oldDoc={oldDoc} currentDoc={docWith("Alpha stays.\nBeta was here.\nGamma stays.")} type="text" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={oldDoc}
+				currentDoc={docWith("Alpha stays.\nBeta was here.\nGamma stays.")}
+				type="text"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-identical]")?.textContent).toContain("No differences from current version");
 		expect(q<HTMLButtonElement>("[data-restore-this-version]")?.disabled).toBe(true);
 	});
 
 	it("shows a LaTeX multi-file diff with per-file headings", () => {
 		const oldDoc = latexDoc({ "main.tex": "\\section{Intro}\nold body", "refs.bib": "@book{a, title={Old}}" });
-		const currentDoc = latexDoc({ "main.tex": "\\section{Intro}\nnew body", "refs.bib": "@book{a, title={New}}", "extra.tex": "\\section{Extra}" });
-		render(<HistoryDiffView oldDoc={oldDoc} currentDoc={currentDoc} type="latex" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		const currentDoc = latexDoc({
+			"main.tex": "\\section{Intro}\nnew body",
+			"refs.bib": "@book{a, title={New}}",
+			"extra.tex": "\\section{Extra}",
+		});
+		render(
+			<HistoryDiffView
+				oldDoc={oldDoc}
+				currentDoc={currentDoc}
+				type="latex"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-file='main.tex']")).not.toBeNull();
 		expect(q("[data-diff-file='refs.bib']")).not.toBeNull();
 		expect(q("[data-diff-file='extra.tex']")).not.toBeNull();
@@ -174,7 +262,17 @@ describe("HistoryDiffView", () => {
 		expect(byPath.get("empty.tex")?.presence).toBe("added");
 		expect(byPath.get("gone.tex")?.presence).toBe("removed");
 		expect(byPath.get("fig.pdf")?.presence).toBe("asset-changed");
-		render(<HistoryDiffView oldDoc={oldDoc} currentDoc={currentDoc} type="latex" versionTitle="Before" readOnly={false} restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={oldDoc}
+				currentDoc={currentDoc}
+				type="latex"
+				versionTitle="Before"
+				readOnly={false}
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-diff-file='empty.tex']")?.textContent).toContain("File added");
 		expect(q("[data-diff-file='gone.tex']")?.textContent).toContain("File removed");
 		expect(q("[data-diff-file='fig.pdf']")?.textContent).toContain("Figure changed");
@@ -196,7 +294,17 @@ describe("HistoryDiffView", () => {
 	});
 
 	it("hides restore in read-only state", () => {
-		render(<HistoryDiffView oldDoc={docWith("a")} currentDoc={docWith("b")} type="text" versionTitle="Before" readOnly restoring={false} onRestore={() => {}} />);
+		render(
+			<HistoryDiffView
+				oldDoc={docWith("a")}
+				currentDoc={docWith("b")}
+				type="text"
+				versionTitle="Before"
+				readOnly
+				restoring={false}
+				onRestore={() => {}}
+			/>,
+		);
 		expect(q("[data-restore-this-version]")).toBeNull();
 	});
 });
@@ -213,11 +321,27 @@ function WithColumn({ children }: { children: (column: ReturnType<typeof useSide
 	return children(useSidebarColumn());
 }
 
-function Harness({ backend, start, loaders = textLoaders }: { backend: Pick<MemoryDocuments, "client">; start?: string; loaders?: ModeLoaders }) {
+function Harness({
+	backend,
+	start,
+	loaders = textLoaders,
+}: {
+	backend: Pick<MemoryDocuments, "client">;
+	start?: string;
+	loaders?: ModeLoaders;
+}) {
 	const keysRef: RefObject<DocumentKeys> = { current: {} };
 	const [id, setId] = useState(start);
 	const [store] = useState(() => new WorkspaceShellStore({ routeView: "documents", hasNodeTarget: false }));
-	const agents: DocumentAgents = { targets: TARGETS, missingAccess: () => undefined, activeId: "n1:atlas", openAgents: () => setId(undefined), select: () => {}, track: () => {}, ask: () => {} };
+	const agents: DocumentAgents = {
+		targets: TARGETS,
+		missingAccess: () => undefined,
+		activeId: "n1:atlas",
+		openAgents: () => setId(undefined),
+		select: () => {},
+		track: () => {},
+		ask: () => {},
+	};
 	return (
 		<WorkspaceShellProvider store={store}>
 			<WithColumn>
@@ -273,7 +397,11 @@ async function restoreFromDiff() {
 	await click("[data-restore-this-version]");
 	await el("[data-dialog='restore-version']");
 	await act(async () => {
-		fireEvent.click([...document.querySelectorAll<HTMLButtonElement>("[data-dialog='restore-version'] button")].find((button) => button.textContent === "Restore this version")!);
+		fireEvent.click(
+			[...document.querySelectorAll<HTMLButtonElement>("[data-dialog='restore-version'] button")].find(
+				(button) => button.textContent === "Restore this version",
+			)!,
+		);
 	});
 }
 
@@ -293,7 +421,10 @@ beforeEach(() => {
 		class {
 			constructor(private cb: IntersectionObserverCallback) {}
 			observe(el: Element) {
-				this.cb([{ target: el, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+				this.cb(
+					[{ target: el, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() } as IntersectionObserverEntry],
+					this as unknown as IntersectionObserver,
+				);
 			}
 			unobserve() {}
 			disconnect() {}
@@ -319,7 +450,9 @@ describe("version history in the shell", () => {
 		await waitFor(async () => expect((await field()).value).toContain("changed"));
 		await openHistory();
 		expect([...document.querySelectorAll("[data-diff-row='removed']")].map((row) => row.textContent).join(" ")).toContain("will change");
-		expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent).join(" ")).toContain("second line changed");
+		expect([...document.querySelectorAll("[data-diff-row='added']")].map((row) => row.textContent).join(" ")).toContain(
+			"second line changed",
+		);
 		await click("[data-history-view='preview']");
 		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
 	});
@@ -374,7 +507,12 @@ describe("version history in the shell", () => {
 			columns: [{ id: "col_name", name: "Name", type: "text", options: {} }],
 			views: [{ id: "viw_all", name: "All", type: "table", columns: [] }],
 		});
-		tables.table(TABLE).edit({ changeId: "chg_seed", ops: [{ op: "rows.insert", rows: [{ rowId: "row_0", cells: { col_name: "Library" } }], place: "start" }] });
+		tables
+			.table(TABLE)
+			.edit({
+				changeId: "chg_seed",
+				ops: [{ op: "rows.insert", rows: [{ rowId: "row_0", cells: { col_name: "Library" } }], place: "start" }],
+			});
 		const loaders: ModeLoaders = { table: async () => ({ default: tableMode }) };
 		renderWithApi(<Harness backend={tables} start={TABLE} loaders={loaders} />, (async () => new Response("{}")) as typeof fetch);
 		await el("[data-row]");

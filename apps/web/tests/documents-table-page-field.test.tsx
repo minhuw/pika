@@ -14,7 +14,17 @@ import { ConnectionStatus } from "../src/documents/status";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
 
 const ROW = id(3);
-const shell = { readOnly: false, notify() {}, threads: [], changes: [], pending: [], activeChange: null, setSelection() {}, layoutChanged() {}, bind: () => () => {} } as unknown as ModeShell;
+const shell = {
+	readOnly: false,
+	notify() {},
+	threads: [],
+	changes: [],
+	pending: [],
+	activeChange: null,
+	setSelection() {},
+	layoutChanged() {},
+	bind: () => () => {},
+} as unknown as ModeShell;
 let source: TestTable;
 let other: DocumentSession;
 let session: DocumentSession;
@@ -81,36 +91,43 @@ afterEach(() => {
 it.each([
 	["Formula", "One $x^2$ two.", ".doc-inline-source", "y^3"],
 	["Markdown source", "<div>raw</div>", ".doc-block-source", "<div>mine</div>"],
-])("%s: its words are listed once over the table, also after a reload, until they are discarded", async (label, part, holder, words) => {
-	await elsewhere((text) => text.insert(0, `${part}\n\nEnd.\n`));
-	await visit();
-	act(() => openRowPage(session, ROW));
-	await vi.waitFor(async () => {
-		await tick(50);
-		expect(document.querySelector(holder)).not.toBeNull();
-	}, 20_000);
-	act(() => void document.querySelector(holder)!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
-	fireEvent.input(field()!, { target: { value: words } });
-	expect(listed()).toEqual([]);
-	await elsewhere((text) => text.delete(0, part.length + 2));
-	await tick(200);
-	expect(field()).toBeNull();
-	const once = () => {
-		expect(listed()).toEqual([expect.stringContaining(`${label} on the page of “Task 3” was not saved`)]);
-		expect(listed()[0]).toContain(words);
-		expect(count()).toBe("1 edit not saved");
-	};
-	once();
-	await visit("bob");
-	expect(listed()).toEqual([]);
-	await visit();
-	once();
-	await act(async () => void fireEvent.click(document.querySelector("[data-only-here] [data-discard-edit]")!));
-	await act(async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!));
-	expect([listed(), count()]).toEqual([[], undefined]);
-	await visit();
-	expect(listed()).toEqual([]);
-}, 40_000);
+])(
+	"%s: its words are listed once over the table, also after a reload, until they are discarded",
+	async (label, part, holder, words) => {
+		await elsewhere((text) => text.insert(0, `${part}\n\nEnd.\n`));
+		await visit();
+		act(() => openRowPage(session, ROW));
+		await vi.waitFor(async () => {
+			await tick(50);
+			expect(document.querySelector(holder)).not.toBeNull();
+		}, 20_000);
+		act(() => void document.querySelector(holder)!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+		fireEvent.input(field()!, { target: { value: words } });
+		expect(listed()).toEqual([]);
+		await elsewhere((text) => text.delete(0, part.length + 2));
+		await tick(200);
+		expect(field()).toBeNull();
+		const once = () => {
+			expect(listed()).toEqual([expect.stringContaining(`${label} on the page of “Task 3” was not saved`)]);
+			expect(listed()[0]).toContain(words);
+			expect(count()).toBe("1 edit not saved");
+		};
+		once();
+		await visit("bob");
+		expect(listed()).toEqual([]);
+		await visit();
+		once();
+		await act(async () => void fireEvent.click(document.querySelector("[data-only-here] [data-discard-edit]")!));
+		await act(
+			async () =>
+				void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!),
+		);
+		expect([listed(), count()]).toEqual([[], undefined]);
+		await visit();
+		expect(listed()).toEqual([]);
+	},
+	40_000,
+);
 
 it("words that can be written go into the text of the row when its page closes, and are not listed", async () => {
 	await elsewhere((text) => text.insert(0, "One $x^2$ two.\n"));

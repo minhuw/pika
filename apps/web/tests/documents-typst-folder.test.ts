@@ -586,7 +586,11 @@ describe("createFolderSession for Typst", () => {
 		expect(repo.writes).toHaveLength(0);
 		expect((repo.files.get(`${root}/main.typ`) as FakeTextFile)?.data).toBe(original);
 		expect((store.tab(`file:${root}/main.typ`) as FileTab).disk).toBeUndefined();
-		expect(sourceFiles(session.doc).find((f) => f.path === "main.typ")?.text?.toString()).toBe(original);
+		expect(
+			sourceFiles(session.doc)
+				.find((f) => f.path === "main.typ")
+				?.text?.toString(),
+		).toBe(original);
 		expect(typstMain(session.doc)?.path).toBe("main.typ");
 
 		session.close();

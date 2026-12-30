@@ -36,10 +36,15 @@ export interface CsvSource {
 	head: Uint8Array;
 }
 
-const bytesAt = async (file: File, from: number, to: number): Promise<Uint8Array> => new Uint8Array(await file.slice(from, to).arrayBuffer());
+const bytesAt = async (file: File, from: number, to: number): Promise<Uint8Array> =>
+	new Uint8Array(await file.slice(from, to).arrayBuffer());
 
 /** The text of the file without its byte order mark. With `strict` it throws a `TypeError` where the encoding does not fit. */
-async function* textOf(file: File, encoding: Encoding, { strict = false, signal }: { strict?: boolean; signal?: AbortSignal } = {}): AsyncGenerator<string> {
+async function* textOf(
+	file: File,
+	encoding: Encoding,
+	{ strict = false, signal }: { strict?: boolean; signal?: AbortSignal } = {},
+): AsyncGenerator<string> {
 	const decoder = new TextDecoder(encoding, { fatal: strict });
 	for (let at = 0; at < file.size; at += READ_BYTES) {
 		signal?.throwIfAborted();
@@ -55,9 +60,14 @@ export async function* utf8Chunks({ file, encoding }: Pick<CsvSource, "file" | "
 	for await (const text of textOf(file, encoding)) yield encoder.encode(text);
 }
 
-const tooLarge = () => new DocumentError("too_large", `The file is too large. A table takes at most ${TABLE_LIMITS.importBytes / 1024 / 1024} MB at once.`);
+const tooLarge = () =>
+	new DocumentError("too_large", `The file is too large. A table takes at most ${TABLE_LIMITS.importBytes / 1024 / 1024} MB at once.`);
 
-async function measure(file: File, encoding: Encoding, options: { strict?: boolean; signal?: AbortSignal }): Promise<{ bytes: number; damaged: boolean }> {
+async function measure(
+	file: File,
+	encoding: Encoding,
+	options: { strict?: boolean; signal?: AbortSignal },
+): Promise<{ bytes: number; damaged: boolean }> {
 	let bytes = 0;
 	let damaged = false;
 	for await (const text of textOf(file, encoding, options)) {

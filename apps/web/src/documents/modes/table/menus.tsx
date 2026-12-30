@@ -19,9 +19,9 @@ import { formatNumber, SUMMARY_NAMES } from "./CellView";
 import { viewColumns, withViewColumn } from "./columns";
 import type { GridController } from "./controller";
 import { INLINE_ICON } from "./icons";
+import type { CellActions } from "./StatusLine";
 import { rangeRows } from "./selection";
 import { change } from "./state";
-import type { CellActions } from "./StatusLine";
 import { summariesOf } from "./transfer";
 
 type Anchor = Element | { getBoundingClientRect(): DOMRect };

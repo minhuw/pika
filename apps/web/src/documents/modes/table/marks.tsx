@@ -7,6 +7,8 @@ import { placeOfAnchor } from "@pika/documents/table";
 import { CircleDashed, MessageSquare, Pencil } from "lucide-react";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { cn } from "../../../components/ui";
+import { IconButton } from "../../../components/ui/button";
+import { Pressable } from "../../../components/ui/pressable";
 import type { ModeShell } from "../../mode";
 import { INLINE_ICON } from "./icons";
 
@@ -35,7 +37,15 @@ interface Marks {
 	activateChange: ModeShell["activateChange"];
 }
 const keyOf = (rowId: RowId | undefined, columnId?: ColumnId): string => `${rowId ?? ""}${columnId === undefined ? "" : `/${columnId}`}`;
-const NONE: Marks = { proposals: 0, places: new Map(), columnsOf: new Map(), activeChange: undefined, shown: false, activateThread: () => {}, activateChange: () => {} };
+const NONE: Marks = {
+	proposals: 0,
+	places: new Map(),
+	columnsOf: new Map(),
+	activeChange: undefined,
+	shown: false,
+	activateThread: () => {},
+	activateChange: () => {},
+};
 const MarksContext = createContext<Marks>(NONE);
 
 export function MarksProvider({ shell, shown, children }: { shell: ModeShell; shown: boolean; children: ReactNode }) {
@@ -60,7 +70,11 @@ export function MarksProvider({ shell, shown, children }: { shell: ModeShell; sh
 				if (!known?.[kind] || (proposal && !known.proposed) || active || (waiting && !known.waiting && !known.active))
 					places.set(key, {
 						...known,
-						...(kind === "change" && { proposed: proposal, deletion: "proposed" in item && item.proposed === "deleted", outdated: "part" in item && !!item.part?.why }),
+						...(kind === "change" && {
+							proposed: proposal,
+							deletion: "proposed" in item && item.proposed === "deleted",
+							outdated: "part" in item && !!item.part?.why,
+						}),
 						...("part" in item &&
 							item.part &&
 							place.kind === "cell" && { suggested: { before: item.part.before?.text ?? "", after: item.part.after?.text ?? "" } }),
@@ -72,10 +86,17 @@ export function MarksProvider({ shell, shown, children }: { shell: ModeShell; sh
 					columnsOf.set(rowId, [...(columnsOf.get(rowId) ?? []), columnId]);
 			}
 		}
-		const proposals = shell.review?.groups.reduce(
-			(n, group) => group.edits.reduce((sum, edit) => sum + (edit.parts?.length ?? 1), n), 0,
-		) ?? 0;
-		return { proposals, places, columnsOf, activeChange: changes.find((change) => change.active)?.id, shown, activateThread, activateChange };
+		const proposals =
+			shell.review?.groups.reduce((n, group) => group.edits.reduce((sum, edit) => sum + (edit.parts?.length ?? 1), n), 0) ?? 0;
+		return {
+			proposals,
+			places,
+			columnsOf,
+			activeChange: changes.find((change) => change.active)?.id,
+			shown,
+			activateThread,
+			activateChange,
+		};
 	}, [threads, changes, activateThread, activateChange, shown, shell.review]);
 	return <MarksContext value={marks}>{children}</MarksContext>;
 }
@@ -97,14 +118,25 @@ const NO_MARKS: RowMarks = { row: undefined, cell: () => undefined, any: undefin
 function rowMarks(marks: Marks, row: Marked): RowMarks {
 	const { places, columnsOf, activeChange } = marks;
 	const merged = (known: Mark | undefined, change: string | undefined): Mark | undefined =>
-		change === undefined || known?.proposed ? known : { ...known, change: known?.change ?? change, active: (known?.active ?? false) || change === activeChange };
+		change === undefined || known?.proposed
+			? known
+			: { ...known, change: known?.change ?? change, active: (known?.active ?? false) || change === activeChange };
 	const whole = merged(places.get(keyOf(row.id)), row.insertedBy);
 	const cell = (columnId: ColumnId) => merged(places.get(keyOf(row.id, columnId)), row.marks?.[columnId]);
 	const columns = new Set([...(columnsOf.get(row.id) ?? []), ...Object.keys(row.marks ?? {})]);
 	const all = [whole, ...[...columns].map(cell)].filter((mark) => mark !== undefined);
 	const first = (kind: "thread" | "change") => (all.find((mark) => mark.active && mark[kind]) ?? all.find((mark) => mark[kind]))?.[kind];
 	const [thread, change] = [first("thread"), all.find((m) => m.proposed)?.change ?? first("change")];
-	const any = all.length === 0 ? undefined : { ...all.find((m) => m.change === change), ...(thread && { thread }), ...(change && { change }), active: all.some((mark) => mark.active), waiting: all.some((mark) => mark.thread === thread && mark.waiting) };
+	const any =
+		all.length === 0
+			? undefined
+			: {
+					...all.find((m) => m.change === change),
+					...(thread && { thread }),
+					...(change && { change }),
+					active: all.some((mark) => mark.active),
+					waiting: all.some((mark) => mark.thread === thread && mark.waiting),
+				};
 	return { row: whole, cell, any };
 }
 export function useRowMarks(row: Marked | undefined): RowMarks {
@@ -130,37 +162,42 @@ export function MarkButtons({ mark, of, className, stale }: { mark: Mark | undef
 	const { activateThread, activateChange } = useContext(MarksContext);
 	if (!mark) return null;
 	const { thread, change, waiting } = mark;
-	const button = "flex size-6 shrink-0 items-center justify-center rounded-xs hover:bg-hover";
 	return (
 		<span className={cn("flex shrink-0 items-center", className)} data-mark="">
 			{change && (
-				<button
-					type="button"
+				<IconButton
+					label={stale ? "Outdated proposal in " + of : mark.proposed ? "Proposed change in " + of : `Change by an agent in ${of}`}
+					title={
+						stale
+							? "This cell changed after the proposal."
+							: mark.proposed
+								? "Proposed change. Accept or revert it"
+								: "Changed by an agent. Keep or revert it"
+					}
+					size="icon-xs"
 					tabIndex={-1}
-					aria-label={stale ? "Outdated proposal in " + of : mark.proposed ? "Proposed change in " + of : `Change by an agent in ${of}`}
-					title={stale ? "This cell changed after the proposal." : mark.proposed ? "Proposed change. Accept or reject it" : "Changed by an agent. Keep or revert it"}
-					className={cn(button, mark.proposed ? "text-yellow" : "text-green")}
+					className={cn("rounded-xs", mark.proposed ? "text-yellow" : "text-green")}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={() => activateChange(change)}
 					data-mark-change={change}
 				>
 					{mark.proposed ? <CircleDashed {...INLINE_ICON} /> : <Pencil {...INLINE_ICON} />}
-				</button>
+				</IconButton>
 			)}
 			{thread && (
-				<button
-					type="button"
-					tabIndex={-1}
-					aria-label={`Comment on ${of}${waiting ? ", waits for you" : ""}`}
+				<IconButton
+					label={`Comment on ${of}${waiting ? ", waits for you" : ""}`}
 					title={waiting ? "A comment waits for you" : "Show the comment"}
-					className={cn(button, "relative", waiting ? "text-yellow" : mark.active ? "text-ink" : "text-muted")}
+					size="icon-xs"
+					tabIndex={-1}
+					className={cn("relative rounded-xs", waiting ? "text-yellow" : mark.active ? "text-ink" : "text-muted")}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={() => activateThread(thread)}
 					data-mark-thread={thread}
 				>
 					<MessageSquare {...INLINE_ICON} />
 					{waiting && <span className="absolute top-0 right-0 size-2 rounded-full bg-yellow-glyph" />}
-				</button>
+				</IconButton>
 			)}
 		</span>
 	);
@@ -173,27 +210,42 @@ export function RowNumber({ mark, index }: { mark: Mark | undefined; index: numb
 	return (
 		<>
 			{change && (
-				<button
-					type="button"
+				<Pressable
 					tabIndex={-1}
-					aria-label={mark?.proposed ? (mark.outdated ? "Outdated " : "") + (mark.deletion ? "Proposed deletion of row " : "Proposed change to row ") + (index + 1) : `Row ${index + 1} was added by an agent`}
-					title={mark?.proposed ? mark.outdated ? "This row changed since the proposal." : mark.deletion ? "Proposed deletion. Accept or reject it" : "Proposed change. Accept or reject it" : "Added by an agent. Keep or revert it"}
+					aria-label={
+						mark?.proposed
+							? (mark.outdated ? "Outdated " : "") + (mark.deletion ? "Proposed deletion of row " : "Proposed change to row ") + (index + 1)
+							: `Row ${index + 1} was added by an agent`
+					}
+					title={
+						mark?.proposed
+							? mark.outdated
+								? "This row changed since the proposal."
+								: mark.deletion
+									? "Proposed deletion. Accept or reject it"
+									: "Proposed change. Accept or reject it"
+							: "Added by an agent. Keep or revert it"
+					}
 					className="group/added absolute inset-y-0 left-0 w-3"
 					onClick={() => activateChange(change)}
 					data-mark=""
 					data-mark-change={change}
 				>
-					<span className={cn("block h-full w-0.5 group-hover/added:w-1", mark?.proposed ? "border-l-2 border-dashed border-yellow-glyph" : "bg-green-glyph")} />
-				</button>
+					<span
+						className={cn(
+							"block h-full w-0.5 self-stretch group-hover/added:w-1",
+							mark?.proposed ? "border-l-2 border-dashed border-yellow-glyph" : "bg-green-glyph",
+						)}
+					/>
+				</Pressable>
 			)}
 			{thread ? (
-				<button
-					type="button"
+				<Pressable
 					tabIndex={-1}
 					aria-label={`Comment on row ${index + 1}${waiting ? ", waits for you" : ""}`}
 					title={waiting ? "A comment waits for you" : "Show the comment"}
 					className={cn(
-						"h-6 rounded-xs px-1 underline decoration-dotted decoration-1 underline-offset-4 hover:bg-hover hover:text-ink",
+						"h-6 gap-0 rounded-xs px-1 underline decoration-dotted decoration-1 underline-offset-4 hover:bg-hover hover:text-ink",
 						mark!.active && "bg-hover text-ink",
 						waiting && "text-yellow",
 					)}
@@ -203,7 +255,7 @@ export function RowNumber({ mark, index }: { mark: Mark | undefined; index: numb
 				>
 					{waiting && <span className="mr-1 inline-block size-2 rounded-full bg-yellow-glyph" />}
 					{index + 1}
-				</button>
+				</Pressable>
 			) : (
 				index + 1
 			)}

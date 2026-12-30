@@ -2,7 +2,7 @@ import type { TableRow, ViewSettings } from "@pika/documents/table";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Board, type BoardController } from "../src/documents/modes/table/board";
-import { gapAt, listOffsets, listAt, stepGap } from "../src/documents/modes/table/board/layout";
+import { gapAt, listAt, listOffsets, stepGap } from "../src/documents/modes/table/board/layout";
 import { COLUMNS, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
 
 let source: TestTable;
@@ -11,7 +11,10 @@ const notify = vi.fn();
 const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
 const STATUS = COLUMNS[2]!.id;
-const GROUP: Partial<ViewSettings> = { group: { columnId: STATUS, showEmptyGroups: true }, columns: [{ columnId: "col_0" }, { columnId: "col_1" }] };
+const GROUP: Partial<ViewSettings> = {
+	group: { columnId: STATUS, showEmptyGroups: true },
+	columns: [{ columnId: "col_0" }, { columnId: "col_1" }],
+};
 
 beforeEach(() => {
 	vi.useFakeTimers();
@@ -28,13 +31,23 @@ afterEach(() => {
 async function open(view: Partial<ViewSettings> = GROUP, rows = 60) {
 	source = await openTestTable({ rows, view: { ...view } }, () => vi.advanceTimersByTimeAsync(0));
 	source.other([{ op: "view.update", viewId: VIEW, settings: {} }]);
-	render(<Board session={source.session} shell={{ readOnly: false, notify }} viewId={VIEW} onReady={(next) => { if (next) board = next; }} />);
+	render(
+		<Board
+			session={source.session}
+			shell={{ readOnly: false, notify }}
+			viewId={VIEW}
+			onReady={(next) => {
+				if (next) board = next;
+			}}
+		/>,
+	);
 	await tick();
 	await tick();
 }
 const lists = () => board.state.lists;
 const cards = (key: string): TableRow[] => (board.state.drawn.get(key) ?? []).flatMap(({ row }) => (row ? [row] : []));
-const key = (name: string, init: KeyboardEventInit = {}) => act(async () => void fireEvent.keyDown(document.activeElement!, { key: name, ...init }));
+const key = (name: string, init: KeyboardEventInit = {}) =>
+	act(async () => void fireEvent.keyDown(document.activeElement!, { key: name, ...init }));
 const clickCard = (rowId: string, init: MouseEventInit = {}) =>
 	act(async () => {
 		const card = q(`[data-card="${rowId}"]`)!;
@@ -64,7 +77,16 @@ describe("layout", () => {
 describe("board", () => {
 	it("draws a column per option and one for empty values, with counts, and folds a column", async () => {
 		await open();
-		expect(lists().map((list) => board.nameOf(list))).toEqual(["Not started", "In progress", "进行中", "Waiting for review", "Done", "已完成", "Blocked", "No Status"]);
+		expect(lists().map((list) => board.nameOf(list))).toEqual([
+			"Not started",
+			"In progress",
+			"进行中",
+			"Waiting for review",
+			"Done",
+			"已完成",
+			"Blocked",
+			"No Status",
+		]);
 		expect(lists().reduce((sum, list) => sum + list.count, 0)).toBe(60);
 		const [first] = lists();
 		await act(async () => void fireEvent.click(q(`[data-column="${first!.key}"] [data-toggle-column]`)!));
@@ -114,7 +136,9 @@ describe("board", () => {
 		expect(said()).toContain("In progress, position 2 of");
 		expect(q("[data-drop-line]")).not.toBeNull();
 		await key("Enter");
-		expect(edit.mock.calls).toEqual([[[{ op: "rows.move", rowIds: [card!.id], place: { after: target[0]!.id, before: target[1]!.id }, set: { [STATUS]: to!.value } }]]]);
+		expect(edit.mock.calls).toEqual([
+			[[{ op: "rows.move", rowIds: [card!.id], place: { after: target[0]!.id, before: target[1]!.id }, set: { [STATUS]: to!.value } }]],
+		]);
 		expect(cards(to!.key)[1]!.id).toBe(card!.id);
 		await tick();
 		expect(cards(to!.key)[1]!.id).toBe(card!.id);
@@ -139,9 +163,15 @@ describe("board", () => {
 		await key(" ");
 		await key("ArrowDown");
 		await key("Enter");
-		expect(edit.mock.calls[0]![0]).toEqual([{ op: "rows.move", rowIds: before.slice(0, 2), place: { after: before[2], before: before[3] } }]);
+		expect(edit.mock.calls[0]![0]).toEqual([
+			{ op: "rows.move", rowIds: before.slice(0, 2), place: { after: before[2], before: before[3] } },
+		]);
 		await tick();
-		expect(cards(key0).map((row) => row.id).slice(0, 4)).toEqual([before[2], before[0], before[1], before[3]]);
+		expect(
+			cards(key0)
+				.map((row) => row.id)
+				.slice(0, 4),
+		).toEqual([before[2], before[0], before[1], before[3]]);
 	});
 
 	it("says why a sorted column cannot be arranged, and still moves between columns", async () => {
@@ -162,8 +192,24 @@ describe("board", () => {
 	});
 
 	it("takes no card into a column whose value is filled in automatically", async () => {
-		source = await openTestTable({ rows: 10, columns: [...COLUMNS, { id: "col_by", name: "Created by", type: "created_by", options: {} }], view: { group: { columnId: "col_by" }, columns: [] } }, () => vi.advanceTimersByTimeAsync(0));
-		render(<Board session={source.session} shell={{ readOnly: false, notify }} viewId={VIEW} onReady={(next) => { if (next) board = next; }} />);
+		source = await openTestTable(
+			{
+				rows: 10,
+				columns: [...COLUMNS, { id: "col_by", name: "Created by", type: "created_by", options: {} }],
+				view: { group: { columnId: "col_by" }, columns: [] },
+			},
+			() => vi.advanceTimersByTimeAsync(0),
+		);
+		render(
+			<Board
+				session={source.session}
+				shell={{ readOnly: false, notify }}
+				viewId={VIEW}
+				onReady={(next) => {
+					if (next) board = next;
+				}}
+			/>,
+		);
 		await tick();
 		await tick();
 		expect(q("[data-new-card]")).toBeNull();
@@ -209,9 +255,15 @@ describe("board", () => {
 		const [card, second] = cards(from!.key);
 		await clickCard(card!.id);
 		await key(" ");
-		source.other([{ op: "rows.insert", rows: [{ rowId: "row_theirs", cells: { col_0: "Theirs", [STATUS]: from!.value } }], place: "start" }]);
+		source.other([
+			{ op: "rows.insert", rows: [{ rowId: "row_theirs", cells: { col_0: "Theirs", [STATUS]: from!.value } }], place: "start" },
+		]);
 		await tick(1_000);
-		expect(cards(from!.key).slice(0, 2).map((row) => row.id)).toEqual([card!.id, second!.id]);
+		expect(
+			cards(from!.key)
+				.slice(0, 2)
+				.map((row) => row.id),
+		).toEqual([card!.id, second!.id]);
 		expect(q("[data-waiting]")?.textContent).toBe("1 change waiting");
 		await key("ArrowRight");
 		await key("Enter");
@@ -240,8 +292,14 @@ describe("board", () => {
 
 	it("moves a column through the order of the options", async () => {
 		await open();
-		const names = () => lists().map((list) => board.nameOf(list)).slice(0, 3);
-		await act(async () => void fireEvent.keyDown(q(`[data-column="${lists()[0]!.key}"] [data-toggle-column]`)!, { key: "ArrowRight", altKey: true }));
+		const names = () =>
+			lists()
+				.map((list) => board.nameOf(list))
+				.slice(0, 3);
+		await act(
+			async () =>
+				void fireEvent.keyDown(q(`[data-column="${lists()[0]!.key}"] [data-toggle-column]`)!, { key: "ArrowRight", altKey: true }),
+		);
 		await tick();
 		await tick();
 		expect(names()).toEqual(["In progress", "Not started", "进行中"]);

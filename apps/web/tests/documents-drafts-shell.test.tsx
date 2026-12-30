@@ -362,9 +362,7 @@ describe("the card of a text that was not posted", () => {
 
 describe("the texts on this device", () => {
 	const stored = async (local: LocalStore) =>
-		(await local.outbox.list())
-			.filter((l) => l.address === docAddress("doc"))
-			.flatMap((l) => l.entries.filter((e) => e.kind === "draft"));
+		(await local.outbox.list()).filter((l) => l.address === docAddress("doc")).flatMap((l) => l.entries.filter((e) => e.kind === "draft"));
 
 	it("are there after a reload, and never for another account", async () => {
 		const backend = memory();
@@ -547,9 +545,7 @@ describe("a comment that the server does not take", () => {
 
 describe("a document that was deleted elsewhere, with texts that were not posted", () => {
 	const stored = async (local: LocalStore) =>
-		(await local.outbox.list())
-			.filter((l) => l.address === docAddress("doc"))
-			.flatMap((l) => l.entries.filter((e) => e.kind === "draft"));
+		(await local.outbox.list()).filter((l) => l.address === docAddress("doc")).flatMap((l) => l.entries.filter((e) => e.kind === "draft"));
 	const row = () => q("[data-document-row='doc']");
 	const mark = () => q("[data-document-row='doc'] [data-document-mark]")?.textContent;
 	const card = "[data-left] [data-kept-text]";

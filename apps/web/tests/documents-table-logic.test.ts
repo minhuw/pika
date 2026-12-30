@@ -1,6 +1,7 @@
 import type { GroupHeader, TableColumn, TableSchema, TableView } from "@pika/documents/table";
 import { describe, expect, it } from "vitest";
 import { parseTsv, toTsv } from "../src/documents/modes/table/clipboard";
+import { shownColumns, viewColumns, withMovedColumn, withViewColumn } from "../src/documents/modes/table/columns";
 import {
 	columnAt,
 	columnOffsets,
@@ -16,12 +17,11 @@ import {
 	visibleLines,
 	widen,
 } from "../src/documents/modes/table/geometry";
-import { linesToLoad, Speed } from "../src/documents/modes/table/prefetch";
-import { shownColumns, viewColumns, withMovedColumn, withViewColumn } from "../src/documents/modes/table/columns";
 import { atLine, isShown, lineOfRow, linesOf, ordinalOf, rowOfOrdinal, spansOf } from "../src/documents/modes/table/lines";
-import { filterOptions, optionsOf } from "../src/documents/modes/table/options";
 import { commandOf, move, step, target } from "../src/documents/modes/table/movement";
+import { filterOptions, optionsOf } from "../src/documents/modes/table/options";
 import { orderDecision, waitingText } from "../src/documents/modes/table/order";
+import { linesToLoad, Speed } from "../src/documents/modes/table/prefetch";
 import {
 	cellCount,
 	extendTo,
@@ -341,11 +341,12 @@ describe("rows ahead of a scroll", () => {
 		expect(linesToLoad(at(5100), 100_000, down, 1.5)).toBe(down);
 		const up = linesToLoad(at(5000), 100_000, down, -1.5);
 		expect(5000 - up.from).toBeGreaterThan(350);
-		for (let from = 0; from < 3000; from += 7) for (const speed of [-9, -1, 0, 1, 9]) {
-			const { from: low, to: high } = linesToLoad(at(from), 3030, undefined, speed);
-			expect(high - low).toBeLessThanOrEqual(500);
-			expect(low <= from && high >= from + 30).toBe(true);
-		}
+		for (let from = 0; from < 3000; from += 7)
+			for (const speed of [-9, -1, 0, 1, 9]) {
+				const { from: low, to: high } = linesToLoad(at(from), 3030, undefined, speed);
+				expect(high - low).toBeLessThanOrEqual(500);
+				expect(low <= from && high >= from + 30).toBe(true);
+			}
 	});
 	it("takes a jump or a pause for no speed, and a turn at once", () => {
 		const speed = new Speed();

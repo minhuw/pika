@@ -164,7 +164,10 @@ describe("Phone polish (< 640 px)", () => {
 					observeCallback = cb;
 				}
 				observe(el: Element) {
-					observeCallback?.([{ target: el, contentRect: { width: 390, height: 800 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+					observeCallback?.(
+						[{ target: el, contentRect: { width: 390, height: 800 } } as ResizeObserverEntry],
+						this as unknown as ResizeObserver,
+					);
 				}
 				disconnect() {}
 				unobserve() {}

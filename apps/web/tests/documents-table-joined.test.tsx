@@ -8,9 +8,9 @@ import { DOCUMENT_TOOLS } from "../../../packages/agent-modules/shared/document-
 import { DropdownMenu, DropdownMenuContent } from "../src/components/ui/dropdown-menu";
 import type { ModeHandle, ModeProps, ModeSelection, ModeShell } from "../src/documents/mode";
 import { Canvas } from "../src/documents/modes/table/Canvas";
+import { cellDraftsOf, dropCellDraft as dropDraft, keepCellDraft as keepDraft } from "../src/documents/modes/table/cells";
 import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { MenuItems } from "../src/documents/modes/table/MenuItems";
-import { cellDraftsOf, dropCellDraft as dropDraft, keepCellDraft as keepDraft } from "../src/documents/modes/table/cells";
 import { closeRowPage, openRowPage } from "../src/documents/modes/table/page";
 import { tableStore } from "../src/documents/modes/table/state";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
@@ -84,7 +84,11 @@ async function open(view: Partial<TableView> = {}, rows = 40, shell: Partial<Mod
 	draw = (more) => drawn.rerender(<Canvas {...props(more)} />);
 	await tick(20);
 }
-const BOARD: Partial<TableView> = { type: "board", group: { columnId: "col_2", showEmptyGroups: true }, columns: [{ columnId: "col_0" }, { columnId: "col_1" }] };
+const BOARD: Partial<TableView> = {
+	type: "board",
+	group: { columnId: "col_2", showEmptyGroups: true },
+	columns: [{ columnId: "col_0" }, { columnId: "col_1" }],
+};
 
 describe("the page of a row beside the rows", () => {
 	it("opens by keyboard, by the button in the row, and from the menu", async () => {
@@ -147,7 +151,11 @@ describe("what the shell hears of the selection", () => {
 		await open();
 		expect(selected).toBeNull();
 		await use(3, 1);
-		expect(selected).toMatchObject({ anchor: { kind: "table.cell", data: { rowId: id(3), columnId: "col_1" } }, quote: "30", label: "Task 3 · Estimate" });
+		expect(selected).toMatchObject({
+			anchor: { kind: "table.cell", data: { rowId: id(3), columnId: "col_1" } },
+			quote: "30",
+			label: "Task 3 · Estimate",
+		});
 		await use(3, 0, "rows");
 		expect(selected).toMatchObject({ anchor: { kind: "table.row", data: { rowId: id(3) } }, quote: "Task 3", label: "Task 3" });
 		await use(0, 1, "columns");
@@ -160,13 +168,20 @@ describe("what the shell hears of the selection", () => {
 	it("names a small range cell by cell and a long one by its ends, with a clear label", async () => {
 		await open({}, 3000);
 		await use(1, 0, "cells", { row: 2, col: 1 });
-		expect([selected!.anchor, ...selected!.more!].map(({ data }) => [(data as Record<string, string>).rowId, (data as Record<string, string>).columnId].join())).toEqual([
-			`${id(1)},col_0`, `${id(1)},col_1`, `${id(2)},col_0`, `${id(2)},col_1`,
-		]);
+		expect(
+			[selected!.anchor, ...selected!.more!].map(({ data }) =>
+				[(data as Record<string, string>).rowId, (data as Record<string, string>).columnId].join(),
+			),
+		).toEqual([`${id(1)},col_0`, `${id(1)},col_1`, `${id(2)},col_0`, `${id(2)},col_1`]);
 		expect(selected!.quote).toBe("Task 1\t10\nTask 2\t20");
 		await use(1, 0, "cells", { row: 2500, col: 1 });
 		expect(selected!.label).toBe("Task to Estimate, 2,500 rows, from row 2, view “Tests”");
-		expect(selected!.anchor).toMatchObject({ kind: "table.cell", data: { rowId: id(1), columnId: "col_0" }, label: selected!.label, quote: selected!.quote });
+		expect(selected!.anchor).toMatchObject({
+			kind: "table.cell",
+			data: { rowId: id(1), columnId: "col_0" },
+			label: selected!.label,
+			quote: selected!.quote,
+		});
 		expect(selected!.more).toHaveLength(1);
 		expect(selected!.quote).toContain("and 2,490 more rows");
 		await use(1, 0, "rows", { row: 2500, col: 0 });
@@ -209,7 +224,13 @@ describe("what the shell hears of the selection", () => {
 
 	it("tells an agent asked at once the view, the columns, both ends by id, the count, and what narrows and orders the rows", async () => {
 		await open({
-			filter: { op: "and", filters: [{ columnId: "col_1", type: "number", op: "gte", value: 0 }, { columnId: "col_2", type: "select", op: "none_of", value: ["opt_2_6"] }] },
+			filter: {
+				op: "and",
+				filters: [
+					{ columnId: "col_1", type: "number", op: "gte", value: 0 },
+					{ columnId: "col_2", type: "select", op: "none_of", value: ["opt_2_6"] },
+				],
+			},
 			sorts: [{ columnId: "col_1", direction: "desc" }],
 		} as Partial<TableView>);
 		await use(0, 0, "cells", { row: 24, col: 1 });
@@ -236,8 +257,12 @@ describe("what the shell hears of the selection", () => {
 		await tick(1_000);
 		await sending;
 		const tool = DOCUMENT_TOOLS.find(({ name }) => name === "document_comments")!;
-		const read = () => tool.format(JSON.parse(JSON.stringify(source.memory.tableAgent(agent).comments("doc_table"))), {}).replace(thread.id, "thr_1");
-		source.other([{ op: "rows.move", rowIds: [id(1)], place: { after: id(9), before: id(10) } }, { op: "column.update", columnId: "col_0", name: "Job" }]);
+		const read = () =>
+			tool.format(JSON.parse(JSON.stringify(source.memory.tableAgent(agent).comments("doc_table"))), {}).replace(thread.id, "thr_1");
+		source.other([
+			{ op: "rows.move", rowIds: [id(1)], place: { after: id(9), before: id(10) } },
+			{ op: "column.update", columnId: "col_0", name: "Job" },
+		]);
 		await tick(1_000);
 		expect(read()).toMatchInlineSnapshot(`
 			"Comment thr_1 (open) on a range of a table: "Task to Estimate, 2,500 rows, from row 2, view “Tests”". These names and numbers are from when the comment was written, in the view named there: a sort, a filter, or an edit since then makes the row numbers wrong. They are only approximate, so do not use them to find rows. Identify the rows by the quoted values or by what the owner wrote, and ask the owner when that is not clear. The comment is attached to the first cell only, now "Task 1 · Job"; the address and the present text are those of this one, not of the range, address "row:row_0000002/col_0"
@@ -309,7 +334,10 @@ describe("the way to a place", () => {
 	});
 
 	it("opens the page at the field when a filter hides the row or the view the column, and says no only for what is gone", async () => {
-		await open({ columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }], filter: { columnId: "col_1", type: "number", op: "lt", value: 200 } });
+		await open({
+			columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }],
+			filter: { columnId: "col_1", type: "number", op: "lt", value: 200 },
+		});
 		expect(await reveal(cellAnchor(id(30), "col_0", at))).toBe(true);
 		expect(page()).toBe(id(30));
 		act(() => closeRowPage(source.session));
@@ -351,9 +379,13 @@ describe("the way to a place", () => {
 			}
 			expect([caret(), grid().range.top, grid().range.bottom, document.activeElement === field()]).toEqual([id(3), 3, 3, true]);
 			await reveal(rowAnchor(id(3), range({ rows: { count: 2_500, from: 4 }, view: "Tests" })));
-			expect(notify.mock.calls.at(-1)![0]).toBe("Only the first row is selected. This comment was on: 2,500 rows, from row 4, view “Tests”.");
+			expect(notify.mock.calls.at(-1)![0]).toBe(
+				"Only the first row is selected. This comment was on: 2,500 rows, from row 4, view “Tests”.",
+			);
 			await reveal(columnAnchor("col_1", range({ columns, view: "Tests" })));
-			expect(notify.mock.calls.at(-1)![0]).toBe("Only the first column is selected. This comment was on: Task to Estimate, 2 columns, view “Tests”.");
+			expect(notify.mock.calls.at(-1)![0]).toBe(
+				"Only the first column is selected. This comment was on: Task to Estimate, 2 columns, view “Tests”.",
+			);
 			expect(notify).toHaveBeenCalledTimes(4);
 		});
 
@@ -391,8 +423,16 @@ describe("the way to a place", () => {
 		it("cuts long names, but neither the number of rows nor the view", async () => {
 			await open();
 			const long = "Long name ".repeat(12);
-			await reveal(cellAnchor(id(3), "col_0", range({ columns: { first: long, last: long, count: 9 }, rows: { count: 2_500, from: 1_204 }, view: "Tests" })));
-			expect(notify.mock.calls[0]![0]).toMatch(/^Only the first cell is selected\. This comment was on: Long name .{20,45}…, 2,500 rows, from row 1,204, view “Tests”\.$/);
+			await reveal(
+				cellAnchor(
+					id(3),
+					"col_0",
+					range({ columns: { first: long, last: long, count: 9 }, rows: { count: 2_500, from: 1_204 }, view: "Tests" }),
+				),
+			);
+			expect(notify.mock.calls[0]![0]).toMatch(
+				/^Only the first cell is selected\. This comment was on: Long name .{20,45}…, 2,500 rows, from row 1,204, view “Tests”\.$/,
+			);
 		});
 
 		it("says on a board that the first card is selected", async () => {
@@ -404,14 +444,19 @@ describe("the way to a place", () => {
 		});
 
 		it("says one thing when the view hides the first place, or it is gone", async () => {
-			await open({ columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }], filter: { columnId: "col_1", type: "number", op: "lt", value: 200 } });
+			await open({
+				columns: [{ columnId: "col_0" }, { columnId: "col_1", hidden: true }],
+				filter: { columnId: "col_1", type: "number", op: "lt", value: 200 },
+			});
 			await reveal(cellAnchor(id(30), "col_0", cells));
 			expect(page()).toBe(id(30));
 			expect(notify.mock.calls).toEqual([[`Only the page of the first row is open. ${was}`, "info"]]);
 			act(() => closeRowPage(source.session));
 			await reveal(columnAnchor("col_1", range({ columns: { first: "Estimate", last: "Status", count: 2 }, view: "Tests" })));
 			expect(notify).toHaveBeenCalledTimes(2);
-			expect(notify.mock.calls[1]![0]).toBe("“Estimate” is hidden in this view. The panel Columns above the table shows it. This comment was on: Estimate to Status, 2 columns, view “Tests”.");
+			expect(notify.mock.calls[1]![0]).toBe(
+				"“Estimate” is hidden in this view. The panel Columns above the table shows it. This comment was on: Estimate to Status, 2 columns, view “Tests”.",
+			);
 			// The shell says that the place is gone.
 			source.other([{ op: "rows.delete", rowIds: [id(5)] }]);
 			await tick(600);
@@ -474,7 +519,10 @@ describe("the way to a place", () => {
 		await open({}, 3000);
 		source.memory.setOnline(false);
 		await tick(50);
-		const answer = Promise.resolve(handle!.reveal(cellAnchor(id(2000), "col_1", at))).then(() => "answered", (error: Error) => error.message);
+		const answer = Promise.resolve(handle!.reveal(cellAnchor(id(2000), "col_1", at))).then(
+			() => "answered",
+			(error: Error) => error.message,
+		);
 		await tick(50);
 		expect(await answer).toContain("connection");
 	});
@@ -498,7 +546,11 @@ describe("marks", () => {
 			{ id: "t-column", anchor: columnAnchor("col_2", at), active: false },
 		];
 		draw({ threads });
-		for (const [place, name] of [[`[data-row="${id(1)}"] [aria-colindex="3"]`, "t-cell"], [`[data-row="${id(2)}"] [data-gutter]`, "t-row"], ['[data-column="col_2"]', "t-column"]]) {
+		for (const [place, name] of [
+			[`[data-row="${id(1)}"] [aria-colindex="3"]`, "t-cell"],
+			[`[data-row="${id(2)}"] [data-gutter]`, "t-row"],
+			['[data-column="col_2"]', "t-column"],
+		]) {
 			await click(`${place} [data-mark-thread]`);
 			expect(activateThread).toHaveBeenLastCalledWith(name);
 		}
@@ -532,7 +584,10 @@ describe("marks", () => {
 
 	it("go from a cell that the owner has overwritten, though the change still names it", async () => {
 		await open();
-		source.memory.tableAgent(ATLAS).editRows(source.session.id, [1, 2].map((n) => ({ update: id(n), cells: { Estimate: n }, expected: { Estimate: n * 10 } })));
+		source.memory.tableAgent(ATLAS).editRows(
+			source.session.id,
+			[1, 2].map((n) => ({ update: id(n), cells: { Estimate: n }, expected: { Estimate: n * 10 } })),
+		);
 		await tick(1100);
 		const [change] = source.session.changes.get();
 		draw({ changes: change!.anchors.map((anchor) => ({ id: change!.id, anchor, author: change!.author, active: false })) });
@@ -578,7 +633,17 @@ describe("an old version", () => {
 		await tick(50);
 		const old = await opening;
 		tableStore(old).setState({ viewId: VIEW });
-		const shell = { readOnly: true, notify, threads: [], changes: [], pending: [], activeChange: null, setSelection, bind: () => () => {}, layoutChanged: () => {} };
+		const shell = {
+			readOnly: true,
+			notify,
+			threads: [],
+			changes: [],
+			pending: [],
+			activeChange: null,
+			setSelection,
+			bind: () => () => {},
+			layoutChanged: () => {},
+		};
 		render(<Canvas session={old} shell={shell as unknown as ModeShell} />);
 		await tick(50);
 		await click(`[data-row="${id(3)}"] [data-open-row]`);
@@ -617,7 +682,9 @@ describe("an old version", () => {
 		const made = live.createVersion("Before");
 		await tick(50);
 		const version = await made;
-		source.memory.tableAgent({ sessionId: "s-atlas", name: "Atlas" }).editRows(live.id, [{ update: id(3), cells: { Estimate: 77 }, expected: { Estimate: 30 } }]);
+		source.memory
+			.tableAgent({ sessionId: "s-atlas", name: "Atlas" })
+			.editRows(live.id, [{ update: id(3), cells: { Estimate: 77 }, expected: { Estimate: 30 } }]);
 		source.other([{ op: "rows.delete", rowIds: [id(4)] }]);
 		await tick(1200);
 		expect(q("[data-mark-change]")).not.toBeNull();
@@ -626,7 +693,17 @@ describe("an old version", () => {
 		await tick(50);
 		const old = await opening;
 		tableStore(old).setState({ viewId: VIEW });
-		const shell = { readOnly: true, notify, threads: [], changes: [], setSelection, activateThread, activateChange, bind: (next: ModeHandle) => ((handle = next), () => {}), layoutChanged: () => {} };
+		const shell = {
+			readOnly: true,
+			notify,
+			threads: [],
+			changes: [],
+			setSelection,
+			activateThread,
+			activateChange,
+			bind: (next: ModeHandle) => ((handle = next), () => {}),
+			layoutChanged: () => {},
+		};
 		render(<Canvas session={old} shell={shell as unknown as ModeShell} />);
 		await tick(50);
 		const oldGrid = tableStore(old).getState().grid!;
@@ -674,7 +751,22 @@ describe("an old version", () => {
 		await tick(50);
 		const old = await opening;
 		tableStore(old).setState({ viewId: VIEW });
-		render(<Canvas session={old} shell={{ readOnly: true, notify, threads: [], changes: [], setSelection, bind: () => () => {}, layoutChanged: () => {} } as unknown as ModeShell} />);
+		render(
+			<Canvas
+				session={old}
+				shell={
+					{
+						readOnly: true,
+						notify,
+						threads: [],
+						changes: [],
+						setSelection,
+						bind: () => () => {},
+						layoutChanged: () => {},
+					} as unknown as ModeShell
+				}
+			/>,
+		);
 		await tick(50);
 		expect(q("[data-card]")).not.toBeNull();
 		expect(q("[data-new-card]")).toBeNull();
@@ -711,9 +803,10 @@ describe("files", () => {
 	};
 
 	/** What the server says it takes, as with another hello. */
-	const takesAny = (on: boolean) => act(() => {
-		for (const listener of (source.table.takesAnyFile as unknown as { put(value: boolean): (() => void)[] }).put(on)) listener();
-	});
+	const takesAny = (on: boolean) =>
+		act(() => {
+			for (const listener of (source.table.takesAnyFile as unknown as { put(value: boolean): (() => void)[] }).put(on)) listener();
+		});
 	const typesIn = (n: number) => ((source.seen(id(n), FILES) ?? []) as { mimeType: string }[]).map(({ mimeType }) => mimeType);
 
 	it("can be of any type where the server takes them, and are then downloads only", async () => {
@@ -722,7 +815,13 @@ describe("files", () => {
 		const upload = vi.spyOn(source.session.assets, "upload");
 		const url = vi.spyOn(source.session.assets, "url").mockResolvedValue("blob:picture");
 		await use(2, 7);
-		await paste([file("notes.txt", "text/plain", "1"), file("letter.docx", "", "2"), file("all.zip", "application/zip", "3"), file(odd, "text/html", "<script>window.ran = true</script>"), file("sign.svg", "image/svg+xml", "<svg/>")]);
+		await paste([
+			file("notes.txt", "text/plain", "1"),
+			file("letter.docx", "", "2"),
+			file("all.zip", "application/zip", "3"),
+			file(odd, "text/html", "<script>window.ran = true</script>"),
+			file("sign.svg", "image/svg+xml", "<svg/>"),
+		]);
 		expect(names(2)).toEqual(["notes.txt", "letter.docx", "all.zip", odd, "sign.svg"]);
 		expect(typesIn(2)).toEqual([...Array(4).fill(ANY_FILE_TYPE), "image/svg+xml"]);
 		expect(upload.mock.calls.map(([, type]) => type)).toEqual(typesIn(2));
@@ -763,7 +862,9 @@ describe("files", () => {
 		Object.defineProperty(large, "size", { value: DOCUMENT_LIMITS.assetBytes + 1 });
 		await paste([large]);
 		expect(names(2)).toEqual([]);
-		expect(notify.mock.calls.at(-1)![0].replaceAll("\u00a0", " ")).toBe("large.zip was not added: it has 21 MB, and a file has at most 20.9 MB.");
+		expect(notify.mock.calls.at(-1)![0].replaceAll("\u00a0", " ")).toBe(
+			"large.zip was not added: it has 21 MB, and a file has at most 20.9 MB.",
+		);
 	});
 
 	it("follow what the server says it takes", async () => {
@@ -956,12 +1057,11 @@ describe("another order while rows are selected", () => {
 	it("changes and copies nothing when many rows could not be followed, until something is selected again", async () => {
 		await lose();
 		expect(grid().query.state.get().total).toBe(4001);
-		expect(q("[data-status] [data-notice]")!.textContent).toBe(
-			"3,007 cells are no longer selected: the table changed. Select again.",
-		);
+		expect(q("[data-status] [data-notice]")!.textContent).toBe("3,007 cells are no longer selected: the table changed. Select again.");
 		const at = caret()!;
 		const [edit, setData] = [vi.spyOn(source.table, "edit"), vi.fn()];
-		for (const press of [{ key: "Backspace" }, { key: "d", ctrlKey: true }, { key: "F2" }, { key: "ArrowUp", altKey: true }]) fireEvent.keyDown(field(), press);
+		for (const press of [{ key: "Backspace" }, { key: "d", ctrlKey: true }, { key: "F2" }, { key: "ArrowUp", altKey: true }])
+			fireEvent.keyDown(field(), press);
 		paste("strange");
 		fireEvent.copy(field(), { clipboardData: { setData } });
 		fireEvent.cut(field(), { clipboardData: { setData } });
@@ -1156,7 +1256,13 @@ it("offers undo and redo in the menu of the shell only while there is something 
 	await open();
 	const toCanvas = vi.fn();
 	const props = { session: source.session, shell: { readOnly: false, notify } as unknown as ModeShell, toCanvas };
-	render(<DropdownMenu open><DropdownMenuContent anchor={document.body}><MenuItems {...props} /></DropdownMenuContent></DropdownMenu>);
+	render(
+		<DropdownMenu open>
+			<DropdownMenuContent anchor={document.body}>
+				<MenuItems {...props} />
+			</DropdownMenuContent>
+		</DropdownMenu>,
+	);
 	await tick(50);
 	const disabled = (name: string) => q(`[data-table-${name}]`)!.getAttribute("aria-disabled") === "true";
 	expect([disabled("undo"), disabled("redo")]).toEqual([true, true]);

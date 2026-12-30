@@ -1,6 +1,6 @@
 /** LaTeX sources in and out: a .zip as Overleaf exports it or single files, and the .zip of a document. */
 import { addSourceFile, chooseLatexMain, cleanPath, setLatexMain, sourceFiles } from "@pika/docs-source";
-import { type AssetRef, ASSET_MIME_TYPES, DOCUMENT_LIMITS, type DocumentSession, normalizeNewlines } from "@pika/documents";
+import { type ASSET_MIME_TYPES, type AssetRef, DOCUMENT_LIMITS, type DocumentSession, normalizeNewlines } from "@pika/documents";
 import { LATEX_LIMITS } from "@pika/protocol";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import type * as Y from "yjs";
@@ -26,14 +26,28 @@ const MAX_TEXT = DOCUMENT_LIMITS.updateBytes - 256 * 1024;
 const PARALLEL_UPLOADS = 4;
 
 const MIME_TYPES: Readonly<Record<string, AssetType>> = {
-	pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml",
-	ttf: "font/ttf", otf: "font/otf", woff: "font/woff", woff2: "font/woff2", mp3: "audio/mpeg", mp4: "video/mp4", webm: "video/webm",
+	pdf: "application/pdf",
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	gif: "image/gif",
+	webp: "image/webp",
+	avif: "image/avif",
+	svg: "image/svg+xml",
+	ttf: "font/ttf",
+	otf: "font/otf",
+	woff: "font/woff",
+	woff2: "font/woff2",
+	mp3: "audio/mpeg",
+	mp4: "video/mp4",
+	webm: "video/webm",
 };
 const OLD_ENCODINGS = /\.(?:tex|bib|sty|cls|bst)$/i;
 const BUILD_OUTPUT = /\.(?:aux|log|out|blg|toc|lof|lot|fls|fdb_latexmk|synctex\.gz)$/i;
 
 const extensionOf = (path: string) => /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
-const isJunk = (parts: readonly string[]) => parts.some((part) => part === "__MACOSX" || (part.startsWith(".") && part !== "." && part !== ".."));
+const isJunk = (parts: readonly string[]) =>
+	parts.some((part) => part === "__MACOSX" || (part.startsWith(".") && part !== "." && part !== ".."));
 
 /** Zip programs that do not mark a name as UTF-8 often write UTF-8 all the same. */
 function readName(name: string): string {
@@ -81,7 +95,10 @@ function unpack(name: string, zip: Uint8Array): { entries: Entry[]; skipped: Lat
 			},
 		});
 	} catch (error) {
-		throw refusal ?? new Error(`${name} is not a readable .zip file: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+		throw (
+			refusal ??
+			new Error(`${name} is not a readable .zip file: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+		);
 	}
 	return { entries: Object.entries(files).map(([raw, bytes]) => ({ path: pathOf(raw), bytes })), skipped };
 }
@@ -116,7 +133,15 @@ export async function readLatexFiles(files: File[]): Promise<LatexFiles> {
 		const isUnsafe = path.startsWith("/") || path.split("/").includes("..");
 		try {
 			if (isUnsafe) throw new Error("outside");
-			safe.push({ path: cleanPath(path.split("/").filter((part) => part !== ".").join("/")), bytes });
+			safe.push({
+				path: cleanPath(
+					path
+						.split("/")
+						.filter((part) => part !== ".")
+						.join("/"),
+				),
+				bytes,
+			});
 		} catch {
 			skipped.push({ path, reason: isUnsafe ? "Its name points outside the document." : "Its name cannot be used here." });
 		}
@@ -137,7 +162,10 @@ export async function readLatexFiles(files: File[]): Promise<LatexFiles> {
 		if (BUILD_OUTPUT.test(path) || (hasBibliography && /\.bbl$/i.test(path))) continue;
 		const twin = names.get(path.toLowerCase());
 		if (twin !== undefined) {
-			skipped.push({ path, reason: twin === path ? "Two files have this name." : `Its name differs from ${twin} only in upper and lower case.` });
+			skipped.push({
+				path,
+				reason: twin === path ? "Two files have this name." : `Its name differs from ${twin} only in upper and lower case.`,
+			});
 			continue;
 		}
 		const extension = extensionOf(path);
@@ -155,7 +183,10 @@ export async function readLatexFiles(files: File[]): Promise<LatexFiles> {
 		} else {
 			const text = readText(path, bytes);
 			if (text === undefined) {
-				skipped.push({ path, reason: OLD_ENCODINGS.test(path) ? "It is not a text file." : "Files of this kind cannot be part of a LaTeX document here." });
+				skipped.push({
+					path,
+					reason: OLD_ENCODINGS.test(path) ? "It is not a text file." : "Files of this kind cannot be part of a LaTeX document here.",
+				});
 				continue;
 			}
 			texts.push({ path, text });
@@ -169,7 +200,8 @@ export async function readLatexFiles(files: File[]): Promise<LatexFiles> {
 	binaries = binaries.filter(({ path }) => path.toLowerCase() !== result);
 	if (texts.length + binaries.length > LATEX_LIMITS.files) throw new Error(`There are more than ${LATEX_LIMITS.files} files.`);
 	const encoder = new TextEncoder();
-	if (texts.reduce((sum, { text }) => sum + encoder.encode(text).length, 0) > MAX_TEXT) throw new Error(`The text files are larger than ${MAX_TEXT / MB} MB together.`);
+	if (texts.reduce((sum, { text }) => sum + encoder.encode(text).length, 0) > MAX_TEXT)
+		throw new Error(`The text files are larger than ${MAX_TEXT / MB} MB together.`);
 	return { texts, binaries, main, skipped };
 }
 

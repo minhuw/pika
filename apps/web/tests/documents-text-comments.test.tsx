@@ -26,10 +26,17 @@ function comment(session: DocumentSession, words: string) {
 
 type Two = Awaited<ReturnType<typeof openTwice>>;
 /** Both windows show the comment on these words. */
-const shows = ({ session, other }: Two, expected: string) => vi.waitFor(() => expect([marked(session), marked(other)]).toEqual([expected, expected]));
+const shows = ({ session, other }: Two, expected: string) =>
+	vi.waitFor(() => expect([marked(session), marked(other)]).toEqual([expected, expected]));
 
 beforeAll(() => {
-	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }));
+	vi.stubGlobal("matchMedia", () => ({
+		matches: false,
+		addEventListener() {},
+		removeEventListener() {},
+		addListener() {},
+		removeListener() {},
+	}));
 	vi.stubGlobal(
 		"ResizeObserver",
 		class {
@@ -107,7 +114,10 @@ for (const view of ["rich", "source"] as const) {
 
 		it("is as before after typing over its end or its beginning, letter by letter, and one undo", async () => {
 			const doc = await open(view);
-			for (const [old, next] of [["Friday", "Monday"], ["Join", "Meet"]] as const) {
+			for (const [old, next] of [
+				["Friday", "Monday"],
+				["Join", "Meet"],
+			] as const) {
 				doc.over(old, next);
 				await vi.waitFor(() => expect(sourceOf(doc.other.doc).toString()).toBe(SOURCE.replace(/[[\]]/g, "").replace(old, next)));
 				if (old === "Join") await shows(doc, "Please [Meet Friday] at noon.\n");
@@ -129,7 +139,8 @@ describe("undo and comments", () => {
 		const second = comment(doc.session, "noon");
 		doc.session.resolve(first.id);
 		await doc.session.flush();
-		const state = () => doc.session.threads.get().map(({ id, status, messages }) => ({ id, status, messages: messages.map((message) => message.text) }));
+		const state = () =>
+			doc.session.threads.get().map(({ id, status, messages }) => ({ id, status, messages: messages.map((message) => message.text) }));
 		const before = state();
 		expect(before).toHaveLength(2);
 		doc.paste("Please", "Now");

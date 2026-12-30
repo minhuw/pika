@@ -4,7 +4,7 @@
  * highlights and Keep/Revert route to the right tab.
  */
 import { fileAnchor, lineOf, type SourceFile, sourceAnchor } from "@pika/docs-source";
-import { type AgentChange, type DocAnchor, DOCUMENT_LIMITS, type EditPair, type EditText } from "@pika/documents";
+import { type AgentChange, DOCUMENT_LIMITS, type DocAnchor, type EditPair, type EditText } from "@pika/documents";
 import type * as Y from "yjs";
 import { type Mark, withoutMarks } from "../../nodes/document-text";
 import { changeDescription } from "../changeDescription";
@@ -49,9 +49,7 @@ interface LineGroup {
 }
 
 const limited = (text: EditText | undefined): EditText | undefined =>
-	text && text.text.length > DOCUMENT_LIMITS.editTextChars
-		? { text: text.text.slice(0, DOCUMENT_LIMITS.editTextChars), cut: true }
-		: text;
+	text && text.text.length > DOCUMENT_LIMITS.editTextChars ? { text: text.text.slice(0, DOCUMENT_LIMITS.editTextChars), cut: true } : text;
 
 function lineBounds(content: string, offset: number): { from: number; to: number } {
 	const clamped = Math.max(0, Math.min(content.length, offset));
@@ -229,11 +227,7 @@ function buildGroupChange(
 	}
 
 	const kind: EditPair["kind"] =
-		beforeText === "" && afterText !== ""
-			? "inserted"
-			: beforeText !== "" && afterText === ""
-				? "deleted"
-				: "replaced";
+		beforeText === "" && afterText !== "" ? "inserted" : beforeText !== "" && afterText === "" ? "deleted" : "replaced";
 	const edit: EditPair = {
 		kind,
 		label,

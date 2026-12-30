@@ -3,7 +3,7 @@
  * - Words written offline into a container deleted elsewhere arrive at the Worker and are kept in document History (and on the deleting agent's change card) with Copy.
  * - Words typed locally into a container this page already knows was deleted are dropped by Yjs before `update`, so the page keeps them on this device (`lostTexts`) until discarded.
  */
-import { contentOf as diagramOf, deleteElements, diagramModule, insertNode, pagesOf } from "@pika/docs-diagram";
+import { deleteElements, diagramModule, contentOf as diagramOf, insertNode, pagesOf } from "@pika/docs-diagram";
 import { addSlide, contentOf as deckOf, deleteSlides, elsOf, findSlide, insertElement, slideRev, slidesModule } from "@pika/docs-slides";
 import { addTypstFile, deleteTypstFile, typstFiles, typstModule, webModule } from "@pika/docs-source";
 import type { DocumentSession } from "@pika/documents";
@@ -24,7 +24,8 @@ afterEach(() => {
 });
 const until = (check: () => void | Promise<void>) => vi.waitFor(check, { timeout: 5_000, interval: 5 });
 const shown = (session: DocumentSession): string[] => (session.lostTexts?.get() ?? []).map(({ text }) => text);
-const fallenOf = async (session: DocumentSession): Promise<string[]> => ((await session.listVersions()).fallen ?? []).map(({ text }) => text);
+const fallenOf = async (session: DocumentSession): Promise<string[]> =>
+	((await session.listVersions()).fallen ?? []).map(({ text }) => text);
 /** Without a list it does not send in the background. */
 const quiet = (local: LocalStore): LocalStore => ({ ...local, list: async () => [] });
 
@@ -44,8 +45,10 @@ const type = (session: DocumentSession, text: Y.Text, words: string, at = 0) => 
 };
 
 /** What each type has that somebody can write into and somebody else can delete. `make` gives the text in it, `find` in any copy. */
-const slide = (doc: Y.Doc) => [...deckOf(doc).get("slides").keys()].find((id: string) => deckOf(doc).get("slides").get(id).get("layout") === "blank")!;
-const boxIn = (doc: Y.Doc) => [...elsOf(findSlide(deckOf(doc), slide(doc))).values()].find((el) => el.get("type") === "text")!.get("text") as Y.Text;
+const slide = (doc: Y.Doc) =>
+	[...deckOf(doc).get("slides").keys()].find((id: string) => deckOf(doc).get("slides").get(id).get("layout") === "blank")!;
+const boxIn = (doc: Y.Doc) =>
+	[...elsOf(findSlide(deckOf(doc), slide(doc))).values()].find((el) => el.get("type") === "text")!.get("text") as Y.Text;
 const page = (doc: Y.Doc) => [...pagesOf(diagramOf(doc)).keys()][0]!;
 const node = (doc: Y.Doc) => [...pagesOf(diagramOf(doc)).get(page(doc))!.get("els").keys()][0] as string;
 const file = (doc: Y.Doc) => typstFiles(doc).find(({ path }) => path === "part.typ")!;
@@ -86,45 +89,55 @@ async function both(name: Name) {
 	const session = await live(device);
 	return { backend, other, local, device, session, ...CASES[name] };
 }
-const reload = (backend: Awaited<ReturnType<typeof both>>["backend"], local: LocalStore) => live(backend.addClient({ local: quiet(local) }));
+const reload = (backend: Awaited<ReturnType<typeof both>>["backend"], local: LocalStore) =>
+	live(backend.addClient({ local: quiet(local) }));
 
-describe.each(Object.keys(CASES) as Name[])("text written offline into a part of a document of type %s that was deleted elsewhere", (name) => {
-	it("is kept by the Worker in History (for every reader) instead of one device", async () => {
-		const { backend, other, local, device, session, text, remove } = await both(name);
-		device.setOnline(false);
-		type(session, text(session.doc), "Mine ");
-		edit(other, remove);
-		await other.flush();
-		device.setOnline(true);
-		await until(() => expect(session.connection.get().state).toBe("live"));
-		await session.flush();
-		expect(shown(session)).toEqual([]);
-		expect(shown(other)).toEqual([]);
-		expect(await fallenOf(session)).toEqual(["Mine "]);
-		expect(await fallenOf(other)).toEqual(["Mine "]);
-		await session.stored();
-		session.close();
-		const again = await reload(backend, local);
-		expect(shown(again)).toEqual([]);
-		expect(await fallenOf(again)).toEqual(["Mine "]);
-		expect(again.connection.get().unsavedUpdates).toBe(0);
-		expect((await local.list())[0]).toMatchObject({ waiting: 0 });
-	});
+describe.each(Object.keys(CASES) as Name[])(
+	"text written offline into a part of a document of type %s that was deleted elsewhere",
+	(name) => {
+		it("is kept by the Worker in History (for every reader) instead of one device", async () => {
+			const { backend, other, local, device, session, text, remove } = await both(name);
+			device.setOnline(false);
+			type(session, text(session.doc), "Mine ");
+			edit(other, remove);
+			await other.flush();
+			device.setOnline(true);
+			await until(() => expect(session.connection.get().state).toBe("live"));
+			await session.flush();
+			expect(shown(session)).toEqual([]);
+			expect(shown(other)).toEqual([]);
+			expect(await fallenOf(session)).toEqual(["Mine "]);
+			expect(await fallenOf(other)).toEqual(["Mine "]);
+			await session.stored();
+			session.close();
+			const again = await reload(backend, local);
+			expect(shown(again)).toEqual([]);
+			expect(await fallenOf(again)).toEqual(["Mine "]);
+			expect(again.connection.get().unsavedUpdates).toBe(0);
+			expect((await local.list())[0]).toMatchObject({ waiting: 0 });
+		});
 
-	it("is kept in History when it was sent with nobody looking", async () => {
-		const { backend, other, local, device, session, text, remove } = await both(name);
-		device.setOnline(false);
-		type(session, text(session.doc), "Mine ");
-		await session.stored();
-		// Its own client does not come back: what follows is another visit.
-		session.close();
-		edit(other, remove);
-		await other.flush();
-		const { client } = backend.addClient({ local });
-		await until(async () => expect(((await local.outbox.list()).find((l) => l.address === docAddress("doc"))?.entries ?? []).filter((e) => "update" in (e.data as UnsavedItem) && e.state !== "confirmed")).toEqual([]));
-		expect(await fallenOf(await live({ client }))).toEqual(["Mine "]);
-	});
-});
+		it("is kept in History when it was sent with nobody looking", async () => {
+			const { backend, other, local, device, session, text, remove } = await both(name);
+			device.setOnline(false);
+			type(session, text(session.doc), "Mine ");
+			await session.stored();
+			// Its own client does not come back: what follows is another visit.
+			session.close();
+			edit(other, remove);
+			await other.flush();
+			const { client } = backend.addClient({ local });
+			await until(async () =>
+				expect(
+					((await local.outbox.list()).find((l) => l.address === docAddress("doc"))?.entries ?? []).filter(
+						(e) => "update" in (e.data as UnsavedItem) && e.state !== "confirmed",
+					),
+				).toEqual([]),
+			);
+			expect(await fallenOf(await live({ client }))).toEqual(["Mine "]);
+		});
+	},
+);
 
 /** The other deletes while the device is away; the device comes back and has everything confirmed. */
 async function meet({ other, device, session }: Awaited<ReturnType<typeof both>>, away: () => void, elsewhere: (doc: Y.Doc) => void) {
@@ -137,20 +150,23 @@ async function meet({ other, device, session }: Awaited<ReturnType<typeof both>>
 	await session.flush();
 }
 
-it.each(Object.keys(CASES) as Name[])("text written into a document of type %s after it was deleted is there after a reload", async (name) => {
-	const { backend, local, session, text } = await both(name);
-	await backend.client.delete("doc");
-	await until(() => expect(session.connection.get().state).toBe("rejected"));
-	await session.stored();
-	type(session, text(session.doc), "Late ");
-	await session.stored();
-	session.close();
-	const again = show(backend.addClient({ local: quiet(local) }));
-	await until(() => expect(again.connection.get().state).toBe("rejected"));
-	expect(text(again.doc).toString().trim()).toBe("Late There");
-	expect(again.connection.get().unsavedUpdates).toBe(5);
-	expect(shown(again)).toEqual([]);
-});
+it.each(Object.keys(CASES) as Name[])(
+	"text written into a document of type %s after it was deleted is there after a reload",
+	async (name) => {
+		const { backend, local, session, text } = await both(name);
+		await backend.client.delete("doc");
+		await until(() => expect(session.connection.get().state).toBe("rejected"));
+		await session.stored();
+		type(session, text(session.doc), "Late ");
+		await session.stored();
+		session.close();
+		const again = show(backend.addClient({ local: quiet(local) }));
+		await until(() => expect(again.connection.get().state).toBe("rejected"));
+		expect(text(again.doc).toString().trim()).toBe("Late There");
+		expect(again.connection.get().unsavedUpdates).toBe(5);
+		expect(shown(again)).toEqual([]);
+	},
+);
 
 describe("which text is kept by the Worker", () => {
 	it("is only what the server had not confirmed, in reading order, with a new line where text of others stood between", async () => {
@@ -183,7 +199,9 @@ describe("which text is kept by the Worker", () => {
 			() => {
 				type(session, at.text(session.doc), "Box ");
 				type(session, findSlide(deckOf(session.doc), slide(session.doc)).get("notes"), "Notes");
-				edit(session, (doc) => insertElement(deckOf(doc), slide(doc), { type: "text", text: [{ runs: [{ text: "Pasted", attrs: {} }], attrs: {} }] }));
+				edit(session, (doc) =>
+					insertElement(deckOf(doc), slide(doc), { type: "text", text: [{ runs: [{ text: "Pasted", attrs: {} }], attrs: {} }] }),
+				);
 			},
 			at.remove,
 		);
@@ -235,7 +253,11 @@ describe("which text is kept by the Worker", () => {
 		Y.applyUpdate(old, Y.encodeStateAsUpdate(other.doc));
 		// The version is older than the slide.
 		deleteSlides(deckOf(old), [slide(old)]);
-		await meet(at, () => type(session, at.text(session.doc), "Mine "), (doc) => slidesModule.restore!(doc, old));
+		await meet(
+			at,
+			() => type(session, at.text(session.doc), "Mine "),
+			(doc) => slidesModule.restore!(doc, old),
+		);
 		expect(await fallenOf(session)).toEqual(["Mine "]);
 	});
 
@@ -380,7 +402,9 @@ it("shows locally dropped words in the title and OnlyHere to be copied and disca
 	const writeText = vi.fn(async () => {});
 	Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 	expect(title()).toBe("1 edit not saved");
-	expect(document.querySelector("[data-only-here]")!.textContent).toContain("What you wrote it into was deleted elsewhere. The text is only on this device.");
+	expect(document.querySelector("[data-only-here]")!.textContent).toContain(
+		"What you wrote it into was deleted elsewhere. The text is only on this device.",
+	);
 	expect(document.querySelector("[data-kept-text]")!.textContent).toBe("My words ");
 	await act(async () => void fireEvent.click(button("Copy text")));
 	expect(writeText).toHaveBeenCalledWith("My words ");

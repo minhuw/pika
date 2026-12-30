@@ -13,14 +13,8 @@
  */
 import { Holder, OpenField, type Outbox } from "@pika/outbox";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { cn } from "../components/ui";
-import {
-	type FieldEntryData,
-	findReturnedField,
-	type HolderRef,
-	resolveHolder,
-	wholeWords,
-} from "../lib/useField";
+import { cn, Input } from "../components/ui";
+import { type FieldEntryData, findReturnedField, type HolderRef, resolveHolder, wholeWords } from "../lib/useField";
 import { sanitize } from "../nodes/contract";
 import { errorText, isComposing, useComposition } from "./hooks";
 
@@ -50,12 +44,7 @@ export interface TitleFieldProps {
 }
 
 /** Finalizes a `pending` title entry after the originating holder already closed (e.g. navigating back mid-rename). */
-async function finalizeAfterClose(
-	outbox: Outbox,
-	address: string,
-	pendingId: string,
-	why: string | undefined,
-): Promise<void> {
+async function finalizeAfterClose(outbox: Outbox, address: string, pendingId: string, why: string | undefined): Promise<void> {
 	const temp = outbox.open(address);
 	try {
 		await temp.ready;
@@ -125,7 +114,9 @@ export function TitleField(props: TitleFieldProps) {
 			setWords(found.words);
 			setReason(found.reason);
 			if (resolveHolder(holderRef)?.get(found.id)?.state === "returned") {
-				void ensureOpenField()?.reopen(found).catch(() => {});
+				void ensureOpenField()
+					?.reopen(found)
+					.catch(() => {});
 			}
 		};
 		const watchHolder = () => {
@@ -312,10 +303,16 @@ export function TitleField(props: TitleFieldProps) {
 	}, [holderRef]);
 
 	return (
-		<span className={cn("flex min-w-0 flex-1", below ? "flex-col gap-1" : "flex-col items-stretch gap-0 sm:flex-row sm:items-center sm:gap-2")}>
-			<input
+		<span
+			className={cn("flex min-w-0 flex-1", below ? "flex-col gap-1" : "flex-col items-stretch gap-0 sm:flex-row sm:items-center sm:gap-2")}
+		>
+			<Input
 				ref={input}
-				className={cn("h-6 min-w-0 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none", !below && "w-full sm:w-auto sm:min-w-28 sm:flex-1", className)}
+				className={cn(
+					"h-6 min-w-0 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none",
+					!below && "w-full sm:w-auto sm:min-w-28 sm:flex-1",
+					className,
+				)}
 				value={words}
 				aria-label={label}
 				aria-invalid={reason !== undefined}
@@ -346,7 +343,13 @@ export function TitleField(props: TitleFieldProps) {
 				data-inline-rename=""
 			/>
 			{reason !== undefined && (
-				<span id={problem} role="alert" className={cn("min-w-0 text-meta text-red", below ? "break-words" : "truncate leading-4 sm:leading-normal")} title={`Not saved: ${reason}.`} data-name-refused="">
+				<span
+					id={problem}
+					role="alert"
+					className={cn("min-w-0 text-meta text-red", below ? "break-words" : "truncate leading-4 sm:leading-normal")}
+					title={`Not saved: ${reason}.`}
+					data-name-refused=""
+				>
 					Not saved: {reason}.
 				</span>
 			)}

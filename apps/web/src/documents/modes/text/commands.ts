@@ -38,41 +38,43 @@ export function listKind(state: EditorState): ListKind | undefined {
 }
 
 /** Makes the blocks a list of this kind, turns the list they are in into one, or takes them out of it. */
-export const list = (kind: ListKind): Command => (state, dispatch, view) => {
-	const now = listKind(state);
-	if (now === kind) return liftListItem(nodes.list_item)(state, dispatch, view);
-	const type = kind === "ordered" ? nodes.ordered_list : nodes.bullet_list;
-	const checked = kind === "task" ? false : null;
-	if (now) {
-		const item = ancestor(state, nodes.list_item);
-		if (!item) return false;
-		const { $from } = state.selection;
-		const parent = $from.node(item.depth - 1);
-		const pos = $from.before(item.depth - 1);
-		if (!dispatch) return true;
-		const { tr } = state;
-		if (parent.type !== type) tr.setNodeMarkup(pos, type, { tight: parent.attrs.tight });
-		parent.forEach((child, offset) => {
-			if ((child.attrs.checked === null) !== (checked === null)) tr.setNodeMarkup(pos + 1 + offset, undefined, { checked });
-		});
-		dispatch(tr.scrollIntoView());
-		return true;
-	}
-	return wrapInList(type)(
-		state,
-		dispatch &&
-			((tr) => {
-				if (checked !== null) {
-					const { from, to } = tr.selection;
-					tr.doc.nodesBetween(from, to, (node, pos) => {
-						if (node.type === nodes.list_item) tr.setNodeMarkup(pos, undefined, { checked });
-					});
-				}
-				dispatch(tr);
-			}),
-		view,
-	);
-};
+export const list =
+	(kind: ListKind): Command =>
+	(state, dispatch, view) => {
+		const now = listKind(state);
+		if (now === kind) return liftListItem(nodes.list_item)(state, dispatch, view);
+		const type = kind === "ordered" ? nodes.ordered_list : nodes.bullet_list;
+		const checked = kind === "task" ? false : null;
+		if (now) {
+			const item = ancestor(state, nodes.list_item);
+			if (!item) return false;
+			const { $from } = state.selection;
+			const parent = $from.node(item.depth - 1);
+			const pos = $from.before(item.depth - 1);
+			if (!dispatch) return true;
+			const { tr } = state;
+			if (parent.type !== type) tr.setNodeMarkup(pos, type, { tight: parent.attrs.tight });
+			parent.forEach((child, offset) => {
+				if ((child.attrs.checked === null) !== (checked === null)) tr.setNodeMarkup(pos + 1 + offset, undefined, { checked });
+			});
+			dispatch(tr.scrollIntoView());
+			return true;
+		}
+		return wrapInList(type)(
+			state,
+			dispatch &&
+				((tr) => {
+					if (checked !== null) {
+						const { from, to } = tr.selection;
+						tr.doc.nodesBetween(from, to, (node, pos) => {
+							if (node.type === nodes.list_item) tr.setNodeMarkup(pos, undefined, { checked });
+						});
+					}
+					dispatch(tr);
+				}),
+			view,
+		);
+	};
 
 /**
  * The state with the spaces and soft line endings directly behind the selection selected too, so that a command which
@@ -110,46 +112,57 @@ const hardBreak: Command = (state, dispatch) => {
  * Puts a block after the present one, or in its place when that is an empty paragraph, with the caret inside. With
  * `outside` it goes after the whole list, quote, or table around the caret.
  */
-export const insertBlock = (make: () => Node, outside = false): Command => (state, dispatch) => {
-	const { $from, to } = state.selection;
-	if (!outside && isInTable(state)) return false;
-	if (!dispatch) return true;
-	const block = make();
-	const { tr } = state;
-	const empty = $from.parent.type === nodes.paragraph && $from.parent.content.size === 0;
-	const at = $from.depth === 0 ? to : empty ? $from.before() : $from.after(outside ? 1 : undefined);
-	if (empty) tr.replaceWith(at, $from.after(), block);
-	else tr.insert(at, block);
-	if (!block.isTextblock && block.isLeaf && at + block.nodeSize === tr.doc.content.size) tr.insert(at + block.nodeSize, nodes.paragraph.create());
-	tr.setSelection(Selection.near(tr.doc.resolve(block.isLeaf ? at + block.nodeSize : at + 1)));
-	dispatch(tr.scrollIntoView());
-	return true;
-};
+export const insertBlock =
+	(make: () => Node, outside = false): Command =>
+	(state, dispatch) => {
+		const { $from, to } = state.selection;
+		if (!outside && isInTable(state)) return false;
+		if (!dispatch) return true;
+		const block = make();
+		const { tr } = state;
+		const empty = $from.parent.type === nodes.paragraph && $from.parent.content.size === 0;
+		const at = $from.depth === 0 ? to : empty ? $from.before() : $from.after(outside ? 1 : undefined);
+		if (empty) tr.replaceWith(at, $from.after(), block);
+		else tr.insert(at, block);
+		if (!block.isTextblock && block.isLeaf && at + block.nodeSize === tr.doc.content.size)
+			tr.insert(at + block.nodeSize, nodes.paragraph.create());
+		tr.setSelection(Selection.near(tr.doc.resolve(block.isLeaf ? at + block.nodeSize : at + 1)));
+		dispatch(tr.scrollIntoView());
+		return true;
+	};
 
 export function newTable(rows = 3, columns = 3): Node {
-	const row = (type: NodeType) => nodes.table_row.create(null, Array.from({ length: columns }, () => type.create()));
+	const row = (type: NodeType) =>
+		nodes.table_row.create(
+			null,
+			Array.from({ length: columns }, () => type.create()),
+		);
 	return nodes.table.create(null, [row(nodes.table_header), ...Array.from({ length: rows - 1 }, () => row(nodes.table_cell))]);
 }
 
-export const insertInline = (node: Node): Command => (state, dispatch) => {
-	if (state.selection.$from.parent.type.spec.code) return false;
-	dispatch?.(state.tr.replaceSelectionWith(node, false).scrollIntoView());
-	return true;
-};
+export const insertInline =
+	(node: Node): Command =>
+	(state, dispatch) => {
+		if (state.selection.$from.parent.type.spec.code) return false;
+		dispatch?.(state.tr.replaceSelectionWith(node, false).scrollIntoView());
+		return true;
+	};
 
-export const setLink = (href: string | null): Command => (state, dispatch) => {
-	let { from, to } = state.selection;
-	if (from === to) {
-		const range = linkAround(state);
-		if (range) ({ from, to } = range);
-	}
-	const { tr } = state;
-	if (href === null) tr.removeMark(from, to, marks.link);
-	else if (from === to) tr.replaceSelectionWith(schema.text(href, [marks.link.create({ href })]), false);
-	else tr.removeMark(from, to, marks.link).addMark(from, to, marks.link.create({ href }));
-	dispatch?.(tr);
-	return true;
-};
+export const setLink =
+	(href: string | null): Command =>
+	(state, dispatch) => {
+		let { from, to } = state.selection;
+		if (from === to) {
+			const range = linkAround(state);
+			if (range) ({ from, to } = range);
+		}
+		const { tr } = state;
+		if (href === null) tr.removeMark(from, to, marks.link);
+		else if (from === to) tr.replaceSelectionWith(schema.text(href, [marks.link.create({ href })]), false);
+		else tr.removeMark(from, to, marks.link).addMark(from, to, marks.link.create({ href }));
+		dispatch?.(tr);
+		return true;
+	};
 
 /** The whole link the caret is in. */
 export function linkAround(state: EditorState): { from: number; to: number; href: string } | undefined {
@@ -169,33 +182,36 @@ export function linkAround(state: EditorState): { from: number; to: number; href
 }
 
 /** Moves the selected top-level block over its neighbour. */
-const moveBlock = (step: -1 | 1): Command => (state, dispatch) => {
-	const { $from, $to } = state.selection;
-	if ($from.depth === 0 && !(state.selection instanceof NodeSelection)) return false;
-	const first = $from.index(0);
-	if ($to.index(0) !== first && $to.depth > 0) return false;
-	const other = first + step;
-	if (other < 0 || other >= state.doc.childCount) return false;
-	if (!dispatch) return true;
-	const block = state.doc.child(first);
-	const from = $from.depth === 0 ? $from.pos : $from.before(1);
-	const target = step < 0 ? from - state.doc.child(other).nodeSize : from + state.doc.child(other).nodeSize;
-	const { tr } = state;
-	tr.delete(from, from + block.nodeSize).insert(target, block);
-	const offset = state.selection.from - from;
-	tr.setSelection(
-		state.selection instanceof NodeSelection ? NodeSelection.create(tr.doc, target) : TextSelection.near(tr.doc.resolve(target + offset)),
-	);
-	dispatch(tr.scrollIntoView());
-	return true;
-};
+const moveBlock =
+	(step: -1 | 1): Command =>
+	(state, dispatch) => {
+		const { $from, $to } = state.selection;
+		if ($from.depth === 0 && !(state.selection instanceof NodeSelection)) return false;
+		const first = $from.index(0);
+		if ($to.index(0) !== first && $to.depth > 0) return false;
+		const other = first + step;
+		if (other < 0 || other >= state.doc.childCount) return false;
+		if (!dispatch) return true;
+		const block = state.doc.child(first);
+		const from = $from.depth === 0 ? $from.pos : $from.before(1);
+		const target = step < 0 ? from - state.doc.child(other).nodeSize : from + state.doc.child(other).nodeSize;
+		const { tr } = state;
+		tr.delete(from, from + block.nodeSize).insert(target, block);
+		const offset = state.selection.from - from;
+		tr.setSelection(
+			state.selection instanceof NodeSelection ? NodeSelection.create(tr.doc, target) : TextSelection.near(tr.doc.resolve(target + offset)),
+		);
+		dispatch(tr.scrollIntoView());
+		return true;
+	};
 
 /** Backspace at the start of a heading or a code block makes it a paragraph; in a first list item it leaves the list. */
 const backspace: Command = (state, dispatch, view) => {
 	const { $from, empty } = state.selection;
 	if (!empty || $from.parentOffset > 0) return false;
 	if ($from.parent.type === nodes.heading || $from.parent.type === nodes.code_block) return paragraph(state, dispatch, view);
-	if ($from.depth > 1 && $from.node(-1).type === nodes.list_item && $from.index(-1) === 0) return liftListItem(nodes.list_item)(state, dispatch, view);
+	if ($from.depth > 1 && $from.node(-1).type === nodes.list_item && $from.index(-1) === 0)
+		return liftListItem(nodes.list_item)(state, dispatch, view);
 	return false;
 };
 
@@ -271,21 +287,23 @@ export const enterInTable: Command = (state, dispatch) => {
 export { baseKeymap };
 
 /** Alignment belongs to a whole column in Markdown. */
-export const alignColumn = (align: "left" | "center" | "right"): Command => (state, dispatch) => {
-	const { $from } = state.selection;
-	let depth = $from.depth;
-	while (depth > 0 && $from.node(depth).type !== nodes.table_row) depth--;
-	if (depth < 2) return false;
-	const column = $from.index(depth);
-	const { tr } = state;
-	let rowPos = $from.start(depth - 1);
-	$from.node(depth - 1).forEach((row) => {
-		let pos = rowPos + 1;
-		for (let i = 0; i < column && i < row.childCount; i++) pos += row.child(i).nodeSize;
-		const cell = row.maybeChild(column);
-		if (cell) tr.setNodeMarkup(pos, undefined, { ...cell.attrs, align });
-		rowPos += row.nodeSize;
-	});
-	dispatch?.(tr);
-	return true;
-};
+export const alignColumn =
+	(align: "left" | "center" | "right"): Command =>
+	(state, dispatch) => {
+		const { $from } = state.selection;
+		let depth = $from.depth;
+		while (depth > 0 && $from.node(depth).type !== nodes.table_row) depth--;
+		if (depth < 2) return false;
+		const column = $from.index(depth);
+		const { tr } = state;
+		let rowPos = $from.start(depth - 1);
+		$from.node(depth - 1).forEach((row) => {
+			let pos = rowPos + 1;
+			for (let i = 0; i < column && i < row.childCount; i++) pos += row.child(i).nodeSize;
+			const cell = row.maybeChild(column);
+			if (cell) tr.setNodeMarkup(pos, undefined, { ...cell.attrs, align });
+			rowPos += row.nodeSize;
+		});
+		dispatch?.(tr);
+		return true;
+	};

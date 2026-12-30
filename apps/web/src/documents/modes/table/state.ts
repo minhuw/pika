@@ -1,6 +1,15 @@
 /** What the sidebar and the canvas of one open table share: the view that is shown, and what is looked for in it. */
 import type { DocumentSession } from "@pika/documents";
-import { type ColumnId, type FilterNode, isStaleRevision, type TableOp, type TableQueryInput, type TableSchema, type TableView, type ViewId } from "@pika/documents/table";
+import {
+	type ColumnId,
+	type FilterNode,
+	isStaleRevision,
+	type TableOp,
+	type TableQueryInput,
+	type TableSchema,
+	type TableView,
+	type ViewId,
+} from "@pika/documents/table";
 import { createStore, type StoreApi, useStore as useZustand } from "zustand";
 import { errorText, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -41,7 +50,15 @@ const stores = new WeakMap<DocumentSession, StoreApi<TableState>>();
 export function tableStore(session: DocumentSession): StoreApi<TableState> {
 	let store = stores.get(session);
 	if (!store) {
-		store = createStore<TableState>(() => ({ viewId: undefined, search: "", quickFilter: undefined, grid: undefined, board: undefined, chosen: false, mounted: false }));
+		store = createStore<TableState>(() => ({
+			viewId: undefined,
+			search: "",
+			quickFilter: undefined,
+			grid: undefined,
+			board: undefined,
+			chosen: false,
+			mounted: false,
+		}));
 		stores.set(session, store);
 	}
 	return store;

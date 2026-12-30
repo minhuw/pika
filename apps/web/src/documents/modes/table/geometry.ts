@@ -91,7 +91,8 @@ export function scrollToCell(viewport: Viewport, offsets: readonly number[], lin
  * How far something that begins at a cell and is larger than it slides back, along one axis, to end before `limit`. At most until its end is
  * that of the cell, so that it never leaves the cell, also when that is scrolled away.
  */
-export const shiftInside = (start: number, size: number, cell: number, limit: number): number => Math.min(0, Math.max(limit - start - size, cell - size));
+export const shiftInside = (start: number, size: number, cell: number, limit: number): number =>
+	Math.min(0, Math.max(limit - start - size, cell - size));
 
 /** The gap a dragged column falls into, as the index of the column after it. The frozen column stays first. */
 export function dropIndex(offsets: readonly number[], x: number): number {

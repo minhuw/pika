@@ -158,7 +158,9 @@ class MockReviewNode {
 							data?: string;
 						};
 						if (ch.kind === "accept" && ch.file && ch.baseHash === ABSENT_HASH && ch.savedHash === ABSENT_HASH) {
-							const bytes = ch.data ? Uint8Array.from(atob(ch.data.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)) : new Uint8Array(0);
+							const bytes = ch.data
+								? Uint8Array.from(atob(ch.data.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))
+								: new Uint8Array(0);
 							this.putText(`${req.path}/${ch.file}`, new TextDecoder().decode(bytes));
 						} else if (ch.kind === "accept" && ch.file && ch.copyHash === ABSENT_HASH) {
 							this.files.delete(`${req.path}/${ch.file}`);
@@ -237,10 +239,32 @@ describe("folderReview", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "main.tex", basePath: `${BASE_DIR}/main.tex`, copyPath: `${COPY_DIR}/main.tex`, ownerPath: `${ROOT}/main.tex`, kind: "modified" },
-					{ path: "sections/intro.tex", basePath: `${BASE_DIR}/sections/intro.tex`, copyPath: `${COPY_DIR}/sections/intro.tex`, ownerPath: `${ROOT}/sections/intro.tex`, kind: "modified" },
-					{ path: "sections/appendix.tex", copyPath: `${COPY_DIR}/sections/appendix.tex`, ownerPath: `${ROOT}/sections/appendix.tex`, kind: "added" },
-					{ path: "sections/obsolete.tex", basePath: `${BASE_DIR}/sections/obsolete.tex`, ownerPath: `${ROOT}/sections/obsolete.tex`, kind: "deleted" },
+					{
+						path: "main.tex",
+						basePath: `${BASE_DIR}/main.tex`,
+						copyPath: `${COPY_DIR}/main.tex`,
+						ownerPath: `${ROOT}/main.tex`,
+						kind: "modified",
+					},
+					{
+						path: "sections/intro.tex",
+						basePath: `${BASE_DIR}/sections/intro.tex`,
+						copyPath: `${COPY_DIR}/sections/intro.tex`,
+						ownerPath: `${ROOT}/sections/intro.tex`,
+						kind: "modified",
+					},
+					{
+						path: "sections/appendix.tex",
+						copyPath: `${COPY_DIR}/sections/appendix.tex`,
+						ownerPath: `${ROOT}/sections/appendix.tex`,
+						kind: "added",
+					},
+					{
+						path: "sections/obsolete.tex",
+						basePath: `${BASE_DIR}/sections/obsolete.tex`,
+						ownerPath: `${ROOT}/sections/obsolete.tex`,
+						kind: "deleted",
+					},
 				],
 			},
 		];
@@ -448,7 +472,13 @@ describe("folderReview", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "main.tex", basePath: `${BASE_DIR}/main.tex`, copyPath: `${COPY_DIR}/main.tex`, ownerPath: `${ROOT}/main.tex`, kind: "modified" },
+					{
+						path: "main.tex",
+						basePath: `${BASE_DIR}/main.tex`,
+						copyPath: `${COPY_DIR}/main.tex`,
+						ownerPath: `${ROOT}/main.tex`,
+						kind: "modified",
+					},
 					{ path: "new.tex", copyPath: `${COPY_DIR}/new.tex`, ownerPath: `${ROOT}/new.tex`, kind: "added" },
 				],
 			},
@@ -477,7 +507,11 @@ describe("folderReview", () => {
 		expect(proposedLatex.compile.compileId.startsWith("review-")).toBe(true);
 		expect(isSafeId(proposedLatex.compile.compileId)).toBe(true);
 		expect(proposedLatex.compile.compileId).not.toBe(latexSession.compile.compileId);
-		expect(sourceFiles(proposedLatex.doc).find((f) => f.path === "main.tex")?.text?.toString()).toBe(expectedMergedMain);
+		expect(
+			sourceFiles(proposedLatex.doc)
+				.find((f) => f.path === "main.tex")
+				?.text?.toString(),
+		).toBe(expectedMergedMain);
 		expect(proposedLatex.compile.overlays().overlays).toEqual([{ path: "main.tex", text: expectedMergedMain }]);
 		expect(proposedLatex.compile.hasUnsavedOverlays()).toBe(true);
 		expect(sourceFiles(proposedLatex.doc).some((f) => f.path === "new.tex")).toBe(true);
@@ -508,7 +542,13 @@ describe("folderReview", () => {
 				copyPath: typstCopy,
 				pictures: [{ path: "typst-doc/fig/plot.png" }, { path: "typst-doc/fig/new.png" }],
 				files: [
-					{ path: "main.typ", basePath: `${BASE_DIR}/main.typ`, copyPath: `${typstCopy}/main.typ`, ownerPath: `${typstRoot}/main.typ`, kind: "modified" },
+					{
+						path: "main.typ",
+						basePath: `${BASE_DIR}/main.typ`,
+						copyPath: `${typstCopy}/main.typ`,
+						ownerPath: `${typstRoot}/main.typ`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -654,7 +694,13 @@ describe("folderReview", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "main.tex", basePath: `${BASE_DIR}/main.tex`, copyPath: `${COPY_DIR}/main.tex`, ownerPath: `${ROOT}/main.tex`, kind: "modified" },
+					{
+						path: "main.tex",
+						basePath: `${BASE_DIR}/main.tex`,
+						copyPath: `${COPY_DIR}/main.tex`,
+						ownerPath: `${ROOT}/main.tex`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -674,7 +720,11 @@ describe("folderReview", () => {
 		const proposed1 = createProposedFolderSession(session, files, snap1.copies[0]!, "latex");
 
 		// Case h: owner edited a.tex after copy -> Proposed shows owner's a.tex AND passes it in compile.overlays() so PDF matches shown source 1:1.
-		expect(sourceFiles(proposed1.doc).find((f) => f.path === "a.tex")?.text?.toString()).toBe(aOwnerNew);
+		expect(
+			sourceFiles(proposed1.doc)
+				.find((f) => f.path === "a.tex")
+				?.text?.toString(),
+		).toBe(aOwnerNew);
 		const overlays = proposed1.compile.overlays().overlays;
 		expect(overlays).toContainEqual({ path: "a.tex", text: aOwnerNew });
 		expect(sourceFiles(proposed1.doc).find((f) => f.path === "plot.pdf")?.asset?.id).toBe(`local:plot.pdf@${snap1.copies[0]!.revision}`);
@@ -693,7 +743,9 @@ describe("folderReview", () => {
 		const snap3 = await readFolderProposals(files, ROOT, snap2);
 		expect(snap3.copies[0]!.revision).toBeGreaterThan(snap2.copies[0]!.revision);
 		const proposed3 = createProposedFolderSession(session, files, snap3.copies[0]!, "latex");
-		expect(sourceFiles(proposed3.doc).find((f) => f.path === "fig/new.pdf")?.asset?.id).toBe(`local:fig/new.pdf@${snap3.copies[0]!.revision}`);
+		expect(sourceFiles(proposed3.doc).find((f) => f.path === "fig/new.pdf")?.asset?.id).toBe(
+			`local:fig/new.pdf@${snap3.copies[0]!.revision}`,
+		);
 		proposed3.close();
 
 		session.close();
@@ -725,8 +777,20 @@ describe("folderReview", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "Makefile", basePath: `${BASE_DIR}/Makefile`, copyPath: `${COPY_DIR}/Makefile`, ownerPath: `${ROOT}/Makefile`, kind: "modified" },
-					{ path: "main.tex", basePath: `${BASE_DIR}/main.tex`, copyPath: `${COPY_DIR}/main.tex`, ownerPath: `${ROOT}/main.tex`, kind: "modified" },
+					{
+						path: "Makefile",
+						basePath: `${BASE_DIR}/Makefile`,
+						copyPath: `${COPY_DIR}/Makefile`,
+						ownerPath: `${ROOT}/Makefile`,
+						kind: "modified",
+					},
+					{
+						path: "main.tex",
+						basePath: `${BASE_DIR}/main.tex`,
+						copyPath: `${COPY_DIR}/main.tex`,
+						ownerPath: `${ROOT}/main.tex`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -842,7 +906,13 @@ describe("folderReview", () => {
 				// Repo-relative picture path inside subfolder `paper/` (and an unrelated file outside `paper/`).
 				pictures: [{ path: "paper/plot.pdf" }, { path: "other/ignore.png" }],
 				files: [
-					{ path: "main.typ", basePath: `${BASE_DIR}/main.typ`, copyPath: `${COPY_DIR}/main.typ`, ownerPath: `${ROOT}/main.typ`, kind: "modified" },
+					{
+						path: "main.typ",
+						basePath: `${BASE_DIR}/main.typ`,
+						copyPath: `${COPY_DIR}/main.typ`,
+						ownerPath: `${ROOT}/main.typ`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -901,7 +971,13 @@ describe("folderReview", () => {
 				copyPath: typstCopy,
 				pictures: [{ path: "typst-sub/new.png" }],
 				files: [
-					{ path: "main.typ", basePath: `${BASE_DIR}/main.typ`, copyPath: `${typstCopy}/main.typ`, ownerPath: `${typstRoot}/main.typ`, kind: "modified" },
+					{
+						path: "main.typ",
+						basePath: `${BASE_DIR}/main.typ`,
+						copyPath: `${typstCopy}/main.typ`,
+						ownerPath: `${typstRoot}/main.typ`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -964,7 +1040,13 @@ describe("folderReview", () => {
 				basePath: BASE_DIR,
 				copyPath: COPY_DIR,
 				files: [
-					{ path: "main.tex", basePath: `${BASE_DIR}/main.tex`, copyPath: `${COPY_DIR}/main.tex`, ownerPath: `${ROOT}/main.tex`, kind: "modified" },
+					{
+						path: "main.tex",
+						basePath: `${BASE_DIR}/main.tex`,
+						copyPath: `${COPY_DIR}/main.tex`,
+						ownerPath: `${ROOT}/main.tex`,
+						kind: "modified",
+					},
 				],
 			},
 		];
@@ -983,9 +1065,7 @@ describe("folderReview", () => {
 		const latexSnap = await readFolderProposals(files, ROOT);
 		const proposedLatex = createProposedFolderSession(latexSession, files, latexSnap.copies[0]!, "latex");
 		expect(
-			proposedLatex.compile
-				.folderWarnings()
-				.some((w) => w.path === "fig.pdf" && /fig\.pdf.*changed in your folder/i.test(w.message)),
+			proposedLatex.compile.folderWarnings().some((w) => w.path === "fig.pdf" && /fig\.pdf.*changed in your folder/i.test(w.message)),
 		).toBe(true);
 		proposedLatex.close();
 		latexSession.close();

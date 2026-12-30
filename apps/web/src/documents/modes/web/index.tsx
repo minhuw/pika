@@ -2,7 +2,13 @@
 import { decodeSource, replaceAll, sourceAnchor, standalonePage, webModule, webSource } from "@pika/docs-source";
 import { Check, Monitor, MousePointer2, Smartphone, SquareDashedMousePointer, Tablet } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
+import {
+	DropdownMenuGroup,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+} from "../../../components/ui/dropdown-menu";
 import { SegmentedControl, SegmentedControlItem } from "../../../components/ui/segmented-control";
 import { usePhoneViewport } from "../../../lib/phone";
 import { tip } from "../../../nodes/chrome/Tooltips";

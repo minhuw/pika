@@ -20,8 +20,8 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModeHandle, ModeSelection, ModeShell } from "../src/documents/mode";
 import { Canvas } from "../src/documents/modes/slides/Canvas";
-import { Toolbar } from "../src/documents/modes/slides/Toolbar";
 import { ShellReport } from "../src/documents/modes/slides/report";
+import { Toolbar } from "../src/documents/modes/slides/Toolbar";
 import { viewOf } from "../src/documents/modes/slides/view";
 import { cancelComposition, MEANWHILE, selected } from "./support/composition";
 
@@ -402,6 +402,7 @@ describe("typing on an element that is only selected", () => {
 		act(() => view.endEditing());
 		const waiting = field();
 		expect(waiting.hasAttribute("data-standby")).toBe(true);
+		expect(waiting.readOnly).toBe(false);
 		expect(document.activeElement).toBe(waiting);
 		act(() => {
 			waiting.setRangeText("!", waiting.selectionStart, waiting.selectionEnd, "end");
@@ -614,33 +615,36 @@ describe("undo in a cell of the chart data", () => {
 });
 
 describe("a cancelled composition in the chart data", () => {
-	it.each(MEANWHILE.flatMap((when) => [[when, "a number", 1] as const, [when, "the name of a category", 0] as const]))("writes nothing while %s: %s", async (when, _name, column) => {
-		const { view } = await setup();
-		act(() => view.insertChart("bar"));
-		const { id } = view.elements()[0]!;
-		act(() => view.set({ dataOpen: true }));
-		const cell = () => document.querySelectorAll<HTMLInputElement>("[data-chart-grid] tbody tr:first-child input")[column]!;
-		const began = cell().value;
-		const edit = vi.spyOn(view, "editChart");
-		await cancelComposition(cell(), when, () =>
-			act(() =>
-				view.session.doc.transact(() => {
-					const el = findElement(contentOf(view.session.doc), id).el;
-					const chart = view.elements()[0]!;
-					if (chart.type !== "chart") throw new Error("No chart was inserted");
-					const cat = chart.cats[0]!.id;
-					if (column === 0) patchEntry(el.get("cats"), cat, { label: "71" });
-					else el.get("vals").set(`${chart.series[0]!.id}:${cat}`, 71);
-				}, "somebody else"),
-			),
-		);
-		const now = when === MEANWHILE[0] ? began : "71";
-		expect(cell().value).toBe(now);
-		if (when === MEANWHILE[0]) expect(selected(cell())).toBe(began);
-		act(() => cell().blur());
-		expect(edit).not.toHaveBeenCalled();
-		expect(cell().value).toBe(now);
-	});
+	it.each(MEANWHILE.flatMap((when) => [[when, "a number", 1] as const, [when, "the name of a category", 0] as const]))(
+		"writes nothing while %s: %s",
+		async (when, _name, column) => {
+			const { view } = await setup();
+			act(() => view.insertChart("bar"));
+			const { id } = view.elements()[0]!;
+			act(() => view.set({ dataOpen: true }));
+			const cell = () => document.querySelectorAll<HTMLInputElement>("[data-chart-grid] tbody tr:first-child input")[column]!;
+			const began = cell().value;
+			const edit = vi.spyOn(view, "editChart");
+			await cancelComposition(cell(), when, () =>
+				act(() =>
+					view.session.doc.transact(() => {
+						const el = findElement(contentOf(view.session.doc), id).el;
+						const chart = view.elements()[0]!;
+						if (chart.type !== "chart") throw new Error("No chart was inserted");
+						const cat = chart.cats[0]!.id;
+						if (column === 0) patchEntry(el.get("cats"), cat, { label: "71" });
+						else el.get("vals").set(`${chart.series[0]!.id}:${cat}`, 71);
+					}, "somebody else"),
+				),
+			);
+			const now = when === MEANWHILE[0] ? began : "71";
+			expect(cell().value).toBe(now);
+			if (when === MEANWHILE[0]) expect(selected(cell())).toBe(began);
+			act(() => cell().blur());
+			expect(edit).not.toHaveBeenCalled();
+			expect(cell().value).toBe(now);
+		},
+	);
 });
 
 describe("a table cell with a fill of its own", () => {
@@ -891,35 +895,53 @@ describe("undo and redo show what they changed", () => {
 	});
 });
 
-it.each(["text", "notes"] as const)("keeps what an input method commits in the %s of a slide that somebody else deleted meanwhile", async (where) => {
-	const memory = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "a", type: "slides", title: "Title" }] });
-	const session = memory.client.open("a");
-	const other = memory.addClient().client.open("a");
-	await waitFor(() => expect([session, other].map(({ connection }) => connection.get().state)).toEqual(["live", "live"]));
-	const shell = { readOnly: false, threads: [], changes: [], pending: [], activeChange: null, setSelection() {}, activateThread() {}, activateChange() {}, bind: () => () => {}, notify() {}, layoutChanged() {}, setPresenting() {} };
-	render(<Canvas session={session} shell={shell as unknown as ModeShell} />);
-	const view = viewOf(session);
-	const { id, elements } = view.get().deck!.slides[0]!;
-	if (where === "text") act(() => view.edit({ id: elements[0]!.id }, "all"));
-	const field = document.querySelector<HTMLTextAreaElement>(where === "text" ? "[data-slide-text-field]" : "textarea[aria-label='Speaker notes']")!;
-	const compose = (text: string) => {
-		field.value = text;
-		fireEvent.input(field, { isComposing: true });
-	};
-	await act(async () => {
-		field.focus();
-		fireEvent.compositionStart(field);
-		compose("nihao");
-	});
-	await act(async () => other.doc.transact(() => void contentOf(other.doc).get("slides").delete(id), other.localOrigin));
-	await turn();
-	expect(field.isConnected).toBe(true);
-	await act(async () => {
-		compose("你好");
-		fireEvent.compositionEnd(field);
-	});
-	await waitFor(() => expect(session.lostTexts!.get().map(({ text }) => text)).toEqual(["你好"]));
-	expect(view.get().deck!.slides).toEqual([]);
-	session.close();
-	other.close();
-});
+it.each(["text", "notes"] as const)(
+	"keeps what an input method commits in the %s of a slide that somebody else deleted meanwhile",
+	async (where) => {
+		const memory = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "a", type: "slides", title: "Title" }] });
+		const session = memory.client.open("a");
+		const other = memory.addClient().client.open("a");
+		await waitFor(() => expect([session, other].map(({ connection }) => connection.get().state)).toEqual(["live", "live"]));
+		const shell = {
+			readOnly: false,
+			threads: [],
+			changes: [],
+			pending: [],
+			activeChange: null,
+			setSelection() {},
+			activateThread() {},
+			activateChange() {},
+			bind: () => () => {},
+			notify() {},
+			layoutChanged() {},
+			setPresenting() {},
+		};
+		render(<Canvas session={session} shell={shell as unknown as ModeShell} />);
+		const view = viewOf(session);
+		const { id, elements } = view.get().deck!.slides[0]!;
+		if (where === "text") act(() => view.edit({ id: elements[0]!.id }, "all"));
+		const field = document.querySelector<HTMLTextAreaElement>(
+			where === "text" ? "[data-slide-text-field]" : "textarea[aria-label='Speaker notes']",
+		)!;
+		const compose = (text: string) => {
+			field.value = text;
+			fireEvent.input(field, { isComposing: true });
+		};
+		await act(async () => {
+			field.focus();
+			fireEvent.compositionStart(field);
+			compose("nihao");
+		});
+		await act(async () => other.doc.transact(() => void contentOf(other.doc).get("slides").delete(id), other.localOrigin));
+		await turn();
+		expect(field.isConnected).toBe(true);
+		await act(async () => {
+			compose("你好");
+			fireEvent.compositionEnd(field);
+		});
+		await waitFor(() => expect(session.lostTexts!.get().map(({ text }) => text)).toEqual(["你好"]));
+		expect(view.get().deck!.slides).toEqual([]);
+		session.close();
+		other.close();
+	},
+);

@@ -1,6 +1,7 @@
 /** The field above the page in which the text of one element is edited directly. */
 import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../../components/ui/button";
+import { Textarea } from "../../../components/ui/textarea";
 import { useCopyFeedback } from "../../../lib/clipboard";
 import type { OutboxField } from "../../../lib/useField";
 import { isComposing, useComposition } from "../../hooks";
@@ -49,7 +50,7 @@ export function TextField({ kept, style, refused, onDone }: Props) {
 	}, [kept]);
 	return (
 		<div className="absolute flex flex-col gap-1" style={style} data-web-field="">
-			<textarea
+			<Textarea
 				ref={input}
 				autoFocus
 				aria-label="Text of the element"
@@ -73,8 +74,7 @@ export function TextField({ kept, style, refused, onDone }: Props) {
 			{refused !== undefined && (
 				<div className="surface-popover shrink-0 py-1.5 pr-1.5 pl-3 text-ui" data-web-refused="">
 					<p role="alert" className="text-red">
-						Not saved: {refused}.
-						{failed && " The text could not be copied."}
+						Not saved: {refused}.{failed && " The text could not be copied."}
 					</p>
 					<div className="mt-1 flex justify-end gap-1">
 						<Button type="button" size="sm" variant="ghost" onClick={() => onDone(null)} data-web-discard="">

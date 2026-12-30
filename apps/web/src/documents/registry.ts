@@ -3,7 +3,15 @@
  * `DocumentMode` as default, and it loads with the first document of its type. A type without a loader is listed but
  * can be neither created nor opened.
  */
-import { createStore, type DocumentList, type DocumentsClient, type DocumentType, type KnownDocumentType, type Store, type WritableStore } from "@pika/documents";
+import {
+	createStore,
+	type DocumentList,
+	type DocumentsClient,
+	type DocumentType,
+	type KnownDocumentType,
+	type Store,
+	type WritableStore,
+} from "@pika/documents";
 import { FileText, Globe, type LucideIcon, Presentation, Radical, Sigma, Table2, Workflow } from "lucide-react";
 import { late } from "../lib/late";
 import type { DocumentMode } from "./mode";
@@ -50,7 +58,8 @@ function createdBy(client: DocumentsClient): WritableStore<readonly string[]> {
 }
 /** The types the server can create, by its last answer: a list that cannot be loaded changes nothing. */
 export const creatableTypes = (client: DocumentsClient): Store<readonly string[]> => createdBy(client);
-export const learnTypes = (client: DocumentsClient, { types = [...FIRST_TYPES] }: Pick<DocumentList, "types">): void => createdBy(client).set(types);
+export const learnTypes = (client: DocumentsClient, { types = [...FIRST_TYPES] }: Pick<DocumentList, "types">): void =>
+	createdBy(client).set(types);
 
 export const typeInfo = (type: DocumentType): DocumentTypeInfo | undefined => DOCUMENT_TYPE_INFO.find((item) => item.type === type);
 

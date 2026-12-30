@@ -54,7 +54,12 @@ function observe(session: DocumentSession, module: DocumentTypeModule | typeof t
 		for (const group of groups)
 			for (const edit of group.edits) {
 				const previous = last.get(edit.id);
-				const who = edit.state === "outdated" && previous?.revision === edit.revision ? (previous.state === "open" ? writer : previous.writer) : undefined;
+				const who =
+					edit.state === "outdated" && previous?.revision === edit.revision
+						? previous.state === "open"
+							? writer
+							: previous.writer
+						: undefined;
 				if (who) edit.why = who + " edited this place.";
 				next.set(edit.id, { state: edit.state, revision: edit.revision, writer: who });
 			}
@@ -211,8 +216,9 @@ export function useReview(
 				const deleted = groups.flatMap(({ edits }) =>
 					edits
 						.filter(({ id }) => chosen.has(id))
-						.flatMap((edit): readonly { kind: string; anchor?: DocAnchor }[] =>
-							edit.parts?.filter(({ key }) => chosen.get(edit.id)?.includes(key) ?? true) ?? [edit],
+						.flatMap(
+							(edit): readonly { kind: string; anchor?: DocAnchor }[] =>
+								edit.parts?.filter(({ key }) => chosen.get(edit.id)?.includes(key) ?? true) ?? [edit],
 						)
 						.flatMap(({ kind, anchor }) => (kind === "deleted" && anchor ? [anchor] : [])),
 				);
@@ -243,7 +249,10 @@ export function useReview(
 										failure ||= errorText(error);
 									}
 								}
-								notify("Undid " + undone + "." + (stayed ? " " + stayed : placesText(view?.places, undone)) + (failure && " " + failure), failure ? "error" : "info");
+								notify(
+									"Undid " + undone + "." + (stayed ? " " + stayed : placesText(view?.places, undone)) + (failure && " " + failure),
+									failure ? "error" : "info",
+								);
 								if (action === "reject") view?.showProposals(reopened);
 								else view?.show();
 							})
@@ -258,7 +267,12 @@ export function useReview(
 		void run(async () => {
 			if (!review) return;
 			await review.setMode(next);
-			notify(next === "review" ? "Agents will propose changes for you to review." : "Agents now edit directly. Existing proposals still need a decision.", "info");
+			notify(
+				next === "review"
+					? "Agents will propose changes for you to review."
+					: "Agents now edit directly. Existing proposals still need a decision.",
+				"info",
+			);
 		});
 	const undo = (changeId: string, direct = false) =>
 		void run(async () => {
@@ -280,7 +294,11 @@ export function useReview(
 				return;
 			}
 			const stayed = session.table ? stayedText(result.kept) : "";
-			notify((direct ? "Undid the edit." : "Undid the accepted change.") + (stayed ? " " + stayed : placesText(view?.places, 1)), "info", redo);
+			notify(
+				(direct ? "Undid the edit." : "Undid the accepted change.") + (stayed ? " " + stayed : placesText(view?.places, 1)),
+				"info",
+				redo,
+			);
 		});
 	const reopen = ({ id, revision }: ProposalRef) =>
 		void run(async () => {
@@ -289,6 +307,19 @@ export function useReview(
 			notify("Proposal reopened.", "info");
 			view?.showProposals([id]);
 		});
-	return { groups, entries, count, preview, openProposed, setShow, decide, setMode, undo, reopen, busy, enabled: !!review && mode !== undefined };
+	return {
+		groups,
+		entries,
+		count,
+		preview,
+		openProposed,
+		setShow,
+		decide,
+		setMode,
+		undo,
+		reopen,
+		busy,
+		enabled: !!review && mode !== undefined,
+	};
 }
 export type ReviewState = ReturnType<typeof useReview>;

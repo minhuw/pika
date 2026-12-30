@@ -1,5 +1,5 @@
-import type { DocumentSession } from "@pika/documents";
 import { type Deck, exportPptx, PPTX_IMAGE_TYPES, readDeck, slideMarkup } from "@pika/docs-slides";
+import type { DocumentSession } from "@pika/documents";
 
 const PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 

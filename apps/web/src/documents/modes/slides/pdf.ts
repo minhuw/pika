@@ -1,7 +1,7 @@
-import type { DocumentSession } from "@pika/documents";
 import { MissingGlyphs } from "@pika/docs-canvas/pdf";
 import { readDeck } from "@pika/docs-slides";
 import { slidePictures } from "@pika/docs-slides/pdf";
+import type { DocumentSession } from "@pika/documents";
 import { pdfBlob } from "../../canvas/pdf";
 import { fileName } from "./export";
 
@@ -9,7 +9,10 @@ import { fileName } from "./export";
 export async function pdfFile(session: DocumentSession): Promise<{ filename: string; blob: Blob }> {
 	const name = fileName(session);
 	try {
-		return { filename: `${name}.pdf`, blob: await pdfBlob(session, slidePictures(readDeck(session.doc)), { title: name, unsized: { w: 1280, h: 720 } }) };
+		return {
+			filename: `${name}.pdf`,
+			blob: await pdfBlob(session, slidePictures(readDeck(session.doc)), { title: name, unsized: { w: 1280, h: 720 } }),
+		};
 	} catch (error) {
 		if (!(error instanceof MissingGlyphs)) throw error;
 		const places = error.pages.map(({ page, chars }) => `${chars.join(" ")} on slide ${page}`).join(", ");

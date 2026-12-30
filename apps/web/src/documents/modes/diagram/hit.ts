@@ -1,4 +1,4 @@
-import { bounds, type Box, type Point, toLocal, unionBounds } from "@pika/docs-canvas";
+import { type Box, bounds, type Point, toLocal, unionBounds } from "@pika/docs-canvas";
 import {
 	courseOf,
 	type DiagramElement,

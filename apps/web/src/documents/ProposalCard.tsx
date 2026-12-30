@@ -4,7 +4,7 @@ import type { Proposal, ProposalEdit, ProposalPart, ProposalRef } from "@pika/do
 import { Check, ChevronDown, ChevronRight, MessageCircle, RotateCw, X } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cn } from "../components/ui";
+import { cn, Pressable } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { tip } from "../nodes/chrome/Tooltips";
@@ -195,14 +195,14 @@ function SuggestedWords({ edit, field, expanded }: { edit: ProposalEdit; field?:
 				{!field && edit.formatting && (before || after) && <p className="text-meta text-subtle">Formatting changed</p>}
 			</div>
 			{stale && after && (
-				<button
+				<Pressable
 					type="button"
 					className="mt-1 rounded-xs text-meta text-muted hover:text-ink"
 					data-copy-proposed=""
 					onClick={() => void copy(after.text)}
 				>
 					{copied ? "Copied" : failed ? "Copy failed. Try again" : after.cut ? "Copy excerpt" : "Copy proposed text"}
-				</button>
+				</Pressable>
 			)}
 			{(before?.cut || after?.cut) && <p className="text-meta text-subtle">Excerpt only. Compare the full document above.</p>}
 		</div>
@@ -292,14 +292,14 @@ function PlaceWords({ edit, children, detail }: { edit: ProposalEdit; children?:
 				<SuggestedWords edit={edit} expanded={expanded} />
 			)}
 			{more && (
-				<button
+				<Pressable
 					type="button"
 					className="mt-1 rounded-xs text-meta text-subtle hover:text-ink"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(!expanded)}
 				>
 					{expanded ? "Show less" : "Show more"}
-				</button>
+				</Pressable>
 			)}
 		</div>
 	);
@@ -314,9 +314,7 @@ function CompactPair({ pair, stale, named }: { pair: Comparison; stale: boolean;
 			{stale && !named && <span className="shrink-0 text-yellow">Outdated</span>}
 			<del className="min-w-0 truncate text-red">{stale && pair.missing ? "Deleted" : sanitize(from)}</del>
 			<span className="shrink-0 text-subtle">→</span>
-			<ins className="min-w-0 truncate rounded-xs bg-add px-0.5 text-on-add">
-				{pair.after ? sanitize(to) : "Deleted"}
-			</ins>
+			<ins className="min-w-0 truncate rounded-xs bg-add px-0.5 text-on-add">{pair.after ? sanitize(to) : "Deleted"}</ins>
 		</span>
 	);
 }
@@ -537,7 +535,7 @@ function PlaceList({
 								next.current = { revision: edit.revision, removed, ...(target && { target }) };
 							}}
 						>
-							<button
+							<Pressable
 								type="button"
 								className="flex h-full min-w-0 flex-1 items-center gap-1 rounded-xs text-left text-meta hover:bg-hover focus-visible:-outline-offset-2"
 								aria-label={caption}
@@ -576,7 +574,7 @@ function PlaceList({
 									</span>
 								)}
 								{!values && <span className="min-w-0 flex-1 truncate text-ink">{name}</span>}
-							</button>
+							</Pressable>
 							<DecisionButton action="reject" items={choice} actions={actions} label={"Reject " + label} compact>
 								<X {...uiIcon(14)} />
 							</DecisionButton>
@@ -663,7 +661,7 @@ export function ProposalCard({
 			aria-label={name + " · " + edit.label + " · revision " + edit.revision}
 		>
 			<div className="flex h-6 items-center gap-2" data-note-heading="">
-				<button
+				<Pressable
 					type="button"
 					className="flex h-5 min-w-0 flex-1 items-center gap-2 rounded-xs text-left"
 					onClick={() => onReveal(edit)}
@@ -673,7 +671,7 @@ export function ProposalCard({
 					<span className="min-w-0 truncate text-meta font-medium text-ink" data-author-name="" {...tip(name)}>
 						{name}
 					</span>
-				</button>
+				</Pressable>
 
 				{many && <span className="text-meta text-subtle">{edit.parts!.length} places</span>}
 				<Time at={proposal.updatedAt} />
@@ -697,7 +695,7 @@ export function ProposalCard({
 					<>
 						<Waiting>{stale ? "out of date" : edit.parts ? placeVerb(edit.kind) + " · Proposed" : "proposed"}</Waiting>
 						<PlaceWords key={edit.revision} edit={edit}>
-							<button
+							<Pressable
 								type="button"
 								className="block w-full truncate rounded-xs text-left text-meta text-subtle hover:text-ink"
 								data-single-place=""
@@ -712,7 +710,7 @@ export function ProposalCard({
 								onClick={() => onReveal(edit)}
 							>
 								{placeName}
-							</button>
+							</Pressable>
 						</PlaceWords>
 					</>
 				)}
@@ -735,16 +733,18 @@ export function ProposalCard({
 					)}
 				{actions.details?.(proposal, edit)}
 				<div className="mt-1.5 -ml-1 flex flex-wrap items-center gap-1">
-					<button
+					<Button
 						type="button"
-						className="mr-auto inline-flex h-6 items-center gap-1 rounded-xs px-1 text-meta ws-ghost"
+						size="xs"
+						variant="ghost"
+						className="mr-auto rounded-xs"
 						onClick={() => actions.ask(proposal, edit, stale)}
 						aria-label={stale ? `Ask ${name} to update this proposal` : `Ask ${name} about this proposal`}
 						data-ask-proposal=""
 					>
 						{stale ? <RotateCw {...uiIcon(14)} /> : <MessageCircle {...uiIcon(14)} />}
 						{stale ? "Ask to update" : "Ask"}
-					</button>
+					</Button>
 					<DecisionButton action="reject" items={[edit]} actions={actions} tight={many}>
 						{many ? "Reject all " + edit.parts!.length : "Reject"}
 					</DecisionButton>
@@ -769,13 +769,7 @@ function GroupActions({ items, actions, who }: { items: ProposalEdit[]; actions:
 				<DecisionButton action="reject" items={items} actions={actions} label={"Reject all " + who}>
 					Reject all
 				</DecisionButton>
-				<DecisionButton
-					action="accept"
-					items={items}
-					actions={actions}
-					disabled={!hasOpen}
-					label={"Accept all " + who}
-				>
+				<DecisionButton action="accept" items={items} actions={actions} disabled={!hasOpen} label={"Accept all " + who}>
 					Accept all
 				</DecisionButton>
 			</div>

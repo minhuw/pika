@@ -1,10 +1,21 @@
 /** Small pieces every Documents surface shares. */
 import { type AgentRef, type Author, DOCUMENT_LIMITS } from "@pika/documents";
 import { X } from "lucide-react";
-import { createContext, type ReactNode, type Ref, type RefObject, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+	createContext,
+	type ReactNode,
+	type Ref,
+	type RefObject,
+	useContext,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { Avatar } from "../components/Avatar";
 import { uiIcon } from "../components/icons";
-import { cn } from "../components/ui";
+import { cn, IconButton, Textarea } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { InlineRename } from "../nodes/chrome/InlineRename";
 import { sanitize } from "../nodes/contract";
@@ -14,7 +25,9 @@ import type { DocumentAgentTarget } from "./host";
 export { Time } from "../components/Avatar";
 
 /** The circle of a person or an agent. Its name has to stand beside it, or be in the label of the control around it. */
-export const AuthorMark = ({ author, working = false }: { author: Author; working?: boolean }) => <Avatar kind={author.kind} working={working} />;
+export const AuthorMark = ({ author, working = false }: { author: Author; working?: boolean }) => (
+	<Avatar kind={author.kind} working={working} />
+);
 
 /** Live workspace agent targets, so document cards call each agent by the same name as the rest of the app. */
 export const AuthorNamesContext = createContext<readonly DocumentAgentTarget[]>([]);
@@ -141,7 +154,7 @@ export function CommentField({
 			<label htmlFor={id} className="sr-only">
 				{label}
 			</label>
-			<textarea
+			<Textarea
 				id={id}
 				ref={fieldRef}
 				value={text}
@@ -187,7 +200,11 @@ export function CommentField({
 
 /** The frame of a comment or a change: a hairline, and an edge in amber while it is open. */
 export const cardClass = ({ open = true, active = false }: { open?: boolean; active?: boolean }): string =>
-	cn("surface-card rounded-sm border border-l-2 bg-raised px-2.5 py-2", active ? "border-line-strong shadow-card" : "border-line", open && (active ? "border-l-yellow-glyph" : "border-l-mark-line"));
+	cn(
+		"surface-card rounded-sm border border-l-2 bg-raised px-2.5 py-2",
+		active ? "border-line-strong shadow-card" : "border-line",
+		open && (active ? "border-l-yellow-glyph" : "border-l-mark-line"),
+	);
 
 export const SIDE_PANEL_PX = 288;
 
@@ -234,9 +251,9 @@ export function SidePanel({ label, onClose, children, name }: { label: string; o
 		>
 			<div className="flex h-11 shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
 				<h2 className="text-ui font-medium text-ink">{label}</h2>
-				<button type="button" aria-label="Close panel" onClick={onClose} className="inline-flex size-7 items-center justify-center rounded-sm ws-ghost">
+				<IconButton type="button" label="Close panel" size="icon-sm" variant="ghost" onClick={onClose}>
 					<X {...uiIcon()} />
-				</button>
+				</IconButton>
 			</div>
 			{children}
 		</aside>

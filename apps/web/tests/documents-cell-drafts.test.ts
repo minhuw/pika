@@ -1,14 +1,9 @@
 /** Table cell open and returned entries on `@pika/outbox`: coalescing, page-end, atomic "Correct it", crash claim, and cross-window isolation. */
 import { createIndexedDbLocalStore, docAddress, entryForItem } from "@pika/documents/browser";
 import { createMemoryDevice, type Device, Outbox } from "@pika/outbox";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeBrowser } from "@pika/outbox/testing";
-import {
-	cellDraftsOf,
-	keepCellDraft,
-	type NewCellDraft,
-	OpenCell,
-} from "../src/documents/modes/table/cells";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cellDraftsOf, keepCellDraft, type NewCellDraft, OpenCell } from "../src/documents/modes/table/cells";
 
 const ALICE = "https://pika.test/u/alice/api/v1/";
 const DOC = "doc";
@@ -64,7 +59,11 @@ describe("table cell entries on @pika/outbox", () => {
 		keepCellDraft(h1, draft("many"));
 		keepCellDraft(h1, draft("more"));
 		keepCellDraft(h1, draft("many"));
-		expect(cellDraftsOf(h1).map((d) => d.text).sort()).toEqual(["many", "more"]);
+		expect(
+			cellDraftsOf(h1)
+				.map((d) => d.text)
+				.sort(),
+		).toEqual(["many", "more"]);
 
 		const h2 = new Outbox(undefined, { openThrottleMs: 0, beforeUnload: false }).open(docAddress("doc2"));
 		for (const words of ['three\n四个 $& "x"', " many "]) {
@@ -132,7 +131,9 @@ describe("table cell entries on @pika/outbox", () => {
 		});
 		await openWrite;
 		expect(writes).toEqual([{ puts: 1, removes: 0 }]);
-		expect((await device.readAddress(docAddress(DOC))).rows.filter((r) => !r.removed && r.kind !== "holder").map((e) => [e.id, e.state])).toEqual([[openId, "pending"]]);
+		expect(
+			(await device.readAddress(docAddress(DOC))).rows.filter((r) => !r.removed && r.kind !== "holder").map((e) => [e.id, e.state]),
+		).toEqual([[openId, "pending"]]);
 
 		// Returned ("Correct it") -> open in this holder -> cancel puts it back to returned!
 		await holder.letGo([openId], { because: "kept by the server" });
@@ -165,7 +166,9 @@ describe("table cell entries on @pika/outbox", () => {
 		});
 		await correctWrite;
 		expect(writes).toEqual([{ puts: 1, removes: 1 }]);
-		expect((await device.readAddress(docAddress(DOC))).rows.filter((r) => !r.removed && r.kind !== "holder").map((e) => [e.id, e.state])).toEqual([[changeId, "pending"]]);
+		expect(
+			(await device.readAddress(docAddress(DOC))).rows.filter((r) => !r.removed && r.kind !== "holder").map((e) => [e.id, e.state]),
+		).toEqual([[changeId, "pending"]]);
 	});
 
 	it("claims an open cell left behind by a crashed window directly to returned without a duplicate holder", async () => {

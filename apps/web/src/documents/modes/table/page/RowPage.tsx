@@ -1,7 +1,17 @@
 /** The page of a row: every field of it, also those the view hides, and its text. Beside the grid or the board, or over it. */
 import { sourceOf } from "@pika/docs-text";
 import { createStore, type DocumentSession, type Store } from "@pika/documents";
-import type { CellValue, LinkValue, OpenRow, RefusedEdit, RowId, RowTextSession, TableColumn, TableQuery, TableSession } from "@pika/documents/table";
+import type {
+	CellValue,
+	LinkValue,
+	OpenRow,
+	RefusedEdit,
+	RowId,
+	RowTextSession,
+	TableColumn,
+	TableQuery,
+	TableSession,
+} from "@pika/documents/table";
 import { ChevronDown, ChevronUp, ExternalLink, Maximize2, Minimize2, X } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
@@ -10,23 +20,32 @@ import { Button } from "../../../../components/ui/button";
 import { Checkbox } from "../../../../components/ui/checkbox";
 import { latePart } from "../../../../lib/onDemand";
 import { sanitize } from "../../../../nodes/contract";
-import { errorText, isComposing, useStorePart, useStore as useSessionStore } from "../../../hooks";
-import { sessionHolderOf } from "../../../sessionHolder";
+import { errorText, isComposing, useStore as useSessionStore, useStorePart } from "../../../hooks";
 import type { ModeShell } from "../../../mode";
-import { DiscardQuestion, isDeleted, type Kept, keptComment, LeftItem, REFUSED_FRAME, RefusedCommentNotice, useRefusedComments } from "../../../OnlyHere";
+import {
+	DiscardQuestion,
+	isDeleted,
+	type Kept,
+	keptComment,
+	LeftItem,
+	REFUSED_FRAME,
+	RefusedCommentNotice,
+	useRefusedComments,
+} from "../../../OnlyHere";
+import { sessionHolderOf } from "../../../sessionHolder";
 import { CellView, shownText } from "../CellView";
+import { dropCellDraft, type HolderRef, useCellDrafts } from "../cells";
 import { isEditable, takesText } from "../columns";
 import { useComposing } from "../composing";
 import { titleOf } from "../describe";
-import { dropCellDraft, type HolderRef, useCellDrafts } from "../cells";
-import { sendEdit, takeBack } from "../edit/send";
 import { StepsRunning } from "../edit/StepsRunning";
-import { tableStore } from "../state";
-import { shorten } from "../edit/value";
+import { sendEdit, takeBack } from "../edit/send";
 import { ValueField } from "../edit/ValueField";
+import { shorten } from "../edit/value";
 import { FileList } from "../files";
 import { ICON, INLINE_ICON } from "../icons";
 import { MarkButtons, markLook, useRowMarks } from "../marks";
+import { tableStore } from "../state";
 import { keptEdit } from "./KeptText";
 import { keptDraft, LeftWork } from "./LeftWork";
 import { RefusedEditNotice } from "./RefusedEdit";
@@ -88,10 +107,21 @@ export function RowPageFrame({ session, shell, view, withDrafts, children }: Row
 	}, [isOpen]);
 	return (
 		<div ref={frame} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-			{table && !isGone && <RefusedWork session={session} table={table} readOnly={shell.readOnly || session.readOnly} withDrafts={(withDrafts || covers) && !session.readOnly} />}
+			{table && !isGone && (
+				<RefusedWork
+					session={session}
+					table={table}
+					readOnly={shell.readOnly || session.readOnly}
+					withDrafts={(withDrafts || covers) && !session.readOnly}
+				/>
+			)}
 			<div className="relative flex min-h-0 min-w-0 flex-1" style={shell.notesEdge ? { paddingRight: shell.notesEdge } : undefined}>
 				{/* Isolated: the fixed header and column of the grid must not lie over a page that covers them. */}
-				<div className={cn("isolate flex min-h-0 min-w-0 flex-1 flex-col", Boolean(shell.notesEdge) && !isOpen && "border-r border-line")} inert={covers} data-table-rows-area="">
+				<div
+					className={cn("isolate flex min-h-0 min-w-0 flex-1 flex-col", Boolean(shell.notesEdge) && !isOpen && "border-r border-line")}
+					inert={covers}
+					data-table-rows-area=""
+				>
 					{children}
 				</div>
 				{isOpen && <Panel session={session} shell={shell} table={table} view={view} rowId={rowId} full={full} narrow={narrow} />}
@@ -102,7 +132,17 @@ export function RowPageFrame({ session, shell, view, withDrafts, children }: Row
 
 const NONE: Store<readonly never[]> = createStore<readonly never[]>([]);
 /** What the server refused for good is only on this device, so it is said until the owner decides. `withDrafts`: also what did not fit its cell, where no line below the rows says it. */
-export function RefusedWork({ session, table, readOnly, withDrafts = false }: { session: DocumentSession; table: TableSession; readOnly: boolean; withDrafts?: boolean }) {
+export function RefusedWork({
+	session,
+	table,
+	readOnly,
+	withDrafts = false,
+}: {
+	session: DocumentSession;
+	table: TableSession;
+	readOnly: boolean;
+	withDrafts?: boolean;
+}) {
 	const allEdits = useSessionStore<readonly RefusedEdit[]>(table.refusedEdits ?? NONE);
 	const comments = useRefusedComments(session);
 	const schema = useSessionStore(table.schema);
@@ -116,25 +156,28 @@ export function RefusedWork({ session, table, readOnly, withDrafts = false }: { 
 	const shownDrafts = withDrafts ? drafts : [];
 	if (edits.length + comments.length + shownDrafts.length === 0) return null;
 	return (
-		<div
-			ref={list}
-			tabIndex={-1}
-			className={REFUSED_FRAME}
-			data-only-here=""
-		>
+		<div ref={list} tabIndex={-1} className={REFUSED_FRAME} data-only-here="">
 			{edits.map((edit) => (
 				<RefusedEditNotice
 					key={edit.changeId}
 					edit={edit}
 					schema={schema}
-					onDiscard={readOnly ? undefined : () => setAsking({ kept: keptEdit(edit, schema), discard: () => table.discardRefusedEdit?.(edit.changeId) })}
+					onDiscard={
+						readOnly
+							? undefined
+							: () => setAsking({ kept: keptEdit(edit, schema), discard: () => table.discardRefusedEdit?.(edit.changeId) })
+					}
 				/>
 			))}
 			{comments.map((comment) => (
 				<RefusedCommentNotice
 					key={comment.id}
 					comment={comment}
-					onDiscard={readOnly ? undefined : () => setAsking({ kept: keptComment(comment), discard: () => session.discardRefusedComment?.(comment.id) })}
+					onDiscard={
+						readOnly
+							? undefined
+							: () => setAsking({ kept: keptComment(comment), discard: () => session.discardRefusedComment?.(comment.id) })
+					}
 				/>
 			))}
 			{shownDrafts.map((draft) => (
@@ -274,7 +317,12 @@ function Panel({
 				</span>
 				<StepsRunning table={table} />
 				{!narrow && (
-					<Button variant="ghost" className="gap-1 rounded-sm" onClick={() => rowPageOf(session).setState({ full: !full })} data-fill-canvas="">
+					<Button
+						variant="ghost"
+						className="gap-1 rounded-sm"
+						onClick={() => rowPageOf(session).setState({ full: !full })}
+						data-fill-canvas=""
+					>
 						{full ? <Minimize2 {...INLINE_ICON} /> : <Maximize2 {...INLINE_ICON} />}
 						{full ? "To the side" : "Fill"}
 					</Button>
@@ -597,14 +645,16 @@ function LiveText({
 			{error && session.readOnly && <Trouble>The text could not be loaded: {sanitize(error.message)}</Trouble>}
 			{error && !session.readOnly && (unsavedUpdates > 0 || !readOnly) && (
 				<Trouble>
-					{error.code === "not_found" ? "This text was not saved, because the row was deleted." : `This text is not saved: ${sanitize(error.message)}`}
+					{error.code === "not_found"
+						? "This text was not saved, because the row was deleted."
+						: `This text is not saved: ${sanitize(error.message)}`}
 				</Trouble>
 			)}
 			{isHeldBack && (
 				<div data-held-back-text="">
 					<Trouble>
-						What you wrote continues text that is not on this device, so it cannot be shown here. It stays on this device. If the row comes back, open its page
-						again.
+						What you wrote continues text that is not on this device, so it cannot be shown here. It stays on this device. If the row comes
+						back, open its page again.
 					</Trouble>
 				</div>
 			)}
@@ -623,7 +673,14 @@ function LiveText({
 						</span>
 					)}
 					<Suspense fallback={<p className="mx-6 my-4 text-ui text-muted">Opening the text…</p>}>
-						<PageText table={session.table!} text={text} shell={shell} readOnly={readOnly || error !== undefined} holder={sessionHolderOf(session)} place={place} />
+						<PageText
+							table={session.table!}
+							text={text}
+							shell={shell}
+							readOnly={readOnly || error !== undefined}
+							holder={sessionHolderOf(session)}
+							place={place}
+						/>
 					</Suspense>
 				</div>
 			) : (

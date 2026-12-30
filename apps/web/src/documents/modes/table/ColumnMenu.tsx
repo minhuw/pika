@@ -23,7 +23,8 @@ import {
 	DropdownMenuSubContent,
 	DropdownMenuSubTrigger,
 } from "../../../components/ui/dropdown-menu";
-import { errorText, useComposition } from "../../hooks";
+import { Input } from "../../../components/ui/input";
+import { errorText } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import { formatNumber, OptionTag } from "./CellView";
 import { isEditable, viewColumns, withViewColumn } from "./columns";
@@ -33,7 +34,7 @@ import { canGroup, canSort } from "./filters";
 import { ICON } from "./icons";
 import { hasOptions, newOption, optionsOf } from "./options";
 import { change } from "./state";
-import { addColumn, afterOf, freeName, newColumn, TARGET_TYPES, targetOf, TYPE_NAMES, typeName } from "./views";
+import { addColumn, afterOf, freeName, newColumn, TARGET_TYPES, TYPE_NAMES, targetOf, typeName } from "./views";
 
 export type ColumnDialog = { kind: "rename" | "settings" | "options" | "delete" } | { kind: "convert"; target: ColumnTarget };
 type Anchor = Element | { getBoundingClientRect(): DOMRect };
@@ -147,7 +148,6 @@ function Rename({ column, onClose, ...rest }: InDialog) {
 	const [name, setName] = useState(column.name);
 	/** Somebody else may rename it while this is open. */
 	const [began] = useState(column.name);
-	const composition = useComposition();
 	return (
 		<Sheet title="Rename the column" className="max-w-[360px]">
 			<form
@@ -159,14 +159,15 @@ function Rename({ column, onClose, ...rest }: InDialog) {
 					onClose();
 				}}
 			>
-				<input
+				<Input
 					autoFocus
 					aria-label="Name"
 					maxLength={TABLE_LIMITS.nameChars}
-					{...composition}
 					value={name}
 					onChange={(event) => setName(event.target.value)}
-					className="h-7 rounded-sm border border-line-strong bg-raised px-2 text-ui text-ink outline-none focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)]"
+					onKeyDown={(event) => {
+						if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+					}}
 				/>
 				<DialogFooter className="mt-0">
 					<Button type="button" variant="outline" onClick={onClose}>
@@ -256,7 +257,6 @@ function Options({ column, onClose, ...rest }: InDialog) {
 	const options = optionsOf(column);
 	const [deleting, setDeleting] = useState<{ option: SelectOption; replaceWith: string }>();
 	const [name, setName] = useState("");
-	const composition = useComposition();
 	const columnId = column.id;
 	const ids = options.map((option) => option.id);
 	const move = (optionId: string, index: number) => {
@@ -360,14 +360,16 @@ function Options({ column, onClose, ...rest }: InDialog) {
 					setName("");
 				}}
 			>
-				<input
+				<Input
 					aria-label="New option"
 					placeholder="New option"
 					maxLength={TABLE_LIMITS.nameChars}
-					{...composition}
 					value={name}
 					onChange={(event) => setName(event.target.value)}
-					className="h-7 min-w-0 flex-1 rounded-sm border border-line-strong bg-raised px-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)]"
+					onKeyDown={(event) => {
+						if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+					}}
+					className="min-w-0 flex-1"
 				/>
 				<Button type="submit" variant="outline" disabled={!name.trim() || full}>
 					Add

@@ -14,7 +14,9 @@ const output = path.join(import.meta.dirname, "coverage.ts");
 function charactersOf(name) {
 	const file = readFileSync(path.join(directory, name));
 	const font = name.endsWith(".gz") ? gunzipSync(file) : file;
-	const table = Array.from({ length: font.readUInt16BE(4) }, (_, index) => 12 + 16 * index).find((at) => font.toString("latin1", at, at + 4) === "cmap");
+	const table = Array.from({ length: font.readUInt16BE(4) }, (_, index) => 12 + 16 * index).find(
+		(at) => font.toString("latin1", at, at + 4) === "cmap",
+	);
 	const cmap = font.readUInt32BE(table + 8);
 	const maps = Array.from({ length: font.readUInt16BE(cmap + 2) }, (_, index) => cmap + font.readUInt32BE(cmap + 4 + 8 * index + 4));
 	const found = new Set();

@@ -3,11 +3,11 @@ import type { AgentChange, AgentWrites, DocAnchor, DocumentSession, Proposal, Pr
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
-import { ConfirmDialog } from "../../components/ui";
+import { Button, ConfirmDialog } from "../../components/ui";
 import { tip } from "../../nodes/chrome/Tooltips";
-import { CopyDetails, ReviewCopies } from "../../nodes/ReviewCopies";
 import type { EditorStore, FileTab } from "../../nodes/editor";
 import { dirName, type NodeFiles } from "../../nodes/files";
+import { CopyDetails, ReviewCopies } from "../../nodes/ReviewCopies";
 import type { FileAgents } from "../../nodes/workspace/fileAgents";
 import { ChangeMenu, type ChangePlace, useWaiting } from "../ChangeMenu";
 import { decisionNotice } from "../decisionNotice";
@@ -19,13 +19,19 @@ import { Notes, type NotesProps } from "../Notes";
 import { SidePanel } from "../parts";
 import { AgentWritesMenu, CompareViews, DecisionList } from "../ReviewControls";
 import { useFileHistory } from "./decisionHistory";
-import { AlreadyInFile, decideFiles, type Decision, undoFileDecision } from "./decisions";
+import { AlreadyInFile, type Decision, decideFiles, undoFileDecision } from "./decisions";
 import { describeCopy, detailsOf, type FileSnapshot, picturesForFileEdits, plan, readProposals } from "./proposals";
 
 const noAgents: DocumentAgents = { targets: [], activeId: undefined, missingAccess: () => undefined, select() {}, ask() {}, track() {} };
 const noChanges: readonly AgentChange[] = [];
 
-function useCopies(files: NodeFiles | undefined, path: string, worktreeBranch: string | undefined, docBranch: string | null | undefined, disk: FileTab["disk"]) {
+function useCopies(
+	files: NodeFiles | undefined,
+	path: string,
+	worktreeBranch: string | undefined,
+	docBranch: string | null | undefined,
+	disk: FileTab["disk"],
+) {
 	const [snapshot, set] = useState<FileSnapshot>();
 	const [error, fail] = useState("");
 	const last = useRef<FileSnapshot>(undefined);
@@ -72,7 +78,14 @@ function useCopies(files: NodeFiles | undefined, path: string, worktreeBranch: s
 	return { snapshot, error, reload };
 }
 
-function useProposed(store: EditorStore, tabPath: string, root: string | undefined, session: DocumentSession, snapshot: FileSnapshot | undefined, show: boolean) {
+function useProposed(
+	store: EditorStore,
+	tabPath: string,
+	root: string | undefined,
+	session: DocumentSession,
+	snapshot: FileSnapshot | undefined,
+	show: boolean,
+) {
 	const [preview, setPreview] = useState<DocumentSession>();
 	const version = useContentVersion(session);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: version tracks mutations of the live Y.Doc.
@@ -126,7 +139,22 @@ type Options = {
 	notify: (msg: string, tone: "info" | "error", undo?: () => void, keyboard?: boolean) => void;
 };
 
-export function useFileReview({ store, tab, root, branch, agents, session, mode, view, connected, compact = false, activeChange, setActiveChange, revision, notify }: Options) {
+export function useFileReview({
+	store,
+	tab,
+	root,
+	branch,
+	agents,
+	session,
+	mode,
+	view,
+	connected,
+	compact = false,
+	activeChange,
+	setActiveChange,
+	revision,
+	notify,
+}: Options) {
 	const files = connected ? store.files : undefined;
 	const { snapshot, error, reload } = useCopies(files, tab.path, branch, tab.document?.branch, tab.disk);
 	const { items: history, failed, record } = useFileHistory(store.place, tab.path);
@@ -173,7 +201,9 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 			if (!target) return;
 			await target.files.request("review.set", { path: tab.path, change: { kind: "mode", mode } });
 			notify(
-				mode === "review" ? "Agents will propose changes for you to review." : "Agents now edit directly. Existing proposals still need a decision.",
+				mode === "review"
+					? "Agents will propose changes for you to review."
+					: "Agents now edit directly. Existing proposals still need a decision.",
 				"info",
 			);
 		});
@@ -220,7 +250,10 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 	};
 	const author = (id: string) => {
 		const info = snapshot?.copies.find((c) => c.info.id === id)?.info;
-		return info && agents?.targets.find((a) => a.agentId === info.agentId && (!info.sessionId || a.sessionId === info.sessionId) && !a.disabledReason);
+		return (
+			info &&
+			agents?.targets.find((a) => a.agentId === info.agentId && (!info.sessionId || a.sessionId === info.sessionId) && !a.disabledReason)
+		);
 	};
 	// A selection may span several proposals. Only infer the recipient when it is unambiguous.
 	const authorAt = (anchor?: DocAnchor) => {
@@ -247,17 +280,22 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 		const at = copy?.changes.findIndex((c) => c.id === edit.id) ?? -1;
 		const before =
 			copy && at >= 0
-				? copy.proposed.text.slice(0, copy.changes[at]!.from + copy.changes.slice(0, at).reduce((delta, c) => delta + c.insert.length - (c.to - c.from), 0))
+				? copy.proposed.text.slice(
+						0,
+						copy.changes[at]!.from + copy.changes.slice(0, at).reduce((delta, c) => delta + c.insert.length - (c.to - c.from), 0),
+					)
 				: source.slice(0, range?.from ?? 0);
 		const line = before.split("\n").length;
 		const words = edit.after?.text ?? edit.before?.text ?? edit.label;
 		const prompt = update ? "Please update this proposal to fit the current file." : "About this proposal: ";
-		void agents.ask(agent.id, { path: info.copyPath, startLine: line, endLine: line + words.split("\n").length - 1, snippet: words }, prompt).then(
-			(ok) => {
-				if (!ok) notify("The agent composer is unavailable.", "error");
-			},
-			(e) => notify(errorText(e), "error"),
-		);
+		void agents
+			.ask(agent.id, { path: info.copyPath, startLine: line, endLine: line + words.split("\n").length - 1, snippet: words }, prompt)
+			.then(
+				(ok) => {
+					if (!ok) notify("The agent composer is unavailable.", "error");
+				},
+				(e) => notify(errorText(e), "error"),
+			);
 	};
 	const actions = {
 		busy,
@@ -317,9 +355,9 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 	const bar = (
 		<>
 			{!files || (files.fileReview && (!snapshot || error)) ? (
-				<button type="button" className="h-7 shrink-0 px-2 text-ui whitespace-nowrap text-subtle" disabled data-agent-writes="" title={unavailable}>
+				<Button type="button" variant="ghost" size="sm" className="shrink-0 text-subtle" disabled data-agent-writes="" title={unavailable}>
 					Agent edits
-				</button>
+				</Button>
 			) : (
 				<AgentWritesMenu
 					localFile
@@ -346,19 +384,32 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 			{count > 0 && (
 				<>
 					{!compact && <CompareViews review={review} onShow={setShow} />}
-					<ChangeMenu nextRef={nextRef} session={session} items={items} activeId={activeChange} disabled={busy} brief={compact} review={review} picturesFor={actions.picturesFor} onNext={() => next()} notify={notify} />
+					<ChangeMenu
+						nextRef={nextRef}
+						session={session}
+						items={items}
+						activeId={activeChange}
+						disabled={busy}
+						brief={compact}
+						review={review}
+						picturesFor={actions.picturesFor}
+						onNext={() => next()}
+						notify={notify}
+					/>
 				</>
 			)}
 			{(others || error) && (
-				<button
+				<Button
 					type="button"
-					className="h-7 shrink-0 rounded-sm px-2 text-meta whitespace-nowrap text-yellow ws-ghost"
+					variant="ghost"
+					size="sm"
+					className="shrink-0 text-meta text-yellow"
 					aria-label="Review copies"
 					{...tip("Review copies")}
 					onClick={showHistory}
 				>
 					{compact ? "Copies" : "Review copies"}
-				</button>
+				</Button>
 			)}
 		</>
 	);
@@ -396,5 +447,15 @@ export function useFileReview({ store, tab, root, branch, agents, session, mode,
 			</div>
 		</SidePanel>
 	);
-	return { bar, cards, panel, preview, shellReview, authorAt, showHistory, onKeyDownCapture, has: (id: string) => items.some((item) => item.id === id) };
+	return {
+		bar,
+		cards,
+		panel,
+		preview,
+		shellReview,
+		authorAt,
+		showHistory,
+		onKeyDownCapture,
+		has: (id: string) => items.some((item) => item.id === id),
+	};
 }

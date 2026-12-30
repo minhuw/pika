@@ -5,6 +5,8 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
+import { IconButton } from "../../../components/ui/button";
+import { Input } from "../../../components/ui/input";
 import { useField } from "../../../lib/useField";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { useComposition } from "../../hooks";
@@ -107,7 +109,12 @@ export function ChartData({ view, el }: { view: SlidesView; el: ChartElement }) 
 		const problem = notANumber(text);
 		if (problem) return problem;
 		const number = numberIn(text);
-		return write("series", series, ({ vals }) => (number === null ? vals.delete(`${series}:${cat}`) : vals.set(`${series}:${cat}`, number)), cat);
+		return write(
+			"series",
+			series,
+			({ vals }) => (number === null ? vals.delete(`${series}:${cat}`) : vals.set(`${series}:${cat}`, number)),
+			cat,
+		);
 	};
 	/** Cells copied from a spreadsheet fill the grid from here on, adding rows and series where it is too small. */
 	const paste = (event: React.ClipboardEvent, row: number, col: number): void => {
@@ -271,15 +278,18 @@ export function ChartData({ view, el }: { view: SlidesView; el: ChartElement }) 
 }
 
 const Remove = ({ label, onClick }: { label: string; onClick: () => void }) => (
-	<button
+	<IconButton
 		type="button"
-		aria-label={label}
+		label={label}
+		size="icon-xs"
+		variant="ghost"
+		tooltip={label}
+		data-tip={label}
 		onClick={onClick}
-		className="flex size-6 shrink-0 items-center justify-center rounded-xs text-subtle outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph focus-visible:outline-solid"
-		{...tip(label)}
+		className="shrink-0 text-subtle"
 	>
 		<X {...uiIcon(14)} />
-	</button>
+	</IconButton>
 );
 
 type Maps = Parameters<Parameters<SlidesView["editChart"]>[1]>[0];
@@ -325,7 +335,7 @@ function Cell({
 	/** After a composition without a result nothing is written here, and what somebody else wrote meanwhile is shown. */
 	const composition = useComposition(field.settle);
 	return (
-		<input
+		<Input
 			aria-label={label}
 			aria-invalid={reason !== undefined}
 			{...composition}
@@ -350,10 +360,12 @@ function Cell({
 				if (field.isOpen && (event.key === "Escape" || event.key.toLowerCase() === "z")) event.stopPropagation();
 				if (event.key === "Escape") field.discard();
 				if (event.key === "Enter") {
-					const cells = [...event.currentTarget.closest("table")!.querySelectorAll("tr")].map((row) => [...row.querySelectorAll("input")]);
+					const cells = [...event.currentTarget.closest("table")!.querySelectorAll("tr")].map((row) => [
+						...row.querySelectorAll('[data-slot="input"]'),
+					]);
 					const row = cells.findIndex((list) => list.includes(event.currentTarget));
 					// Leaving the cell writes it, once.
-					const below = cells[row + 1]?.[cells[row]!.indexOf(event.currentTarget)];
+					const below = cells[row + 1]?.[cells[row]!.indexOf(event.currentTarget)] as HTMLElement | undefined;
 					if (below) below.focus();
 					else field.commit();
 				}

@@ -32,7 +32,15 @@ async function open() {
 	source = await openTestTable({ rows: 40 }, () => vi.advanceTimersByTimeAsync(0));
 	source.other([{ op: "cells.set", rows: [{ rowId: id(10), cells: { col_0: "Far away" } }] }]);
 	await tick();
-	const shell = { readOnly: false, notify, threads: [], changes: [], setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		notify,
+		threads: [],
+		changes: [],
+		setSelection: () => {},
+		layoutChanged: () => {},
+		bind: () => () => {},
+	} as unknown as ModeShell;
 	const props: ModeProps = { session: source.session, shell };
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(<Canvas {...props} />);
@@ -53,7 +61,9 @@ it.each([
 	["hidden by the search", [], "The row of this text is there, but this view does not show it: a filter or the search hides it."],
 ] as [string, TableOp[], string][])("says that a known row is %s", async (_how, ops, words) => {
 	await open();
-	act(() => keepDraft(source.session.holder, { rowId: id(4), columnId: "col_0", column: "Task", text: "mine", reason: "It was not saved" }));
+	act(() =>
+		keepDraft(source.session.holder, { rowId: id(4), columnId: "col_0", column: "Task", text: "mine", reason: "It was not saved" }),
+	);
 	if (ops.length > 0) await other(ops);
 	else act(() => tableStore(source.session).setState({ search: "Far away" }));
 	await tick();

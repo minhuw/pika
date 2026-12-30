@@ -3,13 +3,23 @@ import type { Proposal } from "@pika/documents";
 import { type RefObject, useLayoutEffect } from "react";
 import type { ChangeMark } from "../mode";
 
-export function proposalMarks(groups: readonly Proposal[], active: string | null, highlight?: string, hovered?: string | null): ChangeMark[] {
+export function proposalMarks(
+	groups: readonly Proposal[],
+	active: string | null,
+	highlight?: string,
+	hovered?: string | null,
+): ChangeMark[] {
 	const marks: ChangeMark[] = [];
 	for (const group of groups)
 		for (const edit of group.edits)
 			for (const part of edit.parts ?? []) {
 				if (!part.anchor || (part.why && !part.anchor.kind.startsWith("table."))) continue;
-				const common = { part, id: edit.id, author: group.author, active: highlight ? part.key === highlight : (edit.id === active || edit.id === hovered) && edit.parts?.length === 1 };
+				const common = {
+					part,
+					id: edit.id,
+					author: group.author,
+					active: highlight ? part.key === highlight : (edit.id === active || edit.id === hovered) && edit.parts?.length === 1,
+				};
 				if (part.elements?.length) {
 					for (const el of part.elements)
 						marks.push({

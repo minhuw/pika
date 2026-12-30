@@ -12,7 +12,13 @@ const closed = () => {
 	throw new Error("This document is closed");
 };
 /** Refuses every comment, as a session does from the moment the server refused the document. */
-const session = { createThread: closed, reply: closed, editMessage: closed, sendThreads: closed, stored: async () => {} } as unknown as DocumentSession;
+const session = {
+	createThread: closed,
+	reply: closed,
+	editMessage: closed,
+	sendThreads: closed,
+	stored: async () => {},
+} as unknown as DocumentSession;
 const targets: DraftTarget[] = [
 	{ kind: "new", anchor },
 	{ kind: "reply", threadId: "t", anchor },
@@ -22,11 +28,26 @@ const targets: DraftTarget[] = [
 
 function mount(target: DraftTarget, onPost: (draft: Draft, write: { id: string; replaces?: string }) => void) {
 	const drafts = createMemoryDraftBook();
-	const view = render(<DraftCommentField drafts={drafts} target={target} label="Words" placeholder="" submitLabel="Post" onPost={(draft, write) => onPost(draft, write)} />);
+	const view = render(
+		<DraftCommentField
+			drafts={drafts}
+			target={target}
+			label="Words"
+			placeholder=""
+			submitLabel="Post"
+			onPost={(draft, write) => onPost(draft, write)}
+		/>,
+	);
 	const field = () => view.container.querySelector("textarea")!;
 	fireEvent.change(field(), { target: { value: "Not lost" } });
 	const post = () => fireEvent.keyDown(field(), { key: "Enter" });
-	return { drafts, field, post, alert: () => view.container.querySelector("[role=alert]")?.textContent, texts: () => drafts.all.get().map(({ text }) => text) };
+	return {
+		drafts,
+		field,
+		post,
+		alert: () => view.container.querySelector("[role=alert]")?.textContent,
+		texts: () => drafts.all.get().map(({ text }) => text),
+	};
 }
 
 describe("a text that the session does not take", () => {

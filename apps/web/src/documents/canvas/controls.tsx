@@ -3,6 +3,7 @@ import { Check, Minus, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import { tip } from "../../nodes/chrome/Tooltips";
@@ -60,15 +61,17 @@ export function Tool({
 	children?: ReactNode;
 } & Record<`data-${string}`, string>) {
 	return (
-		<button
+		<Button
 			type="button"
+			variant="ghost"
+			size="sm"
 			aria-label={label}
 			aria-pressed={active}
 			disabled={disabled}
 			onMouseDown={keepFocus}
 			onClick={onClick}
 			className={cn(
-				"flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm text-ui outline-none hover:bg-hover hover:text-ink disabled:opacity-50 disabled:hover:bg-transparent",
+				"min-w-7 outline-none disabled:hover:bg-transparent",
 				RING,
 				outlined ? "border border-line-strong bg-raised px-2 font-medium text-ink" : "px-1.5",
 				!outlined && (active ? "bg-hover text-ink" : "text-muted"),
@@ -79,7 +82,7 @@ export function Tool({
 		>
 			{Icon && <Icon {...uiIcon(outlined ? 14 : 16)} />}
 			{children}
-		</button>
+		</Button>
 	);
 }
 
@@ -152,22 +155,20 @@ export function ColorTool({
 				<PopoverContent anchor={anchor} className="w-[208px] p-2" aria-label={label}>
 					<div className="grid grid-cols-6 gap-1.5">
 						{COLOR_TOKENS.map((token) => (
-							<button
+							<Button
 								key={token}
 								type="button"
+								variant="ghost"
+								size="icon-xs"
 								aria-label={TOKEN_NAMES[token]}
 								aria-pressed={value === token}
 								onClick={() => pick(token)}
-								className={cn(
-									"flex size-6 items-center justify-center rounded-xs border outline-none",
-									RING,
-									value === token ? CHOSEN : "border-line-strong",
-								)}
+								className={cn("rounded-xs border outline-none", RING, value === token ? CHOSEN : "border-line-strong")}
 								style={{ background: theme.colors[token] }}
 								{...tip(TOKEN_NAMES[token])}
 							>
 								{value === token && <Check {...uiIcon(14)} color={inkOn(theme.colors[token])} />}
-							</button>
+							</Button>
 						))}
 					</div>
 					<form
@@ -189,13 +190,15 @@ export function ColorTool({
 						/>
 					</form>
 					{none && (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="sm"
 							onClick={() => pick(null)}
-							className={cn("mt-2 h-7 w-full rounded-sm text-ui text-muted outline-none hover:bg-hover hover:text-ink", RING)}
+							className={cn("mt-2 w-full text-muted outline-none", RING)}
 						>
 							{none}
-						</button>
+						</Button>
 					)}
 				</PopoverContent>
 			</Popover>
@@ -232,7 +235,7 @@ export function Stepper({
 				icon={Minus}
 				onClick={() => value !== undefined && onChange(steps.findLast((step) => step < value) ?? value)}
 			/>
-			<input
+			<Input
 				aria-label={label}
 				inputMode="decimal"
 				{...composition}
@@ -255,7 +258,7 @@ export function Stepper({
 					}
 					if (event.key === "Escape") setDraft(null);
 				}}
-				className="h-7 w-8 rounded-sm bg-transparent text-center text-ui text-ink outline-none tnum hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph focus-visible:outline-solid"
+				className="w-8 rounded-sm border-transparent bg-transparent px-0 text-center tnum shadow-none hover:bg-hover focus-visible:-outline-offset-2"
 			/>
 			<Tool
 				label={`${label}: larger`}

@@ -1,5 +1,6 @@
 import type { FilterGroup, TableColumn, TableSchema } from "@pika/documents/table";
 import { describe, expect, it } from "vitest";
+import { applySchemaOp } from "../../../packages/documents/src/table-schema.ts";
 import { shownColumns } from "../src/documents/modes/table/columns";
 import {
 	countConditions,
@@ -13,7 +14,6 @@ import {
 	withOperator,
 } from "../src/documents/modes/table/filters";
 import { addColumn, afterOf, duplicateView, freeName, moveView, newColumn, newView, targetOf } from "../src/documents/modes/table/views";
-import { applySchemaOp } from "../../../packages/documents/src/table-schema.ts";
 import { COLUMNS } from "./documents-table-memory";
 
 const schema: TableSchema = {

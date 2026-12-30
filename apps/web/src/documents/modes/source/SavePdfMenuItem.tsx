@@ -2,12 +2,7 @@
 import { Download } from "lucide-react";
 import { useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import {
-	DropdownMenuHint,
-	DropdownMenuIcon,
-	DropdownMenuItem,
-	DropdownMenuSeparator,
-} from "../../../components/ui/dropdown-menu";
+import { DropdownMenuHint, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
 import { baseName } from "../../../nodes/files";
 import { isFolderSession } from "../../files/folder";
 import { errorText, useStore } from "../../hooks";

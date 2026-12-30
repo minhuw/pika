@@ -126,7 +126,10 @@ async function readPages(pdfjs: PdfJs, task: PDFDocumentLoadingTask, resources: 
 		const kind = (place[1] as { name?: string } | undefined)?.name;
 		const [left, top] = kind === "XYZ" ? [place[2], place[3]] : kind === "FitH" || kind === "FitBH" ? [null, place[2]] : [null, null];
 		const viewport = target.getViewport({ scale: 1 });
-		const [x, y] = viewport.convertToViewportPoint(typeof left === "number" ? left : target.view[0]!, typeof top === "number" ? top : target.view[3]!) as [number, number];
+		const [x, y] = viewport.convertToViewportPoint(
+			typeof left === "number" ? left : target.view[0]!,
+			typeof top === "number" ? top : target.view[3]!,
+		) as [number, number];
 		return { kind: "page", page, x: Math.max(0, x), y: Math.max(0, y) };
 	};
 
@@ -159,7 +162,12 @@ async function readPages(pdfjs: PdfJs, task: PDFDocumentLoadingTask, resources: 
 		try {
 			await drawing.promise;
 			if (signal.aborted) return null;
-			return await new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error(`Page ${index + 1} could not be turned into a picture`))), "image/png"));
+			return await new Promise<Blob>((resolve, reject) =>
+				canvas.toBlob(
+					(blob) => (blob ? resolve(blob) : reject(new Error(`Page ${index + 1} could not be turned into a picture`))),
+					"image/png",
+				),
+			);
 		} catch (error) {
 			if (signal.aborted) return null;
 			throw error;

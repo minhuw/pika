@@ -21,7 +21,8 @@ function fakeModel() {
 		getValue: () => value,
 		getValueLength: () => value.length,
 		getPositionAt: (offset: number) => ({ lineNumber: 1, column: offset + 1 }),
-		applyEdits: (edits: { range: Range; text: string }[]) => change(edits.map(({ range, text }) => ({ from: range.startColumn - 1, to: range.endColumn - 1, text }))),
+		applyEdits: (edits: { range: Range; text: string }[]) =>
+			change(edits.map(({ range, text }) => ({ from: range.startColumn - 1, to: range.endColumn - 1, text }))),
 		onDidChangeContent: (listener: (event: unknown) => void) => {
 			listeners.add(listener);
 			return { dispose: () => listeners.delete(listener) };
@@ -58,8 +59,14 @@ function setUp(content: string) {
 		onDidCompositionStart: on("start"),
 		onDidCompositionEnd: on("end"),
 		onDidBlurEditorText: on("blur"),
-		getSelection: () => ({ selectionStartLineNumber: 1, selectionStartColumn: selection.anchor + 1, positionLineNumber: 1, positionColumn: selection.head + 1 }),
-		setSelection: (next: { selectionStartColumn: number; positionColumn: number }) => Object.assign(selection, { anchor: next.selectionStartColumn - 1, head: next.positionColumn - 1 }),
+		getSelection: () => ({
+			selectionStartLineNumber: 1,
+			selectionStartColumn: selection.anchor + 1,
+			positionLineNumber: 1,
+			positionColumn: selection.head + 1,
+		}),
+		setSelection: (next: { selectionStartColumn: number; positionColumn: number }) =>
+			Object.assign(selection, { anchor: next.selectionStartColumn - 1, head: next.positionColumn - 1 }),
 	};
 	binding.watchComposition(events as unknown as Parameters<typeof binding.watchComposition>[0], undo, settled);
 	const type = (from: number, to: number, next: string) => screen.change([{ from, to, text: next }]);
@@ -193,7 +200,10 @@ describe("composing in a source editor", () => {
 	});
 
 	it("stays behind what others insert directly before it, whether a word is replaced or not", () => {
-		for (const [to, before, after] of [[7, "one two", "one AGENT 北"], [4, "one ", "one AGENT 北"]] as const) {
+		for (const [to, before, after] of [
+			[7, "one two", "one AGENT 北"],
+			[4, "one ", "one AGENT 北"],
+		] as const) {
 			const s = setUp(before);
 			const end = s.compose(4, to, "bei");
 			s.other.insert(4, "AGENT ");

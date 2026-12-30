@@ -15,16 +15,20 @@ import {
 	DropdownMenuSubTrigger,
 	DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
+import { Pressable } from "../components/ui/pressable";
 import { tip } from "../nodes/chrome/Tooltips";
 import { type CopyPicture, pictureNoticeLine } from "../nodes/ReviewCopies";
-import type { DocumentMode, ModeHandle } from "./mode";
-import { errorText, type Placed, usePlaced } from "./hooks";
 import { pendingDecision } from "./changeDescription";
+import { errorText, type Placed, usePlaced } from "./hooks";
+import type { DocumentMode, ModeHandle } from "./mode";
 import { useAuthorName } from "./parts";
 import { CHANGED_STAYS, keptNothing } from "./revertedText";
 import type { ReviewState } from "./useReview";
 
-export type WaitingChange = { id: string } & ({ change: AgentChange; group?: readonly AgentChange[] } | { proposal: Proposal; edit: ProposalEdit });
+export type WaitingChange = { id: string } & (
+	| { change: AgentChange; group?: readonly AgentChange[] }
+	| { proposal: Proposal; edit: ProposalEdit }
+);
 export type ChangePlace = WaitingChange & { order: number; inline: boolean; look?: string; awaitingLayout: boolean; anchor?: DocAnchor };
 
 /** Groups pending Direct changes that share `groupId` (from one multi-place edit/script) into one card with per-place actions. */
@@ -63,13 +67,23 @@ export function useWaiting(
 	revision: number,
 ) {
 	const waiting = useMemo<WaitingChange[]>(
-		() => [...groupDirectChanges(changes), ...groups.flatMap((proposal) => proposal.edits.map((edit) => ({ id: edit.id, proposal, edit })))],
+		() => [
+			...groupDirectChanges(changes),
+			...groups.flatMap((proposal) => proposal.edits.map((edit) => ({ id: edit.id, proposal, edit }))),
+		],
 		[changes, groups],
 	);
 	const anchors = useMemo(
 		() =>
 			waiting.flatMap((entry) => {
-				const list = "change" in entry ? (entry.group ? entry.group.flatMap((c) => c.anchors) : entry.change.anchors) : entry.edit.anchor ? [entry.edit.anchor] : [];
+				const list =
+					"change" in entry
+						? entry.group
+							? entry.group.flatMap((c) => c.anchors)
+							: entry.change.anchors
+						: entry.edit.anchor
+							? [entry.edit.anchor]
+							: [];
 				return list.map((anchor, i) => ({ id: entry.id + ":" + i, entry, anchor }));
 			}),
 		[waiting],
@@ -144,7 +158,9 @@ function byAgent(items: readonly WaitingChange[]) {
 	for (const item of items) {
 		const author = "change" in item ? item.change.author : item.proposal.author;
 		const agent = author.kind === "agent" ? author.agent : undefined;
-		const key = agent?.conversationId ? "conversation:" + agent.conversationId : JSON.stringify([agent?.nodeId, agent?.agentId ?? agent?.sessionId]);
+		const key = agent?.conversationId
+			? "conversation:" + agent.conversationId
+			: JSON.stringify([agent?.nodeId, agent?.agentId ?? agent?.sessionId]);
 		const group = groups.get(key) ?? { author, items: [] };
 		group.items.push(item);
 		groups.set(key, group);
@@ -221,17 +237,27 @@ function Choices({
 	);
 }
 
-export function ChangeMenu({ brief, onlyChanged, setOnlyChanged, session, items, activeId, disabled, review, picturesFor, onNext, notify, nextRef }: Props) {
+export function ChangeMenu({
+	brief,
+	onlyChanged,
+	setOnlyChanged,
+	session,
+	items,
+	activeId,
+	disabled,
+	review,
+	picturesFor,
+	onNext,
+	notify,
+	nextRef,
+}: Props) {
 	const nameOf = useAuthorName();
 	const [snapshot, setSnapshot] = useState<readonly WaitingChange[]>();
 	const [reverting, setReverting] = useState(false);
 	if (!items.length) return null;
 	const count = countOf(items);
 	const activeIndex = activeId ? items.findIndex((item) => item.id === activeId) : -1;
-	const position =
-		activeIndex >= 0
-			? `${countOf(items.slice(0, activeIndex)) + 1} of ${count}`
-			: undefined;
+	const position = activeIndex >= 0 ? `${countOf(items.slice(0, activeIndex)) + 1} of ${count}` : undefined;
 	const proposing = items.every((i) => "edit" in i);
 	const words = count + (proposing ? (count === 1 ? " proposal" : " proposals") : count === 1 ? " change" : " changes");
 	// Keep the original choice of revisions, but drop decisions which
@@ -255,9 +281,7 @@ export function ChangeMenu({ brief, onlyChanged, setOnlyChanged, session, items,
 				.filter(pendingDecision)
 				.map((c) => c.id),
 		);
-		const changes = selection.flatMap((i) =>
-			"change" in i ? (i.group ?? [i.change]).filter((c) => pending.has(c.id)) : [],
-		);
+		const changes = selection.flatMap((i) => ("change" in i ? (i.group ?? [i.change]).filter((c) => pending.has(c.id)) : []));
 		if (action === "keep") {
 			for (const c of changes) session.keepChange(c.id);
 			return;
@@ -291,9 +315,9 @@ export function ChangeMenu({ brief, onlyChanged, setOnlyChanged, session, items,
 			className="inline-flex h-7 shrink-0 items-center rounded-sm bg-yellow-soft text-meta font-medium text-yellow tnum"
 			data-document-change-count={count}
 		>
-			<button
+			<Pressable
 				type="button"
-				className="inline-flex h-7 items-center gap-1.5 rounded-sm pl-2 pr-1 whitespace-nowrap hover:bg-hover"
+				className="h-7 rounded-sm pr-1 pl-2 whitespace-nowrap hover:bg-hover"
 				onClick={onNext}
 				{...tip((position ? position + " · " : brief ? words + " waiting. " : "") + "Next change · Alt+↓ or Alt+↑ from a change")}
 				aria-label={"Next change, " + (position ?? (brief ? words : count)) + " waiting"}
@@ -302,7 +326,7 @@ export function ChangeMenu({ brief, onlyChanged, setOnlyChanged, session, items,
 			>
 				{brief && <PenLine {...uiIcon(14)} />}
 				{position ?? (brief ? count : words)}
-			</button>
+			</Pressable>
 			{!disabled && (
 				<DropdownMenu onOpenChange={(open) => setSnapshot(open ? items : undefined)}>
 					<DropdownMenuTrigger

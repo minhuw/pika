@@ -12,8 +12,8 @@ import {
 	isEmptyRich,
 	offsetAt,
 	overlaps,
-	plainText,
 	type Point,
+	plainText,
 	selectionRects,
 	toLocal,
 	unionBounds,
@@ -56,15 +56,16 @@ import type { DocAnchor, DocumentSession } from "@pika/documents";
 import { resolveTextRange } from "@pika/documents";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
+import { Pressable } from "../../../components/ui/pressable";
 import { usePhoneViewport } from "../../../lib/phone";
 import { useAppliedTheme } from "../../../lib/theme";
 import { darkInk } from "../../canvas/darkInk";
 import { alongPoints } from "../../canvas/freeSpot";
 import { TextField, type TextPlace } from "../../canvas/TextField";
-import { isComposing } from "../../hooks";
 import { TypedAway } from "../../canvas/typedAway";
 import { useCanvasClipboard } from "../../canvas/useClipboard";
 import { useStandby } from "../../canvas/useStandby";
+import { isComposing } from "../../hooks";
 import type { ModeProps, ModeSelection } from "../../mode";
 import { Figure } from "./Figure";
 import { FormatBar } from "./FormatBar";
@@ -1136,7 +1137,8 @@ function SelectionFrame({
 							const p = only.points[i]!;
 							// Short pieces have no room for a handle between those of their ends, and the label keeps its own place.
 							const middle = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
-							if (Math.hypot(q.x - p.x, q.y - p.y) < 28 * px || (label && overlaps(label.box, { ...middle, w: 0.01, h: 0.01 }))) return null;
+							if (Math.hypot(q.x - p.x, q.y - p.y) < 28 * px || (label && overlaps(label.box, { ...middle, w: 0.01, h: 0.01 })))
+								return null;
 							return knob(
 								`part${i}`,
 								middle,
@@ -1215,7 +1217,15 @@ function Marks({
 	const { port } = useZustand(view.store);
 	const seen = new Set<string>();
 	const slots = new Map<string, number>();
-	const mark = (key: string, id: string, kind: "thread" | "change", anchor: DocAnchor, active: boolean, onClick: () => void, dot = true) => {
+	const mark = (
+		key: string,
+		id: string,
+		kind: "thread" | "change",
+		anchor: DocAnchor,
+		active: boolean,
+		onClick: () => void,
+		dot = true,
+	) => {
 		const box = placeOnPage(page, theme, view.session.doc, anchor);
 		if (!box) return null;
 		// Leave the top-right resize handle usable. A comment and a
@@ -1246,7 +1256,7 @@ function Marks({
 				data-doc-thread={kind === "thread" ? id : undefined}
 			>
 				{dot && (
-					<button
+					<Pressable
 						type="button"
 						tabIndex={-1}
 						aria-label={kind === "thread" ? "Open comment" : "Open agent change"}
@@ -1271,7 +1281,9 @@ function Marks({
 					if (!entry.active && !first && (el?.type !== "node" || el.container)) return null;
 					return mark(`c:${entry.id}:${i}`, entry.id, "change", entry.anchor, entry.active, () => shell.activateChange(entry.id), first);
 				})}
-			{shell.threads.map((entry) => mark(`t:${entry.id}`, entry.id, "thread", entry.anchor, entry.active, () => shell.activateThread(entry.id)))}
+			{shell.threads.map((entry) =>
+				mark(`t:${entry.id}`, entry.id, "thread", entry.anchor, entry.active, () => shell.activateThread(entry.id)),
+			)}
 		</>
 	);
 }

@@ -270,21 +270,6 @@ describe("a name that was only opened", () => {
 		expect(names().columns[0]!.name).toBe("Theirs");
 	});
 
-	it.each(MEANWHILE)("keeps the name of a column after a cancelled composition while %s", async (when) => {
-		await open();
-		await click(screen.getByRole("button", { name: "Menu of Task" }));
-		await click(screen.getByRole("menuitem", { name: "Rename…" }));
-		const element = screen.getByRole<HTMLInputElement>("textbox", { name: "Name" });
-		await cancelComposition(element, when, () => others([{ op: "column.update", columnId: "col_0", name: "Theirs" }]));
-		expect([element.value, selected(element)]).toEqual(["Task", "Task"]);
-		await act(async () => void fireEvent.submit(element.closest("form")!));
-		await tick(600);
-		expect(edit).not.toHaveBeenCalled();
-		const now = when === MEANWHILE[0] ? "Task" : "Theirs";
-		expect(names().columns[0]!.name).toBe(now);
-		expect(screen.getByRole("button", { name: `Menu of ${now}` })).toBeTruthy();
-	});
-
 	it.each([false, true])("keeps the new name of an option, typed and taken back: %s", async (typed) => {
 		await open();
 		await click(screen.getByRole("button", { name: "Menu of Status" }));

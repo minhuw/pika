@@ -5,7 +5,7 @@
 import { lineOf, resolveFileAnchor, resolveWebAnchor, webSource } from "@pika/docs-source";
 import type { AgentChange, AgentWrites, DocAnchor, Proposal, ProposalEdit, ProposalRef } from "@pika/documents";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ConfirmDialog } from "../../components/ui";
+import { Button, ConfirmDialog } from "../../components/ui";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { EditorStore, FileTab } from "../../nodes/editor";
 import { joinPath, type NodeFiles } from "../../nodes/files";
@@ -27,9 +27,9 @@ import {
 	decideFolderFiles,
 	describeFolderCopy,
 	detailsOfFolder,
-	findFolderEdit,
 	type FolderDecision,
 	type FolderSnapshot,
+	findFolderEdit,
 	picturesForFolderEdits,
 	readFolderProposals,
 	undoFolderDecision,
@@ -57,7 +57,13 @@ function useFolderDocVersion(session: FolderSession): number {
 	return version;
 }
 
-function useFolderCopies(files: NodeFiles | undefined, folderRoot: string, worktreeBranch: string | undefined, docBranch: string | null | undefined, disk: FileTab["disk"]) {
+function useFolderCopies(
+	files: NodeFiles | undefined,
+	folderRoot: string,
+	worktreeBranch: string | undefined,
+	docBranch: string | null | undefined,
+	disk: FileTab["disk"],
+) {
 	const [snapshot, set] = useState<FolderSnapshot>();
 	const [error, fail] = useState("");
 	const last = useRef<FolderSnapshot>(undefined);
@@ -190,7 +196,10 @@ export function useFolderReview({
 	const nodeId = store.place?.node ?? "";
 	const version = useFolderDocVersion(session);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: version tracks mutations of the live folder Y.Doc.
-	const groups = useMemo(() => snapshot?.copies.map((c) => describeFolderCopy(c, session, nodeId)) ?? [], [snapshot, session, nodeId, version]);
+	const groups = useMemo(
+		() => snapshot?.copies.map((c) => describeFolderCopy(c, session, nodeId)) ?? [],
+		[snapshot, session, nodeId, version],
+	);
 	const items = useWaiting(session, mode, noChanges, groups, view, revision);
 	const count = items.length;
 	const preview = useProposedFolder(session, files, snapshot, show && count > 0, nodeName);
@@ -274,7 +283,9 @@ export function useFolderReview({
 				const entry = e instanceof AlreadyInFile && history.find((d) => d.inverse && d.pending?.includes(e.editId));
 				const available = entry ? [entry] : [...staged.values()].reverse();
 				const prefix =
-					decidedSoFar > 0 && refs.length > 1 ? `${action === "accept" ? "Accepted" : "Rejected"} part of the selection before stopping. ` : "";
+					decidedSoFar > 0 && refs.length > 1
+						? `${action === "accept" ? "Accepted" : "Rejected"} part of the selection before stopping. `
+						: "";
 				notify(prefix + errorText(e), "error", available.length ? () => undo(available) : undefined, keyboard);
 			}
 		});
@@ -285,9 +296,7 @@ export function useFolderReview({
 		const info = snapshot?.copies.find((c) => c.info.id === id)?.info;
 		return (
 			info &&
-			agents?.targets.find(
-				(a) => a.agentId === info.agentId && (!info.sessionId || a.sessionId === info.sessionId) && !a.disabledReason,
-			)
+			agents?.targets.find((a) => a.agentId === info.agentId && (!info.sessionId || a.sessionId === info.sessionId) && !a.disabledReason)
 		);
 	};
 
@@ -328,10 +337,7 @@ export function useFolderReview({
 		if (snapshot?.list.mode !== "review") return undefined;
 		const openCopies = snapshot.copies.filter((c) => c.info.state === "open");
 		if (openCopies.length === 0) return undefined;
-		const preferred =
-			agents?.activeId !== undefined
-				? openCopies.find((c) => author(c.info.id)?.id === agents.activeId)
-				: undefined;
+		const preferred = agents?.activeId !== undefined ? openCopies.find((c) => author(c.info.id)?.id === agents.activeId) : undefined;
 		const chosen = preferred ?? (openCopies.length === 1 ? openCopies[0] : openCopies[0]);
 		return chosen ? joinPath(chosen.info.copyPath, relPath) : undefined;
 	};
@@ -349,11 +355,7 @@ export function useFolderReview({
 		const words = edit.after?.text ?? edit.before?.text ?? edit.label;
 		const prompt = update ? "Please update this proposal to fit the current folder." : "About this proposal: ";
 		void agents
-			.ask(
-				agent.id,
-				{ path: targetPath, startLine: line, endLine: line + words.split("\n").length - 1, snippet: words },
-				prompt,
-			)
+			.ask(agent.id, { path: targetPath, startLine: line, endLine: line + words.split("\n").length - 1, snippet: words }, prompt)
 			.then(
 				(ok) => {
 					if (!ok) notify("The agent composer is unavailable.", "error");
@@ -427,9 +429,9 @@ export function useFolderReview({
 	const bar = (
 		<>
 			{!files || (files.folderReview && (!snapshot || error)) ? (
-				<button type="button" className="h-7 shrink-0 px-2 text-ui whitespace-nowrap text-subtle" disabled data-agent-writes="" title={unavailable}>
+				<Button type="button" variant="ghost" size="sm" className="shrink-0 text-subtle" disabled data-agent-writes="" title={unavailable}>
 					Agent edits
-				</button>
+				</Button>
 			) : (
 				<AgentWritesMenu
 					localFile
@@ -471,15 +473,17 @@ export function useFolderReview({
 				</>
 			)}
 			{(others || error) && (
-				<button
+				<Button
 					type="button"
-					className="h-7 shrink-0 rounded-sm px-2 text-meta whitespace-nowrap text-yellow ws-ghost"
+					variant="ghost"
+					size="sm"
+					className="shrink-0 text-meta text-yellow"
 					aria-label="Review copies"
 					{...tip("Review copies")}
 					onClick={showHistory}
 				>
 					{compact ? "Copies" : "Review copies"}
-				</button>
+				</Button>
 			)}
 		</>
 	);

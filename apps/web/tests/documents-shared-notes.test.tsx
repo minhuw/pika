@@ -1,11 +1,11 @@
+import { addSourceFile, fileAnchor, sourceFiles, typstModule } from "@pika/docs-source";
 import type { AnchorResolution, DocAnchor, DocumentSession, Thread } from "@pika/documents";
 import { createStore } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
-import { addSourceFile, fileAnchor, sourceFiles, typstModule } from "@pika/docs-source";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { useState } from "react";
 import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
 import type { DocumentAgents } from "../src/documents/host";
 import type { DocumentMode, ModeHandle, ModeShell } from "../src/documents/mode";
@@ -22,7 +22,10 @@ const LINE = 20;
 const PADDING = 12;
 const HEIGHT = 200;
 const SOURCE = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
-const lineStart = (line: number) => SOURCE.split("\n").slice(0, line - 1).join("\n").length + (line > 1 ? 1 : 0);
+const lineStart = (line: number) =>
+	SOURCE.split("\n")
+		.slice(0, line - 1)
+		.join("\n").length + (line > 1 ? 1 : 0);
 
 beforeEach(() => {
 	class Observer {
@@ -50,17 +53,39 @@ async function canvas(state: Partial<SourceState> = {}) {
 	const files = sourceFiles(doc);
 	const [main, other] = ["main.typ", "other.typ"].map((name) => files.find((file) => file.path === name)!);
 	const store = createStore<SourceState>({
-		files, mainId: main!.id, activeId: main!.id, view: "split", zoom: 1, phase: "ready", pages: [], problems: [], current: true, outline: [], ...state,
+		files,
+		mainId: main!.id,
+		activeId: main!.id,
+		view: "split",
+		zoom: 1,
+		phase: "ready",
+		pages: [],
+		problems: [],
+		current: true,
+		outline: [],
+		...state,
 	});
 	const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
 	const session = { doc, localOrigin: "me" } as unknown as DocumentSession;
 	const undo = new Y.UndoManager(doc.getMap("files"));
-	const controller = { session, mode: { words: {}, files: { language: () => "typst" } }, state: store, engine: undefined, patch, undo } as unknown as SourceController;
+	const controller = {
+		session,
+		mode: { words: {}, files: { language: () => "typst" } },
+		state: store,
+		engine: undefined,
+		patch,
+		undo,
+	} as unknown as SourceController;
 	const bound: ModeHandle[] = [];
 	const layoutChanged = vi.fn();
 	const anchor = fileAnchor(main!, 0, 4);
 	const shell = {
-		readOnly: false, threads: [{ id: "t", anchor, active: false }], changes: [], setSelection() {}, notify() {}, layoutChanged,
+		readOnly: false,
+		threads: [{ id: "t", anchor, active: false }],
+		changes: [],
+		setSelection() {},
+		notify() {},
+		layoutChanged,
 		bind: (handle: ModeHandle) => {
 			bound.push(handle);
 			return () => void bound.splice(bound.indexOf(handle), 1);
@@ -69,7 +94,11 @@ async function canvas(state: Partial<SourceState> = {}) {
 	const view = render(<SourceCanvas session={session} shell={shell} controller={controller} />);
 	await layOut();
 	return {
-		main: main!, other: other!, view, bound, layoutChanged,
+		main: main!,
+		other: other!,
+		view,
+		bound,
+		layoutChanged,
 		handle: () => bound.at(-1)!,
 		atLine: (line: number) => fileAnchor(main!, lineStart(line), lineStart(line) + 4),
 		patch: (change: Partial<SourceState>) => act(async () => patch(change)),
@@ -157,7 +186,19 @@ describe("the strip beside the source", () => {
 		const ref: { current: SourceHandle | null } = { current: null };
 		const onScroll = vi.fn();
 		const { container } = render(
-			<SourceEditor ref={ref} session={{ doc: text.doc, localOrigin: "me" } as unknown as DocumentSession} text={text} language="html" label="Source" undo={new Y.UndoManager(text)} readOnly={false} marks={[]} onSelect={() => {}} onMark={() => {}} onScroll={onScroll} />,
+			<SourceEditor
+				ref={ref}
+				session={{ doc: text.doc, localOrigin: "me" } as unknown as DocumentSession}
+				text={text}
+				language="html"
+				label="Source"
+				undo={new Y.UndoManager(text)}
+				readOnly={false}
+				marks={[]}
+				onSelect={() => {}}
+				onMark={() => {}}
+				onScroll={onScroll}
+			/>,
 		);
 		await layOut();
 		onScroll.mockClear();
@@ -185,21 +226,37 @@ it("binds again when the view changes: no strip beside the pages, and more room 
 
 describe("Notes with comments in another file", () => {
 	const setUp = async () => {
-		const session = createMemoryDocuments({ modules: [typstModule], seed: [{ id: "doc", type: "typst", title: "T", source: "one two three" }] }).client.open("doc");
+		const session = createMemoryDocuments({
+			modules: [typstModule],
+			seed: [{ id: "doc", type: "typst", title: "T", source: "one two three" }],
+		}).client.open("doc");
 		await waitFor(() => expect(sourceFiles(session.doc)).toHaveLength(1));
 		session.doc.transact(() => addSourceFile(session.doc, "other.typ", "Elsewhere."), session.localOrigin);
 		const files = sourceFiles(session.doc);
 		const inFile = (name: string) => fileAnchor(files.find((file) => file.path === name)!, 0, 3);
 		const [here, there] = [session.createThread(inFile("main.typ"), "Here"), session.createThread(inFile("other.typ"), "There")];
-		const threads = [here, there].map((item: Thread) => ({ item, place: typstModule.resolveAnchor(session.doc, item.anchor) as AnchorResolution }));
+		const threads = [here, there].map((item: Thread) => ({
+			item,
+			place: typstModule.resolveAnchor(session.doc, item.anchor) as AnchorResolution,
+		}));
 		const host = document.body.appendChild(document.createElement("div"));
 		const onThread = vi.fn();
 		/** A view that shows the file `shown`. */
 		const viewOf = (shown: string) => ({
-			reveal: () => true, rectOf: () => null, focus() {}, notesHost: host,
+			reveal: () => true,
+			rectOf: () => null,
+			focus() {},
+			notesHost: host,
 			notePlace: (anchor: DocAnchor) => (anchor.label.startsWith(shown) ? new DOMRect(0, 40, 100, LINE) : ("elsewhere" as const)),
 		});
-		const agents = { targets: [], missingAccess: () => undefined, activeId: "", select() {}, track() {}, ask() {} } as unknown as DocumentAgents;
+		const agents = {
+			targets: [],
+			missingAccess: () => undefined,
+			activeId: "",
+			select() {},
+			track() {},
+			ask() {},
+		} as unknown as DocumentAgents;
 		const notes = (shown: ReturnType<typeof viewOf>, activeThread: string | null) => (
 			<Notes
 				handle={shown}
@@ -333,7 +390,9 @@ describe("LaTeX / source Split view margin placement in OpenDocument", () => {
 		const mainFile = sourceFiles(seedSession.doc)[0]!;
 		seedSession.createThread(fileAnchor(mainFile, 0, 6), "Check line 1");
 		await seedSession.review!.setMode("review");
-		backend.agent({ sessionId: "s-atlas", name: "Atlas" }).edit("src-split", [{ op: "replace", address: "main.typ", expected: "line 25", content: "twenty-fifth line" }]);
+		backend
+			.agent({ sessionId: "s-atlas", name: "Atlas" })
+			.edit("src-split", [{ op: "replace", address: "main.typ", expected: "line 25", content: "twenty-fifth line" }]);
 		await seedSession.flush();
 		seedSession.close();
 

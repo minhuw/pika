@@ -1,5 +1,5 @@
 /** Files in and out of documents. */
-import type { DocumentSession, DocumentsClient, DocumentSummary, KnownDocumentType } from "@pika/documents";
+import type { DocumentSession, DocumentSummary, DocumentsClient, KnownDocumentType } from "@pika/documents";
 import { DOCUMENT_LIMITS } from "@pika/documents";
 import { leaveSession, takeHeld } from "./held";
 import { errorText } from "./hooks";
@@ -34,7 +34,12 @@ function whenLive(session: DocumentSession, { orStored = false, timeoutMs = 20_0
 const titleOf = (name: string): string => (name.replace(/\.[^.]+$/, "").trim() || "Untitled").slice(0, DOCUMENT_LIMITS.titleChars);
 
 /** Makes a document from `files`. When that fails, no document is left behind. */
-export async function importDocument(client: DocumentsClient, type: KnownDocumentType, format: ModeImport, files: File[]): Promise<DocumentSummary> {
+export async function importDocument(
+	client: DocumentsClient,
+	type: KnownDocumentType,
+	format: ModeImport,
+	files: File[],
+): Promise<DocumentSummary> {
 	const first = files[0];
 	if (!first) throw new Error("No file was chosen.");
 	const created = await client.create({ type, title: titleOf(first.name), idempotencyKey: crypto.randomUUID() });
@@ -64,14 +69,30 @@ export async function exportDocument(client: DocumentsClient, id: string, format
 	// As a view does: a session left with unsaved edits has more than the server, and goes back to saving them afterwards.
 	const session = takeHeld(client, id) ?? client.open(id);
 	const shell: ModeShell = {
-		readOnly: true, threads: [], changes: [], pending: [], activeChange: null, notify, bind: () => nothing,
-		setSelection: nothing, activateThread: nothing, activateChange: nothing, showHistory: nothing, askAgent: nothing, layoutChanged: nothing, setPresenting: nothing,
+		readOnly: true,
+		threads: [],
+		changes: [],
+		pending: [],
+		activeChange: null,
+		notify,
+		bind: () => nothing,
+		setSelection: nothing,
+		activateThread: nothing,
+		activateChange: nothing,
+		showHistory: nothing,
+		askAgent: nothing,
+		layoutChanged: nothing,
+		setPresenting: nothing,
 	};
 	try {
 		const from = await whenLive(session, { orStored: true });
 		const file = await format.run({ session, shell });
 		if (file) downloadBlob(file.blob, file.filename);
-		if (from !== "live") notify(`${from === "away" ? "The server cannot be reached" : "The server no longer accepts this document"}. The export has what is stored on this device.`, "info");
+		if (from !== "live")
+			notify(
+				`${from === "away" ? "The server cannot be reached" : "The server no longer accepts this document"}. The export has what is stored on this device.`,
+				"info",
+			);
 	} finally {
 		leaveSession(client, session);
 	}

@@ -90,7 +90,17 @@ describe("keeping", () => {
 		const page = await openWindow().open();
 		page.type("sunny", "rainy");
 		await pass(0);
-		expect(kept()).toMatchObject([{ node: "n1", nodeName: "Mac Studio", path: PATH, text: TEXT.replace("sunny", "rainy"), base: TEXT, branch: "main", hash: disk.stat(PATH)!.hash }]);
+		expect(kept()).toMatchObject([
+			{
+				node: "n1",
+				nodeName: "Mac Studio",
+				path: PATH,
+				text: TEXT.replace("sunny", "rainy"),
+				base: TEXT,
+				branch: "main",
+				hash: disk.stat(PATH)!.hash,
+			},
+		]);
 		await pass(2_000);
 		expect(disk.text()).toContain("rainy");
 		expect(kept()).toEqual([]);
@@ -534,7 +544,10 @@ describe.each(["connected", "offline", "after a reload"] as const)("'Use mine' o
 	const MINE = TEXT.replace("Last paragraph.", "Typed words.\n\nLast paragraph.");
 	const raw = (body: FileTab["body"]) => (body as { text: string }).text;
 	/** Types, and has others change the branch and the file before anything is saved. */
-	const asked = async (meanwhile: () => void, { start = TEXT, from = "Last paragraph.", to = "Typed words.\n\nLast paragraph.", sent = false } = {}): Promise<Page> => {
+	const asked = async (
+		meanwhile: () => void,
+		{ start = TEXT, from = "Last paragraph.", to = "Typed words.\n\nLast paragraph.", sent = false } = {},
+	): Promise<Page> => {
 		disk.put(start);
 		let page = await openWindow().open();
 		if (sent) disk.silent = true;
@@ -551,10 +564,12 @@ describe.each(["connected", "offline", "after a reload"] as const)("'Use mine' o
 		expect(page.tab().disk).toMatchObject({ kind: "changed", why: "branch" });
 		return page;
 	};
-	const others = (now: string, branch = "fix") => () => {
-		disk.branch = branch;
-		disk.put(now);
-	};
+	const others =
+		(now: string, branch = "fix") =>
+		() => {
+			disk.branch = branch;
+			disk.put(now);
+		};
 	const done = async (page: Page, want: string) => {
 		await pass(3_000);
 		expect(disk.text()).toBe(want);

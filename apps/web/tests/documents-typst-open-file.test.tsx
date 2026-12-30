@@ -5,9 +5,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineInput, EngineResult, TypesetEngine } from "../src/documents/modes/typst/engine/engine";
-import * as transfer from "../src/documents/transfer";
 import OpenFile from "../src/documents/OpenFile";
 import { loadMode, MODE_LOADERS } from "../src/documents/registry";
+import * as transfer from "../src/documents/transfer";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { Requests, RequestType, Results } from "../src/nodes/contract";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
@@ -156,7 +156,11 @@ async function mountTypstFolder(options: TypstHarnessOptions = {}) {
 					}
 					const bin = binaryFiles.get(path);
 					if (bin !== undefined) {
-						return { encoding: "base64", data: Buffer.from(bin).toString("base64url"), stat: { size: bin.length, mtimeMs: mtime, hash: sha(bin) } } as Results[K];
+						return {
+							encoding: "base64",
+							data: Buffer.from(bin).toString("base64url"),
+							stat: { size: bin.length, mtimeMs: mtime, hash: sha(bin) },
+						} as Results[K];
 					}
 					throw new NodeRequestError({ code: "not_found", message: "not found" });
 				}
@@ -456,7 +460,12 @@ describe("Typst folder in OpenFile", () => {
 			pages: [],
 			diagnostics: [
 				{ severity: "error", message: "fig/plot.png could not be loaded", hints: [] },
-				{ severity: "error", message: "unknown variable: bar", hints: [], place: { path: "parts/sec.typ", start: line2Start, end: line2Start + 5 } },
+				{
+					severity: "error",
+					message: "unknown variable: bar",
+					hints: [],
+					place: { path: "parts/sec.typ", start: line2Start, end: line2Start + 5 },
+				},
 			],
 			milliseconds: 3,
 		});
@@ -599,7 +608,9 @@ describe("Typst folder in OpenFile", () => {
 		});
 		const { store } = await mountTypstFolder({ openPath: SEC_PATH });
 		await waitFor(() => expect(compiledInputs.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), {
+			timeout: 10_000,
+		});
 
 		// 1. Up to date on a subfile: Save PDF… downloads main.pdf via browser download
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
@@ -627,7 +638,9 @@ describe("Typst folder in OpenFile", () => {
 			store.editDocument(`file:${SEC_PATH}`, `${SEC_TYP}#oops\n`);
 		});
 		await waitFor(() => expect(compiledInputs.length).toBeGreaterThan(beforeErr), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+			timeout: 10_000,
+		});
 
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const errorSaveItem = await waitFor(() => {
@@ -645,7 +658,9 @@ describe("Typst folder in OpenFile", () => {
 		// 3. Initial compile failure: disabled and reports error
 		cleanup();
 		await mountTypstFolder({ openPath: MAIN_PATH });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+			timeout: 10_000,
+		});
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const disabledSaveItem = await waitFor(() => {
 			const el = document.querySelector<HTMLElement>("[data-save-pdf]");

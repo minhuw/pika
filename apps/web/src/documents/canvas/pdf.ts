@@ -40,7 +40,7 @@ async function readImage(session: DocumentSession, id: string, unsized: { w: num
 export async function pdfBlob(
 	session: DocumentSession,
 	pictures: readonly Picture[],
-	{ title, unsized }: { title: string; /** For an image that names no size. */ unsized: { w: number; h: number } },
+	{ title, unsized }: { title: string /** For an image that names no size. */; unsized: { w: number; h: number } },
 ): Promise<Blob> {
 	const { HAN_FONTS, MATHS_FONT, PDF_FONTS, SIGN_FONTS } = await pdfFonts();
 	const loaded = new Map<string, Promise<Uint8Array>>();

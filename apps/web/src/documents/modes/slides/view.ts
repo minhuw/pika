@@ -1,18 +1,15 @@
-import { anchorsOf, type DocumentSession } from "@pika/documents";
-import { type Changed, changedPaths, changedPlace, NOWHERE, type Place, type Step } from "../../canvas/changedPlace";
-import { alongPoints, freeSpot } from "../../canvas/freeSpot";
+import { type Guide, moveBy, type Transform } from "@pika/docs-canvas/editor";
 import {
-	linePoints,
-	bounds,
-	addSlide,
 	type Arrangement,
+	addSlide,
 	arrange,
 	attrsAt,
+	bounds,
+	type ChartKind,
+	type Clip,
 	cellStyle,
 	cellText,
-	type ChartKind,
 	chartInit,
-	type Clip,
 	commonAttrs,
 	contentOf,
 	copyElements,
@@ -35,36 +32,39 @@ import {
 	insertRich,
 	insertSlideClip,
 	leavesOf,
+	linePoints,
 	moveSlides,
 	type ParaAttrs,
 	pasteElements,
 	plainText,
-	readRich,
-	restack,
 	type Restack,
 	type RichText,
-	richFromPlain,
 	type RunAttrs,
+	readRich,
+	restack,
+	richFromPlain,
+	type ShapeKind,
+	type Slide,
+	type SlideClip,
+	type SlideElement,
 	setBox,
 	setField,
 	setLayout,
 	setTheme,
 	settle,
-	type ShapeKind,
-	type Slide,
-	type SlideClip,
-	type SlideElement,
 	sliceRich,
-	tableInit,
 	type TextStyle,
+	tableInit,
 	themeById,
 	ungroupElement,
 } from "@pika/docs-slides";
+import { anchorsOf, type DocumentSession } from "@pika/documents";
 import * as Y from "yjs";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { type Guide, moveBy, type Transform } from "@pika/docs-canvas/editor";
-import { rangeEnd, rangeStart, type TextRange, type TextSession, type TextState } from "./text-session";
+import { type Changed, changedPaths, changedPlace, NOWHERE, type Place, type Step } from "../../canvas/changedPlace";
+import { alongPoints, freeSpot } from "../../canvas/freeSpot";
 import { returnFocusTo } from "../../returnFocus";
+import { rangeEnd, rangeStart, type TextRange, type TextSession, type TextState } from "./text-session";
 
 /** What a drag does to an element, before it is written. */
 export type Change =
@@ -227,8 +227,16 @@ export class SlidesView {
 		if (activeElement !== body) queueMicrotask(() => document.activeElement === body && this.focus());
 	}
 	/** For the undo of a decision, which the server makes: call it before the next change. In a comparison, the document is another one. */
-	readChange = ({ changedParentTypes, doc }: Y.Transaction): Changed => ({ paths: changedPaths(changedParentTypes, contentOf(doc)), was: this.#was });
-	showChange = (changes: readonly Changed[]): void => this.#showStep(changes.flatMap(({ paths }) => paths), NOWHERE, changes[0]?.was ?? []);
+	readChange = ({ changedParentTypes, doc }: Y.Transaction): Changed => ({
+		paths: changedPaths(changedParentTypes, contentOf(doc)),
+		was: this.#was,
+	});
+	showChange = (changes: readonly Changed[]): void =>
+		this.#showStep(
+			changes.flatMap(({ paths }) => paths),
+			NOWHERE,
+			changes[0]?.was ?? [],
+		);
 	/** In an open table, the caret goes along to the one other cell whose text a step changed. */
 	#followCell({ id, cell }: Editing, paths: string[][]): void {
 		const [other, ...more] = new Set(paths.flatMap(([, , field, key]) => (field === "cells" && key ? [key] : [])));
@@ -446,7 +454,11 @@ export class SlidesView {
 		const { w: sw, h: sh } = deck!.size;
 		const taken = (withEmpty: boolean) =>
 			this.slide()!.elements.flatMap((el) => {
-				if (el.type === "group" || (!withEmpty && el.type === "text" && el.ph && !(large && el.ph === "title") && plainText(el.text) === "")) return [];
+				if (
+					el.type === "group" ||
+					(!withEmpty && el.type === "text" && el.ph && !(large && el.ph === "title") && plainText(el.text) === "")
+				)
+					return [];
 				return el.type === "line" ? alongPoints(linePoints(el).map(([x, y]) => ({ x, y }))) : [bounds(el)];
 			});
 		const area = { x: STEP, y: STEP, w: sw - 2 * STEP, h: sh - 2 * STEP };

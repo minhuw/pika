@@ -44,15 +44,40 @@ function show(state: Partial<SourceState>) {
 	typstModule.initialize(doc, { title: "T", source: "some text" });
 	const files = sourceFiles(doc);
 	const store = createStore<SourceState>({
-		files, mainId: "main", activeId: "main", view: "split", zoom: 1, phase: "ready", pages: [page("a")], problems: [], current: true, outline: [], ...state,
+		files,
+		mainId: "main",
+		activeId: "main",
+		view: "split",
+		zoom: 1,
+		phase: "ready",
+		pages: [page("a")],
+		problems: [],
+		current: true,
+		outline: [],
+		...state,
 	});
 	const locate = vi.fn<() => Promise<EngineRect[]>>();
 	const session = { doc } as unknown as DocumentSession;
 	const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
-	const controller = { session, mode: { words: {}, files: { language: () => "typst" } }, state: store, engine: { locate }, patch } as unknown as SourceController;
-	const shell = { readOnly: false, threads: [], changes: [], setSelection() {}, bind: () => () => {}, notify() {}, layoutChanged() {} } as unknown as ModeShell;
+	const controller = {
+		session,
+		mode: { words: {}, files: { language: () => "typst" } },
+		state: store,
+		engine: { locate },
+		patch,
+	} as unknown as SourceController;
+	const shell = {
+		readOnly: false,
+		threads: [],
+		changes: [],
+		setSelection() {},
+		bind: () => () => {},
+		notify() {},
+		layoutChanged() {},
+	} as unknown as ModeShell;
 	const { container } = render(<SourceCanvas session={session} shell={shell} controller={controller} />);
-	const marks = () => [...container.querySelectorAll<HTMLElement>("[data-typst-place]")].map((mark) => Math.round((parseFloat(mark.style.top) * 72) / 96));
+	const marks = () =>
+		[...container.querySelectorAll<HTMLElement>("[data-typst-place]")].map((mark) => Math.round((parseFloat(mark.style.top) * 72) / 96));
 	const settle = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 	return { container, locate, marks, patch: (change: Partial<SourceState>) => act(() => patch(change)), settle };
 }

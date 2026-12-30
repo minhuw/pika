@@ -27,7 +27,8 @@ export function cleanHtml(html: string): Cleaned {
 		box.closest("li")?.setAttribute("data-checked", String(box.hasAttribute("checked")));
 		box.remove();
 	}
-	for (const item of body.querySelectorAll('li[role="checkbox"]')) item.setAttribute("data-checked", item.getAttribute("aria-checked") === "true" ? "true" : "false");
+	for (const item of body.querySelectorAll('li[role="checkbox"]'))
+		item.setAttribute("data-checked", item.getAttribute("aria-checked") === "true" ? "true" : "false");
 	for (const table of body.querySelectorAll("table")) if (flattenTable(table)) lost.add("merged or nested table cells");
 	for (const image of body.querySelectorAll("img")) {
 		const src = image.getAttribute("src") ?? "";

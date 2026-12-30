@@ -5,8 +5,7 @@ import { isInTable } from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cn } from "../../../components/ui";
-import { Button } from "../../../components/ui/button";
+import { Button, cn, Pressable } from "../../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -97,7 +96,10 @@ export function SlashMenu({ session, onImage }: ModeProps & { onImage: () => voi
 			aria-label="Insert"
 			data-slash-menu=""
 			className="surface-popover fixed z-50 max-h-[284px] w-[232px] overflow-y-auto p-1"
-			style={{ left: Math.min(at.left, window.innerWidth - 244), ...(above ? { bottom: window.innerHeight - at.top + 4 } : { top: at.bottom + 4 }) }}
+			style={{
+				left: Math.min(at.left, window.innerWidth - 244),
+				...(above ? { bottom: window.innerHeight - at.top + 4 } : { top: at.bottom + 4 }),
+			}}
 		>
 			{items.map((item, i) => (
 				<div
@@ -235,7 +237,12 @@ export function BlockMenu({ session }: { session: ModeProps["session"] }) {
 	);
 	return (
 		<DropdownMenu open={at !== undefined} onOpenChange={(open) => !open && viewStore(session).setState({ blockMenu: undefined })}>
-			<DropdownMenuContent anchor={{ getBoundingClientRect: () => last }} finalFocus={focusText(view)} aria-label="Insert" data-block-menu="">
+			<DropdownMenuContent
+				anchor={{ getBoundingClientRect: () => last }}
+				finalFocus={focusText(view)}
+				aria-label="Insert"
+				data-block-menu=""
+			>
 				{state.selection.$from.parent.isTextblock && !isInTable(state) && (
 					<>
 						<DropdownMenuGroup>
@@ -278,7 +285,12 @@ export function BlockHandle({ session, scroller }: { session: ModeProps["session
 				const $pos = view.state.doc.resolve(pos);
 				const before = $pos.depth > 0 ? $pos.before(1) : pos;
 				const width = area.left - frame.left >= 44 ? 20 : 16;
-				return setSpot({ pos: before, width, left: area.left - frame.left - 2 * width, top: rect.top - frame.top + box.scrollTop + Math.min(3, rect.height / 4) });
+				return setSpot({
+					pos: before,
+					width,
+					left: area.left - frame.left - 2 * width,
+					top: rect.top - frame.top + box.scrollTop + Math.min(3, rect.height / 4),
+				});
 			}
 		};
 		const hide = () => !dragging.current && setSpot(undefined);
@@ -304,13 +316,21 @@ export function BlockHandle({ session, scroller }: { session: ModeProps["session
 		const end = spot.pos + 1 + node.content.size;
 		const { from, to } = view.state.selection;
 		// The caret stays where it is in its own line.
-		if (from <= spot.pos || to > end) view.dispatch(tr.setSelection(node.isTextblock ? TextSelection.create(doc, end) : node.isLeaf ? NodeSelection.create(doc, spot.pos) : Selection.near(doc.resolve(spot.pos + 1))));
+		if (from <= spot.pos || to > end)
+			view.dispatch(
+				tr.setSelection(
+					node.isTextblock
+						? TextSelection.create(doc, end)
+						: node.isLeaf
+							? NodeSelection.create(doc, spot.pos)
+							: Selection.near(doc.resolve(spot.pos + 1)),
+				),
+			);
 		viewStore(session).setState({ blockMenu: button.getBoundingClientRect() });
 	};
 	return (
 		<div className="absolute z-10 flex" style={{ left: spot.left, top: spot.top }}>
-			<button
-				type="button"
+			<Pressable
 				tabIndex={-1}
 				aria-label="Insert"
 				aria-haspopup="menu"
@@ -323,9 +343,8 @@ export function BlockHandle({ session, scroller }: { session: ModeProps["session
 				data-tip-keys={MENU_KEYS}
 			>
 				<Plus {...uiIcon(14)} />
-			</button>
-			<button
-				type="button"
+			</Pressable>
+			<Pressable
 				draggable
 				tabIndex={-1}
 				aria-label="Move block"
@@ -355,7 +374,7 @@ export function BlockHandle({ session, scroller }: { session: ModeProps["session
 				}}
 			>
 				<GripVertical {...uiIcon(14)} />
-			</button>
+			</Pressable>
 		</div>
 	);
 }

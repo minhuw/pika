@@ -6,6 +6,7 @@ import type { DocumentSession } from "@pika/documents";
 import { act, render } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
 import type { ModeShell } from "../src/documents/mode";
 import type { SourceMark } from "../src/documents/modes/source/SourceEditor";
 import { TypstCanvas } from "../src/documents/modes/typst";
@@ -16,7 +17,6 @@ import { FONTS, fontsFor, missingCharacters } from "../src/documents/modes/typst
 import { createTypstEngine } from "../src/documents/modes/typst/engine/typst";
 import type { WorkerRequest, WorkerResponse } from "../src/documents/modes/typst/engine/worker";
 import { createPageDrawer, nearest } from "../src/documents/modes/typst/pages";
-import * as Y from "yjs";
 
 /** What the canvas told the source editor to mark last; Monaco itself does not run here. */
 let shownMarks: readonly SourceMark[] = [];
@@ -53,12 +53,14 @@ class FakeWorker {
 	}
 	answer() {
 		const request = this.queue.shift()!;
-		const value = request.op === "compile" ? { ok: true, pages: [], diagnostics: [], milliseconds: 1 } : request.op === "svg" ? new Uint8Array() : null;
+		const value =
+			request.op === "compile" ? { ok: true, pages: [], diagnostics: [], milliseconds: 1 } : request.op === "svg" ? new Uint8Array() : null;
 		this.onmessage?.({ data: { id: request.id, value } });
 	}
 	drawn = () => this.seen.flatMap((request) => (request.op === "svg" ? [request.page] : []));
 	/** Compiles and images, in the order they came. */
-	order = () => this.seen.flatMap<number | string>((request) => (request.op === "svg" ? [request.page] : request.op === "compile" ? ["compile"] : []));
+	order = () =>
+		this.seen.flatMap<number | string>((request) => (request.op === "svg" ? [request.page] : request.op === "compile" ? ["compile"] : []));
 	terminate() {
 		this.alive = false;
 	}
@@ -230,7 +232,13 @@ describe("the files of the compiler", () => {
 		expect(network).toHaveBeenCalledTimes(1);
 	});
 	it("of an older build are removed, and those of this build stay", async () => {
-		const { storage, entries } = browser(new Map([[old, good()], [font, good()], [compiler, good()]]));
+		const { storage, entries } = browser(
+			new Map([
+				[old, good()],
+				[font, good()],
+				[compiler, good()],
+			]),
+		);
 		await createDownloads(storage, [compiler, font]).load(font, "A font");
 		expect([...entries.keys()]).toEqual([font, compiler]);
 	});
@@ -275,8 +283,13 @@ describe("the files of the compiler", () => {
 	const failingOnce = async (error: Error) => {
 		const doc = new Y.Doc();
 		typstModule.initialize(doc, { title: "", source: "a" });
-		const compile = vi.fn<TypesetEngine["compile"]>(async () => ({ ok: true, pages: [], diagnostics: [], milliseconds: 1 })).mockRejectedValueOnce(error);
-		const controller = new TypstController({ doc, localOrigin: {} } as unknown as DocumentSession, () => ({ compile, outline: async () => [], dispose: () => {} }) as unknown as TypesetEngine);
+		const compile = vi
+			.fn<TypesetEngine["compile"]>(async () => ({ ok: true, pages: [], diagnostics: [], milliseconds: 1 }))
+			.mockRejectedValueOnce(error);
+		const controller = new TypstController(
+			{ doc, localOrigin: {} } as unknown as DocumentSession,
+			() => ({ compile, outline: async () => [], dispose: () => {} }) as unknown as TypesetEngine,
+		);
 		const release = controller.use();
 		await vi.waitFor(() => expect(controller.state.get()).toMatchObject({ phase: "failed", failure: error.message }));
 		return { compile, controller, release };
@@ -304,12 +317,16 @@ describe("the files of the compiler", () => {
 		const outcome = async (answer: (worker: FakeWorker) => void) => {
 			FakeWorker.all = [];
 			FakeWorker.hold = new Set(["font"]);
-			const result = engineOf().compile(input("a")).catch((error: unknown) => error);
+			const result = engineOf()
+				.compile(input("a"))
+				.catch((error: unknown) => error);
 			answer(FakeWorker.all[0]!);
 			FakeWorker.hold.clear();
 			return result;
 		};
-		expect(await outcome((worker) => worker.onmessage!({ data: { id: worker.seen[0]!.id, error: "x", fatal: true, load: true } }))).toBeInstanceOf(LoadError);
+		expect(
+			await outcome((worker) => worker.onmessage!({ data: { id: worker.seen[0]!.id, error: "x", fatal: true, load: true } })),
+		).toBeInstanceOf(LoadError);
 		expect(await outcome((worker) => worker.onerror!({ message: "" }))).toBeInstanceOf(LoadError);
 		expect(await outcome((worker) => worker.onerror!({ message: "SyntaxError" }))).not.toBeInstanceOf(LoadError);
 	});
@@ -449,7 +466,10 @@ describe("the place the preview scrolls to", () => {
 
 describe("Typst fonts", () => {
 	const base = fontsFor([""]).length;
-	const extra = (text: string) => fontsFor([text]).slice(base).map((url) => /NotoSerif\w+-\w+/.exec(url)![0]);
+	const extra = (text: string) =>
+		fontsFor([text])
+			.slice(base)
+			.map((url) => /NotoSerif\w+-\w+/.exec(url)![0]);
 	const normal = ["NotoSerifSC-Regular", "NotoSerifSC-Bold"];
 	const all = [...normal, "NotoSerifSCRare-Regular"];
 

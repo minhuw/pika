@@ -17,7 +17,10 @@ vi.mock("../src/documents/modes/web/frame", async (original) => ({
 	PageFrame: class {
 		started = true;
 		enclosed = Promise.resolve(true);
-		constructor(_frame: unknown, private onEvent: (event: FrameEvent) => void) {}
+		constructor(
+			_frame: unknown,
+			private onEvent: (event: FrameEvent) => void,
+		) {}
 		render({ version }: { version: number }) {
 			this.onEvent({ type: "shown", version });
 		}
@@ -30,7 +33,13 @@ vi.mock("../src/documents/modes/web/frame", async (original) => ({
 }));
 vi.mock("../src/documents/modes/source/SourceEditor", () => ({
 	SourceEditor: ({ ref }: { ref: Ref<SourceHandle> }) => {
-		useImperativeHandle(ref, () => ({ reveal: (from, to) => void page.revealed.push([from, to]), rectOf: () => null, lineAt: () => null, notesHost: null, focus() {} }));
+		useImperativeHandle(ref, () => ({
+			reveal: (from, to) => void page.revealed.push([from, to]),
+			rectOf: () => null,
+			lineAt: () => null,
+			notesHost: null,
+			focus() {},
+		}));
 		return null;
 	},
 }));
@@ -49,7 +58,16 @@ async function mount(source: string) {
 	const session = sessionOf(source);
 	const setSelection = vi.fn<(selection: ModeSelection | null) => void>();
 	const notify = vi.fn();
-	const shell = { readOnly: false, threads: [], changes: [], bind: () => () => {}, setSelection, layoutChanged() {}, notify, askAgent() {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		threads: [],
+		changes: [],
+		bind: () => () => {},
+		setSelection,
+		layoutChanged() {},
+		notify,
+		askAgent() {},
+	} as unknown as ModeShell;
 	let controller!: WebController;
 	const Whole = ({ of }: { of: DocumentSession }) => {
 		controller = useWeb(of);
@@ -66,7 +84,8 @@ async function mount(source: string) {
 	page.revealed = [];
 	const text = () => webSource(session.doc).toString();
 	/** The page answers with element `id` and a caret in its first text. */
-	const at = (id: number, offset?: number, text = 0) => (page.answers.hit = { id, ...(offset !== undefined && { caret: { id, text, offset } }) });
+	const at = (id: number, offset?: number, text = 0) =>
+		(page.answers.hit = { id, ...(offset !== undefined && { caret: { id, text, offset } }) });
 	const doubleClick = async () => {
 		fireEvent.doubleClick(q("[data-web-layer]")!);
 		await pass();
@@ -78,17 +97,38 @@ async function mount(source: string) {
 		await pass();
 	};
 	const press = async (name: string) => {
-		fireEvent.click([...document.querySelectorAll("button")].find((button) => (button.getAttribute("aria-label") ?? button.textContent) === name)!);
+		fireEvent.click(
+			[...document.querySelectorAll("button")].find((button) => (button.getAttribute("aria-label") ?? button.textContent) === name)!,
+		);
 		await pass();
 	};
-	return { session, controller: () => controller, setSelection, notify, text, at, doubleClick, click, press, show: async (of: DocumentSession) => (view.rerender(<Whole of={of} />), pass(300)), selected: () => setSelection.mock.lastCall?.[0] ?? null };
+	return {
+		session,
+		controller: () => controller,
+		setSelection,
+		notify,
+		text,
+		at,
+		doubleClick,
+		click,
+		press,
+		show: async (of: DocumentSession) => (view.rerender(<Whole of={of} />), pass(300)),
+		selected: () => setSelection.mock.lastCall?.[0] ?? null,
+	};
 }
 
 beforeEach(() => {
 	vi.useFakeTimers();
 	localStorage.clear();
 	page.answers = {};
-	vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+			unobserve() {}
+		},
+	);
 	Element.prototype.setPointerCapture = () => {};
 });
 afterEach(() => {
@@ -117,7 +157,10 @@ describe("a double click in the preview", () => {
 		t.at(1);
 		page.answers.hit = { id: 1, caret: { id: 0, text: 0, offset: 0 } };
 		await t.doubleClick();
-		expect(page.revealed).toEqual([[4, 4], [MIXED.indexOf("chips"), MIXED.indexOf("chips")]]);
+		expect(page.revealed).toEqual([
+			[4, 4],
+			[MIXED.indexOf("chips"), MIXED.indexOf("chips")],
+		]);
 	});
 	it("edits a text with <br> in place, and writes a new line as <br>", async () => {
 		const t = await mount(BROKEN);
@@ -134,7 +177,14 @@ describe("a double click in the preview", () => {
 	});
 	it("does not edit in place what a script of the page has changed", async () => {
 		const t = await mount(BROKEN);
-		for (const parts of [["Family night", "\n\t家庭之夜"], ["Family night", null, "家庭之夜"], ["Family night", null], null, "x", { length: 3 }]) {
+		for (const parts of [
+			["Family night", "\n\t家庭之夜"],
+			["Family night", null, "家庭之夜"],
+			["Family night", null],
+			null,
+			"x",
+			{ length: 3 },
+		]) {
 			page.answers.text = { parts };
 			t.at(0, 2);
 			await t.doubleClick();
@@ -191,7 +241,10 @@ describe("the field above the page", () => {
 		expect(t.selected()?.quote).toBe("One");
 	});
 	it("leaves nothing over the page when the edit is finished, until something is selected again", async () => {
-		for (const finish of [(field: HTMLElement) => fireEvent.keyDown(field, { key: "Enter" }), (field: HTMLElement) => fireEvent.blur(field)]) {
+		for (const finish of [
+			(field: HTMLElement) => fireEvent.keyDown(field, { key: "Enter" }),
+			(field: HTMLElement) => fireEvent.blur(field),
+		]) {
 			const t = await mount("<p>One</p><p>Two</p>");
 			page.answers.text = { parts: ["One"] };
 			t.at(0, 0);
@@ -281,4 +334,3 @@ describe("the layout", () => {
 		expect(look()).toEqual({ view: "split", device: "Tablet", elements: ["h1"] });
 	});
 });
-

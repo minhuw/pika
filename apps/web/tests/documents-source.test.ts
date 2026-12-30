@@ -129,8 +129,11 @@ describe("Typst fonts and messages", () => {
 			if (failed) throw new Error(answer);
 			return answer;
 		};
-		for (const name of ["LibertinusSerif-Regular.otf", "NewCMMath-Regular.otf"]) call(1, "", readFileSync(path.join(engine, "fonts", name)));
-		expect(JSON.parse(call(1, "", gunzipSync(readFileSync(path.join(engine, "fonts/NotoSerifSC-Regular.ttf.gz")))))).toEqual(["Noto Serif SC"]);
+		for (const name of ["LibertinusSerif-Regular.otf", "NewCMMath-Regular.otf"])
+			call(1, "", readFileSync(path.join(engine, "fonts", name)));
+		expect(JSON.parse(call(1, "", gunzipSync(readFileSync(path.join(engine, "fonts/NotoSerifSC-Regular.ttf.gz")))))).toEqual([
+			"Noto Serif SC",
+		]);
 		call(2, "main.typ", new TextEncoder().encode("中文 text $x^2$"));
 		const result = JSON.parse(call(5, "main.typ", new TextEncoder().encode('{"year":2026,"month":1,"day":2}')));
 		expect(result).toMatchObject({ ok: true, diagnostics: [] });
@@ -142,7 +145,15 @@ describe("the locked frame", () => {
 	it("allows nothing from outside", () => {
 		expect(FRAME_SANDBOX).toBe("allow-scripts allow-forms");
 		expect(FRAME_HEADERS["connection-allowlist"]).toBe("()");
-		for (const part of ["default-src 'none'", "connect-src 'none'", "frame-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'"]) expect(FRAME_CSP).toContain(part);
+		for (const part of [
+			"default-src 'none'",
+			"connect-src 'none'",
+			"frame-src 'none'",
+			"form-action 'none'",
+			"base-uri 'none'",
+			"frame-ancestors 'self'",
+		])
+			expect(FRAME_CSP).toContain(part);
 		expect(FRAME_CSP).not.toMatch(/https?:|\*|'self'(?!$)|allow-same-origin|allow-top-navigation|allow-popups/);
 		const file = read("public/doc-frame.html");
 		const meta = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(file)![1]!;
@@ -168,7 +179,8 @@ describe("the locked frame", () => {
 		const first = async (...messages: unknown[]) => {
 			const element = document.body.appendChild(document.createElement("iframe"));
 			const frame = new PageFrame(element, () => {});
-			const say = (data: unknown, source: Window | null, origin = "null") => window.dispatchEvent(new MessageEvent("message", { data, source, origin }));
+			const say = (data: unknown, source: Window | null, origin = "null") =>
+				window.dispatchEvent(new MessageEvent("message", { data, source, origin }));
 			// Neither another window nor another origin counts.
 			say({ pika: "doc-frame", type: "shell", enclosed: true }, window);
 			say({ pika: "doc-frame", type: "shell", enclosed: true }, element.contentWindow, "https://example.org");
@@ -187,10 +199,28 @@ describe("the locked frame", () => {
 	});
 	it("believes only well-formed messages", () => {
 		expect(readRect({ x: 1, y: 2, width: 3, height: 4 })).toEqual({ x: 1, y: 2, width: 3, height: 4 });
-		for (const bad of [null, "x", { x: 1 }, { x: Number.NaN, y: 0, width: 1, height: 1 }, { x: 0, y: 0, width: -1, height: 1 }, { x: 0, y: 0, width: 1e12, height: 1 }]) expect(readRect(bad)).toBeNull();
+		for (const bad of [
+			null,
+			"x",
+			{ x: 1 },
+			{ x: Number.NaN, y: 0, width: 1, height: 1 },
+			{ x: 0, y: 0, width: -1, height: 1 },
+			{ x: 0, y: 0, width: 1e12, height: 1 },
+		])
+			expect(readRect(bad)).toBeNull();
 		expect(readHit({ id: -1, caret: { id: 1, text: 0, offset: "2" } })).toEqual({ id: null, caret: null });
 		expect(readHit({ id: 3, caret: { id: 3, text: 0, offset: 2, extra: 1 } })).toEqual({ id: 3, caret: { id: 3, text: 0, offset: 2 } });
-		for (const bad of [undefined, {}, { pika: "doc-page", type: "shell" }, { pika: "doc-frame", type: "shown", version: "1" }, { pika: "other", type: "link" }]) expect(readEvent(bad)).toBeNull();
-		expect(readEvent({ pika: "doc-page", type: "error", message: `a\n\u202eb${"x".repeat(999)}`, line: {} })).toMatchObject({ line: 0, message: expect.stringMatching(/^a bx{290,}$/) });
+		for (const bad of [
+			undefined,
+			{},
+			{ pika: "doc-page", type: "shell" },
+			{ pika: "doc-frame", type: "shown", version: "1" },
+			{ pika: "other", type: "link" },
+		])
+			expect(readEvent(bad)).toBeNull();
+		expect(readEvent({ pika: "doc-page", type: "error", message: `a\n\u202eb${"x".repeat(999)}`, line: {} })).toMatchObject({
+			line: 0,
+			message: expect.stringMatching(/^a bx{290,}$/),
+		});
 	});
 });

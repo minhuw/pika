@@ -54,7 +54,11 @@ export class FileChanges {
 		}
 		const now = parsedOf(doc);
 		const source = withoutMarks(now.source, marks);
-		const old = !this.#before ? RichDocument.parse(source) : this.#before.source === source ? this.#before : this.#before.update(outerChange(this.#before.source, source));
+		const old = !this.#before
+			? RichDocument.parse(source)
+			: this.#before.source === source
+				? this.#before
+				: this.#before.update(outerChange(this.#before.source, source));
 		this.#before = old;
 		let shift = 0;
 		const placed = marks.map((mark): Placed => {
@@ -79,9 +83,18 @@ export class FileChanges {
 	#change(doc: Y.Doc, now: RichDocument, old: RichDocument, { was, is, placed }: Group): FileChange {
 		const [first, last] = [placed[0]!, placed.at(-1)!];
 		const label = is ? labelAt(now, first.mark.from) : labelAt(old, was!.from);
-		const part = is && was ? { from: Math.max(was.from, first.was.from), to: Math.min(was.to, Math.max(first.was.from, last.was.to)) } : undefined;
-		const pair = editPair({ old, now, ...(was && { was }), ...(is && { is }), ...(part && part.to >= part.from && { part }) }, label, is ? 0 : undefined);
-		const edit: EditPair = { ...pair, ...(pair.before && { before: limited(pair.before) }), ...(pair.after && { after: limited(pair.after) }) };
+		const part =
+			is && was ? { from: Math.max(was.from, first.was.from), to: Math.min(was.to, Math.max(first.was.from, last.was.to)) } : undefined;
+		const pair = editPair(
+			{ old, now, ...(was && { was }), ...(is && { is }), ...(part && part.to >= part.from && { part }) },
+			label,
+			is ? 0 : undefined,
+		);
+		const edit: EditPair = {
+			...pair,
+			...(pair.before && { before: limited(pair.before) }),
+			...(pair.after && { after: limited(pair.after) }),
+		};
 		// Where words were only taken out, their neighbours hold the place.
 		const at = is && (last.mark.to > first.mark.from ? trimmed(now.source, { from: first.mark.from, to: last.mark.to }) : undefined);
 		const held = is && (at && !isEmpty(at) ? at : { from: Math.max(is.from, first.mark.from - 1), to: Math.min(is.to, last.mark.to + 1) });

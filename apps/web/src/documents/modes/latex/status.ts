@@ -20,14 +20,21 @@ export function describeStatus(status: LatexStatus, hasPages: boolean, canCompil
 			return step === "references" ? "Updating references…" : hasPages && stale ? "Updating…" : "Compiling…";
 		case "offline": {
 			if (!hasPages) return "No machine that can compile LaTeX is online. You can edit and comment.";
-			const from = savedAt === undefined ? "" : ` from ${new Date(savedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
-			return stale ? `Out of date: this preview is${from || " older than the source"}. No machine that can compile LaTeX is online.` : `Preview${from}. No machine that can compile LaTeX is online.`;
+			const from =
+				savedAt === undefined ? "" : ` from ${new Date(savedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
+			return stale
+				? `Out of date: this preview is${from || " older than the source"}. No machine that can compile LaTeX is online.`
+				: `Preview${from}. No machine that can compile LaTeX is online.`;
 		}
 		case "idle":
 			// The source has an error, which the top bar says, or another window compiles it. One line, so that the pages do not move.
 			if (hasPages && stale) return "Out of date";
 			if (hasPages && status.unsavedPreview) return "Showing unsaved edits";
-			return saveProblem ? `This PDF is not stored for offline use: ${saveProblem}` : canCompile ? undefined : "No machine that can compile LaTeX is online.";
+			return saveProblem
+				? `This PDF is not stored for offline use: ${saveProblem}`
+				: canCompile
+					? undefined
+					: "No machine that can compile LaTeX is online.";
 	}
 }
 
@@ -35,7 +42,9 @@ export function describeStatus(status: LatexStatus, hasPages: boolean, canCompil
 export function shortStatus({ phase, step, stale, done, total }: LatexStatus, hasPages: boolean): string | undefined {
 	switch (phase) {
 		case "installing":
-			return done !== undefined && total !== undefined && total > 1 ? `Setting up LaTeX, ${Math.floor((100 * done) / total)}%` : "Setting up LaTeX…";
+			return done !== undefined && total !== undefined && total > 1
+				? `Setting up LaTeX, ${Math.floor((100 * done) / total)}%`
+				: "Setting up LaTeX…";
 		case "fetching":
 			return "Downloading packages…";
 		case "sending":

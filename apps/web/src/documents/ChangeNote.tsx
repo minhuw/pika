@@ -5,16 +5,17 @@ import { useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
 import { cn } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { Pressable } from "../components/ui/pressable";
 import { useCopyFeedback } from "../lib/clipboard";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { WorkingRing } from "../nodes/workspace/status";
-import { changeCaption, changeDescription, readChange, replacedByOwner } from "./changeDescription";
 import { DECISION } from "./ChangeBlock";
+import { changeCaption, changeDescription, readChange, replacedByOwner } from "./changeDescription";
 import { errorText } from "./hooks";
+import type { ModeShell } from "./mode";
 import { FoldedText } from "./OnlyHere";
 import { AuthorMark, cardClass, Time, useAuthorName, useFocusLost } from "./parts";
-import type { ModeShell } from "./mode";
 import { revertedText } from "./revertedText";
 
 export interface ChangeNoteProps {
@@ -39,7 +40,7 @@ export interface ChangeNoteProps {
 	notify: (message: string, tone: "info" | "error", undo?: () => void, focusUndo?: boolean) => (() => void) | void;
 }
 
-const SHOW_ALL = "-ml-1 inline-flex h-6 items-center rounded-xs px-1 text-meta ws-ghost";
+const SHOW_ALL = "-ml-1 h-6 rounded-xs px-1 text-meta";
 /** A change can touch a hundred places; the note shows the first ones. */
 const SHORT_EDITS = 3;
 
@@ -109,7 +110,24 @@ function placesOf(change: AgentChange, group: readonly AgentChange[] = []): Plac
 	}));
 }
 
-export function ChangeNote({ change, group, anchor = change.anchors[0], inline, visiblePlace, look, active, primary, primaryAll = false, readOnly, session, onReveal, onRevealChange, onHistory, onFocusLost, notify }: ChangeNoteProps) {
+export function ChangeNote({
+	change,
+	group,
+	anchor = change.anchors[0],
+	inline,
+	visiblePlace,
+	look,
+	active,
+	primary,
+	primaryAll = false,
+	readOnly,
+	session,
+	onReveal,
+	onRevealChange,
+	onHistory,
+	onFocusLost,
+	notify,
+}: ChangeNoteProps) {
 	const nameOf = useAuthorName();
 	const authorLabel = nameOf(change.author);
 	const ref = useRef<HTMLDivElement>(null);
@@ -154,8 +172,16 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 			const result = await session.revertChange(target.changeId, target.placeKey);
 			if (!result.ok) setRefused(result.detail);
 			else if (session.table) notify(revertedText(result.kept), "info");
-			else if (session.undoRevertChange && (fromGroup || target.placeKey !== undefined || change.groupId !== undefined || (change.places?.length ?? 0) > 0)) {
-				notify(fromGroup || target.placeKey !== undefined ? "Reverted 1 place." : "Reverted.", "info", () => void undoReverts([target])(), true);
+			else if (
+				session.undoRevertChange &&
+				(fromGroup || target.placeKey !== undefined || change.groupId !== undefined || (change.places?.length ?? 0) > 0)
+			) {
+				notify(
+					fromGroup || target.placeKey !== undefined ? "Reverted 1 place." : "Reverted.",
+					"info",
+					() => void undoReverts([target])(),
+					true,
+				);
 			}
 		} catch (error) {
 			const clear = notify(`The change was not reverted: ${errorText(error)}`, "error");
@@ -199,7 +225,12 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 			const result = await session.revertChange(change.id);
 			if (!result.ok) setRefused(result.detail);
 			else if (session.undoRevertChange) {
-				notify(`Reverted ${revertible.length} places.`, "info", () => void undoReverts([{ changeId: change.id, anchors: change.anchors }])(), true);
+				notify(
+					`Reverted ${revertible.length} places.`,
+					"info",
+					() => void undoReverts([{ changeId: change.id, anchors: change.anchors }])(),
+					true,
+				);
 			}
 		} catch (error) {
 			const clear = notify(`The change was not reverted: ${errorText(error)}`, "error");
@@ -217,7 +248,8 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 
 	const edits = inline || many ? [] : (change.edits ?? []);
 	const fallen = (many ? (group ?? [change]) : [change]).flatMap((item) => item.fallen ?? []);
-	const place = !inline && !many && anchor && (visiblePlace !== undefined || anchor.kind === "element" || anchor.kind === "slide") ? anchor : undefined;
+	const place =
+		!inline && !many && anchor && (visiblePlace !== undefined || anchor.kind === "element" || anchor.kind === "slide") ? anchor : undefined;
 	const caption = changeCaption(change.summary, place);
 	const label = sanitize(place?.label || change.summary);
 	const summaryText = inline ? changeDescription(change.edits ?? [], change.summary, look) : sanitize(caption.summary);
@@ -238,24 +270,26 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 			role="group"
 			aria-label={"Change by " + authorLabel + (replaced ? ", Replaced by you" : "")}
 			aria-description={inline && !many ? readChange(change.edits ?? []) : undefined}
-			data-document-change={group && group.filter((item) => item.status === "pending").length > 1 ? (change.groupId ?? change.id) : change.id}
+			data-document-change={
+				group && group.filter((item) => item.status === "pending").length > 1 ? (change.groupId ?? change.id) : change.id
+			}
 			data-replaced={replaced ? "" : undefined}
 			data-active={active ? "true" : undefined}
 			className={cn("whitespace-normal", cardClass({ active, open: !replaced }))}
 		>
 			<div className="flex h-6 items-center gap-2" data-note-heading="">
-				<button
+				<Pressable
 					type="button"
 					onClick={onReveal}
 					aria-label={`Show in document: ${label}`}
-					className="flex h-5 min-w-0 flex-1 items-center gap-2 rounded-xs text-left"
+					className="flex h-5 min-w-0 flex-1 shrink items-center gap-2 rounded-xs text-left"
 					data-reveal-change=""
 				>
 					<AuthorMark author={change.author} />
 					<span className="min-w-0 truncate text-meta font-medium text-ink" data-author-name="" {...tip(authorLabel)}>
 						{authorLabel}
 					</span>
-				</button>
+				</Pressable>
 
 				<Time at={change.createdAt} />
 			</div>
@@ -269,21 +303,21 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 							const decidable = !readOnly && item.status === "applied" && !only;
 							return (
 								<div key={item.id} className="flex items-center gap-1" data-change-place-row={item.id} data-place-status={item.status}>
-									<button
+									<Pressable
 										type="button"
 										onClick={() => {
 											if (item.shown && onRevealChange) onRevealChange(item.shown);
 											else onReveal();
 										}}
 										title={item.snippet ? `${item.label} · ${item.snippet}` : item.label}
-										className="min-w-0 flex-1 rounded-xs px-1 py-0.5 text-left hover:bg-hover focus-visible:-outline-offset-2"
+										className="min-w-0 flex-1 shrink flex-col items-stretch gap-0 rounded-xs px-1 py-0.5 text-left hover:bg-hover focus-visible:-outline-offset-2"
 									>
 										<span className="block truncate text-meta text-ink">{item.label}</span>
 										<span className="block truncate text-meta text-subtle">
 											{PLACE_STATUS[item.status]}
 											{item.snippet && ` · ${item.snippet}`}
 										</span>
-									</button>
+									</Pressable>
 									{decidable && item.revertible && (
 										<Button
 											type="button"
@@ -318,26 +352,38 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 							);
 						})}
 						{!allEdits && placeItems.length > SHORT_EDITS * 2 && (
-							<button type="button" onClick={() => setAllEdits(true)} className={SHOW_ALL} data-show-edits="">
+							<Button type="button" variant="ghost" size="xs" onClick={() => setAllEdits(true)} className={SHOW_ALL} data-show-edits="">
 								Show all {placeItems.length} places
-							</button>
+							</Button>
 						)}
 					</div>
 				) : (
 					<div className="pl-7">
-						{showSubtitle && <p className="truncate text-meta text-subtle" title={subtitle} data-change-place="">{subtitle}</p>}
+						{showSubtitle && (
+							<p className="truncate text-meta text-subtle" title={subtitle} data-change-place="">
+								{subtitle}
+							</p>
+						)}
 						<p className="line-clamp-2 text-ui leading-[22px] text-ink">
 							{summaryText} {!replaced && <span className="text-meta text-subtle">· Applied</span>}
 						</p>
 						{replaced && <p className="text-meta text-subtle">Replaced by you</p>}
-						{!visiblePlace && !edits.length && place?.quote && !label.includes(sanitize(place.quote)) && <p className="line-clamp-2 text-ui leading-[22px] break-words text-muted">{sanitize(place.quote)}</p>}
+						{!visiblePlace && !edits.length && place?.quote && !label.includes(sanitize(place.quote)) && (
+							<p className="line-clamp-2 text-ui leading-[22px] break-words text-muted">{sanitize(place.quote)}</p>
+						)}
 						{(edits.length === 1 && saysNothing(edits[0]!) ? [] : allEdits ? edits : edits.slice(0, SHORT_EDITS)).map((edit, index) => (
-							<Edit key={`${index}:${edit.label}`} edit={edit} visible={!!visiblePlace} named={edits.length > 1 || edit.kind === "deleted"} onHistory={onHistory} />
+							<Edit
+								key={`${index}:${edit.label}`}
+								edit={edit}
+								visible={!!visiblePlace}
+								named={edits.length > 1 || edit.kind === "deleted"}
+								onHistory={onHistory}
+							/>
 						))}
 						{!allEdits && edits.length > SHORT_EDITS && (
-							<button type="button" onClick={() => setAllEdits(true)} className={SHOW_ALL} data-show-edits="">
+							<Button type="button" variant="ghost" size="xs" onClick={() => setAllEdits(true)} className={SHOW_ALL} data-show-edits="">
 								Show all {edits.length} places
-							</button>
+							</Button>
 						)}
 					</div>
 				)}
@@ -474,14 +520,22 @@ function Edit({ edit, named, onHistory, visible }: { visible: boolean; edit: Edi
 			</p>
 			{added?.text && (
 				<p className={cn("break-words", long && !whole && "line-clamp-5")}>
-					After: <ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(added.text)}</ins>{added.cut && "…"}
+					After: <ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(added.text)}</ins>
+					{added.cut && "…"}
 				</p>
 			)}
 			{(cut || (long && !whole)) && (
 				// What the server cut is only in the history.
-				<button type="button" onClick={() => (cut ? onHistory() : setWhole(true))} className={SHOW_ALL} data-show-all="">
+				<Button
+					type="button"
+					variant="ghost"
+					size="xs"
+					onClick={() => (cut ? onHistory() : setWhole(true))}
+					className={SHOW_ALL}
+					data-show-all=""
+				>
 					{cut ? "Show in history" : "Show all"}
-				</button>
+				</Button>
 			)}
 		</div>
 	);

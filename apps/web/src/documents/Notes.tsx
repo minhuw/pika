@@ -9,26 +9,26 @@ import { ChevronDown, ChevronLeft, ChevronRight, MessageSquare, PenLine, X } fro
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { uiIcon } from "../components/icons";
-import { cn } from "../components/ui";
+import { Button, cn, IconButton, Pressable, Sheet, SheetContent, SheetTitle } from "../components/ui";
 import { Popover, PopoverContent } from "../components/ui/popover";
 import { usePhoneBack, usePhoneViewport, useVisualViewportInset } from "../lib/phone";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
-import { useAuthorName } from "./parts";
-import { returnFocusTo } from "./returnFocus";
+import type { ChangePlace } from "./ChangeMenu";
+import { ChangeNote } from "./ChangeNote";
+import { changeCaption, pendingDecision, replacedByOwner } from "./changeDescription";
+import { DraftGlyph, DraftNote } from "./DraftNote";
+import { AWAY, createMemoryDraftBook, type DraftBook, draftName, noteDrafts } from "./drafts";
 import { isComposing, useStore } from "./hooks";
 import type { DocumentAgents } from "./host";
 import type { ModeHandle } from "./mode";
-import { changeCaption, pendingDecision, replacedByOwner } from "./changeDescription";
-import { ChangeNote } from "./ChangeNote";
-import { DraftGlyph, DraftNote } from "./DraftNote";
-import { AWAY, createMemoryDraftBook, type DraftBook, draftName, noteDrafts } from "./drafts";
-import { awayReplies, type PlacedDraft } from "./useDraftCards";
-import type { ChangePlace } from "./ChangeMenu";
-import { ProposalCard, type ProposalActions } from "./ProposalCard";
-import { useHeldNotes } from "./useHeldNotes";
 import { type NoteStack, stackNotes } from "./noteStacks";
+import { type ProposalActions, ProposalCard } from "./ProposalCard";
+import { useAuthorName } from "./parts";
+import { returnFocusTo } from "./returnFocus";
 import { BatchBar, hasUnsent, ThreadNote, UnsentGlyph, useLastBatches, waitsForOwner } from "./ThreadNote";
+import { awayReplies, type PlacedDraft } from "./useDraftCards";
+import { useHeldNotes } from "./useHeldNotes";
 
 /** A host narrower than this holds marks only. */
 const NOTE_MIN_PX = 200;
@@ -36,7 +36,8 @@ const NOTE_MIN_PX = 200;
  * Out of sight while its mark is scrolled away. A field in it that is being written in keeps the focus, and with it an
  * unfinished composition.
  */
-const AWAY_WITH_MARK = "in-data-anchor-hidden:pointer-events-none in-data-anchor-hidden:opacity-0 in-data-anchor-hidden:not-focus-within:invisible";
+const AWAY_WITH_MARK =
+	"in-data-anchor-hidden:pointer-events-none in-data-anchor-hidden:opacity-0 in-data-anchor-hidden:not-focus-within:invisible";
 
 export interface NotesProps {
 	handle: ModeHandle & { notesHost: HTMLElement };
@@ -152,7 +153,13 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 					: undefined);
 			const rect =
 				el?.getClientRects()[0] ??
-				(anchor ? (handle.notePlace ? handle.notePlace(anchor) : handle.rectOf(anchor)) : "change" in note ? handle.deletedChangeRect?.(note.change.id) : null);
+				(anchor
+					? handle.notePlace
+						? handle.notePlace(anchor)
+						: handle.rectOf(anchor)
+					: "change" in note
+						? handle.deletedChangeRect?.(note.change.id)
+						: null);
 			if (rect && rect !== "elsewhere" && Number.isFinite(rect.top))
 				last.current.set(id, Math.max(0, Math.round(rect.top - base + Math.min(rect.height, 22) / 2 - inset)));
 			const top = last.current.get(id);
@@ -170,7 +177,9 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 		);
 		setStacks((was) =>
 			was.length === next.length &&
-			was.every((group, i) => group.top === next[i]!.top && group.height === next[i]!.height && group.ids.join(" ") === next[i]!.ids.join(" "))
+			was.every(
+				(group, i) => group.top === next[i]!.top && group.height === next[i]!.height && group.ids.join(" ") === next[i]!.ids.join(" "),
+			)
 				? was
 				: next,
 		);
@@ -245,7 +254,7 @@ export function Notes(props: NotesProps) {
 		}
 		setInView((old) => (old.size === visible.size && [...old].every((id) => visible.has(id)) ? old : visible));
 	}, [flow, handle, props.changes, props.revision]);
-    const notes: Note[] = [];
+	const notes: Note[] = [];
 	const resolved = props.threads.filter(({ item }) => item.status === "resolved").length;
 	for (const entry of props.threads) {
 		const { item, place } = entry;
@@ -263,27 +272,51 @@ export function Notes(props: NotesProps) {
 		// A narrow source margin belongs to the visible file. The wide
 		// column and Next change can still take the reader to another file.
 		if (!flow && change.anchor && handle.notePlace?.(change.anchor) === "elsewhere") continue;
-		notes.push({ id: ofChange(change.id), order: change.order, change, ...(change.anchor && { anchor: change.anchor }), height: change.inline ? 96 : 158 });
+		notes.push({
+			id: ofChange(change.id),
+			order: change.order,
+			change,
+			...(change.anchor && { anchor: change.anchor }),
+			height: change.inline ? 96 : 158,
+		});
 	}
 	// Of another file, a text that was not posted has its mark here at the end: nothing else would say that it exists.
 	const isAway = (anchor: DocAnchor) => !flow && handle.notePlace?.(anchor) === "elsewhere";
 	const unpostedTexts = useStore(kept.shape);
 	const own = props.draftCards ?? [];
-	for (const entry of [...own, ...awayReplies(readOnly ? [] : unpostedTexts, props.threads, isAway).filter(({ item }) => !own.some((other) => other.item.id === item.id))]) {
+	for (const entry of [
+		...own,
+		...awayReplies(readOnly ? [] : unpostedTexts, props.threads, isAway).filter(
+			({ item }) => !own.some((other) => other.item.id === item.id),
+		),
+	]) {
 		const { item, place, order } = entry;
 		const away = isAway(item.anchor);
 		const isPlaced = !away && place?.state !== "detached";
-		notes.push({ id: "draft:" + item.id + (away ? AWAY : ""), draft: entry, order: away ? Number.MAX_VALUE : order, ...(isPlaced && { anchor: item.anchor }), height: 148 });
+		notes.push({
+			id: "draft:" + item.id + (away ? AWAY : ""),
+			draft: entry,
+			order: away ? Number.MAX_VALUE : order,
+			...(isPlaced && { anchor: item.anchor }),
+			height: 148,
+		});
 	}
 	if (resolved && !props.overlay) notes.push({ id: "resolved", order: Number.MAX_VALUE, resolved, height: 32 });
 	notes.sort((a, b) => a.order - b.order);
 	const byId = new Map(notes.map((note) => [note.id, note]));
 	// A text that was not posted lies on top of its stack, a card of its own first, until the owner turns to another card.
-	for (const { id } of notes) if (drafts.current.has(id) && !prefer.current.has(id)) prefer.current.set(id, id.startsWith("draft:") ? 0.6 : 0.5);
+	for (const { id } of notes)
+		if (drafts.current.has(id) && !prefer.current.has(id)) prefer.current.set(id, id.startsWith("draft:") ? 0.6 : 0.5);
 	const nextGroups = useStacks(handle, notes, flow, props.revision, session);
 	const selected = activeThread ? ofThread(activeThread) : props.activeChange ? ofChange(props.activeChange) : undefined;
 	// The card of a text that was just closed ends a hold as a selected one does: it has to be seen.
-	const { groups, lock, hold, press, release, unlock } = useHeldNotes(root, host, wide, nextGroups, pointed?.startsWith("draft:") ? pointed : selected);
+	const { groups, lock, hold, press, release, unlock } = useHeldNotes(
+		root,
+		host,
+		wide,
+		nextGroups,
+		pointed?.startsWith("draft:") ? pointed : selected,
+	);
 	const current = pointed ?? selected;
 	const fromWords = useRef<string | undefined>(undefined);
 	const front = (id: string | undefined) => {
@@ -350,7 +383,10 @@ export function Notes(props: NotesProps) {
 		};
 		const caret = () => {
 			const selection = document.getSelection();
-			if (!selection?.isCollapsed || !editor.contains(selection.anchorNode) || document.activeElement !== editor) { clearHover(); return; }
+			if (!selection?.isCollapsed || !editor.contains(selection.anchorNode) || document.activeElement !== editor) {
+				clearHover();
+				return;
+			}
 			const id = markOf(selection.anchorNode);
 			if (id) onWord.current?.(id);
 			else clearHover();
@@ -421,7 +457,9 @@ export function Notes(props: NotesProps) {
 		[host],
 	);
 	const lastUnsent = unsent.at(-1);
-	const bar = !readOnly && lastUnsent && <BatchBar session={session} threads={unsent} agents={agents} lastAgent={lastAgent} notify={notify} counted={!wide} />;
+	const bar = !readOnly && lastUnsent && (
+		<BatchBar session={session} threads={unsent} agents={agents} lastAgent={lastAgent} notify={notify} counted={!wide} />
+	);
 	const active = visible.find((group) => group.id === current);
 	useLayoutEffect(() => {
 		// A page change can regroup cards without changing the active id.
@@ -516,11 +554,15 @@ export function Notes(props: NotesProps) {
 						if (!id) continue;
 						const height = rootHeight();
 						const tall = entry.boundingClientRect.height > height;
-						const inside = tall
-							? entry.boundingClientRect.top >= 0 && entry.boundingClientRect.top < height
-							: entry.intersectionRatio >= 1;
-						if (inside && !next.has(id)) { next.add(id); changed = true; }
-						if (!inside && next.has(id)) { next.delete(id); changed = true; }
+						const inside = tall ? entry.boundingClientRect.top >= 0 && entry.boundingClientRect.top < height : entry.intersectionRatio >= 1;
+						if (inside && !next.has(id)) {
+							next.add(id);
+							changed = true;
+						}
+						if (!inside && next.has(id)) {
+							next.delete(id);
+							changed = true;
+						}
 					}
 					return changed ? next : prev;
 				});
@@ -562,10 +604,12 @@ export function Notes(props: NotesProps) {
 		const cardContent = () => {
 			if ("resolved" in item)
 				return (
-					<button
+					<Button
 						type="button"
+						size="sm"
+						variant="ghost"
 						data-toggle-resolved=""
-						className="inline-flex h-7 items-center gap-1 rounded-sm px-1 text-meta ws-ghost"
+						className="rounded-sm px-1 text-meta"
 						aria-label={"Resolved comments (" + item.resolved + ")"}
 						aria-expanded={showResolved}
 						onClick={() => setShowResolved(!showResolved)}
@@ -573,7 +617,7 @@ export function Notes(props: NotesProps) {
 						<ChevronDown {...uiIcon(14)} className={cn(!showResolved && "-rotate-90")} />
 						{wide && "Resolved "}
 						{item.resolved}
-					</button>
+					</Button>
 				);
 			if ("thread" in item) {
 				const { item: thread, place } = item.thread;
@@ -632,11 +676,12 @@ export function Notes(props: NotesProps) {
 					look={change.look}
 					onFocusLost={props.onChangeFocusLost}
 					change={change.change}
-					group={change.change.groupId === undefined ? undefined : props.allChanges?.filter((item) => item.groupId === change.change.groupId)}
+					group={
+						change.change.groupId === undefined ? undefined : props.allChanges?.filter((item) => item.groupId === change.change.groupId)
+					}
 					{...(flow && {
 						visiblePlace:
-							inView.has(change.id) &&
-							!(change.change.edits?.length && change.change.edits.every((edit) => edit.kind === "deleted")),
+							inView.has(change.id) && !(change.change.edits?.length && change.change.edits.every((edit) => edit.kind === "deleted")),
 					})}
 					anchor={change.anchor}
 					active={isActive}
@@ -645,7 +690,9 @@ export function Notes(props: NotesProps) {
 					session={session}
 					readOnly={readOnly}
 					onReveal={() => props.onShowChange?.(change)}
-					onRevealChange={(member) => props.onShowChange?.({ ...change, change: member, ...(member.anchors[0] && { anchor: member.anchors[0] }) })}
+					onRevealChange={(member) =>
+						props.onShowChange?.({ ...change, change: member, ...(member.anchors[0] && { anchor: member.anchors[0] }) })
+					}
 					onHistory={() => props.onHistory?.()}
 					notify={notify}
 				/>
@@ -699,30 +746,43 @@ export function Notes(props: NotesProps) {
 			>
 				{ids.length > 1 && (
 					<>
-						{wide && ids.length > 2 && <div aria-hidden="true" className="absolute inset-x-2 top-2 -bottom-2 -z-20 rounded-sm border border-line-strong bg-page" />}
-						{wide && <div aria-hidden="true" className="absolute inset-x-1 top-1 -bottom-1 -z-10 rounded-sm border border-line-strong bg-page" />}
+						{wide && ids.length > 2 && (
+							<div aria-hidden="true" className="absolute inset-x-2 top-2 -bottom-2 -z-20 rounded-sm border border-line-strong bg-page" />
+						)}
+						{wide && (
+							<div aria-hidden="true" className="absolute inset-x-1 top-1 -bottom-1 -z-10 rounded-sm border border-line-strong bg-page" />
+						)}
 						<div className="absolute top-2 right-1.5 z-10 flex h-6 items-center gap-0.5 text-meta text-subtle tnum" data-stack-count="">
 							{behind && (
-								<button
+								<IconButton
 									type="button"
-									className="grid size-6 place-content-center rounded-xs ws-ghost"
-									aria-label="Show the text that was not posted"
+									label="Show the text that was not posted"
+									size="icon-xs"
+									variant="ghost"
+									className="rounded-xs"
 									{...tip("Not posted")}
 									onClick={() => choose(behind)}
 									data-draft-behind=""
 								>
 									<DraftGlyph {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							)}
-							<button type="button" className="grid size-6 place-content-center rounded-xs ws-ghost" aria-label="Previous card" onClick={() => move(-1)}>
+							<IconButton
+								type="button"
+								label="Previous card"
+								size="icon-xs"
+								variant="ghost"
+								className="rounded-xs"
+								onClick={() => move(-1)}
+							>
 								<ChevronLeft {...uiIcon(14)} />
-							</button>
+							</IconButton>
 							<span aria-live="polite">
 								{index + 1}/{ids.length}
 							</span>
-							<button type="button" className="grid size-6 place-content-center rounded-xs ws-ghost" aria-label="Next card" onClick={() => move(1)}>
+							<IconButton type="button" label="Next card" size="icon-xs" variant="ghost" className="rounded-xs" onClick={() => move(1)}>
 								<ChevronRight {...uiIcon(14)} />
-							</button>
+							</IconButton>
 						</div>
 					</>
 				)}
@@ -780,7 +840,8 @@ export function Notes(props: NotesProps) {
 			target.scrollIntoView?.({ block: "nearest" });
 			if (!card) return;
 			visited.current = { step: navigation, card };
-			if (!card.contains(document.activeElement)) card.querySelector<HTMLElement>("[data-reveal-change],article button")?.focus({ preventScroll: true });
+			if (!card.contains(document.activeElement))
+				card.querySelector<HTMLElement>("[data-reveal-change],article button")?.focus({ preventScroll: true });
 		}
 	}, [selected, host, wide, current, navigation, groups]);
 	useEffect(() => {
@@ -791,7 +852,11 @@ export function Notes(props: NotesProps) {
 		("thread" in active.item
 			? "[data-doc-thread=" + JSON.stringify(active.item.thread.item.id) + "]"
 			: "change" in active.item
-				? ":is([data-doc-change=" + JSON.stringify(active.item.change.id) + "],[data-old-words=" + JSON.stringify(active.item.change.id) + "] [data-old])"
+				? ":is([data-doc-change=" +
+					JSON.stringify(active.item.change.id) +
+					"],[data-old-words=" +
+					JSON.stringify(active.item.change.id) +
+					"] [data-old])"
 				: undefined);
 	return (
 		<>
@@ -812,7 +877,13 @@ export function Notes(props: NotesProps) {
 					className={cn("text-ui outline-none", flow ? "flex flex-col gap-3" : "absolute inset-0")}
 					data-document-notes={wide ? "beside" : "marks"}
 					onKeyDown={(event) => {
-						if (event.key !== "Escape" || event.defaultPrevented || isComposing(event) || !event.currentTarget.contains(event.target as Node)) return;
+						if (
+							event.key !== "Escape" ||
+							event.defaultPrevented ||
+							isComposing(event) ||
+							!event.currentTarget.contains(event.target as Node)
+						)
+							return;
 						event.preventDefault();
 						dismiss();
 						handle.focus();
@@ -839,27 +910,38 @@ export function Notes(props: NotesProps) {
 							"draft" in item
 								? draftName(item.draft.item.draft) + " on “" + item.draft.item.anchor.quote + "”"
 								: "change" in item
-								? changeMarkLabel(item.change)
-								: "thread" in item
-									? "Comment by " +
-										nameOf(item.thread.item.messages.at(-1)?.author ?? { kind: "owner" }) +
-										" on " +
-										(item.thread.item.anchor.kind === "slide" || !item.thread.item.anchor.quote
-											? (rangeOfAnchor(item.thread.item.anchor) ?? (item.thread.place?.state === "attached" ? item.thread.place.label : item.thread.item.anchor.label))
-											: [rangeOfAnchor(item.thread.item.anchor), "“"].filter(Boolean).join(": ") + item.thread.item.anchor.quote + "”") +
-										", " +
-										item.thread.item.messages.length +
-										(item.thread.item.messages.length === 1 ? " message" : " messages") +
-										(item.thread.item.status === "resolved"
-											? ", Resolved"
-											: waitsForOwner(item.thread.item) ? ", Waits for you" : hasUnsent(item.thread.item) ? "" : ", Waits for an answer")
-									: "Resolved comments";
+									? changeMarkLabel(item.change)
+									: "thread" in item
+										? "Comment by " +
+											nameOf(item.thread.item.messages.at(-1)?.author ?? { kind: "owner" }) +
+											" on " +
+											(item.thread.item.anchor.kind === "slide" || !item.thread.item.anchor.quote
+												? (rangeOfAnchor(item.thread.item.anchor) ??
+													(item.thread.place?.state === "attached" ? item.thread.place.label : item.thread.item.anchor.label))
+												: [rangeOfAnchor(item.thread.item.anchor), "“"].filter(Boolean).join(": ") + item.thread.item.anchor.quote + "”") +
+											", " +
+											item.thread.item.messages.length +
+											(item.thread.item.messages.length === 1 ? " message" : " messages") +
+											(item.thread.item.status === "resolved"
+												? ", Resolved"
+												: waitsForOwner(item.thread.item)
+													? ", Waits for you"
+													: hasUnsent(item.thread.item)
+														? ""
+														: ", Waits for an answer")
+										: "Resolved comments";
 						return (
-							<li key={ids[0]} className={cn(!flow && "absolute inset-x-0")} data-top={group.top} data-note={id} style={flow && lock ? { height: lock.heights.get(id) } : undefined}>
+							<li
+								key={ids[0]}
+								className={cn(!flow && "absolute inset-x-0")}
+								data-top={group.top}
+								data-note={id}
+								style={flow && lock ? { height: lock.heights.get(id) } : undefined}
+							>
 								{wide || "resolved" in item ? (
 									card(group)
 								) : (
-									<button
+									<Pressable
 										type="button"
 										className={cn(
 											"relative inline-flex h-6 items-center justify-center gap-0.5 rounded-sm border px-0.5 text-meta tnum max-sm:h-11 max-sm:px-1.5",
@@ -870,7 +952,12 @@ export function Notes(props: NotesProps) {
 										data-note-mark={id}
 										data-thread-mark={"thread" in item ? item.thread.item.id : undefined}
 										data-change-mark={"change" in item ? item.change.id : undefined}
-										aria-label={sanitize(label) + (ids.length > 1 ? ", " + ids.length + " cards" : "") + (unposted ? ", Not posted" : "") + (unsent ? ", Not sent" : "")}
+										aria-label={
+											sanitize(label) +
+											(ids.length > 1 ? ", " + ids.length + " cards" : "") +
+											(unposted ? ", Not posted" : "") +
+											(unsent ? ", Not sent" : "")
+										}
 										{...tip(sanitize(label) + (unposted ? " · Not posted" : ""))}
 										data-unposted={unposted ? "" : undefined}
 										aria-expanded={open === group}
@@ -883,7 +970,9 @@ export function Notes(props: NotesProps) {
 											delay.current = setTimeout(() => onWord.current?.(id, true), 120);
 										}}
 										onPointerLeave={cancel}
-										onClick={() => (open === group && (fromMark || (!props.overlay && handle.noteSide !== "right")) ? dismiss() : choose(id, true))}
+										onClick={() =>
+											open === group && (fromMark || (!props.overlay && handle.noteSide !== "right")) ? dismiss() : choose(id, true)
+										}
 									>
 										{/* The selection bar can extend this anchor downwards without enlarging the button. */}
 										{open === group && (handle.wordsHost || handle.noteArea) && (
@@ -896,7 +985,7 @@ export function Notes(props: NotesProps) {
 										)}
 										{count < 100 && <Glyph {...uiIcon(14)} />}
 										{count}
-									</button>
+									</Pressable>
 								)}
 								{wide && lastUnsent && ids.includes(ofThread(lastUnsent.id)) && (
 									<div className="pt-2" data-batch-below="">
@@ -910,39 +999,41 @@ export function Notes(props: NotesProps) {
 				host,
 			)}
 			{phone && open ? (
-				createPortal(
-					<>
-						<div aria-hidden="true" className="fixed inset-0 z-40 bg-ink/20" onClick={dismiss} />
-						<div
-							id={popoverId}
-							role="dialog"
-							aria-label={"change" in open.item ? "Change" : "Comment"}
-							className="fixed inset-x-0 z-50 flex flex-col overflow-hidden rounded-t-[12px] border-t border-line bg-raised shadow-float"
-							style={{ bottom: `${viewportInset.bottom}px`, maxHeight: `${viewportInset.maxHeight}px` }}
-							data-phone-note-sheet=""
-							data-thread-popover={"thread" in open.item ? "" : undefined}
-							data-change-popover={"change" in open.item ? "" : undefined}
-						>
-							<div className="flex h-11 shrink-0 items-center justify-between border-b border-line pr-1.5 pl-4">
-								<span className="text-ui font-medium text-ink">{"change" in open.item ? "Change" : "Comment"}</span>
-								<button
-									type="button"
-									aria-label="Close"
-									onClick={dismiss}
-									className="inline-flex size-11 shrink-0 items-center justify-center rounded-sm text-muted ws-ghost"
-									data-close-note-sheet=""
-								>
-									<X {...uiIcon()} />
-								</button>
-							</div>
-							<div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-								{card(open)}
-								{"thread" in open.item && hasUnsent(open.item.thread.item) && bar && <div className="px-2 py-2">{bar}</div>}
-							</div>
+				<Sheet
+					open
+					onOpenChange={(next) => {
+						if (!next) dismiss();
+					}}
+				>
+					<SheetContent
+						side="bottom"
+						id={popoverId}
+						aria-label={"change" in open.item ? "Change" : "Comment"}
+						className="flex flex-col overflow-hidden border-t border-line bg-raised shadow-float"
+						style={{ bottom: `${viewportInset.bottom}px`, maxHeight: `${viewportInset.maxHeight}px` }}
+						data-phone-note-sheet=""
+						data-thread-popover={"thread" in open.item ? "" : undefined}
+						data-change-popover={"change" in open.item ? "" : undefined}
+					>
+						<div className="flex h-11 shrink-0 items-center justify-between border-b border-line pr-1.5 pl-4">
+							<SheetTitle className="text-ui font-medium text-ink">{"change" in open.item ? "Change" : "Comment"}</SheetTitle>
+							<IconButton
+								type="button"
+								label="Close"
+								variant="ghost"
+								onClick={dismiss}
+								className="size-11 shrink-0 rounded-sm text-muted max-sm:size-11"
+								data-close-note-sheet=""
+							>
+								<X {...uiIcon()} />
+							</IconButton>
 						</div>
-					</>,
-					document.body,
-				)
+						<div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+							{card(open)}
+							{"thread" in open.item && hasUnsent(open.item.thread.item) && bar && <div className="px-2 py-2">{bar}</div>}
+						</div>
+					</SheetContent>
+				</Sheet>
 			) : (
 				<Popover
 					open={!!open}
@@ -956,7 +1047,8 @@ export function Notes(props: NotesProps) {
 							!open ||
 							insideNext(event.target) ||
 							("relatedTarget" in event && insideNext(event.relatedTarget)) ||
-							(event.target instanceof Node && (markOf(event.target) || mark(open.id)?.contains(event.target) || handle.wordsHost?.contains(event.target)))
+							(event.target instanceof Node &&
+								(markOf(event.target) || mark(open.id)?.contains(event.target) || handle.wordsHost?.contains(event.target)))
 						)
 							return;
 						dismiss();
@@ -974,7 +1066,9 @@ export function Notes(props: NotesProps) {
 							align={handle.noteSide === "right" ? "start" : "end"}
 							className={cn("w-[288px] rounded-sm border-0 bg-page p-0 motion-reduce:transition-none", handle.notePlace && AWAY_WITH_MARK)}
 							aria-label={"change" in open.item ? "Change" : "Comment"}
-							initialFocus={fromMark || (!!navigation && selected === open.id && selected === ofChange(navigation.id) && !fromWords.current)}
+							initialFocus={
+								fromMark || (!!navigation && selected === open.id && selected === ofChange(navigation.id) && !fromWords.current)
+							}
 							finalFocus={fromMark ? returnFocusTo(() => mark(open.id)?.focus({ preventScroll: true })) : false}
 							data-thread-popover={"thread" in open.item ? "" : undefined}
 							data-change-popover={"change" in open.item ? "" : undefined}

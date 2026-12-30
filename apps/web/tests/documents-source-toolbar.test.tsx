@@ -5,7 +5,14 @@ import type { SourceController, SourceState } from "../src/documents/modes/sourc
 import { SourceToolbar } from "../src/documents/modes/source/Toolbar";
 
 it("collapses zoom into one dropdown trigger, and steps, fits, and resets to actual size from the menu", async () => {
-	const state = createStore({ view: "split", zoom: "fit", phase: "ready", problems: [], current: true, pages: [{}] } as unknown as SourceState);
+	const state = createStore({
+		view: "split",
+		zoom: "fit",
+		phase: "ready",
+		problems: [],
+		current: true,
+		pages: [{}],
+	} as unknown as SourceState);
 	const patch = (change: Partial<SourceState>) => state.set({ ...state.get(), ...change });
 	render(<SourceToolbar controller={{ state, patch, mode: { words: { loading: "" } } } as unknown as SourceController} />);
 

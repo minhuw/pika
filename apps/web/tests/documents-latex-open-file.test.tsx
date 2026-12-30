@@ -2,18 +2,25 @@
 /** Local LaTeX folder in OpenFile: foldable sidebar, MachineBar, latex.compileFolder, Fix with agent, remarks, and deleted dirty sibling handling. */
 import { createHash } from "node:crypto";
 import { createStore } from "@pika/documents";
-import { LATEX_LIMITS, type LatexCompileResult, type LatexDiagnostic, type LatexSkippedFile, type Requests as ProtoRequests, type Results as ProtoResults } from "@pika/protocol";
+import {
+	LATEX_LIMITS,
+	type LatexCompileResult,
+	type LatexDiagnostic,
+	type LatexSkippedFile,
+	type Requests as ProtoRequests,
+	type Results as ProtoResults,
+} from "@pika/protocol";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DocumentMachine, DocumentMachines, LatexRequest } from "../src/documents/host";
 import type { FolderCompileContext } from "../src/documents/files/folder";
+import type { DocumentMachine, DocumentMachines, LatexRequest } from "../src/documents/host";
 import { createLatexEngine, type LatexStatus, type LatexTransport } from "../src/documents/modes/latex/engine/latex";
 import type { PdfReader, PdfResources } from "../src/documents/modes/latex/engine/pdf";
 import { describeStatus } from "../src/documents/modes/latex/status";
-import * as transfer from "../src/documents/transfer";
 import OpenFile from "../src/documents/OpenFile";
 import { loadMode, MODE_LOADERS } from "../src/documents/registry";
+import * as transfer from "../src/documents/transfer";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { Requests, RequestType, Results } from "../src/nodes/contract";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
@@ -215,7 +222,15 @@ async function mountLatexFolder(options: FolderHarnessOptions = {}) {
 	const openPath = options.openPath ?? MAIN_PATH;
 	await store.open(openPath);
 
-	function View({ viewRoot = "/repo", viewNodeName = "Mac Studio", viewMachines = machines }: { viewRoot?: string | undefined; viewNodeName?: string; viewMachines?: DocumentMachines | undefined }) {
+	function View({
+		viewRoot = "/repo",
+		viewNodeName = "Mac Studio",
+		viewMachines = machines,
+	}: {
+		viewRoot?: string | undefined;
+		viewNodeName?: string;
+		viewMachines?: DocumentMachines | undefined;
+	}) {
 		const { tabs, offline } = useSyncExternalStore(store.subscribe, store.getSnapshot);
 		const tab = tabs.find((item) => item.key === `file:${openPath}`) as FileTab;
 		return (
@@ -248,7 +263,8 @@ async function mountLatexFolder(options: FolderHarnessOptions = {}) {
 		setBranch(next: string | null) {
 			currentBranch = next;
 		},
-		rerenderView: (props: { viewRoot?: string | undefined; viewNodeName?: string; viewMachines?: DocumentMachines | undefined }) => rendered.rerender(<View {...props} />),
+		rerenderView: (props: { viewRoot?: string | undefined; viewNodeName?: string; viewMachines?: DocumentMachines | undefined }) =>
+			rendered.rerender(<View {...props} />),
 		emitDirChange(dir: string) {
 			const watch = watches.get(dir) ?? "w-1";
 			for (const listener of listeners) listener({ type: "fs.changed", watch, path: dir, kind: "change" } as never);
@@ -638,7 +654,9 @@ describe("LaTeX folder in OpenFile", () => {
 			compileResponse: () => nextCompile,
 		});
 		await waitFor(() => expect(compileCalls.some((call) => call.main === "main.tex")).toBe(true), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), {
+			timeout: 10_000,
+		});
 
 		// 1. Up to date on a chapter file: Save PDF… is enabled and downloads main.pdf via browser download only
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
@@ -662,7 +680,9 @@ describe("LaTeX folder in OpenFile", () => {
 		act(() => {
 			store.editDocument(`file:${INTRO_PATH}`, `${INTRO_TEX}More prose offline.\n`);
 		});
-		await waitFor(() => expect(document.querySelector('[data-latex-status="offline"]')?.textContent).toMatch(/Out of date/i), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-latex-status="offline"]')?.textContent).toMatch(/Out of date/i), {
+			timeout: 10_000,
+		});
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const staleSaveItem = await waitFor(() => {
 			const el = document.querySelector<HTMLElement>("[data-save-pdf]");
@@ -677,13 +697,18 @@ describe("LaTeX folder in OpenFile", () => {
 		expect(downloads[1]).toEqual({ filename: "main.pdf", text: "pdf:main.tex:0" });
 
 		// 3. Reconnect and hit compile error after a good compile: stays enabled, says it has an error / last good, still downloads last good PDF
-		nextCompile = { ok: false, diagnostics: [{ severity: "error", message: "Undefined control sequence", file: "sections/intro.tex", line: 2, hints: [] }] };
+		nextCompile = {
+			ok: false,
+			diagnostics: [{ severity: "error", message: "Undefined control sequence", file: "sections/intro.tex", line: 2, hints: [] }],
+		};
 		const beforeErr = compileCalls.length;
 		act(() => {
 			rerenderView({});
 		});
 		await waitFor(() => expect(compileCalls.length).toBeGreaterThan(beforeErr), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+			timeout: 10_000,
+		});
 
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const errorSaveItem = await waitFor(() => {
@@ -706,7 +731,9 @@ describe("LaTeX folder in OpenFile", () => {
 			diagnostics: [{ severity: "error", message: "Missing \\begin{document}", file: "main.tex", line: 1, hints: [] }],
 		});
 		await waitFor(() => expect(failCalls.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+			timeout: 10_000,
+		});
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const disabledSaveItem = await waitFor(() => {
 			const el = document.querySelector<HTMLElement>("[data-save-pdf]");
@@ -740,7 +767,15 @@ describe("LatexEngine folder unsaved preview timer", () => {
 			request: (async (type: string) => {
 				if (type === "latex.status") return { state: "ready", engine: "Tectonic test" };
 				if (type === "latex.compileFolder") {
-					return { state: "done", ok: true, milliseconds: 5, diagnostics: [], log: "", pdf: { hash: pdfHash, size: pdfBytes.length }, files: [] };
+					return {
+						state: "done",
+						ok: true,
+						milliseconds: 5,
+						diagnostics: [],
+						log: "",
+						pdf: { hash: pdfHash, size: pdfBytes.length },
+						files: [],
+					};
 				}
 				return { data: Buffer.from(pdfBytes).toString("base64url"), eof: true };
 			}) as LatexTransport["request"],
@@ -778,9 +813,7 @@ describe("LatexEngine folder unsaved preview timer", () => {
 			info: { id: "node-1", name: "Mac Studio" },
 			link: { kind: "ready", welcome: { capabilities: ["lsp"] } },
 		} as never;
-		const { unmount } = render(
-			<CodeStatusBar nodeId="node-1" nodeView={nodeView} activeTab={activeTab} branch="main" />,
-		);
+		const { unmount } = render(<CodeStatusBar nodeId="node-1" nodeView={nodeView} activeTab={activeTab} branch="main" />);
 
 		expect(document.querySelector("[data-status-errors]")?.textContent).toBe("0");
 

@@ -13,7 +13,6 @@ import { afterOtherEdit } from "../src/nodes/document-text";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
 import { NodeFiles } from "../src/nodes/files";
 
-
 const TEXT = "# Plan\n\nThe quick fox jumps over the lazy dog. It was a sunny day.\n\n- one item\n- two items\n\nLast words.\n";
 
 function changesOf(before: string, after: string) {
@@ -23,25 +22,42 @@ function changesOf(before: string, after: string) {
 	return found.map(({ change }) => {
 		const range = change.anchors[0] && resolveAnchorRange(doc, change.anchors[0]);
 		const [edit] = change.edits!;
-		return { kind: edit!.kind, before: edit!.before?.text, after: edit!.after?.text, at: range ? after.slice(range.from, range.to) : undefined, label: edit!.label };
+		return {
+			kind: edit!.kind,
+			before: edit!.before?.text,
+			after: edit!.after?.text,
+			at: range ? after.slice(range.from, range.to) : undefined,
+			label: edit!.label,
+		};
 	});
 }
 
 describe("changes of a file", () => {
 	it("tells the sentence that a word was changed in", () => {
-		expect(changesOf(TEXT, TEXT.replace("sunny", "rainy"))).toEqual([{ kind: "replaced", before: "It was a sunny day.", after: "It was a rainy day.", at: "rainy", label: "Plan · Paragraph" }]);
+		expect(changesOf(TEXT, TEXT.replace("sunny", "rainy"))).toEqual([
+			{ kind: "replaced", before: "It was a sunny day.", after: "It was a rainy day.", at: "rainy", label: "Plan · Paragraph" },
+		]);
 	});
 	it("makes one change of two edits in one paragraph, and two of two list items", () => {
 		expect(changesOf(TEXT, TEXT.replace("sunny", "rainy").replace("quick", "slow"))).toHaveLength(1);
-		expect(changesOf(TEXT, TEXT.replace("one item", "1 item").replace("two items", "2 items")).map((each) => each.after)).toEqual(["1 item", "2 items"]);
+		expect(changesOf(TEXT, TEXT.replace("one item", "1 item").replace("two items", "2 items")).map((each) => each.after)).toEqual([
+			"1 item",
+			"2 items",
+		]);
 	});
 	it("tells words that were taken out", () => {
-		expect(changesOf(TEXT, TEXT.replace(" over the lazy dog", ""))).toMatchObject([{ kind: "replaced", before: "The quick fox jumps over the lazy dog.", after: "The quick fox jumps." }]);
+		expect(changesOf(TEXT, TEXT.replace(" over the lazy dog", ""))).toMatchObject([
+			{ kind: "replaced", before: "The quick fox jumps over the lazy dog.", after: "The quick fox jumps." },
+		]);
 	});
 	it("tells new and deleted paragraphs", () => {
-		expect(changesOf(TEXT, TEXT.replace("Last words.", "New one.\n\nLast words."))).toMatchObject([{ kind: "inserted", after: "New one.", at: "New one." }]);
+		expect(changesOf(TEXT, TEXT.replace("Last words.", "New one.\n\nLast words."))).toMatchObject([
+			{ kind: "inserted", after: "New one.", at: "New one." },
+		]);
 		expect(changesOf(TEXT, `${TEXT}\nAt the end.\n`)).toMatchObject([{ kind: "inserted", after: "At the end." }]);
-		expect(changesOf(TEXT, TEXT.replace("Last words.\n", ""))).toMatchObject([{ kind: "deleted", before: "Last words.", label: "Plan · Paragraph" }]);
+		expect(changesOf(TEXT, TEXT.replace("Last words.\n", ""))).toMatchObject([
+			{ kind: "deleted", before: "Last words.", label: "Plan · Paragraph" },
+		]);
 	});
 	it("tells that everything went, and that all of it is new", () => {
 		expect(changesOf("Only.\n", "")).toMatchObject([{ kind: "deleted", before: "Only." }]);
@@ -103,7 +119,12 @@ describe("a session on a file", () => {
 			new NodeFiles({
 				request: async <K extends RequestType>(type: K, params: Requests[K]) => {
 					if (type === "fs.write") disk = (params as Requests["fs.write"]).data;
-					const answer = { "fs.read": { encoding: "utf8", data: disk, stat: { size: disk.length, mtimeMs: 1, hash: disk } }, "fs.write": { stat: { size: 1, mtimeMs: 1, hash: disk } }, "fs.watch": { watch: "w" }, "git.status": { top: "/r", branch, entries: [], truncated: false } }[type as string];
+					const answer = {
+						"fs.read": { encoding: "utf8", data: disk, stat: { size: disk.length, mtimeMs: 1, hash: disk } },
+						"fs.write": { stat: { size: 1, mtimeMs: 1, hash: disk } },
+						"fs.watch": { watch: "w" },
+						"git.status": { top: "/r", branch, entries: [], truncated: false },
+					}[type as string];
 					return (answer ?? {}) as Results[K];
 				},
 				onEvent: (next) => {

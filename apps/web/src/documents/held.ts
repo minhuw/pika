@@ -5,7 +5,14 @@
  *
  * It lives as long as the page. The browser asks before a reload or a closed tab; a crash loses it.
  */
-import { type ConnectionState, createStore, type DocumentSession, type DocumentsClient, type Store, type WritableStore } from "@pika/documents";
+import {
+	type ConnectionState,
+	createStore,
+	type DocumentSession,
+	type DocumentsClient,
+	type Store,
+	type WritableStore,
+} from "@pika/documents";
 
 /**
  * Whether closing the document would throw edits away: they are neither on the server nor kept on this device. What this

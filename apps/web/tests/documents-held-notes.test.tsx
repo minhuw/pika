@@ -56,34 +56,40 @@ it("keeps Space's target in place through a queued blur, pointer movement and an
 	}
 });
 
-it.each([["Space", " "], ["the pointer", undefined]] as const)("shows a card that was selected during a press once %s is released, though the held one keeps the pointer over it", (_name, key) => {
-	vi.useFakeTimers();
-	const list = document.body.appendChild(document.createElement("ul"));
-	const card = list.appendChild(document.createElement("li"));
-	card.dataset.note = "change";
-	card.dataset.noteCard = "change";
-	const matches = card.matches.bind(card);
-	vi.spyOn(card, "matches").mockImplementation((selector) => selector === ":hover" || matches(selector));
-	const groups = [{ ids: ["change"], top: 0, height: 80 }];
-	const next = [{ ids: ["new"], top: 0, height: 92 }, ...groups];
-	const { result, rerender, unmount } = renderHook(
-		({ incoming }) => useHeldNotes({ current: list }, list, true, incoming ? next : groups, incoming ? "new" : "change"),
-		{ initialProps: { incoming: false } },
-	);
-	try {
-		act(() => result.current.press(card, key));
-		rerender({ incoming: true });
-		expect(result.current.groups).toBe(groups);
-		act(() => {
-			if (key) fireEvent.keyUp(document, { key });
-			else fireEvent.pointerUp(document);
-			vi.advanceTimersByTime(50);
-		});
-		expect(result.current.groups).toBe(next);
-	} finally {
-		unmount();
-		list.remove();
-		vi.restoreAllMocks();
-		vi.useRealTimers();
-	}
-});
+it.each([
+	["Space", " "],
+	["the pointer", undefined],
+] as const)(
+	"shows a card that was selected during a press once %s is released, though the held one keeps the pointer over it",
+	(_name, key) => {
+		vi.useFakeTimers();
+		const list = document.body.appendChild(document.createElement("ul"));
+		const card = list.appendChild(document.createElement("li"));
+		card.dataset.note = "change";
+		card.dataset.noteCard = "change";
+		const matches = card.matches.bind(card);
+		vi.spyOn(card, "matches").mockImplementation((selector) => selector === ":hover" || matches(selector));
+		const groups = [{ ids: ["change"], top: 0, height: 80 }];
+		const next = [{ ids: ["new"], top: 0, height: 92 }, ...groups];
+		const { result, rerender, unmount } = renderHook(
+			({ incoming }) => useHeldNotes({ current: list }, list, true, incoming ? next : groups, incoming ? "new" : "change"),
+			{ initialProps: { incoming: false } },
+		);
+		try {
+			act(() => result.current.press(card, key));
+			rerender({ incoming: true });
+			expect(result.current.groups).toBe(groups);
+			act(() => {
+				if (key) fireEvent.keyUp(document, { key });
+				else fireEvent.pointerUp(document);
+				vi.advanceTimersByTime(50);
+			});
+			expect(result.current.groups).toBe(next);
+		} finally {
+			unmount();
+			list.remove();
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+		}
+	},
+);

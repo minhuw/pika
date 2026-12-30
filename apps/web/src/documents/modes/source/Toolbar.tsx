@@ -12,6 +12,7 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../../components/ui/dropdown-menu";
+import { Pressable } from "../../../components/ui/pressable";
 import { usePhoneViewport } from "../../../lib/phone";
 import { BAR_BUTTON } from "../../../nodes/chrome/Chrome";
 import { tip } from "../../../nodes/chrome/Tooltips";
@@ -80,24 +81,19 @@ export function SourceToolbar({ controller, doing }: { controller: SourceControl
 							</DropdownMenuItem>
 							<DropdownMenuSeparator />
 							<DropdownMenuItem onClick={() => controller.patch({ zoom: "fit" })} data-zoom-fit="">
-								<DropdownMenuIcon>
-									{state.zoom === "fit" ? <Check {...uiIcon(14)} /> : null}
-								</DropdownMenuIcon>
+								<DropdownMenuIcon>{state.zoom === "fit" ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>
 								<span>Fit width</span>
 							</DropdownMenuItem>
 							<DropdownMenuItem onClick={() => controller.patch({ zoom: 1 })} data-zoom-actual="">
-								<DropdownMenuIcon>
-									{state.zoom === 1 ? <Check {...uiIcon(14)} /> : null}
-								</DropdownMenuIcon>
+								<DropdownMenuIcon>{state.zoom === 1 ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>
 								<span>Actual size</span>
 							</DropdownMenuItem>
 						</DropdownMenuGroup>
-				</DropdownMenuContent>
+					</DropdownMenuContent>
 				</DropdownMenu>
 			)}
 			{!doing && firstErrorPlace ? (
-				<button
-					type="button"
+				<Pressable
 					className="inline-flex h-7 min-w-0 items-center rounded-xs px-1.5 text-meta text-red tnum hover:bg-hover focus-visible:-outline-offset-2"
 					onClick={() => controller.show({ ...firstErrorPlace, focus: true })}
 					{...tip("Show first error")}
@@ -106,9 +102,13 @@ export function SourceToolbar({ controller, doing }: { controller: SourceControl
 					<span role="status" className="truncate">
 						{label}
 					</span>
-				</button>
+				</Pressable>
 			) : (
-				<span role="status" className={cn("truncate text-meta tnum", bad ? "text-red" : "text-subtle", calm && "max-[1499px]:sr-only")} data-typst-status={state.phase}>
+				<span
+					role="status"
+					className={cn("truncate text-meta tnum", bad ? "text-red" : "text-subtle", calm && "max-[1499px]:sr-only")}
+					data-typst-status={state.phase}
+				>
 					{label}
 				</span>
 			)}

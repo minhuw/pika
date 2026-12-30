@@ -5,6 +5,7 @@
  */
 import { cellToText } from "@pika/docs-table";
 import { newId } from "@pika/documents";
+import { docAddress } from "@pika/documents/browser";
 import {
 	type CellRange,
 	type ColumnId,
@@ -31,24 +32,82 @@ import {
 	type ViewId,
 	type ViewSettings,
 } from "@pika/documents/table";
+import { type Holder, Outbox } from "@pika/outbox";
 import { createStore, type StoreApi } from "zustand";
+import { errorText } from "../../hooks";
+import { fits, shownText } from "./CellView";
+import {
+	type CellDraft,
+	cellDraftsOf,
+	dropCellDraft,
+	followCellDrafts,
+	type HolderRef,
+	keepCellDraft,
+	type NewCellDraft,
+	OpenCell,
+} from "./cells";
 import { parseTsv, toTsv } from "./clipboard";
 import { isEditable, type ShownColumn, shownColumns, takesText, withMovedColumn, withViewColumn } from "./columns";
-import { errorText } from "../../hooks";
-import { clipped, type Described, describeCell, describeCells, describeColumns, describeRows, NAMED, type RowsView, type ShownIn } from "./describe";
-import { fits, shownText } from "./CellView";
-import { docAddress } from "@pika/documents/browser";
-import { type Holder, Outbox } from "@pika/outbox";
-import { type CellDraft, cellDraftsOf, dropCellDraft, followCellDrafts, type HolderRef, keepCellDraft, type NewCellDraft, OpenCell } from "./cells";
+import {
+	clipped,
+	type Described,
+	describeCell,
+	describeCells,
+	describeColumns,
+	describeRows,
+	NAMED,
+	type RowsView,
+	type ShownIn,
+} from "./describe";
 import { isTakingBack, type Refused, refusalText, takeBack } from "./edit/send";
-import { type AuthorOf, type Editing, entriesOf, type Entry, isUntouched, noticed, type Picker, rawText, sameValue, shorten, startEditing, toggleEntry, editedValue, writeOps } from "./edit/value";
-import { bodyHeight, columnOffsets, HEADER_HEIGHT, ROW_HEIGHT, rowShift, type Span, scrollToCell, SUMMARY_HEIGHT, type Viewport, visibleLines, widen } from "./geometry";
-import { atLine, type Block, blockOf, foldShift, isShown, type Line, type Lines, lineOfRow, linesOf, ordinalOf, rowOfOrdinal, spansOf } from "./lines";
+import {
+	type AuthorOf,
+	type Editing,
+	type Entry,
+	editedValue,
+	entriesOf,
+	isUntouched,
+	noticed,
+	type Picker,
+	rawText,
+	sameValue,
+	shorten,
+	startEditing,
+	toggleEntry,
+	writeOps,
+} from "./edit/value";
+import {
+	bodyHeight,
+	columnOffsets,
+	HEADER_HEIGHT,
+	ROW_HEIGHT,
+	rowShift,
+	type Span,
+	SUMMARY_HEIGHT,
+	scrollToCell,
+	type Viewport,
+	visibleLines,
+	widen,
+} from "./geometry";
+import {
+	atLine,
+	type Block,
+	blockOf,
+	foldShift,
+	isShown,
+	type Line,
+	type Lines,
+	lineOfRow,
+	linesOf,
+	ordinalOf,
+	rowOfOrdinal,
+	spansOf,
+} from "./lines";
 import { commandOf, type Direction, type KeyPress, move, step, target } from "./movement";
 import { hasOptions } from "./options";
 import { orderDecision } from "./order";
-import { blockOfPlaces, findBlock, MOST_RANGE_IDS, type RangeOutcome, type RowPlaces } from "./ranges";
 import { linesToLoad, Speed } from "./prefetch";
+import { blockOfPlaces, findBlock, MOST_RANGE_IDS, type RangeOutcome, type RowPlaces } from "./ranges";
 import {
 	type CellRef,
 	cellCount,
@@ -145,8 +204,7 @@ const FIRST_ROWS = 100;
 /** The row was deleted, a filter hides it, or its group is folded. */
 const ROW_LEFT = "The selected row is no longer shown in this view. Select a cell.";
 const NOT_FOUND = "The selected row could not be found again. Select a cell.";
-const lostText = (cells: number): string =>
-	`${count.format(cells)} cells are no longer selected: the table changed. Select again.`;
+const lostText = (cells: number): string => `${count.format(cells)} cells are no longer selected: the table changed. Select again.`;
 const count = new Intl.NumberFormat("en-US");
 const many = (n: number, one: string, more = `${one}s`): string => `${count.format(n)} ${n === 1 ? one : more}`;
 
@@ -226,7 +284,9 @@ export class GridController implements Picker, RowsView {
 			this.query.rows.subscribe(() => this.sync()),
 			this.query.state.subscribe(() => this.sync()),
 			table.schema.subscribe(() => this.columnsChanged()),
-			...(this.readOnly ? [] : [followCellDrafts(this.holder, () => this.update({ drafts: cellDraftsOf(this.holder, this.table.schema.get()) }))]),
+			...(this.readOnly
+				? []
+				: [followCellDrafts(this.holder, () => this.update({ drafts: cellDraftsOf(this.holder, this.table.schema.get()) }))]),
 		];
 	}
 
@@ -334,7 +394,10 @@ export class GridController implements Picker, RowsView {
 		if (!folded || !view?.group) return { ...input, viewId };
 		const { filter, sorts, group, columns } = view;
 		const summaries = columns.flatMap(({ columnId, summaries: kinds = [] }) => (kinds.length > 0 ? [{ columnId, kinds }] : []));
-		return { ...input, definition: { ...(filter && { filter }), ...(sorts && { sorts }), group: { ...group, collapsed: [...folded] }, summaries } };
+		return {
+			...input,
+			definition: { ...(filter && { filter }), ...(sorts && { sorts }), group: { ...group, collapsed: [...folded] }, summaries },
+		};
 	}
 	/** What decides which rows come first; folding a group does not. */
 	private question(): string {
@@ -410,7 +473,8 @@ export class GridController implements Picker, RowsView {
 	private tellQuery(): void {
 		if (this.disposed) return;
 		const { editing, files, composing, dragging, selection, viewport, lines, query } = this.state;
-		const held = orderDecision({ editing: editing !== null || files !== null, composing, dragging, selectedCells: cellCount(this.range) }) === "hold";
+		const held =
+			orderDecision({ editing: editing !== null || files !== null, composing, dragging, selectedCells: cellCount(this.range) }) === "hold";
 		if (held) this.release ??= this.query.hold();
 
 		const { row } = selection.focus;
@@ -529,19 +593,28 @@ export class GridController implements Picker, RowsView {
 		if (selected <= 1) next = { ...selectCell(focus), ...((selection.lost || lost !== undefined) && { lost: selection.lost || lost! }) };
 		else if (whole) next = { ...selection, focus, anchor: { ...selection.anchor, row: focus.row } };
 		// After splices a rectangle still holds the same rows; after another order it would hold strangers.
-		else if (splices && staysWhole(this.range.top, this.range.bottom, splices)) next = { ...selection, focus, anchor: { row: shiftIndex(selection.anchor.row, splices), col: selection.anchor.col } };
+		else if (splices && staysWhole(this.range.top, this.range.bottom, splices))
+			next = { ...selection, focus, anchor: { row: shiftIndex(selection.anchor.row, splices), col: selection.anchor.col } };
 		else {
 			// Kept when exactly the same rows still stand together, in the same order. A single one needs not be loaded.
 			const alone = rangeRows(this.range) === 1 && typeof place === "number";
 			const top = alone ? place : this.members && this.indexOfLoaded(this.members[0]!, lines);
 			const same = alone || (top !== undefined && this.members!.every((rowId, i) => this.rowAt(top + i, lines)?.id === rowId));
 			const moved = (row: number) => row - this.range.top + (top ?? 0);
-			if (same) next = { ...selection, focus: { ...selection.focus, row: moved(selection.focus.row) }, anchor: { ...selection.anchor, row: moved(selection.anchor.row) } };
+			if (same)
+				next = {
+					...selection,
+					focus: { ...selection.focus, row: moved(selection.focus.row) },
+					anchor: { ...selection.anchor, row: moved(selection.anchor.row) },
+				};
 			else next = { ...selectCell(focus), lost: lostText(selected) };
 		}
 		next = { ...next, anchor: clampCell(next.anchor, size), focus: clampCell(next.focus, size) };
 		if (whole) this.sought = undefined;
-		this.caret = caretId !== undefined && (this.sought !== undefined || typeof place === "number") ? { rowId: caretId, index: next.focus.row } : undefined;
+		this.caret =
+			caretId !== undefined && (this.sought !== undefined || typeof place === "number")
+				? { rowId: caretId, index: next.focus.row }
+				: undefined;
 
 		// In lines, because a group that comes or goes moves the rows below it too.
 		const old = this.kept.map(({ rowId, index }) => ({ rowId, index: lineOfRow(before, index) }));
@@ -617,9 +690,13 @@ export class GridController implements Picker, RowsView {
 		const selected = cellCount(this.range);
 		const namesOf = (shown: readonly ShownColumn[], of: Selection): string => {
 			const { left, right } = rangeOf(of, { rows: this.size.rows, cols: shown.length });
-			return shown.slice(left, right + 1).map(({ id }) => id).join();
+			return shown
+				.slice(left, right + 1)
+				.map(({ id }) => id)
+				.join();
 		};
-		const strange = selected > 1 && (next.kind === "cells" || next.kind === "columns") && namesOf(before, selection) !== namesOf(columns, next);
+		const strange =
+			selected > 1 && (next.kind === "cells" || next.kind === "columns") && namesOf(before, selection) !== namesOf(columns, next);
 		this.update({
 			columns,
 			selection: strange ? { ...selectCell(next.focus), lost: lostText(selected) } : next,
@@ -691,7 +768,8 @@ export class GridController implements Picker, RowsView {
 		const shown: ShownIn = { schema, view, query: this.state.query, ...(input && { input }) };
 		if (selection.kind === "columns") return describeColumns(shown, chosen, undefined, this.showsEveryRow ? "every" : this.idsOfRange());
 		if (size.rows === 0) return null;
-		if (selection.kind === "all") return describeColumns(shown, chosen, { rows: size.rows }, this.showsEveryRow ? "every" : this.idsOfRange());
+		if (selection.kind === "all")
+			return describeColumns(shown, chosen, { rows: size.rows }, this.showsEveryRow ? "every" : this.idsOfRange());
 		const amount = rangeRows(range);
 		this.remember();
 		// Without its first row nothing true can be said of a range.
@@ -819,7 +897,10 @@ export class GridController implements Picker, RowsView {
 		const bottom = found ? top + found.ids.length - 1 : top;
 		this.revealed = found?.ids[0];
 		if (found) this.caret = { rowId: found.ids[0]!, index: top };
-		this.select({ anchor: { row: bottom, col: right }, focus: { row: top, col: left }, kind: !found ? "columns" : across ? "cells" : "rows" }, found !== undefined);
+		this.select(
+			{ anchor: { row: bottom, col: right }, focus: { row: top, col: left }, kind: !found ? "columns" : across ? "cells" : "rows" },
+			found !== undefined,
+		);
 		if (!found) this.showColumn(left);
 		// Those that are not loaded are known all the same.
 		else this.members = found.ids;
@@ -892,7 +973,10 @@ export class GridController implements Picker, RowsView {
 			selection: { ...selection, anchor: clampCell(selection.anchor, this.size), focus: clampCell(selection.focus, this.size) },
 			files: null,
 		});
-		this.members = rangeRows(this.range) <= TABLE_LIMITS.windowRows ? this.loadedRows(this.range.top, this.range.bottom + 1)?.map((row) => row.id) : undefined;
+		this.members =
+			rangeRows(this.range) <= TABLE_LIMITS.windowRows
+				? this.loadedRows(this.range.top, this.range.bottom + 1)?.map((row) => row.id)
+				: undefined;
 		this.remember();
 		if (show) this.show(this.state.selection.focus.row, this.state.selection.focus.col);
 	}
@@ -901,7 +985,10 @@ export class GridController implements Picker, RowsView {
 	private placeOfPressed({ row, col, rowId, columnId }: PressedCell): CellRef | undefined {
 		const { lines, columns } = this.state;
 		const at = {
-			row: rowId === undefined ? row : (this.indexOfLoaded(rowId, lines) ?? (this.caret?.rowId === rowId && this.sought === undefined ? this.caret.index : -1)),
+			row:
+				rowId === undefined
+					? row
+					: (this.indexOfLoaded(rowId, lines) ?? (this.caret?.rowId === rowId && this.sought === undefined ? this.caret.index : -1)),
 			col: columnId === undefined ? col : columns.findIndex((column) => column.id === columnId),
 		};
 		return at.col >= 0 && isShown(lines, at.row) ? at : undefined;
@@ -1092,7 +1179,9 @@ export class GridController implements Picker, RowsView {
 		const { focus } = this.state.selection;
 		const column = this.state.columns[focus.col];
 		if (!column || this.size.rows === 0) return false;
-		const reason = this.closedReason(column) ?? (column.type === "file" ? "Files are not typed. Press Enter to add some, or paste or drop them here." : undefined);
+		const reason =
+			this.closedReason(column) ??
+			(column.type === "file" ? "Files are not typed. Press Enter to add some, or paste or drop them here." : undefined);
 		if (reason) this.update({ notice: reason });
 		if (reason || !takesText(column)) return false;
 		const row = this.rowAt(focus.row);
@@ -1366,7 +1455,13 @@ export class GridController implements Picker, RowsView {
 	 */
 	send(
 		ops: TableOp[],
-		{ busy, lost, paste, changeId, replaces }: { busy?: string; lost?: (reason: string) => void; paste?: PastedText; changeId?: string; replaces?: string } = {},
+		{
+			busy,
+			lost,
+			paste,
+			changeId,
+			replaces,
+		}: { busy?: string; lost?: (reason: string) => void; paste?: PastedText; changeId?: string; replaces?: string } = {},
 	): boolean {
 		if (ops.length === 0) return true;
 		if (!this.writable() || (busy && !this.free())) return false;
@@ -1469,8 +1564,7 @@ export class GridController implements Picker, RowsView {
 		const what = `${values.every((value) => value === null) ? "Clearing" : "Changing"} ${many(to - from, "row")}`;
 		const how = { busy: what, ...(paste && { paste }) };
 		if (values.every((value) => value === null)) return void this.send([...before, { op: "range.clear", range }], how);
-		if (to - from <= TABLE_LIMITS.rowsPerRange)
-			return void this.send([...before, { op: "range.set", range, values: [values] }], how);
+		if (to - from <= TABLE_LIMITS.rowsPerRange) return void this.send([...before, { op: "range.set", range, values: [values] }], how);
 		// Too many for `range.set`: the first row gets the values, and is then repeated over the others, in one edit.
 		try {
 			const [first] = await this.table.readRange({ ...range, to: from + 1 });
@@ -1518,7 +1612,8 @@ export class GridController implements Picker, RowsView {
 		if (files.length === 0 || !column) return;
 		if (column.type !== "file") return this.say(`“${column.name}” does not hold files. Use a column of the type Files.`);
 		if (!this.writable()) return;
-		if (!row || row.deleted) return this.say(row ? "This row was deleted by somebody else." : "This row is still loading. Try again in a moment.");
+		if (!row || row.deleted)
+			return this.say(row ? "This row was deleted by somebody else." : "This row is still loading. Try again in a moment.");
 		this.options.addFiles?.({ rowId: row.id, column }, files);
 	}
 
@@ -1564,10 +1659,14 @@ export class GridController implements Picker, RowsView {
 
 	private textOf(rows: readonly Pick<TableRow, "cells">[], range: Range): string {
 		const columns = this.state.columns.slice(range.left, range.right + 1);
-		return toTsv(rows.map((row) => columns.map((column) => {
-			const value = row.cells[column.id] ?? null;
-			return fits(column, value) ? cellToText(column, value) : shownText(column, value);
-		})));
+		return toTsv(
+			rows.map((row) =>
+				columns.map((column) => {
+					const value = row.cells[column.id] ?? null;
+					return fits(column, value) ? cellToText(column, value) : shownText(column, value);
+				}),
+			),
+		);
 	}
 	/** The selection as text at once, or undefined when some of it has to be read first with `copyAll`. */
 	copyLoaded(): string | undefined {

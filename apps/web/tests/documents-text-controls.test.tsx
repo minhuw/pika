@@ -1,6 +1,7 @@
 /** The controls of a text document in the real shell: the bar at a selection, the menus, and the view switch. */
-import type { AgentRef, DocumentSession } from "@pika/documents";
+
 import { sourceOf, textModule } from "@pika/docs-text";
+import type { AgentRef, DocumentSession } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { TextSelection } from "prosemirror-state";
@@ -76,7 +77,14 @@ async function open(source = SOURCE) {
 					documentId="doc"
 					onOpenDocument={() => {}}
 					keysRef={keysRef}
-					agents={{ targets: [{ id: "n1:atlas", label: "Atlas", ref: ATLAS }], missingAccess: () => undefined, activeId: "n1:atlas", select: () => {}, track: () => {}, ask: (chip) => asked.push(chip) }}
+					agents={{
+						targets: [{ id: "n1:atlas", label: "Atlas", ref: ATLAS }],
+						missingAccess: () => undefined,
+						activeId: "n1:atlas",
+						select: () => {},
+						track: () => {},
+						ask: (chip) => asked.push(chip),
+					}}
 					dock={() => <div />}
 				/>
 			</WorkspaceShellProvider>
@@ -148,16 +156,11 @@ describe("The bar at a selection", () => {
 		expect(q(BAR)).toBeNull();
 		await doc.select("words");
 		expect(document.querySelectorAll("[data-document-floating]")).toHaveLength(1);
-		expect([...q("[data-document-floating]")!.querySelectorAll("button")].map((button) => button.getAttribute("aria-label") ?? button.textContent)).toEqual([
-			"Paragraph style: Text",
-			"Bold",
-			"Italic",
-			"Strikethrough",
-			"Inline code",
-			"Link",
-			"Comment",
-			"Request change",
-		]);
+		expect(
+			[...q("[data-document-floating]")!.querySelectorAll("button")].map(
+				(button) => button.getAttribute("aria-label") ?? button.textContent,
+			),
+		).toEqual(["Paragraph style: Text", "Bold", "Italic", "Strikethrough", "Inline code", "Link", "Comment", "Request change"]);
 		await doc.caret("words");
 		expect(q("[data-document-floating]")).toBeNull();
 	});
@@ -274,7 +277,13 @@ describe("The bar at a selection", () => {
 	it("does not offer in a code block what code cannot have", async () => {
 		const doc = await open("```ts\nconst words = 1;\n```\n");
 		await doc.select("words");
-		expect(["strong", "em", "strike", "code", "link"].map((name) => q<HTMLButtonElement>(control(name))!.disabled)).toEqual([true, true, true, true, true]);
+		expect(["strong", "em", "strike", "code", "link"].map((name) => q<HTMLButtonElement>(control(name))!.disabled)).toEqual([
+			true,
+			true,
+			true,
+			true,
+			true,
+		]);
 		expect(q<HTMLButtonElement>(control("paragraph style"))!.disabled).toBe(false);
 	});
 
@@ -481,7 +490,17 @@ describe("The menu of the document", () => {
 });
 
 describe("Without a selection", () => {
-	const TABLE_COMMANDS = ["Add row below", "Add column before", "Add column after", "Align column left", "Align column center", "Align column right", "Delete row", "Delete column", "Delete table"];
+	const TABLE_COMMANDS = [
+		"Add row below",
+		"Add column before",
+		"Add column after",
+		"Align column left",
+		"Align column center",
+		"Align column right",
+		"Delete row",
+		"Delete column",
+		"Delete table",
+	];
 
 	it("has the commands of the table while the caret is in it, by pointer and by keyboard", async () => {
 		const doc = await open();
@@ -512,7 +531,11 @@ describe("Without a selection", () => {
 		await doc.key(F10);
 		await item("Add row below");
 		const row = q("[role='group'][aria-label='Align column']")!;
-		expect([...row.querySelectorAll("[role='menuitem']")].map((node) => node.textContent)).toEqual(["Align column left", "Align column center", "Align column right"]);
+		expect([...row.querySelectorAll("[role='menuitem']")].map((node) => node.textContent)).toEqual([
+			"Align column left",
+			"Align column center",
+			"Align column right",
+		]);
 		const press = (key: string) => doc.key({ key }, document.activeElement!);
 		const focused = () => document.activeElement?.textContent;
 		await act(async () => (await item("Add column after")).focus());
@@ -589,7 +612,9 @@ describe("The top bar of a text document", () => {
 		await open();
 		expect(q("[data-document-toolbar-row]")).toBeNull();
 		const views = [...q("[data-text-toolbar]")!.querySelectorAll("button")];
-		expect(views.map((view) => [view.getAttribute("aria-label"), view.dataset.tip, view.dataset.textControl, view.getAttribute("aria-pressed")])).toEqual([
+		expect(
+			views.map((view) => [view.getAttribute("aria-label"), view.dataset.tip, view.dataset.textControl, view.getAttribute("aria-pressed")]),
+		).toEqual([
 			["Document", "Document", "view-rich", "true"],
 			["Split", "Split", "view-split", "false"],
 			["Source", "Source", "view-source", "false"],
@@ -609,7 +634,10 @@ describe("Focus after a command", () => {
 		expect(document.activeElement).toBe(doc.view().dom);
 	};
 	// A click by keyboard has no `detail`.
-	for (const [how, detail] of [["mouse", 1], ["keyboard", 0]] as const) {
+	for (const [how, detail] of [
+		["mouse", 1],
+		["keyboard", 0],
+	] as const) {
 		for (const name of ["strong", "em", "strike", "code"]) {
 			it(`is in the text, with the selection, after ${name} by ${how}`, async () => {
 				const doc = await open();
@@ -650,7 +678,9 @@ describe("Focus after a command", () => {
 				view.dispatch(view.state.tr.insertText(" /"));
 			});
 			const row = await waitFor(() => {
-				const found = [...document.querySelectorAll("[data-slash-menu] [role='option']")].find((option) => option.textContent === entry.label);
+				const found = [...document.querySelectorAll("[data-slash-menu] [role='option']")].find(
+					(option) => option.textContent === entry.label,
+				);
 				if (!found) throw new Error("no option");
 				return found;
 			});
@@ -663,7 +693,17 @@ describe("Focus after a command", () => {
 	}
 
 	it("is in the text after every table command", async () => {
-		for (const label of ["Add row below", "Add column before", "Add column after", "Align column left", "Align column center", "Align column right", "Delete row", "Delete column", "Delete table"]) {
+		for (const label of [
+			"Add row below",
+			"Add column before",
+			"Add column after",
+			"Align column left",
+			"Align column center",
+			"Align column right",
+			"Delete row",
+			"Delete column",
+			"Delete table",
+		]) {
 			const doc = await open();
 			await doc.caret("one");
 			await click(control("table"));
@@ -817,7 +857,7 @@ describe("Focus after a command", () => {
 		expect(doc.selected()).toBe("words");
 	});
 
-	it("leaves the caret in its line when \"+\" is used there", async () => {
+	it('leaves the caret in its line when "+" is used there', async () => {
 		const doc = await open();
 		await doc.caret("words");
 		const before = doc.view().state.selection.from;

@@ -12,16 +12,44 @@ const q = <T extends Element = HTMLElement>(selector: string) => document.queryS
 const frame = () => q<HTMLIFrameElement>("iframe")!;
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 /** The first word of `doc-frame.html`. */
-const speak = () => act(async () => void window.dispatchEvent(new MessageEvent("message", { source: frame().contentWindow, origin: "null", data: { pika: "doc-frame", type: "shell", enclosed: true } })));
+const speak = () =>
+	act(
+		async () =>
+			void window.dispatchEvent(
+				new MessageEvent("message", {
+					source: frame().contentWindow,
+					origin: "null",
+					data: { pika: "doc-frame", type: "shell", enclosed: true },
+				}),
+			),
+	);
 
 beforeEach(() => {
 	vi.useFakeTimers();
-	vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+		},
+	);
 	const doc = new Y.Doc();
 	webModule.initialize(doc, { title: "T" });
 	const session = { doc, localOrigin: {} } as unknown as DocumentSession;
 	const shell = { readOnly: false, layoutChanged() {}, notify() {} } as unknown as ModeShell;
-	render(createElement(Preview, { controller: new WebController(session), session, shell, marks: [], selected: null, onPickElement() {}, onPickRange() {}, onWriting() {}, onWritten() {} }));
+	render(
+		createElement(Preview, {
+			controller: new WebController(session),
+			session,
+			shell,
+			marks: [],
+			selected: null,
+			onPickElement() {},
+			onPickRange() {},
+			onWriting() {},
+			onWritten() {},
+		}),
+	);
 });
 afterEach(() => {
 	cleanup();

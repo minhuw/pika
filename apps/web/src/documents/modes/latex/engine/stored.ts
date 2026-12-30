@@ -38,7 +38,15 @@ export function unpackStored(bytes: Uint8Array): StoredOutput {
 	}
 	const { revision, at, engine, pdfLength } = header ?? {};
 	const start = 4 + length;
-	if (typeof revision !== "string" || typeof at !== "number" || typeof engine !== "string" || !Number.isSafeInteger(pdfLength) || (pdfLength as number) < 0 || start + (pdfLength as number) > bytes.length) throw damaged();
+	if (
+		typeof revision !== "string" ||
+		typeof at !== "number" ||
+		typeof engine !== "string" ||
+		!Number.isSafeInteger(pdfLength) ||
+		(pdfLength as number) < 0 ||
+		start + (pdfLength as number) > bytes.length
+	)
+		throw damaged();
 	const end = start + (pdfLength as number);
 	return { revision, at, engine, pdf: bytes.slice(start, end), synctex: end < bytes.length ? bytes.slice(end) : undefined };
 }

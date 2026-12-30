@@ -10,12 +10,17 @@ import { ASSET_SCHEME } from "./render";
 export const isImage = (file: File): boolean => file.type.startsWith("image/");
 
 /** Uploads the files and hands over their Markdown addresses. What fails is reported by name. */
-export async function uploadImages(session: DocumentSession, shell: Pick<ModeShell, "notify">, files: readonly File[]): Promise<{ src: string; alt: string }[]> {
+export async function uploadImages(
+	session: DocumentSession,
+	shell: Pick<ModeShell, "notify">,
+	files: readonly File[],
+): Promise<{ src: string; alt: string }[]> {
 	const done: { src: string; alt: string }[] = [];
 	for (const file of files) {
 		const name = file.name || "image";
 		try {
-			if (!(ASSET_MIME_TYPES as readonly string[]).includes(file.type)) throw new Error(`${file.type || "this file type"} is not supported`);
+			if (!(ASSET_MIME_TYPES as readonly string[]).includes(file.type))
+				throw new Error(`${file.type || "this file type"} is not supported`);
 			const { id } = await session.assets.upload(new Uint8Array(await file.arrayBuffer()), file.type);
 			done.push({ src: `${ASSET_SCHEME}${id}`, alt: name.replace(/\.[^.]+$/, "") });
 		} catch (error) {
@@ -66,7 +71,8 @@ export async function storeDataImages(view: EditorView, session: DocumentSession
 		if (!image || view.isDestroyed) continue;
 		const { tr } = view.state;
 		view.state.doc.descendants((node, pos) => {
-			if (node.type === schema.nodes.image && node.attrs.src === src) tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: image.src }, node.marks);
+			if (node.type === schema.nodes.image && node.attrs.src === src)
+				tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: image.src }, node.marks);
 		});
 		view.dispatch(tr);
 	}
@@ -77,7 +83,10 @@ async function fetchData(src: string): Promise<Response> {
 	const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(src);
 	if (!match) throw new Error("Not a data address");
 	const text = match[2] ? atob(match[3]) : decodeURIComponent(match[3]);
-	return new Response(Uint8Array.from(text, (char) => char.charCodeAt(0)), { headers: { "content-type": match[1] } });
+	return new Response(
+		Uint8Array.from(text, (char) => char.charCodeAt(0)),
+		{ headers: { "content-type": match[1] } },
+	);
 }
 
 export function pickImages(onFiles: (files: File[]) => void): void {

@@ -3,8 +3,8 @@ import { type ColumnTarget, cellAnchor, type TableOp, type TableView } from "@pi
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChangeMark, ModeProps, ModeShell } from "../src/documents/mode";
-import { shownText } from "../src/documents/modes/table/CellView";
 import { Canvas } from "../src/documents/modes/table/Canvas";
+import { shownText } from "../src/documents/modes/table/CellView";
 import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";
 import { tableStore } from "../src/documents/modes/table/state";
 import { id, openTestTable, type TestTable, VIEW } from "./documents-table-memory";
@@ -35,13 +35,24 @@ async function open(view: Partial<TableView> = SORTED, rows = 40, before: TableO
 	source = await openTestTable({ rows, view }, () => vi.advanceTimersByTimeAsync(0));
 	if (before.length > 0) source.other(before);
 	await tick(600);
-	const shell = { readOnly: false, notify: () => {}, threads: [], changes, setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		notify: () => {},
+		threads: [],
+		changes,
+		setSelection: () => {},
+		layoutChanged: () => {},
+		bind: () => () => {},
+	} as unknown as ModeShell;
 	const props: ModeProps = { session: source.session, shell };
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(<Canvas {...props} />);
 	await tick(50);
 }
-const set = (row: number, columnId: string, value: string | number | null): TableOp => ({ op: "cells.set", rows: [{ rowId: id(row), cells: { [columnId]: value } }] });
+const set = (row: number, columnId: string, value: string | number | null): TableOp => ({
+	op: "cells.set",
+	rows: [{ rowId: id(row), cells: { [columnId]: value } }],
+});
 const other = async (...ops: TableOp[]) => {
 	act(() => source.other(ops));
 	await tick(1500);
@@ -424,7 +435,12 @@ describe("several selected rows", () => {
 });
 
 describe("the cards of a board", () => {
-	const BOARD: Partial<TableView> = { type: "board", group: { columnId: "col_2", showEmptyGroups: true }, columns: [{ columnId: "col_0" }, { columnId: "col_1" }], ...FILTERED };
+	const BOARD: Partial<TableView> = {
+		type: "board",
+		group: { columnId: "col_2", showEmptyGroups: true },
+		columns: [{ columnId: "col_0" }, { columnId: "col_1" }],
+		...FILTERED,
+	};
 	const GROUPED = Array.from({ length: 40 }, (_, n) => set(n, "col_2", n < 20 ? "opt_2_0" : "opt_2_1"));
 	const board = () => tableStore(source.session).getState().board!;
 	const card = (row: number) => q(`[data-card="${id(row)}"]`)!;
@@ -475,7 +491,11 @@ describe("the cards of a board", () => {
 
 	it("are given up together when too many would have to be looked for", async () => {
 		const { filter: _filter, ...all } = BOARD;
-		await open(all, 400, Array.from({ length: 400 }, (_, n) => set(n, "col_2", "opt_2_0")));
+		await open(
+			all,
+			400,
+			Array.from({ length: 400 }, (_, n) => set(n, "col_2", "opt_2_0")),
+		);
 		await click(3);
 		const { key: list } = board().state.focus!;
 		await act(async () => board().select({ rowId: id(180), key: list, index: 180 }, "range"));
@@ -483,7 +503,11 @@ describe("the cards of a board", () => {
 		expect(board().state.selected.size).toBe(178);
 		act(() => board().retry());
 		await tick(1500);
-		expect([board().state.focus, board().state.selected.size, said()]).toEqual([undefined, 0, "178 cards are no longer selected: the board changed. Select again."]);
+		expect([board().state.focus, board().state.selected.size, said()]).toEqual([
+			undefined,
+			0,
+			"178 cards are no longer selected: the board changed. Select again.",
+		]);
 	});
 
 	it("drop a card that went from the selected ones, which others changed while they waited", async () => {
@@ -554,19 +578,49 @@ describe("a column that somebody else converts", () => {
 	it("has text for the values of every type before the conversion", () => {
 		const values = ["12\nx", 7, true, { start: "2026-01-02" }, { url: "https://example.com" }, ["opt_1"]];
 		for (const type of ["text", "number", "select", "multi_select", "date", "checkbox", "link", "file"])
-			for (const value of values) expect(typeof shownText({ type, options: { options: [] } } as never, value as never), `${type} ${JSON.stringify(value)}`).toBe("string");
-		expect([shownText({ type: "number", options: {} } as never, "East gate"), shownText({ type: "text", options: {} } as never, 7)]).toEqual(["East gate", "7"]);
+			for (const value of values)
+				expect(typeof shownText({ type, options: { options: [] } } as never, value as never), `${type} ${JSON.stringify(value)}`).toBe(
+					"string",
+				);
+		expect([
+			shownText({ type: "number", options: {} } as never, "East gate"),
+			shownText({ type: "text", options: {} } as never, 7),
+		]).toEqual(["East gate", "7"]);
 	});
 
-	it.each(["number", "multi_select", "date"] as const)("to %s, keeps the table standing with a proposal for one of its cells", async (type) => {
-		const anchor = cellAnchor(id(2), "col_0", { label: "Task 2 · Task", quote: "Better" });
-		const part = { key: "cell", kind: "replaced", label: "Task 2 · Task", anchor, before: { text: "Task 2" }, after: { text: "Better" } } as const;
-		await open({}, 40, [], [{ id: "p_1", anchor, part, proposed: "replaced", active: false, author: { kind: "agent", agent: { sessionId: "s", name: "Atlas" } } }]);
-		expect(rowKey(2)!.querySelector("[data-proposed-cell]")).not.toBeNull();
-		await convert(id(2), { type, options: type === "multi_select" ? { options: [] } : {} } as ColumnTarget);
-		expect(q("[role=grid]")).not.toBeNull();
-		expect(rowKey(2)).not.toBeNull();
-	});
+	it.each(["number", "multi_select", "date"] as const)(
+		"to %s, keeps the table standing with a proposal for one of its cells",
+		async (type) => {
+			const anchor = cellAnchor(id(2), "col_0", { label: "Task 2 · Task", quote: "Better" });
+			const part = {
+				key: "cell",
+				kind: "replaced",
+				label: "Task 2 · Task",
+				anchor,
+				before: { text: "Task 2" },
+				after: { text: "Better" },
+			} as const;
+			await open(
+				{},
+				40,
+				[],
+				[
+					{
+						id: "p_1",
+						anchor,
+						part,
+						proposed: "replaced",
+						active: false,
+						author: { kind: "agent", agent: { sessionId: "s", name: "Atlas" } },
+					},
+				],
+			);
+			expect(rowKey(2)!.querySelector("[data-proposed-cell]")).not.toBeNull();
+			await convert(id(2), { type, options: type === "multi_select" ? { options: [] } : {} } as ColumnTarget);
+			expect(q("[role=grid]")).not.toBeNull();
+			expect(rowKey(2)).not.toBeNull();
+		},
+	);
 
 	it.each([false, true])("keeps the table standing while one of its cells is selected, after an own edit in it: %s", async (edited) => {
 		await open({});

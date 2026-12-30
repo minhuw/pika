@@ -152,14 +152,25 @@ export function SourceEditor(props: Props) {
 		);
 		bindingRef.current = binding;
 		const suggests = latest.current.complete !== undefined;
-		const editor = monaco.editor.create(host.current!, { ...OPTIONS, model, ariaLabel: latest.current.label, ...(suggests && { suggest: { showIcons: false } }) });
+		const editor = monaco.editor.create(host.current!, {
+			...OPTIONS,
+			model,
+			ariaLabel: latest.current.label,
+			...(suggests && { suggest: { showIcons: false } }),
+		});
 		editorRef.current = editor;
 		decorations.current = editor.createDecorationsCollection();
 		/** Whether the present selection is a result of Find, or was there when Find took the focus. */
 		let found = false;
 		const tellSelection = (byOwner: boolean) => {
 			const selection = editor.getSelection();
-			if (selection) latest.current.onSelect(model.getOffsetAt(selection.getStartPosition()), model.getOffsetAt(selection.getEndPosition()), byOwner, found);
+			if (selection)
+				latest.current.onSelect(
+					model.getOffsetAt(selection.getStartPosition()),
+					model.getOffsetAt(selection.getEndPosition()),
+					byOwner,
+					found,
+				);
 		};
 		binding.onOutsideChange((offset) => {
 			if (!undoing) return;
@@ -197,9 +208,18 @@ export function SourceEditor(props: Props) {
 			}),
 			editor.onDidChangeCursorSelection(({ selection, reason, source }) => {
 				if (binding.composition !== "none") return;
-				const byOwner = source !== "model" && reason !== monaco.editor.CursorChangeReason.ContentFlush && reason !== monaco.editor.CursorChangeReason.RecoverFromMarkers;
+				const byOwner =
+					source !== "model" &&
+					reason !== monaco.editor.CursorChangeReason.ContentFlush &&
+					reason !== monaco.editor.CursorChangeReason.RecoverFromMarkers;
 				// Find names its match before it selects it.
-				if (byOwner) found = source === "api" && monaco.Range.equalsRange(editor.getContribution<FindController>("editor.contrib.findController")?.getState().currentMatch, selection);
+				if (byOwner)
+					found =
+						source === "api" &&
+						monaco.Range.equalsRange(
+							editor.getContribution<FindController>("editor.contrib.findController")?.getState().currentMatch,
+							selection,
+						);
 				tellSelection(byOwner);
 			}),
 			// Monaco recycles the line DOM. Use its source hit test for hover
@@ -216,7 +236,12 @@ export function SourceEditor(props: Props) {
 			}),
 			editor.onMouseUp(({ target }) => {
 				const selection = editor.getSelection();
-				if (binding.composition !== "none" || target.type !== monaco.editor.MouseTargetType.CONTENT_TEXT || (selection && !selection.isEmpty())) return;
+				if (
+					binding.composition !== "none" ||
+					target.type !== monaco.editor.MouseTargetType.CONTENT_TEXT ||
+					(selection && !selection.isEmpty())
+				)
+					return;
 				const hit = markAt(target.position);
 				if (hit) latest.current.onMark(hit.kind, hit.id);
 			}),
@@ -263,7 +288,11 @@ export function SourceEditor(props: Props) {
 			})),
 			...problems.map((problem) => ({
 				range: range(problem.from, Math.max(problem.to, problem.from + 1)),
-				options: { inlineClassName: `doc-problem-${problem.severity}`, hoverMessage: { value: problem.message, isTrusted: false }, stickiness: 1 as const },
+				options: {
+					inlineClassName: `doc-problem-${problem.severity}`,
+					hoverMessage: { value: problem.message, isTrusted: false },
+					stickiness: 1 as const,
+				},
 			})),
 		]);
 	}, [marks, problems, settled]);

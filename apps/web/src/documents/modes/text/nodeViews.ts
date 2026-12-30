@@ -3,10 +3,10 @@ import { type DocumentSession, newId } from "@pika/documents";
 import type { Node } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
 import type { EditorView, NodeView, NodeViewConstructor } from "prosemirror-view";
-import { OutboxField } from "../../../lib/useField";
-import { sessionHolderOf, sessionPlaceOf } from "../../sessionHolder";
 import { keepLoading, LateError, onConnectionBack } from "../../../lib/late";
 import { followField } from "../../../lib/plainField";
+import { OutboxField } from "../../../lib/useField";
+import { sessionHolderOf, sessionPlaceOf } from "../../sessionHolder";
 import { localImagesOf } from "./localImages";
 import { ASSET_SCHEME, isDark, renderDiagram, renderMath, showImage } from "./render";
 
@@ -70,7 +70,28 @@ class ItemView implements NodeView {
 	}
 }
 
-export const CODE_LANGUAGES = ["", "bash", "c", "cpp", "css", "diff", "go", "html", "java", "javascript", "json", "markdown", "mermaid", "python", "ruby", "rust", "sql", "toml", "typescript", "yaml"];
+export const CODE_LANGUAGES = [
+	"",
+	"bash",
+	"c",
+	"cpp",
+	"css",
+	"diff",
+	"go",
+	"html",
+	"java",
+	"javascript",
+	"json",
+	"markdown",
+	"mermaid",
+	"python",
+	"ruby",
+	"rust",
+	"sql",
+	"toml",
+	"typescript",
+	"yaml",
+];
 
 const PLAIN = "Plain text";
 
@@ -253,10 +274,16 @@ class SourceView implements NodeView {
 		const label = this.attr === "tex" ? "Formula" : "Markdown source";
 		const place = { key: `source:${newId("src")}`, label, write: (words: string) => this.write(words) };
 		const where = sessionPlaceOf(this.session);
-		const kept = new OutboxField(sessionHolderOf(this.session), () => place, this.began, () => this.close(true), {
-			owner: this.session,
-			...(where !== undefined && { where }),
-		});
+		const kept = new OutboxField(
+			sessionHolderOf(this.session),
+			() => place,
+			this.began,
+			() => this.close(true),
+			{
+				owner: this.session,
+				...(where !== undefined && { where }),
+			},
+		);
 		field.addEventListener("input", () => kept.typed(field.value));
 		kept.open();
 		this.kept = kept;
@@ -380,7 +407,10 @@ class ImageView implements NodeView {
 
 export function nodeViews(session: DocumentSession): Record<string, NodeViewConstructor> {
 	const code: NodeViewConstructor = (node, view, getPos) => new CodeView(node, view, getPos);
-	const source = (attr: "tex" | "source"): NodeViewConstructor => (node, view, getPos) => new SourceView(node, view, getPos, attr, session);
+	const source =
+		(attr: "tex" | "source"): NodeViewConstructor =>
+		(node, view, getPos) =>
+			new SourceView(node, view, getPos, attr, session);
 	return {
 		list_item: (node, view, getPos) => new ItemView(node, view, getPos),
 		code_block: code,

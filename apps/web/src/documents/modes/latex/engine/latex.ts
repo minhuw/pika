@@ -4,15 +4,22 @@
  */
 import { latexOutline, revisionOf } from "@pika/docs-source";
 import type { DocumentOutputs } from "@pika/documents";
-import { LATEX_LIMITS, type LatexCompiledFile, type LatexCompileResult, type LatexDiagnostic, type Requests, type Results } from "@pika/protocol";
+import {
+	LATEX_LIMITS,
+	type LatexCompiledFile,
+	type LatexCompileResult,
+	type LatexDiagnostic,
+	type Requests,
+	type Results,
+} from "@pika/protocol";
 import type { FolderCompileContext } from "../../../files/folder";
 import type { EngineInput, EnginePage, EnginePlace, EngineProblem, EngineResult, TypesetEngine } from "../../typst/engine/engine";
 import { createPdfReader, type PdfPages, type PdfReader } from "./pdf";
 import { reportOf } from "./report";
+import { OutputSaver } from "./saver";
 import { type StoredOutput, unpackStored } from "./stored";
 import { readSyncTex, type SyncTex } from "./synctex";
-import { OutputSaver } from "./saver";
-import { hexOf, readOutput, sendFile, type SentFile } from "./transfer";
+import { hexOf, readOutput, type SentFile, sendFile } from "./transfer";
 
 type LatexRequest = "latex.status" | "latex.put" | "latex.compile" | "latex.compileFolder" | "latex.read";
 /** The body of the node's `latex.progress` message. */
@@ -109,7 +116,8 @@ export function inputRevision({ main, files }: EngineInput): string {
 	const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 	return revisionOf(JSON.stringify([main, sorted.map(({ path, content }) => [path, "text" in content ? content.text : content.id])]));
 }
-const textsOf = (input: EngineInput): Map<string, string> => new Map(input.files.flatMap(({ path, content }) => ("text" in content ? [[path, content.text] as const] : [])));
+const textsOf = (input: EngineInput): Map<string, string> =>
+	new Map(input.files.flatMap(({ path, content }) => ("text" in content ? [[path, content.text] as const] : [])));
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** Line `number`, from 1, without the spaces around it. A line after the end is the last one. */
@@ -145,7 +153,8 @@ function lineAt(text: string, offset: number): number {
 
 export function problemOf({ severity, message, hints, file, line }: LatexDiagnostic, texts: ReadonlyMap<string, string>): EngineProblem {
 	const text = file === undefined ? undefined : texts.get(file);
-	const place: EnginePlace | undefined = text === undefined ? undefined : { path: file!, ...(line === undefined ? { start: 0, end: 0 } : lineRange(text, line)) };
+	const place: EnginePlace | undefined =
+		text === undefined ? undefined : { path: file!, ...(line === undefined ? { start: 0, end: 0 } : lineRange(text, line)) };
 	return { severity, message, hints, ...(place && { place }) };
 }
 
@@ -158,7 +167,9 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 	/** Ends the wait of the compilation that newer input replaces. */
 	let replace: (() => void) | undefined;
 	/** In-flight compile for coalescing duplicate requests of the exact same revision on the same transport. */
-	let inFlight: { revision: string; transport: LatexTransport | undefined; promise: Promise<EngineResult | null>; updatingReferences: boolean } | undefined;
+	let inFlight:
+		| { revision: string; transport: LatexTransport | undefined; promise: Promise<EngineResult | null>; updatingReferences: boolean }
+		| undefined;
 	/** True when newer edits arrived while a first pass is still running, so its page is shown as "Updating…" and follow-up reference passes are skipped. */
 	let pendingOutdated = false;
 	let turn = 0;
@@ -292,7 +303,8 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 		hashed = next;
 		const large = sent.find((file) => file.bytes.length > LATEX_LIMITS.fileBytes);
 		if (large) throw new Error(`${large.path} is larger than ${LATEX_LIMITS.fileBytes / 1024 / 1024} MB, so it cannot be compiled.`);
-		if (sent.length > LATEX_LIMITS.files) throw new Error(`The document has more than ${LATEX_LIMITS.files} files, so it cannot be compiled.`);
+		if (sent.length > LATEX_LIMITS.files)
+			throw new Error(`The document has more than ${LATEX_LIMITS.files} files, so it cannot be compiled.`);
 		return sent;
 	}
 
@@ -357,7 +369,9 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			hashes = result.hashes;
 			round++;
 		}
-		throw new Error(`${machine.name} lost the files of this document again and again. Another window may be compiling an older state of it.`);
+		throw new Error(
+			`${machine.name} lost the files of this document again and again. Another window may be compiling an older state of it.`,
+		);
 	}
 
 	/** Null when `isCurrent` turned false. */
@@ -413,7 +427,14 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			if (document !== documentId || !isCurrent()) return;
 			const phase = step === "compile" ? "compiling" : step === "fetch" ? "fetching" : "installing";
 			const effectiveStep = phase === "compiling" && updatingReferences ? "references" : step;
-			say({ phase, step: effectiveStep, ...(name !== undefined && { name }), ...(done !== undefined && { done }), ...(total !== undefined && { total }), machine });
+			say({
+				phase,
+				step: effectiveStep,
+				...(name !== undefined && { name }),
+				...(done !== undefined && { done }),
+				...(total !== undefined && { total }),
+				machine,
+			});
 		});
 		try {
 			const folder = options.folder;
@@ -439,7 +460,15 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 					pages.close();
 					return false;
 				}
-				adopt({ pdf, synctex, pages, revision: wanted.revision, texts, places: undefined, ...(result.provisional && { provisional: true }) });
+				adopt({
+					pdf,
+					synctex,
+					pages,
+					revision: wanted.revision,
+					texts,
+					places: undefined,
+					...(result.provisional && { provisional: true }),
+				});
 				return true;
 			};
 			// One pass after another, until one changes nothing for the next. All passes at once would do two or more where one is
@@ -479,7 +508,9 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			if (outputs && !result.provisional) {
 				const report = reportOf({ revision: wanted.revision, ok: result.ok, at, engine }, result.diagnostics);
 				// One after another, so that an older report never replaces a newer one.
-				reports = reports.then(() => outputs.report(report)).catch((error: unknown) => console.error("pika: storing the report of a compilation failed", error));
+				reports = reports
+					.then(() => outputs.report(report))
+					.catch((error: unknown) => console.error("pika: storing the report of a compilation failed", error));
 			}
 			const diagnostics: EngineProblem[] = result.diagnostics.map((item) => problemOf(item, texts));
 			if (folder) {
@@ -491,7 +522,9 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 					diagnostics.push({ severity: "warning", message, hints: [] });
 				};
 				for (const { path, reason } of result.skipped ?? []) {
-					const alreadyReported = result.diagnostics.some((item) => item.severity === "warning" && (item.file === path || item.message.includes(path)));
+					const alreadyReported = result.diagnostics.some(
+						(item) => item.severity === "warning" && (item.file === path || item.message.includes(path)),
+					);
 					if (!alreadyReported) addWarning(`${path} was left out: ${reason}`);
 				}
 				for (const warning of overlayBundle?.warnings ?? []) addWarning(warning);
@@ -506,7 +539,13 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			stopProgress();
 			if (isCurrent()) {
 				const activeTransport = options.transport();
-				say(pendingOutdated && activeTransport ? { phase: "compiling", machine } : activeTransport ? { phase: "idle", machine } : { phase: "offline" });
+				say(
+					pendingOutdated && activeTransport
+						? { phase: "compiling", machine }
+						: activeTransport
+							? { phase: "idle", machine }
+							: { phase: "offline" },
+				);
 			}
 		}
 	}
@@ -587,7 +626,8 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			options.onStatus((status = { ...status, stale: isStale() }));
 			return shown();
 		},
-		pageImage: (page, signal, pixelsPerPoint = DEFAULT_PIXELS_PER_POINT) => layout?.pages.draw(page, signal, pixelsPerPoint) ?? Promise.resolve(null),
+		pageImage: (page, signal, pixelsPerPoint = DEFAULT_PIXELS_PER_POINT) =>
+			layout?.pages.draw(page, signal, pixelsPerPoint) ?? Promise.resolve(null),
 		syncUnsaved() {
 			if (!options.folder?.hasUnsavedOverlays()) {
 				clearUnsavedTimer();
@@ -611,7 +651,10 @@ export function createLatexEngine(options: LatexEngineOptions, reader: PdfReader
 			const text = of && currentTexts(of).get(path);
 			if (text === undefined) return [];
 			const newest = newestText(path) ?? text;
-			const [first, last] = [start, Math.max(start, end)].map((offset) => lineAt(text, carryOffset(newest, text, offset))) as [number, number];
+			const [first, last] = [start, Math.max(start, end)].map((offset) => lineAt(text, carryOffset(newest, text, offset))) as [
+				number,
+				number,
+			];
 			return (await placesOf(of!))?.locate(path, first, last, limit) ?? [];
 		},
 		async outline(path) {
@@ -652,5 +695,8 @@ function resourcesOf({ files }: EngineInput, compiledFiles?: readonly LatexCompi
 		};
 	}
 	const assets = files.flatMap(({ path, content }) => ("id" in content ? [`${path}:${content.id}`] : [])).sort();
-	return { figures: assets.filter((item) => !FONT.test(item.slice(0, -65))).join("\n"), fonts: assets.filter((item) => FONT.test(item.slice(0, -65))).join("\n") };
+	return {
+		figures: assets.filter((item) => !FONT.test(item.slice(0, -65))).join("\n"),
+		fonts: assets.filter((item) => FONT.test(item.slice(0, -65))).join("\n"),
+	};
 }

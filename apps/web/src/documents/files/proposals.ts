@@ -91,7 +91,8 @@ export async function readProposals(files: NodeFiles, path: string, last?: FileS
 				last?.copies.find((c) => c.info.id === info.id),
 			);
 			if (copy.changes.length) copies.push(copy);
-			else if (base.raw !== proposed.raw) info.issue ??= "Only the file encoding or line endings changed. The copy is available for inspection.";
+			else if (base.raw !== proposed.raw)
+				info.issue ??= "Only the file encoding or line endings changed. The copy is available for inspection.";
 		} catch (error) {
 			info.issue ??= errorText(error);
 		}
@@ -131,7 +132,8 @@ export function describeCopy(copy: Copy, session: DocumentSession, nodeId: strin
 		const old = base.text.slice(change.from, change.to);
 		const anchor = createTextAnchor(session.doc, from, Math.min(live.length, Math.max(from, to)));
 		const state = owner.length ? editState(live, base.text, applyChanges(base.text, [change])) : "missing";
-		const why = info.issue ?? (state === "unclear" || (stale && state !== "applied") ? "The words here have changed since the proposal." : undefined);
+		const why =
+			info.issue ?? (state === "unclear" || (stale && state !== "applied") ? "The words here have changed since the proposal." : undefined);
 		return {
 			id: change.id,
 			revision,
@@ -147,7 +149,10 @@ export function describeCopy(copy: Copy, session: DocumentSession, nodeId: strin
 	return {
 		id: info.id,
 		document: { kind: "file", root: info.tree, nodeId },
-		author: { kind: "agent", agent: { name: info.name || info.agentId, agentId: info.agentId, sessionId: info.sessionId ?? info.agentId, nodeId } },
+		author: {
+			kind: "agent",
+			agent: { name: info.name || info.agentId, agentId: info.agentId, sessionId: info.sessionId ?? info.agentId, nodeId },
+		},
 		turnId: info.turnId ?? info.id,
 		createdAt: info.createdAt,
 		updatedAt: info.updatedAt,

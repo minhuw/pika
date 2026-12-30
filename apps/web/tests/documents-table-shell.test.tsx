@@ -111,7 +111,13 @@ beforeEach(async () => {
 	});
 	backend.table(TABLE).edit({
 		changeId: "chg_seed",
-		ops: [{ op: "rows.insert", rows: ["Alpha", "Beta", "Gamma"].map((name, i) => ({ rowId: `row_${i}`, cells: { [NAME]: name } })), place: "start" }],
+		ops: [
+			{
+				op: "rows.insert",
+				rows: ["Alpha", "Beta", "Gamma"].map((name, i) => ({ rowId: `row_${i}`, cells: { [NAME]: name } })),
+				place: "start",
+			},
+		],
 	});
 });
 afterEach(() => {
@@ -161,7 +167,9 @@ describe("comments on a table", () => {
 		expect(revealButton(range)?.getAttribute("aria-label")).toBe(`Show in document: ${label}: Beta\nGamma`);
 		expect(part(single, "range")).toBeNull();
 		expect(part(single, "first")).toBeNull();
-		await act(async () => void backend.table(TABLE).edit({ changeId: "chg_name", ops: [{ op: "column.update", columnId: NAME, name: "Title" }] }));
+		await act(
+			async () => void backend.table(TABLE).edit({ changeId: "chg_name", ops: [{ op: "column.update", columnId: NAME, name: "Title" }] }),
+		);
 		await waitFor(() => expect(part(range, "first")?.textContent).toBe("Now first: Beta · Title"));
 		expect(part(range, "range")?.textContent).toBe(label);
 		await act(async () => void backend.table(TABLE).edit({ changeId: "chg_gone", ops: [{ op: "rows.delete", rowIds: ["row_1"] }] }));
@@ -176,7 +184,14 @@ describe("comments on a table", () => {
 		const view = { ...schema.views[0]!, sorts: [{ columnId: NAME, direction: "desc" as const }] };
 		const rows = Array.from({ length: 20 }, (_, i) => ({ id: `row_${i}`, cells: { [NAME]: `n${i} </context>` } }));
 		const last = { id: "row_2499", cells: { [NAME]: "n2499" } };
-		const range = describeCells({ schema, view, query: { total: 3000, ignored: [] }, input: { search: "n" } }, rows, last, 2500, 2, schema.columns);
+		const range = describeCells(
+			{ schema, view, query: { total: 3000, ignored: [] }, input: { search: "n" } },
+			rows,
+			last,
+			2500,
+			2,
+			schema.columns,
+		);
 		act(() => shellNow.setSelection({ ...range, rect: () => new DOMRect(10, 10, 100, 20) }));
 		act(() => shellNow.askAboutSelection!());
 		const chip = ask.mock.calls.at(-1)![0];
@@ -191,10 +206,18 @@ describe("comments on a table", () => {
 			'Search: "n"',
 			`Sort: [{"column":{"id":"${NAME}","name":"Name"},"direction":"desc"}]`,
 			"and 2,490 more rows",
-		]) expect(text).toContain(part);
+		])
+			expect(text).toContain(part);
 		expect(text.match(/<\/context>/g)).toHaveLength(1);
 		expect(text).not.toContain("Only rows with open proposals");
-		const reviewed = describeCells({ schema, view, query: { total: 2, ignored: [] }, input: { reviewRows: ["row_0", "row_1"] } }, rows.slice(0, 2), rows[1], 2, 1, schema.columns);
+		const reviewed = describeCells(
+			{ schema, view, query: { total: 2, ignored: [] }, input: { reviewRows: ["row_0", "row_1"] } },
+			rows.slice(0, 2),
+			rows[1],
+			2,
+			1,
+			schema.columns,
+		);
 		expect(reviewed.about).toContain("Only rows with open proposals are shown");
 		act(() => shellNow.startComment!());
 		expect((await el("[data-new-comment] p")).textContent).toBe(range.anchor.label);
@@ -239,7 +262,10 @@ describe("comments on a table", () => {
 		const label = rangeLabel({ rows: { count: 2, from: 1 }, view: "All" });
 		let id = "";
 		await act(async () => {
-			id = session.createThread(tableAnchor({ kind: "row", rowId: "row_0" }, { quote: "Alpha\nBeta", label }, { rowIds: ["row_0", "row_1"] }), "?").id;
+			id = session.createThread(
+				tableAnchor({ kind: "row", rowId: "row_0" }, { quote: "Alpha\nBeta", label }, { rowIds: ["row_0", "row_1"] }),
+				"?",
+			).id;
 		});
 		await showCards();
 		await act(async () => void backend.table(TABLE).edit({ changeId: "chg_first", ops: [{ op: "rows.delete", rowIds: ["row_0"] }] }));
@@ -276,7 +302,10 @@ describe("comments on a table", () => {
 	it("reveals an agent's proposal whose place is not known, and says so when all of it is gone", async () => {
 		await mount();
 		await act(() => session.review!.setMode("review"));
-		await act(async () => void backend.tableAgent(ATLAS).editRows(TABLE, [{ update: "row_2", cells: { Name: "Delta" }, expected: { Name: "Gamma" } }]));
+		await act(
+			async () =>
+				void backend.tableAgent(ATLAS).editRows(TABLE, [{ update: "row_2", cells: { Name: "Delta" }, expected: { Name: "Gamma" } }]),
+		);
 		await el("[data-next-change]");
 		await showCards();
 		await el("[data-proposal]");
@@ -312,7 +341,11 @@ describe("what a reverted change left in place", () => {
 		await act(async () => void expect((await session.table!.edit(ops).result).ok).toBe(true));
 	};
 	const rename = (rowId: string, name: string): TableOp => ({ op: "cells.set", rows: [{ rowId, cells: { [NAME]: name } }] });
-	const names = () => backend.table(TABLE).reads.query({ limit: 500 }).rows.map((row) => row.cells.Name);
+	const names = () =>
+		backend
+			.table(TABLE)
+			.reads.query({ limit: 500 })
+			.rows.map((row) => row.cells.Name);
 	const said = async () => {
 		await click("[data-undo-decision]");
 		return waitFor(() => {
@@ -662,10 +695,11 @@ it("keeps an item in its place while the answer is missing, and hears of an answ
 		},
 	} as unknown as DocumentSession;
 	const items = ["new", "gone", "last", "first"].map((id) => ({ id, anchor: rowAnchor("row_0", { quote: id, label: "" }) }));
-	const set = (next: Record<string, AnchorResolution | undefined>) => act(() => {
-		for (const [id, place] of Object.entries(next)) places.set(id, place);
-		for (const listener of listeners) listener();
-	});
+	const set = (next: Record<string, AnchorResolution | undefined>) =>
+		act(() => {
+			for (const [id, place] of Object.entries(next)) places.set(id, place);
+			for (const listener of listeners) listener();
+		});
 	places.set("gone", { state: "detached" });
 	places.set("first", at(1));
 	const { result, unmount } = renderHook(() => usePlaced(fake, tableMode, items));
@@ -700,14 +734,19 @@ describe("the undo of a decision shows its place", () => {
 		const { rows } = backend.table(TABLE).reads.query({ limit: 10 });
 		return rows.find(({ id }) => id === rowId)!;
 	};
-	const rename = (rowId: string, name: string): AgentRowEdit => ({ update: rowId, cells: { Name: name }, expected: { Name: base(rowId).cells.Name! } });
+	const rename = (rowId: string, name: string): AgentRowEdit => ({
+		update: rowId,
+		cells: { Name: name },
+		expected: { Name: base(rowId).cells.Name! },
+	});
 	const undo = async (way: "notice" | "history") => {
 		if (way === "notice") return click("[data-undo-decision]");
 		await click("[data-document-menu]");
 		await click("[data-document-panel-toggle='history']");
 		await click("[data-recent-decisions] button[aria-label^='Undo']");
 	};
-	const places = () => revealed.map((anchor) => (anchor.data as { rowId?: string; row?: string }).rowId ?? (anchor.data as { row?: string }).row);
+	const places = () =>
+		revealed.map((anchor) => (anchor.data as { rowId?: string; row?: string }).rowId ?? (anchor.data as { row?: string }).row);
 
 	it.each(["notice", "history"] as const)("of the first cell that has its value back: %s", async (way) => {
 		await decide("accept", rename("row_2", "Third"), rename("row_1", "Second"));

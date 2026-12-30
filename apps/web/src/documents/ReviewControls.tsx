@@ -1,11 +1,12 @@
-import { type AgentChange, type AgentWrites, decisionExcerpt, type DocumentSession, type ProposalEdit } from "@pika/documents";
-import { useState } from "react";
-import { useCopyFeedback } from "../lib/clipboard";
+import { type AgentChange, type AgentWrites, type DocumentSession, decisionExcerpt, type ProposalEdit } from "@pika/documents";
 import { Check, ChevronDown } from "lucide-react";
+import { useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
 import { Button } from "../components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
+import { useCopyFeedback } from "../lib/clipboard";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { replacedByOwner } from "./changeDescription";
@@ -38,13 +39,12 @@ export function AgentWritesMenu({
 	return (
 		<DropdownMenu>
 			<DropdownMenuTrigger
-				type="button"
 				aria-label={"Agent edits: " + label}
 				data-proposed-preview={onShow && review.preview ? "" : undefined}
 				{...tip(mode === "review" ? "Agents propose edits for your approval" : "Agents edit the document directly")}
 				data-agent-writes={mode}
 				disabled={!unavailable && !onShow && (disabled || review.busy)}
-				className="flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-ui whitespace-nowrap ws-ghost"
+				render={<Button type="button" variant="ghost" size="sm" className="shrink-0 whitespace-nowrap" />}
 			>
 				{label}
 				<ChevronDown {...uiIcon(14)} />
@@ -117,7 +117,15 @@ export function CompareViews({ review, onShow }: { review: { count: number; prev
 	);
 }
 
-export function RecentDecisions({ review, changes, disabled }: { review: ReviewState; changes: readonly AgentChange[]; disabled: boolean }) {
+export function RecentDecisions({
+	review,
+	changes,
+	disabled,
+}: {
+	review: ReviewState;
+	changes: readonly AgentChange[];
+	disabled: boolean;
+}) {
 	const nameOf = useAuthorName();
 	const items = [
 		...review.entries
@@ -128,7 +136,9 @@ export function RecentDecisions({ review, changes, disabled }: { review: ReviewS
 				label: edit.decisionSummary ?? "Rejected · " + edit.place.label,
 				undo: () => review.reopen(edit),
 			})),
-		...changes.filter(replacedByOwner).map((c) => ({ id: c.id, at: c.createdAt, label: "Replaced by you · " + c.summary, undo: undefined })),
+		...changes
+			.filter(replacedByOwner)
+			.map((c) => ({ id: c.id, at: c.createdAt, label: "Replaced by you · " + c.summary, undo: undefined })),
 		...changes
 			.filter((c) => c.accepted && c.status === "kept" && c.revertible)
 			.map((c) => ({
@@ -243,25 +253,39 @@ export function CloudAsk({
 		quote: edit.after?.text.slice(0, 200) ?? "",
 		data: { id: edit.id },
 	};
+	const anchorRef = useRef<HTMLSpanElement>(null);
 	return (
-		<div className="surface-popover absolute top-3 right-3 z-30 w-[min(288px,calc(100%-24px))] p-3">
-			<p className="mb-1 truncate text-meta text-subtle">
-				Comment for {name} · {sanitize(edit.label)}
-			</p>
-			<DraftCommentField
-				drafts={drafts}
-				target={{ kind: "ask", proposalId: edit.id, agent, anchor, prefilled: prompt }}
-				label={"Ask " + name}
-				placeholder="Ask about this proposal…"
-				autoFocus
-				submitLabel="Send comment"
-				{...(readOnly ? CLOSED : {})}
-				onPost={(draft, write) => {
-					postQuestion(session, draft, notify, write);
-					onClose();
-				}}
-				onCancel={onClose}
-			/>
-		</div>
+		<>
+			<span ref={anchorRef} aria-hidden="true" className="pointer-events-none absolute top-3 right-3 z-30 size-0" />
+			<Popover open modal={false} onOpenChange={(next) => !next && onClose()}>
+				<PopoverContent
+					anchor={anchorRef}
+					side="bottom"
+					align="end"
+					sideOffset={0}
+					finalFocus={false}
+					className="surface-popover w-[min(288px,calc(100vw-24px))] p-3"
+					data-cloud-ask=""
+				>
+					<p className="mb-1 truncate text-meta text-subtle">
+						Comment for {name} · {sanitize(edit.label)}
+					</p>
+					<DraftCommentField
+						drafts={drafts}
+						target={{ kind: "ask", proposalId: edit.id, agent, anchor, prefilled: prompt }}
+						label={"Ask " + name}
+						placeholder="Ask about this proposal…"
+						autoFocus
+						submitLabel="Send comment"
+						{...(readOnly ? CLOSED : {})}
+						onPost={(draft, write) => {
+							postQuestion(session, draft, notify, write);
+							onClose();
+						}}
+						onCancel={onClose}
+					/>
+				</PopoverContent>
+			</Popover>
+		</>
 	);
 }

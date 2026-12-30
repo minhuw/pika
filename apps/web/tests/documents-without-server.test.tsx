@@ -44,7 +44,9 @@ const rail = (domain: string) => q(`[data-rail-domain='${domain}']`);
 function serverWith(features: string[], options: Parameters<typeof createFakeServer>[0] = {}) {
 	const server = createFakeServer({ features, ...options });
 	const answer: typeof fetch = async (input, init) =>
-		String(input).includes("/api/v1/documents") ? jsonResponse(String(input).includes("doc_1") ? SUMMARY : { items: [SUMMARY] }) : server.fetch(input, init);
+		String(input).includes("/api/v1/documents")
+			? jsonResponse(String(input).includes("doc_1") ? SUMMARY : { items: [SUMMARY] })
+			: server.fetch(input, init);
 	return answer;
 }
 
@@ -151,7 +153,9 @@ describe("Documents while the server gives no answer", () => {
 	])("health answering %i: offered %s", async (status, offered) => {
 		await visit();
 		const server = serverWith(ALL);
-		load("/workspace", (input, init) => (String(input).endsWith("/api/health") ? Promise.resolve(new Response("", { status })) : server(input, init)));
+		load("/workspace", (input, init) =>
+			String(input).endsWith("/api/health") ? Promise.resolve(new Response("", { status })) : server(input, init),
+		);
 		await screen.findByText(UNREACHABLE, {}, firstRender);
 		expect(rail("documents") !== null).toBe(offered);
 	});
@@ -170,7 +174,11 @@ describe("Documents while the server gives no answer", () => {
 		await visit();
 		const server = serverWith(ALL, { password: "hunter2" });
 		load(DOCUMENT, (input, init) =>
-			String(input).endsWith("/api/v1/me") ? Promise.resolve(jsonResponse({ authenticated: true, passwordRequired: true, authMode: "password" })) : String(input).includes("/api/v1/") ? Promise.resolve(new Response("", { status: 401 })) : server(input, init),
+			String(input).endsWith("/api/v1/me")
+				? Promise.resolve(jsonResponse({ authenticated: true, passwordRequired: true, authMode: "password" }))
+				: String(input).includes("/api/v1/")
+					? Promise.resolve(new Response("", { status: 401 }))
+					: server(input, init),
 		);
 		await screen.findByRole("heading", { name: "Sign in to pika" }, firstRender);
 		expect(remembered()).toBeNull();

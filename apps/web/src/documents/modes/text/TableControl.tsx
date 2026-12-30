@@ -5,6 +5,7 @@ import { addColumnAfter, addColumnBefore, addRowAfter, deleteColumn, deleteRow, 
 import type { EditorView } from "prosemirror-view";
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useState } from "react";
 import { uiIcon } from "../../../components/icons";
+import { IconButton } from "../../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -109,10 +110,9 @@ export function TableControl({ session, scroller }: { session: ModeProps["sessio
 	return (
 		<DropdownMenu open={open} onOpenChange={(next) => viewStore(session).setState({ tableMenu: next })}>
 			<DropdownMenuTrigger
-				type="button"
+				render={<IconButton label="Table" size="icon-xs" />}
 				tabIndex={-1}
-				aria-label="Table"
-				className="absolute z-10 flex size-6 items-center justify-center rounded-xs ws-ghost"
+				className="absolute z-10 rounded-xs"
 				style={spot}
 				// The focus, and with it this control, stays until the menu is open.
 				onMouseDown={(event) => event.preventDefault()}

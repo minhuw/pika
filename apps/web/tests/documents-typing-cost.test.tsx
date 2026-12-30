@@ -16,11 +16,21 @@ import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext"
 import { renderWithApi } from "./support/render";
 import { cleanup } from "./support/text-document";
 
-const agents: DocumentAgents = { targets: [], missingAccess: () => undefined, activeId: "", select: () => {}, track: () => {}, ask: () => {} };
+const agents: DocumentAgents = {
+	targets: [],
+	missingAccess: () => undefined,
+	activeId: "",
+	select: () => {},
+	track: () => {},
+	ask: () => {},
+};
 const column = { open: true, onOpenChange: () => {}, width: null, onWidthChange: () => {} };
 
 async function open() {
-	const { client } = createMemoryDocuments({ modules: [textModule], seed: [{ id: "doc", type: "text", title: "Notes", source: "First words here.\n" }] });
+	const { client } = createMemoryDocuments({
+		modules: [textModule],
+		seed: [{ id: "doc", type: "text", title: "Notes", source: "First words here.\n" }],
+	});
 	const session = client.open("doc");
 	cleanup.push(() => session.close());
 	await waitFor(() => expect(session.connection.get().state).toBe("live"));
@@ -63,7 +73,18 @@ describe("a letter in a document", () => {
 			const [keysRef] = useState(() => ({ current: {} }));
 			return (
 				<WorkspaceShellProvider store={store}>
-					<DocumentsWorkspace client={same} loaders={{ text: async () => ({ default: textMode }) }} darwinDesktop={false} column={column} activityRail={null} documentId="doc" onOpenDocument={() => {}} keysRef={keysRef} agents={agents} dock={dock} />
+					<DocumentsWorkspace
+						client={same}
+						loaders={{ text: async () => ({ default: textMode }) }}
+						darwinDesktop={false}
+						column={column}
+						activityRail={null}
+						documentId="doc"
+						onOpenDocument={() => {}}
+						keysRef={keysRef}
+						agents={agents}
+						dock={dock}
+					/>
 				</WorkspaceShellProvider>
 			);
 		}
@@ -97,7 +118,13 @@ describe("the notes beside the text", () => {
 		});
 		cleanup.push(() => void Object.defineProperty(HTMLElement.prototype, "offsetHeight", height));
 		const threads = ["a", "b", "c"].map((id, order) => ({
-			item: { id, anchor: { kind: "text", data: { order }, quote: id, label: id }, status: "open" as const, createdAt: 0, messages: [{ id: `m-${id}`, author: { kind: "owner" as const }, text: id, createdAt: 0 }] },
+			item: {
+				id,
+				anchor: { kind: "text", data: { order }, quote: id, label: id },
+				status: "open" as const,
+				createdAt: 0,
+				messages: [{ id: `m-${id}`, author: { kind: "owner" as const }, text: id, createdAt: 0 }],
+			},
 			place: { state: "attached" as const, order, address: id, label: id, excerpt: id },
 		}));
 		const handle = {
@@ -110,7 +137,20 @@ describe("the notes beside the text", () => {
 			},
 		};
 		const notes = (revision: number) => (
-			<Notes handle={handle} threads={threads} revision={revision} session={session} agents={agents} lastAgent={undefined} activeThread={null} readOnly={false} wide onThread={() => {}} onReveal={() => {}} notify={() => {}} />
+			<Notes
+				handle={handle}
+				threads={threads}
+				revision={revision}
+				session={session}
+				agents={agents}
+				lastAgent={undefined}
+				activeThread={null}
+				readOnly={false}
+				wide
+				onThread={() => {}}
+				onReveal={() => {}}
+				notify={() => {}}
+			/>
 		);
 		const { rerender } = render(notes(0));
 		const before = tops();

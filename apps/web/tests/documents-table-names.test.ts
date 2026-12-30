@@ -20,10 +20,14 @@ it.each<[string, TableOp]>([
 	["new option", { op: "option.add", columnId: "col", options: [{ ...gray, name: "预算 2027, all teams" }] }],
 ])("gives the refused name of a %s back whole", async (_what, op) => {
 	expect(await say([op])).toEqual([["The name “预算 2027, all teams” was not saved: The column does not exist.", "error"]]);
-	expect(await say([op], staleRevision("r"))).toEqual([["The name “预算 2027, all teams” was not saved: The table changed in the meantime. Try again.", "error"]]);
+	expect(await say([op], staleRevision("r"))).toEqual([
+		["The name “预算 2027, all teams” was not saved: The table changed in the meantime. Try again.", "error"],
+	]);
 });
 
 it("says only the reason where no name was typed", async () => {
 	expect(await say([{ op: "column.delete", columnId: "col" }])).toEqual([["The column does not exist.", "error"]]);
-	expect(await say([{ op: "option.update", columnId: "col", optionId: "opt_1", color: "red" }])).toEqual([["The column does not exist.", "error"]]);
+	expect(await say([{ op: "option.update", columnId: "col", optionId: "opt_1", color: "red" }])).toEqual([
+		["The column does not exist.", "error"],
+	]);
 });

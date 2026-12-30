@@ -93,8 +93,18 @@ export async function readSyncTex(bytes: Uint8Array, files: Iterable<string>): P
 }
 
 const code = (char: string) => char.charCodeAt(0);
-const [OPEN_H, CLOSE_H, OPEN_V, CLOSE_V, OPEN_PAGE, CLOSE_PAGE, OPEN_FORM, CLOSE_FORM] = ["(", ")", "[", "]", "{", "}", "<", ">"].map(code) as [number, number, number, number, number, number, number, number];
-const [VOID_H, VOID_V, KERN, GLUE, RULE, MATH, CURRENT] = ["h", "v", "k", "g", "r", "$", "x"].map(code) as [number, number, number, number, number, number, number];
+const [OPEN_H, CLOSE_H, OPEN_V, CLOSE_V, OPEN_PAGE, CLOSE_PAGE, OPEN_FORM, CLOSE_FORM] = ["(", ")", "[", "]", "{", "}", "<", ">"].map(
+	code,
+) as [number, number, number, number, number, number, number, number];
+const [VOID_H, VOID_V, KERN, GLUE, RULE, MATH, CURRENT] = ["h", "v", "k", "g", "r", "$", "x"].map(code) as [
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+];
 
 /** Lines that make no sense are skipped, so that a damaged file gives fewer places and never wrong pages or an error. */
 export function parseSyncTex(text: string, files: Iterable<string>): SyncTex {
@@ -174,7 +184,8 @@ export function parseSyncTex(text: string, files: Iterable<string>): SyncTex {
 	}
 	function record(kind: number, page: Page): void {
 		const opens = kind === OPEN_H || kind === OPEN_V;
-		const isMark = kind === KERN || kind === GLUE || kind === RULE || kind === MATH || kind === CURRENT || kind === VOID_H || kind === VOID_V;
+		const isMark =
+			kind === KERN || kind === GLUE || kind === RULE || kind === MATH || kind === CURRENT || kind === VOID_H || kind === VOID_V;
 		if (!opens && !isMark) return;
 		const file = byTag.get(number()) ?? -1;
 		const line = next(44);
@@ -197,11 +208,21 @@ export function parseSyncTex(text: string, files: Iterable<string>): SyncTex {
 			page.end ??= { file, line };
 			const valid = !Number.isNaN(width + height + depth);
 			if (valid && (kind === OPEN_H || (kind === VOID_H && width > 0 && height + depth > 0))) {
-				const box = { left: Math.min(x, x + width), right: Math.max(x, x + width), top: y - height, bottom: y + depth, file, line, marks: [], inner: [] };
+				const box = {
+					left: Math.min(x, x + width),
+					right: Math.max(x, x + width),
+					top: y - height,
+					bottom: y + depth,
+					file,
+					line,
+					marks: [],
+					inner: [],
+				};
 				page.boxes.push(box);
 				if (kind === OPEN_H) return void open.push(box);
 			} else if (opens) {
-				if (valid && width > 0 && height + depth > 0) for (const box of open) box?.inner.push({ left: x, right: x + width, height: height + depth });
+				if (valid && width > 0 && height + depth > 0)
+					for (const box of open) box?.inner.push({ left: x, right: x + width, height: height + depth });
 				return void open.push(null);
 			}
 			// A strut names the line that was read when the page was full, and shows nothing.
@@ -230,10 +251,15 @@ export function parseSyncTex(text: string, files: Iterable<string>): SyncTex {
 			}
 		}
 		// TeX made it where the page was full, so the line it names is only the one that happened to be read then.
-		page.boxes = page.boxes.filter((box) => box.bottom - box.top <= FRAME || !box.inner.some(({ height }) => height * scale > 0.9 * (box.bottom - box.top)));
+		page.boxes = page.boxes.filter(
+			(box) => box.bottom - box.top <= FRAME || !box.inner.some(({ height }) => height * scale > 0.9 * (box.bottom - box.top)),
+		);
 		const { end } = page;
 		if (!end) return;
-		const ofEnd = (box: Box) => box.file === end.file && box.line === end.line && box.marks.every((mark) => mark.file < 0 || (mark.file === end.file && mark.line === end.line));
+		const ofEnd = (box: Box) =>
+			box.file === end.file &&
+			box.line === end.line &&
+			box.marks.every((mark) => mark.file < 0 || (mark.file === end.file && mark.line === end.line));
 		let [top, bottom] = [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
 		for (const box of page.boxes) {
 			if (ofEnd(box)) continue;
@@ -301,7 +327,17 @@ export function parseSyncTex(text: string, files: Iterable<string>): SyncTex {
 					for (const [left, right] of spans) {
 						if (right - left < 0.5) continue;
 						// A box comes before those in it, which say the same again.
-						if (found.some((rect) => rect.page === index && rect.x <= left && rect.x + rect.width >= right && rect.y <= box.top && rect.y + rect.height >= box.bottom)) continue;
+						if (
+							found.some(
+								(rect) =>
+									rect.page === index &&
+									rect.x <= left &&
+									rect.x + rect.width >= right &&
+									rect.y <= box.top &&
+									rect.y + rect.height >= box.bottom,
+							)
+						)
+							continue;
 						const same = found.find((rect) => rect.page === index && rect.x === left && rect.y === box.top);
 						if (same) {
 							same.width = Math.max(same.width, right - left);

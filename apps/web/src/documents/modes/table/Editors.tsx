@@ -6,6 +6,7 @@ import { type MouseEvent, useEffect, useRef, useState } from "react";
 import { cn } from "../../../components/ui";
 import { Button } from "../../../components/ui/button";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
+import { Pressable } from "../../../components/ui/pressable";
 import { OptionTag, shownName, shownText } from "./CellView";
 import { type AuthorOf, type By, type Editing, type Picker, shorten, writerOf } from "./edit/value";
 import { ICON } from "./icons";
@@ -14,7 +15,16 @@ import { hasOptions } from "./options";
 /** "Atlas changed this to South gate". */
 function theirWords(column: TableColumn, value: CellValue, by: By): string {
 	const text = value === null || column.type === "checkbox" ? "" : shorten(shownName(shownText(column, value)).trim());
-	const did = column.type === "checkbox" ? (value === true ? "checked this" : "unchecked this") : value === null ? "cleared this" : text ? `changed this to ${text}` : "changed this";
+	const did =
+		column.type === "checkbox"
+			? value === true
+				? "checked this"
+				: "unchecked this"
+			: value === null
+				? "cleared this"
+				: text
+					? `changed this to ${text}`
+					: "changed this";
 	return `${by ?? "You"} ${did}${by === null ? " in another window" : ""}`;
 }
 
@@ -57,7 +67,17 @@ export function CellPopover({
 }
 
 /** What somebody else wrote into the open cell, and why it cannot be written; above it, because the options and the month open below. */
-export function CellNotes({ editing, column, authorOf, anchor }: { editing: Editing; column: TableColumn; authorOf: AuthorOf | undefined; anchor: () => Element | null }) {
+export function CellNotes({
+	editing,
+	column,
+	authorOf,
+	anchor,
+}: {
+	editing: Editing;
+	column: TableColumn;
+	authorOf: AuthorOf | undefined;
+	anchor: () => Element | null;
+}) {
 	const { problem, theirs } = editing;
 	const words = theirs && theirWords(column, theirs.value, writerOf(theirs, authorOf));
 	return (
@@ -71,7 +91,15 @@ export function CellNotes({ editing, column, authorOf, anchor }: { editing: Edit
 	);
 }
 /** It lies on the cells above and has nothing to press, so every press goes to what is below it. */
-function NotesPopover({ problem, words, anchor }: { problem: string | undefined; words: string | undefined; anchor: () => Element | null }) {
+function NotesPopover({
+	problem,
+	words,
+	anchor,
+}: {
+	problem: string | undefined;
+	words: string | undefined;
+	anchor: () => Element | null;
+}) {
 	return (
 		<Popover open modal={false}>
 			<PopoverContent
@@ -108,9 +136,7 @@ function OptionList({ editor, column, editing, listId }: { editor: Picker; colum
 	}, [index]);
 	return (
 		<div role="listbox" id={listId} aria-label={column.name} aria-multiselectable={column.type === "multi_select"} data-option-list="">
-			{entries.length === 0 && (
-				<p className="px-2 py-1 text-meta text-subtle">No options yet. Type a name to create one.</p>
-			)}
+			{entries.length === 0 && <p className="px-2 py-1 text-meta text-subtle">No options yet. Type a name to create one.</p>}
 			{entries.map((entry, i) => {
 				const chosen = "option" in entry && editing.chosen.includes(entry.option.id);
 				return (
@@ -122,10 +148,7 @@ function OptionList({ editor, column, editing, listId }: { editor: Picker; colum
 						tabIndex={-1}
 						aria-selected={chosen}
 						onClick={() => editor.pick(i)}
-						className={cn(
-							"flex h-7 items-center gap-2 rounded-sm px-2 text-ui hover:bg-menu-hi",
-							i === index && "bg-menu-hi",
-						)}
+						className={cn("flex h-7 items-center gap-2 rounded-sm px-2 text-ui hover:bg-menu-hi", i === index && "bg-menu-hi")}
 					>
 						{"option" in entry ? (
 							<>
@@ -200,22 +223,21 @@ function Month({ editor, column, text }: { editor: Picker; column: TableColumn; 
 				{Array.from({ length: days }, (_, i) => {
 					const day = `${first.getUTCFullYear()}-${two(first.getUTCMonth() + 1)}-${two(i + 1)}`;
 					return (
-						<button
+						<Pressable
 							key={day}
-							type="button"
 							tabIndex={-1}
 							aria-label={day}
 							aria-pressed={day === value}
 							onClick={() => editor.pickDate(withDay(date, day))}
 							style={i === 0 ? { gridColumnStart: blank + 1 } : undefined}
 							className={cn(
-								"h-7 rounded-sm hover:bg-menu-hi",
+								"h-7 justify-center rounded-sm hover:bg-menu-hi",
 								day === today && "font-medium underline underline-offset-4",
 								day === value && "bg-accent text-on-accent hover:bg-accent",
 							)}
 						>
 							{i + 1}
-						</button>
+						</Pressable>
 					);
 				})}
 			</div>

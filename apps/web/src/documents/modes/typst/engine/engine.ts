@@ -45,7 +45,10 @@ export interface EngineRect {
 	width: number;
 	height: number;
 }
-export type EngineHit = { kind: "source"; place: EnginePlace } | { kind: "page"; page: number; x: number; y: number } | { kind: "url"; url: string };
+export type EngineHit =
+	| { kind: "source"; place: EnginePlace }
+	| { kind: "page"; page: number; x: number; y: number }
+	| { kind: "url"; url: string };
 export interface EngineHeading {
 	level: number;
 	title: string;

@@ -1,6 +1,7 @@
 /** The LaTeX mode: the panes of the Typst mode, with an engine that compiles on one of the owner's machines. */
-import { createStore } from "@pika/documents";
+
 import { latexMain, latexModule } from "@pika/docs-source";
+import { createStore } from "@pika/documents";
 import { Check, ChevronDown, Monitor } from "lucide-react";
 import { useEffect } from "react";
 import { uiIcon } from "../../../components/icons";
@@ -21,7 +22,15 @@ import type { LatexStatus } from "./engine/latex";
 import { fillLatexDocument, readLatexFiles, zipSources } from "./files";
 import { describeStatus, isBusy, shortStatus } from "./status";
 
-function MachineBar({ controller, machines, isFolder }: { controller: LatexController; machines: DocumentMachines | undefined; isFolder: boolean }) {
+function MachineBar({
+	controller,
+	machines,
+	isFolder,
+}: {
+	controller: LatexController;
+	machines: DocumentMachines | undefined;
+	isFolder: boolean;
+}) {
 	const status = useStore(controller.status);
 	const state = useStore(controller.state);
 	const { pages, problems, current } = state;
@@ -29,7 +38,9 @@ function MachineBar({ controller, machines, isFolder }: { controller: LatexContr
 	const hasErrors = problems.some((problem) => problem.severity === "error");
 	const able = machines?.list.filter((machine) => machine.canCompileLatex && (!isFolder || machine.canCompileLatexFolder === true)) ?? [];
 	const chosen = able.find((machine) => machine.id === controller.machineId);
-	const needsUpgrade = isFolder ? machines?.list.find((machine) => machine.canCompileLatex && machine.canCompileLatexFolder !== true) : undefined;
+	const needsUpgrade = isFolder
+		? machines?.list.find((machine) => machine.canCompileLatex && machine.canCompileLatexFolder !== true)
+		: undefined;
 	// When the toolbar already reports compile errors, do not repeat "Out of date" in a second bar.
 	const suppressOutOfDate = hasErrors && status.phase === "idle" && status.stale && !status.unsavedPreview;
 	const text = needsUpgrade
@@ -37,12 +48,16 @@ function MachineBar({ controller, machines, isFolder }: { controller: LatexContr
 		: suppressOutOfDate
 			? undefined
 			: describeStatus(status, hasPages, chosen !== undefined);
-	const upToDate = !suppressOutOfDate && hasPages && current && !hasErrors && state.phase !== "failed" && !status.stale && chosen !== undefined;
+	const upToDate =
+		!suppressOutOfDate && hasPages && current && !hasErrors && state.phase !== "failed" && !status.stale && chosen !== undefined;
 	const busy = !needsUpgrade && isBusy(status);
 	const showDropdown = !isFolder && chosen !== undefined;
 	if (!busy && !text && !showDropdown) return null;
 	return (
-		<div className="pointer-events-auto flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-[12px] text-muted" data-latex-status={needsUpgrade ? "upgrade" : status.phase}>
+		<div
+			className="pointer-events-auto flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-[12px] text-muted"
+			data-latex-status={needsUpgrade ? "upgrade" : status.phase}
+		>
 			{busy && <WorkingRing size={16} />}
 			<span role="status" className="min-w-0 flex-1 py-1 tnum">
 				{text ?? (upToDate ? "Up to date" : "")}
@@ -78,7 +93,13 @@ function LatexCanvas(props: ModeProps) {
 	const controller = useLatex(props.session);
 	const { machines } = props.shell;
 	useEffect(() => controller.setMachines(machines), [controller, machines]);
-	return <SourceCanvas {...props} controller={controller} notice={<MachineBar controller={controller} machines={machines} isFolder={isFolderSession(props.session)} />} />;
+	return (
+		<SourceCanvas
+			{...props}
+			controller={controller}
+			notice={<MachineBar controller={controller} machines={machines} isFolder={isFolderSession(props.session)} />}
+		/>
+	);
 }
 
 function LatexToolbar({ session }: ModeProps) {
@@ -98,13 +119,21 @@ function LatexMenuItems({ session, shell, toCanvas }: ModeProps & { toCanvas: ()
 		<>
 			<SourceMenuItems controller={controller} />
 			{folderController && (
-				<SavePdfMenuItem session={session} shell={shell} toCanvas={toCanvas} controller={folderController} stale={status.stale} busy={isBusy(status)} />
+				<SavePdfMenuItem
+					session={session}
+					shell={shell}
+					toCanvas={toCanvas}
+					controller={folderController}
+					stale={status.stale}
+					busy={isBusy(status)}
+				/>
 			)}
 		</>
 	);
 }
 
-const fileName = ({ session }: ModeProps, extension: string) => `${session.summary.get()?.title.replace(/[\\/:*?"<>|]/g, "-") || "document"}.${extension}`;
+const fileName = ({ session }: ModeProps, extension: string) =>
+	`${session.summary.get()?.title.replace(/[\\/:*?"<>|]/g, "-") || "document"}.${extension}`;
 
 const latexMode: DocumentMode = {
 	module: latexModule,
@@ -137,11 +166,18 @@ const latexMode: DocumentMode = {
 				return { filename: fileName(props, "pdf"), blob: await controller.currentPdf() };
 			},
 		},
-		{ id: "zip", label: "LaTeX sources (.zip)", run: async (props) => ({ filename: fileName(props, "zip"), blob: await zipSources(props.session) }) },
+		{
+			id: "zip",
+			label: "LaTeX sources (.zip)",
+			run: async (props) => ({ filename: fileName(props, "zip"), blob: await zipSources(props.session) }),
+		},
 		{
 			id: "tex",
 			label: "Main file (.tex)",
-			run: async (props) => ({ filename: fileName(props, "tex"), blob: new Blob([latexMain(props.session.doc)?.text?.toString() ?? ""], { type: "text/plain" }) }),
+			run: async (props) => ({
+				filename: fileName(props, "tex"),
+				blob: new Blob([latexMain(props.session.doc)?.text?.toString() ?? ""], { type: "text/plain" }),
+			}),
 		},
 	],
 };

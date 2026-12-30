@@ -27,7 +27,8 @@ export function writtenIn({ rows, names = [] }: RefusedEdit, schema: TableSchema
 	const said = new Set(lines.flat().map(({ text }) => text));
 	return [...lines, ...names.filter((name) => !said.has(name)).map((text) => [{ text }])].filter((line) => line.length > 0);
 }
-export const asLines = (written: ReturnType<typeof writtenIn>): string => written.map((line) => line.map(({ text }) => text).join("\t")).join("\n");
+export const asLines = (written: ReturnType<typeof writtenIn>): string =>
+	written.map((line) => line.map(({ text }) => text).join("\t")).join("\n");
 const counted = (n: number, one: string): string => `${formatNumber(n)} ${n === 1 ? one : `${one}s`}`;
 /** "12 rows, 3 columns, from Setup", and the text of a single cell in place of its size. It never has more than the start of the text. */
 export function pastedWords({ text, rows, columns, column, over }: PastedText): string {
@@ -47,14 +48,21 @@ export function keptEdit(edit: RefusedEdit, schema: TableSchema | undefined): Ke
 	}
 	if (paste) {
 		const what = pastedWords(paste);
-		return { label: `Paste: ${what}`, place: "", text: "", paste: { what, text: paste.text }, ...(paste.text === undefined && { problem: TEXT_TOO_LARGE }) };
+		return {
+			label: `Paste: ${what}`,
+			place: "",
+			text: "",
+			paste: { what, text: paste.text },
+			...(paste.text === undefined && { problem: TEXT_TOO_LARGE }),
+		};
 	}
 	const written = writtenIn(edit, schema);
 	const cells = written.flat();
 	const [first] = cells;
 	const text = sanitize(asLines(written));
 	if (!first) return { label: "An edit without text", place: "", text };
-	if (edit.rows.length === 0) return { label: "Name of a column, option, or view", place: "as the name of a column, option, or view", text };
+	if (edit.rows.length === 0)
+		return { label: "Name of a column, option, or view", place: "as the name of a column, option, or view", text };
 	if (cells.length > 1) return { label: `${cells.length} cells`, place: `in ${cells.length} cells`, text };
 	const column = first.column && sanitize(first.column);
 	return { label: column ? `Cell in ${column}` : "Cell", place: column ? `in ${column}` : "in a cell", text };

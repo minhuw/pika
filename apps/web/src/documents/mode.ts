@@ -16,8 +16,8 @@ import type {
 import type { ComponentType, ReactNode } from "react";
 import type * as Y from "yjs";
 import type { Changed } from "./canvas/changedPlace";
-import type { ProposalActions } from "./ProposalCard";
 import type { DocumentMachines } from "./host";
+import type { ProposalActions } from "./ProposalCard";
 
 /** The content of a table is not in the `Y.Doc`, so it has no `DocumentTypeModule`: `session.anchors` says where its places are. */
 export type ModeModule = (DocumentTypeModule & { readonly type: Exclude<KnownDocumentType, typeof tableType.type> }) | typeof tableType;
@@ -55,7 +55,7 @@ export interface ModeImport {
 	id: string;
 	/** "Markdown file" */
 	label: string;
-	/** As in `<input accept>`: ".md,.markdown". */
+	/** As in an accept attribute: ".md,.markdown". */
 	accept: string;
 	/**
 	 * Fills a new document. If it rejects, the shell deletes the document and shows the message.

@@ -3,16 +3,48 @@
  * buffer that the code view shows too. Review uses this buffer for Markdown. Decisions are local to the device. Git
  * owns version history.
  */
-import { elementAnchor, fileAnchor, parsePage, resolveFileAnchor, resolveWebAnchor, sourceAnchor, sourceFiles, webSource } from "@pika/docs-source";
+import {
+	elementAnchor,
+	fileAnchor,
+	parsePage,
+	resolveFileAnchor,
+	resolveWebAnchor,
+	sourceAnchor,
+	sourceFiles,
+	webSource,
+} from "@pika/docs-source";
 import { resolveAnchorRange, sourceOf } from "@pika/docs-text";
 import type { AgentChange, DocAnchor } from "@pika/documents";
-import { Check, ChevronDown, Code, Copy, GitCompare, ListChecks, MessageSquareMore, Monitor, MoreHorizontal, PanelLeft, PenLine, X } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+	Check,
+	ChevronDown,
+	Code,
+	Copy,
+	GitCompare,
+	ListChecks,
+	MessageSquareMore,
+	Monitor,
+	MoreHorizontal,
+	PanelLeft,
+	PenLine,
+	X,
+} from "lucide-react";
+import {
+	type KeyboardEvent,
+	type ReactNode,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
 import { LateFailure } from "../components/LateFailure";
-import { Callout, cn } from "../components/ui";
+import { Callout, cn, IconButton } from "../components/ui";
 import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
@@ -25,7 +57,6 @@ import {
 } from "../components/ui/dropdown-menu";
 import { copyText } from "../lib/clipboard";
 import { readLocal, writeLocal } from "../lib/storage";
-import { BAR_BUTTON } from "../nodes/chrome/Chrome";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { DocumentDiskBar } from "../nodes/DocumentDiskBar";
@@ -455,14 +486,32 @@ function TextFileView(props: OpenFileProps & { modeType: LocalDocumentMode; sess
 		(message: string, tone: Notice["tone"], undo?: () => void, keyboard?: boolean) => setNotice({ message, tone, undo, keyboard }),
 		[],
 	);
-	const local = useFileReview({ store, tab, root: props.root, branch: props.branch, agents, session, mode, view, connected, compact, activeChange, setActiveChange, revision: layoutRevision, notify });
+	const local = useFileReview({
+		store,
+		tab,
+		root: props.root,
+		branch: props.branch,
+		agents,
+		session,
+		mode,
+		view,
+		connected,
+		compact,
+		activeChange,
+		setActiveChange,
+		revision: layoutRevision,
+		notify,
+	});
 
 	// A search result, a link, or a chip that names a line.
 	const goTo = useView(session, (state) => state.goTo);
 	const { reveal: asked } = tab;
 	useEffect(() => {
 		if (!asked || !goTo) return;
-		const lines = sourceOf(session.doc).toString().split("\n").slice(0, asked.line - 1);
+		const lines = sourceOf(session.doc)
+			.toString()
+			.split("\n")
+			.slice(0, asked.line - 1);
 		goTo(lines.reduce((sum, line) => sum + line.length + 1, 0));
 		store.clearReveal(tab.key);
 	}, [asked, goTo, session, store, tab.key]);
@@ -491,7 +540,9 @@ function TextFileView(props: OpenFileProps & { modeType: LocalDocumentMode; sess
 const EMPTY_ATTENTION: readonly { path: string; tab: FileTab }[] = [];
 
 /** Local folder view (LaTeX / Typst / web): Direct and Review modes, foldable files & outline sidebar, and folder-wide disk attention. */
-function FolderFileView(props: OpenFileProps & { modeType: LocalDocumentMode; session: FolderSession; startedOffline?: boolean; mode: DocumentMode }) {
+function FolderFileView(
+	props: OpenFileProps & { modeType: LocalDocumentMode; session: FolderSession; startedOffline?: boolean; mode: DocumentMode },
+) {
 	const { store, tab, agents, session, mode, connected, startedOffline } = props;
 	const [activeChange, setActiveChange] = useState<string | null>(null);
 	const [layoutRevision, setLayoutRevision] = useState(0);
@@ -564,7 +615,10 @@ function FolderFileView(props: OpenFileProps & { modeType: LocalDocumentMode; se
 		if (session.modeType === "web" && relPath === webMainPath(session)) {
 			const content = webSource(session.doc).toString();
 			const lines = content.split("\n").slice(0, asked.line - 1);
-			const offset = Math.min(content.length, lines.reduce((sum, line) => sum + line.length + 1, 0));
+			const offset = Math.min(
+				content.length,
+				lines.reduce((sum, line) => sum + line.length + 1, 0),
+			);
 			if (content.length > 0) {
 				const start = offset < content.length ? offset : content.length - 1;
 				const end = Math.min(content.length, start + 1);
@@ -580,7 +634,10 @@ function FolderFileView(props: OpenFileProps & { modeType: LocalDocumentMode; se
 		if (file?.text) {
 			const content = file.text.toString();
 			const lines = content.split("\n").slice(0, asked.line - 1);
-			const offset = Math.min(content.length, lines.reduce((sum, line) => sum + line.length + 1, 0));
+			const offset = Math.min(
+				content.length,
+				lines.reduce((sum, line) => sum + line.length + 1, 0),
+			);
 			if (content.length > 0) {
 				const start = offset < content.length ? offset : content.length - 1;
 				const end = Math.min(content.length, start + 1);
@@ -955,7 +1012,13 @@ function FileViewBody({
 			setWriting((now) => now ?? { key: remark.id, anchor: remark.anchor, id: remark.id });
 		}
 		// Written on meanwhile, as in another window, it is another remark.
-		else if (remarks.all.get().find(({ id }) => id === remark.id)?.text.trim() === remark.text) remarks.remove(remark.id);
+		else if (
+			remarks.all
+				.get()
+				.find(({ id }) => id === remark.id)
+				?.text.trim() === remark.text
+		)
+			remarks.remove(remark.id);
 		setHanding(undefined);
 	};
 	const sendRemark = (remark: Draft) => {
@@ -1030,7 +1093,11 @@ function FileViewBody({
 			const tbWidth = tb ? tb.getBoundingClientRect().width : 0;
 			if (tbWidth > 0) toolbarPx.current = tbWidth;
 			const style = getComputedStyle(bar);
-			const inner = width - (Number.parseFloat(style.paddingLeft) || 0) - (Number.parseFloat(style.paddingRight) || 0) - (hasSidebarButton ? SIDEBAR_BUTTON_PX : 0);
+			const inner =
+				width -
+				(Number.parseFloat(style.paddingLeft) || 0) -
+				(Number.parseFloat(style.paddingRight) || 0) -
+				(hasSidebarButton ? SIDEBAR_BUTTON_PX : 0);
 			const stateEl = stateRef.current;
 			const stateWidth = stateEl ? stateEl.getBoundingClientRect().width : 0;
 			const stateRoom = stateWidth > 2 ? stateWidth + 6 : 0;
@@ -1042,23 +1109,42 @@ function FileViewBody({
 		const observer = new ResizeObserver(measure);
 		for (const el of [bar, actionsRef.current, stateRef.current]) if (el) observer.observe(el);
 		return () => observer.disconnect();
-	}, [compact, setCompact, hasSidebarButton, activeAbsent, Toolbar, comparing, local.preview, changes.length, left.length, connected, activeFileTab.saveError, activeFileTab.saving, activeFileTab.disk]);
-	const toolbar = Toolbar && !comparing && part("the document controls", <Toolbar key={local.preview ? "proposed" : "current"} {...shown} />);
+	}, [
+		compact,
+		setCompact,
+		hasSidebarButton,
+		activeAbsent,
+		Toolbar,
+		comparing,
+		local.preview,
+		changes.length,
+		left.length,
+		connected,
+		activeFileTab.saveError,
+		activeFileTab.saving,
+		activeFileTab.disk,
+	]);
+	const toolbar =
+		Toolbar && !comparing && part("the document controls", <Toolbar key={local.preview ? "proposed" : "current"} {...shown} />);
 	return (
 		<div ref={containerRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-page" data-open-file={tab.path}>
-			<div ref={barRef} className="@container/file flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 @max-[720px]/file:gap-1.5 @max-[720px]/file:px-3" data-file-bar="">
+			<div
+				ref={barRef}
+				className="@container/file flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 @max-[720px]/file:gap-1.5 @max-[720px]/file:px-3"
+				data-file-bar=""
+			>
 				{sidebar && (
-					<button
+					<IconButton
 						type="button"
-						className={BAR_BUTTON}
-						aria-label="Files and outline"
+						label="Files and outline"
+						variant="ghost"
 						aria-expanded={sidebar.open}
 						onClick={sidebar.toggle}
 						{...tip("Files and outline")}
 						data-folder-sidebar-toggle=""
 					>
 						<PanelLeft {...uiIcon()} />
-					</button>
+					</IconButton>
 				)}
 				<span className="flex min-w-0 items-center gap-1.5 overflow-hidden text-ui text-ink" {...tip(sanitize(shownPath))}>
 					<Monitor {...uiIcon(14)} className={cn("shrink-0 text-subtle", IN_ROOM)} />
@@ -1089,9 +1175,11 @@ function FileViewBody({
 				<span ref={actionsRef} className="ml-auto flex shrink-0 items-center gap-1">
 					{!comparing && local.bar}
 					{changes.length > 0 && (
-						<button
+						<Button
 							type="button"
-							className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm bg-yellow-soft px-2 text-meta font-medium whitespace-nowrap text-yellow tnum hover:brightness-95 @max-[720px]/file:gap-1 @max-[720px]/file:px-1.5"
+							size="sm"
+							variant="ghost"
+							className="shrink-0 gap-1.5 bg-yellow-soft font-medium whitespace-nowrap text-yellow tnum hover:brightness-95 @max-[720px]/file:gap-1 @max-[720px]/file:px-1.5"
 							onClick={review}
 							{...tip("Changed on disk since you opened it. Show the next change")}
 							data-file-changes={changes.length}
@@ -1101,7 +1189,7 @@ function FileViewBody({
 								{changes.length}
 								<span className={BAR_WORDS}>{changes.length === 1 ? " change" : " changes"}</span>
 							</span>
-						</button>
+						</Button>
 					)}
 					{left.length > 0 && !comparing && (
 						<Button
@@ -1130,7 +1218,12 @@ function FileViewBody({
 						</span>
 					)}
 					<DropdownMenu>
-						<DropdownMenuTrigger type="button" aria-label="More" className={BAR_BUTTON} {...tip("More")} data-file-menu="">
+						<DropdownMenuTrigger
+							aria-label="More"
+							{...tip("More")}
+							data-file-menu=""
+							render={<Button type="button" variant="ghost" size="icon-sm" />}
+						>
 							<MoreHorizontal {...uiIcon()} />
 						</DropdownMenuTrigger>
 						<DropdownMenuContent
@@ -1223,7 +1316,11 @@ function FileViewBody({
 			)}
 			{codeNotice}
 			{comparing ? (
-				renderComparison ? renderComparison(activeFileTab) : comparison
+				renderComparison ? (
+					renderComparison(activeFileTab)
+				) : (
+					comparison
+				)
 			) : (
 				<div className="@container relative flex min-h-0 min-w-0 flex-1">
 					{Sidebar && sidebar?.open && (
@@ -1233,12 +1330,18 @@ function FileViewBody({
 							data-document-sidebar={modeType}
 						>
 							<div className="flex h-11 shrink-0 items-center px-4">
-								<h2 className="min-w-0 flex-1 truncate text-meta text-subtle">{isFolder ? "Files" : (typeInfo(modeType)?.sidebarHeading ?? "Files")}</h2>
+								<h2 className="min-w-0 flex-1 truncate text-meta text-subtle">
+									{isFolder ? "Files" : (typeInfo(modeType)?.sidebarHeading ?? "Files")}
+								</h2>
 							</div>
 							{part("the document sidebar", <Sidebar key={local.preview ? "proposed" : "current"} {...shown} />)}
 						</aside>
 					)}
-					<div className="group/canvas relative flex min-h-0 min-w-0 flex-1 flex-col" data-document-canvas-area="" onKeyDownCapture={local.onKeyDownCapture}>
+					<div
+						className="group/canvas relative flex min-h-0 min-w-0 flex-1 flex-col"
+						data-document-canvas-area=""
+						onKeyDownCapture={local.onKeyDownCapture}
+					>
 						<OnlyHere session={session} readOnly={false} onEmpty={() => liveHandle()?.focus()} />
 						<div
 							ref={canvas}
@@ -1256,7 +1359,12 @@ function FileViewBody({
 							<FileRemark
 								key={writing.key}
 								remarks={remarks}
-								at={{ anchor: writing.anchor, label: writing.anchor.label, quote: writing.anchor.quote, rect: () => rectOfRemark((writing.id && placeOf(writing.id)) || writing.anchor) }}
+								at={{
+									anchor: writing.anchor,
+									label: writing.anchor.label,
+									quote: writing.anchor.quote,
+									rect: () => rectOfRemark((writing.id && placeOf(writing.id)) || writing.anchor),
+								}}
 								known={waiting.find(({ id }) => id === writing.id)}
 								revision={layoutRevision}
 								blocked={agents ? undefined : NO_AGENT}
@@ -1277,7 +1385,9 @@ function FileViewBody({
 								canComment={false}
 								onComment={() => {}}
 								onAsk={startRemark}
-								{...(SelectionTools ? { tools: part("the formatting", <SelectionTools {...shown} />), onLeave: () => liveHandle()?.focus() } : {})}
+								{...(SelectionTools
+									? { tools: part("the formatting", <SelectionTools {...shown} />), onLeave: () => liveHandle()?.focus() }
+									: {})}
 							/>
 						)}
 						{local.cards}
@@ -1288,10 +1398,21 @@ function FileViewBody({
 								data-document-notice={notice.tone}
 							>
 								<span className={cn("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
-								{notice.undo && <Button ref={undoButton} type="button" size="sm" variant="ghost" onClick={notice.undo}>Undo</Button>}
-								<button type="button" aria-label="Dismiss" onClick={() => setNotice(null)} className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs ws-ghost">
+								{notice.undo && (
+									<Button ref={undoButton} type="button" size="sm" variant="ghost" onClick={notice.undo}>
+										Undo
+									</Button>
+								)}
+								<IconButton
+									type="button"
+									label="Dismiss"
+									size="icon-xs"
+									variant="ghost"
+									className="rounded-xs"
+									onClick={() => setNotice(null)}
+								>
 									<X {...uiIcon()} />
-								</button>
+								</IconButton>
 							</div>
 						)}
 					</div>
@@ -1390,10 +1511,9 @@ function AgentChoice({ agents, targetId, onChoose }: { agents: FileAgents; targe
 	return (
 		<DropdownMenu>
 			<DropdownMenuTrigger
-				type="button"
 				aria-label={`For ${name}. Choose another agent`}
-				className="-ml-1 inline-flex h-6 max-w-full items-center gap-1 rounded-xs px-1 text-meta ws-ghost"
 				data-remark-receiver={target?.id ?? ""}
+				render={<Button type="button" size="xs" variant="ghost" className="-ml-1 max-w-full rounded-xs text-meta" />}
 			>
 				<span className="min-w-0 truncate">For {name}</span>
 				<ChevronDown {...uiIcon(14)} className="shrink-0" />
@@ -1408,7 +1528,9 @@ function AgentChoice({ agents, targetId, onChoose }: { agents: FileAgents; targe
 						className={cn(each.disabledReason !== undefined && "h-auto items-start py-1")}
 						data-remark-receiver-option={each.id}
 					>
-						<DropdownMenuIcon>{each.id === target?.id ? <Check {...uiIcon()} /> : each.mark ? <StatusGlyph mark={each.mark} size={14} /> : null}</DropdownMenuIcon>
+						<DropdownMenuIcon>
+							{each.id === target?.id ? <Check {...uiIcon()} /> : each.mark ? <StatusGlyph mark={each.mark} size={14} /> : null}
+						</DropdownMenuIcon>
 						{each.disabledReason !== undefined ? (
 							<span className="min-w-0">
 								<span className="block truncate">{sanitize(each.label)}</span>

@@ -31,7 +31,8 @@ export async function sendFile(transport: LatexTransport, document: string, { pa
 
 export async function readOutput(transport: LatexTransport, document: string, { hash, size }: LatexOutput): Promise<Uint8Array> {
 	const { machine } = transport;
-	if (!Number.isSafeInteger(size) || size < 0 || size > LATEX_LIMITS.pdfBytes) throw new Error(`${machine.name} made an output of ${size} bytes, which is too large`);
+	if (!Number.isSafeInteger(size) || size < 0 || size > LATEX_LIMITS.pdfBytes)
+		throw new Error(`${machine.name} made an output of ${size} bytes, which is too large`);
 	const bytes = new Uint8Array(size);
 	let next = 0;
 	const read = async () => {
@@ -40,7 +41,10 @@ export async function readOutput(transport: LatexTransport, document: string, { 
 			next += LATEX_LIMITS.chunkBytes;
 			const { data } = await transport.request("latex.read", { document, hash, offset }).catch((error: unknown) => {
 				if ((error as { code?: unknown } | null)?.code !== "not_found") throw error;
-				throw new Error(`${machine.name} no longer has the output of this compilation. Another window may have compiled the document meanwhile; compile it again.`, { cause: error });
+				throw new Error(
+					`${machine.name} no longer has the output of this compilation. Another window may have compiled the document meanwhile; compile it again.`,
+					{ cause: error },
+				);
 			});
 			const piece = fromBase64Url(data);
 			if (piece?.length !== Math.min(LATEX_LIMITS.chunkBytes, size - offset)) throw new Error(`${machine.name} sent an incomplete output`);

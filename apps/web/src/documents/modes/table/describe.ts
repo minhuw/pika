@@ -3,6 +3,7 @@ import type { DocAnchor } from "@pika/documents";
 import {
 	cellAnchor,
 	columnAnchor,
+	placeOfAnchor,
 	type QueryState,
 	type RowId,
 	rangeLabel,
@@ -16,7 +17,6 @@ import {
 	type TableSchema,
 	type TableView,
 	tableAnchor,
-	placeOfAnchor,
 } from "@pika/documents/table";
 import { formatNumber, shownText } from "./CellView";
 import { filterForAgent } from "./filters";
@@ -53,10 +53,15 @@ export function titleOf(schema: TableSchema, row: Row): string {
 	const primary = schema.columns.find((column) => column.id === schema.primaryColumnId);
 	return (primary && textOf(primary, row).replaceAll("\n", " ")) || "Untitled";
 }
-const shortened = (text: string, chars: number): string => (text.length > chars ? `${text.slice(0, chars - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text);
+const shortened = (text: string, chars: number): string =>
+	text.length > chars ? `${text.slice(0, chars - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text;
 /** The first lines, as many as fit, and how many are missing. */
 function quoteOf(lines: readonly string[], count: number, what = ""): string {
-	const text = (n: number) => [...lines.slice(0, n).map((line) => shortened(line, QUOTED_CHARS - 50)), ...(count > n ? [`and ${formatNumber(count - n)} more${what}`] : [])].join("\n");
+	const text = (n: number) =>
+		[
+			...lines.slice(0, n).map((line) => shortened(line, QUOTED_CHARS - 50)),
+			...(count > n ? [`and ${formatNumber(count - n)} more${what}`] : []),
+		].join("\n");
 	let n = lines.length;
 	while (n > 1 && text(n).length > QUOTED_CHARS) n--;
 	return text(n);
@@ -65,7 +70,13 @@ function quoteOf(lines: readonly string[], count: number, what = ""): string {
  * A comment stays at the first place, but is about all of them: what its anchor stores is what the field for it shows. `ids`: all of the
  * range, or undefined when not every one is known, because a part of them would claim to be the whole.
  */
-function describeRange([first, ...more]: readonly DocAnchor[], quote: string, range: TableRange, about: string, ids: TableRangeIds | undefined): Described {
+function describeRange(
+	[first, ...more]: readonly DocAnchor[],
+	quote: string,
+	range: TableRange,
+	about: string,
+	ids: TableRangeIds | undefined,
+): Described {
 	const anchor = tableAnchor(placeOfAnchor(first!)!, { quote, label: rangeLabel(range) }, ids);
 	return { anchor, ...(more.length > 0 && { more }), quote: anchor.quote, label: anchor.label, about };
 }
@@ -84,7 +95,9 @@ function aboutRange({ schema, view, input, query }: ShownIn, what: readonly stri
 		...(input?.reviewRows ? ["Only rows with open proposals are shown, so the row numbers count those alone"] : []),
 		`Sort: ${sorts.length > 0 ? JSON.stringify(sorts) : "none, the manual order"}`,
 		...(view.group ? [`Grouped by: ${JSON.stringify(names(view.group.columnId))}`] : []),
-		...(query && query.ignored.length > 0 ? [`Not applied: ${JSON.stringify(query.ignored.map(({ part, columnId }) => ({ part, column: names(columnId) })))}`] : []),
+		...(query && query.ignored.length > 0
+			? [`Not applied: ${JSON.stringify(query.ignored.map(({ part, columnId }) => ({ part, column: names(columnId) })))}`]
+			: []),
 	].join("\n");
 }
 /** `first` and `last` count from 1. The last row can be one that never was on screen. */
@@ -101,14 +114,22 @@ export function describeRow(schema: TableSchema, row: Row): Described {
 	const anchor = rowAnchor(row.id, { quote: title, label: title });
 	return { anchor, quote: title, label: anchor.label };
 }
-const titles = (schema: TableSchema, rows: readonly Row[]) => rows.slice(0, QUOTED_ROWS).map((row) => shortened(titleOf(schema, row), VALUE_CHARS));
+const titles = (schema: TableSchema, rows: readonly Row[]) =>
+	rows.slice(0, QUOTED_ROWS).map((row) => shortened(titleOf(schema, row), VALUE_CHARS));
 
 /**
  * Whole rows. `rows` are the first ones in order, at least one; `last` ends the range, and `count` says how many there are. `ids` are
  * those of all rows, if known. No columns are stored, also when the view hides some: a row selected by its number is the record, as a
  * comment on one row is, and as Delete takes it.
  */
-export function describeRows(shown: ShownIn, rows: readonly Row[], last: Row | undefined, count: number, from: number, ids?: readonly RowId[]): Described {
+export function describeRows(
+	shown: ShownIn,
+	rows: readonly Row[],
+	last: Row | undefined,
+	count: number,
+	from: number,
+	ids?: readonly RowId[],
+): Described {
 	const { schema, view } = shown;
 	if (count === 1) return describeRow(schema, rows[0]!);
 	const named = rows.length === count && count <= NAMED ? rows : [rows[0]!, ...(last ? [last] : [])];
@@ -130,7 +151,13 @@ export function describeCards(shown: ShownIn, rows: readonly Row[], ids: readonl
 		(rows.length === ids.length && ids.length <= NAMED ? rows : rows.slice(0, 1)).map((row) => describeRow(schema, row).anchor),
 		quoteOf(titles(schema, rows), ids.length),
 		{ rows: { count: ids.length, cards: true }, view: view.name },
-		aboutRange(shown, [`Cards of a board: ${formatNumber(ids.length)}, row ids ${named.join(" ")}${rest > 0 ? ` and ${formatNumber(rest)} more that are not named here` : ""}`], []),
+		aboutRange(
+			shown,
+			[
+				`Cards of a board: ${formatNumber(ids.length)}, row ids ${named.join(" ")}${rest > 0 ? ` and ${formatNumber(rest)} more that are not named here` : ""}`,
+			],
+			[],
+		),
 		ids.length > MOST_RANGE_IDS ? undefined : { rowIds: ids },
 	);
 }
@@ -138,20 +165,40 @@ export function describeCards(shown: ShownIn, rows: readonly Row[], ids: readonl
  * Whole columns; with `all`, everything the view shows. `ids`: "every" when the view shows all rows of the table, else the ids of those it
  * shows, if known. Columns are always named, because the view can hide some, and others can come later.
  */
-export function describeColumns(shown: ShownIn, columns: readonly TableColumn[], all?: { rows: number }, ids?: readonly RowId[] | "every"): Described {
+export function describeColumns(
+	shown: ShownIn,
+	columns: readonly TableColumn[],
+	all?: { rows: number },
+	ids?: readonly RowId[] | "every",
+): Described {
 	const [first, last] = [columns[0]!, columns.at(-1)!];
 	const named = columns.slice(0, NAMED).map((column) => columnAnchor(column.id, { quote: column.name, label: column.name }));
 	if (columns.length === 1 && !all) return { anchor: named[0]!, quote: first.name, label: named[0]!.label };
 	return describeRange(
 		named,
-		quoteOf(columns.slice(0, NAMED).map((column) => shortened(column.name, VALUE_CHARS)), columns.length),
-		{ columns: { first: first.name, last: last.name, count: columns.length }, ...(all && { rows: { count: all.rows } }), view: shown.view.name },
+		quoteOf(
+			columns.slice(0, NAMED).map((column) => shortened(column.name, VALUE_CHARS)),
+			columns.length,
+		),
+		{
+			columns: { first: first.name, last: last.name, count: columns.length },
+			...(all && { rows: { count: all.rows } }),
+			view: shown.view.name,
+		},
 		aboutRange(shown, [all ? `Rows: all ${formatNumber(all.rows)} of the view` : "Whole columns"], columns),
 		ids && { ...(ids !== "every" && { rowIds: ids }), columnIds: columns.map(({ id }) => id) },
 	);
 }
 /** A rectangle of more than one cell. `rows`, `last`, `count`, `from`, and `ids` as in `describeRows`. */
-export function describeCells(shown: ShownIn, rows: readonly Row[], last: Row | undefined, count: number, from: number, columns: readonly TableColumn[], ids?: readonly RowId[]): Described {
+export function describeCells(
+	shown: ShownIn,
+	rows: readonly Row[],
+	last: Row | undefined,
+	count: number,
+	from: number,
+	columns: readonly TableColumn[],
+	ids?: readonly RowId[],
+): Described {
 	const { schema, view } = shown;
 	const [left, right] = [columns[0]!, columns.at(-1)!];
 	const named: readonly [Row, TableColumn][] =
@@ -200,7 +247,10 @@ export interface RowsView {
 }
 
 /** The part of a rectangle inside a frame, or null when nothing of it is left. */
-export function clipped(rect: { left: number; top: number; right: number; bottom: number }, frame: { left: number; top: number; right: number; bottom: number }): DOMRect | null {
+export function clipped(
+	rect: { left: number; top: number; right: number; bottom: number },
+	frame: { left: number; top: number; right: number; bottom: number },
+): DOMRect | null {
 	const [left, top] = [Math.max(rect.left, frame.left), Math.max(rect.top, frame.top)];
 	const [right, bottom] = [Math.min(rect.right, frame.right), Math.min(rect.bottom, frame.bottom)];
 	return right > left && bottom > top ? new DOMRect(left, top, right - left, bottom - top) : null;

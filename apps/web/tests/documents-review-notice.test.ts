@@ -40,7 +40,11 @@ it("reports all four stale places once, across separate proposals or several pla
 it("counts only the submitted subset and distinguishes a text conflict from a dependency or a new revision", () => {
 	const proposal = group([words("one"), words("two"), fresh, { ...fresh, key: "also" }], [fresh]);
 	const items = [{ id: "0", revision: 1, places: ["one", "ok", "also"] }];
-	const result = { decided: ["split"], places: [{ id: "split", revision: 1, count: 2 }], left: [{ id: "0", why: "1 place left open. " + why }] };
+	const result = {
+		decided: ["split"],
+		places: [{ id: "split", revision: 1, count: 2 }],
+		left: [{ id: "0", why: "1 place left open. " + why }],
+	};
 	expect(decisionNotice("accept", items, [proposal], result)).toBe("Accepted 2. 1 place left open, because its words have changed.");
 	result.left[0]!.why = "1 place left open. The line needs both shapes.";
 	expect(decisionNotice("accept", items, [proposal], result)).toBe("Accepted 2. 1 place left open. The line needs both shapes.");
@@ -51,13 +55,17 @@ it("counts only the submitted subset and distinguishes a text conflict from a de
 it("does not use a revised script to count a decision on the previous version", () => {
 	const proposal = group([fresh, words("changed")]);
 	const update = "The agent updated this proposal. Review it again.";
-	expect(decisionNotice("reject", [{ id: "0", revision: 2 }], [proposal], {
-		decided: [],
-		left: [{ id: "0", why: update }],
-	})).toBe("Not rejected. " + update);
-	expect(decisionNotice("reject", proposal.edits, [proposal], {
-		decided: ["0"],
-		places: [{ id: "0", revision: 1, count: 2 }],
-		left: [],
-	})).toBe("Rejected 2.");
+	expect(
+		decisionNotice("reject", [{ id: "0", revision: 2 }], [proposal], {
+			decided: [],
+			left: [{ id: "0", why: update }],
+		}),
+	).toBe("Not rejected. " + update);
+	expect(
+		decisionNotice("reject", proposal.edits, [proposal], {
+			decided: ["0"],
+			places: [{ id: "0", revision: 1, count: 2 }],
+			left: [],
+		}),
+	).toBe("Rejected 2.");
 });

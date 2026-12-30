@@ -18,7 +18,18 @@ const reject = async () => never();
  * The editor names a whole `DocumentSession` as its session, but uses only what a row's text has as well. What is missing is empty here,
  * and says so when it is called.
  */
-function asDocument({ rowId, doc, localOrigin, awareness, assets, summary, presence, readOnly, connection, close }: RowTextSession): DocumentSession {
+function asDocument({
+	rowId,
+	doc,
+	localOrigin,
+	awareness,
+	assets,
+	summary,
+	presence,
+	readOnly,
+	connection,
+	close,
+}: RowTextSession): DocumentSession {
 	return {
 		id: rowId,
 		doc,
@@ -88,7 +99,18 @@ export default function PageText({ table, text, shell, readOnly, holder, place }
 	}, [text, holder, place]);
 	// Selections and places in here are none of the table's, so the shell hears nothing of them.
 	const inner = useMemo<ModeShell>(
-		() => ({ ...shell, readOnly, threads: [], changes: [], pending: [], activeChange: null, setSelection: () => {}, activateThread: () => {}, activateChange: () => {}, bind: () => () => {} }),
+		() => ({
+			...shell,
+			readOnly,
+			threads: [],
+			changes: [],
+			pending: [],
+			activeChange: null,
+			setSelection: () => {},
+			activateThread: () => {},
+			activateChange: () => {},
+			bind: () => () => {},
+		}),
 		[shell, readOnly],
 	);
 	return (

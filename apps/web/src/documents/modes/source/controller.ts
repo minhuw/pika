@@ -2,17 +2,26 @@
  * What the shared canvas, preview, sidebar and toolbar need from a document that is typeset from source files, and the
  * part of it that does not depend on the engine. Nothing here loads an engine: each mode brings its own.
  */
-import { createStore, type DocumentSession, type Store } from "@pika/documents";
+
 import { type SourceFile, sourceFiles } from "@pika/docs-source";
+import { createStore, type DocumentSession, type Store } from "@pika/documents";
 import { type ComponentType, useEffect, useState } from "react";
 import * as Y from "yjs";
-import type { EngineFile, EngineHeading, EnginePage, EnginePlace, EngineProblem, EngineResult, TypesetEngine } from "../typst/engine/engine";
-import { isFolderSession } from "../../files/folder";
 import { LateError, onConnectionBack } from "../../../lib/late";
 import { isPhoneViewport } from "../../../lib/phone";
+import { isFolderSession } from "../../files/folder";
 import { composingNow, subscribeComposing } from "../table/composing";
-import type { SourceLanguage } from "./SourceEditor";
+import type {
+	EngineFile,
+	EngineHeading,
+	EnginePage,
+	EnginePlace,
+	EngineProblem,
+	EngineResult,
+	TypesetEngine,
+} from "../typst/engine/engine";
 import { readLayout, rememberLayout } from "./layout";
+import type { SourceLanguage } from "./SourceEditor";
 import type { SplitView } from "./Split";
 
 type SourceTarget = EnginePlace & { focus?: boolean };
@@ -232,7 +241,8 @@ export class FilesController implements SourceController {
 			return isBack && file.text ? [{ file, start: 0, end: 0 }] : [];
 		});
 		const [first] = changed;
-		if (first && !changed.some(({ file }) => file.id === activeId)) this.show({ path: first.file.path, start: first.start, end: first.end, focus: true });
+		if (first && !changed.some(({ file }) => file.id === activeId))
+			this.show({ path: first.file.path, start: first.start, end: first.end, focus: true });
 	};
 
 	constructor(session: DocumentSession, options: FilesControllerOptions) {
@@ -244,13 +254,25 @@ export class FilesController implements SourceController {
 		const mainId = options.files.mainOf(session.doc)?.id;
 		const folder = isFolderSession(session) ? session : undefined;
 		const initialActiveId =
-			(folder && files.some((file) => file.id === folder.openedFileId && (file.text || options.Asset)) ? folder.openedFileId : undefined) ?? mainId;
+			(folder && files.some((file) => file.id === folder.openedFileId && (file.text || options.Asset)) ? folder.openedFileId : undefined) ??
+			mainId;
 		this.#activePath = files.find((file) => file.id === initialActiveId)?.path;
 		this.state = createStore<SourceState>({
-			files, mainId, activeId: initialActiveId, view: "split", zoom: "fit", phase: "loading", pages: [], problems: [], current: true, outline: [],
+			files,
+			mainId,
+			activeId: initialActiveId,
+			view: "split",
+			zoom: "fit",
+			phase: "loading",
+			pages: [],
+			problems: [],
+			current: true,
+			outline: [],
 			...this.#layout(),
 		});
-		this.undo = folder ? folder.undo : new Y.UndoManager([session.doc.getMap("files"), this.#settings], { trackedOrigins: new Set([session.localOrigin]) });
+		this.undo = folder
+			? folder.undo
+			: new Y.UndoManager([session.doc.getMap("files"), this.#settings], { trackedOrigins: new Set([session.localOrigin]) });
 		folder?.setActiveFileId(initialActiveId);
 	}
 
@@ -323,7 +345,9 @@ export class FilesController implements SourceController {
 		}
 
 		const fallbackId =
-			(folder && files.some((file) => file.id === folder.openedFileId && (file.text || this.mode.Asset)) ? folder.openedFileId : undefined) ?? mainId;
+			(folder && files.some((file) => file.id === folder.openedFileId && (file.text || this.mode.Asset))
+				? folder.openedFileId
+				: undefined) ?? mainId;
 		this.#activePath = files.find((file) => file.id === fallbackId)?.path;
 		this.patch({ files, mainId, activeId: fallbackId, absent: undefined });
 		folder?.setActiveFileId(fallbackId);
@@ -348,9 +372,7 @@ export class FilesController implements SourceController {
 					this.#readFiles();
 				}
 			});
-			this.#stopFolderDisk = isFolderSession(this.session)
-				? this.session.compile.diskVersion?.subscribe(this.#replaced)
-				: undefined;
+			this.#stopFolderDisk = isFolderSession(this.session) ? this.session.compile.diskVersion?.subscribe(this.#replaced) : undefined;
 			if (isFolderSession(this.session)) {
 				const folder = this.session;
 				this.#lastBranch = folder.branch.get();
@@ -460,7 +482,11 @@ export class FilesController implements SourceController {
 		const waitingIds = new Set<string>();
 		for (const { path, text, asset } of currentFiles) {
 			if (seen.has(path)) {
-				problems.push({ severity: "warning", message: `Two files are named ${path}. Only one of them is used; rename the other.`, hints: [] });
+				problems.push({
+					severity: "warning",
+					message: `Two files are named ${path}. Only one of them is used; rename the other.`,
+					hints: [],
+				});
 				continue;
 			}
 			seen.add(path);
@@ -482,7 +508,11 @@ export class FilesController implements SourceController {
 						files.push({ path, content: { id, bytes: outcome.value } });
 					} else {
 						const error = outcome.reason;
-						problems.push({ severity: "error", message: `${path} could not be loaded: ${error instanceof Error ? error.message : error}`, hints: [] });
+						problems.push({
+							severity: "error",
+							message: `${path} could not be loaded: ${error instanceof Error ? error.message : error}`,
+							hints: [],
+						});
 					}
 				}
 			} finally {
@@ -514,7 +544,8 @@ export class FilesController implements SourceController {
 		if (this.#run) return await this.#run.done;
 		const { mainId, files } = this.state.get();
 		const main = files.find((file) => file.id === mainId);
-		if (!main) return this.patch({ phase: "ready", current: false, problems: [{ severity: "error", message: this.mode.words.noMain, hints: [] }] });
+		if (!main)
+			return this.patch({ phase: "ready", current: false, problems: [{ severity: "error", message: this.mode.words.noMain, hints: [] }] });
 		const run: Run = { mainId: main.id, again: false };
 		this.#run = run;
 		run.done = this.#typesetOnce(run, engine, main.path, follows);
@@ -605,7 +636,11 @@ export class FilesController implements SourceController {
 		const { view, activeId } = this.state.get();
 		if (file.id !== activeId) this.open(file.id);
 		else if (isFolderSession(this.session)) this.session.setActiveFileId(file.id);
-		this.patch({ absent: undefined, target: place, ...(view === "preview" && { view: (isPhoneViewport() ? "source" : "split") as SplitView }) });
+		this.patch({
+			absent: undefined,
+			target: place,
+			...(view === "preview" && { view: (isPhoneViewport() ? "source" : "split") as SplitView }),
+		});
 	}
 }
 
@@ -620,7 +655,11 @@ export function openSourceFile(session: DocumentSession, id: string): boolean {
 }
 
 /** The one controller of a session, running while the calling view is mounted. Each mode has its own `known`. */
-export function useSourceController<C extends FilesController>(known: WeakMap<DocumentSession, C>, session: DocumentSession, create: (session: DocumentSession) => C): C {
+export function useSourceController<C extends FilesController>(
+	known: WeakMap<DocumentSession, C>,
+	session: DocumentSession,
+	create: (session: DocumentSession) => C,
+): C {
 	let found = known.get(session);
 	if (!found) known.set(session, (found = create(session)));
 	const [controller] = useState(found);

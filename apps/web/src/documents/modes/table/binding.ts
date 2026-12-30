@@ -3,7 +3,17 @@
  * whichever shows it.
  */
 import type { DocAnchor } from "@pika/documents";
-import { addressOfPlace, type ColumnId, placeOfAnchor, rangeIdsOfAnchor, rangeOfAnchor, tableAnchor, type TablePlace, type TableRangeIds, type TableSchema } from "@pika/documents/table";
+import {
+	addressOfPlace,
+	type ColumnId,
+	placeOfAnchor,
+	rangeIdsOfAnchor,
+	rangeOfAnchor,
+	type TablePlace,
+	type TableRangeIds,
+	type TableSchema,
+	tableAnchor,
+} from "@pika/documents/table";
 import { type RefObject, useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { ModeProps, ModeSelection } from "../../mode";
@@ -34,8 +44,15 @@ const boxOf = (element: Element | null | undefined): DOMRect | null => {
 
 /** The stored label of a range. Only the names of its columns are cut: the number of rows and the view stay. */
 function aboutRange(range: string): string {
-	const [, names = "", rest = range] = /^(.*)(, (?:row [\d,]+|[\d,]+ rows, from row [\d,]+|all [\d,]+ rows?|[\d,]+ columns), view “.*”)$/.exec(range) ?? [];
-	const short = names.length > NAMES_CHARS ? `${names.slice(0, NAMES_CHARS - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…` : names;
+	const [, names = "", rest = range] =
+		/^(.*)(, (?:row [\d,]+|[\d,]+ rows, from row [\d,]+|all [\d,]+ rows?|[\d,]+ columns), view “.*”)$/.exec(range) ?? [];
+	const short =
+		names.length > NAMES_CHARS
+			? `${names
+					.slice(0, NAMES_CHARS - 1)
+					.replace(/[\uD800-\uDBFF]$/, "")
+					.trimEnd()}…`
+			: names;
 	return ` This comment was on: ${short}${rest}.`;
 }
 const NAMES_CHARS = 50;
@@ -80,7 +97,10 @@ class Binding {
 		this.stops.push(
 			state.subscribe((now, before) => {
 				// Other rows, with the caret on the first one: nobody chose that cell.
-				if (this.where === "view" && (now.search !== before.search || now.quickFilter !== before.quickFilter || now.viewId !== before.viewId)) {
+				if (
+					this.where === "view" &&
+					(now.search !== before.search || now.quickFilter !== before.quickFilter || now.viewId !== before.viewId)
+				) {
 					this.where = undefined;
 					this.tell(null);
 				}
@@ -243,20 +263,34 @@ class Binding {
 		const left = firstLeft(place, ids, gone);
 		if (!left) return false;
 		const isFirst = addressOfPlace(left) === addressOfPlace(place);
-		return this.jumpToFirst(isFirst ? anchor : tableAnchor(left, anchor), focus, { isFirst, reason: goneText(ids, gone) || REASONS[outcome] });
+		return this.jumpToFirst(isFirst ? anchor : tableAnchor(left, anchor), focus, {
+			isFirst,
+			reason: goneText(ids, gone) || REASONS[outcome],
+		});
 	}
-	private async arriveAtRange(view: RowsView, anchor: DocAnchor, ids: TableRangeIds, focus: boolean, superseded: () => boolean): Promise<boolean> {
+	private async arriveAtRange(
+		view: RowsView,
+		anchor: DocAnchor,
+		ids: TableRangeIds,
+		focus: boolean,
+		superseded: () => boolean,
+	): Promise<boolean> {
 		this.arriveIn(view, focus);
 		if (ids.rowIds) await this.untilArrived(view, superseded);
 		if (superseded()) return true;
 		this.look();
 		const isBoard = tableStore(this.session).getState().board === view;
 		const range = rangeOfAnchor(anchor);
-		if (isBoard && ids.columnIds && range !== undefined) this.shell().notify(`The cards of these cells are selected.${aboutRange(range)}`, "info");
+		if (isBoard && ids.columnIds && range !== undefined)
+			this.shell().notify(`The cards of these cells are selected.${aboutRange(range)}`, "info");
 		return true;
 	}
 	/** A comment on a range keeps only its first place for certain, so this says what else it was about. `reason`: why not all of it is selected. */
-	private async jumpToFirst(anchor: DocAnchor, focus: boolean, { isFirst = true, reason }: { isFirst?: boolean; reason?: string | undefined } = {}): Promise<boolean> {
+	private async jumpToFirst(
+		anchor: DocAnchor,
+		focus: boolean,
+		{ isFirst = true, reason }: { isFirst?: boolean; reason?: string | undefined } = {},
+	): Promise<boolean> {
 		const range = rangeOfAnchor(anchor);
 		const revealed = this.reveal(anchor, focus);
 		const mine = this.reveals;
@@ -278,7 +312,9 @@ class Binding {
 		if (!now) return undefined;
 		// A board selects the whole card, whatever was commented on in it.
 		const isCard = tableStore(this.session).getState().board === this.view;
-		const isIt = isCard ? now.kind === "row" && place.kind !== "column" && now.rowId === place.rowId : addressOfPlace(now) === addressOfPlace(place);
+		const isIt = isCard
+			? now.kind === "row" && place.kind !== "column" && now.rowId === place.rowId
+			: addressOfPlace(now) === addressOfPlace(place);
 		return isIt ? `Only the first ${isCard ? "card" : now.kind}${left} is selected.` : undefined;
 	}
 	private async reveal(anchor: DocAnchor, focus = true): Promise<boolean> {

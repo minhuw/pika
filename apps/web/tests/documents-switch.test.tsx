@@ -34,7 +34,9 @@ describe("The segmented switch of Documents", () => {
 			</>,
 		);
 		expect(new Set(parts().map((part) => part.className)).size).toBe(1);
-		const hover = parts()[0]!.className.split(" ").filter((name) => name.startsWith("hover:"));
+		const hover = parts()[0]!
+			.className.split(" ")
+			.filter((name) => name.startsWith("hover:"));
 		expect(hover.sort()).toEqual(["hover:bg-transparent", "hover:text-ink"]);
 	});
 });

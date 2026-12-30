@@ -1,9 +1,9 @@
-import { QueryClient } from "@tanstack/react-query";
 import { CAPABILITIES, DOCUMENTS_CAPABILITY } from "@pika/protocol";
+import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserRouter } from "react-router";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
 import type { CloudConversationSummary } from "../src/lib/cloud";
@@ -95,7 +95,8 @@ describe("Documents in the workspace", () => {
 			capabilities: ["terminal", "files", "agent"],
 			agents: [makeAgent("atlas")],
 			initialPath: "/workspace/n1/agent:atlas",
-			fetchOverride: (url) => (url.includes("/api/health") ? jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features }) : undefined),
+			fetchOverride: (url) =>
+				url.includes("/api/health") ? jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features }) : undefined,
 		});
 		fireEvent.click(await el("[data-mode-switcher-trigger]", firstRender));
 		await el("[data-mode-arc-overlay] [data-major-mode='code']");
@@ -163,7 +164,9 @@ describe("Documents in the workspace", () => {
 			fetchOverride: (url) =>
 				url.includes("/api/health")
 					? jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents"] })
-					: url.includes("/api/v1/documents") ? jsonResponse(SUMMARY) : undefined,
+					: url.includes("/api/v1/documents")
+						? jsonResponse(SUMMARY)
+						: undefined,
 		});
 		try {
 			await el("[data-toggle-companion]", firstRender);
@@ -177,7 +180,9 @@ describe("Documents in the workspace", () => {
 			fake.onMessage = () => {};
 			// Such a tab holds the node on the screen of its files, which is not this one.
 			if (fileOpen) {
-				const snapshot = { tabs: [{ kind: "file", key: "file:/repo/a.md", path: "/repo/a.md", body: { kind: "loading" }, document: {} }] } as unknown as EditorSnapshot;
+				const snapshot = {
+					tabs: [{ kind: "file", key: "file:/repo/a.md", path: "/repo/a.md", body: { kind: "loading" }, document: {} }],
+				} as unknown as EditorSnapshot;
 				vi.spyOn(stores!.for("n1"), "getSnapshot").mockReturnValue(snapshot);
 			}
 			await act(async () => {
@@ -215,7 +220,9 @@ describe("Documents in the workspace", () => {
 
 	it("shows the document again when Back comes before the other page is rendered", async () => {
 		const server = createFakeServer({ features: ["nodes", "documents"] });
-		const api = new PikaApi("/", async (input, init) => (String(input).includes("/api/v1/documents") ? jsonResponse(SUMMARY) : server.fetch(input, init)));
+		const api = new PikaApi("/", async (input, init) =>
+			String(input).includes("/api/v1/documents") ? jsonResponse(SUMMARY) : server.fetch(input, init),
+		);
 		window.history.replaceState(null, "", "/workspace/documents/doc_1");
 		render(
 			<AppProviders api={api} queryClient={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
@@ -295,7 +302,12 @@ describe("Receivers of comments", () => {
 		expect(targets.map((target) => target.id)).toEqual(["n1:atlas", "n2:echo", "conversation:plan", "conversation:searched"]);
 		expect(dockable.map((target) => target.id)).toEqual(["n1:atlas", "n2:echo"]);
 		expect(targets[2]!.ref).toEqual({ sessionId: "sess-plan", conversationId: "plan", name: "plan" });
-		expect(targets.map((target) => target.disabledReason)).toEqual([undefined, undefined, undefined, expect.stringContaining("web search or MCP")]);
+		expect(targets.map((target) => target.disabledReason)).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			expect.stringContaining("web search or MCP"),
+		]);
 		expect(targets.map((target) => target.missingAccess?.nodeName)).toEqual([undefined, "studio", undefined, undefined]);
 		// Known for a node that is offline; unknown, and so no warning, on an older server or for a node that is gone.
 		const on = (nodeId: string) => result.current.missingAccess({ sessionId: "s", name: "x", nodeId })?.nodeName;
@@ -316,11 +328,23 @@ describe("Receivers of comments", () => {
 		const snapshot = {
 			nodes: [
 				// High version number without the capability is still disabled.
-				{ info: { id: "n-old", name: "old-box", version: "9.9.9", documentAccess: true }, link: { kind: "ready", welcome: { capabilities: V0_9_1_CAPS } }, agents: [makeAgent("nova")] },
+				{
+					info: { id: "n-old", name: "old-box", version: "9.9.9", documentAccess: true },
+					link: { kind: "ready", welcome: { capabilities: V0_9_1_CAPS } },
+					agents: [makeAgent("nova")],
+				},
 				// Also lacks documentAccess: updating pika-node takes priority over allowing documents.
-				{ info: { id: "n-old-noaccess", name: "mini", version: "0.9.1", documentAccess: false }, link: { kind: "ready", welcome: { capabilities: V0_9_1_CAPS } }, agents: [makeAgent("sage")] },
+				{
+					info: { id: "n-old-noaccess", name: "mini", version: "0.9.1", documentAccess: false },
+					link: { kind: "ready", welcome: { capabilities: V0_9_1_CAPS } },
+					agents: [makeAgent("sage")],
+				},
 				// Low version number WITH the capability is allowed (decided by capability, not version).
-				{ info: { id: "n-cap", name: "compat", version: "0.9.1", documentAccess: true }, link: { kind: "ready", welcome: { capabilities: [...V0_9_1_CAPS, DOCUMENTS_CAPABILITY] } }, agents: [makeAgent("atlas")] },
+				{
+					info: { id: "n-cap", name: "compat", version: "0.9.1", documentAccess: true },
+					link: { kind: "ready", welcome: { capabilities: [...V0_9_1_CAPS, DOCUMENTS_CAPABILITY] } },
+					agents: [makeAgent("atlas")],
+				},
 				// Offline node: capabilities are unknown, so never falsely marked as needing an update.
 				{ info: { id: "n-off", name: "away", documentAccess: false }, link: { kind: "offline" } },
 			],
@@ -376,7 +400,8 @@ describe("Receivers of comments", () => {
 		});
 		const client = {
 			isSpawningAgent: () => false,
-			capabilities: (id: string) => new Set(id === "n_no_agent" ? ["files", "documents"] : id === "n_old" ? ["agent", "files"] : ["agent", "files", "documents"]),
+			capabilities: (id: string) =>
+				new Set(id === "n_no_agent" ? ["files", "documents"] : id === "n_old" ? ["agent", "files"] : ["agent", "files", "documents"]),
 			spawnAgent,
 		} as unknown as Parameters<typeof useDocumentAgents>[0]["client"];
 		const snapshot: NodesSnapshot = {
@@ -440,7 +465,9 @@ describe("Receivers of comments", () => {
 			{ wrapper: ({ children }: { children: ReactNode }) => <WorkspaceShellProvider store={store}>{children}</WorkspaceShellProvider> },
 		);
 		expect(result.current.targets).toEqual([]);
-		expect(result.current.newAgentMachines?.map((m) => ({ nodeId: m.nodeId, name: m.name }))).toEqual([{ nodeId: "n_allowed", name: "laptop" }]);
+		expect(result.current.newAgentMachines?.map((m) => ({ nodeId: m.nodeId, name: m.name }))).toEqual([
+			{ nodeId: "n_allowed", name: "laptop" },
+		]);
 		const ref = await result.current.newAgentMachines![0]!.start();
 		expect(spawnAgent).toHaveBeenCalledWith("n_allowed", { profile: { kind: "coding", cwd: "/home/dev" } });
 		expect(onSelect).toHaveBeenCalledWith("n_allowed", "ag_fresh");
@@ -497,9 +524,7 @@ describe("Receivers of comments", () => {
 			const composer = await el('[data-agent-thread="ag-walk"] [data-composer-textarea]');
 			fireEvent.change(composer, { target: { value: "At the north gate." } });
 			fireEvent.click(await el('[data-agent-thread="ag-walk"] [data-composer-send]'));
-			await waitFor(() =>
-				expect(rpcCalls.some((call) => call.type === "agent.command" && call.agentId === "ag-walk")).toBe(true),
-			);
+			await waitFor(() => expect(rpcCalls.some((call) => call.type === "agent.command" && call.agentId === "ag-walk")).toBe(true));
 			expect(rpcCalls.some((call) => call.type === "agent.command" && call.agentId === "ag-stops")).toBe(false);
 
 			// Same path via keyboard shortcut (`mode.agent` = Ctrl+Shift+F1) from Documents with ag-stops docked -> switches back to ag-stops.

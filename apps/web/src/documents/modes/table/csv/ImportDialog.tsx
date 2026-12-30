@@ -1,19 +1,29 @@
 /** Reads a CSV file into the table: which file, how it is written, where its columns go, and what came of it. */
-import type { ColumnId, CsvColumnTarget, CsvFormat, CsvPreview, ImportJob, ImportResult, TableSchema, TableSession } from "@pika/documents/table";
+import type {
+	ColumnId,
+	CsvColumnTarget,
+	CsvFormat,
+	CsvPreview,
+	ImportJob,
+	ImportResult,
+	TableSchema,
+	TableSession,
+} from "@pika/documents/table";
 import { Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../../components/ui/button";
 import { Dialog, DialogFooter } from "../../../../components/ui/dialog";
+import { FileInput } from "../../../../components/ui/file-input";
 import { cn } from "../../../../components/ui/utils";
 import { sanitize } from "../../../../nodes/contract";
 import { formatBytes } from "../../../../trace/format";
 import { useStore } from "../../../hooks";
 import {
 	type Answers,
+	type CsvType,
 	canTake,
 	columnOf,
 	conventionsOf,
-	type CsvType,
 	defaultTargets,
 	localTimeZone,
 	NEW_TYPES,
@@ -137,7 +147,13 @@ export function ImportDialog({ table, file, onClose }: ImportDialogProps) {
 		void read(first);
 	};
 
-	const start = async ({ source, preview }: Opened, targets: CsvColumnTarget[], given: Answers, onInvalid: Invalid, createOptions: boolean) => {
+	const start = async (
+		{ source, preview }: Opened,
+		targets: CsvColumnTarget[],
+		given: Answers,
+		onInvalid: Invalid,
+		createOptions: boolean,
+	) => {
 		setProblem(undefined);
 		setNotice(undefined);
 		cancelledLate.current = false;
@@ -160,8 +176,7 @@ export function ImportDialog({ table, file, onClose }: ImportDialogProps) {
 						? "The import was cancelled. Rows that were written already were taken back, except those somebody edited in the meantime."
 						: "The import was cancelled. Nothing was added.",
 				);
-			}
-			else setProblem(problemOf(error));
+			} else setProblem(problemOf(error));
 			setStep({ at: "setup" });
 		} finally {
 			running.current = undefined;
@@ -252,7 +267,10 @@ function ChooseFile({ onFiles }: { onFiles: (files: readonly File[]) => void }) 
 				setOver(false);
 				onFiles([...event.dataTransfer.files]);
 			}}
-			className={cn("flex flex-col items-center gap-3 rounded-sm border border-dashed border-line-strong px-6 py-12 text-center", over && "bg-hover")}
+			className={cn(
+				"flex flex-col items-center gap-3 rounded-sm border border-dashed border-line-strong px-6 py-12 text-center",
+				over && "bg-hover",
+			)}
 			data-csv-drop=""
 		>
 			<p className="text-muted">Drop a CSV file here, or</p>
@@ -260,9 +278,8 @@ function ChooseFile({ onFiles }: { onFiles: (files: readonly File[]) => void }) 
 				<Upload {...ICON} />
 				Choose a file
 			</Button>
-			<input
+			<FileInput
 				ref={input}
-				type="file"
 				hidden
 				accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values"
 				onChange={(event) => {
@@ -320,9 +337,13 @@ function Setup({
 	const open = questions.filter(({ about }) => answers[about] === undefined);
 	const blocked = targetsProblem(targets, schema);
 	const { delimiter, header } = preview.format;
-	const delimiters = DELIMITERS.some(({ value }) => value === delimiter) ? DELIMITERS : [...DELIMITERS, { value: delimiter, label: `"${delimiter}"` }];
+	const delimiters = DELIMITERS.some(({ value }) => value === delimiter)
+		? DELIMITERS
+		: [...DELIMITERS, { value: delimiter, label: `"${delimiter}"` }];
 	const rows = sampleRows(preview);
-	const zoned = targets.some((target, i) => columnOf(target, schema)?.type === "date" && rows.some((row) => ZONED.test((row[i] ?? "").trim())));
+	const zoned = targets.some(
+		(target, i) => columnOf(target, schema)?.type === "date" && rows.some((row) => ZONED.test((row[i] ?? "").trim())),
+	);
 	const { fresh, existing } = optionColumns(targets, schema);
 	// The columns of the table are other people's too, so only new ones get options unasked.
 	const createOptions = creates ?? fresh.length > 0;
@@ -363,10 +384,24 @@ function Setup({
 				</div>
 				<div className="flex flex-wrap items-end gap-4">
 					<Field label="Encoding">
-						<Choice label="Encoding" name="encoding" value={source.encoding} options={ENCODINGS} onChange={(value) => onEncoding(value as Encoding)} className="w-[208px]" />
+						<Choice
+							label="Encoding"
+							name="encoding"
+							value={source.encoding}
+							options={ENCODINGS}
+							onChange={(value) => onEncoding(value as Encoding)}
+							className="w-[208px]"
+						/>
 					</Field>
 					<Field label="Columns are separated by">
-						<Choice label="Delimiter" name="delimiter" value={delimiter} options={delimiters} onChange={(value) => onFormat({ delimiter: value })} className="w-[160px]" />
+						<Choice
+							label="Delimiter"
+							name="delimiter"
+							value={delimiter}
+							options={delimiters}
+							onChange={(value) => onFormat({ delimiter: value })}
+							className="w-[160px]"
+						/>
 					</Field>
 					<div className="flex h-7 items-center">
 						<Check label="The first row has names" name="header" checked={header} onChange={(checked) => onFormat({ header: checked })} />
@@ -398,7 +433,14 @@ function Setup({
 					/>
 				)}
 				<Field label="If a cell cannot be read">
-					<Choice label="If a cell cannot be read" name="invalid" value={invalid} options={INVALID} onChange={(value) => onInvalid(value as Invalid)} className="w-[208px]" />
+					<Choice
+						label="If a cell cannot be read"
+						name="invalid"
+						value={invalid}
+						options={INVALID}
+						onChange={(value) => onInvalid(value as Invalid)}
+						className="w-[208px]"
+					/>
 				</Field>
 			</div>
 			<DialogFooter className="mt-0 items-center">
@@ -417,7 +459,15 @@ function Setup({
 }
 
 /** Amber while it waits for the owner, and only then. */
-function Ask({ question: { about, column, example, readings }, answer, onAnswer }: { question: Question; answer: string | undefined; onAnswer: (answer: Answers) => void }) {
+function Ask({
+	question: { about, column, example, readings },
+	answer,
+	onAnswer,
+}: {
+	question: Question;
+	answer: string | undefined;
+	onAnswer: (answer: Answers) => void;
+}) {
 	return (
 		<div className="flex flex-wrap items-center gap-2" data-csv-question={about}>
 			{answer === undefined && <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-yellow-glyph" />}
@@ -457,7 +507,12 @@ function Mapping({
 	const cell = "max-w-[240px] min-w-[176px] border-r border-line px-2 last:border-r-0";
 	return (
 		// biome-ignore lint/a11y/noNoninteractiveTabindex: a table that scrolls must be reachable with the keyboard.
-		<section aria-label="Columns of the file" tabIndex={0} className="shrink-0 overflow-x-auto rounded-sm border border-line" data-csv-columns="">
+		<section
+			aria-label="Columns of the file"
+			tabIndex={0}
+			className="shrink-0 overflow-x-auto rounded-sm border border-line"
+			data-csv-columns=""
+		>
 			<table className="min-w-full border-separate border-spacing-0">
 				<thead>
 					<tr>
@@ -465,7 +520,12 @@ function Mapping({
 							const target = targets[index]!;
 							const label = sanitize(name) || `Column ${index + 1}`;
 							return (
-								<th key={suggested.id} scope="col" className={cn(cell, "border-b bg-soft py-2 text-left align-top font-normal")} data-csv-column={index}>
+								<th
+									key={suggested.id}
+									scope="col"
+									className={cn(cell, "border-b bg-soft py-2 text-left align-top font-normal")}
+									data-csv-column={index}
+								>
 									<span className="mb-1 block truncate font-medium">{label}</span>
 									<span className="flex flex-col gap-1">
 										<Choice
@@ -482,7 +542,14 @@ function Mapping({
 												})),
 											]}
 											onChange={(value) =>
-												onTarget(index, isId(value) ? { to: "column", columnId: value } : value === SKIP ? { to: "skip" } : { to: "new", column: newColumn(suggested, index) })
+												onTarget(
+													index,
+													isId(value)
+														? { to: "column", columnId: value }
+														: value === SKIP
+															? { to: "skip" }
+															: { to: "new", column: newColumn(suggested, index) },
+												)
 											}
 										/>
 										{target.to === "new" && (
@@ -504,7 +571,10 @@ function Mapping({
 					{rows.map((row, r) => (
 						<tr key={r}>
 							{preview.columns.map(({ suggested }, index) => (
-								<td key={suggested.id} className={cn(cell, "h-7 truncate", r > 0 && "border-t", targets[index]!.to === "skip" && "text-subtle line-through")}>
+								<td
+									key={suggested.id}
+									className={cn(cell, "h-7 truncate", r > 0 && "border-t", targets[index]!.to === "skip" && "text-subtle line-through")}
+								>
 									{sanitize(row[index] ?? "")}
 								</td>
 							))}

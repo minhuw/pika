@@ -1,5 +1,5 @@
-import { type DocumentSession, DocumentError } from "@pika/documents";
 import type { MemoryTables } from "@pika/docs-table/memory";
+import { DocumentError, type DocumentSession } from "@pika/documents";
 import type { SelectOptions, TableQueryInput, TableSession } from "@pika/documents/table";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -61,7 +61,9 @@ const pick = async (name: string, value: string) => {
 };
 const optionsOf = async (name: string) => {
 	const { trigger, closed } = await openList(name);
-	const found = [...document.querySelectorAll(`${OPEN_LIST} [data-csv-option]`)].map((item) => `${item.textContent}${item.hasAttribute("data-disabled") ? " (off)" : ""}`);
+	const found = [...document.querySelectorAll(`${OPEN_LIST} [data-csv-option]`)].map(
+		(item) => `${item.textContent}${item.hasAttribute("data-disabled") ? " (off)" : ""}`,
+	);
 	await act(async () => void fireEvent.click(trigger));
 	await closed();
 	return found;
@@ -106,7 +108,9 @@ afterEach(() => {
 
 describe("the encoding of a file", () => {
 	/** 名称,城市 and two rows, as Excel in Chinese saves it. */
-	const GB = new Uint8Array([0xc3, 0xfb, 0xb3, 0xc6, 0x2c, 0xb3, 0xc7, 0xca, 0xd0, 0x0a, 0xd5, 0xc5, 0xc8, 0xfd, 0x2c, 0xb1, 0xb1, 0xbe, 0xa9, 0x0a]);
+	const GB = new Uint8Array([
+		0xc3, 0xfb, 0xb3, 0xc6, 0x2c, 0xb3, 0xc7, 0xca, 0xd0, 0x0a, 0xd5, 0xc5, 0xc8, 0xfd, 0x2c, 0xb1, 0xb1, 0xbe, 0xa9, 0x0a,
+	]);
 	const TEXT = "名称,城市\n张三,北京\n";
 	const utf16 = (text: string, big: boolean) => {
 		const view = new DataView(new ArrayBuffer(2 * text.length + 2));
@@ -118,7 +122,13 @@ describe("the encoding of a file", () => {
 		const parts: Uint8Array[] = [];
 		for await (const part of utf8Chunks(source)) parts.push(part);
 		const text = await new Blob(parts as Uint8Array<ArrayBuffer>[]).text();
-		return { encoding: source.encoding, text, head: new TextDecoder("utf-8", { ignoreBOM: true }).decode(source.head), damaged: source.damaged, counted: source.bytes === new TextEncoder().encode(text).byteLength };
+		return {
+			encoding: source.encoding,
+			text,
+			head: new TextDecoder("utf-8", { ignoreBOM: true }).decode(source.head),
+			damaged: source.damaged,
+			counted: source.bytes === new TextEncoder().encode(text).byteLength,
+		};
 	};
 
 	it("is found by its mark, or by what fits, and the text arrives as UTF-8 without the mark", async () => {
@@ -128,7 +138,10 @@ describe("the encoding of a file", () => {
 		expect(await read(GB)).toEqual({ encoding: "gb18030", ...good });
 		expect(await read(utf16(TEXT, false))).toEqual({ encoding: "utf-16le", ...good });
 		expect(await read(utf16(TEXT, true))).toEqual({ encoding: "utf-16be", ...good });
-		expect(await read(new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x2c, 0x31, 0x0a]))).toMatchObject({ encoding: "windows-1252", text: "café,1\n" });
+		expect(await read(new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x2c, 0x31, 0x0a]))).toMatchObject({
+			encoding: "windows-1252",
+			text: "café,1\n",
+		});
 		expect(await read(GB, "utf-8")).toMatchObject({ encoding: "utf-8", damaged: true });
 	});
 
@@ -147,7 +160,10 @@ describe("the encoding of a file", () => {
 		await expect(openCsv(fileOf(new Uint8Array([0x50, 0x4b, 3, 4, 0])))).rejects.toThrow("Excel workbook");
 		// 44 MB in GB18030, 66 MB in UTF-8.
 		const chinese = new Uint8Array(1024 * 1024).fill(0xb0);
-		const large = new File(Array.from({ length: 44 }, () => chinese), "large.csv");
+		const large = new File(
+			Array.from({ length: 44 }, () => chinese),
+			"large.csv",
+		);
 		await expect(openCsv(large)).rejects.toMatchObject({ code: "too_large" });
 	}, 30_000);
 });
@@ -156,7 +172,7 @@ describe("the import", () => {
 	it("maps the columns, asks what is ambiguous, imports, and one undo takes it back", async () => {
 		const onClose = vi.fn();
 		render(<ImportDialog table={table} onClose={onClose} />);
-		await give(fileOf("name,Due,Price,Junk\nTea,03/04/2026,\"1,234\",x\nMilk,05/06/2026,\"2,500\",y\n"));
+		await give(fileOf('name,Due,Price,Junk\nTea,03/04/2026,"1,234",x\nMilk,05/06/2026,"2,500",y\n'));
 		await el("[data-csv-columns]");
 		// The same name, whatever its case, is the same column.
 		expect(shown("target-0")).toBe("To Name");
@@ -221,7 +237,12 @@ describe("the import", () => {
 		await click("[data-csv-import]");
 		const problem = await el("[data-csv-problem]");
 		expect(problem.textContent).toContain("nothing was imported");
-		expect([...problem.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual(["3", "Price", "many", '"many" is not a number']);
+		expect([...problem.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual([
+			"3",
+			"Price",
+			"many",
+			'"many" is not a number',
+		]);
 		expect(await rows()).toEqual([]);
 		await click("[data-csv-leave-empty]");
 		expect((await el("[data-csv-done]")).textContent).toContain("2 rows imported.");
@@ -261,7 +282,11 @@ describe("the import", () => {
 		server().edit({ changeId: "chg_theirs", ops: [{ op: "cells.set", rows: [{ rowId: tea!.id, cells: { [NOTE]: "Kept" } }] }] });
 		await click("[data-csv-cancel]");
 		expect((await el("[data-csv-notice]")).textContent).toContain("were taken back, except those somebody edited in the meantime");
-		expect(server().reads.query({ limit: 10 }).rows.map((row) => row.cells.Name)).toEqual(["Tea"]);
+		expect(
+			server()
+				.reads.query({ limit: 10 })
+				.rows.map((row) => row.cells.Name),
+		).toEqual(["Tea"]);
 		// The columns of the first attempt are used up; the dialog sends new ones.
 		await click("[data-csv-import]");
 		expect((await el("[data-csv-done]")).textContent).toContain("2 rows imported.");
@@ -286,8 +311,16 @@ describe("the import", () => {
 	});
 
 	it("adds missing options to new columns by default, and to a column of the table only on request, with its name", async () => {
-		await table.edit([{ op: "column.add", column: { id: "col_state", name: "State", type: "select", options: { options: [{ id: "opt_open", name: "open", color: "gray" }] } } }]).result;
-		const optionsNow = (name: string) => ((table.schema.get()!.columns.find((column) => column.name === name)?.options as SelectOptions | undefined)?.options ?? []).map((option) => option.name);
+		await table.edit([
+			{
+				op: "column.add",
+				column: { id: "col_state", name: "State", type: "select", options: { options: [{ id: "opt_open", name: "open", color: "gray" }] } },
+			},
+		]).result;
+		const optionsNow = (name: string) =>
+			((table.schema.get()!.columns.find((column) => column.name === name)?.options as SelectOptions | undefined)?.options ?? []).map(
+				(option) => option.name,
+			);
 		render(<ImportDialog table={table} onClose={() => {}} />);
 		await give(fileOf("Name,State\nTea,open\nMilk,later\n"));
 		const check = await el("[data-csv-check='options']");
@@ -320,7 +353,9 @@ describe("the import", () => {
 		backend.failNext("previewCsv", unavailable("The server is away"));
 		render(<ImportDialog table={table} onClose={() => {}} />);
 		await give(fileOf("Name\nTea\n"));
-		expect((await el("[data-csv-problem]")).textContent).toBe("CSV is not available now. The server is away. Check the connection and try again.");
+		expect((await el("[data-csv-problem]")).textContent).toBe(
+			"CSV is not available now. The server is away. Check the connection and try again.",
+		);
 		await give(fileOf("a\n"), fileOf("b\n"));
 		expect(q("[data-csv-problem]")?.textContent).toBe("Choose one file at a time.");
 		await give(fileOf("Name\nTea\n"));
@@ -334,14 +369,24 @@ describe("the import", () => {
 		expect(shown("type-1")).toBe("Number");
 		await click("[data-csv-import]");
 		const problem = await el("[data-csv-problem]");
-		expect([...problem.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual(["5003", "Price", "many", '"many" is not a number']);
+		expect([...problem.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual([
+			"5003",
+			"Price",
+			"many",
+			'"many" is not a number',
+		]);
 	});
 });
 
 describe("a new table from a file", () => {
 	it("names the rows by the first text column", async () => {
 		await importIntoNew([fileOf("Price,Product\n1.5,Tea\n2,Milk\n")], { table: table });
-		await waitFor(async () => expect(await rows()).toEqual([{ Product: "Tea", Price: 1.5 }, { Product: "Milk", Price: 2 }]));
+		await waitFor(async () =>
+			expect(await rows()).toEqual([
+				{ Product: "Tea", Price: 1.5 },
+				{ Product: "Milk", Price: 2 },
+			]),
+		);
 	});
 	it("keeps a select of a long file, with the options that come late", async () => {
 		const pad = "x".repeat(60);
@@ -355,7 +400,9 @@ describe("a new table from a file", () => {
 		expect([all.length, all.at(-1)]).toEqual([5_001, { Name: "Rice", State: state.options[2]!.id }]);
 	});
 	it("refuses what would need an answer, a cell that cannot be read, and two files", async () => {
-		await expect(importIntoNew([fileOf("Due\n03/04/2026\n")], { table: table })).rejects.toThrow('"Due" has dates that can be read in two ways, such as 03/04/2026.');
+		await expect(importIntoNew([fileOf("Due\n03/04/2026\n")], { table: table })).rejects.toThrow(
+			'"Due" has dates that can be read in two ways, such as 03/04/2026.',
+		);
 		// The bad number comes after the part that the preview sees.
 		const late = `Item,Price\n${`Tea ${"x".repeat(80)},1\n`.repeat(4_000)}Milk,many\n`;
 		await expect(importIntoNew([fileOf(late)], { table: table })).rejects.toThrow('Line 4002, Price: "many" is not a number.');
@@ -375,7 +422,16 @@ describe("the export", () => {
 		save.mockClear();
 		onClose.mockClear();
 		const place = { after: null, before: null };
-		await table.edit([{ op: "rows.insert", rows: [{ rowId: "row_1", cells: { [NAME]: "=1+1", [NOTE]: "+49" } }, { rowId: "row_2", cells: { [NAME]: "茶, grün" } }], place }]).result;
+		await table.edit([
+			{
+				op: "rows.insert",
+				rows: [
+					{ rowId: "row_1", cells: { [NAME]: "=1+1", [NOTE]: "+49" } },
+					{ rowId: "row_2", cells: { [NAME]: "茶, grün" } },
+				],
+				place,
+			},
+		]).result;
 	});
 
 	it("writes this view or everything, with the options for Excel, which are off at first", async () => {
@@ -402,7 +458,10 @@ describe("the export", () => {
 
 	it("writes a view with its hidden columns, sorts, and search, and counts the same", async () => {
 		const more = ["=bx", "ax", "-cx", "zzx"].map((name, i) => ({ rowId: `row_m${i}`, cells: { [NAME]: name, [NOTE]: "=hidden" } }));
-		await table.edit([{ op: "rows.insert", rows: more, place: "start" }, { op: "view.update", viewId: "viw_all", settings: { sorts: [{ columnId: NAME, direction: "desc" }] } }]).result;
+		await table.edit([
+			{ op: "rows.insert", rows: more, place: "start" },
+			{ op: "view.update", viewId: "viw_all", settings: { sorts: [{ columnId: NAME, direction: "desc" }] } },
+		]).result;
 		render(<ExportDialog table={table} query={{ ...VIEW, search: "x" }} title="Tasks" onClose={onClose} save={save} />);
 		await waitFor(() => expect(q("[data-csv-rows]")?.textContent).toBe("4 rows"));
 		// The hidden notes do not count.
@@ -431,7 +490,9 @@ describe("the export", () => {
 		});
 		await waitFor(() => expect(q<HTMLButtonElement>("[data-csv-export]")?.disabled).toBe(false));
 		await click("[data-csv-export]");
-		expect((await el("[data-csv-problem]")).textContent).toContain("The line was cut. Check the connection and try again. No file was saved.");
+		expect((await el("[data-csv-problem]")).textContent).toContain(
+			"The line was cut. Check the connection and try again. No file was saved.",
+		);
 		cut.mockRestore();
 		backend.setDelay(300);
 		await click("[data-csv-export]");

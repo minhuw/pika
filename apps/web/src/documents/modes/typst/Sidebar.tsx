@@ -6,13 +6,15 @@ import { useId, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu";
+import { FileInput } from "../../../components/ui/file-input";
 import { Input } from "../../../components/ui/input";
+import { Pressable } from "../../../components/ui/pressable";
+import { useField } from "../../../lib/useField";
+import { sanitize } from "../../../nodes/contract";
 import { isFolderSession } from "../../files/folder";
 import { errorText, isComposing, useComposition, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import { returnFocusTo } from "../../returnFocus";
-import { useField } from "../../../lib/useField";
-import { sanitize } from "../../../nodes/contract";
 import { sessionHolderOf, sessionPlaceOf } from "../../sessionHolder";
 import type { SourceController } from "../source/controller";
 
@@ -20,11 +22,30 @@ import type { SourceController } from "../source/controller";
 const ROW = "flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui focus-visible:-outline-offset-2 max-sm:h-11";
 
 /** `of` names what it is for by its id. `write` gets a name that is new, and answers why it cannot be taken. */
-function NameField({ session, of, initial, label, field: title, check, write, onEnd }: { session: DocumentSession; of: string; initial: string; label: string; field: string; check: (name: string) => string | undefined; write: (name: string) => string | undefined; onEnd: () => void }) {
+function NameField({
+	session,
+	of,
+	initial,
+	label,
+	field: title,
+	check,
+	write,
+	onEnd,
+}: {
+	session: DocumentSession;
+	of: string;
+	initial: string;
+	label: string;
+	field: string;
+	check: (name: string) => string | undefined;
+	write: (name: string) => string | undefined;
+	onEnd: () => void;
+}) {
 	/** Somebody else may rename the file while this is open. */
 	const [began] = useState(initial);
 	const composition = useComposition();
-	const ifNew = (run: (name: string) => string | undefined) => (words: string) => (words.trim() && words.trim() !== began ? run(words.trim()) : undefined);
+	const ifNew = (run: (name: string) => string | undefined) => (words: string) =>
+		words.trim() && words.trim() !== began ? run(words.trim()) : undefined;
 	const where = sessionPlaceOf(session);
 	const field = useField(sessionHolderOf(session), {
 		key: of,
@@ -110,7 +131,9 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 			try {
 				const bytes = new Uint8Array(await file.arrayBuffer());
 				// Text in another encoding than UTF-8 is refused: its letters would be lost without a word.
-				const content = functions.isText(file.name) ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : await session.assets.upload(bytes, file.type);
+				const content = functions.isText(file.name)
+					? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+					: await session.assets.upload(bytes, file.type);
 				let name = file.name.replace(/[\\/:]/g, "-");
 				const taken = new Set(sourceFiles(doc).map((item) => item.path));
 				for (let n = 2; taken.has(name); n++) name = file.name.replace(/(\.[^.]*)?$/, `-${n}$1`);
@@ -138,17 +161,21 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 		}
 		const canMakeMain = Boolean(
 			file.text &&
-			functions.canBeMain(file.path) &&
-			(!folder || folder.modeType !== "typst" || /\.typ$/i.test(file.path)) &&
-			file.id !== mainId,
+				functions.canBeMain(file.path) &&
+				(!folder || folder.modeType !== "typst" || /\.typ$/i.test(file.path)) &&
+				file.id !== mainId,
 		);
 		const hasMenu = canEditFiles || (!shell.readOnly && canMakeMain);
 		return (
 			<div className="group relative" data-typst-file={file.path}>
-				<button
-					type="button"
+				<Pressable
 					aria-current={file.id === activeId ? "location" : undefined}
-					className={cn(ROW, "group-hover:bg-hover", hasMenu && "pr-8", file.id === activeId ? "font-medium text-ink" : "text-muted group-hover:text-ink")}
+					className={cn(
+						ROW,
+						"group-hover:bg-hover",
+						hasMenu && "pr-8",
+						file.id === activeId ? "font-medium text-ink" : "text-muted group-hover:text-ink",
+					)}
 					title={file.path}
 					disabled={!file.text && !Asset}
 					onClick={() => controller.open(file.id)}
@@ -159,7 +186,7 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 							Main<span className="sr-only"> file</span>
 						</span>
 					)}
-				</button>
+				</Pressable>
 				{hasMenu && (
 					<DropdownMenu>
 						<DropdownMenuTrigger
@@ -171,11 +198,17 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 						<DropdownMenuContent
 							align="start"
 							// The menu goes away with its row on "Rename", and would give the focus to what had it before.
-							finalFocus={returnFocusTo(() => list.current?.querySelector<HTMLElement>(`[data-typst-file="${CSS.escape(file.path)}"] [aria-haspopup]`)?.focus())}
+							finalFocus={returnFocusTo(() =>
+								list.current?.querySelector<HTMLElement>(`[data-typst-file="${CSS.escape(file.path)}"] [aria-haspopup]`)?.focus(),
+							)}
 						>
 							{canEditFiles && <DropdownMenuItem onClick={() => setEditing(file.id)}>Rename</DropdownMenuItem>}
-							{canMakeMain && <DropdownMenuItem onClick={() => change(() => functions.setMain(doc, file.id))}>Make main file</DropdownMenuItem>}
-							{canEditFiles && file.id !== mainId && <DropdownMenuItem onClick={() => change(() => functions.remove(doc, file.id))}>Delete</DropdownMenuItem>}
+							{canMakeMain && (
+								<DropdownMenuItem onClick={() => change(() => functions.setMain(doc, file.id))}>Make main file</DropdownMenuItem>
+							)}
+							{canEditFiles && file.id !== mainId && (
+								<DropdownMenuItem onClick={() => change(() => functions.remove(doc, file.id))}>Delete</DropdownMenuItem>
+							)}
 						</DropdownMenuContent>
 					</DropdownMenu>
 				)}
@@ -215,9 +248,8 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 								<DropdownMenuItem onClick={() => picker.current?.click()}>{words.addFiles}</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
-						<input
+						<FileInput
 							ref={picker}
-							type="file"
 							accept={words.accept}
 							multiple
 							hidden
@@ -237,14 +269,13 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 					<ol className="flex flex-col gap-px">
 						{outline.map((heading) => (
 							<li key={heading.start}>
-								<button
-									type="button"
+								<Pressable
 									className={cn(ROW, "text-muted hover:bg-hover hover:text-ink", heading.level > base && "text-meta")}
 									style={{ paddingLeft: 8 + 12 * (heading.level - base) }}
 									onClick={() => controller.show({ path: active.path, start: heading.start, end: heading.start })}
 								>
 									<span className="truncate">{heading.title || "Untitled"}</span>
-								</button>
+								</Pressable>
 							</li>
 						))}
 					</ol>

@@ -54,7 +54,15 @@ const loaders: ModeLoaders = {
 	diagram: async () => ({ default: diagramMode }),
 };
 
-function Harness({ start, backend, modeLoaders = loaders }: { start: string; backend: ReturnType<typeof createMemoryDocuments>; modeLoaders?: ModeLoaders }) {
+function Harness({
+	start,
+	backend,
+	modeLoaders = loaders,
+}: {
+	start: string;
+	backend: ReturnType<typeof createMemoryDocuments>;
+	modeLoaders?: ModeLoaders;
+}) {
 	const [store] = useState(() => new WorkspaceShellStore({ routeView: "documents", hasNodeTarget: false }));
 	return (
 		<WorkspaceShellProvider store={store}>
@@ -63,7 +71,15 @@ function Harness({ start, backend, modeLoaders = loaders }: { start: string; bac
 	);
 }
 
-function HarnessInner({ start, backend, modeLoaders }: { start: string; backend: ReturnType<typeof createMemoryDocuments>; modeLoaders: ModeLoaders }) {
+function HarnessInner({
+	start,
+	backend,
+	modeLoaders,
+}: {
+	start: string;
+	backend: ReturnType<typeof createMemoryDocuments>;
+	modeLoaders: ModeLoaders;
+}) {
 	const [docId, setDocId] = useState<string | undefined>(start);
 	const keysRef = useRef<DocumentKeys>({});
 	const column = useSidebarColumn();
@@ -150,7 +166,9 @@ describe("Phone small fixes (< 640 px)", () => {
 			compile: async () => ({
 				ok: false,
 				pages: [],
-				diagnostics: [{ severity: "error" as const, message: "unknown variable: broken", hints: [], place: { path: "main.typ", start: 9, end: 15 } }],
+				diagnostics: [
+					{ severity: "error" as const, message: "unknown variable: broken", hints: [], place: { path: "main.typ", start: 9, end: 15 } },
+				],
 				milliseconds: 5,
 			}),
 			outline: async () => [],
@@ -332,7 +350,9 @@ describe("Phone small fixes (< 640 px)", () => {
 			compile: async () => ({
 				ok: false,
 				pages: [],
-				diagnostics: [{ severity: "error" as const, message: "unknown variable: tme", hints: [], place: { path: "main.typ", start: 32, end: 36 } }],
+				diagnostics: [
+					{ severity: "error" as const, message: "unknown variable: tme", hints: [], place: { path: "main.typ", start: 32, end: 36 } },
+				],
 				milliseconds: 5,
 			}),
 			locate,

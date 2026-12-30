@@ -48,7 +48,13 @@ export function mapOffset(offset: number, delta: Delta, side: -1 | 1): number {
 /** Where a range of the old text is after `deltas`: around what others wrote inside it, and without what they wrote at its ends. */
 export function mapRange({ from, to }: { from: number; to: number }, deltas: readonly Delta[]): { from: number; to: number } {
 	const start = deltas.reduce((at, delta) => mapOffset(at, delta, 1), from);
-	return { from: start, to: Math.max(start, deltas.reduce((at, delta) => mapOffset(at, delta, -1), to)) };
+	return {
+		from: start,
+		to: Math.max(
+			start,
+			deltas.reduce((at, delta) => mapOffset(at, delta, -1), to),
+		),
+	};
 }
 
 /** What was selected in `start` and what `doc` has in its place, as text. Undefined when `doc` differs elsewhere too. */
@@ -283,7 +289,8 @@ export class RichBinding {
 		view.updateState(next);
 		// Input rules change other text on purpose; what is read from the page while text is replaced must not.
 		const { start } = this;
-		if (start?.selection instanceof TextSelection && !start.selection.empty && tr.docChanged && tr.getMeta("composition")) this.strayed ||= !inPlaceOf(start, next.doc);
+		if (start?.selection instanceof TextSelection && !start.selection.empty && tr.docChanged && tr.getMeta("composition"))
+			this.strayed ||= !inPlaceOf(start, next.doc);
 		if (next.doc !== doc && next.doc !== this.rich.doc && !shown && !this.held) this.write();
 		this.leaveSpare();
 	}
@@ -299,7 +306,8 @@ export class RichBinding {
 		if (view && start && this.letters === "" && (this.strayed || onlyRemoved(start, view.state.doc))) this.restore(view, start, held);
 		else {
 			// Not what the page holds, but what was asked for: the letters in place of the selection.
-			if (view && start && this.strayed) view.updateState(start.apply(start.tr.insertText(this.letters, start.selection.from, start.selection.to)));
+			if (view && start && this.strayed)
+				view.updateState(start.apply(start.tr.insertText(this.letters, start.selection.from, start.selection.to)));
 			this.write(held);
 		}
 		this.leaveSpare();
@@ -331,7 +339,12 @@ export class RichBinding {
 				return $pos.depth > depth ? $pos.before(depth + 1) : $pos.pos;
 			};
 		};
-		const nodes = selection instanceof NodeSelection ? [place(from)] : selection instanceof CellSelection ? [place(selection.$anchorCell.pos), place(selection.$headCell.pos)] : [];
+		const nodes =
+			selection instanceof NodeSelection
+				? [place(from)]
+				: selection instanceof CellSelection
+					? [place(selection.$anchorCell.pos), place(selection.$headCell.pos)]
+					: [];
 		this.rich = parsedOf(this.session.doc);
 		this.align(selection.anchor <= selection.head ? { anchor: now.from, head: now.to } : { anchor: now.to, head: now.from });
 		if (nodes.length === 0) return;
@@ -341,7 +354,11 @@ export class RichBinding {
 		let next: Selection = Selection.near(doc.resolve(this.rich.toPos(now.from, -1)));
 		if (selection instanceof NodeSelection) {
 			if (first?.type === selection.node.type) next = NodeSelection.create(doc, anchor);
-		} else if (/^table_(cell|header)$/.test(first?.type.name ?? "") && /^table_(cell|header)$/.test(last?.type.name ?? "") && doc.resolve(anchor).node(-1) === doc.resolve(head).node(-1)) {
+		} else if (
+			/^table_(cell|header)$/.test(first?.type.name ?? "") &&
+			/^table_(cell|header)$/.test(last?.type.name ?? "") &&
+			doc.resolve(anchor).node(-1) === doc.resolve(head).node(-1)
+		) {
 			next = CellSelection.create(doc, anchor, head);
 		}
 		view.dispatch(tr.setSelection(next).setMeta(FROM_SOURCE, true));
@@ -354,7 +371,10 @@ export class RichBinding {
 		const { doc } = this.session;
 		const { head } = view.state.selection;
 		const last = view.state.doc.lastChild;
-		if (this.spare && !(last?.type === schema.nodes.paragraph && last.content.size === 0 && view.state.doc.childCount === base.doc.childCount + 1)) {
+		if (
+			this.spare &&
+			!(last?.type === schema.nodes.paragraph && last.content.size === 0 && view.state.doc.childCount === base.doc.childCount + 1)
+		) {
 			// Its first content brings the paragraph into the document, apart from what was typed before.
 			this.spare = false;
 			undoOf(this.session).stopCapturing();
@@ -368,7 +388,8 @@ export class RichBinding {
 				const now = this.transact(() => writeHeld(doc, base.source, change, held ?? [], at), held !== undefined);
 				if (held?.length) caret = now;
 				this.rich = next;
-			} else if (held?.length) caret = held.reduce((at, delta) => mapOffset(at, delta, 1), base.toSource(Math.min(head, base.doc.content.size), -1));
+			} else if (held?.length)
+				caret = held.reduce((at, delta) => mapOffset(at, delta, 1), base.toSource(Math.min(head, base.doc.content.size), -1));
 		} catch (error) {
 			// The source is the truth: show it again rather than text that is stored nowhere.
 			this.rich = parsedOf(doc);

@@ -4,7 +4,9 @@ import { useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
 import { cn } from "../../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
+import { FileInput } from "../../../components/ui/file-input";
 import { Popover, PopoverContent } from "../../../components/ui/popover";
+import { Pressable } from "../../../components/ui/pressable";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { errorText } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -91,13 +93,14 @@ export function Toolbar({ session, shell, output }: ModeProps) {
 						<DropdownMenuItem onClick={() => present(false)} data-present-current="">
 							Current version, without {output.count} {output.count === 1 ? "proposal" : "proposals"}
 						</DropdownMenuItem>
-						<DropdownMenuItem onClick={() => present(true)} data-present-proposed="">Present as proposed</DropdownMenuItem>
+						<DropdownMenuItem onClick={() => present(true)} data-present-proposed="">
+							Present as proposed
+						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}
-			<input
+			<FileInput
 				ref={file}
-				type="file"
 				accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
 				hidden
 				onChange={(event) => {
@@ -159,7 +162,7 @@ function TableSize({ onPick }: { onPick: (rows: number, cols: number) => void })
 			<div className="grid grid-cols-5 gap-1">
 				{TABLES.flatMap((rows) =>
 					TABLES.map((cols) => (
-						<button
+						<Pressable
 							key={`${rows}x${cols}`}
 							type="button"
 							aria-label={`${rows} rows, ${cols} columns`}
@@ -193,7 +196,7 @@ function Design({ view }: { view: SlidesView }) {
 				<h3 className="mb-1.5 text-meta text-subtle">Theme</h3>
 				<div className="grid grid-cols-2 gap-2">
 					{THEMES.map((theme) => (
-						<button
+						<Pressable
 							key={theme.id}
 							type="button"
 							aria-pressed={deck.theme.id === theme.id}
@@ -211,7 +214,7 @@ function Design({ view }: { view: SlidesView }) {
 									<span key={token} className="size-2.5 rounded-full" style={{ background: theme.colors[token] }} />
 								))}
 							</span>
-						</button>
+						</Pressable>
 					))}
 				</div>
 			</section>
@@ -222,7 +225,7 @@ function Design({ view }: { view: SlidesView }) {
 					</h3>
 					<div className="grid grid-cols-4 gap-1.5">
 						{Object.values(deck.layouts).map((layout) => (
-							<button
+							<Pressable
 								key={layout.id}
 								type="button"
 								aria-label={layout.name}
@@ -245,7 +248,7 @@ function Design({ view }: { view: SlidesView }) {
 										/>
 									))}
 								</svg>
-							</button>
+							</Pressable>
 						))}
 					</div>
 					<div className="mt-2 flex items-center justify-between text-ui text-ink">

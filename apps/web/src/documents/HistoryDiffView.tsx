@@ -1,7 +1,7 @@
 /** What changed between an old version and the document now: calm line rows, per file for a folder document. */
 import { latexMain, sourceFiles, typstMain } from "@pika/docs-source";
-import * as Y from "yjs";
 import { useEffect, useMemo, useState } from "react";
+import type * as Y from "yjs";
 import { cn } from "../components/ui";
 import { Button } from "../components/ui/button";
 import { MetaLine } from "../components/ui/status";
@@ -61,7 +61,11 @@ const mainPathOf = (doc: Y.Doc, type: string): string | undefined => {
 /** The plain texts of a document version: one text, or each file of a folder document. */
 export function plainFilesOf(doc: Y.Doc, type: string): PlainFile[] {
 	if (type === "latex" || type === "typst") {
-		return sourceFiles(doc).map((file) => ({ path: file.path, text: file.text?.toString() ?? "", ...(file.asset ? { assetId: file.asset.id } : {}) }));
+		return sourceFiles(doc).map((file) => ({
+			path: file.path,
+			text: file.text?.toString() ?? "",
+			...(file.asset ? { assetId: file.asset.id } : {}),
+		}));
 	}
 	if (type === "web") {
 		// The page is one HTML source; its assets map names figures apart from the text.
@@ -107,7 +111,8 @@ export function diffLines(before: string, after: string): DiffRow[] {
 	}
 	while (i < endA) rows.push({ kind: "removed", text: a[i]!, oldLine: i + 1 }), i++;
 	while (j < endB) rows.push({ kind: "added", text: b[j]!, newLine: j + 1 }), j++;
-	for (let k = 0; k < a.length - endA; k++) rows.push({ kind: "context", text: a[endA + k]!, oldLine: endA + k + 1, newLine: endB + k + 1 });
+	for (let k = 0; k < a.length - endA; k++)
+		rows.push({ kind: "context", text: a[endA + k]!, oldLine: endA + k + 1, newLine: endB + k + 1 });
 	return rows;
 }
 
@@ -119,7 +124,8 @@ function lcsPairs(a: readonly string[], b: readonly string[]): [number, number][
 	const common = new Uint32Array((rows + 1) * width);
 	for (let i = rows - 1; i >= 0; i--) {
 		for (let j = columns - 1; j >= 0; j--) {
-			common[i * width + j] = a[i] === b[j] ? common[(i + 1) * width + j + 1]! + 1 : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
+			common[i * width + j] =
+				a[i] === b[j] ? common[(i + 1) * width + j + 1]! + 1 : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
 		}
 	}
 	const pairs: [number, number][] = [];
@@ -163,7 +169,9 @@ export function DiffLines({ rows, showAll }: { rows: readonly DiffRow[]; showAll
 			{capped.map((row, index) =>
 				row === undefined ? (
 					<div key={`fold-${index}`} className="flex items-center gap-2 px-2 py-0.5 text-meta text-faint" data-diff-fold="">
-						<span className="w-12 shrink-0 text-right tabular-nums" aria-hidden="true">···</span>
+						<span className="w-12 shrink-0 text-right tabular-nums" aria-hidden="true">
+							···
+						</span>
 						<span className="min-w-0">Unchanged lines folded</span>
 					</div>
 				) : (
@@ -183,7 +191,9 @@ export function DiffLines({ rows, showAll }: { rows: readonly DiffRow[]; showAll
 						<span className="w-3 shrink-0 text-center select-none" aria-hidden="true">
 							{row.kind === "added" ? "+" : row.kind === "removed" ? "−" : ""}
 						</span>
-						<span className={cn("min-w-0 whitespace-pre-wrap break-words", row.kind === "removed" && "line-through decoration-red/60")}>{row.text || " "}</span>
+						<span className={cn("min-w-0 whitespace-pre-wrap break-words", row.kind === "removed" && "line-through decoration-red/60")}>
+							{row.text || " "}
+						</span>
 					</div>
 				),
 			)}
@@ -227,7 +237,13 @@ export function fileDiffs(oldDoc: Y.Doc, currentDoc: Y.Doc, type: string): FileD
 	const groups: FileDiffGroup[] = [];
 	const mark = (group: FileDiffGroup, oldFile: PlainFile | undefined, newFile: PlainFile | undefined): FileDiffGroup => {
 		const presence: FilePresence | undefined =
-			oldFile === undefined ? "added" : newFile === undefined ? "removed" : oldFile.assetId !== newFile.assetId ? "asset-changed" : undefined;
+			oldFile === undefined
+				? "added"
+				: newFile === undefined
+					? "removed"
+					: oldFile.assetId !== newFile.assetId
+						? "asset-changed"
+						: undefined;
 		const isMain = group.path !== undefined && group.path === oldMain;
 		return {
 			...group,
@@ -239,7 +255,9 @@ export function fileDiffs(oldDoc: Y.Doc, currentDoc: Y.Doc, type: string): FileD
 		const current = file.path === undefined ? now[0] : byPath.get(file.path);
 		groups.push(mark({ path: file.path, ...diffOf(file.text, current?.text ?? "", true) }, file, current));
 	}
-	for (const file of now) if (file.path !== undefined && !before.some((old) => old.path === file.path)) groups.push(mark({ path: file.path, ...diffOf("", file.text, true) }, undefined, file));
+	for (const file of now)
+		if (file.path !== undefined && !before.some((old) => old.path === file.path))
+			groups.push(mark({ path: file.path, ...diffOf("", file.text, true) }, undefined, file));
 	return groups;
 }
 
@@ -297,7 +315,14 @@ export function HistoryDiffView({
 					</Button>
 				)}
 				{!readOnly && (
-					<Button type="button" size="sm" variant="primary" disabled={restoring || identical} onClick={onRestore} data-restore-this-version="">
+					<Button
+						type="button"
+						size="sm"
+						variant="primary"
+						disabled={restoring || identical}
+						onClick={onRestore}
+						data-restore-this-version=""
+					>
 						{restoring ? "Restoring…" : "Restore this version"}
 					</Button>
 				)}
@@ -326,7 +351,9 @@ export function HistoryDiffView({
 										/>
 									</div>
 								)}
-								{(group.added > 0 || group.removed > 0 || group.presence === undefined) && <DiffLines rows={group.rows} showAll={showAll} />}
+								{(group.added > 0 || group.removed > 0 || group.presence === undefined) && (
+									<DiffLines rows={group.rows} showAll={showAll} />
+								)}
 								{group.truncated !== undefined && group.truncated > 0 && (
 									<p className="px-4 py-1 text-ui text-muted" data-diff-truncated="">
 										{group.truncated} more lines not shown

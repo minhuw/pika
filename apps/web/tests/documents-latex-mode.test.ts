@@ -86,7 +86,9 @@ function createFakeMachine() {
 				if (missing.length > 0) return { state: "missing", hashes: missing };
 				const main = params.main as string;
 				const mainHash = files.find((f) => f.path === main)?.hash;
-				const text = mainHash ? (blobs.get(mainHash) ?? "") : ((params.overlays as { path: string; text: string }[] | undefined)?.find((o) => o.path === main)?.text ?? main);
+				const text = mainHash
+					? (blobs.get(mainHash) ?? "")
+					: ((params.overlays as { path: string; text: string }[] | undefined)?.find((o) => o.path === main)?.text ?? main);
 				const deferred = createDeferred<LatexCompileResult>();
 				compiles.push({ main, text, quick: Boolean(params.quick), resolve: deferred.resolve, reject: deferred.reject });
 				return await deferred.promise;
@@ -128,7 +130,13 @@ describe("LaTeX mode", () => {
 	it("says when the preview is out of date, and shows the progress of the installation", () => {
 		expect(describeStatus({ phase: "offline", stale: true, savedAt: 0 }, true, false)).toMatch(/^Out of date: .*online/);
 		expect(describeStatus({ phase: "idle", stale: false }, true, true)).toBeUndefined();
-		expect(describeStatus({ phase: "installing", step: "packages", done: 120, total: 401, stale: false, machine: { id: "a", name: "Mac" } }, false, true)).toBe("Setting up LaTeX on Mac, once: downloading packages (120 of 401)");
+		expect(
+			describeStatus(
+				{ phase: "installing", step: "packages", done: 120, total: 401, stale: false, machine: { id: "a", name: "Mac" } },
+				false,
+				true,
+			),
+		).toBe("Setting up LaTeX on Mac, once: downloading packages (120 of 401)");
 		// The source has an error, so nothing happens and the last good preview is shown.
 		expect(describeStatus({ phase: "idle", stale: true }, true, true)).toMatch(/^Out of date/);
 		expect(describeStatus({ phase: "compiling", step: "references", stale: true }, true, true)).toBe("Updating references…");
@@ -143,7 +151,10 @@ describe("LaTeX mode", () => {
 	});
 	it("has the outline before any machine has compiled", async () => {
 		const source = "\\documentclass{article}\\begin{document}\\section{Start}\\end{document}";
-		const session = createMemoryDocuments({ modules: [latexModule], seed: [{ id: "doc", type: "latex", title: "Paper", source }] }).client.open("doc");
+		const session = createMemoryDocuments({
+			modules: [latexModule],
+			seed: [{ id: "doc", type: "latex", title: "Paper", source }],
+		}).client.open("doc");
 		await vi.waitFor(() => expect(session.doc.getMap("files").size).toBe(1));
 		const controller = new LatexController(session);
 		await controller.typeset();
@@ -311,7 +322,9 @@ describe("LaTeX mode", () => {
 			for (const key of [...files.keys()]) files.delete(key);
 		}, session.localOrigin);
 
-		await vi.waitFor(() => expect(controller.state.get().problems.some((p) => p.message.includes("no .tex file"))).toBe(true), { timeout: 1_000 });
+		await vi.waitFor(() => expect(controller.state.get().problems.some((p) => p.message.includes("no .tex file"))).toBe(true), {
+			timeout: 1_000,
+		});
 		expect(controller.state.get().phase).toBe("ready");
 		expect(controller.status.get().phase).toBe("idle");
 		expect(describeStatus(controller.status.get(), true, true)).not.toBe("Compiling…");
@@ -323,7 +336,10 @@ describe("LaTeX mode", () => {
 
 	async function openPaper(id: string) {
 		const fake = createFakeMachine();
-		const session = createMemoryDocuments({ modules: [latexModule], seed: [{ id, type: "latex", title: "Paper", source: "v0" }] }).client.open(id);
+		const session = createMemoryDocuments({
+			modules: [latexModule],
+			seed: [{ id, type: "latex", title: "Paper", source: "v0" }],
+		}).client.open(id);
 		await vi.waitFor(() => expect(session.doc.getMap("files").size).toBe(1));
 		const controller = new LatexController(session);
 		const stop = controller.use();

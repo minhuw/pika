@@ -92,7 +92,8 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-const refusedOf = ({ table }: DocumentSession) => table!.refusedEdits!.get().flatMap((e) => (e.page ? [[e.page.rowId, e.page.text.trim()]] : []));
+const refusedOf = ({ table }: DocumentSession) =>
+	table!.refusedEdits!.get().flatMap((e) => (e.page ? [[e.page.rowId, e.page.text.trim()]] : []));
 const serverPageOf = (rowId: string) => {
 	const doc = new Y.Doc();
 	Y.applyUpdate(doc, source.memory.table("doc_table").pageContent(rowId, new Uint8Array([0])));
@@ -153,15 +154,17 @@ const compose = async (from?: number, to?: number) => {
 };
 /** Space, Enter and a click elsewhere all end the composition in this way; the page sees the key as one of the input method. */
 const commit = async (text: string, by?: "Space" | "Enter" | "blur") => {
-	if (by === "Space" || by === "Enter") await act(async () => void fireEvent.keyDown(prose(), { key: "Process", code: by, keyCode: 229, isComposing: true }));
+	if (by === "Space" || by === "Enter")
+		await act(async () => void fireEvent.keyDown(prose(), { key: "Process", code: by, keyCode: 229, isComposing: true }));
 	await show(text);
 	await act(async () => void fireEvent.compositionEnd(prose(), { data: shown }));
 	if (by === "blur") await act(async () => prose().blur());
 };
 
-const refuse = () => sent.mockImplementation(() => {
-	throw new DocumentError("too_large", "The page would be larger than 10 bytes");
-});
+const refuse = () =>
+	sent.mockImplementation(() => {
+		throw new DocumentError("too_large", "The page would be larger than 10 bytes");
+	});
 /** What makes the page read-only while the input method composes. `listed`: refused and listed on device; `accepted`: accepted on deleted row's page (decision 8). */
 const REFUSALS: Record<string, { go: () => Promise<void>; listed: boolean; accepted?: true }> = {
 	"the row is deleted": {
@@ -206,7 +209,8 @@ const REFUSALS: Record<string, { go: () => Promise<void>; listed: boolean; accep
 };
 
 /** The place and the text of what a deleted table lists in place of its rows. */
-const left = () => [...document.querySelectorAll("[data-left]")].map((item) => [...item.querySelectorAll("p")].map((line) => line.textContent!.trim()));
+const left = () =>
+	[...document.querySelectorAll("[data-left]")].map((item) => [...item.querySelectorAll("p")].map((line) => line.textContent!.trim()));
 /** The page shows the text and is closed for writing. That of a deleted table went when the composition had ended. */
 function isShown(words: string, listed = true) {
 	if (session.connection.get().error?.code === "deleted") {
@@ -243,17 +247,21 @@ async function isKept(words: string, listed = true, accepted = false) {
 describe("a composition in the text of a row that becomes read-only", () => {
 	describe.each(Object.entries(REFUSALS))("because %s", (name, { go, listed, accepted = false }) => {
 		const before = name === "the page is over its limit" ? "Too much. " : "";
-		it.each(["Space", "Enter", "blur"] as const)("is kept when it is committed by %s", async (by) => {
-			await start();
-			await openPage();
-			await compose();
-			await go();
-			const reached = sent.mock.calls.length;
-			await commit("中文", by);
-			await tick(900);
-			await isKept(`${before}Words 中文`, listed, accepted);
-			if (!accepted) expect(sent).toHaveBeenCalledTimes(reached);
-		}, 30_000);
+		it.each(["Space", "Enter", "blur"] as const)(
+			"is kept when it is committed by %s",
+			async (by) => {
+				await start();
+				await openPage();
+				await compose();
+				await go();
+				const reached = sent.mock.calls.length;
+				await commit("中文", by);
+				await tick(900);
+				await isKept(`${before}Words 中文`, listed, accepted);
+				if (!accepted) expect(sent).toHaveBeenCalledTimes(reached);
+			},
+			30_000,
+		);
 
 		it("leaves the text as it was when it is cancelled", async () => {
 			await start();
@@ -300,35 +308,39 @@ describe("a composition in the text of a row that becomes read-only", () => {
 			isShown(`${before}Words`, false);
 		}, 30_000);
 
-		it.runIf(listed)("does not bring back what was discarded during it", async () => {
-			await start();
-			await openPage();
-			await compose();
-			await go();
-			await commit("中文");
-			await compose();
-			await tick(900);
-			expect(refusedOf(session)).toEqual([[ROW, `${before}Words 中文`]]);
-			const changeId = session.table!.refusedEdits!.get().find((e) => e.page?.rowId === ROW)!.changeId;
-			act(() => session.table!.discardRefusedEdit!(changeId));
-			// What is written from here on fits.
-			sent.mockRestore();
-			await tick();
-			expect(refusedOf(session)).toEqual([]);
-			// The editor stays until the browser has given it the last characters.
-			expect(prose().textContent).toContain("zhong");
-			await commit("输入");
-			await tick(900);
-			if (name !== "the page is over its limit") return isKept("输入");
-			// Its row exists: the page has what the server has again, is written on, and the server takes what was written after.
-			const other = source.memory.addClient().client.open("doc_table");
-			await tick(100);
-			const theirs = other.table!.openRowText(ROW);
-			await tick(100);
-			expect([prose().textContent!.trim(), sourceOf(theirs.doc).toString().trim()]).toEqual(["Words 输入", "Words 输入"]);
-			expect([isOpen(), refusedOf(session), session.connection.get().unsavedUpdates]).toEqual([true, [], 0]);
-			other.close();
-		}, 30_000);
+		it.runIf(listed)(
+			"does not bring back what was discarded during it",
+			async () => {
+				await start();
+				await openPage();
+				await compose();
+				await go();
+				await commit("中文");
+				await compose();
+				await tick(900);
+				expect(refusedOf(session)).toEqual([[ROW, `${before}Words 中文`]]);
+				const changeId = session.table!.refusedEdits!.get().find((e) => e.page?.rowId === ROW)!.changeId;
+				act(() => session.table!.discardRefusedEdit!(changeId));
+				// What is written from here on fits.
+				sent.mockRestore();
+				await tick();
+				expect(refusedOf(session)).toEqual([]);
+				// The editor stays until the browser has given it the last characters.
+				expect(prose().textContent).toContain("zhong");
+				await commit("输入");
+				await tick(900);
+				if (name !== "the page is over its limit") return isKept("输入");
+				// Its row exists: the page has what the server has again, is written on, and the server takes what was written after.
+				const other = source.memory.addClient().client.open("doc_table");
+				await tick(100);
+				const theirs = other.table!.openRowText(ROW);
+				await tick(100);
+				expect([prose().textContent!.trim(), sourceOf(theirs.doc).toString().trim()]).toEqual(["Words 输入", "Words 输入"]);
+				expect([isOpen(), refusedOf(session), session.connection.get().unsavedUpdates]).toEqual([true, [], 0]);
+				other.close();
+			},
+			30_000,
+		);
 
 		it("is kept when the page closes during it", async () => {
 			await start();
@@ -360,12 +372,18 @@ describe("a composition in the text of a row that becomes read-only", () => {
 		act(() => other.doc.transact(() => sourceOf(other.doc).insert(0, "Another page"), other.localOrigin));
 		await commit("中文");
 		await tick(900);
-		expect(left()).toEqual([["Page of a row", "Another page"], ["Page of “Task 3”", "Words 中文"]]);
+		expect(left()).toEqual([
+			["Page of a row", "Another page"],
+			["Page of “Task 3”", "Words 中文"],
+		]);
 		const rowLeft = () => [...document.querySelectorAll("[data-left]")].find((item) => item.textContent?.includes("Page of “Task 3”"))!;
 		await act(async () => void fireEvent.click(rowLeft().querySelector("[data-copy-left]")!));
 		expect(writeText.mock.calls.map(([text]) => text.trim())).toEqual(["Words 中文"]);
 		await act(async () => void fireEvent.click(rowLeft().querySelector("[data-discard-left]")!));
-		await act(async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!));
+		await act(
+			async () =>
+				void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Discard the text")!),
+		);
 		await tick(100);
 		expect(left()).toEqual([["Page of a row", "Another page"]]);
 		expect(await device.client.listLocal()).toMatchObject([{ summary: { title: "Tasks" }, waiting: 1, deleted: true }]);
@@ -373,7 +391,10 @@ describe("a composition in the text of a row that becomes read-only", () => {
 	}, 30_000);
 
 	it("is not said to be lost, or to be below, while it lasts in a deleted table", async () => {
-		for (const [words, after] of [["中文", "The edit below is only on this device."], ["", "Nothing you wrote is left on this device."]] as const) {
+		for (const [words, after] of [
+			["中文", "The edit below is only on this device."],
+			["", "Nothing you wrote is left on this device."],
+		] as const) {
 			await start();
 			await openPage();
 			await compose();

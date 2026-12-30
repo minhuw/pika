@@ -34,7 +34,15 @@ async function open(view: Partial<TableView> = {}) {
 	source = await openTestTable({ rows: 40, view }, () => vi.advanceTimersByTimeAsync(0));
 	source.other([{ op: "cells.set", rows: [{ rowId: ROW, cells: { col_0: TEXT } }] }]);
 	await tick(600);
-	const shell = { readOnly: false, notify: () => {}, threads: [], changes: [], setSelection: () => {}, layoutChanged: () => {}, bind: () => () => {} } as unknown as ModeShell;
+	const shell = {
+		readOnly: false,
+		notify: () => {},
+		threads: [],
+		changes: [],
+		setSelection: () => {},
+		layoutChanged: () => {},
+		bind: () => () => {},
+	} as unknown as ModeShell;
 	const props: ModeProps = { session: source.session, shell };
 	tableStore(source.session).setState({ viewId: VIEW });
 	render(<Canvas {...props} />);
@@ -43,7 +51,8 @@ async function open(view: Partial<TableView> = {}) {
 }
 const grid = () => tableStore(source.session).getState().grid!;
 const cellField = () => q<HTMLTextAreaElement>("[data-cell-field]")!;
-const key = (name: string, init: KeyboardEventInit = {}) => act(async () => void fireEvent.keyDown(document.activeElement!, { key: name, ...init }));
+const key = (name: string, init: KeyboardEventInit = {}) =>
+	act(async () => void fireEvent.keyDown(document.activeElement!, { key: name, ...init }));
 const undo = () => key("z", { ctrlKey: true });
 const redo = () => key("Z", { ctrlKey: true, shiftKey: true });
 const goTo = (row: number, col = 0) =>
@@ -71,10 +80,15 @@ const put = (field: Field, text: string, inputType: string) => {
 const type = (field: Field, text: string) => {
 	for (const letter of text) put(field, letter, "insertText");
 };
-const select = (field: Field, words: string) => field.setSelectionRange(field.value.indexOf(words), field.value.indexOf(words) + words.length);
+const select = (field: Field, words: string) =>
+	field.setSelectionRange(field.value.indexOf(words), field.value.indexOf(words) + words.length);
 const compose = async (field: Field, letters: string[], result: string, between: () => Promise<void> = async () => {}) => {
 	const { value, selectionStart: from, selectionEnd: to } = field;
-	const letter = (text: string) => shows(field, value.slice(0, from) + text + value.slice(to), from + text.length, { inputType: "insertCompositionText", isComposing: true });
+	const letter = (text: string) =>
+		shows(field, value.slice(0, from) + text + value.slice(to), from + text.length, {
+			inputType: "insertCompositionText",
+			isComposing: true,
+		});
 	fireEvent.compositionStart(field, { data: value.slice(from, to) });
 	for (const text of letters) letter(text);
 	await between();
@@ -158,7 +172,14 @@ describe.each(FIELDS)("%s", (_name, enter) => {
 		await compose(field, ["w", "wai"], "外");
 		const [one, two] = ["Meet at 西门 today.", "Meet at 西门外 today."];
 		expect(field.value).toBe(two);
-		for (const [step, text] of [[undo, one], [undo, TEXT], [undo, TEXT], [redo, one], [redo, two], [redo, two]] as const) {
+		for (const [step, text] of [
+			[undo, one],
+			[undo, TEXT],
+			[undo, TEXT],
+			[redo, one],
+			[redo, two],
+			[redo, two],
+		] as const) {
 			await step();
 			expect(field.value).toBe(text);
 		}
@@ -259,7 +280,10 @@ describe("the one field of the grid", () => {
 		expect(text(4)).toBe("Written");
 	});
 
-	it.each([["the same text", TEXT], ["no text", ""]])("does not bring the texts of another cell with %s", async (_name, words) => {
+	it.each([
+		["the same text", TEXT],
+		["no text", ""],
+	])("does not bring the texts of another cell with %s", async (_name, words) => {
 		await open();
 		act(() => source.other([{ op: "cells.set", rows: [{ rowId: id(6), cells: { col_0: words || null } }] }]));
 		await tick(600);
@@ -290,7 +314,13 @@ describe("the one field of the grid", () => {
 		await goTo(4);
 		type(cellField(), "north");
 		expect([cellField().value, grid().state.editing?.mode]).toEqual(["north", "type"]);
-		for (const [step, words] of [[undo, TEXT], [undo, TEXT], [redo, "north"], [redo, "north"], [undo, TEXT]] as const) {
+		for (const [step, words] of [
+			[undo, TEXT],
+			[undo, TEXT],
+			[redo, "north"],
+			[redo, "north"],
+			[undo, TEXT],
+		] as const) {
 			await step();
 			expect(cellField().value).toBe(words);
 		}
@@ -307,7 +337,13 @@ describe("the one field of the grid", () => {
 		expect(grid().state.editing).toBeNull();
 		await compose(cellField(), ["b", "bei"], "北");
 		type(cellField(), "a");
-		for (const [step, words] of [[undo, "北"], [undo, TEXT], [undo, TEXT], [redo, "北"], [redo, "北a"]] as const) {
+		for (const [step, words] of [
+			[undo, "北"],
+			[undo, TEXT],
+			[undo, TEXT],
+			[redo, "北"],
+			[redo, "北a"],
+		] as const) {
 			await step();
 			expect(cellField().value).toBe(words);
 		}

@@ -12,7 +12,7 @@ import { ActionRow, Button, Callout, ConfirmDialog, EmptyState, RowList, Skeleto
 import { sanitize } from "../nodes/contract";
 import { errorText, useStore } from "./hooks";
 import { typeInfo } from "./registry";
-import { alreadyPurged, purgeConflict, trashFailure, trashUnsupported, type DocumentTrashClient, type TrashedDocument } from "./trash";
+import { alreadyPurged, type DocumentTrashClient, purgeConflict, type TrashedDocument, trashFailure, trashUnsupported } from "./trash";
 
 const DAY_MS = 86_400_000;
 const TRASH_RETENTION_DAYS = 30;
@@ -32,7 +32,8 @@ function deletionWords(item: TrashedDocument, now: number): string {
 	const deletedDays = Math.max(0, Math.floor((now - item.trashedAt) / DAY_MS));
 	const deleted = deletedDays === 0 ? "Deleted today" : deletedDays === 1 ? "Deleted yesterday" : `Deleted ${deletedDays} days ago`;
 	const left = daysLeft(item.purgeAt, now);
-	const remaining = left === 0 ? "Permanently removed today" : left === 1 ? "Permanently removed in 1 day" : `Permanently removed in ${left} days`;
+	const remaining =
+		left === 0 ? "Permanently removed today" : left === 1 ? "Permanently removed in 1 day" : `Permanently removed in ${left} days`;
 	return `${deleted} · ${remaining}`;
 }
 
@@ -138,7 +139,8 @@ export function DocumentTrashView({
 				</div>
 				{!unsupported && (
 					<p className="mt-1 text-talk text-muted">
-						Deleted documents stay here for {TRASH_RETENTION_DAYS} days. Restore one to bring it back, or delete it permanently to remove it now.
+						Deleted documents stay here for {TRASH_RETENTION_DAYS} days. Restore one to bring it back, or delete it permanently to remove it
+						now.
 					</p>
 				)}
 
@@ -156,7 +158,8 @@ export function DocumentTrashView({
 				{unsupported ? (
 					<div className="mt-4" role="note" data-trash-upgrade="">
 						<Callout tone="yellow" title="Trash needs a newer Pika server">
-							This server does not support Trash yet. Update Pika to keep deleted documents recoverable for 30 days; deleting now removes them permanently.
+							This server does not support Trash yet. Update Pika to keep deleted documents recoverable for 30 days; deleting now removes
+							them permanently.
 						</Callout>
 					</div>
 				) : list.isPending ? (
@@ -237,8 +240,8 @@ export function DocumentTrashView({
 					label="purge-document"
 				>
 					<p>
-						"{titleOf(purging)}" and its attachments will be permanently removed. This cannot be undone: the document will not be in Trash any
-						more.
+						"{titleOf(purging)}" and its attachments will be permanently removed. This cannot be undone: the document will not be in Trash
+						any more.
 					</p>
 				</ConfirmDialog>
 			)}

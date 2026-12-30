@@ -5,7 +5,7 @@
 import type { DocumentSession } from "@pika/documents";
 import { createMemoryDevice, Outbox } from "@pika/outbox";
 import { useEffect, useState } from "react";
-import { type HolderRef, resolveHolder, type ReturnedFieldEntry, returnedFieldEntries } from "../lib/useField";
+import { type HolderRef, type ReturnedFieldEntry, resolveHolder, returnedFieldEntries } from "../lib/useField";
 
 const boundHolders = new WeakMap<DocumentSession, HolderRef>();
 const boundPlaces = new WeakMap<DocumentSession, () => string>();
@@ -36,10 +36,7 @@ export function sessionHolderOf(session: DocumentSession): HolderRef {
 const EMPTY: readonly ReturnedFieldEntry[] = [];
 
 /** Reactive list of `returned` field/title entries on `session`'s holder. */
-export function useReturnedFields(
-	session: DocumentSession,
-	kinds: readonly string[] = ["field", "title"],
-): readonly ReturnedFieldEntry[] {
+export function useReturnedFields(session: DocumentSession, kinds: readonly string[] = ["field", "title"]): readonly ReturnedFieldEntry[] {
 	const ref = sessionHolderOf(session);
 	const key = kinds.join(",");
 	const [items, setItems] = useState<readonly ReturnedFieldEntry[]>(() => {

@@ -17,7 +17,8 @@ async function open(source: string) {
 		if (!editor) throw new Error("no editor");
 		return editor;
 	});
-	const select = (from: number, to = from) => act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to))));
+	const select = (from: number, to = from) =>
+		act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to))));
 	const enter = (init: KeyboardEventInit = {}) => {
 		const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", keyCode: 13, ...init });
 		act(() => void view.dom.dispatchEvent(event));
@@ -78,7 +79,12 @@ const CASES: Record<string, [source: string, at: string, expected: string, behin
 	"a selection up to a soft line ending": ["One two\nthree\n", "One| two| three", "One\n\nthree\n", "three"],
 	"a selection over two paragraphs": ["One two.\n\nThree four.\n", "One| two.Three| four", "One\n\nfour.\n", "four."],
 	// What is left of the two items is one, and its text is split as everywhere: ProseMirror makes a new item only from a selection inside one.
-	"a selection from a paragraph into code, whose rest becomes a paragraph": ["One two.\n\n```\nab  c\n```\n", "One| two.ab|  c", "One\n\nc\n", "c"],
+	"a selection from a paragraph into code, whose rest becomes a paragraph": [
+		"One two.\n\n```\nab  c\n```\n",
+		"One| two.ab|  c",
+		"One\n\nc\n",
+		"c",
+	],
 	"a selection over two items": ["- one two\n- three four\n", "one| twothree| four", "- one\n\n  four\n", "four"],
 };
 

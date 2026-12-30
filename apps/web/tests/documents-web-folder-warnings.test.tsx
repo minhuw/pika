@@ -103,7 +103,12 @@ describe("HTML folder refused-file warnings and status footer count", () => {
 				sendFromFrame({ pika: "doc-page", type: "blocked", directive: "connect-src", address: "http://localhost:5417/u/alice/.env" });
 
 				sendFromFrame({ pika: "doc-page", type: "folder-blocked", ref: "omitted.json" });
-				sendFromFrame({ pika: "doc-page", type: "blocked", directive: "connect-src", address: "http://localhost:5417/u/alice/omitted.json" });
+				sendFromFrame({
+					pika: "doc-page",
+					type: "blocked",
+					directive: "connect-src",
+					address: "http://localhost:5417/u/alice/omitted.json",
+				});
 
 				sendFromFrame({ pika: "doc-page", type: "folder-blocked", ref: "../beside.json" });
 				sendFromFrame({ pika: "doc-page", type: "blocked", directive: "connect-src", address: "http://localhost:5417/u/beside.json" });

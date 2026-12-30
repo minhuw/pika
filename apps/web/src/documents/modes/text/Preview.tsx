@@ -29,7 +29,10 @@ export function Preview({ session }: ModeProps) {
 				return true;
 			},
 		});
-		view.dom.addEventListener("click", (event) => event.target instanceof Element && event.target.closest("a[href]") && event.preventDefault());
+		view.dom.addEventListener(
+			"click",
+			(event) => event.target instanceof Element && event.target.closest("a[href]") && event.preventDefault(),
+		);
 		const detach = binding.attach(view);
 		let top = store.getState().top;
 		const follow = () => {

@@ -1,5 +1,5 @@
 import { textModule } from "@pika/docs-text";
-import { cn } from "../../../components/ui";
+import { cn, Pressable } from "../../../components/ui";
 import type { ModeProps } from "../../mode";
 import { useHeadings, useView } from "./state";
 
@@ -43,7 +43,8 @@ export function Outline({ session, shell }: ModeProps) {
 					const count = waiting.get(index)?.size ?? 0;
 					return (
 						<li key={`${index}:${depth}`}>
-							<button
+							<Pressable
+								variant="row"
 								type="button"
 								onClick={() => goTo?.(from)}
 								aria-current={index === current ? "location" : undefined}
@@ -58,13 +59,16 @@ export function Outline({ session, shell }: ModeProps) {
 								{number && <span className="min-w-4 shrink-0 tnum">{number}</span>}
 								<span className="truncate">{name || "Untitled heading"}</span>
 								{count > 0 && (
-									<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 pl-1 text-meta font-normal text-yellow tnum" data-outline-changes={count}>
+									<span
+										className="ml-auto inline-flex shrink-0 items-center gap-1.5 pl-1 text-meta font-normal text-yellow tnum"
+										data-outline-changes={count}
+									>
 										<span aria-hidden="true" className="size-2 rounded-full bg-yellow-glyph" />
 										{count}
 										<span className="sr-only">to review</span>
 									</span>
 								)}
-							</button>
+							</Pressable>
 						</li>
 					);
 				})}

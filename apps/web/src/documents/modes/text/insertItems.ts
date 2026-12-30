@@ -1,6 +1,22 @@
 /** What can be put into a document: the slash menu and the menu of a line show the same list. */
 import { schema } from "@pika/docs-text/rich";
-import { Code, Heading1, Heading2, Heading3, Image, List, ListChecks, ListOrdered, type LucideIcon, Minus, Pilcrow, Quote, Sigma, Table, Workflow } from "lucide-react";
+import {
+	Code,
+	Heading1,
+	Heading2,
+	Heading3,
+	Image,
+	List,
+	ListChecks,
+	ListOrdered,
+	type LucideIcon,
+	Minus,
+	Pilcrow,
+	Quote,
+	Sigma,
+	Table,
+	Workflow,
+} from "lucide-react";
 import type { Node } from "prosemirror-model";
 import type { Command, EditorState } from "prosemirror-state";
 import { codeBlock, heading, insertBlock, list, listKind, newTable, paragraph, quote } from "./commands";
@@ -44,7 +60,13 @@ export const INSERT_ITEMS: readonly InsertItem[] = [
 
 export function findItems(query: string): InsertItem[] {
 	const words = query.toLowerCase();
-	return INSERT_ITEMS.filter((item) => `${item.label} ${item.words}`.toLowerCase().split(" ").some((word) => word.startsWith(words)) || item.label.toLowerCase().includes(words));
+	return INSERT_ITEMS.filter(
+		(item) =>
+			`${item.label} ${item.words}`
+				.toLowerCase()
+				.split(" ")
+				.some((word) => word.startsWith(words)) || item.label.toLowerCase().includes(words),
+	);
 }
 
 /** What a paragraph can be made; the others put something new in. */

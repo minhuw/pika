@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { gunzipSync, gzipSync } from "node:zlib";
 import path from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createPdfReader } from "../src/documents/modes/latex/engine/pdf";
 import { documentPath, parseSyncTex, readSyncTex } from "../src/documents/modes/latex/engine/synctex";
@@ -17,7 +17,14 @@ describe("SyncTeX", () => {
 	it("finds a line on the page, and the line again from there", async () => {
 		const places = await readSyncTex(bytesOf("main.synctex.gz"), FILES);
 		expect(places.pages).toBe(2);
-		for (const [file, text, page] of [["main.tex", "\\section{Start}", 0], ["main.tex", "The first paragraph", 0], ["main.tex", "it is broken", 0], ["main.tex", "See \\url", 0], ["parts/method.tex", "This text is", 1], ["parts/method.tex", "Another thing", 1]] as const) {
+		for (const [file, text, page] of [
+			["main.tex", "\\section{Start}", 0],
+			["main.tex", "The first paragraph", 0],
+			["main.tex", "it is broken", 0],
+			["main.tex", "See \\url", 0],
+			["parts/method.tex", "This text is", 1],
+			["parts/method.tex", "Another thing", 1],
+		] as const) {
 			const line = lineOf(file, text);
 			const rects = places.locate(file, line, line, 50);
 			expect(rects.length, text).toBeGreaterThan(0);
@@ -60,11 +67,14 @@ describe("SyncTeX", () => {
 
 	/** Records in points; `|` ends each. File 1 is main.tex and file 2 is not part of the document. */
 	const pageOf = (records: string) => {
-		const scaled = records.replace(/(?<=[:,])(-?\d+)(?=[:,|])/g, (all, number: string, at: number) => (records.lastIndexOf("|", at) > records.lastIndexOf(":", at) ? all : String(Math.round(Number(number) * 65_781.76))));
+		const scaled = records.replace(/(?<=[:,])(-?\d+)(?=[:,|])/g, (all, number: string, at: number) =>
+			records.lastIndexOf("|", at) > records.lastIndexOf(":", at) ? all : String(Math.round(Number(number) * 65_781.76)),
+		);
 		return parseSyncTex(`Input:1:/w/main.tex\nInput:2:/w/main.bbl\nContent:\n{1\n${scaled.replaceAll("|", "\n")}}1\n`, ["main.tex"]);
 	};
 	/** Two columns, which TeX put together while it read line 90, around line 5 on the left and the bibliography on the right. */
-	const COLUMNS = "[1,90:0,700:600,700,0|(1,90:50,700:500,600,0|[1,90:50,700:240,600,0|(1,5:50,110:240,10,0|g1,5:150,110|g1,5:290,110|)|]|g1,90:310,700|[1,90:310,700:240,600,0|(2,7:310,110:240,10,0|g2,7:400,110|)|]|)|]|";
+	const COLUMNS =
+		"[1,90:0,700:600,700,0|(1,90:50,700:500,600,0|[1,90:50,700:240,600,0|(1,5:50,110:240,10,0|g1,5:150,110|g1,5:290,110|)|]|g1,90:310,700|[1,90:310,700:240,600,0|(2,7:310,110:240,10,0|g2,7:400,110|)|]|)|]|";
 
 	it("does not take the frame of a page for something the line at its end made", () => {
 		const places = pageOf(COLUMNS);
@@ -79,12 +89,16 @@ describe("SyncTeX", () => {
 	});
 
 	it("gives a place once, however many boxes are around it", () => {
-		const places = pageOf("[1,1:0,700:600,700,0|(1,5:50,110:240,10,0|(1,5:50,110:240,10,0|(1,5:50,110:90,10,0|g1,5:140,110|)|g1,5:290,110|)|g1,5:290,110|)|]|");
+		const places = pageOf(
+			"[1,1:0,700:600,700,0|(1,5:50,110:240,10,0|(1,5:50,110:240,10,0|(1,5:50,110:90,10,0|g1,5:140,110|)|g1,5:290,110|)|g1,5:290,110|)|]|",
+		);
 		expect(places.locate("main.tex", 5, 5, 9)).toHaveLength(1);
 	});
 
 	it("does not believe the line of a strut", () => {
-		const places = pageOf("[1,90:0,700:600,700,0|(1,5:50,110:240,10,0|g1,5:150,110|r1,90:200,110:0,8,2|g1,5:200,110|)|(1,6:50,130:240,10,0|g1,6:290,130|)|]|");
+		const places = pageOf(
+			"[1,90:0,700:600,700,0|(1,5:50,110:240,10,0|g1,5:150,110|r1,90:200,110:0,8,2|g1,5:200,110|)|(1,6:50,130:240,10,0|g1,6:290,130|)|]|",
+		);
 		expect(places.hit(0, 190, 105)).toEqual({ path: "main.tex", line: 5 });
 	});
 
@@ -100,7 +114,8 @@ describe("SyncTeX", () => {
 			}
 			const places = parseSyncTex(text, FILES);
 			places.hit(0, 200, 200);
-			for (const rect of places.locate("main.tex", 1, 99, 99)) expect(Number.isFinite(rect.x + rect.y + rect.width + rect.height)).toBe(true);
+			for (const rect of places.locate("main.tex", 1, 99, 99))
+				expect(Number.isFinite(rect.x + rect.y + rect.width + rect.height)).toBe(true);
 		}
 		expect(parseSyncTex("{99999999999\n(1,1:1,1:1,1,1\n", FILES).pages).toBe(0);
 		await expect(readSyncTex(gzipSync("x").subarray(0, 12), FILES)).rejects.toThrow();

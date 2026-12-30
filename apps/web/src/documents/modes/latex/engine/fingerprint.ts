@@ -76,7 +76,8 @@ export class Fingerprint {
 				// A subset has six arbitrary letters before its name.
 				return hash.text(font.name.replace(/^[A-Z]{6}\+/, ""));
 			}
-			if (name.includes("pattern_") && value) return walk(typeof (value as { getIR?: unknown }).getIR === "function" ? (value as { getIR(): unknown }).getIR() : value);
+			if (name.includes("pattern_") && value)
+				return walk(typeof (value as { getIR?: unknown }).getIR === "function" ? (value as { getIR(): unknown }).getIR() : value);
 			figures = true;
 		};
 		const walk = (value: unknown): void => {
@@ -122,7 +123,13 @@ export class Fingerprint {
 			const op = fnArray[at]!;
 			const args = argsArray[at] as unknown[] | null;
 			// Tags for accessibility; only optional content changes what is seen.
-			if (op === dependency || op === beginMarkedContent || op === endMarkedContent || (op === beginMarkedContentProps && args?.[0] !== "OC")) continue;
+			if (
+				op === dependency ||
+				op === beginMarkedContent ||
+				op === endMarkedContent ||
+				(op === beginMarkedContentProps && args?.[0] !== "OC")
+			)
+				continue;
 			hash.word(op);
 			// An included PDF; its fonts can have the name of others.
 			if (op === paintFormXObjectBegin) figures = true;

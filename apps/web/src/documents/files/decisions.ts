@@ -183,13 +183,16 @@ export async function decideFiles(
 			line +
 			(count > 1 ? " and " + (count - 1) + " more" : "");
 		const prior =
-			owner?.text === text ? history.find((entry) => entry.pending?.length === count && entry.pending.every((id) => selectedIds.has(id))) : undefined;
+			owner?.text === text
+				? history.find((entry) => entry.pending?.length === count && entry.pending.every((id) => selectedIds.has(id)))
+				: undefined;
 		const entry: Decision = {
 			id: prior?.id ?? crypto.randomUUID(),
 			at: Date.now(),
 			label,
 			...(prior?.inverse && { inverse: prior.inverse }),
-			...(owner && owner.text !== text && { inverse: { after: text, changes: hunks(text, owner.text), branch: owner.branch ?? undefined } }),
+			...(owner &&
+				owner.text !== text && { inverse: { after: text, changes: hunks(text, owner.text), branch: owner.branch ?? undefined } }),
 			...(!owner && { rejected: selected.map((c) => ({ before: copy.base.text.slice(c.from, c.to), after: c.insert })) }),
 		};
 		// If this window closes after safe-write, the node can finish only

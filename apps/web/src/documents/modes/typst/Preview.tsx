@@ -1,8 +1,8 @@
 /** The typeset pages. Each page is an image, so nothing in a document can run or reach the page around it. */
 import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "../../../components/ui";
-import type { ModeShell } from "../../mode";
 import { errorText, useStore } from "../../hooks";
+import type { ModeShell } from "../../mode";
 import type { SourceController } from "../source/controller";
 import type { EnginePage, EngineRect } from "./engine/engine";
 import { bitmapResolution, createPageDrawer, DRAW_WITHIN, imageKey, KEEP_WITHIN, nearest } from "./pages";
@@ -36,7 +36,17 @@ function watchPixelRatio(listener: () => void): () => void {
 	return () => query.removeEventListener("change", changed);
 }
 
-function Page({ controller, page, index, scale, resolution, failed, root, marks, onError }: {
+function Page({
+	controller,
+	page,
+	index,
+	scale,
+	resolution,
+	failed,
+	root,
+	marks,
+	onError,
+}: {
 	controller: SourceController;
 	page: EnginePage;
 	index: number;
@@ -118,7 +128,12 @@ function Page({ controller, page, index, scale, resolution, failed, root, marks,
 	);
 }
 
-export function Preview({ controller, shell, places, overlay }: {
+export function Preview({
+	controller,
+	shell,
+	places,
+	overlay,
+}: {
 	controller: SourceController;
 	shell: ModeShell;
 	places: MarkedPlaces;
@@ -184,7 +199,11 @@ export function Preview({ controller, shell, places, overlay }: {
 		if (!page) return;
 		const rect = page.getBoundingClientRect();
 		try {
-			const hit = await controller.engine?.hit(Number(page.dataset.typstPage) - 1, (event.clientX - rect.left) / scale, (event.clientY - rect.top) / scale);
+			const hit = await controller.engine?.hit(
+				Number(page.dataset.typstPage) - 1,
+				(event.clientX - rect.left) / scale,
+				(event.clientY - rect.top) / scale,
+			);
 			if (hit?.kind === "source") controller.show(hit.place);
 			else if (hit?.kind === "page") {
 				const target = root.current?.querySelector<HTMLElement>(`[data-typst-page="${hit.page + 1}"]`);
@@ -215,7 +234,13 @@ export function Preview({ controller, shell, places, overlay }: {
 			</div>
 			{state.pages.length === 0 && (
 				<p role="status" className="absolute inset-x-0 top-1/3 px-6 text-center text-talk text-muted">
-					{state.phase === "loading" ? controller.mode.words.loading : state.phase === "failed" ? NOT_AVAILABLE : state.problems.some((problem) => problem.severity === "error") ? "The pages appear here once the errors in the source are fixed." : "Nothing to show yet."}
+					{state.phase === "loading"
+						? controller.mode.words.loading
+						: state.phase === "failed"
+							? NOT_AVAILABLE
+							: state.problems.some((problem) => problem.severity === "error")
+								? "The pages appear here once the errors in the source are fixed."
+								: "Nothing to show yet."}
 				</p>
 			)}
 		</div>

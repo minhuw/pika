@@ -49,7 +49,13 @@ export function Choice({
 			</SelectTrigger>
 			<SelectContent className="rounded-md">
 				{options.map((option) => (
-					<SelectItem key={option.value} value={option.value} disabled={option.disabled ?? false} className="h-7" data-csv-option={option.value}>
+					<SelectItem
+						key={option.value}
+						value={option.value}
+						disabled={option.disabled ?? false}
+						className="h-7"
+						data-csv-option={option.value}
+					>
 						{option.label}
 					</SelectItem>
 				))}
@@ -67,11 +73,31 @@ export function Field({ label, children }: { label: string; children: ReactNode 
 	);
 }
 
-export function Check({ label, hint, checked, onChange, name, disabled }: { label: string; hint?: ReactNode; checked: boolean; onChange: (checked: boolean) => void; name: string; disabled?: boolean }) {
+export function Check({
+	label,
+	hint,
+	checked,
+	onChange,
+	name,
+	disabled,
+}: {
+	label: string;
+	hint?: ReactNode;
+	checked: boolean;
+	onChange: (checked: boolean) => void;
+	name: string;
+	disabled?: boolean;
+}) {
 	return (
 		// biome-ignore lint/a11y/noLabelWithoutControl: the checkbox inside is the control.
 		<label className="flex items-start gap-2">
-			<Checkbox checked={checked} onCheckedChange={onChange} disabled={disabled ?? false} className="mt-[3px] rounded-xs" data-csv-check={name} />
+			<Checkbox
+				checked={checked}
+				onCheckedChange={onChange}
+				disabled={disabled ?? false}
+				className="mt-[3px] rounded-xs"
+				data-csv-check={name}
+			/>
 			<span className="min-w-0">
 				<span className="block">{label}</span>
 				{hint && <span className="block text-meta text-muted">{hint}</span>}
@@ -120,14 +146,27 @@ export function InvalidCells({ cells }: { cells: readonly InvalidCsvCell[] }) {
 	const cell = "border-b border-line px-2 py-1 align-top break-words";
 	return (
 		// biome-ignore lint/a11y/noNoninteractiveTabindex: a list that scrolls must be reachable with the keyboard.
-		<section aria-label="Cells that could not be read" tabIndex={0} className="max-h-[240px] overflow-y-auto rounded-sm border border-line" data-csv-invalid="">
+		<section
+			aria-label="Cells that could not be read"
+			tabIndex={0}
+			className="max-h-[240px] overflow-y-auto rounded-sm border border-line"
+			data-csv-invalid=""
+		>
 			<table className="w-full table-fixed border-separate border-spacing-0 text-[12px] leading-5">
 				<thead>
 					<tr>
-						<th scope="col" className={cn(head, "w-16")}>Line</th>
-						<th scope="col" className={cn(head, "w-1/5")}>Column</th>
-						<th scope="col" className={cn(head, "w-1/4")}>Text</th>
-						<th scope="col" className={head}>Reason</th>
+						<th scope="col" className={cn(head, "w-16")}>
+							Line
+						</th>
+						<th scope="col" className={cn(head, "w-1/5")}>
+							Column
+						</th>
+						<th scope="col" className={cn(head, "w-1/4")}>
+							Text
+						</th>
+						<th scope="col" className={head}>
+							Reason
+						</th>
 					</tr>
 				</thead>
 				<tbody>

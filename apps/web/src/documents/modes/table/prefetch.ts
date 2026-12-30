@@ -18,7 +18,9 @@ export function linesToLoad(visible: Span, total: number, asked: Span | undefine
 	const lead = Math.min(most, Math.max(MARGIN, Math.abs(speed) * LEAD_MS));
 	const [before, after] = speed < 0 ? [lead, behind] : speed > 0 ? [behind, lead] : [MARGIN, MARGIN];
 	const covers = (part: number) =>
-		asked !== undefined && asked.from <= Math.max(0, visible.from - before * part) && asked.to >= Math.min(total, visible.to + after * part);
+		asked !== undefined &&
+		asked.from <= Math.max(0, visible.from - before * part) &&
+		asked.to >= Math.min(total, visible.to + after * part);
 	if (asked && asked.to <= total && covers(speed === 0 ? 0.5 : KEPT)) return asked;
 	return {
 		from: Math.max(0, Math.floor((visible.from - before) / STEP) * STEP),

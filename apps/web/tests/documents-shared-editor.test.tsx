@@ -23,32 +23,93 @@ async function colors(source: string, language: SourceLanguage): Promise<string[
 
 describe("the LaTeX colors", () => {
 	it("tell commands, environments, keys, comments and formulas apart", async () => {
-		expect(await colors("\\section{One} 50\\% % note\n\\begin{itemize}\\ref{fig:a}\\end{itemize}\nLet $x_1 = \\alpha$ be", "latex")).toEqual([
-			"\\section keyword", "{ delimiter.curly", "} delimiter.curly", "\\% string.escape", "% note comment",
-			"\\begin keyword", "{ delimiter.curly", "itemize type", "} delimiter.curly", "\\ref keyword", "{ delimiter.curly", "fig:a tag", "} delimiter.curly", "\\end keyword", "{ delimiter.curly", "itemize type", "} delimiter.curly",
-			"$x_1 = number", "\\alpha type", "$ number",
+		expect(
+			await colors("\\section{One} 50\\% % note\n\\begin{itemize}\\ref{fig:a}\\end{itemize}\nLet $x_1 = \\alpha$ be", "latex"),
+		).toEqual([
+			"\\section keyword",
+			"{ delimiter.curly",
+			"} delimiter.curly",
+			"\\% string.escape",
+			"% note comment",
+			"\\begin keyword",
+			"{ delimiter.curly",
+			"itemize type",
+			"} delimiter.curly",
+			"\\ref keyword",
+			"{ delimiter.curly",
+			"fig:a tag",
+			"} delimiter.curly",
+			"\\end keyword",
+			"{ delimiter.curly",
+			"itemize type",
+			"} delimiter.curly",
+			"$x_1 = number",
+			"\\alpha type",
+			"$ number",
 		]);
 	});
 	it("end every kind of formula", async () => {
 		for (const formula of ["$a$", "$$a$$", "\\(a\\)", "\\[a\\]", "\\begin{align*}a\\\\ b\\end{align*}", "$forgotten\n"]) {
-			expect((await colors(`${formula}\n\\emph{x}`, "latex")).slice(-3), formula).toEqual(["\\emph keyword", "{ delimiter.curly", "} delimiter.curly"]);
+			expect((await colors(`${formula}\n\\emph{x}`, "latex")).slice(-3), formula).toEqual([
+				"\\emph keyword",
+				"{ delimiter.curly",
+				"} delimiter.curly",
+			]);
 		}
 	});
 	it("leave verbatim text alone until its own end", async () => {
 		const tokens = await colors("\\begin{verbatim}\n% $ \\end{other}\n\\end{verbatim}\n\\verb|$%| \\emph", "latex");
-		expect(tokens.slice(4)).toEqual(["% $ \\end{other} string", "\\end keyword", "{ delimiter.curly", "verbatim type", "} delimiter.curly", "\\verb|$%| string", "\\emph keyword"]);
+		expect(tokens.slice(4)).toEqual([
+			"% $ \\end{other} string",
+			"\\end keyword",
+			"{ delimiter.curly",
+			"verbatim type",
+			"} delimiter.curly",
+			"\\verb|$%| string",
+			"\\emph keyword",
+		]);
 	});
 	it("tell the parts of a BibTeX entry apart", async () => {
-		expect(await colors('ignored\n@article{knuth:84,\n  title = {The {\\TeX} book, 1},\n  note = "a" # jan,\n  year = 1984\n}\n@misc{b,}', "bibtex")).toEqual([
-			"ignored comment", "@article keyword", "{ delimiter.curly", "knuth:84 tag",
-			"title type", "= delimiter", "{The { string", "\\TeX string.escape", "} book, 1} string", ", delimiter",
-			"note type", "= delimiter", '"a" string', "jan variable", ", delimiter",
-			"year type", "= delimiter", "1984 number", "} delimiter.curly",
-			"@misc keyword", "{ delimiter.curly", "b tag", "} delimiter.curly",
+		expect(
+			await colors(
+				'ignored\n@article{knuth:84,\n  title = {The {\\TeX} book, 1},\n  note = "a" # jan,\n  year = 1984\n}\n@misc{b,}',
+				"bibtex",
+			),
+		).toEqual([
+			"ignored comment",
+			"@article keyword",
+			"{ delimiter.curly",
+			"knuth:84 tag",
+			"title type",
+			"= delimiter",
+			"{The { string",
+			"\\TeX string.escape",
+			"} book, 1} string",
+			", delimiter",
+			"note type",
+			"= delimiter",
+			'"a" string',
+			"jan variable",
+			", delimiter",
+			"year type",
+			"= delimiter",
+			"1984 number",
+			"} delimiter.curly",
+			"@misc keyword",
+			"{ delimiter.curly",
+			"b tag",
+			"} delimiter.curly",
 		]);
 	});
 	it("follow the file name", () => {
-		expect(["refs.bib", "main.tex", "acm.cls", "a.sty", "plain.bst", "README"].map(latexLanguage)).toEqual(["bibtex", "latex", "latex", "latex", "latex", "latex"]);
+		expect(["refs.bib", "main.tex", "acm.cls", "a.sty", "plain.bst", "README"].map(latexLanguage)).toEqual([
+			"bibtex",
+			"latex",
+			"latex",
+			"latex",
+			"latex",
+			"latex",
+		]);
 	});
 });
 
@@ -58,7 +119,8 @@ describe("the place of a key", () => {
 		expect(keyAt("\\Cref{a, sec:o")).toEqual({ kind: "labels", written: "sec:o" });
 		expect(keyAt("\\citep[see][p. 3]{a,")).toEqual({ kind: "citations", written: "" });
 		expect(keyAt("\\parencite{a,\n  b")).toEqual({ kind: "citations", written: "b" });
-		for (const text of ["\\ref", "\\ref{a}", "\\emph{a", "\\href{a", "\\hyperref{a", "\\label{a", "a, b", "\\cite{a} {b"]) expect(keyAt(text), text).toBeNull();
+		for (const text of ["\\ref", "\\ref{a}", "\\emph{a", "\\href{a", "\\hyperref{a", "\\label{a", "a, b", "\\cite{a} {b"])
+			expect(keyAt(text), text).toBeNull();
 	});
 });
 
@@ -71,7 +133,18 @@ describe("the source editor", () => {
 		const undo = new Y.UndoManager(text);
 		const register = vi.spyOn(monaco.languages, "registerCompletionItemProvider");
 		const view = render(
-			<SourceEditor session={session} text={text} language={language} label="Source" undo={undo} readOnly={false} marks={[]} onSelect={() => {}} onMark={() => {}} {...(complete && { complete })} />,
+			<SourceEditor
+				session={session}
+				text={text}
+				language={language}
+				label="Source"
+				undo={undo}
+				readOnly={false}
+				marks={[]}
+				onSelect={() => {}}
+				onMark={() => {}}
+				{...(complete && { complete })}
+			/>,
 		);
 		const provider = register.mock.calls[0]?.[1];
 		register.mockRestore();
@@ -82,8 +155,17 @@ describe("the source editor", () => {
 		const { view, provider, model } = mount("latex", () => ({ labels, citations: ["knuth"] }));
 		labels = ["fig:new"];
 		const ask = async (of: monaco.editor.ITextModel, column: number) =>
-			(await provider!.provideCompletionItems(of, new monaco.Position(1, column), { triggerKind: 0 }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }))?.suggestions;
-		expect(await ask(model, 8)).toEqual([expect.objectContaining({ insertText: "fig:new", range: expect.objectContaining({ startColumn: 6, endColumn: 13 }) })]);
+			(
+				await provider!.provideCompletionItems(
+					of,
+					new monaco.Position(1, column),
+					{ triggerKind: 0 },
+					{ isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) },
+				)
+			)?.suggestions;
+		expect(await ask(model, 8)).toEqual([
+			expect.objectContaining({ insertText: "fig:new", range: expect.objectContaining({ startColumn: 6, endColumn: 13 }) }),
+		]);
 		expect(await ask(model, 15)).toBeUndefined();
 		const other = monaco.editor.createModel("\\ref{", "latex");
 		expect(await ask(other, 6)).toBeUndefined();
@@ -97,7 +179,17 @@ describe("the source editor", () => {
 		const session = { doc, localOrigin: "me" } as unknown as DocumentSession;
 		const undo = new Y.UndoManager(text);
 		const source = (path: string) => (
-			<SourceEditor session={session} text={text} language="typst" label={`Source of ${path}`} undo={undo} readOnly={false} marks={[]} onSelect={() => {}} onMark={() => {}} />
+			<SourceEditor
+				session={session}
+				text={text}
+				language="typst"
+				label={`Source of ${path}`}
+				undo={undo}
+				readOnly={false}
+				marks={[]}
+				onSelect={() => {}}
+				onMark={() => {}}
+			/>
 		);
 		const view = render(source("notes.typ"));
 		const editor = monaco.editor.getEditors().at(-1)!;
@@ -118,8 +210,16 @@ describe("the source editor", () => {
 		const handle: { current: SourceHandle | null } = { current: null };
 		const view = render(
 			<SourceEditor
-				ref={handle} session={{ doc, localOrigin: "me" } as unknown as DocumentSession} text={text} language="typst" label="Source" undo={new Y.UndoManager(text)} readOnly={false} marks={[]}
-				onSelect={(from, to, _byOwner, found) => told.push([`${from}-${to}`, found])} onMark={() => {}}
+				ref={handle}
+				session={{ doc, localOrigin: "me" } as unknown as DocumentSession}
+				text={text}
+				language="typst"
+				label="Source"
+				undo={new Y.UndoManager(text)}
+				readOnly={false}
+				marks={[]}
+				onSelect={(from, to, _byOwner, found) => told.push([`${from}-${to}`, found])}
+				onMark={() => {}}
 			/>,
 		);
 		const editor = monaco.editor.getEditors().at(-1) as monaco.editor.IStandaloneCodeEditor;

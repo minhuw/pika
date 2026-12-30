@@ -1,7 +1,8 @@
 /** A table of the production engine in memory for the tests of the table mode, and a second window of the owner beside it. */
-import { textModule } from "@pika/docs-text";
+
 import { TableEngine } from "@pika/docs-table/engine";
 import { createMemoryTables, type MemoryDatabase, type MemoryTables } from "@pika/docs-table/memory";
+import { textModule } from "@pika/docs-text";
 import { DocumentError, type DocumentSession, newId } from "@pika/documents";
 import { createMemoryLocalStore } from "@pika/documents/browser";
 import type { MemoryClient } from "@pika/documents/memory";
@@ -53,7 +54,12 @@ export interface TestTable {
 
 /** `pass` lets the pretended network work, with fake timers. */
 export async function openTestTable(
-	options: { rows?: number; columns?: TableColumn[]; view?: Partial<ViewSettings>; /** Keeps what is unsent, for `reload`. */ device?: boolean },
+	options: {
+		rows?: number;
+		columns?: TableColumn[];
+		view?: Partial<ViewSettings> /** Keeps what is unsent, for `reload`. */;
+		device?: boolean;
+	},
 	pass: () => Promise<unknown>,
 ): Promise<TestTable> {
 	const { rows = KNOWN_ROWS, columns = COLUMNS, view = {}, device = false } = options;
@@ -104,7 +110,9 @@ export async function openTestTable(
 		loseOrder() {
 			// The newest change is never trimmed, so there are two after the last one that the client can know.
 			for (const text of ["Later", "Later still"])
-				memory.table(DOCUMENT).edit({ changeId: newId("chg"), ops: [{ op: "cells.set", rows: [{ rowId: id(rows - 1), cells: { col_0: text } }] }] });
+				memory
+					.table(DOCUMENT)
+					.edit({ changeId: newId("chg"), ops: [{ op: "cells.set", rows: [{ rowId: id(rows - 1), cells: { col_0: text } }] }] });
 			new TableEngine(database!).trimHistory(0);
 			memory.hibernate(DOCUMENT);
 		},
@@ -112,7 +120,8 @@ export async function openTestTable(
 			const store = source.table.checksExpected as unknown as { put(value: boolean): (() => void)[] };
 			for (const listener of store.put(supported)) listener();
 		},
-		stored: (rowId, columnId) => new TableEngine(database!).row({ row: rowId }).row.cells[columns.find((column) => column.id === columnId)!.name] ?? null,
+		stored: (rowId, columnId) =>
+			new TableEngine(database!).row({ row: rowId }).row.cells[columns.find((column) => column.id === columnId)!.name] ?? null,
 		close() {
 			source.session.close();
 			beside.close();

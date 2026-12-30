@@ -1,6 +1,6 @@
 /** Fields that write only when they are left: what becomes of the words when the field is taken away, and when they cannot be written. */
 import { diagramModule } from "@pika/docs-diagram";
-import { deleteElements, contentOf as deckOf, slidesModule } from "@pika/docs-slides";
+import { contentOf as deckOf, deleteElements, slidesModule } from "@pika/docs-slides";
 import { addTypstFile, deleteTypstFile, sourceFiles, typstModule } from "@pika/docs-source";
 import { sourceOf, textModule, writeSource } from "@pika/docs-text";
 import type { DocumentSession, DocumentTypeModule } from "@pika/documents";
@@ -16,8 +16,8 @@ import { viewOf as diagramViewOf } from "../src/documents/modes/diagram/view";
 import { Canvas } from "../src/documents/modes/slides/Canvas";
 import { Toolbar } from "../src/documents/modes/slides/Toolbar";
 import { viewOf } from "../src/documents/modes/slides/view";
-import { RichView } from "../src/documents/modes/text/RichView";
 import { useSourceController } from "../src/documents/modes/source/controller";
+import { RichView } from "../src/documents/modes/text/RichView";
 import { TypstController } from "../src/documents/modes/typst/controller";
 import type { TypesetEngine } from "../src/documents/modes/typst/engine/engine";
 import { SourceSidebar } from "../src/documents/modes/typst/Sidebar";
@@ -28,9 +28,25 @@ import { SHELL } from "./support/text-document";
 const shell = { ...SHELL, readOnly: false, setPresenting() {}, askAgent() {} } as unknown as ModeShell;
 beforeEach(() => {
 	localStorage.clear();
-	vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
-	vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} unobserve() {} });
-	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ measureText: (text: string) => ({ width: text.length * 9 }) } as never);
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+			unobserve() {}
+		},
+	);
+	vi.stubGlobal(
+		"IntersectionObserver",
+		class {
+			observe() {}
+			disconnect() {}
+			unobserve() {}
+		},
+	);
+	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+		measureText: (text: string) => ({ width: text.length * 9 }),
+	} as never);
 });
 afterEach(() => {
 	cleanup();
@@ -44,7 +60,10 @@ const type = (label: string, value: string) => fireEvent.change(input(label)!, {
 
 /** A document on a server, in a window of an account. `visit` is a reload; the view inside comes and goes with `show`. */
 async function open(module: DocumentTypeModule, source: string | undefined, View: (props: { session: DocumentSession }) => ReactNode) {
-	const backend = createMemoryDocuments({ modules: [module], seed: [{ id: "doc", type: module.type, title: "T", ...(source !== undefined && { source }) }] });
+	const backend = createMemoryDocuments({
+		modules: [module],
+		seed: [{ id: "doc", type: module.type, title: "T", ...(source !== undefined && { source }) }],
+	});
 	const locals = new Map<string, LocalStore>();
 	const localFor = (scope: string) => {
 		let store = locals.get(scope);
@@ -103,7 +122,10 @@ describe("a cell of the data of a chart", () => {
 		const [id] = view().get().selected as [string];
 		const { slideId } = view().get();
 		const element = () => {
-			const found = view().get().deck!.slides.flatMap((slide) => slide.elements).find((el) => el.id === id);
+			const found = view()
+				.get()
+				.deck!.slides.flatMap((slide) => slide.elements)
+				.find((el) => el.id === id);
 			if (found?.type !== "chart") throw new Error("no chart");
 			return found;
 		};
@@ -113,9 +135,19 @@ describe("a cell of the data of a chart", () => {
 	const CELL = "Series 1, A";
 	const press = (name: string) => act(() => void fireEvent.click(screen.getByLabelText(name)));
 
-	it.each(["Add slide", "Text box", "Edit the data", "a command that selects another element", "another chart with cells of the same ids", "the end of the page"])("is written by: %s", async (way) => {
+	it.each([
+		"Add slide",
+		"Text box",
+		"Edit the data",
+		"a command that selects another element",
+		"another chart with cells of the same ids",
+		"the end of the page",
+	])("is written by: %s", async (way) => {
 		const t = await chart();
-		const box = t.view().slide()!.elements.find((el) => el.type !== "chart")!;
+		const box = t
+			.view()
+			.slide()!
+			.elements.find((el) => el.type !== "chart")!;
 		if (way.startsWith("another chart")) act(() => t.view().duplicateAt([t.id], 20, 20));
 		if (way.startsWith("another chart")) act(() => t.view().set({ selected: [t.id], dataOpen: true }));
 		act(() => input(CELL)!.focus());
@@ -123,7 +155,10 @@ describe("a cell of the data of a chart", () => {
 		if (way === "Edit the data") act(() => t.view().set({ dataOpen: !t.view().get().dataOpen }));
 		else if (way.startsWith("a command")) act(() => t.view().select([box.id]));
 		else if (way.startsWith("another chart")) {
-			const copy = t.view().slide()!.elements.find((el) => el.type === "chart" && el.id !== t.id)!;
+			const copy = t
+				.view()
+				.slide()!
+				.elements.find((el) => el.type === "chart" && el.id !== t.id)!;
 			act(() => t.view().set({ selected: [copy.id], dataOpen: true }));
 			expect(input(CELL)!.value).toBe("4");
 		} else if (way === "the end of the page") ending();
@@ -266,7 +301,16 @@ describe("the name of a page of a diagram", () => {
 			fireEvent.doubleClick(document.querySelector(`[data-diagram-page="${id}"] span.truncate`)!);
 			type(LABEL, words);
 		};
-		return { ...t, view, id, rename, name: () => view().get().diagram!.pages.find((page) => page.id === id)?.name };
+		return {
+			...t,
+			view,
+			id,
+			rename,
+			name: () =>
+				view()
+					.get()
+					.diagram!.pages.find((page) => page.id === id)?.name,
+		};
 	}
 	it("is written when the strip goes, and when the page ends", async () => {
 		const t = await pages();
@@ -328,52 +372,56 @@ describe.each([
 		fireEvent.blur(field()!);
 		expect(t.now()).toBe(source.replace(old, next));
 	});
-	it.each(["Escape", "Backspace"])("goes only to texts that were there at rest, by Undo and Redo after a composition ended with %s, and writes that", async (by) => {
-		const t = await text();
-		t.write(next);
-		const [word] = next.match(/[a-z]+/)!;
-		const at = next.indexOf(word!);
-		const area = field()!;
-		const [before, after] = [next.slice(0, at), next.slice(at + word!.length)];
-		/** As in the logs of Chromium with a real input method: the text changes, then `input` tells of it. */
-		const shows = (value: string, caret: number, inputType: string, isComposing = false) => {
-			area.value = value;
-			area.setSelectionRange(caret, caret);
-			fireEvent(area, new InputEvent("input", { bubbles: true, inputType, isComposing }));
-		};
-		const letters = (words: string) => {
-			fireEvent(area, new InputEvent("beforeinput", { bubbles: true, inputType: "insertCompositionText", isComposing: true }));
-			shows(before + words + after, at + words.length, "insertCompositionText", true);
-		};
-		area.setSelectionRange(at, at + word!.length);
-		fireEvent.keyDown(area, { key: "d", keyCode: 229 });
-		fireEvent.compositionStart(area, { data: word });
-		for (const words of ["d", "do", "dong"]) letters(words);
-		if (by === "Backspace") for (const words of ["do", "d"]) letters(words);
-		fireEvent.keyDown(area, { key: by, keyCode: 229, isComposing: true });
-		letters("");
-		fireEvent.compositionEnd(area, { data: "" });
-		fireEvent.keyUp(area, { key: by });
-		expect([area.value, area.value.slice(area.selectionStart, area.selectionEnd)]).toEqual([next, word]);
-		/** The browser's own stack still has each letter and the gap; it goes there unless the page says no. */
-		const wrong = [before + after, `${before}dong${after}`, `${before}do${after}`];
-		const page = vi.fn();
-		window.addEventListener("keydown", page);
-		const go = (shiftKey: boolean, count: number) => {
-			const seen: string[] = [];
-			for (let i = 0; i < count; i++) {
-				if (fireEvent.keyDown(area, { key: "z", ctrlKey: true, shiftKey })) shows(wrong[i % 3]!, at, shiftKey ? "historyRedo" : "historyUndo");
-				seen.push(area.value);
-			}
-			return [...new Set(seen)];
-		};
-		expect(go(false, 3)).toEqual([old]);
-		expect(go(true, 3)).toEqual([next]);
-		window.removeEventListener("keydown", page);
-		expect(page).not.toHaveBeenCalled();
-		fireEvent.blur(area);
-		expect(t.now()).toBe(source.replace(old, next));
-	});
+	it.each(["Escape", "Backspace"])(
+		"goes only to texts that were there at rest, by Undo and Redo after a composition ended with %s, and writes that",
+		async (by) => {
+			const t = await text();
+			t.write(next);
+			const [word] = next.match(/[a-z]+/)!;
+			const at = next.indexOf(word!);
+			const area = field()!;
+			const [before, after] = [next.slice(0, at), next.slice(at + word!.length)];
+			/** As in the logs of Chromium with a real input method: the text changes, then `input` tells of it. */
+			const shows = (value: string, caret: number, inputType: string, isComposing = false) => {
+				area.value = value;
+				area.setSelectionRange(caret, caret);
+				fireEvent(area, new InputEvent("input", { bubbles: true, inputType, isComposing }));
+			};
+			const letters = (words: string) => {
+				fireEvent(area, new InputEvent("beforeinput", { bubbles: true, inputType: "insertCompositionText", isComposing: true }));
+				shows(before + words + after, at + words.length, "insertCompositionText", true);
+			};
+			area.setSelectionRange(at, at + word!.length);
+			fireEvent.keyDown(area, { key: "d", keyCode: 229 });
+			fireEvent.compositionStart(area, { data: word });
+			for (const words of ["d", "do", "dong"]) letters(words);
+			if (by === "Backspace") for (const words of ["do", "d"]) letters(words);
+			fireEvent.keyDown(area, { key: by, keyCode: 229, isComposing: true });
+			letters("");
+			fireEvent.compositionEnd(area, { data: "" });
+			fireEvent.keyUp(area, { key: by });
+			expect([area.value, area.value.slice(area.selectionStart, area.selectionEnd)]).toEqual([next, word]);
+			/** The browser's own stack still has each letter and the gap; it goes there unless the page says no. */
+			const wrong = [before + after, `${before}dong${after}`, `${before}do${after}`];
+			const page = vi.fn();
+			window.addEventListener("keydown", page);
+			const go = (shiftKey: boolean, count: number) => {
+				const seen: string[] = [];
+				for (let i = 0; i < count; i++) {
+					if (fireEvent.keyDown(area, { key: "z", ctrlKey: true, shiftKey }))
+						shows(wrong[i % 3]!, at, shiftKey ? "historyRedo" : "historyUndo");
+					seen.push(area.value);
+				}
+				return [...new Set(seen)];
+			};
+			expect(go(false, 3)).toEqual([old]);
+			expect(go(true, 3)).toEqual([next]);
+			window.removeEventListener("keydown", page);
+			expect(page).not.toHaveBeenCalled();
+			fireEvent.blur(area);
+			expect(t.now()).toBe(source.replace(old, next));
+		},
+	);
 	it("writes nothing after Escape or untouched, and an Escape of an input method does nothing", async () => {
 		const t = await text();
 		t.write(next);

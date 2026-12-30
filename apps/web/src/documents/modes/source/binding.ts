@@ -12,7 +12,10 @@ import { Draft } from "./draft";
 
 const LF = 0 as monaco.editor.EndOfLineSequence;
 
-type CompositionEvents = Pick<monaco.editor.ICodeEditor, "onDidCompositionStart" | "onDidCompositionEnd" | "onDidBlurEditorText" | "getSelection" | "setSelection">;
+type CompositionEvents = Pick<
+	monaco.editor.ICodeEditor,
+	"onDidCompositionStart" | "onDidCompositionEnd" | "onDidBlurEditorText" | "getSelection" | "setSelection"
+>;
 
 export interface TextBinding {
 	/** The text changed from outside the editor: a remote edit, an undo, or another view. */
@@ -52,7 +55,8 @@ export function bindText(
 
 	const check = () => {
 		// A difference would send every later edit to a wrong place, so stop at once.
-		if (model.getValueLength() !== text.length) throw new Error("The editor and the document differ. Reload the page; the document itself is safe.");
+		if (model.getValueLength() !== text.length)
+			throw new Error("The editor and the document differ. Reload the page; the document itself is safe.");
 	};
 	/** Changes the document; `follow` must not send it back to the editor. */
 	const write = (run: () => void) => {
@@ -72,7 +76,11 @@ export function bindText(
 				edits.map(({ from, to, text: next }) => {
 					const [a, b] = [model.getPositionAt(from), model.getPositionAt(to)];
 					// An insertion moves no caret that stands exactly there.
-					return { range: { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column }, text: next, forceMoveMarkers: false };
+					return {
+						range: { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column },
+						text: next,
+						forceMoveMarkers: false,
+					};
 				}),
 			);
 			restore?.();
@@ -156,7 +164,12 @@ export function bindText(
 			onSettled = settled;
 			select = (from, to, backward) => {
 				const [anchor, head] = [model.getPositionAt(backward ? to : from), model.getPositionAt(backward ? from : to)];
-				editor.setSelection({ selectionStartLineNumber: anchor.lineNumber, selectionStartColumn: anchor.column, positionLineNumber: head.lineNumber, positionColumn: head.column });
+				editor.setSelection({
+					selectionStartLineNumber: anchor.lineNumber,
+					selectionStartColumn: anchor.column,
+					positionLineNumber: head.lineNumber,
+					positionColumn: head.column,
+				});
 			};
 			const subscriptions = [
 				editor.onDidCompositionStart(() => {
