@@ -186,14 +186,17 @@ describe("Messenger async error handling", () => {
 			fireEvent.change(input, { target: { value: "Deploy status update" } });
 			fireEvent.click(sendBtn);
 			await waitFor(() => expect(sendBtn.disabled).toBe(true));
-			expect(sendBtn.textContent).toBe("Sending…");
+			// The round 28px submit stays icon-only while sending (aria-label carries the state).
+			expect(sendBtn.textContent).toBe("");
+			expect(sendBtn.getAttribute("aria-label")).toBe("Sending");
+			expect(sendBtn.getAttribute("data-sending")).toBe("true");
 
 			await act(async () => {
 				pending.reject(new Error("Relay backend unreachable"));
 				await Promise.resolve();
 			});
 			await expectAlert('[data-imessage-feedback="error"]', ["Relay backend unreachable"]);
-			expect([sendBtn.disabled, sendBtn.textContent, input.value]).toEqual([false, "Send", "Deploy status update"]);
+			expect([sendBtn.disabled, sendBtn.getAttribute("aria-label"), sendBtn.textContent, input.value]).toEqual([false, "Send message", "", "Deploy status update"]);
 
 			click('[data-imessage-thread="dm:s-web"]');
 			await waitFor(() => expect($('[data-imessage-feedback="error"]')).toBeNull());

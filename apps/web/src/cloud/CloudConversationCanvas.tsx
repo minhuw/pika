@@ -42,6 +42,9 @@ import { Markdown } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
 import { Badge, Callout, ConfirmDialog, cn } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { ComposerFrame, ComposerSubmitButton } from "../components/ui/composer-frame";
+import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
+import { Switch } from "../components/ui/switch";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -947,6 +950,8 @@ export function CloudConversationCanvas({
 		void ctrl.patchConversation(detail.id, { tools: { ...activeTools, [key]: nextVal } });
 	};
 
+	const activeToolsCount = (activeTools.memory ? 1 : 0) + (activeTools.web ? 1 : 0) + (activeTools.mcp ? 1 : 0);
+
 	const canSubmit =
 		!isReadOnly &&
 		!detailLoading &&
@@ -1567,110 +1572,75 @@ export function CloudConversationCanvas({
 						</div>
 					) : (
 						<>
-							<div
-								onDragOver={(event) => {
-									if (!imagesEnabled) return;
-									event.preventDefault();
-									setDragActive(true);
+							<ComposerFrame
+								dragActive={dragActive}
+								compact
+								frameProps={{
+									...({ "data-cloud-composer": "" } as Record<string, string>),
+									onDragOver: (event: DragEvent<HTMLDivElement>) => {
+										if (!imagesEnabled) return;
+										event.preventDefault();
+										setDragActive(true);
+									},
+									onDragLeave: () => setDragActive(false),
+									onDrop: handleDrop,
 								}}
-								onDragLeave={() => setDragActive(false)}
-								onDrop={handleDrop}
-								className={cn(
-									"surface-composer",
-									dragActive && "border-accent bg-accent-soft/20",
-								)}
-								data-cloud-composer=""
-							>
-								{/* Stage 4 image attachment strip + pre-send encoded size feedback */}
-								{images.length > 0 && (
-									<div className="flex flex-wrap items-center gap-2 border-b border-line px-3 pt-2.5 pb-2" data-cloud-image-strip="">
-										{images.map((img, idx) => (
-											<div
-												key={`${img.name}-${idx}`}
-												data-cloud-image-chip={idx}
-												className="inline-flex items-center gap-2 rounded-sm border border-line bg-soft py-1 pr-1.5 pl-1.5 text-meta"
-											>
-												<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-xs object-cover" />
-												<div className="min-w-0 max-w-[140px]">
-													<div className="truncate font-medium text-ink">{img.name}</div>
-													<div className="text-meta text-subtle tnum">
-														{formatCloudKiB(img.encodedBase64Bytes)}
-														{img.downscaled ? " · resized" : ""}
+								topStrip={
+									<>
+										{images.length > 0 && (
+											<div className="flex flex-wrap items-center gap-2" data-cloud-image-strip="">
+												{images.map((img, idx) => (
+													<div
+														key={`${img.name}-${idx}`}
+														data-cloud-image-chip={idx}
+														className="inline-flex items-center gap-2 rounded-sm border border-line bg-soft py-1 pr-1.5 pl-1.5 text-meta"
+													>
+														<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-xs object-cover" />
+														<div className="min-w-0 max-w-[140px]">
+															<div className="truncate font-medium text-ink">{img.name}</div>
+															<div className="text-meta text-subtle tnum">
+																{formatCloudKiB(img.encodedBase64Bytes)}
+																{img.downscaled ? " · resized" : ""}
+															</div>
+														</div>
+														<UnkeptPicture image={img} />
+														<button
+															type="button"
+															aria-label={`Remove ${img.name}`}
+															onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+															className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+														>
+															<X {...uiIcon(14)} />
+														</button>
 													</div>
-												</div>
-												<UnkeptPicture image={img} />
-												<button
-													type="button"
-													aria-label={`Remove ${img.name}`}
-													onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-													className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+												))}
+												<span
+													data-cloud-wire-budget=""
+													className={cn("ml-auto font-mono text-meta tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
 												>
-													<X {...uiIcon(14)} />
-												</button>
+													{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
+													{wireBudget.queued ? " queued" : ""}
+												</span>
 											</div>
-										))}
-										<span
-											data-cloud-wire-budget=""
-											className={cn("ml-auto font-mono text-meta tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
-										>
-											{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
-											{wireBudget.queued ? " queued" : ""}
-										</span>
-									</div>
-								)}
-
-								{wireBudget.warning && (
-									<div
-										role={wireBudget.severity === "error" ? "alert" : "status"}
-										data-cloud-budget-warning=""
-										data-cloud-budget-severity={wireBudget.severity}
-										className={cn(
-											"flex items-start gap-1.5 border-b border-line px-3 py-1.5 text-meta",
-											wireBudget.severity === "error" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow",
 										)}
-									>
-										<AlertTriangle {...uiIcon(14)} className="mt-0.5 shrink-0" />
-										<span>{wireBudget.warning}</span>
-									</div>
-								)}
-
-								{/* Textarea */}
-								<div className="px-3.5 pt-3 pb-1.5">
-									<PlainTextarea
-										ref={textareaRef}
-										rows={2}
-										value={draft}
-										onChange={(event) => {
-											if (retryDeliveryRef.current?.conversationId === detail?.id) {
-												retryDeliveryRef.current = null;
-											}
-											setText(event.target.value);
-										}}
-										{...composition}
-										onCompositionStart={(event) => {
-											composition.onCompositionStart(event);
-											composingRef.current = true;
-										}}
-										onCompositionEnd={(event) => {
-											composingRef.current = false;
-											composition.onCompositionEnd(event);
-											writeDraft();
-											followStored();
-										}}
-										onBlur={followStored}
-										onKeyDown={handleKeyDown}
-										onPaste={handlePaste}
-										disabled={ctrl.sending || detailLoading || detailFailed}
-										placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
-										aria-label="Cloud conversation message"
-										data-cloud-composer-input=""
-										className="max-h-[192px] min-h-11 w-full resize-none bg-transparent text-read text-ink outline-none placeholder:text-subtle"
-									/>
-								</div>
-
-								{/* Borderless interior controls row */}
-								<div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2">
-									<div className="flex flex-wrap items-center gap-1">
+										{wireBudget.warning && (
+											<div
+												role={wireBudget.severity === "error" ? "alert" : "status"}
+												data-cloud-budget-warning=""
+												data-cloud-budget-severity={wireBudget.severity}
+												className={cn(
+													"flex w-full items-start gap-1.5 rounded-sm px-2 py-1.5 text-meta",
+													wireBudget.severity === "error" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow",
+												)}
+											>
+												<AlertTriangle {...uiIcon(14)} className="mt-0.5 shrink-0" />
+												<span>{wireBudget.warning}</span>
+											</div>
+										)}
+									</>
+								}
+								controlsLeft={
+									<>
 										{imagesEnabled && (
 											<>
 												<input
@@ -1693,7 +1663,7 @@ export function CloudConversationCanvas({
 															? `Max ${CLOUD_MAX_IMAGES} images per message`
 															: "Attach image (resized client-side to ≤512 KiB)",
 													)}
-													className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
+													className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 												>
 													<ImagePlus {...uiIcon(14)} />
 												</button>
@@ -1715,7 +1685,7 @@ export function CloudConversationCanvas({
 												const movingUp = e.clientY <= e.currentTarget.getBoundingClientRect().top + 4;
 												scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
 											}}
-											className="relative inline-flex items-center"
+											className="relative inline-flex shrink-0 items-center"
 										>
 											<button
 												type="button"
@@ -1725,7 +1695,7 @@ export function CloudConversationCanvas({
 												aria-label="Select cloud model"
 												data-cloud-model-trigger=""
 												className={cn(
-													"inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-sm px-2 text-ui font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
+													"inline-flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
 													modelPickerOpen && "bg-hover",
 												)}
 											>
@@ -1759,94 +1729,116 @@ export function CloudConversationCanvas({
 										{/* Thinking level (off | minimal | low | medium | high | xhigh | max) */}
 										<ThinkingEffortPicker value={activeThinking} onChange={handleThinkingChange} includeMax />
 
-										{/* Service tier (standard | fast | flex) — OpenAI-family protocols only */}
-										{supportsServiceTier && (
-											<DropdownMenu modal={false}>
-												<DropdownMenuTrigger
-													type="button"
-													aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
-													data-cloud-service-tier=""
-													className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
-												>
-													<ServiceTierIcon tier={activeServiceTier} size={14} />
-													<span>{TIER_META[activeServiceTier].name}</span>
-													<ChevronDown {...uiIcon(14)} className="opacity-65" />
-												</DropdownMenuTrigger>
-												<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
-													{SERVICE_TIERS.map((tier) => (
-														<DropdownMenuItem key={tier} onClick={() => handleServiceTierChange(tier)} data-cloud-tier-option={tier}>
-															<DropdownMenuIcon>
-																{tier === activeServiceTier ? <Check {...uiIcon(14)} /> : <ServiceTierIcon tier={tier} size={14} />}
-															</DropdownMenuIcon>
-															<span>{TIER_META[tier].name}</span>
-														</DropdownMenuItem>
-													))}
-												</DropdownMenuContent>
-											</DropdownMenu>
-										)}
-
-										{/* Response language */}
-										<ComposerLanguagePicker
-											{...(activeLanguage ? { language: activeLanguage } : {})}
-											onSelect={handleLanguageChange}
-											compact
-										/>
-
-										{isDraft && logicalProjects && logicalProjects.length > 0 && (
-											<ProjectContextSelector
-												projects={logicalProjects}
-												allowAllWhenUnlinked
-												value={draftProjectId}
-												onChange={setDraftProjectId}
-												{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
-												disabled={isReadOnly}
-												compact
-												ariaLabel="Conversation project scope"
-											/>
-										)}
-									</div>
-
-									{/* Tools + Submit / Abort */}
-									<div className="flex flex-wrap items-center gap-1">
-										<div className="flex items-center gap-1" role="group" aria-label="Cloud tools" data-cloud-tools="">
-											{CLOUD_TOOL_ITEMS.map((item) => {
-												const capabilityMissing = Boolean(item.capability && !capabilities.has(item.capability));
-												const lockedOut =
-													(item.key === "memory" && dataAccessMode === "external_tools") ||
-													((item.key === "web" || item.key === "mcp") && dataAccessMode === "private_memory");
-												const enabled = !lockedOut && !capabilityMissing && Boolean(activeTools[item.key]);
-												const tooltip = lockedOut
-													? item.key === "memory"
-														? "Locked out: conversation uses External Tools (Web/MCP)"
-														: "Locked out: conversation uses Private Memory"
-													: capabilityMissing
-														? `${item.label} is not advertised by this server`
-														: item.description;
-												return (
-													<button
-														key={item.key}
-														type="button"
-														aria-pressed={enabled}
-														disabled={capabilityMissing || lockedOut || detailLoading}
-														onClick={() => handleToggleTool(item.key)}
-														data-cloud-tool={item.key}
-														data-active={enabled ? "true" : undefined}
-														data-locked={lockedOut ? "true" : undefined}
-														{...tip(tooltip)}
-														className={cn(
-															"inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-not-allowed disabled:opacity-45",
-															enabled
-																? "bg-soft font-medium text-ink ring-1 ring-inset ring-line-strong"
-																: "text-muted hover:bg-hover hover:text-ink",
-														)}
+										{/* One quiet Tools popover: Memory / Web / MCP rows, service tier, and translate.
+										    The trigger shows a subtle count only while a tool is active. */}
+										<Popover modal={false}>
+											<PopoverTrigger
+												type="button"
+												aria-label={activeToolsCount > 0 ? `Tools (${activeToolsCount} active)` : "Tools"}
+												data-cloud-tools-trigger=""
+												className={cn(
+													"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-popup-open:bg-hover data-popup-open:text-ink",
+													activeToolsCount > 0 ? "font-medium text-ink" : "text-muted",
+												)}
+											>
+												<Wrench {...uiIcon(14)} className="shrink-0" />
+												<span>Tools</span>
+												{activeToolsCount > 0 && (
+													<span
+														data-cloud-tools-count=""
+														className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent px-1 text-meta leading-none font-semibold text-on-accent tnum"
 													>
-														{lockedOut ? <Lock {...uiIcon(14)} /> : <item.Icon {...uiIcon(14)} />}
-														<span>{item.label}</span>
-													</button>
-												);
-											})}
-										</div>
+														{activeToolsCount}
+													</span>
+												)}
+												<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+											</PopoverTrigger>
+											<PopoverContent side="top" align="start" sideOffset={6} className="surface-popover w-[min(320px,calc(100vw-24px))] p-1.5" data-cloud-tools-popover="">
+												<div className="px-2 pt-1 pb-1 text-meta font-medium text-subtle">Tools</div>
+												<div className="space-y-0.5" role="group" aria-label="Cloud tools" data-cloud-tools="">
+													{CLOUD_TOOL_ITEMS.map((item) => {
+														const capabilityMissing = Boolean(item.capability && !capabilities.has(item.capability));
+														const lockedOut =
+															(item.key === "memory" && dataAccessMode === "external_tools") ||
+															((item.key === "web" || item.key === "mcp") && dataAccessMode === "private_memory");
+														const enabled = !lockedOut && !capabilityMissing && Boolean(activeTools[item.key]);
+														return (
+															<div key={item.key} className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-menu-hi">
+																<span className="mt-0.5 shrink-0 text-muted">
+																	{lockedOut ? <Lock {...uiIcon(14)} /> : <item.Icon {...uiIcon(14)} />}
+																</span>
+																<span className="min-w-0 flex-1">
+																	<span className="block text-ui font-medium text-ink">{item.label}</span>
+																	<span className="block text-meta text-subtle">
+																		{lockedOut
+																			? item.key === "memory"
+																				? "Locked out: conversation uses External Tools (Web/MCP)"
+																				: "Locked out: conversation uses Private Memory"
+																			: capabilityMissing
+																				? `${item.label} is not advertised by this server`
+																				: item.description}
+																	</span>
+																</span>
+																<Switch
+																	checked={enabled}
+																	disabled={capabilityMissing || lockedOut || detailLoading}
+																	onCheckedChange={() => handleToggleTool(item.key)}
+																	aria-label={item.label}
+																	data-cloud-tool={item.key}
+																	data-active={enabled ? "true" : undefined}
+																	data-locked={lockedOut ? "true" : undefined}
+																/>
+															</div>
+														);
+													})}
+												</div>
+												{supportsServiceTier && (
+													<>
+														<div className="my-1.5 h-px bg-line" />
+														<div className="px-2 pb-1 text-meta font-medium text-subtle">Service tier</div>
+														<div className="space-y-0.5">
+															{SERVICE_TIERS.map((tier) => (
+																<button
+																	key={tier}
+																	type="button"
+																	onClick={() => handleServiceTierChange(tier)}
+																	aria-pressed={tier === activeServiceTier}
+																	data-cloud-tier-option={tier}
+																	className={cn(
+																		"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui transition-colors duration-[120ms] hover:bg-hover",
+																		tier === activeServiceTier ? "bg-soft font-medium text-ink" : "text-muted",
+																	)}
+																>
+																	<span className="inline-flex w-4 shrink-0 items-center justify-center">
+																		{tier === activeServiceTier ? <Check {...uiIcon(14)} /> : <ServiceTierIcon tier={tier} size={14} />}
+																	</span>
+																	<span>{TIER_META[tier].name}</span>
+																</button>
+															))}
+														</div>
+													</>
+												)}
+												<div className="my-1.5 h-px bg-line" />
+												<div className="px-2 pb-1 text-meta font-medium text-subtle">Translate</div>
+												<div className="px-1 pb-1">
+													<ComposerLanguagePicker
+														{...(activeLanguage ? { language: activeLanguage } : {})}
+														onSelect={handleLanguageChange}
+													/>
+												</div>
+											</PopoverContent>
+										</Popover>
 
+										{/* Kept mounted (visually quiet) so the tier remains discoverable/testable without a second row dialect. */}
+										{supportsServiceTier && (
+											<span data-cloud-service-tier="" data-tier-value={activeServiceTier} className="sr-only" aria-hidden="true">
+												{TIER_META[activeServiceTier].name}
+											</span>
+										)}
+									</>
+								}
+								controlsRight={
+									<>
 										{running && detail && (
 											<>
 												<DropdownMenu modal={false}>
@@ -1854,7 +1846,7 @@ export function CloudConversationCanvas({
 														type="button"
 														aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 														data-cloud-delivery-trigger=""
-														className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
+														className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
 													>
 														<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
 														<ChevronDown {...uiIcon(14)} />
@@ -1879,32 +1871,82 @@ export function CloudConversationCanvas({
 													</DropdownMenuContent>
 												</DropdownMenu>
 
-												<button
-													type="button"
+												<ComposerSubmitButton
+													label="Abort run"
+													stopping
 													onClick={() => void ctrl.sendCommand(detail.id, { type: "abort" })}
-													aria-label="Abort run"
 													data-cloud-abort=""
-													{...tip("Abort active turn")}
-													className="inline-flex size-7 items-center justify-center rounded-full bg-red-soft text-red transition-colors hover:bg-red/20"
+													className="shrink-0"
 												>
-													<Square {...uiIcon(14)} fill="currentColor" />
-												</button>
+													<Square {...uiIcon(14)} fill="currentColor" className="shrink-0" />
+												</ComposerSubmitButton>
 											</>
 										)}
 
-										<button
-											type="button"
+										<ComposerSubmitButton
+											label="Send cloud message"
 											disabled={!canSubmit}
 											onClick={() => void handleSubmit()}
-											aria-label="Send cloud message"
 											data-cloud-send=""
-											className="inline-flex size-7 items-center justify-center rounded-full bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+											className="shrink-0"
 										>
-											<ArrowUp {...uiIcon(14)} />
-										</button>
-									</div>
-								</div>
-							</div>
+											<ArrowUp {...uiIcon(14)} className="shrink-0" />
+										</ComposerSubmitButton>
+									</>
+								}
+								after={
+									isDraft && logicalProjects && logicalProjects.length > 0 ? (
+										<div
+											className="mt-2 flex min-w-0 items-center gap-1 px-0.5 text-meta text-muted"
+											data-cloud-project-rail=""
+										>
+											<ProjectContextSelector
+												projects={logicalProjects}
+												allowAllWhenUnlinked
+												value={draftProjectId}
+												onChange={setDraftProjectId}
+												{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
+												disabled={isReadOnly}
+												compact
+												variant="quiet"
+												ariaLabel="Conversation project scope"
+												className="min-w-0"
+											/>
+										</div>
+									) : undefined
+								}
+							>
+								<PlainTextarea
+									ref={textareaRef}
+									rows={2}
+									value={draft}
+									onChange={(event) => {
+										if (retryDeliveryRef.current?.conversationId === detail?.id) {
+											retryDeliveryRef.current = null;
+										}
+										setText(event.target.value);
+									}}
+									{...composition}
+									onCompositionStart={(event) => {
+										composition.onCompositionStart(event);
+										composingRef.current = true;
+									}}
+									onCompositionEnd={(event) => {
+										composingRef.current = false;
+										composition.onCompositionEnd(event);
+										writeDraft();
+										followStored();
+									}}
+									onBlur={followStored}
+									onKeyDown={handleKeyDown}
+									onPaste={handlePaste}
+									disabled={ctrl.sending || detailLoading || detailFailed}
+									placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
+									aria-label="Cloud conversation message"
+									data-cloud-composer-input=""
+									className="max-h-[192px] min-h-11 w-full resize-none bg-transparent text-read text-ink outline-none placeholder:text-subtle"
+								/>
+							</ComposerFrame>
 						</>
 					)}
 				</div>

@@ -157,7 +157,8 @@ describe("chatrooms page", () => {
 		sendMsg(messenger, "Shared schema v2 draft.", "meta");
 		await waitFor(() => expect($("[data-imessage-stream]", messenger)?.textContent).toContain("Room history only; no one notified"));
 
-		click('[data-imessage-notify-chip="s-web"]', messenger);
+		click("[data-imessage-notify-trigger]", messenger);
+		click('[data-imessage-notify-chip="s-web"]', document);
 		sendMsg(messenger, "Please update the client types.");
 		await waitFor(() => expect($("[data-imessage-stream]", messenger)?.textContent).toContain("Notified Frontend"));
 		expectLastPost(server, "messages", { id: expect.stringMatching(/^msg_/), room: "auth-sync", text: "Please update the client types.", mentions: ["s-web"], urgent: false });
@@ -241,15 +242,18 @@ describe("chatrooms page", () => {
 			representative: "s-lead",
 		});
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
-		const badged = (sel: string) => [...messenger.querySelectorAll<HTMLElement>(sel)].filter((n) => $("[data-imessage-representative]", n)).map((n) => n.textContent);
+		const badged = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)].filter((n) => $("[data-imessage-representative]", n)).map((n) => n.textContent);
 		const badge = $("[data-imessage-representative]", messenger)!;
-		expect([badge.textContent, badge.title, badged("[data-imessage-notify-chip]")]).toEqual(["rep", "Representative", ["Leadrep"]]);
+		expect([badge.textContent, badge.title]).toEqual(["rep", "Representative"]);
+		click("[data-imessage-notify-trigger]", messenger);
+		expect(badged("[data-imessage-notify-chip]")).toEqual(["Leadrep"]);
 
 		click("[data-imessage-manage-members]", messenger);
 		await expectMemberCount(2, messenger);
 		expect(badged("[data-imessage-room-members] li")).toHaveLength(1);
 
 		click('[data-imessage-represent-member="s-web"]', messenger);
+		click("[data-imessage-notify-trigger]", messenger);
 		await waitFor(() => expect(badged("[data-imessage-notify-chip]")).toEqual(["Frontendrep"]));
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-web", action: "represent" });
 
@@ -366,7 +370,8 @@ describe("chatrooms page", () => {
 		expect([Boolean($('[data-imessage-thread="room:ops"]', messenger)), $('[data-imessage-thread="dm:s-lead"]', messenger)]).toEqual([true, null]);
 		typeIn(search, "");
 
-		const repBtn = $('[data-imessage-notify-rep="s-lead"]', messenger)!;
+		click("[data-imessage-notify-trigger]", messenger);
+		const repBtn = $('[data-imessage-notify-rep="s-lead"]', document)!;
 		expect(repBtn.getAttribute("aria-pressed")).toBe("false");
 		fireEvent.click(repBtn);
 		expect(repBtn.getAttribute("aria-pressed")).toBe("true");
@@ -453,7 +458,8 @@ describe("chatroom handles", () => {
 		expect(text(messenger, '[data-imessage-reply-context="m-1"]')).toContain("Milo");
 		expect(text(messenger, '[data-imessage-reply-context="m-1"]')).not.toContain(TITLE);
 		expect(text(messenger, "[data-imessage-header]")).toContain(`Rep:Milo ${TITLE}`);
-		expect([...messenger.querySelectorAll("[data-imessage-notify-chip]")].map((node) => node.textContent)).toEqual(["All@all", "Milorep", "Nora"]);
+		fireEvent.click(messenger.querySelector<HTMLButtonElement>("[data-imessage-notify-trigger]")!);
+		expect([...document.querySelectorAll("[data-imessage-notify-chip]")].map((node) => node.textContent)).toEqual(["All@all", "Milorep", "Nora"]);
 
 		fireEvent.click(first.querySelector<HTMLButtonElement>("[data-imessage-reply]")!);
 		expect(text(messenger, "[data-imessage-reply-banner]")).toContain("Replying toMilo");

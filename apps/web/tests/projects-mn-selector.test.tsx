@@ -396,7 +396,8 @@ describe("ProjectContextSelector component", () => {
 			await waitFor(() => expect(changes).toEqual(["proj_b", null]));
 			expect(trigger.textContent).toContain("Unscoped");
 
-			fireEvent.click(q("[data-project-context-manage]")!);
+			fireEvent.click(trigger);
+			fireEvent.click(await waitFor(() => q("[data-project-context-manage]")!));
 			expect(onManage).toHaveBeenCalledTimes(1);
 		} finally {
 			portalRoot.remove();

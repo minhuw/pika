@@ -226,7 +226,8 @@ describe("Decoupled #room Cloud Bot mention & routing UI", () => {
 		fireEvent.click($('[data-imessage-mention-option="triage"]')!);
 		expect(input.value).toBe("Ask @triage ");
 
-		// Clicking @all in the Notify bar keeps the anti-loop hint visible.
+		// Clicking @all in the Notify popover keeps the anti-loop hint visible.
+		fireEvent.click($("[data-imessage-notify-trigger]")!);
 		const allChip = $('[data-imessage-notify-chip="all"]')!;
 		expect(allChip.title).toContain("Humans & agents only — never wakes Bots");
 		fireEvent.click(allChip);

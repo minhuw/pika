@@ -553,10 +553,11 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		});
 		const { rerender } = render(<CloudConversationCanvas ctrl={privateCtrl} />);
 		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
-		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.disabled).toBe(true);
+		fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		expect(document.querySelector<HTMLElement>("[data-cloud-tool='web']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.getAttribute("data-locked")).toBe("true");
-		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='mcp']")!.disabled).toBe(true);
-		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(false);
+		expect(document.querySelector<HTMLElement>("[data-cloud-tool='mcp']")!.getAttribute("data-locked")).toBe("true");
+		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBeNull();
 		expect(document.querySelector("[data-cloud-attach-image]")).not.toBeNull();
 
 		fireEvent.click(document.querySelector("[data-cloud-archive-repair]")!);
@@ -573,7 +574,9 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		});
 		rerender(<CloudConversationCanvas ctrl={externalCtrl} />);
 		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
-		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(true);
+		expect(document.querySelector("[data-cloud-tools-trigger]")).not.toBeNull();
+		if (!document.querySelector("[data-cloud-tool='memory']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector("[data-cloud-attach-image]")).toBeNull();
 
@@ -3418,20 +3421,21 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		const { rerender } = render(<CloudConversationCanvas ctrl={draftCtrl} />);
 		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 
+		fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
 		const memBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!;
 		const webBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!;
-		expect(memBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(webBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(memBtn.getAttribute("data-checked") !== null || memBtn.getAttribute("data-state") === "checked").toBe(true);
+		expect(webBtn.getAttribute("data-checked")).toBeNull();
 
 		fireEvent.click(webBtn);
-		expect(webBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(memBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(webBtn.getAttribute("data-checked") !== null).toBe(true);
+		expect(memBtn.getAttribute("data-checked")).toBeNull();
 		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 
 		// Turning Memory back ON in draft clears Web/MCP
 		fireEvent.click(memBtn);
-		expect(memBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(webBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(memBtn.getAttribute("data-checked") !== null).toBe(true);
+		expect(webBtn.getAttribute("data-checked")).toBeNull();
 
 		// 2) Existing unlocked conversation: clicking Web opens confirmation dialog before PATCHing!
 		const patchConversation = vi.fn(async () =>
@@ -3447,7 +3451,8 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			patchConversation,
 		});
 		rerender(<CloudConversationCanvas ctrl={unlockedCtrl} />);
-		fireEvent.click(document.querySelector("[data-cloud-tool='web']")!);
+		if (!document.querySelector("[data-cloud-tool='web']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-tool='web']")!));
 		expect(patchConversation).not.toHaveBeenCalled();
 		expect(document.querySelector("[data-cloud-confirm-external-tools]")).not.toBeNull();
 
@@ -3456,6 +3461,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		expect(patchConversation).not.toHaveBeenCalled();
 
 		// Re-click Web and confirm -> patches `{ web: true, memory: false }`
+		if (!document.querySelector("[data-cloud-tool='web']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
 		fireEvent.click(document.querySelector("[data-cloud-tool='web']")!);
 		fireEvent.click(await screen.findByRole("button", { name: "Enable Web" }));
 		expect(patchConversation).toHaveBeenCalledTimes(1);
@@ -4335,5 +4341,51 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		fireEvent.click(document.querySelector("[data-cloud-model-trigger]")!);
 		await waitFor(() => expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull());
 		expect(document.querySelector("[data-model-quota]")).toBeNull();
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave B3: unified composer — Send stays pinned bottom-right, Tools collapse into one popover,
+// and the project scope lives on a quiet exterior rail (never a bare floating Manage text).
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("Wave B3 unified Cloud composer", () => {
+	it("pins Send bottom-right on ComposerSubmitButton, hides tools behind one Tools popover, and keeps project scope on the exterior rail", async () => {
+		const onOpenProjectManager = vi.fn();
+		const ctrl = makeController({ draftMode: true, selectedId: undefined, activeDetail: undefined, activeSummary: undefined });
+		render(
+			<CloudConversationCanvas
+				ctrl={ctrl}
+				logicalProjects={[{ id: "proj_alpha", name: "Alpha", color: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", repos: [] } as never]}
+				onOpenProjectManager={onOpenProjectManager}
+			/>,
+		);
+
+		// Send is the canonical round submit and never wraps: shrink-0 on the submit slot.
+		const send = document.querySelector<HTMLButtonElement>("[data-cloud-send]")!;
+		expect(send.getAttribute("data-slot")).toBe("composer-submit");
+		expect(send.className).toContain("shrink-0");
+		expect(document.querySelector("[data-slot='composer-frame']")).not.toBeNull();
+		expect(document.querySelector("[data-slot='composer-controls']")).not.toBeNull();
+
+		// High-frequency row: attach/model/thinking + one Tools trigger — tool toggles live in the popover.
+		expect(document.querySelector("[data-cloud-tools-trigger]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-tool='web']")).toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		expect(document.querySelector("[data-cloud-tool='web']")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-tool='memory']")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-tool='mcp']")).not.toBeNull();
+
+		// Project scope sits on the quiet exterior rail below the composer; Manage lives
+		// inside the selector popover footer — never as bare floating text beside it.
+		const rail = document.querySelector("[data-cloud-project-rail]")!;
+		expect(rail).not.toBeNull();
+		expect(rail.textContent).toContain("Unscoped");
+		expect(document.querySelector("[data-project-context-manage]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-project-context-select]")!);
+		const manage = await waitFor(() => document.querySelector<HTMLButtonElement>("[data-project-context-manage]")!);
+		expect(manage.textContent).toBe("Manage projects…");
+		fireEvent.click(manage);
+		expect(onOpenProjectManager).toHaveBeenCalledTimes(1);
 	});
 });

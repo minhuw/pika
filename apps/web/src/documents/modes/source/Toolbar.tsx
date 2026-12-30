@@ -1,8 +1,17 @@
 /** The controls of a typeset document in the top bar: the view, the zoom, and what the engine is doing. */
-import { Check, Minus, Plus } from "lucide-react";
+import { Check, ChevronDown, Minus, Plus } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../../../lib/phone";
 import { BAR_BUTTON } from "../../../nodes/chrome/Chrome";
 import { tip } from "../../../nodes/chrome/Tooltips";
@@ -43,17 +52,48 @@ export function SourceToolbar({ controller, doing }: { controller: SourceControl
 		<div className="flex min-w-0 items-center gap-2">
 			<ViewSwitch view={state.view} onChange={(view) => controller.patch({ view })} />
 			{state.view !== "source" && (
-				<div className="flex items-center">
-					<button type="button" className={BAR_BUTTON} aria-label="Zoom out" onClick={() => step(-1)} {...tip("Zoom out")}>
-						<Minus {...uiIcon()} />
-					</button>
-					<button type="button" className={`${BAR_BUTTON} min-w-18 tnum`} onClick={() => controller.patch({ zoom: "fit" })} {...tip("Fit width")}>
-						{state.zoom === "fit" ? "Fit width" : `${Math.round(state.zoom * 100)}%`}
-					</button>
-					<button type="button" className={BAR_BUTTON} aria-label="Zoom in" onClick={() => step(1)} {...tip("Zoom in")}>
-						<Plus {...uiIcon()} />
-					</button>
-				</div>
+				<DropdownMenu>
+					<DropdownMenuTrigger
+						type="button"
+						className={`${BAR_BUTTON} min-w-18 tnum`}
+						aria-label={`Zoom: ${state.zoom === "fit" ? "Fit width" : `${Math.round(state.zoom * 100)}%`}`}
+						data-zoom-menu-trigger=""
+						{...tip("Zoom")}
+					>
+						<span>{state.zoom === "fit" ? "Fit width" : `${Math.round(state.zoom * 100)}%`}</span>
+						<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
+					</DropdownMenuTrigger>
+					<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[176px]" data-zoom-menu="">
+						<DropdownMenuGroup>
+							<DropdownMenuLabel>{`Zoom (${state.zoom === "fit" ? "Fit width" : `${Math.round(state.zoom * 100)}%`})`}</DropdownMenuLabel>
+							<DropdownMenuItem onClick={() => step(-1)} data-zoom-out="">
+								<DropdownMenuIcon>
+									<Minus {...uiIcon(14)} />
+								</DropdownMenuIcon>
+								<span>Zoom out</span>
+							</DropdownMenuItem>
+							<DropdownMenuItem onClick={() => step(1)} data-zoom-in="">
+								<DropdownMenuIcon>
+									<Plus {...uiIcon(14)} />
+								</DropdownMenuIcon>
+								<span>Zoom in</span>
+							</DropdownMenuItem>
+							<DropdownMenuSeparator />
+							<DropdownMenuItem onClick={() => controller.patch({ zoom: "fit" })} data-zoom-fit="">
+								<DropdownMenuIcon>
+									{state.zoom === "fit" ? <Check {...uiIcon(14)} /> : null}
+								</DropdownMenuIcon>
+								<span>Fit width</span>
+							</DropdownMenuItem>
+							<DropdownMenuItem onClick={() => controller.patch({ zoom: 1 })} data-zoom-actual="">
+								<DropdownMenuIcon>
+									{state.zoom === 1 ? <Check {...uiIcon(14)} /> : null}
+								</DropdownMenuIcon>
+								<span>Actual size</span>
+							</DropdownMenuItem>
+						</DropdownMenuGroup>
+				</DropdownMenuContent>
+				</DropdownMenu>
 			)}
 			{!doing && firstErrorPlace ? (
 				<button

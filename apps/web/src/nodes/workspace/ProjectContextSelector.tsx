@@ -176,25 +176,28 @@ export function ProjectContextSelector({
 					<SelectItem value={UNSCOPED_PROJECT_VALUE} data-project-context-option={UNSCOPED_PROJECT_VALUE}>
 						Unscoped
 					</SelectItem>
+					{onOpenProjectManager && (
+						<>
+							<SelectSeparator />
+							<div className="px-1 pb-0.5" data-project-context-manage-footer="">
+								<button
+									type="button"
+									disabled={disabled}
+									onMouseDown={(event) => event.preventDefault()}
+									onClick={() => onOpenProjectManager()}
+									aria-label="Manage projects"
+									title="Manage projects and repository links"
+									data-project-context-manage=""
+									className="flex h-7 w-full items-center rounded-sm px-2 text-left text-meta text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+								>
+									Manage projects…
+								</button>
+							</div>
+						</>
+					)}
 				</SelectContent>
 			</Select>
 
-			{onOpenProjectManager && variant !== "quiet" && (
-				<button
-					type="button"
-					disabled={disabled}
-					onClick={onOpenProjectManager}
-					aria-label="Manage projects"
-					title="Manage projects and repository links"
-					data-project-context-manage=""
-					className={cn(
-						"inline-flex shrink-0 items-center rounded-sm px-2 text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45",
-						compact ? "h-6" : "h-7",
-					)}
-				>
-					Manage
-				</button>
-			)}
 		</div>
 	);
 }

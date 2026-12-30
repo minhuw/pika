@@ -30,6 +30,7 @@ import {
 	DropdownMenuLabel,
 	DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
+import { ComposerSubmitButton } from "../../components/ui/composer-frame";
 import { Popover, PopoverContent } from "../../components/ui/popover";
 import { isComposing, useComposition } from "../../lib/composition";
 import { classifyImageContent } from "../../lib/safe-image";
@@ -1253,7 +1254,7 @@ export const ComposerDock = memo(function ComposerDock({
 				className={cn(
 					"surface-composer",
 					compact && "overflow-hidden",
-					dragActive && "shadow-composer ring-2 ring-accent/40",
+					dragActive && "border-blue-glyph bg-blue-soft/30",
 				)}
 				data-composer-frame=""
 				{...(isConversation ? { "data-conversation-composer": "" } : {})}
@@ -1732,12 +1733,8 @@ export const ComposerDock = memo(function ComposerDock({
 						{compact && <LiveCompactContextUsageMeter fallbackUsage={contextUsage} onCompact={onCompact} compacting={isCompacting} disabled={disabled} />}
 
 						{showStopButton ? (
-							<button
-								type="button"
-								disabled={disabled || isAborting}
-								aria-busy={isAborting || undefined}
-								onClick={() => !isAborting && onAbort?.()}
-								aria-label={
+							<ComposerSubmitButton
+								label={
 									isConversation
 										? isAborting
 											? "Stopping response"
@@ -1746,6 +1743,10 @@ export const ComposerDock = memo(function ComposerDock({
 											? "Stopping generation"
 											: "Stop generation"
 								}
+								stopping={isAborting}
+								disabled={disabled || isAborting}
+								aria-busy={isAborting || undefined}
+								onClick={() => !isAborting && onAbort?.()}
 								data-tip={isAborting ? "Stopping…" : "Stop"}
 								data-tip-keys={isAborting ? undefined : "Esc"}
 								data-composer-stop=""
@@ -1753,32 +1754,25 @@ export const ComposerDock = memo(function ComposerDock({
 								{...(isConversation
 									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
 									: {})}
-								className={cn(
-									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:opacity-60 motion-reduce:transition-none",
-									isAborting ? "bg-soft px-2.5 text-ui font-medium text-muted" : "size-7 bg-ink text-page hover:opacity-85",
-								)}
+								className="shrink-0"
 							>
 								<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0"><rect x="3" y="3" width="8" height="8" fill="currentColor" /></svg>
-								{isAborting && <span>Stopping…</span>}
-							</button>
+								{isAborting && <span className="sr-only">Stopping…</span>}
+							</ComposerSubmitButton>
 						) : (
-							<button
-								type="button"
+							<ComposerSubmitButton
+								label={isConversation ? "Send message" : running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"}
 								disabled={!canSubmit}
 								onClick={() => void submitPrompt()}
-								aria-label={isConversation ? "Send message" : running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"}
 								data-tip={running ? (delivery === "steer" ? "Steer" : "Queue follow-up") : "Send"}
 								data-tip-keys="Enter"
 								data-composer-send=""
 								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
-								className={cn(
-									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:bg-soft disabled:text-subtle disabled:opacity-100 motion-reduce:transition-none",
-									running && hasDraft ? "px-2.5 text-ui font-medium" : "size-7",
-								)}
+								className="shrink-0"
 							>
-								{running && hasDraft && <span>{delivery === "steer" ? "Steer" : "Queue"}</span>}
+								{running && hasDraft && <span className="sr-only">{delivery === "steer" ? "Steer" : "Queue"}</span>}
 								<ArrowUp {...uiIcon(14)} className="shrink-0" />
-							</button>
+							</ComposerSubmitButton>
 						)}
 					</div>
 				</div>

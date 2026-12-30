@@ -13,6 +13,7 @@ import { uiIcon } from "../icons";
 import { ModelMark } from "../ModelName";
 import { cn } from "../ui";
 import { Button } from "../ui/button";
+import { SegmentedControl } from "../ui/segmented-control";
 import { Input } from "../ui/input";
 import { formatError, isManagedRoom, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
@@ -240,34 +241,17 @@ export function RoomHeader({
 						)}
 					</div>
 
-					<div
-						role="group"
-						aria-label="Room view"
-						className="inline-flex h-7 items-center rounded-sm bg-soft p-0.5 text-meta max-sm:h-11"
-					>
-						{(
-							[
-								["messages", "Messages"],
-								["board", "Board"],
-							] as const
-						).map(([val, label]) => {
-							const active = roomView === val;
-							return (
-								<button
-									key={val}
-									type="button"
-									aria-pressed={active}
-									onClick={() => onRoomViewChange(val)}
-									className={cn(
-										"inline-flex h-6 items-center rounded-xs px-2 font-medium transition-colors duration-[120ms] max-sm:h-full",
-										active ? "bg-raised text-ink" : "text-muted hover:text-ink",
-									)}
-								>
-									{label}
-								</button>
-							);
-						})}
-					</div>
+					<SegmentedControl
+						label="Room view"
+						value={roomView}
+						onChange={onRoomViewChange}
+						options={[
+							["messages", "Messages"],
+							["board", "Board"],
+						]}
+						size="sm"
+						className="text-meta max-sm:h-11 [&_[data-slot=toggle-group-item]]:max-sm:h-full"
+					/>
 
 					<button
 						type="button"

@@ -1,4 +1,4 @@
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -55,7 +55,7 @@ function stubComposer(): ComposerController {
 }
 
 describe("Chatrooms phone (<640px) layout invariants", () => {
-	it("puts the Composer Notify bar on a single sideways-scrolling line below 640px without the hint line while keeping 44px chips", () => {
+	it("puts the Composer Notify popover on a single sideways-scrolling line below 640px with the hint kept quietly at rest while keeping 44px chips", () => {
 		const { container } = render(
 			<Composer
 				selection={{ kind: "room", room: "ws-graphite" }}
@@ -66,7 +66,14 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 			/>,
 		);
 
-		const bar = container.querySelector<HTMLElement>("[data-imessage-mention-bar]")!;
+		// The glued gray Notify bar is retired: one quiet Notify trigger opens a popover
+		// whose chip row still scrolls sideways on phones with 44px chips.
+		const trigger = container.querySelector<HTMLButtonElement>("[data-imessage-notify-trigger]")!;
+		expect(trigger).not.toBeNull();
+		expect(container.querySelector("[data-imessage-mention-bar]")).toBeNull();
+		fireEvent.click(trigger);
+
+		const bar = document.querySelector<HTMLElement>("[data-imessage-mention-bar]")!;
 		expect(bar.className).toContain("flex-wrap");
 		expect(bar.className).toContain("max-sm:flex-nowrap");
 		expect(bar.className).toContain("max-sm:overflow-x-auto");
@@ -82,9 +89,8 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 			expect(chip.className).toContain("max-sm:shrink-0");
 		}
 
-		const hint = bar.querySelector<HTMLElement>("[data-imessage-mention-hint]");
+		const hint = document.querySelector<HTMLElement>("[data-imessage-mention-hint]");
 		expect(hint).not.toBeNull();
-		expect(hint!.className).toContain("max-sm:hidden");
 	});
 
 	it("puts the Inspector room Notify bar on a single sideways-scrolling line below 640px with 44px chips", async () => {
@@ -182,5 +188,25 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 		const copyBtn = head.querySelector<HTMLButtonElement>('button[aria-label="Copy message"]')!;
 		expect(replyBtn.className).toContain("max-sm:h-11");
 		expect(copyBtn.className).toContain("max-sm:size-11");
+	});
+
+	it("hides the byte counter below half capacity and shows it quietly at/above half, amber near the limit", () => {
+		const stub = (bytes: number, tooLong = false): ComposerController => ({ ...stubComposer(), bytes, tooLong, text: "x".repeat(10), canSend: !tooLong });
+		const byteEl = () => document.querySelector<HTMLElement>("[data-imessage-bytes]");
+
+		const { rerender } = render(
+			<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(0)} />,
+		);
+		expect(byteEl()).toBeNull();
+		const send = document.querySelector<HTMLButtonElement>("[data-imessage-send]")!;
+		expect(send.getAttribute("data-slot")).toBe("composer-submit");
+
+		rerender(<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(20 * 1024)} />);
+		expect(byteEl()?.textContent).toContain("20.0 KB");
+		expect(byteEl()?.getAttribute("data-bytes-state")).toBe("half");
+
+		rerender(<Composer selection={{ kind: "room", room: "ws-graphite" }} activeRoom={ROOM} replyTo={null} onClearReply={vi.fn()} composer={stub(31 * 1024)} />);
+		expect(byteEl()?.getAttribute("data-bytes-state")).toBe("near");
+		expect(byteEl()?.className).toContain("text-yellow");
 	});
 });
