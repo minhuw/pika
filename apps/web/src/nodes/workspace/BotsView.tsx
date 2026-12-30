@@ -567,7 +567,7 @@ export function BotsCanvas({
 
 	if (!bot) {
 		return (
-			<div className="flex min-h-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="">
+			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="">
 				<header
 					className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")}
 					data-bots-top-strip=""
@@ -644,11 +644,11 @@ export function BotsCanvas({
 	const preset = resolveBotPreset(bot);
 
 	return (
-		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="" data-bot-id={bot.id}>
+		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="" data-bot-id={bot.id}>
 			{/* 44px calm top strip with Bot name, @slug, Cloud status, IAM preset pill, and 4 borderless tabs */}
 			<header
 				className={cx(
-					"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3",
+					"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page pr-3",
 					topBar.className ?? "pl-4",
 				)}
 				data-bots-top-strip=""

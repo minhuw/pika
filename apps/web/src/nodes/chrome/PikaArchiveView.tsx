@@ -124,7 +124,7 @@ export function PikaArchiveCanvas({ section, className }: PikaArchiveCanvasProps
 	return (
 		<div
 			ref={setScrollRoot}
-			className={cx("relative min-h-0 min-w-0 flex-1 overflow-y-auto bg-page text-ink", className)}
+			className={cx("relative min-h-0 min-w-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
 			data-scroll-root=""
 			data-pika-archive-canvas={section}
 		>

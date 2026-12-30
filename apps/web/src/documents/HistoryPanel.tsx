@@ -144,7 +144,7 @@ export function HistoryPanel({
 									onClick={() => onShow(version.id === shownId ? null : version)}
 									className={cx(
 										"min-w-0 flex-1 rounded-sm py-1 pr-8 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
-										version.id === shownId ? "bg-[var(--ws-active,var(--color-hover))]" : "hover:bg-[var(--ws-hover,var(--color-hover))]",
+										version.id === shownId ? "bg-active" : "hover:bg-hover",
 									)}
 									data-show-version=""
 								>

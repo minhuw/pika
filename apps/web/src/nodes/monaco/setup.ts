@@ -99,18 +99,17 @@ try {
  */
 const SHADES: Record<Theme, Record<string, readonly string[]>> = {
 	light: {
-		"007600": ["comment"],
-		"08734c": ["number", "attribute.value.number", "attribute.value.unit"],
-		"006f6f": ["type"],
-		a800d2: ["keyword.flow"],
-		cb0000: ["constant"],
-		cc0000: ["metatag", "metatag.content.html", "attribute.name", "string.sql"],
-		bd2d2d: ["invalid"],
-		"646464": ["annotation", "metatag.html", "metatag.xml", "operator.scss", "operator.swift"],
-		"596673": ["operator.sql"],
-		"4762a7": ["variable.predefined"],
-		"446594": ["tag.id.pug", "tag.class.pug"],
-		b300b3: ["predefined.sql"],
+		"007300": ["comment"],
+		"08714b": ["number", "attribute.value.number", "attribute.value.unit"],
+		"006e6e": ["type"],
+		a500ce: ["keyword.flow"],
+		c90000: ["constant", "metatag", "metatag.content.html", "attribute.name", "string.sql"],
+		ba2c2c: ["invalid"],
+		"636363": ["annotation", "metatag.html", "metatag.xml", "operator.scss", "operator.swift"],
+		"586471": ["operator.sql"],
+		"4660a4": ["variable.predefined"],
+		"446493": ["tag.id.pug", "tag.class.pug"],
+		b000b0: ["predefined.sql"],
 	},
 	dark: {
 		"88a87a": ["comment"],
@@ -132,7 +131,7 @@ const SHADES: Record<Theme, Record<string, readonly string[]>> = {
 
 /** The same for the brackets that Monaco colours by depth, and for one without a partner. */
 const BRACKETS: Record<Theme, Record<string, string>> = {
-	light: { "editorBracketHighlight.foreground2": "#267326", "editorBracketHighlight.unexpectedBracket.foreground": "#c90e0e" },
+	light: { "editorBracketHighlight.foreground2": "#257125", "editorBracketHighlight.unexpectedBracket.foreground": "#c60e0e" },
 	dark: {
 		"editorBracketHighlight.foreground2": "#dd7bd9",
 		"editorBracketHighlight.foreground3": "#25a5ff",

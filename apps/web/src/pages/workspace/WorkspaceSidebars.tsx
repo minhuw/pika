@@ -363,8 +363,8 @@ export function CodeSidebar({
 		cx(
 			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 			active
-				? "bg-[var(--ws-hover,var(--color-hover))] text-ink"
-				: "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+				? "bg-hover text-ink"
+				: "text-muted hover:bg-hover hover:text-ink",
 		);
 
 	return (
@@ -417,7 +417,7 @@ export function CodeSidebar({
 					</button>
 				</div>
 			</div>
-			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] ws-card">
+			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-line ws-card">
 				{ready && editors ? (
 					sidebar === "search" ? (
 						<SearchPanel

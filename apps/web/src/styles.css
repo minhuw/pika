@@ -135,34 +135,38 @@
 	--font-reading: "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Google Sans", "Segoe UI", Roboto, sans-serif;
 	--font-display: "SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", monospace;
 
-	/* Industrial Instrument matte-neutral surface ladder, and crisp ink hierarchy. */
-	--color-page: #ffffff;
-	--color-sidebar: #f5f5f2;
-	--color-soft: #f3f3ef;
-	--color-hover: rgb(14 14 13 / 0.05);
-	--color-code: #f0f0ed;
+	/* Warm Paper light surface ladder (`sidebar < page < raised/float`) and crisp ink hierarchy. */
+	--color-page: #fcfbf8;
+	--color-sidebar: #f5f3ee;
+	--color-soft: #f0eee7;
+	--color-soft-hover: #e6e3da;
+	--color-hover: rgb(28 26 23 / 0.055);
+	--color-active: rgb(28 26 23 / 0.09);
+	--color-nav-active: rgb(28 26 23 / 0.075);
+	--color-code: #eeece5;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
 	--color-ink: #181816;
 	--color-ink-strong: #090908;
 	--color-muted: #575550;
 	--color-subtle: #67645e;
-	--color-line: #eae9e4;
-	--color-line-strong: #d8d6cf;
-	--color-menu-line: rgb(14 14 13 / 0.1);
-	--color-menu-hi: rgb(14 14 13 / 0.06);
+	--color-faint: #928e85;
+	--color-line: #e7e4dc;
+	--color-line-strong: #d4d0c6;
+	--color-menu-line: rgb(28 26 23 / 0.1);
+	--color-menu-hi: rgb(28 26 23 / 0.06);
 	--color-tip: #111110;
-	--color-tip-ink: #f5f5f2;
+	--color-tip-ink: #f5f3ee;
 	--color-chip: #111110;
-	--color-skeleton: #e4e4e0;
+	--color-skeleton: #e6e3db;
 
-	/* App masthead band aligned with the anodized matte shell. */
-	--color-band: #f5f5f2;
+	/* App masthead band aligned with the warm paper sidebar ground. */
+	--color-band: #f5f3ee;
 	--color-band-ink: #181816;
 	--color-band-muted: #575550;
-	--color-band-hover: rgb(14 14 13 / 0.055);
+	--color-band-hover: rgb(28 26 23 / 0.055);
 
 	/* 95% monochrome architectural ink accent + 4 status hues. `signal` is only the colour of tools in the charts of a turn. */
 	--color-accent: #111110;
@@ -207,18 +211,19 @@
 
 	/* Telemetry & frosted chart tooltip glass surfaces, plus tight architectural elevation shadows (no 1px border rings). */
 	--color-hud: #ffffff;
-	--color-hud-bezel: #f5f5f2;
+	--color-hud-bezel: #f5f3ee;
 	--color-hud-float: #ffffff;
 	--color-hud-think: #6e56cf;
 	--color-hud-think-soft: rgb(110 86 207 / 0.11);
 	--color-hud-agent: #d95d1e;
 	--color-tip-glass: rgb(255 255 255 / 0.78);
-	--color-tip-head: rgb(244 243 239 / 0.66);
-	--shadow-composer: 0 1px 2px rgb(14 14 13 / 0.04), 0 10px 26px -10px rgb(14 14 13 / 0.11);
-	--shadow-popover: 0 4px 12px -2px rgb(14 14 13 / 0.08), 0 16px 36px -10px rgb(14 14 13 / 0.15);
-	--shadow-float: 0 3px 10px -2px rgb(14 14 13 / 0.07), 0 12px 28px -8px rgb(14 14 13 / 0.12);
-	--shadow-inset: 0 1px 2px rgb(14 14 13 / 0.035);
-	--shadow-card: 0 1px 2px rgb(14 14 13 / 0.04);
+	--color-tip-head: rgb(245 243 238 / 0.72);
+	--shadow-composer: 0 1px 2px rgb(28 26 23 / 0.04), 0 10px 26px -10px rgb(28 26 23 / 0.1);
+	--shadow-popover: 0 4px 12px -2px rgb(28 26 23 / 0.07), 0 14px 32px -10px rgb(28 26 23 / 0.13);
+	--shadow-float: 0 3px 10px -2px rgb(28 26 23 / 0.06), 0 10px 24px -8px rgb(28 26 23 / 0.11);
+	--shadow-inspector: 0 2px 8px -2px rgb(28 26 23 / 0.06), 0 8px 20px -8px rgb(28 26 23 / 0.1);
+	--shadow-inset: 0 1px 2px rgb(28 26 23 / 0.035);
+	--shadow-card: 0 1px 2px rgb(28 26 23 / 0.045);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -285,8 +290,12 @@
 	--text-ui--line-height: 20px;
 	--text-talk: 13px;
 	--text-talk--line-height: 22px;
+	--text-section: 15px;
+	--text-section--line-height: 22px;
 	--text-read: 15px;
 	--text-read--line-height: 26px;
+	--text-kpi: 18px;
+	--text-kpi--line-height: 24px;
 	--text-heading: 18px;
 	--text-heading--line-height: 26px;
 	--text-title: 24px;
@@ -371,7 +380,10 @@
 	--color-page: #181816;
 	--color-sidebar: #121211;
 	--color-soft: #21211f;
-	--color-hover: rgb(255 255 255 / 0.06);
+	--color-soft-hover: #2c2c29;
+	--color-hover: rgb(248 246 240 / 0.06);
+	--color-active: rgb(248 246 240 / 0.11);
+	--color-nav-active: rgb(248 246 240 / 0.11);
 	--color-code: #21211f;
 	--color-raised: #252523;
 	--color-float: #2b2b29;
@@ -379,6 +391,7 @@
 	--color-ink-strong: #fafafa;
 	--color-muted: #a8a69f;
 	--color-subtle: #9d9b94;
+	--color-faint: #6c6a64;
 	--color-line: #2c2c29;
 	--color-line-strong: #41413d;
 	--color-menu-line: rgb(255 255 255 / 0.11);
@@ -386,7 +399,7 @@
 	--color-tip: #f2f2ee;
 	--color-tip-ink: #0b0b0a;
 	--color-chip: #f0f0ec;
-	--color-skeleton: #222220;
+	--color-skeleton: #2e2e2b;
 
 	--color-band: #121211;
 	--color-band-ink: #eeeeea;
@@ -440,11 +453,12 @@
 	--color-hud-agent: #ff7849;
 	--color-tip-glass: rgb(22 22 20 / 0.78);
 	--color-tip-head: rgb(14 14 13 / 0.64);
-	--shadow-composer: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px -8px rgb(0 0 0 / 0.5);
-	--shadow-popover: 0 4px 14px -2px rgb(0 0 0 / 0.48), 0 20px 44px -10px rgb(0 0 0 / 0.72);
-	--shadow-float: 0 4px 12px -2px rgb(0 0 0 / 0.44), 0 16px 36px -10px rgb(0 0 0 / 0.64);
-	--shadow-inset: 0 1px 4px rgb(0 0 0 / 0.35);
-	--shadow-card: 0 1px 3px rgb(0 0 0 / 0.35);
+	--shadow-composer: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px -8px rgb(0 0 0 / 0.48);
+	--shadow-popover: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 4px 12px -2px rgb(0 0 0 / 0.42), 0 14px 32px -10px rgb(0 0 0 / 0.56);
+	--shadow-float: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 3px 10px -2px rgb(0 0 0 / 0.38), 0 12px 26px -10px rgb(0 0 0 / 0.52);
+	--shadow-inspector: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 2px 8px -2px rgb(0 0 0 / 0.32), 0 10px 22px -10px rgb(0 0 0 / 0.44);
+	--shadow-inset: 0 1px 4px rgb(0 0 0 / 0.32);
+	--shadow-card: 0 1px 3px rgb(0 0 0 / 0.32);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -640,8 +654,8 @@
 		border-radius: var(--radius-md);
 		border: 1px solid var(--color-menu-line);
 		background: color-mix(in srgb, var(--color-float) 94%, transparent);
-		backdrop-filter: blur(12px);
-		box-shadow: var(--shadow-float);
+		backdrop-filter: blur(8px);
+		box-shadow: var(--shadow-inspector);
 	}
 
 	.surface-card {
@@ -650,9 +664,30 @@
 		background: var(--color-raised);
 	}
 
-	/* Inside an elevated surface, soft fills step up so chips, reply fields and inline code never collapse into the ground. */
-	[data-theme="dark"] :is(.surface-composer, .surface-popover, .surface-inspector, .surface-card) {
+	/* Inside an elevated surface, soft fills step up so chips, reply fields, soft buttons, and inline code never collapse into the ground. */
+	[data-theme="dark"] :is(
+		.surface-composer,
+		.surface-popover,
+		.surface-inspector,
+		.surface-card,
+		[data-slot="dialog-content"],
+		[data-slot="alert-dialog-content"],
+		[data-slot="drawer-content"],
+		[data-slot="popover-content"],
+		[data-slot="dropdown-menu-content"]
+	) {
 		--color-soft: #31312e;
+		--color-soft-hover: #3b3b37;
+	}
+
+	/* Tabular KPI numeral typography helper (18px / 24px, aligned digits). */
+	.text-kpi {
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* Reserve stable scrollbar width on tabbed/settings canvases so tab switches never shift horizontally. */
+	.scroll-stable {
+		scrollbar-gutter: stable;
 	}
 
 	/*

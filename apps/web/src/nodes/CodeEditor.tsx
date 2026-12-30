@@ -853,7 +853,7 @@ function FloatingSelectionChatBar({
 			</button>
 			{onAddToNewChat && (
 				<>
-					<span className="h-3.5 w-px bg-[var(--ws-line,var(--color-line))]" aria-hidden="true" />
+					<span className="h-3.5 w-px bg-line" aria-hidden="true" />
 					<button
 						type="button"
 						onClick={() => onAddToNewChat(pill.selection)}

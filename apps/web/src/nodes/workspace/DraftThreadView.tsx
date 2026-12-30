@@ -1012,7 +1012,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 	return (
 		<div
 			className={cx(
-				"flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--ws-inset,var(--color-page))] text-ink",
+				"flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-page text-ink",
 				compact ? "justify-end px-3 py-3" : "items-center justify-center px-5 py-8",
 				className,
 			)}

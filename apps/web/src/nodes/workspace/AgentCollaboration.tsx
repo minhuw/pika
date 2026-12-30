@@ -52,7 +52,7 @@ export function ActorBadge({
 				data-actor-badge="human"
 				{...(actor.generation !== undefined ? { "data-controller-generation": String(actor.generation) } : {})}
 				className={cx(
-					"inline-flex h-6 items-center gap-1 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-meta font-medium text-muted select-none",
+					"inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none",
 					className,
 				)}
 			>
@@ -72,7 +72,7 @@ export function ActorBadge({
 			{...(actor.botId ? { "data-actor-bot-id": actor.botId } : {})}
 			{...(actor.execFloor ? { "data-exec-floor": actor.execFloor } : {})}
 			className={cx(
-				"inline-flex h-6 items-center gap-1 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-meta font-medium text-muted select-none",
+				"inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none",
 				className,
 			)}
 		>

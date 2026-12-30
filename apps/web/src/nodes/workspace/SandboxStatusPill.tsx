@@ -182,7 +182,7 @@ export function SandboxStatusPill({
 			? "bg-red-soft text-red hover:opacity-90"
 			: tone === "off"
 				? "bg-yellow-soft text-yellow hover:opacity-90"
-				: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-hover hover:text-ink";
+				: "bg-soft text-muted hover:bg-hover hover:text-ink";
 
 	const projectGrants: readonly SandboxGrant[] = statusData?.projectGrants ?? [];
 	const sessionGrants: readonly SandboxGrant[] = statusData?.sessionGrants ?? [];

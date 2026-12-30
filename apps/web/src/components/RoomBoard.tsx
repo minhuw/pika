@@ -122,7 +122,7 @@ export function RoomBoard({ room, now }: { room: string; now: number }) {
 	}
 
 	return (
-		<div data-room-board="" className="min-h-0 flex-1 overflow-y-auto">
+		<div data-room-board="" className="min-h-0 flex-1 overflow-y-auto scroll-stable">
 			{body}
 		</div>
 	);

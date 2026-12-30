@@ -969,7 +969,7 @@ export function BotChatTab({
 			)}
 
 			{!activeConvId ? (
-				<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-8" data-bot-chat-draft="">
+				<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto scroll-stable px-5 py-8" data-bot-chat-draft="">
 					<div className="mx-auto flex w-full max-w-chat flex-col gap-5">
 						<div className="flex flex-col items-center space-y-2 text-center">
 							<KubaiBotsEmptyHero size={44} />
@@ -1021,7 +1021,7 @@ export function BotChatTab({
 				</div>
 			) : (
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={activeConvId}>
-					<div className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-bot-chat-transcript="">
+					<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 py-5" data-bot-chat-transcript="">
 						<div className="mx-auto flex w-full max-w-chat flex-col gap-4">
 							{loadingConv && entries.length === 0 && !optimisticUserText && (
 								<p className="text-talk text-subtle" role="status">

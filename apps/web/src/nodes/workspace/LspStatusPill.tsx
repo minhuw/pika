@@ -93,8 +93,8 @@ function describeStatus(status: LspTabStatusSummary): PillPresentation {
 }
 
 const TONE_CLASS: Record<PillTone, string> = {
-	neutral: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-hover hover:text-ink",
-	ok: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-hover hover:text-ink",
+	neutral: "bg-soft text-muted hover:bg-hover hover:text-ink",
+	ok: "bg-soft text-muted hover:bg-hover hover:text-ink",
 	accent: "bg-blue/10 text-blue hover:bg-blue/15",
 	warn: "bg-yellow-soft text-yellow hover:opacity-90",
 	danger: "bg-red-soft text-red hover:opacity-90",

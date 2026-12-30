@@ -30,8 +30,10 @@ The scales are closed. A size outside them is a mistake, not a variant.
 | Bars | 44 |
 
 - The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28.
-- 12 is for facts about a thing, 13 for labels and controls, 15 for reading.
+- 12 is for facts about a thing (`text-meta`), 13 for labels and controls (`text-ui`) and chat sentences (`text-talk`), 15 for section and dialog headings (`text-section`, 22 px leading) and reading prose (`text-read`, 26 px leading), 18 for headings (`text-heading`) and tabular KPI numerals (`text-kpi`, `tabular-nums`), and 24 for page titles (`text-title`).
+- Monospace (`--font-mono`) includes CJK fallbacks (`PingFang SC`, `Hiragino Sans GB`, `Noto Sans CJK SC`, `Microsoft YaHei`) so Chinese inside code, logs, and paths never falls back to serif or jagged system faces.
 - Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code is a borderless 4px (`rounded-xs`) soft pill, `1px 5px` with `line-height: 1` so rows never grow.
+- Secondary actions inside panes use a borderless soft fill (`bg-soft hover:bg-soft-hover text-ink`), reserving `outline` for controls that sit on soft-tinted grounds. Disabled primary and destructive actions drop to a quiet soft fill (`bg-soft text-faint`) so a disabled CTA is never louder than enabled secondary controls.
 - `Send` and `Stop` are round in every composer. Chips and inline code take the 4px (`rounded-xs`) corner. Other buttons are not round.
 - The large conversation reads at 680 px (`--container-chat`) at every window size; documents read at their own measure. Telemetry has no strip above the prompt: the standalone context ring in the composer controls opens the popover (switchable speed, tools, tokens, cost and context panels, with Compact inside); the docked ring compacts directly.
 - Icons are line icons of one set. No emoji and no Unicode signs as icons.
@@ -55,6 +57,9 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 ### Surfaces and motion
 
+- Light mode uses a Warm Paper elevation ladder: recessed sidebar (`#f5f3ee`) < page canvas (`#fcfbf8`) < raised cards and floating sheets (`#ffffff`), with borderless soft fills (`#f0eee7`) and warm hairline dividers (`#e7e4dc` / `#d4d0c6`).
+- Dark mode pairs a subtle `1px` top specular highlight (`inset 0 1px 0 rgb(255 255 255 / 0.07)`) with restrained shadows on elevated popovers, dialogs, drawers, and floating inspectors, and steps `--color-soft` up inside elevated dark surfaces so nested chips and soft buttons keep clear separation.
+- Primary tabbed and settings scroll containers reserve `scrollbar-gutter: stable` so switching tabs never shifts layout horizontally.
 - Only the composer, what floats and the card in use have a shadow. Their edge is a border, never a ring inside the shadow, or it is double.
 - Glass is only on the floating inspector cards.
 - No gradients. The one exception is the fade at the upper and lower edge of a transcript: it says that the text goes on.
@@ -193,7 +198,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 
 ## How to check
 
-- Build from `apps/web/src/components/ui-shadcn/`. Do not write a menu, a popover or the frame of a dialog by hand, and add no second library for them.
+- Build from `apps/web/src/components/ui/` (one canonical Base UI + CVA + Tailwind 4 library: `Button`/`IconButton`, `Input`/`Textarea`/`Field`, `SegmentedControl`/`Switch`, `StatusDot`/`StatusLabel`/`MetaLine`/`Badge`, `PaneHeader`, `Section`/`RowList`/`Row`/`Disclosure`, `ActionRow`, single root `Toast`/`SaveBar`, `ComposerFrame`, `Dialog`/`ConfirmDialog`/`Drawer`, `Callout`/`EmptyState`/`ErrorState`/`Properties`/`Page`/`Skeleton`). Do not write a menu, a popover, a select, a toast, or the frame of a dialog by hand, and add no second library for them.
 - Look at it in `/__design` of the dev server, and at documents in `/__documents/text`, with the real styles.
 - Use untidy content: long names, Chinese text, an empty list, many agents, a failure.
 - Take screenshots in light and dark, at 1440, 1280 and a narrower width, with the docked agent open and closed.

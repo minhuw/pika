@@ -320,7 +320,7 @@ export function MachineCanvas({
 	return (
 		<div
 			ref={setScrollRoot}
-			className="min-h-0 flex-1 overflow-y-auto bg-page text-ink"
+			className="min-h-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink"
 			data-machine-canvas={nodeId}
 			data-scroll-root=""
 		>

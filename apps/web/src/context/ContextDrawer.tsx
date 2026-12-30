@@ -721,7 +721,7 @@ export function ContextDrawer({ target, onClose }: { target: ContextTarget; onCl
 						Close
 					</button>
 				</div>
-				<div ref={setScrollPane} className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-16" data-scroll-pane="">
+				<div ref={setScrollPane} className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 pt-4 pb-16" data-scroll-pane="">
 					<ContextView target={target} scrollPane={scrollPane} />
 				</div>
 			</DrawerContent>

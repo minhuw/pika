@@ -1041,7 +1041,7 @@ export function JumpToBottomChip({ visible, hasUnread, onClick }: { visible: boo
 				aria-label="Jump to bottom"
 				data-jump-to-bottom=""
 				data-jump-unread={hasUnread ? "true" : "false"}
-				className="hud-pop pointer-events-auto inline-flex h-7 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-ui font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] motion-reduce:transition-none"
+				className="hud-pop pointer-events-auto inline-flex h-7 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-ui font-medium text-ink shadow-float transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] motion-reduce:transition-none"
 			>
 				{hasUnread && <span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" data-jump-unread-dot="" aria-hidden="true" />}
 				<span>Jump to bottom</span>
@@ -2200,7 +2200,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	return (
 		<>
 			{!hideHeader && (
-				<header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-4 text-ui">
+				<header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 text-ui">
 					<div className="flex min-w-0 flex-1 items-center gap-2">
 						<StatusGlyph mark={agentMark({ ...agent, runState })} size={14} />
 						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent, home)}</span>
@@ -2294,7 +2294,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					<div
 						aria-hidden="true"
 						data-stream-fade-top=""
-						className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-5 bg-gradient-to-b from-[var(--ws-inset,var(--color-page))] to-transparent"
+						className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-5 bg-gradient-to-b from-page to-transparent"
 					/>
 					<div
 						ref={setScrollContainer}
@@ -2367,7 +2367,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					<div
 						aria-hidden="true"
 						data-stream-fade-bottom=""
-						className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent", "bottom-0")}
+						className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-page to-transparent", "bottom-0")}
 					/>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
@@ -2537,7 +2537,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
 			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
-			<div className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink" {...rootAttrs}>
+			<div className="flex min-h-0 min-w-0 flex-1 bg-page text-ink" {...rootAttrs}>
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 					{header}
 					<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -2584,7 +2584,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						)}
 					</div>
 
-					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
+					<div className={cx("shrink-0 bg-page", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
 							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 								<ComposerAlertBanner

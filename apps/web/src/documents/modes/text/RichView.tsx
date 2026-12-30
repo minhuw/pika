@@ -393,7 +393,7 @@ export function RichView({ session, shell }: ModeProps) {
 	return (
 		<div
 			ref={scroller}
-			className="relative min-h-0 min-w-0 flex-1 overflow-y-auto"
+			className="relative min-h-0 min-w-0 flex-1 overflow-y-auto scroll-stable"
 			data-text-view="rich"
 			onMouseDown={(event) => {
 				pressedBelow.current = isBelow(event);

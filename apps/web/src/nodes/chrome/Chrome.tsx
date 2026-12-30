@@ -143,7 +143,7 @@ export function WorkspaceTopStrip({
 	return (
 		<header
 			className={cx(
-				"flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3.5 max-sm:gap-1 max-sm:px-1.5",
+				"flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-page pr-3.5 max-sm:gap-1 max-sm:px-1.5",
 				topBar.className ?? "pl-4",
 			)}
 			data-workspace-bar=""
@@ -177,7 +177,7 @@ export function WorkspaceTopStrip({
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
 								className={cx(
 									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost disabled:opacity-60",
-									place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
+									place.open && "bg-active text-ink",
 								)}
 								{...tip(place.title ?? place.label)}
 								data-workspace-place=""
@@ -297,7 +297,7 @@ export function WorkspaceTopStrip({
 						{(highlights.hasActivity || highlights.hasAlert) && !highlights.open && (
 							<span
 								className={cx(
-									"pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full ring-2 ring-[var(--ws-inset,var(--color-page))]",
+									"pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full ring-2 ring-page",
 									highlights.hasAlert ? "bg-yellow-glyph" : "bg-blue-glyph",
 								)}
 								data-highlights-activity-dot=""

@@ -229,7 +229,7 @@ export function BotOverviewTab({
 	};
 
 	return (
-		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-overview-tab="">
+		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-overview-tab="">
 			<div className="mx-auto max-w-[820px] space-y-6">
 				{actionError && (
 					<div role="alert" className="flex items-center justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red">

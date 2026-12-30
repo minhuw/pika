@@ -30,7 +30,7 @@ export function DevLatencyHud() {
 			aria-label="Dev relay latency simulator"
 			data-dev-latency-hud=""
 			data-dev-latency-active={state.preset}
-			className="fixed right-3 bottom-3 z-50 flex items-center gap-1 rounded-sm border border-menu-line bg-float/95 px-2 py-1 font-mono text-meta text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] backdrop-blur-xs select-none"
+			className="fixed right-3 bottom-3 z-50 flex items-center gap-1 rounded-sm border border-menu-line bg-float/95 px-2 py-1 font-mono text-meta text-ink shadow-float backdrop-blur-xs select-none"
 		>
 			<span className="pr-1 text-meta font-medium text-subtle">RTT</span>
 			<div className="flex items-center gap-0.5" role="group" aria-label="Latency presets">

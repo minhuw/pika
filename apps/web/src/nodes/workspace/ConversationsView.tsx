@@ -176,7 +176,7 @@ export function ConversationsSidebar({
 					{isSealed && (
 						<span
 							data-cloud-row-sealed={conv.id}
-							className="hidden shrink-0 rounded-xs @min-[280px]/sidebar:inline bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-meta text-subtle group-has-[:focus-visible]:opacity-0 group-hover:opacity-0"
+							className="hidden shrink-0 rounded-xs @min-[280px]/sidebar:inline bg-soft px-1.5 py-px text-meta text-subtle group-has-[:focus-visible]:opacity-0 group-hover:opacity-0"
 						>
 							Sealed
 						</span>
@@ -249,8 +249,8 @@ export function ConversationsSidebar({
 			className={cx(
 				"inline-flex h-5 items-center rounded-xs px-1.5 text-meta transition-colors",
 				showArchived
-					? "bg-[var(--ws-active,var(--color-soft))] font-medium text-ink"
-					: "text-subtle hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+					? "bg-active font-medium text-ink"
+					: "text-subtle hover:bg-hover hover:text-ink",
 			)}
 		>
 			Archived
@@ -328,7 +328,7 @@ export function ConversationsSidebar({
 								type="button"
 								onClick={onRetryList}
 								data-cloud-conversations-retry=""
-								className="inline-flex h-6 items-center gap-1 rounded-xs border border-[var(--ws-line,var(--color-line))] px-2 text-ui font-medium text-ink transition-colors hover:bg-[var(--ws-hover,var(--color-hover))]"
+								className="inline-flex h-6 items-center gap-1 rounded-xs border border-line px-2 text-ui font-medium text-ink transition-colors hover:bg-hover"
 							>
 								<RefreshCw {...uiIcon(14)} />
 								<span>Retry</span>
@@ -387,7 +387,7 @@ export function ConversationsSidebar({
 										disabled={loadingMore}
 										onClick={onLoadMore}
 										data-cloud-load-more=""
-										className="flex h-7 w-full items-center justify-center rounded-xs text-ui text-subtle transition-colors hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink disabled:opacity-45"
+										className="flex h-7 w-full items-center justify-center rounded-xs text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 									>
 										{loadingMore ? "Loading more…" : "Load more"}
 									</button>

@@ -1320,7 +1320,7 @@ export function ContextDetailsDialog({
 						</div>
 
 						{/* Scrollable detail content */}
-						<div className="min-h-0 flex-1 overflow-y-auto p-3.5" data-ctx-body={category}>
+						<div className="min-h-0 flex-1 overflow-y-auto scroll-stable p-3.5" data-ctx-body={category}>
 							{loading && !activeData ? (
 								<div className="flex h-full items-center justify-center gap-2 text-meta text-muted">
 									<WorkingRing size={14} />

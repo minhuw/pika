@@ -42,9 +42,9 @@ import type { CodeContextSelection } from "./surfaceContext";
 
 
 const INPUT_BOX =
-	"flex h-7 min-w-0 flex-1 items-center gap-0.5 rounded-sm border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-pill,var(--color-raised))] px-1.5 focus-within:border-blue-glyph";
+	"flex h-7 min-w-0 flex-1 items-center gap-0.5 rounded-sm border border-line bg-raised px-1.5 focus-within:border-blue-glyph";
 const FILTER_INPUT_BOX =
-	"flex h-7 min-w-0 items-center gap-0.5 rounded-sm border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-pill,var(--color-raised))] px-1.5 focus-within:border-blue-glyph";
+	"flex h-7 min-w-0 items-center gap-0.5 rounded-sm border border-line bg-raised px-1.5 focus-within:border-blue-glyph";
 const TOGGLE_BTN =
 	"inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph";
 const TOGGLE_ACTIVE = "bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent";
@@ -540,7 +540,7 @@ export function SearchPanel({
 	return (
 		<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-search-panel="">
 			{/* Search & Replace input cluster */}
-			<div className="flex shrink-0 flex-col gap-1.5 border-b border-[var(--ws-line,var(--color-line))] px-2 py-2">
+			<div className="flex shrink-0 flex-col gap-1.5 border-b border-line px-2 py-2">
 				<div className="flex items-start gap-1">
 					<button
 						type="button"
@@ -783,7 +783,7 @@ export function SearchPanel({
 				{/* Bulk Replace confirmation bar */}
 				{confirmReplaceAll && (
 					<div
-						className="ml-[22px] flex items-center justify-between gap-2 rounded-sm border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2 py-1.5 text-meta"
+						className="ml-[22px] flex items-center justify-between gap-2 rounded-sm border border-line bg-soft px-2 py-1.5 text-meta"
 						data-replace-confirm=""
 					>
 						<span className="min-w-0 truncate text-ink tnum">
@@ -920,7 +920,7 @@ export function SearchPanel({
 											>
 												<X {...uiIcon(14)} />
 											</button>
-											<span className="rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-meta text-muted tnum">
+											<span className="rounded-xs bg-soft px-1.5 text-meta text-muted tnum">
 												{row.visibleCount}
 											</span>
 										</div>

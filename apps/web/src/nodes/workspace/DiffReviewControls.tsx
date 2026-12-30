@@ -12,7 +12,7 @@ import { formatReviewCommentsPrompt, revertSingleHunk, type DiffHunk, type Revie
 const HUNK_BTN_CLASS =
 	"inline-flex h-[16px] items-center rounded-xs px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
 const NOTE_INPUT_CLASS =
-	"h-6 rounded-xs border border-line bg-[var(--ws-inset,var(--color-page))] text-ink outline-none focus:border-blue-glyph";
+	"h-6 rounded-xs border border-line bg-page text-ink outline-none focus:border-blue-glyph";
 const PRIMARY_CHIP_BTN = "inline-flex h-6 items-center rounded-xs bg-ink text-meta font-medium text-page transition-opacity hover:opacity-85";
 
 const formatRange = (start: number, end: number) => (end > start ? `${start}-${end}` : String(start));
@@ -71,7 +71,7 @@ export function DiffHunkInlineControls({ hunks, keptIds, canRevert, revertingId,
 	const pending = hunks.filter((hunk) => !keptIds.has(hunk.id));
 	if (pending.length === 0) {
 		return (
-			<span className="inline-flex h-6 shrink-0 items-center rounded-full bg-[var(--ws-subtle,var(--color-soft))] px-2 text-meta text-subtle" data-diff-all-kept="">
+			<span className="inline-flex h-6 shrink-0 items-center rounded-full bg-soft px-2 text-meta text-subtle" data-diff-all-kept="">
 				All hunks kept
 			</span>
 		);
@@ -85,7 +85,7 @@ export function DiffHunkInlineControls({ hunks, keptIds, canRevert, revertingId,
 				<span
 					key={hunk.id}
 					data-diff-hunk={hunk.id}
-					className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] pr-1 pl-1.5 text-meta"
+					className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs bg-soft pr-1 pl-1.5 text-meta"
 				>
 					<span className="font-mono text-subtle tnum">{formatHunkRange(hunk)}</span>
 					<button type="button" disabled={revertingId !== null} onClick={() => onKeep(hunk)} data-hunk-keep={hunk.id} className={HUNK_BTN_CLASS}>
@@ -170,7 +170,7 @@ export function InlineReviewNoteComposer({
 		<form
 			onSubmit={handleSubmit}
 			data-review-note-composer=""
-			className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 text-meta"
+			className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-soft px-3 py-1.5 text-meta"
 		>
 			<label className="inline-flex items-center gap-1 text-meta text-subtle">
 				<span>Lines</span>
@@ -225,7 +225,7 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 			aria-label={`Review notes (${comments.length})`}
 			data-review-comments-card=""
 			className={cx(
-				"ws-float-card flex w-[300px] max-w-[calc(100%-24px)] flex-col gap-2 rounded-md border border-line bg-[var(--ws-inset,var(--color-page))] p-2.5 text-meta text-ink",
+				"ws-float-card flex w-[300px] max-w-[calc(100%-24px)] flex-col gap-2 rounded-md border border-line bg-page p-2.5 text-meta text-ink",
 				className,
 			)}
 		>
@@ -256,7 +256,7 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 				{comments.map((comment) => {
 					const loc = sanitize(`${baseName(comment.file)}:L${formatRange(comment.startLine, comment.endLine)}`);
 					return (
-						<li key={comment.id} data-review-comment-item={comment.id} className="flex items-start gap-1.5 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-2 py-1.5">
+						<li key={comment.id} data-review-comment-item={comment.id} className="flex items-start gap-1.5 rounded-sm bg-soft px-2 py-1.5">
 							<div className="min-w-0 flex-1">
 								<div className="truncate font-mono text-meta text-subtle">{loc}</div>
 								<div className="line-clamp-2 text-meta text-ink">{sanitize(comment.text)}</div>

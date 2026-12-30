@@ -86,7 +86,7 @@ export function CodeStatusBar({
 		<footer
 			aria-label="Editor status"
 			data-code-status-bar=""
-			className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line bg-[var(--ws-shell,var(--color-sidebar))] px-2 text-meta text-muted select-none"
+			className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line bg-sidebar px-2 text-meta text-muted select-none"
 		>
 			<div className="flex min-w-0 items-center gap-1 overflow-hidden">
 				{branch &&

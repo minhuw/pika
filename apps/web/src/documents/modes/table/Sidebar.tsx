@@ -49,7 +49,7 @@ export function Sidebar({ session, shell }: ModeProps) {
 							onClick={() => tableStore(session).setState({ viewId: id })}
 							className={cx(
 								ROW,
-								id === view.id ? "bg-[var(--ws-nav-active-bg,var(--ws-active,var(--color-hover)))] font-medium text-ink" : "text-muted",
+								id === view.id ? "bg-nav-active font-medium text-ink" : "text-muted",
 							)}
 						>
 							<span className="truncate">{name}</span>

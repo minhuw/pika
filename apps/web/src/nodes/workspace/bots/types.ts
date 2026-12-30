@@ -280,9 +280,9 @@ export function deliveryStatusBadgeClass(status: string): string {
 		case "rejected":
 			return "bg-red-soft text-red";
 		case "filtered":
-			return "bg-[var(--ws-subtle,var(--color-soft))] text-muted";
+			return "bg-soft text-muted";
 		default:
-			return "bg-[var(--ws-subtle,var(--color-soft))] text-subtle";
+			return "bg-soft text-subtle";
 	}
 }
 
@@ -303,7 +303,7 @@ export function needKindBadgeClass(kind: string): string {
 		case "doc_proposal":
 		case "suggestion":
 		default:
-			return "bg-[var(--ws-subtle,var(--color-soft))] text-muted";
+			return "bg-soft text-muted";
 	}
 }
 

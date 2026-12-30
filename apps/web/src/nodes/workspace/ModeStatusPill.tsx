@@ -139,7 +139,7 @@ export function ModeStatusPill({
 						"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium select-none",
 						botPermissionMode === "full-access"
 							? "bg-yellow-soft text-yellow"
-							: "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
+							: "bg-soft text-muted",
 					)}
 				>
 					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
@@ -164,8 +164,8 @@ export function ModeStatusPill({
 								hasSwarmAlert
 									? "bg-yellow-soft text-yellow hover:opacity-85"
 									: summary.doingCards > 0
-										? "bg-[var(--ws-subtle,var(--color-soft))] text-ink hover:bg-[var(--ws-hover,var(--color-hover))]"
-										: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+										? "bg-soft text-ink hover:bg-hover"
+										: "bg-soft text-muted hover:bg-hover hover:text-ink",
 							)}
 						>
 							{swarmChipBody}
@@ -181,7 +181,7 @@ export function ModeStatusPill({
 							data-tip={swarmTooltip}
 							className={cx(
 								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium select-none",
-								hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
+								hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 							)}
 						>
 							{swarmChipBody}
@@ -195,7 +195,7 @@ export function ModeStatusPill({
 							aria-label="Turn off Swarm mode"
 							data-mode-option="swarm"
 							data-tip="Turn off Swarm mode"
-							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 						>
 							<X {...uiIcon(14)} className="shrink-0" />
 						</button>
@@ -212,7 +212,7 @@ export function ModeStatusPill({
 						aria-label={`${meta.label}: ${meta.description}`}
 						data-runtime-mode={mode}
 						data-tip={meta.description}
-						className="inline-flex h-6 items-center rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-meta font-medium text-muted select-none"
+						className="inline-flex h-6 items-center rounded-sm bg-soft px-1.5 text-meta font-medium text-muted select-none"
 					>
 						{meta.label}
 					</span>

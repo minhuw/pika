@@ -130,7 +130,7 @@ export function CompanionAgentPane({
 			data-companion-agent=""
 			style={phone ? undefined : { width: `${clampedWidth}px` }}
 			className={cx(
-				"flex min-h-0 flex-col bg-page [--ws-inset:var(--color-page)]",
+				"flex min-h-0 flex-col bg-page",
 				phone ? "fixed inset-0 z-50 w-full" : "relative shrink-0 border-l border-line",
 				className,
 			)}
@@ -157,7 +157,7 @@ export function CompanionAgentPane({
 							// As wide as its words where the rest of the header moves the window.
 							atWindowTop ? "shrink" : "flex-1",
 							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none ws-ghost",
-							"data-popup-open:bg-[var(--ws-active,var(--color-hover))] data-popup-open:text-ink",
+							"data-popup-open:bg-active data-popup-open:text-ink",
 							"focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph disabled:opacity-60",
 						)}
 					>

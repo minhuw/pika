@@ -51,7 +51,7 @@ export function Preview({ session }: ModeProps) {
 		};
 	}, [session]);
 	return (
-		<div ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line" data-text-view="preview">
+		<div ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-y-auto scroll-stable border-l border-line" data-text-view="preview">
 			<div ref={place} className="mx-auto w-full max-w-[760px] px-8 pt-8 pb-[40vh]" />
 		</div>
 	);

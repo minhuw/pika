@@ -28,7 +28,7 @@ const tabsTabVariants = cva(
 	{
 		variants: {
 			variant: {
-				pill: "h-7 rounded-sm px-2.5 text-ui text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-active:bg-[var(--ws-active,var(--color-hover))] data-active:font-medium data-active:text-ink",
+				pill: "h-7 rounded-sm px-2.5 text-ui text-muted hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-active:bg-active data-active:font-medium data-active:text-ink",
 				underline:
 					"relative h-full text-ui font-medium text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph data-active:text-ink after:pointer-events-none after:absolute after:inset-x-0 after:bottom-[-1px] after:h-[2px] after:rounded-t-[1px] after:bg-transparent after:transition-colors data-active:after:bg-[var(--tab-accent,var(--color-accent))]",
 				bare: "text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",

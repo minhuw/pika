@@ -269,7 +269,7 @@ function useDockGivesWay(rootRef: RefObject<HTMLElement | null>, stripRef: RefOb
 
 /** A control of the bar that says a number. */
 const BAR_PILL = "inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap tnum";
-const PRESSED = "bg-[var(--ws-active,var(--color-hover))] text-ink";
+const PRESSED = "bg-active text-ink";
 
 const backButton = (onClose: () => void, phone = false) =>
 	phone ? (

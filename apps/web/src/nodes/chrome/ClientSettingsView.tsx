@@ -1245,12 +1245,12 @@ export function ClientSettingsView({
 			role="region"
 			aria-label="Client settings"
 			data-client-settings={activeSection}
-			className="absolute inset-0 z-40 flex min-h-0 min-w-0 overflow-hidden bg-[var(--ws-shell,var(--color-sidebar))] text-ink outline-none"
+			className="absolute inset-0 z-40 flex min-h-0 min-w-0 overflow-hidden bg-sidebar text-ink outline-none"
 		>
 			<aside
 				aria-label="Client settings sections"
 				data-client-settings-sidebar=""
-				className="hidden w-[244px] shrink-0 flex-col border-r border-[var(--ws-line,var(--color-line))] bg-[var(--ws-shell,var(--color-sidebar))] select-none md:flex"
+				className="hidden w-[244px] shrink-0 flex-col border-r border-line bg-sidebar select-none md:flex"
 			>
 				{darwinDesktop && <div className="h-11 shrink-0" data-electron-drag="" aria-hidden="true" />}
 
@@ -1259,7 +1259,7 @@ export function ClientSettingsView({
 						type="button"
 						onClick={onClose}
 						data-settings-close=""
-						className="inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+						className="inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 					>
 						<Icon name="arrowLeft" {...uiIcon(14)} />
 						<span>{backLabel}</span>
@@ -1304,7 +1304,7 @@ export function ClientSettingsView({
 											type="button"
 											onClick={() => jumpToSearchResult(entry)}
 											data-settings-search-hit={entry.id}
-											className="flex w-full flex-col items-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
+											className="flex w-full flex-col items-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 										>
 											<span className="text-meta font-medium text-ink">{entry.title}</span>
 											<span className="w-full truncate text-meta text-muted">{entry.description}</span>
@@ -1362,7 +1362,7 @@ export function ClientSettingsView({
 
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-page text-ink">
 				<div
-					className={cx("flex shrink-0 flex-col gap-2 border-b border-line bg-[var(--ws-shell,var(--color-sidebar))] px-3 py-2 md:hidden", darwinDesktop && "pt-10")}
+					className={cx("flex shrink-0 flex-col gap-2 border-b border-line bg-sidebar px-3 py-2 md:hidden", darwinDesktop && "pt-10")}
 					data-settings-mobile-bar=""
 					{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 				>
@@ -1408,7 +1408,7 @@ export function ClientSettingsView({
 
 				{darwinDesktop && <div className="hidden h-11 shrink-0 md:block" data-electron-drag="" aria-hidden="true" />}
 
-				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="min-h-0 flex-1 overflow-y-auto">
+				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="min-h-0 flex-1 overflow-y-auto scroll-stable">
 					<ScrollRootContext.Provider value={scrollRoot}>
 						<div className="mx-auto w-full max-w-[680px] px-5 pt-6 pb-24 sm:px-8">
 							{!hideSectionHeader && (

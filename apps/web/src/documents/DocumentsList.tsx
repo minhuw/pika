@@ -289,7 +289,7 @@ export function DocumentsList({
 	);
 
 	return (
-		<div className="min-h-0 flex-1 overflow-y-auto" data-documents-list="">
+		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable" data-documents-list="">
 			<div className="mx-auto w-full max-w-[860px] px-8 pt-8 pb-12 max-sm:px-4">
 				<div className="flex items-center gap-2 max-sm:flex-col max-sm:items-stretch" data-documents-controls="">
 					<div className="relative min-w-0 flex-1">

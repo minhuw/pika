@@ -353,7 +353,7 @@ export function CompanionDock({
 							)
 						}
 						{...tip("Open in Agent view", "mode.agent")}
-						className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
 						<svg
 							width="16"

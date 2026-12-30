@@ -696,7 +696,7 @@ export function BotIdentityTab({
 	const canManageProjects = Boolean(onGrantProject || onRevokeProject || api);
 
 	return (
-		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-identity-tab="">
+		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-identity-tab="">
 			<div className="mx-auto max-w-[820px] space-y-7">
 				{feedback && (
 					<div

@@ -134,7 +134,7 @@ export function FleetCanvas({
 	return (
 		<div
 			ref={setScrollRoot}
-			className={cx("min-h-0 flex-1 overflow-y-auto bg-page text-ink", className)}
+			className={cx("min-h-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
 			data-fleet-canvas=""
 			data-scroll-root=""
 		>

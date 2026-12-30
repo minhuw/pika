@@ -58,9 +58,9 @@ function worktreeStatusPillClass(status: OrchestrationWorktreeStatus): string {
 		case "active":
 			return "bg-blue-soft text-blue";
 		case "kept":
-			return "bg-[var(--ws-hover,var(--color-hover))] text-muted";
+			return "bg-hover text-muted";
 		case "cleaned":
-			return "bg-[var(--ws-subtle,var(--color-soft))] text-subtle";
+			return "bg-soft text-subtle";
 	}
 }
 
@@ -362,13 +362,13 @@ function MemberListSection({
 				{items.map((item) => (
 					<li
 						key={item.id}
-						className="flex items-center justify-between gap-2 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-talk"
+						className="flex items-center justify-between gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-talk"
 					>
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
 							<span className="truncate text-ink">{item.label}</span>
 							{item.branch && (
-								<span className="hidden shrink-0 rounded-xs bg-[var(--ws-hover,var(--color-hover))] px-1 py-px font-mono text-meta text-subtle sm:inline">
+								<span className="hidden shrink-0 rounded-xs bg-hover px-1 py-px font-mono text-meta text-subtle sm:inline">
 									{item.branch}
 								</span>
 							)}
@@ -393,7 +393,7 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 			data-orchestration-worktree-status={worktree?.status ?? "active"}
 			className={cx(
 				"space-y-2 rounded-sm px-3 py-2.5",
-				isConflict ? "bg-yellow-soft/45" : "bg-[var(--ws-subtle,var(--color-soft))]",
+				isConflict ? "bg-yellow-soft/45" : "bg-soft",
 			)}
 		>
 			<div className="flex items-center justify-between gap-2">
@@ -598,23 +598,23 @@ export function OrchestrationInspector({
 			data-orchestration-kind={selection.kind}
 			data-descendant-kind={selection.kind}
 			data-descendant-readonly={canSteer ? "false" : "true"}
-			className="flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-line bg-[var(--ws-inset,var(--color-page))] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+			className="flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-line bg-page text-ink shadow-float"
 		>
 			<header className="flex shrink-0 items-start justify-between gap-2 border-b border-line px-4 py-3">
 				<div className="min-w-0 space-y-1">
 					<div className="flex flex-wrap items-center gap-1.5 font-sans text-meta text-subtle">
-						<span className="rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-medium text-muted">
+						<span className="rounded-xs bg-soft px-1.5 py-0.5 font-medium text-muted">
 							{details.badge}
 						</span>
 						{details.rolePill && (
-							<span className="rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-meta text-muted">
+							<span className="rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-muted">
 								{details.rolePill}
 							</span>
 						)}
 						{details.modelPill && (
 							<span
 								data-orchestration-model=""
-								className="max-w-[160px] truncate rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-meta text-subtle"
+								className="max-w-[160px] truncate rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-subtle"
 								{...tip(details.modelPill)}
 							>
 								{details.modelPill}
@@ -651,7 +651,7 @@ export function OrchestrationInspector({
 				{details.cardNote && (
 					<section className="space-y-1" aria-label="Card note" data-orchestration-card-note="">
 						<h3 className="font-sans text-meta font-medium text-subtle">Card note</h3>
-						<p className="rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-talk text-ink">
+						<p className="rounded-sm bg-soft px-3 py-2 font-reading text-talk text-ink">
 							{details.cardNote}
 						</p>
 					</section>
@@ -659,7 +659,7 @@ export function OrchestrationInspector({
 
 				{details.linkedWorker && (
 					<section
-						className="space-y-1.5 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2.5"
+						className="space-y-1.5 rounded-sm bg-soft px-3 py-2.5"
 						aria-label="Linked worker"
 						data-orchestration-linked-worker={details.linkedWorker.id}
 					>
@@ -732,7 +732,7 @@ export function OrchestrationInspector({
 						{turns.map((turn) => (
 							<article key={turn.index} className="space-y-2 border-t border-line pt-3 first:border-t-0 first:pt-0">
 								{turn.userText && (
-									<div className="rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-ui text-ink">
+									<div className="rounded-sm bg-soft px-3 py-2 font-reading text-ui text-ink">
 										{turn.userText}
 									</div>
 								)}
@@ -767,7 +767,7 @@ export function OrchestrationInspector({
 				) : details.summary ? (
 					<section className="space-y-1.5" aria-label="Latest output" data-orchestration-output="">
 						<h3 className="font-sans text-meta font-medium text-subtle">Live output</h3>
-						<div className="max-h-72 overflow-y-auto rounded-sm bg-[var(--ws-subtle,var(--color-soft))] p-3 font-reading text-ui text-ink">
+						<div className="max-h-72 overflow-y-auto rounded-sm bg-soft p-3 font-reading text-ui text-ink">
 							<Markdown text={details.summary} />
 						</div>
 					</section>

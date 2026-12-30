@@ -43,7 +43,7 @@ export function SidebarSearch({
 				<PlainInput
 					ref={inputRef}
 					type="search"
-					className="h-7 w-full rounded-xs border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph"
+					className="h-7 w-full rounded-xs border border-line-strong bg-page pr-2.5 pl-8 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph"
 					placeholder={placeholder}
 					aria-label={ariaLabel}
 					value={value}

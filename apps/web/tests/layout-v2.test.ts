@@ -138,13 +138,12 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 	});
 });
 
-describe("Workspace v2 chrome CSS tokens", () => {
-	it("defines light and dark v2 recessed-shell tokens while preserving existing workspace rules", () => {
+describe("Workspace chrome CSS rules", () => {
+	it("wires desktop chrome utilities onto styles.css single-source tokens without redundant --ws-* aliases or .ui-button overrides", () => {
 		const css = readFileSync(resolve(process.cwd(), "src/nodes/chrome/workspace.css"), "utf8");
-		for (const token of ["--ws-shell", "--ws-inset", "--ws-inset-shadow", "--ws-subtle", "--ws-hover", "--ws-active", "--ws-float-shadow"]) {
-			expect((css.match(new RegExp(`${token}:`, "g")) ?? []).length, `${token} should be defined in both light and dark scopes`).toBe(2);
-		}
-		for (const rule of [".ws-shell", ".ws-inset-sheet", ".ws-float-card", ".ws-ghost", ".ws-nav-row", ".ws-transition", ".ws-working-ring", ".ws-row", "prefers-reduced-motion: reduce", "[data-workspace] .ui-button"]) {
+		expect(css).not.toMatch(/--ws-[a-z0-9-]+\s*:/);
+		expect(css).not.toContain(".ui-button");
+		for (const rule of [".ws-shell", ".ws-inset-sheet", ".ws-float-card", ".ws-ghost", ".ws-nav-row", ".ws-transition", ".ws-working-ring", ".ws-row", "prefers-reduced-motion: reduce"]) {
 			expect(css, rule).toContain(rule);
 		}
 	});

@@ -805,7 +805,7 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 	return (
 		<div
 			ref={strip} style={{ height: TAB_STRIP_HEIGHT }} data-tab-strip={group.id}
-			className={cx("flex shrink-0 items-stretch border-b border-line bg-[var(--ws-shell,var(--color-sidebar))]", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
+			className={cx("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
 		>
 			<div ref={tabListRef} className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
 				{group.tabOrder.map((id) => {
@@ -952,7 +952,7 @@ function TabItem({
 			ref={setRef}
 			className={cx(
 				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-meta",
-				active ? "bg-[var(--ws-inset,var(--color-page))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+				active ? "bg-page font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 				isDragging && "opacity-40",
 			)}
 			onKeyDown={(event) => onKeyDown(event, tab.id)}

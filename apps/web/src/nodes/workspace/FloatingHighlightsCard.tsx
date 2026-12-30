@@ -144,14 +144,14 @@ function worktreeBadgeTone(status: OrchestrationWorktreeStatus): string {
 		case "active":
 			return "bg-blue-soft text-blue";
 		case "kept":
-			return "bg-[var(--ws-hover,var(--color-hover))] text-muted";
+			return "bg-hover text-muted";
 		case "cleaned":
-			return "bg-[var(--ws-subtle,var(--color-soft))] text-subtle";
+			return "bg-soft text-subtle";
 	}
 }
 
 const HIGHLIGHT_ROW_BTN =
-	"flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
+	"flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
 
 function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 	for (const k of keys) {
@@ -210,7 +210,7 @@ function HighlightsSection(props: {
 					<CollapsibleTrigger
 						type="button"
 						data-highlights-toggle={props.sectionKey}
-						className="group/hdr -mx-1 flex min-w-0 flex-1 items-center gap-2 rounded-sm px-1 py-0.5 text-left transition-colors outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
+						className="group/hdr -mx-1 flex min-w-0 flex-1 items-center gap-2 rounded-sm px-1 py-0.5 text-left transition-colors outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
 					>
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<ChevronRight
@@ -219,7 +219,7 @@ function HighlightsSection(props: {
 							/>
 							<h3 className="font-sans text-meta font-medium text-subtle">{props.title}</h3>
 							{props.count !== undefined && (
-								<span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--ws-hover,var(--color-hover))] px-1.5 font-sans text-meta font-medium text-subtle tnum">
+								<span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-hover px-1.5 font-sans text-meta font-medium text-subtle tnum">
 									{props.count}
 								</span>
 							)}
@@ -278,7 +278,7 @@ function DescendantSubRows<T extends { label: string; status: string; worktreeBr
 							type="button"
 							onClick={() => props.onSelect(item)}
 							{...(item.worktreeBranch ? tip(`${item.label} (${item.worktreeBranch})`) : {})}
-							className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
+							className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 						>
 							<span className="inline-flex min-w-0 items-center gap-2 font-reading text-meta text-muted hover:text-ink">
 								<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
@@ -533,7 +533,7 @@ export function FloatingHighlightsCard({
 					aria-label="Close inspector"
 					data-highlights-close=""
 					{...tip("Hide inspector")}
-					className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph max-sm:size-11"
+					className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph max-sm:size-11"
 				>
 					<X {...uiIcon(14)} className="shrink-0" />
 				</button>
@@ -553,7 +553,7 @@ export function FloatingHighlightsCard({
 								disabled={!connected}
 								onClick={onNewTerminal}
 								data-highlights-new-terminal=""
-								className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-xs border border-line bg-page px-2 font-sans text-meta font-medium text-ink transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+								className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-xs border border-line bg-page px-2 font-sans text-meta font-medium text-ink transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 							>
 								<Plus {...uiIcon(14)} />
 								<span>New shell</span>
@@ -577,7 +577,7 @@ export function FloatingHighlightsCard({
 									onClick={onClearSwarmSettled}
 									data-highlights-clear-swarm=""
 									{...tip("Clear settled Swarm cards")}
-									className="rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									className="rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 								>
 									Clear
 								</button>
@@ -634,7 +634,7 @@ export function FloatingHighlightsCard({
 															type="button"
 															onClick={() => onSelectDescendant?.({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
 															{...tip(tipText)}
-															className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+															className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 														>
 															<div className="flex items-start justify-between gap-2">
 																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
@@ -784,7 +784,7 @@ export function FloatingHighlightsCard({
 															type="button"
 															onClick={() => onSelectDescendant?.({ kind: "worker", worker })}
 															style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
-															className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+															className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 														>
 															<div className="flex items-center justify-between gap-2">
 																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
@@ -903,7 +903,7 @@ export function FloatingHighlightsCard({
 									aria-label="New shell"
 									data-highlights-new-terminal=""
 									{...tip("New shell in current worktree")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 								>
 									<Plus {...uiIcon(14)} />
 								</button>
@@ -940,7 +940,7 @@ export function FloatingHighlightsCard({
 											data-terminal-state={running ? "running" : "exited"}
 											className={cx(
 												"flex items-start gap-1 rounded-sm transition-colors duration-[120ms]",
-												active && "bg-[var(--ws-nav-active-bg,var(--ws-hover,var(--color-hover)))]",
+												active && "bg-nav-active",
 											)}
 										>
 											<button
@@ -949,7 +949,7 @@ export function FloatingHighlightsCard({
 												aria-current={active ? "true" : undefined}
 												data-highlights-terminal={terminal.terminalId}
 												{...tip(tipParts)}
-												className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+												className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 											>
 												<div className="flex items-center justify-between gap-2">
 													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
@@ -975,7 +975,7 @@ export function FloatingHighlightsCard({
 												</div>
 												<div className="mt-0.5 flex items-center gap-1.5 pl-3.5 text-meta text-subtle">
 													{terminal.role === SETUP_ROLE && (
-														<span className="shrink-0 rounded-xs bg-[var(--ws-hover,var(--color-hover))] px-1 py-px font-sans text-meta text-muted">
+														<span className="shrink-0 rounded-xs bg-hover px-1 py-px font-sans text-meta text-muted">
 															setup
 														</span>
 													)}
@@ -1001,7 +1001,7 @@ export function FloatingHighlightsCard({
 															aria-label={`Restart terminal ${label}`}
 															data-highlights-restart-terminal={terminal.terminalId}
 															{...tip("Restart terminal")}
-															className="flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+															className="flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 														>
 															<RotateCw {...uiIcon(14)} />
 														</button>
@@ -1056,7 +1056,7 @@ export function FloatingHighlightsCard({
 									aria-label="Open Chatrooms"
 									data-highlights-chatrooms-open=""
 									{...tip("Open Chatrooms")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 								>
 									<ArrowUpRight {...uiIcon(14)} />
 								</button>
@@ -1073,7 +1073,7 @@ export function FloatingHighlightsCard({
 										type="button"
 										onClick={() => onSelectChatroom("")}
 										data-highlights-chatrooms-open=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
 									>
 										<span>Open</span>
 										<ArrowUpRight {...uiIcon(14)} />
@@ -1099,7 +1099,7 @@ export function FloatingHighlightsCard({
 											}}
 											data-highlights-chatroom={room.room}
 											className={cx(
-												"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11",
+												"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11",
 												rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
 											)}
 										>
@@ -1185,7 +1185,7 @@ export function FloatingHighlightsCard({
 									aria-label="Browse memory"
 									data-highlights-memory-browse=""
 									{...tip("Browse all memory")}
-									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+									className="flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 								>
 									<ArrowUpRight {...uiIcon(14)} />
 								</button>
@@ -1202,7 +1202,7 @@ export function FloatingHighlightsCard({
 										type="button"
 										onClick={() => setDrilldown({ kind: "memory" })}
 										data-highlights-memory-all=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
 									>
 										<span>Browse ({totalMemoryNotes})</span>
 									</button>
@@ -1211,7 +1211,7 @@ export function FloatingHighlightsCard({
 										type="button"
 										onClick={() => onOpenMemory()}
 										data-highlights-memory-open=""
-										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph max-sm:h-11"
 									>
 										<span>Manage</span>
 										<ArrowUpRight {...uiIcon(14)} />
@@ -1229,7 +1229,7 @@ export function FloatingHighlightsCard({
 											type="button"
 											onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
 											data-highlights-memory={item.id}
-											className="-mx-1.5 block w-[calc(100%+12px)] rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
+											className="-mx-1.5 block w-[calc(100%+12px)] rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
 										>
 											<div className="flex items-center justify-between gap-2">
 												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">

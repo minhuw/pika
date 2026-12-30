@@ -1,34 +1,12 @@
 /*
- * Workspace chrome rules (`docs/specs/DESIGN_SYSTEM.md`),
- * scoped under `[data-workspace]`.
+ * Desktop-chrome interaction rules (`docs/specs/DESIGN_SYSTEM.md`), scoped under `[data-workspace]`.
  *
- * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]` — Subtle Warm Graphite).
- * This sheet aliases Workspace's `--ws-*` surface utilities onto that single ladder and adds desktop-chrome
- * behavior: recessed shell, inset canvas sheet, adaptive sidebar cards, soft hairline shadows, arrow cursor,
- * non-selectable chrome, compact 28 px controls, and the synchronized working ring.
+ * All palette, surface, and shadow tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]`).
+ * This sheet provides only desktop-chrome interaction behavior: arrow cursor, non-selectable chrome,
+ * focus-visible rings, synchronized working-ring animation, and workspace row/navigation states.
  */
 
 [data-workspace] {
-	/* Workspace v2 Industrial flat tiled shell, anodized rail step, and crisp hairline separation. */
-	--ws-shell: var(--color-sidebar);
-	--ws-rail: var(--color-sidebar);
-	--ws-card: transparent;
-	--ws-card-shadow: none;
-	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 1px 2px rgb(28 27 25 / 0.06);
-	--ws-inset: var(--color-page);
-	--ws-inset-shadow: var(--shadow-inset);
-	--ws-subtle: rgb(23 23 22 / 0.045);
-	--ws-hover: var(--color-hover);
-	--ws-active: rgb(72 64 40 / 0.11);
-	--ws-nav-active-bg: rgb(23 23 22 / 0.075);
-	--ws-nav-active-shadow: none;
-	--ws-line: rgb(23 23 22 / 0.08);
-	--ws-line-strong: rgb(23 23 22 / 0.14);
-	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: var(--shadow-composer);
-	--ws-hud-shadow: var(--shadow-hud);
-
 	font-size: 13px;
 	line-height: 1.5385;
 	/* Desktop chrome: arrow cursor everywhere, nothing selects by accident. */
@@ -36,28 +14,6 @@
 	-webkit-user-select: none;
 	user-select: none;
 	overscroll-behavior: none;
-}
-
-[data-theme="dark"] [data-workspace],
-[data-theme="dark"][data-workspace] {
-	--ws-shell: var(--color-sidebar);
-	--ws-rail: var(--color-sidebar);
-	--ws-card: transparent;
-	--ws-card-shadow: none;
-	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 1px 2px rgb(0 0 0 / 0.24);
-	--ws-inset: var(--color-page);
-	--ws-inset-shadow: var(--shadow-inset);
-	--ws-subtle: rgb(248 246 240 / 0.05);
-	--ws-hover: var(--color-hover);
-	--ws-active: rgb(248 246 240 / 0.1);
-	--ws-nav-active-bg: rgb(248 246 240 / 0.11);
-	--ws-nav-active-shadow: none;
-	--ws-line: rgb(248 246 240 / 0.085);
-	--ws-line-strong: rgb(248 246 240 / 0.145);
-	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: var(--shadow-composer);
-	--ws-hud-shadow: var(--shadow-hud);
 }
 
 @layer base {
@@ -113,16 +69,16 @@
 	}
 }
 
-/* Workspace v2 chrome utilities: Codex-inspired recessed shell, inset canvas sheet, and neutral tonal states. */
+/* Scoped desktop workspace interaction helpers wired directly onto `styles.css` single-source tokens. */
 @layer components {
 	[data-workspace].ws-shell,
 	[data-workspace] .ws-shell {
-		background: var(--ws-shell);
+		background: var(--color-sidebar);
 	}
 
 	[data-workspace] .ws-inset-sheet {
-		background: var(--ws-inset);
-		box-shadow: var(--ws-inset-shadow);
+		background: var(--color-page);
+		box-shadow: var(--shadow-inset);
 	}
 
 	[data-workspace] .ws-card {
@@ -132,7 +88,7 @@
 	}
 
 	[data-workspace] .ws-card + .ws-card {
-		border-top: 1px solid var(--ws-line);
+		border-top: 1px solid var(--color-line);
 		padding-top: 6px;
 	}
 
@@ -142,15 +98,15 @@
 	}
 
 	[data-workspace] .ws-pill-cta {
-		border: 1px solid var(--ws-line);
-		background: var(--ws-pill);
-		box-shadow: var(--ws-pill-shadow);
+		border: 1px solid var(--color-line);
+		background: var(--color-raised);
+		box-shadow: var(--shadow-card);
 	}
 
 	[data-workspace] .ws-float-card {
 		background: var(--color-float);
 		border-radius: var(--radius-md);
-		box-shadow: var(--ws-float-shadow);
+		box-shadow: var(--shadow-float);
 	}
 
 	[data-workspace] .ws-ghost {
@@ -160,13 +116,13 @@
 			color var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	[data-workspace] .ws-ghost:not(:disabled):hover {
-		background: var(--ws-hover);
+		background: var(--color-hover);
 		color: var(--color-ink);
 	}
 	[data-workspace] .ws-ghost[data-active="true"],
 	[data-workspace] .ws-ghost[aria-pressed="true"],
 	[data-workspace] .ws-ghost[aria-current="page"] {
-		background: var(--ws-active);
+		background: var(--color-active);
 		color: var(--color-ink);
 	}
 
@@ -178,15 +134,14 @@
 			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	[data-workspace] .ws-nav-row:not(:disabled):hover {
-		background: var(--ws-hover);
+		background: var(--color-hover);
 		color: var(--color-ink);
 	}
 	[data-workspace] .ws-nav-row[data-active="true"],
 	[data-workspace] .ws-nav-row[aria-current="page"],
 	[data-workspace] .ws-nav-row[aria-current="true"],
 	[data-workspace] .ws-nav-row[aria-selected="true"] {
-		background: var(--ws-nav-active-bg, var(--ws-active));
-		box-shadow: var(--ws-nav-active-shadow, none);
+		background: var(--color-nav-active);
 		color: var(--color-ink);
 	}
 
@@ -196,16 +151,16 @@
 	 * and the tint of the row.
 	 */
 	[data-workspace] .ws-row:hover {
-		--row-tint: var(--ws-hover);
+		--row-tint: var(--color-hover);
 	}
 	[data-workspace] .ws-row:has(> [aria-current="true"]) {
-		--row-tint: var(--ws-nav-active-bg);
+		--row-tint: var(--color-nav-active);
 	}
 	[data-workspace] .ws-row > .ws-nav-row:not(:disabled) {
 		background: var(--row-tint, transparent);
 	}
 	[data-workspace] .ws-row > [data-row-actions] {
-		background: var(--ws-shell);
+		background: var(--color-sidebar);
 		box-shadow:
 			inset 0 0 0 99px var(--row-tint, transparent),
 			inset 0 0 0 99px var(--row-under, transparent);
@@ -213,14 +168,14 @@
 	/* On amber the usual greys fall to 3.7 on a selected row; this one keeps 4.5 on every ground there, in both themes. */
 	[data-workspace] .ws-needs {
 		--row-under: var(--color-yellow-soft);
-		--color-muted: color-mix(in srgb, var(--color-ink) 75%, var(--ws-shell));
+		--color-muted: color-mix(in srgb, var(--color-ink) 75%, var(--color-sidebar));
 		--color-subtle: var(--color-muted);
 	}
 
 	/* The current entry of what a view lists: the soft fill of a place, and a short bar at its left. */
 	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"]) {
 		position: relative;
-		background: var(--ws-nav-active-bg);
+		background: var(--color-nav-active);
 		color: var(--color-ink);
 	}
 	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"])::before {
@@ -241,13 +196,6 @@
 			opacity var(--dur-fast, 120ms) var(--ease-standard, ease),
 			transform var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
-}
-
-/* Compact 28 px buttons inside Workspace chrome, unified on the 8 px control radius. */
-[data-workspace] .ui-button {
-	height: 28px;
-	border-radius: var(--radius-sm);
-	padding-inline: 10px;
 }
 
 /* A long rail draws only the rows on screen. */

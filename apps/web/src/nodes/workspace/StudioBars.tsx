@@ -36,7 +36,7 @@ function StudioLeaseToggleButton(props: {
 			{...{ [`data-${props.prefix}-lease-toggle`]: "", [props.interactive ? `data-${props.prefix}-hand-back` : `data-${props.prefix}-take-control`]: "" }}
 			className={cx(
 				"inline-flex h-7 shrink-0 items-center rounded-sm px-2.5 text-ui font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
-				props.interactive ? "bg-ink text-page hover:opacity-85" : "bg-[var(--ws-subtle,var(--color-soft))] text-ink hover:bg-hover",
+				props.interactive ? "bg-ink text-page hover:opacity-85" : "bg-soft text-ink hover:bg-hover",
 			)}
 		>
 			{props.interactive ? "Hand Back & Continue" : "Take Control"}
@@ -126,7 +126,7 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 							onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
 							className={cx(
 								"group relative flex h-7 max-w-[210px] shrink-0 items-center rounded-sm pr-1 pl-2 text-meta transition-colors",
-								active ? "bg-[var(--ws-active,var(--color-hover))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+								active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 							)}
 						>
 							<TabsTab
@@ -217,7 +217,7 @@ export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPan
 	if (!open) return null;
 
 	return (
-		<section aria-label="Terminal drawer" data-code-terminal-drawer="" className="flex h-[180px] shrink-0 flex-col border-t border-line bg-[var(--ws-inset,var(--color-page))]">
+		<section aria-label="Terminal drawer" data-code-terminal-drawer="" className="flex h-[180px] shrink-0 flex-col border-t border-line bg-page">
 			<div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line px-2.5 text-meta text-muted">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5">
 					<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
@@ -270,7 +270,7 @@ export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPan
 						type="button"
 						onClick={onNewTerminal}
 						data-code-terminal-start=""
-						className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
+						className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-soft px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
 					>
 						<Plus {...uiIcon(14)} className="shrink-0" />
 						<span>New terminal</span>
@@ -313,7 +313,7 @@ export function BrowserTopLeft({ url, interactive, onNavigate }: { url: string; 
 				placeholder="about:blank"
 				aria-label="Browser URL"
 				data-browser-url=""
-				className="h-7 min-w-0 flex-1 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-2.5 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:ring-1 focus:ring-blue-glyph"
+				className="h-7 min-w-0 flex-1 rounded-sm bg-soft px-2.5 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:ring-1 focus:ring-blue-glyph"
 			/>
 		</form>
 	);
@@ -347,7 +347,7 @@ export function BrowserTopActions({
 				data-browser-pin-toggle=""
 				onClick={onTogglePinMode}
 				{...tip(pinMode ? "Cancel element pin (Esc)" : "Pin element on page")}
-				className={cx(STUDIO_GHOST_BTN, pinMode && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+				className={cx(STUDIO_GHOST_BTN, pinMode && "bg-active text-ink")}
 			>
 				<Crosshair {...uiIcon(14)} className="shrink-0" />
 				<span>Pin</span>
@@ -476,7 +476,7 @@ export function DesktopTopActions({
 				data-desktop-snapshot-toggle=""
 				onClick={onToggleSnapshotMode}
 				{...tip(snapshotMode ? "Cancel snapshot (Esc)" : "Attach frame or drag crop region")}
-				className={cx(STUDIO_GHOST_BTN, snapshotMode && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+				className={cx(STUDIO_GHOST_BTN, snapshotMode && "bg-active text-ink")}
 			>
 				<Crop {...uiIcon(14)} className="shrink-0" />
 				<span>Snapshot</span>

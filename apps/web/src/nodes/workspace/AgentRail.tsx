@@ -47,12 +47,12 @@ import { OTHER } from "./store";
 const SECTION_HEADING_LABELS: Record<AgentGroupBy, string> = { workspace: "Workspaces", machine: "Machines", directory: "Directories", recents: "Recents", project: "Projects" };
 const VIEW_FOLD_PREFIX: Record<AgentGroupBy, string | null> = { workspace: "ws:", machine: "machine:", directory: "dir:", project: "proj:", recents: null };
 const CARD_HEADING_BTN =
-	"flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-sm px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
+	"flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-sm px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
 const CARD_TITLE = "min-w-0 flex-1 truncate text-ui font-medium text-ink";
 const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] pl-1";
 const isDefaultBranch = (branch: string | undefined): boolean => !branch || branch === "main" || branch === "master";
-const ROW_TAG_PILL = "shrink-0 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-meta text-subtle";
-const ROW_TAG_PILL_ACTIVE = "shrink-0 rounded-xs bg-[var(--ws-inset,var(--color-page))]/60 px-1.5 py-px text-meta text-muted";
+const ROW_TAG_PILL = "shrink-0 rounded-xs bg-soft px-1.5 py-px text-meta text-subtle";
+const ROW_TAG_PILL_ACTIVE = "shrink-0 rounded-xs bg-page/60 px-1.5 py-px text-meta text-muted";
 /** Tags give way to the name unless the sidebar was dragged wider than its default; the row's tooltip says them too. */
 const ROW_TAG_ROOM = "hidden max-w-[76px] truncate @min-[280px]/sidebar:inline-block";
 /** What waits for the owner is the one part of the sidebar with a ground of colour. `ws-needs` keeps its greys readable. */
@@ -854,7 +854,7 @@ export function AgentRail(props: AgentRailProps) {
 				<DropdownMenu modal={false}>
 					<DropdownMenuTrigger
 						type="button" aria-label={`Group agents by ${groupByLabel(prefs.view)}`} data-group-by-trigger="" data-group-by-current={prefs.view} {...tip(`Group agents by ${groupByLabel(prefs.view)}`)}
-						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-2 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-2 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
 						<span className="truncate">{SECTION_HEADING_LABELS[prefs.view]}</span>
 						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
@@ -1113,7 +1113,7 @@ function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean 
 }
 
 const SECTION_TOGGLE =
-	"flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-meta font-medium text-subtle transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink";
+	"flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-meta font-medium text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink";
 
 /** The same amber dot and number as the Bots row of `ActivityRail`. */
 function NeedsCount({ count }: { count: number }) {
@@ -1306,7 +1306,7 @@ function StatusView(props: ViewProps) {
 function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 	if (!nodes.some((v) => nodeLinkState(v) !== "online")) return null;
 	return (
-		<nav className="flex flex-wrap items-center gap-1 border-b border-[var(--ws-line,var(--color-line))]/60 pb-2" aria-label="Nodes" data-node-strip="">
+		<nav className="flex flex-wrap items-center gap-1 border-b border-line/60 pb-2" aria-label="Nodes" data-node-strip="">
 			{nodes.map((view) => {
 				const state = nodeLinkState(view);
 				const current = view.info.id === currentNode;
@@ -1434,7 +1434,7 @@ function WorkspaceGroupView(props: ViewProps) {
 			<NodeStrip {...props} />
 			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={visibleGroups.length === 0 && ungrouped.length === 0 && !hasPinnedAttention} />
 			{!filter && !props.onlyNeeds && workspaces.length === 0 && (
-				<div className="rounded-sm border border-[var(--ws-line,var(--color-line))] p-3 text-meta text-subtle" data-no-workspaces="">
+				<div className="rounded-sm border border-line p-3 text-meta text-subtle" data-no-workspaces="">
 					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
 						<button type="button" onClick={onCreateWorkspace} data-empty-create-workspace="" className="font-medium text-accent hover:underline">Create Workspace…</button>
@@ -1649,7 +1649,7 @@ function MachineGroupView(props: ViewProps) {
 			{props.onAddNode && !filter && (
 				<button
 					type="button" onClick={props.onAddNode} data-machine-add-cta=""
-					className="mt-1 flex h-7 w-full items-center justify-center gap-1.5 rounded-sm border border-dashed border-[var(--ws-line-strong,var(--color-line-strong))] px-3 text-ui font-medium text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+					className="mt-1 flex h-7 w-full items-center justify-center gap-1.5 rounded-sm border border-dashed border-line-strong px-3 text-ui font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 				>
 					<Monitor {...uiIcon(14)} className="shrink-0" />
 					<span>Add machine</span>

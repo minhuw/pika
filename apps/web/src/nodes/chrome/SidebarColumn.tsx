@@ -96,7 +96,7 @@ function ShowButton() {
 			<PanelLeft {...uiIcon()} />
 			{waiting && (
 				<span
-					className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-yellow-glyph ring-2 ring-[var(--ws-inset,var(--color-page))]"
+					className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-yellow-glyph ring-2 ring-page"
 					data-sidebar-waiting=""
 					aria-hidden="true"
 				/>
@@ -147,7 +147,7 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 				ref={aside}
 				aria-label="Sidebar"
 				className={cx(
-					"@container/sidebar flex min-h-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))] select-none",
+					"@container/sidebar flex min-h-0 flex-col bg-sidebar select-none",
 					phone ? "fixed inset-0 z-50 w-full" : "shrink-0",
 				)}
 				style={phone ? undefined : { width }}
@@ -161,7 +161,7 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 					{...(darwinDesktop && !phone ? { "data-electron-drag": "", "data-rail-drag": "" } : {})}
 				>
 					{phone && hideButton}
-					<span className="flex size-[18px] shrink-0 items-center justify-center rounded-xs bg-[var(--ws-active)] text-meta font-semibold text-ink" aria-hidden="true">
+					<span className="flex size-[18px] shrink-0 items-center justify-center rounded-xs bg-active text-meta font-semibold text-ink" aria-hidden="true">
 						P
 					</span>
 					<span className="min-w-0 flex-1 truncate text-ui font-semibold text-ink">Pika</span>

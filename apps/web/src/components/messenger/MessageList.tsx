@@ -662,7 +662,7 @@ export function MessageList({
 					userScrolledUpRef.current = !atBottom;
 					onAtBottomChange(atBottom);
 				}}
-				className={cx("min-h-0 flex-1 overflow-y-auto pt-3", showJump ? "pb-1" : "pb-10")}
+				className={cx("min-h-0 flex-1 overflow-y-auto scroll-stable pt-3", showJump ? "pb-1" : "pb-10")}
 			>
 				{messages.length === 0 ? (
 					roomLoadError !== null && roomLoadError !== undefined ? (

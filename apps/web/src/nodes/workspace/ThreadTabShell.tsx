@@ -555,7 +555,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		<AgentStreamTargetProvider value={streamTarget}>
 			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
 			<div
-				className={cx("relative flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink", className)}
+				className={cx("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
 				data-thread-shell={isDraft ? "draft" : "agent"}
 				data-thread-mount-key={mountKey}
 				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) } : {})}
@@ -626,7 +626,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						<div
 							ref={composerSlotRef}
 							className={cx(
-								"shrink-0 bg-[var(--ws-inset,var(--color-page))]",
+								"shrink-0 bg-page",
 								isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
 								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
 							)}

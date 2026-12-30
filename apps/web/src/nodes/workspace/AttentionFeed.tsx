@@ -570,7 +570,7 @@ export function AttentionSidebarRow({
 			>
 				<AttentionDot kind={item.kind} />
 				<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{title}</span>
-				<span className="hidden max-w-[76px] shrink-0 truncate rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-meta text-subtle @min-[280px]/sidebar:inline-block">
+				<span className="hidden max-w-[76px] shrink-0 truncate rounded-xs bg-soft px-1.5 py-px text-meta text-subtle @min-[280px]/sidebar:inline-block">
 					{kindLabel}
 				</span>
 				<span className="shrink-0 text-meta text-subtle tnum" data-status-slot="">
