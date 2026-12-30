@@ -31,6 +31,10 @@ let state = {
 	cloudAgentResponses: [],
 	cloudConvToolResponse: null,
 	cloudConvToolResponses: [],
+	botBudgetCheckResponse: null,
+	botBudgetCheckResponses: [],
+	botBudgetRecordResponse: null,
+	botBudgetRecordResponses: [],
 };
 
 function resetState() {
@@ -62,6 +66,10 @@ function resetState() {
 		cloudAgentResponses: [],
 		cloudConvToolResponse: null,
 		cloudConvToolResponses: [],
+		botBudgetCheckResponse: null,
+		botBudgetCheckResponses: [],
+		botBudgetRecordResponse: null,
+		botBudgetRecordResponses: [],
 	};
 }
 
@@ -221,6 +229,34 @@ export default {
 					? state.cloudConvToolResponses.shift()
 					: state.cloudConvToolResponse;
 			return makeResponse(next, 200, { ok: true });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv-bot-budget-check")) {
+			const next =
+				state.botBudgetCheckResponses.length > 0 ? state.botBudgetCheckResponses.shift() : state.botBudgetCheckResponse;
+			// Edge unwraps the PikaDO `CloudDoRpcResult` and returns the inner data directly.
+			return makeResponse(next, 200, {
+				allowed: true,
+				reason: null,
+				spentUsdMicros: 0,
+				capUsdMicros: null,
+				spentTokens: 0,
+				capTokens: null,
+				unpricedTurns: 0,
+			});
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv-bot-budget-record")) {
+			const next =
+				state.botBudgetRecordResponses.length > 0 ? state.botBudgetRecordResponses.shift() : state.botBudgetRecordResponse;
+			if (next) return makeResponse(next, 200, { ok: true });
+			let parsed = {};
+			try {
+				parsed = JSON.parse(body || "{}");
+			} catch {}
+			return makeResponse(null, 200, {
+				recorded: true,
+				botId: parsed.botId ?? "",
+				periodKey: "2026-12",
+			});
 		}
 		if (url.pathname.endsWith("/__internal/cloud-agent")) {
 			const next = state.cloudAgentResponses.length > 0 ? state.cloudAgentResponses.shift() : state.cloudAgentResponse;

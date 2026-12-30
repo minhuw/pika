@@ -1104,7 +1104,7 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
         ("cc_persist_bar", CloudOwnerKind::BotPersistent),
     ] {
         assert_eq!(
-            meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, id, "release"))
+            meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, id, "release", 15_100))
                 .unwrap(),
             BeginSealOrReleaseOutcome::NotIsolatedBotAutomated(expected_kind)
         );
@@ -1125,7 +1125,7 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
 
     // 1. Barrier acquisition MUST fail with ActiveWaitsBlocking while Wait is active OR waking!
     assert_eq!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal", 15_100))
             .unwrap(),
         BeginSealOrReleaseOutcome::ActiveWaitsBlocking
     );
@@ -1135,7 +1135,7 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
     meta.tx(|tx| catalog::arbitrate_due_wait_deadlines_tx(tx, 15_000, 10))
         .unwrap();
     assert_eq!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal", 15_100))
             .unwrap(),
         BeginSealOrReleaseOutcome::ActiveWaitsBlocking
     );
@@ -1144,9 +1144,9 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
     meta.tx(|tx| catalog::settle_wait_tx(tx, "w_active_bar", WaitSettleOutcome::Delivered, 15_100))
         .unwrap();
     assert!(matches!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal", 15_100))
             .unwrap(),
-        BeginSealOrReleaseOutcome::Acquired(_)
+        BeginSealOrReleaseOutcome::Acquired { .. }
     ));
     assert!(meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, "cc_seal_bar")).unwrap());
 
@@ -1214,9 +1214,9 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
 
     // 4. Re-acquiring barrier and committing `seal_cloud_conversation` clears the barrier automatically!
     assert!(matches!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal", 15_100))
             .unwrap(),
-        BeginSealOrReleaseOutcome::Acquired(_)
+        BeginSealOrReleaseOutcome::Acquired { .. }
     ));
     assert!(matches!(
         meta.tx(|tx| {
@@ -1237,21 +1237,21 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
     ));
     assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, "cc_seal_bar")).unwrap());
     assert!(matches!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "seal", 15_100))
             .unwrap(),
         BeginSealOrReleaseOutcome::AlreadySealed(_)
     ));
     assert_eq!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "release"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_bar", "release", 15_100))
             .unwrap(),
         BeginSealOrReleaseOutcome::InvalidLifecycle(CloudLifecycleState::Sealed)
     );
 
     // 5. Release barrier acquired -> blocks waits -> committing `release_cloud_conversation_tx` clears barrier!
     assert!(matches!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_rel_bar", "release"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_rel_bar", "release", 15_100))
             .unwrap(),
-        BeginSealOrReleaseOutcome::Acquired(_)
+        BeginSealOrReleaseOutcome::Acquired { .. }
     ));
     assert_eq!(
         meta.tx(|tx| {
@@ -1284,7 +1284,7 @@ fn atomic_seal_and_release_barrier_blocks_sync_and_async_waits_and_rolls_back_cl
     ));
     assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, "cc_rel_bar")).unwrap());
     assert!(matches!(
-        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_rel_bar", "release"))
+        meta.tx(|tx| catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_rel_bar", "release", 15_100))
             .unwrap(),
         BeginSealOrReleaseOutcome::AlreadyReleased(_)
     ));

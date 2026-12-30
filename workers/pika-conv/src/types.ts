@@ -449,6 +449,11 @@ export interface HostMetaRow {
 	active_target_room: string | null;
 	active_turn_hops: number;
 	active_admission_id: string | null;
+	bot_budget_exceeded: number;
+	bot_budget_reason: string | null;
+	bot_budget_recorded_turn: number;
+	bot_budget_recorded_usd_micros: number;
+	bot_usage_reconcile_pending: number;
 }
 
 export interface HostApprovalRow {

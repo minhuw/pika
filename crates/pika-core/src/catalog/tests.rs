@@ -84,6 +84,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "attention_items",
         "attention_closed",
         "cloud_agent_turn_bindings",
+        "cloud_release_barriers",
         "cloud_agent_session_watermarks",
         "cloud_agent_inbox",
         "cloud_conversations",
@@ -121,8 +122,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 86);
-    assert_eq!(NON_DERIVED_TABLES.len(), 59);
+    assert_eq!(expected.len(), 87);
+    assert_eq!(NON_DERIVED_TABLES.len(), 60);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -148,7 +149,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 86);
+    assert_eq!(tables.len(), 87);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -184,6 +185,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "attention_items",
         "attention_closed",
         "cloud_agent_turn_bindings",
+        "cloud_release_barriers",
         "cloud_agent_session_watermarks",
         "cloud_agent_inbox",
         "cloud_conversations",
@@ -283,6 +285,11 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_cloud_conversations_bot_active",
         "idx_cloud_conversations_logical_key",
         "idx_cloud_conversations_released_expiry",
+        "idx_cloud_conversations_release_after",
+        "idx_cloud_conversations_release_next_attempt",
+        "idx_cloud_agent_inbox_conv_wake",
+        "idx_cloud_agent_turn_bindings_conv_session",
+        "idx_cloud_release_barriers_deadline",
         "idx_pending_cloud_purges_due",
         "idx_cloud_idempotency_expires",
         "idx_cloud_memory_saves_rate",
@@ -1682,6 +1689,61 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
         assert_eq!(by_adm.row.conversation_id.as_deref(), Some("cc_fb_2"));
         assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_2")?.is_none());
         assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_adm", 1)?.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_adds_cloud_conversations_release_next_attempt_at_column() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    // Simulate an existing database created before the `Astra P1-6` backoff column: drop the
+    // `cloud_conversations` table, recreate the exact pre-change v2 DDL (without
+    // `release_next_attempt_at`), and clear the guarded migration key.
+    meta.tx(|tx| {
+        tx.execute_batch("DROP TABLE cloud_conversations;")?;
+        let legacy_ddl = CLOUD_CONVERSATIONS_V2_SCHEMA_SQL
+            .replace("    release_next_attempt_at INTEGER,\n", "")
+            .replace(
+                r#"CREATE INDEX IF NOT EXISTS idx_cloud_conversations_release_next_attempt
+    ON cloud_conversations(release_next_attempt_at ASC, id ASC)
+    WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' AND release_next_attempt_at IS NOT NULL;
+"#,
+                "",
+            );
+        assert!(!legacy_ddl.contains("release_next_attempt_at"));
+        tx.execute_batch(&legacy_ddl)?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            sql_params!(SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Upgrade + idempotent re-run must add the column exactly once without PRAGMA.
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.read(|r| {
+        assert_eq!(
+            get_u64_setting(r, SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF)?,
+            Some(1),
+            "guarded additive migration must record its setting"
+        );
+        let ddl: String = r
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .expect("cloud_conversations table must exist");
+        assert!(
+            ddl.contains("release_next_attempt_at"),
+            "legacy cloud_conversations must gain release_next_attempt_at: {ddl}"
+        );
+        let _rows = r.query("SELECT release_next_attempt_at FROM cloud_conversations LIMIT 1", &[])?;
         Ok(())
     })
     .unwrap();

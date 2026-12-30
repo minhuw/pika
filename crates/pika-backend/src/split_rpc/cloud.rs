@@ -2612,10 +2612,14 @@ pub fn do_cloud_conv_activate<M: Meta>(
 // 3. Get / Access Check & Bounded List RPCs
 // ============================================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvAccessRpcReq {
     pub id: String,
+    /// Allow ownership lookup while the conversation is in `deleting` (used by Edge's
+    /// `bot_budget_record` route so final turn spend can still be recorded before purge).
+    #[serde(default)]
+    pub allow_deleting: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2644,7 +2648,7 @@ pub fn do_cloud_conv_get<M: Meta>(
     });
     match lookup {
         Ok((Some(row), _)) => {
-            if row.lifecycle_state == CloudLifecycleState::Deleting {
+            if row.lifecycle_state == CloudLifecycleState::Deleting && !req.allow_deleting {
                 return CloudDoRpcResult::err(
                     CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
                         "conversationId": row.id,
@@ -3439,6 +3443,10 @@ pub fn do_cloud_conv_repair_begin<M: Meta>(
                 "conversationId": conversation_id,
                 "initNonce": init_nonce,
             })),
+        ),
+        BeginArchiveRepairOutcome::ReleaseInProgress => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "release_in_progress")
+                .with_message("a seal/release barrier is active; retry repair after release settles"),
         ),
         BeginArchiveRepairOutcome::NotFound => {
             CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
@@ -7182,6 +7190,13 @@ pub struct CloudConvBeginSealRpcResp {
     /// `true` when the atomic `cloud:sealing:<id>` barrier was acquired and the caller should
     /// proceed to `ConversationDO /__internal/seal` (or `/__internal/release`).
     pub barrier_acquired: bool,
+    /// Owning-attempt token persisted on the barrier; required by token-fenced
+    /// `abort_release` (`clear-seal-barrier`) and `finish_release` (`cloud-conv-release`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_token: Option<String>,
+    /// Owning attempt barrier self-healing deadline (Unix ms) for PikaDO alarm arming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_deadline_ms: Option<i64>,
     /// `true` when the conversation was already in the target terminal state (`sealed` or
     /// `released`), allowing an immediate idempotent response without invoking `ConversationDO`.
     pub already_in_target_state: bool,
@@ -7191,10 +7206,14 @@ pub struct CloudConvBeginSealRpcResp {
 pub type CloudConvBeginReleaseRpcReq = CloudConvBeginSealRpcReq;
 pub type CloudConvBeginReleaseRpcResp = CloudConvBeginSealRpcResp;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvClearSealBarrierRpcReq {
     pub id: String,
+    /// Exact owning-attempt token returned by `begin_release` / `begin_seal`; required to abort
+    /// a live barrier (a stale token from an older attempt is rejected and leaves it intact).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "barrierToken", alias = "token")]
+    pub release_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -7206,15 +7225,17 @@ pub struct CloudConvClearSealBarrierRpcResp {
 
 fn do_cloud_conv_begin_seal_or_release<M: Meta>(
     meta: &M,
+    clock: &dyn Clock,
     id: &str,
     mode: &'static str,
 ) -> CloudDoRpcResult<CloudConvBeginSealRpcResp> {
     if !validate_conversation_id(id) {
         return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
     }
+    let now_ms = clock.now_ms();
     let outcome = match meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::begin_cloud_conv_seal_or_release_tx(&mut t, id, mode)
+        catalog::begin_cloud_conv_seal_or_release_tx(&mut t, id, mode, now_ms)
     }) {
         Ok(o) => o,
         Err(e) => {
@@ -7224,16 +7245,35 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
         }
     };
     match outcome {
-        BeginSealOrReleaseOutcome::Acquired(row) => {
-            CloudDoRpcResult::ok(CloudConvBeginSealRpcResp {
-                id: row.id.clone(),
-                lifecycle_state: row.lifecycle_state,
-                init_nonce: row.init_nonce.clone(),
-                barrier_acquired: true,
-                already_in_target_state: false,
-                conversation: CloudConversationSummary::from_row(&row),
-            })
-        }
+        BeginSealOrReleaseOutcome::Acquired {
+            row,
+            release_token,
+            barrier_deadline_ms,
+        } => CloudDoRpcResult::ok(CloudConvBeginSealRpcResp {
+            id: row.id.clone(),
+            lifecycle_state: row.lifecycle_state,
+            init_nonce: row.init_nonce.clone(),
+            barrier_acquired: true,
+            release_token: Some(release_token),
+            barrier_deadline_ms,
+            already_in_target_state: false,
+            conversation: CloudConversationSummary::from_row(&row),
+        }),
+        BeginSealOrReleaseOutcome::BarrierInProgress { mode: _ } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(
+                409,
+                if mode == "release" {
+                    "release_in_progress"
+                } else {
+                    "seal_in_progress"
+                },
+            )
+            .with_message("a live seal/release barrier is already held for this conversation"),
+        ),
+        BeginSealOrReleaseOutcome::ArchiveRepairPending => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "archive_repair_pending")
+                .with_message("archive repair is pending; retry release after repair completes"),
+        ),
         BeginSealOrReleaseOutcome::AlreadySealed(row)
         | BeginSealOrReleaseOutcome::AlreadyReleased(row) => {
             CloudDoRpcResult::ok(CloudConvBeginSealRpcResp {
@@ -7241,6 +7281,8 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
                 lifecycle_state: row.lifecycle_state,
                 init_nonce: row.init_nonce.clone(),
                 barrier_acquired: false,
+                release_token: None,
+                barrier_deadline_ms: None,
                 already_in_target_state: true,
                 conversation: CloudConversationSummary::from_row(&row),
             })
@@ -7262,6 +7304,12 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
                 )
             }
         }
+        BeginSealOrReleaseOutcome::PendingWakesOrOpsBlocking => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "pending_wakes_or_ops_blocking_release")
+                .with_message(
+                    "cannot release conversation while pending wakes or active cloud-agent ops exist",
+                ),
+        ),
         BeginSealOrReleaseOutcome::InvalidLifecycle(CloudLifecycleState::Sealed) => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"))
         }
@@ -7292,9 +7340,10 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
 /// registration (`WaitLifecycle.tla`).
 pub fn do_cloud_conv_begin_seal<M: Meta>(
     meta: &M,
+    clock: &dyn Clock,
     req: &CloudConvBeginSealRpcReq,
 ) -> CloudDoRpcResult<CloudConvBeginSealRpcResp> {
-    do_cloud_conv_begin_seal_or_release(meta, &req.id, "seal")
+    do_cloud_conv_begin_seal_or_release(meta, clock, &req.id, "seal")
 }
 
 /// Acquires the atomic `PikaBeginRelease` barrier (`cloud:sealing:<id> = 1`) in `PikaDO` BEFORE
@@ -7303,9 +7352,10 @@ pub fn do_cloud_conv_begin_seal<M: Meta>(
 /// registration (`WaitLifecycle.tla`).
 pub fn do_cloud_conv_begin_release<M: Meta>(
     meta: &M,
+    clock: &dyn Clock,
     req: &CloudConvBeginReleaseRpcReq,
 ) -> CloudDoRpcResult<CloudConvBeginReleaseRpcResp> {
-    do_cloud_conv_begin_seal_or_release(meta, &req.id, "release")
+    do_cloud_conv_begin_seal_or_release(meta, clock, &req.id, "release")
 }
 
 /// Clears the atomic `cloud:sealing:<id>` barrier in `PikaDO` when `EdgeWorker` rolls back a
@@ -7317,29 +7367,41 @@ pub fn do_cloud_conv_clear_seal_barrier<M: Meta>(
     if !validate_conversation_id(&req.id) {
         return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
     }
-    let res = meta.tx(|tx| {
+    let token = req.release_token.as_deref().unwrap_or("");
+    let res = meta.tx(|tx| -> anyhow::Result<Result<bool, CloudDoRpcError>> {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        let was_set = catalog::is_cloud_conv_sealing_or_releasing(&t, &req.id)?;
-        catalog::clear_cloud_conv_sealing_barrier_tx(&mut t, &req.id)?;
-        Ok(was_set)
+        match catalog::clear_cloud_conv_sealing_barrier_with_token_tx(&mut t, &req.id, token)? {
+            catalog::ClearSealBarrierOutcome::Cleared => Ok(Ok(true)),
+            catalog::ClearSealBarrierOutcome::NotSet => Ok(Ok(false)),
+            catalog::ClearSealBarrierOutcome::TokenMismatch => Ok(Err(CloudDoRpcError::new(
+                409,
+                "stale_release_token",
+            )
+            .with_message("barrier token does not match the owning release attempt"))),
+        }
     });
     match res {
-        Ok(cleared) => CloudDoRpcResult::ok(CloudConvClearSealBarrierRpcResp {
+        Ok(Ok(cleared)) => CloudDoRpcResult::ok(CloudConvClearSealBarrierRpcResp {
             id: req.id.clone(),
             cleared,
         }),
+        Ok(Err(err)) => CloudDoRpcResult::err(err),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvReleaseRpcReq {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_ms: Option<i64>,
+    /// Owning release-barrier token returned by `begin_release`; required whenever a release
+    /// barrier is held so a stale finish from an overlapping attempt cannot commit it.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "barrierToken")]
+    pub release_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -7375,8 +7437,13 @@ pub fn do_cloud_conv_release<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        let outcome =
-            catalog::release_cloud_conversation_tx(&mut t, &req.id, req.retention_ms, now_ms)?;
+        let outcome = catalog::release_cloud_conversation_with_token_tx(
+            &mut t,
+            &req.id,
+            req.retention_ms,
+            now_ms,
+            req.release_token.as_deref(),
+        )?;
         let followup = match outcome {
             ReleaseCloudConversationOutcome::Released(_)
             | ReleaseCloudConversationOutcome::AlreadyReleased(_) => {
@@ -7422,6 +7489,16 @@ pub fn do_cloud_conv_release<M: Meta>(
         ReleaseCloudConversationOutcome::ActiveWaitsBlockingRelease => CloudDoRpcResult::err(
             CloudDoRpcError::new(409, "active_waits_blocking_release")
                 .with_message("cannot release conversation while active or waking waits exist"),
+        ),
+        ReleaseCloudConversationOutcome::PendingWakesOrOpsBlockingRelease => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "pending_wakes_or_ops_blocking_release").with_message(
+                "cannot release conversation while pending wakes or active cloud-agent ops exist",
+            ),
+        ),
+        ReleaseCloudConversationOutcome::ReleaseBarrierTokenMismatch => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "stale_release_token").with_message(
+                "release token does not match the owning release barrier attempt",
+            ),
         ),
         ReleaseCloudConversationOutcome::InvalidLifecycle(CloudLifecycleState::Sealed) => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"))

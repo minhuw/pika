@@ -38,8 +38,9 @@ use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{CAP_CLOUD_AGENT_V1, http_nodes_list};
 use pika_core::catalog::{
     self, BotUsagePricingStatus, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams,
-    CloudDataAccessMode, CloudLifecycleState, CloudOwnerKind, CloudTrustClass,
-    DispatchScheduleClaimOutcome, WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY, WaitState,
+    CloudAgentTurnBindingRow, CloudDataAccessMode, CloudLifecycleState, CloudOwnerKind,
+    CloudTrustClass, DispatchScheduleClaimOutcome, IngestCloudAgentEventParams,
+    WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY, WaitState,
 };
 use pika_core::policy::{DocumentWriteMode, NodeCloudControlMode, PolicyEffect, TriggerKind};
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -48,14 +49,16 @@ use pika_edge::cloud_edge::{
     CloudAgentNodesRpcReq, CloudConvEdgeAction, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
     build_approval_approve_command, build_schedule_admit_body, build_wait_fired_admit_body,
     check_cloud_conv_lifecycle_for_action, classify_internal_admit_http_status,
-    filter_online_cloud_agent_v1_nodes, format_latch_error_body, is_edge_cloud_internal_route,
+    classify_internal_admit_response, filter_online_cloud_agent_v1_nodes, format_latch_error_body,
+    is_edge_cloud_internal_route,
     match_edge_cloud_internal_route, match_edge_cloud_release_route,
     merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req, parse_cloud_conv_latch_body,
 };
 use pika_edge::durable_object::{
     CLOUD_DISABLED_DEFER_MS, CONTROL_PLANE_ALARM_RETRY_MS, compute_alarm_next_ms,
-    compute_next_automation_run_at, do_cloud_agent_nodes, prepare_wait_fired_admit_body,
-    retry_lagging_bot_epoch_syncs, settle_schedule_after_admit_tx, settle_wait_after_admit_tx,
+    compute_next_automation_run_at, do_cloud_agent_nodes, next_control_plane_retry_alarm_ms,
+    prepare_wait_fired_admit_body, retry_lagging_bot_epoch_syncs, settle_schedule_after_admit_tx,
+    settle_wait_after_admit_tx,
 };
 use serde_json::json;
 
@@ -146,6 +149,14 @@ fn edge_cloud_internal_and_release_route_matching() {
         ),
         ("/__internal/cloud-conv/waits", EdgeCloudInternalRoute::Waits),
         ("/__internal/cloud-agent", EdgeCloudInternalRoute::CloudAgent),
+        (
+            "/__internal/cloud-conv-bot-budget-check",
+            EdgeCloudInternalRoute::BotBudgetCheck,
+        ),
+        (
+            "/__internal/cloud-conv-bot-budget-record",
+            EdgeCloudInternalRoute::BotBudgetRecord,
+        ),
     ] {
         assert!(is_edge_cloud_internal_route(path), "{path}");
         let matched = match_edge_cloud_internal_route(path).unwrap();
@@ -275,8 +286,7 @@ async fn edge_cloud_released_lifecycle_matrix_and_sqlite_release_flow() {
         &h.clock,
         &CloudConvReleaseRpcReq {
             id: conv_id.clone(),
-            retention_ms: Some(86_400_000),
-        },
+            retention_ms: Some(86_400_000), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -285,9 +295,7 @@ async fn edge_cloud_released_lifecycle_matrix_and_sqlite_release_flow() {
 
     let fetched = do_cloud_conv_get(
         &h.meta,
-        &CloudConvAccessRpcReq {
-            id: conv_id.clone(),
-        },
+        &CloudConvAccessRpcReq { id: conv_id.clone(), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -444,6 +452,7 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
 
     let seal_blocked = do_cloud_conv_begin_seal(
         &h.meta,
+        &h.clock,
         &CloudConvBeginSealRpcReq { id: conv_id.clone() },
     )
     .into_result()
@@ -452,6 +461,7 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
 
     let release_blocked = do_cloud_conv_begin_release(
         &h.meta,
+        &h.clock,
         &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
     )
     .into_result()
@@ -474,6 +484,7 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
 
     let began_seal = do_cloud_conv_begin_seal(
         &h.meta,
+        &h.clock,
         &CloudConvBeginSealRpcReq { id: conv_id.clone() },
     )
     .into_result()
@@ -509,7 +520,10 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
     // 3. Rollback on `ConversationDO` failure via `clear-seal-barrier` unblocks waits cleanly!
     let cleared = do_cloud_conv_clear_seal_barrier(
         &h.meta,
-        &CloudConvClearSealBarrierRpcReq { id: conv_id.clone() },
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: began_seal.release_token.clone(),
+        },
     )
     .into_result()
     .unwrap();
@@ -543,6 +557,7 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
     // 4. `begin-release` -> `release` commits and clears barrier; repeated `begin-release` is idempotent!
     let began_rel = do_cloud_conv_begin_release(
         &h.meta,
+        &h.clock,
         &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
     )
     .into_result()
@@ -552,7 +567,11 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
     let rel = do_cloud_conv_release(
         &h.meta,
         &h.clock,
-        &CloudConvReleaseRpcReq { id: conv_id.clone(), retention_ms: Some(60_000) },
+        &CloudConvReleaseRpcReq {
+            id: conv_id.clone(),
+            retention_ms: Some(60_000),
+            release_token: began_rel.release_token.clone(),
+        },
     )
     .into_result()
     .unwrap();
@@ -560,6 +579,7 @@ async fn p1_2_atomic_begin_seal_and_begin_release_barrier_blocks_waits_and_rolls
 
     let idem_rel = do_cloud_conv_begin_release(
         &h.meta,
+        &h.clock,
         &CloudConvBeginReleaseRpcReq { id: conv_id },
     )
     .into_result()
@@ -602,6 +622,31 @@ async fn p1_4_alarm_wait_and_schedule_admit_dispatch_settlement_and_zero_5s_spin
     for retry in [429, 500, 502, 503, 504] {
         assert_eq!(classify_internal_admit_http_status(retry), InternalAdmitSendOutcome::TransientRetry);
     }
+    // Body-aware Bot-budget classification (Astra P1-3): terminal cap refusal dead-letters,
+    // while `inbox_full` 429s and transient budget-check 503s keep backoff retry.
+    assert_eq!(
+        classify_internal_admit_response(
+            429,
+            br#"{"error":"bot_budget_exceeded","botBudgetExceeded":true}"#,
+        ),
+        InternalAdmitSendOutcome::PermanentReject
+    );
+    assert_eq!(
+        classify_internal_admit_response(429, br#"{"error":"inbox_full"}"#),
+        InternalAdmitSendOutcome::TransientRetry
+    );
+    assert_eq!(
+        classify_internal_admit_response(429, b"not-json"),
+        InternalAdmitSendOutcome::TransientRetry
+    );
+    assert_eq!(
+        classify_internal_admit_response(503, br#"{"error":"bot_budget_check_unavailable"}"#),
+        InternalAdmitSendOutcome::TransientRetry
+    );
+    assert_eq!(
+        classify_internal_admit_response(200, br#"{"admitted":true}"#),
+        InternalAdmitSendOutcome::Delivered
+    );
 
     // 2. Waking Wait payload builder & settlement (Delivered vs PermanentReject vs TransientRetry)
     let _ = do_cloud_conv_waits(
@@ -1089,7 +1134,7 @@ async fn p2_12_cloud_agent_nodes_enforces_lifecycle_bot_pause_and_filters_checko
     let _ = do_cloud_conv_release(
         &h.meta,
         &h.clock,
-        &CloudConvReleaseRpcReq { id: conv_id.clone(), retention_ms: Some(60_000) },
+        &CloudConvReleaseRpcReq { id: conv_id.clone(), retention_ms: Some(60_000), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -1992,6 +2037,7 @@ async fn astra63_edge_p1_release_rejects_human_and_bot_persistent_before_and_at_
     for cid in [human_conv, persist_conv] {
         let begin_err = do_cloud_conv_begin_release(
             &h.meta,
+            &h.clock,
             &CloudConvBeginReleaseRpcReq { id: cid.clone() },
         )
         .into_result()
@@ -2006,8 +2052,7 @@ async fn astra63_edge_p1_release_rejects_human_and_bot_persistent_before_and_at_
             &h.clock,
             &CloudConvReleaseRpcReq {
                 id: cid.clone(),
-                retention_ms: Some(60_000),
-            },
+                retention_ms: Some(60_000), ..Default::default() },
         )
         .into_result()
         .unwrap_err();
@@ -2023,4 +2068,321 @@ async fn astra63_edge_p1_release_rejects_human_and_bot_persistent_before_and_at_
             .unwrap();
         assert_eq!(conv.lifecycle_state, CloudLifecycleState::Active);
     }
+}
+
+#[tokio::test]
+async fn scheduled_release_after_ms_alarm_fires_and_releases_idle_bot_automated_only() {
+    let mut h = setup_cloud_harness();
+    let bot_id = json_body(&h.post_json("/api/v1/bots", vec![], json!({ "name": "SchedBot" })).await)["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now_ms = h.clock.now_ms();
+    // Idle isolated run already due for scheduled release.
+    let due_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("Due Run".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            release_after_ms: Some(now_ms.saturating_sub(1_000)),
+            ..Default::default()
+        },
+    );
+    // Future-scheduled isolated run must not be due yet.
+    let future_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("Future Run".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            release_after_ms: Some(now_ms.saturating_add(3_600_000)),
+            ..Default::default()
+        },
+    );
+    // Persistent Bot conversation with a due timestamp must never auto-release.
+    let persist_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("Persist Conv".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            release_after_ms: Some(now_ms.saturating_sub(1_000)),
+            ..Default::default()
+        },
+    );
+
+    let due = h
+        .meta
+        .read(|r| catalog::list_due_scheduled_release_conversations(r, now_ms, 8))
+        .unwrap();
+    assert_eq!(due.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec![due_conv.as_str()]);
+    assert_eq!(
+        h.meta.read(|r| catalog::earliest_pending_release_after_ms(r, now_ms)).unwrap(),
+        Some(now_ms.saturating_add(3_600_000))
+    );
+
+    let plan = pika_backend::maintenance::plan_alarm_jobs(&h.engine_cfg, &h.meta, now_ms, "default").unwrap();
+    assert!(plan.scheduled_releases_due, "alarm plan must flag due scheduled releases");
+    assert_eq!(plan.next_alarm_ms, Some(now_ms.saturating_add(3_600_000)));
+
+    // Alarm tick drain: the exact owner-release path (begin-release waits barrier ->
+    // ConversationDO freeze is covered in `workers/pika-conv` tests; here the PikaDO half).
+    let begin = do_cloud_conv_begin_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvBeginReleaseRpcReq { id: due_conv.clone() },
+    )
+    .into_result()
+    .unwrap();
+    assert!(begin.barrier_acquired);
+    let released = do_cloud_conv_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvReleaseRpcReq {
+            id: due_conv.clone(),
+            retention_ms: None,
+            release_token: begin.release_token.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(released.lifecycle_state, CloudLifecycleState::Released);
+    assert!(!released.already_released);
+
+    let after = h
+        .meta
+        .read(|r| catalog::get_cloud_conversation(r, &due_conv))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.lifecycle_state, CloudLifecycleState::Released);
+    assert!(after.archive_expires_at_ms.is_some());
+    // Future + persistent conversations remain active and un-released.
+    for cid in [&future_conv, &persist_conv] {
+        let row = h.meta.read(|r| catalog::get_cloud_conversation(r, cid)).unwrap().unwrap();
+        assert_eq!(row.lifecycle_state, CloudLifecycleState::Active, "{cid} must stay active");
+    }
+    let due_after = h
+        .meta
+        .read(|r| catalog::list_due_scheduled_release_conversations(r, now_ms, 8))
+        .unwrap();
+    assert!(due_after.is_empty(), "released conversation must leave the due set");
+    // Followup alarm computation includes the earliest pending release deadline (the
+    // released conversation queued a due purge, so the +5s due-retry wins over the future
+    // release deadline — never later than the pending `release_after_ms`).
+    let followup = h
+        .meta
+        .read(|r| catalog::compute_cloud_followup_alarm_ms(r, now_ms))
+        .unwrap();
+    assert_eq!(followup, Some(now_ms.saturating_add(5_000)));
+    assert!(followup.unwrap() <= now_ms.saturating_add(3_600_000));
+}
+
+
+#[tokio::test]
+async fn scheduled_release_backoff_and_wake_guard() {
+    let mut h = setup_cloud_harness();
+    let bot_id = json_body(&h.post_json("/api/v1/bots", vec![], json!({ "name": "GuardBot" })).await)["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now_ms = h.clock.now_ms();
+    let due_conv = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            name: Some("Guarded Run".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            release_after_ms: Some(now_ms.saturating_sub(1_000)),
+            ..Default::default()
+        },
+    );
+
+    // 1. PikaDO-side pending Cloud Agent wake blocks scheduled auto-release (P1-7): due list
+    //    hides it, begin-release/release refuse with a distinct 409, and the alarm arms a bounded
+    //    retry instead of stranding or hot-looping the row. (Active turns/tools are enforced
+    //    authoritatively inside ConversationDO, not mirrored in a PikaDO shadow table.)
+    let concrete = CloudAgentTurnBindingRow {
+        node_id: "node_guard".into(),
+        session_id: "sess_guard_wake_1".into(),
+        controller_gen: 1,
+        issuing_admission_id: "adm_guard_wake_1".into(),
+        conversation_id: due_conv.clone(),
+        bot_id: Some(bot_id.clone()),
+        bot_epoch: Some(1),
+        trigger_kind: "owner_chat".into(),
+        trust_class: "owner_trusted".into(),
+        project_id: None,
+        target_doc_id: None,
+        target_room: None,
+        parent_hops: 0,
+        allowed_memory_scopes_json: "[]".into(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    h.meta
+        .tx(|tx| catalog::record_cloud_agent_turn_binding_tx(tx, &concrete))
+        .unwrap();
+    let ingest = h
+        .meta
+        .tx(|tx| {
+            catalog::ingest_cloud_agent_event_tx(
+                tx,
+                &IngestCloudAgentEventParams {
+                    authenticated_node_id: "node_guard".into(),
+                    session_id: "sess_guard_wake_1".into(),
+                    controller_gen: 1,
+                    event_seq: 1,
+                    conversation_id: None,
+                    bot_id: None,
+                    bot_epoch: Some(1),
+                    admission_id: None,
+                    op_id: None,
+                    human_hinted: false,
+                    handed_off: false,
+                    summary: Some("finished in-flight turn".into()),
+                    payload_json: "{}".into(),
+                    usage: None,
+                },
+                now_ms,
+            )
+        })
+        .unwrap();
+    assert!(ingest.wake_enqueued);
+    assert_eq!(
+        h.meta.read(|r| catalog::scheduled_release_blocker(r, &due_conv)).unwrap(),
+        Some(catalog::ScheduledReleaseBlocker::PendingWakes)
+    );
+    assert!(
+        h.meta
+            .read(|r| catalog::list_due_scheduled_release_conversations(r, now_ms, 8))
+            .unwrap()
+            .is_empty(),
+        "pending wake must exclude the conversation from the due list"
+    );
+    let begin_err = do_cloud_conv_begin_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvBeginReleaseRpcReq { id: due_conv.clone() },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (begin_err.status, begin_err.code.as_str()),
+        (409, "pending_wakes_or_ops_blocking_release")
+    );
+    let rel_err = do_cloud_conv_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvReleaseRpcReq {
+            id: due_conv.clone(),
+            retention_ms: None,
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (rel_err.status, rel_err.code.as_str()),
+        (409, "pending_wakes_or_ops_blocking_release")
+    );
+    let blocked_plan = pika_backend::maintenance::plan_alarm_jobs(&h.engine_cfg, &h.meta, now_ms, "default").unwrap();
+    assert!(!blocked_plan.scheduled_releases_due);
+    assert_eq!(
+        blocked_plan.next_alarm_ms,
+        Some(now_ms.saturating_add(catalog::CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS)),
+        "guarded due row must arm a bounded 60s retry alarm, not every 5s tick"
+    );
+
+    // Once the wake settles, the AA row is due again.
+    h.meta
+        .tx(|tx| {
+            catalog::settle_cloud_agent_wake_tx(
+                tx,
+                "node_guard",
+                "sess_guard_wake_1",
+                1,
+                1,
+                "skipped",
+                now_ms,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        h.meta.read(|r| catalog::scheduled_release_blocker(r, &due_conv)).unwrap(),
+        None
+    );
+    let due = h
+        .meta
+        .read(|r| catalog::list_due_scheduled_release_conversations(r, now_ms, 8))
+        .unwrap();
+    assert_eq!(due.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec![due_conv.as_str()]);
+
+    // 2. Per-row `release_next_attempt_at` backoff (P1-6): a failed/NotIdle attempt records the
+    //    per-row timestamp; due query skips the row, and both the alarm plan and post-drain retry
+    //    snapshot target that timestamp (never an immediate 5s retry loop).
+    let retry_at = now_ms.saturating_add(catalog::CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS);
+    h.meta
+        .tx(|tx| catalog::record_scheduled_release_attempt_tx(tx, &due_conv, retry_at, now_ms))
+        .unwrap();
+    assert!(
+        h.meta
+            .read(|r| catalog::list_due_scheduled_release_conversations(r, now_ms, 8))
+            .unwrap()
+            .is_empty(),
+        "row with future release_next_attempt_at must not be due"
+    );
+    assert_eq!(
+        h.meta.read(|r| catalog::earliest_pending_release_after_ms(r, now_ms)).unwrap(),
+        Some(retry_at)
+    );
+    assert_eq!(
+        h.meta
+            .read(|r| next_control_plane_retry_alarm_ms(r, now_ms))
+            .unwrap(),
+        Some(retry_at)
+    );
+    let backoff_plan = pika_backend::maintenance::plan_alarm_jobs(&h.engine_cfg, &h.meta, now_ms, "default").unwrap();
+    assert!(!backoff_plan.scheduled_releases_due);
+    assert_eq!(backoff_plan.next_alarm_ms, Some(retry_at));
+
+    // At/after the backoff timestamp the row is due again; a successful release clears the column.
+    let due_later = h
+        .meta
+        .read(|r| catalog::list_due_scheduled_release_conversations(r, retry_at, 8))
+        .unwrap();
+    assert_eq!(
+        due_later.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![due_conv.as_str()]
+    );
+    let begin = do_cloud_conv_begin_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvBeginReleaseRpcReq { id: due_conv.clone() },
+    )
+    .into_result()
+    .unwrap();
+    assert!(begin.barrier_acquired);
+    let released = do_cloud_conv_release(
+        &h.meta,
+        &h.clock,
+        &CloudConvReleaseRpcReq {
+            id: due_conv.clone(),
+            retention_ms: None,
+            release_token: begin.release_token.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(released.lifecycle_state, CloudLifecycleState::Released);
+    let row = h
+        .meta
+        .read(|r| catalog::get_cloud_conversation(r, &due_conv))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.release_next_attempt_at, None);
 }

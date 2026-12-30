@@ -33,18 +33,20 @@ use pika_backend::split_rpc::{
     CloudConvApprovalSnapshotRpcReq, CloudConvBeginReleaseRpcReq, CloudConvBeginSealRpcReq,
     CloudConvBotBudgetCheckRpcReq, CloudConvBotBudgetRecordRpcReq,
     CloudConvClearSealBarrierRpcReq, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
-    CloudConvCreateRpcResp, CloudConvLatchRpcReq, CloudConvMetaRpcReq, CloudConvPatchRpcReq,
-    CloudConvPauseCutoffAckRpcReq, CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq,
-    CloudConvSealRpcReq, CloudConvWaitAction, CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq,
+    CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvLatchRpcReq, CloudConvMetaRpcReq,
+    CloudConvPatchRpcReq, CloudConvPauseCutoffAckRpcReq, CloudConvPolicyDecisionRpcReq,
+    CloudConvReleaseRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudConvWaitAction,
+    CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq,
     CloudLatchSource, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, NoObjects,
     PolicyTargetInput, do_cloud_conv_activate, do_cloud_conv_approval_projection,
     do_cloud_conv_approval_snapshot, do_cloud_conv_begin_release, do_cloud_conv_begin_seal,
     do_cloud_conv_bot_budget_check, do_cloud_conv_bot_budget_record,
     do_cloud_conv_clear_seal_barrier, do_cloud_conv_config, do_cloud_conv_create,
-    do_cloud_conv_get, do_cloud_conv_latch, do_cloud_conv_memory_create,
+    do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_latch, do_cloud_conv_memory_create,
     do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
     do_cloud_conv_pause_cutoff_ack, do_cloud_conv_policy_decision, do_cloud_conv_release,
-    do_cloud_conv_seal, do_cloud_conv_wait_settle, do_cloud_conv_waits,
+    do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_conv_wait_settle,
+    do_cloud_conv_waits,
     parse_cloud_memory_create_body, resolve_bot_turn_policy_for_trigger,
 };
 use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
@@ -849,8 +851,7 @@ fn waits_sync_online_hello_wake_deadline_priority_and_seal_release_guards() {
         &clock,
         &CloudConvReleaseRpcReq {
             id: conv_id.clone(),
-            retention_ms: None,
-        },
+            retention_ms: None, ..Default::default() },
     )
     .into_result()
     .unwrap_err();
@@ -951,8 +952,7 @@ fn waits_sync_online_hello_wake_deadline_priority_and_seal_release_guards() {
         &clock,
         &CloudConvReleaseRpcReq {
             id: conv_id.clone(),
-            retention_ms: Some(10_000),
-        },
+            retention_ms: Some(10_000), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -1223,9 +1223,7 @@ fn document_latch_works_with_tools_memory_false_and_enforces_taint() {
     // Verify still unrestricted!
     let cur = do_cloud_conv_get(
         &meta,
-        &CloudConvAccessRpcReq {
-            id: conv_doc.clone(),
-        },
+        &CloudConvAccessRpcReq { id: conv_doc.clone(), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -2358,8 +2356,7 @@ fn p0_paused_disabled_deleted_bot_suppresses_credentials_and_blocks_create() {
         &clock,
         &CloudConvReleaseRpcReq {
             id: released_conv.clone(),
-            retention_ms: Some(10_000),
-        },
+            retention_ms: Some(10_000), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -2562,6 +2559,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
     // P1 #2: Active wait blocks BOTH `begin_seal` and `begin_release` BEFORE ConversationDO is touched!
     let block_seal = do_cloud_conv_begin_seal(
         &meta,
+        &clock,
         &CloudConvBeginSealRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -2571,6 +2569,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
 
     let block_rel = do_cloud_conv_begin_release(
         &meta,
+        &clock,
         &CloudConvBeginReleaseRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -2596,6 +2595,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
 
     let began = do_cloud_conv_begin_seal(
         &meta,
+        &clock,
         &CloudConvBeginSealRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -2637,7 +2637,10 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
     // Rollback barrier -> waits succeed again!
     let cleared = do_cloud_conv_clear_seal_barrier(
         &meta,
-        &CloudConvClearSealBarrierRpcReq { id: conv_a.clone() },
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_a.clone(),
+            release_token: began.release_token.clone(),
+        },
     )
     .into_result()
     .unwrap();
@@ -2672,6 +2675,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
     // while `begin_seal` / `latch` / `policy_decision` / `waits` all return `410 conversation_released`!
     let begin_rel = do_cloud_conv_begin_release(
         &meta,
+        &clock,
         &CloudConvBeginReleaseRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -2684,6 +2688,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
         &CloudConvReleaseRpcReq {
             id: conv_a.clone(),
             retention_ms: Some(30_000),
+            release_token: begin_rel.release_token.clone(),
         },
     )
     .into_result()
@@ -2691,6 +2696,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
 
     let idemp_rel = do_cloud_conv_begin_release(
         &meta,
+        &clock,
         &CloudConvBeginReleaseRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -2700,6 +2706,7 @@ fn p1_atomic_seal_release_barrier_and_tenant_safe_wait_occurrence_scoping() {
 
     let seal_after_rel = do_cloud_conv_begin_seal(
         &meta,
+        &clock,
         &CloudConvBeginSealRpcReq { id: conv_a.clone() },
     )
     .into_result()
@@ -3794,6 +3801,7 @@ fn astra63_p1_release_requires_bot_automated_before_freeze_and_at_commit() {
         // BEFORE freeze (`begin_release`): 409 release_requires_bot_automated and barrier NOT set!
         let begin_err = do_cloud_conv_begin_release(
             &meta,
+            &clock,
             &CloudConvBeginReleaseRpcReq { id: cid.clone() },
         )
         .into_result()
@@ -3814,8 +3822,7 @@ fn astra63_p1_release_requires_bot_automated_before_freeze_and_at_commit() {
             &clock,
             &CloudConvReleaseRpcReq {
                 id: cid.clone(),
-                retention_ms: Some(60_000),
-            },
+                retention_ms: Some(60_000), ..Default::default() },
         )
         .into_result()
         .unwrap_err();
@@ -3981,5 +3988,956 @@ async fn astra63_p1_7_node_bot_sync_returns_non_pruning_410_bot_v1_retired() {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store"))
+    );
+}
+
+#[test]
+fn late_callback_after_begin_release_skips_wake_and_delete_allows_budget_record() {
+    let meta = new_meta();
+    let clock = TestClock::new(90_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "ReleaseBot".to_owned(),
+            slug: Some("release-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: Some("You run isolated turns.".to_owned()),
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            ..Default::default()
+        },
+    );
+
+    // Record a turn binding so a late node callback resolves to this conversation.
+    meta.tx(|tx| {
+        catalog::record_cloud_agent_turn_binding_tx(
+            tx,
+            &catalog::CloudAgentTurnBindingRow {
+                node_id: "node_pb".into(),
+                session_id: "sess_pb".into(),
+                controller_gen: 1,
+                issuing_admission_id: "adm_pb_1".into(),
+                conversation_id: conv_id.clone(),
+                bot_id: Some(bot_id.clone()),
+                bot_epoch: Some(1),
+                trigger_kind: "owner_chat".into(),
+                trust_class: "owner_trusted".into(),
+                project_id: None,
+                target_doc_id: None,
+                target_room: None,
+                parent_hops: 0,
+                allowed_memory_scopes_json: "[]".into(),
+                created_at: clock.now_ms(),
+                updated_at: clock.now_ms(),
+            },
+        )
+    })
+    .unwrap();
+
+    // 2PC commit-phase invariant: while the release barrier is tentative (`active` + barrier
+    // set) a callback must NOT be recorded/deduped or ACKed as skipped; it returns a transient
+    // retryable error so the node replays after the barrier commits or aborts.
+    let mut att = make_node_att("conn_pb", "node_pb", "u_test");
+    att.hello_done = true;
+    att.capabilities = vec![CAP_CLOUD_AGENT_V1.to_owned()];
+    transport.update_attachment("conn_pb", &att);
+    let ws_event = |seq: i64| {
+        json!({
+            "type": "cloud_agent.event",
+            "sessionId": "sess_pb",
+            "controllerGen": 1,
+            "eventSeq": seq,
+            "botEpoch": 1,
+            "summary": "late callback",
+        })
+        .to_string()
+    };
+    let has_ack = |seq: i64| {
+        transport.sent_frames_for("conn_pb").into_iter().any(|f| {
+            f["type"] == "cloud_agent.event_ack" && f["eventSeq"] == seq
+        })
+    };
+
+    let begin = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    assert!(begin.barrier_acquired);
+    transport.clear_sent();
+    let tentative = on_ws_message(
+        &meta,
+        &transport,
+        &clock,
+        &ids,
+        "conn_pb",
+        &ws_event(1),
+    );
+    assert!(
+        tentative.is_err(),
+        "tentative release barrier must return transient retryable error"
+    );
+    assert!(
+        !has_ack(1),
+        "tentative release barrier callback must NOT be ACKed"
+    );
+    assert!(
+        meta.read(|r| catalog::get_cloud_agent_inbox_row(r, "node_pb", "sess_pb", 1, 1))
+            .unwrap()
+            .is_none(),
+        "tentative barrier callback must roll back without recording inbox dedupe"
+    );
+    assert!(
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .unwrap()
+            .is_empty()
+    );
+
+    // ConversationDO refuses with 409 conversation_busy -> Edge aborts/clears the tentative
+    // barrier; replaying the EXACT same callback now queues the wake cleanly AND ACKs it.
+    let cleared = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: begin.release_token.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(cleared.cleared);
+    assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+    transport.clear_sent();
+    on_ws_message(
+        &meta,
+        &transport,
+        &clock,
+        &ids,
+        "conn_pb",
+        &ws_event(1),
+    )
+    .unwrap();
+    assert!(has_ack(1), "replayed callback after barrier abort must be ACKed");
+    let replayed_row = meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, "node_pb", "sess_pb", 1, 1))
+        .unwrap()
+        .expect("replayed callback recorded");
+    assert_eq!(replayed_row.wake_status, "pending");
+    assert_eq!(
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .unwrap()
+            .len(),
+        1
+    );
+    meta.tx(|tx| {
+        catalog::settle_cloud_agent_wake_tx(tx, "node_pb", "sess_pb", 1, 1, "skipped", clock.now_ms())
+    })
+    .unwrap();
+
+    // 2PC commit-phase: after ConversationDO commits `released` (200), a transient
+    // finish_release failure must KEEP the PikaDO barrier for idempotent retry convergence.
+    assert_eq!(
+        catalog::release_barrier_disposition_after_conv_error(Some(409)),
+        catalog::ReleaseBarrierDisposition::Abort
+    );
+    assert_eq!(
+        catalog::release_barrier_disposition_after_conv_error(Some(503)),
+        catalog::ReleaseBarrierDisposition::KeepForRetry
+    );
+    assert_eq!(
+        catalog::release_barrier_disposition_after_conv_error(None),
+        catalog::ReleaseBarrierDisposition::KeepForRetry
+    );
+    assert_eq!(
+        catalog::release_barrier_disposition_after_finish_error(Some(503)),
+        catalog::ReleaseBarrierDisposition::KeepForRetry
+    );
+    let begin2 = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    assert!(begin2.barrier_acquired);
+    assert!(meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+    // Simulated transient finish_release failure leaves barrier intact; retry succeeds idempotently.
+    let released = do_cloud_conv_release(
+        &meta,
+        &clock,
+        &CloudConvReleaseRpcReq {
+            id: conv_id.clone(),
+            retention_ms: None,
+            release_token: begin2.release_token.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(released.lifecycle_state, CloudLifecycleState::Released);
+    assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+
+    // A callback after the released commit is terminally skipped + ACKable (no permanent 410 wake).
+    transport.clear_sent();
+    on_ws_message(
+        &meta,
+        &transport,
+        &clock,
+        &ids,
+        "conn_pb",
+        &ws_event(2),
+    )
+    .unwrap();
+    assert!(has_ack(2), "terminal released conversation callback is ACKed");
+    let post_release_row = meta
+        .read(|r| catalog::get_cloud_agent_inbox_row(r, "node_pb", "sess_pb", 1, 2))
+        .unwrap()
+        .expect("post-release callback recorded as skipped");
+    assert_eq!(post_release_row.wake_status, "skipped");
+    assert!(
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting conversation: default owner lookup still returns 410, but `bot_budget_record`
+    // ownership lookup (`allow_deleting`) resolves the Bot so final spend records before purge.
+    let conv_del = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            ..Default::default()
+        },
+    );
+    let del = do_cloud_conv_delete(
+        &meta,
+        &EngineConfig::default(),
+        &clock,
+        &CloudConvDeleteRpcReq {
+            uid: "u_test".to_owned(),
+            id: conv_del.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!del.already_deleted);
+    let blocked_get = do_cloud_conv_get(
+        &meta,
+        &CloudConvAccessRpcReq {
+            id: conv_del.clone(),
+            allow_deleting: false,
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (blocked_get.status, blocked_get.code.as_str()),
+        (410, "conversation_deleted")
+    );
+    let budget_get = do_cloud_conv_get(
+        &meta,
+        &CloudConvAccessRpcReq {
+            id: conv_del.clone(),
+            allow_deleting: true,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(budget_get.conversation.bot_id.as_deref(), Some(bot_id.as_str()));
+    let recorded = do_cloud_conv_bot_budget_record(
+        &meta,
+        &clock,
+        &CloudConvBotBudgetRecordRpcReq {
+            source_key: "cloud:deleting:1".to_owned(),
+            bot_id: bot_id.clone(),
+            period_key: None,
+            usd_micros: 1_000,
+            tokens: 500,
+            pricing_status: BotUsagePricingStatus::Priced,
+            price_source_version: "v1".to_owned(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(recorded.recorded);
+    let purged = do_cloud_conv_sync_purge_done(
+        &meta,
+        &CloudConvSyncPurgeDoneRpcReq {
+            id: conv_del.clone(),
+            init_nonce: del.init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(purged.purged);
+}
+
+#[test]
+fn overlapping_release_attempts_fence_abort_and_finish_by_release_token() {
+    let meta = new_meta();
+    let clock = TestClock::new(110_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "TokenBot".to_owned(),
+            slug: Some("token-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: Some("You run isolated turns.".to_owned()),
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id),
+            ..Default::default()
+        },
+    );
+
+    // Attempt A acquires the single release barrier token A.
+    let begin_a = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    assert!(begin_a.barrier_acquired);
+    let token_a = begin_a.release_token.expect("token A");
+    assert_eq!(
+        begin_a.barrier_deadline_ms,
+        Some(clock.now_ms() + catalog::CLOUD_RELEASE_BARRIER_REPAIR_MS)
+    );
+
+    // Overlapping attempt B MUST be rejected immediately (single-holder exclusivity) and MUST
+    // NEVER overwrite A's barrier token/deadline.
+    let overlap_b = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (overlap_b.status, overlap_b.code.as_str()),
+        (409, "release_in_progress")
+    );
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .unwrap()
+            .token,
+        token_a
+    );
+
+    // A aborts cleanly with its owning token; then B acquires a fresh token B.
+    let abort_a = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: Some(token_a.clone()),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(abort_a.cleared);
+    assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+    let begin_b = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    let token_b = begin_b.release_token.expect("token B");
+    assert_ne!(token_a, token_b);
+
+    // Delayed abort/finish from A with its stale token MUST NOT clear or commit B's barrier.
+    let stale_abort = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: Some(token_a.clone()),
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (stale_abort.status, stale_abort.code.as_str()),
+        (409, "stale_release_token")
+    );
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .unwrap()
+            .token,
+        token_b
+    );
+    let stale_finish = do_cloud_conv_release(
+        &meta,
+        &clock,
+        &CloudConvReleaseRpcReq {
+            id: conv_id.clone(),
+            retention_ms: None,
+            release_token: Some(token_a),
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (stale_finish.status, stale_finish.code.as_str()),
+        (409, "stale_release_token")
+    );
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_conversation(r, &conv_id))
+            .unwrap()
+            .unwrap()
+            .lifecycle_state,
+        CloudLifecycleState::Active
+    );
+
+    // B's owning token aborts cleanly.
+    let abort_b = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: Some(token_b),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(abort_b.cleared);
+    assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+}
+
+#[test]
+fn dropped_abort_release_barrier_self_heals_via_repair_alarm_and_resumes_callbacks() {
+    let meta = new_meta();
+    let clock = TestClock::new(120_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "RepairBot".to_owned(),
+            slug: Some("repair-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: Some("You run isolated turns.".to_owned()),
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id.clone()),
+            ..Default::default()
+        },
+    );
+    meta.tx(|tx| {
+        catalog::record_cloud_agent_turn_binding_tx(
+            tx,
+            &catalog::CloudAgentTurnBindingRow {
+                node_id: "node_rep".into(),
+                session_id: "sess_rep".into(),
+                controller_gen: 1,
+                issuing_admission_id: "adm_rep_1".into(),
+                conversation_id: conv_id.clone(),
+                bot_id: Some(bot_id.clone()),
+                bot_epoch: Some(1),
+                trigger_kind: "owner_chat".into(),
+                trust_class: "owner_trusted".into(),
+                project_id: None,
+                target_doc_id: None,
+                target_room: None,
+                parent_hops: 0,
+                allowed_memory_scopes_json: "[]".into(),
+                created_at: clock.now_ms(),
+                updated_at: clock.now_ms(),
+            },
+        )
+    })
+    .unwrap();
+
+    // begin_release arms repair_deadline_ms and persists the owning token.
+    let begin = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    let token = begin.release_token.expect("barrier token");
+    let barrier = meta
+        .read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    let deadline = barrier.deadline_ms.expect("release barrier deadline armed");
+    assert_eq!(deadline, clock.now_ms() + catalog::CLOUD_RELEASE_BARRIER_REPAIR_MS);
+    let armed = meta
+        .read(|r| catalog::get_cloud_conversation(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(armed.repair_state, catalog::CloudRepairState::None);
+    assert_eq!(armed.repair_deadline_ms, None);
+    let deadlines = meta
+        .read(|r| catalog::inspect_cloud_maintenance_deadlines(r, clock.now_ms()))
+        .unwrap();
+    assert!(!deadlines.has_due);
+    assert_eq!(deadlines.next_future_ms, Some(deadline));
+
+    // Simulate a dropped abort RPC after ConversationDO returned 409 busy: barrier remains.
+    assert!(meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+    clock.set(deadline + 1);
+    let maintenance = meta
+        .tx(|tx| {
+            Ok(catalog::cloud_maintenance_begin_tx(
+                tx,
+                &EngineConfig::default(),
+                "u_test",
+                clock.now_ms(),
+                || "cpurge_repair_test".to_owned(),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(maintenance.release_barriers.len(), 1);
+    assert_eq!(maintenance.release_barriers[0].conversation_id, conv_id);
+    assert_eq!(maintenance.release_barriers[0].release_token, token);
+    assert!(
+        maintenance.repairs.is_empty(),
+        "release barrier rows must not be claimed as archive repairs"
+    );
+
+    // Repair sees ConversationDO active (ground truth) -> token-fenced clear of expired barrier.
+    let cleared = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: Some(token),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(cleared.cleared);
+    assert!(!meta.read(|r| catalog::is_cloud_conv_sealing_or_releasing(r, &conv_id)).unwrap());
+    let healed = meta
+        .read(|r| catalog::get_cloud_conversation(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(healed.repair_state, catalog::CloudRepairState::None);
+    assert_eq!(healed.repair_deadline_ms, None);
+    assert!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .is_none()
+    );
+
+    // Callbacks resume cleanly after the expired barrier is cleared.
+    let event = meta
+        .tx(|tx| {
+            catalog::ingest_cloud_agent_event_tx(
+                tx,
+                &catalog::IngestCloudAgentEventParams {
+                    authenticated_node_id: "node_rep".into(),
+                    session_id: "sess_rep".into(),
+                    controller_gen: 1,
+                    event_seq: 1,
+                    conversation_id: None,
+                    bot_id: None,
+                    bot_epoch: Some(1),
+                    admission_id: None,
+                    op_id: None,
+                    human_hinted: false,
+                    handed_off: false,
+                    summary: Some("resumed callback".into()),
+                    payload_json: "{}".into(),
+                    usage: None,
+                },
+                clock.now_ms(),
+            )
+        })
+        .unwrap();
+    assert!(event.wake_enqueued);
+    assert_eq!(event.row.wake_status, "pending");
+    assert_eq!(
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn release_abort_and_archive_repair_deadlines_are_independent() {
+    let meta = new_meta();
+    let clock = TestClock::new(130_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "RepairSepBot".to_owned(),
+            slug: Some("repair-sep-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: Some("You run isolated turns.".to_owned()),
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id),
+            ..Default::default()
+        },
+    );
+    let archive_deadline = clock.now_ms() + 999_000;
+    meta.tx(|tx| {
+        tx.execute(
+            "UPDATE cloud_conversations \
+             SET repair_state = 'pending', repair_deadline_ms = ?2, archive_epoch = 7 \
+             WHERE id = ?1",
+            pika_core::sql_params!(&conv_id, archive_deadline),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // begin_release is retryably rejected while archive repair is pending; repair stays untouched.
+    let blocked = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!((blocked.status, blocked.code.as_str()), (409, "archive_repair_pending"));
+    assert!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .is_none()
+    );
+    let row_pending = meta
+        .read(|r| catalog::get_cloud_conversation(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_pending.repair_state, catalog::CloudRepairState::Pending);
+    assert_eq!(row_pending.repair_deadline_ms, Some(archive_deadline));
+
+    // Completing archive repair unblocks release and arms the release barrier's own deadline.
+    meta.tx(|tx| catalog::complete_cloud_archive_repair(tx, &conv_id, 7, clock.now_ms()))
+        .unwrap();
+    let begin = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    let token = begin.release_token.expect("token");
+    let release_deadline = begin.barrier_deadline_ms.expect("release deadline");
+    assert_eq!(release_deadline, clock.now_ms() + catalog::CLOUD_RELEASE_BARRIER_REPAIR_MS);
+
+    // If a pending repair coexists anyway (e.g. legacy row), archive completion clears ONLY
+    // archive repair and never disarms the active release barrier deadline.
+    meta.tx(|tx| {
+        tx.execute(
+            "UPDATE cloud_conversations \
+             SET repair_state = 'pending', repair_deadline_ms = ?2, archive_epoch = 8 \
+             WHERE id = ?1",
+            pika_core::sql_params!(&conv_id, archive_deadline),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    meta.tx(|tx| catalog::complete_cloud_archive_repair(tx, &conv_id, 8, clock.now_ms()))
+        .unwrap();
+    let barrier_after_archive = meta
+        .read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(barrier_after_archive.token, token);
+    assert_eq!(barrier_after_archive.deadline_ms, Some(release_deadline));
+
+    // Put a newer pending archive repair, then abort release: abort MUST NOT erase archive repair.
+    let newer_archive_deadline = archive_deadline + 500_000;
+    meta.tx(|tx| {
+        tx.execute(
+            "UPDATE cloud_conversations SET repair_state = 'pending', repair_deadline_ms = ?2, archive_epoch = 9 WHERE id = ?1",
+            pika_core::sql_params!(&conv_id, newer_archive_deadline),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cleared = do_cloud_conv_clear_seal_barrier(
+        &meta,
+        &CloudConvClearSealBarrierRpcReq {
+            id: conv_id.clone(),
+            release_token: Some(token),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(cleared.cleared);
+    assert!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .is_none()
+    );
+    let row_final = meta
+        .read(|r| catalog::get_cloud_conversation(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_final.repair_state, catalog::CloudRepairState::Pending);
+    assert_eq!(row_final.repair_deadline_ms, Some(newer_archive_deadline));
+}
+
+#[test]
+fn archive_repair_and_release_never_deadlock_or_violate_lifecycle_check() {
+    let meta = new_meta();
+    let clock = TestClock::new(140_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "RepairReleaseBot".to_owned(),
+            slug: Some("repair-release-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: Some("You run isolated turns.".to_owned()),
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap()["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            bot_id: Some(bot_id),
+            ..Default::default()
+        },
+    );
+
+    // Archive repair starts cleanly; release is retryable while repair is pending.
+    let started = meta
+        .tx(|tx| {
+            Ok(catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &EngineConfig::default(),
+                "u_test",
+                &conv_id,
+                "repair-session-1",
+                clock.now_ms(),
+            )?)
+        })
+        .unwrap();
+    let epoch = match started {
+        catalog::BeginArchiveRepairOutcome::Started { row, .. } => row.archive_epoch,
+        other => panic!("expected repair start, got {other:?}"),
+    };
+    let blocked_release = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(
+        (blocked_release.status, blocked_release.code.as_str()),
+        (409, "archive_repair_pending")
+    );
+
+    // Completing archive repair unblocks release; repair start is refused while release barrier held.
+    assert!(
+        meta.tx(|tx| {
+            catalog::complete_cloud_archive_repair(tx, &conv_id, epoch, clock.now_ms())
+        })
+        .unwrap()
+    );
+    let begin = do_cloud_conv_begin_release(
+        &meta,
+        &clock,
+        &CloudConvBeginReleaseRpcReq { id: conv_id.clone() },
+    )
+    .into_result()
+    .unwrap();
+    let token = begin.release_token.expect("release token");
+    let blocked_repair = meta
+        .tx(|tx| {
+            Ok(catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &EngineConfig::default(),
+                "u_test",
+                &conv_id,
+                "repair-session-2",
+                clock.now_ms(),
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(
+        blocked_repair,
+        catalog::BeginArchiveRepairOutcome::ReleaseInProgress
+    ));
+
+    // Even if a pending repair marker coexists, finish_release clears it and satisfies ddl.rs:1325.
+    meta.tx(|tx| {
+        tx.execute(
+            "UPDATE cloud_conversations SET repair_state = 'pending', repair_deadline_ms = ?2 WHERE id = ?1",
+            pika_core::sql_params!(&conv_id, clock.now_ms() + 60_000),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let released = do_cloud_conv_release(
+        &meta,
+        &clock,
+        &CloudConvReleaseRpcReq {
+            id: conv_id.clone(),
+            retention_ms: None,
+            release_token: Some(token),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(released.lifecycle_state, CloudLifecycleState::Released);
+    let row = meta
+        .read(|r| catalog::get_cloud_conversation(r, &conv_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.repair_state, catalog::CloudRepairState::None);
+    assert_eq!(row.repair_deadline_ms, None);
+    assert!(
+        meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
+            .unwrap()
+            .is_none()
     );
 }

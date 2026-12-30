@@ -53,6 +53,8 @@ pub enum EdgeCloudInternalRoute {
     CloudAgent,
     DocBatchAdmit,
     ConvTools,
+    BotBudgetCheck,
+    BotBudgetRecord,
 }
 
 impl EdgeCloudInternalRoute {
@@ -67,7 +69,9 @@ impl EdgeCloudInternalRoute {
             | Self::Waits
             | Self::CloudAgent
             | Self::DocBatchAdmit
-            | Self::ConvTools => method == "POST",
+            | Self::ConvTools
+            | Self::BotBudgetCheck
+            | Self::BotBudgetRecord => method == "POST",
         }
     }
 
@@ -82,7 +86,9 @@ impl EdgeCloudInternalRoute {
             | Self::Waits
             | Self::CloudAgent
             | Self::DocBatchAdmit
-            | Self::ConvTools => "POST",
+            | Self::ConvTools
+            | Self::BotBudgetCheck
+            | Self::BotBudgetRecord => "POST",
         }
     }
 }
@@ -108,6 +114,8 @@ pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudIntern
             return Some(EdgeCloudInternalRoute::PolicyDecision);
         }
         "__internal/cloud-conv/tools" => return Some(EdgeCloudInternalRoute::ConvTools),
+        "__internal/cloud-conv-bot-budget-check" => return Some(EdgeCloudInternalRoute::BotBudgetCheck),
+        "__internal/cloud-conv-bot-budget-record" => return Some(EdgeCloudInternalRoute::BotBudgetRecord),
         "__internal/cloud-conv/waits" => return Some(EdgeCloudInternalRoute::Waits),
         "__internal/cloud-agent" => return Some(EdgeCloudInternalRoute::CloudAgent),
         "__internal/doc-batch-admit" => return Some(EdgeCloudInternalRoute::DocBatchAdmit),
@@ -786,6 +794,24 @@ pub const fn classify_internal_admit_http_status(status: u16) -> InternalAdmitSe
     }
 }
 
+/// Body-aware classification for `ConversationDO POST /__internal/admit` (Astra P1-3): a
+/// TERMINAL Bot-budget refusal (`429 bot_budget_exceeded` with `botBudgetExceeded: true`) is a
+/// permanent reject — the wake dead-letters instead of retrying every alarm while the budget
+/// stays exhausted. Transient `429`s (`inbox_full`, budget-check-unavailable `503`) keep
+/// backoff retry. Falls back to status-only classification for non-JSON bodies.
+pub fn classify_internal_admit_response(status: u16, body: &[u8]) -> InternalAdmitSendOutcome {
+    if status == 429 {
+        if let Ok(v) = serde_json::from_slice::<Value>(body) {
+            let code = v.get("error").and_then(Value::as_str).unwrap_or("");
+            let exceeded = v.get("botBudgetExceeded").and_then(Value::as_bool).unwrap_or(false);
+            if code == "bot_budget_exceeded" && exceeded {
+                return InternalAdmitSendOutcome::PermanentReject;
+            }
+        }
+    }
+    classify_internal_admit_http_status(status)
+}
+
 /// Resolves the authoritative restored `TriggerKind` for a waking `wait_fired` admission:
 /// - Restores `wait.trigger_kind` verbatim whenever it parses and matches `conv.trust_class`.
 /// - For Bot conversations lacking a valid frozen `trigger_kind`, fails closed strictly to
@@ -1345,6 +1371,7 @@ pub(crate) mod wasm {
     use pika_backend::split_rpc::{
         AttentionLookupRpcReq, AttentionLookupRpcResp, CloudConvAccessRpcReq,
         CloudConvAccessRpcResp, CloudConvActivateRpcReq, CloudConvActivateRpcResp,
+        CloudConvBotBudgetCheckRpcReq, CloudConvBotBudgetRecordRpcReq,
         CloudConvApprovalProjectionRpcReq, CloudConvApprovalSnapshotRpcReq,
         CloudConvApprovalSnapshotRpcResp, CloudConvBeginReleaseRpcReq,
         CloudConvBeginReleaseRpcResp, CloudConvBeginSealRpcReq, CloudConvBeginSealRpcResp,
@@ -1369,7 +1396,9 @@ pub(crate) mod wasm {
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
         CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
-        CloudPurgeResult, CloudRepairResult, CloudSealManifest,
+        CloudPurgeResult, CloudRepairResult, CloudSealManifest, ReleaseBarrierDisposition,
+        release_barrier_disposition_after_conv_error,
+        release_barrier_disposition_after_finish_error,
     };
     use pika_core::policy::TriggerKind;
     use pika_core::traits::Clock;
@@ -1386,7 +1415,7 @@ pub(crate) mod wasm {
         DocBatchAdmitResolveResp, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
         MAX_DOC_BATCH_ADMIT_BODY_BYTES, build_approval_approve_command,
         build_approval_deny_command, build_attention_answer_admit_body,
-        check_cloud_conv_lifecycle_for_action, classify_internal_admit_http_status,
+        check_cloud_conv_lifecycle_for_action, classify_internal_admit_response,
         format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
         parse_attention_answer_admit_response, parse_attention_resolve_request,
         parse_cloud_conv_latch_body, parse_doc_batch_admit_request,
@@ -1689,7 +1718,7 @@ pub(crate) mod wasm {
 
     /// Signed bounded JSON RPC to `PIKA_CONV` (`e2c`) with optional `worker::Delay` timeout.
     #[allow(clippy::too_many_arguments)]
-    async fn call_pika_conv_json(
+    pub(crate) async fn call_pika_conv_json(
         env: &Env,
         cfg: &WorkerConfig,
         uid: &str,
@@ -2337,9 +2366,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -2408,9 +2435,7 @@ pub(crate) mod wasm {
                         uid,
                         req_id,
                         "/__internal/cloud-conv-get",
-                        &CloudConvAccessRpcReq {
-                            id: conv_id.to_owned(),
-                        },
+                        &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                         64 * 1024,
                     )
                     .await
@@ -2604,6 +2629,7 @@ pub(crate) mod wasm {
                     Ok(v) => v,
                     Err(api) => return api_err_resp(api, req_id),
                 };
+                let barrier_token = begin.release_token.clone();
                 if begin.already_in_target_state {
                     let already = CloudConvSealRpcResp {
                         id: begin.conversation.id,
@@ -2633,30 +2659,24 @@ pub(crate) mod wasm {
                 {
                     Ok(v) => v,
                     Err(api) => {
-                        let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                        let _ = abort_barrier(
                             stub,
                             uid,
                             req_id,
-                            "/__internal/cloud-conv-clear-seal-barrier",
-                            &CloudConvClearSealBarrierRpcReq {
-                                id: conv_id.to_owned(),
-                            },
-                            16 * 1024,
+                            conv_id,
+                            barrier_token.as_deref(),
                         )
                         .await;
                         return api_err_resp(api, req_id);
                     }
                 };
                 if !(200..300).contains(&st) {
-                    let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                    let _ = abort_barrier(
                         stub,
                         uid,
                         req_id,
-                        "/__internal/cloud-conv-clear-seal-barrier",
-                        &CloudConvClearSealBarrierRpcReq {
-                            id: conv_id.to_owned(),
-                        },
-                        16 * 1024,
+                        conv_id,
+                        barrier_token.as_deref(),
                     )
                     .await;
                     return api_err_resp(
@@ -2667,15 +2687,12 @@ pub(crate) mod wasm {
                 let manifest: CloudSealManifest = match serde_json::from_slice(&bytes) {
                     Ok(m) => m,
                     Err(_) => {
-                        let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                        let _ = abort_barrier(
                             stub,
                             uid,
                             req_id,
-                            "/__internal/cloud-conv-clear-seal-barrier",
-                            &CloudConvClearSealBarrierRpcReq {
-                                id: conv_id.to_owned(),
-                            },
-                            16 * 1024,
+                            conv_id,
+                            barrier_token.as_deref(),
                         )
                         .await;
                         return api_err_resp(
@@ -2792,9 +2809,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -2844,9 +2859,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -2899,9 +2912,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -3020,9 +3031,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -3048,9 +3057,7 @@ pub(crate) mod wasm {
                     uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.to_owned(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -3351,6 +3358,7 @@ pub(crate) mod wasm {
             Ok(b) => b,
             Err(api) => return api_err_resp(api, req_id),
         };
+        let release_token = begin.release_token.clone();
 
         if !begin.already_in_target_state {
             let (st, bytes) = match call_pika_conv_json(
@@ -3370,32 +3378,34 @@ pub(crate) mod wasm {
             {
                 Ok(v) => v,
                 Err(api) => {
-                    let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
-                        stub,
-                        uid,
-                        req_id,
-                        "/__internal/cloud-conv-clear-seal-barrier",
-                        &CloudConvClearSealBarrierRpcReq {
-                            id: conv_id.to_owned(),
-                        },
-                        16 * 1024,
-                    )
-                    .await;
+                    // Ambiguous transport/post-request error: DO may have committed `released`;
+                    // NEVER clear the tentative barrier here (repair_deadline_ms reconciles it).
+                    console_warn!(
+                        "release ConversationDO transport error for {conv_id}: {}: {}; keeping barrier for repair",
+                        api.code,
+                        api.message
+                    );
                     return api_err_resp(api, req_id);
                 }
             };
             if !(200..300).contains(&st) {
-                let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/cloud-conv-clear-seal-barrier",
-                    &CloudConvClearSealBarrierRpcReq {
-                        id: conv_id.to_owned(),
-                    },
-                    16 * 1024,
-                )
-                .await;
+                // Only an explicit pre-commit 4xx rejection aborts the barrier (token-fenced).
+                if release_barrier_disposition_after_conv_error(Some(st))
+                    == ReleaseBarrierDisposition::Abort
+                {
+                    let _ = abort_barrier(
+                        stub,
+                        uid,
+                        req_id,
+                        conv_id,
+                        release_token.as_deref(),
+                    )
+                    .await;
+                } else {
+                    console_warn!(
+                        "release ConversationDO returned HTTP {st} for {conv_id}; keeping barrier for repair"
+                    );
+                }
                 return api_err_resp(
                     parse_conv_do_upstream_error(st, &bytes, "cloud_conv_release_failed"),
                     req_id,
@@ -3411,13 +3421,21 @@ pub(crate) mod wasm {
             &CloudConvReleaseRpcReq {
                 id: conv_id.to_owned(),
                 retention_ms,
+                release_token: release_token.clone(),
             },
             64 * 1024,
         )
         .await
         {
             Ok(r) => r,
-            Err(api) => return api_err_resp(api, req_id),
+            Err(api) => {
+                console_warn!(
+                    "finish_release failed for {conv_id}: {}: {}; keeping barrier for repair",
+                    api.code,
+                    api.message
+                );
+                return api_err_resp(api, req_id);
+            }
         };
 
         // Best-effort immediate runtime-only DO purge (R2 archive stays intact until TTL!).
@@ -3453,6 +3471,314 @@ pub(crate) mod wasm {
         }
 
         json_resp(200, req_id, Vec::new(), &released)
+    }
+
+    /// Token-fenced abort of a tentative `cloud:sealing:<id>` barrier; logs failures instead of
+    /// silently ignoring them (the armed `repair_deadline_ms` guarantees automatic recovery).
+    async fn abort_barrier(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        conv_id: &str,
+        release_token: Option<&str>,
+    ) -> bool {
+        let Some(token) = release_token.map(str::trim).filter(|s| !s.is_empty()) else {
+            console_warn!(
+                "abort_release skipped for {conv_id}: missing owning release token; repair deadline will recover"
+            );
+            return false;
+        };
+        match call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-clear-seal-barrier",
+            &CloudConvClearSealBarrierRpcReq {
+                id: conv_id.to_owned(),
+                release_token: Some(token.to_owned()),
+            },
+            16 * 1024,
+        )
+        .await
+        {
+            Ok(resp) if resp.cleared => true,
+            Ok(_) => {
+                console_warn!(
+                    "abort_release did not clear barrier for {conv_id}: stale/missing token or already cleared"
+                );
+                false
+            }
+            Err(api) => {
+                console_warn!(
+                    "abort_release RPC failed for {conv_id}: {}: {}; keeping repair deadline armed",
+                    api.code,
+                    api.message
+                );
+                false
+            }
+        }
+    }
+
+    /// Reconciles an expired tentative release barrier against `ConversationDO /status` ground
+    /// truth: released -> idempotent token-fenced finish_release; still active -> token-fenced
+    /// clear of the expired barrier so callbacks/waits are never fenced indefinitely.
+    async fn reconcile_expired_release_barrier(
+        env: &Env,
+        cfg: &WorkerConfig,
+        stub: &Stub,
+        uid: &str,
+        conv_id: &str,
+        release_token: &str,
+        req_id: &str,
+    ) -> bool {
+        let status_res = call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            conv_id,
+            "GET",
+            "/status",
+            "",
+            req_id,
+            None,
+            Some(CLOUD_MAINT_CALL_TIMEOUT),
+            64 * 1024,
+        )
+        .await;
+        let released_truth = match status_res {
+            Ok((st, bytes)) if st == 200 => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(val) => match val.get("released").and_then(Value::as_bool) {
+                    Some(flag) => Some(flag),
+                    None => {
+                        console_warn!(
+                            "expired release barrier reconcile saw missing .released for {conv_id}"
+                        );
+                        None
+                    }
+                },
+                Err(_) => {
+                    console_warn!(
+                        "expired release barrier reconcile saw invalid /status JSON for {conv_id}"
+                    );
+                    None
+                }
+            },
+            // DO already purged/deleted after a committed release -> converge finish_release.
+            Ok((404 | 410, _)) => Some(true),
+            Ok((st, _)) => {
+                console_warn!(
+                    "expired release barrier reconcile /status HTTP {st} for {conv_id}; retry later"
+                );
+                None
+            }
+            Err(api) => {
+                console_warn!(
+                    "expired release barrier reconcile /status failed for {conv_id}: {}: {}; retry later",
+                    api.code,
+                    api.message
+                );
+                None
+            }
+        };
+        match released_truth {
+            Some(true) => match call_do_cloud_rpc::<_, CloudConvReleaseRpcResp>(
+                stub,
+                uid,
+                req_id,
+                "/__internal/cloud-conv-release",
+                &CloudConvReleaseRpcReq {
+                    id: conv_id.to_owned(),
+                    retention_ms: None,
+                    release_token: Some(release_token.to_owned()),
+                },
+                64 * 1024,
+            )
+            .await
+            {
+                Ok(_) => true,
+                Err(api) => {
+                    console_warn!(
+                        "expired release barrier finish_release retry failed for {conv_id}: {}: {}",
+                        api.code,
+                        api.message
+                    );
+                    false
+                }
+            },
+            Some(false) => abort_barrier(
+                stub,
+                uid,
+                req_id,
+                conv_id,
+                Some(release_token),
+            )
+            .await,
+            None => false,
+        }
+    }
+
+    /// Outcome of a scheduled `release_after_ms` auto-release attempt (`RFC-016` §4.2).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ScheduledReleaseOutcome {
+        /// `ConversationDO` froze/drained and `PikaDO` transitioned `active -> released`.
+        Released,
+        /// `ConversationDO` refused (`409 conversation_busy`: active turn/tool, pending wake,
+        /// approvals, or pending usage accounting) — never interrupted; the conversation stays
+        /// `active` and PikaDO records `release_next_attempt_at` backoff for a later alarm tick.
+        NotIdle,
+        /// `PikaDO` begin/release barrier refused (active/waking waits, pending Cloud Agent
+        /// wakes, or the row vanished).
+        Blocked,
+        /// Transient transport/HTTP failure — retry on the next alarm tick.
+        Transient,
+    }
+
+    /// Runs the exact owner-release path for one due scheduled-release conversation
+    /// (`POST /api/v1/cloud/conversations/:id/release` semantics): `PikaBeginRelease` waits
+    /// barrier -> `ConversationDO POST /__internal/release` zero-live-task freeze/drain ->
+    /// `PikaDO /__internal/cloud-conv-release` -> best-effort runtime purge +
+    /// `sync-purge-done`. A busy conversation is skipped (`NotIdle`/`Blocked`), never aborted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn release_scheduled_conversation(
+        env: &Env,
+        cfg: &WorkerConfig,
+        stub: &Stub,
+        uid: &str,
+        conv_id: &str,
+        req_id: &str,
+    ) -> ScheduledReleaseOutcome {
+        let begin: CloudConvBeginReleaseRpcResp = match call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-begin-release",
+            &CloudConvBeginReleaseRpcReq { id: conv_id.to_owned() },
+            64 * 1024,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(api) if api.status == 409 => return ScheduledReleaseOutcome::Blocked,
+            Err(_) => return ScheduledReleaseOutcome::Transient,
+        };
+        let release_token = begin.release_token.clone();
+        if !begin.already_in_target_state {
+            match call_pika_conv_json(
+                env,
+                cfg,
+                uid,
+                conv_id,
+                "POST",
+                "/__internal/release",
+                "",
+                req_id,
+                Some(&json!({ "scheduled": true })),
+                Some(Duration::from_secs(25)),
+                64 * 1024,
+            )
+            .await
+            {
+                Ok((st, _bytes)) if (200..300).contains(&st) => {}
+                Ok((st, _bytes)) => {
+                    // Only an explicit pre-commit 4xx rejection aborts the tentative barrier;
+                    // a 5xx/ambiguous response keeps it for the repair/retry loop.
+                    if release_barrier_disposition_after_conv_error(Some(st))
+                        == ReleaseBarrierDisposition::Abort
+                    {
+                        let _ = abort_barrier(
+                            stub,
+                            uid,
+                            req_id,
+                            conv_id,
+                            release_token.as_deref(),
+                        )
+                        .await;
+                    } else {
+                        console_warn!(
+                            "scheduled release ConversationDO returned HTTP {st} for {conv_id}; keeping barrier for repair"
+                        );
+                    }
+                    return match st {
+                        409 => ScheduledReleaseOutcome::NotIdle,
+                        s if (400..500).contains(&s) => ScheduledReleaseOutcome::Blocked,
+                        _ => ScheduledReleaseOutcome::Transient,
+                    };
+                }
+                Err(api) => {
+                    // Transport/timeout is ambiguous: ConversationDO may have committed
+                    // `released`; keep the barrier intact for repair/retry convergence.
+                    console_warn!(
+                        "scheduled release ConversationDO transport error for {conv_id}: {}: {}; keeping barrier for repair",
+                        api.code,
+                        api.message
+                    );
+                    return ScheduledReleaseOutcome::Transient;
+                }
+            }
+        }
+        let released: CloudConvReleaseRpcResp = match call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-release",
+            &CloudConvReleaseRpcReq {
+                id: conv_id.to_owned(),
+                retention_ms: None,
+                release_token: release_token.clone(),
+            },
+            64 * 1024,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(api) => {
+                // ConversationDO already committed `released` (200). NEVER clear/abort the
+                // `PikaBeginRelease` barrier on finish_release failure: keep it set so the
+                // PikaDO repair/retry loop finishes `finish_release` idempotently (2PC commit).
+                let _disposition =
+                    release_barrier_disposition_after_finish_error(Some(api.status));
+                console_warn!(
+                    "scheduled finish_release failed for {conv_id}: {}: {}; keeping barrier for repair",
+                    api.code,
+                    api.message
+                );
+                if api.status == 409 {
+                    return ScheduledReleaseOutcome::Blocked;
+                }
+                return ScheduledReleaseOutcome::Transient;
+            }
+        };
+        if !released.already_released
+            && let Ok((st, bytes)) = call_pika_conv_json(
+                env,
+                cfg,
+                uid,
+                &released.id,
+                "POST",
+                "/__internal/purge",
+                "",
+                req_id,
+                Some(&json!({})),
+                Some(CLOUD_SYNC_PURGE_TIMEOUT),
+                16 * 1024,
+            )
+            .await
+            && is_cloud_purge_confirmed(st, &bytes)
+        {
+            let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
+                stub,
+                uid,
+                req_id,
+                "/__internal/cloud-conv-sync-purge-done",
+                &CloudConvSyncPurgeDoneRpcReq {
+                    id: released.id.clone(),
+                    init_nonce: released.init_nonce.clone(),
+                },
+                16 * 1024,
+            )
+            .await;
+        }
+        ScheduledReleaseOutcome::Released
     }
 
     /// Outcome of sending `POST /__internal/pause-cutoff` to a Bot's `ConversationDO`.
@@ -3532,7 +3858,7 @@ pub(crate) mod wasm {
         )
         .await
         {
-            Ok((st, _)) => classify_internal_admit_http_status(st),
+            Ok((st, bytes)) => classify_internal_admit_response(st, &bytes),
             Err(_) => InternalAdmitSendOutcome::TransientRetry,
         }
     }
@@ -4111,6 +4437,8 @@ pub(crate) mod wasm {
             | EdgeCloudInternalRoute::PolicyDecision
             | EdgeCloudInternalRoute::Waits
             | EdgeCloudInternalRoute::ConvTools
+            | EdgeCloudInternalRoute::BotBudgetCheck
+            | EdgeCloudInternalRoute::BotBudgetRecord
             | EdgeCloudInternalRoute::CloudAgent => {
                 let cid = find_hdr(HEADER_CONV_ID)
                     .map(str::trim)
@@ -4198,9 +4526,7 @@ pub(crate) mod wasm {
                     &resolved.uid,
                     req_id,
                     "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
-                        id: conv_id.clone(),
-                    },
+                    &CloudConvAccessRpcReq { id: conv_id.clone(), ..Default::default() },
                     64 * 1024,
                 )
                 .await
@@ -4955,6 +5281,142 @@ pub(crate) mod wasm {
                     &val,
                 )?))
             }
+            // Bot budget check/record (RFC-016 §3.3, Astra P0): `ConversationDO` signs `c2e` with
+            // its conversation id; Edge verifies the HMAC above, then STRICTLY binds the request to
+            // the owning Bot of that conversation (looked up in `PikaDO`) before forwarding to the
+            // existing `/__internal/cloud-conv-bot-budget-{check,record}` DO handlers. A body
+            // `botId` that disagrees with the conversation owner is rejected — never trusted.
+            EdgeCloudInternalRoute::BotBudgetCheck | EdgeCloudInternalRoute::BotBudgetRecord => {
+                let is_check = matches!(route, EdgeCloudInternalRoute::BotBudgetCheck);
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let parsed: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid bot budget JSON body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let body_bot_id = parsed.get("botId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-get",
+                    &CloudConvAccessRpcReq {
+                        id: conv_id.clone(),
+                        // `bot_budget_record` must still resolve the owning Bot while DELETE has
+                        // marked the row `deleting`, so final turn spend records before purge.
+                        allow_deleting: !is_check,
+                    },
+                    64 * 1024,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                let Some(owner_bot_id) = access.conversation.bot_id.clone() else {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::new(400, "not_a_bot_conversation")
+                            .with_message("Bot budget routes require a Bot conversation"),
+                        req_id,
+                    )?));
+                };
+                if let Some(bid) = body_bot_id && bid != owner_bot_id {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("botId does not match conversation owner"),
+                        req_id,
+                    )?));
+                }
+                if is_check {
+                    let check_req = CloudConvBotBudgetCheckRpcReq {
+                        bot_id: owner_bot_id,
+                        model_is_priced: parsed.get("modelIsPriced").and_then(Value::as_bool).unwrap_or(false),
+                        period_key: parsed.get("periodKey").and_then(Value::as_str).map(str::to_owned),
+                    };
+                    let val: Value = match call_do_cloud_rpc(
+                        &stub,
+                        &resolved.uid,
+                        req_id,
+                        "/__internal/cloud-conv-bot-budget-check",
+                        &check_req,
+                        64 * 1024,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(api) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                api, req_id,
+                            )?));
+                        }
+                    };
+                    Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                        200,
+                        req_id,
+                        Vec::new(),
+                        &val,
+                    )?))
+                } else {
+                    let record_req: CloudConvBotBudgetRecordRpcReq =
+                        match serde_json::from_value::<CloudConvBotBudgetRecordRpcReq>(parsed.clone()) {
+                            Ok(mut r) => {
+                                r.bot_id = owner_bot_id;
+                                r
+                            }
+                            Err(_) => {
+                                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                    ApiError::bad_request("invalid bot budget record body"),
+                                    req_id,
+                                )?));
+                            }
+                        };
+                    let val: Value = match call_do_cloud_rpc(
+                        &stub,
+                        &resolved.uid,
+                        req_id,
+                        "/__internal/cloud-conv-bot-budget-record",
+                        &record_req,
+                        64 * 1024,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(api) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                api, req_id,
+                            )?));
+                        }
+                    };
+                    Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                        200,
+                        req_id,
+                        Vec::new(),
+                        &val,
+                    )?))
+                }
+            }
             EdgeCloudInternalRoute::Backend(_)
             | EdgeCloudInternalRoute::DocBatchAdmit
             | EdgeCloudInternalRoute::AttentionProjection => {
@@ -5002,6 +5464,25 @@ pub(crate) mod wasm {
 
         let cfg_ref = &cfg;
         let conv_available = cfg_ref.cloud_conv_any_active() && env.service("PIKA_CONV").is_ok();
+
+        if conv_available && !begin.release_barriers.is_empty() {
+            let _: Vec<bool> = stream::iter(begin.release_barriers.iter())
+                .map(|b| async move {
+                    reconcile_expired_release_barrier(
+                        env,
+                        cfg_ref,
+                        stub,
+                        uid,
+                        &b.conversation_id,
+                        &b.release_token,
+                        req_id,
+                    )
+                    .await
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+        }
 
         let repair_results: Vec<CloudRepairResult> = if !conv_available {
             begin

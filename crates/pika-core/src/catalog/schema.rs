@@ -53,6 +53,10 @@ const SETTING_WAITS_CONTEXT_COLS_ADDED: &str = "migration:waits_context_cols";
 /// Set once `sessions.project_id`, `sessions.project_id_explicit`, and `sessions_project_id`
 /// index exist for M:N Dream cross-project transcript isolation.
 const SETTING_SESSIONS_PROJECT_ID_ADDED: &str = "migration:sessions_project_id_cols";
+/// Set once `cloud_conversations.release_next_attempt_at` (per-row scheduled-release backoff,
+/// `Astra P1-6`) exists.
+pub const SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF: &str =
+    "migration:cloud_conv_release_next_attempt_at";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -297,6 +301,23 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
         }
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE, 1)?;
+    }
+    // Additive `cloud_conversations.release_next_attempt_at` column for per-row scheduled-release
+    // backoff (`Astra P1-6`): existing v2/v3 databases need a guarded ALTER TABLE before the schema
+    // batch creates the index that references the column.
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF)?.is_none() {
+        let conv_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !conv_ddl.is_empty() && !ddl_has_column(&conv_ddl, "release_next_attempt_at") {
+            tx.execute_batch(
+                "ALTER TABLE cloud_conversations ADD COLUMN release_next_attempt_at INTEGER;",
+            )?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
 

@@ -1451,10 +1451,17 @@ pub fn next_control_plane_retry_alarm_ms(
     let next_room_retry = pika_core::catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?;
     let next_abort_retry = pika_core::catalog::next_cloud_abort_retry_after(r, now_ms)?;
     let next_auto_run = pika_core::catalog::next_bot_automation_run_after(r, now_ms)?;
-    Ok([next_room_retry, next_abort_retry, next_auto_run]
-        .into_iter()
-        .flatten()
-        .min())
+    let next_scheduled_release =
+        pika_core::catalog::earliest_pending_release_after_ms(r, now_ms)?;
+    Ok([
+        next_room_retry,
+        next_abort_retry,
+        next_auto_run,
+        next_scheduled_release,
+    ]
+    .into_iter()
+    .flatten()
+    .min())
 }
 
 /// Computes the next `PikaDO` alarm timestamp across maintenance deadlines, pending WS hellos,
@@ -2850,12 +2857,22 @@ mod wasm_do {
                 }
                 "/__internal/cloud-conv-begin-seal" => {
                     let parsed: CloudConvBeginSealRpcReq = parse_rpc!(&body);
-                    let resp = do_cloud_conv_begin_seal(meta, &parsed);
+                    let resp = do_cloud_conv_begin_seal(meta, &clock, &parsed);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.barrier_deadline_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-begin-release" => {
                     let parsed: CloudConvBeginReleaseRpcReq = parse_rpc!(&body);
-                    let resp = do_cloud_conv_begin_release(meta, &parsed);
+                    let resp = do_cloud_conv_begin_release(meta, &clock, &parsed);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.barrier_deadline_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-clear-seal-barrier" => {
@@ -4347,6 +4364,73 @@ mod wasm_do {
                     .unwrap_or(true);
             }
 
+            // Scheduled `release_after_ms` auto-release (RFC-016 §4.2): fire the exact owner
+            // release path for each due isolated `bot_automated` conversation. Busy conversations
+            // refuse in `ConversationDO` (`NotIdle`) and stay `active` — never interrupted.
+            let mut remaining_scheduled_releases_due = plan.scheduled_releases_due;
+            let mut scheduled_releases_released = 0usize;
+            if plan.scheduled_releases_due && cloud_conv_dispatch_available {
+                let due_releases = counted_meta
+                    .read(|r| catalog::list_due_scheduled_release_conversations(r, clock.now_ms(), 8))
+                    .unwrap_or_default();
+                let stub = self.env.durable_object("PIKA_DO").ok().and_then(|ns| ns.get_by_name(&uid).ok());
+                if let Some(ref stub) = stub {
+                    for due in &due_releases {
+                        let outcome = crate::cloud_edge::wasm::release_scheduled_conversation(
+                            &self.env,
+                            &worker_cfg,
+                            stub,
+                            &uid,
+                            &due.id,
+                            "alarm_scheduled_release",
+                        )
+                        .await;
+                        match outcome {
+                            crate::cloud_edge::wasm::ScheduledReleaseOutcome::Released => {
+                                scheduled_releases_released += 1;
+                            }
+                            crate::cloud_edge::wasm::ScheduledReleaseOutcome::Transient => {
+                                // Per-row short backoff (`Astra P1-6`): never retry every alarm tick.
+                                let attempt_now = clock.now_ms();
+                                let next_at = attempt_now.saturating_add(
+                                    catalog::CLOUD_SCHEDULED_RELEASE_TRANSIENT_BACKOFF_MS,
+                                );
+                                let _ = counted_meta.tx(|tx| {
+                                    catalog::record_scheduled_release_attempt_tx(
+                                        tx,
+                                        &due.id,
+                                        next_at,
+                                        attempt_now,
+                                    )?;
+                                    Ok(())
+                                });
+                            }
+                            crate::cloud_edge::wasm::ScheduledReleaseOutcome::NotIdle
+                            | crate::cloud_edge::wasm::ScheduledReleaseOutcome::Blocked => {
+                                // Busy / active-op / wake guard (`Astra P1-6` + `P1-7`): record the
+                                // per-row backoff so a long-running isolated run never hot-loops.
+                                let attempt_now = clock.now_ms();
+                                let next_at = attempt_now.saturating_add(
+                                    catalog::CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS,
+                                );
+                                let _ = counted_meta.tx(|tx| {
+                                    catalog::record_scheduled_release_attempt_tx(
+                                        tx,
+                                        &due.id,
+                                        next_at,
+                                        attempt_now,
+                                    )?;
+                                    Ok(())
+                                });
+                            }
+                        }
+                    }
+                }
+                remaining_scheduled_releases_due = counted_meta
+                    .read(|r| Ok(!catalog::list_due_scheduled_release_conversations(r, clock.now_ms(), 1)?.is_empty()))
+                    .unwrap_or(true);
+            }
+
             // Re-read due flags and earliest future retry/schedule timestamp in ONE consistent
             // snapshot at `post_drain_now_ms` so transient backoff retries (e.g. `#room` delivery
             // or pause-cutoff abort `next_retry_at > now`) are never stranded without a follow-up
@@ -4361,6 +4445,11 @@ mod wasm_do {
                     if plan.room_deliveries_due && cloud_conv_dispatch_available {
                         remaining_room_deliveries_due =
                             !catalog::list_due_relay_cloud_deliveries(r, post_drain_now_ms, 1)?
+                                .is_empty();
+                    }
+                    if plan.scheduled_releases_due && cloud_conv_dispatch_available {
+                        remaining_scheduled_releases_due =
+                            !catalog::list_due_scheduled_release_conversations(r, post_drain_now_ms, 1)?
                                 .is_empty();
                     }
                     next_control_plane_retry_alarm_ms(r, post_drain_now_ms)
@@ -4379,7 +4468,8 @@ mod wasm_do {
                 remaining_waking_waits_due || remaining_cloud_agent_wakes_due,
                 remaining_bot_automations_due
                     || remaining_webhook_outbox_due
-                    || remaining_room_deliveries_due,
+                    || remaining_room_deliveries_due
+                    || remaining_scheduled_releases_due,
                 cloud_conv_dispatch_available,
                 post_drain_now_ms,
             );
@@ -4402,6 +4492,8 @@ mod wasm_do {
                     "botAutomationsDue": remaining_bot_automations_due,
                     "webhookOutboxDue": remaining_webhook_outbox_due,
                     "roomDeliveriesDue": remaining_room_deliveries_due,
+                    "scheduledReleasesDue": remaining_scheduled_releases_due,
+                    "scheduledReleasesReleased": scheduled_releases_released,
                 }),
             )
         }

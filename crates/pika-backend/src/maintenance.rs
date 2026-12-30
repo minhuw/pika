@@ -938,6 +938,10 @@ pub struct AlarmPlan {
     /// True when one or more `relay_cloud_deliveries` rows are due for `#room` Bot wake dispatch.
     #[serde(default)]
     pub room_deliveries_due: bool,
+    /// True when one or more `'active'` `bot_automated` conversations have
+    /// `release_after_ms <= now_ms` and are due for scheduled auto-release (`RFC-016` §4.2).
+    #[serde(default)]
+    pub scheduled_releases_due: bool,
 }
 
 /// Computes lightweight SQLite-only maintenance work for `PikaDO::alarm()` (`0` R2 I/O).
@@ -970,6 +974,7 @@ pub fn plan_alarm_jobs<M: Meta>(
         bot_automations_due,
         webhook_outbox_due,
         room_deliveries_due,
+        scheduled_releases_due,
     ) = meta
         .tx(|tx| {
                 // 0. Expire released isolated Bot conversation archives past TTL (pure SQLite -> retired_objects).
@@ -1071,6 +1076,9 @@ pub fn plan_alarm_jobs<M: Meta>(
                     !catalog::list_due_bot_webhook_outbox(r, now_ms, 1)?.is_empty();
                 let room_deliveries_due =
                     !catalog::list_due_relay_cloud_deliveries(r, now_ms, 1)?.is_empty();
+                let scheduled_releases_due =
+                    !catalog::list_due_scheduled_release_conversations(r, now_ms, 1)?.is_empty();
+                let next_release_ms = catalog::earliest_pending_release_after_ms(r, now_ms)?;
 
                 let leftover = more_seals
                     || links.has_more
@@ -1079,7 +1087,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                         >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
                 let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
                 let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
-                let next = [deadline, cloud_deadlines.next_future_ms, next_leftover]
+                let next = [deadline, cloud_deadlines.next_future_ms, next_leftover, next_release_ms]
                     .into_iter()
                     .flatten()
                     .filter(|&t| t > now_ms)
@@ -1092,6 +1100,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                     bot_automations_due,
                     webhook_outbox_due,
                     room_deliveries_due,
+                    scheduled_releases_due,
                 ))
             })
             .map_err(downcast_core_err)?;
@@ -1108,6 +1117,7 @@ pub fn plan_alarm_jobs<M: Meta>(
         bot_automations_due,
         webhook_outbox_due,
         room_deliveries_due,
+        scheduled_releases_due,
     })
 }
 

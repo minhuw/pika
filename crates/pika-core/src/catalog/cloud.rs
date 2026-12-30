@@ -15,7 +15,7 @@ use crate::{CoreResult, EngineConfig, sql_params};
 
 use super::{
     AttentionItemRow, BoundedSweepResult, chunk_params, dedup_strs, delete_setting,
-    get_blob_setting, placeholders, set_blob_setting, set_u64_setting,
+    get_blob_setting, placeholders, set_blob_setting,
 };
 
 /// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
@@ -52,23 +52,113 @@ pub const CLOUD_MODEL_META_SETTING_PREFIX: &str = "cloud:model_meta:";
 /// `settings` key prefix for the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier
 /// (`cloud:sealing:<convId>`, zero schema change; `WaitLifecycle.tla` `~convSealed`).
 pub const CLOUD_SEALING_BARRIER_PREFIX: &str = "cloud:sealing:";
+/// Tentative release barrier self-healing deadline (`begin_release` arms `repair_deadline_ms`).
+pub const CLOUD_RELEASE_BARRIER_REPAIR_MS: i64 = 30_000;
 
 pub fn cloud_sealing_barrier_setting_key(conv_id: &str) -> String {
     format!("{CLOUD_SEALING_BARRIER_PREFIX}{conv_id}")
 }
 
+/// Owning attempt data persisted in `cloud_release_barriers` (`mode` seal|release, unique
+/// `release_token`, and release self-healing `deadline_ms` exclusively on this table).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSealingBarrier {
+    pub token: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<i64>,
+}
+
+pub fn get_cloud_conv_sealing_barrier(
+    r: &dyn MetaRead,
+    conv_id: &str,
+) -> Result<Option<CloudConvSealingBarrier>> {
+    r.query_opt_map(
+        "SELECT release_token, mode, deadline_ms FROM cloud_release_barriers \
+         WHERE conversation_id = ?1",
+        sql_params!(conv_id),
+        |row| {
+            Ok(CloudConvSealingBarrier {
+                token: row.get_str(0)?.to_owned(),
+                mode: row.get_str(1)?.to_owned(),
+                deadline_ms: row.get_opt_i64(2)?,
+            })
+        },
+    )
+}
+
 /// Returns `true` iff the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier is set for
 /// `conv_id`.
 pub fn is_cloud_conv_sealing_or_releasing(r: &dyn MetaRead, conv_id: &str) -> Result<bool> {
-    let key = cloud_sealing_barrier_setting_key(conv_id);
-    Ok(get_blob_setting(r, &key)?.is_some())
+    r.exists(
+        "SELECT 1 FROM cloud_release_barriers WHERE conversation_id = ?1 LIMIT 1",
+        sql_params!(conv_id),
+    )
 }
 
-/// Clears the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier for `conv_id` (on rollback
-/// when `ConversationDO` rejects, or automatically on commit/delete).
+/// Result of attempting to abort a barrier with an owning attempt token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearSealBarrierOutcome {
+    Cleared,
+    NotSet,
+    TokenMismatch,
+}
+
+/// Token-fenced abort/release rollback: deletes the barrier row ONLY when `token` matches the
+/// persisted owning attempt. Never touches `cloud_conversations.repair_state`/`repair_deadline_ms`.
+pub fn clear_cloud_conv_sealing_barrier_with_token_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    token: &str,
+) -> Result<ClearSealBarrierOutcome> {
+    let Some(barrier) = get_cloud_conv_sealing_barrier(tx, conv_id)? else {
+        return Ok(ClearSealBarrierOutcome::NotSet);
+    };
+    let token = token.trim();
+    if token.is_empty() || barrier.token.is_empty() || barrier.token != token {
+        return Ok(ClearSealBarrierOutcome::TokenMismatch);
+    }
+    clear_cloud_conv_sealing_barrier_tx(tx, conv_id)?;
+    Ok(ClearSealBarrierOutcome::Cleared)
+}
+
+/// 2PC disposition for the tentative `cloud:sealing:<id>` barrier when `ConversationDO`
+/// `/__internal/release` returns/fails. Only an explicit pre-commit 4xx rejection aborts the
+/// barrier; a 5xx/transport/timeout error is ambiguous (the DO may already have committed
+/// `released`) and MUST keep the barrier for idempotent `finish_release` retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseBarrierDisposition {
+    Abort,
+    KeepForRetry,
+}
+
+pub const fn release_barrier_disposition_after_conv_error(
+    status: Option<u16>,
+) -> ReleaseBarrierDisposition {
+    match status {
+        Some(400..=499) => ReleaseBarrierDisposition::Abort,
+        _ => ReleaseBarrierDisposition::KeepForRetry,
+    }
+}
+
+/// A failure from `PikaDO /__internal/cloud-conv-release` (`finish_release`) happens only after
+/// `ConversationDO` committed `released` (200); never abort the barrier—PikaDO retries
+/// `finish_release` idempotently with the barrier intact.
+pub const fn release_barrier_disposition_after_finish_error(
+    _status: Option<u16>,
+) -> ReleaseBarrierDisposition {
+    ReleaseBarrierDisposition::KeepForRetry
+}
+
+/// Clears the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier row for `conv_id`.
+/// Archive `cloud_conversations.repair_state`/`repair_deadline_ms` are NEVER touched here.
 pub fn clear_cloud_conv_sealing_barrier_tx(tx: &mut dyn MetaTx, conv_id: &str) -> Result<()> {
-    let key = cloud_sealing_barrier_setting_key(conv_id);
-    delete_setting(tx, &key)
+    tx.execute(
+        "DELETE FROM cloud_release_barriers WHERE conversation_id = ?1",
+        sql_params!(conv_id),
+    )?;
+    Ok(())
 }
 
 /// Persisted optional per-conversation model metadata hints stored in `settings` under
@@ -649,6 +739,7 @@ sql_table_row! {
         },
         pub logical_key: Option<String>,
         pub release_after_ms: Option<i64>,
+        pub release_next_attempt_at: Option<i64>,
         pub archive_expires_at_ms: Option<i64>,
     }
 }
@@ -1176,6 +1267,7 @@ pub fn create_cloud_conversation(
         trust_class: params.trust_class,
         logical_key: params.logical_key.clone(),
         release_after_ms: params.release_after_ms,
+        release_next_attempt_at: None,
         archive_expires_at_ms: None,
     };
     row.insert(tx)?;
@@ -1914,10 +2006,18 @@ pub fn latch_cloud_data_access_mode(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BeginSealOrReleaseOutcome {
-    /// Atomic barrier `cloud:sealing:<conv_id> = 1` acquired on `'active'` conversation with zero
-    /// active/waking `waits`. Subsequent `register_wait_tx` calls are rejected with
-    /// `RegisterWaitOutcome::ConversationSealed` until cleared or committed.
-    Acquired(Box<CloudConversationRow>),
+    /// Atomic barrier `cloud:sealing:<conv_id>` acquired on an `'active'` conversation with zero
+    /// active/waking `waits`, carrying the unique owning-attempt `release_token`.
+    Acquired {
+        row: Box<CloudConversationRow>,
+        release_token: String,
+        barrier_deadline_ms: Option<i64>,
+    },
+    /// Refused when a live tentative barrier is already held for this conversation (single-owner
+    /// exclusivity: never overwrite an existing barrier token).
+    BarrierInProgress { mode: String },
+    /// Refused for release while an archive repair is pending (retryable once repair completes).
+    ArchiveRepairPending,
     /// Conversation is already `'sealed'` (when `mode == "seal"`).
     AlreadySealed(Box<CloudConversationRow>),
     /// Conversation is already `'released'` (when `mode == "release"`).
@@ -1927,6 +2027,9 @@ pub enum BeginSealOrReleaseOutcome {
     NotIsolatedBotAutomated(CloudOwnerKind),
     /// Refused per `WaitLifecycle.tla` `PikaBeginSeal`: active or waking `waits` exist.
     ActiveWaitsBlocking,
+    /// Refused (release only): pending Cloud Agent wakes exist (`Astra P1-7` — never release an
+    /// isolated run while PikaDO still owns local wakeup work).
+    PendingWakesOrOpsBlocking,
     /// Conversation is in an incompatible lifecycle state.
     InvalidLifecycle(CloudLifecycleState),
     /// Conversation is `'deleting'` or permanently deleted.
@@ -1945,6 +2048,7 @@ pub fn begin_cloud_conv_seal_or_release_tx(
     tx: &mut dyn MetaTx,
     conv_id: &str,
     mode: &str,
+    now_ms: i64,
 ) -> Result<BeginSealOrReleaseOutcome> {
     if !matches!(mode, "seal" | "release") {
         bail!("invalid seal/release barrier mode {mode:?} (expected \"seal\" or \"release\")");
@@ -1989,19 +2093,47 @@ pub fn begin_cloud_conv_seal_or_release_tx(
         CloudLifecycleState::Active => {}
     }
 
+    if let Some(existing) = get_cloud_conv_sealing_barrier(tx, conv_id)? {
+        return Ok(BeginSealOrReleaseOutcome::BarrierInProgress {
+            mode: existing.mode,
+        });
+    }
+
     if mode == "release" && row.owner_kind != CloudOwnerKind::BotAutomated {
         return Ok(BeginSealOrReleaseOutcome::NotIsolatedBotAutomated(
             row.owner_kind,
         ));
     }
+    if mode == "release" && row.repair_state != CloudRepairState::None {
+        return Ok(BeginSealOrReleaseOutcome::ArchiveRepairPending);
+    }
 
     if super::bots::has_active_or_waking_waits_for_conv(tx, conv_id)? {
         return Ok(BeginSealOrReleaseOutcome::ActiveWaitsBlocking);
     }
+    if mode == "release" && has_pending_wakes_or_active_ops_for_conv(tx, conv_id)? {
+        return Ok(BeginSealOrReleaseOutcome::PendingWakesOrOpsBlocking);
+    }
 
-    let key = cloud_sealing_barrier_setting_key(conv_id);
-    set_u64_setting(tx, &key, 1)?;
-    Ok(BeginSealOrReleaseOutcome::Acquired(Box::new(row)))
+    let token: String = tx
+        .query_scalar("SELECT lower(hex(randomblob(16)))", &[])?
+        .unwrap_or_default();
+    if token.is_empty() {
+        bail!("failed to mint release barrier token for {conv_id}");
+    }
+    let deadline_ms = (mode == "release")
+        .then(|| now_ms.saturating_add(CLOUD_RELEASE_BARRIER_REPAIR_MS));
+    tx.execute(
+        "INSERT INTO cloud_release_barriers \
+            (conversation_id, release_token, mode, deadline_ms, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        sql_params!(conv_id, &token, mode, deadline_ms, now_ms, now_ms),
+    )?;
+    Ok(BeginSealOrReleaseOutcome::Acquired {
+        row: Box::new(row),
+        release_token: token,
+        barrier_deadline_ms: deadline_ms,
+    })
 }
 
 // ============================================================================
@@ -2129,6 +2261,10 @@ pub enum ReleaseCloudConversationOutcome {
     /// Refused when `row.owner_kind != CloudOwnerKind::BotAutomated`.
     NotIsolatedBotAutomated(CloudOwnerKind),
     ActiveWaitsBlockingRelease,
+    /// Refused while pending Cloud Agent wakes exist (`Astra P1-7`).
+    PendingWakesOrOpsBlockingRelease,
+    /// `release_token` does not match the owning attempt persisted on the release barrier.
+    ReleaseBarrierTokenMismatch,
     InvalidLifecycle(CloudLifecycleState),
     Deleted {
         conversation_id: String,
@@ -2148,6 +2284,30 @@ pub fn release_cloud_conversation_tx(
     id: &str,
     retention_ms: Option<i64>,
     now_ms: i64,
+) -> Result<ReleaseCloudConversationOutcome> {
+    release_cloud_conversation_impl(tx, id, retention_ms, now_ms, None, false)
+}
+
+/// Token-fenced finish-release used by `PikaDO /__internal/cloud-conv-release`: when a release
+/// barrier is set, `release_token` MUST equal the persisted owning attempt token. A delayed
+/// finish from attempt A can never release/commit attempt B's barrier.
+pub fn release_cloud_conversation_with_token_tx(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    retention_ms: Option<i64>,
+    now_ms: i64,
+    release_token: Option<&str>,
+) -> Result<ReleaseCloudConversationOutcome> {
+    release_cloud_conversation_impl(tx, id, retention_ms, now_ms, release_token, true)
+}
+
+fn release_cloud_conversation_impl(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    retention_ms: Option<i64>,
+    now_ms: i64,
+    release_token: Option<&str>,
+    enforce_barrier_token: bool,
 ) -> Result<ReleaseCloudConversationOutcome> {
     let Some(row) = get_cloud_conversation(tx, id)? else {
         if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
@@ -2181,8 +2341,29 @@ pub fn release_cloud_conversation_tx(
         ));
     }
 
+    if enforce_barrier_token {
+        let barrier = get_cloud_conv_sealing_barrier(tx, id)?;
+        let token = release_token.map(str::trim).filter(|s| !s.is_empty());
+        match (barrier, token) {
+            (Some(barrier), Some(token))
+                if barrier.mode == "release" && !barrier.token.is_empty() && barrier.token == token =>
+            {}
+            (None, None) => {}
+            _ => return Ok(ReleaseCloudConversationOutcome::ReleaseBarrierTokenMismatch),
+        }
+    }
+
     if super::bots::has_active_or_waking_waits_for_conv(tx, id)? {
         return Ok(ReleaseCloudConversationOutcome::ActiveWaitsBlockingRelease);
+    }
+    // Once the tentative release barrier is set, `begin_release` already verified there were no
+    // pending wakes and any late callback is transient-retried (never queued/ACKed), so the
+    // commit-phase `finish_release` retry is idempotent even if called again after a transient
+    // PikaDO failure.
+    if !is_cloud_conv_sealing_or_releasing(tx, id)?
+        && has_pending_wakes_or_active_ops_for_conv(tx, id)?
+    {
+        return Ok(ReleaseCloudConversationOutcome::PendingWakesOrOpsBlockingRelease);
     }
 
     let ttl = retention_ms
@@ -2200,6 +2381,7 @@ pub fn release_cloud_conversation_tx(
              sealed_entry_count = NULL, \
              sealed_inbox_count = NULL, \
              sealed_sha256 = NULL, \
+             release_next_attempt_at = NULL, \
              archive_expires_at_ms = ?2, \
              updated_at = ?3 \
          WHERE id = ?1 AND lifecycle_state = 'active' AND owner_kind = 'bot_automated'",
@@ -2301,6 +2483,7 @@ pub enum BeginArchiveRepairOutcome {
         conversation_id: String,
         init_nonce: String,
     },
+    ReleaseInProgress,
     NotFound,
 }
 
@@ -2340,6 +2523,10 @@ pub fn begin_cloud_archive_repair_tx(
         CloudLifecycleState::Active => {}
     }
 
+    if is_cloud_conv_sealing_or_releasing(tx, id)? {
+        return Ok(BeginArchiveRepairOutcome::ReleaseInProgress);
+    }
+
     let old_session_id = row.session_id.clone();
     withdraw_cloud_archive_stream_tx(tx, cfg, uid, &old_session_id, now_ms)?;
 
@@ -2353,7 +2540,8 @@ pub fn begin_cloud_archive_repair_tx(
              repair_deadline_ms = ?3, \
              archive_state = 'pending', \
              updated_at = ?4 \
-         WHERE id = ?1 AND lifecycle_state = 'active'",
+         WHERE id = ?1 AND lifecycle_state = 'active' \
+           AND NOT EXISTS (SELECT 1 FROM cloud_release_barriers WHERE conversation_id = ?1)",
         sql_params!(id, new_session_id, repair_deadline_ms, now_ms),
     )?;
     if changed != 1 {
@@ -2517,12 +2705,22 @@ pub struct ClaimedCloudPurge {
     pub attempts: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedReleaseBarrier {
+    pub conversation_id: String,
+    pub release_token: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudMaintenanceBegin {
     pub expired_init_folded: usize,
     pub repairs: Vec<ClaimedCloudRepair>,
     pub purges: Vec<ClaimedCloudPurge>,
+    /// Expired tentative release barriers to reconcile against `ConversationDO` ground truth.
+    #[serde(default)]
+    pub release_barriers: Vec<ClaimedReleaseBarrier>,
     pub lease_alarm_ms: Option<i64>,
 }
 
@@ -2588,6 +2786,31 @@ pub fn cloud_maintenance_begin_tx(
         });
     }
 
+    // 2b. Claim up to 4 due tentative release barriers (armed by `begin_release`).
+    let due_barriers = tx.query(
+        "SELECT b.conversation_id, b.release_token \
+         FROM cloud_release_barriers b \
+         JOIN cloud_conversations c ON c.id = b.conversation_id \
+         WHERE b.mode = 'release' AND b.deadline_ms IS NOT NULL AND b.deadline_ms <= ?1 \
+           AND c.lifecycle_state = 'active' \
+         ORDER BY b.deadline_ms ASC, b.conversation_id ASC LIMIT ?2",
+        sql_params!(now_ms, CLOUD_MAINT_MAX_REPAIRS as i64),
+    )?;
+    let mut release_barriers = Vec::with_capacity(due_barriers.len());
+    for row in due_barriers {
+        let conversation_id = row.get_str(0)?.to_owned();
+        let release_token = row.get_str(1)?.to_owned();
+        tx.execute(
+            "UPDATE cloud_release_barriers SET deadline_ms = ?2, updated_at = ?3 \
+             WHERE conversation_id = ?1 AND release_token = ?4",
+            sql_params!(&conversation_id, repair_lease, now_ms, &release_token),
+        )?;
+        release_barriers.push(ClaimedReleaseBarrier {
+            conversation_id,
+            release_token,
+        });
+    }
+
     // 3. Claim up to 8 due purges.
     let purge_lease = now_ms.saturating_add(CLOUD_PURGE_LEASE_MS);
     let due_purges = tx.query(
@@ -2618,7 +2841,7 @@ pub fn cloud_maintenance_begin_tx(
     }
 
     let lease_candidates = [
-        (!repairs.is_empty()).then_some(repair_lease),
+        (!repairs.is_empty() || !release_barriers.is_empty()).then_some(repair_lease),
         (!purges.is_empty()).then_some(purge_lease),
     ];
     let lease_alarm_ms = match lease_candidates.into_iter().flatten().min() {
@@ -2630,6 +2853,7 @@ pub fn cloud_maintenance_begin_tx(
         expired_init_folded,
         repairs,
         purges,
+        release_barriers,
         lease_alarm_ms,
     })
 }
@@ -2900,6 +3124,11 @@ pub fn defer_due_cloud_maintenance_disabled_tx(
          WHERE lifecycle_state = 'active' AND repair_state = 'pending' AND repair_deadline_ms <= ?1",
         sql_params!(now_ms, next_alarm_ms),
     )?;
+    let _ = tx.execute(
+        "UPDATE cloud_release_barriers SET deadline_ms = ?2, updated_at = ?1 \
+         WHERE mode = 'release' AND deadline_ms IS NOT NULL AND deadline_ms <= ?1",
+        sql_params!(now_ms, next_alarm_ms),
+    )?;
     let deferred_purges = tx.execute(
         "UPDATE pending_cloud_purges \
          SET next_retry_at = ?2, claim_token = NULL \
@@ -2947,6 +3176,10 @@ pub fn inspect_cloud_maintenance_deadlines(
          LIMIT 1",
         sql_params!(now_ms),
     )? || r.exists(
+        "SELECT 1 FROM cloud_release_barriers \
+         WHERE mode = 'release' AND deadline_ms IS NOT NULL AND deadline_ms <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
         "SELECT 1 FROM pending_cloud_purges WHERE next_retry_at <= ?1 LIMIT 1",
         sql_params!(now_ms),
     )?;
@@ -2964,13 +3197,19 @@ pub fn inspect_cloud_maintenance_deadlines(
            AND repair_deadline_ms > ?1",
         now_ms,
     )?;
+    let f_barrier = min_future_i64(
+        r,
+        "SELECT MIN(deadline_ms) FROM cloud_release_barriers \
+         WHERE mode = 'release' AND deadline_ms IS NOT NULL AND deadline_ms > ?1",
+        now_ms,
+    )?;
     let f_purge = min_future_i64(
         r,
         "SELECT MIN(next_retry_at) FROM pending_cloud_purges WHERE next_retry_at > ?1",
         now_ms,
     )?;
 
-    let next_future_ms = [f_init, f_repair, f_purge]
+    let next_future_ms = [f_init, f_repair, f_barrier, f_purge]
         .into_iter()
         .flatten()
         .min();
@@ -3048,17 +3287,165 @@ pub fn inspect_cloud_gc_deadlines(r: &dyn MetaRead, now_ms: i64) -> Result<Cloud
     })
 }
 
+/// Per-row retry backoff for a scheduled `release_after_ms` auto-release attempt that found the
+/// isolated run busy (`NotIdle` / active waits / pending wakes / ConversationDO busy) (`Astra P1-6`).
+pub const CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS: i64 = 60_000;
+/// Short per-row retry backoff after a transient HTTP/transport failure while releasing.
+pub const CLOUD_SCHEDULED_RELEASE_TRANSIENT_BACKOFF_MS: i64 = 5_000;
+
+/// PikaDO-side blocker that makes a scheduled auto-release unsafe or futile (`Astra P1-7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduledReleaseBlocker {
+    ActiveWaits,
+    PendingWakes,
+}
+
+impl ScheduledReleaseBlocker {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveWaits => "active_waits",
+            Self::PendingWakes => "pending_wakes",
+        }
+    }
+}
+
+/// SQL predicate true iff no PikaDO-side active wait or pending Cloud Agent wake references
+/// this `cloud_conversations` row (active turns/tools are owned by `ConversationDO`).
+const SCHEDULED_RELEASE_UNBLOCKED_SQL: &str =
+    "NOT EXISTS (SELECT 1 FROM waits w \
+        WHERE w.conversation_id = cloud_conversations.id \
+          AND w.state IN ('active', 'waking_event', 'waking_deadline')) \
+     AND NOT EXISTS (SELECT 1 FROM cloud_agent_inbox i \
+        WHERE i.conversation_id = cloud_conversations.id \
+          AND i.wake_status IN ('pending', 'wake_in_flight'))";
+
+/// True when `conv_id` has a pending/wake-in-flight `cloud_agent_inbox` wake (`Astra P1-7`).
+pub fn has_pending_wakes_or_active_ops_for_conv(r: &dyn MetaRead, conv_id: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM cloud_agent_inbox \
+         WHERE conversation_id = ?1 AND wake_status IN ('pending', 'wake_in_flight') LIMIT 1",
+        sql_params!(conv_id),
+    )
+}
+
+/// Returns the first PikaDO-side blocker for a scheduled auto-release of `conv_id`, if any.
+pub fn scheduled_release_blocker(
+    r: &dyn MetaRead,
+    conv_id: &str,
+) -> Result<Option<ScheduledReleaseBlocker>> {
+    if super::bots::has_active_or_waking_waits_for_conv(r, conv_id)? {
+        return Ok(Some(ScheduledReleaseBlocker::ActiveWaits));
+    }
+    if r.exists(
+        "SELECT 1 FROM cloud_agent_inbox \
+         WHERE conversation_id = ?1 AND wake_status IN ('pending', 'wake_in_flight') LIMIT 1",
+        sql_params!(conv_id),
+    )? {
+        return Ok(Some(ScheduledReleaseBlocker::PendingWakes));
+    }
+    Ok(None)
+}
+
+/// Records the per-row backoff timestamp after a scheduled auto-release attempt that did not
+/// release (`NotIdle` / `Blocked` / `Transient`) (`Astra P1-6`). The due query skips the row until
+/// `release_next_attempt_at <= now_ms`, so a busy run never hot-loops the alarm every tick.
+pub fn record_scheduled_release_attempt_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    next_attempt_at: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE cloud_conversations \
+         SET release_next_attempt_at = ?2, updated_at = ?3 \
+         WHERE id = ?1 AND lifecycle_state = 'active' AND owner_kind = 'bot_automated'",
+        sql_params!(conv_id, next_attempt_at, now_ms),
+    )? > 0)
+}
+
+/// Lists due scheduled-release candidates (`RFC-016` §4.2): `'active'` isolated
+/// `bot_automated` conversations whose `release_after_ms <= now_ms` and whose per-row backoff
+/// (`release_next_attempt_at`) has elapsed, oldest first. Rows currently guarded by an active or
+/// waking wait or a pending Cloud Agent wake are excluded (`Astra P1-7`); active turn/tool state
+/// is enforced authoritatively inside `ConversationDO` on the scheduled freeze call.
+pub fn list_due_scheduled_release_conversations(
+    r: &dyn MetaRead,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<CloudConversationRow>> {
+    let fetch_lim = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} INDEXED BY idx_cloud_conversations_release_after \
+             WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' \
+               AND release_after_ms IS NOT NULL AND release_after_ms <= ?1 \
+               AND (release_next_attempt_at IS NULL OR release_next_attempt_at <= ?1) \
+               AND {} \
+             ORDER BY release_after_ms ASC, id ASC LIMIT ?2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+            SCHEDULED_RELEASE_UNBLOCKED_SQL,
+        ),
+        sql_params!(now_ms, fetch_lim),
+        CloudConversationRow::from_row,
+    )
+}
+
+/// Earliest future time an `'active'` `bot_automated` conversation needs scheduled-release
+/// attention, for alarm arming: the next future `release_after_ms`, a due row's future
+/// `release_next_attempt_at` backoff, or a bounded retry when a due row is currently guarded by
+/// active waits/pending wakes (`Astra P1-6` / `P1-7`). `None` when nothing is pending.
+pub fn earliest_pending_release_after_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
+    let future_release = min_future_i64(
+        r,
+        "SELECT MIN(release_after_ms) FROM cloud_conversations \
+         WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' \
+           AND release_after_ms IS NOT NULL AND release_after_ms > ?1",
+        now_ms,
+    )?;
+    let retry_backoff = r
+        .query_opt(
+            "SELECT MIN(release_next_attempt_at) FROM cloud_conversations \
+             WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' \
+               AND release_after_ms IS NOT NULL AND release_after_ms <= ?1 \
+               AND release_next_attempt_at IS NOT NULL AND release_next_attempt_at > ?1",
+            sql_params!(now_ms),
+        )?
+        .map(|row| row.get_opt_i64(0))
+        .transpose()?
+        .flatten();
+    let blocked_due = r.exists(
+        &format!(
+            "SELECT 1 FROM cloud_conversations INDEXED BY idx_cloud_conversations_release_after \
+             WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' \
+               AND release_after_ms IS NOT NULL AND release_after_ms <= ?1 \
+               AND (release_next_attempt_at IS NULL OR release_next_attempt_at <= ?1) \
+               AND NOT ({SCHEDULED_RELEASE_UNBLOCKED_SQL}) \
+             LIMIT 1"
+        ),
+        sql_params!(now_ms),
+    )?;
+    let blocked_retry = blocked_due.then_some(now_ms.saturating_add(CLOUD_SCHEDULED_RELEASE_BUSY_BACKOFF_MS));
+    Ok([future_release, retry_backoff, blocked_retry]
+        .into_iter()
+        .flatten()
+        .min())
+}
+
 /// Computes `followup_alarm_ms` after a `CloudMaintenance` / delete / activation transaction
 /// (`RFC-010` §4.1.3, `Astra P2-04`): covers remaining due work (`now_ms + 5_000`) and
-/// `MIN(future deadlines)` across BOTH `CloudMaintenance` and `SweepGc` cloud GC tables.
+/// `MIN(future deadlines)` across BOTH `CloudMaintenance` and `SweepGc` cloud GC tables
+/// and the earliest pending scheduled `release_after_ms` (`RFC-016` §4.2).
 pub fn compute_cloud_followup_alarm_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
     let maint = inspect_cloud_maintenance_deadlines(r, now_ms)?;
     let gc = inspect_cloud_gc_deadlines(r, now_ms)?;
-    let mut next = [maint.next_future_ms, gc.next_future_ms]
+    let release_next = earliest_pending_release_after_ms(r, now_ms)?;
+    let has_due_release = !list_due_scheduled_release_conversations(r, now_ms, 1)?.is_empty();
+    let mut next = [maint.next_future_ms, gc.next_future_ms, release_next]
         .into_iter()
         .flatten()
         .min();
-    if maint.has_due || gc.has_due {
+    if maint.has_due || gc.has_due || has_due_release {
         let due_retry = now_ms.saturating_add(CLOUD_MAINT_FOLLOWUP_DUE_MS);
         next = Some(next.map_or(due_retry, |f| f.min(due_retry)));
     }

@@ -966,9 +966,7 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
     assert_eq!(meta_ok["ignored"], false);
     let fetched = do_cloud_conv_get(
         &h.meta,
-        &CloudConvAccessRpcReq {
-            id: conv_id.clone(),
-        },
+        &CloudConvAccessRpcReq { id: conv_id.clone(), ..Default::default() },
     )
     .into_result()
     .unwrap();
@@ -1627,7 +1625,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
         .into_result()
         .unwrap();
     assert_eq!(
-        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone() })
+        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone(), ..Default::default() })
             .into_result()
             .unwrap()
             .conversation
@@ -1651,7 +1649,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
         .into_result()
         .unwrap();
     assert_eq!(
-        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone() })
+        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone(), ..Default::default() })
             .into_result()
             .unwrap()
             .conversation
@@ -1672,7 +1670,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
         .into_result()
         .unwrap();
     assert_eq!(
-        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone() })
+        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone(), ..Default::default() })
             .into_result()
             .unwrap()
             .conversation
@@ -1701,7 +1699,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
     assert_eq!(web_resp.config_sync["tools"]["memory"], false);
 
     // Reload from SQLite via GET to prove persisted state matches!
-    let reloaded = do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone() })
+    let reloaded = do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid.clone(), ..Default::default() })
         .into_result()
         .unwrap();
     assert_eq!(
@@ -1870,7 +1868,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
     assert_eq!(err_160k.status, 409);
     assert_eq!(err_160k.code, "context_exceeds_target_model_window");
     assert_eq!(
-        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid_win })
+        do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: cid_win, ..Default::default() })
             .into_result()
             .unwrap()
             .conversation

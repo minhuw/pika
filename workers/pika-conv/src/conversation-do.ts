@@ -251,7 +251,12 @@ const HOST_SCHEMA_STATEMENTS = [
 		active_target_doc_id TEXT,
 		active_target_room TEXT,
 		active_turn_hops INTEGER NOT NULL DEFAULT 0,
-		active_admission_id TEXT
+		active_admission_id TEXT,
+		bot_budget_exceeded INTEGER NOT NULL DEFAULT 0 CHECK (bot_budget_exceeded IN (0, 1)),
+		bot_budget_reason TEXT,
+		bot_budget_recorded_turn INTEGER NOT NULL DEFAULT 0,
+		bot_budget_recorded_usd_micros INTEGER NOT NULL DEFAULT 0,
+		bot_usage_reconcile_pending INTEGER NOT NULL DEFAULT 0 CHECK (bot_usage_reconcile_pending IN (0, 1))
 	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS host_entry_times (
 		entry_id INTEGER PRIMARY KEY,
@@ -269,6 +274,18 @@ const HOST_SCHEMA_STATEMENTS = [
 		acked_offset INTEGER NOT NULL DEFAULT 0,
 		next_byte_offset INTEGER NOT NULL DEFAULT 0,
 		outbox_bytes INTEGER NOT NULL DEFAULT 0
+	) STRICT`,
+	`CREATE TABLE IF NOT EXISTS host_bot_budget_usage (
+		turn_uuid TEXT PRIMARY KEY,
+		bot_id TEXT NOT NULL,
+		tokens INTEGER NOT NULL DEFAULT 0,
+		usd_micros INTEGER NOT NULL DEFAULT 0,
+		pricing_status TEXT NOT NULL DEFAULT 'unpriced',
+		delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_retry_at INTEGER,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
 	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS host_staged_refs (
 		outbox_seq INTEGER PRIMARY KEY,
@@ -399,6 +416,15 @@ function extractApiErrorCode(body: Record<string, unknown> | null): string {
 	if (typeof body.code === "string") return body.code;
 	return "";
 }
+
+// Genuine terminal Bot-budget refusal reasons (`Astra P1-3`): only these latch
+// `bot_budget_exceeded`. Transport/5xx/route/malformed failures stay recoverable.
+const TERMINAL_BOT_BUDGET_REASONS = new Set([
+	"usd_budget_exceeded",
+	"token_budget_exceeded",
+	"unpriced_model_blocked",
+	"bot_not_found",
+]);
 
 function deriveAutoNameFromUserContent(content: unknown): string | null {
 	let raw = "";
@@ -607,6 +633,11 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 	}
 
+	/** Test helper: recompute the alarm terms synchronously for assertion in offline tests. */
+	_reconcileAlarmForTest(): Promise<void> {
+		return this.#reconcileAlarm();
+	}
+
 	/** Test helper: invoke durable frozen cloud-op deadline storage directly across simulated reloads. */
 	_resolveFrozenCloudOpExpiresAtForTest(
 		opKey: string,
@@ -720,6 +751,17 @@ export class ConversationDO extends DurableObject<Env> {
 				typeof row.active_admission_id === "string" && row.active_admission_id.trim().length > 0
 					? row.active_admission_id.trim()
 					: null,
+			bot_budget_exceeded: row.bot_budget_exceeded ?? 0,
+			bot_budget_reason: row.bot_budget_reason ?? null,
+			bot_budget_recorded_turn:
+				typeof row.bot_budget_recorded_turn === "number" && Number.isSafeInteger(row.bot_budget_recorded_turn) && row.bot_budget_recorded_turn >= 0
+					? row.bot_budget_recorded_turn
+					: 0,
+			bot_budget_recorded_usd_micros:
+				typeof row.bot_budget_recorded_usd_micros === "number" && Number.isSafeInteger(row.bot_budget_recorded_usd_micros) && row.bot_budget_recorded_usd_micros >= 0
+					? row.bot_budget_recorded_usd_micros
+					: 0,
+			bot_usage_reconcile_pending: row.bot_usage_reconcile_pending ?? 0,
 		};
 		return this.#metaCache;
 	}
@@ -861,6 +903,26 @@ export class ConversationDO extends DurableObject<Env> {
 			{
 				name: "active_admission_id",
 				ddl: `ALTER TABLE host_meta ADD COLUMN active_admission_id TEXT`,
+			},
+			{
+				name: "bot_budget_exceeded",
+				ddl: `ALTER TABLE host_meta ADD COLUMN bot_budget_exceeded INTEGER NOT NULL DEFAULT 0 CHECK (bot_budget_exceeded IN (0, 1))`,
+			},
+			{
+				name: "bot_budget_reason",
+				ddl: `ALTER TABLE host_meta ADD COLUMN bot_budget_reason TEXT`,
+			},
+			{
+				name: "bot_budget_recorded_turn",
+				ddl: `ALTER TABLE host_meta ADD COLUMN bot_budget_recorded_turn INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "bot_budget_recorded_usd_micros",
+				ddl: `ALTER TABLE host_meta ADD COLUMN bot_budget_recorded_usd_micros INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "bot_usage_reconcile_pending",
+				ddl: `ALTER TABLE host_meta ADD COLUMN bot_usage_reconcile_pending INTEGER NOT NULL DEFAULT 0 CHECK (bot_usage_reconcile_pending IN (0, 1))`,
 			},
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
@@ -1105,6 +1167,25 @@ export class ConversationDO extends DurableObject<Env> {
 			).catch(() => undefined);
 			if (tApprovals !== undefined) {
 				terms.push(Math.max(now + 1_000, tApprovals));
+			}
+
+			// 9. t_bot_budget (undelivered durable usage deltas retry until ACK, Astra P1-5; even
+			// after seal the accounting row must reach PikaDO). `HAVING COUNT(*) > 0` keeps an
+			// empty table from returning one NULL aggregate row and arming a perpetual 1 Hz alarm.
+			if (meta.owner_kind !== "human" && meta.bot_id) {
+				try {
+					const pending = await this.#ensureDb().get<{ pending_count: number; min_retry: number | null }>(
+						`SELECT COUNT(*) AS pending_count, MIN(next_retry_at) AS min_retry
+						 FROM host_bot_budget_usage WHERE delivered = 0 HAVING COUNT(*) > 0`,
+					);
+					if (pending) {
+						const minRetry = pending.min_retry;
+						const at = minRetry !== null && minRetry > now ? minRetry : now + 1_000;
+						terms.push(Math.max(now + 1_000, at));
+					} else if (meta.bot_usage_reconcile_pending === 1) {
+						terms.push(now + computeBackoffMs(0));
+					}
+				} catch {} // table/column absent on pre-upgrade DOs: no budget rows to flush
 			}
 
 			if (terms.length === 0) {
@@ -1647,6 +1728,491 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 			await this.#readHostMeta();
 		}
+	}
+
+	/**
+	 * Shared Bot budget admission gate (internal admit + owner `/messages`, Astra P1-3/P1-4):
+	 * terminal cap exhaustion latches `bot_budget_exceeded` and returns the terminal 429 refusal;
+	 * transient check failures return a retryable 503 refusal WITHOUT latching (fresh check next
+	 * admission). Returns `null` when the turn may proceed.
+	 */
+	async #enforceBotBudgetGate(meta: HostMetaRow, db: DurableObjectSqliteDatabase): Promise<Response | null> {
+		// Always revalidate against PikaDO on every new admission: a latched cap may have been
+		// reset (new period / raised cap), so clear any persisted latch immediately (never trust
+		// the caller's pre-check snapshot) and never keep a stale cap blocking.
+		const budgetCheck = await this.#checkBotBudgetAllowed(meta);
+		if (budgetCheck.allowed) {
+			const cleared = await db
+				.transaction(async (tx) =>
+					tx.runCounted(
+						`UPDATE host_meta
+						 SET bot_budget_exceeded = 0, bot_budget_reason = NULL, meta_dirty = 1, meta_dirty_gen = meta_dirty_gen + 1
+						 WHERE singleton = 1 AND (bot_budget_exceeded = 1 OR bot_budget_reason IS NOT NULL)`,
+					),
+				)
+				.catch(() => 0);
+			if (cleared > 0) {
+				await this.#readHostMeta().catch(() => {});
+				await this.#syncMetaToEdge(this.#currentServiceBindingBudget()).catch(() => {});
+			}
+			return null;
+		}
+		if (!budgetCheck.terminal) {
+			return errorResponse(503, "bot_budget_check_unavailable", "Bot budget check unavailable; retry later", {
+				botBudgetExceeded: false,
+				botBudgetReason: budgetCheck.reason ?? "budget_check_unavailable",
+				botBudgetCheckTransient: true,
+			});
+		}
+		const terminalReason = budgetCheck.reason ?? "budget_check_unavailable";
+		const latched = await db
+			.transaction(async (tx) =>
+				tx.runCounted(
+					`UPDATE host_meta
+					 SET bot_budget_exceeded = 1, bot_budget_reason = ?, meta_dirty = 1, meta_dirty_gen = meta_dirty_gen + 1
+					 WHERE singleton = 1 AND (bot_budget_exceeded != 1 OR bot_budget_reason IS NULL OR bot_budget_reason != ?)`,
+					terminalReason,
+					terminalReason,
+				),
+			)
+			.catch(() => 0);
+		if (latched > 0) {
+			await this.#readHostMeta().catch(() => {});
+			await this.#syncMetaToEdge(this.#currentServiceBindingBudget()).catch(() => {});
+		}
+		return errorResponse(429, "bot_budget_exceeded", "Bot budget exhausted for this period", {
+			botBudgetExceeded: true,
+			botBudgetReason: terminalReason,
+		});
+	}
+
+	/**
+	 * Pre-admission Bot budget gate (RFC-016 §3.3, owner's simple `spent < cap` rule):
+	 * asks `PikaDO` via Edge (`POST /__internal/cloud-conv-bot-budget-check`) whether this Bot may
+	 * start another turn. No in-flight reservation is taken — already-started turns near the cap
+	 * finish normally. Classification (Astra P1-3):
+	 * - `allowed` only on explicit envelope `data.allowed === true`;
+	 * - GENUINE cap exhaustion (`usd_budget_exceeded` / `token_budget_exceeded` /
+	 *   `unpriced_model_blocked` / `bot_not_found` from a well-formed envelope) is TERMINAL:
+	 *   callers latch `bot_budget_exceeded` and refuse with `429` without retry loops;
+	 * - TRANSIENT failures (transport error, non-2xx, malformed envelope, SB budget deferred)
+	 *   are recoverable fail-closed errors: the turn is refused for this attempt ONLY and the
+	 *   next admission re-checks fresh — they are NEVER latched.
+	 */
+	async #checkBotBudgetAllowed(
+		meta: HostMetaRow,
+	): Promise<{ allowed: boolean; reason: string | null; terminal: boolean }> {
+		if (meta.owner_kind === "human" || !meta.bot_id) return { allowed: true, reason: null, terminal: false };
+		const transient = (reason: string) => ({ allowed: false, reason, terminal: false });
+		const modelMeta = parseModelMeta(meta.model_meta_json);
+		const modelIsPriced = Boolean(modelMeta?.cost && (modelMeta.cost.input > 0 || modelMeta.cost.output > 0));
+		const budget = this.#currentServiceBindingBudget();
+		if (!budget.tryConsume("general")) {
+			return transient("budget_check_deferred");
+		}
+		const relPath = "/__internal/cloud-conv-bot-budget-check";
+		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, meta.uid, relPath);
+		let headers: Record<string, string>;
+		try {
+			headers = await signCloudConvHeaders(this.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "POST",
+				relPath,
+				nowMs: this.#now(),
+			});
+		} catch {
+			return transient("budget_check_unavailable");
+		}
+		let resp: Response;
+		try {
+			resp = await this.env.PIKA_EDGE.fetch(url, {
+				method: "POST",
+				headers: { ...headers, "content-type": "application/json; charset=utf-8" },
+				body: JSON.stringify({ botId: meta.bot_id, modelIsPriced }),
+			});
+		} catch {
+			return transient("budget_check_unavailable");
+		}
+		const bodyText = await resp.text().catch(() => "");
+		let envelope: Record<string, unknown> | null = null;
+		if (bodyText) {
+			try {
+				const parsed = JSON.parse(bodyText) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) envelope = parsed as Record<string, unknown>;
+			} catch {
+				envelope = null;
+			}
+		}
+		// Edge internal routes unwrap the PikaDO `CloudDoRpcResult` and return the inner data
+		// directly (for example `{ allowed, reason, spentUsdMicros, ... }`); unit-test mocks may
+		// still wrap it in `{ ok: true, data: {...} }`. Accept BOTH shapes and extract the error
+		// code from either `{ error: "code" }` (Edge `api_err_resp`) or `{ error: { code } }`.
+		const nestedData =
+			envelope?.data && typeof envelope.data === "object" && !Array.isArray(envelope.data)
+				? (envelope.data as Record<string, unknown>)
+				: null;
+		const hasEnvelopeOk = Boolean(envelope && typeof envelope.ok === "boolean");
+		const data = nestedData ?? (hasEnvelopeOk ? null : envelope);
+		const envelopeFailed = hasEnvelopeOk && envelope?.ok !== true;
+		if (!resp.ok || envelopeFailed || !data) {
+			const errCode = extractApiErrorCode(envelope);
+			const reason = errCode.length > 0 ? errCode : "budget_check_unavailable";
+			// Only genuine terminal refusal codes latch; 404/400 route or config errors and 5xx /
+			// transport failures stay transient so a later admission re-checks fresh.
+			return { allowed: false, reason, terminal: TERMINAL_BOT_BUDGET_REASONS.has(errCode) };
+		}
+		if (data.allowed === true) return { allowed: true, reason: null, terminal: false };
+		if (data.allowed === false) {
+			const reason = typeof data.reason === "string" ? data.reason.trim() : "";
+			if (reason.length === 0) return transient("budget_refusal_reason_missing");
+			return { allowed: false, reason, terminal: TERMINAL_BOT_BUDGET_REASONS.has(reason) };
+		}
+		return transient("invalid_budget_check_response");
+	}
+
+	/** Ensures the durable Bot usage table exists (pre-upgrade DOs may predate it). */
+	async #ensureBotBudgetUsageTable(db: DurableObjectSqliteDatabase): Promise<void> {
+		await db.transaction(async (tx) => {
+			await tx.exec(`CREATE TABLE IF NOT EXISTS host_bot_budget_usage (
+				turn_uuid TEXT PRIMARY KEY,
+				bot_id TEXT NOT NULL,
+				tokens INTEGER NOT NULL DEFAULT 0,
+				usd_micros INTEGER NOT NULL DEFAULT 0,
+				pricing_status TEXT NOT NULL DEFAULT 'unpriced',
+				delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+				attempts INTEGER NOT NULL DEFAULT 0,
+				next_retry_at INTEGER,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			) STRICT`);
+		});
+	}
+
+	async #setBotUsageReconcilePending(pending: boolean): Promise<void> {
+		const db = this.#ensureDb();
+		await db
+			.transaction(async (tx) => {
+				await tx.run(`UPDATE host_meta SET bot_usage_reconcile_pending = ? WHERE singleton = 1`, pending ? 1 : 0);
+			})
+			.catch(() => {});
+	}
+
+	/**
+	 * Reconciles cumulative `UsageDoc` totals against durable `host_bot_budget_usage` rows and
+	 * persists any missing per-turn delta row keyed by stable UUID
+	 * `cloud:<convId>:<cumulativeTokens>:<cumulativeMicros>`. Called on settle, on alarm, and
+	 * before release/purge so a snapshot/insert failure can never silently lose spend. Any
+	 * failure leaves `bot_usage_reconcile_pending = 1`, which arms a bounded retry alarm.
+	 */
+	async #reconcileBotBudgetUsage(meta: HostMetaRow): Promise<boolean> {
+		if (meta.owner_kind === "human" || !meta.bot_id) return true;
+		const db = this.#ensureDb();
+		try {
+			await this.#ensureHostSchemaColumns();
+			await this.#ensureBotBudgetUsageTable(db);
+		} catch {
+			await this.#setBotUsageReconcilePending(true);
+			return false;
+		}
+		if (!this.#harness) {
+			try {
+				await this.#ensureOpen();
+			} catch {
+				return false;
+			}
+		}
+		if (!this.#harness) return false;
+		let usageState: unknown;
+		try {
+			usageState = await this.#harness.snapshot(UsageDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		} catch {
+			await this.#setBotUsageReconcilePending(true);
+			return false;
+		}
+		let tokens = 0;
+		let costUsd = 0;
+		if (usageState && typeof usageState === "object") {
+			const models = (usageState as { models?: Record<string, unknown> }).models ?? {};
+			for (const bucket of Object.values(models)) {
+				if (!bucket || typeof bucket !== "object") continue;
+				const u = bucket as { totalTokens?: unknown; cost?: { total?: unknown } };
+				const tok = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? Math.trunc(u.totalTokens) : 0;
+				const c = typeof u.cost?.total === "number" && Number.isFinite(u.cost.total) && u.cost.total > 0 ? u.cost.total : 0;
+				tokens += tok;
+				costUsd += c;
+			}
+		}
+		// Delta base = cumulative totals already represented by durable rows (delivered + pending),
+		// NOT the host_meta mirror — a lost ACK keeps its row pending, so the next reconcile computes
+		// the identical turn UUID and INSERT OR IGNORE dedupes instead of double-billing.
+		let baseTokens = 0;
+		let baseMicros = 0;
+		try {
+			const agg = await db.get<{ tokens: number; usd_micros: number }>(
+				`SELECT COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(usd_micros), 0) AS usd_micros FROM host_bot_budget_usage`,
+			);
+			baseTokens = Math.max(0, Math.trunc(agg?.tokens ?? 0));
+			baseMicros = Math.max(0, Math.trunc(agg?.usd_micros ?? 0));
+		} catch {
+			await this.#setBotUsageReconcilePending(true);
+			return false;
+		}
+		if (baseTokens === 0 && baseMicros === 0) {
+			baseTokens = Math.max(0, Math.trunc(meta.bot_budget_recorded_turn ?? 0));
+			baseMicros = Math.max(0, Math.trunc(meta.bot_budget_recorded_usd_micros ?? 0));
+			// Legacy rows recorded deltas before this table existed: their cumulative position is
+			// the watermark itself, so seed one delivered baseline row to keep delta math stable.
+			if (baseTokens > 0 || baseMicros > 0) {
+				const seedUuid = `cloud:${meta.conversation_id}:legacy:${baseTokens}:${baseMicros}`;
+				const seedNow = Math.trunc(this.#now());
+				try {
+					await db.transaction(async (tx) => {
+						await tx.run(
+							`INSERT OR IGNORE INTO host_bot_budget_usage (turn_uuid, bot_id, tokens, usd_micros, pricing_status, delivered, attempts, next_retry_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'priced', 1, 0, NULL, ?, ?)`,
+							seedUuid,
+							meta.bot_id,
+							baseTokens,
+							baseMicros,
+							seedNow,
+							seedNow,
+						);
+					});
+				} catch {
+					await this.#setBotUsageReconcilePending(true);
+					return false;
+				}
+			}
+		}
+		const costMicrosTotal = Math.max(0, Math.round(costUsd * 1_000_000));
+		const deltaTokens = Math.max(0, tokens - baseTokens);
+		const deltaMicros = Math.max(0, costMicrosTotal - baseMicros);
+		try {
+			if (deltaTokens > 0 || deltaMicros > 0) {
+				const turnUuid = `cloud:${meta.conversation_id}:${tokens}:${costMicrosTotal}`;
+				const nowMs = Math.trunc(this.#now());
+				const pricingStatus = deltaMicros > 0 ? "priced" : "unpriced";
+				await db.transaction(async (tx) => {
+					await tx.run(
+						`INSERT OR IGNORE INTO host_bot_budget_usage (turn_uuid, bot_id, tokens, usd_micros, pricing_status, delivered, attempts, next_retry_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)`,
+						turnUuid,
+						meta.bot_id,
+						deltaTokens,
+						deltaMicros,
+						pricingStatus,
+						nowMs,
+						nowMs,
+					);
+				});
+			}
+		} catch {
+			await this.#setBotUsageReconcilePending(true);
+			return false;
+		}
+		try {
+			await db.transaction(async (tx) => {
+				await tx.run(`UPDATE host_meta SET bot_usage_reconcile_pending = 0 WHERE singleton = 1 AND bot_usage_reconcile_pending = 1`);
+			});
+		} catch {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Post-turn Bot spend accounting (RFC-016 §3.3, Astra P1-5): reconciles the settled turn's
+	 * delta from `UsageDoc` into the durable `host_bot_budget_usage` table keyed by a stable
+	 * per-turn UUID (`cloud:<convId>:<cumulativeTokens>:<cumulativeMicros>` — a pure function of
+	 * the cumulative totals, so a settle recomputed after a crash yields the SAME row), then
+	 * delivers to `PikaDO` until strict ACK. Rows are flushed oldest-first on every settle and on
+	 * alarm; `delivered = 1` only after a valid receipt payload. A lost ACK re-presents the
+	 * identical delta instead of double-billing, and a failed final write is retried until ACK.
+	 */
+	async #recordBotTurnUsage(meta: HostMetaRow): Promise<void> {
+		if (meta.owner_kind === "human" || !meta.bot_id || !this.#harness) return;
+		await this.#reconcileBotBudgetUsage(meta).catch(() => false);
+		await this.#flushBotBudgetUsage(meta).catch(() => {});
+	}
+
+	async #flushBotBudgetAccounting(meta: HostMetaRow, force = false, purgeGoneOk = false): Promise<void> {
+		if (meta.owner_kind === "human" || !meta.bot_id) return;
+		await this.#reconcileBotBudgetUsage(meta).catch(() => false);
+		if (!force) {
+			await this.#flushBotBudgetUsage(meta, { purgeGoneOk }).catch(() => {});
+			return;
+		}
+		// Release/purge freeze: attempt pending rows regardless of their retry backoff, up to 4x16.
+		for (let pass = 0; pass < 4; pass++) {
+			const delivered = await this.#flushBotBudgetUsage(meta, { ignoreBackoff: true, purgeGoneOk }).catch(() => 0);
+			if (delivered < 16) break;
+		}
+	}
+
+	/** True while any Bot usage is unrecorded (snapshot pending) or undelivered to PikaDO. */
+	async #hasPendingBotBudgetAccounting(): Promise<boolean> {
+		const db = this.#ensureDb();
+		try {
+			const metaRow = await db.get<{ pending: number }>(
+				`SELECT COALESCE(bot_usage_reconcile_pending, 0) AS pending FROM host_meta WHERE singleton = 1`,
+			);
+			if ((metaRow?.pending ?? 0) === 1) return true;
+		} catch {}
+		try {
+			const row = await db.get<{ pending_count: number }>(
+				`SELECT COUNT(*) AS pending_count FROM host_bot_budget_usage WHERE delivered = 0 HAVING COUNT(*) > 0`,
+			);
+			return (row?.pending_count ?? 0) > 0;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Delivers undelivered `host_bot_budget_usage` rows oldest-first until `PikaDO` ACKs each (by turn UUID). */
+	async #flushBotBudgetUsage(meta: HostMetaRow, options?: { ignoreBackoff?: boolean; purgeGoneOk?: boolean }): Promise<number> {
+		if (meta.owner_kind === "human" || !meta.bot_id) return 0;
+		const db = this.#ensureDb();
+		const nowMs = Math.trunc(this.#now());
+		let rows: Array<{ turn_uuid: string; bot_id: string; tokens: number; usd_micros: number; pricing_status: string; attempts: number }> = [];
+		try {
+			rows = options?.ignoreBackoff
+				? await db.all<{ turn_uuid: string; bot_id: string; tokens: number; usd_micros: number; pricing_status: string; attempts: number }>(
+						`SELECT turn_uuid, bot_id, tokens, usd_micros, pricing_status, attempts FROM host_bot_budget_usage WHERE delivered = 0 ORDER BY created_at ASC, turn_uuid ASC LIMIT 16`,
+					)
+				: await db.all<{ turn_uuid: string; bot_id: string; tokens: number; usd_micros: number; pricing_status: string; attempts: number }>(
+						`SELECT turn_uuid, bot_id, tokens, usd_micros, pricing_status, attempts FROM host_bot_budget_usage WHERE delivered = 0 AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at ASC, turn_uuid ASC LIMIT 16`,
+						nowMs,
+					);
+		} catch {
+			return 0;
+		}
+		let delivered = 0;
+		for (const row of rows) {
+			if (this.#purged) break;
+			const ok = await this.#deliverBotBudgetUsageRow(meta, row, options?.purgeGoneOk === true);
+			if (!ok) break;
+			delivered++;
+		}
+		return delivered;
+	}
+
+	async #deliverBotBudgetUsageRow(
+		meta: HostMetaRow,
+		row: { turn_uuid: string; bot_id: string; tokens: number; usd_micros: number; pricing_status: string; attempts: number },
+		purgeGoneOk = false,
+	): Promise<boolean> {
+		const db = this.#ensureDb();
+		const budget = this.#currentServiceBindingBudget();
+		if (!budget.tryConsume("general")) return false;
+		const relPath = "/__internal/cloud-conv-bot-budget-record";
+		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, meta.uid, relPath);
+		let headers: Record<string, string>;
+		try {
+			headers = await signCloudConvHeaders(this.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "POST",
+				relPath,
+				nowMs: this.#now(),
+			});
+		} catch {
+			return false;
+		}
+		let resp: Response;
+		try {
+			resp = await this.env.PIKA_EDGE.fetch(url, {
+				method: "POST",
+				headers: { ...headers, "content-type": "application/json; charset=utf-8" },
+				body: JSON.stringify({
+					sourceKey: row.turn_uuid,
+					botId: row.bot_id,
+					usdMicros: Math.max(0, Math.trunc(row.usd_micros)),
+					tokens: Math.max(0, Math.trunc(row.tokens)),
+					pricingStatus: row.pricing_status === "priced" ? "priced" : "unpriced",
+					priceSourceVersion: "pi-usage-v1",
+				}),
+			});
+		} catch {
+			await this.#noteBotBudgetDeliveryFailure(row.turn_uuid, row.attempts);
+			return false;
+		}
+		const bodyText = await resp.text().catch(() => "");
+		let envelope: Record<string, unknown> | null = null;
+		if (bodyText) {
+			try {
+				const parsed = JSON.parse(bodyText) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) envelope = parsed as Record<string, unknown>;
+			} catch {
+				envelope = null;
+			}
+		}
+		// Strict ACK: require Edge's explicit `CloudConvBotBudgetRecordRpcResp` receipt
+		// (`{ recorded: boolean, botId, periodKey }` — recorded=false is an idempotent duplicate
+		// ACK), unwrapped or nested under `{ ok: true, data }`. Arbitrary 2xx JSON is NOT an ACK.
+		const nestedData =
+			envelope?.data && typeof envelope.data === "object" && !Array.isArray(envelope.data)
+				? (envelope.data as Record<string, unknown>)
+				: null;
+		const hasEnvelopeOk = Boolean(envelope && typeof envelope.ok === "boolean");
+		const envelopeFailed = hasEnvelopeOk && envelope?.ok !== true;
+		const payload = nestedData ?? (hasEnvelopeOk ? null : envelope);
+		const recorded = payload && typeof payload.recorded === "boolean" ? payload.recorded : undefined;
+		const receiptBotId = payload && typeof payload.botId === "string" ? payload.botId.trim() : "";
+		const receiptPeriodKey = payload && typeof payload.periodKey === "string" ? payload.periodKey.trim() : "";
+		// During purge only, a permanently deleted conversation (`404`/`410` after deletion) can
+		// no longer own a ledger row; absorb the unrecordable final usage instead of deadlocking
+		// purge forever.
+		const conversationGone = purgeGoneOk && (resp.status === 404 || resp.status === 410);
+		const acknowledged =
+			conversationGone ||
+			(resp.ok &&
+				!envelopeFailed &&
+				payload !== null &&
+				recorded !== undefined &&
+				receiptBotId === row.bot_id &&
+				receiptPeriodKey.length > 0);
+		if (!acknowledged) {
+			await this.#noteBotBudgetDeliveryFailure(row.turn_uuid, row.attempts);
+			return false;
+		}
+		const nowMs = Math.trunc(this.#now());
+		await db
+			.transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_bot_budget_usage SET delivered = 1, next_retry_at = NULL, updated_at = ? WHERE turn_uuid = ?`,
+					nowMs,
+					row.turn_uuid,
+				);
+				// Diagnostic mirror only: delta math reads the durable rows, never this watermark;
+				// it mirrors the cumulative delivered position (legacy pre-table fallback shape).
+				const totals = await tx.get<{ tokens: number | null; usd_micros: number | null }>(
+					`SELECT COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(usd_micros), 0) AS usd_micros FROM host_bot_budget_usage WHERE delivered = 1`,
+				);
+				await tx.run(
+					`UPDATE host_meta SET bot_budget_recorded_turn = ?, bot_budget_recorded_usd_micros = ? WHERE singleton = 1`,
+					Math.max(0, Math.trunc(totals?.tokens ?? 0)),
+					Math.max(0, Math.trunc(totals?.usd_micros ?? 0)),
+				);
+			})
+			.catch(() => {});
+		await this.#readHostMeta().catch(() => {});
+		return true;
+	}
+
+	async #noteBotBudgetDeliveryFailure(turnUuid: string, attempts: number): Promise<void> {
+		const db = this.#ensureDb();
+		const retryAt = Math.trunc(this.#now()) + computeBackoffMs(Math.max(0, attempts));
+		await db
+			.transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_bot_budget_usage SET attempts = attempts + 1, next_retry_at = ?, updated_at = ? WHERE turn_uuid = ?`,
+					retryAt,
+					Math.trunc(this.#now()),
+					turnUuid,
+				);
+			})
+			.catch(() => {});
 	}
 
 	async #resolveActiveTurnContext(meta: HostMetaRow): Promise<{
@@ -2443,6 +3009,8 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		let status: number | null = null;
+		let responseErrorCode = "";
+		let budgetTerminalRefusal = false;
 		try {
 			const resp = await this.#admitInternalRequestBody({
 				producer: "pika_approval",
@@ -2466,9 +3034,22 @@ export class ConversationDO extends DurableObject<Env> {
 				text: messageText,
 			});
 			status = resp.status;
+			if (!resp.ok) {
+				const text = await resp.text().catch(() => "");
+				try {
+					const parsed = JSON.parse(text) as Record<string, unknown>;
+					if (typeof parsed.error === "string") responseErrorCode = parsed.error;
+					budgetTerminalRefusal =
+						responseErrorCode === "bot_budget_exceeded" && parsed.botBudgetExceeded === true;
+				} catch {
+					// non-JSON error body
+				}
+			}
 		} catch (err) {
 			if (err instanceof AdmissionError) {
 				status = err.status;
+				responseErrorCode = err.code;
+				budgetTerminalRefusal = err.code === "bot_budget_exceeded";
 			} else {
 				status = null;
 			}
@@ -2478,6 +3059,15 @@ export class ConversationDO extends DurableObject<Env> {
 			status !== null &&
 			((status >= 200 && status < 300) || status === 409 || status === 410 || status === 413)
 		) {
+			await markApprovalResultDeliveredTx(db, row.approval_id).catch(() => {});
+			return true;
+		}
+
+		// A TERMINAL Bot-budget refusal settles the delivery cleanly, but classification MUST
+		// come from THIS admission attempt's direct response/budget-gate result — never from a
+		// stale pre-check `host_meta.bot_budget_exceeded` snapshot (a reset cap + `inbox_full`
+		// 429 must keep `result_delivery_pending = 1` and retry durably).
+		if (status === 429 && budgetTerminalRefusal) {
 			await markApprovalResultDeliveredTx(db, row.approval_id).catch(() => {});
 			return true;
 		}
@@ -3180,6 +3770,13 @@ export class ConversationDO extends DurableObject<Env> {
 			})
 			.catch(() => {});
 		await this.#readHostMeta().catch(() => {});
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		// RFC-016 §3.3: settle the just-finished Bot turn's spend into `PikaDO`'s append-only
+		// ledger (idempotent by cumulative-tokens source key) before projecting meta.
+		const settledMeta = await this.#readHostMeta().catch(() => null);
+		if (settledMeta && settledMeta.owner_kind !== "human" && settledMeta.bot_id) {
+			await this.#recordBotTurnUsage(settledMeta).catch(() => {});
+		}
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		await this.#flushPendingLanguageIfReady(gen).catch(() => {});
 		if (this.#purged || this.#lifecycleGen !== gen) return;
@@ -3884,6 +4481,12 @@ export class ConversationDO extends DurableObject<Env> {
 						await this.#tryEmitPendingPauseCutoffAck(budget).catch(() => {});
 						await this.#syncApprovalsToEdge(budget).catch(() => {});
 					}
+					// Astra P1-5: reconcile unrecorded UsageDoc spend and retry undelivered durable
+					// Bot usage deltas until ACK on every alarm.
+					const budgetMeta = await this.#readHostMeta().catch(() => null);
+					if (budgetMeta && budgetMeta.owner_kind !== "human" && budgetMeta.bot_id) {
+						await this.#flushBotBudgetAccounting(budgetMeta).catch(() => {});
+					}
 				}
 				const wm = await this.#ensureDb()
 					.get<WatermarkRow>(`SELECT * FROM host_archive_watermarks WHERE singleton = 1`)
@@ -3944,7 +4547,7 @@ export class ConversationDO extends DurableObject<Env> {
 				return await this.#handlePauseCutoff(request);
 			}
 			if (path === "/__internal/release" && method === "POST") {
-				return await this.#handleRelease();
+				return await this.#handleRelease(request);
 			}
 			if (path === "/status" && (method === "GET" || method === "HEAD")) {
 				return await this.#handleStatus(method === "HEAD");
@@ -5180,6 +5783,16 @@ export class ConversationDO extends DurableObject<Env> {
 			);
 		}
 
+		// RFC-016 §3.3 Bot budget pre-admission gate (`spent < cap`, no in-flight reservation):
+		// a denied Bot turn never opens the harness or commits an inbox row. Classification
+		// (Astra P1-3): genuine cap exhaustion latches the durable `bot_budget_exceeded` attention
+		// state and refuses terminally; transient check failures refuse THIS attempt with a
+		// retryable 503-shaped error (never latched — the next admission re-checks fresh).
+		if (meta.owner_kind !== "human" && meta.bot_id) {
+			const budgetRefusal = await this.#enforceBotBudgetGate(meta, db);
+			if (budgetRefusal) return budgetRefusal;
+		}
+
 		const { harness, conversation } = await this.#ensureOpen();
 
 		// Optionally update toolEffects / allowedMemoryScopes from admission BEFORE computing schemas & running turn
@@ -5623,7 +6236,22 @@ export class ConversationDO extends DurableObject<Env> {
 	 * 3. Zero `host_approvals` in `state IN ('open', 'executing')`, `exec_recovery = 1`, or `proj_dirty = 1` (plus no pending cutoff ACK)
 	 * 4. Zero unprojected entries AND `host_archive_watermarks.outbox_bytes === 0`
 	 */
-	async #handleRelease(): Promise<Response> {
+	async #handleRelease(request: Request): Promise<Response> {
+		const bodyRes = await readBodyBounded(request, MAX_COMMAND_BODY_BYTES);
+		if (!bodyRes.ok) return errorResponse(bodyRes.status, bodyRes.code, bodyRes.message);
+		let scheduledRelease = false;
+		if (bodyRes.text.trim().length > 0) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(bodyRes.text);
+			} catch {
+				return errorResponse(400, "invalid_json", "Request body must be valid JSON");
+			}
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const body = parsed as Record<string, unknown>;
+				scheduledRelease = body.scheduled === true || body.ifIdle === true;
+			}
+		}
 		return this.#runLifecycle(async () => {
 			if (this.#purged) {
 				return errorResponse(410, "conversation_deleted", "Conversation has been purged");
@@ -5657,15 +6285,27 @@ export class ConversationDO extends DurableObject<Env> {
 
 			const { harness, conversation } = await this.#ensureOpen();
 			const db = this.#ensureDb();
+			// Flush/reconcile Bot usage accounting BEFORE the freeze gate so release can never
+			// drop an unrecorded final turn or an undelivered durable spend row.
+			if (meta.owner_kind === "bot_automated" && meta.bot_id) {
+				await this.#flushBotBudgetAccounting(meta, true).catch(() => {});
+			}
 			const reasons: string[] = [];
 
-			// 1. Explicit zero-live-task check (NOT merely empty inbox!)
+			// 1. Explicit authoritative active-turn / active-tool checks (NOT merely empty inbox!)
+			const liveState = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+			if (liveState?.run !== undefined) {
+				reasons.push("active_turn");
+			}
+			if ((liveState?.compactions?.length ?? 0) > 0) {
+				reasons.push("active_compaction");
+			}
 			const inspection = await harness.inspect(BACKGROUND_CONTEXT);
 			if (inspection.tasks.length > 0) {
 				reasons.push("live_tasks_active");
 			}
 
-			// 2. Empty inbox check
+			// 2. Empty inbox / pending-wake check
 			const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 			if ((inbox?.items.length ?? 0) > 0) {
 				reasons.push("inbox_not_empty");
@@ -5688,8 +6328,16 @@ export class ConversationDO extends DurableObject<Env> {
 			if ((wm?.outbox_bytes ?? 0) > 0) {
 				reasons.push("archive_outbox_not_empty");
 			}
+			if (await this.#hasPendingBotBudgetAccounting()) {
+				reasons.push("bot_usage_accounting_pending");
+			}
 
 			if (reasons.length > 0) {
+				if (scheduledRelease) {
+					return errorResponse(409, "conversation_busy", "Conversation is busy; scheduled release deferred", {
+						reasons,
+					});
+				}
 				return errorResponse(409, "release_not_idle", "Conversation is not cleanly idle for release", { reasons });
 			}
 
@@ -5701,12 +6349,19 @@ export class ConversationDO extends DurableObject<Env> {
 					const live = await tx.doc(LiveDoc, ROOT_CONVERSATION_ID);
 					const curInbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
 					if (live.run !== undefined || (live.compactions?.length ?? 0) > 0 || curInbox.items.length > 0) {
-						throw new AdmissionError(409, "release_not_idle", "Conversation became busy during release freeze", {
-							reasons: [
-								...(live.run !== undefined || (live.compactions?.length ?? 0) > 0 ? ["live_tasks_active"] : []),
-								...(curInbox.items.length > 0 ? ["inbox_not_empty"] : []),
-							],
-						});
+						const raceReasons = [
+							...(live.run !== undefined ? ["active_turn"] : []),
+							...(live.compactions?.length ? ["active_compaction"] : []),
+							...(curInbox.items.length > 0 ? ["inbox_not_empty"] : []),
+						];
+						throw new AdmissionError(
+							409,
+							scheduledRelease ? "conversation_busy" : "release_not_idle",
+							scheduledRelease
+								? "Conversation became busy during scheduled release freeze"
+								: "Conversation became busy during release freeze",
+							{ reasons: raceReasons },
+						);
 					}
 					const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
 					adm.sealed = true;
@@ -5718,6 +6373,10 @@ export class ConversationDO extends DurableObject<Env> {
 				const finalInspection = await harness.inspect(BACKGROUND_CONTEXT);
 				const finalApr = await inspectApprovalsForRelease(db);
 				const finalWm = await db.get<WatermarkRow>(`SELECT * FROM host_archive_watermarks WHERE singleton = 1`);
+				const freezeMeta = await this.#readHostMeta();
+				if (freezeMeta && freezeMeta.owner_kind === "bot_automated" && freezeMeta.bot_id) {
+					await this.#flushBotBudgetAccounting(freezeMeta, true).catch(() => {});
+				}
 				const postReasons: string[] = [];
 				if (finalInspection.tasks.length > 0) postReasons.push("live_tasks_active");
 				if (finalApr.activeCount > 0) postReasons.push("approvals_active");
@@ -5725,7 +6384,13 @@ export class ConversationDO extends DurableObject<Env> {
 				if (finalApr.dirtyCount > 0) postReasons.push("approvals_projection_dirty");
 				if (finalApr.pendingDeliveryCount > 0) postReasons.push("approvals_result_delivery_pending");
 				if ((finalWm?.outbox_bytes ?? 0) > 0) postReasons.push("archive_outbox_not_empty");
+				if (await this.#hasPendingBotBudgetAccounting()) postReasons.push("bot_usage_accounting_pending");
 				if (postReasons.length > 0) {
+					if (scheduledRelease) {
+						return errorResponse(409, "conversation_busy", "Conversation became busy during scheduled release freeze", {
+							reasons: postReasons,
+						});
+					}
 					return errorResponse(409, "release_not_idle", "Conversation became non-idle during release freeze", {
 						reasons: postReasons,
 					});
@@ -5804,6 +6469,14 @@ export class ConversationDO extends DurableObject<Env> {
 	 */
 	async #executePurge(): Promise<void> {
 		return this.#runLifecycle(async () => {
+			// Never wipe DO state while Bot usage accounting still has unrecorded/undelivered spend.
+			const prePurgeMeta = await this.#readHostMeta().catch(() => null);
+			if (prePurgeMeta && prePurgeMeta.owner_kind !== "human" && prePurgeMeta.bot_id) {
+				await this.#flushBotBudgetAccounting(prePurgeMeta, true, true).catch(() => {});
+				if (await this.#hasPendingBotBudgetAccounting().catch(() => false)) {
+					throw new Error("bot_usage_accounting_pending: refusing to purge DO state before Bot usage ACK");
+				}
+			}
 			this.#purged = true;
 			this.#lifecycleGen += 1;
 
@@ -5950,6 +6623,8 @@ export class ConversationDO extends DurableObject<Env> {
 			tools: parseToolsJson(meta.tools_json),
 			inboxCount,
 			pendingInboxCount: inboxCount,
+			botBudgetExceeded: meta.bot_budget_exceeded === 1,
+			botBudgetReason: meta.bot_budget_reason ?? null,
 			usage,
 			contextUsage,
 			...(activeContextBytes !== null ? { activeContextBytes, activeContextTokens: activeContextTokens ?? 0 } : {}),
@@ -6130,6 +6805,14 @@ export class ConversationDO extends DurableObject<Env> {
 			.catch(() => undefined);
 		if (existingSubRow !== undefined) {
 			return errorResponse(409, "idempotency_key_conflict", "requestId was already used in an earlier submission");
+		}
+
+		// Astra P1-4: owner messages take the SAME Bot budget gate as internal admits — AFTER
+		// idempotency replay above (a deduplicated retry never double-charges the gate) and
+		// BEFORE storage/context checks or any harness resume.
+		if (meta.owner_kind !== "human" && meta.bot_id) {
+			const budgetRefusal = await this.#enforceBotBudgetGate(meta, this.#ensureDb());
+			if (budgetRefusal) return budgetRefusal;
 		}
 
 		// Hard DO SQLite admission cutoff (reserving >= 20% headroom below Free 1 GB for seal/maintenance!)

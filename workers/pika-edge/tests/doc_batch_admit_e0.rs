@@ -679,8 +679,7 @@ async fn doc_batch_admit_resolves_existing_human_and_bot_conversations_and_rejec
         &h.clock,
         &CloudConvReleaseRpcReq {
             id: released_id.clone(),
-            retention_ms: None,
-        },
+            retention_ms: None, ..Default::default() },
     )
     .into_result()
     .unwrap();

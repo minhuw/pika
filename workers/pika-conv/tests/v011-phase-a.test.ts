@@ -4442,4 +4442,1130 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			snapshotRev: 42,
 		});
 	});
+
+	// =========================================================================
+	// RFC-016 §3.3 Bot budget enforcement in ConversationDO
+	// =========================================================================
+
+	it("Bot budget: pre-turn check denies admission when PikaDO reports spent >= cap and latches the attention state", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_deny_1";
+		let modelCalls = 0;
+		setTestProviderStreamFactory((model) => {
+			modelCalls++;
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "should never run" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_1", botEpoch: 1 });
+		void stub;
+		await configureMockEdge({
+			botBudgetCheckResponse: {
+				status: 200,
+				body: {
+					ok: true,
+					data: { allowed: false, reason: "usd_budget_exceeded", spentUsdMicros: 10_000, capUsdMicros: 10_000, spentTokens: 0, capTokens: null, unpricedTurns: 0 },
+				},
+			},
+		});
+		const admitRes = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-budget-deny-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Spend tokens please",
+			},
+		});
+		expect(admitRes.status).toBe(429);
+		const denyBody = (await admitRes.json()) as Record<string, unknown>;
+		expect(denyBody.error).toBe("bot_budget_exceeded");
+		expect(modelCalls).toBe(0);
+		const edgeReqs = await getMockEdgeRequests();
+		const checkReqs = edgeReqs.filter((r) => r.url.endsWith("/__internal/cloud-conv-bot-budget-check"));
+		expect(checkReqs).toHaveLength(1);
+		expect(JSON.parse(checkReqs[0]!.body)).toMatchObject({ botId: "bot_budget_1", modelIsPriced: true });
+		const st = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(st.botBudgetExceeded).toBe(true);
+		expect(st.botBudgetReason).toBe("usd_budget_exceeded");
+	});
+
+	it("Bot budget: settled turn records idempotent spend keyed by per-turn UUID and advances the watermark", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_rec_1";
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "budgeted reply" }]);
+				msg.usage = {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+				};
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_2", botEpoch: 1 });
+		void stub;
+		const admitRes = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-budget-rec-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Hello bot",
+			},
+		});
+		expect(admitRes.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		// Settle recording runs in the terminal-transition waitUntil chain; poll the mock Edge log.
+		let recordReqs: Array<{ url: string; body: string }> = [];
+		for (let i = 0; i < 50; i++) {
+			const all = await getMockEdgeRequests();
+			recordReqs = all.filter((r) => r.url.endsWith("/__internal/cloud-conv-bot-budget-record"));
+			if (recordReqs.length > 0) break;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		expect(recordReqs).toHaveLength(1);
+		const recBody = JSON.parse(recordReqs[0]!.body) as Record<string, unknown>;
+		expect(recBody).toMatchObject({
+			botId: "bot_budget_2",
+			sourceKey: `cloud:${convId}:150:3000`,
+			tokens: 150,
+			usdMicros: 3000,
+			pricingStatus: "priced",
+		});
+		const usageRows = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(
+					`SELECT turn_uuid, bot_id, tokens, usd_micros, pricing_status, delivered, attempts, next_retry_at FROM host_bot_budget_usage`,
+				)
+				.toArray() as Array<Record<string, unknown>>,
+		);
+		expect(usageRows).toEqual([
+			{
+				turn_uuid: `cloud:${convId}:150:3000`,
+				bot_id: "bot_budget_2",
+				tokens: 150,
+				usd_micros: 3000,
+				pricing_status: "priced",
+				delivered: 1,
+				attempts: 0,
+				next_retry_at: null,
+			},
+		]);
+		const mirror = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT bot_budget_recorded_turn, bot_budget_recorded_usd_micros FROM host_meta WHERE singleton = 1`)
+				.one() as Record<string, unknown>,
+		);
+		expect(mirror).toMatchObject({ bot_budget_recorded_turn: 150, bot_budget_recorded_usd_micros: 3000 });
+	});
+
+	it("Bot budget: terminal cap refusal latches, revalidates against PikaDO on each admission, and clears when the cap resets", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_msg_latch_1";
+		let modelCalls = 0;
+		setTestProviderStreamFactory((model) => {
+			modelCalls++;
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "allowed after reset" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_msg", botEpoch: 1 });
+		const denied = {
+			status: 200,
+			body: {
+				allowed: false,
+				reason: "usd_budget_exceeded",
+				spentUsdMicros: 10_000,
+				capUsdMicros: 10_000,
+				spentTokens: 0,
+				capTokens: null,
+				unpricedTurns: 0,
+			},
+		};
+		await configureMockEdge({
+			botBudgetCheckResponses: [
+				denied,
+				denied,
+				{
+					status: 200,
+					body: {
+						allowed: true,
+						reason: null,
+						spentUsdMicros: 0,
+						capUsdMicros: 10_000,
+						spentTokens: 0,
+						capTokens: null,
+						unpricedTurns: 0,
+					},
+				},
+			],
+		});
+
+		const first = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-budget-deny-1", text: "Hello bot" },
+		});
+		expect(first.status).toBe(429);
+		expect(await first.json()).toMatchObject({
+			error: "bot_budget_exceeded",
+			botBudgetExceeded: true,
+			botBudgetReason: "usd_budget_exceeded",
+		});
+		expect(modelCalls).toBe(0);
+		const st = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(st.botBudgetExceeded).toBe(true);
+		expect(st.botBudgetReason).toBe("usd_budget_exceeded");
+
+		// Even while latched, a new admission revalidates against PikaDO (fresh check #2 still denies).
+		const second = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-budget-deny-2", text: "Still denied?" },
+		});
+		expect(second.status).toBe(429);
+		expect(await second.json()).toMatchObject({ error: "bot_budget_exceeded", botBudgetExceeded: true });
+		expect(modelCalls).toBe(0);
+		const twoChecks = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(twoChecks).toHaveLength(2);
+		expect(JSON.parse(twoChecks[0]!.body)).toMatchObject({ botId: "bot_budget_msg", modelIsPriced: true });
+
+		// Cap reset / new period: fresh PikaDO check allows -> stale latch clears and turn proceeds.
+		const third = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-budget-reset-1", text: "Budget reset!" },
+		});
+		expect(third.status).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(modelCalls).toBe(1);
+		const stAfterReset = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(stAfterReset.botBudgetExceeded).toBe(false);
+		expect(stAfterReset.botBudgetReason).toBeNull();
+		const threeChecks = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(threeChecks).toHaveLength(3);
+	});
+
+	it("Bot budget: transient check failures return recoverable 503 without latching and owner /messages re-checks fresh", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_msg_transient_1";
+		let modelCalls = 0;
+		setTestProviderStreamFactory((model) => {
+			modelCalls++;
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "finally allowed" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_transient", botEpoch: 1 });
+		await configureMockEdge({
+			botBudgetCheckResponses: [
+				{ status: 503, body: { error: "edge_unavailable", message: "temporarily unavailable" } },
+				// Malformed 200 envelope must also stay transient instead of latching.
+				{ status: 200, body: { unexpected: true } },
+				// Missing and unknown refusal reasons must never latch forever.
+				{ status: 200, body: { allowed: false } },
+				{ status: 200, body: { allowed: false, reason: "mystery_budget_reason" } },
+				{
+					status: 200,
+					body: {
+						allowed: true,
+						reason: null,
+						spentUsdMicros: 0,
+						capUsdMicros: null,
+						spentTokens: 0,
+						capTokens: null,
+						unpricedTurns: 0,
+					},
+				},
+			],
+		});
+
+		const fail503 = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-transient-1", text: "Try one" },
+		});
+		expect(fail503.status).toBe(503);
+		expect(await fail503.json()).toMatchObject({
+			error: "bot_budget_check_unavailable",
+			botBudgetExceeded: false,
+			botBudgetReason: "edge_unavailable",
+			botBudgetCheckTransient: true,
+		});
+		expect(modelCalls).toBe(0);
+		const stAfter503 = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(stAfter503.botBudgetExceeded).toBe(false);
+
+		const failMalformed = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-transient-2", text: "Try two" },
+		});
+		expect(failMalformed.status).toBe(503);
+		expect(await failMalformed.json()).toMatchObject({
+			error: "bot_budget_check_unavailable",
+			botBudgetExceeded: false,
+			botBudgetReason: "invalid_budget_check_response",
+			botBudgetCheckTransient: true,
+		});
+		expect(modelCalls).toBe(0);
+
+		const failMissingReason = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-transient-3", text: "Try three" },
+		});
+		expect(failMissingReason.status).toBe(503);
+		expect(await failMissingReason.json()).toMatchObject({
+			error: "bot_budget_check_unavailable",
+			botBudgetExceeded: false,
+			botBudgetReason: "budget_refusal_reason_missing",
+			botBudgetCheckTransient: true,
+		});
+		expect(modelCalls).toBe(0);
+
+		const failUnknownReason = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-transient-4", text: "Try four" },
+		});
+		expect(failUnknownReason.status).toBe(503);
+		expect(await failUnknownReason.json()).toMatchObject({
+			error: "bot_budget_check_unavailable",
+			botBudgetExceeded: false,
+			botBudgetReason: "mystery_budget_reason",
+			botBudgetCheckTransient: true,
+		});
+		expect(modelCalls).toBe(0);
+		const stAfterUnknown = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(stAfterUnknown.botBudgetExceeded).toBe(false);
+
+		const allowed = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-transient-5", text: "Try five" },
+		});
+		expect(allowed.status).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(modelCalls).toBe(1);
+		const stAfterAllowed = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(stAfterAllowed.botBudgetExceeded).toBe(false);
+		const checks = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(checks).toHaveLength(5);
+	});
+
+	it("Bot budget: /messages idempotency replay runs BEFORE the budget gate and never consumes a check", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_msg_replay_1";
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_budget_replay",
+			botEpoch: 1,
+		});
+		void stub;
+		let modelCalls = 0;
+		setTestProviderStreamFactory((model) => {
+			modelCalls++;
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "first reply" }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		await configureMockEdge({
+			botBudgetCheckResponses: [
+				{
+					status: 200,
+					body: {
+						allowed: true,
+						reason: null,
+						spentUsdMicros: 0,
+						capUsdMicros: 10_000,
+						spentTokens: 0,
+						capTokens: null,
+						unpricedTurns: 0,
+					},
+				},
+				{
+					status: 200,
+					body: {
+						allowed: false,
+						reason: "usd_budget_exceeded",
+						spentUsdMicros: 10_000,
+						capUsdMicros: 10_000,
+						spentTokens: 0,
+						capTokens: null,
+						unpricedTurns: 0,
+					},
+				},
+			],
+		});
+		const original = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-replay-1", text: "Original message" },
+		});
+		expect(original.status).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(modelCalls).toBe(1);
+
+		// Deduplicated replay of the same requestId/body returns 202 WITHOUT touching the budget gate,
+		// even though the next fresh check would now deny (cap exhausted).
+		const replay = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-replay-1", text: "Original message" },
+		});
+		expect(replay.status).toBe(202);
+		expect(await replay.json()).toMatchObject({ ok: true, deduplicated: true, requestId: "msg-replay-1" });
+		const afterReplayChecks = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(afterReplayChecks).toHaveLength(1);
+		expect(modelCalls).toBe(1);
+
+		const freshDenied = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-replay-2", text: "New message after cap" },
+		});
+		expect(freshDenied.status).toBe(429);
+		expect(await freshDenied.json()).toMatchObject({ error: "bot_budget_exceeded", botBudgetExceeded: true });
+		expect(modelCalls).toBe(1);
+		const finalChecks = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(finalChecks).toHaveLength(2);
+	});
+
+	it("Bot budget: failed post-turn record persists durable per-turn UUID row and retries identical delta on alarm until ACK", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_retry_1";
+		let nowMs = Date.now();
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "billable reply" }]);
+				msg.usage = {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+				};
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_budget_retry",
+			botEpoch: 1,
+		});
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ now: () => nowMs });
+		});
+		await configureMockEdge({
+			botBudgetRecordResponses: [
+				{ status: 500, body: { error: "internal_error", message: "transient record failure" } },
+				{ status: 200, body: { recorded: true, botId: "bot_budget_retry", periodKey: "2026-12" } },
+			],
+		});
+		const admitRes = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-budget-retry-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Bill this turn",
+			},
+		});
+		expect(admitRes.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		const recordRequests = async () =>
+			(await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-conv-bot-budget-record"));
+		let firstReqs = await recordRequests();
+		for (let i = 0; i < 50 && firstReqs.length === 0; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			firstReqs = await recordRequests();
+		}
+		expect(firstReqs).toHaveLength(1);
+		const firstBody = JSON.parse(firstReqs[0]!.body) as Record<string, unknown>;
+		const turnUuid = `cloud:${convId}:150:3000`;
+		expect(firstBody).toMatchObject({
+			sourceKey: turnUuid,
+			botId: "bot_budget_retry",
+			tokens: 150,
+			usdMicros: 3000,
+			pricingStatus: "priced",
+		});
+
+		const readUsageRow = async () =>
+			(
+				(await runInDurableObject(stub, (_i, state) =>
+					state.storage.sql
+						.exec(
+							`SELECT turn_uuid, bot_id, tokens, usd_micros, pricing_status, delivered, attempts, next_retry_at FROM host_bot_budget_usage WHERE turn_uuid = ?`,
+							turnUuid,
+						)
+						.toArray() as Array<Record<string, unknown>>,
+				))[0] ?? null
+			);
+		let pendingRow = await readUsageRow();
+		for (let i = 0; i < 50 && pendingRow?.attempts !== 1; i++) {
+			await new Promise((r) => setTimeout(r, 25));
+			pendingRow = await readUsageRow();
+		}
+		expect(pendingRow).toMatchObject({
+			turn_uuid: turnUuid,
+			bot_id: "bot_budget_retry",
+			tokens: 150,
+			usd_micros: 3000,
+			pricing_status: "priced",
+			delivered: 0,
+			attempts: 1,
+		});
+		expect(pendingRow?.next_retry_at).toBe(nowMs + 5_000);
+		let armedAt: number | null = null;
+		for (let i = 0; i < 50 && armedAt === null; i++) {
+			armedAt = await runInDurableObject(stub, async (_i, state) => await state.storage.getAlarm());
+			if (armedAt === null) await new Promise((r) => setTimeout(r, 25));
+		}
+		expect(armedAt).not.toBeNull();
+		expect(armedAt!).toBeGreaterThanOrEqual(nowMs + 1_000);
+
+		// Before the per-row backoff elapses, an alarm tick must NOT re-present the delta.
+		nowMs += 4_999;
+		await runDurableObjectAlarm(stub);
+		expect(await recordRequests()).toHaveLength(1);
+
+		// Once the backoff elapses, the alarm retries the EXACT same turn UUID delta until ACK.
+		nowMs += 2;
+		await runDurableObjectAlarm(stub);
+		let retriedReqs = await recordRequests();
+		for (let i = 0; i < 50 && retriedReqs.length < 2; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			retriedReqs = await recordRequests();
+		}
+		expect(retriedReqs).toHaveLength(2);
+		const retriedBody = JSON.parse(retriedReqs[1]!.body) as Record<string, unknown>;
+		expect(retriedBody).toEqual(firstBody);
+		expect(retriedBody.sourceKey).toBe(turnUuid);
+
+		let deliveredRow = await readUsageRow();
+		for (let i = 0; i < 50 && deliveredRow?.delivered !== 1; i++) {
+			await new Promise((r) => setTimeout(r, 25));
+			deliveredRow = await readUsageRow();
+		}
+		expect(deliveredRow).toMatchObject({ turn_uuid: turnUuid, delivered: 1, attempts: 1, next_retry_at: null });
+		const rowCount = await runInDurableObject(stub, (_i, state) =>
+			(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM host_bot_budget_usage`).one() as { c: number }).c,
+		);
+		expect(rowCount).toBe(1);
+		const mirror = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT bot_budget_recorded_turn, bot_budget_recorded_usd_micros FROM host_meta WHERE singleton = 1`)
+				.one() as Record<string, unknown>,
+		);
+		expect(mirror).toMatchObject({ bot_budget_recorded_turn: 150, bot_budget_recorded_usd_micros: 3000 });
+
+		// Once ACKed, further alarms never re-present the same per-turn UUID (no double-billing).
+		nowMs += 60_000;
+		await runDurableObjectAlarm(stub);
+		expect(await recordRequests()).toHaveLength(2);
+	});
+
+	it("Bot budget: empty pending usage table arms NO alarm", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_empty_alarm_1";
+		const nowMs = 1_800_000_000_000;
+		const stub = await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_empty", botEpoch: 1 });
+		await runInDurableObject(stub, async (instance: ConversationDO, state) => {
+			instance._configureForTest({ now: () => nowMs });
+			state.storage.sql.exec(`DELETE FROM host_bot_budget_usage`);
+			// Isolate `t_bot_budget`: clear every other persisted alarm term.
+			state.storage.sql.exec(
+				`UPDATE host_meta SET state = 'active', init_check_at = NULL, meta_dirty = 0, exec_paused = 0,
+				        config_sync_pending = 0, pending_cutoff_ack_epoch = NULL, next_open_retry_at = NULL,
+				        budget_yield_pending = 0, next_control_retry_at = NULL,
+				        bot_usage_reconcile_pending = 0
+				  WHERE singleton = 1`,
+			);
+			state.storage.sql.exec(`DELETE FROM host_approvals`);
+			await state.storage.deleteAlarm();
+			await instance._reconcileAlarmForTest();
+		});
+		const snap = await runInDurableObject(stub, async (_i, state) => ({
+			alarm: await state.storage.getAlarm(),
+			count: (state.storage.sql.exec(`SELECT COUNT(*) AS c FROM host_bot_budget_usage`).one() as { c: number }).c,
+		}));
+		expect(snap.count).toBe(0);
+		expect(snap.alarm).toBeNull();
+	});
+
+	it("Bot budget: arbitrary 2xx JSON is NOT a valid ACK; duplicate receipt ACKs after retry", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_invalid_ack_1";
+		let nowMs = Date.now();
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "ack test reply" }]);
+				msg.usage = {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+				};
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_ack", botEpoch: 1 });
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ now: () => nowMs });
+		});
+		await configureMockEdge({
+			botBudgetRecordResponses: [
+				{ status: 200, body: { ok: true } },
+				{ status: 200, body: { recorded: false, botId: "bot_budget_ack", periodKey: "2026-12" } },
+			],
+		});
+		const admit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-budget-invalid-ack-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Bill invalid ACK",
+			},
+		});
+		expect(admit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		const turnUuid = `cloud:${convId}:150:3000`;
+		const recordRequests = async () =>
+			(await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-conv-bot-budget-record"));
+		const readRow = async () =>
+			(
+				(await runInDurableObject(stub, (_i, state) =>
+					state.storage.sql
+						.exec(
+							`SELECT turn_uuid, delivered, attempts, next_retry_at FROM host_bot_budget_usage WHERE turn_uuid = ?`,
+							turnUuid,
+						)
+						.toArray() as Array<Record<string, unknown>>,
+				))[0] ?? null
+			);
+		let reqs = await recordRequests();
+		for (let i = 0; i < 50 && reqs.length === 0; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			reqs = await recordRequests();
+		}
+		expect(reqs).toHaveLength(1);
+		expect(JSON.parse(reqs[0]!.body)).toMatchObject({ sourceKey: turnUuid, botId: "bot_budget_ack" });
+		let row = await readRow();
+		for (let i = 0; i < 50 && row?.attempts !== 1; i++) {
+			await new Promise((r) => setTimeout(r, 25));
+			row = await readRow();
+		}
+		expect(row).toMatchObject({ turn_uuid: turnUuid, delivered: 0, attempts: 1 });
+		expect(row?.next_retry_at).toBe(nowMs + 5_000);
+
+		nowMs += 5_001;
+		await runDurableObjectAlarm(stub);
+		let reqs2 = await recordRequests();
+		for (let i = 0; i < 50 && reqs2.length < 2; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			reqs2 = await recordRequests();
+		}
+		expect(reqs2).toHaveLength(2);
+		expect(JSON.parse(reqs2[1]!.body)).toMatchObject({ sourceKey: turnUuid, botId: "bot_budget_ack" });
+		let delivered = await readRow();
+		for (let i = 0; i < 50 && delivered?.delivered !== 1; i++) {
+			await new Promise((r) => setTimeout(r, 25));
+			delivered = await readRow();
+		}
+		expect(delivered).toMatchObject({ turn_uuid: turnUuid, delivered: 1, attempts: 1, next_retry_at: null });
+	});
+
+	it("Bot budget: alarm reconciles unrecorded UsageDoc spend into a durable per-turn UUID row", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_reconcile_1";
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "reconcile reply" }]);
+				msg.usage = {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+				};
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, { ownerKind: "bot_persistent", botId: "bot_budget_reconcile", botEpoch: 1 });
+		const admit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-budget-reconcile-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Reconcile spend",
+			},
+		});
+		expect(admit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		const turnUuid = `cloud:${convId}:150:3000`;
+		const recordRequests = async () =>
+			(await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-conv-bot-budget-record"));
+		let initialReqs = await recordRequests();
+		for (let i = 0; i < 50 && initialReqs.length === 0; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			initialReqs = await recordRequests();
+		}
+		expect(initialReqs).toHaveLength(1);
+
+		// Simulate a settle-time snapshot/insert failure that lost the durable row + mirror while
+		// UsageDoc still holds the final cumulative totals.
+		await runInDurableObject(stub, (_i, state) => {
+			state.storage.sql.exec(`DELETE FROM host_bot_budget_usage`);
+			state.storage.sql.exec(
+				`UPDATE host_meta SET bot_budget_recorded_turn = 0, bot_budget_recorded_usd_micros = 0,
+				        bot_usage_reconcile_pending = 1
+				  WHERE singleton = 1`,
+			);
+		});
+		await runInDurableObject(stub, async (instance: ConversationDO) => {
+			await instance._reconcileAlarmForTest();
+		});
+		const armed = await runInDurableObject(stub, async (_i, state) => await state.storage.getAlarm());
+		expect(armed).not.toBeNull();
+		await runDurableObjectAlarm(stub);
+		let reconciledReqs = await recordRequests();
+		for (let i = 0; i < 50 && reconciledReqs.length < 2; i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			reconciledReqs = await recordRequests();
+		}
+		expect(reconciledReqs).toHaveLength(2);
+		expect(JSON.parse(reconciledReqs[1]!.body)).toMatchObject({
+			sourceKey: turnUuid,
+			botId: "bot_budget_reconcile",
+			tokens: 150,
+			usdMicros: 3000,
+			pricingStatus: "priced",
+		});
+		let row: Record<string, unknown> | null = null;
+		for (let i = 0; i < 50; i++) {
+			row = (
+				(await runInDurableObject(stub, (_i, state) =>
+					state.storage.sql
+						.exec(
+							`SELECT turn_uuid, tokens, usd_micros, delivered, attempts, next_retry_at FROM host_bot_budget_usage WHERE turn_uuid = ?`,
+							turnUuid,
+						)
+						.toArray() as Array<Record<string, unknown>>,
+				))[0] ?? null
+			);
+			if (row?.delivered === 1) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		expect(row).toMatchObject({ turn_uuid: turnUuid, tokens: 150, usd_micros: 3000, delivered: 1, next_retry_at: null });
+		const metaState = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT bot_usage_reconcile_pending, bot_budget_recorded_turn, bot_budget_recorded_usd_micros FROM host_meta WHERE singleton = 1`)
+				.one() as Record<string, unknown>,
+		);
+		expect(metaState).toMatchObject({
+			bot_usage_reconcile_pending: 0,
+			bot_budget_recorded_turn: 150,
+			bot_budget_recorded_usd_micros: 3000,
+		});
+	});
+
+	it("Bot budget: release freeze flushes and blocks while pending usage accounting cannot ACK", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_release_gate_1";
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "release gate reply" }]);
+				msg.usage = {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+				};
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_automated",
+			botId: "bot_budget_release",
+			botEpoch: 1,
+		});
+		await configureMockEdge({
+			botBudgetRecordResponse: { status: 500, body: { error: "record_down" } },
+		});
+		const msgRes = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "release-gate-1", text: "Bill before release" },
+		});
+		expect(msgRes.status).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		const turnUuid = `cloud:${convId}:150:3000`;
+		let row: Record<string, unknown> | null = null;
+		for (let i = 0; i < 50; i++) {
+			row = (
+				(await runInDurableObject(stub, (_i, state) =>
+					state.storage.sql
+						.exec(
+							`SELECT turn_uuid, delivered, attempts FROM host_bot_budget_usage WHERE turn_uuid = ?`,
+							turnUuid,
+						)
+						.toArray() as Array<Record<string, unknown>>,
+				))[0] ?? null
+			);
+			if (typeof row?.attempts === "number" && row.attempts >= 1) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		expect(row).toMatchObject({ turn_uuid: turnUuid, delivered: 0 });
+		await runDurableObjectAlarm(stub);
+		await runDurableObjectAlarm(stub);
+
+		const blocked = await signedFetch(uid, convId, "POST", "/__internal/release");
+		expect(blocked.status).toBe(409);
+		const blockedBody = (await blocked.json()) as { error: string; reasons: string[] };
+		expect(blockedBody.error).toBe("release_not_idle");
+		expect(blockedBody.reasons).toContain("bot_usage_accounting_pending");
+		const frozenMeta = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql.exec(`SELECT sealed, released FROM host_meta WHERE singleton = 1`).one() as {
+				sealed: number;
+				released: number;
+			},
+		);
+		expect(frozenMeta).toEqual({ sealed: 0, released: 0 });
+
+		// Once PikaDO ACKs, the same release flush drains accounting and freeze succeeds.
+		await configureMockEdge({ botBudgetRecordResponse: null });
+		const released = await signedFetch(uid, convId, "POST", "/__internal/release");
+		expect(released.status).toBe(200);
+		expect(await released.json()).toMatchObject({ ok: true, frozenForRelease: true });
+		const afterRow = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT delivered, next_retry_at FROM host_bot_budget_usage WHERE turn_uuid = ?`, turnUuid)
+				.one() as { delivered: number; next_retry_at: number | null },
+		);
+		expect(afterRow).toEqual({ delivered: 1, next_retry_at: null });
+	});
+
+	it("Bot budget: cap reset clears the latch and an inbox_full 429 is NOT falsely marked delivered", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_reset_inbox_full_1";
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_automated",
+			botId: "bot_budget_reset_inbox",
+			botEpoch: 1,
+		});
+		let run1Started = false;
+		let releaseRun1 = false;
+		let turnCount = 0;
+		setTestProviderStreamFactory((model, _ctx, opts) => {
+			turnCount++;
+			const cur = turnCount;
+			const s = createAssistantMessageEventStream();
+			if (cur === 1) {
+				run1Started = true;
+				let aborted = false;
+				opts?.signal?.addEventListener(
+					"abort",
+					() => {
+						aborted = true;
+						const msg = makeAssistant(model, [], "aborted");
+						s.push({ type: "error", reason: "aborted", error: msg });
+						s.end(msg);
+					},
+					{ once: true },
+				);
+				const poll = () => {
+					if (aborted) return;
+					if (releaseRun1) {
+						const msg = makeAssistant(model, [{ type: "text", text: "run 1 finished" }]);
+						s.push({ type: "done", reason: "stop", message: msg });
+						s.end(msg);
+						return;
+					}
+					setTimeout(poll, 10);
+				};
+				setTimeout(poll, 10);
+			} else {
+				queueMicrotask(() => {
+					const msg = makeAssistant(model, [{ type: "text", text: `turn ${cur} finished` }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				});
+			}
+			return s;
+		});
+		// Seed a stale cap latch from before the reset; the next budget check allows and must clear it.
+		await runInDurableObject(stub, (_i, state) => {
+			state.storage.sql.exec(
+				`UPDATE host_meta SET bot_budget_exceeded = 1, bot_budget_reason = 'usd_budget_exceeded' WHERE singleton = 1`,
+			);
+		});
+		await configureMockEdge({
+			botBudgetCheckResponse: {
+				status: 200,
+				body: {
+					allowed: true,
+					reason: null,
+					spentUsdMicros: 0,
+					capUsdMicros: 10_000,
+					spentTokens: 0,
+					capTokens: null,
+					unpricedTurns: 0,
+				},
+			},
+		});
+		// Start an active turn and fill the 8/8 inbox so any approval-result admission gets 429 inbox_full.
+		expect(
+			(
+				await signedFetch(uid, convId, "POST", "/__internal/admit", {
+					body: {
+						producer: "pika_schedule",
+						occurrenceId: "reset-active-0",
+						kind: "schedule",
+						triggerKind: "owner_schedule",
+						trustClass: "owner_trusted",
+						botEpoch: 1,
+						text: "start active run",
+					},
+				})
+			).status,
+		).toBe(200);
+		await waitUntilFlag(() => run1Started);
+		for (let i = 1; i <= 8; i++) {
+			expect(
+				(
+					await signedFetch(uid, convId, "POST", "/__internal/admit", {
+						body: {
+							producer: "pika_room",
+							occurrenceId: `reset-q-${i}`,
+							kind: "room_mention",
+							triggerKind: "room_mention_owner",
+							trustClass: "owner_trusted",
+							botEpoch: 1,
+							text: `queued ${i}`,
+						},
+					})
+				).status,
+			).toBe(200);
+		}
+		const nowMs = Date.now();
+		await runInDurableObject(stub, (_i, state) => {
+			state.storage.sql.exec(
+				`INSERT INTO host_approvals (
+					approval_id, intent_key, tool_name, normalized_args_json, frozen_policy_target_json,
+					target_summary, replay_safety, bot_epoch, state, expires_at,
+					external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
+					last_result_json, created_at, updated_at
+				) VALUES ('apr_reset_1', 'ik_reset_1', 'agent_spawn', '{}', '{}', 'Spawn', 'safe', 1,
+				          'completed', ?, 1, 0, 2, 0, 1, '{"status":"completed"}', ?, ?)`,
+				nowMs + APPROVAL_DEFAULT_TTL_MS,
+				nowMs,
+				nowMs,
+			);
+		});
+
+		await runDurableObjectAlarm(stub);
+		const afterReset = await runInDurableObject(stub, (_i, state) => ({
+			pending: (
+				state.storage.sql
+					.exec(`SELECT result_delivery_pending FROM host_approvals WHERE approval_id = 'apr_reset_1'`)
+					.one() as { result_delivery_pending: number }
+			).result_delivery_pending,
+			latch: (
+				state.storage.sql
+					.exec(`SELECT bot_budget_exceeded FROM host_meta WHERE singleton = 1`)
+					.one() as { bot_budget_exceeded: number }
+			).bot_budget_exceeded,
+		}));
+		expect(afterReset.latch).toBe(0);
+		expect(afterReset.pending).toBe(1);
+		const checkReqs = (await getMockEdgeRequests()).filter((r) =>
+			r.url.endsWith("/__internal/cloud-conv-bot-budget-check"),
+		);
+		expect(checkReqs.length).toBeGreaterThanOrEqual(1);
+
+		// Drain the active run + queued inbox; the preserved approval result retries and delivers durably.
+		releaseRun1 = true;
+		await waitForStatus(uid, convId, "idle", 10_000);
+		await runDurableObjectAlarm(stub);
+		await waitForStatus(uid, convId, "idle", 10_000);
+		let delivered = 1;
+		for (let i = 0; i < 50 && delivered !== 0; i++) {
+			delivered = await runInDurableObject(stub, (_i, state) =>
+				(
+					state.storage.sql
+						.exec(`SELECT result_delivery_pending FROM host_approvals WHERE approval_id = 'apr_reset_1'`)
+						.one() as { result_delivery_pending: number }
+				).result_delivery_pending,
+			);
+			if (delivered !== 0) {
+				await runDurableObjectAlarm(stub);
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		}
+		expect(delivered).toBe(0);
+	});
+
+	it("scheduled release uses ConversationDO authoritative busy gate (409 conversation_busy) while manual keeps release_not_idle", async () => {
+		const uid = "alice";
+		const convId = "cc_scheduled_release_busy_1";
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_automated",
+			botId: "bot_scheduled_busy",
+			botEpoch: 1,
+		});
+		let runStarted = false;
+		let releaseRun = false;
+		setTestProviderStreamFactory((model, _ctx, opts) => {
+			runStarted = true;
+			const s = createAssistantMessageEventStream();
+			let aborted = false;
+			opts?.signal?.addEventListener(
+				"abort",
+				() => {
+					aborted = true;
+					const msg = makeAssistant(model, [], "aborted");
+					s.push({ type: "error", reason: "aborted", error: msg });
+					s.end(msg);
+				},
+				{ once: true },
+			);
+			const poll = () => {
+				if (aborted) return;
+				if (releaseRun) {
+					const msg = makeAssistant(model, [{ type: "text", text: "done" }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+					return;
+				}
+				setTimeout(poll, 10);
+			};
+			setTimeout(poll, 10);
+			return s;
+		});
+		expect(
+			(
+				await signedFetch(uid, convId, "POST", "/__internal/admit", {
+					body: {
+						producer: "pika_schedule",
+						occurrenceId: "sched-busy-active-1",
+						kind: "schedule",
+						triggerKind: "owner_schedule",
+						trustClass: "owner_trusted",
+						botEpoch: 1,
+						text: "long running turn",
+					},
+				})
+			).status,
+		).toBe(200);
+		await waitUntilFlag(() => runStarted);
+
+		const manualBusy = await signedFetch(uid, convId, "POST", "/__internal/release", { body: {} });
+		expect(manualBusy.status).toBe(409);
+		expect(await manualBusy.json()).toMatchObject({ error: "release_not_idle" });
+		const scheduledBusy = await signedFetch(uid, convId, "POST", "/__internal/release", {
+			body: { scheduled: true },
+		});
+		expect(scheduledBusy.status).toBe(409);
+		const scheduledBusyBody = (await scheduledBusy.json()) as { error: string; reasons: string[] };
+		expect(scheduledBusyBody.error).toBe("conversation_busy");
+		expect(scheduledBusyBody.reasons).toContain("active_turn");
+		const metaBusy = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql.exec(`SELECT sealed, released FROM host_meta WHERE singleton = 1`).one() as {
+				sealed: number;
+				released: number;
+			},
+		);
+		expect(metaBusy).toEqual({ sealed: 0, released: 0 });
+
+		releaseRun = true;
+		await waitForStatus(uid, convId, "idle");
+		await runDurableObjectAlarm(stub);
+		await waitForStatus(uid, convId, "idle");
+		await runDurableObjectAlarm(stub);
+		const scheduledOk = await signedFetch(uid, convId, "POST", "/__internal/release", {
+			body: { scheduled: true },
+		});
+		expect(scheduledOk.status).toBe(200);
+		expect(await scheduledOk.json()).toMatchObject({ ok: true, frozenForRelease: true });
+	});
+
+	it("Bot budget: purge treats a 410 deleted conversation as terminal instead of deadlocking", async () => {
+		const uid = "alice";
+		const convId = "cc_budget_purge_gone_1";
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_budget_purge",
+			botEpoch: 1,
+		});
+		const nowMs = Date.now();
+		const turnUuid = `cloud:${convId}:150:3000`;
+		await runInDurableObject(stub, (_i, state) => {
+			state.storage.sql.exec(
+				`INSERT INTO host_bot_budget_usage (
+					turn_uuid, bot_id, tokens, usd_micros, pricing_status, delivered,
+					attempts, next_retry_at, created_at, updated_at
+				) VALUES (?, 'bot_budget_purge', 150, 3000, 'priced', 0, 0, NULL, ?, ?)`,
+				turnUuid,
+				nowMs,
+				nowMs,
+			);
+		});
+		await configureMockEdge({
+			botBudgetRecordResponse: {
+				status: 410,
+				body: {
+					error: "conversation_deleted",
+					conversationId: convId,
+					initNonce: `nonce-${convId}`,
+				},
+			},
+		});
+		const purgeRes = await signedFetch(uid, convId, "POST", "/__internal/purge");
+		expect(purgeRes.status).toBe(200);
+		expect(await purgeRes.json()).toMatchObject({ ok: true, purged: true });
+		expect((await signedFetch(uid, convId, "GET", "/status")).status).toBe(404);
+	});
 });

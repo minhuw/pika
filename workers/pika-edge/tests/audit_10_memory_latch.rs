@@ -122,7 +122,7 @@ fn create_active(h: &WorkerHarness, tools: CloudToolsPatch) -> (String, String) 
 }
 
 fn mode(h: &WorkerHarness, id: &str) -> CloudDataAccessMode {
-    do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: id.to_owned() })
+    do_cloud_conv_get(&h.meta, &CloudConvAccessRpcReq { id: id.to_owned(), ..Default::default() })
         .into_result()
         .unwrap()
         .conversation

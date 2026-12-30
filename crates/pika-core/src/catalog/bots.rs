@@ -3899,6 +3899,14 @@ pub fn ingest_cloud_agent_event_tx(
     if let Some(existing) =
         get_cloud_agent_inbox_row(tx, node_id, session_id, params.controller_gen, params.event_seq)?
     {
+        // Never dedupe/ACK a replay while a tentative release/seal barrier is still uncommitted.
+        if let Some(cid) = existing.conversation_id.as_deref()
+            && is_cloud_conv_sealing_or_releasing(tx, cid)?
+            && get_cloud_conversation(tx, cid)?
+                .is_some_and(|conv| conv.lifecycle_state == CloudLifecycleState::Active)
+        {
+            bail!("cloud_agent_event_release_barrier_tentative_retry");
+        }
         let catalog_applied = existing.catalog_status == "applied";
         return Ok(IngestCloudAgentEventOutcome {
             already_seen: true,
@@ -4038,24 +4046,42 @@ pub fn ingest_cloud_agent_event_tx(
     };
     let (wake_status, occurrence_id) = match resolved_conv_id.as_deref() {
         None => ("skipped", None),
-        Some(_) => {
+        Some(cid) => {
             let occ = format!(
                 "agent_ev:{node_id}:{session_id}:{}:{}",
                 params.controller_gen, params.event_seq
             );
-            let skip_wake = if let Some(ref bid) = resolved_bot_id {
-                match bot_row.as_ref() {
-                    None => true,
-                    Some(bot) => {
-                        let _ = bid;
-                        !bot.enabled
-                            || bot.paused
-                            || resolved_bot_epoch.unwrap_or(0) < bot.bot_epoch
+            let barrier_active = is_cloud_conv_sealing_or_releasing(tx, cid)?;
+            let conv_row = get_cloud_conversation(tx, cid)?;
+            // 2PC: while the release/seal barrier is tentative (`active` row + barrier set) do
+            // NOT record dedupe/inbox and do NOT return an ACK-able skipped outcome. Bail out of
+            // the whole TX with a transient retryable error so `lifecycle.rs` sends no ACK and
+            // the node replays once the barrier commits (terminal) or aborts (e.g. 409 busy).
+            if barrier_active
+                && conv_row
+                    .as_ref()
+                    .is_some_and(|conv| conv.lifecycle_state == CloudLifecycleState::Active)
+            {
+                bail!("cloud_agent_event_release_barrier_tentative_retry");
+            }
+            let conv_inactive = conv_row
+                .as_ref()
+                .is_some_and(|conv| conv.lifecycle_state != CloudLifecycleState::Active)
+                || (conv_row.is_none() && super::cloud::get_deleted_cloud_conversation(tx, cid)?.is_some());
+            let skip_wake = conv_inactive
+                || if let Some(ref bid) = resolved_bot_id {
+                    match bot_row.as_ref() {
+                        None => true,
+                        Some(bot) => {
+                            let _ = bid;
+                            !bot.enabled
+                                || bot.paused
+                                || resolved_bot_epoch.unwrap_or(0) < bot.bot_epoch
+                        }
                     }
-                }
-            } else {
-                false
-            };
+                } else {
+                    false
+                };
             if skip_wake {
                 ("skipped", Some(occ))
             } else {

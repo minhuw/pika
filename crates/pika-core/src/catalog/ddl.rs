@@ -52,6 +52,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "attention_items",
     "attention_closed",
     "cloud_agent_turn_bindings",
+    "cloud_release_barriers",
     "cloud_agent_session_watermarks",
     "cloud_agent_inbox",
     "cloud_conversations",
@@ -1155,6 +1156,20 @@ CREATE TABLE IF NOT EXISTS cloud_agent_turn_bindings (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_cloud_agent_turn_bindings_admission
     ON cloud_agent_turn_bindings(issuing_admission_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_turn_bindings_conv_session
+    ON cloud_agent_turn_bindings(conversation_id, session_id);
+
+CREATE TABLE IF NOT EXISTS cloud_release_barriers (
+    conversation_id TEXT PRIMARY KEY,
+    release_token TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('seal', 'release')),
+    deadline_ms INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((mode = 'release') = (deadline_ms IS NOT NULL))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_release_barriers_deadline
+    ON cloud_release_barriers(deadline_ms ASC) WHERE deadline_ms IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS cloud_agent_session_watermarks (
     node_id TEXT NOT NULL,
@@ -1190,6 +1205,9 @@ CREATE TABLE IF NOT EXISTS cloud_agent_inbox (
 CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_wake_pending
     ON cloud_agent_inbox(wake_status, created_at ASC)
     WHERE wake_status IN ('pending', 'wake_in_flight');
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_conv_wake
+    ON cloud_agent_inbox(conversation_id, wake_status)
+    WHERE conversation_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS relay_cloud_deliveries (
     delivery_id TEXT PRIMARY KEY,
@@ -1300,6 +1318,7 @@ CREATE TABLE IF NOT EXISTS cloud_conversations (
                           CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
     logical_key           TEXT,
     release_after_ms      INTEGER,
+    release_next_attempt_at INTEGER,
     archive_expires_at_ms INTEGER,
     CHECK ((lifecycle_state = 'initializing') = (init_deadline_ms IS NOT NULL)),
     CHECK ((repair_state = 'pending') = (repair_deadline_ms IS NOT NULL)),
@@ -1323,4 +1342,10 @@ CREATE INDEX IF NOT EXISTS idx_cloud_conversations_logical_key
     WHERE logical_key IS NOT NULL AND lifecycle_state IN ('initializing', 'active');
 CREATE INDEX IF NOT EXISTS idx_cloud_conversations_released_expiry
     ON cloud_conversations(archive_expires_at_ms ASC) WHERE lifecycle_state = 'released';
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_release_after
+    ON cloud_conversations(release_after_ms ASC, id ASC)
+    WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' AND release_after_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_release_next_attempt
+    ON cloud_conversations(release_next_attempt_at ASC, id ASC)
+    WHERE lifecycle_state = 'active' AND owner_kind = 'bot_automated' AND release_next_attempt_at IS NOT NULL;
 "#;

@@ -485,6 +485,9 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             payload_json,
             usage,
         };
+        // 2PC: if the conversation is under a tentative release/seal barrier, `ingest_*` returns a
+        // transient retryable error that rolls back this TX — propagate it WITHOUT sending
+        // `cloud_agent.event_ack` so the node retries after the barrier commits or aborts.
         let _outcome = meta.tx(|tx| ingest_cloud_agent_event_tx(tx, &params, now))?;
         send_json(
             transport,
