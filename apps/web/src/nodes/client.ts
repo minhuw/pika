@@ -1581,6 +1581,20 @@ export class NodesClient {
 		return channel.request("node.sandbox_config", params);
 	}
 
+	/** Owner E2E read-only Node GC scan (`node.gc_scan`, RFC-017). Throws when disconnected; callers gate on the node-gc capability. */
+	gcScan(node: string, params: Requests["node.gc_scan"] = {}): Promise<Results["node.gc_scan"]> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("node.gc_scan", params);
+	}
+
+	/** Owner E2E Node GC run (`node.gc_run`, RFC-017). Accepts only opaque candidate ids from a recent scan. Throws when disconnected. */
+	gcRun(node: string, params: Requests["node.gc_run"]): Promise<Results["node.gc_run"]> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("node.gc_run", params);
+	}
+
 	// --- RFC-015 Phase 4 Owner E2E Cloud Control & Take Over -------------------------------------------------
 
 	/** Owner E2E read of the node's Cloud Bot control ceiling (`node.cloud_control_status`). Returns `undefined` only when disconnected or on `unsupported` / `not_found`; rethrows all other errors. */

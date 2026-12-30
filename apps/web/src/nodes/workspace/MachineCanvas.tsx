@@ -43,6 +43,7 @@ import {
 } from "../contract";
 import { tip } from "../chrome/Tooltips";
 import { agentInboxKey, cutOffByRestart, NODE_STATE_LABELS, nodeLinkState, shortAgo } from "./inbox";
+import { NodeStoragePanel } from "./NodeStoragePanel";
 import { StatusGlyph, WorkingRing } from "./status";
 
 const POLL_INTERVAL_MS = 5_000;
@@ -572,6 +573,16 @@ export function MachineCanvas({
 							<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
 						</Section>
 					)}
+
+					<NodeStoragePanel
+						key={nodeId}
+						nodeId={nodeId}
+						nodeName={nodeView.info.name}
+						capability={Boolean(welcome?.capabilities.includes("node-gc"))}
+						online={online}
+						client={client}
+						home={home}
+					/>
 
 					{/* Running & Active Agents */}
 					<section aria-labelledby="machine-agents-heading" data-machine-agents="">
