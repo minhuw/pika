@@ -1,6 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { env } from "cloudflare:test";
-import { describe, expect, it, vi } from "vitest";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deriveDoName, signCloudConvHeaders } from "../src/auth.ts";
+import type { ConversationDO } from "../src/conversation-do.ts";
+import { setTestProviderStreamFactory } from "../src/provider.ts";
 import { ServiceBindingBudget } from "../src/limits.ts";
 import {
 	type BotPolicyDecision,
@@ -298,4 +303,274 @@ describe("validation", () => {
 		expect(res.kind).toBe("sleep");
 		expect(calls).toHaveLength(0);
 	});
+});
+
+// ---------------------------------------------------------------------------
+// Regression (Astra 6.3 P1): approving an Ask-gated RFC-014 cloud tool must
+// actually execute it via POST /__internal/cloud-conv/tools with
+// ownerApproved: true — previously the approval executor threw
+// `unsupported_approved_tool` and settled the approval as `unknown`.
+// ---------------------------------------------------------------------------
+
+const APR_MODEL_META = {
+	id: "gpt-rfc014-apr",
+	name: "GPT RFC014 Approval",
+	api: "openai-completions",
+	provider: "magpie",
+	baseUrl: "https://magpie.example.com/v1",
+	reasoning: false,
+	input: ["text", "image"],
+	cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 4096,
+};
+
+function aprMakeAssistant(model: Model<Api>, content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 15,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 25,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
+async function aprSignedFetch(
+	uid: string,
+	convId: string,
+	method: string,
+	actionPath: string,
+	body?: unknown,
+	scopeExtra?: string,
+): Promise<Response> {
+	const headers = await signCloudConvHeaders(typedEnv, {
+		dir: "e2c",
+		uid,
+		convId,
+		method,
+		relPath: actionPath,
+		scopeExtra,
+	});
+	return SELF.fetch(
+		`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}${actionPath}`,
+		{
+			method,
+			headers: {
+				...headers,
+				...(body !== undefined ? { "content-type": "application/json" } : {}),
+			},
+			...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+		},
+	);
+}
+
+async function aprWaitForStatus(
+	uid: string,
+	convId: string,
+	expected: string,
+	timeoutMs = 5_000,
+): Promise<Record<string, unknown>> {
+	const start = Date.now();
+	for (;;) {
+		const res = await aprSignedFetch(uid, convId, "GET", "/status");
+		const json = (await res.json()) as Record<string, unknown>;
+		if (json.status === expected) return json;
+		if (Date.now() - start > timeoutMs) {
+			throw new Error(`Timed out waiting for status=${expected}, got ${JSON.stringify(json)}`);
+		}
+		await new Promise((r) => setTimeout(r, 25));
+	}
+}
+
+describe("RFC-014 approved execution settles cleanly (unsupported_approved_tool regression)", () => {
+	beforeEach(async () => {
+		await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/reset", { method: "POST" });
+		setTestProviderStreamFactory(null);
+	});
+
+	afterEach(() => {
+		setTestProviderStreamFactory(null);
+	});
+
+	it.each([
+		["memory_forget", { id: "note_1", expectedRevision: 3 }],
+		["room_post", { room: "ops", text: "approved room post" }],
+	])(
+		"approving an Operator %s approval executes via /__internal/cloud-conv/tools with ownerApproved: true",
+		async (toolName, toolArgs) => {
+			const uid = "alice";
+			const convId = `cc_rfc014_apr_${toolName}`;
+			const nonce = `nonce-${convId}`;
+			const toolEffects = { [toolName]: "ask" as PolicyEffect, memory_read: "allow" as PolicyEffect, memory_save: "allow" as PolicyEffect };
+			await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/configure", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					configResponse: {
+						status: 200,
+						body: {
+							conversationId: convId,
+							lifecycleState: "active",
+							initNonce: nonce,
+							configRevision: 1,
+							archiveEpoch: 1,
+							sessionId: `sess-${convId}`,
+							dataAccessMode: "unrestricted",
+							paused: false,
+							ownerKind: "bot_persistent",
+							botId: "bot_1",
+							botEpoch: 1,
+							trustClass: "owner_trusted",
+							projectId: null,
+							soulMd: null,
+							toolEffects,
+							provider: APR_MODEL_META.provider,
+							model: APR_MODEL_META.id,
+							snapshotRev: 7,
+							thinking: "off",
+							serviceTier: "standard",
+							tools: { memory: true, web: false, mcp: false, browser: false },
+							modelMeta: APR_MODEL_META,
+							magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
+						},
+					},
+					policyDecisionResponse: { status: 200, body: { effect: "ask", targetSummary: `Run ${toolName}` } },
+					cloudConvToolResponse: { status: 200, body: { ok: true, tool: toolName } },
+				}),
+			});
+			const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+			const initRes = await aprSignedFetch(
+				uid,
+				convId,
+				"POST",
+				"/__internal/init",
+				{
+					uid,
+					conversationId: convId,
+					initNonce: nonce,
+					sessionId: `sess-${convId}`,
+					ownerKind: "bot_persistent",
+					botId: "bot_1",
+					trustClass: "owner_trusted",
+					projectId: null,
+					botEpoch: 1,
+					soulMd: null,
+					toolEffects,
+					tools: { memory: true, web: false, mcp: false, browser: false },
+					dataAccessMode: "unrestricted",
+					modelMeta: APR_MODEL_META,
+				},
+				nonce,
+			);
+			if (initRes.status !== 200) {
+				// The init body above intentionally mirrors the config tools shape;
+				// retry once with the exact tools object if the DO rejects it.
+				expect(initRes.status, await initRes.text()).toBe(200);
+			}
+
+			let llmTurn = 0;
+			let seenToolOutput = "";
+			setTestProviderStreamFactory((model, ctx) => {
+				const s = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					llmTurn++;
+					if (llmTurn === 1) {
+						const msg = aprMakeAssistant(model, [
+							{ type: "toolCall", id: "c1", name: toolName, arguments: toolArgs as never },
+						]);
+						msg.stopReason = "toolUse";
+						s.push({ type: "done", reason: "toolUse", message: msg });
+						s.end(msg);
+					} else if (llmTurn === 2) {
+						const tr = ctx.messages.find((m) => m.role === "toolResult");
+						if (tr?.role === "toolResult" && tr.content[0]?.type === "text") {
+							seenToolOutput = tr.content[0].text;
+						}
+						const msg = aprMakeAssistant(model, [{ type: "text", text: "Waiting for owner approval." }]);
+						s.push({ type: "done", reason: "stop", message: msg });
+						s.end(msg);
+					} else {
+						const msg = aprMakeAssistant(model, [{ type: "text", text: "Approval result received." }]);
+						s.push({ type: "done", reason: "stop", message: msg });
+						s.end(msg);
+					}
+				});
+				return s;
+			});
+
+			const admitRes = await aprSignedFetch(uid, convId, "POST", "/__internal/admit", {
+				producer: "pika_schedule",
+				occurrenceId: `occ-rfc014-apr-${toolName}`,
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: `Please run ${toolName}`,
+			});
+			expect(admitRes.status).toBe(200);
+			const st = await aprWaitForStatus(uid, convId, "idle");
+			expect(st.pendingApprovalsCount).toBe(1);
+			const parsedToolOut = JSON.parse(seenToolOutput) as { status: string; approvalId: string };
+			expect(parsedToolOut.status).toBe("waiting_for_owner");
+			expect(parsedToolOut.approvalId).toMatch(/^apr_/);
+
+			const aprRow = await runInDurableObject(stub, (_i: ConversationDO, state) => {
+				return state.storage.sql
+					.exec(`SELECT * FROM host_approvals WHERE approval_id = ?`, parsedToolOut.approvalId)
+					.one() as Record<string, unknown>;
+			});
+			expect(aprRow.state).toBe("open");
+			const frozenTarget = JSON.parse(String(aprRow.frozen_policy_target_json)) as Record<string, unknown>;
+
+			// Owner approve: MUST execute once via /__internal/cloud-conv/tools
+			// (previously threw unsupported_approved_tool and settled `unknown`).
+			const approveResp = await aprSignedFetch(uid, convId, "POST", "/commands", {
+				type: "approval_approve",
+				approvalId: parsedToolOut.approvalId,
+				snapshot: {
+					approvalId: parsedToolOut.approvalId,
+					frozenPolicyTarget: frozenTarget,
+					snapPaused: false,
+					snapEpoch: 1,
+					snapPolicyEffect: "ask",
+				},
+			});
+			expect(approveResp.status).toBe(200);
+			expect(await approveResp.json()).toMatchObject({
+				ok: true,
+				approvalId: parsedToolOut.approvalId,
+				state: "completed",
+				externalReceipt: true,
+			});
+
+			const reqs = await (
+				await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/requests")
+			).json() as {
+				requests: Array<{ method: string; url: string; body: string }>;
+			};
+			const toolReqs = reqs.requests.filter((r) => r.url.includes("/__internal/cloud-conv/tools"));
+			expect(toolReqs).toHaveLength(1);
+			const toolBody = JSON.parse(toolReqs[0].body) as Record<string, unknown>;
+			expect(toolBody.tool).toBe(toolName);
+			expect(toolBody.ownerApproved).toBe(true);
+			expect(toolBody.taskId).toBe(parsedToolOut.approvalId);
+			// memory_forget normalizes scopeKey: "user" into the frozen args.
+			expect(toolBody.args).toEqual(
+				toolName === "memory_forget" ? { ...toolArgs, scopeKey: "user" } : toolArgs,
+			);
+
+			await aprWaitForStatus(uid, convId, "idle");
+			expect(llmTurn).toBe(3);
+		},
+	);
 });

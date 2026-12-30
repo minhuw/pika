@@ -29,6 +29,8 @@ let state = {
 	waitResponses: [],
 	cloudAgentResponse: null,
 	cloudAgentResponses: [],
+	cloudConvToolResponse: null,
+	cloudConvToolResponses: [],
 };
 
 function resetState() {
@@ -58,6 +60,8 @@ function resetState() {
 		waitResponses: [],
 		cloudAgentResponse: null,
 		cloudAgentResponses: [],
+		cloudConvToolResponse: null,
+		cloudConvToolResponses: [],
 	};
 }
 
@@ -210,6 +214,13 @@ export default {
 		if (url.pathname.endsWith("/__internal/cloud-conv/waits")) {
 			const next = state.waitResponses.length > 0 ? state.waitResponses.shift() : state.waitResponse;
 			return makeResponse(next, 200, { ok: true, waitId: "wait_mock_1", status: "active" });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/tools")) {
+			const next =
+				state.cloudConvToolResponses.length > 0
+					? state.cloudConvToolResponses.shift()
+					: state.cloudConvToolResponse;
+			return makeResponse(next, 200, { ok: true });
 		}
 		if (url.pathname.endsWith("/__internal/cloud-agent")) {
 			const next = state.cloudAgentResponses.length > 0 ? state.cloudAgentResponses.shift() : state.cloudAgentResponse;

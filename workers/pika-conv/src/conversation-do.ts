@@ -2323,6 +2323,66 @@ export class ConversationDO extends DurableObject<Env> {
 			};
 		}
 
+		if (
+			row.tool_name === "memory_forget" ||
+			row.tool_name === "room_read" ||
+			row.tool_name === "room_post" ||
+			row.tool_name === "relay_room" ||
+			row.tool_name === "relay_list" ||
+			row.tool_name === "relay_status" ||
+			row.tool_name === "relay_send" ||
+			row.tool_name === "recall_search" ||
+			row.tool_name === "recall_read" ||
+			row.tool_name === "recall_herder"
+		) {
+			let frozenTarget: Record<string, unknown> = {};
+			try {
+				const parsed = JSON.parse(row.frozen_policy_target_json) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					frozenTarget = parsed as Record<string, unknown>;
+				}
+			} catch {
+				frozenTarget = {};
+			}
+			let frozenHops: number | undefined;
+			if (
+				typeof frozenTarget.hops === "number" &&
+				Number.isSafeInteger(frozenTarget.hops) &&
+				frozenTarget.hops >= 0 &&
+				frozenTarget.hops <= MAX_ADMISSION_HOPS
+			) {
+				frozenHops = frozenTarget.hops;
+			}
+			const resolvedHops = frozenHops ?? Math.max(0, Math.trunc(meta.active_turn_hops ?? 0));
+			const relPath = "/__internal/cloud-conv/tools";
+			const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, meta.uid, relPath);
+			const headers = await signCloudConvHeaders(this.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "POST",
+				relPath,
+				nowMs: this.#now(),
+			});
+			const resp = await this.env.PIKA_EDGE.fetch(url, {
+				method: "POST",
+				headers: { ...headers, "content-type": "application/json; charset=utf-8" },
+				body: JSON.stringify({
+					conversationId: meta.conversation_id,
+					taskId: row.approval_id,
+					tool: row.tool_name,
+					args,
+					ownerApproved: true,
+					hops: resolvedHops,
+				}),
+			});
+			const text = await resp.text().catch(() => "");
+			if (resp.status >= 500) {
+				return { externalReceipt: false, result: { status: resp.status, text } };
+			}
+			return { externalReceipt: true, result: { ok: resp.ok, status: resp.status, text } };
+		}
+
 		throw new Error(`unsupported_approved_tool:${row.tool_name}`);
 	}
 
