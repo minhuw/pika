@@ -1,8 +1,9 @@
 import { ipcRenderer, webFrame } from "electron";
 import {
-	type DesktopNotificationPayload,
 	type DesktopPlatform,
 	IPC_CHANNELS,
+	isDesktopNotificationPayload,
+	isNotificationId,
 	isValidDesktopPolicy,
 	sanitizeClientLabel,
 	sanitizePickDirectoryOptions,
@@ -173,18 +174,10 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 					}),
 			);
 		} else if (msg.type === "send") {
-			if (msg.method === "setBadgeCount") ipcRenderer.send(IPC_CHANNELS.setBadgeCount, Number(args[0]));
-			else if (msg.method === "notify" && args[0] && typeof args[0] === "object") {
-				const raw = args[0] as Partial<DesktopNotificationPayload>;
-				ipcRenderer.send(IPC_CHANNELS.notify, {
-					id: String(raw.id ?? ""),
-					title: String(raw.title ?? ""),
-					body: String(raw.body ?? ""),
-					route: String(raw.route ?? ""),
-				} satisfies DesktopNotificationPayload);
-			} else if (msg.method === "closeNotification") {
-				ipcRenderer.send(IPC_CHANNELS.closeNotification, String(args[0] ?? ""));
-			}
+			const [value] = args;
+			if (msg.method === "setBadgeCount" && Number.isFinite(value)) ipcRenderer.send(IPC_CHANNELS.setBadgeCount, value);
+			else if (msg.method === "notify" && isDesktopNotificationPayload(value)) ipcRenderer.send(IPC_CHANNELS.notify, value);
+			else if (msg.method === "closeNotification" && isNotificationId(value)) ipcRenderer.send(IPC_CHANNELS.closeNotification, value);
 		} else if (typeof msg.id === "string" && msg.id) {
 			if (msg.type === "wsOpen") {
 				activeWsIds.add(msg.id);
@@ -391,9 +384,13 @@ if (isAppOrigin || allowedDevOrigin !== null) {
     cancelPairing: () => invoke("cancelPairing"),
     signOut: () => invoke("signOut"),
     createWebSocket,
-    setBadgeCount: (count) => sendOrQueue({ type: "send", method: "setBadgeCount", args: [Number(count)] }),
-    notify: (p) => { if (p && typeof p === "object") sendOrQueue({ type: "send", method: "notify", args: [{ id: String(p.id ?? ""), title: String(p.title ?? ""), body: String(p.body ?? ""), route: String(p.route ?? "") }] }); },
-    closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [String(id ?? "")] }),
+    setBadgeCount: (count) => sendOrQueue({ type: "send", method: "setBadgeCount", args: [count] }),
+    notify: (p) => {
+      if (!p || typeof p !== "object") return;
+      const { id, title, body, target } = p;
+      sendOrQueue({ type: "send", method: "notify", args: [{ id, title, body, target }] });
+    },
+    closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [id] }),
     openExternal: (url) => invoke("openExternal", String(url)),
     pickDirectory: (o) => {
       const clean = {};

@@ -72,6 +72,7 @@ const open = async (initialPath = "/workspace/n1/agent:here", server: { bots: Bo
 		fetchOverride: (url) => {
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents", "cloud_bots"] });
 			if (url.includes("/api/v1/documents")) return jsonResponse({ items: [] });
+			if (url.includes("/api/v1/attention")) return jsonResponse({ attentionSeq: 0, items: [] });
 			if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: server.bots });
 			const found = server.bots.find((item) => url.endsWith(`/api/v1/bots/${item.id}`));
 			if (found) return jsonResponse({ bot: found, automations: [], webhooks: [], runs: [], needs: [] });
@@ -126,25 +127,26 @@ describe("a press on an alert", () => {
 		await page.close();
 	});
 
-	it("gives the desktop app a route that opens the same, also when the page has to start for it", async () => {
-		const notify = vi.fn();
+	it.each(Object.keys(KINDS))("desktop only sends a thread link for a completed run (%s)", async (kind) => {
+		const notify = vi.fn<PikaDesktopBridge["notify"]>();
 		const nothing = () => () => {};
-		const bridge = { platform: "darwin", getConfig: async () => ({ origin: "", basePath: "/", paired: true }), notify, closeNotification: vi.fn(), setBadgeCount: vi.fn(), onNavigate: nothing, onConfigChange: nothing, onToggleWorkspace: nothing } as unknown as PikaDesktopBridge;
-		for (const { event, lands, url } of Object.values(KINDS)) {
-			localStorage.clear();
-			notify.mockClear();
-			window.electronAPI = bridge;
-			const page = await open();
-			await page.push(event);
-			await page.close();
-			expect(notify).toHaveBeenCalledTimes(1);
-			delete window.electronAPI;
-			const started = await open(notify.mock.calls[0]![0].route);
-			await see(lands);
-			expect(at()).toBe(url);
-			await started.close();
+		window.electronAPI = { platform: "darwin", getConfig: async () => ({ origin: "", basePath: "/", paired: true }), notify, closeNotification: vi.fn(), setBadgeCount: vi.fn(), onNavigate: nothing, onConfigChange: nothing, onToggleWorkspace: nothing } as unknown as PikaDesktopBridge;
+		const { event, lands, url } = KINDS[kind]!;
+		const page = await open();
+		await page.push(event);
+		await page.close();
+		expect(shown).toHaveLength(0);
+		if (kind !== "finished" && kind !== "failed") {
+			expect(notify).not.toHaveBeenCalled();
+			return;
 		}
-	}, 60_000);
+		expect(notify).toHaveBeenCalledTimes(1);
+		delete window.electronAPI;
+		const started = await open(notify.mock.calls[0]![0].target);
+		await see(lands);
+		expect(at()).toBe(url);
+		await started.close();
+	});
 });
 
 describe("what an alert speaks of is gone", () => {

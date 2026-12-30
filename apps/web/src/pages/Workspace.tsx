@@ -53,7 +53,6 @@ import {
 	useServerWorkspaces,
 } from "./workspace/useAgentWorkspaceActions";
 import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
-import { useAttention } from "../nodes/useAttention";
 import { ProjectManagerDialog } from "../nodes/workspace/ProjectManagerDialog";
 import { loadAgentProjectBindings, saveAgentProjectBinding } from "../nodes/workspace/projectContext";
 import { useBotsWorkspace } from "./workspace/useBotsWorkspace";
@@ -170,7 +169,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const shell = useWorkspaceShell();
 	const { layout, domain, codeTermOpen, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceContent));
 	const actionError = useWorkspaceShellSelector((state) => (state.domain === "documents" ? state.actionError : null));
-	const { client, ensureClient, hub, recentTerminals, editors: editorStores } = useWorkspaceRuntime();
+	const { client, ensureClient, hub, recentTerminals, editors: editorStores, attention: attentionCtrl } = useWorkspaceRuntime();
 	useEffect(() => {
 		if (!client) ensureClient();
 	}, [client, ensureClient]);
@@ -298,7 +297,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		...(cloudBotsAvailable !== undefined ? { cloudBotsAvailable } : {}),
 		...(cloudCtrl.models?.providers ? { cloudProviders: cloudCtrl.models.providers } : {}),
 	});
-	const attentionCtrl = useAttention({ api, client });
 	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
 	// `?bot=` opens a bot's overview (an alert's click, a link in a room). It is taken out again, so the next one counts.
 	const linkedBot = searchParams.get("bot");
@@ -569,10 +567,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		: undefined;
 	const inbox = useInbox(agents, selectedKey, hovering);
 
-	useEffect(() => {
-		desktop.bridge?.setBadgeCount(inbox.layout.needs.length + inbox.layout.failed.length);
-	}, [desktop.bridge, inbox.layout.needs.length, inbox.layout.failed.length]);
-
 	const rootKey = `${ready?.info.id}\n${place}`;
 	const rootPane = onScreenInfo ?? headerInfo;
 	const placeRoot =
@@ -729,7 +723,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	});
 
 	// After the tabs were brought in line with the node's list, which would close the tab again.
-	useAlertLinks({
+	const attentionLink = useAlertLinks({
 		params: searchParams, routeNodeId, routeTerminal, client, snapshot, shell, navigate, revealed,
 		showAgent: agentCtrl.showAgent, keepArchived: terminalCtrl.keepArchived,
 	});
@@ -1299,6 +1293,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							}}
 							onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
 							attentionItems={attentionCtrl.openItems}
+							attentionLink={attentionLink}
 							onResolveAttention={attentionCtrl.resolve}
 							onAckAttention={attentionCtrl.ack}
 							onOpenAttentionDocument={(docId) => navigate(documentWorkspaceUrl(docId))}

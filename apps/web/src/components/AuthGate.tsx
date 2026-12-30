@@ -160,9 +160,9 @@ export function AuthGate() {
 		else if (health.data) rememberDocuments(api, health.data);
 	}, [api, health.data, me.data, me.isFetched]);
 
-	// Defer loading the 669 KB `nodes/` runtime chunk until a Workspace or Settings route is actually opened,
-	// then keep it mounted for the rest of the session so Dashboard <-> Workspace switches preserve live channels.
-	const routeNeedsRuntime = needsWorkspaceRuntime(location.pathname);
+	// Desktop needs live notifications even on a Dashboard landing. Browsers defer the runtime until
+	// a route needs it, then keep it mounted so switching views preserves live channels.
+	const routeNeedsRuntime = isDesktop || needsWorkspaceRuntime(location.pathname);
 	const [runtimeMounted, setRuntimeMounted] = useState(routeNeedsRuntime);
 	useEffect(() => {
 		if (routeNeedsRuntime && !runtimeMounted) setRuntimeMounted(true);

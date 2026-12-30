@@ -4,12 +4,14 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { type AddressInfo, createConnection } from "node:net";
 import { join } from "node:path";
 import type { BrowserWindow, MessageChannelMain, MessagePortMain, Session, WebContents } from "electron";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { FRAME_HEADERS } from "../../../web/src/documents/modes/web/policy";
 
 const electronMocks = vi.hoisted(() => {
 	const openExternalMock = vi.fn(async () => {});
+	const ipcOn = vi.fn<(channel: string, listener: (event: unknown, value: unknown) => void) => void>();
+	const setBadgeCount = vi.fn();
 	const createdNotifications: Array<{
 		title: string;
 		body: string;
@@ -19,7 +21,7 @@ const electronMocks = vi.hoisted(() => {
 		emit(event: string, ...args: unknown[]): void;
 	}> = [];
 	class MockNotification {
-		static isSupported = () => true;
+		static isSupported = vi.fn(() => true);
 		readonly title: string;
 		readonly body: string;
 		shown = false;
@@ -39,6 +41,9 @@ const electronMocks = vi.hoisted(() => {
 			set.add(fn);
 			return this;
 		}
+		removeAllListeners() {
+			this.listeners.clear();
+		}
 		emit(event: string, ...args: unknown[]) {
 			for (const fn of [...(this.listeners.get(event) ?? [])]) fn(...args);
 		}
@@ -49,15 +54,15 @@ const electronMocks = vi.hoisted(() => {
 			this.closed = true;
 		}
 	}
-	return { openExternalMock, createdNotifications, MockNotification };
+	return { openExternalMock, createdNotifications, MockNotification, ipcOn, setBadgeCount };
 });
 const openExternalMock = electronMocks.openExternalMock;
 
 vi.mock("electron", () => ({
-	app: { name: "pika", focus: vi.fn(), dock: { setBadge: vi.fn() }, setBadgeCount: vi.fn() },
+	app: { name: "pika", focus: vi.fn(), setBadgeCount: electronMocks.setBadgeCount },
 	dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
 	globalShortcut: { register: vi.fn(), unregisterAll: vi.fn() },
-	ipcMain: { handle: vi.fn(), on: vi.fn() },
+	ipcMain: { handle: vi.fn(), on: electronMocks.ipcOn },
 	Menu: { buildFromTemplate: vi.fn(() => ({})), setApplicationMenu: vi.fn() },
 	Notification: electronMocks.MockNotification,
 	shell: { openExternal: electronMocks.openExternalMock },
@@ -893,7 +898,7 @@ describe("WebSocketBridge close & closeAll lifecycle", () => {
 	});
 });
 
-describe("Startup first-paint unblock & MacOsIntegration bounded notifications", () => {
+describe("Startup first-paint unblock", () => {
 	it("loads local auth synchronously without network I/O and pushes configChanged + auto-starts local node in background startup", async () => {
 		const srv = await startMeServer("none", 40);
 		const sentConfigs: unknown[] = [];
@@ -932,39 +937,190 @@ describe("Startup first-paint unblock & MacOsIntegration bounded notifications",
 			await srv.close();
 		}
 	});
+});
 
-	it("cleans up failed notifications, enforces FIFO cap (closing evicted entries), and clears all notifications on signOut", async () => {
-		electronMocks.createdNotifications.length = 0;
-		const macos = new MacOsIntegration(() => null, { maxNotifications: 3 });
+describe("Desktop notifications and Dock badge", () => {
+	const payload = { id: "n1", title: "Review requested", body: "Check the plan", target: "/workspace?attention=review%3A1" };
+	const agentTarget = "/workspace/My%20Mac/agent:run%2F1?alert=1";
+	const { createdNotifications, ipcOn, setBadgeCount } = electronMocks;
+
+	function makeWindow() {
+		return {
+			isDestroyed: vi.fn(() => false),
+			isFocused: vi.fn(() => false),
+			isMinimized: vi.fn(() => false),
+			restore: vi.fn(),
+			show: vi.fn(),
+			focus: vi.fn(),
+			webContents: { mainFrame: { url: "app://pika/workspace" }, send: vi.fn() },
+		};
+	}
+
+	beforeEach(() => {
+		createdNotifications.length = 0;
+		ipcOn.mockClear();
+		setBadgeCount.mockClear();
+	});
+
+	it("only shows supported notifications for a live, unfocused window", () => {
+		const win = makeWindow();
+		const macos = new MacOsIntegration(() => win as unknown as BrowserWindow);
+		new MacOsIntegration(() => null).notify(payload);
+		win.isDestroyed.mockReturnValueOnce(true);
+		macos.notify(payload);
+		win.isFocused.mockReturnValueOnce(true);
+		macos.notify(payload);
+		electronMocks.MockNotification.isSupported.mockReturnValueOnce(false);
+		macos.notify(payload);
+		expect(createdNotifications).toHaveLength(0);
+		macos.notify(payload);
+		expect(createdNotifications).toHaveLength(1);
+		expect(createdNotifications[0]).toMatchObject({ title: payload.title, body: payload.body, shown: true });
+	});
+
+	it.each([payload.target, agentTarget])("restores, focuses and navigates once to %s", (target) => {
+		const win = makeWindow();
+		win.isMinimized.mockReturnValue(true);
+		const macos = new MacOsIntegration(() => win as unknown as BrowserWindow);
+		macos.notify({ ...payload, target });
+		const notification = createdNotifications[0]!;
+		notification.emit("click");
+		notification.emit("click");
+		expect(win.restore).toHaveBeenCalledTimes(1);
+		expect(win.show).toHaveBeenCalledTimes(1);
+		expect(win.focus).toHaveBeenCalledTimes(1);
+		expect(win.webContents.send.mock.calls).toEqual([[IPC_CHANNELS.navigate, target]]);
+		expect(notification.listeners.size).toBe(0);
+		expect(macos.notificationCount).toBe(0);
+	});
+
+	it("drops clicks from dismissed notifications and a previous window", () => {
+		let win = makeWindow();
+		const macos = new MacOsIntegration(() => win as unknown as BrowserWindow);
+		macos.notify(payload);
+		createdNotifications[0]!.emit("close");
+		expect(macos.notificationCount).toBe(0);
+		macos.notify(payload);
+		createdNotifications[0]!.emit("click");
+		expect(win.focus).not.toHaveBeenCalled();
+		expect(macos.notificationCount).toBe(1);
+		win = makeWindow();
+		createdNotifications[1]!.emit("click");
+		expect(win.focus).not.toHaveBeenCalled();
+		expect(win.webContents.send).not.toHaveBeenCalled();
+	});
+
+	it("clamps each absolute badge count to a nonnegative native integer", () => {
+		const macos = new MacOsIntegration(() => null);
+		for (const count of [5, 2.9, -7, Number.MAX_SAFE_INTEGER, 0]) macos.setBadgeCount(count);
+		expect(setBadgeCount.mock.calls).toEqual([[5], [2], [0], [0x7fffffff], [0]]);
+	});
+
+	it("cleans up failures, evicts the oldest at capacity and clears all notifications and the badge on reset", () => {
+		const win = makeWindow();
+		const macos = new MacOsIntegration(() => win as unknown as BrowserWindow, { maxNotifications: 3 });
 		expect(MAX_TRACKED_NOTIFICATIONS).toBe(50);
 
-		macos.notify({ id: "n1", title: "One", body: "b1", route: "/" });
-		macos.notify({ id: "n2", title: "Two", body: "b2", route: "/" });
-		macos.notify({ id: "n3", title: "Three", body: "b3", route: "/" });
+		macos.notify(payload);
+		macos.notify({ ...payload, id: "n2" });
+		macos.notify({ ...payload, id: "n3" });
 		expect(macos.notificationCount).toBe(3);
 
 		// Failed notification removes itself from tracked map.
-		electronMocks.createdNotifications[1]!.emit("failed");
+		createdNotifications[1]!.emit("failed");
+		expect(createdNotifications[1]!.listeners.size).toBe(0);
 		expect(macos.notificationCount).toBe(2);
 
 		// Inserting beyond FIFO cap evicts and closes the oldest tracked notification (n1).
-		macos.notify({ id: "n4", title: "Four", body: "b4", route: "/" });
-		macos.notify({ id: "n5", title: "Five", body: "b5", route: "/" });
+		macos.notify({ ...payload, id: "n4" });
+		macos.notify({ ...payload, id: "n5" });
 		expect(macos.notificationCount).toBe(3);
-		expect(electronMocks.createdNotifications[0]!.closed).toBe(true);
+		expect(createdNotifications).toHaveLength(5);
+		expect(createdNotifications[0]!.closed).toBe(true);
 
-		// closeAllNotifications closes and clears remaining tracked entries.
-		macos.closeAllNotifications();
+		macos.resetNotifications();
 		expect(macos.notificationCount).toBe(0);
-		expect(electronMocks.createdNotifications[2]!.closed).toBe(true);
-		expect(electronMocks.createdNotifications[3]!.closed).toBe(true);
-		expect(electronMocks.createdNotifications[4]!.closed).toBe(true);
+		expect(setBadgeCount).toHaveBeenCalledWith(0);
+		for (const notification of createdNotifications.slice(2)) {
+			expect(notification.closed).toBe(true);
+			expect(notification.listeners.size).toBe(0);
+			notification.emit("click");
+		}
+		expect(win.focus).not.toHaveBeenCalled();
+	});
 
-		// signOut() closes tracked notifications via DesktopStateController.
-		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-signout-notif-") });
+	function notificationIpc() {
+		const win = makeWindow();
+		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-notifications-"), mainWindow: win as unknown as BrowserWindow });
+		h.stateCtrl.registerIpcHandlers();
+		const handlers = new Map(ipcOn.mock.calls);
+		return {
+			h,
+			win,
+			event: { sender: win.webContents, senderFrame: win.webContents.mainFrame },
+			badge: handlers.get(IPC_CHANNELS.setBadgeCount)!,
+			notify: handlers.get(IPC_CHANNELS.notify)!,
+			close: handlers.get(IPC_CHANNELS.closeNotification)!,
+		};
+	}
+
+	it("accepts only the paired main renderer and resets on sign-out before ignoring late IPC", async () => {
+		const { h, win, event, badge, notify, close } = notificationIpc();
+		const send = (source: unknown) => {
+			badge(source, 4);
+			notify(source, payload);
+			close(source, payload.id);
+		};
 		try {
+			send(event);
+			h.store.setToken("pko_test");
+			send({ ...event, sender: { ...win.webContents } });
+			send({ ...event, senderFrame: { ...event.senderFrame } });
+			send({ ...event, senderFrame: null });
+			event.senderFrame.url = "https://example.com/";
+			send(event);
+			event.senderFrame.url = "app://pika/";
+			win.isDestroyed.mockReturnValue(true);
+			send(event);
+			win.isDestroyed.mockReturnValue(false);
+			expect(h.macos.setBadgeCount).not.toHaveBeenCalled();
+			expect(h.macos.notify).not.toHaveBeenCalled();
+			expect(h.macos.closeNotification).not.toHaveBeenCalled();
+
+			send(event);
 			await h.stateCtrl.signOut();
-			expect(h.macos.closeAllNotifications).toHaveBeenCalledTimes(1);
+			expect(h.macos.resetNotifications).toHaveBeenCalledTimes(1);
+			send(event);
+			expect(h.macos.setBadgeCount).toHaveBeenCalledExactlyOnceWith(4);
+			expect(h.macos.notify).toHaveBeenCalledExactlyOnceWith(payload);
+			expect(h.macos.closeNotification).toHaveBeenCalledExactlyOnceWith(payload.id);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("rejects malformed IPC instead of coercing fields or navigating outside the two workspace routes", () => {
+		const { h, event, badge, notify, close } = notificationIpc();
+		try {
+			h.store.setToken("pko_test");
+			for (const count of ["3", null, false, Number.NaN, Infinity, -Infinity]) badge(event, count);
+			for (const id of [123, " ", "a".repeat(513), "bad\nkey"]) {
+				notify(event, { ...payload, id });
+				close(event, id);
+			}
+			for (const fields of [{ title: " " }, { title: 2 }, { title: "a".repeat(257) }, { body: null }, { body: "a".repeat(1025) }]) {
+				notify(event, { ...payload, ...fields });
+			}
+			for (const target of [
+				undefined, "https://example.com/", "//example.com/", "/settings", "/workspace?attention=", "/workspace?attention=%FF",
+				"/workspace?attention=one&other=2", "/workspace?attention=bad%00id", `/workspace?attention=${"a".repeat(4096)}`,
+				"/workspace/../agent:run?alert=1", "/workspace/node/agent:run", "/workspace/node/agent:run?alert=1#extra",
+			]) notify(event, { ...payload, target });
+			expect(h.macos.setBadgeCount).not.toHaveBeenCalled();
+			expect(h.macos.closeNotification).not.toHaveBeenCalled();
+			expect(h.macos.notify).not.toHaveBeenCalled();
+			notify(event, { ...payload, target: agentTarget });
+			expect(h.macos.notify).toHaveBeenCalledExactlyOnceWith({ ...payload, target: agentTarget });
 		} finally {
 			h.cleanup();
 		}

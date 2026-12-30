@@ -6,11 +6,13 @@ import { connectionIsBack } from "../lib/late";
 import { shortUserAgent } from "../lib/devices";
 import { indexedDbName, readStorageBase } from "../lib/storage";
 import { NodesClient, type NodesClientOptions } from "./client";
+import { useDesktopNotifications } from "./desktopNotifications";
 import { createDevLatencySocketFactory } from "./dev-latency";
 import { EditorStores } from "./editor-stores";
 import { IndexedDbKeyStore } from "./identity";
 import { MessageDraftsProvider } from "./MessageDraftsProvider";
 import { nodeSocketUrl, type WebSocketLike } from "./socket";
+import { useAttention, type UseAttentionResult } from "./useAttention";
 import { RecentTerminals } from "./workspace/recent";
 import { WorkspaceHub } from "./workspace/store";
 
@@ -19,6 +21,7 @@ export const NodesClientFactory = createContext<((options: NodesClientOptions) =
 
 export interface WorkspaceRuntime {
 	client: NodesClient | null;
+	attention: UseAttentionResult;
 	ensureClient: () => void;
 	hub: WorkspaceHub;
 	recentTerminals: RecentTerminals;
@@ -108,7 +111,13 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 		void next.start();
 	}, [api.base, api.origin, desktop.bridge, desktop.config?.basePath, desktop.config?.clientName, factory]);
 
-	const value = useMemo<WorkspaceRuntime>(() => ({ client, ensureClient, hub, recentTerminals, editors }), [client, ensureClient, hub, recentTerminals, editors]);
+	useEffect(() => {
+		if (desktop.bridge || api.desktopMode) ensureClient();
+	}, [desktop.bridge, api.desktopMode, ensureClient]);
+
+	const attention = useAttention({ api, client, enabled: !!client });
+	useDesktopNotifications(desktop.bridge, client, attention);
+	const value: WorkspaceRuntime = { client, attention, ensureClient, hub, recentTerminals, editors };
 	return (
 		<WorkspaceRuntimeContext.Provider value={value}>
 			<MessageDraftsProvider>{children}</MessageDraftsProvider>

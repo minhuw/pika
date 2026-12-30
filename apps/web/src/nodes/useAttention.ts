@@ -229,6 +229,7 @@ export function applyAttentionResolveResult(
 
 export type AttentionApiLike = Pick<PikaApi, "attention" | "resolveAttention" | "ackAttention">;
 export type AttentionClientLike = Pick<NodesClient, "attentionSeq" | "onAttentionUpdated"> & {
+	getSnapshot: () => { readonly status: string };
 	subscribe?: NodesClient["subscribe"];
 };
 
@@ -280,7 +281,7 @@ export function useAttention({
 }: UseAttentionOptions): UseAttentionResult {
 	const [state, setState] = useState<AttentionStoreState>(emptyAttentionState);
 	const [ackedSeq, setAckedSeq] = useState(0);
-	const [loading, setLoading] = useState(false);
+	const [loading, setLoading] = useState(true);
 	const [unsupported, setUnsupported] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
@@ -290,6 +291,7 @@ export function useAttention({
 	const unsupportedRef = useRef(false);
 	const syncedCursorRef = useRef<number | null>(null);
 	const targetSeqRef = useRef(0);
+	const initialInFlightRef = useRef<number | null>(null);
 	const deltaInFlightRef = useRef(false);
 
 	const apiRef = useRef(api);
@@ -356,7 +358,8 @@ export function useAttention({
 	const loadInitial = useCallback(
 		async (gen: number, filterBotId?: string, filterKind?: AttentionItemKind) => {
 			const currentApi = apiRef.current;
-			if (!currentApi) return;
+			if (!currentApi || initialInFlightRef.current !== null) return;
+			initialInFlightRef.current = gen;
 			setLoading(true);
 			setError(null);
 			try {
@@ -432,6 +435,8 @@ export function useAttention({
 					setError(formatError(err));
 				}
 				setLoading(false);
+			} finally {
+				if (initialInFlightRef.current === gen) initialInFlightRef.current = null;
 			}
 		},
 		[runDeltaSync],
@@ -442,11 +447,13 @@ export function useAttention({
 		initializedRef.current = false;
 		unsupportedRef.current = false;
 		syncedCursorRef.current = null;
+		initialInFlightRef.current = null;
 		deltaInFlightRef.current = false;
 		setUnsupported(false);
 
 		if (!enabled || !api) {
-			setLoading(false);
+			// On enable, the first render must already be waiting for the initial snapshot.
+			setLoading(true);
 			return;
 		}
 		if (typeof client?.attentionSeq === "number" && client.attentionSeq > targetSeqRef.current) {
@@ -459,6 +466,11 @@ export function useAttention({
 
 	useEffect(() => {
 		if (!enabled || !api || !client) return;
+		const retryInitial = () => {
+			if (initializedRef.current || syncedCursorRef.current !== null || unsupportedRef.current) return;
+			const { botId: curBotId, kind: curKind } = filterRef.current;
+			void loadInitial(generationRef.current, curBotId, curKind);
+		};
 		const observeSeq = (seq: number | undefined) => {
 			if (typeof seq !== "number" || !Number.isFinite(seq) || seq < 0) return;
 			if (seq > targetSeqRef.current) {
@@ -474,20 +486,25 @@ export function useAttention({
 		};
 
 		observeSeq(client.attentionSeq);
+		let connected = client.getSnapshot().status === "open";
 		const offUpdated =
 			typeof client.onAttentionUpdated === "function"
 				? client.onAttentionUpdated((event: AttentionUpdated) => {
 						observeSeq(event.attentionSeq);
+						retryInitial();
 					})
 				: undefined;
 		const offSub = client.subscribe?.(() => {
+			const nextConnected = client.getSnapshot().status === "open";
+			if (nextConnected && !connected) retryInitial();
+			connected = nextConnected;
 			observeSeq(client.attentionSeq);
 		});
 		return () => {
 			offUpdated?.();
 			offSub?.();
 		};
-	}, [enabled, api, client, runDeltaSync]);
+	}, [enabled, api, client, loadInitial, runDeltaSync]);
 
 	const refresh = useCallback(async () => {
 		if (!enabled || !apiRef.current) return;
@@ -495,6 +512,7 @@ export function useAttention({
 		initializedRef.current = false;
 		unsupportedRef.current = false;
 		syncedCursorRef.current = null;
+		initialInFlightRef.current = null;
 		deltaInFlightRef.current = false;
 		const { botId: curBotId, kind: curKind } = filterRef.current;
 		await loadInitial(gen, curBotId, curKind);
@@ -554,7 +572,7 @@ export function useAttention({
 		openCount: openItems.length,
 		attentionSeq: state.attentionSeq,
 		ackedSeq,
-		loading,
+		loading: enabled && !!api && loading,
 		unsupported,
 		error,
 		refresh,

@@ -5,13 +5,14 @@ import { type BrowserWindow, dialog, ipcMain, type OpenDialogOptions, type OpenD
 import {
 	type DesktopConfig,
 	type DesktopConfigResult,
-	type DesktopNotificationPayload,
 	type DesktopPolicyResult,
 	type DesktopPolicySetOptions,
 	type DesktopPolicyState,
 	type DesktopUpdateRestartResult,
 	type DesktopUpdateState,
 	IPC_CHANNELS,
+	isDesktopNotificationPayload,
+	isNotificationId,
 	type LocalNodeActionResult,
 	type LocalNodeAdminBootstrapResult,
 	type LocalNodeBootstrapSummary,
@@ -246,7 +247,7 @@ export class DesktopStateController {
 		this.authModeNone = false;
 		this.tokenStore.clearToken();
 		this.wsBridge.closeAll(closeCode, closeReason);
-		this.macos.closeAllNotifications?.();
+		this.macos.resetNotifications();
 	}
 
 	handleAuthRevoked(): void {
@@ -267,6 +268,7 @@ export class DesktopStateController {
 		this.tokenStore.setServerConfig({ origin: parsed.origin, basePath: parsed.basePath });
 		if (prevServerUrl && prevServerUrl !== this.tokenStore.getServerUrl()) {
 			this.wsBridge.closeAll(1000, "server changed");
+			this.macos.resetNotifications();
 		}
 		(globalThis as Record<string, unknown>).__pikaUpdateOrigin = resolveSafeUpdateOrigin(process.env.PIKA_UPDATE_URL, parsed.origin);
 		if (!this.tokenStore.hasToken()) {
@@ -500,6 +502,12 @@ export class DesktopStateController {
 		}
 	}
 
+	private acceptsNotificationEvent({ sender, senderFrame }: Electron.IpcMainEvent): boolean {
+		const win = this.getMainWindow();
+		if (!win || win.isDestroyed() || sender !== win.webContents || !senderFrame || senderFrame !== sender.mainFrame) return false;
+		return isAllowedRendererUrl(senderFrame.url, this.devOrigin) && this.getConfig().paired;
+	}
+
 	registerIpcHandlers(): void {
 		const handles: Array<[string, (...args: never[]) => unknown]> = [
 			[IPC_CHANNELS.getConfig, () => this.getConfig()],
@@ -532,9 +540,24 @@ export class DesktopStateController {
 		for (const [channel, handler] of handles) ipcMain.handle(channel, handler as Parameters<typeof ipcMain.handle>[1]);
 
 		const listeners: Array<[string, (...args: never[]) => void]> = [
-			[IPC_CHANNELS.setBadgeCount, (_e, count: number) => this.macos.setBadgeCount(count)],
-			[IPC_CHANNELS.notify, (_e, payload: DesktopNotificationPayload) => this.macos.notify(payload)],
-			[IPC_CHANNELS.closeNotification, (_e, id: string) => this.macos.closeNotification(id)],
+			[
+				IPC_CHANNELS.setBadgeCount,
+				(e: Electron.IpcMainEvent, count: unknown) => {
+					if (this.acceptsNotificationEvent(e) && typeof count === "number" && Number.isFinite(count)) this.macos.setBadgeCount(count);
+				},
+			],
+			[
+				IPC_CHANNELS.notify,
+				(e: Electron.IpcMainEvent, payload: unknown) => {
+					if (this.acceptsNotificationEvent(e) && isDesktopNotificationPayload(payload)) this.macos.notify(payload);
+				},
+			],
+			[
+				IPC_CHANNELS.closeNotification,
+				(e: Electron.IpcMainEvent, id: unknown) => {
+					if (this.acceptsNotificationEvent(e) && isNotificationId(id)) this.macos.closeNotification(id);
+				},
+			],
 			[
 				IPC_CHANNELS.wsConnectPort,
 				(e: Electron.IpcMainEvent) => {

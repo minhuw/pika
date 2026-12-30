@@ -9,7 +9,7 @@ export function isValidDesktopPolicy(value: unknown): value is DesktopPolicy {
 
 const MAX_DIALOG_LABEL_LENGTH = 120;
 const MAX_DIALOG_PATH_LENGTH = 4096;
-const DIALOG_CONTROL_CHAR_TEST_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_TEST_RE = /[\u0000-\u001f\u007f]/;
 const DIALOG_CONTROL_CHAR_STRIP_RE = /[\u0000-\u001f\u007f]/g;
 
 export interface PickDirectoryOptions {
@@ -36,7 +36,7 @@ export function sanitizePickDirectoryOptions(value: unknown): PickDirectoryOptio
 	const title = sanitizeDialogLabel(raw.title);
 	const buttonLabel = sanitizeDialogLabel(raw.buttonLabel);
 	return {
-		...(defaultPath.length > 0 && defaultPath.length <= MAX_DIALOG_PATH_LENGTH && !DIALOG_CONTROL_CHAR_TEST_RE.test(defaultPath)
+		...(defaultPath.length > 0 && defaultPath.length <= MAX_DIALOG_PATH_LENGTH && !CONTROL_CHAR_TEST_RE.test(defaultPath)
 			? { defaultPath }
 			: {}),
 		...(title ? { title } : {}),
@@ -80,7 +80,42 @@ export interface DesktopNotificationPayload {
 	id: string;
 	title: string;
 	body: string;
-	route: string;
+	target: string;
+}
+
+export function isNotificationId(value: unknown): value is string {
+	return typeof value === "string" && value.length <= 512 && value.trim() !== "" && !CONTROL_CHAR_TEST_RE.test(value);
+}
+
+function isNotificationTarget(value: unknown): boolean {
+	if (typeof value !== "string" || value.length > 4096) return false;
+	const match = /^\/workspace\?attention=(.+)$/.exec(value) ?? /^\/workspace\/([^/]+)\/agent:([^/]+)\?alert=1$/.exec(value);
+	if (!match || match[1] === "." || match[1] === "..") return false;
+	try {
+		return match.slice(1).every((part) => {
+			const id = decodeURIComponent(part);
+			return id.trim() !== "" && !CONTROL_CHAR_TEST_RE.test(id) && encodeURIComponent(id) === part;
+		});
+	} catch (error) {
+		if (error instanceof URIError) return false;
+		throw error;
+	}
+}
+
+export function isDesktopNotificationPayload(value: unknown): value is DesktopNotificationPayload {
+	if (!value || typeof value !== "object") return false;
+	const { id, title, body, target } = value as Partial<DesktopNotificationPayload>;
+	return (
+		isNotificationId(id) &&
+		typeof title === "string" &&
+		title.length <= 256 &&
+		title.trim() !== "" &&
+		!CONTROL_CHAR_TEST_RE.test(title) &&
+		typeof body === "string" &&
+		body.length <= 1024 &&
+		!CONTROL_CHAR_TEST_RE.test(body) &&
+		isNotificationTarget(target)
+	);
 }
 
 export interface LocalNodeLingerInfo {

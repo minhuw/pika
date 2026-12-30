@@ -15,7 +15,7 @@ export interface DesktopNotificationPayload {
 	id: string;
 	title: string;
 	body: string;
-	route: string;
+	target: string;
 }
 
 export type DesktopLocalNodePolicy = "off" | "view" | "control";

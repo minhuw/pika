@@ -8,9 +8,12 @@ import { PikaApi } from "../src/lib/api";
 import type { DesktopConfig, DesktopState, PikaDesktopBridge } from "../src/lib/desktop";
 import { classifyImageSrc } from "../src/lib/safe-image";
 import { NodesClient } from "../src/nodes/client";
+import type { AttentionItem } from "../src/nodes/contract";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import { NodesClientFactory } from "../src/nodes/runtime";
 import { nodeSocketUrl, type WebSocketLike } from "../src/nodes/socket";
+import { RAIL_KEY } from "../src/nodes/workspace/AgentRail";
+import { nodeCrypto } from "./support/fakeNode";
 import { firstRender, preloadWorkspace, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { createDeferred, jsonResponse } from "./support/workspace";
@@ -90,6 +93,7 @@ async function withStubbedFetch(fetchImpl: typeof fetch, run: () => Promise<void
 
 afterEach(() => {
 	cleanup();
+	vi.unstubAllGlobals();
 	delete (window as { electronAPI?: PikaDesktopBridge }).electronAPI;
 	document.querySelectorAll('meta[name="pika-storage-base"], meta[name="pika-api-base"]').forEach((n) => n.remove());
 	localStorage.clear();
@@ -194,6 +198,54 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		await waitLoc("/sessions", firstRender);
 		act(() => emitNavigate("/statistics"));
 		await waitLoc("/statistics", firstRender);
+	});
+
+	it.each(["project", "recents"])("reveals and focuses a hidden Needs you item from a desktop notification in %s", async (view) => {
+		vi.stubGlobal("crypto", nodeCrypto);
+		localStorage.setItem(RAIL_KEY, JSON.stringify({ view }));
+		const { bridge, emitNavigate } = makeBridge(PAIRED);
+		const target = "question/6+&";
+		const items = Array.from({ length: 6 }, (_, i): AttentionItem => {
+			const itemId = i === 5 ? target : `question-${i}`;
+			return {
+				id: itemId, itemId, kind: "bot_question", source: "pika", state: "open", priority: "normal",
+				attentionSeq: i + 1, projRev: 1, title: `Question ${i + 1}`, createdAt: i + 1, updatedAt: i + 1,
+			};
+		});
+		const base = fakeFetch();
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/v1/attention?")
+			? jsonResponse({ attentionSeq: items.length, items }) : base(input, init)) as typeof fetch;
+		mountDesktop(bridge, PAIRED, "/workspace", fetchImpl, {
+			factory: (opts) => new NodesClient({ ...opts, store: new MemoryKeyStore(), socket: { create: noopWs } }),
+		});
+		await waitEl("[data-needs-more]", firstRender);
+		const row = `[data-pinned-attention-row='${target}']`;
+		expect(q(row)).toBeNull();
+		if (view === "recents") {
+			fireEvent.click(q("[data-section-toggle='needs']")!);
+		} else {
+			fireEvent.keyDown(q("[data-agent-list]")!, { key: "/", code: "Slash" });
+			fireEvent.change(await waitEl("[data-agent-filter]"), { target: { value: "no match" } });
+		}
+		expect(q("[data-attention-item]")).toBeNull();
+
+		const openNotification = async () => {
+			act(() => emitNavigate(`/workspace?attention=${encodeURIComponent(target)}`));
+			await waitEl(`[data-attention-inline-panel='${target}']`);
+			await waitLoc("/workspace");
+			expect(document.activeElement).toBe(q(row));
+			expect(q(row)?.getAttribute("aria-expanded")).toBe("true");
+		};
+		await openNotification();
+		fireEvent.click(q(row)!);
+		expect(q("[data-attention-inline-panel]")).toBeNull();
+		fireEvent.click(q("[data-rail-domain='pika']")!);
+		await waitEl("[data-pika-archive-sidebar]");
+		fireEvent.click(q("[data-toggle-rail]")!);
+		act(() => emitNavigate("/settings"));
+		await waitEl("[data-client-settings]");
+		await openNotification();
+		expect(q("[data-client-settings]")).toBeNull();
 	});
 
 	it("syncs pika-api-base meta on runtime pairing and clears it on sign-out under app://pika", async () => {

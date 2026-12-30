@@ -298,7 +298,7 @@ export function useNotificationPermission(): [NotificationPermissionState, () =>
 const alertKey = (alert: PaneAlert): string =>
 	alert.agentId === undefined ? `restart:${alert.node}:${alert.restart}` : `agent:${alert.node}:${alert.agentId}`;
 
-/** Where a press leads, in the browser and, as the route of the notification, in the desktop app. */
+/** Where a press on a browser notification leads. */
 const alertUrl = (alert: PaneAlert): string =>
 	alert.agentId === undefined ? machineWorkspaceUrl(alert.node) : agentAlertUrl(alert.node, alert.agentId);
 
@@ -324,24 +324,19 @@ export function usePaneAlerts(
 	openRef.current = open;
 
 	const close = useCallback((id: string) => {
-		bridge?.closeNotification(id);
 		notifications.current.get(id)?.close();
 		notifications.current.delete(id);
 		finished.current.delete(id);
-	}, [bridge]);
+	}, []);
 	const closeSeen = useCallback(() => {
 		for (const [key, { node, agentId }] of threadsOnScreen()) if (!reads.getSnapshot().has(key)) close(`agent:${node}:${agentId}`);
 	}, [close, reads]);
-	useEffect(() => onScreenChange(closeSeen), [closeSeen]);
+	useEffect(() => (bridge ? undefined : onScreenChange(closeSeen)), [bridge, closeSeen]);
 
 	const show = useCallback((alert: PaneAlert) => {
 		const id = alertKey(alert);
 		if ((alert.kind === "done" || alert.kind === "failed") && alert.agentId !== undefined) finished.current.set(id, agentInboxKey(alert.node, alert.agentId));
 		else finished.current.delete(id);
-		if (bridge) {
-			bridge.notify({ id, title: alert.title, body: alert.body, route: alertUrl(alert) });
-			return;
-		}
 		if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
 		let notification: Notification;
 		try {
@@ -360,10 +355,11 @@ export function usePaneAlerts(
 		notification.onclose = () => {
 			if (notifications.current.get(id) === notification) notifications.current.delete(id);
 		};
-	}, [bridge]);
+	}, []);
 
 	useEffect(() => {
-		const canAlert = Boolean(bridge) || (typeof Notification !== "undefined" && Notification.permission === "granted");
+		if (bridge) return;
+		const canAlert = typeof Notification !== "undefined" && Notification.permission === "granted";
 		// The store has observed this snapshot even when React has not yet
 		// committed the corresponding sidebar update.
 		const current = reads.getSnapshot();

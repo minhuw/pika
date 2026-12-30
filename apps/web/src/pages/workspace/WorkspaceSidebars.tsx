@@ -27,7 +27,7 @@ import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import type { EditorStore } from "../../nodes/editor";
 import { ChangesPanel, Explorer, type useChanges } from "../../nodes/FilePanel";
-import { AgentRail, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
+import { AgentRail, type AgentRailProps, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
 import { BotsSidebar } from "../../nodes/workspace/BotsView";
 import type { UnreadTurn } from "../../nodes/workspace/inbox";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
@@ -92,6 +92,7 @@ export interface WorkspaceSidebarProps {
 	onKillAgentOrTerminal: (key: string, confirm: boolean) => void;
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
 	attentionItems?: readonly AttentionItem[];
+	attentionLink?: AgentRailProps["attentionLink"];
 	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
 	onAckAttention?: (attentionSeq: number) => unknown;
 	onOpenAttentionDocument?: (docId: string) => void;
@@ -301,6 +302,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					}
 					onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
 					{...(props.attentionItems ? { attentionItems: props.attentionItems } : {})}
+					attentionLink={props.attentionLink}
 					{...(props.onResolveAttention ? { onResolveAttention: props.onResolveAttention } : {})}
 					{...(props.onAckAttention ? { onAckAttention: props.onAckAttention } : {})}
 					{...(props.onOpenAttentionDocument ? { onOpenAttentionDocument: thenClose(props.onOpenAttentionDocument) } : {})}

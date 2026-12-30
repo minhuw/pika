@@ -243,6 +243,7 @@ export interface AgentRailProps {
 	onAssignAgentWorkspace?: (nodeId: string, agentId: string, workspaceId: string | null) => void;
 	onPrefetchAgent?: (nodeId: string, agentId: string) => void;
 	attentionItems?: readonly AttentionItem[];
+	attentionLink?: { itemId: string; onReveal: () => void } | undefined;
 	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
 	onAckAttention?: (attentionSeq: number) => unknown;
 	onOpenAttentionDocument?: (docId: string) => void;
@@ -795,23 +796,51 @@ export function AgentRail(props: AgentRailProps) {
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
 	const allAgents = useMemo(() => [...agents.values()], [agents]);
 	const botNameOf = useMemo(() => createBotNameLookup(props.bots), [props.bots]);
+	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
+	const { attentionLink, attentionItems } = props;
+	useLayoutEffect(() => {
+		if (!attentionLink || !attentionItems?.some((item) => item.itemId === attentionLink.itemId && isOpenAttentionItem(item))) return;
+		setFilter("");
+		setFilterOpen(false);
+		if (prefs.view === "recents" && prefs.collapsed.includes("needs")) {
+			setPrefs({ collapsed: prefs.collapsed.filter((section) => section !== "needs") });
+		}
+		setExpandedAttentionId(attentionLink.itemId);
+	}, [attentionLink, attentionItems, prefs.view, prefs.collapsed, setFilter, setFilterOpen, setPrefs]);
 	const trimmedFilter = filter.trim();
 	const visibleAttentionItems = useMemo(
 		() =>
-			(props.attentionItems ?? []).filter(
+			(attentionItems ?? []).filter(
 				(item) => isOpenAttentionItem(item) && (!trimmedFilter || attentionMatchesFilter(item, trimmedFilter)),
 			),
-		[props.attentionItems, trimmedFilter],
+		[attentionItems, trimmedFilter],
 	);
 	const viewProps: ViewProps = {
 		...props, prefs, setPrefs, order, allAgents, botNameOf, visibleAttentionItems, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
 		onWorktreeMenu, onOtherMenu, onNodeMenu, onWorkspaceMenu, onUngroupedWorkspaceMenu, onDirectoryMenu,
 		pickAgentNodeForWorkspace,
+		activeNeedKey: expandedAttentionId && visibleAttentionItems.some((item) => item.itemId === expandedAttentionId)
+			? `attention:${expandedAttentionId}` : props.selected,
+		renderAttentionRow: (item, parent) => (
+			<AttentionSidebarRow
+				key={`attention:${item.itemId}`}
+				item={item}
+				now={inbox.now}
+				expanded={expandedAttentionId === item.itemId}
+				onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
+				{...opt({
+					parent, onReveal: attentionLink?.itemId === item.itemId ? attentionLink.onReveal : undefined,
+					onResolve: props.onResolveAttention, onAck: props.onAckAttention,
+					onOpenDocument: props.onOpenAttentionDocument, onOpenBot: props.onOpenAttentionBot,
+					onOpenConversation: props.onOpenAttentionConversation,
+				})}
+			/>
+		),
 		onSchedulePrefetch: schedulePrefetch, onCancelPrefetch: cancelPrefetch, isCollapsed, toggleProject, fold,
 		commitRename, renaming, setRenaming, filter: trimmedFilter, onlyNeeds,
 	};
 	const newThreadShortcut = actionShortcut("agent.new");
-	const openAttentionCount = useMemo(() => countOpenAttention(props.attentionItems ?? []), [props.attentionItems]);
+	const openAttentionCount = useMemo(() => countOpenAttention(attentionItems ?? []), [attentionItems]);
 	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length + openAttentionCount;
 	const newAgentEnabled = Boolean(onNewThread && canNewThread !== false);
 	const showNewAgentRow = Boolean(onNewThread || canNewThread !== undefined);
@@ -928,6 +957,8 @@ type ViewProps = AgentRailProps & {
 	allAgents: readonly RailAgent[];
 	botNameOf: (botId: string) => string | undefined;
 	visibleAttentionItems: readonly AttentionItem[];
+	activeNeedKey: string | undefined;
+	renderAttentionRow: (item: AttentionItem, parent?: string) => ReactNode;
 	onRowMenu: (key: string, at: MenuAt) => void;
 	onProjectMenu: (node: string, project: RailProject, at: MenuAt) => void;
 	onCanonicalProjectMenu: (group: ProjectGroupItem, at: MenuAt) => void;
@@ -1202,11 +1233,9 @@ function NeedsMoreRow({ more, parent, hasAttention = false }: { more: NeedsFold<
 }
 
 function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNodeBadge: boolean; secondaryTagOf: ((agent: RailAgent) => string | undefined) | undefined }) {
-	const { needs, visibleAttentionItems, showNodeBadge, secondaryTagOf, prefs, setPrefs, filter, selected, inbox } = props;
-	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
+	const { needs, visibleAttentionItems, showNodeBadge, secondaryTagOf, prefs, setPrefs, filter, inbox } = props;
 	const unified = useMemo(() => mergeUnifiedNeeds(needs, visibleAttentionItems, inbox), [needs, visibleAttentionItems, inbox]);
-	const activeKey = selected ?? (expandedAttentionId ? `attention:${expandedAttentionId}` : undefined);
-	const { shown, more } = useNeedsFold(unified, activeKey);
+	const { shown, more } = useNeedsFold(unified, props.activeNeedKey);
 	const open = Boolean(filter) || !prefs.collapsed.includes("needs");
 	const id = "section:needs";
 	const hasAttention = visibleAttentionItems.length > 0;
@@ -1224,24 +1253,7 @@ function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNode
 				<div className="p-1">
 					<ul id={more?.listId} className="space-y-0.5">
 						{shown.map((entry) => {
-							if (entry.kind === "attention") {
-								const item = entry.item;
-								return (
-									<AttentionSidebarRow
-										key={entry.key}
-										item={item}
-										now={inbox.now}
-										expanded={expandedAttentionId === item.itemId}
-										onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
-										parent={id}
-										{...(props.onResolveAttention ? { onResolve: props.onResolveAttention } : {})}
-										{...(props.onAckAttention ? { onAck: props.onAckAttention } : {})}
-										{...(props.onOpenAttentionDocument ? { onOpenDocument: props.onOpenAttentionDocument } : {})}
-										{...(props.onOpenAttentionBot ? { onOpenBot: props.onOpenAttentionBot } : {})}
-										{...(props.onOpenAttentionConversation ? { onOpenConversation: props.onOpenAttentionConversation } : {})}
-									/>
-								);
-							}
+							if (entry.kind === "attention") return props.renderAttentionRow(entry.item, id);
 							const placement = inbox.placements.get(entry.agent.key);
 							return placement ? (
 								<AgentRow
@@ -1350,11 +1362,9 @@ function sessionTip(
 
 function PinnedNeedsYou(props: ViewProps) {
 	const { inbox, agents, selected, onAgent, onRowMenu, nodes, visibleAttentionItems } = props;
-	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
 	const needs = inbox.layout.needs.map((key) => agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
 	const unified = useMemo(() => mergeUnifiedNeeds(needs, visibleAttentionItems, inbox), [needs, visibleAttentionItems, inbox]);
-	const activeKey = selected ?? (expandedAttentionId ? `attention:${expandedAttentionId}` : undefined);
-	const { shown, more } = useNeedsFold(unified, activeKey);
+	const { shown, more } = useNeedsFold(unified, props.activeNeedKey);
 	if (unified.length === 0) return null;
 	const multiNode = nodes.length > 1;
 	const hasAttention = visibleAttentionItems.length > 0;
@@ -1366,23 +1376,7 @@ function PinnedNeedsYou(props: ViewProps) {
 			</div>
 			<ul id={more?.listId} className="mt-0.5 space-y-0.5">
 				{shown.map((entry) => {
-					if (entry.kind === "attention") {
-						const item = entry.item;
-						return (
-							<AttentionSidebarRow
-								key={entry.key}
-								item={item}
-								now={inbox.now}
-								expanded={expandedAttentionId === item.itemId}
-								onToggle={() => setExpandedAttentionId((cur) => (cur === item.itemId ? null : item.itemId))}
-								{...(props.onResolveAttention ? { onResolve: props.onResolveAttention } : {})}
-								{...(props.onAckAttention ? { onAck: props.onAckAttention } : {})}
-								{...(props.onOpenAttentionDocument ? { onOpenDocument: props.onOpenAttentionDocument } : {})}
-								{...(props.onOpenAttentionBot ? { onOpenBot: props.onOpenAttentionBot } : {})}
-								{...(props.onOpenAttentionConversation ? { onOpenConversation: props.onOpenAttentionConversation } : {})}
-							/>
-						);
-					}
+					if (entry.kind === "attention") return props.renderAttentionRow(entry.item);
 					const { agent } = entry;
 					const { key } = agent;
 					const placement = inbox.placements.get(key);

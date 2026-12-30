@@ -13,7 +13,7 @@ import {
 	WifiOff,
 	X,
 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { cn } from "../../components/ui";
 import { Button } from "../../components/ui/button";
@@ -532,6 +532,7 @@ export interface AttentionSidebarRowProps extends AttentionActionCallbacks {
 	now: number;
 	expanded: boolean;
 	onToggle: () => void;
+	onReveal?: () => void;
 	parent?: string;
 }
 
@@ -544,6 +545,7 @@ export function AttentionSidebarRow({
 	now,
 	expanded,
 	onToggle,
+	onReveal,
 	parent,
 	onResolve,
 	onAck,
@@ -554,10 +556,17 @@ export function AttentionSidebarRow({
 	const title = attentionItemLabel(item);
 	const kindLabel = attentionKindLabel(item.kind);
 	const rowId = `needs:attention:${item.itemId}`;
+	const button = useRef<HTMLButtonElement>(null);
+	useLayoutEffect(() => {
+		if (!expanded || !onReveal) return;
+		button.current?.focus();
+		onReveal();
+	}, [expanded, onReveal]);
 
 	return (
 		<li className="ws-row group relative" data-attention-item={item.itemId} data-attention-kind={item.kind}>
 			<button
+				ref={button}
 				type="button"
 				aria-expanded={expanded}
 				data-active={expanded ? "true" : undefined}

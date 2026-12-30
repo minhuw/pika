@@ -62,6 +62,8 @@ class FakeAttentionClient implements AttentionClientLike {
 		return this.#attentionSeq;
 	}
 
+	getSnapshot = (): { readonly status: string } => ({ status: "open" });
+
 	onAttentionUpdated(listener: (event: AttentionUpdated) => void): () => void {
 		this.#updatedListeners.add(listener);
 		return () => this.#updatedListeners.delete(listener);

@@ -55,6 +55,10 @@ const ATTENTION_DEFAULT_TITLES: Record<AttentionItemKind, string> = {
 	doc_mention: "Document mention",
 };
 
+export function attentionAlertTitle(item: AttentionItem): string {
+	return sanitize(item.title).trim() || ATTENTION_DEFAULT_TITLES[item.kind] || "Needs you";
+}
+
 function readToldFrom(storageKeyName: string): string[] {
 	try {
 		const raw: unknown = JSON.parse(readLocal(storageKeyName) ?? "[]");
@@ -84,7 +88,7 @@ export class AttentionAlerts {
 			if (stored.includes(key)) continue;
 			writeLocal(ATTENTION_STORE_KEY, JSON.stringify([...stored, key].slice(-MAX_TOLD)));
 
-			const title = sanitize(item.title).trim() || ATTENTION_DEFAULT_TITLES[item.kind] || "Needs you";
+			const title = attentionAlertTitle(item);
 			const parts = [
 				sanitize(item.toolName).trim(),
 				sanitize(item.targetSummary).trim(),
@@ -113,14 +117,9 @@ export function useAttentionAlerts(items: readonly AttentionItem[], open: (url: 
 	openRef.current = open;
 
 	useEffect(() => {
-		if (!bridge && (typeof Notification === "undefined" || Notification.permission !== "granted")) return;
+		if (bridge || typeof Notification === "undefined" || Notification.permission !== "granted") return;
 		alerts.current ??= new AttentionAlerts();
 		for (const alert of alerts.current.update(items)) {
-			const id = `attention:${alert.key}`;
-			if (bridge) {
-				bridge.notify({ id, title: alert.title, body: alert.body, route: alert.route });
-				continue;
-			}
 			try {
 				const notification = new Notification(alert.title, {
 					body: alert.body,
@@ -176,15 +175,11 @@ export function useBotAlerts(snapshot: NodesSnapshot, _client: NodesClient | nul
 
 	useEffect(() => {
 		// While the browser may not notify, the alerts wait for the permission.
-		if (!bridge && (typeof Notification === "undefined" || Notification.permission !== "granted")) return;
+		if (bridge || typeof Notification === "undefined" || Notification.permission !== "granted") return;
 		alerts.current ??= new BotAlerts();
 		for (const alert of alerts.current.update(snapshot.nodes)) {
 			const id = `bot-need:${alert.needId}`;
 			const route = botWorkspaceUrl(alert.botId);
-			if (bridge) {
-				bridge.notify({ id, title: alert.title, body: alert.body, route });
-				continue;
-			}
 			try {
 				const notification = new Notification(alert.title, { body: alert.body, tag: `pika-node:${id}` });
 				notification.onclick = () => {

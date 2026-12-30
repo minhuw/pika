@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { WebSocketServer } from "ws";
+import type { DesktopNotificationPayload } from "../../src/shared/ipc";
 import {
 	approveServerAuthorize,
 	getMainGlobal,
@@ -242,9 +243,11 @@ test("3. Dashboard <-> Workspace switching (<PikaLogo /> & Meta+Shift+D) and mac
 	await desktop.page.evaluate(() => document.getElementById("__test_aria_modal")?.remove());
 
 	await desktop.page.evaluate(() => {
-		const api = (window as unknown as { electronAPI: { setBadgeCount(n: number): void; notify(p: Record<string, string>): void; closeNotification(id: string): void } }).electronAPI;
+		const api = (window as unknown as {
+			electronAPI: { setBadgeCount(n: number): void; notify(p: DesktopNotificationPayload): void; closeNotification(id: string): void };
+		}).electronAPI;
 		api.setBadgeCount(2);
-		api.notify({ id: "e2e-notif", title: "Agent ready", body: "Done", route: "/workspace" });
+		api.notify({ id: "e2e-notif", title: "Agent ready", body: "Done", target: "/workspace/test/agent:example?alert=1" });
 		api.closeNotification("e2e-notif");
 		api.setBadgeCount(0);
 	});

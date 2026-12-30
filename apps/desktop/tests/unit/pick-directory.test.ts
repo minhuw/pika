@@ -204,13 +204,17 @@ describe("DesktopStateController pickDirectory IPC handler", () => {
 	});
 });
 
-describe("Preload bridge pickDirectory exposure & sanitization", () => {
+describe("Preload bridge exposure & sanitization", () => {
 	interface FakeWindow {
 		location: { protocol: string; hostname: string; origin: string };
 		electronAPI?: {
 			pickDirectory: (options?: PickDirectoryOptions & Record<string, unknown>) => Promise<PickDirectoryResult>;
 			getConfig: () => Promise<unknown>;
 			onConfigChange: (fn: (cfg: unknown) => void) => () => void;
+			setBadgeCount: (count: unknown) => void;
+			notify: (payload: unknown) => void;
+			closeNotification: (id: unknown) => void;
+			onNavigate: (fn: (target: string) => void) => () => void;
 			createWebSocket: (url: string) => {
 				readyState: number;
 				onopen: (() => void) | null;
@@ -281,6 +285,33 @@ describe("Preload bridge pickDirectory exposure & sanitization", () => {
 
 			expect(await win.electronAPI!.pickDirectory({ defaultPath: "bad\0path", title: "   ", buttonLabel: "\x00\n" })).toEqual({ canceled: true });
 			expect(mocks.ipcInvoke).toHaveBeenNthCalledWith(2, IPC_CHANNELS.pickDirectory, {});
+		});
+	});
+
+	it("forwards typed notification values and a single navigation through both preload worlds without coercion", async () => {
+		mocks.executeJs.mockImplementation(async (script: string) => new Function("window", `return ${script}`)((globalThis as Record<string, unknown>).window));
+		mocks.ipcInvoke.mockResolvedValue({ paired: true });
+		await withFakeWindow({ protocol: "app:", hostname: "pika", origin: "app://pika" }, async (win) => {
+			const api = win.electronAPI!;
+			const payload = { id: "n1", title: "Needs you", body: "Review this", target: "/workspace?attention=review%3A1" };
+			const onNavigate = vi.fn();
+			api.onNavigate(onNavigate);
+			mocks.ipcSend.mockClear();
+			api.setBadgeCount("4");
+			api.notify({ ...payload, title: 123 });
+			api.closeNotification(2);
+			api.setBadgeCount(4);
+			api.notify({ ...payload, extra: true });
+			api.closeNotification(payload.id);
+			const navigate = mocks.ipcRendererOn.mock.calls.find(([channel]) => channel === IPC_CHANNELS.navigate)![1];
+			navigate({}, payload.target);
+			await api.getConfig(); // Round-trip the same MessagePort after the queued sends.
+			expect(mocks.ipcSend.mock.calls).toEqual([
+				[IPC_CHANNELS.setBadgeCount, 4],
+				[IPC_CHANNELS.notify, payload],
+				[IPC_CHANNELS.closeNotification, payload.id],
+			]);
+			expect(onNavigate).toHaveBeenCalledExactlyOnceWith(payload.target);
 		});
 	});
 

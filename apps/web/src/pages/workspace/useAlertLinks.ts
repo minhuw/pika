@@ -12,9 +12,8 @@ interface Target {
 }
 
 /**
- * Follows the address that an alert opens (`agentAlertUrl`, `machineWorkspaceUrl`), in the browser and in the desktop
- * app alike: to that thread or machine from every place of the app, or to a sentence that says what is gone. The mark is
- * taken out of the address, so the next alert counts, too.
+ * Follows an alert to its thread, machine or Needs you row. The mark is taken out of the address, so the next
+ * alert counts, too. A Needs you link stays pending until the sidebar and its item have both loaded.
  */
 export function useAlertLinks({ params, routeNodeId, routeTerminal, client, snapshot, shell, navigate, revealed, showAgent, keepArchived }: {
 	params: URLSearchParams;
@@ -30,6 +29,20 @@ export function useAlertLinks({ params, routeNodeId, routeTerminal, client, snap
 	keepArchived: (node: string, agentId: string) => void;
 }) {
 	const [target, setTarget] = useState<Target>();
+	const [attentionLink, setAttentionLink] = useState<{ itemId: string; onReveal: () => void }>();
+	const attentionId = params.get("attention");
+	useEffect(() => {
+		if (!attentionId) return;
+		shell.closeClientSettings();
+		shell.clearActionError();
+		shell.setDomain("agents");
+		shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
+		setAttentionLink({ itemId: attentionId, onReveal: () => setAttentionLink(undefined) });
+		const next = new URLSearchParams(params);
+		next.delete("attention");
+		navigate({ search: next.toString() }, { replace: true });
+	}, [attentionId, navigate, params, shell]);
+
 	const agentId = params.has("alert") && routeTerminal?.startsWith("agent:") ? routeTerminal.slice("agent:".length) : undefined;
 	const machine = params.has("machine");
 	useEffect(() => {
@@ -102,4 +115,6 @@ export function useAlertLinks({ params, routeNodeId, routeTerminal, client, snap
 	useEffect(() => {
 		if (elsewhere && !marked && !removed) setTarget(undefined);
 	}, [elsewhere, marked, removed]);
+
+	return attentionLink;
 }

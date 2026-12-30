@@ -121,15 +121,14 @@ export class MacOsIntegration {
 	}
 
 	setBadgeCount(count: number): void {
-		const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-		if (process.platform === "darwin") app.dock?.setBadge(n > 0 ? String(n) : "");
-		else app.setBadgeCount?.(n);
+		// Electron accepts a signed 32-bit integer.
+		app.setBadgeCount(Math.min(0x7fffffff, Math.max(0, Math.trunc(count))));
 	}
 
 	notify(payload: DesktopNotificationPayload): void {
-		if (!payload?.id || !payload?.title) return;
+		const win = this.getMainWindow();
+		if (!win || win.isDestroyed() || win.isFocused() || !Notification.isSupported()) return;
 		this.closeNotification(payload.id);
-		if (!Notification.isSupported()) return;
 
 		while (this.notifications.size >= this.maxNotifications) {
 			const oldestId = this.notifications.keys().next().value;
@@ -137,37 +136,33 @@ export class MacOsIntegration {
 			this.closeNotification(oldestId);
 		}
 
-		const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
-		const cleanup = () => {
-			if (this.notifications.get(payload.id) === notification) this.notifications.delete(payload.id);
-		};
+		const notification = new Notification({ title: payload.title, body: payload.body });
 		notification.on("click", () => {
+			this.closeNotification(payload.id);
+			if (win !== this.getMainWindow() || win.isDestroyed()) return;
 			this.focusWindow();
-			if (typeof payload.route === "string" && payload.route.startsWith("/")) {
-				this.sendToWindow(IPC_CHANNELS.navigate, payload.route);
-			}
+			this.sendToWindow(IPC_CHANNELS.navigate, payload.target);
 		});
-		notification.on("close", cleanup);
-		notification.on("failed", cleanup);
+		notification.on("close", () => this.releaseNotification(payload.id));
+		notification.on("failed", () => this.releaseNotification(payload.id));
 		this.notifications.set(payload.id, notification);
 		notification.show();
 	}
 
-	closeNotification(id: string): void {
-		const existing = this.notifications.get(id);
-		if (!existing) return;
+	private releaseNotification(id: string): Notification | undefined {
+		const notification = this.notifications.get(id);
 		this.notifications.delete(id);
-		try {
-			existing.close();
-		} catch {
-			// Ignore close errors.
-		}
+		notification?.removeAllListeners();
+		return notification;
 	}
 
-	closeAllNotifications(): void {
-		for (const id of [...this.notifications.keys()]) {
-			this.closeNotification(id);
-		}
+	closeNotification(id: string): void {
+		this.releaseNotification(id)?.close();
+	}
+
+	resetNotifications(): void {
+		this.setBadgeCount(0);
+		for (const id of this.notifications.keys()) this.closeNotification(id);
 	}
 
 	focusWindow(): void {

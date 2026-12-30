@@ -122,7 +122,10 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 	});
 	win.on("closed", () => {
 		wsBridge?.terminateForSender(webContentsId);
-		if (mainWindow === win) mainWindow = null;
+		if (mainWindow === win) {
+			mainWindow = null;
+			macosIntegration?.resetNotifications();
+		}
 	});
 	return win;
 }
@@ -269,7 +272,7 @@ app.on("will-quit", () => {
 		powerMonitor.removeListener("suspend", onPowerSuspend);
 		powerMonitor.removeListener("resume", onPowerResume);
 	}
-	macosIntegration?.closeAllNotifications();
+	macosIntegration?.resetNotifications();
 	macosIntegration?.unregisterShortcuts();
 	desktopUpdater?.dispose();
 	pairingController?.cancel();
