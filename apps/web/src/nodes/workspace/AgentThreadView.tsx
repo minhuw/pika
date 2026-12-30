@@ -2203,7 +2203,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 				<header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-4 text-ui">
 					<div className="flex min-w-0 flex-1 items-center gap-2">
 						<StatusGlyph mark={agentMark({ ...agent, runState })} size={14} />
-						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent)}</span>
+						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent, home)}</span>
 						<ActorBadge actor={deriveAgentActor(agent, botNameOf)} explicit className="shrink-0" />
 						<span className={cx("shrink-0 text-meta font-medium", statusMeta.ink)}>{statusMeta.label}</span>
 						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-tip={agent.cwd}>{homePath(agent.cwd, home)}</span>
@@ -2337,7 +2337,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								running={running}
 								connected={connected}
 								compact={compact}
-								agentName={agentLabel(agent)}
+								agentName={agentLabel(agent, home)}
 								attaching={attaching}
 								emptyMessage={
 									isConversation
@@ -2531,7 +2531,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const rootAttrs = isConversation
 		? { "data-conversation-canvas": "", "data-conversation-id": agent?.agentId ?? "draft", ...(node ? { "data-conversation-node-id": node } : {}) }
 		: agent
-			? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent) }
+			? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) }
 			: {};
 
 	return (

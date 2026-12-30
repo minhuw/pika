@@ -310,7 +310,7 @@ export function CompanionDock({
 			width={companionWidth}
 			onWidthChange={setCompanionWidth}
 			sessions={sessionChoice?.sessions ?? companionSessions}
-			{...(offline && boundAgentInfo ? { fallbackTitle: agentLabel(boundAgentInfo) } : {})}
+			{...(offline && boundAgentInfo ? { fallbackTitle: agentLabel(boundAgentInfo, ready.link.kind === "ready" ? ready.link.welcome?.home : undefined) } : {})}
 			{...(sessionChoice
 				? sessionChoice.activeId && !agentCtrl.companionDraft
 					? { activeSessionId: sessionChoice.activeId }

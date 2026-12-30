@@ -99,7 +99,7 @@ export interface RailPrefs {
 	folded: string[];
 }
 
-const railItemLabel = (item: RailAgent): string => agentLabel(item.agent);
+const railItemLabel = (item: RailAgent): string => agentLabel(item.agent, item.node.link.kind === "ready" ? item.node.link.welcome?.home : undefined);
 const railItemCwd = (item: RailAgent): string => sanitize(item.agent.cwd);
 /** Nothing runs that one could stop. */
 const railItemExited = (item: RailAgent): boolean =>

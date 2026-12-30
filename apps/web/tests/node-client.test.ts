@@ -470,6 +470,17 @@ describe("Deck client", () => {
 		expect(agentLabel(code)).toBe("carrel");
 		expect(agentLabel({ ...conv, name: "Assessing a Defensible 100-Server Study Sample" })).toBe("Assessing a Defensible 100-Server Study Sample");
 
+		// Home-directory coding agents must never collide with the human owner's username.
+		expect(agentLabel(unnamed(makeAgent("ag-home-linux", { cwd: "/home/minhu", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-linux-slash", { cwd: "/home/minhu/", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-mac", { cwd: "/Users/minhu", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-root", { cwd: "/root", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-win", { cwd: "C:\\Users\\minhu", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-tilde", { cwd: "~", kind: "agent" })))).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-custom", { cwd: "/srv/users/alice", kind: "agent" })), "/srv/users/alice")).toBe("Coding agent");
+		expect(agentLabel(unnamed(makeAgent("ag-home-sub", { cwd: "/home/minhu/pika/", kind: "agent" })), "/home/minhu")).toBe("pika");
+		expect(agentLabel({ ...unnamed(makeAgent("ag-home-named", { cwd: "/home/minhu", kind: "agent" })), name: "LaTeX review" }, "/home/minhu")).toBe("LaTeX review");
+
 		const { client: c, send } = await setupAgent([conv, code], (m, fake) => {
 			if (m.type !== "agent.attach") return;
 			const entries = m.agentId === "ag-code-1"

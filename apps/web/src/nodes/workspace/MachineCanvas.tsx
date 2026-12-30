@@ -684,7 +684,7 @@ export function MachineCanvas({
 												</span>
 												<span className="min-w-0 flex-1">
 													<span className="flex items-center gap-2">
-														<span className="truncate text-ui font-medium text-ink">{agentLabel(agent)}</span>
+														<span className="truncate text-ui font-medium text-ink">{agentLabel(agent, home)}</span>
 														<span
 															className={cx(
 																"shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium",
@@ -747,7 +747,7 @@ export function MachineCanvas({
 													type="button"
 													variant="ghost"
 													size="sm"
-													aria-label={`Stop ${agentLabel(agent)}`}
+													aria-label={`Stop ${agentLabel(agent, home)}`}
 													onClick={() => onStopAgent(nodeId, agent.agentId)}
 													className="h-7 px-2 text-muted hover:text-red"
 													data-machine-agent-stop={agent.agentId}

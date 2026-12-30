@@ -444,7 +444,7 @@ describe("Receivers of comments", () => {
 		const ref = await result.current.newAgentMachines![0]!.start();
 		expect(spawnAgent).toHaveBeenCalledWith("n_allowed", { profile: { kind: "coding", cwd: "/home/dev" } });
 		expect(onSelect).toHaveBeenCalledWith("n_allowed", "ag_fresh");
-		expect(ref).toEqual({ sessionId: "ses_fresh", name: "dev", nodeId: "n_allowed", agentId: "ag_fresh" });
+		expect(ref).toEqual({ sessionId: "ses_fresh", name: "Coding agent", nodeId: "n_allowed", agentId: "ag_fresh" });
 	});
 
 	it("opens the exact thread beside a document via Open in Agent view and mode.agent, even with identical name, workspace, and machine", async () => {

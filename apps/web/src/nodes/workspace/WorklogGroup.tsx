@@ -295,6 +295,16 @@ const TOOL_VERBS: ReadonlyMap<string, string> = new Map(
 			["Browser", ["agent_browser", "browser"]],
 			["Desktop", ["agent_desktop"]],
 			["Delegated", ["subagent", "invoke_subagent", "delegate"]],
+			["Listed documents", ["document_list"]],
+			["Created document", ["document_create"]],
+			["Read document", ["document_read"]],
+			["Viewed document", ["document_picture"]],
+			["Updated document", ["document_script"]],
+			["Edited document", ["document_edit"]],
+			["Checked document output", ["document_output"]],
+			["Read comments", ["document_comments"]],
+			["Replied to comment", ["document_reply"]],
+			["Added file to document", ["document_upload"]],
 		] as const
 	).flatMap(([verb, names]) => names.map((name) => [name, verb] as const)),
 );
@@ -330,7 +340,7 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: st
 
 	const renderer = findToolRenderer(name);
 	const rendererSummary = renderer.id !== "generic" && args ? renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args }) : undefined;
-	if (!verb && rendererSummary) {
+	if (!verb && rendererSummary !== undefined) {
 		return { verb: renderer.label ? renderer.label(parseToolName(name)) : name, summary: truncateLine(rendererSummary) };
 	}
 

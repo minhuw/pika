@@ -130,6 +130,57 @@ function boardSummary(call: ToolCall): string | undefined {
 	return swarmBoardSummary(call) ?? argString(call, "title", "cardId", "id", "action", "status");
 }
 
+const DOCUMENT_TOOL_LABELS: Readonly<Record<string, string>> = {
+	document_list: "Listed documents",
+	document_create: "Created document",
+	document_read: "Read document",
+	document_picture: "Viewed document",
+	document_script: "Updated document",
+	document_edit: "Edited document",
+	document_output: "Checked document output",
+	document_comments: "Read comments",
+	document_reply: "Replied to comment",
+	document_upload: "Added file to document",
+};
+
+function documentLabel(name: ToolName): string {
+	return DOCUMENT_TOOL_LABELS[name.base.toLowerCase()] ?? prefixLabel("document_", "Document", true)(name);
+}
+
+function documentSummary(call: ToolCall): string {
+	const base = parseToolName(call.name).base.toLowerCase();
+	switch (base) {
+		case "document_list":
+			return argString(call, "query") ?? "";
+		case "document_create":
+			return argString(call, "title") ?? argString(call, "type") ?? "";
+		case "document_read": {
+			const address = argString(call, "address");
+			if (address) return address;
+			const proposal = argString(call, "proposal");
+			return proposal ? `proposal ${proposal}` : "";
+		}
+		case "document_picture":
+			return argString(call, "address") ?? "";
+		case "document_script":
+			return argString(call, "summary") ?? "";
+		case "document_edit": {
+			const proposal = argString(call, "proposal");
+			return proposal ? `proposal ${proposal}` : "";
+		}
+		case "document_output":
+			return "";
+		case "document_comments":
+			return argString(call, "status") ?? "";
+		case "document_reply":
+			return "";
+		case "document_upload":
+			return argString(call, "path") ?? "";
+		default:
+			return argString(call, "title", "path", "query", "summary") ?? "";
+	}
+}
+
 function agentsMdLintMetric(_call: ToolCall, result?: ToolResultMessage): ReactNode {
 	if (!result) return null;
 	if (result.isError) return <span className="text-red">error</span>;
@@ -348,6 +399,14 @@ const builtins: ToolRenderer[] = [
 		summary: workerSummary,
 		metric: workerMetric,
 		Component: WorkerTool,
+	},
+	{
+		id: "document",
+		icon: "file",
+		match: isLocalPrefix("document_"),
+		label: documentLabel,
+		summary: documentSummary,
+		Component: GenericTool,
 	},
 	{
 		id: "agents-md-lint",

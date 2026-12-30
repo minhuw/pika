@@ -575,13 +575,14 @@ export function buildCompanionSessions(
 		const bHere = place && placeFor(ready.info.id, b) === place ? 0 : 1;
 		return aHere - bHere;
 	});
+	const readyHome = ready.link.kind === "ready" ? ready.link.welcome?.home : undefined;
 	return ordered.map((agent) => {
 		const agentPlace = placeFor(ready.info.id, agent);
 		const detail = whereOf(ready.info.id, agentPlace);
 		const thread = ready.agentThreads?.get(agent.agentId);
 		return {
 			id: agent.agentId,
-			label: agentLabel(agent),
+			label: agentLabel(agent, readyHome),
 			...(detail ? { detail } : {}),
 			mark: agentMark({ ...agent, runState: thread?.runState ?? agent.runState }),
 		};

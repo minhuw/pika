@@ -8,8 +8,9 @@ import { dockedThread } from "../src/dev/DockedThreadPreview";
 import type { AgentThreadState } from "../src/nodes/client";
 import type { AgentAttachEntry, AgentInfo } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { DOCKED_ACTIONS } from "../src/nodes/workspace/DockedWorklog";
+import { DOCKED_ACTIONS, DockedWorklog } from "../src/nodes/workspace/DockedWorklog";
 import { type DocumentLinks, DocumentLinksContext } from "../src/nodes/workspace/documentLinks";
+import { groupTranscriptEntries, type WorklogBlock } from "../src/nodes/workspace/WorklogGroup";
 
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
@@ -294,5 +295,98 @@ describe("A docked conversation", () => {
 		expect(q("[data-worklog-group]")!.dataset.worklogExpanded).toBe("false");
 		expect(q("[data-worklog-step]")).toBeNull();
 		expect(q("[data-run-directive='1']")!.textContent).toContain("#1");
+	});
+
+	it("renders document_output, document_picture, and document_script with friendly verbs and DocumentChip instead of raw doc IDs", () => {
+		const docId = "doc_cXfL1iNUSPXVh1234";
+		const makeDocBlock = (
+			calls: Array<{ id: string; name: string; args: Record<string, unknown>; result?: { text: string; isError?: boolean } }>,
+		): WorklogBlock => {
+			const entries: AgentAttachEntry[] = [
+				{
+					type: "message",
+					id: "a-doc",
+					parentId: null,
+					timestamp: "2026-12-30T10:00:00.000Z",
+					message: {
+						role: "assistant",
+						content: calls.map((c) => ({ type: "toolCall", id: c.id, name: c.name, arguments: c.args })),
+					},
+				} as AgentAttachEntry,
+				...calls.flatMap((c): AgentAttachEntry[] =>
+					c.result
+						? [
+								{
+									type: "message",
+									id: `tr-${c.id}`,
+									parentId: "a-doc",
+									timestamp: "2026-12-30T10:00:01.000Z",
+									message: {
+										role: "toolResult",
+										toolCallId: c.id,
+										toolName: c.name,
+										isError: c.result.isError ?? false,
+										content: [{ type: "text", text: c.result.text }],
+									},
+								} as AgentAttachEntry,
+							]
+						: [],
+				),
+			];
+			return groupTranscriptEntries(entries).find((item): item is WorklogBlock => item.kind === "worklog")!;
+		};
+
+		const doneBlock = makeDocBlock([
+			{ id: "c-out", name: "document_output", args: { documentId: docId }, result: { text: "It compiled (tectonic)." } },
+			{ id: "c-pic", name: "document_picture", args: { documentId: docId, address: "slide-1" }, result: { text: "Slide 1, 1280×720 pixels" } },
+			{ id: "c-scr", name: "document_script", args: { documentId: docId, script: "return 1;", summary: "Update slide 1" }, result: { text: "ok" } },
+		]);
+
+		// Beside open document: renders friendly verbs + DocumentChip with document title ("Untitled"), never raw docId or tool name.
+		const besideUntitled = links({ id: docId, title: "Untitled", placeOf: () => undefined });
+		const { rerender } = render(
+			<DocumentLinksContext.Provider value={besideUntitled}>
+				<DockedWorklog block={doneBlock} expanded />
+			</DocumentLinksContext.Provider>,
+		);
+		expect(q("[data-tool-name='document_output']")!.textContent).toBe("Checked output ofUntitled");
+		expect(q("[data-tool-name='document_picture']")!.textContent).toBe("ViewedUntitled");
+		expect(q("[data-tool-name='document_script']")!.textContent).toBe("UpdatedUntitled");
+		expect(all("[data-document-chip]").map((el) => [el.dataset.documentChip, el.textContent])).toEqual([
+			[docId, "Untitled"],
+			[docId, "Untitled"],
+			[docId, "Untitled"],
+		]);
+		expect(document.body.textContent).not.toContain(docId);
+		expect(document.body.textContent).not.toContain("document_output");
+
+		// Without DocumentLinksContext: falls back to "a document", never raw docId.
+		rerender(<DockedWorklog block={doneBlock} expanded />);
+		expect(q("[data-tool-name='document_output']")!.textContent).toBe("Checked output ofa document");
+		expect(q("[data-tool-name='document_picture']")!.textContent).toBe("Vieweda document");
+		expect(q("[data-tool-name='document_script']")!.textContent).toBe("Updateda document");
+		expect(document.body.textContent).not.toContain(docId);
+
+		// Running & failed verb tenses for all three tools.
+		const liveAndFailedBlock = makeDocBlock([
+			{ id: "c-out-run", name: "document_output", args: { documentId: docId } },
+			{ id: "c-pic-run", name: "document_picture", args: { documentId: docId } },
+			{ id: "c-scr-run", name: "document_script", args: { documentId: docId, script: "return 1;" } },
+			{ id: "c-out-err", name: "document_output", args: { documentId: docId }, result: { text: "No window open", isError: true } },
+			{ id: "c-pic-err", name: "document_picture", args: { documentId: docId }, result: { text: "No picture", isError: true } },
+			{ id: "c-scr-err", name: "document_script", args: { documentId: docId, script: "throw 1;" }, result: { text: "Error", isError: true } },
+		]);
+		rerender(
+			<DocumentLinksContext.Provider value={besideUntitled}>
+				<DockedWorklog block={liveAndFailedBlock} isLive expanded />
+			</DocumentLinksContext.Provider>,
+		);
+		expect(q("[data-worklog-step='a-doc:tool:c-out-run']")!.textContent).toContain("Checking output of");
+		expect(q("[data-worklog-step='a-doc:tool:c-pic-run']")!.textContent).toContain("Viewing");
+		expect(q("[data-worklog-step='a-doc:tool:c-scr-run']")!.textContent).toContain("Updating");
+		expect(q("[data-worklog-step='a-doc:tool:c-out-err']")!.textContent).toContain("Could not check output of");
+		expect(q("[data-worklog-step='a-doc:tool:c-pic-err']")!.textContent).toContain("Could not view");
+		expect(q("[data-worklog-step='a-doc:tool:c-scr-err']")!.textContent).toContain("Could not update");
+		expect(document.body.textContent).not.toContain(docId);
 	});
 });

@@ -774,13 +774,31 @@ export function paneLabel(terminal: TerminalInfo): string {
 	return terminal.label || terminal.title || terminal.argv[0] || "Shell";
 }
 
+const HOME_ROOT_RE = /^(?:\/(?:home|Users)\/[^/]+|\/root|[A-Za-z]:\/Users\/[^/]+)$/;
+
+function normalizeDirPath(path: string): string {
+	const cleaned = sanitize(path).trim().replace(/\\/g, "/");
+	return cleaned.length > 1 ? cleaned.replace(/\/+$/, "") : cleaned;
+}
+
+function isHomeDirectory(cwd: string, home?: string): boolean {
+	const normCwd = normalizeDirPath(cwd);
+	if (!normCwd) return false;
+	if (normCwd === "~") return true;
+	const normHome = home ? normalizeDirPath(home) : "";
+	if (normHome && normHome !== "/" && normCwd === normHome) return true;
+	return HOME_ROOT_RE.test(normCwd);
+}
+
 /** A managed `AgentSession`'s display label. */
-export function agentLabel(agent: AgentInfo): string {
+export function agentLabel(agent: AgentInfo, home?: string): string {
 	const name = sanitize(agent.name).trim();
 	if (name) return name;
 	if (agent.kind === "conversation") return "New conversation";
 	const cwd = sanitize(agent.cwd);
-	const folder = cwd.slice(cwd.lastIndexOf("/") + 1);
+	if (isHomeDirectory(cwd, home)) return "Coding agent";
+	const normCwd = normalizeDirPath(cwd);
+	const folder = normCwd.slice(normCwd.lastIndexOf("/") + 1);
 	return folder || sanitize(agent.model) || agent.agentId;
 }
 

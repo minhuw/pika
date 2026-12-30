@@ -111,10 +111,11 @@ export function useDocumentAgents(params: {
 			const update: NodeUpdateRequired | undefined = hasDocumentTools(view)
 				? undefined
 				: { nodeId: view.info.id, nodeName: view.info.name, openSettings: () => openNodeSettings(view.info.id) };
+			const welcomeHome = (view.link as { welcome?: { home?: string } }).welcome?.home;
 			for (const agent of view.agents ?? []) {
 				// An agent still starting has no session a comment could be sent to.
 				if (agent.archived || isConversationAgent(agent) || client?.isSpawningAgent(view.info.id, agent.agentId)) continue;
-				const label = agentLabel(agent);
+				const label = agentLabel(agent, welcomeHome);
 				const ref: AgentRef = { sessionId: agent.sessionId, name: label, nodeId: view.info.id, agentId: agent.agentId };
 				const missing = update ? undefined : missingAccess(ref);
 				out.push({
@@ -158,7 +159,7 @@ export function useDocumentAgents(params: {
 					onSelect(nodeId, created.agentId);
 					return {
 						sessionId: created.sessionId,
-						name: agentLabel(created),
+						name: agentLabel(created, welcomeHome),
 						nodeId,
 						agentId: created.agentId,
 					};

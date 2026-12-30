@@ -1076,6 +1076,115 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			client3.dispose();
 		}
 	});
+
+	it("suppresses NeedsUpgradeBanner in compact docked Human sessions while keeping it in full views and compact Bot sessions", async () => {
+		const fake = await FakeNode.create("n1");
+		const { store } = await pinFakeNode(fake, "n1");
+		const sockets: MockWebSocket[] = [];
+		const client = new NodesClient({
+			socketUrl: "ws://pika.test/api/v1/node/connect",
+			store,
+			label: "admin",
+			socket: {
+				create: () => {
+					const ws = new MockWebSocket();
+					sockets.push(ws);
+					return ws;
+				},
+			},
+		});
+		const api = new PikaApi("", async () => jsonResponse({ bots: [] }));
+		const factory = () => client;
+		const humanAgent = makeAgent({
+			agentId: "ag-human-docked",
+			sessionId: "sess-human-docked",
+			controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 1 },
+		});
+		const botAgent = makeAgent({
+			agentId: "ag-bot-docked",
+			sessionId: "sess-bot-docked",
+			controller: {
+				actor: "actor:bot:cloud-bot-1",
+				actorKind: "bot",
+				botId: "cloud-bot-1",
+				controllerGeneration: 2,
+				execFloor: "full",
+			},
+		});
+		const renderShell = (agent: AgentInfo, compact: boolean, bots: readonly BotCatalogEntry[] = []) => (
+			<ApiContext.Provider value={api}>
+				<NodesClientFactory.Provider value={factory}>
+					<WorkspaceRuntimeProvider>
+						<EnsureCollabClient>
+							<ThreadTabShell
+								mode="agent"
+								mountKey={`mk-upgrade-${agent.agentId}-${compact ? "compact" : "full"}`}
+								node="n1"
+								nodeName="Legacy Box"
+								home={DEFAULT_HOME}
+								connected
+								clientRole="admin"
+								compact={compact}
+								bots={bots}
+								agent={agent}
+								thread={makeThread({ agentId: agent.agentId, sessionId: agent.sessionId })}
+							/>
+						</EnsureCollabClient>
+					</WorkspaceRuntimeProvider>
+				</NodesClientFactory.Provider>
+			</ApiContext.Provider>
+		);
+
+		try {
+			const { rerender } = render(renderShell(humanAgent, false));
+			await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+			const ws = sockets[0]!;
+			act(() => {
+				ws.open();
+				ws.receive({
+					type: "welcome",
+					serverVersion: "0.11.0",
+					transportVersion: 2,
+					limits: { heartbeatSeconds: 20, maxFrameBytes: 1_048_576, maxChannels: 16 },
+				});
+				ws.receive({
+					type: "nodes",
+					items: [
+						{
+							id: "n1",
+							name: "Legacy Box",
+							online: true,
+							version: "0.10.2",
+							cloudAgentV1: false,
+							cloudAgentCapability: "unsupported",
+							capabilities: ["terminal", "agent"],
+						},
+					],
+				});
+			});
+
+			// 1. Full non-compact Human view keeps the upgrade banner visible.
+			await waitFor(() => expect(q("[data-needs-upgrade-banner]")).not.toBeNull());
+			expect(q("[data-needs-upgrade-banner]")?.textContent).toContain("Legacy Box needs upgrade");
+
+			// 2. Compact docked Human session suppresses the upgrade banner (and omits empty collaboration box).
+			rerender(renderShell(humanAgent, true));
+			expect(q("[data-needs-upgrade-banner]")).toBeNull();
+			expect(q("[data-agent-collaboration]")).toBeNull();
+
+			// 3. Compact docked Human session with Cloud bots suppresses the upgrade banner while keeping Assign bar.
+			rerender(renderShell(humanAgent, true, [makeCloudBot({ id: "cloud-bot-1", name: "Cloud Shepherd" })]));
+			expect(q("[data-needs-upgrade-banner]")).toBeNull();
+			expect(q("[data-bot-collaboration-bar='human']")).not.toBeNull();
+
+			// 4. Compact Bot-controlled session still shows the upgrade banner alongside BotCollaborationBar.
+			rerender(renderShell(botAgent, true, [makeCloudBot({ id: "cloud-bot-1", name: "Cloud Shepherd" })]));
+			expect(q("[data-needs-upgrade-banner]")).not.toBeNull();
+			expect(q("[data-bot-collaboration-bar='bot']")).not.toBeNull();
+		} finally {
+			client.dispose();
+		}
+	});
 });
 
 describe("PauseStatusLine & BotIdentityTab authoritative BotPauseDrainStatus", () => {

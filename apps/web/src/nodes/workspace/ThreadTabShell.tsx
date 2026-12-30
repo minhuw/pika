@@ -352,7 +352,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		const actor = deriveAgentActor(agent, botNameOf);
 		const showHumanAssign = actor.kind === "human" && clientRole === "admin" && connected && Boolean(api) && cloudBots.length > 0;
 		const showBar = actor.kind === "bot" || showHumanAssign;
-		if (!collabNeedsUpgrade && !showBar) return undefined;
+		const showUpgradeBanner = collabNeedsUpgrade && !(compact && actor.kind === "human");
+		if (!showUpgradeBanner && !showBar) return undefined;
 		const showAssignProjectSelector = showHumanAssign && projectId === undefined && agentProjectContext.mode === "multi";
 		const run = async (action: () => Promise<unknown>) => {
 			if (collabBusy) return;
@@ -384,7 +385,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				<NeedsUpgradeBanner
 					nodeName={nodeName}
 					{...(collabNodeVersion ? { version: collabNodeVersion } : {})}
-					needsUpgrade={collabNeedsUpgrade}
+					needsUpgrade={showUpgradeBanner}
 				/>
 				{showAssignProjectSelector && (
 					<div className="flex flex-wrap items-center gap-2" data-assign-project-context="">
@@ -557,7 +558,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				className={cx("relative flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink", className)}
 				data-thread-shell={isDraft ? "draft" : "agent"}
 				data-thread-mount-key={mountKey}
-				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent) } : {})}
+				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) } : {})}
 			>
 				<div className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
 					{!isDraft && (agent ? (

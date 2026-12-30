@@ -97,7 +97,7 @@ export class PaneAlerts {
 				const undecided = finished && !onScreen && now.turn !== undefined && unread !== undefined && (!loaded || section === "working" || (section === "needs" && !restart));
 				this.#seenAgents.set(key, undecided && before ? { ...now, turn: before.turn } : now);
 
-				const base = { node: view.info.id, agentId: agent.agentId, title: agentLabel(agent) };
+				const base = { node: view.info.id, agentId: agent.agentId, title: agentLabel(agent, view.link.kind === "ready" ? view.link.welcome?.home : undefined) };
 				if (finished && onScreen) {
 					if (now.turn !== undefined) this.#told.takeOnce(`${key}\nturn:${now.turn}`, Date.now());
 				} else if (finished && !undecided && screen.canAlert !== false && (!unread || unread.has(key))

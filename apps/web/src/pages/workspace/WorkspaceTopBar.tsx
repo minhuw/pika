@@ -190,7 +190,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 							: isMachineOverview && ready
 								? ready.info.name
 								: activeAgentInfo
-									? agentLabel(activeAgentInfo)
+									? agentLabel(activeAgentInfo, home)
 									: activeWorkspaceTab?.kind === "draft"
 										? "New thread"
 										: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff" || activeWorkspaceTab?.kind === "lsp-target"

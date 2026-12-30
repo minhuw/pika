@@ -59,6 +59,21 @@ const REGISTRY_CASES: [string, string][] = (
 		["process", ["process_start", "process_list", "process_logs", "process_stop", "process_restart", "process_wait"]],
 		["scratch", ["scratch", "scratch_create"]],
 		["council", ["council"]], ["browser", ["agent_browser"]], ["desktop", ["agent_desktop"]], ["goal", ["goal_update"]], ["swarm-board", ["swarm_board"]],
+		[
+			"document",
+			[
+				"document_list",
+				"document_create",
+				"document_read",
+				"document_picture",
+				"document_script",
+				"document_edit",
+				"document_output",
+				"document_comments",
+				"document_reply",
+				"document_upload",
+			],
+		],
 	] as const
 ).flatMap(([id, names]) => names.map((name): [string, string] => [name, id]));
 
@@ -135,5 +150,41 @@ describe("Unified extension tool renderers in Archive (ToolView) and Agent View 
 		const row = wl.expand(wl.open(["Edit", "packages/protocol/src/auth.ts", "62ms"]), false);
 		expect(row.querySelector("[data-diff]")).not.toBeNull();
 		expect(row.querySelector('pre[data-language="json"]')).toBeNull();
+	});
+
+	it("document_output, document_picture, and document_script render clean labels in WorklogGroupView and Archive without raw doc IDs", () => {
+		const docId = "doc_cXfL1iNUSPXVh9999";
+
+		const outWl = openWorklog("document", "document_output", { documentId: docId }, "It compiled (tectonic).", { durationMs: 45 });
+		const outRow = outWl.open(["Checked document output", "45ms"]);
+		expect(outRow.textContent).not.toContain("document_output");
+		expect(outRow.textContent).not.toContain(docId);
+
+		const picWl = openWorklog("document", "document_picture", { documentId: docId, address: "slide-2" }, "Slide 2, 1280×720 pixels", { durationMs: 80 });
+		const picRow = picWl.open(["Viewed document", "slide-2", "80ms"]);
+		expect(picRow.textContent).not.toContain("document_picture");
+		expect(picRow.textContent).not.toContain(docId);
+
+		const scrWl = openWorklog(
+			"document",
+			"document_script",
+			{ documentId: docId, script: "doc.slides[0].title = 'Hi'", summary: "Update cover title" },
+			"ok",
+			{ durationMs: 65 },
+		);
+		const scrRow = scrWl.open(["Updated document", "Update cover title", "65ms"]);
+		expect(scrRow.textContent).not.toContain("document_script");
+		expect(scrRow.textContent).not.toContain(docId);
+
+		// Archive ToolView header summary also avoids leaking raw doc IDs when collapsed.
+		const { container } = renderInSession(
+			<ToolView
+				call={toolCall("c-doc", "document_output", { documentId: docId }) as ToolCall}
+				result={toolResultMessage("c-doc", "document_output", "It compiled.").message as ToolResultMessage}
+				defaultOpen={false}
+			/>,
+		);
+		const trigger = container.querySelector<HTMLElement>("[data-tool='document'] button")!;
+		expect(trigger.textContent).not.toContain(docId);
 	});
 });

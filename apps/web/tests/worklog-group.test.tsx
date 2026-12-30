@@ -10,6 +10,7 @@ import {
 	StreamingThinkingBlock,
 	stripCwdFromBashCommand,
 	stripCwdPrefix,
+	summarizeToolCall,
 	WorklogGroupView,
 	type WorklogBlock,
 } from "../src/nodes/workspace/WorklogGroup";
@@ -441,5 +442,45 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		expect(exaRow.textContent).toContain("MCP");
 		expect(exaRow.textContent).toContain("web_search_exa");
 		expect(exaRow.textContent).not.toContain("mcp__exa__");
+	});
+
+	it("summarizes and renders document_* tool calls cleanly in non-docked WorklogGroupView without raw doc IDs", () => {
+		const docId = "doc_cXfL1iNUSPXVh0001";
+		expect(summarizeToolCall("document_output", { documentId: docId })).toEqual({ verb: "Checked document output", summary: "" });
+		expect(summarizeToolCall("document_picture", { documentId: docId })).toEqual({ verb: "Viewed document", summary: "" });
+		expect(summarizeToolCall("document_picture", { documentId: docId, address: "slide-3" })).toEqual({ verb: "Viewed document", summary: "slide-3" });
+		expect(summarizeToolCall("document_script", { documentId: docId, script: "return 1;" })).toEqual({ verb: "Updated document", summary: "" });
+		expect(summarizeToolCall("document_script", { documentId: docId, script: "return 1;", summary: "Fix table column" })).toEqual({
+			verb: "Updated document",
+			summary: "Fix table column",
+		});
+
+		const entries: AgentAttachEntry[] = [
+			{
+				type: "message",
+				id: "a-doc-wl",
+				timestamp: "2026-12-30T10:00:00.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "t-out", name: "document_output", arguments: { documentId: docId } },
+						{ type: "toolCall", id: "t-pic", name: "document_picture", arguments: { documentId: docId } },
+						{ type: "toolCall", id: "t-scr", name: "document_script", arguments: { documentId: docId, script: "return 1;" } },
+					],
+				},
+			},
+			{ type: "message", id: "r-out", timestamp: "2026-12-30T10:00:00.050Z", message: { role: "toolResult", toolCallId: "t-out", toolName: "document_output", isError: false, durationMs: 50, content: [{ type: "text", text: "It compiled." }] } },
+			{ type: "message", id: "r-pic", timestamp: "2026-12-30T10:00:00.120Z", message: { role: "toolResult", toolCallId: "t-pic", toolName: "document_picture", isError: false, durationMs: 70, content: [{ type: "text", text: "Slide 1, 1280×720 pixels" }] } },
+			{ type: "message", id: "r-scr", timestamp: "2026-12-30T10:00:00.200Z", message: { role: "toolResult", toolCallId: "t-scr", toolName: "document_script", isError: false, durationMs: 80, content: [{ type: "text", text: "ok" }] } },
+		];
+		const block = groupTranscriptEntries(entries)[0] as WorklogBlock;
+		const { container } = render(<WorklogGroupView block={block} layout="flat" defaultExpanded />);
+		expect(container.textContent).toContain("Checked document output");
+		expect(container.textContent).toContain("Viewed document");
+		expect(container.textContent).toContain("Updated document");
+		expect(container.textContent).not.toContain(docId);
+		expect(container.textContent).not.toContain("document_output");
+		expect(container.textContent).not.toContain("document_picture");
+		expect(container.textContent).not.toContain("document_script");
 	});
 });
