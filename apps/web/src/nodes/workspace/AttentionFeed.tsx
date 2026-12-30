@@ -59,6 +59,36 @@ const KIND_LABELS: Record<AttentionItemKind, string> = {
 
 const FAILURE_KINDS: ReadonlySet<AttentionItemKind> = new Set(["bot_failure", "node_offline"]);
 
+/** Known raw machine identifiers shown to the owner become plain human wording. */
+const HUMANIZE_TOOL_LABELS: Readonly<Record<string, string>> = {
+	git_push: "Git push",
+	git_pull: "Git pull",
+	file_write: "Write file",
+	file_read: "Read file",
+	file_delete: "Delete file",
+	shell_exec: "Run command",
+	bash: "Run command",
+	exec: "Run command",
+	deploy: "Deploy",
+};
+
+/**
+ * Turns a raw snake_case tool/status identifier into plain human wording for visible copy.
+ * Already-human text (spaces) and known display names pass through unchanged; unknown
+ * snake_case identifiers are spaced and capitalized rather than shown verbatim.
+ */
+export function humanizeAttentionCopy(raw: string): string {
+	const clean = sanitize(raw).trim();
+	if (!clean) return clean;
+	const known = HUMANIZE_TOOL_LABELS[clean];
+	if (known) return known;
+	if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(clean)) {
+		const words = clean.split("_").filter(Boolean);
+		return words.map((w, i) => (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join(" ");
+	}
+	return clean;
+}
+
 export function attentionKindLabel(kind: AttentionItemKind): string {
 	return KIND_LABELS[kind] ?? "Needs you";
 }
@@ -81,7 +111,7 @@ export function attentionItemLabel(item: AttentionItem): string {
 	const summary = sanitize(item.targetSummary).trim();
 	if (summary) return summary;
 	const tool = sanitize(item.toolName).trim();
-	if (tool) return tool;
+	if (tool) return humanizeAttentionCopy(tool);
 	return attentionKindLabel(item.kind);
 }
 
@@ -178,7 +208,8 @@ function AttentionItemBody({
 
 	const busy = busyAction !== null;
 	const title = attentionItemLabel(item);
-	const toolName = sanitize(item.toolName).trim() || undefined;
+	const rawTool = sanitize(item.toolName).trim();
+	const toolName = rawTool ? humanizeAttentionCopy(rawTool) : undefined;
 	const targetSummary = sanitize(item.targetSummary).trim() || undefined;
 	const bodyText = sanitize(item.body).trim() || undefined;
 	const reasonText = metaString(item.metadata, "reason");
@@ -205,11 +236,11 @@ function AttentionItemBody({
 			const noteCategory = metaString(item.metadata, "category");
 			const noteBody = metaString(item.metadata, "body") ?? bodyText ?? targetSummary;
 			return (
-				<div className="space-y-1 rounded-sm bg-soft px-2.5 py-2" data-attention-memory-preview={item.itemId}>
+				<div className="space-y-1" data-attention-memory-preview={item.itemId}>
 					<div className="flex flex-wrap items-center gap-1.5">
 						<span className="text-ui font-medium text-ink">{noteTitle}</span>
 						{noteCategory && (
-							<span className="rounded-xs bg-page px-1.5 py-px text-meta text-muted">{noteCategory}</span>
+							<span className="rounded-xs bg-soft px-1.5 py-px text-meta text-muted">{humanizeAttentionCopy(noteCategory)}</span>
 						)}
 					</div>
 					{noteHook && (
@@ -273,7 +304,7 @@ function AttentionItemBody({
 							</Button>
 							<Button
 								type="button"
-								variant="outline"
+								variant="secondary"
 								size="sm"
 								className={cn(btnClass, "text-red")}
 								disabled={busy}
@@ -387,7 +418,7 @@ function AttentionItemBody({
 					{item.docId && onOpenDocument && (
 						<Button
 							type="button"
-							variant="outline"
+							variant={item.kind === "doc_proposal" ? "default" : "secondary"}
 							size="sm"
 							className={btnClass}
 							disabled={busy}
@@ -422,7 +453,7 @@ function AttentionItemBody({
 				{onAck && (
 					<Button
 						type="button"
-						variant="outline"
+						variant="default"
 						size="sm"
 						className={btnClass}
 						disabled={busy}
@@ -443,7 +474,7 @@ function AttentionItemBody({
 					<>
 						<Button
 							type="button"
-							variant={onAck ? "ghost" : "outline"}
+							variant={onAck ? "ghost" : "default"}
 							size="sm"
 							className={btnClass}
 							disabled={busy}
@@ -595,7 +626,7 @@ export function AttentionSidebarRow({
 			</button>
 			{expanded && (
 				<div
-					className="mt-1 mb-1 rounded-sm bg-page px-2.5 py-2"
+					className="mt-1 mb-1 border-l-2 border-yellow-glyph pl-2.5 py-1 pr-1"
 					data-attention-inline-panel={item.itemId}
 				>
 					<AttentionItemBody
@@ -664,7 +695,7 @@ export function AttentionFeed({
 
 	return (
 		<ul
-			className={cn("divide-y divide-line rounded-sm bg-yellow-soft", className)}
+			className={cn("divide-y divide-line", className)}
 			aria-label="Needs you"
 			data-attention-feed="cards"
 		>
@@ -675,7 +706,7 @@ export function AttentionFeed({
 				return (
 					<li
 						key={item.itemId}
-						className="space-y-2 px-3 py-2.5"
+						className="space-y-2 border-l-2 border-yellow-glyph px-3 py-2.5"
 						data-attention-card={item.itemId}
 						data-attention-kind={item.kind}
 					>

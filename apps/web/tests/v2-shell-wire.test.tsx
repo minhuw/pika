@@ -207,6 +207,32 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("true");
 	});
 
+	it("keeps Fleet highlighted for a machine opened from Fleet, then Agents highlighted once an agent opens", async () => {
+		await mountWiredWorkspace();
+		fireEvent.click(q("[data-rail-domain='fleet']")!);
+		await waitForEl("[data-fleet-canvas]");
+		expect(q("[data-rail-domain='fleet']")?.dataset.active).toBe("true");
+		expect(q("[data-rail-domain='agents']")?.dataset.active).toBeUndefined();
+
+		// (a) Opening the machine shows its canvas with Fleet (not Agents) highlighted.
+		const nodeRow = await waitForEl("[data-fleet-node='n1'] button");
+		fireEvent.click(nodeRow);
+		await waitForEl("[data-machine-canvas='n1']");
+		expect(q("[data-rail-domain='fleet']")?.dataset.active).toBe("true");
+		expect(q("[data-rail-domain='agents']")?.dataset.active).toBeUndefined();
+		expect(q("[data-rail-domain='fleet']")?.getAttribute("aria-pressed")).toBe("true");
+		expect(q("[data-agent-thread='ag-v2']")).toBeNull();
+
+		// (b) Opening an agent from the machine canvas exits the overview cleanly:
+		// the thread shows (not the machine page, not the Fleet list) and Agents is highlighted.
+		fireEvent.click(q("[data-machine-agent-row='ag-v2'] button")!);
+		await waitForEl("[data-agent-thread='ag-v2']");
+		expect(q("[data-machine-canvas='n1']")).toBeNull();
+		expect(q("[data-fleet-canvas]")).toBeNull();
+		expect(q("[data-rail-domain='agents']")?.dataset.active).toBe("true");
+		expect(q("[data-rail-domain='fleet']")?.dataset.active).toBeUndefined();
+	});
+
 	it("switches the Mode-Native Left Sidebar between Agent Threads and Code Explorer/Changes, and toggles Highlights", async () => {
 		await mountWiredWorkspace();
 		expect(q("[data-agent-list]")).not.toBeNull();

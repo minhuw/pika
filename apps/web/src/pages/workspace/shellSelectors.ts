@@ -73,7 +73,11 @@ export const selectWorkspaceDialogs = ({
 export const selectWorkspaceSidebar = ({ layout, domain, pikaSection, busy }: Shell) => ({ layout, domain, pikaSection, busy });
 
 /** `WorkspaceActivityRail` (`WorkspaceTopBar.tsx`). */
-export const selectWorkspaceActivityRail = ({ domain, clientSettingsSection }: Shell) => ({ domain, clientSettingsSection });
+export const selectWorkspaceActivityRail = ({ domain, clientSettingsSection, machineOverviewFromFleet }: Shell) => ({
+	domain,
+	clientSettingsSection,
+	machineOverviewFromFleet,
+});
 
 /** `WorkspaceTopBar` (`WorkspaceTopBar.tsx`). */
 export const selectWorkspaceTopBar = ({ domain, layout, pikaSection, machineOverviewNodeId, modeSwitcherOpen, codeTermOpen, busy }: Shell) => ({

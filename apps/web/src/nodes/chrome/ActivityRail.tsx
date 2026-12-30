@@ -16,6 +16,8 @@ import { tip } from "./Tooltips";
 
 export interface ActivityRailProps {
 	domain: ShellDomain;
+	/** Highlight override only (e.g. Fleet while its machine page shows under the agents domain); defaults to `domain`. */
+	activeDomain?: ShellDomain;
 	onSelectDomain: (domain: ShellDomain) => void;
 	/** Whether to list Conversations (defaults to `true`). */
 	showConversations?: boolean;
@@ -78,6 +80,7 @@ const FLEET_INK: Record<FleetHealthTone, string> = { reconnecting: "text-subtle"
 
 export function ActivityRail({
 	domain,
+	activeDomain,
 	onSelectDomain,
 	showConversations = true,
 	showDocuments = false,
@@ -132,7 +135,7 @@ export function ActivityRail({
 	// Amber keeps its place before red; without it, red says its word, as in the row of the fleet.
 	const botsFailed = botNeeds === 0 && botFailed > 0;
 	const botSummary = [botNeeds && needYou(botNeeds), botFailed && `${botFailed} failed`, botUnread && `${botUnread} unread`].filter(Boolean).join(", ");
-	const place = (id: ShellDomain) => ({ active: domain === id, onClick: () => onSelectDomain(id), "data-rail-domain": id });
+	const place = (id: ShellDomain) => ({ active: (activeDomain ?? domain) === id, onClick: () => onSelectDomain(id), "data-rail-domain": id });
 
 	return (
 		<>

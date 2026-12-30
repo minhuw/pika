@@ -1,13 +1,14 @@
 /**
  * M:N `Repo ↔ Project` Management Dialog (`DOMAIN.md` §1–§3, `RFC-016` §6.2).
  *
- * Built strictly on `apps/web/src/components/ui-shadcn/{dialog,button,input,select}`:
+ * Built strictly on `apps/web/src/components/ui/` canonical primitives:
  * - Supports zero-repo (pure docs/knowledge) Projects and multi-repo Projects.
  * - Allows linking the same canonical `repo:` or `local:<nodeId>:<16hex>` key to 2+ Projects.
  * - Explicitly rejects legacy Deck keys (`local:<name>@node:<id>`) inline with `role="alert"`.
  */
 import { useEffect, useId, useMemo, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
+import { ActionRow, Field, RowList, Section } from "../../components/ui";
 import { Button } from "../../components/ui/button";
 import {
 	Dialog,
@@ -290,7 +291,7 @@ export function ProjectManagerDialog({
 			}}
 		>
 			<DialogContent
-				className="flex max-h-[82vh] max-w-[560px] flex-col"
+				className="flex max-h-[85vh] w-[min(92vw,680px)] max-w-[680px] flex-col"
 				data-dialog="project-manager"
 			>
 				<DialogTitle>Projects</DialogTitle>
@@ -313,11 +314,7 @@ export function ProjectManagerDialog({
 							handleCreateSubmit();
 						}}
 					>
-						<div className="flex items-end gap-2">
-							<div className="min-w-0 flex-1">
-								<label htmlFor={createNameId} className="block text-ui font-medium text-ink">
-									New project
-								</label>
+						<Field label="New project" htmlFor={createNameId}>
 								<Input
 									id={createNameId}
 									value={newName}
@@ -328,26 +325,16 @@ export function ProjectManagerDialog({
 									placeholder="Platform core, Product docs…"
 									disabled={busy}
 									autoFocus
-									className="mt-1"
 									data-project-create-name=""
 								/>
-							</div>
-							<Button
-								type="submit"
-								variant="default"
-								size="default"
-								disabled={busy || !newName.trim()}
-								data-project-create-submit=""
-							>
-								{busy ? "Saving…" : "Create project"}
-							</Button>
-						</div>
+						</Field>
 
-						<div className="space-y-1.5">
-							<label htmlFor={createRepoId} className="block text-meta text-muted">
-								Initial repositories <span className="text-subtle">(optional — leave empty for a docs/knowledge project)</span>
-							</label>
-							<div className="flex flex-wrap items-center gap-1.5">
+						<Field
+							label="Initial repositories"
+							htmlFor={createRepoId}
+							hint="Optional — leave empty for a docs or knowledge project."
+						>
+							<div className="flex flex-col gap-1.5">
 								{availableForCreate.length > 0 && (
 									<Select
 										items={createSelectItems}
@@ -389,7 +376,7 @@ export function ProjectManagerDialog({
 								/>
 								<Button
 									type="button"
-									variant="outline"
+									variant="secondary"
 									size="sm"
 									disabled={busy || !newRepoInput.trim()}
 									onClick={() => addPendingCreateRepo(newRepoInput)}
@@ -420,16 +407,28 @@ export function ProjectManagerDialog({
 									))}
 								</div>
 							)}
+						</Field>
+
+						<div className="flex justify-end pt-1">
+							<Button
+								type="submit"
+								variant="default"
+								size="default"
+								disabled={busy || !newName.trim()}
+								data-project-create-submit=""
+							>
+								{busy ? "Saving…" : "Create project"}
+							</Button>
 						</div>
 					</form>
 
-					<div className="border-t border-line pt-3">
+					<Section divider title="Projects">
 						{sortedProjects.length === 0 ? (
 							<p className="py-4 text-center text-ui text-muted" data-project-empty="">
 								No projects yet. Create one above to group repositories, documents, and memory.
 							</p>
 						) : (
-							<ul className="divide-y divide-line" data-project-list="">
+							<RowList as="ul" data-project-list="">
 								{sortedProjects.map((project) => {
 									const displayName = projectDisplayName(project);
 									const activeRepos = activeProjectRepos(project);
@@ -443,71 +442,57 @@ export function ProjectManagerDialog({
 									const isLinking = linkingId === project.id;
 
 									return (
-										<li key={project.id} className="space-y-2 py-3 first:pt-1 last:pb-1" data-project-row={project.id}>
-											<div className="flex flex-wrap items-center justify-between gap-2">
-												<div className="flex min-w-0 items-center gap-2">
-													<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-muted" />
-													<span className="min-w-0 truncate text-ui font-medium text-ink" data-project-name={project.id}>
-														{displayName}
-													</span>
-													<span
-														className="inline-flex h-6 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta text-muted"
-														data-project-repo-count={project.id}
-													>
+										<li key={project.id} className="space-y-2 py-2" data-project-row={project.id}>
+											<ActionRow
+												leading={<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-muted" />}
+												title={<span data-project-name={project.id}>{displayName}</span>}
+												meta={[
+													<span key="count" data-project-repo-count={project.id}>
 														{repoCountSummary(activeRepos.length)}
-													</span>
-												</div>
-												<div className="flex shrink-0 items-center gap-1">
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={busy}
-														onClick={() => {
+													</span>,
+												]}
+												menuLabel={`${displayName} actions`}
+												menuItems={[
+													{
+														id: "link-repo",
+														label: "Link repo",
+														disabled: busy,
+														onSelect: () => {
 															setError(null);
 															setRenamingId(null);
 															setDeletingId(null);
 															setLinkingId(isLinking ? null : project.id);
 															setLinkInput("");
 															setLinkKnownPick(null);
-														}}
-														data-project-link-toggle={project.id}
-													>
-														Link repo
-													</Button>
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={busy}
-														onClick={() => {
+														},
+													},
+													{
+														id: "rename",
+														label: "Rename",
+														disabled: busy,
+														onSelect: () => {
 															setError(null);
 															setLinkingId(null);
 															setDeletingId(null);
 															setRenamingId(isRenaming ? null : project.id);
 															setRenameDraft(project.name ?? displayName);
-														}}
-														data-project-rename-toggle={project.id}
-													>
-														Rename
-													</Button>
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={busy}
-														onClick={() => {
+														},
+													},
+													"separator",
+													{
+														id: "delete",
+														label: "Delete",
+														destructive: true,
+														disabled: busy,
+														onSelect: () => {
 															setError(null);
 															setLinkingId(null);
 															setRenamingId(null);
 															setDeletingId(isDeleting ? null : project.id);
-														}}
-														data-project-delete-toggle={project.id}
-													>
-														Delete
-													</Button>
-												</div>
-											</div>
+														},
+													},
+												]}
+											/>
 
 											{activeRepos.length > 0 && (
 												<div className="flex flex-wrap items-center gap-1.5" data-project-repos={project.id}>
@@ -695,9 +680,9 @@ export function ProjectManagerDialog({
 										</li>
 									);
 								})}
-							</ul>
+							</RowList>
 						)}
-					</div>
+					</Section>
 				</div>
 
 				<DialogFooter>

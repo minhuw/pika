@@ -157,8 +157,10 @@ export function useTerminalPaneActions(params: {
 	const keepArchived = useCallback((node: string, agentId: string) => void keptArchived.current.add(agentInboxKey(node, agentId)), []);
 
 	// A pane or RPC agent named in the address (a link, a notification, a reload) shows once the node lists it.
+	// Naming a target in the address exits any machine overview so the target is never hidden behind it.
 	useEffect(() => {
 		if (!nodeId || !routeTerminal || !railNodes.has(nodeId)) return;
+		shell.setMachineOverviewNodeId(null);
 		const key = `${nodeId}\n${routeTerminal}`;
 		if (revealed.current === key) return;
 		if (routeTerminal.startsWith("agent:")) {
@@ -177,7 +179,7 @@ export function useTerminalPaneActions(params: {
 		revealed.current = key;
 		const nodeWs = hub.get(nodeId);
 		nodeWs.reveal(nodeWs.placeOf(routeTerminal) ?? placeFor(nodeId, terminal), routeTerminal);
-	}, [nodeId, routeTerminal, selected, railNodes, hub, placeFor, revealed]);
+	}, [nodeId, routeTerminal, selected, railNodes, hub, placeFor, revealed, shell]);
 
 	// Each listed node's terminals and RPC agents in its workspaces: gone ones leave, new ones get a tab in their place.
 	useEffect(() => {

@@ -624,7 +624,13 @@ describe("AttentionFeed UI across every AttentionItem kind", () => {
 			<AttentionFeed items={[item]} onResolve={onResolve} onOpenConversation={onOpenConversation} />,
 		);
 
-		expect(container.querySelector('[data-attention-tool="apr_ui"]')?.textContent).toBe("git_push");
+		expect(container.querySelector('[data-attention-tool="apr_ui"]')?.textContent).toBe("Git push");
+		// One solid primary CTA per card: Approve is solid, Deny is quiet soft-fill.
+		const solidButtons = [...container.querySelectorAll("button")].filter((b) => b.className.includes("bg-accent"));
+		expect(solidButtons.map((b) => b.getAttribute("data-attention-action"))).toEqual(["approve"]);
+		// Flat surface with a left accent — no amber flood, no nested gray box.
+		expect(container.querySelector('[data-attention-feed="cards"]')?.className).not.toContain("bg-yellow-soft");
+		expect(container.querySelector('[data-attention-card="apr_ui"]')?.className).toContain("border-l-2");
 		expect(container.textContent).toContain("origin/main (3 commits)");
 
 		fireEvent.click(container.querySelector<HTMLButtonElement>('[data-attention-action="approve"]')!);

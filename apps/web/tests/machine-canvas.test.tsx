@@ -143,6 +143,23 @@ describe("MachineCanvas", () => {
 		fireEvent.click(container.querySelector("[data-machine-terminal='term-1'] button")!);
 		expect(onSelectTerminal).toHaveBeenCalledWith("homelab", "term-1");
 
+		// Calm metrics: 18px KPI numerals with hairline bars, no Idle pill on the idle row.
+		const idleRow = container.querySelector("[data-machine-agent-row='ag-idle']")!;
+		expect(idleRow.textContent).not.toContain("Idle");
+		for (const metric of ["memory", "cpu", "disk"] as const) {
+			const kpi = container.querySelector(`[data-metric='${metric}'] .text-kpi`);
+			expect(kpi).not.toBeNull();
+			expect(kpi!.className).toContain("tabular-nums");
+		}
+		const meter = container.querySelector("[data-meter-bar]");
+		expect(meter).not.toBeNull();
+		expect(meter!.className).toContain("h-[2px]");
+		// Agent filter is the canonical segmented control, not a hand-rolled tablist.
+		expect(container.querySelector('[role="tablist"]')).toBeNull();
+		expect(container.querySelector('[aria-label="Filter agents"]')).not.toBeNull();
+		// Sandbox diagnostic owns its single heading (no duplicate above it).
+		expect([...container.querySelectorAll("h2")].filter((h) => h.textContent === "Command sandbox")).toHaveLength(0);
+
 		// Expand admin redacted daemon logs on demand
 		fireEvent.click(container.querySelector("[data-machine-logs-toggle]")!);
 		await waitFor(() => expect(nodeDiagnostics).toHaveBeenCalledWith("homelab", true));

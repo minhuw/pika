@@ -63,6 +63,8 @@ export interface WorkspaceShellSnapshot {
 	readonly domain: ShellDomain;
 	readonly pikaSection: PikaArchiveSection;
 	readonly machineOverviewNodeId: string | null;
+	/** True while the shown machine page was opened from Fleet (sidebar Fleet stays highlighted; domain stays agents). */
+	readonly machineOverviewFromFleet: boolean;
 	readonly quickOpen: boolean;
 	readonly modeSwitcherOpen: boolean;
 	readonly codeTermOpen: boolean;
@@ -128,6 +130,7 @@ export class WorkspaceShellStore {
 			domain,
 			pikaSection,
 			machineOverviewNodeId: null,
+			machineOverviewFromFleet: false,
 			quickOpen: false,
 			modeSwitcherOpen: false,
 			codeTermOpen: false,
@@ -193,9 +196,16 @@ export class WorkspaceShellStore {
 	setPhoneSheet = (phoneSheet: PhoneSheet): void => this.patch({ phoneSheet });
 
 	setDomain = (domain: ShellDomain): void =>
-		this.patch({ domain, phoneSheet: null, ...(domain !== "agents" ? { machineOverviewNodeId: null } : {}) });
+		this.patch({
+			domain,
+			phoneSheet: null,
+			...(domain !== "agents" ? { machineOverviewNodeId: null, machineOverviewFromFleet: false } : {}),
+		});
 	setPikaSection = (pikaSection: PikaArchiveSection): void => this.patch({ pikaSection, phoneSheet: null });
-	setMachineOverviewNodeId = (machineOverviewNodeId: string | null): void => this.patch({ machineOverviewNodeId });
+	setMachineOverview = (machineOverviewNodeId: string | null, fromFleet = false): void =>
+		this.patch({ machineOverviewNodeId, machineOverviewFromFleet: machineOverviewNodeId !== null && fromFleet });
+	setMachineOverviewNodeId = (machineOverviewNodeId: string | null): void =>
+		this.patch({ machineOverviewNodeId, machineOverviewFromFleet: false });
 
 	setQuickOpen = (quickOpen: boolean): void => this.patch({ quickOpen });
 	setModeSwitcherOpen = (next: boolean | ((open: boolean) => boolean)): void =>

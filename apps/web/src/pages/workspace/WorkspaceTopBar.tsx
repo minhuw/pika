@@ -65,9 +65,12 @@ export function WorkspaceActivityRail({
 	onSelectDomain,
 }: WorkspaceActivityRailProps) {
 	const shell = useWorkspaceShell();
-	const { domain, clientSettingsSection } = useWorkspaceShellSelector(useShallow(selectWorkspaceActivityRail));
+	const { domain, clientSettingsSection, machineOverviewFromFleet } = useWorkspaceShellSelector(
+		useShallow(selectWorkspaceActivityRail),
+	);
 	return (
 		<ActivityRail
+			activeDomain={machineOverviewFromFleet ? "fleet" : domain}
 			domain={domain}
 			onSelectDomain={(next) => {
 				shell.setPhoneSheet(null);

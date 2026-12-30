@@ -28,7 +28,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { SandboxDiagnosticRow } from "../../components/settings/NodeSandboxSettingsPanel";
-import { Callout, cn } from "../../components/ui";
+import { Callout, cn, RowList, Section, SegmentedControl, StatusLabel } from "../../components/ui";
 import { Button } from "../../components/ui/button";
 import { agentLabel, homePath, type NodesClient, type NodeView, paneLabel } from "../client";
 import {
@@ -89,7 +89,7 @@ function MeterBar({ ratio, tone }: { ratio: number; tone?: "default" | "warn" | 
 	const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
 	const resolvedTone = tone ?? (clamped >= 0.9 ? "danger" : clamped >= 0.78 ? "warn" : "default");
 	return (
-		<div className="h-[4px] w-full overflow-hidden rounded-full bg-soft" aria-hidden="true">
+		<div className="h-[2px] w-full overflow-hidden rounded-full bg-soft" aria-hidden="true" data-meter-bar="">
 			<div
 				className={cn(
 					"h-full rounded-full transition-[width] duration-[200ms]",
@@ -114,7 +114,10 @@ function agentSortRank(agent: AgentInfo): number {
 	return 4;
 }
 
-function agentStateLabel(agent: AgentInfo): { text: string; tone: "green" | "yellow" | "red" | "blue" | "muted" } {
+type AgentBadgeTone = "blue" | "yellow" | "red" | "neutral";
+
+/** Visible state word for an agent row. Idle agents get no pill: calm silence says it. */
+function agentStateLabel(agent: AgentInfo): { text: string; tone: AgentBadgeTone } | null {
 	switch (agent.runState) {
 		case "running":
 			return { text: "Running", tone: "blue" };
@@ -126,9 +129,9 @@ function agentStateLabel(agent: AgentInfo): { text: string; tone: "green" | "yel
 		case "interrupted":
 			return { text: "Interrupted", tone: "red" };
 		case "hibernated":
-			return { text: "Hibernated", tone: "muted" };
+			return { text: "Hibernated", tone: "neutral" };
 		default:
-			return { text: "Idle", tone: "muted" };
+			return null;
 	}
 }
 
@@ -330,30 +333,13 @@ export function MachineCanvas({
 					<header className="flex flex-wrap items-start justify-between gap-4 border-b border-line pb-5">
 						<div className="min-w-0 space-y-1.5">
 							<div className="flex flex-wrap items-center gap-2.5">
-								<span
-									className={cn(
-										"size-[8px] shrink-0 rounded-full",
-										online
-											? "bg-green-glyph"
-											: state === "error"
-												? "bg-red-glyph"
-												: state === "connecting"
-													? "bg-yellow-glyph"
-													: "bg-subtle",
-									)}
-									aria-hidden="true"
-								/>
 								<h1 className="truncate text-heading font-semibold text-ink" data-machine-title="">
 									{nodeView.info.name}
 								</h1>
-								<span
-									className={cn(
-										"rounded-xs px-1.5 py-0.5 text-meta font-medium",
-										online ? "bg-green-soft text-green" : state === "error" ? "bg-red-soft text-red" : "bg-soft text-muted",
-									)}
-									data-machine-status={state}
-								>
-									{NODE_STATE_LABELS[state]}
+								<span data-machine-status={state}>
+									<StatusLabel tone={online ? "green" : state === "error" ? "red" : state === "connecting" ? "yellow" : "neutral"}>
+										{NODE_STATE_LABELS[state]}
+									</StatusLabel>
 								</span>
 							</div>
 
@@ -458,7 +444,7 @@ export function MachineCanvas({
 										<span className="font-mono text-subtle tnum">{Math.round(hostMemRatio * 100)}%</span>
 									)}
 								</div>
-								<div className="font-mono text-ui font-semibold text-ink tnum">
+								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
 									{hasHostMem
 										? `${formatBytes(hostUsedMem)} / ${formatBytes(diagnostics!.hostTotalMemBytes)}`
 										: daemonRss !== undefined
@@ -492,7 +478,7 @@ export function MachineCanvas({
 										<span className="font-mono text-subtle tnum">{diagnostics.cpuCount} cores</span>
 									)}
 								</div>
-								<div className="font-mono text-ui font-semibold text-ink tnum">
+								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
 									{diagnostics?.loadAvg
 										? diagnostics.loadAvg.map((v) => v.toFixed(2)).join(" · ")
 										: diagnostics
@@ -534,7 +520,7 @@ export function MachineCanvas({
 										</span>
 									)}
 								</div>
-								<div className="font-mono text-ui font-semibold text-ink tnum">
+								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
 									{primaryDisk
 										? `${formatBytes(primaryDisk.freeBytes)} free`
 										: loading
@@ -563,7 +549,7 @@ export function MachineCanvas({
 									</span>
 									<span className="font-mono text-subtle">{diagnostics?.iceCandidateType ?? "Plane 1"}</span>
 								</div>
-								<div className="font-mono text-ui font-semibold text-ink tnum">
+								<div className="font-mono text-kpi font-semibold text-ink tabular-nums">
 									{diagnostics?.rttMs !== undefined
 										? `${diagnostics.rttMs} ms`
 										: online
@@ -582,10 +568,9 @@ export function MachineCanvas({
 					</section>
 
 					{diagnostics?.sandbox && (
-						<section className="space-y-2" data-machine-sandbox="">
-							<h2 className="text-ui font-semibold text-ink">Command sandbox</h2>
+						<Section title="Command sandbox" data-machine-sandbox="">
 							<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
-						</section>
+						</Section>
 					)}
 
 					{/* Running & Active Agents */}
@@ -604,32 +589,16 @@ export function MachineCanvas({
 
 							<div className="flex items-center gap-2">
 								{visibleAgents.length > 0 && (
-									<div className="inline-flex rounded-sm bg-soft p-0.5 text-meta" role="tablist" aria-label="Filter agents">
-										<button
-											type="button"
-											role="tab"
-											aria-selected={agentFilter === "all"}
-											onClick={() => setAgentFilter("all")}
-											className={cn(
-												"h-6 rounded-xs px-2 font-medium transition-colors",
-												agentFilter === "all" ? "bg-raised text-ink" : "text-muted hover:text-ink",
-											)}
-										>
-											All ({visibleAgents.length})
-										</button>
-										<button
-											type="button"
-											role="tab"
-											aria-selected={agentFilter === "active"}
-											onClick={() => setAgentFilter("active")}
-											className={cn(
-												"h-6 rounded-xs px-2 font-medium transition-colors",
-												agentFilter === "active" ? "bg-raised text-ink" : "text-muted hover:text-ink",
-											)}
-										>
-											Active ({activeAgentCount})
-										</button>
-									</div>
+									<SegmentedControl
+										label="Filter agents"
+										size="sm"
+										value={agentFilter}
+										onChange={setAgentFilter}
+										options={[
+											{ value: "all", label: `All (${visibleAgents.length})` },
+											{ value: "active", label: `Active (${activeAgentCount})` },
+										]}
+									/>
 								)}
 							</div>
 						</div>
@@ -652,7 +621,7 @@ export function MachineCanvas({
 								)}
 							</div>
 						) : (
-							<ul className="divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised">
+							<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised">
 								{filteredAgents.map((agent) => {
 									const worker = workerByAgentId.get(agent.agentId) ?? (agent.rootSessionId ? workerByAgentId.get(agent.rootSessionId) : undefined);
 									const badge = agentStateLabel(agent);
@@ -685,20 +654,11 @@ export function MachineCanvas({
 												<span className="min-w-0 flex-1">
 													<span className="flex items-center gap-2">
 														<span className="truncate text-ui font-medium text-ink">{agentLabel(agent, home)}</span>
-														<span
-															className={cn(
-																"shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium",
-																badge.tone === "blue"
-																	? "bg-blue-soft text-blue"
-																	: badge.tone === "yellow"
-																		? "bg-yellow-soft text-yellow"
-																		: badge.tone === "red"
-																			? "bg-red-soft text-red"
-																			: "bg-soft text-subtle",
-															)}
-														>
-															{badge.text}
-														</span>
+														{badge && (
+															<StatusLabel tone={badge.tone} className="shrink-0">
+																{badge.text}
+															</StatusLabel>
+														)}
 													</span>
 													<span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-meta text-subtle">
 														<span className="max-w-[260px] truncate font-mono">{cwdDisplay}</span>
@@ -759,7 +719,7 @@ export function MachineCanvas({
 										</li>
 									);
 								})}
-							</ul>
+							</RowList>
 						)}
 					</section>
 
@@ -829,7 +789,7 @@ export function MachineCanvas({
 									)}
 								</div>
 							) : (
-								<ul className="divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised">
+								<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised">
 									{checkouts.map((checkout) => {
 										const repoAgents = agentsByCheckout.get(checkout.id) ?? 0;
 										const mainWt = checkout.worktrees?.find((w) => w.isMain) ?? checkout.worktrees?.[0];
@@ -866,7 +826,7 @@ export function MachineCanvas({
 											</li>
 										);
 									})}
-								</ul>
+								</RowList>
 							)}
 						</section>
 
@@ -897,7 +857,7 @@ export function MachineCanvas({
 										No live terminals running.
 									</div>
 								) : (
-									<ul className="divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised">
+									<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised">
 										{liveTerminals.map((term: TerminalInfo) => (
 											<li key={term.terminalId} data-machine-terminal={term.terminalId}>
 												<button
@@ -916,14 +876,14 @@ export function MachineCanvas({
 												</button>
 											</li>
 										))}
-									</ul>
+									</RowList>
 								)}
 							</div>
 
 							{extraDisks.length > 0 && (
 								<div>
 									<h3 className="mb-2 text-meta font-medium text-muted">Other mounts</h3>
-									<ul className="divide-y divide-line overflow-hidden rounded-sm border border-line bg-raised text-meta tnum">
+									<RowList as="ul" topBorder className="overflow-hidden rounded-sm border border-line bg-raised text-meta tnum">
 										{extraDisks.map((disk) => (
 											<li key={disk.path} className="flex items-center justify-between gap-3 px-3.5 py-2">
 												<span className="min-w-0 truncate font-mono text-muted">{homePath(sanitize(disk.path), home)}</span>
@@ -932,7 +892,7 @@ export function MachineCanvas({
 												</span>
 											</li>
 										))}
-									</ul>
+									</RowList>
 								</div>
 							)}
 						</section>

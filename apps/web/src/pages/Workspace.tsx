@@ -423,9 +423,13 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 
 	const openMachineOverview = useCallback(
 		(targetNodeId: string) => {
+			// Machine navigation always lands in the agents domain so agent/terminal/checkout
+			// actions (which clear the overview) land on visible targets. A Fleet origin is
+			// remembered only so the sidebar keeps Fleet highlighted while the overview shows.
+			const fromFleet = domain === "fleet";
 			if (domain !== "agents") shell.setDomain("agents");
 			if (layout.majorMode !== "agent") shell.setLayout({ domain: "agents", majorMode: "agent" });
-			shell.setMachineOverviewNodeId(targetNodeId);
+			shell.setMachineOverview(targetNodeId, fromFleet);
 			revealed.current = undefined;
 			navigate(workspaceUrl(targetNodeId));
 		},

@@ -70,6 +70,12 @@ function pickSelectOption(option: Element) {
 	fireEvent.click(option);
 }
 
+async function openProjectMenu(projectName: string, label: string) {
+	const openBtn = await screen.findByRole("button", { name: `${projectName} actions` });
+	fireEvent.click(openBtn);
+	return screen.findByRole("menuitem", { name: label });
+}
+
 const AT = "2026-12-30T00:00:00Z";
 const REPO_SHARED = "repo:https://github.com/acme/shared-core";
 const REPO_WEB = "repo:https://github.com/acme/web-app";
@@ -480,7 +486,7 @@ describe("ProjectManagerDialog M:N CRUD & validation", () => {
 			expect(calls[1]).toEqual({ op: "create", args: [{ name: "Full Stack", repos: [REPO_SHARED, REPO_WEB] }] });
 
 			// 5. Link the SAME repo (REPO_SHARED, already on Core Alpha & Full Stack) to Core Beta M:N!
-			fireEvent.click(q("[data-project-link-toggle='proj_b']")!);
+			fireEvent.click(await openProjectMenu("Core Beta", "Link repo"));
 			// Reject legacy Deck key in link form first.
 			fireEvent.change(q("[data-project-link-input='proj_b']")!, { target: { value: "local:bar@node:n2" } });
 			fireEvent.click(q("[data-project-link-submit='proj_b']")!);
@@ -498,14 +504,14 @@ describe("ProjectManagerDialog M:N CRUD & validation", () => {
 			expect(calls).toContainEqual({ op: "unlink", args: ["proj_b", REPO_SHARED] });
 
 			// 7. Rename Core Alpha -> Core Alpha Renamed.
-			fireEvent.click(q("[data-project-rename-toggle='proj_a']")!);
+			fireEvent.click(await openProjectMenu("Core Alpha", "Rename"));
 			fireEvent.change(q("[data-project-rename-input='proj_a']")!, { target: { value: "Core Alpha Renamed" } });
 			fireEvent.click(q("[data-project-rename-submit='proj_a']")!);
 			await waitFor(() => expect(q("[data-project-name='proj_a']")?.textContent).toBe("Core Alpha Renamed"));
 			expect(calls).toContainEqual({ op: "update", args: ["proj_a", { name: "Core Alpha Renamed" }] });
 
 			// 8. Delete Product Specs via inline confirmation (Cancel -> Delete).
-			fireEvent.click(q("[data-project-delete-toggle='proj_new_1']")!);
+			fireEvent.click(await openProjectMenu("Product Specs", "Delete"));
 			expect(q("[data-project-delete-confirm-bar='proj_new_1']")?.textContent).toContain("stay on disk");
 			fireEvent.click(q("[data-project-delete-confirm='proj_new_1']")!);
 			await waitFor(() => expect(q("[data-project-row='proj_new_1']")).toBeNull());
@@ -1524,7 +1530,7 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			);
 
 			// Known checkout picker is present for linking onto Local Beta!
-			fireEvent.click(q("[data-project-link-toggle='proj_local_b']")!);
+			fireEvent.click(await openProjectMenu("Local Beta", "Link repo"));
 			fireEvent.click(q("[data-project-link-select='proj_local_b']")!);
 			const localOpt = await screen.findByRole("option", { name: "sample-local-repo · QA Mac" });
 			pickSelectOption(localOpt);
