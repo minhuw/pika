@@ -215,6 +215,74 @@ async function readDiskUsage(pathsToInspect: string[]): Promise<NodeDiskUsage[]>
 
 const MAX_DAEMON_LOG_READ_BYTES = Math.max(MAX_DIAGNOSTICS_LOG_BYTES * 4, 256 * 1024);
 
+/**
+ * Parses macOS `vm_stat` output into real available memory in bytes.
+ *
+ * macOS keeps file cache in inactive/purgeable pages, so `os.freemem()`
+ * (pages free only) reports healthy Macs as nearly full. Real availability is
+ * `(free + inactive + speculative + purgeable) * pageSize`, clamped to
+ * `[0, totalBytes]`. Returns `undefined` on malformed output (missing header
+ * or a required page counter) so callers fall back to `os.freemem()`.
+ */
+export function parseDarwinVmStat(stdout: string, totalBytes: number): number | undefined {
+	if (!Number.isFinite(totalBytes) || totalBytes <= 0) return undefined;
+	const pageSizeMatch = /\(page size of\s+(\d+)\s+bytes\)/.exec(stdout);
+	if (!pageSizeMatch) return undefined;
+	const pageSize = Number.parseInt(pageSizeMatch[1]!, 10);
+	if (!Number.isFinite(pageSize) || pageSize <= 0) return undefined;
+	const pages = (label: string): number | undefined => {
+		const match = new RegExp(`^Pages ${label}:\\s+(\\d+)\\.?\\s*$`, "m").exec(stdout);
+		if (!match) return undefined;
+		const value = Number.parseInt(match[1]!, 10);
+		return Number.isFinite(value) && value >= 0 ? value : undefined;
+	};
+	const free = pages("free");
+	const inactive = pages("inactive");
+	const speculative = pages("speculative");
+	if (free === undefined || inactive === undefined || speculative === undefined) return undefined;
+	const purgeable = pages("purgeable") ?? 0;
+	const available = (free + inactive + speculative + purgeable) * pageSize;
+	return Math.max(0, Math.min(totalBytes, available));
+}
+
+/**
+ * Available host memory on darwin from `vm_stat`, falling back to `os.freemem()`
+ * when `vm_stat` output is missing or malformed. Non-darwin always uses the fallback.
+ */
+export function resolveHostFreeMemBytes(args: {
+	platform: string;
+	vmStatStdout: string | null;
+	totalBytes: number;
+	fallbackFreeBytes: number;
+}): number {
+	const fallback = Number.isFinite(args.fallbackFreeBytes) && args.fallbackFreeBytes >= 0 ? args.fallbackFreeBytes : 0;
+	if (args.platform !== "darwin" || !args.vmStatStdout) return fallback;
+	return parseDarwinVmStat(args.vmStatStdout, args.totalBytes) ?? fallback;
+}
+
+const DARWIN_VM_STAT_TIMEOUT_MS = 400;
+const MAX_VM_STAT_OUTPUT_BYTES = 64 * 1024;
+
+async function readVmStatStdout(): Promise<string | null> {
+	if (process.platform !== "darwin") return null;
+	return await new Promise<string | null>((resolvePromise) => {
+		const child = execFile(
+			"/usr/bin/vm_stat",
+			[],
+			{ encoding: "utf8", timeout: DARWIN_VM_STAT_TIMEOUT_MS, maxBuffer: MAX_VM_STAT_OUTPUT_BYTES },
+			(err, stdout) => resolvePromise(err || typeof stdout !== "string" ? null : stdout),
+		);
+		child.unref?.();
+	});
+}
+
+async function readHostFreeMemBytes(totalBytes: number): Promise<number> {
+	const fallback = freemem();
+	if (process.platform !== "darwin") return fallback;
+	const stdout = await readVmStatStdout();
+	return resolveHostFreeMemBytes({ platform: process.platform, vmStatStdout: stdout, totalBytes, fallbackFreeBytes: fallback });
+}
+
 async function readLogTail(logPath: string, maxBytes: number): Promise<{ text: string; preTruncated: boolean }> {
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
@@ -336,7 +404,7 @@ export async function collectDiagnostics(
 			? [Math.round(rawLoad[0]! * 100) / 100, Math.round(rawLoad[1]! * 100) / 100, Math.round(rawLoad[2]! * 100) / 100]
 			: undefined;
 	const hostTotalMemBytes = totalmem();
-	const hostFreeMemBytes = freemem();
+	const hostFreeMemBytes = await readHostFreeMemBytes(hostTotalMemBytes);
 	const hostUptimeSec = Math.max(0, Math.floor(uptime()));
 
 	const result: NodeDiagnosticsResult & { lingerStatus?: LingerStatus } = {
