@@ -511,6 +511,10 @@ describe("text that did not fit its cell, after a reload", () => {
 		await click("[data-document-actions]");
 		await click("[data-delete-document]");
 		expect(q("[role=alertdialog], [role=dialog]")!.textContent).toContain("1 cell text that was not saved will be lost for good.");
+		const confirm = [...document.querySelectorAll("button")].find((button) => button.textContent === "Delete") as HTMLButtonElement;
+		expect(confirm.disabled).toBe(true);
+		await click("[data-ack-local-edits]");
+		await waitFor(() => expect(confirm.disabled).toBe(false));
 		await press("Delete");
 		await waitFor(async () => expect(await cellEntries()).toHaveLength(0));
 	});
