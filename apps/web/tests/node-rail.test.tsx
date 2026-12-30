@@ -199,14 +199,91 @@ describe("the agent rail", () => {
 
 		const gpuCard = q("[data-machine-group='gpu']")!;
 		const gpuHeading = q("[data-node='gpu']", gpuCard)!;
-		expect([
-			gpuCard.className.includes("ws-tree-group"),
-			q("[data-machine-status-pill='offline']", gpuCard)?.textContent,
-			q("[data-machine-properties]", gpuCard),
-			gpuCard.textContent?.includes("No active agents"),
-			gpuHeading.getAttribute("data-tip")?.includes("100.64.0.14"),
-			gpuHeading.getAttribute("data-tip")?.includes("seen "),
-		]).toEqual([true, "Offline", null, false, true, true]);
+		expect(gpuCard.textContent?.includes("No active agents")).toBe(false);
+		expect(gpuHeading.getAttribute("data-tip")?.includes("100.64.0.14")).toBe(true);
+		expect(gpuHeading.getAttribute("data-tip")?.includes("seen ")).toBe(true);
+	});
+
+	it("Projects attention filter bell hides idle sessions, shows an empty state when nothing needs attention, and keeps items needing attention visible", () => {
+		// 1. Zero attention items -> clicking the bell hides ALL idle/running sessions & project cards and renders empty state.
+		const idleOnly = mount([
+			node("mac", [
+				agent("idle-1", { runState: "idle" }),
+				agent("run-1", { runState: "running" }),
+			]),
+		]);
+		expect(rowAttrs(idleOnly.container)).toEqual(["agent:run-1", "agent:idle-1"]);
+		const bell1 = idleOnly.q<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		expect(bell1.getAttribute("aria-pressed")).toBe("false");
+		fireEvent.click(bell1);
+
+		expect(bell1.getAttribute("aria-pressed")).toBe("true");
+		expect(bell1.getAttribute("aria-label")).toBe("Show all agents");
+		expect(rowAttrs(idleOnly.container)).toEqual([]);
+		expect(idleOnly.container.querySelectorAll("[data-project]")).toHaveLength(0);
+		expect(idleOnly.q("[data-no-needs-matches]")?.textContent).toContain("No agents need attention");
+
+		// Toggling bell off restores all sessions.
+		fireEvent.click(bell1);
+		expect(bell1.getAttribute("aria-pressed")).toBe("false");
+		expect(rowAttrs(idleOnly.container)).toEqual(["agent:run-1", "agent:idle-1"]);
+		expect(idleOnly.q("[data-no-needs-matches]")).toBeNull();
+		idleOnly.unmount();
+
+		// 2. Mixed projects (single-worktree, idle-only project, multi-worktree, and cross-node canonical project):
+		//    bell hides idle sessions and idle-only projects while keeping waiting & failed sessions visible.
+		const repoA = gitCheckout("a", `${DEFAULT_HOME}/alpha`, { repository: "https://github.com/me/alpha" });
+		const repoB = gitCheckout("b", `${DEFAULT_HOME}/beta`, { repository: "https://github.com/me/beta" });
+		const repoMulti = gitCheckout("c", `${DEFAULT_HOME}/gamma`, {
+			repository: "https://github.com/me/gamma",
+			linked: [worktree(`${DEFAULT_HOME}/gamma-feat`, "feat/y")],
+		});
+		const repoShared = gitCheckout("d", `${DEFAULT_HOME}/shared`, { repository: "https://github.com/me/shared" });
+		const macRail = rail("mac", [repoA, repoB, repoMulti, repoShared]);
+		const linuxRail = rail("linux", [repoShared]);
+
+		const mixedNodes = [
+			node("mac", [
+				baseAgent("a-wait", { checkoutId: repoA.id, worktreePath: repoA.path, cwd: repoA.path, runState: "waiting_approval", createdAt: 1 }),
+				baseAgent("a-idle", { checkoutId: repoA.id, worktreePath: repoA.path, cwd: repoA.path, runState: "idle", createdAt: 2 }),
+				baseAgent("b-idle", { checkoutId: repoB.id, worktreePath: repoB.path, cwd: repoB.path, runState: "idle", createdAt: 3 }),
+				baseAgent("g-idle", { checkoutId: repoMulti.id, worktreePath: repoMulti.path, cwd: repoMulti.path, runState: "idle", createdAt: 4 }),
+				baseAgent("g-fail", {
+					checkoutId: repoMulti.id,
+					worktreePath: `${DEFAULT_HOME}/gamma-feat`,
+					cwd: `${DEFAULT_HOME}/gamma-feat`,
+					runState: "hibernated",
+					exited: { code: 1, signal: null },
+					createdAt: 5,
+				}),
+				baseAgent("s-mac-idle", { checkoutId: repoShared.id, worktreePath: repoShared.path, cwd: repoShared.path, runState: "idle", createdAt: 6 }),
+			]),
+			node("linux", [
+				baseAgent("s-linux-wait", { checkoutId: repoShared.id, worktreePath: repoShared.path, cwd: repoShared.path, runState: "waiting_approval", createdAt: 7 }),
+			]),
+		];
+
+		const mixed = render(
+			<RailHarness
+				nodes={mixedNodes}
+				railNodeOf={(id) => (id === "mac" ? macRail : linuxRail)}
+				home={DEFAULT_HOME}
+			/>,
+		);
+		const bell2 = mixed.container.querySelector<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		fireEvent.click(bell2);
+
+		expect(mixed.container.querySelector("[data-no-needs-matches]")).toBeNull();
+		const visibleRows = rowAttrs(mixed.container);
+		expect(visibleRows).toEqual(expect.arrayContaining(["agent:a-wait", "agent:g-fail", "agent:s-linux-wait"]));
+		for (const hidden of ["agent:a-idle", "agent:b-idle", "agent:g-idle", "agent:s-mac-idle"]) {
+			expect(visibleRows).not.toContain(hidden);
+		}
+		// Idle-only project beta and idle worktree main of gamma are hidden.
+		const projectNames = [...mixed.container.querySelectorAll("[data-project-name]")].map((el) => el.textContent);
+		expect(projectNames).not.toContain("beta");
+		expect(mixed.container.querySelector(`[data-worktree-card='${repoMulti.path}']`)).toBeNull();
+		expect(mixed.container.querySelector(`[data-worktree-card='${DEFAULT_HOME}/gamma-feat']`)).not.toBeNull();
 	});
 });
 

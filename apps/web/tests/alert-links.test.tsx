@@ -70,7 +70,7 @@ const open = async (initialPath = "/workspace/n1/agent:here", server: { bots: Bo
 	const page = await mountWorkspacePage({
 		agents, capabilities: ["agent"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
 		fetchOverride: (url) => {
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents"] });
+			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents", "cloud_bots"] });
 			if (url.includes("/api/v1/documents")) return jsonResponse({ items: [] });
 			if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: server.bots });
 			const found = server.bots.find((item) => url.endsWith(`/api/v1/bots/${item.id}`));

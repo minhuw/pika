@@ -9,6 +9,7 @@ import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import {
 	cloudCapabilitiesOf,
 	cloudModeOf,
+	hasCloudBotsFeature,
 	hasCloudConversationsFeature,
 	hasNodesFeature,
 	hasWorkspaceFeature,
@@ -180,6 +181,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
 	const cloudEnabled = hasCloudConversationsFeature(health.data);
+	const cloudBotsAvailable = health.data ? hasCloudBotsFeature(health.data) : undefined;
 	const cloudCapabilities = useMemo(() => cloudCapabilitiesOf(health.data), [health.data]);
 	const cloudMode = useMemo(() => cloudModeOf(health.data), [health.data]);
 	const snapshot = useSnapshot(client);
@@ -293,6 +295,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		client,
 		snapshot,
 		domain,
+		...(cloudBotsAvailable !== undefined ? { cloudBotsAvailable } : {}),
 		...(cloudCtrl.models?.providers ? { cloudProviders: cloudCtrl.models.providers } : {}),
 	});
 	const attentionCtrl = useAttention({ api, client });
@@ -1125,6 +1128,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 				workspaceSyncSeqRef={serverWorkspaces.workspaceSyncSeqRef}
 				setAgentWorkspaceOverrides={serverWorkspaces.setAgentWorkspaceOverrides}
 				onConfirmRemoveProject={terminalCtrl.executeRemoveProject}
+				onRememberAgentProject={rememberAgentProject}
 			/>
 			<ProjectManagerDialog
 				open={projectManagerOpen}

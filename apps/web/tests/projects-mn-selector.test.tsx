@@ -6,20 +6,25 @@ import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
 import { PortalContainer } from "../src/components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
+import { sha256TextHex } from "../src/lib/sha256";
 import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";
-import { cleanAgent, NodesClient } from "../src/nodes/client";
+import { cleanAgent, NodesClient, type NodesSnapshot } from "../src/nodes/client";
 import type { AgentInfo, ClientMessage, Request } from "../src/nodes/contract";
 import { NodesClientFactory, useWorkspaceRuntime, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
+import { ProjectKeys } from "../src/nodes/workspace-projects";
 import { CLOUD_AGENT_CAPABILITY } from "../src/nodes/workspace/cloudCollaboration";
-import { DraftThreadView, type DraftThreadSubmitParams } from "../src/nodes/workspace/DraftThreadView";
+import { DraftThreadView, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "../src/nodes/workspace/DraftThreadView";
 import {
 	activeProjectRepos,
+	computeLocalProjectKey,
 	formatRepoKeyLabel,
 	isCanonicalRepoKey,
 	isLegacyDeckKey,
+	loadAgentProjectBindings,
 	normalizeCanonicalRepoKey,
 	projectDisplayName,
 	resolveAgentMemoryScope,
+	resolveCheckoutRepoKey,
 	resolveDefaultProjectContext,
 	resolveProjectsForRepo,
 } from "../src/nodes/workspace/projectContext";
@@ -30,8 +35,12 @@ import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { collectKnownReposFromSnapshot, useWorkspaceProjects } from "../src/nodes/workspace/useWorkspaceProjects";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { type LatestWorkspaceRefs, useAgentWorkspaceActions } from "../src/pages/workspace/useAgentWorkspaceActions";
+import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
+import { WorkspaceDialogsLayer } from "../src/pages/workspace/WorkspaceDialogsLayer";
 import { gitCheckout } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
+import { renderWithApi } from "./support/render";
+import { createFakeServer } from "./support/server";
 import { DEFAULT_HOME, jsonResponse, makeAgent, makeNodeView, makeThread, pinFakeNode, reply, SAMPLE_CATALOG } from "./support/workspace";
 
 beforeAll(() => {
@@ -1273,6 +1282,305 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			fireEvent.keyDown(textarea, { key: "Enter" });
 			await waitFor(() => expect(createCalls).toHaveLength(2));
 			expect(createCalls[1]!.projectId).toBeUndefined();
+		} finally {
+			portalRoot.remove();
+		}
+	});
+
+	it("More options (AgentSpawnDialog) preserves and forwards BOTH explicit Project ID ('proj_b') AND explicit Unscoped (null) to agent.spawn", async () => {
+		sessionStorage.clear();
+		const fake = await FakeNode.create("n1");
+		const spawnRequests: Array<Request<"agent.spawn">> = [];
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (msg: ClientMessage, node) => {
+			if ("id" in msg && msg.type === "agent.spawn") {
+				spawnRequests.push(msg);
+				const agentId = msg.agentId ?? `ag-more-${spawnRequests.length}`;
+				reply(node, msg.id, {
+					agent: makeAgent({
+						agentId,
+						sessionId: `sess-more-${spawnRequests.length}`,
+						cwd: msg.profile.kind === "coding" ? msg.profile.cwd : DEFAULT_HOME,
+						projectKey: REPO_SHARED,
+						...(msg.projectId !== undefined ? { projectId: msg.projectId } : {}),
+					}),
+					attached: false,
+					promptAccepted: false,
+				});
+				return;
+			}
+			if ("id" in msg && msg.type === "agent.attach") {
+				reply(node, msg.id, {
+					generation: 1,
+					sessionId: "sess-more",
+					leafId: null,
+					entries: [],
+					hasMoreBefore: false,
+					resync: false,
+					runState: "idle",
+					pendingRequests: [],
+				});
+				return;
+			}
+			baseOnMessage(msg, node);
+		};
+		const { store: keyStore } = await pinFakeNode(fake, "n1");
+		const client = new NodesClient({ socketUrl: "ws://local", store: keyStore, label: "admin", socket: { create: socketTo(fake) } });
+		const hub = new WorkspaceHub();
+		const shell = new WorkspaceShellStore({ routeView: "workspace", hasNodeTarget: true, defaultDomain: "agents" });
+		const repo = gitCheckout("a", `${DEFAULT_HOME}/shared-core`, { repository: "https://github.com/acme/shared-core" });
+		const projA = makeProject("proj_a", "Platform Core", [makeLink("proj_a", REPO_SHARED, { isLegacyDefault: true })]);
+		const projB = makeProject("proj_b", "Customer Portal", [makeLink("proj_b", REPO_SHARED)]);
+		const remembered: Array<{ node: string; agentId: string; projectId: string | null }> = [];
+		const portalRoot = document.createElement("div");
+		document.body.appendChild(portalRoot);
+
+		try {
+			client.start();
+			await waitFor(() => expect(client.channel("n1")).toBeDefined());
+			const nodeView = makeNodeView("n1", [], { name: "Studio Mac", home: DEFAULT_HOME, checkouts: [repo] });
+			const snapshot: NodesSnapshot = { status: "open", nodes: [nodeView] };
+			const fakeFetch = createFakeServer({}).fetch;
+			const api = new PikaApi("/", fakeFetch);
+			const place = `${repo.id}:${repo.path}`;
+
+			const openSpawnFromDraft = (ctx?: OpenSpawnDialogContext) => {
+				shell.setSpawningAgent({
+					node: "n1",
+					place,
+					...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
+					...(ctx && ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+					...(ctx?.projectLabel ? { projectLabel: ctx.projectLabel } : {}),
+					...(ctx?.repoKey !== undefined ? { repoKey: ctx.repoKey } : {}),
+				});
+			};
+
+			renderWithApi(
+				<PortalContainer.Provider value={portalRoot}>
+					<WorkspaceShellProvider store={shell}>
+						<DraftThreadView
+							nodeId="n1"
+							nodeName="Studio Mac"
+							home={DEFAULT_HOME}
+							checkouts={[repo]}
+							logicalProjects={[projA, projB]}
+							providers={SAMPLE_CATALOG}
+							onOpenSpawnDialog={openSpawnFromDraft}
+							onSubmitDraft={async () => {}}
+						/>
+						<WorkspaceDialogsLayer
+							api={api}
+							client={client}
+							hub={hub}
+							snapshot={snapshot}
+							darwinDesktop={false}
+							aggregatedModelProviders={SAMPLE_CATALOG}
+							refreshAllModels={vi.fn()}
+							permission="default"
+							requestPermission={vi.fn()}
+							rendererFallback={undefined}
+							healthVersion="0.11.0"
+							healthRevision="rev"
+							navigate={vi.fn()}
+							signOut={undefined}
+							placeMenuNode={null}
+							ready={nodeView}
+							readyFiles={undefined}
+							onScreenInfo={undefined}
+							place={place}
+							roots={[{ path: repo.path, label: "shared-core" }]}
+							home={DEFAULT_HOME}
+							railNodes={new Map()}
+							agentMap={new Map()}
+							modelCatalogs={new Map([["n1", SAMPLE_CATALOG]])}
+							viewOf={(id) => (id === "n1" ? nodeView : undefined)}
+							checkoutOf={() => repo}
+							homeOf={() => DEFAULT_HOME}
+							folderPickerProps={() => ({ nodeName: "Studio Mac", home: DEFAULT_HOME, quickRoots: [] })}
+							nodeClient={() => client}
+							openPlace={vi.fn()}
+							openEditor={vi.fn(() => "tab-1")}
+							onSelectThread={vi.fn()}
+							onSelectConversation={vi.fn()}
+							newTerminal={vi.fn()}
+							refreshWorkspaces={vi.fn(async () => {})}
+							workspaceSyncSeqRef={{ current: 0 }}
+							setAgentWorkspaceOverrides={vi.fn()}
+							onConfirmRemoveProject={vi.fn()}
+							onRememberAgentProject={(node, agentId, projectId) => remembered.push({ node, agentId, projectId })}
+							discardUnsaved={vi.fn()}
+						/>
+					</WorkspaceShellProvider>
+				</PortalContainer.Provider>,
+				fakeFetch,
+			);
+
+			// 1. Choose Project Beta in DraftThreadView -> click More options -> submit in AgentSpawnDialog!
+			const trigger = q("[data-project-context-select]")!;
+			fireEvent.click(trigger);
+			const optB = await waitFor(() => {
+				const el = q("[data-project-context-option='proj_b']", portalRoot);
+				if (!el) throw new Error("waiting for proj_b");
+				return el;
+			});
+			pickSelectOption(optB);
+			await waitFor(() => expect(trigger.textContent).toContain("Customer Portal"));
+
+			fireEvent.click(q("[data-draft-open-spawn-dialog]")!);
+			await waitFor(() => expect(q("[data-agent-spawn-dialog]", portalRoot)).not.toBeNull());
+			expect(q("[data-spawn-project-value]", portalRoot)?.textContent).toBe("Customer Portal");
+			fireEvent.change(q("[data-spawn-name]", portalRoot)!, { target: { value: "Beta More Options" } });
+			fireEvent.click(q("[data-spawn-submit]", portalRoot)!);
+
+			await waitFor(() => expect(spawnRequests).toHaveLength(1));
+			const spawnedId1 = spawnRequests[0]!.agentId!;
+			expect(spawnRequests[0]).toMatchObject({
+				type: "agent.spawn",
+				name: "Beta More Options",
+				profile: { kind: "coding", cwd: `${DEFAULT_HOME}/shared-core` },
+				projectId: "proj_b",
+			});
+			expect(remembered[0]).toEqual({ node: "n1", agentId: spawnedId1, projectId: "proj_b" });
+			expect(loadAgentProjectBindings()[`n1:${spawnedId1}`]).toBe("proj_b");
+			await waitFor(() => expect(q("[data-agent-spawn-dialog]", portalRoot)).toBeNull());
+
+			// 2. Choose explicit Unscoped (null) in DraftThreadView -> click More options -> submit in AgentSpawnDialog!
+			fireEvent.click(trigger);
+			const optUnscoped = await waitFor(() => {
+				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
+				if (!el) throw new Error("waiting for unscoped");
+				return el;
+			});
+			pickSelectOption(optUnscoped);
+			await waitFor(() => expect(trigger.textContent).toContain("Unscoped"));
+
+			fireEvent.click(q("[data-draft-open-spawn-dialog]")!);
+			await waitFor(() => expect(q("[data-agent-spawn-dialog]", portalRoot)).not.toBeNull());
+			expect(q("[data-spawn-project-value]", portalRoot)?.textContent).toBe("Unscoped");
+			fireEvent.click(q("[data-spawn-submit]", portalRoot)!);
+
+			await waitFor(() => expect(spawnRequests).toHaveLength(2));
+			const spawnedId2 = spawnRequests[1]!.agentId!;
+			expect("projectId" in spawnRequests[1]!).toBe(true);
+			expect(spawnRequests[1]!.projectId).toBeNull();
+			expect(remembered[1]).toEqual({ node: "n1", agentId: spawnedId2, projectId: null });
+			expect(loadAgentProjectBindings()[`n1:${spawnedId2}`]).toBeNull();
+		} finally {
+			sessionStorage.clear();
+			portalRoot.remove();
+			client.dispose();
+		}
+	});
+
+	it("discovers remote-less local Git checkouts in ProjectManagerDialog and enables M:N ProjectContextSelector in DraftThreadView", async () => {
+		const localPath = `${DEFAULT_HOME}/sample-local-repo`;
+		const expectedLocalKey = `local:node-mac:${sha256TextHex(localPath).slice(0, 16)}`;
+		const localCheckout = gitCheckout("b", localPath, { name: "sample-local-repo", project: "sample-local-repo" });
+		delete localCheckout.repository;
+
+		// 1. Canonical local key parity + resolveCheckoutRepoKey fallback for missing / empty repository.
+		expect(computeLocalProjectKey("node-mac", localPath)).toBe(expectedLocalKey);
+		expect(computeLocalProjectKey("node-mac", `${localPath}/`)).toBe(expectedLocalKey);
+		expect(resolveCheckoutRepoKey(localCheckout, null, "node-mac")).toBe(expectedLocalKey);
+		expect(resolveCheckoutRepoKey({ ...localCheckout, repository: "" }, "local:sample-local-repo@node:node-mac", "node-mac")).toBe(
+			expectedLocalKey,
+		);
+
+		// 2. collectKnownReposFromSnapshot lists remote-less local Git checkout even when server returns null.
+		const keys = new ProjectKeys(async (items) => items.map(() => null));
+		const snapshot: NodesSnapshot = {
+			status: "open",
+			nodes: [makeNodeView("node-mac", [], { name: "QA Mac", checkouts: [localCheckout] })],
+		};
+		const knownRepos = collectKnownReposFromSnapshot(snapshot, keys);
+		expect(knownRepos).toEqual([{ repoKey: expectedLocalKey, label: "sample-local-repo · QA Mac" }]);
+		keys.dispose();
+
+		// 3. ProjectManagerDialog offers the remote-less local checkout in the checkout picker and links it M:N.
+		const linkedCalls: Array<[string, string]> = [];
+		const projA = makeProject("proj_local_a", "Local Alpha", [makeLink("proj_local_a", expectedLocalKey, { isLegacyDefault: true })]);
+		const projB = makeProject("proj_local_b", "Local Beta", []);
+		const portalRoot = document.createElement("div");
+		document.body.appendChild(portalRoot);
+
+		try {
+			const mgr = render(
+				<PortalContainer.Provider value={portalRoot}>
+					<ProjectManagerDialog
+						open
+						onOpenChange={() => {}}
+						projects={[projA, projB]}
+						knownRepos={knownRepos}
+						onCreateProject={async () => {}}
+						onUpdateProject={async () => {}}
+						onDeleteProject={async () => {}}
+						onLinkRepo={async (projectId, repoKey) => {
+							linkedCalls.push([projectId, repoKey]);
+						}}
+						onUnlinkRepo={async () => {}}
+					/>
+				</PortalContainer.Provider>,
+			);
+
+			// Known checkout picker is present for linking onto Local Beta!
+			fireEvent.click(q("[data-project-link-toggle='proj_local_b']")!);
+			fireEvent.click(q("[data-project-link-select='proj_local_b']")!);
+			const localOpt = await screen.findByRole("option", { name: "sample-local-repo · QA Mac" });
+			pickSelectOption(localOpt);
+			fireEvent.click(q("[data-project-link-submit='proj_local_b']")!);
+			await waitFor(() => expect(linkedCalls).toEqual([["proj_local_b", expectedLocalKey]]));
+			mgr.unmount();
+
+			// 4. DraftThreadView with that remote-less local checkout linked to 2 Projects shows ProjectContextSelector
+			//    and forwards the chosen projectId on BOTH draft submit and More options!
+			const projBLinked = makeProject("proj_local_b", "Local Beta", [makeLink("proj_local_b", expectedLocalKey)]);
+			const submitted: DraftThreadSubmitParams[] = [];
+			const openedSpawn: Array<OpenSpawnDialogContext | undefined> = [];
+
+			render(
+				<PortalContainer.Provider value={portalRoot}>
+					<DraftThreadView
+						nodeId="node-mac"
+						nodeName="QA Mac"
+						home={DEFAULT_HOME}
+						checkouts={[localCheckout]}
+						logicalProjects={[projA, projBLinked]}
+						providers={SAMPLE_CATALOG}
+						onOpenSpawnDialog={(ctx) => openedSpawn.push(ctx)}
+						onSubmitDraft={async (params) => {
+							submitted.push(params);
+						}}
+					/>
+				</PortalContainer.Provider>,
+			);
+
+			expect(q("[data-project-context-mode='multi']")).not.toBeNull();
+			const trigger = q("[data-project-context-select]")!;
+			expect(trigger.textContent).toContain("Local Alpha");
+
+			// Switch to Local Beta, click More options, and also submit draft.
+			fireEvent.click(trigger);
+			const optLocalB = await waitFor(() => {
+				const el = q("[data-project-context-option='proj_local_b']", portalRoot);
+				if (!el) throw new Error("waiting for proj_local_b");
+				return el;
+			});
+			pickSelectOption(optLocalB);
+			await waitFor(() => expect(trigger.textContent).toContain("Local Beta"));
+
+			fireEvent.click(q("[data-draft-open-spawn-dialog]")!);
+			expect(openedSpawn[0]).toMatchObject({
+				cwd: localPath,
+				projectId: "proj_local_b",
+				projectLabel: "Local Beta",
+				repoKey: expectedLocalKey,
+			});
+
+			const textarea = screen.getByRole("textbox");
+			fireEvent.change(textarea, { target: { value: "Work on local Beta" } });
+			fireEvent.keyDown(textarea, { key: "Enter" });
+			await waitFor(() => expect(submitted).toHaveLength(1));
+			expect(submitted[0]?.projectId).toBe("proj_local_b");
 		} finally {
 			portalRoot.remove();
 		}

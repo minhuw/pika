@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	ApiContext,
+	ApiError,
 	type BotConversationSummary,
 	type BotPauseActionResult,
 	type BotPauseDrainStatus,
@@ -1364,5 +1365,197 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		expect(transcriptText).not.toContain("STALE SSE FROM A");
 		expect(transcriptText).not.toContain("STALE ERROR FROM A");
 		expect(q("[data-bot-chat-streaming]")).toBeNull();
+	});
+});
+
+describe("QA regressions — long project keys (#5) and standalone Bots UX (#6)", () => {
+	it("renders distinct readable project names above truncated long local project keys with zero horizontal overflow", async () => {
+		const sharedLongKey = "local:976c313a-789a-464c-879e-a7c4ff84137a:bf2f8ea736e0d70a1b2c3d4e5f6a7b8c9d0e";
+		const projects: LogicalProject[] = [
+			{
+				id: "proj_alpha",
+				key: sharedLongKey,
+				name: "Alpha Project",
+				collapsed: false,
+				published: false,
+				repos: [],
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
+			},
+			{
+				id: "proj_beta",
+				key: sharedLongKey,
+				name: "Beta Project",
+				collapsed: false,
+				published: false,
+				repos: [],
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
+			},
+		];
+		const onCreate = vi.fn(async () => {});
+		render(<NewBotDialog open nodes={[]} projects={projects} onOpenChange={() => {}} onCreate={onCreate} />);
+
+		const dialog = await waitForEl("[data-new-bot-dialog]");
+		const projectsBox = q("[data-new-bot-projects]", dialog)!;
+		const listContainer = projectsBox.querySelector<HTMLElement>(".overflow-y-auto")!;
+		expect(listContainer.className).toContain("overflow-x-hidden");
+
+		const alphaName = q("[data-new-bot-project-name='proj_alpha']", dialog)!;
+		const betaName = q("[data-new-bot-project-name='proj_beta']", dialog)!;
+		const alphaKey = q("[data-new-bot-project-key='proj_alpha']", dialog)!;
+		const betaKey = q("[data-new-bot-project-key='proj_beta']", dialog)!;
+
+		expect(alphaName.textContent).toBe("Alpha Project");
+		expect(betaName.textContent).toBe("Beta Project");
+		expect(alphaName.className).toContain("block");
+		expect(alphaName.className).toContain("truncate");
+		expect(alphaKey.textContent).toBe(sharedLongKey);
+		expect(alphaKey.className).toContain("block");
+		expect(alphaKey.className).toContain("truncate");
+		expect(alphaKey.className).not.toContain("shrink-0");
+		expect(betaKey.getAttribute("title")).toBe(sharedLongKey);
+
+		const betaCheckbox = q<HTMLInputElement>("[data-new-bot-project='proj_beta']", dialog)!;
+		expect(betaCheckbox.className).toContain("shrink-0");
+		fireEvent.change(q<HTMLInputElement>("[data-new-bot-name]", dialog)!, { target: { value: "QA Bot" } });
+		fireEvent.click(betaCheckbox);
+		fireEvent.click(q("[data-new-bot-submit]", dialog)!);
+
+		await waitFor(() =>
+			expect(onCreate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					name: "QA Bot",
+					projectIds: ["proj_beta"],
+				}),
+			),
+		);
+	});
+
+	it("skips GET /api/v1/bots completely when cloudBotsAvailable=false and exposes a human-readable Cloud requirement", async () => {
+		const botsCalls = vi.fn(async () => ({ bots: [] }));
+		const createCalls = vi.fn(async () => makeCloudBot());
+		const api = { bots: botsCalls, createBot: createCalls } as unknown as PikaApi;
+
+		const { result, rerender, unmount } = renderHook(
+			({ domain }: { domain: "agents" | "bots" }) =>
+				useBotsWorkspace({
+					api,
+					client: null,
+					snapshot: { status: "open", nodes: [] },
+					domain,
+					cloudBotsAvailable: false,
+				}),
+			{ initialProps: { domain: "agents" as "agents" | "bots" } },
+		);
+
+		rerender({ domain: "bots" });
+		await act(async () => {
+			await result.current.refreshBots();
+		});
+
+		expect(botsCalls).not.toHaveBeenCalled();
+		expect(result.current.cloudUnavailable).toBe(true);
+		expect(result.current.cloudUnavailableMessage).toMatch(/Cloud Bots require/i);
+		expect(result.current.cloudUnavailableMessage).not.toContain("bots_cloud_required");
+		expect(result.current.error).toBeNull();
+
+		await expect(
+			result.current.handleCreateBot({ name: "Standalone Bot", slug: "standalone-bot", preset: "proposer" }),
+		).rejects.toThrow(/Cloud Bots require/i);
+		expect(createCalls).not.toHaveBeenCalled();
+		unmount();
+	});
+
+	it("latches unavailable on fallback 404 bots_cloud_required, stops re-polling, and never exposes the raw error code", async () => {
+		const botsCalls = vi.fn(async () => {
+			throw new ApiError(404, "bots_cloud_required", { error: "bots_cloud_required" });
+		});
+		const api = { bots: botsCalls } as unknown as PikaApi;
+
+		const { result, rerender, unmount } = renderHook(
+			({ domain }: { domain: "agents" | "bots" }) =>
+				useBotsWorkspace({
+					api,
+					client: null,
+					snapshot: { status: "open", nodes: [] },
+					domain,
+				}),
+			{ initialProps: { domain: "agents" as "agents" | "bots" } },
+		);
+
+		await waitFor(() => expect(result.current.cloudUnavailable).toBe(true));
+		expect(botsCalls).toHaveBeenCalledTimes(1);
+		expect(result.current.cloudUnavailableMessage).toMatch(/Cloud Bots require/i);
+		expect(result.current.cloudUnavailableMessage).not.toContain("bots_cloud_required");
+		expect(result.current.error).toBeNull();
+
+		// Switching tabs to Bots and calling refreshBots again must NOT spam /api/v1/bots.
+		rerender({ domain: "bots" });
+		await act(async () => {
+			await result.current.refreshBots();
+		});
+		expect(botsCalls).toHaveBeenCalledTimes(1);
+		unmount();
+	});
+
+	it("disables New bot and Create bot actions with clear Cloud requirement text in BotsSidebar, BotsCanvas, and NewBotDialog", async () => {
+		const onCreateBot = vi.fn(async () => {
+			throw new ApiError(404, "bots_cloud_required", { error: "bots_cloud_required" });
+		});
+
+		const { unmount: unmountSidebar } = render(
+			<BotsSidebar
+				bots={[]}
+				nodes={[]}
+				cloudUnavailable
+				onSelectBot={() => {}}
+				onCreateBot={onCreateBot}
+			/>,
+		);
+		const sidebarNewBot = q<HTMLButtonElement>("[data-new-bot]")!;
+		expect(sidebarNewBot.disabled).toBe(true);
+		expect(q("[data-bots-sidebar-unavailable]")?.textContent).toMatch(/Cloud Bots require/i);
+		expect(document.body.textContent).not.toContain("bots_cloud_required");
+		fireEvent.click(sidebarNewBot);
+		expect(q("[data-new-bot-dialog]")).toBeNull();
+		unmountSidebar();
+
+		// BotsCanvas with cloudUnavailable=true disables New bot and shows explanation
+		const emptyCanvasProps = makeCanvasProps({
+			bots: [],
+			detail: null,
+			cloudUnavailable: true,
+			error: null,
+		});
+		const { rerender: rerenderCanvas, unmount: unmountCanvas } = render(<BotsCanvas {...emptyCanvasProps} />);
+		const emptyNewBot = q<HTMLButtonElement>("[data-empty-new-bot]")!;
+		expect(emptyNewBot.disabled).toBe(true);
+		expect(q("[data-bots-cloud-unavailable]")?.textContent).toMatch(/Cloud Bots require/i);
+		expect(q("[data-bots-error]")).toBeNull();
+		expect(document.body.textContent).not.toContain("bots_cloud_required");
+
+		// Even if a legacy caller passes raw error="bots_cloud_required", BotsCanvas translates it cleanly
+		rerenderCanvas(<BotsCanvas {...emptyCanvasProps} cloudUnavailable={false} error="bots_cloud_required" />);
+		expect(q<HTMLButtonElement>("[data-empty-new-bot]")?.disabled).toBe(true);
+		expect(q("[data-bots-cloud-unavailable]")?.textContent).toMatch(/Cloud Bots require/i);
+		expect(document.body.textContent).not.toContain("bots_cloud_required");
+		unmountCanvas();
+
+		// NewBotDialog with cloudUnavailable=true disables Create bot even when Name is filled
+		const { rerender: rerenderDialog } = render(
+			<NewBotDialog open nodes={[]} cloudUnavailable onOpenChange={() => {}} onCreate={onCreateBot} />,
+		);
+		const dialog = await waitForEl("[data-new-bot-dialog]");
+		expect(q("[data-new-bot-unavailable]", dialog)?.textContent).toMatch(/Cloud Bots require/i);
+		fireEvent.change(q<HTMLInputElement>("[data-new-bot-name]", dialog)!, { target: { value: "QA Bot" } });
+		expect(q<HTMLButtonElement>("[data-new-bot-submit]", dialog)?.disabled).toBe(true);
+
+		// Fallback: if onCreate throws raw bots_cloud_required, NewBotDialog translates it instead of showing the raw code
+		rerenderDialog(<NewBotDialog open nodes={[]} cloudUnavailable={false} onOpenChange={() => {}} onCreate={onCreateBot} />);
+		fireEvent.change(q<HTMLInputElement>("[data-new-bot-name]", dialog)!, { target: { value: "QA Bot" } });
+		fireEvent.click(q("[data-new-bot-submit]", dialog)!);
+		await waitFor(() => expect(q("[data-new-bot-error]", dialog)?.textContent).toMatch(/Cloud Bots require/i));
+		expect(q("[data-new-bot-error]", dialog)?.textContent).not.toContain("bots_cloud_required");
 	});
 });

@@ -4,12 +4,21 @@
  * capability gating, and degraded diagnostics. Pure props + stub clients;
  * no timers or network.
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { NodeSandboxSettingsPanel } from "../src/components/settings/NodeSandboxSettingsPanel";
-import type { NodesClient } from "../src/nodes/client";
-import type { AgentSandboxState, NodeSandboxDiagnostic, NodeSandboxStatusResult } from "../src/nodes/contract";
+import { PikaApi } from "../src/lib/api";
+import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
+import type { AgentSandboxState, NodeSandboxDiagnostic, NodeSandboxStatusResult, Requests } from "../src/nodes/contract";
+import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
 import { SandboxStatusPill } from "../src/nodes/workspace/SandboxStatusPill";
+import { WorkspaceHub } from "../src/nodes/workspace/store";
+import { WorkspaceShellStore } from "../src/pages/workspace/store";
+import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
+import { WorkspaceDialogsLayer } from "../src/pages/workspace/WorkspaceDialogsLayer";
+import { renderWithApi } from "./support/render";
+import { createFakeServer } from "./support/server";
+import { DEFAULT_HOME, makeNodeView } from "./support/workspace";
 
 const NODE_ID = "node-sandbox-1";
 const ON_OK: AgentSandboxState = { enabled: true, source: "user", backend: "seatbelt" };
@@ -246,6 +255,52 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 		expect(screen.getByText(/Read-only and propose-only sessions always run sandboxed/)).not.toBeNull();
 		expect(screen.getByText(/per-session switch in the composer/)).not.toBeNull();
 	});
+
+	it("keeps the Platform default fallback row invariant when toggling Node default Off <-> On", async () => {
+		const config = vi.fn(async (_nodeId: string, body: { enabled?: boolean | null }) =>
+			statusResult({
+				diagnostic: diagnostic({
+					platformSupported: true,
+					defaultSource: body.enabled === null ? "platform" : "config.json",
+					defaultEnabled: body.enabled === null ? true : Boolean(body.enabled),
+				}),
+			}),
+		);
+		const client = {
+			nodeSandboxStatus: vi.fn(async () =>
+				statusResult({
+					diagnostic: diagnostic({
+						platformSupported: true,
+						defaultSource: "config.json",
+						defaultEnabled: false,
+					}),
+				}),
+			),
+			nodeSandboxConfig: config,
+		} as unknown as NodesClient;
+
+		render(<NodeSandboxSettingsPanel nodeId={NODE_ID} nodeName="QA Mac" client={client} clientRole="admin" />);
+		await screen.findByText(/Precedence \(highest wins\)/);
+
+		const platformRow = () => document.querySelector("[data-sandbox-level='platform']")!;
+		const configRow = () => document.querySelector("[data-sandbox-level='config']")!;
+
+		// Node default Off: Node config wins and reports off, Platform default remains "Defaults to on"
+		expect(configRow().textContent).toContain("Set to off in config.json.");
+		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
+		expect(platformRow().textContent).not.toContain("Defaults to off");
+
+		// Flip Node default to On: Platform default row stays invariant
+		fireEvent.click(screen.getByRole("button", { name: "On" }));
+		await waitFor(() => expect(configRow().textContent).toContain("Set to on in config.json."));
+		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
+
+		// Flip Node default back to Off: Platform default row STILL stays invariant
+		fireEvent.click(screen.getByRole("button", { name: "Off" }));
+		await waitFor(() => expect(configRow().textContent).toContain("Set to off in config.json."));
+		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
+		expect(platformRow().textContent).not.toContain("Defaults to off");
+	});
 });
 
 describe("NodeSandboxSettingsPanel mutations", () => {
@@ -382,9 +437,50 @@ describe("P1-3 pill consumes refreshed sandbox_status", () => {
 });
 
 describe("P1-2 spawn dialog reflects the real node default", () => {
-	it("default-Off node never looks On (switch off + Off-by-default copy)", async () => {
-		const { AgentSpawnDialog } = await import("../src/nodes/workspace/AgentSpawnDialog");
-		const onSpawn = vi.fn(async () => {});
+	it("default-On node renders checked inheriting On, omits sandbox when untouched, and sends sandbox:false when toggled Off", async () => {
+		const onSpawn = vi.fn(async (_params: Requests["agent.spawn"]) => {});
+		const { unmount } = render(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				sandboxDefault={true}
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		const sw = screen.getByRole("switch", { name: /Command sandbox/i });
+		expect(sw.getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByText(/On by node default/)).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+		expect("sandbox" in onSpawn.mock.calls[0]![0]).toBe(false);
+		unmount();
+
+		onSpawn.mockClear();
+		render(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				sandboxDefault={true}
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		const sw2 = screen.getByRole("switch", { name: /Command sandbox/i });
+		fireEvent.click(sw2);
+		expect(sw2.getAttribute("aria-checked")).toBe("false");
+		expect(screen.getByText(/Off for this session \(explicit\)/)).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+		expect(onSpawn.mock.calls[0]![0]).toMatchObject({ sandbox: false });
+	});
+
+	it("default-Off node never looks On (switch off + Off-by-default copy) and sends sandbox:true when toggled On", async () => {
+		const onSpawn = vi.fn(async (_params: Requests["agent.spawn"]) => {});
 		render(
 			<AgentSpawnDialog
 				nodeName="dev-box"
@@ -399,11 +495,17 @@ describe("P1-2 spawn dialog reflects the real node default", () => {
 		const sw = screen.getByRole("switch", { name: /Command sandbox/i });
 		expect(sw.getAttribute("aria-checked")).toBe("false");
 		expect(screen.getByText(/Off by node default/)).not.toBeNull();
+
+		fireEvent.click(sw);
+		expect(sw.getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByText(/On for this session \(explicit\)/)).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+		expect(onSpawn.mock.calls[0]![0]).toMatchObject({ sandbox: true });
 	});
 
-	it("unknown default never looks On (switch off + inherit copy)", async () => {
-		const { AgentSpawnDialog } = await import("../src/nodes/workspace/AgentSpawnDialog");
-		const onSpawn = vi.fn(async () => {});
+	it("unknown default never looks On (switch off + inherit copy)", () => {
+		const onSpawn = vi.fn(async (_params: Requests["agent.spawn"]) => {});
 		render(
 			<AgentSpawnDialog
 				nodeName="dev-box"
@@ -417,5 +519,171 @@ describe("P1-2 spawn dialog reflects the real node default", () => {
 		const sw = screen.getByRole("switch", { name: /Command sandbox/i });
 		expect(sw.getAttribute("aria-checked")).toBe("false");
 		expect(screen.getByText(/Uses the node default/)).not.toBeNull();
+	});
+
+	it("updates untouched switch when sandboxDefault resolves asynchronously, but never clobbers a user toggle", async () => {
+		const onSpawn = vi.fn(async (_params: Requests["agent.spawn"]) => {});
+		const { rerender, unmount } = render(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		const sw = screen.getByRole("switch", { name: /Command sandbox/i });
+		expect(sw.getAttribute("aria-checked")).toBe("false");
+
+		// Async node default resolves to On while untouched -> switch becomes checked and inherits On.
+		rerender(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				sandboxDefault={true}
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		expect(sw.getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByText(/On by node default/)).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+		expect("sandbox" in onSpawn.mock.calls[0]![0]).toBe(false);
+		unmount();
+
+		// User toggles On BEFORE async default resolves to Off -> user choice is preserved!
+		onSpawn.mockClear();
+		const second = render(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		const sw2 = screen.getByRole("switch", { name: /Command sandbox/i });
+		fireEvent.click(sw2);
+		expect(sw2.getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByText(/On for this session \(explicit\)/)).not.toBeNull();
+
+		second.rerender(
+			<AgentSpawnDialog
+				nodeName="dev-box"
+				defaultCwd="/home/user/repo"
+				home="/home/user"
+				sandboxSupported
+				sandboxDefault={false}
+				onSpawn={onSpawn}
+				onCancel={() => {}}
+			/>,
+		);
+		expect(sw2.getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByText(/On for this session \(explicit\)/)).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+		expect(onSpawn.mock.calls[0]![0]).toMatchObject({ sandbox: true });
+	});
+
+	it("WorkspaceDialogsLayer fetches live nodeSandboxStatus and wires sandboxDefault for both On and Off nodes", async () => {
+		let resolveStatus!: (val: NodeSandboxStatusResult) => void;
+		const nodeSandboxStatus = vi.fn(
+			() =>
+				new Promise<NodeSandboxStatusResult>((resolve) => {
+					resolveStatus = resolve;
+				}),
+		);
+		const node: NodeView = makeNodeView(NODE_ID, [], {
+			name: "QA Mac",
+			home: DEFAULT_HOME,
+			capabilities: ["terminal", "files", "agent", "sandbox"],
+		});
+		const snapshot: NodesSnapshot = { status: "open", nodes: [node] };
+		const clientStub = {
+			clientRole: () => "admin",
+			channel: () => undefined,
+			files: () => undefined,
+			identitySpki: () => "spki-test",
+			identitySpkiBytes: () => new Uint8Array([1, 2, 3]),
+			nodeSandboxStatus,
+			spawnAgent: vi.fn(),
+			attachAgent: vi.fn(async () => {}),
+		} as unknown as NodesClient;
+		const store = new WorkspaceShellStore({ routeView: "workspace", hasNodeTarget: true });
+		store.setSpawningAgent({ node: NODE_ID, place: `chk:${DEFAULT_HOME}/repo` });
+
+		const fakeFetch = createFakeServer({}).fetch;
+		const api = new PikaApi("/", fakeFetch);
+		const hub = new WorkspaceHub();
+		renderWithApi(
+			<WorkspaceShellProvider store={store}>
+				<WorkspaceDialogsLayer
+					api={api}
+					client={clientStub}
+					hub={hub}
+					snapshot={snapshot}
+					darwinDesktop={false}
+					aggregatedModelProviders={[]}
+					refreshAllModels={vi.fn()}
+					permission="default"
+					requestPermission={vi.fn()}
+					rendererFallback={undefined}
+					healthVersion="0.11.0"
+					healthRevision="rev"
+					navigate={vi.fn()}
+					signOut={undefined}
+					placeMenuNode={null}
+					ready={node}
+					readyFiles={undefined}
+					onScreenInfo={undefined}
+					place={`chk:${DEFAULT_HOME}/repo`}
+					roots={[{ path: DEFAULT_HOME, label: "Home" }]}
+					home={DEFAULT_HOME}
+					railNodes={new Map()}
+					agentMap={new Map()}
+					modelCatalogs={new Map()}
+					viewOf={(id) => (id === NODE_ID ? node : undefined)}
+					checkoutOf={() => undefined}
+					homeOf={() => DEFAULT_HOME}
+					folderPickerProps={() => ({ nodeName: "QA Mac", home: DEFAULT_HOME, quickRoots: [] })}
+					nodeClient={() => clientStub}
+					openPlace={vi.fn()}
+					openEditor={vi.fn(() => "tab-1")}
+					onSelectThread={vi.fn()}
+					onSelectConversation={vi.fn()}
+					newTerminal={vi.fn()}
+					refreshWorkspaces={vi.fn(async () => {})}
+					workspaceSyncSeqRef={{ current: 0 }}
+					setAgentWorkspaceOverrides={vi.fn()}
+					onConfirmRemoveProject={vi.fn()}
+					discardUnsaved={vi.fn()}
+				/>
+			</WorkspaceShellProvider>,
+			fakeFetch,
+		);
+
+		await waitFor(() => expect(nodeSandboxStatus).toHaveBeenCalledWith(NODE_ID));
+		const sw = screen.getByRole("switch", { name: /Command sandbox/i });
+		expect(sw.getAttribute("aria-checked")).toBe("false");
+
+		await act(async () => {
+			resolveStatus(statusResult({ diagnostic: diagnostic({ defaultEnabled: true, defaultSource: "config.json" }) }));
+		});
+		await waitFor(() => expect(sw.getAttribute("aria-checked")).toBe("true"));
+		expect(screen.getByText(/On by node default/)).not.toBeNull();
+
+		// Close and reopen after node default changes to Off -> dialog reflects Off!
+		act(() => store.setSpawningAgent(null));
+		nodeSandboxStatus.mockImplementationOnce(async () =>
+			statusResult({ diagnostic: diagnostic({ defaultEnabled: false, defaultSource: "config.json" }) }),
+		);
+		act(() => store.setSpawningAgent({ node: NODE_ID, place: `chk:${DEFAULT_HOME}/repo` }));
+		await waitFor(() => expect(screen.getByText(/Off by node default/)).not.toBeNull());
+		expect(screen.getByRole("switch", { name: /Command sandbox/i }).getAttribute("aria-checked")).toBe("false");
 	});
 });

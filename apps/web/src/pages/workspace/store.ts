@@ -41,6 +41,19 @@ export interface RemovingProjectTarget {
 	agents: ReadonlyArray<{ node: string; agent: AgentInfo }>;
 }
 
+export interface SpawningAgentTarget {
+	node: string;
+	place: string;
+	/** Optional working directory carried over from the draft target picker. */
+	cwd?: string;
+	/** Selected M:N logical Project ID (`proj_...`) or explicit `null` (Unscoped); `undefined` when unlinked. */
+	projectId?: string | null;
+	/** Human-readable display label for the carried Project context. */
+	projectLabel?: string;
+	/** Effective canonical physical repo key carried from the draft target, if known. */
+	repoKey?: string | null;
+}
+
 export type PhoneSheet = "sidebar" | "agent" | null;
 
 export interface WorkspaceShellSnapshot {
@@ -62,7 +75,7 @@ export interface WorkspaceShellSnapshot {
 	readonly removingWorktree: RemovingWorktreeTarget | null;
 	readonly removingProject: RemovingProjectTarget | null;
 	readonly editingSettings: { node: string; checkoutId: string } | null;
-	readonly spawningAgent: { node: string; place: string } | null;
+	readonly spawningAgent: SpawningAgentTarget | null;
 	readonly clientSettingsSection: ClientSettingsSection | null;
 	readonly settingsDirectNodeId: string | undefined;
 	readonly deletingAgent: { node: string; agent: AgentInfo } | null;
@@ -199,7 +212,7 @@ export class WorkspaceShellStore {
 	setRemovingWorktree = (removingWorktree: RemovingWorktreeTarget | null): void => this.patch({ removingWorktree });
 	setRemovingProject = (removingProject: RemovingProjectTarget | null): void => this.patch({ removingProject });
 	setEditingSettings = (editingSettings: { node: string; checkoutId: string } | null): void => this.patch({ editingSettings });
-	setSpawningAgent = (spawningAgent: { node: string; place: string } | null): void => this.patch({ spawningAgent });
+	setSpawningAgent = (spawningAgent: SpawningAgentTarget | null): void => this.patch({ spawningAgent });
 	setDeletingAgent = (deletingAgent: { node: string; agent: AgentInfo } | null): void => this.patch({ deletingAgent });
 	setRepairing = (repairing: string | null): void => this.patch({ repairing });
 	setCreatingWorkspace = (creatingWorkspace: boolean): void => this.patch({ creatingWorkspace, ...(creatingWorkspace ? { phoneSheet: null } : {}) });

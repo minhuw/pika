@@ -197,6 +197,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					{...(props.logicalProjects !== undefined ? { projects: props.logicalProjects } : {})}
 					{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
 					loading={props.botsCtrl.loadingList}
+					cloudUnavailable={Boolean(props.botsCtrl.cloudUnavailable)}
+					{...(props.botsCtrl.cloudUnavailableMessage ? { cloudUnavailableMessage: props.botsCtrl.cloudUnavailableMessage } : {})}
 					unreadChats={props.unreadBotChats}
 					onSelectBot={thenClose(props.botsCtrl.setSelectedBotId)}
 					onCreateBot={thenClose(props.botsCtrl.handleCreateBot)}

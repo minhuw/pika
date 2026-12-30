@@ -71,6 +71,33 @@ export function hasCloudConversationsFeature(health: Health | undefined): boolea
 	return Boolean(health?.features?.includes("cloud_conversations"));
 }
 
+/** Whether `/api/health` advertises Cloud Bots (`cloud_bots`) support. */
+export function hasCloudBotsFeature(health: Health | undefined): boolean {
+	return Boolean(health?.features?.includes("cloud_bots"));
+}
+
+/** Human-readable explanation shown whenever Cloud Bots are accessed on standalone `pika-server`. */
+export const CLOUD_BOTS_UNAVAILABLE_MESSAGE =
+	"Cloud Bots require a Cloudflare Edge (Cloud) Pika server and are unavailable on standalone pika-server.";
+
+/** A 404 `bots_cloud_required`, which standalone `pika-server` answers for `/api/v1/bots*`. */
+export function isBotsCloudRequired(error: unknown): boolean {
+	if (error instanceof ApiError) {
+		return (
+			error.status === 404 &&
+			(apiErrorCode(error) === "bots_cloud_required" || error.message.trim() === "bots_cloud_required")
+		);
+	}
+	return error instanceof Error && error.message.trim() === "bots_cloud_required";
+}
+
+/** Translates raw `bots_cloud_required` errors into a clear Cloud requirement notice. */
+export function formatBotsError(error: unknown, fallback: (cause: unknown) => string): string {
+	if (isBotsCloudRequired(error)) return CLOUD_BOTS_UNAVAILABLE_MESSAGE;
+	const message = fallback(error);
+	return message.trim() === "bots_cloud_required" ? CLOUD_BOTS_UNAVAILABLE_MESSAGE : message;
+}
+
 /** Whether `/api/health` advertises cloud documents. */
 export function hasDocumentsFeature(health: Health | undefined): boolean {
 	return Boolean(health?.features?.includes("documents"));

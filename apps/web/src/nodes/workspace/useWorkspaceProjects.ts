@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ApiError, type PikaApi, type WorkspaceProjectRow } from "../../lib/api";
 import type { LogicalProject, ProjectRepoLink } from "../../lib/types";
 import type { NodesSnapshot } from "../client";
+import { sanitize } from "../contract";
 import {
 	keyItemOf,
 	ProjectKeys,
@@ -19,7 +20,7 @@ import {
 import {
 	formatRepoKeyLabel,
 	isCanonicalRepoKey,
-	normalizeCanonicalRepoKey,
+	resolveCheckoutRepoKey,
 	sortLogicalProjects,
 } from "./projectContext";
 import type { KnownRepoOption } from "./ProjectManagerDialog";
@@ -92,24 +93,46 @@ export function collectKnownReposFromSnapshot(
 ): KnownRepoOption[] {
 	if (!snapshot) return [];
 	const seen = new Set<string>();
-	const options: KnownRepoOption[] = [];
+	const rawOptions: Array<{ repoKey: string; baseLabel: string; isLocal: boolean }> = [];
 	for (const view of snapshot.nodes) {
+		const nodeId = view.info.id;
+		const agentKeyByCheckoutId = new Map<string, string>();
+		for (const agent of view.agents ?? []) {
+			const rawKey = agent.projectKey?.trim();
+			if (agent.checkoutId && rawKey && isCanonicalRepoKey(rawKey) && !agentKeyByCheckoutId.has(agent.checkoutId)) {
+				agentKeyByCheckoutId.set(agent.checkoutId, rawKey);
+			}
+		}
 		for (const checkout of view.checkouts ?? []) {
-			const serverKey = keys.keyOf(keyItemOf(view.info.id, checkout));
+			const serverKey = keys.keyOf(keyItemOf(nodeId, checkout));
+			const remoteOrServerKey = resolveCheckoutRepoKey(checkout, serverKey);
 			const canonical =
-				serverKey && isCanonicalRepoKey(serverKey)
-					? serverKey
-					: checkout.repository
-						? normalizeCanonicalRepoKey(checkout.repository)
-						: null;
+				remoteOrServerKey ??
+				agentKeyByCheckoutId.get(checkout.id) ??
+				resolveCheckoutRepoKey(checkout, null, nodeId);
 			if (!canonical || seen.has(canonical)) continue;
 			seen.add(canonical);
-			options.push({
-				repoKey: canonical,
-				label: formatRepoKeyLabel(canonical),
-			});
+			const isLocal = canonical.startsWith("local:");
+			const checkoutLabel = sanitize(checkout.name || checkout.project || "").trim();
+			const baseLabel = isLocal && checkoutLabel
+				? `${checkoutLabel} · ${view.info.name}`
+				: formatRepoKeyLabel(canonical);
+			rawOptions.push({ repoKey: canonical, baseLabel, isLocal });
 		}
 	}
+	const localLabelCounts = new Map<string, number>();
+	for (const opt of rawOptions) {
+		if (!opt.isLocal) continue;
+		const key = opt.baseLabel.toLowerCase();
+		localLabelCounts.set(key, (localLabelCounts.get(key) ?? 0) + 1);
+	}
+	const options: KnownRepoOption[] = rawOptions.map((opt) => {
+		if (opt.isLocal && (localLabelCounts.get(opt.baseLabel.toLowerCase()) ?? 0) > 1) {
+			const hashSuffix = opt.repoKey.slice(opt.repoKey.lastIndexOf(":") + 1, opt.repoKey.lastIndexOf(":") + 9);
+			return { repoKey: opt.repoKey, label: `${opt.baseLabel} (${hashSuffix})` };
+		}
+		return { repoKey: opt.repoKey, label: opt.baseLabel };
+	});
 	return options.sort((a, b) => (a.label ?? a.repoKey).localeCompare(b.label ?? b.repoKey, "en", { sensitivity: "base" }));
 }
 

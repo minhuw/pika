@@ -21,7 +21,7 @@ import type { DraftPlace } from "../message-drafts";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
-import { normalizeCanonicalRepoKey, resolveDefaultProjectContext } from "./projectContext";
+import { computeLocalProjectKey, projectDisplayName, resolveCheckoutRepoKey, resolveDefaultProjectContext } from "./projectContext";
 import { ProjectContextSelector } from "./ProjectContextSelector";
 import type { SurfaceContextChip } from "./surfaceContext";
 import { clampThinkingToSupported } from "./ThinkingEffortPicker";
@@ -50,6 +50,17 @@ export interface DraftThreadSubmitParams {
 export interface DraftNodeOption {
 	id: string;
 	name: string;
+}
+
+export interface OpenSpawnDialogContext {
+	/** Selected working directory from the draft target picker, if valid. */
+	cwd?: string;
+	/** Resolved M:N logical Project ID (`proj_...`), or explicit `null` (Unscoped); omitted when unlinked. */
+	projectId?: string | null;
+	/** Human-readable display label for the selected Project context. */
+	projectLabel?: string;
+	/** Effective canonical physical repo key for the selected draft target, if known. */
+	repoKey?: string | null;
 }
 
 export interface DraftTargetControllerOptions {
@@ -84,7 +95,7 @@ export interface DraftThreadViewProps extends Omit<DraftTargetControllerOptions,
 	availableCommands?: readonly HarnessSlashCommand[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
-	onOpenSpawnDialog?: () => void;
+	onOpenSpawnDialog?: (context?: OpenSpawnDialogContext) => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
 	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
@@ -206,14 +217,27 @@ export function useDraftTargetController({
 	const isolateActive = canIsolateWorktree && createWorktree;
 
 	const effectiveRepoKey = useMemo(() => {
-		if (targets.length === 0) return repoKey ?? null;
-		if (isCustomMode) return null;
+		if (targets.length === 0) {
+			if (repoKey) return repoKey;
+			if (nodeId) {
+				const expanded = expandHome(customPath.trim(), home);
+				if (expanded) return computeLocalProjectKey(nodeId, expanded);
+			}
+			return null;
+		}
+		if (isCustomMode) {
+			if (nodeId) {
+				const expanded = expandHome(customPath.trim(), home);
+				if (expanded) return computeLocalProjectKey(nodeId, expanded);
+			}
+			return null;
+		}
 		if (repoKey && selectedTarget?.key === initialTarget?.key) return repoKey;
-		if (selectedTarget?.checkout.repository) {
-			return normalizeCanonicalRepoKey(selectedTarget.checkout.repository);
+		if (selectedTarget) {
+			return resolveCheckoutRepoKey(selectedTarget.checkout, undefined, nodeId);
 		}
 		return null;
-	}, [initialTarget?.key, isCustomMode, repoKey, selectedTarget, targets.length]);
+	}, [customPath, home, initialTarget?.key, isCustomMode, nodeId, repoKey, selectedTarget, targets.length]);
 
 	const explicitProjectId =
 		projectSelection && projectSelection.repoKey === effectiveRepoKey ? projectSelection.projectId : undefined;
@@ -415,12 +439,39 @@ export function useDraftTargetController({
 			? `${selectedTarget.checkoutName} · ${selectedTarget.branch}`
 			: selectedTarget.checkoutName;
 
+	const spawnDialogContext = useMemo<OpenSpawnDialogContext>(() => {
+		const includeProjectId =
+			projectContext.mode !== "none" ||
+			explicitProjectId !== undefined ||
+			projectContext.projectId !== null;
+		const resolvedDraftCwd = isCustomMode
+			? (() => {
+					const expanded = expandHome(customPath.trim(), home);
+					return expanded ? normalizeDirPath(expanded) : undefined;
+				})()
+			: selectedTarget.path;
+		const resolvedProjectLabel = includeProjectId
+			? projectContext.projectId === null
+				? "Unscoped"
+				: (() => {
+						const matched = logicalProjects.find((p) => p.id === projectContext.projectId);
+						return matched ? projectDisplayName(matched) : projectContext.projectId;
+					})()
+			: undefined;
+		return {
+			...(resolvedDraftCwd ? { cwd: resolvedDraftCwd } : {}),
+			...(includeProjectId ? { projectId: projectContext.projectId } : {}),
+			...(resolvedProjectLabel ? { projectLabel: resolvedProjectLabel } : {}),
+			...(effectiveRepoKey !== null ? { repoKey: effectiveRepoKey } : {}),
+		};
+	}, [customPath, effectiveRepoKey, explicitProjectId, home, isCustomMode, logicalProjects, projectContext.mode, projectContext.projectId, selectedTarget]);
+
 	return {
 		targets, selectedTarget, isCustomMode, canIsolateWorktree, isolateActive, groupedByCheckout, filteredRecentFolders,
 		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
 		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
-		effectiveRepoKey, projectContext, explicitProjectId, setExplicitProjectId,
+		effectiveRepoKey, projectContext, explicitProjectId, setExplicitProjectId, spawnDialogContext,
 		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
 		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, responseLanguage,
 		handleSelectModel, handleThinkingChange, handleServiceTierChange, handleResponseLanguageChange, error, setError,
@@ -446,7 +497,7 @@ export interface DraftTargetHeaderProps {
 	connected: boolean;
 	disabled?: boolean;
 	compact?: boolean;
-	onOpenSpawnDialog?: () => void;
+	onOpenSpawnDialog?: (context?: OpenSpawnDialogContext) => void;
 }
 
 export function DraftTargetHeader({
@@ -673,7 +724,7 @@ export function DraftTargetHeader({
 					<button
 						type="button"
 						disabled={controlsDisabled}
-						onClick={onOpenSpawnDialog}
+						onClick={() => onOpenSpawnDialog(c.spawnDialogContext)}
 						className="ml-auto shrink-0 rounded-xs px-1.5 py-0.5 text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 						data-draft-open-spawn-dialog=""
 					>

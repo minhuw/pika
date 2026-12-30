@@ -9,6 +9,7 @@ import { FormField, firstFieldError, firstFormError } from "../../../components/
 import { Input } from "../../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
 import type { CreateBotRequest } from "../../../lib/api";
+import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError } from "../../../lib/relay";
 import { BOT_SOUL_MD_MAX_BYTES, type BotPreset, type LogicalProject } from "../../../lib/types";
 import type { NodeView } from "../../client";
 import { utf8Length } from "../../contract";
@@ -62,6 +63,10 @@ export interface NewBotDialogProps {
 	nodes?: readonly NodeView[];
 	/** Optional logical Projects for initial M:N Bot <-> Project access grants. */
 	projects?: readonly LogicalProject[];
+	/** True when the connected server does not support Cloud Bots (e.g. standalone `pika-server`). */
+	cloudUnavailable?: boolean;
+	/** Optional human-readable explanation when Cloud Bots are unavailable. */
+	cloudUnavailableMessage?: string;
 	onOpenChange: (open: boolean) => void;
 	onCreate: (input: CreateBotRequest) => Promise<void>;
 }
@@ -74,12 +79,21 @@ const DEFAULT_VALUES: NewBotFormValues = {
 	soulMd: "",
 };
 
-export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotDialogProps) {
+export function NewBotDialog({
+	open,
+	projects,
+	cloudUnavailable = false,
+	cloudUnavailableMessage,
+	onOpenChange,
+	onCreate,
+}: NewBotDialogProps) {
 	const nameId = useId();
 	const slugId = useId();
 	const descriptionId = useId();
 	const presetId = useId();
 	const soulId = useId();
+	const unavailableReasonId = useId();
+	const unavailableMessage = cloudUnavailableMessage?.trim() || CLOUD_BOTS_UNAVAILABLE_MESSAGE;
 
 	const slugTouchedRef = useRef(false);
 	const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
@@ -98,6 +112,10 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 		},
 		onSubmit: async ({ value }) => {
 			setSubmitError(null);
+			if (cloudUnavailable) {
+				setSubmitError(unavailableMessage);
+				return;
+			}
 			const cleanName = value.name.trim();
 			const cleanSlug = value.slug.trim();
 			const slugErr = validateBotSlug(cleanSlug);
@@ -123,7 +141,7 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 				});
 				onOpenChange(false);
 			} catch (failure) {
-				setSubmitError(errorText(failure));
+				setSubmitError(formatBotsError(failure, errorText));
 			}
 		},
 	});
@@ -160,11 +178,21 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-w-[500px] rounded-md" data-new-bot-dialog="">
+			<DialogContent className="max-w-[500px] overflow-x-hidden rounded-md" data-new-bot-dialog="">
 				<DialogTitle>New bot</DialogTitle>
 				<DialogDescription>
 					Create a Cloud Bot with a bounded <code className="code-chip">SOUL.md</code> persona, an IAM preset, and optional project access.
 				</DialogDescription>
+
+				{cloudUnavailable && (
+					<p
+						id={unavailableReasonId}
+						className="mt-3 rounded-sm bg-yellow-soft px-3 py-2 text-meta text-yellow"
+						data-new-bot-unavailable=""
+					>
+						{unavailableMessage}
+					</p>
+				)}
 
 				<form
 					noValidate
@@ -172,7 +200,7 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 						event.preventDefault();
 						void form.handleSubmit();
 					}}
-					className="mt-4 space-y-3"
+					className="mt-4 min-w-0 space-y-3"
 				>
 					<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
 						<form.Field name="name">
@@ -308,30 +336,38 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 					</form.Field>
 
 					{projects && projects.length > 0 && (
-						<div className="space-y-1.5" data-new-bot-projects="">
+						<div className="min-w-0 space-y-1.5" data-new-bot-projects="">
 							<div className="text-ui font-medium text-ink">
 								Project access <span className="font-normal text-subtle">(optional)</span>
 							</div>
-							<div className="max-h-32 divide-y divide-line overflow-y-auto rounded-sm border border-line bg-raised">
+							<div className="max-h-36 divide-y divide-line overflow-y-auto overflow-x-hidden rounded-sm border border-line bg-raised">
 								{projects.map((project) => {
 									const checked = selectedProjectIds.includes(project.id);
 									const displayName = project.name?.trim() || project.key;
+									const showSecondaryKey = Boolean(project.name?.trim() && project.name.trim() !== project.key);
 									return (
 										<label
 											key={project.id}
-											className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-ui text-ink hover:bg-hover"
+											className="flex min-w-0 cursor-pointer items-start gap-2.5 px-2.5 py-2 text-ui text-ink hover:bg-hover"
+											data-new-bot-project-row={project.id}
 										>
 											<input
 												type="checkbox"
 												checked={checked}
 												onChange={() => toggleProject(project.id)}
-												className="size-3.5 accent-accent"
+												className="mt-[3px] size-3.5 shrink-0 accent-accent"
 												data-new-bot-project={project.id}
 											/>
-											<span className="min-w-0 flex-1 truncate">{displayName}</span>
-											{project.name?.trim() && project.name.trim() !== project.key && (
-												<span className="shrink-0 font-mono text-meta text-subtle">{project.key}</span>
-											)}
+											<span className="min-w-0 flex-1 overflow-hidden">
+												<span className="block truncate font-medium text-ink" title={displayName} data-new-bot-project-name={project.id}>
+													{displayName}
+												</span>
+												{showSecondaryKey && (
+													<span className="block truncate font-mono text-meta text-subtle" title={project.key} data-new-bot-project-key={project.id}>
+														{project.key}
+													</span>
+												)}
+											</span>
 										</label>
 									);
 								})}
@@ -349,7 +385,13 @@ export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotD
 						<Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
 							Cancel
 						</Button>
-						<Button type="submit" disabled={submitting || !hasName} data-new-bot-submit="">
+						<Button
+							type="submit"
+							disabled={submitting || !hasName || cloudUnavailable}
+							title={cloudUnavailable ? unavailableMessage : undefined}
+							aria-describedby={cloudUnavailable ? unavailableReasonId : undefined}
+							data-new-bot-submit=""
+						>
 							{submitting ? "Creating…" : "Create bot"}
 						</Button>
 					</DialogFooter>

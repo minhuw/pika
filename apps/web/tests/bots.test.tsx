@@ -340,6 +340,7 @@ describe("the link to a bot (`?bot=`)", () => {
 		await mountWorkspacePage({
 			initialPath: "/workspace?bot=bot_linked",
 			fetchOverride: (url) => {
+				if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "cloud_bots"] });
 				if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [first, linked] });
 				if (url.endsWith("/api/v1/bots/bot_linked")) return jsonResponse({ bot: linked, automations: [], webhooks: [], runs: [failed], needs: [] });
 				return undefined;

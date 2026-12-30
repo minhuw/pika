@@ -15,6 +15,7 @@ import type {
 	UpdateBotWebhookRequest,
 } from "../../lib/api";
 import { CloudApiClient, type CloudConversationDetail, type CloudImageAttachment, generateCloudRequestId } from "../../lib/cloud";
+import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError, isBotsCloudRequired } from "../../lib/relay";
 import type { NodesClient, NodesSnapshot } from "../../nodes/client";
 import type { BotNeedRecord, BotNeedResolutionStatus, BotRunRecord, BotRunTriggerKind } from "../../nodes/contract";
 import type { BotChatSpawnInput, BotDetailData, BotViewRecord, BotWorkspaceTab } from "../../nodes/workspace/BotsView";
@@ -145,13 +146,19 @@ export interface UseBotsWorkspaceParams {
 	domain: ShellDomain;
 	/** Authoritative Cloud model providers (`GET /api/v1/cloud/models`) used for Bot chat & schedule runs. */
 	cloudProviders?: readonly HarnessModelProvider[];
+	/**
+	 * Whether `/api/health` advertises `"cloud_bots"`.
+	 * When `false` (standalone `pika-server`), skips `/api/v1/bots` calls entirely.
+	 * When `undefined` (legacy callers/tests), attempts fetch and latches unavailable on 404 `bots_cloud_required`.
+	 */
+	cloudBotsAvailable?: boolean;
 }
 
 /**
  * Coordinates server-authoritative Cloud Bot v2 HTTP state (`/api/v1/bots/*`) and direct
  * `ConversationDO` chat execution (`/api/v1/cloud/conversations*`).
  */
-export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloudProviders }: UseBotsWorkspaceParams) {
+export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloudProviders, cloudBotsAvailable }: UseBotsWorkspaceParams) {
 	const cloudClient = useMemo(() => new CloudApiClient(api), [api]);
 
 	const [bots, setBots] = useState<BotViewRecord[]>([]);
@@ -163,6 +170,29 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	const [loadingList, setLoadingList] = useState(false);
 	const [loadingDetail, setLoadingDetail] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [latchedUnavailableApi, setLatchedUnavailableApi] = useState<PikaApi | null>(null);
+	const latchedUnavailableApiRef = useRef<PikaApi | null>(null);
+
+	useEffect(() => {
+		if (cloudBotsAvailable === true && latchedUnavailableApiRef.current !== null) {
+			latchedUnavailableApiRef.current = null;
+			setLatchedUnavailableApi(null);
+		}
+	}, [cloudBotsAvailable]);
+
+	const cloudUnavailable = cloudBotsAvailable === false || latchedUnavailableApi === api;
+	const cloudUnavailableMessage = cloudUnavailable ? CLOUD_BOTS_UNAVAILABLE_MESSAGE : null;
+
+	const markCloudUnavailable = useCallback(() => {
+		latchedUnavailableApiRef.current = api;
+		setLatchedUnavailableApi(api);
+		setBots([]);
+		setSelectedBotId(undefined);
+		setSelectedConversationId(undefined);
+		setDetail(null);
+		setError(null);
+		linkedRef.current = undefined;
+	}, [api]);
 
 	const botsRef = useRef<BotViewRecord[]>(bots);
 	botsRef.current = bots;
@@ -177,6 +207,13 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	const linkedRef = useRef<string | undefined>(undefined);
 
 	const refreshBots = useCallback(async () => {
+		if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
+			setBots([]);
+			setSelectedBotId(undefined);
+			setDetail(null);
+			setLoadingList(false);
+			return;
+		}
 		setLoadingList(true);
 		try {
 			const res = await api.bots();
@@ -197,12 +234,16 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				return nextBots[0]?.id;
 			});
 		} catch (failure) {
-			setError(errorMessage(failure));
+			if (isBotsCloudRequired(failure)) {
+				markCloudUnavailable();
+				return;
+			}
+			setError(formatBotsError(failure, errorMessage));
 			if (linkedRef.current !== undefined) setSelectedBotId(linkedRef.current);
 		} finally {
 			setLoadingList(false);
 		}
-	}, [api]);
+	}, [api, cloudBotsAvailable, markCloudUnavailable]);
 
 	const selectBot = useCallback((botId: string | undefined) => {
 		linkedRef.current = undefined;
@@ -231,7 +272,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 
 	const refreshBotDetail = useCallback(
 		async (botId: string) => {
-			if (!botId) {
+			if (!botId || cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
 				setDetail(null);
 				return;
 			}
@@ -274,28 +315,41 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 					return idx < 0 ? [enriched, ...prev] : prev.map((item, i) => (i === idx ? enriched : item));
 				});
 			} catch (failure) {
-				if (detailSeqRef.current === seq) setError(errorMessage(failure));
+				if (detailSeqRef.current !== seq) return;
+				if (isBotsCloudRequired(failure)) {
+					markCloudUnavailable();
+				} else {
+					setError(formatBotsError(failure, errorMessage));
+				}
 			} finally {
 				if (detailSeqRef.current === seq) setLoadingDetail(false);
 			}
 		},
-		[api],
+		[api, cloudBotsAvailable, markCloudUnavailable],
 	);
 
 	// Initial load and refresh when switching into Bots domain.
 	useEffect(() => {
+		if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
+			setBots([]);
+			setSelectedBotId(undefined);
+			setDetail(null);
+			setError(null);
+			return;
+		}
 		void refreshBots();
-	}, [refreshBots]);
+	}, [api, cloudBotsAvailable, refreshBots]);
 
 	const prevDomainRef = useRef<ShellDomain>(domain);
 	useEffect(() => {
 		const prev = prevDomainRef.current;
 		prevDomainRef.current = domain;
 		if (domain === "bots" && prev !== "bots") {
+			if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) return;
 			void refreshBots();
 			if (selectedBotIdRef.current) void refreshBotDetail(selectedBotIdRef.current);
 		}
-	}, [domain, refreshBotDetail, refreshBots]);
+	}, [api, cloudBotsAvailable, domain, refreshBotDetail, refreshBots]);
 
 	useEffect(() => {
 		if (!selectedBotId) {
@@ -331,16 +385,27 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 
 	const handleCreateBot = useCallback(
 		async (input: CreateBotRequest) => {
+			if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
+				throw new Error(CLOUD_BOTS_UNAVAILABLE_MESSAGE);
+			}
 			setError(null);
-			const created = normalizeBotRecord(await api.createBot(input));
-			setBots((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
-			linkedRef.current = undefined;
-			setSelectedConversationId(undefined);
-			setSelectedBotId(created.id);
-			setActiveTab("overview");
-			await refreshBotDetail(created.id);
+			try {
+				const created = normalizeBotRecord(await api.createBot(input));
+				setBots((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
+				linkedRef.current = undefined;
+				setSelectedConversationId(undefined);
+				setSelectedBotId(created.id);
+				setActiveTab("overview");
+				await refreshBotDetail(created.id);
+			} catch (failure) {
+				if (isBotsCloudRequired(failure)) {
+					markCloudUnavailable();
+					throw new Error(CLOUD_BOTS_UNAVAILABLE_MESSAGE);
+				}
+				throw failure;
+			}
 		},
-		[api, refreshBotDetail],
+		[api, cloudBotsAvailable, markCloudUnavailable, refreshBotDetail],
 	);
 
 	const handleUpdateBot = useCallback(
@@ -723,6 +788,8 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		totalBotNeeds,
 		loadingList,
 		loadingDetail,
+		cloudUnavailable,
+		cloudUnavailableMessage,
 		error,
 		clearError: () => {
 			linkedRef.current = undefined;

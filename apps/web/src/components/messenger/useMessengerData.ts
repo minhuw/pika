@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError, type CloudBotRecord, useApi } from "../../lib/api";
-import { isRelayDisabled, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayRoomKey } from "../../lib/relay";
+import { ApiError, type CloudBotRecord, type PikaApi, useApi } from "../../lib/api";
+import { hasCloudBotsFeature, isBotsCloudRequired, isRelayDisabled, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayRoomKey, useHealth } from "../../lib/relay";
 import type { LogicalProject, OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
 import { threadPlace, useMessageDrafts } from "../../nodes/message-drafts";
 import { useSigningOut } from "../Layout";
@@ -37,9 +37,13 @@ export function useMessengerData({
 }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const health = useHealth();
 	const { signingOut } = useSigningOut();
 	const drafts = useMessageDrafts();
 	const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
+	const [botsUnavailableApi, setBotsUnavailableApi] = useState<PikaApi | null>(null);
+	const botsCloudAllowed = health.data !== undefined ? hasCloudBotsFeature(health.data) : !health.isPending;
+	const botsCloudUnavailable = botsUnavailableApi === api;
 
 	const roomsQuery = useQuery({
 		queryKey: RELAY_ROOMS_KEY,
@@ -56,11 +60,14 @@ export function useMessengerData({
 			try {
 				const res = await api.bots();
 				return Array.isArray(res?.bots) ? res.bots : [];
-			} catch {
+			} catch (err) {
+				if (isBotsCloudRequired(err)) {
+					setBotsUnavailableApi(api);
+				}
 				return [];
 			}
 		},
-		enabled: enabled && !signingOut,
+		enabled: enabled && !signingOut && botsCloudAllowed && !botsCloudUnavailable,
 		staleTime: 30_000,
 		retry: false,
 	});

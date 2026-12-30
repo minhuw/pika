@@ -378,7 +378,7 @@ function levelDescription(level: LadderLevel, diagnostic: NodeSandboxDiagnostic,
 				: "Not set in config.json.";
 		case "platform":
 			return diagnostic.platformSupported
-				? `Defaults to ${diagnostic.defaultEnabled ? "on" : "off"} on this platform.`
+				? "Defaults to on on this platform."
 				: "This platform has no supported sandbox backend.";
 	}
 }

@@ -159,6 +159,12 @@ export function ProjectManagerDialog({
 		return out.sort((a, b) => a.label.localeCompare(b.label, "en", { sensitivity: "base" }));
 	}, [knownRepos]);
 
+	const knownLabelByKey = useMemo(
+		() => new Map(canonicalKnownRepos.map((opt) => [opt.repoKey, opt.label])),
+		[canonicalKnownRepos],
+	);
+	const repoLabelOf = (repoKey: string) => knownLabelByKey.get(repoKey) ?? formatRepoKeyLabel(repoKey);
+
 	const availableForCreate = useMemo(
 		() => canonicalKnownRepos.filter((opt) => !newRepos.includes(opt.repoKey)),
 		[canonicalKnownRepos, newRepos],
@@ -399,11 +405,11 @@ export function ProjectManagerDialog({
 											title={repoKey}
 											className="inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-2 text-meta text-ink"
 										>
-											<span className="max-w-[220px] truncate">{formatRepoKeyLabel(repoKey)}</span>
+											<span className="max-w-[220px] truncate">{repoLabelOf(repoKey)}</span>
 											<button
 												type="button"
 												disabled={busy}
-												aria-label={`Remove ${formatRepoKeyLabel(repoKey)}`}
+												aria-label={`Remove ${repoLabelOf(repoKey)}`}
 												onClick={() => setNewRepos((cur) => cur.filter((item) => item !== repoKey))}
 												className="inline-flex items-center text-muted hover:text-ink"
 											>
@@ -505,7 +511,7 @@ export function ProjectManagerDialog({
 											{activeRepos.length > 0 && (
 												<div className="flex flex-wrap items-center gap-1.5" data-project-repos={project.id}>
 													{activeRepos.map((link) => {
-														const repoLabel = formatRepoKeyLabel(link.repoKey);
+														const repoLabel = repoLabelOf(link.repoKey);
 														return (
 															<span
 																key={link.repoKey}

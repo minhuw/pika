@@ -812,6 +812,14 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 	});
 });
 
+function EnsureCollabClient({ children }: { children: ReactNode }) {
+	const runtime = useWorkspaceRuntime();
+	useEffect(() => {
+		runtime.ensureClient();
+	}, [runtime]);
+	return <>{children}</>;
+}
+
 describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 	it("populates bots strictly from Cloud GET /api/v1/bots (ignoring nodeView.bots) and dispatches Cloud POST assign & E2E agent.take_over", async () => {
 		const fake = await FakeNode.create("n1");
@@ -955,6 +963,117 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			);
 		} finally {
 			client.dispose();
+		}
+	});
+
+	it("fires node.cloud_control_status ONCE across streaming agent rerenders for the same session and guards standalone 404 api.bots()", async () => {
+		const fake = await FakeNode.create("n1");
+		let cloudControlReads = 0;
+		const baseWelcome = fake.welcome.bind(fake);
+		fake.welcome = () => ({ ...baseWelcome(), capabilities: ["terminal", "files", "agent", CLOUD_AGENT_CAPABILITY] });
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (msg, node) => {
+			if ("id" in msg && msg.type === "node.cloud_control_status") {
+				cloudControlReads += 1;
+				reply(node, msg.id, { mode: "propose-only", source: "config" });
+				return;
+			}
+			baseOnMessage(msg, node);
+		};
+		const { store } = await pinFakeNode(fake, "n1");
+		const client1 = new NodesClient({ socketUrl: "ws://local", store, label: "admin", socket: { create: socketTo(fake) } });
+		const client2 = new NodesClient({ socketUrl: "ws://local", store, label: "admin", socket: { create: socketTo(fake) } });
+		const client3 = new NodesClient({ socketUrl: "ws://local", store, label: "admin", socket: { create: socketTo(fake) } });
+		let botsRequests = 0;
+		const standaloneApi = new PikaApi("", async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.endsWith("/api/v1/bots")) {
+				botsRequests += 1;
+				return jsonResponse({ error: "bots_cloud_required" }, 404);
+			}
+			return jsonResponse({});
+		});
+
+		const factory1 = () => client1;
+		const factory2 = () => client2;
+		const factory3 = () => client3;
+
+		try {
+			const renderShell = (factory: () => NodesClient, agent: AgentInfo, bots?: readonly BotCatalogEntry[]) => (
+				<ApiContext.Provider value={standaloneApi}>
+					<NodesClientFactory.Provider value={factory}>
+						<WorkspaceRuntimeProvider>
+							<EnsureCollabClient>
+								<ThreadTabShell
+									mode="agent"
+									mountKey={`mk-${agent.agentId}`}
+									node="n1"
+									nodeName="Studio Mac"
+									home={DEFAULT_HOME}
+									connected
+									clientRole="admin"
+									{...(bots !== undefined ? { bots } : {})}
+									agent={agent}
+									thread={makeThread({ agentId: agent.agentId, sessionId: agent.sessionId })}
+								/>
+							</EnsureCollabClient>
+						</WorkspaceRuntimeProvider>
+					</NodesClientFactory.Provider>
+				</ApiContext.Provider>
+			);
+
+			// 1. With bots=[] passed, api.bots() is NEVER called; streaming rerenders for same agentId fire node.cloud_control_status ONCE.
+			const baseAgent = makeAgent({
+				agentId: "ag-turn",
+				sessionId: "sess-turn",
+				runState: "running",
+				updatedAt: 1000,
+			});
+			const { rerender, unmount } = render(renderShell(factory1, baseAgent, []));
+			await waitFor(() => expect(client1.channel("n1")).toBeDefined());
+			await waitFor(() => expect(cloudControlReads).toBe(1));
+			expect(botsRequests).toBe(0);
+
+			for (let step = 1; step <= 10; step++) {
+				rerender(
+					renderShell(
+						factory1,
+						makeAgent({
+							...baseAgent,
+							runState: step < 10 ? "running" : "idle",
+							updatedAt: 1000 + step * 100,
+							generation: step + 1,
+						}),
+						[],
+					),
+				);
+			}
+			await act(() => settle(25));
+			expect(cloudControlReads).toBe(1);
+			expect(botsRequests).toBe(0);
+
+			// Switching to a different agent session triggers exactly one fresh read.
+			rerender(renderShell(factory1, makeAgent({ agentId: "ag-other", sessionId: "sess-other" }), []));
+			await waitFor(() => expect(cloudControlReads).toBe(2));
+			unmount();
+
+			// 2. When botsProp is omitted on standalone (404 bots_cloud_required), api.bots() is called at most ONCE
+			//    and subsequent ThreadTabShell mounts on the same PikaApi do NOT re-hammer /api/v1/bots!
+			const firstStandalone = render(renderShell(factory2, makeAgent({ agentId: "ag-s1", sessionId: "sess-s1" })));
+			await waitFor(() => expect(client2.channel("n1")).toBeDefined());
+			await waitFor(() => expect(botsRequests).toBe(1));
+			await act(() => settle(20));
+			firstStandalone.unmount();
+
+			const secondStandalone = render(renderShell(factory3, makeAgent({ agentId: "ag-s2", sessionId: "sess-s2" })));
+			await waitFor(() => expect(client3.channel("n1")).toBeDefined());
+			await act(() => settle(25));
+			expect(botsRequests).toBe(1);
+			secondStandalone.unmount();
+		} finally {
+			client1.dispose();
+			client2.dispose();
+			client3.dispose();
 		}
 	});
 });

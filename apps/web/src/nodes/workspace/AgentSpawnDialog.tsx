@@ -27,6 +27,8 @@ export function AgentSpawnDialog({
 	onConnectProvider,
 	sandboxSupported = false,
 	sandboxDefault,
+	projectId,
+	projectLabel,
 	onSpawn,
 	onCancel,
 }: {
@@ -42,8 +44,12 @@ export function AgentSpawnDialog({
 	onConnectProvider?: (providerId?: string) => void;
 	/** Show the command-sandbox toggle (node advertises the `sandbox` capability). */
 	sandboxSupported?: boolean;
-	/** Initial toggle state when supported; defaults to on. */
+	/** Effective node default when supported (`diagnostic.defaultEnabled`); `undefined` while loading/unknown. */
 	sandboxDefault?: boolean;
+	/** Selected M:N logical Project ID (`proj_...`), or `null` when explicitly Unscoped; `undefined` when unlinked. */
+	projectId?: string | null;
+	/** Optional display label for `projectId` shown in the dialog. */
+	projectLabel?: string;
 	onSpawn: (params: Requests["agent.spawn"]) => Promise<void>;
 	onCancel: () => void;
 }) {
@@ -55,11 +61,12 @@ export function AgentSpawnDialog({
 	const [thinking, setThinking] = useState<AgentThinkingLevel | undefined>(() => prefs.lastThinking);
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
 	// P1-2: the switch must never LOOK "on" for a node whose effective default
-	// is off or unknown. `sandboxDefault` is the node's real default
-	// (diagnostics.defaultEnabled); only untouched state inherits it, and the
-	// switch position + label below always narrate the effective value.
-	const [sandboxEnabled, setSandboxEnabled] = useState(() => sandboxDefault ?? false);
-	const [sandboxTouched, setSandboxTouched] = useState(false);
+	// is off or unknown, and when `sandboxDefault` resolves asynchronously right
+	// after opening it must update the derived state ONLY while untouched so user
+	// toggles are never clobbered.
+	const [sandboxOverride, setSandboxOverride] = useState<boolean | undefined>(undefined);
+	const sandboxTouched = sandboxOverride !== undefined;
+	const sandboxEnabled = sandboxOverride ?? sandboxDefault ?? false;
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
 	const cwdId = useId();
@@ -101,6 +108,7 @@ export function AgentSpawnDialog({
 			await onSpawn({
 				profile: { kind: "coding", cwd: expanded!.length > 1 ? expanded!.replace(/\/+$/, "") : expanded! },
 				...(trimmedName ? { name: trimmedName } : {}),
+				...(projectId !== undefined ? { projectId } : {}),
 				...(trimmedProvider ? { provider: trimmedProvider } : {}),
 				...(trimmedModel ? { model: trimmedModel } : {}),
 				...(effectiveThinking ? { thinking: effectiveThinking } : {}),
@@ -233,6 +241,14 @@ export function AgentSpawnDialog({
 							)}
 						</div>
 					</div>
+					{projectId !== undefined && (
+						<div className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-1.5 text-meta" data-spawn-project-row="">
+							<span className="font-medium text-muted">Project</span>
+							<span className="min-w-0 truncate font-medium text-ink" data-spawn-project-value="">
+								{projectId === null ? "Unscoped" : (projectLabel ?? projectId)}
+							</span>
+						</div>
+					)}
 					{sandboxSupported && (
 						<div className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-2" data-spawn-sandbox-row="">
 							<div className="min-w-0">
@@ -255,8 +271,7 @@ export function AgentSpawnDialog({
 								checked={sandboxEnabled}
 								disabled={busy}
 								onCheckedChange={(checked) => {
-									setSandboxTouched(true);
-									setSandboxEnabled(checked);
+									setSandboxOverride(checked);
 								}}
 							/>
 						</div>

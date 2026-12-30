@@ -398,7 +398,19 @@ export function CompanionDock({
 				{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 				{...(readyListFolders ? { listFolders: readyListFolders } : {})}
 				{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
-				{...(place ? { onOpenSpawnDialog: () => shell.setSpawningAgent({ node: ready.info.id, place }) } : {})}
+				{...(place
+					? {
+							onOpenSpawnDialog: (ctx) =>
+								shell.setSpawningAgent({
+									node: ready.info.id,
+									place,
+									...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
+									...(ctx && ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+									...(ctx?.projectLabel ? { projectLabel: ctx.projectLabel } : {}),
+									...(ctx?.repoKey !== undefined ? { repoKey: ctx.repoKey } : {}),
+								}),
+						}
+					: {})}
 				onSubmitDraft={agentCtrl.submitCompanionDraft}
 				{...(companionMode === "agent" && boundAgentInfo ? { agent: boundAgentInfo, thread: boundAgentThread } : {})}
 				highlightsOpen={false}
@@ -588,6 +600,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					loading={botsCtrl.loadingList || botsCtrl.loadingDetail}
 					error={botsCtrl.error}
 					onDismissError={botsCtrl.clearError}
+					cloudUnavailable={botsCtrl.cloudUnavailable}
+					cloudUnavailableMessage={botsCtrl.cloudUnavailableMessage}
 					activeTab={botsCtrl.activeTab}
 					onSelectTab={botsCtrl.setActiveTab}
 					deliveriesByWebhook={botsCtrl.deliveriesByWebhook}
@@ -856,7 +870,16 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
 								onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
 								onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}
-								onOpenSpawnDialog={() => shell.setSpawningAgent({ node: ready.info.id, place: place! })}
+								onOpenSpawnDialog={(ctx) =>
+									shell.setSpawningAgent({
+										node: ready.info.id,
+										place: place!,
+										...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
+										...(ctx && ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+										...(ctx?.projectLabel ? { projectLabel: ctx.projectLabel } : {}),
+										...(ctx?.repoKey !== undefined ? { repoKey: ctx.repoKey } : {}),
+									})
+								}
 								terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
 								agents={agentsMap}
 								agentThreads={ready.agentThreads}

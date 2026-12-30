@@ -86,6 +86,7 @@ function createRoutingFetch({
 	projects = [],
 	botsStatus,
 	projectsStatus,
+	features = ["inline_timing_v1", "model_catalog", "bots", "cloud_bots", "relay"],
 	onPostMessage,
 	onSaveRoom,
 }: {
@@ -94,6 +95,7 @@ function createRoutingFetch({
 	projects?: LogicalProject[];
 	botsStatus?: number;
 	projectsStatus?: number;
+	features?: string[];
 	onPostMessage?: (body: Record<string, unknown>) => Response | null;
 	onSaveRoom?: (body: Record<string, unknown>) => Response | null;
 }) {
@@ -101,15 +103,18 @@ function createRoutingFetch({
 		online: [onlineSession("s-lead", { name: "Lead", handle: "Milo", project: "pika" })],
 		handles: { "s-lead": "Milo" },
 		relayRooms: rooms,
+		features,
 	});
 	const postedRooms: Record<string, unknown>[] = [];
 	const postedMessages: Record<string, unknown>[] = [];
+	let botsGetCount = 0;
 
 	const fetchImpl: typeof fetch = async (input, init) => {
 		const url = new URL(String(input), "http://localhost");
 		const method = init?.method ?? "GET";
 		if (method === "GET" && url.pathname === "/api/v1/bots") {
-			if (botsStatus) return json({ error: "not_found" }, botsStatus);
+			botsGetCount += 1;
+			if (botsStatus) return json({ error: "bots_cloud_required" }, botsStatus);
 			return json({ bots });
 		}
 		if (method === "GET" && url.pathname === "/api/v1/projects") {
@@ -147,7 +152,7 @@ function createRoutingFetch({
 		return base.fetch(input, init);
 	};
 
-	return { fetch: fetchImpl, postedRooms, postedMessages, base };
+	return { fetch: fetchImpl, postedRooms, postedMessages, base, getBotsGetCount: () => botsGetCount };
 }
 
 describe("Decoupled #room Cloud Bot mention & routing UI", () => {
@@ -523,5 +528,32 @@ describe("Decoupled #room Cloud Bot mention & routing UI", () => {
 		}, firstRender);
 		expect($('[data-imessage-room-project="proj_unlisted"]')?.textContent).toBe("proj_unlisted");
 		expect($('[role="alert"]')).toBeNull();
+	});
+
+	it("skips GET /api/v1/bots completely on standalone health lacking cloud_bots", async () => {
+		const at = nowIso();
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "standalone-room",
+						kind: "custom",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: 0,
+						members: [makeMember("s-lead", "Lead", "Milo")],
+					},
+					messages: [],
+				},
+			],
+			features: ["inline_timing_v1", "model_catalog", "bots", "relay"],
+			botsStatus: 404,
+		});
+
+		renderApp("/chatrooms/standalone-room", server.fetch);
+		await waitFor(() => {
+			expect($("[data-imessage-active-title]")?.textContent).toBe("#standalone-room");
+		}, firstRender);
+		expect(server.getBotsGetCount()).toBe(0);
 	});
 });

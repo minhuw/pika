@@ -42,7 +42,7 @@ import type { HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import type { SendOutcome } from "../message-drafts";
-import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
+import type { DraftNodeOption, DraftThreadSubmitParams, OpenSpawnDialogContext } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
 import type { BotCatalogEntry } from "./cloudCollaboration";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
@@ -145,7 +145,7 @@ export interface WorkspaceViewProps {
 	onCloseHighlights?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<SendOutcome>;
-	onOpenSpawnDialog?: () => void;
+	onOpenSpawnDialog?: (context?: OpenSpawnDialogContext) => void;
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;

@@ -18,6 +18,7 @@ import type {
 	ProvidersSettingsResponse,
 	PutProviderInput,
 } from "../src/lib/types";
+import { NodeRequestError } from "../src/nodes/channel";
 import { ClientSettingsView } from "../src/nodes/chrome/ClientSettingsView";
 import type { NodesClient } from "../src/nodes/client";
 import { nodeCrypto } from "./support/fakeNode";
@@ -603,5 +604,148 @@ describe("Zero per-node provider overrides & zero legacy cloud/bot feature toggl
 		expect(cloudToggle).not.toBeNull();
 		fireEvent.click(cloudToggle);
 		await waitFor(() => expect(q("[data-node-cloud-control='node-old']")).not.toBeNull());
+	});
+});
+
+describe("QA regression (#11) — non-clipping provider hints & clean Magpie quota empty state", () => {
+	it("renders full-width Base URL & API Key fields with concise non-clipping placeholders, wrapped hints, and grid model row", async () => {
+		const initial = makeResponse({
+			revision: 1,
+			snapshotRev: 1,
+			providers: [
+				makeProvider({
+					id: "qa-local",
+					name: "QA Edited",
+					kind: "direct",
+					baseUrl: "http://127.0.0.1:46185/v1",
+					hasApiKey: true,
+					keyHint: "••••only",
+					models: [{ id: "qa-model" }],
+				}),
+			],
+		});
+		renderSection(async () => jsonResponse(initial));
+
+		await waitFor(() => expect(q("[data-provider-row='qa-local']")).not.toBeNull());
+
+		// Saved Direct provider: Base URL and API Key span full width (`sm:col-span-2`)
+		const savedUrlInput = q<HTMLInputElement>("[data-provider-url='0']")!;
+		const savedKeyInput = q<HTMLInputElement>("[data-provider-key='0']")!;
+		expect(savedUrlInput.closest(".sm\\:col-span-2")).not.toBeNull();
+		expect(savedKeyInput.closest(".sm\\:col-span-2")).not.toBeNull();
+		expect(savedUrlInput.placeholder).toBe("https://api.openai.com/v1");
+		expect(q("[data-provider-url-hint='0']")?.textContent).toContain("http://127.0.0.1:11434/v1");
+		expect(savedKeyInput.placeholder).toBe("Leave blank to keep saved key");
+		expect(q("[data-provider-key-hint='0']")?.textContent).toContain("••••only");
+
+		// Portable models row uses responsive grid with concise model ID placeholder
+		const addRow = q("[data-provider-model-add-row='0']")!;
+		expect(addRow.className).toContain("grid");
+		const modelIdInput = q<HTMLInputElement>("[data-provider-model-id-input='0']")!;
+		expect(modelIdInput.placeholder).toBe("e.g. claude-sonnet-4-5");
+
+		// Adding a new Direct provider also shows concise placeholders and non-clipped hints
+		fireEvent.click(q("[data-provider-add-direct]")!);
+		const newUrlInput = q<HTMLInputElement>("[data-provider-url='1']")!;
+		const newKeyInput = q<HTMLInputElement>("[data-provider-key='1']")!;
+		expect(newUrlInput.placeholder).toBe("https://api.openai.com/v1");
+		expect(newKeyInput.placeholder).toBe("sk-...");
+		expect(q("[data-provider-url-hint='1']")?.textContent).toContain("https://api.openai.com/v1");
+		expect(q("[data-provider-key-hint='1']")?.textContent).toMatch(/local loopback/i);
+	});
+
+	it("does NOT show a failed Magpie quota error banner on a clean tenant or direct-only tenant, and fetches once Magpie is configured", async () => {
+		let providersState = makeResponse({ revision: 0, snapshotRev: 0, providers: [] });
+		const nodeView = makeNodeView("n1", [], {
+			name: "QA Mac",
+			capabilities: ["terminal", "files", "agent", "magpie-quota"],
+		});
+		const snap = { status: "open" as const, nodes: [nodeView] };
+		const fetchMagpieQuota = vi.fn(async () => {
+			throw new NodeRequestError({
+				code: "quota_unavailable",
+				message: "Magpie quotas request failed; check gateway availability, API credentials, and sharing permissions.",
+			});
+		});
+		const mockClient = {
+			subscribe: () => () => {},
+			getSnapshot: () => snap,
+			hasCapability: (_id: string, cap: string) => cap === "magpie-quota",
+			peekMagpieQuota: () => undefined,
+			fetchMagpieQuota,
+			channel: () => ({}),
+			clientRole: () => "admin",
+		} as unknown as NodesClient;
+
+		const fetchImpl: typeof fetch = async (input) => {
+			const url = String(input);
+			if (url.includes("/api/health")) {
+				return jsonResponse({ ok: true, version: "0.11.0", basePath: "/", features: ["nodes"] });
+			}
+			if (url.includes("/api/v1/settings/providers")) {
+				return jsonResponse(providersState);
+			}
+			return jsonResponse({});
+		};
+
+		// 1) Clean tenant with 0 providers: calm unconfigured state, ZERO fetchMagpieQuota calls, ZERO error banner
+		const { unmount } = renderWithApi(
+			<ClientSettingsView
+				section="models"
+				onSelectSection={() => {}}
+				onClose={() => {}}
+				workspace={{ client: mockClient, nodes: [nodeView] }}
+			/>,
+			fetchImpl,
+			"/settings/models",
+		);
+
+		await waitFor(() => expect(q("[data-magpie-quota-unconfigured]")).not.toBeNull());
+		expect(q("[data-magpie-quota-error]")).toBeNull();
+		expect(q<HTMLButtonElement>("[data-magpie-quota-refresh]")?.disabled).toBe(true);
+		expect(fetchMagpieQuota).not.toHaveBeenCalled();
+		unmount();
+
+		// 2) Direct-only tenant (no Magpie configured): still calm unconfigured, ZERO fetchMagpieQuota calls
+		providersState = makeResponse({
+			revision: 1,
+			snapshotRev: 1,
+			providers: [makeProvider({ id: "qa-local", name: "QA Local", kind: "direct", baseUrl: "http://127.0.0.1:46185/v1" })],
+		});
+		const { unmount: unmountDirect } = renderWithApi(
+			<ClientSettingsView
+				section="models"
+				onSelectSection={() => {}}
+				onClose={() => {}}
+				workspace={{ client: mockClient, nodes: [nodeView] }}
+			/>,
+			fetchImpl,
+			"/settings/models",
+		);
+
+		await waitFor(() => expect(q("[data-magpie-quota-unconfigured]")).not.toBeNull());
+		expect(q("[data-magpie-quota-error]")).toBeNull();
+		expect(fetchMagpieQuota).not.toHaveBeenCalled();
+		unmountDirect();
+
+		// 3) Configured Magpie provider: DOES query quota and reports real failure if gateway fails
+		providersState = makeResponse({
+			revision: 2,
+			snapshotRev: 2,
+			providers: [makeProvider({ id: "magpie", name: "Magpie", kind: "magpie", enabled: true })],
+		});
+		renderWithApi(
+			<ClientSettingsView
+				section="models"
+				onSelectSection={() => {}}
+				onClose={() => {}}
+				workspace={{ client: mockClient, nodes: [nodeView] }}
+			/>,
+			fetchImpl,
+			"/settings/models",
+		);
+
+		await waitFor(() => expect(q("[data-magpie-quota-error]")).not.toBeNull());
+		expect(fetchMagpieQuota).toHaveBeenCalledTimes(1);
 	});
 });

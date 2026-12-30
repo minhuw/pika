@@ -956,7 +956,7 @@ export function UnifiedProvidersSection({
 												</Select>
 											</div>
 
-											<div className="min-w-0">
+											<div className="min-w-0 sm:col-span-2">
 												<label className="mb-1 block text-meta font-medium text-muted">
 													Base URL
 													<Input
@@ -972,11 +972,7 @@ export function UnifiedProvidersSection({
 																),
 															);
 														}}
-														placeholder={
-															row.kind === "magpie"
-																? "https://magpie.example.com or http://127.0.0.1:3425"
-																: "https://api.openai.com/v1 or http://127.0.0.1:11434/v1"
-														}
+														placeholder={row.kind === "magpie" ? "https://magpie.example.com" : "https://api.openai.com/v1"}
 														aria-label={`Provider Base URL ${idx + 1}`}
 														spellCheck={false}
 														autoComplete="off"
@@ -984,9 +980,14 @@ export function UnifiedProvidersSection({
 														className="mt-1"
 													/>
 												</label>
+												<p className="mt-0.5 text-meta text-subtle" data-provider-url-hint={idx}>
+													{row.kind === "magpie"
+														? "Gateway origin, e.g. https://magpie.example.com or http://127.0.0.1:3425"
+														: "Endpoint URL, e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1"}
+												</p>
 											</div>
 
-											<div className="min-w-0">
+											<div className="min-w-0 sm:col-span-2">
 												<label className="mb-1 block text-meta font-medium text-muted">
 													API Key
 													<div className="relative mt-1 flex items-center">
@@ -1003,10 +1004,10 @@ export function UnifiedProvidersSection({
 																row.clearApiKey
 																	? "Saved key will be removed on save"
 																	: row.hasApiKey && originChanged
-																		? "Origin changed — enter new API key or clear saved key"
+																		? "Origin changed — enter new key or clear saved key"
 																		: row.hasApiKey
-																			? `Saved (${row.keyHint ?? "••••"}) — leave blank to keep`
-																			: "sk-... (optional for local loopback)"
+																			? "Leave blank to keep saved key"
+																			: "sk-..."
 															}
 															aria-label={`Provider API Key ${idx + 1}`}
 															spellCheck={false}
@@ -1037,12 +1038,12 @@ export function UnifiedProvidersSection({
 														)}
 													</div>
 												</label>
-												<p className="mt-0.5 text-meta text-subtle">
+												<p className="mt-0.5 text-meta text-subtle" data-provider-key-hint={idx}>
 													{row.clearApiKey
 														? "Saved API key will be removed when saved."
 														: row.hasApiKey
 															? `Saved (${row.keyHint ?? "••••"}) · write-only.`
-															: "Write-only — plaintext is never returned after saving."}
+															: "Write-only; optional for local loopback endpoints."}
 												</p>
 											</div>
 
@@ -1261,7 +1262,7 @@ export function UnifiedProvidersSection({
 														</p>
 													)}
 
-													<div className="flex flex-wrap items-center gap-1.5">
+													<div className="grid gap-1.5 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_auto] sm:items-center" data-provider-model-add-row={idx}>
 														<Input
 															value={row.newModelId}
 															disabled={busy}
@@ -1276,11 +1277,10 @@ export function UnifiedProvidersSection({
 																	addModelToRow(idx);
 																}
 															}}
-															placeholder="Model ID (e.g. claude-sonnet-4-5)"
+															placeholder="e.g. claude-sonnet-4-5"
 															aria-label={`Add model ID for provider ${idx + 1}`}
 															spellCheck={false}
 															data-provider-model-id-input={idx}
-															className="min-w-[180px] flex-1"
 														/>
 														<Input
 															value={row.newModelName}
@@ -1299,7 +1299,7 @@ export function UnifiedProvidersSection({
 															placeholder="Display name (optional)"
 															aria-label={`Add model name for provider ${idx + 1}`}
 															data-provider-model-name-input={idx}
-															className="min-w-[140px] flex-1 font-sans"
+															className="font-sans"
 														/>
 														<Button
 															type="button"
@@ -1308,6 +1308,7 @@ export function UnifiedProvidersSection({
 															disabled={busy || !row.newModelId.trim()}
 															onClick={() => addModelToRow(idx)}
 															data-provider-model-add={idx}
+															className="shrink-0 justify-self-start sm:justify-self-auto"
 														>
 															<Icon name="plus" {...uiIcon(14)} />
 															<span>Add model</span>

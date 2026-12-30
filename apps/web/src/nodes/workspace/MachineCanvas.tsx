@@ -55,6 +55,14 @@ export function formatBytes(bytes: number | undefined): string {
 	return `${Math.round(bytes)} B`;
 }
 
+function isKnownWorkerRss(bytes: number | undefined): bytes is number {
+	return typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0;
+}
+
+export function formatWorkerRss(bytes: number | undefined): string {
+	return isKnownWorkerRss(bytes) ? formatBytes(bytes) : "—";
+}
+
 export function formatDurationMs(ms: number | undefined): string {
 	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
 	const seconds = Math.floor(ms / 1000);
@@ -269,10 +277,23 @@ export function MachineCanvas({
 	}, [visibleAgents]);
 
 	// Resource calculations
-	const workersRssTotal = useMemo(
-		() => (diagnostics?.workers ?? []).reduce((sum, w) => sum + (Number.isFinite(w.rssBytes) ? w.rssBytes : 0), 0),
-		[diagnostics?.workers],
-	);
+	const workerRssSummary = useMemo(() => {
+		const workers = diagnostics?.workers ?? [];
+		let knownCount = 0;
+		let totalBytes = 0;
+		for (const w of workers) {
+			if (isKnownWorkerRss(w.rssBytes)) {
+				knownCount += 1;
+				totalBytes += w.rssBytes;
+			}
+		}
+		return {
+			workerCount: workers.length,
+			knownCount,
+			totalBytes: knownCount > 0 ? totalBytes : undefined,
+		};
+	}, [diagnostics?.workers]);
+	const workersRssTotal = workerRssSummary.totalBytes ?? 0;
 	const daemonRss = diagnostics?.daemonRssBytes;
 	const hasHostMem =
 		diagnostics?.hostTotalMemBytes !== undefined &&
@@ -449,7 +470,13 @@ export function MachineCanvas({
 								{hostMemRatio !== undefined && <MeterBar ratio={hostMemRatio} />}
 								<div className="truncate text-meta text-subtle tnum">
 									{daemonRss !== undefined
-										? `Daemon ${formatBytes(daemonRss)}${workersRssTotal > 0 ? ` · Workers ${formatBytes(workersRssTotal)}` : ""}`
+										? `Daemon ${formatBytes(daemonRss)}${
+												workerRssSummary.totalBytes !== undefined
+													? ` · Workers ${formatBytes(workerRssSummary.totalBytes)}`
+													: workerRssSummary.workerCount > 0
+														? " · Workers —"
+														: ""
+											}`
 										: "Waiting for diagnostics"}
 								</div>
 							</div>
@@ -700,8 +727,17 @@ export function MachineCanvas({
 											{worker && (
 												<div className="hidden shrink-0 items-center gap-3 font-mono text-meta text-muted tnum sm:flex" data-machine-agent-worker={worker.pid}>
 													<span {...tip(`Worker PID ${worker.pid}`)}>PID {worker.pid}</span>
-													<span {...tip(worker.heapUsedBytes !== undefined ? `Heap ${formatBytes(worker.heapUsedBytes)}` : "Worker RSS")}>
-														{formatBytes(worker.rssBytes)}
+													<span
+														data-machine-agent-rss={worker.agentId ?? worker.rootSessionId}
+														{...tip(
+															isKnownWorkerRss(worker.rssBytes)
+																? worker.heapUsedBytes !== undefined && worker.heapUsedBytes > 0
+																	? `Heap ${formatBytes(worker.heapUsedBytes)}`
+																	: "Worker RSS"
+																: "Worker RSS unavailable",
+														)}
+													>
+														{formatWorkerRss(worker.rssBytes)}
 													</span>
 												</div>
 											)}

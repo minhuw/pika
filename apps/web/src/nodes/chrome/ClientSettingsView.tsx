@@ -3,6 +3,7 @@
  * Powers both the Workspace overlay and standalone `/settings/:section` routes.
  */
 
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMe } from "../../components/AuthGate";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
@@ -15,12 +16,13 @@ import { NodesSettingsSection } from "../../components/settings/NodesSettingsSec
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
 import { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
-import { UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
+import { PROVIDERS_SETTINGS_KEY, UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
 import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
+import { useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import {
 	type DesktopLocalNodePolicy,
@@ -167,6 +169,7 @@ function MagpieQuotaSection({
 	workspace?: SettingsWorkspaceContext;
 	refreshSignal: number;
 }) {
+	const api = useApi();
 	const runtime = useOptionalWorkspaceRuntime();
 	const client = workspace?.client ?? runtime?.client ?? null;
 	const hasExternalNodes = workspace?.nodes !== undefined;
@@ -189,6 +192,21 @@ function MagpieQuotaSection({
 				: [],
 		[allNodes, canFetchQuota, client],
 	);
+	const providersQuery = useQuery({
+		queryKey: PROVIDERS_SETTINGS_KEY,
+		queryFn: () => api.providersSettings(),
+		enabled: Boolean(client && quotaNodes.length > 0),
+		retry: false,
+	});
+	const hasConfiguredMagpie = useMemo(() => {
+		const tenantProviders = providersQuery.data?.providers ?? [];
+		if (tenantProviders.some((p) => p.kind === "magpie" && p.enabled)) return true;
+		if ((workspace?.providers ?? []).some((p) => p.providerId === "magpie" && p.models.length > 0)) return true;
+		return false;
+	}, [providersQuery.data?.providers, workspace?.providers]);
+	const knownUnconfigured = providersQuery.isSuccess && !hasConfiguredMagpie;
+	const waitingForProviders = providersQuery.isPending;
+
 	const nodeSelectId = useId();
 	const nodeItems = useMemo(() => quotaNodes.map((n) => ({ value: n.info.id, label: n.info.name })), [quotaNodes]);
 	const [selectedNodeId, setSelectedNodeId] = useState<string>(() => quotaNodes[0]?.info.id ?? "");
@@ -244,11 +262,19 @@ function MagpieQuotaSection({
 	);
 
 	useEffect(() => {
-		if (!client || !activeNodeId) return;
+		if (!client || !activeNodeId || waitingForProviders) return;
+		if (knownUnconfigured) {
+			setReport(null);
+			setErrorCode(null);
+			setErrorText(null);
+			setLoading(false);
+			setUnsupported(false);
+			return;
+		}
 		const controller = new AbortController();
 		void loadQuota(refreshSignal > 0, controller.signal);
 		return () => controller.abort();
-	}, [activeNodeId, client, loadQuota, refreshSignal]);
+	}, [activeNodeId, client, knownUnconfigured, loadQuota, refreshSignal, waitingForProviders]);
 
 	if (!client || !activeNode || unsupported) return null;
 
@@ -296,9 +322,15 @@ function MagpieQuotaSection({
 					)}
 					<button
 						type="button"
-						disabled={loading}
+						disabled={loading || waitingForProviders || knownUnconfigured}
 						onClick={() => void loadQuota(true)}
-						title={loading ? "Refreshing quota…" : "Refresh Magpie quota"}
+						title={
+							knownUnconfigured
+								? "Configure a Magpie Gateway provider to refresh quota"
+								: loading
+									? "Refreshing quota…"
+									: "Refresh Magpie quota"
+						}
 						aria-label="Refresh Magpie quota"
 						data-magpie-quota-refresh=""
 						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
@@ -312,11 +344,11 @@ function MagpieQuotaSection({
 				Live provider and subscription quota windows reported by {activeNode.info.name}. Account identifiers and API keys are never shown.
 			</p>
 
-			{loading && !report ? (
+			{(loading && !report) || waitingForProviders ? (
 				<div className="mt-3" data-magpie-quota-loading="">
 					<SkeletonLines lines={2} />
 				</div>
-			) : errorCode === "magpie_unconfigured" ? (
+			) : knownUnconfigured || errorCode === "magpie_unconfigured" ? (
 				<div className="mt-3 border-y border-line py-3 text-meta text-muted" data-magpie-quota-unconfigured="">
 					Magpie is not configured on {activeNode.info.name}. Configure a Magpie Gateway provider in Model Providers above to view subscription quota.
 				</div>

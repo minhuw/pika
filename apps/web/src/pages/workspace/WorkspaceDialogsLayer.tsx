@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useMemo } from "react";
+import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useEffect, useMemo, useState } from "react";
 import type { NavigateFunction } from "react-router";
 import { cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { useSigningOut } from "../../components/Layout";
@@ -30,6 +30,7 @@ import { AgentSpawnDialog } from "../../nodes/workspace/AgentSpawnDialog";
 import { DevLatencyHud } from "../../nodes/workspace/DevLatencyHud";
 import { addTab, agentTab, closeTab, fileTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode, worktreeCards } from "../../nodes/workspace/places";
+import { loadAgentProjectBindings, saveAgentProjectBinding } from "../../nodes/workspace/projectContext";
 import { agentMark } from "../../nodes/workspace/status";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../../nodes/workspace/WorkspaceDialogs";
@@ -159,6 +160,8 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	workspaceSyncSeqRef: MutableRefObject<number>;
 	setAgentWorkspaceOverrides: Dispatch<SetStateAction<Map<string, string | null>>>;
 	onConfirmRemoveProject: (target: RemovingProjectTarget) => void;
+	/** Remembers an owner's explicit M:N logical `projectId` (or `null` for Unscoped) on spawned agents. */
+	onRememberAgentProject?: (targetNodeId: string, agentId: string, projectId: string | null) => void;
 	/** Before a tab is closed without saving. */
 	discardUnsaved: (node: string, tabId: string) => void;
 }
@@ -199,6 +202,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		workspaceSyncSeqRef,
 		setAgentWorkspaceOverrides,
 		onConfirmRemoveProject,
+		onRememberAgentProject,
 		discardUnsaved,
 	} = props;
 
@@ -228,6 +232,30 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		notice,
 		busy,
 	} = useWorkspaceShellSelector(useShallow(selectWorkspaceDialogs));
+
+	const spawningNodeId = spawningAgent?.node;
+	const spawningSandboxSupported = Boolean(spawningNodeId && nodeHasCapability(viewOf(spawningNodeId), "sandbox"));
+	const [sandboxDefaultByNode, setSandboxDefaultByNode] = useState<Record<string, boolean | undefined>>({});
+	useEffect(() => {
+		if (!spawningAgent || !spawningSandboxSupported || !client || typeof client.nodeSandboxStatus !== "function") return;
+		const targetNode = spawningAgent.node;
+		let cancelled = false;
+		void client
+			.nodeSandboxStatus(targetNode)
+			.then((res) => {
+				if (cancelled) return;
+				const enabled = res?.diagnostic?.defaultEnabled;
+				setSandboxDefaultByNode((prev) => (prev[targetNode] === enabled ? prev : { ...prev, [targetNode]: enabled }));
+			})
+			.catch(() => {
+				if (cancelled) return;
+				setSandboxDefaultByNode((prev) => (prev[targetNode] === undefined ? prev : { ...prev, [targetNode]: undefined }));
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [client, spawningAgent, spawningSandboxSupported]);
+	const spawningSandboxDefault = spawningNodeId ? sandboxDefaultByNode[spawningNodeId] : undefined;
 
 	const multiNode = props.snapshot.nodes.length > 1;
 	const quickOpenThreads = useMemo<QuickOpenThreadItem[]>(() => {
@@ -356,18 +384,25 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 			)}
 			{spawningAgent && (
 				<AgentSpawnDialog
-					key={`${spawningAgent.node}:${spawningAgent.place}`}
+					key={`${spawningAgent.node}:${spawningAgent.place}:${spawningAgent.cwd ?? ""}:${spawningAgent.projectId === null ? "__null__" : (spawningAgent.projectId ?? "")}`}
 					nodeId={spawningAgent.node}
 					{...folderPickerProps(spawningAgent.node, "Choose working directory on")}
-					defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
+					defaultCwd={spawningAgent.cwd ?? placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
 					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
 					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
-					sandboxSupported={nodeHasCapability(viewOf(spawningAgent.node), "sandbox")}
+					sandboxSupported={spawningSandboxSupported}
+					{...(spawningSandboxDefault !== undefined ? { sandboxDefault: spawningSandboxDefault } : {})}
+					{...(spawningAgent.projectId !== undefined ? { projectId: spawningAgent.projectId } : {})}
+					{...(spawningAgent.projectLabel ? { projectLabel: spawningAgent.projectLabel } : {})}
 					onConnectProvider={() => shell.openClientSettings("models")}
 					onSpawn={async (params) => {
 						const { node, place: targetPlace } = spawningAgent;
 						const ws = hub.get(node);
 						const created = await nodeClient().spawnAgent(node, params);
+						if (params.projectId !== undefined) {
+							saveAgentProjectBinding(loadAgentProjectBindings(), `${node}:${created.agentId}`, params.projectId);
+							onRememberAgentProject?.(node, created.agentId, params.projectId);
+						}
 						ws.knowAgent(created.agentId);
 						const tab = agentTab(created.agentId);
 						ws.update(targetPlace, (current) => addTab(current, tab), { tabId: tab.id });

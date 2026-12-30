@@ -7,6 +7,7 @@
  * - Legacy Deck keys (`local:<name>@node:<id>`) and raw unhashed browser paths are strictly rejected.
  */
 import type { LogicalProject, ProjectRepoLink } from "../../lib/types";
+import { sha256TextHex } from "../../lib/sha256";
 import type { Checkout } from "../contract";
 
 export type ProjectContextMode = "none" | "single" | "multi";
@@ -303,18 +304,50 @@ export function resolveDefaultProjectContext(params: {
 }
 
 /**
- * Resolves a canonical physical key for a checkout, preferring a canonical `serverKey` and falling back to
- * normalizing `checkout.repository`. Never produces legacy `local:<name>@node:<id>` keys.
+ * Canonicalizes a project root path for stable `local:<nodeId>:<sha256_16(root)>` hashing,
+ * matching `packages/pika-node/src/repository.ts` and `crates/pika-core/src/util.rs`.
+ */
+export function canonicalizeProjectRoot(path: string): string {
+	const trimmed = path.trim();
+	if (trimmed === "/" || trimmed === "\\") return trimmed;
+	if (/^[a-zA-Z]:[/\\]$/.test(trimmed)) return trimmed;
+	const stripped = trimmed.replace(/[/\\]+$/, "");
+	return stripped.length > 0 ? stripped : trimmed.slice(0, 1);
+}
+
+/**
+ * Computes the canonical local-only physical project key `local:<nodeId>:<sha256_16(canonicalRootPath)>`
+ * matching `pika-node` (`localProjectKey`) and `pika-core` (`local_project_key`).
+ */
+export function computeLocalProjectKey(nodeId: string, canonicalRootPath: string): string | null {
+	const safeNode = nodeId.trim().replace(/[\s:\u0000-\u001f\u007f-\u009f]+/gu, "_").slice(0, 128);
+	if (!safeNode || LOCAL_NODE_INVALID_RE.test(safeNode)) return null;
+	const normalizedRoot = canonicalizeProjectRoot(canonicalRootPath);
+	if (!normalizedRoot) return null;
+	const hash = sha256TextHex(normalizedRoot).slice(0, 16);
+	const key = `local:${safeNode}:${hash}`;
+	return isCanonicalRepoKey(key) ? key : null;
+}
+
+/**
+ * Resolves a canonical physical key for a checkout, preferring a canonical `serverKey`, falling back to
+ * normalizing `checkout.repository`, and finally deriving `local:<nodeId>:<sha256_16(checkout.path)>`
+ * for remote-less local Git repos and folders. Never produces legacy `local:<name>@node:<id>` keys.
  */
 export function resolveCheckoutRepoKey(
-	checkout: Pick<Checkout, "repository"> | null | undefined,
+	checkout: (Pick<Checkout, "repository"> & Partial<Pick<Checkout, "path">>) | null | undefined,
 	serverKey?: string | null,
+	nodeId?: string | null,
 ): string | null {
 	if (serverKey && isCanonicalRepoKey(serverKey.trim())) {
 		return serverKey.trim();
 	}
 	if (checkout?.repository) {
-		return normalizeCanonicalRepoKey(checkout.repository);
+		const repoKey = normalizeCanonicalRepoKey(checkout.repository);
+		if (repoKey) return repoKey;
+	}
+	if (nodeId && checkout?.path) {
+		return computeLocalProjectKey(nodeId, checkout.path);
 	}
 	return null;
 }

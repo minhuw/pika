@@ -951,7 +951,7 @@ type ViewProps = AgentRailProps & {
 	onlyNeeds: boolean;
 };
 
-const isFoldOpen = (props: ViewProps, key: string) => Boolean(props.filter) || !props.prefs.folded.includes(key);
+const isFoldOpen = (props: ViewProps, key: string) => Boolean(props.filter || props.onlyNeeds) || !props.prefs.folded.includes(key);
 const filterAgents = (props: ViewProps) => props.allAgents.filter((agent) => shownByFilter(props, agent));
 
 function ToolbarButton({
@@ -1017,9 +1017,20 @@ function GroupCard({
 	);
 }
 
-function RailEmptyNotice({ filter, empty, showNoThreads = false }: { filter: string; empty: boolean; showNoThreads?: boolean }) {
+function RailEmptyNotice({
+	filter,
+	onlyNeeds = false,
+	empty,
+	showNoThreads = false,
+}: {
+	filter: string;
+	onlyNeeds?: boolean;
+	empty: boolean;
+	showNoThreads?: boolean;
+}) {
 	if (!empty) return null;
 	if (filter) return <p className="px-2 py-2 text-talk text-subtle" role="status" data-no-matches="">No threads match “{filter}”</p>;
+	if (onlyNeeds) return <p className="px-2 py-2 text-talk text-subtle" role="status" data-no-needs-matches="">No agents need attention</p>;
 	return showNoThreads ? <p className="px-2 py-2 text-talk text-subtle" data-empty-threads="">No threads yet</p> : null;
 }
 
@@ -1089,13 +1100,16 @@ function RunningCountPill({ count }: { count: number }) {
 	);
 }
 
-function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
+function matchesNeedsFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
 	if (!agent) return false;
-	if (props.onlyNeeds) {
-		const section = props.inbox.placements.get(agent.key)?.section;
-		if (section !== "needs" && section !== "failed") return false;
-	}
-	return !props.filter || agentMatches(agent, props.filter);
+	if (!props.onlyNeeds) return true;
+	const section = props.inbox.placements.get(agent.key)?.section;
+	return section === "needs" || section === "failed";
+}
+
+function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
+	if (!matchesNeedsFilter(props, agent)) return false;
+	return !props.filter || agentMatches(agent!, props.filter);
 }
 
 const SECTION_TOGGLE =
@@ -1260,7 +1274,7 @@ function StatusView(props: ViewProps) {
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice filter={filter} empty={matching === 0} showNoThreads />
+			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={matching === 0} showNoThreads />
 			{SECTIONS.map((section) => {
 				const sectionAgents = inbox.layout[section].map((key) => props.agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
 				if (section === "needs") {
@@ -1405,18 +1419,21 @@ function WorkspaceGroupView(props: ViewProps) {
 	const matchingAgents = filterAgents(props);
 	const { groups, ungrouped } = useMemo(() => groupAgentsByWorkspace(matchingAgents, workspaces, order, agentWorkspaceOverrides), [matchingAgents, workspaces, order, agentWorkspaceOverrides]);
 	const lower = filter.toLowerCase();
-	const visibleGroups = filter
-		? groups.filter((g) => g.agents.length > 0 || g.workspace.name.toLowerCase().includes(lower) || g.workspace.roomName.toLowerCase().includes(lower))
-		: groups;
+	const visibleGroups = props.onlyNeeds
+		? groups.filter((g) => g.agents.length > 0)
+		: filter
+			? groups.filter((g) => g.agents.length > 0 || g.workspace.name.toLowerCase().includes(lower) || g.workspace.roomName.toLowerCase().includes(lower))
+			: groups;
 	const multiNode = nodes.length > 1;
 	const ungroupedOpen = isFoldOpen(props, "ws:ungrouped");
 	const secondaryTagOf = !multiNode ? compactProjectTag : undefined;
+	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0 && ungrouped.length === 0} />
-			{!filter && workspaces.length === 0 && (
+			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={visibleGroups.length === 0 && ungrouped.length === 0 && !hasPinnedAttention} />
+			{!filter && !props.onlyNeeds && workspaces.length === 0 && (
 				<div className="rounded-sm border border-[var(--ws-line,var(--color-line))] p-3 text-meta text-subtle" data-no-workspaces="">
 					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
@@ -1534,11 +1551,16 @@ function MachineGroupView(props: ViewProps) {
 	const { nodes, order, inbox, fold, filter, currentNode, onNode, onNodeMenu, ops, railNodeOf } = props;
 	const matchingAgents = filterAgents(props);
 	const groups = useMemo(() => groupAgentsByMachine(nodes, matchingAgents, order), [nodes, matchingAgents, order]);
-	const visibleGroups = filter ? groups.filter((g) => g.agents.length > 0 || g.node.info.name.toLowerCase().includes(filter.toLowerCase())) : groups;
+	const visibleGroups = props.onlyNeeds
+		? groups.filter((g) => g.agents.length > 0)
+		: filter
+			? groups.filter((g) => g.agents.length > 0 || g.node.info.name.toLowerCase().includes(filter.toLowerCase()))
+			: groups;
+	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 
 	return (
 		<>
-			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0} />
+			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={visibleGroups.length === 0 && !hasPinnedAttention} />
 			{visibleGroups.map(({ node: view, agents: list }) => {
 				const nodeId = view.info.id;
 				const state = nodeLinkState(view);
@@ -1642,11 +1664,12 @@ function DirectoryGroupView(props: ViewProps) {
 	const matchingAgents = filterAgents(props);
 	const groups = useMemo(() => groupAgentsByDirectory(matchingAgents, homeOf, order), [matchingAgents, homeOf, order]);
 	const multiNode = nodes.length > 1;
+	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice filter={filter} empty={groups.length === 0} showNoThreads />
+			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={groups.length === 0 && !hasPinnedAttention} showNoThreads />
 			{groups.map((group) => {
 				const row = `dir:${group.key}`;
 				const open = isFoldOpen(props, row);
@@ -1815,21 +1838,37 @@ function ProjectGroupView(props: ViewProps) {
 	);
 
 	const lowerFilter = filter.toLowerCase();
-	const visibleGroups = useMemo(
-		() =>
-			filter
-				? groups.filter(
-						(g) =>
-							g.displayName.toLowerCase().includes(lowerFilter) ||
-							g.projectKey.toLowerCase().includes(lowerFilter) ||
-							Boolean(g.repository?.toLowerCase().includes(lowerFilter)) ||
-							Boolean(g.singleNodeProject && projectMatches(g.singleNodeProject.project, filter)) ||
-							Boolean(g.railProjects?.some(({ project }) => projectMatches(project, filter))) ||
-							g.agents.some((agent) => shownByFilter(props, agent)),
-					)
-				: groups,
-		[groups, filter, lowerFilter, props],
-	);
+	const visibleGroups = useMemo(() => {
+		const singleNodeAgentsOf = (g: ProjectGroupItem): RailAgent[] => {
+			if (!g.singleNodeProject) return [];
+			const byPlace = byPlaceByNode.get(g.singleNodeProject.nodeId);
+			if (!byPlace) return [];
+			return g.singleNodeProject.project.checkouts.flatMap(({ worktrees }) =>
+				worktrees.flatMap((wt) => byPlace.get(wt.place) ?? []),
+			);
+		};
+		const matchesProjectText = (g: ProjectGroupItem): boolean =>
+			g.displayName.toLowerCase().includes(lowerFilter) ||
+			g.projectKey.toLowerCase().includes(lowerFilter) ||
+			Boolean(g.repository?.toLowerCase().includes(lowerFilter)) ||
+			Boolean(g.singleNodeProject && projectMatches(g.singleNodeProject.project, filter)) ||
+			Boolean(g.railProjects?.some(({ project }) => projectMatches(project, filter)));
+
+		if (props.onlyNeeds) {
+			return groups.filter((g) => {
+				const candidates = g.singleNodeProject ? [...g.agents, ...singleNodeAgentsOf(g)] : g.agents;
+				if (!filter) return candidates.some((agent) => matchesNeedsFilter(props, agent));
+				if (matchesProjectText(g)) return candidates.some((agent) => matchesNeedsFilter(props, agent));
+				return candidates.some((agent) => shownByFilter(props, agent));
+			});
+		}
+		if (filter) {
+			return groups.filter(
+				(g) => matchesProjectText(g) || g.agents.some((agent) => shownByFilter(props, agent)),
+			);
+		}
+		return groups;
+	}, [byPlaceByNode, groups, filter, lowerFilter, props]);
 
 	const shownSingleNodeIds = useMemo(
 		() => new Set(groups.flatMap((g) => (g.singleNodeProject ? [`${g.singleNodeProject.nodeId}\n${g.singleNodeProject.project.id}`] : []))),
@@ -1871,6 +1910,7 @@ function ProjectGroupView(props: ViewProps) {
 
 	const soleNode = nodes.length === 1 ? nodes[0] : undefined;
 	const hasProjectsAbove = visibleGroups.length + otherCards.length > 0;
+	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 	const projectContent = (
 		<>
 			{props.onOpenProjectManager && (
@@ -1885,7 +1925,7 @@ function ProjectGroupView(props: ViewProps) {
 					</button>
 				</div>
 			)}
-			<RailEmptyNotice filter={filter} empty={!hasProjectsAbove} />
+			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={!hasProjectsAbove && !hasPinnedAttention} />
 			{visibleGroups.map((group) =>
 				group.singleNodeProject ? (
 					renderProjectBlock(group.singleNodeProject.nodeId, group.singleNodeProject.project, { displayName: group.displayName, projectKey: group.projectKey, ...opt({ qualifier: group.qualifier }) })
@@ -1898,7 +1938,7 @@ function ProjectGroupView(props: ViewProps) {
 				const nodeId = view.info.id;
 				const rail = railNodeOf(nodeId);
 				const ready = view.link.kind === "ready";
-				const rest = filter
+				const rest = filter || props.onlyNeeds
 					? []
 					: (rail?.projects ?? []).filter(
 							(p) =>
@@ -1908,7 +1948,7 @@ function ProjectGroupView(props: ViewProps) {
 				const nodeMeta = (
 					<>
 						{ready && !rail && <p className="px-2 py-1.5 text-talk text-subtle" role="status">Listing repositories…</p>}
-						{ready && rail && rail.projects.length === 0 && !nodesWithAgents.has(nodeId) && !hasProjectsAbove && !filter && ops && (
+						{ready && rail && rail.projects.length === 0 && !nodesWithAgents.has(nodeId) && !hasProjectsAbove && !filter && !props.onlyNeeds && ops && (
 							<div className="px-2 py-2 text-meta text-subtle" data-no-projects={nodeId}>
 								<div className="space-y-1.5">
 									<p>{soleNode ? "No repositories yet." : `No repositories on ${view.info.name} yet.`}</p>
@@ -1996,7 +2036,7 @@ function CanonicalProjectBlock(
 		(group.displayName.toLowerCase().includes(lowerFilter) ||
 			group.projectKey.toLowerCase().includes(lowerFilter) ||
 			Boolean(group.repository?.toLowerCase().includes(lowerFilter)));
-	const list = group.agents.filter((a) => !filter || projectHit || shownByFilter(props, a));
+	const list = group.agents.filter((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)));
 	const matchingWorktreeCards =
 		filter && group.railProjects
 			? group.railProjects.flatMap(({ nodeId, project }) =>
@@ -2109,8 +2149,10 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 	} = props;
 	const row = projectRow(node, project);
 	const headingLabel = displayName ?? project.name;
-	const open = Boolean(filter) || !isCollapsed(node, project);
-	const list = project.checkouts.flatMap(({ worktrees }) => worktrees.flatMap((wt) => byPlace.get(wt.place) ?? []));
+	const open = Boolean(filter || props.onlyNeeds) || !isCollapsed(node, project);
+	const list = project.checkouts
+		.flatMap(({ worktrees }) => worktrees.flatMap((wt) => byPlace.get(wt.place) ?? []))
+		.filter((a) => matchesNeedsFilter(props, a));
 	const onlyEntry = !project.showPaths && project.checkouts.length === 1 ? project.checkouts[0] : undefined;
 	const only = onlyEntry?.checkout;
 	const singleWorktree = onlyEntry && onlyEntry.worktrees.length === 1 ? onlyEntry.worktrees[0] : undefined;
@@ -2120,7 +2162,9 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 	const editing = renaming === row || renaming === `${row}\ncheckout`;
 	const shortPath = only ? homePath(sanitize(only.path), home) : undefined;
 	const projectHit = Boolean(filter) && (projectMatches(project, filter) || headingLabel.toLowerCase().includes(filter.toLowerCase()));
-	const singleWorktreeAgents = singleWorktree ? (byPlace.get(singleWorktree.place) ?? []).filter((a) => !filter || projectHit || shownByFilter(props, a)) : [];
+	const singleWorktreeAgents = singleWorktree
+		? (byPlace.get(singleWorktree.place) ?? []).filter((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)))
+		: [];
 	const nodeLabel = showNodeBadge ? nodes.find((v) => v.info.id === node)?.info.name : undefined;
 
 	const projectMetaBadge =
@@ -2185,7 +2229,15 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 }
 
 function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: readonly RailWorktree[]; showPath: boolean }) {
-	const { node, home, checkout, worktrees, showPath, ops, renaming, setRenaming, commitRename, onCheckoutMenu, onPlace, parent } = props;
+	const { node, home, checkout, worktrees, showPath, ops, renaming, setRenaming, commitRename, onCheckoutMenu, onPlace, parent, byPlace, filter, projectHit } = props;
+	if (
+		props.onlyNeeds &&
+		!worktrees.some((wt) =>
+			(byPlace.get(wt.place) ?? []).some((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter))),
+		)
+	) {
+		return null;
+	}
 	const row = checkoutRow(node, checkout);
 	const path = homePath(sanitize(checkout.path), home);
 	const main = worktrees.find((wt) => wt.isMain) ?? worktrees[0];
@@ -2228,7 +2280,8 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWorktree }) {
 	const { node, home, checkout, worktree, byPlace, active, filter, projectHit, ops, onPlace, onWorktreeMenu, parent } = props;
 	const row = placeRow(node, worktree.place);
-	const list = (byPlace.get(worktree.place) ?? []).filter((a) => !filter || projectHit || shownByFilter(props, a));
+	const list = (byPlace.get(worktree.place) ?? []).filter((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)));
+	if (props.onlyNeeds && list.length === 0) return null;
 	if (filter && !projectHit && list.length === 0 && ![worktree.title, worktree.meta ?? ""].some((t) => t.toLowerCase().includes(filter.toLowerCase()))) return null;
 	const current = worktree.place === active;
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && !worktree.prunable);

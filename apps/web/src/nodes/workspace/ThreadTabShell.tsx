@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
-import { ApiContext } from "../../lib/api";
+import { ApiContext, ApiError, apiErrorCode, type PikaApi } from "../../lib/api";
 import { agentLabel, type AgentThreadState } from "../client";
 import { isAgentSandboxState, type NodeCloudControlMode } from "../contract";
 import { useOptionalWorkspaceRuntime } from "../runtime";
@@ -34,10 +34,10 @@ import {
 	needsCloudUpgrade,
 } from "./cloudCollaboration";
 import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
-import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
+import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "./DraftThreadView";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import { normalizeCanonicalRepoKey, resolveAgentMemoryScope, resolveDefaultProjectContext } from "./projectContext";
+import { computeLocalProjectKey, normalizeCanonicalRepoKey, resolveAgentMemoryScope, resolveCheckoutRepoKey, resolveDefaultProjectContext } from "./projectContext";
 import { ProjectContextSelector } from "./ProjectContextSelector";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
@@ -74,7 +74,7 @@ export interface ThreadTabShellProps {
 	onCreateWorkspace?: () => void;
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
-	onOpenSpawnDialog?: () => void;
+	onOpenSpawnDialog?: (context?: OpenSpawnDialogContext) => void;
 	onSubmitDraft?: (params: DraftThreadSubmitParams) => Promise<SendOutcome>;
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
@@ -142,6 +142,8 @@ const NOOP_ASYNC = () => Promise.resolve();
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_BOTS: readonly BotCatalogEntry[] = [];
 const EMPTY_LOGICAL_PROJECTS: readonly LogicalProject[] = [];
+/** Per-API-client latch once `GET /api/v1/bots` returns 404 / `bots_cloud_required` on standalone servers. */
+const botsCloudUnavailableApis = new WeakSet<PikaApi>();
 
 /** Unified 0-unmount Thread Canvas with single persistent `<ComposerDock>` and GPU FLIP glide across `draft <-> agent`. */
 export function ThreadTabShell(props: ThreadTabShellProps) {
@@ -231,13 +233,16 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		);
 	}, [agent, connected, isDraft, node, nodesClient]);
 
+	const agentId = agent?.agentId;
+	const hasAgentController = Boolean(agent?.controller);
+
 	const subscribeNodes = useCallback(
 		(listener: () => void) => (nodesClient ? nodesClient.subscribe(listener) : NOOP_SUBSCRIBE()),
 		[nodesClient],
 	);
 	const getCollabNodeView = useCallback(
-		() => (nodesClient && !isDraft && agent ? nodesClient.getSnapshot().nodes.find((view) => view.info.id === node) : undefined),
-		[agent, isDraft, node, nodesClient],
+		() => (nodesClient && !isDraft && agentId ? nodesClient.getSnapshot().nodes.find((view) => view.info.id === node) : undefined),
+		[agentId, isDraft, node, nodesClient],
 	);
 	const collabNodeView = useSyncExternalStore(subscribeNodes, getCollabNodeView, () => undefined);
 	const collabNodeVersion = collabNodeView ? (collabNodeView.link.kind === "ready" ? collabNodeView.link.welcome.version : collabNodeView.info.version) : undefined;
@@ -245,7 +250,15 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const collabNeedsUpgrade = needsCloudUpgrade(collabNodeView);
 
 	const [loadedCloudBots, setLoadedCloudBots] = useState<readonly BotCatalogEntry[] | null>(null);
-	const shouldLoadCloudBots = botsProp === undefined && loadedCloudBots === null && Boolean(api) && !isDraft && Boolean(agent) && (collabCloudCapable || Boolean(agent?.controller));
+	const botsUnavailableForApi = Boolean(api && botsCloudUnavailableApis.has(api));
+	const shouldLoadCloudBots =
+		botsProp === undefined &&
+		loadedCloudBots === null &&
+		Boolean(api) &&
+		!botsUnavailableForApi &&
+		!isDraft &&
+		Boolean(agentId) &&
+		(collabCloudCapable || hasAgentController);
 	useEffect(() => {
 		if (!shouldLoadCloudBots || !api) return;
 		let cancelled = false;
@@ -254,7 +267,10 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			.then((res) => {
 				if (!cancelled) setLoadedCloudBots(Array.isArray(res?.bots) ? (res.bots as unknown as readonly BotCatalogEntry[]) : EMPTY_BOTS);
 			})
-			.catch(() => {
+			.catch((cause) => {
+				if ((cause instanceof ApiError && cause.status === 404) || apiErrorCode(cause) === "bots_cloud_required") {
+					botsCloudUnavailableApis.add(api);
+				}
 				if (!cancelled) setLoadedCloudBots(EMPTY_BOTS);
 			});
 		return () => {
@@ -267,7 +283,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 
 	const [nodeCloudControlMode, setNodeCloudControlMode] = useState<NodeCloudControlMode | undefined>(undefined);
 	useEffect(() => {
-		if (isDraft || !agent || !nodesClient || !connected || !collabCloudCapable) {
+		if (isDraft || !agentId || !nodesClient || !connected || !collabCloudCapable) {
 			setNodeCloudControlMode(undefined);
 			return;
 		}
@@ -283,7 +299,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		return () => {
 			cancelled = true;
 		};
-	}, [agent, collabCloudCapable, connected, isDraft, node, nodesClient]);
+	}, [agentId, collabCloudCapable, connected, isDraft, node, nodesClient]);
 
 	const [assignProjectSelection, setAssignProjectSelection] = useState<{ agentId: string; projectId: string | null } | null>(null);
 	const agentRepoKey = useMemo(() => {
@@ -294,10 +310,14 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		}
 		if (agent.checkoutId) {
 			const checkout = checkouts.find((c) => c.id === agent.checkoutId);
-			if (checkout?.repository) return normalizeCanonicalRepoKey(checkout.repository);
+			const resolved = resolveCheckoutRepoKey(checkout, undefined, node);
+			if (resolved) return resolved;
+		}
+		if (agent.cwd) {
+			return computeLocalProjectKey(node, agent.cwd);
 		}
 		return null;
-	}, [agent, checkouts]);
+	}, [agent, checkouts, node]);
 	const explicitAssignProjectId =
 		agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
 	const boundAgentProjectId = agent?.projectId !== undefined ? agent.projectId : rememberedProjectId;

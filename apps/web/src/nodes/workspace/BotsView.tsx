@@ -1,5 +1,5 @@
 import { Plus, Shield } from "lucide-react";
-import { type MutableRefObject, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
@@ -23,6 +23,7 @@ import {
 	type UpdateBotWebhookRequest,
 } from "../../lib/api";
 import { CloudApiClient, type CloudConversationSummary } from "../../lib/cloud";
+import { CLOUD_BOTS_UNAVAILABLE_MESSAGE } from "../../lib/relay";
 import { ShowSidebarButton, useTopBar } from "../chrome/SidebarColumn";
 import type { NodeView } from "../client";
 import {
@@ -72,6 +73,10 @@ export interface BotsSidebarProps {
 	projects?: readonly LogicalProject[];
 	selectedBotId?: string;
 	loading?: boolean;
+	/** True when the connected server does not support Cloud Bots (e.g. standalone `pika-server`). */
+	cloudUnavailable?: boolean;
+	/** Optional human-readable explanation when Cloud Bots are unavailable. */
+	cloudUnavailableMessage?: string | null;
 	/** By bot: how the unread turn of the chat ended that its page opens. */
 	unreadChats?: ReadonlyMap<string, UnreadTurn>;
 	onSelectBot: (botId: string) => void;
@@ -95,6 +100,8 @@ export function BotsSidebar({
 	projects,
 	selectedBotId,
 	loading = false,
+	cloudUnavailable = false,
+	cloudUnavailableMessage,
 	unreadChats,
 	onSelectBot,
 	onCreateBot,
@@ -103,6 +110,8 @@ export function BotsSidebar({
 	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
 	const [createOpen, setCreateOpen] = useState(false);
 	const listRef = useRef<HTMLDivElement>(null);
+	const unavailableReasonId = useId();
+	const unavailableMessage = cloudUnavailableMessage?.trim() || CLOUD_BOTS_UNAVAILABLE_MESSAGE;
 
 	const needle = query.trim().toLowerCase();
 	const filtered = useMemo(() => {
@@ -137,9 +146,14 @@ export function BotsSidebar({
 			<div className="shrink-0 space-y-1.5 px-2 pb-2">
 				<button
 					type="button"
-					onClick={() => setCreateOpen(true)}
+					disabled={cloudUnavailable}
+					title={cloudUnavailable ? unavailableMessage : undefined}
+					aria-describedby={cloudUnavailable ? unavailableReasonId : undefined}
+					onClick={() => {
+						if (!cloudUnavailable) setCreateOpen(true);
+					}}
 					data-new-bot=""
-					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row"
+					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-50"
 				>
 					<Plus {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New bot</span>
@@ -150,9 +164,15 @@ export function BotsSidebar({
 				{loading && bots.length === 0 ? (
 					<p className="px-2 py-2 text-talk text-subtle">Loading bots…</p>
 				) : filtered.length === 0 ? (
-					<p className="px-2 py-2 text-talk text-subtle" data-bots-sidebar-empty="">
-						{needle ? `No bots match “${query.trim()}”` : "No bots yet"}
-					</p>
+					cloudUnavailable && !needle ? (
+						<p id={unavailableReasonId} className="px-2 py-2 text-meta text-subtle" data-bots-sidebar-unavailable="">
+							{unavailableMessage}
+						</p>
+					) : (
+						<p className="px-2 py-2 text-talk text-subtle" data-bots-sidebar-empty="">
+							{needle ? `No bots match “${query.trim()}”` : "No bots yet"}
+						</p>
+					)
 				) : (
 					<ul className="space-y-0.5">
 						{filtered.map((bot) => {
@@ -210,6 +230,8 @@ export function BotsSidebar({
 				open={createOpen}
 				{...(nodes ? { nodes } : {})}
 				{...(projects ? { projects } : {})}
+				cloudUnavailable={cloudUnavailable}
+				{...(cloudUnavailable ? { cloudUnavailableMessage: unavailableMessage } : {})}
 				onOpenChange={setCreateOpen}
 				onCreate={onCreateBot}
 			/>
@@ -240,6 +262,10 @@ export interface BotsCanvasProps {
 	loading?: boolean;
 	error?: string | null;
 	onDismissError?: () => void;
+	/** True when the connected server does not support Cloud Bots (e.g. standalone `pika-server`). */
+	cloudUnavailable?: boolean;
+	/** Optional human-readable explanation when Cloud Bots are unavailable. */
+	cloudUnavailableMessage?: string | null;
 	activeTab: BotWorkspaceTab;
 	onSelectTab: (tab: BotWorkspaceTab) => void;
 	deliveriesByWebhook: WebhookDeliveriesMap;
@@ -299,6 +325,8 @@ export function BotsCanvas({
 	loading = false,
 	error,
 	onDismissError,
+	cloudUnavailable = false,
+	cloudUnavailableMessage,
 	activeTab,
 	onSelectTab,
 	deliveriesByWebhook,
@@ -331,6 +359,7 @@ export function BotsCanvas({
 	const api = useContext(ApiContext);
 	const resolvedCloudClient = useMemo(() => cloudClient ?? (api ? new CloudApiClient(api) : null), [api, cloudClient]);
 	const topBar = useTopBar();
+	const unavailableReasonId = useId();
 	const [createOpen, setCreateOpen] = useState(false);
 	const [localConvId, setLocalConvId] = useState<string | undefined>(undefined);
 	const [overridesByBot, setOverridesByBot] = useState<Record<string, LocalBotOverride>>({});
@@ -518,10 +547,15 @@ export function BotsCanvas({
 		[bot, effectiveConversations, patchOverride],
 	);
 
-	const errorBar = error && (
+	const errorIsCloudRequired = error?.trim() === "bots_cloud_required";
+	const isCloudUnavailable = Boolean(cloudUnavailable || errorIsCloudRequired);
+	const unavailableMessage = cloudUnavailableMessage?.trim() || CLOUD_BOTS_UNAVAILABLE_MESSAGE;
+	const visibleError = errorIsCloudRequired ? null : error;
+
+	const errorBar = visibleError && (
 		<div className="shrink-0 border-b border-line bg-red-soft px-4 py-2 text-meta text-red" role="alert" data-bots-error="">
 			<div className="mx-auto flex max-w-[820px] items-center justify-between gap-2">
-				<span>{error}</span>
+				<span>{visibleError}</span>
 				{onDismissError && (
 					<button type="button" onClick={onDismissError} className="text-ui underline">
 						Dismiss
@@ -549,23 +583,47 @@ export function BotsCanvas({
 							Loading bot…
 						</p>
 					) : (
-						<div className="max-w-[440px] space-y-3 text-center">
+						<div className="max-w-[440px] space-y-3 text-center" data-bots-cloud-unavailable={isCloudUnavailable ? "" : undefined}>
 							<div className="flex justify-center">
 								<KubaiBotsEmptyHero size={44} />
 							</div>
-							<h2 className="text-heading font-semibold text-ink">
-								{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}
-							</h2>
-							<p className="text-talk text-muted">
-								Cloud Bots with a bounded <code className="code-chip">SOUL.md</code> persona, IAM presets, schedules, ingest-filtered
-								webhooks, and direct Cloud conversations.
-							</p>
-							<div className="pt-1">
-								<Button type="button" size="md" onClick={() => setCreateOpen(true)} data-empty-new-bot="">
-									<Plus {...uiIcon(14)} />
-									<span>New bot</span>
-								</Button>
-							</div>
+							{isCloudUnavailable ? (
+								<>
+									<h2 className="text-heading font-semibold text-ink">Cloud Bots require a Cloud server</h2>
+									<p id={unavailableReasonId} className="text-talk text-muted">
+										{unavailableMessage}
+									</p>
+									<div className="pt-1">
+										<Button
+											type="button"
+											size="md"
+											disabled
+											title={unavailableMessage}
+											aria-describedby={unavailableReasonId}
+											data-empty-new-bot=""
+										>
+											<Plus {...uiIcon(14)} />
+											<span>New bot</span>
+										</Button>
+									</div>
+								</>
+							) : (
+								<>
+									<h2 className="text-heading font-semibold text-ink">
+										{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}
+									</h2>
+									<p className="text-talk text-muted">
+										Cloud Bots with a bounded <code className="code-chip">SOUL.md</code> persona, IAM presets, schedules, ingest-filtered
+										webhooks, and direct Cloud conversations.
+									</p>
+									<div className="pt-1">
+										<Button type="button" size="md" onClick={() => setCreateOpen(true)} data-empty-new-bot="">
+											<Plus {...uiIcon(14)} />
+											<span>New bot</span>
+										</Button>
+									</div>
+								</>
+							)}
 						</div>
 					)}
 				</div>
@@ -573,6 +631,8 @@ export function BotsCanvas({
 					open={createOpen}
 					nodes={nodes}
 					{...(projects ? { projects } : {})}
+					cloudUnavailable={isCloudUnavailable}
+					{...(isCloudUnavailable ? { cloudUnavailableMessage: unavailableMessage } : {})}
 					onOpenChange={setCreateOpen}
 					onCreate={onCreateBot}
 				/>

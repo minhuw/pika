@@ -182,4 +182,72 @@ describe("MachineCanvas", () => {
 		expect(container.textContent).toContain("Low disk space");
 		expect(container.textContent).toContain("Linux user linger is disabled");
 	});
+
+	it("renders — instead of misleading 0 B when worker RSS is unavailable and aggregates only known positive RSS values", async () => {
+		const allUnavailableDiagnostics: NodeDiagnosticsResult = {
+			os: "darwin",
+			arch: "arm64",
+			nodeVersion: "v24.16.0",
+			daemonVersion: "0.10.0",
+			uptimeMs: 60_000,
+			daemonRssBytes: 170 * 1024 ** 2,
+			hostTotalMemBytes: 32 * 1024 ** 3,
+			hostFreeMemBytes: 16 * 1024 ** 3,
+			disks: [{ path: "/Users/me/.pika-node", freeBytes: 100 * 1024 ** 3, totalBytes: 500 * 1024 ** 3, freePercent: 20, lowSpace: false }],
+			workers: [
+				{ agentId: "ag-run", rootSessionId: "sess-1", pid: 7001, rssBytes: 0, runState: "running", uptimeMs: 10_000 },
+				{ agentId: "ag-idle", rootSessionId: "sess-2", pid: 7002, rssBytes: Number.NaN, runState: "idle", uptimeMs: 20_000 },
+			],
+			activeProcessesCount: 2,
+		};
+		const client1 = {
+			nodeDiagnostics: vi.fn(async () => ({ diagnostics: allUnavailableDiagnostics, requestId: "req-unavail" })),
+		} as unknown as NodesClient;
+
+		const first = render(
+			<MachineCanvas
+				nodeView={makeNodeView()}
+				client={client1}
+				home="/home/minhu"
+				canAgent
+				pollIntervalMs={0}
+				onSelectAgent={vi.fn()}
+			/>,
+		);
+
+		await waitFor(() => expect(first.container.querySelector("[data-machine-agent-rss='ag-run']")?.textContent).toBe("—"));
+		expect(first.container.querySelector("[data-machine-agent-rss='ag-idle']")?.textContent).toBe("—");
+		expect(first.container.querySelector("[data-machine-agent-rss='ag-run']")?.getAttribute("data-tip")).toBe("Worker RSS unavailable");
+		expect(first.container.querySelector("[data-machine-agent-row='ag-run']")?.textContent).not.toContain("0 B");
+		expect(first.container.querySelector("[data-metric='memory']")?.textContent).toContain("Workers —");
+		expect(first.container.querySelector("[data-metric='memory']")?.textContent).not.toContain("0 B");
+		first.unmount();
+
+		// Mixed: 1 known positive RSS + 1 unavailable (0) -> sums only positive RSS and renders — for the unavailable row.
+		const mixedDiagnostics: NodeDiagnosticsResult = {
+			...allUnavailableDiagnostics,
+			workers: [
+				{ agentId: "ag-run", rootSessionId: "sess-1", pid: 7001, rssBytes: 160 * 1024 ** 2, runState: "running", uptimeMs: 10_000 },
+				{ agentId: "ag-idle", rootSessionId: "sess-2", pid: 7002, rssBytes: -1, runState: "idle", uptimeMs: 20_000 },
+			],
+		};
+		const client2 = {
+			nodeDiagnostics: vi.fn(async () => ({ diagnostics: mixedDiagnostics, requestId: "req-mixed" })),
+		} as unknown as NodesClient;
+
+		const second = render(
+			<MachineCanvas
+				nodeView={makeNodeView()}
+				client={client2}
+				home="/home/minhu"
+				canAgent
+				pollIntervalMs={0}
+				onSelectAgent={vi.fn()}
+			/>,
+		);
+
+		await waitFor(() => expect(second.container.querySelector("[data-machine-agent-rss='ag-run']")?.textContent).toBe("160 MiB"));
+		expect(second.container.querySelector("[data-machine-agent-rss='ag-idle']")?.textContent).toBe("—");
+		expect(second.container.querySelector("[data-metric='memory']")?.textContent).toContain("Workers 160 MiB");
+	});
 });
