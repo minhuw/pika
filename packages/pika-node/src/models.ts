@@ -764,14 +764,17 @@ export class ModelsManager {
 		const runtime = await this.#prepareRuntime();
 		const creds = await runtime.listCredentials();
 		const configuredIds = new Set(creds.map((c) => c.providerId));
+		const hasMagpieEnv = Boolean(this.#env.MAGPIE_BASE_URL?.trim() || this.#env.MAGPIE_API_KEY?.trim());
 		const providers: AgentModelProviderCatalog[] = [];
 
 		for (const p of runtime.getProviders()) {
 			const models = mapModelOptions(runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? []));
+			// `createMagpieProvider` synthesizes a loopback fallback (`127.0.0.1:3425` / `"magpie-pi"`)
+			// in `auth.apiKey.resolve`, so `runtime.hasConfiguredAuth("magpie")` is always true even
+			// when Magpie is completely unconfigured; require stored auth, explicit env, or discovered models.
 			const configured =
 				configuredIds.has(p.id) ||
-				runtime.hasConfiguredAuth?.(p.id) === true ||
-				(p.id === "magpie" && models.length > 0);
+				(p.id === "magpie" ? hasMagpieEnv || models.length > 0 : runtime.hasConfiguredAuth?.(p.id) === true);
 			providers.push({
 				providerId: p.id,
 				name: p.name?.trim() || p.id,
@@ -1390,9 +1393,12 @@ export class ModelsManager {
 
 		const hasExplicitConfig = Boolean(stored || envBaseUrl || envApiKey);
 		if (!hasExplicitConfig) {
+			// Do not trust `runtime.hasConfiguredAuth("magpie")` here: `createMagpieProvider`'s
+			// `auth.apiKey.resolve` always falls back to `http://127.0.0.1:3425` / `"magpie-pi"`,
+			// which would turn an unconfigured node into a failing `quota_unavailable` request
+			// once `agent.models` initializes the runtime.
 			const hasDiscoveredModels = runtime ? this.#getMagpieCatalogModels(runtime).length > 0 : false;
-			const hasRuntimeAuth = runtime?.hasConfiguredAuth?.("magpie") === true;
-			if (!hasDiscoveredModels && !hasRuntimeAuth) {
+			if (!hasDiscoveredModels) {
 				throw new NodeError("magpie_unconfigured", "Magpie is not configured on this node.");
 			}
 		}

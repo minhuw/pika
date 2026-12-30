@@ -71,12 +71,14 @@ import {
 	type ParentToWorkerMessage,
 	type TurnEnd,
 	type WorkerInitMessage,
+	type WorkerSandboxSnapshot,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
 import { turnFailureReason } from "./agent-summary.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
+import { sampleProcessRssBytes } from "./diagnostics.ts";
 import type { LocalReview } from "./local-review.ts";
 import { readAgentController, type CloudAgentSessionBinding } from "./cloud-agent.ts";
 import { effectiveSandboxConfig } from "./sandbox-config.ts";
@@ -1073,13 +1075,22 @@ export class AgentManager {
 				verifiedAllocation = { allocationId: `local:${session.record.agentId}`, kind: "agent_scratch", canonicalDest: scratchDir, dirIdentity, ...(tmpIdentity ? { sessionTmpDir: tmpDir, sessionTmpIdentity: tmpIdentity } : {}) };
 			}
 		}
+		const lockedByExecFloor = execFloor === "read-only" || execFloor === "propose-only";
+		const configDefaultEnabled =
+			effective.source === "config.json"
+				? effective.enabled
+				: typeof cfg.sandbox?.enabled === "boolean"
+					? cfg.sandbox.enabled
+					: undefined;
 		return {
-			...(effective.enabled !== undefined ? { nodeDefaultEnabled: effective.enabled } : {}),
+			...(configDefaultEnabled !== undefined ? { nodeDefaultEnabled: configDefaultEnabled } : {}),
 			...(effective.error ? { configError: effective.error } : {}),
 			deniedRoots,
 			...(execFloor ? { execFloor } : {}),
 			...(verifiedAllocation ? { verifiedAllocation } : {}),
-			...(session.sandboxPendingOverride !== null && session.sandboxPendingOverride !== undefined ? { pendingSessionOverride: session.sandboxPendingOverride } : {}),
+			...(!lockedByExecFloor && session.sandboxPendingOverride !== null && session.sandboxPendingOverride !== undefined
+				? { pendingSessionOverride: session.sandboxPendingOverride }
+				: {}),
 		};
 	}
 
@@ -1103,14 +1114,73 @@ export class AgentManager {
 
 	#sandboxStateFor(session: ManagedSession): import("@pika/protocol/protocol").AgentSandboxState | undefined {
 		if (normalizeAgentKind(session.record.kind) !== "agent") return undefined;
+		const floor = session.cloud?.execFloor;
+		const locked = floor === "read-only" || floor === "propose-only";
+		const backend: import("@pika/protocol/protocol").AgentSandboxState["backend"] =
+			process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap" : "unsupported";
+		if (locked) {
+			return { enabled: true, source: "exec_floor", backend, locked: true };
+		}
 		if (session.sandboxStatus) return session.sandboxStatus;
 		const cfg = this.#options.config();
 		const effective = effectiveSandboxConfig(cfg, this.#options.paths.agentDir);
-		const floor = session.cloud?.execFloor;
-		const locked = floor === "read-only" || floor === "propose-only";
-		const backend: import("@pika/protocol/protocol").AgentSandboxState["backend"] = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap" : "unsupported";
-		const enabled = locked ? true : session.sandboxEnabled ?? effective.enabled ?? false;
-		return { enabled, source: locked ? "exec_floor" : effective.source === "config.json" ? "config" : effective.source === "sandbox.json" ? "sandbox_json" : "default", backend, ...(locked ? { locked: true } : {}), ...(effective.error ? { blocked: true, reason: effective.error } : {}) };
+		if (effective.error) {
+			return {
+				enabled: true,
+				source: effective.overrideFilePresent ? "sandbox_json" : "config",
+				backend,
+				blocked: true,
+				reason: effective.error,
+			};
+		}
+		if (session.sandboxEnabled !== undefined) {
+			return { enabled: session.sandboxEnabled, source: "user", backend };
+		}
+		return {
+			enabled: effective.enabled,
+			source:
+				effective.source === "config.json"
+					? "config"
+					: effective.source === "sandbox.json"
+						? "sandbox_json"
+						: "default",
+			backend,
+		};
+	}
+
+	#applyWorkerSandbox(session: ManagedSession, raw: WorkerSandboxSnapshot): boolean {
+		const state: import("@pika/protocol/protocol").AgentSandboxState = {
+			enabled: raw.enabled,
+			source: raw.source,
+			backend: raw.backend,
+			...(raw.locked ? { locked: true } : {}),
+			...(raw.blocked ? { blocked: true } : {}),
+			...(raw.reason ? { reason: raw.reason } : {}),
+		};
+		session.sandboxStatus = state;
+		let persistedChanged = false;
+		const isSessionOverride = raw.source === "user" || raw.source === "fork";
+		if (isSessionOverride) {
+			if (session.sandboxEnabled !== raw.enabled) {
+				session.sandboxEnabled = raw.enabled;
+				persistedChanged = true;
+			}
+			if (raw.persistedOnDisk) {
+				if (session.sandboxPendingOverride !== null && session.sandboxPendingOverride !== undefined) {
+					session.sandboxPendingOverride = null;
+					persistedChanged = true;
+				}
+			} else if (session.sandboxPendingOverride !== raw.enabled) {
+				// Pi flushes brand-new session JSONL files lazily on the first message;
+				// keep `sandboxPendingOverride` synchronized until the JSONL file exists on disk.
+				session.sandboxPendingOverride = raw.enabled;
+				persistedChanged = true;
+			}
+		} else if (raw.committedPendingOverride && session.sandboxPendingOverride !== null && session.sandboxPendingOverride !== undefined) {
+			session.sandboxPendingOverride = null;
+			persistedChanged = true;
+		}
+		return persistedChanged;
 	}
 
 	sessionIndexSnapshot(): Record<string, SessionIndexEntry> {
@@ -2675,8 +2745,11 @@ export class AgentManager {
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
 			activeDescendants?: number;
+			sandbox?: WorkerSandboxSnapshot;
+			rssBytes?: number;
+			heapUsedBytes?: number;
 		},
-	): boolean {
+	): { nameChanged: boolean; sandboxChanged: boolean } {
 		const nameChanged = this.#applySessionName(session, msg.name);
 		if (msg.provider) session.record.provider = msg.provider;
 		if (msg.model) session.record.model = msg.model;
@@ -2694,8 +2767,15 @@ export class AgentManager {
 		if (typeof msg.activeDescendants === "number" && Number.isFinite(msg.activeDescendants)) {
 			worker.activeDescendants = Math.max(0, Math.floor(msg.activeDescendants));
 		}
+		if (typeof msg.rssBytes === "number" && Number.isFinite(msg.rssBytes) && msg.rssBytes > 0) {
+			worker.rssBytes = msg.rssBytes;
+		}
+		if (typeof msg.heapUsedBytes === "number" && Number.isFinite(msg.heapUsedBytes) && msg.heapUsedBytes > 0) {
+			worker.heapUsedBytes = msg.heapUsedBytes;
+		}
+		const sandboxChanged = msg.sandbox ? this.#applyWorkerSandbox(session, msg.sandbox) : false;
 		session.record.updatedAt = Date.now();
-		return nameChanged;
+		return { nameChanged, sandboxChanged };
 	}
 
 	#markSessionInterrupted(
@@ -3031,12 +3111,12 @@ export class AgentManager {
 				clearTimeout(readyTimer);
 				const rotated = this.#recordSessionLink(session, msg.sessionId || session.record.sessionId, msg.sessionFile);
 				session.record.leafId = msg.leafId ?? session.record.leafId;
-				const nameChanged = this.#applyWorkerMetadata(session, worker, msg);
+				const { nameChanged, sandboxChanged } = this.#applyWorkerMetadata(session, worker, msg);
 				if (!this.#cutOffNow(session)) session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
 				worker.resolveReady();
-				if (rotated || nameChanged) {
+				if (rotated || nameChanged || sandboxChanged) {
 					this.#persistSessionNow(session);
-					this.#notifyRelayUpsert(session, nameChanged);
+					if (rotated || nameChanged) this.#notifyRelayUpsert(session, nameChanged);
 				} else {
 					this.#scheduleCatalogFlush(session);
 				}
@@ -3150,7 +3230,7 @@ export class AgentManager {
 				if (!msg.sessionId && msg.sessionFile) {
 					this.#recordSessionLink(session, session.record.sessionId, msg.sessionFile);
 				}
-				const nameChanged = this.#applyWorkerMetadata(session, worker, msg);
+				const { nameChanged, sandboxChanged } = this.#applyWorkerMetadata(session, worker, msg);
 				if (next === "running") {
 					this.#notifyRunWaitersRunning(session.record.agentId);
 				} else if (next === "idle") {
@@ -3174,7 +3254,7 @@ export class AgentManager {
 						queueMicrotask(() => this.#onSessionIdle?.(idleAgentId));
 					}
 				}
-				if (prev !== next || rotated || nameChanged) {
+				if (prev !== next || rotated || nameChanged || sandboxChanged) {
 					this.#persistSessionNow(session);
 				} else {
 					this.#scheduleCatalogFlush(session);
@@ -3197,6 +3277,7 @@ export class AgentManager {
 					pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "agent command failed"));
 					return;
 				}
+				let replyData = msg.data;
 				if (msg.data) {
 					const nextSid = typeof msg.data.sessionId === "string" ? msg.data.sessionId : undefined;
 					const nextFile = typeof msg.data.sessionFile === "string" ? msg.data.sessionFile : undefined;
@@ -3207,10 +3288,28 @@ export class AgentManager {
 					if (typeof msg.data.model === "string") session.record.model = msg.data.model;
 					if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
 					if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
+					if (
+						pending.command === "set_sandbox" &&
+						typeof msg.data.enabled === "boolean" &&
+						typeof msg.data.source === "string" &&
+						typeof msg.data.backend === "string"
+					) {
+						this.#applyWorkerSandbox(session, {
+							enabled: msg.data.enabled,
+							source: msg.data.source as WorkerSandboxSnapshot["source"],
+							backend: msg.data.backend as WorkerSandboxSnapshot["backend"],
+							...(msg.data.locked === true ? { locked: true } : {}),
+							...(msg.data.blocked === true ? { blocked: true } : {}),
+							...(typeof msg.data.reason === "string" ? { reason: msg.data.reason } : {}),
+							...(typeof msg.data.persistedOnDisk === "boolean" ? { persistedOnDisk: msg.data.persistedOnDisk } : {}),
+						});
+						const { persistedOnDisk: _internalPersistedOnDisk, ...publicData } = msg.data;
+						replyData = publicData;
+					}
 					this.#persistSessionNow(session);
 					if (rotated) this.#notifyRelayUpsert(session, true);
 				}
-				pending.resolve({ command: pending.command ?? "", ...(msg.data ? { data: msg.data } : {}) });
+				pending.resolve({ command: pending.command ?? "", ...(replyData ? { data: replyData } : {}) });
 				return;
 			}
 			case "context_details.reply": {
@@ -3350,13 +3449,19 @@ export class AgentManager {
 				return;
 			}
 			case "stats.reply": {
-				worker.rssBytes = msg.rssBytes;
-				worker.heapUsedBytes = msg.heapUsedBytes;
+				if (typeof msg.rssBytes === "number" && Number.isFinite(msg.rssBytes) && msg.rssBytes >= 0) {
+					worker.rssBytes = msg.rssBytes;
+				}
+				if (typeof msg.heapUsedBytes === "number" && Number.isFinite(msg.heapUsedBytes) && msg.heapUsedBytes >= 0) {
+					worker.heapUsedBytes = msg.heapUsedBytes;
+				}
 				worker.activeOneShotProcesses = msg.activeOneShotProcesses;
 				worker.activeServiceProcesses = msg.activeServiceProcesses;
 				if (typeof msg.activeDescendants === "number" && Number.isFinite(msg.activeDescendants)) {
 					worker.activeDescendants = Math.max(0, Math.floor(msg.activeDescendants));
 				}
+				const pending = this.#takePendingRequest<boolean>(worker, msg.reqId);
+				pending?.resolve(true);
 				return;
 			}
 			case "hibernating": {
@@ -3406,6 +3511,7 @@ export class AgentManager {
 
 		if (session.worker !== worker) return;
 		session.worker = undefined;
+		session.sandboxStatus = undefined;
 		this.#options.review?.release(session.record.agentId);
 		// Prune dead detached service PIDs so exited PIDs cannot accumulate or collide on OS PID reuse.
 		for (const pid of [...session.servicePids]) {
@@ -3662,6 +3768,7 @@ export class AgentManager {
 			autoAttach?: boolean;
 			initialPrompt?: AgentInitialPrompt;
 			deferHydration?: boolean;
+			sandbox?: boolean;
 		},
 	): Promise<Results["agent.spawn"]> {
 		// Re-check synchronously immediately before inserting to close any async TOCTOU window (e.g. git identity probe).
@@ -3704,6 +3811,14 @@ export class AgentManager {
 		// P0 (Astra 6.3): durable Cloud bounds must be live before `#ensureHydrated` spawns the
 		// worker, otherwise the first turn runs with the worker's default (unbounded) launch.
 		if (setup.cloud) session.cloud = { ...setup.cloud, agentId: setup.agentId, sessionId: setup.sessionId };
+		// RFC-013: apply explicit `agent.spawn` `sandbox` override immediately and persist to SQLite,
+		// while preserving non-bypassable Bot `execFloor` (`read-only` / `propose-only`) locks.
+		const lockedByExecFloor =
+			session.cloud?.execFloor === "read-only" || session.cloud?.execFloor === "propose-only";
+		if (setup.kind === "agent" && typeof params.sandbox === "boolean" && !lockedByExecFloor) {
+			session.sandboxEnabled = params.sandbox;
+			session.sandboxPendingOverride = params.sandbox;
+		}
 		const initialMessageId = params.initialPrompt?.messageId;
 		const spawnRememberEntry: RememberedMessageEntry | undefined = initialMessageId
 			? {
@@ -3922,6 +4037,7 @@ export class AgentManager {
 	setCloudBinding(agentId: string, binding: CloudAgentSessionBinding | undefined): void {
 		const session = this.#sessions.get(agentId);
 		if (!session) return;
+		session.sandboxStatus = undefined;
 		if (binding) {
 			session.cloud = binding;
 			if (binding.projectId !== undefined && session.record.projectId !== binding.projectId) {
@@ -4071,6 +4187,7 @@ export class AgentManager {
 			serviceTier?: ServiceTier;
 			initialPrompt?: AgentInitialPrompt;
 			deferHydration?: boolean;
+			sandbox?: boolean;
 			maxTurns?: number;
 			cloud: CloudAgentSessionBinding;
 			/** Pre-allocated session id so the daemon can commit controller+receipt BEFORE hydration (P1-3). */
@@ -4126,6 +4243,7 @@ export class AgentManager {
 					...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
 					...(params.initialPrompt ? { initialPrompt: params.initialPrompt } : {}),
 					...(params.deferHydration ? { deferHydration: true } : {}),
+					...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
 				},
 			);
 			return result;
@@ -4702,6 +4820,7 @@ export class AgentManager {
 			if (command.type === "set_sandbox" && !live && !session.hydrating && !session.evictPromise) {
 				session.sandboxEnabled = command.enabled;
 				session.sandboxPendingOverride = command.enabled;
+				session.sandboxStatus = undefined;
 				session.record.updatedAt = Date.now();
 				this.#persistSessionNow(session);
 				const info = this.#info(session);
@@ -4842,7 +4961,7 @@ export class AgentManager {
 		} else if (ended || left) {
 			this.#flushDirtyCatalog();
 		}
-		if (ended || left) {
+		if (ended || left || command.type === "set_sandbox") {
 			this.#broadcastStatus(session);
 		}
 		return this.#commandReply(session, response);
@@ -5215,6 +5334,64 @@ export class AgentManager {
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Refreshes live worker RSS / heap stats with bounded latency before returning worker diagnostics:
+	 * queries responsive workers over IPC `stats.query` (tight timeout so wedged workers never stall
+	 * diagnostics) and falls back to POSIX OS RSS sampling by PID when IPC does not answer or reports `0`.
+	 */
+	async collectWorkerDiagnostics(options?: { timeoutMs?: number }): Promise<NodeWorkerDiagnostic[]> {
+		const targets: Array<{ session: ManagedSession; worker: LiveWorker }> = [];
+		for (const session of this.#sessions.values()) {
+			if (session.worker) targets.push({ session, worker: session.worker });
+		}
+		if (targets.length === 0) return [];
+
+		const timeoutMs = Math.max(50, options?.timeoutMs ?? 500);
+		const replied = await Promise.all(
+			targets.map(({ worker }) => {
+				if (!isWorkerActive(worker, true) || !worker.child.connected) {
+					return Promise.resolve(false);
+				}
+				return this.#sendWorkerRequest<boolean>(
+					worker,
+					"stats",
+					(reqId) => ({ type: "stats.query", reqId }),
+					{
+						timeoutMs,
+						resolveOnTimeout: () => false,
+						resolveOnExit: () => false,
+					},
+				);
+			}),
+		);
+
+		const fallbackWorkers: Array<{ session: ManagedSession; worker: LiveWorker }> = [];
+		const fallbackPids = new Set<number>();
+		for (let i = 0; i < targets.length; i++) {
+			const entry = targets[i]!;
+			if (entry.session.worker !== entry.worker) continue;
+			if (!replied[i] || entry.worker.rssBytes <= 0) {
+				if (entry.worker.pid > 0) {
+					fallbackWorkers.push(entry);
+					fallbackPids.add(entry.worker.pid);
+				}
+			}
+		}
+
+		if (fallbackPids.size > 0) {
+			const sampled = await sampleProcessRssBytes(fallbackPids, Math.min(timeoutMs, 400));
+			for (const { session, worker } of fallbackWorkers) {
+				if (session.worker !== worker) continue;
+				const rss = sampled.get(worker.pid);
+				if (rss !== undefined && rss > 0) {
+					worker.rssBytes = rss;
+				}
+			}
+		}
+
+		return this.workerDiagnostics();
 	}
 
 	activeProcessesCount(): number {

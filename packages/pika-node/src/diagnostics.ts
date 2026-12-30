@@ -3,7 +3,8 @@
  * Reports host/daemon/worker health and `statfs` disk usage, with optional
  * secret-redacted, `<= 64 KiB` (`<= 100` lines) log tails strictly over E2E `NodeSocket`.
  */
-import { open, statfs } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { open, readFile, statfs } from "node:fs/promises";
 import { cpus, freemem, loadavg, totalmem, uptime } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -99,13 +100,86 @@ export interface DiagnosticsContext {
 	paths: Paths;
 	startedAt: number;
 	checkoutPaths: () => string[];
-	workers: () => NodeWorkerDiagnostic[];
+	workers: () => NodeWorkerDiagnostic[] | Promise<NodeWorkerDiagnostic[]>;
 	activeProcessesCount: () => number;
 	rttMs?: () => number | undefined;
 	rtcStats?: () => { candidateType?: string; p2pBytes: number; turnBytes: number };
 	coalescingStats?: () => { rawSdkDeltas: number; coalescedWsFrames: number };
 	workerStderrTails?: () => Record<string, string>;
 	lingerStatus?: () => LingerStatus;
+}
+
+const DEFAULT_RSS_SAMPLE_TIMEOUT_MS = 400;
+const MAX_PS_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Samples live resident set size (RSS) in bytes for each requested PID.
+ * Uses `/proc/<pid>/status` on Linux (falling back to `ps`) and `/bin/ps -eo pid=,rss=`
+ * on macOS. Missing/exited PIDs are omitted safely; never throws.
+ */
+export async function sampleProcessRssBytes(
+	pids: ReadonlySet<number>,
+	timeoutMs = DEFAULT_RSS_SAMPLE_TIMEOUT_MS,
+): Promise<Map<number, number>> {
+	const result = new Map<number, number>();
+	if (pids.size === 0) return result;
+	const targets = new Set<number>();
+	for (const pid of pids) {
+		if (Number.isSafeInteger(pid) && pid > 0) targets.add(pid);
+	}
+	if (targets.size === 0) return result;
+
+	if (process.platform === "linux") {
+		const remaining = new Set<number>(targets);
+		await Promise.all(
+			[...targets].map(async (pid) => {
+				try {
+					const text = await readFile(`/proc/${pid}/status`, "utf8");
+					const match = /^VmRSS:\s*(\d+)\s*kB/m.exec(text);
+					if (match) {
+						const kb = Number.parseInt(match[1]!, 10);
+						if (Number.isFinite(kb) && kb > 0) {
+							result.set(pid, kb * 1024);
+							remaining.delete(pid);
+						}
+					}
+				} catch {
+					// Exited or inaccessible PID; fallback below handles any non-/proc environments.
+				}
+			}),
+		);
+		if (remaining.size === 0) return result;
+		targets.clear();
+		for (const pid of remaining) targets.add(pid);
+	}
+
+	if (process.platform !== "darwin" && process.platform !== "linux") return result;
+
+	return await new Promise<Map<number, number>>((resolvePromise) => {
+		const child = execFile(
+			"/bin/ps",
+			["-eo", "pid=,rss="],
+			{ encoding: "utf8", timeout: Math.max(50, timeoutMs), maxBuffer: MAX_PS_OUTPUT_BYTES },
+			(err, stdout) => {
+				if (err || typeof stdout !== "string") {
+					resolvePromise(result);
+					return;
+				}
+				for (const line of stdout.split("\n")) {
+					const m = /^\s*(\d+)\s+(\d+)/.exec(line);
+					if (!m) continue;
+					const pid = Number.parseInt(m[1]!, 10);
+					if (!targets.has(pid)) continue;
+					const kb = Number.parseInt(m[2]!, 10);
+					if (Number.isFinite(kb) && kb > 0) {
+						result.set(pid, kb * 1024);
+					}
+				}
+				resolvePromise(result);
+			},
+		);
+		child.unref?.();
+	});
 }
 
 async function readDiskUsage(pathsToInspect: string[]): Promise<NodeDiskUsage[]> {
@@ -245,7 +319,10 @@ export async function collectDiagnostics(
 	options: { includeLogs?: boolean; role?: ClientRole } = {},
 ): Promise<NodeDiagnosticsResult & { lingerStatus?: LingerStatus }> {
 
-	const disks = await readDiskUsage([ctx.paths.home, ...ctx.checkoutPaths()]);
+	const [disks, workers] = await Promise.all([
+		readDiskUsage([ctx.paths.home, ...ctx.checkoutPaths()]),
+		Promise.resolve().then(() => ctx.workers()),
+	]);
 	const rttMs = ctx.rttMs?.();
 	const rtc = ctx.rtcStats?.();
 	const coalescing = ctx.coalescingStats?.();
@@ -270,7 +347,7 @@ export async function collectDiagnostics(
 		uptimeMs: Math.max(0, Date.now() - ctx.startedAt),
 		daemonRssBytes: process.memoryUsage().rss,
 		disks,
-		workers: ctx.workers(),
+		workers,
 		activeProcessesCount: ctx.activeProcessesCount(),
 		...(Number.isFinite(hostTotalMemBytes) && hostTotalMemBytes > 0 ? { hostTotalMemBytes } : {}),
 		...(Number.isFinite(hostFreeMemBytes) && hostFreeMemBytes >= 0 ? { hostFreeMemBytes } : {}),

@@ -1100,7 +1100,7 @@ export class Daemon {
 						paths: this.paths,
 						startedAt: this.#startedAt,
 						checkoutPaths: () => this.checkouts.list.checkouts.map((c) => c.path),
-						workers: () => this.agents.workerDiagnostics(),
+						workers: () => this.agents.collectWorkerDiagnostics(),
 						activeProcessesCount: () => this.agents.activeProcessesCount(),
 						rttMs: () => this.#options.rttMs?.(),
 						rtcStats: () => this.rtc.stats(),
@@ -2795,6 +2795,7 @@ export class Daemon {
 				...(provider ? { provider } : {}),
 				...(model ? { model } : {}),
 				...(thinking ? { thinking } : {}),
+				...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
 				...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
 				cloud: binding,
 			});

@@ -64,6 +64,21 @@ describe("magpie.quota daemon RPC & ModelsManager", () => {
 		const err = await client.requestError("magpie.quota", {});
 		expect(err.code).toBe("magpie_unconfigured");
 		expect(err.message).toMatch(/not configured/i);
+
+		// Regression (Defect #11): initializing ModelRuntime via `agent.models` / `models.status`
+		// registers `createMagpieProvider` (whose loopback fallback resolves `127.0.0.1:3425`),
+		// yet an unconfigured node MUST still report `magpie.configured === false` and return
+		// `magpie_unconfigured` (never `quota_unavailable`).
+		const catalog = await client.request<{ providers: Array<{ providerId: string; configured: boolean; models: unknown[] }> }>(
+			"agent.models",
+			{},
+		);
+		const magpieCatalog = catalog.providers.find((p) => p.providerId === "magpie");
+		expect(magpieCatalog?.configured).toBe(false);
+
+		const errAfterCatalog = await client.requestError("magpie.quota", {});
+		expect(errAfterCatalog.code).toBe("magpie_unconfigured");
+		expect(errAfterCatalog.message).toMatch(/not configured/i);
 	});
 
 	it("returns magpie_unconfigured when a remote non-loopback gateway has no API key and supports env-based credentials", async () => {

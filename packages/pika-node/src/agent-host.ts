@@ -52,6 +52,8 @@ import {
 	type OrchestrationHostBridge,
 	type OrchestrationStateSnapshot,
 	type OrchestrationStopTarget,
+	type SandboxHostBridge,
+	type SandboxHostStatus,
 	type SessionModesStore,
 } from "@pika/agent-modules/host-context";
 import {
@@ -214,6 +216,17 @@ export type ParentToWorkerMessage =
 	| { type: "hibernate"; reqId?: string; force?: boolean }
 	| { type: "shutdown" };
 
+export interface WorkerSandboxSnapshot {
+	enabled: boolean;
+	source: SandboxHostStatus["source"];
+	backend: SandboxHostStatus["backend"];
+	locked?: boolean;
+	blocked?: boolean;
+	reason?: string;
+	committedPendingOverride?: boolean;
+	persistedOnDisk?: boolean;
+}
+
 interface WorkerSnapshotFields {
 	sessionFile?: string;
 	leafId: string | null;
@@ -227,6 +240,9 @@ interface WorkerSnapshotFields {
 	sessionModes?: string[];
 	availableCommands?: AgentSlashCommand[];
 	activeDescendants?: number;
+	sandbox?: WorkerSandboxSnapshot;
+	rssBytes?: number;
+	heapUsedBytes?: number;
 }
 
 /** How the last turn ended: pi's `stopReason` ("stop", "error", "aborted", …). The words of an error stay on this machine. */
@@ -1871,6 +1887,8 @@ async function runWorkerMain(): Promise<void> {
 	let unsubActiveDescendants: (() => void) | undefined;
 	let subscribedOrchestrationBridge: OrchestrationHostBridge | undefined;
 	let unsubOrchestration: (() => void) | undefined;
+	let subscribedSandboxBridge: SandboxHostBridge | undefined;
+	let unsubSandbox: (() => void) | undefined;
 	let emittedOrchestrationSeq = 0;
 	let lastReportedActiveDescendants = 0;
 	let flushSessionEntries: () => void = () => {};
@@ -1896,11 +1914,31 @@ async function runWorkerMain(): Promise<void> {
 	const effectiveRunState = (session: AgentSession): string =>
 		pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle";
 
+	const sandboxSnapshotFor = (session?: AgentSession): WorkerSandboxSnapshot | undefined => {
+		const sid = session?.sessionId;
+		if (!sid) return undefined;
+		const status = host.sandboxBridge?.getStatus(sid);
+		if (!status) return undefined;
+		const persistedOnDisk = Boolean(session.sessionFile && existsSync(session.sessionFile));
+		return {
+			enabled: status.enabled,
+			source: status.source,
+			backend: status.backend,
+			...(status.lockedByExecFloor ? { locked: true } : {}),
+			...(status.blocked ? { blocked: true } : {}),
+			...(status.reason ? { reason: status.reason } : {}),
+			...(status.committedPendingOverride && persistedOnDisk ? { committedPendingOverride: true } : {}),
+			persistedOnDisk,
+		};
+	};
+
 	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
 		const telemetry = telemetryTracker?.snapshot();
 		const activeDescendants = computeTotalActiveDescendants(host, session?.sessionId ?? runtime?.session.sessionId);
 		lastReportedActiveDescendants = activeDescendants;
+		const sandbox = sandboxSnapshotFor(session);
+		const mem = process.memoryUsage();
 		return {
 			leafId: session?.sessionManager.getLeafId() ?? null,
 			...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
@@ -1912,6 +1950,9 @@ async function runWorkerMain(): Promise<void> {
 			...(telemetry ? { telemetry } : {}),
 			sessionModes: host.sessionModes.read(session?.sessionId),
 			activeDescendants,
+			...(sandbox ? { sandbox } : {}),
+			rssBytes: mem.rss,
+			heapUsedBytes: mem.heapUsed,
 		};
 	};
 
@@ -1972,6 +2013,23 @@ async function runWorkerMain(): Promise<void> {
 		}
 	};
 
+	const onSandboxChanged = (changedSessionId: string) => {
+		if (!isReady || !runtime || changedSessionId !== runtime.session.sessionId) return;
+		emitStatus(effectiveRunState(runtime.session), runtime.session);
+		resetIdleTimer();
+	};
+
+	const ensureSandboxSubscription = () => {
+		const bridge = host.sandboxBridge;
+		if (bridge === subscribedSandboxBridge) return;
+		unsubSandbox?.();
+		unsubSandbox = undefined;
+		subscribedSandboxBridge = bridge;
+		if (bridge) {
+			unsubSandbox = bridge.subscribe(onSandboxChanged);
+		}
+	};
+
 	const onActiveDescendantsChanged = () => {
 		if (!isReady || !runtime) return;
 		emitStatus(effectiveRunState(runtime.session), runtime.session);
@@ -1994,6 +2052,9 @@ async function runWorkerMain(): Promise<void> {
 		unsubOrchestration?.();
 		unsubOrchestration = undefined;
 		subscribedOrchestrationBridge = undefined;
+		unsubSandbox?.();
+		unsubSandbox = undefined;
+		subscribedSandboxBridge = undefined;
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
@@ -2720,6 +2781,7 @@ async function runWorkerMain(): Promise<void> {
 			flushSessionEntries();
 			unsubSession?.();
 			ensureOrchestrationSubscription();
+			ensureSandboxSubscription();
 			await session.bindExtensions({
 				mode: "rpc",
 				uiContext,
@@ -2736,6 +2798,7 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 			ensureOrchestrationSubscription();
+			ensureSandboxSubscription();
 			if (cloudControl) {
 				// P0 (Astra 6.3): an empty allowlist on a Cloud-controlled session is deny-all,
 				// never unrestricted. Filter unconditionally through the concrete allowlist.
@@ -3111,8 +3174,19 @@ async function runWorkerMain(): Promise<void> {
 				case "set_sandbox": {
 					const bridge = host.sandboxBridge;
 					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
-					try { const status = await bridge.setEnabled(session.sessionId, command.enabled); replyOk({ enabled: status.enabled, source: status.source, backend: status.backend }); }
-					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					try {
+						const status = await bridge.setEnabled(session.sessionId, command.enabled);
+						const persistedOnDisk = Boolean(session.sessionFile && existsSync(session.sessionFile));
+						replyOk({
+							enabled: status.enabled,
+							source: status.source,
+							backend: status.backend,
+							...(status.lockedByExecFloor ? { locked: true } : {}),
+							...(status.blocked ? { blocked: true } : {}),
+							...(status.reason ? { reason: status.reason } : {}),
+							persistedOnDisk,
+						});
+					} catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
 					return;
 				}
 				case "sandbox_allow": {
@@ -3132,8 +3206,21 @@ async function runWorkerMain(): Promise<void> {
 				case "sandbox_status": {
 					const bridge = host.sandboxBridge;
 					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
-					try { const status = bridge.getStatus(session.sessionId); const grants = await bridge.listGrants(session.sessionId); replyOk({ status, projectGrants: grants.projectGrants, sessionGrants: grants.sessionGrants, legacyPaths: grants.legacyPaths }); }
-					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					try {
+						const rawStatus = bridge.getStatus(session.sessionId);
+						const status = rawStatus
+							? {
+									enabled: rawStatus.enabled,
+									source: rawStatus.source,
+									backend: rawStatus.backend,
+									...(rawStatus.lockedByExecFloor ? { locked: true } : {}),
+									...(rawStatus.blocked ? { blocked: true } : {}),
+									...(rawStatus.reason ? { reason: rawStatus.reason } : {}),
+								}
+							: undefined;
+						const grants = await bridge.listGrants(session.sessionId);
+						replyOk({ status, projectGrants: grants.projectGrants, sessionGrants: grants.sessionGrants, legacyPaths: grants.legacyPaths });
+					} catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
 					return;
 				}
 				case "prompt":
