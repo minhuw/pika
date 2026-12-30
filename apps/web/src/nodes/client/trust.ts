@@ -3,7 +3,7 @@ import { type Identity, type NodeInfo, sanitize, toBase64Url } from "../contract
 import type { KeyStore, PinnedNode } from "../identity";
 import { OptimisticLedger } from "../optimistic-ledger";
 import type { LearnedSlashCommandsStore } from "../slash-commands";
-import type { NodeSocket, SocketCloseInfo } from "../socket";
+import type { CloudNodePresence, NodeSocket, SocketCloseInfo } from "../socket";
 import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodeLink, NodesSnapshot, NodeView } from "./types";
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
@@ -190,6 +190,18 @@ export function resetRevokedNodeEntry(
 	entry.cachedView = undefined;
 }
 
+function cloudPresenceEqual(a: CloudNodePresence | undefined, b: CloudNodePresence | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	if (a.cloudAgentCapability !== b.cloudAgentCapability || a.cloudAgentV1 !== b.cloudAgentV1) return false;
+	if (a.capabilities === b.capabilities) return true;
+	if (!a.capabilities || !b.capabilities || a.capabilities.length !== b.capabilities.length) return false;
+	for (let i = 0; i < a.capabilities.length; i++) {
+		if (a.capabilities[i] !== b.capabilities[i]) return false;
+	}
+	return true;
+}
+
 function nodeInfoEqual(a: NodeInfo, b: NodeInfo): boolean {
 	return (
 		a === b ||
@@ -246,6 +258,7 @@ export function buildNodesSnapshot(params: {
 			const agentsListed = entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel;
 			const agentsTruncated = agentsListed ? Boolean(entry.agentsTruncated) : false;
 			const capabilities = entry.link.kind === "ready" ? getCapabilities(info.id) : undefined;
+			const cloudPresence = socket?.cloudPresenceOf(info.id);
 			const checkoutsTruncated = entry.checkouts ? Boolean(entry.checkoutsTruncated) : undefined;
 			const botRuns = entry.botRuns.size > 0 ? entry.botRuns : undefined;
 			const botNeeds = entry.botNeeds.size > 0 ? entry.botNeeds : undefined;
@@ -271,6 +284,7 @@ export function buildNodesSnapshot(params: {
 				cached.view.errorRequestId === entry.errorRequestId &&
 				cached.view.epoch === entry.epoch &&
 				cached.capabilities === capabilities &&
+				cloudPresenceEqual(cached.view.cloudPresence, cloudPresence) &&
 				cached.view.bots === entry.bots &&
 				cached.view.botRuns === botRuns &&
 				cached.view.botNeeds === botNeeds &&
@@ -304,6 +318,7 @@ export function buildNodesSnapshot(params: {
 				...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
 				epoch: entry.epoch,
 				...(capabilities ? { capabilities } : {}),
+				...(cloudPresence ? { cloudPresence } : {}),
 				...(entry.bots ? { bots: entry.bots } : {}),
 				...(botRuns ? { botRuns } : {}),
 				...(botNeeds ? { botNeeds } : {}),

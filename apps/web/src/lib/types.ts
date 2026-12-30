@@ -1,5 +1,5 @@
 // Read API shapes from the pika spec (`{base}/api/v1/`).
-import type { OrchestrationBoardCardStatus } from "@pika/protocol";
+import type { AgentExecFloor, AgentTakeOverResult, NodeCloudControlMode, OrchestrationBoardCardStatus } from "@pika/protocol";
 
 export interface Tokens {
 	input: number;
@@ -934,6 +934,8 @@ export interface RawEntry {
 // RFC-004 v2 Nodes & Join Tickets
 // =========================================================================
 
+export type CloudAgentCapabilityState = "supported" | "unsupported" | "unknown";
+
 export interface NodeSummary {
 	id: string;
 	name: string;
@@ -941,12 +943,107 @@ export interface NodeSummary {
 	readAccess: boolean;
 	/** Whether its agents may read and edit documents. Absent on an older server. */
 	documentAccess?: boolean;
+	/** Tri-state RFC-015 `cloud_agent_v1` capability reported by Cloud presence (`"supported" | "unsupported" | "unknown"`). */
+	cloudAgentCapability?: CloudAgentCapabilityState;
+	/** Boolean shorthand for `cloudAgentCapability === "supported"`. */
+	cloudAgentV1?: boolean;
+	/** Outer `/api/node/ws` capabilities reported by the connected node, when online. */
+	capabilities?: string[];
 	publicKey?: string | null;
 	createdAt?: string;
 	lastSeenAt?: string | number | null;
 	lastHost?: string | null;
 	host?: string | null;
 	connectedAt?: number | null;
+}
+
+/** `GET /api/v1/nodes/:id/cloud-control` presence & Cloud-control ceiling view (`RFC-015`). */
+export interface NodeCloudControlStatusView {
+	nodeId: string;
+	name: string;
+	online: boolean;
+	cloudAgentV1: boolean;
+	cloudAgentCapability: CloudAgentCapabilityState;
+	capabilities: string[];
+	mode?: NodeCloudControlMode | null;
+	checkouts?: unknown[];
+	truncated?: boolean;
+}
+
+/** `POST /api/v1/nodes/:id/agents/:agentId/assign` owner Cloud assignment request (`RFC-015` §6.1). */
+export interface OwnerNodeAssignRequest {
+	botId: string;
+	sessionId?: string;
+	conversationId?: string;
+	projectId?: string;
+	execFloor?: AgentExecFloor;
+	maxTurns?: number;
+	expectedControllerGeneration?: number;
+}
+
+/** `POST /api/v1/nodes/:id/agents/:agentId/assign` owner Cloud assignment response. */
+export interface OwnerNodeAssignResult {
+	agentId?: string;
+	sessionId?: string;
+	botId?: string;
+	conversationId?: string;
+	controllerGeneration?: number;
+	execFloor?: AgentExecFloor;
+	scratchRestricted?: boolean;
+	[key: string]: unknown;
+}
+
+/** `POST /api/v1/nodes/:id/agents/:agentId/take-over` owner Cloud take-over request. */
+export interface OwnerNodeTakeOverRequest {
+	sessionId?: string;
+	controllerGeneration?: number;
+}
+
+export type OwnerNodeTakeOverResult = Partial<AgentTakeOverResult> & Record<string, unknown>;
+
+/** Offline node named by `BotPauseDrainStatus` (`BotPauseFence.tla`). */
+export interface OfflineBotNode {
+	nodeId: string;
+	name: string;
+}
+
+/** Authoritative Bot pause drain status from `GET /api/v1/bots/:id/pause-status` and `GET /api/v1/bots/:id`. */
+export interface BotPauseDrainStatus {
+	status: "running" | "pause_committed" | "cascade_drained";
+	botId: string;
+	paused: boolean;
+	botEpoch: number;
+	pauseCommitted: boolean;
+	cascadeDrained: boolean;
+	cloudDrained: boolean;
+	pendingCloudAborts: string[];
+	connectedControlNodesAcked: boolean;
+	pendingConnectedNodes: string[];
+	ackedNodeIds: string[];
+	knownNodeIds: string[];
+	offlineNodes: OfflineBotNode[];
+}
+
+/** Response from `POST /api/v1/bots/:id/pause` and `POST /api/v1/bots/:id/stop`. */
+export interface BotPauseActionResult {
+	status: "pause_committed";
+	botId: string;
+	botEpoch: number;
+	alreadyPaused: boolean;
+	cancelledWaits: number;
+	enqueuedCloudAborts: number;
+	pendingCloudAborts: string[];
+	connectedControlNodes: string[];
+	notifiedControlNodes: number;
+	drainStatus: BotPauseDrainStatus;
+}
+
+/** Response from `POST /api/v1/bots/:id/resume`. */
+export interface BotResumeActionResult {
+	status: "resumed" | "already_running";
+	botId: string;
+	botEpoch: number;
+	paused: false;
 }
 
 export interface NodePatchResult {

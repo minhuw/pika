@@ -1,5 +1,53 @@
 import { CLOUD_NODE_ID } from "../lib/devices";
-import { parseJson, parseServerToClient, timing, type AttentionUpdated, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
+import { CLOUD_AGENT_CAPABILITY, parseJson, parseServerToClient, timing, type AttentionUpdated, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
+
+export type CloudAgentCapabilityState = "supported" | "unsupported" | "unknown";
+
+/**
+ * Authoritative Cloud-side node presence extracted from raw `"nodes"` WS frames BEFORE
+ * `packages/protocol`'s `nodeInfoSchema` strips additive fields.
+ */
+export interface CloudNodePresence {
+	readonly cloudAgentCapability: CloudAgentCapabilityState;
+	readonly cloudAgentV1?: boolean;
+	readonly capabilities?: readonly string[];
+}
+
+function isCloudAgentCapabilityState(value: unknown): value is CloudAgentCapabilityState {
+	return value === "supported" || value === "unsupported" || value === "unknown";
+}
+
+function extractCloudNodePresence(raw: unknown): Map<string, CloudNodePresence> {
+	const presence = new Map<string, CloudNodePresence>();
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return presence;
+	const items = (raw as { items?: unknown }).items;
+	if (!Array.isArray(items)) return presence;
+	for (const entry of items) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const rec = entry as Record<string, unknown>;
+		const id = rec.id;
+		if (typeof id !== "string" || !id || id === CLOUD_NODE_ID) continue;
+		const rawCap = rec.cloudAgentCapability;
+		const rawV1 = typeof rec.cloudAgentV1 === "boolean" ? rec.cloudAgentV1 : undefined;
+		const rawCaps = Array.isArray(rec.capabilities)
+			? rec.capabilities.filter((cap): cap is string => typeof cap === "string")
+			: undefined;
+		if (!isCloudAgentCapabilityState(rawCap) && rawV1 === undefined && rawCaps === undefined) {
+			continue;
+		}
+		const cloudAgentCapability: CloudAgentCapabilityState = isCloudAgentCapabilityState(rawCap)
+			? rawCap
+			: rawV1 === true || rawCaps?.includes(CLOUD_AGENT_CAPABILITY)
+				? "supported"
+				: "unknown";
+		presence.set(id, {
+			cloudAgentCapability,
+			...(rawV1 !== undefined ? { cloudAgentV1: rawV1 } : {}),
+			...(rawCaps !== undefined ? { capabilities: rawCaps } : {}),
+		});
+	}
+	return presence;
+}
 
 /** The part of a browser `WebSocket` the node socket uses; tests pass an in-memory one. */
 export interface WebSocketLike {
@@ -68,6 +116,7 @@ export class NodeSocket {
 	#ws: WebSocketLike | undefined;
 	#status: SocketStatus = "connecting";
 	#nodes: NodeInfo[] = [];
+	#cloudNodePresence = new Map<string, CloudNodePresence>();
 	#nodesReceived = false;
 	#listeners = new Set<() => void>();
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
@@ -122,6 +171,16 @@ export class NodeSocket {
 
 	get nodes(): readonly NodeInfo[] {
 		return this.#nodes;
+	}
+
+	/** Authoritative Cloud node presence (`cloudAgentCapability`, `cloudAgentV1`, `capabilities`) keyed by node ID. */
+	get cloudNodePresence(): ReadonlyMap<string, CloudNodePresence> {
+		return this.#cloudNodePresence;
+	}
+
+	/** Authoritative Cloud presence metadata for `nodeId`, or `undefined` when not reported by the server. */
+	cloudPresenceOf(nodeId: string): CloudNodePresence | undefined {
+		return this.#cloudNodePresence.get(nodeId);
 	}
 
 	get nodesReceived(): boolean {
@@ -287,7 +346,8 @@ export class NodeSocket {
 	}
 
 	#receive(text: string): void {
-		const parsed = parseServerToClient(parseJson(text));
+		const raw = parseJson(text);
+		const parsed = parseServerToClient(raw);
 		if (!parsed.ok) {
 			// Unknown types are ignored by contract; an invalid known one is the server's bug, shown loudly.
 			if (parsed.reason === "invalid") console.error("pika nodes: invalid frame from the server", parsed.type);
@@ -308,6 +368,7 @@ export class NodeSocket {
 			case "nodes":
 				// RFC-010 invariant: keep reserved `"__cloud__"` strictly out of the physical node list.
 				this.#nodes = frame.items.filter((item) => item.id !== CLOUD_NODE_ID);
+				this.#cloudNodePresence = extractCloudNodePresence(raw);
 				this.#nodesReceived = true;
 				this.#emit();
 				return;

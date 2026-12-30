@@ -28,7 +28,7 @@ import type { NodeLspClient } from "./lsp";
 import type { KeyStore, PinnedNode } from "../identity";
 import type { AgentMutationMeta, OptimisticLedger, ResolvedApprovalRecord } from "../optimistic-ledger";
 import type { SlashStorageLike } from "../slash-commands";
-import type { NodeSocketOptions, SocketCloseInfo, SocketStatus } from "../socket";
+import type { CloudNodePresence, NodeSocketOptions, SocketCloseInfo, SocketStatus } from "../socket";
 import type { StreamingBashState, StreamingMessageState } from "../stream-store";
 
 /** Grace period before sending wire `agent.detach` after tab switch so rapid A <-> B <-> C switching is 0 RTT. */
@@ -235,6 +235,8 @@ export interface NodeView {
 	epoch: number;
 	/** Capabilities advertised by the connected daemon (`welcome.capabilities`), when ready. */
 	capabilities?: ReadonlySet<string>;
+	/** Authoritative Cloud-side node presence (`cloudAgentCapability`, `cloudAgentV1`, `capabilities`) from `"nodes"` WS frames. */
+	cloudPresence?: CloudNodePresence;
 	/** Live Bot records synced or updated via `bot.list` / `bot.updated` on this node. */
 	bots?: readonly BotRecord[];
 	/** Live Bot runs keyed by `botId`, updated via `bot.runs.list` / `bot.run.updated` / `bot.run.trigger`. */

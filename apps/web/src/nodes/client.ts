@@ -105,6 +105,7 @@ import {
 	type AgentSignal,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
+	type AgentTakeOverResult,
 	type AgentUIResponse,
 	type BrowserInputEvent,
 	type Checkout,
@@ -116,6 +117,8 @@ import {
 	LIMITS,
 	type MagpieQuotaReport,
 	type ModelAuthType,
+	type NodeCloudControlSetResult,
+	type NodeCloudControlStatusResult,
 	type NodeDiagnosticsResult,
 	type NodeEvent,
 	type NodeSandboxStatusResult,
@@ -143,9 +146,10 @@ import {
 	termLane,
 } from "./optimistic-ledger";
 import { LearnedSlashCommandsStore, resolveSlashCommands } from "./slash-commands";
-import { NodeSocket, OpenRefused, type SocketCloseInfo } from "./socket";
+import { type CloudAgentCapabilityState, type CloudNodePresence, NodeSocket, OpenRefused, type SocketCloseInfo } from "./socket";
 import { type AgentStreamSnapshot, AgentStreamStore } from "./stream-store";
 
+export type { CloudAgentCapabilityState, CloudNodePresence };
 export {
 	agentLabel,
 	cleanAgent,
@@ -1558,6 +1562,36 @@ export class NodesClient {
 		const channel = this.channel(node);
 		if (!channel) throw new Error("The node is not connected.");
 		return channel.request("node.sandbox_config", params);
+	}
+
+	// --- RFC-015 Phase 4 Owner E2E Cloud Control & Take Over -------------------------------------------------
+
+	/** Owner E2E read of the node's Cloud Bot control ceiling (`node.cloud_control_status`). Returns `undefined` only when disconnected or on `unsupported` / `not_found`; rethrows all other errors. */
+	async nodeCloudControlStatus(node: string): Promise<NodeCloudControlStatusResult | undefined> {
+		const channel = this.channel(node);
+		if (!channel) return undefined;
+		try {
+			return await channel.request("node.cloud_control_status", {});
+		} catch (error) {
+			if (error instanceof NodeRequestError && (error.code === "unsupported" || error.code === "not_found")) {
+				return undefined;
+			}
+			throw error;
+		}
+	}
+
+	/** Owner E2E write of the node's Cloud Bot control ceiling (`node.cloud_control_set`). Never swallows errors. */
+	nodeCloudControlSet(node: string, params: Requests["node.cloud_control_set"]): Promise<NodeCloudControlSetResult> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("node.cloud_control_set", params);
+	}
+
+	/** Explicit Human Take over of a Bot-controlled agent (`agent.take_over`, RFC-015 §6.1). Surfaces daemon errors cleanly. */
+	agentTakeOver(node: string, agentId: string, sessionId?: string): Promise<AgentTakeOverResult> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("agent.take_over", { agentId, ...(sessionId ? { sessionId } : {}) });
 	}
 
 	// --- RFC-005 Browser & WebRTC Plane 1 Signaling ----------------------------------------------------------

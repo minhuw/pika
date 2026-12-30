@@ -25,6 +25,9 @@ import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
 import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
+import { NeedsUpgradeBanner } from "../../nodes/workspace/AgentCollaboration";
+import { hasCloudCapability, needsCloudUpgrade } from "../../nodes/workspace/cloudCollaboration";
+import { NodeCloudControlPanel } from "./NodeCloudControlPanel";
 import { NodeLspSettingsPanel } from "./NodeLspSettingsPanel";
 import { NodeSandboxSettingsPanel } from "./NodeSandboxSettingsPanel";
 import { NodeUpgradeControl } from "./NodeUpgradeControl";
@@ -119,6 +122,7 @@ export function NodesSettingsSection({
 	const [providersOpen, setProvidersOpen] = useState(false);
 	const [lspOpen, setLspOpen] = useState(false);
 	const [sandboxOpen, setSandboxOpen] = useState(false);
+	const [cloudOpen, setCloudOpen] = useState(false);
 	const [confirmRevoke, setConfirmRevoke] = useState(false);
 	const [revoking, setRevoking] = useState(false);
 	const [notice, setNotice] = useState<{ tone: "green" | "red"; text: string } | null>(null);
@@ -180,6 +184,7 @@ export function NodesSettingsSection({
 		setConfirmRevoke(false);
 		setProvidersOpen(false);
 		setLspOpen(false);
+		setCloudOpen(false);
 	}, [selectedNodeId]);
 
 	const liveById = useMemo(() => new Map(liveViews.map((v) => [v.info.id, v])), [liveViews]);
@@ -194,6 +199,10 @@ export function NodesSettingsSection({
 	const activeNode = selectedNodeId ? (items.find((item) => item.id === selectedNodeId) ?? null) : null;
 	const activeLive = activeNode ? liveById.get(activeNode.id) : undefined;
 	const activeConnected = Boolean(activeNode && client?.channel(activeNode.id));
+	const activeCloudSource = activeNode ? { ...(activeLive ? { view: activeLive } : {}), summary: activeNode } : undefined;
+	const activeNeedsCloudUpgrade = needsCloudUpgrade(activeCloudSource);
+	const activeCloudCapable = hasCloudCapability(activeCloudSource);
+	const activeNodeVersion = activeLive?.link.kind === "ready" ? activeLive.link.welcome.version : activeLive?.info.version;
 
 	const notify = (tone: "green" | "red", text: string, persistent = false) => {
 		if (tone === "green" && onFeedback && !persistent) {
@@ -599,6 +608,42 @@ export function NodesSettingsSection({
 										)
 									) : (
 										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage the command sandbox.</p>
+									)}
+								</SettingsDisclosure>
+							</div>
+
+							<NeedsUpgradeBanner
+								nodeName={activeNode.name}
+								{...(activeNodeVersion ? { version: activeNodeVersion } : {})}
+								needsUpgrade={activeNeedsCloudUpgrade}
+								className="my-3"
+							/>
+
+							<div className="border-b border-line py-2.5">
+								<SettingsDisclosure
+									open={cloudOpen}
+									onToggle={() => setCloudOpen((o) => !o)}
+									title="Cloud Bot control"
+									badge={
+										<span className="text-meta text-muted">
+											{activeNeedsCloudUpgrade ? "Needs upgrade" : "Ceiling for Cloud Bots"}
+										</span>
+									}
+									buttonAttrs={{ "data-toggle-node-cloud-control": "" }}
+									panelAttrs={{ "data-node-cloud-control-container": "" }}
+								>
+									{activeConnected && client && activeLive ? (
+										<NodeCloudControlPanel
+											key={activeNode.id}
+											nodeId={activeNode.id}
+											nodeName={activeNode.name}
+											client={client}
+											cloudCapable={activeCloudCapable}
+											{...(client.clientRole(activeNode.id) ? { clientRole: client.clientRole(activeNode.id) } : {})}
+											{...(onFeedback ? { onFeedback } : {})}
+										/>
+									) : (
+										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage Cloud Bot control.</p>
 									)}
 								</SettingsDisclosure>
 							</div>

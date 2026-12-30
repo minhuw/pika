@@ -20,6 +20,8 @@ import type { Renderer } from "../../nodes/renderer";
 import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
+import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
@@ -245,6 +247,8 @@ export type CompanionDockProps = Pick<
 	notice?: ReactNode;
 	/** Beside the bar of the canvas, as in Documents. That bar then has the only button that hides and shows the agent. */
 	atWindowTop?: boolean;
+	/** Cloud Bot catalog for actor display names & owner Assign inside the docked agent. */
+	bots?: readonly BotCatalogEntry[];
 };
 
 /** The Docked Right Agent (`docs/specs/DESIGN_SYSTEM.md`, "Docked agent"), beside every human-driven mode and Documents. */
@@ -274,9 +278,11 @@ export function CompanionDock({
 	sessionChoice,
 	notice,
 	atWindowTop = false,
+	bots,
 }: CompanionDockProps) {
 	const shell = useWorkspaceShell();
 	const layout = useWorkspaceShellSelector((state) => state.layout);
+	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 	const { agentActions } = agentCtrl;
 	const offline = !!sessionChoice && ready.link.kind !== "ready" && !!boundAgentInfo;
 	const companionMode: "draft" | "agent" = !agentCtrl.companionDraft && boundAgentInfo && (agentActions || offline) ? "agent" : "draft";
@@ -320,38 +326,43 @@ export function CompanionDock({
 					}
 				: {})}
 			headerActions={
-				<button
-					type="button"
-					aria-label="Open in Agent view"
-					data-companion-expand=""
-					onClick={() =>
-						selectMajorMode(
-							"agent",
-							companionMode === "agent" && boundAgentInfo
-								? { node: ready.info.id, agentId: boundAgentInfo.agentId }
-								: { node: ready.info.id, draft: true },
-						)
-					}
-					{...tip("Open in Agent view", "mode.agent")}
-					className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
-				>
-					<svg
-						width="16"
-						height="16"
-						viewBox="0 0 24 24"
-						fill="none"
-						stroke="currentColor"
-						strokeWidth="1.5"
-						strokeLinecap="round"
-						strokeLinejoin="round"
-						aria-hidden="true"
+				<>
+					{companionMode === "agent" && boundAgentInfo && (
+						<ActorBadge actor={deriveAgentActor(boundAgentInfo, botNameOf)} explicit className="shrink-0" />
+					)}
+					<button
+						type="button"
+						aria-label="Open in Agent view"
+						data-companion-expand=""
+						onClick={() =>
+							selectMajorMode(
+								"agent",
+								companionMode === "agent" && boundAgentInfo
+									? { node: ready.info.id, agentId: boundAgentInfo.agentId }
+									: { node: ready.info.id, draft: true },
+							)
+						}
+						{...tip("Open in Agent view", "mode.agent")}
+						className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
-						<path d="M15 3h6v6" />
-						<path d="M9 21H3v-6" />
-						<path d="M21 3l-7 7" />
-						<path d="M3 21l7-7" />
-					</svg>
-				</button>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.5"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M15 3h6v6" />
+							<path d="M9 21H3v-6" />
+							<path d="M21 3l-7 7" />
+							<path d="M3 21l7-7" />
+						</svg>
+					</button>
+				</>
 			}
 			{...(atWindowTop && !phone ? { atWindowTop } : { ...(atWindowTop ? { atWindowTop } : {}), onCollapse: () => companion.setOpen(false) })}
 		>
@@ -422,6 +433,7 @@ export function CompanionDock({
 						}
 					: {})}
 				onSelectChatroom={onSelectChatroom}
+				{...(bots ? { bots } : {})}
 				compact
 				hideHeader
 			/>
@@ -780,6 +792,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								availableNodes={availableAgentNodes}
 								onSelectDraftNode={(nextNodeId, opts) => agentCtrl.openDraftThread(nextNodeId, undefined, opts)}
 								{...(workspaces !== undefined ? { workspaces } : {})}
+								bots={botsCtrl.bots}
 								{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
 								{...(readyFiles ? { files: readyFiles } : {})}
 								{...(readyListFolders ? { listFolders: readyListFolders } : {})}
@@ -904,7 +917,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					)}
 				</div>
 
-				{ready && layout.majorMode !== "agent" && <CompanionDock {...props} ready={ready} />}
+				{ready && layout.majorMode !== "agent" && <CompanionDock {...props} ready={ready} bots={botsCtrl.bots} />}
 
 				<TerminalLayer
 					registry={registry}

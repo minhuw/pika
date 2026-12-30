@@ -272,6 +272,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					onAddNode={thenClose(() => shell.setAddNodeOpen(true))}
 					onManageNodes={thenClose(() => shell.openClientSettings("nodes"))}
 					workspaces={props.serverWorkspaces.workspaces}
+					bots={props.botsCtrl.bots}
 					agentWorkspaceOverrides={props.serverWorkspaces.agentWorkspaceOverrides}
 					onCreateWorkspace={thenClose(() => shell.setCreatingWorkspace(true))}
 					onRenameWorkspace={(ws) => shell.setRenamingWorkspace(ws)}

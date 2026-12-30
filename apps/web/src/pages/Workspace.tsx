@@ -1160,6 +1160,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									selectMajorMode={cmd.selectMajorMode}
 									agentCtrl={agentCtrl}
 									surfaces={surfaces}
+									bots={botsCtrl.bots}
 									sessionChoice={{ sessions: documentAgents.dockable, activeId: documentAgents.activeId, onSelect: documentAgents.select }}
 								/>
 							) : undefined
@@ -1278,6 +1279,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							openBrowserTab={openBrowserTab}
 							openDesktopTab={openDesktopTab}
 							newTerminal={newTerminal}
+							bots={botsCtrl.bots}
 						/>
 					)
 				}

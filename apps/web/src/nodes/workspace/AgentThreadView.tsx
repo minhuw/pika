@@ -39,6 +39,8 @@ import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAgentThread, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
+import { ActorBadge } from "./AgentCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "./cloudCollaboration";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
 import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedWorklog } from "./DockedWorklog";
@@ -151,6 +153,7 @@ export interface AgentThreadViewProps {
 	hideHeader?: boolean;
 	mountKey?: string;
 	storeOwnedOptimistic?: boolean;
+	bots?: readonly BotCatalogEntry[];
 }
 
 export function loadFilePathsCached(files: NodeFiles, root: string, home?: string): Promise<string[]> {
@@ -1980,7 +1983,7 @@ export interface AgentThreadTranscriptBodyProps
 		| "highlightsOpen" | "onCloseHighlights" | "onAttach" | "onDetach" | "onLoadMore" | "onReadEntry"
 		| "onCommand" | "onRespond" | "onStop" | "onStopTask" | "onArchive" | "onDismissInterruption" | "onDelete" | "onOpenBrowser"
 		| "onOpenShell" | "chatrooms" | "onSelectChatroom" | "telemetry" | "streamSource" | "mutationMeta"
-		| "mountKey" | "surface" | "compact" | "hideHeader"
+		| "mountKey" | "surface" | "compact" | "hideHeader" | "bots"
 	> {
 	agent: AgentInfo;
 	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
@@ -2095,8 +2098,9 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	onKillTerminal, onRestartTerminal, onSelectChangedFile, highlightsOpen, onCloseHighlights,
 	onAttach, onDetach, onLoadMore, onReadEntry, onCommand, onRespond, onStop, onStopTask, onArchive, onDismissInterruption, onDelete,
 	onOpenBrowser, onOpenShell, chatrooms, onSelectChatroom, telemetry, streamSource, mutationMeta, visibleOptimisticPrompts,
-	scrollPinTrigger = 0, mountKey, surface = "agent", compact = false, hideHeader = false, renderInspector = true, onCommandError,
+	scrollPinTrigger = 0, mountKey, surface = "agent", compact = false, hideHeader = false, renderInspector = true, onCommandError, bots,
 }: AgentThreadTranscriptBodyProps) {
+	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 	const isConversation = surface === "conversation";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent.agentId;
@@ -2194,6 +2198,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					<div className="flex min-w-0 flex-1 items-center gap-2">
 						<StatusGlyph mark={agentMark({ ...agent, runState })} size={14} />
 						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent)}</span>
+						<ActorBadge actor={deriveAgentActor(agent, botNameOf)} explicit className="shrink-0" />
 						<span className={cx("shrink-0 text-meta font-medium", statusMeta.ink)}>{statusMeta.label}</span>
 						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-tip={agent.cwd}>{homePath(agent.cwd, home)}</span>
 					</div>

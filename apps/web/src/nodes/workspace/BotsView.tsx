@@ -290,6 +290,7 @@ export function BotsCanvas({
 
 	const bot = detail?.bot ?? null;
 	const hostNode = useMemo(() => (bot?.hostNodeId ? nodes.find((n) => n.info.id === bot.hostNodeId) : undefined), [bot?.hostNodeId, nodes]);
+	const nodeNames = useMemo(() => nodes.map((n) => ({ id: n.info.id, name: n.info.name })), [nodes]);
 	const hostCanRpc = Boolean(hostNode && hostNode.link.kind === "ready");
 
 	const openNeedsCount = useMemo(() => {
@@ -494,6 +495,8 @@ export function BotsCanvas({
 				<BotIdentityTab
 					key={bot.id}
 					bot={bot}
+					pauseStatus={detail?.pauseStatus ?? null}
+					nodes={nodeNames}
 					onUpdateBot={(input) => onUpdateBot(bot.id, input)}
 					onUndoMemory={() => onUndoMemory(bot.id)}
 					onDeleteBot={() => onDeleteBot(bot.id)}

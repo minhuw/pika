@@ -1,3 +1,4 @@
+import type { BotPauseDrainStatus } from "../../../lib/types";
 import type {
 	BotAutomation,
 	BotNeedFailure,
@@ -30,6 +31,7 @@ export interface BotDetailData {
 	webhooks: readonly BotWebhookRecord[];
 	runs: readonly BotRunRecord[];
 	needs: readonly BotNeedRecord[];
+	pauseStatus?: BotPauseDrainStatus | null;
 }
 
 export interface BotPermissionMeta {

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
@@ -26,6 +26,8 @@ import type { WorkspaceTab } from "../../nodes/workspace/model";
 import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
 import { BrowserTopActions, BrowserTopLeft, CodeTopTabs, DesktopTopActions, DesktopTopLeft } from "../../nodes/workspace/StudioBars";
 import { AgentStatusBadge, markLabel, type PaneMark, paneMark, StatusGlyph } from "../../nodes/workspace/status";
+import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
@@ -119,6 +121,7 @@ export interface WorkspaceTopBarProps {
 	openBrowserTab: (node: string, agentId: string) => void;
 	openDesktopTab: (node: string) => void;
 	newTerminal: (node: string, place: string) => void;
+	bots?: readonly BotCatalogEntry[];
 }
 
 export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
@@ -159,7 +162,10 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		openBrowserTab,
 		openDesktopTab,
 		newTerminal,
+		bots,
 	} = props;
+
+	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 
 	const { agentActions, openDraftThread } = agentCtrl;
 	const { actions } = terminalCtrl;
@@ -198,8 +204,11 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 
 	const stripStatusBadge =
 		domain === "agents" && !isMachineOverview ? (
-			activeAgentInfo && activeAgentRunState ? (
-				<AgentStatusBadge agent={activeAgentInfo} runState={activeAgentRunState} />
+			activeAgentInfo ? (
+				<div className="flex shrink-0 items-center gap-1.5">
+					<ActorBadge actor={deriveAgentActor(activeAgentInfo, botNameOf)} explicit className="shrink-0" />
+					{activeAgentRunState && <AgentStatusBadge agent={activeAgentInfo} runState={activeAgentRunState} />}
+				</div>
 			) : onScreenInfo ? (
 				<PaneBadge terminal={onScreenInfo} />
 			) : undefined

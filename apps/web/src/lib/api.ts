@@ -23,6 +23,9 @@ import type {
 	AdoptLocalResult,
 	ArenaMatchPage,
 	AssignAgentWorkspaceResult,
+	BotPauseActionResult,
+	BotPauseDrainStatus,
+	BotResumeActionResult,
 	BrowserSession,
 	CreateJoinTicketRequest,
 	CrossProjectChild,
@@ -38,8 +41,14 @@ import type {
 	MemoryRevision,
 	MemoryScopeSummary,
 	NodeAgentSummary,
+	NodeCloudControlStatusView,
 	NodePatchResult,
 	NodeSummary,
+	OfflineBotNode,
+	OwnerNodeAssignRequest,
+	OwnerNodeAssignResult,
+	OwnerNodeTakeOverRequest,
+	OwnerNodeTakeOverResult,
 	Page,
 	OnlineSession,
 	RelayEvent,
@@ -221,12 +230,25 @@ export interface WorkspaceProjectRow {
 
 // --- Pika Bots HTTP API types (`docs/specs/BOTS.md` §5.1) --------------------------------------------------
 
+export type {
+	BotPauseActionResult,
+	BotPauseDrainStatus,
+	BotResumeActionResult,
+	NodeCloudControlStatusView,
+	OfflineBotNode,
+	OwnerNodeAssignRequest,
+	OwnerNodeAssignResult,
+	OwnerNodeTakeOverRequest,
+	OwnerNodeTakeOverResult,
+};
+
 export interface BotDetailResponse {
 	bot: BotRecord;
 	automations: BotAutomation[];
 	webhooks: BotWebhookRecord[];
 	runs: BotRunRecord[];
 	needs: BotNeedRecord[];
+	pauseStatus?: BotPauseDrainStatus | null;
 }
 
 export interface CreateBotRequest {
@@ -516,6 +538,21 @@ export class PikaApi {
 	/** RFC-004 unified v2 nodes list (`GET /api/v1/nodes`). */
 	listNodes(): Promise<{ items: NodeSummary[] }> {
 		return this.request("nodes");
+	}
+
+	/** RFC-015 owner read-only node Cloud control presence & mode (`GET /api/v1/nodes/:id/cloud-control`). */
+	nodeCloudControl(nodeId: string): Promise<NodeCloudControlStatusView> {
+		return this.request(`nodes/${encodeURIComponent(nodeId)}/cloud-control`);
+	}
+
+	/** RFC-015 owner Cloud assignment of an Agent on a node to a Cloud Bot (`POST /api/v1/nodes/:id/agents/:agentId/assign`). */
+	assignNodeAgentToBot(nodeId: string, agentId: string, body: OwnerNodeAssignRequest): Promise<OwnerNodeAssignResult> {
+		return this.send(`nodes/${encodeURIComponent(nodeId)}/agents/${encodeURIComponent(agentId)}/assign`, "POST", body);
+	}
+
+	/** RFC-015 owner Cloud take-over route (`POST /api/v1/nodes/:id/agents/:agentId/take-over`). */
+	takeOverNodeAgent(nodeId: string, agentId: string, body: OwnerNodeTakeOverRequest = {}): Promise<OwnerNodeTakeOverResult> {
+		return this.send(`nodes/${encodeURIComponent(nodeId)}/agents/${encodeURIComponent(agentId)}/take-over`, "POST", body);
 	}
 
 	syncAgentReads(batch: { uid: string; after: number; reads: AgentRead[] }): Promise<{ items: (AgentRead & { revision: number })[]; more: boolean }> {
@@ -855,6 +892,26 @@ export class PikaApi {
 	/** Deletes a Bot and cascades its automations, webhooks, deliveries, runs, and needs (`DELETE /api/v1/bots/:id`). */
 	deleteBot(id: string): Promise<void> {
 		return this.send(`bots/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Atomically pauses a Bot and pushes `bot_epoch_sync` (`POST /api/v1/bots/:id/pause`). */
+	pauseBot(botId: string): Promise<BotPauseActionResult> {
+		return this.send(`bots/${encodeURIComponent(botId)}/pause`, "POST", {});
+	}
+
+	/** Atomically stops/pauses a Bot (`POST /api/v1/bots/:id/stop`). */
+	stopBot(botId: string): Promise<BotPauseActionResult> {
+		return this.send(`bots/${encodeURIComponent(botId)}/stop`, "POST", {});
+	}
+
+	/** Resumes a paused Bot once Cloud aborts have drained (`POST /api/v1/bots/:id/resume`). */
+	resumeBot(botId: string): Promise<BotResumeActionResult> {
+		return this.send(`bots/${encodeURIComponent(botId)}/resume`, "POST", {});
+	}
+
+	/** Reads authoritative pause drain status (`GET /api/v1/bots/:id/pause-status`). */
+	botPauseStatus(botId: string): Promise<BotPauseDrainStatus> {
+		return this.request(`bots/${encodeURIComponent(botId)}/pause-status`);
 	}
 
 	/** Explicitly reassigns a Bot to another host machine (`POST /api/v1/bots/:id/move`). */

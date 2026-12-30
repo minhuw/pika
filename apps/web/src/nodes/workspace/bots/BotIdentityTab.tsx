@@ -18,10 +18,11 @@ import { FormError, firstFieldError } from "../../../components/ui-shadcn/form-f
 import { Input } from "../../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
 import { Switch } from "../../../components/ui-shadcn/switch";
-import { ApiContext, type UpdateBotRequest } from "../../../lib/api";
+import { ApiContext, type BotPauseDrainStatus, type UpdateBotRequest } from "../../../lib/api";
 import { outboxForScope } from "../../../lib/outbox";
 import { type FieldEntryData, isFieldEntryData, wholeWords } from "../../../lib/useField";
 import { type AgentThinkingLevel, type BotPermissionMode, type BotRecord, LIMITS, utf8Length } from "../../contract";
+import { PauseStatusLine } from "../AgentCollaboration";
 import { BOT_PERMISSION_OPTIONS, errorText, formatByteSize } from "./types";
 
 
@@ -261,6 +262,10 @@ function ConflictBar({
 
 export interface BotIdentityTabProps {
 	bot: BotRecord;
+	/** Authoritative pause drain status from `GET /api/v1/bots/:id` or `GET /api/v1/bots/:id/pause-status`. */
+	pauseStatus?: BotPauseDrainStatus | null;
+	/** Optional node summaries used to format pending connected node names in `PauseStatusLine`. */
+	nodes?: readonly { id: string; name: string }[];
 	/** Optional storage scope separating servers/accounts; defaults to the active API scope. */
 	scope?: string;
 	onUpdateBot: (input: UpdateBotRequest) => Promise<void>;
@@ -269,7 +274,7 @@ export interface BotIdentityTabProps {
 	onSelectChatroom?: (roomName: string) => void;
 }
 
-export function BotIdentityTab({ bot, scope, onUpdateBot, onUndoMemory, onDeleteBot, onSelectChatroom }: BotIdentityTabProps) {
+export function BotIdentityTab({ bot, pauseStatus, nodes, scope, onUpdateBot, onUndoMemory, onDeleteBot, onSelectChatroom }: BotIdentityTabProps) {
 	const api = useContext(ApiContext);
 	const resolvedScope =
 		scope ?? (api ? new URL(api.url(""), window.location.href).href : typeof window !== "undefined" ? window.location.origin : "memory");
@@ -460,6 +465,8 @@ export function BotIdentityTab({ bot, scope, onUpdateBot, onUndoMemory, onDelete
 	};
 
 	const selectedPermMeta = BOT_PERMISSION_OPTIONS.find((item) => item.mode === permissionMode) ?? BOT_PERMISSION_OPTIONS[0]!;
+	const rawBotEpoch = (bot as BotRecord & { botEpoch?: unknown }).botEpoch;
+	const currentBotEpoch = typeof rawBotEpoch === "number" ? rawBotEpoch : undefined;
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-identity-tab="">
@@ -636,6 +643,11 @@ export function BotIdentityTab({ bot, scope, onUpdateBot, onUndoMemory, onDelete
 							<div className="min-w-0">
 								<div className="text-ui font-medium text-ink">Enabled</div>
 								<p className="text-meta text-subtle">When paused, schedules, webhooks, and chatroom mentions do not wake this bot.</p>
+								<PauseStatusLine
+									pauseStatus={pauseStatus ?? null}
+									{...(currentBotEpoch !== undefined ? { currentBotEpoch } : {})}
+									{...(nodes ? { nodes } : {})}
+								/>
 							</div>
 							<Switch
 								checked={enabled}

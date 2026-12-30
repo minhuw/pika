@@ -38,6 +38,8 @@ import { installRailTree } from "./rail-tree";
 import { SidebarSearch } from "./SidebarSearch";
 import { HOVER_ACTIONS_CLASS, ROW_END, RowDraft, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
 import { markLabel, sectionMark, WorkingRing, type PaneMark } from "./status";
+import { ActorBadge } from "./AgentCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, formatActorDescription } from "./cloudCollaboration";
 import { OTHER } from "./store";
 
 const SECTION_HEADING_LABELS: Record<AgentGroupBy, string> = { workspace: "Workspaces", machine: "Machines", directory: "Directories", recents: "Recents", project: "Projects" };
@@ -230,6 +232,7 @@ export interface AgentRailProps {
 	onAddNode?: () => void;
 	onManageNodes?: () => void;
 	workspaces?: readonly WorkspaceSummary[];
+	bots?: readonly BotCatalogEntry[];
 	agentWorkspaceOverrides?: ReadonlyMap<string, string | null>;
 	onCreateWorkspace?: () => void;
 	onRenameWorkspace?: (workspace: WorkspaceSummary) => void;
@@ -782,8 +785,9 @@ export function AgentRail(props: AgentRailProps) {
 
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
 	const allAgents = useMemo(() => [...agents.values()], [agents]);
+	const botNameOf = useMemo(() => createBotNameLookup(props.bots), [props.bots]);
 	const viewProps: ViewProps = {
-		...props, prefs, setPrefs, order, allAgents, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
+		...props, prefs, setPrefs, order, allAgents, botNameOf, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
 		onWorktreeMenu, onOtherMenu, onNodeMenu, onWorkspaceMenu, onUngroupedWorkspaceMenu, onDirectoryMenu,
 		pickAgentNodeForWorkspace,
 		onSchedulePrefetch: schedulePrefetch, onCancelPrefetch: cancelPrefetch, isCollapsed, toggleProject, fold,
@@ -904,6 +908,7 @@ type ViewProps = AgentRailProps & {
 	setPrefs: (change: Partial<RailPrefs>) => void;
 	order: ReadonlyMap<string, number>;
 	allAgents: readonly RailAgent[];
+	botNameOf: (botId: string) => string | undefined;
 	onRowMenu: (key: string, at: MenuAt) => void;
 	onProjectMenu: (node: string, project: RailProject, at: MenuAt) => void;
 	onCanonicalProjectMenu: (group: ProjectGroupItem, at: MenuAt) => void;
@@ -1221,12 +1226,20 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 	);
 }
 
-/** What the tip of a session says, one line each: its name, what it waits for, branch and machine, and its path once. */
-function sessionTip(agent: RailAgent, attention: string | undefined, nodeLabel: string, home: string): string {
+/** What the tip of a session says, one line each: its name, actor (when bot-controlled), what it waits for, branch and machine, and its path once. */
+function sessionTip(
+	agent: RailAgent,
+	attention: string | undefined,
+	nodeLabel: string,
+	home: string,
+	botNameOf?: (botId: string) => string | undefined,
+): string {
 	const cwd = railItemCwd(agent);
 	const path = homePath(cwd, home);
 	const place = agent.where?.split(" · ").filter((part) => part !== path && part !== cwd) ?? [];
-	return [railItemLabel(agent), attention, unreadBesideCutOff(agent.agent, agent.unread), [...place, nodeLabel].join(" · "), path].filter(Boolean).join("\n");
+	const actor = deriveAgentActor(agent.agent, botNameOf);
+	const actorLine = actor.kind === "bot" ? formatActorDescription(actor) : undefined;
+	return [railItemLabel(agent), actorLine, attention, unreadBesideCutOff(agent.agent, agent.unread), [...place, nodeLabel].join(" · "), path].filter(Boolean).join("\n");
 }
 
 function PinnedNeedsYou(props: ViewProps) {
@@ -2195,7 +2208,7 @@ type RowIndent = "flat" | "project" | "worktree";
 const ROW_INDENT_CLASS: Record<RowIndent, string> = { flat: "px-2", project: "px-2", worktree: "pr-2 pl-3" };
 
 function AgentRow({
-	agent, placement, parent, indent, showNodeBadge = false, secondaryTag, inbox, selected, homeOf, onAgent,
+	agent, placement, parent, indent, showNodeBadge = false, secondaryTag, inbox, selected, homeOf, botNameOf, onAgent,
 	canClosePane, onClosePane, onKill, onRowMenu, onSchedulePrefetch, onCancelPrefetch, ops,
 }: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent; showNodeBadge?: boolean | undefined; secondaryTag?: string | undefined }) {
 	const { node, key } = agent;
@@ -2209,9 +2222,10 @@ function AgentRow({
 	// One that is in Done says so by its sign; the others keep their red one.
 	const strong = unread || (Boolean(agent.unread) && (placement.section === "failed" || placement.section === "needs"));
 	const label = railItemLabel(agent);
+	const actor = deriveAgentActor(target, botNameOf);
 	const attention = attentionText(target, placement, inbox.now) ?? (placement.section === "needs" ? NEED_LABELS[needKind(target)] : undefined);
 	const nodeLabel = state !== "online" ? `${node.info.name} (${NODE_STATE_LABELS[state]})` : node.info.name;
-	const tooltipText = sessionTip(agent, attention, nodeLabel, homeOf(node.info.id));
+	const tooltipText = sessionTip(agent, attention, nodeLabel, homeOf(node.info.id), botNameOf);
 	const closable = canClosePane(key);
 	const showKillAction = !closable && !exited;
 	const scheduleThis = state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent.agentId) : undefined;
@@ -2239,6 +2253,7 @@ function AgentRow({
 				</span>
 				{showNodeBadge && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
 				{!showNodeBadge && secondaryTag && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">{secondaryTag}</span>}
+				<ActorBadge actor={actor} className="max-w-[96px] shrink-0" />
 				<RowDraft node={node.info.id} conversation={target.agentId} />
 				<span className={ROW_END} data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 			</button>

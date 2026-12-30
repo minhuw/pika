@@ -199,6 +199,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain }: Use
 					webhooks: res.webhooks,
 					runs: res.runs,
 					needs: res.needs,
+					...(res.pauseStatus !== undefined ? { pauseStatus: res.pauseStatus } : {}),
 				});
 				setBots((prev) => {
 					const idx = prev.findIndex((item) => item.id === res.bot.id);

@@ -43,6 +43,7 @@ import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
 import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
+import { isBotControlledAgent } from "./cloudCollaboration";
 import { loadDefaultLanguage, loadModelPreferences, saveLastSelection, subscribeDefaultLanguage, type ModelPreferences } from "./modelPreferences";
 import { buildLanguageSwitchCommand, resolveSessionLanguage } from "./sessionLanguage";
 import { WorkingRing } from "./status";
@@ -56,8 +57,7 @@ export type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chat
 export const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 export const isAgentRunningState = (runState: AgentRunState): boolean =>
 	runState === "running" || runState === "waiting_approval" || runState === "queued";
-export const isBotControlledAgent = (agent?: Pick<AgentInfo, "controller">): boolean =>
-	agent?.controller?.actorKind === "bot" || agent?.controller?.actor?.startsWith("actor:bot:") === true;
+export { isBotControlledAgent };
 export const prefersReducedMotion = (): boolean =>
 	typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 

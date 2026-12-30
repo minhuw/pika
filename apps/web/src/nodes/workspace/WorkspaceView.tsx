@@ -44,6 +44,7 @@ import type { WorkspaceSummary } from "../../lib/types";
 import type { SendOutcome } from "../message-drafts";
 import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
+import type { BotCatalogEntry } from "./cloudCollaboration";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
 import { isServiceTier, type AgentChatroomSummary, type ServiceTier } from "./hud/types";
@@ -115,6 +116,7 @@ export interface WorkspaceViewProps {
 	availableNodes?: readonly DraftNodeOption[];
 	onSelectDraftNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
 	workspaces?: readonly WorkspaceSummary[];
+	bots?: readonly BotCatalogEntry[];
 	onCreateWorkspace?: () => void;
 	files?: NodeFiles;
 	listFolders?: (dir: string) => Promise<string[]>;
@@ -644,6 +646,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		...(view.availableNodes ? { availableNodes: view.availableNodes } : {}),
 		...(view.onSelectDraftNode ? { onSelectNode: view.onSelectDraftNode } : {}),
 		...(view.workspaces !== undefined ? { workspaces: view.workspaces } : {}),
+		...(view.bots !== undefined ? { bots: view.bots } : {}),
 		...(view.onCreateWorkspace ? { onCreateWorkspace: view.onCreateWorkspace } : {}),
 		onSubmitDraft: (params: DraftThreadSubmitParams) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve()),
 		agent,
