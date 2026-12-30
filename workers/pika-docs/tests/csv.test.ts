@@ -203,7 +203,7 @@ describe("an export", () => {
 		}
 	});
 
-	it("ends with an error, not like a whole file, when the document is deleted", async () => {
+	it("ends with an error, not like a whole file, when the document is trashed or permanently deleted", async () => {
 		const { uid, id } = await large();
 		const reader = (await exporting(uid, id)).body!.getReader();
 		await reader.read();
@@ -212,6 +212,8 @@ describe("an export", () => {
 			while (!(await reader.read()).done);
 		};
 		await expect(rest()).rejects.toThrow();
+		expect((await exporting(uid, id)).status).toBe(410);
+		expect((await call(uid, "owner", `/documents/${id}?permanent=1`, { method: "DELETE" })).status).toBe(204);
 		expect((await exporting(uid, id)).status).toBe(404);
 	});
 
@@ -236,14 +238,15 @@ describe("an export", () => {
 	});
 });
 
-it("an import that goes on ends when the document is deleted, and leaves nothing", async () => {
+it("an import that goes on ends when the document is trashed, and leaves nothing after permanent purge", async () => {
 	const uid = newTenant();
 	const { id, table } = await newTable(uid);
 	const job = importing(table, LARGE, newColumns(["Title", "text"], ["Text", "text"]));
 	await until(() => job.progress.get().state === "applying", "the commit");
 	await until(async () => (await count(uid, id, "tbl_staged")) > 0, "the first rows");
 	await ownerOf(uid).delete(id);
-	await expect(job.result).rejects.toMatchObject({ code: "not_found" });
+	await expect(job.result).rejects.toMatchObject({ code: "deleted" });
+	expect((await call(uid, "owner", `/documents/${id}?permanent=1`, { method: "DELETE" })).status).toBe(204);
 	const left = await sql<{ name: string }>(uid, id, "SELECT name FROM sqlite_master WHERE type = 'table'");
 	expect(left.map(({ name }) => name).filter((name) => !name.startsWith("_cf") && name !== "sqlite_sequence")).toEqual([]);
 });

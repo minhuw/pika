@@ -188,8 +188,11 @@ pub enum RouteId {
     OwnerCloudConversationCommands,
     OwnerCloudConversationEvents,
     OwnerDocuments,
+    OwnerDocumentsTrash,
     OwnerDocument,
     OwnerDocumentLive,
+    OwnerDocumentRestore,
+    OwnerDocumentPurge,
     OwnerDocumentCsvPreview,
     OwnerProjects,
     OwnerProjectsDeletion,
@@ -626,8 +629,11 @@ fn build_router() -> matchit::Router<RouteId> {
         ),
         ("/api/v1/agents", RouteId::OwnerAgents),
         ("/api/v1/documents", RouteId::OwnerDocuments),
+        ("/api/v1/documents/trash", RouteId::OwnerDocumentsTrash),
         ("/api/v1/documents/:id", RouteId::OwnerDocument),
         ("/api/v1/documents/:id/live", RouteId::OwnerDocumentLive),
+        ("/api/v1/documents/:id/restore", RouteId::OwnerDocumentRestore),
+        ("/api/v1/documents/:id/purge", RouteId::OwnerDocumentPurge),
         ("/api/v1/documents/:id/commands", RouteId::OwnerDocument),
         ("/api/v1/documents/:id/export", RouteId::OwnerDocument),
         ("/api/v1/documents/:id/versions", RouteId::OwnerDocument),
@@ -861,8 +867,10 @@ impl RouteId {
             | Self::AgentDocuments
             | Self::OwnerDeckProjects => "GET, POST",
             Self::AgentDocument => "GET, POST",
-            Self::OwnerDocumentLive => "GET",
-            Self::OwnerDocumentCsvPreview => "POST",
+            Self::OwnerDocumentsTrash | Self::OwnerDocumentLive => "GET",
+            Self::OwnerDocumentRestore
+            | Self::OwnerDocumentPurge
+            | Self::OwnerDocumentCsvPreview => "POST",
             Self::OwnerDocument => "GET, POST, PUT, PATCH, DELETE",
             Self::OwnerSettingsPublishing => "GET, PATCH",
             Self::OwnerRelayRoom => "GET, DELETE",
@@ -931,8 +939,11 @@ impl RouteId {
         matches!(
             self,
             Self::OwnerDocuments
+                | Self::OwnerDocumentsTrash
                 | Self::OwnerDocument
                 | Self::OwnerDocumentLive
+                | Self::OwnerDocumentRestore
+                | Self::OwnerDocumentPurge
                 | Self::OwnerDocumentCsvPreview
                 | Self::AgentDocuments
                 | Self::AgentDocument
@@ -1010,8 +1021,11 @@ impl RouteId {
             | Self::OwnerCloudConversationCommands
             | Self::OwnerCloudConversationEvents
             | Self::OwnerDocuments
+            | Self::OwnerDocumentsTrash
             | Self::OwnerDocument
             | Self::OwnerDocumentLive
+            | Self::OwnerDocumentRestore
+            | Self::OwnerDocumentPurge
             | Self::OwnerDocumentCsvPreview
             | Self::OwnerProjects
             | Self::OwnerProjectsDeletion
@@ -1210,8 +1224,11 @@ impl RouteId {
             | Self::OwnerCloudConversationCommands
             | Self::OwnerCloudConversationEvents
             | Self::OwnerDocuments
+            | Self::OwnerDocumentsTrash
             | Self::OwnerDocument
             | Self::OwnerDocumentLive
+            | Self::OwnerDocumentRestore
+            | Self::OwnerDocumentPurge
             | Self::OwnerDocumentCsvPreview
             | Self::AgentDocuments
             | Self::AgentDocument
@@ -1446,6 +1463,8 @@ impl RouteId {
                 | Self::OwnerBotStop
                 | Self::OwnerBotPause
                 | Self::OwnerBotResume
+                | Self::OwnerDocumentRestore
+                | Self::OwnerDocumentPurge
         ) && method == "POST"
         {
             if let Some(ct) = content_type {
@@ -1654,8 +1673,11 @@ mod tests {
         // Documents are owner and agent routes only, and are never public.
         for (path, id) in [
             ("/api/v1/documents", RouteId::OwnerDocuments),
+            ("/api/v1/documents/trash", RouteId::OwnerDocumentsTrash),
             ("/api/v1/documents/doc_1", RouteId::OwnerDocument),
             ("/api/v1/documents/doc_1/live", RouteId::OwnerDocumentLive),
+            ("/api/v1/documents/doc_1/restore", RouteId::OwnerDocumentRestore),
+            ("/api/v1/documents/doc_1/purge", RouteId::OwnerDocumentPurge),
             ("/api/v1/documents/doc_1/assets/copy", RouteId::OwnerDocument),
             ("/api/v1/documents/doc_1/versions/v/state", RouteId::OwnerDocument),
             ("/api/v1/documents/doc_1/csv/preview", RouteId::OwnerDocumentCsvPreview),
@@ -1677,8 +1699,46 @@ mod tests {
             // An agent has no files of its own here.
             "/api/node/agent/documents/doc_1/csv/export",
             "/api/node/agent/documents/doc_1/csv/imports/imp_1/commit",
+            // Agents and public callers cannot access Document Trash routes at the edge router.
+            "/api/public/documents/trash",
+            "/api/public/documents/doc_1/restore",
+            "/api/public/documents/doc_1/purge",
+            "/api/node/agent/documents/trash",
         ] {
             assert_eq!(match_route(path), RouteMatch::NotFound, "{path}");
+        }
+
+        // Document Trash action routes (`restore` / `purge`) allow empty-body POST or JSON, and reject non-POST / bogus Content-Type.
+        for path in ["/api/v1/documents/doc_1/restore", "/api/v1/documents/doc_1/purge"] {
+            let RouteMatch::Matched(m) = match_route(path) else { panic!("{path}") };
+            assert_eq!(m.id.allow_header(), "POST", "{path}");
+            assert!(m.id.validate_stage3("POST", &m, "", None, &WorkerConfig::default()).is_ok(), "{path} empty body");
+            assert!(m.id.validate_stage3("POST", &m, "", Some("application/json"), &WorkerConfig::default()).is_ok(), "{path} json");
+            assert_eq!(
+                m.id.validate_stage3("POST", &m, "", Some("text/plain"), &WorkerConfig::default()).map(|_| ()).map_err(|r| r.status),
+                Err(415),
+                "{path} text/plain"
+            );
+            assert_eq!(
+                m.id.validate_stage3("GET", &m, "", None, &WorkerConfig::default()).map(|_| ()).map_err(|r| r.status),
+                Err(405),
+                "{path} GET"
+            );
+        }
+        {
+            let RouteMatch::Matched(m) = match_route("/api/v1/documents/trash") else { panic!("trash") };
+            assert_eq!(m.id.allow_header(), "GET");
+            assert!(m.id.validate_stage3("GET", &m, "limit=20&query=plan", None, &WorkerConfig::default()).is_ok());
+            assert_eq!(
+                m.id.validate_stage3("DELETE", &m, "", None, &WorkerConfig::default()).map(|_| ()).map_err(|r| r.status),
+                Err(405)
+            );
+        }
+        {
+            let RouteMatch::Matched(m) = match_route("/api/v1/documents") else { panic!("documents") };
+            assert!(m.id.validate_stage3("GET", &m, "trashed=1&limit=20", None, &WorkerConfig::default()).is_ok());
+            let RouteMatch::Matched(m) = match_route("/api/v1/documents/doc_1") else { panic!("doc") };
+            assert!(m.id.validate_stage3("DELETE", &m, "permanent=1", None, &WorkerConfig::default()).is_ok());
         }
 
         // Only the preview takes a file by POST, and nothing but a file.

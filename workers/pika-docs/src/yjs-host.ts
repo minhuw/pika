@@ -4,6 +4,7 @@ import { scriptHelp } from "@pika/docs-script/reference";
 import { type AgentRef, DocumentError, type DocumentOutputReport, type DocumentTypeModule, type ModuleAssets, type ReadRequest } from "@pika/documents";
 import { type AgentOutputView, DocumentAuthority } from "@pika/documents/authority";
 import { DocumentHub } from "@pika/documents/hub";
+import type * as Y from "yjs";
 import type { AgentEdit, DocumentHost, DocumentKind, HostContext, NewDocument } from "./host.ts";
 import { createSqlStorage } from "./sql-storage.ts";
 
@@ -76,6 +77,9 @@ class YjsHost implements DocumentHost {
 		return this.authority.encodeState();
 	}
 
+	liveDoc(): Y.Doc {
+		return this.authority.doc;
+	}
 	async maintain(): Promise<undefined> {}
 	close(): void {
 		this.#authority?.destroy();

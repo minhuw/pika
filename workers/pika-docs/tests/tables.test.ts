@@ -198,10 +198,12 @@ describe("scripts on a table", () => {
 		expect((await read(uid, id)).content).toContain('{"SKU":"007","Qty":3}');
 	});
 
-	it("fail when the document was deleted while they were prepared", async () => {
+	it("fail when the document was trashed or permanently deleted while they were prepared", async () => {
 		const uid = newTenant();
 		const { id } = await newTable(uid);
 		await ownerOf(uid).delete(id);
+		expect((await script(uid, id, "return 1")).status).toBe(410);
+		expect((await call(uid, "owner", `/documents/${id}?permanent=1`, { method: "DELETE" })).status).toBe(204);
 		expect((await script(uid, id, "return 1")).status).toBe(404);
 	});
 });
@@ -412,7 +414,7 @@ describe("the life of a table object", () => {
 		await until(() => same(names(), ["one", "three"]), "the revert");
 	});
 
-	it("keeps the list up to date, and leaves nothing when it is deleted", async () => {
+	it("keeps the list up to date, closes on Trash, and leaves nothing when permanently purged", async () => {
 		const uid = newTenant();
 		const { id } = await newTable(uid);
 		const { session, table } = await openTable(uid, id);
@@ -422,6 +424,9 @@ describe("the life of a table object", () => {
 		await ownerOf(uid).delete(id);
 		await until(() => session.connection.get().state === "rejected", "the window to end");
 		expect(session.connection.get().error?.code).toBe("deleted");
+		expect((await ownerOf(uid).list()).items).toEqual([]);
+		expect((await script(uid, id, "return 1")).status).toBe(410);
+		expect((await call(uid, "owner", `/documents/${id}/purge`, { method: "POST" })).status).toBe(204);
 		const left = await runInDurableObject(await objectOf(uid, id), (_object, state) =>
 			state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((entry) => entry.name).filter((name) => !name.startsWith("_cf") && name !== "sqlite_sequence"),
 		);

@@ -123,7 +123,7 @@ export type DocumentCalls = Pick<
 	| "getOutput"
 	| "agentOutput"
 >;
-type LibraryCalls = Pick<LibraryObject, "reserve" | "update" | "list" | "delete" | "disconnectAll">;
+type LibraryCalls = Pick<LibraryObject, "reserve" | "update" | "list" | "listTrash" | "trash" | "restore" | "delete" | "disconnectAll">;
 async function libraryOf(env: Env, uid: string): Promise<LibraryCalls> {
 	const stub: unknown = env.LIBRARY_DO.getByName(await libraryName(uid));
 	return stub as LibraryCalls;
@@ -172,6 +172,12 @@ function botMutationPolicy(identity: DocsIdentity, body: Record<string, unknown>
 	return { ...(maxEffect && { maxEffect }), ...(expectedAgentWrites && { expectedAgentWrites }) };
 }
 
+function parseBoolQuery(raw: string | null, name: string): boolean {
+	if (raw === null || raw === "" || raw === "0" || raw === "false") return false;
+	if (raw === "1" || raw === "true") return true;
+	throw new DocumentError("invalid_request", `\`${name}\` must be a boolean`);
+}
+
 async function route(call: Call): Promise<Response> {
 	const { request, env, served, uid, scope, identity, url, path } = call;
 	const { method } = request;
@@ -179,13 +185,24 @@ async function route(call: Call): Promise<Response> {
 	const [id, action, item, detail, ...rest] = path;
 	if (id === undefined) {
 		if (method === "GET") {
+			const trashed = parseBoolQuery(url.searchParams.get("trashed"), "trashed");
 			const query = url.searchParams.get("query") ?? undefined;
 			const cursor = url.searchParams.get("cursor") ?? undefined;
 			const limit = Number(url.searchParams.get("limit") ?? 50);
+			if (trashed) {
+				if (scope.kind !== "owner") throw new DocumentError("forbidden", "Only the owner can view Trash");
+				return json(unwrap(await library.listTrash({ limit, ...(query && { query }), ...(cursor && { cursor }) })));
+			}
 			return json({ ...unwrap(await library.list({ limit, ...(query && { query }), ...(cursor && { cursor }) })), types: served.types() });
 		}
 		if (method === "POST") return create(call, library);
 		throw new DocumentError("not_found", "Unknown route");
+	}
+	if (id === "trash" && action === undefined && method === "GET" && scope.kind === "owner") {
+		const query = url.searchParams.get("query") ?? undefined;
+		const cursor = url.searchParams.get("cursor") ?? undefined;
+		const limit = Number(url.searchParams.get("limit") ?? 50);
+		return json(unwrap(await library.listTrash({ limit, ...(query && { query }), ...(cursor && { cursor }) })));
 	}
 	if (isDocumentId(id) && action === "csv" && scope.kind === "owner") return csvRoute(request, url, path.slice(2), await documentOf(env, uid, id));
 	if (!isDocumentId(id) || rest.length > 0) throw new DocumentError("not_found", "The document does not exist");
@@ -339,9 +356,20 @@ async function route(call: Call): Promise<Response> {
 				),
 			);
 		}
-		case "DELETE ":
-			unwrap(await library.delete(uid, id));
+		case "DELETE ": {
+			const permanent = parseBoolQuery(url.searchParams.get("permanent"), "permanent");
+			unwrap(permanent ? await library.delete(uid, id) : await library.trash(uid, id));
 			return empty();
+		}
+		case "POST restore": {
+			if (item !== undefined) break;
+			return json(unwrap(await library.restore(uid, id)));
+		}
+		case "POST purge": {
+			if (item !== undefined) break;
+			unwrap(await library.delete(uid, id, { requireTrashed: true }));
+			return empty();
+		}
 		case "GET live":
 			return document.fetch(request);
 		case "POST commands":

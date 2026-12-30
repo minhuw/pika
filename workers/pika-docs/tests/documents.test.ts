@@ -155,7 +155,7 @@ describe("files", () => {
 });
 
 describe("deleting", () => {
-	it("deletes content, history, comments, and files, and closes open windows", async () => {
+	it("moves to Trash on default delete, and deletes content, history, comments, and files on permanent purge", async () => {
 		const uid = newTenant();
 		const client = ownerOf(uid);
 		const { id } = await create(client, "secret");
@@ -165,9 +165,17 @@ describe("deleting", () => {
 		await a.flush();
 		const prefix = await assetPrefix(uid, id);
 		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+		// Default DELETE soft-deletes into Trash: closes windows, hides from active list, blocks access with 410, keeps content/R2 intact.
 		await client.delete(id);
 		await until(() => a.connection.get().state === "rejected");
 		expect(a.connection.get().error?.code).toBe("deleted");
+		expect((await client.list()).items).toEqual([]);
+		await expect(client.get(id)).rejects.toMatchObject({ code: "deleted" });
+		expect((await edit(uid, ada, id, { op: "append", content: "x" })).status).toBe(410);
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+		// Permanent purge wipes SQLite and R2 completely and returns 404 thereafter.
+		const purge = await call(uid, "owner", `/documents/${id}/purge`, { method: "POST" });
+		expect([purge.status, purge.headers.get("cache-control")]).toEqual([204, "no-store"]);
 		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toEqual([]);
 		const tables = await runInDurableObject(await objectOf(uid, id), (_o, state) =>
 			state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((t) => t.name).filter((name) => !name.startsWith("_cf")),

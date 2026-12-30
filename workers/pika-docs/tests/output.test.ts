@@ -3,7 +3,7 @@ import { latexMain, latexModule } from "@pika/docs-source";
 import type { DocumentOutputReport } from "@pika/documents";
 import { expect, it } from "vitest";
 import { assetPrefix } from "../src/names.ts";
-import { ada, agent, bindings, edit, evict, newTenant, open, ownerOf, until } from "./people.ts";
+import { ada, agent, bindings, call, edit, evict, newTenant, open, ownerOf, until } from "./people.ts";
 
 type Answer = Record<string, any>;
 const reportOf = (revision: string): DocumentOutputReport => ({ revision, ok: false, at: 1, engine: "Tectonic", problems: [{ severity: "error", message: "Undefined control sequence", hints: [], address: "main.tex:7" }] });
@@ -32,7 +32,12 @@ it("tells an agent the last result, and that it is outdated after an edit, and g
 
 	const prefix = await assetPrefix(uid, id);
 	expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+	// Soft delete keeps compiled output in Trash while blocking agent output reads with 410.
 	await client.delete(id);
+	expect((await agent<Answer>(uid, ada, `/documents/${id}/output`, {})).status).toBe(410);
+	expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+	// Permanent purge removes compiled output from R2 as well.
+	expect((await call(uid, "owner", `/documents/${id}?permanent=1`, { method: "DELETE" })).status).toBe(204);
 	expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toEqual([]);
 });
 

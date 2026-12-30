@@ -4,6 +4,7 @@ import type { AgentChange, AgentOp, AgentRef, Author, CsvCommit, ModuleAssets, R
 import type { AgentOutputView, SharedAuthority } from "@pika/documents/authority";
 import type { HubConnection, HubOptions, SharedHub } from "@pika/documents/hub";
 import type { CsvExport, ImportResult } from "@pika/documents/table";
+import type * as Y from "yjs";
 
 export interface HostContext extends Pick<HubOptions<never>, "connections" | "now"> {
 	storage: DurableObjectStorage;
@@ -60,6 +61,8 @@ export interface DocumentHost {
 	/** Only of types that have it. */
 	readonly csv?: CsvHost;
 
+	/** Live Yjs document for Yjs-backed document types; absent for tables. */
+	liveDoc?(): Y.Doc;
 	/** Work that nobody waits for. Returns when to come again, in milliseconds since 1970. */
 	maintain(): Promise<number | undefined>;
 	/** The object lets go of the document, while its storage is still there. */

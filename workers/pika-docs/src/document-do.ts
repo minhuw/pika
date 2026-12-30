@@ -20,6 +20,7 @@ import {
 	isBetterKnown,
 	type JsonValue,
 	DOCUMENT_LIMITS as LIMITS,
+	type ProposalEntry,
 	type ReadRequest,
 	type ReadResult,
 	sha256Hex,
@@ -28,6 +29,14 @@ import {
 import type { AgentCommentsView, AgentOutputView } from "@pika/documents/authority";
 import type { HubConnection } from "@pika/documents/hub";
 import type { CsvExport, ImportResult } from "@pika/documents/table";
+import {
+	type AssetSweepResult,
+	collectReferencedAssetIds,
+	type DocumentStorageSummary,
+	listDocumentAssetsInR2,
+	type R2AssetObject,
+	UNREFERENCED_ASSET_GRACE_MS,
+} from "./asset-gc.ts";
 import type { Env } from "./env.ts";
 import type { CsvHost, DocumentHost, HostContext } from "./host.ts";
 import { assetPrefix, libraryName } from "./names.ts";
@@ -47,7 +56,7 @@ import {
 	type StoredThreadMessage,
 	snapshotThreadMessages,
 } from "./quick-send.ts";
-import { type Result, toResult } from "./result.ts";
+import { type Result, toResult, unwrap } from "./result.ts";
 import type { ServedTypes } from "./served.ts";
 import { createSqlStorage, createTables, hasTables } from "./sql-storage.ts";
 import { EXPORT_IDLE_MS } from "./table-exports.ts";
@@ -70,6 +79,9 @@ interface Identity {
 	id: string;
 	type: string;
 }
+interface StoredAssetRecord extends AssetRef {
+	uploadedAt?: number;
+}
 
 export interface BotMutationPolicy {
 	expectedAgentWrites?: ExpectedAgentWrites;
@@ -86,6 +98,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	readonly #connections = new WeakMap<WebSocket, HubConnection>();
 	#libraryTimer: ReturnType<typeof setTimeout> | null = null;
 	#delivering = false;
+	#assetWriteEpoch = 0;
+	readonly #activeUploads = new Map<string, number>();
+	readonly #deletingAssets = new Map<string, Promise<void>>();
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -103,8 +118,35 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		if (!identity) throw new DocumentError("not_found", "The document does not exist");
 		return identity as unknown as Identity;
 	}
+	#isTrashed(): boolean {
+		return hasTables(this.ctx.storage.sql) && Boolean(createSqlStorage(this.ctx.storage).getRecord("host", "trashed"));
+	}
+	/**
+	 * Open Review proposals as `ProposalStore.load` rebuilds them, for asset GC:
+	 * proposals are applied onto a clone of the live document and scanned in
+	 * their applied state, never by regex over the stored patch bytes (a
+	 * `replace_text` suffix alone cannot form the full asset id).
+	 */
+	#openProposalsForGc(): { module: ReturnType<ServedTypes["module"]>; entries: ProposalEntry[] } | undefined {
+		if (!hasTables(this.ctx.storage.sql)) return undefined;
+		const storage = this.#storage();
+		const records = storage.listRecords("proposal-open") as unknown as Array<{ id: string }>;
+		if (records.length === 0) return undefined;
+		const entries: ProposalEntry[] = records.map((record) => {
+			const patch = storage.getBlob("proposal:" + record.id);
+			const base = storage.getBlob("proposal-base:" + record.id);
+			if (!patch || !base) throw new Error(`Asset GC aborted: open proposal ${record.id} is missing its patch`);
+			return { edit: record as unknown as ProposalEntry["edit"], patch: { base, update: patch } };
+		});
+		return { module: this.served.module(this.#identity().type), entries };
+	}
+	#requireActive(): Identity {
+		const identity = this.#identity();
+		if (this.#isTrashed()) throw new DocumentError("deleted", "This document is in Trash");
+		return identity;
+	}
 	#open(): DocumentHost {
-		this.#host ??= this.served.get(this.#identity().type).open(this.#context);
+		this.#host ??= this.served.get(this.#requireActive().type).open(this.#context);
 		return this.#host;
 	}
 
@@ -289,7 +331,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		if (current === null || current > at) await this.ctx.storage.setAlarm(at);
 	}
 	#scheduleDeliveryWake(): void {
-		if (!hasTables(this.ctx.storage.sql)) return;
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		const pending = (this.#storage().listRecords("batch_delivery") as unknown as { status: string; nextAttemptAt: number }[]).filter(
 			(delivery) => delivery.status === "pending",
 		);
@@ -298,7 +340,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		if (Number.isFinite(next)) this.ctx.waitUntil(this.#wakeAt(next));
 	}
 	async #deliverPendingBatches(): Promise<void> {
-		if (this.#delivering || !hasTables(this.ctx.storage.sql)) return;
+		if (this.#delivering || !hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		const edge = this.env.PIKA_EDGE;
 		const secret = this.env.PIKA_CLOUD_CONV_SECRET?.trim();
 		const storage = this.#storage();
@@ -344,9 +386,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		}
 		this.#delivering = true;
 		try {
-			const { uid } = this.#identity();
+			const { uid } = this.#requireActive();
 			for (const delivery of deliveries) {
-				if (!hasTables(this.ctx.storage.sql)) return;
+				if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 				const current = this.#storage();
 				const batch = current.getRecord("batch", delivery.batchId) as unknown as StoredBatch | undefined;
 				if (!batch) {
@@ -439,7 +481,10 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	init(input: Identity & { title: string; source?: string; author?: Author }): Promise<Result<DocumentSummary>> {
 		return toResult(() => {
 			const { sql } = this.ctx.storage;
-			if (hasTables(sql)) return this.#open().authority.summary();
+			if (hasTables(sql)) {
+				this.#requireActive();
+				return this.#open().authority.summary();
+			}
 			const { uid, id, type, title, source, author } = input;
 			const kind = this.served.forNew(type, source);
 			this.ctx.storage.transactionSync(() => {
@@ -448,6 +493,34 @@ export abstract class DocumentObject extends DurableObject<Env> {
 				kind.create(this.#context, { id, title, ...(source !== undefined && { source }), ...(author && { author }) });
 			});
 			return this.#open().authority.summary();
+		});
+	}
+
+	/** Marks the document as trashed, closing all open windows and background host activity while preserving content and R2 assets. */
+	markTrashed(trashedAt: number): Promise<Result<null>> {
+		return toResult(() => {
+			this.#identity();
+			for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE_DELETED, "The document was moved to Trash");
+			if (this.#libraryTimer !== null) clearTimeout(this.#libraryTimer);
+			this.#libraryTimer = null;
+			this.#host?.close();
+			this.#host = undefined;
+			const storage = this.#storage();
+			storage.putRecord("host", "trashed", { trashedAt });
+			storage.deleteRecord("host", "library-behind");
+			return null;
+		});
+	}
+
+	/** Restores a trashed document back to active state and returns its current summary. */
+	markRestored(): Promise<Result<DocumentSummary>> {
+		return toResult(() => {
+			this.#identity();
+			this.#storage().deleteRecord("host", "trashed");
+			const summary = this.#open().authority.summary();
+			this.#scheduleDeliveryWake();
+			this.#ensureAssetGcScheduled();
+			return summary;
 		});
 	}
 
@@ -471,7 +544,28 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		}
 	}
 
+	#ensureAssetGcScheduled(): void {
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		if (this.#assetsRaw().length === 0) return;
+		const storage = this.#storage();
+		const existing = storage.getRecord("host", "asset-gc-at");
+		if (typeof existing === "number" && Number.isFinite(existing)) return;
+		const at = Date.now() + UNREFERENCED_ASSET_GRACE_MS + 1;
+		storage.putRecord("host", "asset-gc-at", at);
+		this.ctx.waitUntil(this.#wakeAt(at));
+	}
+	async #scheduleAssetGc(at: number): Promise<void> {
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		const storage = this.#storage();
+		const existing = storage.getRecord("host", "asset-gc-at");
+		const target = typeof existing === "number" && Number.isFinite(existing) ? Math.min(existing, at) : at;
+		if (existing !== target) storage.putRecord("host", "asset-gc-at", target);
+		await this.#wakeAt(target);
+	}
+
 	#libraryIsBehind(): void {
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		this.#ensureAssetGcScheduled();
 		if (this.#libraryTimer !== null) return;
 		createSqlStorage(this.ctx.storage).putRecord("host", "library-behind", true);
 		this.#libraryTimer = setTimeout(() => {
@@ -482,15 +576,15 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		this.ctx.waitUntil(this.#wakeAt(Date.now() + LIBRARY_RETRY_MS));
 	}
 	async #updateLibrary(): Promise<void> {
-		if (!hasTables(this.ctx.storage.sql)) return;
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		const storage = createSqlStorage(this.ctx.storage);
 		if (!storage.getRecord("host", "library-behind")) return;
 		storage.deleteRecord("host", "library-behind");
-		const { uid } = this.#identity();
+		const { uid } = this.#requireActive();
 		try {
 			await this.env.LIBRARY_DO.getByName(await libraryName(uid)).update(this.#open().authority.summary());
 		} catch (error) {
-			if (hasTables(this.ctx.storage.sql)) {
+			if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
 				storage.putRecord("host", "library-behind", true);
 				await this.#wakeAt(Date.now() + LIBRARY_RETRY_MS);
 			}
@@ -500,9 +594,14 @@ export abstract class DocumentObject extends DurableObject<Env> {
 
 	async #wakeAt(at: number): Promise<void> {
 		const next = await this.ctx.storage.getAlarm();
-		if ((next === null || next > at) && hasTables(this.ctx.storage.sql)) await this.ctx.storage.setAlarm(at);
+		if ((next === null || next > at) && hasTables(this.ctx.storage.sql) && !this.#isTrashed()) await this.ctx.storage.setAlarm(at);
 	}
 	override async alarm(): Promise<void> {
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
+			const reason = this.#isTrashed() ? "The document was moved to Trash" : "The document was deleted";
+			for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE_DELETED, reason);
+			return;
+		}
 		await this.#updateLibrary();
 		await this.#deliverPendingBatches();
 		const now = Date.now();
@@ -513,13 +612,36 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			else oldest = Math.min(oldest, openedAt);
 		}
 		if (Number.isFinite(oldest)) await this.#wakeAt(oldest + MAX_SOCKET_AGE_MS);
-		if (!hasTables(this.ctx.storage.sql)) return;
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		try {
 			const next = await this.#open().maintain();
 			if (next !== undefined) await this.#wakeAt(next);
 		} catch (error) {
 			// Deleted meanwhile: nothing is left to maintain.
-			if (hasTables(this.ctx.storage.sql)) throw error;
+			if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) throw error;
+		}
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		const storage = this.#storage();
+		const assetGcAt = storage.getRecord("host", "asset-gc-at");
+		const assetGcLast = storage.getRecord("host", "asset-gc-last");
+		const scheduledAt = typeof assetGcAt === "number" && Number.isFinite(assetGcAt) ? assetGcAt : undefined;
+		const shouldSweep =
+			(scheduledAt !== undefined && now >= scheduledAt) ||
+			(scheduledAt === undefined && assetGcLast === undefined && this.#assetsRaw().length > 0);
+		if (shouldSweep) {
+			try {
+				const sweep = unwrap(await this.sweepUnreferencedAssets(now));
+				if (sweep.nextEligibleAt !== undefined) await this.#wakeAt(sweep.nextEligibleAt);
+			} catch (error) {
+				console.error(JSON.stringify({ event: "documents.asset_gc_failed", error: String(error) }));
+				if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
+					const retryAt = now + LIBRARY_RETRY_MS;
+					storage.putRecord("host", "asset-gc-at", retryAt);
+					await this.#wakeAt(retryAt);
+				}
+			}
+		} else if (scheduledAt !== undefined && scheduledAt > now) {
+			await this.#wakeAt(scheduledAt);
 		}
 		this.#scheduleDeliveryWake();
 	}
@@ -566,19 +688,27 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response(null, { status: 426 });
 		const { 0: client, 1: server } = new WebSocketPair();
 		const refusal = await toResult(() => {
-			this.#identity();
+			this.#requireActive();
 			if (this.ctx.getWebSockets().length >= LIMITS.socketsPerDocument) throw new DocumentError("unavailable", "Too many windows have this document open");
 		});
 		if (!refusal.ok) {
 			// As a close code, because a browser does not show the status of a failed handshake.
 			server.accept();
-			server.close(refusal.error === "not_found" ? CLOSE_DELETED : 1013, refusal.message);
+			server.close(
+				refusal.error === "not_found" || refusal.error === "deleted" ? CLOSE_DELETED : 1013,
+				refusal.error === "deleted" ? "The document was moved to Trash" : refusal.message,
+			);
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const openedAt = Date.now();
 		// First, so that no connection exists that signing out would not find.
-		const { uid, id } = this.#identity();
+		const { uid, id } = this.#requireActive();
 		await this.env.LIBRARY_DO.getByName(await libraryName(uid)).connected(id, openedAt + 2 * MAX_SOCKET_AGE_MS);
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
+			server.accept();
+			server.close(CLOSE_DELETED, this.#isTrashed() ? "The document was moved to Trash" : "The document was deleted");
+			return new Response(null, { status: 101, webSocket: client });
+		}
 		this.ctx.acceptWebSocket(server);
 		server.serializeAttachment({ openedAt } satisfies Attachment);
 		await this.#wakeAt(openedAt + MAX_SOCKET_AGE_MS);
@@ -586,6 +716,10 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	override webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
+			ws.close(CLOSE_DELETED, this.#isTrashed() ? "The document was moved to Trash" : "The document was deleted");
+			return;
+		}
 		if (typeof data !== "string") {
 			this.#open().hub.receive(this.#connection(ws), new Uint8Array(data));
 			return;
@@ -633,17 +767,21 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		this.#left(ws);
 	}
 	#left(ws: WebSocket): void {
-		// The connections of a deleted document close after it is gone.
-		if (hasTables(this.ctx.storage.sql)) this.#open().hub.left(this.#connection(ws));
+		// The connections of a deleted or trashed document close after it is gone or inactive.
+		if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) this.#open().hub.left(this.#connection(ws));
 	}
 
 	// ------------------------------------------------------------------ the owner
 
 	summary(): Promise<Result<DocumentSummary>> {
-		return toResult(() => this.#open().authority.summary());
+		return toResult(() => {
+			this.#requireActive();
+			return this.#open().authority.summary();
+		});
 	}
 	execute(command: DocumentCommand | QuickSendCommand | BatchSendInput): Promise<Result<JsonValue>> {
 		return toResult(async () => {
+			this.#requireActive();
 			const type = (command as { type?: string }).type;
 			if (type === "batch.quickSend") return (await this.#quickSend(command as QuickSendCommand)) as unknown as JsonValue;
 			if (type === "batch.create" || type === "batch.send") return (await this.#sendBatch(command as BatchSendInput)) as unknown as JsonValue;
@@ -699,24 +837,36 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		return result.batch;
 	}
 	listVersions(cursor?: string): Promise<Result<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>> {
-		return toResult(() => this.#open().authority.listVersions(cursor));
+		return toResult(() => {
+			this.#requireActive();
+			return this.#open().authority.listVersions(cursor);
+		});
 	}
 	versionState(id: string): Promise<Result<Uint8Array>> {
-		return toResult(() => this.#open().versionState(id));
+		return toResult(() => {
+			this.#requireActive();
+			return this.#open().versionState(id);
+		});
 	}
 	exportAs(format: string): Promise<Result<{ bytes: Uint8Array; mimeType: string; extension: string }>> {
-		return toResult(() => this.#open().exportAs(format, { get: (id) => this.#readAsset(id) }));
+		return toResult(() => {
+			this.#requireActive();
+			return this.#open().exportAs(format, { get: (id) => this.#readAsset(id) });
+		});
 	}
 
 	/** What a picture is drawn from. `assets` says which files exist and how large they are. */
 	pictureSource(): Promise<Result<{ type: string; state: Uint8Array; assets: AssetRef[] }>> {
-		return toResult(() => ({ type: this.#identity().type, state: this.#open().pictureState(), assets: this.#assets() }));
+		return toResult(() => ({ type: this.#requireActive().type, state: this.#open().pictureState(), assets: this.#assets() }));
 	}
 
 	// ------------------------------------------------------------------ files
 
+	#assetsRaw(): StoredAssetRecord[] {
+		return createSqlStorage(this.ctx.storage).listRecords("asset") as unknown as StoredAssetRecord[];
+	}
 	#assets(): AssetRef[] {
-		return createSqlStorage(this.ctx.storage).listRecords("asset") as unknown as AssetRef[];
+		return this.#assetsRaw().map(({ id, mimeType, size }) => ({ id, mimeType, size }));
 	}
 	async #assetKey(id: string): Promise<string> {
 		const identity = this.#identity();
@@ -724,38 +874,69 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	putAsset(id: string | undefined, bytes: Uint8Array, mimeType: string): Promise<Result<AssetRef>> {
 		return toResult(async () => {
-			const { type } = this.#identity();
+			const { type } = this.#requireActive();
 			if (!acceptsAsset(type, mimeType)) throw new DocumentError("invalid_request", `Files of type ${mimeType || "(none)"} are not supported`);
 			if (bytes.byteLength === 0) throw new DocumentError("invalid_request", "The file is empty");
 			if (bytes.byteLength > LIMITS.assetBytes) throw new DocumentError("too_large", `A file is at most ${LIMITS.assetBytes} bytes`, { limit: LIMITS.assetBytes });
 			const hash = await sha256Hex(bytes);
 			if (id !== undefined && id !== hash) throw new DocumentError("invalid_request", "The file does not match its id");
-			// Read again after the file was stored: another request can have brought the same bytes meanwhile.
-			const stored = (): AssetRef | undefined => {
-				const known = this.#assets().find((asset) => asset.id === hash);
-				if (!known || !isBetterKnown(known.mimeType, mimeType)) return known;
-				const better = { ...known, mimeType };
-				createSqlStorage(this.ctx.storage).putRecord("asset", hash, better);
-				return better;
-			};
-			const known = stored();
-			if (known) return known;
-			const total = this.#assets().reduce((sum, asset) => sum + asset.size, 0);
-			if (total + bytes.byteLength > LIMITS.assetBytesPerDocument) {
-				throw new DocumentError("too_large", `The files of a document are at most ${LIMITS.assetBytesPerDocument} bytes`, { limit: LIMITS.assetBytesPerDocument });
+			while (this.#deletingAssets.has(hash)) {
+				await this.#deletingAssets.get(hash);
 			}
-			const key = await this.#assetKey(hash);
-			await this.env.DOCUMENT_ASSETS.put(key, bytes, { httpMetadata: { contentType: mimeType } });
-			if (!hasTables(this.ctx.storage.sql)) {
-				// Deleted while the file was on its way.
-				await this.env.DOCUMENT_ASSETS.delete(key);
-				throw new DocumentError("deleted", "The document was deleted");
+			this.#requireActive();
+			this.#assetWriteEpoch++;
+			this.#activeUploads.set(hash, (this.#activeUploads.get(hash) ?? 0) + 1);
+			try {
+				// Read again after the file was stored: another request can have brought the same bytes meanwhile.
+				const stored = (): AssetRef | undefined => {
+					const known = this.#assetsRaw().find((asset) => asset.id === hash);
+					if (!known) return undefined;
+					const now = Date.now();
+					const nextMime = isBetterKnown(known.mimeType, mimeType) ? mimeType : known.mimeType;
+					const updated: StoredAssetRecord = {
+						id: known.id,
+						mimeType: nextMime,
+						size: known.size,
+						uploadedAt: Math.max(known.uploadedAt ?? 0, now),
+					};
+					createSqlStorage(this.ctx.storage).putRecord("asset", hash, { ...updated });
+					return { id: updated.id, mimeType: updated.mimeType, size: updated.size };
+				};
+				const known = stored();
+				if (known) {
+					await this.#scheduleAssetGc(Date.now() + UNREFERENCED_ASSET_GRACE_MS + 1);
+					return known;
+				}
+				const total = this.#assetsRaw().reduce((sum, asset) => sum + asset.size, 0);
+				if (total + bytes.byteLength > LIMITS.assetBytesPerDocument) {
+					throw new DocumentError("too_large", `The files of a document are at most ${LIMITS.assetBytesPerDocument} bytes`, { limit: LIMITS.assetBytesPerDocument });
+				}
+				const key = await this.#assetKey(hash);
+				await this.env.DOCUMENT_ASSETS.put(key, bytes, { httpMetadata: { contentType: mimeType } });
+				if (!hasTables(this.ctx.storage.sql)) {
+					// Deleted while the file was on its way.
+					await this.env.DOCUMENT_ASSETS.delete(key);
+					throw new DocumentError("deleted", "The document was deleted");
+				}
+				if (this.#isTrashed()) {
+					if (!this.#assetsRaw().some((asset) => asset.id === hash)) await this.env.DOCUMENT_ASSETS.delete(key);
+					throw new DocumentError("deleted", "This document is in Trash");
+				}
+				const meanwhile = stored();
+				if (meanwhile) {
+					await this.#scheduleAssetGc(Date.now() + UNREFERENCED_ASSET_GRACE_MS + 1);
+					return meanwhile;
+				}
+				const uploadedAt = Date.now();
+				const asset: AssetRef = { id: hash, mimeType, size: bytes.byteLength };
+				createSqlStorage(this.ctx.storage).putRecord("asset", hash, { ...asset, uploadedAt });
+				await this.#scheduleAssetGc(uploadedAt + UNREFERENCED_ASSET_GRACE_MS + 1);
+				return asset;
+			} finally {
+				const remaining = (this.#activeUploads.get(hash) ?? 1) - 1;
+				if (remaining <= 0) this.#activeUploads.delete(hash);
+				else this.#activeUploads.set(hash, remaining);
 			}
-			const meanwhile = stored();
-			if (meanwhile) return meanwhile;
-			const asset: AssetRef = { id: hash, mimeType, size: bytes.byteLength };
-			createSqlStorage(this.ctx.storage).putRecord("asset", hash, { ...asset });
-			return asset;
 		});
 	}
 	async #readAsset(id: string): Promise<{ bytes: Uint8Array; mimeType: string }> {
@@ -766,8 +947,185 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	getAsset(id: string): Promise<Result<{ bytes: Uint8Array; mimeType: string }>> {
 		return toResult(() => {
-			this.#identity();
+			this.#requireActive();
 			return this.#readAsset(id);
+		});
+	}
+
+	/** Read-only breakdown of this document's R2 assets into referenced, recent-unreferenced, and reclaimable past grace. */
+	storageSummary(now = Date.now()): Promise<Result<DocumentStorageSummary>> {
+		return toResult(async () => {
+			const { uid, id } = this.#requireActive();
+			const r2Objects = await listDocumentAssetsInR2(this.env.DOCUMENT_ASSETS, await assetPrefix(uid, id));
+			this.#requireActive();
+			const liveYDoc = this.#open().liveDoc?.();
+			const referenced = collectReferencedAssetIds(this.ctx.storage.sql, liveYDoc, this.#openProposalsForGc());
+			const assetRecords = new Map(this.#assetsRaw().map((asset) => [asset.id, asset]));
+			let totalBytes = 0;
+			let referencedAssets = 0;
+			let referencedBytes = 0;
+			let unreferencedRecentAssets = 0;
+			let unreferencedRecentBytes = 0;
+			let reclaimableAssets = 0;
+			let reclaimableBytes = 0;
+			for (const obj of r2Objects) {
+				totalBytes += obj.size;
+				if (referenced.has(obj.assetId)) {
+					referencedAssets++;
+					referencedBytes += obj.size;
+					continue;
+				}
+				const record = assetRecords.get(obj.assetId);
+				const effectiveUploadedMs = Math.max(obj.uploadedMs, record?.uploadedAt ?? 0);
+				if (now - effectiveUploadedMs <= UNREFERENCED_ASSET_GRACE_MS) {
+					unreferencedRecentAssets++;
+					unreferencedRecentBytes += obj.size;
+				} else {
+					reclaimableAssets++;
+					reclaimableBytes += obj.size;
+				}
+			}
+			return {
+				totalAssets: r2Objects.length,
+				totalBytes,
+				referencedAssets,
+				referencedBytes,
+				unreferencedRecentAssets,
+				unreferencedRecentBytes,
+				reclaimableAssets,
+				reclaimableBytes,
+			};
+		});
+	}
+
+	/**
+	 * Fail-closed mark-and-sweep of unreferenced R2 `DOCUMENT_ASSETS` older than `UNREFERENCED_ASSET_GRACE_MS`.
+	 * Aborts with ZERO deletions on concurrent uploads, trash/purge transitions, or any SQLite/Yjs scan failure.
+	 */
+	sweepUnreferencedAssets(now = Date.now()): Promise<Result<AssetSweepResult>> {
+		return toResult(async () => {
+			const { uid, id } = this.#requireActive();
+			const epochBefore = this.#assetWriteEpoch;
+			const r2Objects = await listDocumentAssetsInR2(this.env.DOCUMENT_ASSETS, await assetPrefix(uid, id));
+			if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
+				return {
+					scannedR2Objects: r2Objects.length,
+					referencedCount: 0,
+					preservedRecentCount: 0,
+					deletedAssetIds: [],
+					reclaimedBytes: 0,
+				};
+			}
+			if (this.#assetWriteEpoch !== epochBefore) {
+				const retryAt = now + LIBRARY_RETRY_MS;
+				await this.#scheduleAssetGc(retryAt);
+				return {
+					scannedR2Objects: r2Objects.length,
+					referencedCount: 0,
+					preservedRecentCount: 0,
+					deletedAssetIds: [],
+					reclaimedBytes: 0,
+					nextEligibleAt: retryAt,
+					skippedDueToConcurrentWrite: true,
+				};
+			}
+
+			// Synchronous fail-closed scan (zero awaits): any throw aborts with ZERO deletions.
+			const liveYDoc = this.#open().liveDoc?.();
+			const referenced = collectReferencedAssetIds(this.ctx.storage.sql, liveYDoc, this.#openProposalsForGc());
+			const assetRecords = new Map(this.#assetsRaw().map((asset) => [asset.id, asset]));
+
+			let referencedCount = 0;
+			let preservedRecentCount = 0;
+			let nextEligibleAt: number | undefined;
+			const eligible: R2AssetObject[] = [];
+
+			for (const obj of r2Objects) {
+				if (referenced.has(obj.assetId)) {
+					referencedCount++;
+					continue;
+				}
+				if (this.#activeUploads.has(obj.assetId)) {
+					preservedRecentCount++;
+					const candidate = now + UNREFERENCED_ASSET_GRACE_MS + 1;
+					nextEligibleAt = nextEligibleAt === undefined ? candidate : Math.min(nextEligibleAt, candidate);
+					continue;
+				}
+				const record = assetRecords.get(obj.assetId);
+				const effectiveUploadedMs = Math.max(obj.uploadedMs, record?.uploadedAt ?? 0);
+				if (now - effectiveUploadedMs <= UNREFERENCED_ASSET_GRACE_MS) {
+					preservedRecentCount++;
+					const candidate = effectiveUploadedMs + UNREFERENCED_ASSET_GRACE_MS + 1;
+					nextEligibleAt = nextEligibleAt === undefined ? candidate : Math.min(nextEligibleAt, candidate);
+					continue;
+				}
+				eligible.push(obj);
+			}
+
+			const deletedAssetIds: string[] = [];
+			let reclaimedBytes = 0;
+			const BATCH_SIZE = 1_000;
+			for (let offset = 0; offset < eligible.length; offset += BATCH_SIZE) {
+				if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) break;
+				let batch = eligible.slice(offset, offset + BATCH_SIZE);
+				if (offset > 0) {
+					if (this.#assetWriteEpoch !== epochBefore) {
+						const retryAt = now + LIBRARY_RETRY_MS;
+						nextEligibleAt = nextEligibleAt === undefined ? retryAt : Math.min(nextEligibleAt, retryAt);
+						break;
+					}
+					// Re-scan references synchronously after an earlier async R2 delete batch so edits interleaved
+					// across the await boundary cannot have newly referenced an asset in a subsequent batch.
+					const freshReferenced = collectReferencedAssetIds(this.ctx.storage.sql, this.#open().liveDoc?.(), this.#openProposalsForGc());
+					batch = batch.filter((obj) => !freshReferenced.has(obj.assetId) && !this.#activeUploads.has(obj.assetId));
+					if (batch.length === 0) continue;
+				}
+				let resolveBatch!: () => void;
+				const batchDone = new Promise<void>((resolve) => {
+					resolveBatch = resolve;
+				});
+				for (const obj of batch) this.#deletingAssets.set(obj.assetId, batchDone);
+				try {
+					// Delete SQLite asset records FIRST (crash-safe: frees quota and ensures future re-upload writes R2).
+					this.ctx.storage.transactionSync(() => {
+						for (const obj of batch) {
+							this.ctx.storage.sql.exec("DELETE FROM records WHERE kind = 'asset' AND id = ?", obj.assetId);
+						}
+					});
+					await this.env.DOCUMENT_ASSETS.delete(batch.map((obj) => obj.key));
+					for (const obj of batch) {
+						deletedAssetIds.push(obj.assetId);
+						reclaimedBytes += obj.size;
+					}
+				} finally {
+					for (const obj of batch) {
+						if (this.#deletingAssets.get(obj.assetId) === batchDone) {
+							this.#deletingAssets.delete(obj.assetId);
+						}
+					}
+					resolveBatch();
+				}
+			}
+
+			if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
+				const storage = this.#storage();
+				storage.putRecord("host", "asset-gc-last", now);
+				if (nextEligibleAt !== undefined) {
+					storage.putRecord("host", "asset-gc-at", nextEligibleAt);
+					await this.#wakeAt(nextEligibleAt);
+				} else {
+					storage.deleteRecord("host", "asset-gc-at");
+				}
+			}
+
+			return {
+				scannedR2Objects: r2Objects.length,
+				referencedCount,
+				preservedRecentCount,
+				deletedAssetIds,
+				reclaimedBytes,
+				...(nextEligibleAt !== undefined && { nextEligibleAt }),
+			};
 		});
 	}
 
@@ -775,6 +1133,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 
 	setOutputReport(report: DocumentOutputReport): Promise<Result<null>> {
 		return toResult(() => {
+			this.#requireActive();
 			this.#open().setOutputReport(report);
 			return null;
 		});
@@ -782,6 +1141,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	/** One object that is overwritten. Its name is no asset id, so it is never taken for a file of the document. */
 	putOutput(bytes: Uint8Array): Promise<Result<null>> {
 		return toResult(async () => {
+			this.#requireActive();
 			this.#open().requireOutput();
 			const key = await this.#assetKey("output");
 			await this.env.DOCUMENT_ASSETS.put(key, bytes);
@@ -789,11 +1149,13 @@ export abstract class DocumentObject extends DurableObject<Env> {
 				await this.env.DOCUMENT_ASSETS.delete(key);
 				throw new DocumentError("deleted", "The document was deleted");
 			}
+			if (this.#isTrashed()) throw new DocumentError("deleted", "This document is in Trash");
 			return null;
 		});
 	}
 	getOutput(): Promise<Result<Uint8Array | null>> {
 		return toResult(async () => {
+			this.#requireActive();
 			const object = await this.env.DOCUMENT_ASSETS.get(await this.#assetKey("output"));
 			return object && new Uint8Array(await object.arrayBuffer());
 		});
@@ -802,6 +1164,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	// ------------------------------------------------------------------ CSV
 
 	#csv(): CsvHost {
+		this.#requireActive();
 		const { csv } = this.#open();
 		if (!csv) throw new DocumentError("unsupported_type", "Only tables read and write CSV files");
 		return csv;
@@ -840,6 +1203,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	/** `open`: some window shows the document, so a new state will be compiled. */
 	agentOutput(agent: AgentRef): Promise<Result<AgentOutputView & { open: boolean }>> {
 		return toResult(() => {
+			this.#requireActive();
 			const host = this.#open();
 			const view = host.agentOutput();
 			host.hub.showAgent(agent);
@@ -852,6 +1216,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		scripts = false,
 	): Promise<Result<ReadResult & { summary: DocumentSummary; help: string; seen?: number }>> {
 		return toResult(() => {
+			this.#requireActive();
 			const host = this.#open();
 			const summary = host.authority.summary();
 			const topic = typeof request.options?.help === "string" ? request.options.help : undefined;
@@ -887,6 +1252,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	agentScript(input: ScriptCall & { actor?: DocsActor; attribution?: Attribution; policy?: BotMutationPolicy }): Promise<Result<ScriptAnswer>> {
 		return toResult(async () => {
+			this.#requireActive();
 			const { actor, attribution, policy, ...scriptInput } = input;
 			const host = this.#open();
 			const assertAllowed = () => {
@@ -937,6 +1303,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		policy?: BotMutationPolicy;
 	}): Promise<Result<{ change: AgentChange; output: string; proposed?: true; proposals?: { id: string; revision: number }[] }>> {
 		return toResult(() => {
+			this.#requireActive();
 			const { actor, attribution, policy, ...editInput } = input;
 			const host = this.#open();
 			if (policy) assertBotMutationPolicy(host.authority.summary().agentWrites ?? "direct", policy);
@@ -976,6 +1343,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	agentComments(input: { agent: AgentRef; batchId?: string; status?: "open" | "resolved" | "all" }): Promise<Result<AgentCommentsView>> {
 		return toResult(() => {
+			this.#requireActive();
 			const view = this.#open().authority.agentComments(input);
 			this.#open().hub.showAgent(input.agent);
 			return view;
@@ -983,6 +1351,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	agentReply(input: { agent: AgentRef; threadId: string; messageId: string; text: string; attribution?: Attribution }): Promise<Result<null>> {
 		return toResult(() => {
+			this.#requireActive();
 			const { attribution, ...replyInput } = input;
 			const before = this.#messageSnapshot();
 			this.#open().authority.agentReply(replyInput);

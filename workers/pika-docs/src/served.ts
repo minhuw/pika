@@ -8,6 +8,8 @@ import { type RunYjsScript, yjsKind } from "./yjs-host.ts";
 export interface ServedTypes {
 	types(): string[];
 	get(type: string): DocumentKind;
+	/** The content module behind a type (the table page module for tables). */
+	module(type: string): DocumentTypeModule;
 	/** Throws when a new document cannot be made like this. */
 	forNew(type: string, source: string | undefined): DocumentKind;
 }
@@ -29,6 +31,7 @@ export function servedTypes(options: {
 	};
 	return {
 		types: () => [...kinds.keys()],
+		module: (type) => (type === tableType.type ? options.pages : registry.get(type)),
 		get,
 		forNew(type, source) {
 			const kind = get(type);

@@ -208,3 +208,5 @@ export function decodeProposal(bytes: Uint8Array): ProposalEntry {
 	if (start === end || start === bytes.length) throw invalid();
 	return { edit, patch: { base: bytes.slice(end, start), update: bytes.slice(start) } };
 }
+
+export { checkProposal } from "./proposal-check.ts";
