@@ -199,7 +199,11 @@ export interface DocumentsClient {
 	/** `source` is imported content in the primary text format of the type. The same key never creates a second document. */
 	create(input: { type: DocumentType; title: string; idempotencyKey: string; source?: string }): Promise<DocumentSummary>;
 	rename(id: string, title: string, options?: { expectedTitle?: string }): Promise<DocumentSummary>;
-	delete(id: string): Promise<void>;
+	/**
+	 * Deletes the document. Without `discardLocal`, refuses with `conflict` while this device keeps edits or refused
+	 * texts that would be forgotten; the caller must first sync them or ask the owner and pass `discardLocal: true`.
+	 */
+	delete(id: string, options?: { discardLocal?: boolean }): Promise<void>;
 	/** Called when the list may have changed. */
 	subscribeList(listener: () => void): () => void;
 	/** Returns at once; the content arrives through the stores. */

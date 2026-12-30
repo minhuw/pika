@@ -3,7 +3,7 @@
  * was deleted elsewhere. It is listed in one place, each text once, to be read, copied, and let go. A table adds its cells and pages.
  */
 import { type ConnectionState, createStore, type DocumentSession, type LostText, type RefusedComment, type Store } from "@pika/documents";
-import { docAddress, singleCellOf, type TableItem } from "@pika/documents/browser";
+import { countLocalOnly, docAddress, type LocalOnlyCounts } from "@pika/documents/browser";
 import type { Outbox, OutboxError } from "@pika/outbox";
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { Callout, ConfirmDialog, cn } from "../components/ui";
@@ -51,47 +51,23 @@ export function useUnpostedLeft(session: DocumentSession): readonly Draft[] {
 	return useStorePart(session.connection, isDeleted) ? drafts : NOTHING;
 }
 
-export interface DocumentOutboxCounts {
-	readonly drafts: number;
-	readonly cells: number;
-	readonly fields: number;
-}
-const ZERO_COUNTS: DocumentOutboxCounts = { drafts: 0, cells: 0, fields: 0 };
+export type DocumentOutboxCounts = LocalOnlyCounts;
+const ZERO_COUNTS: DocumentOutboxCounts = { drafts: 0, cells: 0, fields: 0, unsynced: 0, refused: 0, total: 0 };
 
 /** Single read-only `outbox.list()` scan for a document's delete confirmation dialog (never opens a holder). */
 export function useDocumentOutboxCounts(outbox: Outbox | undefined, documentId: string): DocumentOutboxCounts {
-	const address = docAddress(documentId);
+	const address = documentId ? docAddress(documentId) : "";
 	const [counts, setCounts] = useState<DocumentOutboxCounts>(ZERO_COUNTS);
 	useEffect(() => {
-		if (!outbox) return setCounts(ZERO_COUNTS);
+		setCounts(ZERO_COUNTS);
+		if (!outbox || !address) return;
 		let active = true;
 		void outbox
 			.list()
 			.then((listings) => {
 				if (!active) return;
 				const item = listings.find((l) => l.address === address);
-				if (!item) return setCounts(ZERO_COUNTS);
-				let drafts = 0;
-				let cells = 0;
-				let fields = 0;
-				for (const e of item.entries) {
-					if (e.theirs || e.state === "confirmed") continue;
-					if (e.kind === "draft") drafts++;
-					else if (
-						e.state === "returned" &&
-						(e.kind === "cell" ||
-							(e.kind === "table" &&
-								typeof e.data === "object" &&
-								e.data !== null &&
-								"table" in e.data &&
-								singleCellOf((e.data as { table: TableItem }).table) !== undefined))
-					) {
-						cells++;
-					} else if (e.state === "returned" && (e.kind === "field" || e.kind === "title")) {
-						fields++;
-					}
-				}
-				setCounts({ drafts, cells, fields });
+				setCounts(item ? countLocalOnly(item.entries) : ZERO_COUNTS);
 			})
 			.catch(() => {});
 		return () => {

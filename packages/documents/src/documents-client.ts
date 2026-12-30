@@ -1,6 +1,6 @@
 import { BackgroundSender } from "./background-sender.ts";
 import type { DocumentsClient } from "./client.ts";
-import type { LocalStore, MarkDeleted } from "./local.ts";
+import { type LocalStore, localOnlyOf, type MarkDeleted } from "./local.ts";
 import type { DocumentsRemote } from "./remote.ts";
 import { LiveSession, type SessionOptions } from "./session.ts";
 import { DocumentError, type DocumentSummary } from "./types.ts";
@@ -144,7 +144,13 @@ export function createDocumentsClient(options: {
 			changed();
 			return summary;
 		},
-		async delete(id) {
+		async delete(id, options) {
+			if (!options?.discardLocal) {
+				const left = await localOnlyOf(local, id);
+				if (left.total > 0) {
+					throw new DocumentError("conflict", "This document has edits only on this device; sync or discard them before deleting it");
+				}
+			}
 			await remote.delete(id);
 			renamed.delete(id);
 			await withForgetting(id, async () => {

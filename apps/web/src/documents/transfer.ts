@@ -45,7 +45,7 @@ export async function importDocument(client: DocumentsClient, type: KnownDocumen
 		await session.flush();
 	} catch (error) {
 		session.close();
-		await client.delete(created.id).catch((cleanup: unknown) => {
+		await client.delete(created.id, { discardLocal: true }).catch((cleanup: unknown) => {
 			throw new Error(`${errorText(error)} The unfinished document "${created.title}" could not be deleted either: ${errorText(cleanup)}`);
 		});
 		throw error;

@@ -2,9 +2,10 @@ import type { DocumentsClient } from "@pika/documents";
 import { createDocumentsClient, createHttpRemote, createIndexedDbLocalStore } from "@pika/documents/browser";
 import { ApiError, type PikaApi } from "../lib/api";
 import { nodeSocketUrl } from "../nodes/socket";
+import { createDocumentTrashClient, type DocumentsClientWithTrash } from "./trash";
 
 const API_PREFIX = "/api/v1/";
-const clients = new WeakMap<PikaApi, DocumentsClient>();
+const clients = new WeakMap<PikaApi, DocumentsClientWithTrash>();
 
 /** `PikaApi` adds the origin, the base path, and the prefix itself. */
 function apiPath(path: string): string {
@@ -18,15 +19,18 @@ function apiPath(path: string): string {
  * Requests go through `PikaApi`, which authenticates them and starts the app's sign-in when the server answers 401.
  * The socket is the browser's own in the desktop app too, not the one of `PikaDesktopBridge`: that one carries only
  * text, and document content is binary. The desktop app adds its token to both in `setupNetworkAuth`.
+ *
+ * The Trash methods ride on the same `PikaApi`: deleting a document soft-deletes it into the server's 30-day Trash,
+ * and only this client knows the server to restore or purge it from there.
  */
-export function documentsClientFor(api: PikaApi): DocumentsClient {
+export function documentsClientFor(api: PikaApi): DocumentsClientWithTrash {
 	const known = clients.get(api);
 	if (known) return known;
 	if (api.desktopMode && !api.origin) throw new Error("Documents need a server. Connect this app to one first.");
 
 	// The address of the API names the server and, in its base path, the user.
 	const scope = new URL(api.url(""), window.location.href).href;
-	const client = createDocumentsClient({
+	const base = createDocumentsClient({
 		remote: createHttpRemote({
 			url: apiPath,
 			webSocketUrl: (path) => nodeSocketUrl(api.url(apiPath(path))),
@@ -42,6 +46,18 @@ export function documentsClientFor(api: PikaApi): DocumentsClient {
 		}),
 		local: createIndexedDbLocalStore(scope),
 	});
+	const trash = createDocumentTrashClient(api);
+	const client: DocumentsClientWithTrash = {
+		...base,
+		trashCapability: trash.trashCapability,
+		probeTrash: trash.probeTrash,
+		listTrashedDocuments: trash.listTrashedDocuments,
+		restoreDocument: trash.restoreDocument,
+		purgeDocument: trash.purgeDocument,
+	};
 	clients.set(api, client);
 	return client;
 }
+
+/** The shared documents client, as `Workspace` holds it. */
+export type { DocumentsClient };

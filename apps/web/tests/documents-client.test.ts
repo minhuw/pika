@@ -67,6 +67,26 @@ describe("documentsClientFor", () => {
 		expect(connect(() => jsonResponse({})).client).not.toBe(client);
 	});
 
+	it("tracks Trash capability from GET /api/v1/documents/trash and probes once", async () => {
+		let status = 200;
+		const { client, requests } = connect(() => (status === 200 ? jsonResponse({ items: [] }) : jsonResponse({ error: "not_found" }, status)));
+		expect(client.trashCapability.get()).toBe("unknown");
+		expect(await client.probeTrash()).toBe("supported");
+		expect(client.trashCapability.get()).toBe("supported");
+		expect(requests.map(({ url }) => url)).toEqual(["/api/v1/documents/trash?limit=1"]);
+		await client.probeTrash();
+		expect(requests).toHaveLength(1);
+
+		const old = connect(() => jsonResponse({ error: "not_found" }, 404));
+		expect(await old.client.probeTrash()).toBe("unsupported");
+		expect(old.client.trashCapability.get()).toBe("unsupported");
+		expect(old.requests.map(({ url }) => url)).toEqual(["/api/v1/documents/trash?limit=1"]);
+
+		const broken = connect(() => jsonResponse({ error: "unavailable" }, 503));
+		expect(await broken.client.probeTrash()).toBe("unknown");
+		expect(broken.client.trashCapability.get()).toBe("unknown");
+	});
+
 	it("asks under the base path with the browser's cookie, and writes JSON", async () => {
 		const { client, requests } = connect(() => jsonResponse({ ...SUMMARY, items: [] }), { base: "/u/alice" });
 		await client.list({ query: "a b", limit: 5 });

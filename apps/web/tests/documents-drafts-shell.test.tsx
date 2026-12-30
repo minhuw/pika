@@ -457,6 +457,8 @@ describe("the texts on this device", () => {
 		await waitFor(async () => expect(await stored(local)).toHaveLength(1));
 		await click("[data-document-actions='doc']");
 		await click("[data-delete-document]");
+		await act(async () => void fireEvent.click(await el("[data-ack-local-edits]")));
+		expect(document.body.textContent).toContain("1 comment that was not posted will be lost for good.");
 		await act(
 			async () => void fireEvent.click([...document.querySelectorAll("button")].find((button) => button.textContent === "Delete")!),
 		);

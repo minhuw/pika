@@ -2,14 +2,23 @@
  * Every document, recent first: create, open, rename, delete, import, and search by title. Needs no node. Without the
  * server it lists what this device has.
  */
-import { DocumentError, type DocumentsClient, type DocumentSummary, type DocumentType, type KnownDocumentType, type LocalDocument } from "@pika/documents";
+import {
+	createStore,
+	DocumentError,
+	type DocumentsClient,
+	type DocumentSummary,
+	type DocumentType,
+	type KnownDocumentType,
+	type LocalDocument,
+	type Store,
+} from "@pika/documents";
 import { docAddress } from "@pika/documents/browser";
 import { createMemoryDevice, type Holder, Outbox } from "@pika/outbox";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, FileQuestion, MoreHorizontal, Plus, Search, Upload } from "lucide-react";
+import { ChevronDown, FileQuestion, MoreHorizontal, Plus, Search, Trash2, Upload } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { Callout, ConfirmDialog, cn, SkeletonLines } from "../components/ui";
+import { Callout, Checkbox, ConfirmDialog, cn, SkeletonLines, useToast } from "../components/ui";
 import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
@@ -25,17 +34,22 @@ import { sanitize } from "../nodes/contract";
 import { edits, editsAtRisk, notSaved, takeHeld } from "./held";
 import { errorText, isComposing, useComposition, useStore } from "./hooks";
 import type { DocumentMode, ModeExport } from "./mode";
-import { useDocumentOutboxCounts } from "./OnlyHere";
+import { type DocumentOutboxCounts, useDocumentOutboxCounts } from "./OnlyHere";
 import { authorName, Time } from "./parts";
+import { DocumentTrashView } from "./DocumentTrashView";
 import { TitleField } from "./TitleField";
 import { creatableTypes, DOCUMENT_TYPE_INFO, learnTypes, loadMode, type ModeLoaders, typeInfo } from "./registry";
 import { returnFocusTo } from "./returnFocus";
 import { exportDocument, exportsUnopened, formatFor, importDocument } from "./transfer";
+import { type TrashCapability, trashOf } from "./trash";
 
 /** Both lists: the server's under "server", this device's under "local". */
 const LIST_KEY = ["documents"] as const;
+const TRASH_KEY = [...LIST_KEY, "trash"] as const;
+const TRASH_COUNT_KEY = [...LIST_KEY, "trash-count"] as const;
 const LOCAL_KEY = [...LIST_KEY, "local"] as const;
 const SEARCH_DELAY_MS = 200;
+const UNKNOWN_TRASH_CAPABILITY: Store<TrashCapability> = createStore<TrashCapability>("unknown");
 
 /** What each type is good for, in the menu "New document". */
 const GOOD_FOR: Readonly<Record<KnownDocumentType, string>> = {
@@ -105,14 +119,18 @@ function ListTitleField({
 	);
 }
 
-/** In a dialog that deletes: what is only on this device goes with the document. */
-function UnpostedGoToo({ client, id }: { client: DocumentsClient; id: string }) {
-	const { drafts: count, cells, fields } = useDocumentOutboxCounts(client.outbox, id);
+/** In a dialog that deletes: what is only on this device goes with the document and cannot come back from Trash. */
+function LocalEditsGoToo({ counts, atRisk }: { counts: DocumentOutboxCounts; atRisk: boolean }) {
+	const { drafts: count, cells, fields, unsynced, refused } = counts;
 	return (
 		<>
+			{atRisk && <> Edits in an open window that are stored nowhere else will be lost for good.</>}
+			{unsynced > 0 && <> {unsynced === 1 ? "1 edit that was" : `${unsynced} edits that were`} not saved on the server will be lost for good.</>}
+			{refused > 0 && <> {refused === 1 ? "1 reply or edit that could not be saved" : `${refused} replies or edits that could not be saved`} will be lost for good.</>}
 			{count > 0 && <> {count === 1 ? "1 comment that was" : `${count} comments that were`} not posted will be lost for good.</>}
 			{cells > 0 && <> {cells === 1 ? "1 cell text that was" : `${cells} cell texts that were`} not saved will be lost for good.</>}
 			{fields > 0 && <> {fields === 1 ? "1 text that was" : `${fields} texts that were`} not saved will be lost for good.</>}
+			{counts.total > 0 && <> They stay only on this device, so Trash cannot bring them back.</>}
 		</>
 	);
 }
@@ -137,7 +155,10 @@ export function DocumentsList({
 	const [query, setQuery] = useState("");
 	const [renaming, setRenaming] = useState<string | null>(null);
 	const [deleting, setDeleting] = useState<LocalDocument | null>(null);
+	const [acknowledged, setAcknowledged] = useState(false);
 	const [discarding, setDiscarding] = useState<DeviceDocument | null>(null);
+	const [showTrash, setShowTrash] = useState(false);
+	const toast = useToast();
 	const [busy, setBusy] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [notes, setNotes] = useState<readonly string[]>([]);
@@ -172,9 +193,27 @@ export function DocumentsList({
 		networkMode: "always",
 		refetchOnReconnect: "always",
 	});
+	/** The server's Trash behind this client, when it has one: the count that names the entry at the foot of the list. */
+	const trashClient = trashOf(client);
+	const trashCapability = useStore(trashClient?.trashCapability ?? UNKNOWN_TRASH_CAPABILITY);
+	const trashable = trashCapability === "supported";
+	useEffect(() => {
+		if (!trashClient) return;
+		void trashClient.probeTrash();
+	}, [trashClient]);
+	const trashCount = useQuery({
+		queryKey: TRASH_COUNT_KEY,
+		queryFn: () => trashClient!.listTrashedDocuments({ limit: 1 }),
+		enabled: Boolean(trashClient) && trashable && !showTrash,
+		staleTime: 30_000,
+		networkMode: "always",
+	});
+	const deletingCounts = useDocumentOutboxCounts(client.outbox, deleting?.id ?? "");
 	const localList = useQuery({ queryKey: LOCAL_KEY, queryFn: () => client.listLocal(), refetchOnMount: "always", networkMode: "always", retry: false });
 	const failure = useFailure(list);
 	const localFailure = useFailure(localList);
+	const deletingAtRisk = deleting ? atRisk.find((session) => session.id === deleting.id) : undefined;
+	const deletingHasLocalLoss = deletingCounts.total > 0 || Boolean(deletingAtRisk);
 
 	// Of a deleted one whose last text was just discarded the client lets go with the next list.
 	const local = (localList.data ?? []).map(withCount).filter((item) => !item.deleted || item.isOnlyHere);
@@ -287,6 +326,18 @@ export function DocumentsList({
 			Try again
 		</Button>
 	);
+
+	if (showTrash && trashClient) {
+		return (
+			<DocumentTrashView
+				trash={trashClient}
+				onBack={() => setShowTrash(false)}
+				onRestored={() => {
+					void queryClient.invalidateQueries({ queryKey: LIST_KEY });
+				}}
+			/>
+		);
+	}
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable" data-documents-list="">
@@ -551,8 +602,14 @@ export function DocumentsList({
 															Discard…
 														</DropdownMenuItem>
 													) : (
-														<DropdownMenuItem variant="destructive" onClick={() => setDeleting(item)} data-delete-document="">
-															Delete…
+														<DropdownMenuItem
+															onClick={() => {
+																setAcknowledged(false);
+																setDeleting(item);
+															}}
+															data-delete-document=""
+														>
+															{trashable ? "Move to Trash…" : "Delete…"}
 														</DropdownMenuItem>
 													)}
 												</DropdownMenuContent>
@@ -571,23 +628,77 @@ export function DocumentsList({
 						</Button>
 					</div>
 				)}
+				{trashClient && (
+					<div className="mt-6 border-t border-line pt-3 text-center">
+						<Button type="button" variant="ghost" size="sm" onClick={() => setShowTrash(true)} data-open-trash="">
+							<Trash2 {...uiIcon(14)} />
+							Trash{trashCount.data && trashCount.data.items.length > 0 ? " \u00b7 1 or more" : ""}
+						</Button>
+					</div>
+				)}
 			</div>
 			{deleting && (
 				<ConfirmDialog
-					title={`Delete "${titleOf(deleting)}"?`}
-					confirmLabel="Delete"
-					onCancel={() => setDeleting(null)}
+					title={trashable ? `Move "${titleOf(deleting)}" to Trash?` : `Delete "${titleOf(deleting)}"?`}
+					confirmLabel={trashable ? "Move to Trash" : "Delete"}
+					confirmDisabled={deletingHasLocalLoss && !acknowledged}
+					onCancel={() => {
+						setAcknowledged(false);
+						setDeleting(null);
+					}}
 					onConfirm={() => {
 						const { id } = deleting;
+						const title = titleOf(deleting);
+						const discardLocal = deletingHasLocalLoss && acknowledged;
+						setAcknowledged(false);
 						setDeleting(null);
-						void act("Deleting…", "The document was not deleted", async () => {
-							await client.delete(id);
+						void act(trashable ? "Moving to Trash…" : "Deleting…", trashable ? "The document was not moved to Trash" : "The document was not deleted", async () => {
+							await client.delete(id, discardLocal ? { discardLocal: true } : undefined);
 							takeHeld(client, id)?.close();
+							void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
+							if (trashable && trashClient) {
+								toast.show(`"${title}" was moved to Trash.`, {
+									timeout: 8_000,
+									data: {
+										actionLabel: "Restore",
+										actionAttrs: { "data-restore-trashed": id },
+										onAction: (toastId, manager) => {
+											void trashClient
+												.restoreDocument(id)
+												.then(() => {
+													manager.close(toastId);
+													void queryClient.invalidateQueries({ queryKey: LIST_KEY });
+													void queryClient.invalidateQueries({ queryKey: TRASH_KEY });
+													toast.show(`"${title}" was restored.`);
+												})
+												.catch((reason: unknown) => {
+													manager.update(toastId, {
+														title: `Restore failed: ${errorText(reason)}`,
+														type: "failed",
+														timeout: 8_000,
+													});
+												});
+										},
+									},
+								});
+							}
 						});
 					}}
 				>
-					The document, its comments, and its history are deleted for good.
-					<UnpostedGoToo client={client} id={deleting.id} />
+					{trashable
+						? "The document, its comments, and its history move to Trash and stay recoverable for 30 days. After that they are deleted for good."
+						: `The document, its comments, and its history are deleted for good. This cannot be undone.${trashCapability === "unsupported" ? " This server does not support Trash yet." : ""}`}
+					<LocalEditsGoToo counts={deletingCounts} atRisk={Boolean(deletingAtRisk)} />
+					{deletingHasLocalLoss && (
+						<label className="mt-3 flex items-start gap-2 text-ui text-ink">
+							<Checkbox
+								checked={acknowledged}
+								onCheckedChange={(checked) => setAcknowledged(checked === true)}
+								data-ack-local-edits=""
+							/>
+							<span>I understand these edits only on this device will be lost for good.</span>
+						</label>
+					)}
 				</ConfirmDialog>
 			)}
 			{discarding && (

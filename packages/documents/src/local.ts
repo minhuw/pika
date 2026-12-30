@@ -199,6 +199,63 @@ export function rekeyDocEntry(entry: Entry, newId: string): Entry {
 /** Only this device has it and it is listed/counted: not text of others, not confirmed, not open in a living window, and not an unposted comment draft while the document lives. */
 export const isOnlyHere = (entry: Entry): boolean =>
 	!entry.theirs && entry.state !== "confirmed" && entry.state !== "open" && entry.kind !== "draft";
+
+/** Everything this device keeps of a document that remains unconfirmed on the server: deleting it would forget all of it. */
+export interface LocalOnlyCounts {
+	/** Comment drafts that were never posted. */
+	readonly drafts: number;
+	/** Table cells the server refused, or returned table entries with a single cell. */
+	readonly cells: number;
+	/** Field and title entries the server refused. */
+	readonly fields: number;
+	/** Edits, comments, table changes, and row pages that still wait to be sent (typed body edits included). */
+	readonly unsynced: number;
+	/** Returned entries besides cells and fields: refused replies or edits, and lost texts that cannot be saved. */
+	readonly refused: number;
+	/** Sum of every category above. */
+	readonly total: number;
+}
+
+const LOCAL_ONLY_ZERO: LocalOnlyCounts = { drafts: 0, cells: 0, fields: 0, unsynced: 0, refused: 0, total: 0 };
+
+const isCellEntry = (entry: Entry): boolean => {
+	if (entry.kind === "cell") return true;
+	if (entry.kind !== "table") return false;
+	const item = entry.data as UnsavedItem | undefined;
+	return item !== undefined && typeof item === "object" && "table" in item && singleCellOf(item.table) !== undefined;
+};
+
+/** Counts the outbox entries of one document that would be lost if this device forgot it. */
+export function countLocalOnly(entries: readonly Entry[]): LocalOnlyCounts {
+	let drafts = 0;
+	let cells = 0;
+	let fields = 0;
+	let unsynced = 0;
+	let refused = 0;
+	for (const entry of entries) {
+		if (entry.theirs || entry.state === "confirmed") continue;
+		if (entry.kind === "draft") {
+			drafts++;
+			continue;
+		}
+		if (entry.state === "returned") {
+			if (entry.kind === "field" || entry.kind === "title") fields++;
+			else if (isCellEntry(entry)) cells++;
+			else refused++;
+		} else {
+			// `open` and `pending`: still only on this device and not confirmed by the server yet.
+			unsynced++;
+		}
+	}
+	const total = drafts + cells + fields + unsynced + refused;
+	return total === 0 ? LOCAL_ONLY_ZERO : { drafts, cells, fields, unsynced, refused, total };
+}
+
+/** Reads the outbox once and counts what deleting `documentId` would forget. */
+export async function localOnlyOf(local: Pick<LocalStore, "outbox">, documentId: string): Promise<LocalOnlyCounts> {
+	const listing = (await local.outbox.list()).find((item) => item.address === docAddress(documentId));
+	return countLocalOnly(listing?.entries ?? []);
+}
 const isOnlyHereWhenDeleted = (entry: Entry): boolean =>
 	!entry.theirs && entry.state !== "confirmed" && (entry.kind === "draft" || entry.state !== "open");
 const keepsDocument = (entry: Entry): boolean => !entry.theirs && entry.state !== "confirmed";
