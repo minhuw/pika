@@ -3,6 +3,7 @@
  * Internal files in `components/ui/` import sibling modules directly (never `./index`) to avoid circular dependencies.
  */
 export { ActionRow, type ActionRowMenuItem, type ActionRowProps } from "./action-row";
+export { Alert, type AlertProps, type AlertTone } from "./alert";
 export {
 	AlertDialog,
 	AlertDialogClose,
@@ -87,13 +88,16 @@ export {
 	firstFieldError,
 	firstFormError,
 } from "./form-field";
+export { FileInput, type FileInputProps } from "./file-input";
 export { INPUT, Input, type InputProps } from "./input";
 export { PAGE_COLUMN, Page, PageTitle } from "./page";
 export { PaneHeader, type PaneHeaderProps } from "./pane-header";
+export { Pressable, type PressableProps, pressableVariants } from "./pressable";
 export { Popover, PopoverContent, PopoverTrigger } from "./popover";
 export { PortalContainer, usePortalContainer } from "./portal";
 export { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "./preview-card";
 export { Properties, type Property } from "./properties";
+export { RadioGroup, RadioGroupItem, type RadioGroupItemProps, type RadioGroupProps } from "./radio-group";
 export { SaveBar, type SaveBarProps } from "./save-bar";
 export {
 	Disclosure,
@@ -124,6 +128,18 @@ export {
 	SelectValue,
 	selectTriggerVariants,
 } from "./select";
+export {
+	Sheet,
+	SheetClose,
+	SheetContent,
+	type SheetContentProps,
+	SheetDescription,
+	SheetFooter,
+	SheetHeader,
+	type SheetSide,
+	SheetTitle,
+	SheetTrigger,
+} from "./sheet";
 export { Skeleton, SkeletonLines } from "./skeleton";
 export {
 	MetaLine,
