@@ -78,6 +78,8 @@ export function useWorkspaceCommands(params: {
 	openDraftThread: (node: string, where?: string) => void;
 	newTerminal: (node: string, place: string) => void;
 	openCodeSidebar: (sidebar: "files" | "search" | "changes", saveMode?: boolean) => void;
+	/** Toggles the global Command Palette (registered as the `commandPalette` page command); false declines the chord. */
+	toggleCommandPalette?: () => boolean | void;
 }) {
 	const {
 		shell,
@@ -117,6 +119,7 @@ export function useWorkspaceCommands(params: {
 		openDraftThread,
 		newTerminal,
 		openCodeSidebar,
+		toggleCommandPalette,
 	} = params;
 
 	const selectMajorMode = useCallback(
@@ -365,6 +368,7 @@ export function useWorkspaceCommands(params: {
 	page.quickOpen = () => {
 		shell.setQuickOpen(true);
 	};
+	page.commandPalette = () => toggleCommandPalette?.();
 	page["pane.next"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, 1));
 	page["pane.previous"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, -1));
 	page["pane.waiting"] = () => goKey(nextNeeding(inbox.layout, selectedKey));

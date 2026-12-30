@@ -205,7 +205,10 @@ export function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 				if (action !== "mode.switcher" || !document.querySelector("[data-mode-arc-overlay]")) return;
 			}
 			if (document.querySelector("[data-client-settings]")) {
-				if (document.querySelector("[data-keys-recording]") || action !== "settings") return;
+				if (document.querySelector("[data-keys-recording]")) return;
+				// Settings covers the workspace, but the Command Palette must still open from it:
+				// its destination jumps close Settings (see `CommandPalette` items in Workspace.tsx).
+				if (action !== "settings" && action !== "commandPalette") return;
 			}
 			const command = action && commands.current[action];
 			if (!command || command() === false) return;

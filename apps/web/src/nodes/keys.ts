@@ -5,7 +5,8 @@
  * - **Platforms:** chords use Cmd on macOS; elsewhere Ctrl+Shift, as Ctrl-F, Ctrl-P, and most other Ctrl letters are
  *   readline's (and pi's) own keys.
  * - **Never taken:** the browser's and the system's own chords (Cmd-W, T, N, L and the like, `RESERVED`).
- * - **The terminal:** while focus is in it, only a Cmd chord (macOS) or a Ctrl+Shift chord (elsewhere) is intercepted;
+ * - **The terminal:** while focus is in it, only a Cmd chord (macOS) or a Ctrl+Shift chord (elsewhere) is intercepted,
+ *   except `Ctrl+K` (Windows/Linux), which is the Command Palette's own chord and therefore likewise intercepts;
  *   every other key goes to the shell or pi. Some actions do not fire there at all.
  * - **Text:** in a text field or the editor, a chord without Cmd, Ctrl, or Alt is typing, never a shortcut.
  * - **Tabs on macOS:** ⌘⌃ chords (⌘⌃←/→, ⌘⌃1–9, ⌘⌃W), as Chrome and Firefox take ⌘⌥←/→ and ⌘1–9 for their own tabs,
@@ -31,6 +32,7 @@ export type ActionId =
 	| "settings"
 	| "help"
 	| "quickOpen"
+	| "commandPalette"
 	| "find"
 	| "pane.next"
 	| "pane.previous"
@@ -76,7 +78,8 @@ export interface ActionSpec {
 export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "settings", label: "Open client settings", group: "General", mac: ["Cmd+,"], other: ["Ctrl+Shift+,"], terminal: true, text: true },
 	{ id: "help", label: "Show these shortcuts", group: "General", mac: ["?", "Cmd+/"], other: ["?", "Ctrl+/"], terminal: false, text: false },
-	{ id: "quickOpen", label: "Quick search (threads, conversations, files)", group: "General", mac: ["Cmd+K", "Cmd+P"], other: ["Ctrl+Shift+K", "Ctrl+Shift+P"], terminal: true, text: true },
+	{ id: "commandPalette", label: "Command palette", group: "General", mac: ["Cmd+K"], other: ["Ctrl+K"], terminal: true, text: true },
+	{ id: "quickOpen", label: "Quick search (threads, conversations, files)", group: "General", mac: ["Cmd+P"], other: ["Ctrl+Shift+P"], terminal: true, text: true },
 	{ id: "sidebar.left", label: "Show or hide the agent list", group: "General", mac: ["Cmd+Shift+\\"], other: ["Ctrl+Shift+Alt+B"], terminal: true, text: true },
 	{ id: "files.toggle", label: "Show or hide the explorer and changes", group: "General", mac: ["Cmd+\\"], other: ["Ctrl+Shift+\\"], terminal: true, text: true },
 	{ id: "search.files", label: "Search in files", group: "Files", mac: ["Cmd+Shift+F"], other: ["Ctrl+Shift+S"], terminal: true, text: true },
@@ -298,6 +301,9 @@ export function matchChord(chord: Chord, event: KeyEventLike): boolean {
 /** A chord the terminal lets the page have: Cmd on macOS, Ctrl+Shift (without Cmd) elsewhere. */
 export const terminalSafe = (chord: Chord, mac: boolean = IS_MAC): boolean => (mac ? chord.meta : chord.ctrl && chord.shift && !chord.meta);
 
+/** The one non-terminal-safe chord the registry still allows in a terminal: the Command Palette's `Ctrl+K`. */
+export const isCommandPaletteChord = (chord: Chord, mac: boolean): boolean => chordId(chord) === (mac ? "Cmd+K" : "Ctrl+K");
+
 /** A chord a text field would type: no Cmd, Ctrl, or Alt, and not a function key. */
 const typesText = (chord: Chord): boolean => !chord.meta && !chord.ctrl && !chord.alt && !/^F\d+$/.test(chord.key);
 
@@ -421,7 +427,7 @@ export function resolveKey(keymap: Keymap, event: KeyEventLike, focus: KeyFocus)
 		if (focus.text && !spec.text) continue;
 		for (const chord of keymap.bindings.get(spec.id) ?? []) {
 			if (!matchChord(chord, event)) continue;
-			if (focus.terminal && !terminalSafe(chord, keymap.mac)) continue;
+			if (focus.terminal && !terminalSafe(chord, keymap.mac) && !isCommandPaletteChord(chord, keymap.mac)) continue;
 			if ((focus.terminal || focus.text) && typesText(chord)) continue;
 			return spec.id;
 		}
