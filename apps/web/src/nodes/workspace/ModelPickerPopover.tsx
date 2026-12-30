@@ -1391,7 +1391,7 @@ export function ModelPickerPopover({
 							onClick={() => previewRow && commitSelection(previewRow.providerId, previewRow.model.id, { tier: effectivePreviewTier })}
 							title="Click to select this model"
 							data-mc-header-select=""
-							className="-mt-0.5 -ml-1.5 flex min-w-0 items-center gap-3 rounded-sm px-1.5 py-1 text-left transition-colors hover:bg-hover disabled:pointer-events-none"
+							className="-mt-0.5 -ml-1.5 flex min-w-0 shrink items-center gap-3 rounded-sm px-1.5 py-1 text-left transition-colors hover:bg-hover disabled:pointer-events-none"
 						>
 							<div className="flex size-8 shrink-0 items-center justify-center rounded-sm bg-soft text-ink">
 								<MakerLogo maker={headerMaker} size={18} />

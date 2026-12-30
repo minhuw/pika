@@ -51,6 +51,22 @@ describe("Pressable", () => {
 		expect(onClick).toHaveBeenCalledTimes(1);
 		expect(onKeyDown).toHaveBeenCalledTimes(1);
 	});
+
+	it("lays a stack variant out as a full-width column without the horizontal row's items-center", () => {
+		render(
+			<Pressable variant="stack" aria-label="Room">
+				Room
+			</Pressable>,
+		);
+		const classes = screen.getByRole("button", { name: "Room" }).className.split(/\s+/);
+		expect(classes).toContain("flex");
+		expect(classes).toContain("w-full");
+		expect(classes).toContain("min-w-0");
+		expect(classes).toContain("flex-col");
+		expect(classes).toContain("items-stretch");
+		expect(classes).not.toContain("inline-flex");
+		expect(classes).not.toContain("items-center");
+	});
 });
 
 describe("Alert", () => {

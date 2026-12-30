@@ -94,7 +94,7 @@ export function SourceToolbar({ controller, doing }: { controller: SourceControl
 			)}
 			{!doing && firstErrorPlace ? (
 				<Pressable
-					className="inline-flex h-7 min-w-0 items-center rounded-xs px-1.5 text-meta text-red tnum hover:bg-hover focus-visible:-outline-offset-2"
+					className="inline-flex h-7 min-w-0 shrink items-center rounded-xs px-1.5 text-meta text-red tnum hover:bg-hover focus-visible:-outline-offset-2"
 					onClick={() => controller.show({ ...firstErrorPlace, focus: true })}
 					{...tip("Show first error")}
 					data-typst-status={state.phase}

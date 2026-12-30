@@ -84,11 +84,12 @@ function MatchRow({ match, selected, onSelect }: { match: ArenaView; selected: b
 		<li className="border-b border-line last:border-b-0">
 			<Pressable
 				type="button"
+				variant="stack"
 				onClick={() => onSelect(match.matchId)}
 				aria-current={selected ? "true" : undefined}
 				data-arena-match={match.matchId}
 				className={cn(
-					"relative flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors duration-100",
+					"relative gap-1 px-3 py-2.5 text-left transition-colors duration-100",
 					selected
 						? "bg-accent-soft text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-r-full before:bg-accent"
 						: "text-ink hover:bg-hover",

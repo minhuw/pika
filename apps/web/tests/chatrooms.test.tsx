@@ -146,6 +146,20 @@ describe("chatrooms page", () => {
 		expectContains($("[data-imessage-header]")?.textContent, ["pika-core", "Studio Mac"]);
 	});
 
+	it("lays room rows out as a full-width left-aligned column so a preview truncates inside the sidebar", async () => {
+		const server = createFakeServer({
+			relayRooms: [
+				makeRoom("ops", { messages: [makeRoomMsg("m-preview", "happy and will report back in this room once clippy is green")] }),
+			],
+		});
+		const messenger = await openChat("/chatrooms/ops", server, "#ops");
+		const row = messenger.querySelector<HTMLElement>('[data-imessage-thread="room:ops"]')!;
+		const classes = row.className.split(/\s+/);
+		expect(classes).toEqual(expect.arrayContaining(["flex", "flex-col", "items-stretch", "w-full"]));
+		expect(classes).not.toContain("items-center");
+		expect(classes).not.toContain("inline-flex");
+	});
+
 	it("hides zero-message online sessions by default, starts 1:1 DMs via Message session picker, supports room creation, topic editing & clearing, and @mention notifications", async () => {
 		const server = createFakeServer({
 			online: [

@@ -1736,7 +1736,7 @@ export const ComposerDock = memo(function ComposerDock({
 											<Pressable
 												onClick={() => onSelectSurfaceChip?.(chip)}
 												data-open-surface-chip={chip.id}
-												className="min-w-0 max-w-[240px] text-ink hover:text-accent"
+												className="min-w-0 max-w-[240px] shrink text-ink hover:text-accent"
 											>
 												{chipThumb ? (
 													<PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" />

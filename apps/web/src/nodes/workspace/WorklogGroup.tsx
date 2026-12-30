@@ -1182,7 +1182,7 @@ function WorklogFileTargetLabel({
 				{...(fileTarget.line !== undefined ? { "data-worklog-open-line": String(fileTarget.line) } : {})}
 				title={`Open ${formatFileLinkTitle(fileTarget)}`}
 				onClick={() => onOpenFile(fileTarget)}
-				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full cursor-pointer truncate rounded-xs text-left font-mono text-meta outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full shrink cursor-pointer truncate rounded-xs text-left font-mono text-meta outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 			>
 				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue/80">{dir}</span>}
 				<span className="font-medium text-ink transition-colors group-hover/file:text-blue">{base}</span>

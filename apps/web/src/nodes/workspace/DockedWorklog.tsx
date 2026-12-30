@@ -142,7 +142,7 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 		</>
 	);
 	// The live link reads as plain blue text; a mention that cannot be jumped to stays muted ink, with no fill either way.
-	const look = cn("inline-flex h-6 min-w-0 items-center text-left font-medium", open ? "text-blue" : "text-muted");
+	const look = cn("inline-flex h-6 min-w-0 shrink items-center text-left font-medium", open ? "text-blue" : "text-muted");
 	return open ? (
 		<Pressable
 			type="button"
@@ -218,7 +218,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 						title={`Open ${formatFileLinkTitle({ path: file, ...range })}`}
 						className={cn(
 							CODE,
-							"pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+							"pointer-events-auto shrink cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 						)}
 						data-worklog-open-file={file}
 					>

@@ -41,13 +41,13 @@ function ThreadRow({
 		return (
 			<li>
 				<Pressable
-					variant="row"
+					variant="stack"
 					onClick={onSelect}
 					data-imessage-thread={item.key}
 					data-active={selected ? "true" : undefined}
 					aria-current={selected ? "true" : undefined}
 					className={cn(
-						"group flex flex-col gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
+						"group gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
 						hasPreview ? "py-1.5" : "h-7 justify-center",
 					)}
 				>
@@ -92,13 +92,13 @@ function ThreadRow({
 	return (
 		<li>
 			<Pressable
-				variant="row"
+				variant="stack"
 				onClick={onSelect}
 				data-imessage-thread={item.key}
 				data-active={selected ? "true" : undefined}
 				aria-current={selected ? "true" : undefined}
 				className={cn(
-					"group flex flex-col gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
+					"group gap-0.5 rounded-sm px-2 ws-nav-row max-sm:min-h-11 max-sm:justify-center",
 					secondary ? "py-1.5" : "h-7 justify-center",
 				)}
 			>
