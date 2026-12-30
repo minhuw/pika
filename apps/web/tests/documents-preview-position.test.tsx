@@ -124,6 +124,7 @@ function makeLatexMachine() {
 	const blobs = new Map<string, Uint8Array>();
 	const pending: ((result: LatexCompileResult) => void)[] = [];
 	let holdNext = false;
+	let nextOutcome: (() => LatexCompileResult | Promise<LatexCompileResult>) | undefined;
 	const finish = (text: string): LatexCompileResult => {
 		const bytes = utf8(text);
 		const hash = sha(bytes);
@@ -147,6 +148,11 @@ function makeLatexMachine() {
 				const missing = files.map((f) => f.hash).filter((h) => !blobs.has(h));
 				if (missing.length > 0) return { state: "missing", hashes: missing };
 			}
+			if (nextOutcome) {
+				const run = nextOutcome;
+				nextOutcome = undefined;
+				return await run();
+			}
 			if (holdNext) {
 				holdNext = false;
 				return await new Promise<LatexCompileResult>((resolve) => pending.push(resolve));
@@ -164,6 +170,9 @@ function makeLatexMachine() {
 		offlineMachines: { list: [], connect: () => undefined } as DocumentMachines,
 		holdNext: () => {
 			holdNext = true;
+		},
+		setNextOutcome: (fn: () => LatexCompileResult | Promise<LatexCompileResult>) => {
+			nextOutcome = fn;
 		},
 		hasPending: () => pending.length > 0,
 		releaseNext: (text: string) => pending.shift()?.(finish(text)),
@@ -410,5 +419,60 @@ describe("preview page position stays fixed while status bars appear and disappe
 		}
 
 		raw.close();
+	});
+});
+
+describe("cloud LaTeX MachineBar preview truthfulness", () => {
+	it("never shows 'Up to date' when compile errors or engine failure exist while keeping the machine dropdown", async () => {
+		const id = `latex-truth-${++docSeq}`;
+		const session = createMemoryDocuments({
+			modules: [latexModule],
+			seed: [{ id, type: "latex", title: "Paper", source: "\\documentclass{article}\\begin{document}One\\end{document}" }],
+		}).client.open(id);
+		await waitFor(() => expect(session.doc.getMap("files").size).toBe(1));
+		const machine = makeLatexMachine();
+		const Canvas = latexMode.Canvas;
+
+		render(<Canvas session={session} shell={makeShell(machine.machines)} />);
+		await waitFor(() => expect(document.querySelector('[data-typst-page="1"]')).toBeTruthy());
+		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
+		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
+
+		// 1. Introduce a compile error while last-good pages stay visible (hasPages=true, hasErrors=true, current=false, stale=true):
+		// MachineBar must NEVER fall back to "Up to date" — render "" while keeping the machine dropdown.
+		machine.setNextOutcome(() => ({
+			state: "done",
+			ok: false,
+			milliseconds: 5,
+			log: "Undefined control sequence",
+			diagnostics: [{ severity: "error", message: "Undefined control sequence \\badcmd", hints: [], file: "main.tex", line: 1 }],
+		}));
+		const text = sourceFiles(session.doc)[0]!.text!;
+		act(() => {
+			session.doc.transact(() => text.insert(text.length, " \\badcmd"), session.localOrigin);
+		});
+		await waitFor(() => expect(document.querySelector("[data-problems]")?.textContent).toContain("Undefined control sequence"));
+		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"]')).toBeTruthy());
+		expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("");
+		expect(document.querySelector('[data-latex-status="idle"]')?.textContent).not.toContain("Up to date");
+		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
+
+		// 2. Engine failure (state.phase === "failed") while last-good pages remain: NEVER shows "Up to date".
+		machine.setNextOutcome(() => Promise.reject(new Error("Tectonic crashed with exit code 134")));
+		act(() => {
+			session.doc.transact(() => text.insert(text.length, " crash"), session.localOrigin);
+		});
+		await waitFor(() => expect(document.querySelector("[data-problem-failure]")?.textContent).toContain("Tectonic crashed"));
+		expect(document.querySelector('[data-latex-status] [role="status"]')?.textContent).not.toContain("Up to date");
+		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
+
+		// 3. Fix the source and compile cleanly: "Up to date" returns truthfully.
+		act(() => {
+			session.doc.transact(() => text.insert(text.length, " ok"), session.localOrigin);
+		});
+		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
+		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
+
+		session.close();
 	});
 });

@@ -220,6 +220,9 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 	const place = !inline && !many && anchor && (visiblePlace !== undefined || anchor.kind === "element" || anchor.kind === "slide") ? anchor : undefined;
 	const caption = changeCaption(change.summary, place);
 	const label = sanitize(place?.label || change.summary);
+	const summaryText = inline ? changeDescription(change.edits ?? [], change.summary, look) : sanitize(caption.summary);
+	const subtitle = sanitize(caption.label);
+	const showSubtitle = Boolean(subtitle) && !summaryText.toLowerCase().includes(subtitle.toLowerCase());
 	const [only] = open.length === 1 ? open : [];
 	/** What the buttons below act on, as they say it. */
 	const amount = (count: number) => (open.length === placeItems.length ? `all ${count}` : only ? "remaining" : `remaining ${count}`);
@@ -322,9 +325,9 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 					</div>
 				) : (
 					<div className="pl-7">
-						{caption.label && <p className="truncate text-meta text-subtle" title={label} data-change-place="">{label}</p>}
+						{showSubtitle && <p className="truncate text-meta text-subtle" title={subtitle} data-change-place="">{subtitle}</p>}
 						<p className="line-clamp-2 text-ui leading-[22px] text-ink">
-							{inline ? changeDescription(change.edits ?? [], change.summary, look) : sanitize(caption.summary)} {!replaced && <span className="text-meta text-subtle">· Applied</span>}
+							{summaryText} {!replaced && <span className="text-meta text-subtle">· Applied</span>}
 						</p>
 						{replaced && <p className="text-meta text-subtle">Replaced by you</p>}
 						{!visiblePlace && !edits.length && place?.quote && !label.includes(sanitize(place.quote)) && <p className="line-clamp-2 text-ui leading-[22px] break-words text-muted">{sanitize(place.quote)}</p>}
@@ -443,19 +446,24 @@ function wordsFor(edit: EditPair): string {
 /** Longer texts show their first lines; about four in a note beside the text. */
 const SHORT_CHARS = 120;
 
-function Edit({ edit, named, onHistory, visible }: { visible:boolean;edit: EditPair; named: boolean; onHistory: () => void }) {
+function Edit({ edit, named, onHistory, visible }: { visible: boolean; edit: EditPair; named: boolean; onHistory: () => void }) {
 	const [whole, setWhole] = useState(false);
 	const inserted = edit.kind === "inserted";
+	const deleted = edit.kind === "deleted";
 	const shown = inserted ? edit.after : saysNothing(edit) ? undefined : edit.before;
 	const added = !visible && !inserted && !saysNothing(edit) ? edit.after : undefined;
 	const long = Math.max(shown?.text.length ?? 0, added?.text.length ?? 0) > SHORT_CHARS;
 	const cut = shown?.cut || added?.cut;
 	if (visible && inserted) return null;
+	// Editors without inline diff widgets (e.g. Monaco SourceEditor) never render deleted text inline,
+	// so always label deleted text explicitly with "Deleted:".
+	const prefix = deleted ? wordsFor(edit) : visible ? "" : shown?.text && inserted ? "Added:" : wordsFor(edit);
 	return (
 		<div className="text-talk text-ink" data-change-edit={edit.kind}>
 			{named && edit.label && <p className="mt-1 truncate text-meta text-subtle">{sanitize(edit.label)}</p>}
 			<p className={cx("break-words", long && !whole && "line-clamp-5")}>
-				{visible ? "" : shown?.text && inserted ? "Added:" : wordsFor(edit)}{" "}
+				{prefix}
+				{prefix && shown?.text ? " " : ""}
 				{shown?.text &&
 					(inserted ? (
 						<ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(shown.text)}</ins>

@@ -53,7 +53,7 @@ Cloud modes are registered once in `workers/pika-docs/src/served.ts` (`DOCUMENT_
 
 Every document supports `agentWrites: "direct" | "review"` (`supportsReview` covers all 7 cloud modes; local review covers Git-backed files and folders):
 
-1. **`Direct` (`agentWrites = "direct"`):** Agent edits apply immediately to the live document (cloud) or real file (local) and display with solid markers waiting for `Keep` or `Revert` (`change.keep` / `change.revert` / `change.undoRevert`).
+1. **`Direct` (`agentWrites = "direct"`):** Agent edits apply immediately to the live document (cloud) or real file (local) with zero right-margin `Keep / Revert` review cards and no amber pending-change approval pill in the bar. In an open cloud document, live Direct edits surface a calm, undoable notice (`change.revert` / `change.undoRevert`) and remain undoable or restorable in `History` (`RecentDecisions` and versions). Right-margin review/approval cards belong strictly to `Review` mode proposals (`Accept` / `Reject`) and comments.
 2. **`Review` (`agentWrites = "review"`):** Nothing enters the live document or owner's file until the owner accepts it (`proposal.accept` / `proposal.reject` / `proposal.reopen`; `Proposed` previews merged proposals read-only):
    - **Cloud (`DocumentDO`):** Agent edits and scripts materialize as `Proposal` records (`state: "open" | "settled" | "withdrawn"`). Agent reads overlay the agent's own open proposals so follow-up edits compose cleanly.
    - **Local (`LocalReview`):** `packages/pika-node/src/local-review.ts` routes agent writes into an isolated detached Git worktree (`review-worktree.ts`). Tree paths and deletion receipts are never accepted from requests or checkouts; every Git invocation disables repo hooks (`NO_HOOKS`, `withoutNamedHooks`) and smudge/clean filters (`GIT_LFS_SKIP_SMUDGE=1`). Acceptance merges hunks via `@pika/docs-text/merge` and fails closed if the checkout/branch changed (`!continuedCheckout`), a file was deleted/renamed (blocking dangling-symlink recreation), or the copy's `ino:birthtimeNs` identity drifted.
@@ -79,7 +79,7 @@ Every document supports `agentWrites: "direct" | "review"` (`supportsReview` cov
 
 - **Shared across `cloud` and `local`:**
   - Domain noun (`Document`), IAM permission actions (`doc:read`, `doc:comment`, `doc:propose`, `doc:edit`), and `Direct` / `Review` semantics.
-  - UI grammar ([DESIGN_SYSTEM.md](./DESIGN_SYSTEM.md)): one right-hand column of cards (solid = applied, dashed = proposed, amber = open comment), `History` for settled decisions/versions only, and shared mode viewers (`MODE_LOADERS`).
+  - UI grammar ([DESIGN_SYSTEM.md](./DESIGN_SYSTEM.md)): one right-hand column of cards strictly for open comments and `Review` proposals (`Accept` / `Reject`; dashed = proposed, amber = open comment), `History` for versions, settled decisions, and recent undoable Direct edits, and shared mode viewers (`MODE_LOADERS`). In LaTeX/source `Split` view, comments and proposals anchor to `SourceEditor`'s built-in 48 px right-edge line strip (`notesHost`, opening cards over the preview with `noteSide: "right"` on hover/click/active), using the wide 260 px margin column only in `source` or `preview` views.
   - Pure libraries: `@pika/docs-text/merge`, `@pika/docs-source`, and `@pika/outbox` window locks/claim semantics.
 - **Strictly non-shared:**
   - Storage & authority (`DocumentDO` + R2 vs. local filesystem/Git worktrees).

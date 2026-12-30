@@ -5,13 +5,18 @@ import { addSourceFile, fileAnchor, sourceFiles, typstModule } from "@pika/docs-
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
+import { useState } from "react";
+import { DocumentsWorkspace } from "../src/documents/DocumentsWorkspace";
 import type { DocumentAgents } from "../src/documents/host";
-import type { ModeHandle, ModeShell } from "../src/documents/mode";
+import type { DocumentMode, ModeHandle, ModeShell } from "../src/documents/mode";
 import type { SourceController, SourceState } from "../src/documents/modes/source/controller";
 import { SourceEditor, type SourceHandle } from "../src/documents/modes/source/SourceEditor";
 import { SourceCanvas } from "../src/documents/modes/typst/Canvas";
 import { Notes } from "../src/documents/Notes";
 import { monaco } from "../src/nodes/monaco/setup";
+import { WorkspaceShellStore } from "../src/pages/workspace/store";
+import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
+import { renderWithApi } from "./support/render";
 
 const LINE = 20;
 const PADDING = 12;
@@ -266,5 +271,157 @@ describe("Notes with comments in another file", () => {
 		expect(host.querySelector("[data-change-mark]")?.getAttribute("data-change-mark")).toBe(change.id);
 		rerender(show(main, true));
 		expect(host.querySelector("[data-document-change]")?.textContent).toContain(change.summary);
+	});
+
+	it("never treats a pure-deletion edit in Monaco flow mode as inline-visible, preserving the Deleted: label", async () => {
+		const { main, session, agents, here, host } = await setUp();
+		const anchor = here.anchor;
+		const change = {
+			id: "del-edit",
+			author: { kind: "agent" as const, agent: { sessionId: "atlas", name: "Atlas" } },
+			turnId: "first",
+			createdAt: 1,
+			summary: "Edited main.typ, line 1",
+			anchors: [anchor],
+			edits: [{ kind: "deleted" as const, label: "main.typ, line 1", before: { text: "removed line" } }],
+			status: "pending" as const,
+			revertible: true,
+		};
+		const inViewportHandle = { ...main, rectOf: () => new DOMRect(0, 40, 200, LINE) };
+		render(
+			<Notes
+				handle={inViewportHandle}
+				threads={[]}
+				changes={[{ change, id: change.id, anchor, inline: false, awaitingLayout: false, order: 1 }]}
+				revision={0}
+				session={session}
+				agents={agents}
+				lastAgent={undefined}
+				activeThread={null}
+				readOnly={false}
+				wide
+				flow
+				onThread={() => {}}
+				onReveal={() => {}}
+				notify={() => {}}
+			/>,
+		);
+		const card = host.querySelector<HTMLElement>("[data-document-change='del-edit']")!;
+		expect(card).not.toBeNull();
+		// Subtitle is deduplicated when summary already embeds "main.typ, line 1".
+		expect(card.querySelector("[data-change-place]")).toBeNull();
+		// Deleted text still shows "Deleted:" before <del> even though rectOf is in view.
+		expect(card.querySelector("[data-change-edit='deleted']")!.textContent).toContain("Deleted: removed line");
+		expect(card.querySelector("del")!.textContent).toBe("removed line");
+	});
+});
+
+describe("LaTeX / source Split view margin placement in OpenDocument", () => {
+	it("anchors comments and Review proposals to SourceEditor's built-in 48px line strip in Split view, using the wide 260px margin only in source or preview", async () => {
+		vi.stubGlobal("innerWidth", 1_512);
+		vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+			if (this.closest("[data-source-notes]")) return 48;
+			return 1_200;
+		});
+		const splitSource = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+		const backend = createMemoryDocuments({
+			modules: [typstModule],
+			seed: [{ id: "src-split", type: "typst", title: "Paper", source: splitSource }],
+		});
+		const seedSession = backend.client.open("src-split");
+		await waitFor(() => expect(seedSession.connection.get().state).toBe("live"));
+		const mainFile = sourceFiles(seedSession.doc)[0]!;
+		seedSession.createThread(fileAnchor(mainFile, 0, 6), "Check line 1");
+		await seedSession.review!.setMode("review");
+		backend.agent({ sessionId: "s-atlas", name: "Atlas" }).edit("src-split", [{ op: "replace", address: "main.typ", expected: "line 25", content: "twenty-fifth line" }]);
+		await seedSession.flush();
+		seedSession.close();
+
+		let patchView: ((view: SourceState["view"]) => void) | undefined;
+		const sourceMode: DocumentMode = {
+			module: typstModule,
+			Canvas: ({ session, shell }) => {
+				const files = sourceFiles(session.doc);
+				const main = files[0]!;
+				const [store] = useState(() =>
+					createStore<SourceState>({
+						files,
+						mainId: main.id,
+						activeId: main.id,
+						view: "split",
+						zoom: 1,
+						phase: "ready",
+						pages: [],
+						problems: [],
+						current: true,
+						outline: [],
+					}),
+				);
+				const [undo] = useState(() => new Y.UndoManager(session.doc.getMap("files")));
+				const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
+				patchView = (view) => patch({ view });
+				const [controller] = useState(
+					() =>
+						({
+							session,
+							mode: { words: {}, files: { language: () => "typst" } },
+							state: store,
+							engine: undefined,
+							patch,
+							undo,
+						}) as unknown as SourceController,
+				);
+				return <SourceCanvas session={session} shell={shell} controller={controller} />;
+			},
+		};
+		function Harness() {
+			const [store] = useState(() => new WorkspaceShellStore({ routeView: "documents", hasNodeTarget: false }));
+			return (
+				<WorkspaceShellProvider store={store}>
+					<DocumentsWorkspace
+						client={backend.client}
+						loaders={{ typst: async () => ({ default: sourceMode }) }}
+						darwinDesktop={false}
+						column={{ open: true, onOpenChange: () => {}, width: null, onWidthChange: () => {} }}
+						activityRail={null}
+						documentId="src-split"
+						onOpenDocument={() => {}}
+						keysRef={{ current: {} }}
+						agents={{ targets: [], missingAccess: () => undefined, activeId: undefined, select() {}, track() {}, ask() {} }}
+					/>
+				</WorkspaceShellProvider>
+			);
+		}
+
+		renderWithApi(<Harness />, (async () => new Response("{}")) as typeof fetch);
+
+		// 1. In Split view on a wide 1512px window: NO outer 260px margin beside the PDF preview!
+		// Comments and proposals stay anchored inside SourceEditor's built-in 48px right-edge strip.
+		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-thread-mark]")).not.toBeNull());
+		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-change-mark]")).not.toBeNull());
+		expect(document.querySelector("[data-document-margin]")).toBeNull();
+		const strip = document.querySelector<HTMLElement>("[data-source-notes]")!;
+		expect(strip.className).not.toContain("hidden");
+		expect(strip.closest("[data-split='split']")).not.toBeNull();
+		// Clicking a mark in the 48px strip opens the card popover cleanly.
+		fireEvent.click(document.querySelector("[data-source-notes] [data-change-mark]")!);
+		await waitFor(() => expect(document.querySelector("[data-change-popover] [data-proposal]")).not.toBeNull());
+
+		// 2. Switching to Source view uses the wide 260px outer margin column and hides SourceEditor's 48px strip.
+		await act(async () => patchView?.("source"));
+		await waitFor(() => expect(document.querySelector<HTMLElement>("[data-document-margin]")?.style.width).toBe("260px"));
+		expect(document.querySelector("[data-document-margin] [data-document-thread]")).not.toBeNull();
+		expect(document.querySelector("[data-document-margin] [data-proposal]")).not.toBeNull();
+		expect(document.querySelector<HTMLElement>("[data-source-notes]")!.className).toContain("hidden");
+
+		// 3. Switching to Preview view also uses the wide 260px outer margin column.
+		await act(async () => patchView?.("preview"));
+		await waitFor(() => expect(document.querySelector<HTMLElement>("[data-document-margin]")?.style.width).toBe("260px"));
+		expect(document.querySelector("[data-document-margin] [data-proposal]")).not.toBeNull();
+
+		// 4. Switching back to Split returns notes to SourceEditor's 48px strip with zero outer margin.
+		await act(async () => patchView?.("split"));
+		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-change-mark]")).not.toBeNull());
+		expect(document.querySelector("[data-document-margin]")).toBeNull();
 	});
 });

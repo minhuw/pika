@@ -125,12 +125,12 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 | Use of the context | Standalone: ring in the composer controls opens the details popover (speed, tools, tokens, cost, context + Compact). Docked: ring in the controls compacts directly | A strip above the prompt, inspector |
 | Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |
 | Subagents, councils, rooms, processes | Inspector | Sidebar |
-| Open comments and changes | Cards; their numbers in the bar | `History`, a panel |
+| Open comments and proposals | Cards; their numbers in the bar | `History`, a panel |
 
 ## Documents
 
-- `Direct`: the edit of an agent is in the document at once and waits for `Keep` or `Revert`.
-- `Review`: nothing goes in before the owner accepts it. The edit is a proposal, and `Proposed` shows the document with all that fit together, read only.
+- `Direct`: the edit of an agent is in the document at once, with no right-margin `Keep / Revert` review cards and no amber pending-change approval pill in the bar. Live Direct edits surface a calm, undoable notice and remain undoable or restorable in `History`.
+- `Review`: nothing goes in before the owner accepts it. The edit is a proposal (`Accept` / `Reject`), and `Proposed` shows the document with all that fit together, read only. Right-margin review/approval cards belong strictly to `Review` proposals and comments.
 
 ### Comments, changes and proposals
 
@@ -138,8 +138,8 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 - Old words are red and struck, new words are green.
 - Applied is solid, proposed is dashed, in the text and at the edge of the card.
 - Words with an open comment have an amber ground, whoever has to answer. The mark at the edge says who.
-- Comments, changes and proposals share one column of cards at the right. There is no panel for them.
-- In a text a card stands at the height of its words. Other views have the column beside the canvas.
+- Comments and `Review` proposals share one column of cards at the right. There is no panel for them.
+- In a text a card stands at the height of its words. In LaTeX/source `Split` view, comments and proposals anchor to `SourceEditor`'s built-in 48 px right-edge line strip (`notesHost`), opening cards over the preview (`noteSide: "right"`) on hover, click, or activation; the wide 260 px margin column is used only in `source` or `preview` views. Other views have the column beside the canvas.
 - A card does not repeat words that the paragraph shows.
 - It shows old and new text only where the paragraph cannot: slides, diagrams, web pages, tables, a proposal that is out of date.
 - Cards beside their words that are too close form a stack with a count and arrows, at the place of the first.
@@ -148,7 +148,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 - A mark is amber while it waits for the owner and neutral while it waits for an agent. Dashed means not sent.
 - A card that appears by itself never closes the docked agent and never moves the document. A text keeps the room for cards free before the first one comes.
 - After a decision, the next step goes on from the same place in the document.
-- `History` holds versions, and decisions on proposals with `Undo`, never open changes.
+- `History` holds versions, decisions on proposals with `Undo`, and recent Direct edits with `Undo`, never open proposals.
 
 ### Pictures and previews
 

@@ -23,7 +23,8 @@ import { describeStatus, isBusy, shortStatus } from "./status";
 
 function MachineBar({ controller, machines, isFolder }: { controller: LatexController; machines: DocumentMachines | undefined; isFolder: boolean }) {
 	const status = useStore(controller.status);
-	const { pages, problems } = useStore(controller.state);
+	const state = useStore(controller.state);
+	const { pages, problems, current } = state;
 	const hasPages = pages.length > 0;
 	const hasErrors = problems.some((problem) => problem.severity === "error");
 	const able = machines?.list.filter((machine) => machine.canCompileLatex && (!isFolder || machine.canCompileLatexFolder === true)) ?? [];
@@ -36,6 +37,7 @@ function MachineBar({ controller, machines, isFolder }: { controller: LatexContr
 		: suppressOutOfDate
 			? undefined
 			: describeStatus(status, hasPages, chosen !== undefined);
+	const upToDate = !suppressOutOfDate && hasPages && current && !hasErrors && state.phase !== "failed" && !status.stale && chosen !== undefined;
 	const busy = !needsUpgrade && isBusy(status);
 	const showDropdown = !isFolder && chosen !== undefined;
 	if (!busy && !text && !showDropdown) return null;
@@ -43,7 +45,7 @@ function MachineBar({ controller, machines, isFolder }: { controller: LatexContr
 		<div className="pointer-events-auto flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-[12px] text-muted" data-latex-status={needsUpgrade ? "upgrade" : status.phase}>
 			{busy && <WorkingRing size={16} />}
 			<span role="status" className="min-w-0 flex-1 py-1 tnum">
-				{text ?? (hasPages ? "Up to date" : "")}
+				{text ?? (upToDate ? "Up to date" : "")}
 			</span>
 			{showDropdown && (
 				<DropdownMenu>

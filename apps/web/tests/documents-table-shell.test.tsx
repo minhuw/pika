@@ -273,27 +273,26 @@ describe("comments on a table", () => {
 		expect(notice()).toContain("The place could not be shown: The line was cut");
 	});
 
-	it("reveals an agent's change whose place is not known, and says so when all of it is gone", async () => {
+	it("reveals an agent's proposal whose place is not known, and says so when all of it is gone", async () => {
 		await mount();
+		await act(() => session.review!.setMode("review"));
 		await act(async () => void backend.tableAgent(ATLAS).editRows(TABLE, [{ update: "row_2", cells: { Name: "Delta" }, expected: { Name: "Gamma" } }]));
+		await el("[data-next-change]");
 		await showCards();
-		await el("[data-reveal-change]");
+		await el("[data-proposal]");
 		const resolve = vi.spyOn(session.anchors!, "resolve").mockReturnValue(undefined);
-		await click("[data-reveal-change]");
+		await click("[data-single-place]");
 		expect(revealed).toHaveLength(1);
 		expect(notice()).toBeNull();
 		resolve.mockReturnValue({ state: "detached" });
-		await click("[data-reveal-change]");
+		await click("[data-single-place]");
 		expect(revealed).toHaveLength(1);
-		expect(notice()).toContain("What this change touched is no longer in the document.");
+		expect(notice()).toBeNull();
 	});
 });
 
 describe("what a reverted change left in place", () => {
 	const OLD = "Reverted, except where somebody changed a cell or row since. What was changed since stays.";
-	const cards = async () => {
-		if (q("[data-document-panel-toggle='comments']")?.getAttribute("aria-pressed") !== "true") await showCards();
-	};
 	const agent = async (...edits: AgentRowEdit[]) => {
 		let made: string[] = [];
 		await act(async () => {
@@ -301,8 +300,10 @@ describe("what a reverted change left in place", () => {
 			if (!answer.ok) throw new Error(JSON.stringify(answer));
 			made = answer.rows.map(({ row }) => row);
 		});
-		await cards();
-		await el("[data-revert-change]");
+		await el("[data-undo-decision]");
+		// Direct mode has zero right-margin review cards and no amber change pill.
+		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-next-change]")).toBeNull();
 		return made;
 	};
 	const three = () => agent(...["One", "Two", "Three"].map((Name) => ({ insert: { Name } })));
@@ -313,19 +314,21 @@ describe("what a reverted change left in place", () => {
 	const rename = (rowId: string, name: string): TableOp => ({ op: "cells.set", rows: [{ rowId, cells: { [NAME]: name } }] });
 	const names = () => backend.table(TABLE).reads.query({ limit: 500 }).rows.map((row) => row.cells.Name);
 	const said = async () => {
-		await cards();
-		await click("[data-revert-change]");
+		await click("[data-undo-decision]");
 		return waitFor(() => {
-			if (!notice()) throw new Error("no notice");
-			return notice();
+			const text = q("[data-document-notice] span")?.textContent ?? null;
+			if (!text || text.startsWith("Atlas ")) throw new Error("no revert notice yet");
+			return text;
 		});
 	};
-	const all = async () => {
-		await click("[data-change-menu]");
-		await click("[data-change-action='revert']");
+	const undoFromHistory = async () => {
+		await click("[data-document-menu]");
+		await click("[data-document-panel-toggle='history']");
+		await click("[data-recent-decisions] button[aria-label^='Undo']");
 		return waitFor(() => {
-			if (!notice()) throw new Error("no notice");
-			return notice();
+			const text = q("[data-document-notice] span")?.textContent ?? null;
+			if (!text || text.startsWith("Atlas ")) throw new Error("no revert notice yet");
+			return text;
 		});
 	};
 	/** As an older server, or one that had reverted the change before. */
@@ -423,29 +426,26 @@ describe("what a reverted change left in place", () => {
 		expect(await said()).toBe(OLD);
 	});
 
-	it("is everything: the card stays and says why, and there is no notice", async () => {
+	it("is everything: surfaces an error notice saying why and leaves the owner's edits intact", async () => {
 		await mount();
 		const made = await three();
 		await owner(...made.map((rowId) => rename(rowId, "Mine")));
-		await click("[data-revert-change]");
-		expect((await el("[data-revert-refused]")).textContent).toBe("Not reverted. The content this change wrote has been changed since");
-		expect(notice()).toBeNull();
-		expect(q("[data-revert-change]")).not.toBeNull();
+		expect(await said()).toBe("Not reverted. The content this change wrote has been changed since");
+		expect(q("[data-document-notice]")?.dataset.documentNotice).toBe("error");
 		expect(names()).toEqual(["Alpha", "Beta", "Gamma", "Mine", "Mine", "Mine"]);
 	});
 
 	it.each<[string, boolean, boolean, string]>([
-		["nothing", false, true, "Reverted 2."],
-		["a row", true, true, "Reverted 2. What was changed since stays."],
-		["what the server does not say", false, false, "Reverted 2. What was changed since stays."],
-	])("is told by Revert all without numbers: %s", async (_, writes, numbers, words) => {
+		["nothing", false, true, "Reverted."],
+		["a row", true, true, "Reverted. 1 row kept, because it was changed since."],
+		["what the server does not say", false, false, OLD],
+	])("is told when undoing a Direct change from History: %s", async (_, writes, numbers, words) => {
 		await mount();
 		const [one] = await three();
-		await agent({ insert: { Name: "Four" } });
-		await waitFor(() => expect(session.changes.get()).toHaveLength(2));
+		await waitFor(() => expect(session.changes.get()).toHaveLength(1));
 		if (writes) await owner(rename(one!, "Mine"));
 		if (!numbers) saysNoNumbers();
-		expect(await all()).toBe(words);
+		expect(await undoFromHistory()).toBe(words);
 		expect(names()).toEqual(["Alpha", "Beta", "Gamma", ...(writes ? ["Mine"] : [])]);
 	});
 

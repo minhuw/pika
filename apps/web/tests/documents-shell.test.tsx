@@ -154,6 +154,11 @@ const agentEdit = (backend: MemoryDocuments, expected: string, text: string) =>
 	act(async () => {
 		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected, text }]);
 	});
+const enableReview = async () => {
+	await click("[data-agent-writes='direct']");
+	await click("[data-set-writes='review']");
+	await el("[data-agent-writes='review']");
+};
 
 beforeEach(() => {
 	localStorage.clear();
@@ -601,9 +606,57 @@ it("says that a message is not sent under that message, not under an answer that
 });
 
 describe("Agent changes and history", () => {
-	it("floats the first mark until asked and holds the column past the last decision", async () => {
+	it("applies Direct edits immediately with zero right-margin review cards, zero amber change pill, a calm undoable notice, and History undo", async () => {
+		const { backend } = mount("doc");
+		const area = await field();
+		await waitFor(() => expect(area.value).toBe(SOURCE));
+		expect(q("[data-document-margin]")).toBeNull();
+		expect(q("[data-next-change]")).toBeNull();
+
+		// Live Direct edit: zero right-margin cards, zero amber change pill, calm undoable notice.
+		await agentEdit(backend, "second line", "middle line");
+		await waitFor(() => expect(area.value).toContain("middle line"));
+		expect(q("[data-document-margin]")).toBeNull();
+		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-keep-change]")).toBeNull();
+		expect(q("[data-revert-change]")).toBeNull();
+		expect(q("[data-next-change]")).toBeNull();
+		expect(q("[data-document-change-count]")).toBeNull();
+		const noticeEl = await el("[data-document-notice='info']");
+		expect(noticeEl.textContent).toContain("Atlas rewrote a sentence.");
+		expect(noticeEl.querySelector("[data-undo-decision]")).not.toBeNull();
+
+		// Undo from the calm notice reverts the edit and offers redo (undo-revert).
+		await click("[data-undo-decision]");
+		await waitFor(() => expect(body(backend)).toContain("second line"));
+		await waitFor(() => expect(q("[data-document-notice='info'] span")?.textContent).toBe("Undid the edit."));
+		await click("[data-undo-decision]");
+		await waitFor(() => expect(body(backend)).toContain("middle line"));
+		await waitFor(() => expect(q("[data-document-notice='info'] span")?.textContent).toBe("Reapplied the edit."));
+
+		// Reopening a document with pre-existing Direct edits must NOT open the margin or spam a toast.
+		await click("[data-close-document]");
+		await click("[data-open-document='doc']");
+		await field();
+		await waitFor(() => expect(q<HTMLTextAreaElement>("[data-document-canvas] textarea")?.value).toContain("middle line"));
+		expect(q("[data-document-margin]")).toBeNull();
+		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-next-change]")).toBeNull();
+		expect(q("[data-document-notice]")).toBeNull();
+
+		// Pre-existing Direct edits remain undoable from History.
+		await toggleHistory();
+		const historyUndo = await el("[data-recent-decisions] button[aria-label^='Undo']");
+		expect(q("[data-recent-decisions]")!.textContent).toContain("Atlas · Rewrote a sentence");
+		await act(async () => void fireEvent.click(historyUndo));
+		await waitFor(() => expect(body(backend)).toContain("second line"));
+		await waitFor(() => expect(q("[data-document-notice='info'] span")?.textContent).toBe("Undid the edit."));
+	});
+
+	it("floats the first proposal mark until asked and holds the column past the last decision", async () => {
 		const { backend } = mount("doc");
 		await field();
+		await enableReview();
 		const toggle = "[data-document-panel-toggle='comments']";
 		const mark = "[data-document-margin][data-overlay] [data-change-mark]";
 		expect(q("[data-document-margin]")).toBeNull();
@@ -611,9 +664,9 @@ describe("Agent changes and history", () => {
 		await el(mark);
 		expect(q(toggle)?.getAttribute("aria-pressed")).toBe("false");
 		await click(mark);
-		await el("[data-document-margin]:not([data-overlay]) [data-keep-change]");
+		await el("[data-document-margin]:not([data-overlay]) [data-proposal-action='accept']");
 		expect(q(toggle)?.getAttribute("aria-pressed")).toBe("true");
-		await click("[data-keep-change]");
+		await click("[data-proposal-action='accept']");
 		await waitFor(() => expect(q("[data-next-change]")).toBeNull());
 		expect(q("[data-document-margin]")?.style.width).toBe("260px");
 		await click(toggle);
@@ -621,13 +674,13 @@ describe("Agent changes and history", () => {
 		await agentEdit(backend, "middle line", "second line");
 		await el(mark);
 		await click(toggle);
-		await el("[data-document-margin] [data-document-change]");
+		await el("[data-document-margin] [data-proposal]");
 		await click(toggle);
 		await el(mark);
 		await click("[data-close-document]");
 		await click("[data-open-document='doc']");
-		await el("[data-document-margin]:not([data-overlay]) [data-keep-change]");
-		await click("[data-keep-change]");
+		await el("[data-document-margin]:not([data-overlay]) [data-proposal-action='accept']");
+		await click("[data-proposal-action='accept']");
 		await waitFor(() => expect(q("[data-next-change]")).toBeNull());
 		await click("[data-close-document]");
 		await click("[data-open-document='doc']");
@@ -638,9 +691,7 @@ describe("Agent changes and history", () => {
 	it("opens beside pending proposals, excluding rejected edits kept for Undo", async () => {
 		const { backend } = mount("doc");
 		await field();
-		await click("[data-agent-writes='direct']");
-		await click("[data-set-writes='review']");
-		await el("[data-agent-writes='review']");
+		await enableReview();
 		await agentEdit(backend, "second", "middle");
 		await el("[data-document-margin][data-overlay] [data-change-mark]");
 		await click("[data-close-document]");
@@ -656,9 +707,7 @@ describe("Agent changes and history", () => {
 	it.each(["notice", "history"])("says of the undo of an accepted proposal in a text only that it was undone: %s", async (way) => {
 		const { backend } = mount("doc");
 		await field();
-		await click("[data-agent-writes='direct']");
-		await click("[data-set-writes='review']");
-		await el("[data-agent-writes='review']");
+		await enableReview();
 		await agentEdit(backend, "second", "middle");
 		await click("[data-change-menu]");
 		await click("[data-change-action='accept']");
@@ -676,30 +725,36 @@ describe("Agent changes and history", () => {
 		expect(body(backend)).toContain("second line");
 	});
 	it("takes the message of a failed revert away when the next attempt succeeds, and no other message", async () => {
-		let live!: ModeProps;
-		function Watch(props: ModeProps) {
-			live = props;
-			return <sampleMode.Canvas {...props} />;
-		}
-		const { backend } = mount("doc", { modes: { text: async () => ({ default: { ...sampleMode, Canvas: Watch } }) } });
-		await field();
-		const said = () => q("[data-document-notice] span")?.textContent;
 		for (const other of [undefined, "Pasting failed."]) {
-			await agentEdit(backend, "second line", "middle line");
-			await waitFor(() => expect(q("[data-next-change]")).not.toBeNull());
-			if (!q("[data-revert-change]")) await click("[data-document-panel-toggle='comments']");
-			const revert = vi.spyOn(live.session, "revertChange").mockRejectedValueOnce(new Error("The server is away"));
+			const backend = memory();
+			const session = backend.client.open("doc");
+			await waitFor(() => expect(session.connection.get().state).toBe("live"));
+			backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "second line", text: "middle line" }]);
+			await waitFor(() => expect(session.changes.get()).toHaveLength(1));
+			const [change] = session.changes.get();
+			const messages: { msg: string; tone: "info" | "error" }[] = [];
+			const notify = (msg: string, tone: "info" | "error") => {
+				const entry = { msg, tone };
+				messages.push(entry);
+				return () => {
+					const idx = messages.indexOf(entry);
+					if (idx >= 0) messages.splice(idx, 1);
+				};
+			};
+			const revert = vi.spyOn(session, "revertChange").mockRejectedValueOnce(new Error("The server is away"));
+			render(<ChangeNote change={change!} active primary readOnly={false} session={session} onReveal={() => {}} onHistory={() => {}} notify={notify} />);
 			await click("[data-revert-change]");
-			await waitFor(() => expect(said()).toBe("The change was not reverted: The server is away"));
-			if (other) act(() => void live.shell.notify(other, "error"));
+			await waitFor(() => expect(messages.at(-1)?.msg).toBe("The change was not reverted: The server is away"));
+			if (other) notify(other, "error");
 			await click("[data-revert-change]");
-			await waitFor(() => expect(q("[data-document-change]")).toBeNull());
-			expect(body(backend)).toContain("second line");
-			expect(said()).toBe(other);
+			await waitFor(() => expect(body(backend)).toContain("second line"));
+			expect(messages.map((m) => m.msg)).toEqual(other ? [other] : []);
 			revert.mockRestore();
+			session.close();
+			cleanup();
 		}
 	});
-	it("reverts one change and keeps the other and the owner's own edit", async () => {
+	it("reverts one Direct change from History and keeps the other and the owner's own edit", async () => {
 		const { backend } = mount("doc");
 		const area = await field();
 		await waitFor(() => expect(area.value).toBe(SOURCE));
@@ -709,22 +764,21 @@ describe("Agent changes and history", () => {
 			fireEvent.change(area, { target: { value: `${area.value} Mine.` } });
 		});
 		await waitFor(() => expect(body(backend)).toContain("Mine."));
-		await click("[data-next-change]");
-		await waitFor(() => expect(document.querySelectorAll("[data-document-change]")).toHaveLength(2));
+		expect(q("[data-next-change]")).toBeNull();
+		expect(q("[data-document-change]")).toBeNull();
+		await toggleHistory();
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(2));
 		await act(async () => {
-			fireEvent.click(document.querySelectorAll("[data-revert-change]")[0]!);
+			fireEvent.click(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")[0]!);
 		});
-		await waitFor(() => expect(document.querySelectorAll("[data-document-change]")).toHaveLength(1));
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(1));
 		const text = body(backend);
 		expect(text).toContain("Mine.");
 		expect([text.includes("first line stays"), text.includes("third line is long")].filter(Boolean)).toHaveLength(1);
-		await click("[data-keep-change]");
-		await waitFor(() => expect(document.querySelectorAll("[data-document-change]")).toHaveLength(0));
-		expect(body(backend)).toBe(text);
 		expect(q("[data-next-change]")).toBeNull();
 	});
 
-	it("keeps overwritten cells in cards and history, outside pending decisions and marks until undo", async () => {
+	it("keeps overwritten Direct changes in History without Undo until the overwrite is undone, with zero margin cards", async () => {
 		let live!: ModeProps;
 		function Watch(props: ModeProps) {
 			live = props;
@@ -734,81 +788,68 @@ describe("Agent changes and history", () => {
 		await field();
 		await agentEdit(backend, "first line stays", "first line moved");
 		await agentEdit(backend, "third line is long", "third line is short");
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
 		const { session } = live;
-		await click("[data-document-panel-toggle='comments']");
+		expect(q("[data-next-change]")).toBeNull();
+		expect(q("[data-document-change]")).toBeNull();
+		expect(live.shell.pending).toEqual([]);
+		expect(live.shell.changes).toEqual([]);
 		// Simulate the table host sending a fresh change record on the existing store.
-		// Both records keep their backwards-compatible pending status.
 		const store = session.changes as typeof session.changes & { set(items: AgentChange[]): void };
 		const original = store.get();
 		const replace = (count: number) => act(async () => {
 			store.set(original.map((item, i) => i < count ? { ...item, replaced: true as const } : item));
 		});
-		await click("[data-change-menu]");
-		await el("[data-change-action='keep']");
+		await toggleHistory();
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(2));
 		await replace(1);
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("1 change"));
-		expect(q("[data-change-action='keep']")?.textContent).toBe("Keep all1");
-		expect(q("[data-change-action='revert']")?.textContent).toBe("Revert all1");
-		const card = await el("[data-document-change][data-replaced]");
-		expect(card.textContent).toContain("Replaced by you");
-		expect(card.querySelector("[data-keep-change], [data-revert-change]")).toBeNull();
-		expect(live.shell.pending.map((c) => c.id)).toEqual([original[1]!.id]);
-		expect(live.shell.changes.some((c) => c.id === original[0]!.id)).toBe(false);
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(1));
+		expect(q("[data-recent-decisions]")!.textContent).toContain("Replaced by you");
 		await replace(2);
-		await waitFor(() => expect(q("[data-next-change], [data-change-menu], [data-change-action]")).toBeNull());
-		expect(live.shell.pending).toEqual([]);
-		expect(live.shell.changes).toEqual([]);
-		expect(document.querySelectorAll("[data-document-change][data-replaced]")).toHaveLength(2);
-		await toggleHistory();
-		const history = await el("[data-recent-decisions]");
-		expect(history.textContent).toContain("Replaced by you");
-		expect(history.querySelector("button")).toBeNull();
-		await toggleHistory();
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(0));
+		expect(q("[data-next-change], [data-change-menu], [data-document-change]")).toBeNull();
 		await replace(0);
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
-		expect(q("[data-replaced]")).toBeNull();
-		expect(document.querySelectorAll("[data-keep-change]")).toHaveLength(2);
-		expect(document.querySelectorAll("[data-revert-change]")).toHaveLength(2);
-		expect(live.shell.pending).toHaveLength(2);
-		expect(live.shell.changes).not.toHaveLength(0);
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(2));
+		expect(q("[data-recent-decisions]")!.textContent).not.toContain("Replaced by you");
 	});
 
 	it("scopes the change menu to a chosen author and keeps late arrivals out of the decision", async () => {
 		const { backend } = mount("doc");
 		await field();
+		await enableReview();
 		await agentEdit(backend, "first line stays", "first line moved");
 		await act(async () => {
 			backend.agent(ECHO).edit("doc", [{ op: "replace", expected: "third line is long", text: "third line is short" }]);
 		});
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 proposals"));
 		await click("[data-change-menu]");
-		expect(q("[data-change-action='revert']")?.textContent).toContain("Revert all2");
-		expect(q("[data-change-action='reject']")).toBeNull();
+		expect(q("[data-change-action='accept']")?.textContent).toContain("Accept all2");
+		expect(q("[data-change-action='keep']")).toBeNull();
 		const authors = [...document.querySelectorAll<HTMLElement>("[data-change-author]")];
 		expect(authors.map((item) => item.textContent)).toEqual(["Atlas1", "Echo1"]);
 		await agentEdit(backend, "second line", "middle line");
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("3 changes"));
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("3 proposals"));
 		await act(async () => {
 			authors[0]!.focus();
 			fireEvent.keyDown(authors[0]!, { key: "ArrowRight", code: "ArrowRight" });
 		});
-		await waitFor(() => expect(document.querySelectorAll("[data-change-action='revert']")).toHaveLength(2));
-		const revert = document.querySelectorAll<HTMLElement>("[data-change-action='revert']")[1]!;
-		expect(revert.textContent).toBe("Revert all1");
+		await waitFor(() => expect(document.querySelectorAll("[data-change-action='accept']")).toHaveLength(2));
+		const accept = document.querySelectorAll<HTMLElement>("[data-change-action='accept']")[1]!;
+		expect(accept.textContent).toBe("Accept all1");
 		await act(async () => {
-			fireEvent.click(revert);
+			fireEvent.click(accept);
 		});
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
-		expect(body(backend)).toContain("first line stays");
-		expect(body(backend)).toContain("middle line");
-		expect(body(backend)).toContain("third line is short");
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 proposals"));
+		const liveText = backend.authority("doc").doc.getText("body").toString();
+		expect(liveText).toContain("first line moved");
+		expect(liveText).toContain("second line");
+		expect(liveText).toContain("third line is long");
 	});
 
 	it.each([1512, 1180])("steps from the focused card and keeps focus there across repeated shortcuts at %i", async (width) => {
 		vi.stubGlobal("innerWidth", width);
 		const { backend } = mount("doc");
 		await field();
+		await enableReview();
 		await agentEdit(backend, "first line stays", "first line moved");
 		await agentEdit(backend, "second line", "middle line");
 		await agentEdit(backend, "third line is long", "third line is short");
@@ -827,10 +868,11 @@ describe("Agent changes and history", () => {
 	it("shares one ordered margin and folds the cards through 1280 px", async () => {
 		const { backend } = mount("doc");
 		await field();
+		await enableReview();
 		await agentEdit(backend, "third line is long", "third line is short");
 		await comment("second line", "Check this.");
 		await agentEdit(backend, "first line stays", "first line moved");
-		const cards = () => [...document.querySelectorAll("[data-document-notes] [data-document-thread], [data-document-notes] [data-document-change]")];
+		const cards = () => [...document.querySelectorAll("[data-document-notes] [data-document-thread], [data-document-notes] [data-proposal]")];
 		await waitFor(() => expect(cards()).toHaveLength(3));
 		expect(cards()[1]!.hasAttribute("data-document-thread")).toBe(true);
 		await act(async () => {
@@ -841,12 +883,12 @@ describe("Agent changes and history", () => {
 		expect(document.querySelectorAll("[data-thread-mark]")).toHaveLength(1);
 		expect(cards()).toHaveLength(0);
 		await click("[data-next-change]");
-		await el("[data-change-popover] [data-keep-change]");
+		await el("[data-change-popover] [data-proposal-action='accept']");
 		expect(q("[data-document-panel]")).toBeNull();
 		await click("[data-document-panel-toggle='comments']");
 		expect(q("[data-document-notes]")).toBeNull();
 		await click("[data-next-change]");
-		await el("[data-change-popover] [data-revert-change]");
+		await el("[data-change-popover] [data-proposal-action='reject']");
 	});
 
 	it("previews an old version read-only and restores it, with the present state kept", async () => {
@@ -1803,18 +1845,19 @@ describe("Comment drafts and receivers", () => {
 		};
 		const { backend } = mount("doc", { targets: [liveTarget] });
 		await field();
+		await enableReview();
 		await act(async () => {
 			backend.agent(staleRef).edit("doc", [{ op: "replace", expected: "first line", text: "updated line" }], { changeId: "chg_live" });
 		});
-		if (!q("[data-document-change='chg_live']")) await click("[data-document-panel-toggle='comments']");
-		const card = await el("[data-document-change='chg_live']");
+		await click("[data-next-change]");
+		const card = await el("[data-proposal]");
 		const nameEl = card.querySelector("[data-author-name]")!;
 		expect(nameEl).not.toBeNull();
 		expect(nameEl.textContent).toBe(fullLabel);
 		expect(nameEl.getAttribute("data-tip")).toBe(fullLabel);
 
 		// Comment reply from the same stale ref also resolves to the workspace label with tooltip.
-		await comment("updated line", "Check this.");
+		await comment("first line", "Check this.");
 		const threadId = backend.authority("doc").threads()[0]!.id;
 		await act(async () => {
 			backend.agent(staleRef).reply("doc", threadId, "Checked.");
@@ -1846,7 +1889,13 @@ function notesMode() {
 									...handle,
 									rectOf: (anchor) => new DOMRect(0, anchor.quote?.includes("third") ? 96 : 12, 50, 20),
 									notesHost: place.current!,
-									changePlaces: () => new Map(shell.pending.map((c) => [c.id, { inline: c.anchors.length > 0 && !unplaced.has(c.id), order: Number.MAX_VALUE }])),
+									changePlaces: () =>
+										new Map([
+											...shell.pending.map((c) => [c.id, { inline: c.anchors.length > 0 && !unplaced.has(c.id), order: Number.MAX_VALUE }] as const),
+											...(shell.review?.groups ?? []).flatMap((g) =>
+												g.edits.map((e) => [e.id, { inline: !!e.anchor && !unplaced.has(e.id), order: Number.MAX_VALUE }] as const),
+											),
+										]),
 									revealChange: (id) => {
 										shown.push(id);
 										return !unplaced.has(id);
@@ -1888,16 +1937,17 @@ describe("Notes beside the text", () => {
 			backend.agent(ATLAS).reply("doc", thread!.id, text);
 		});
 
-	it("stacks two comments and a change beside the first place and keeps keyboard focus on the stack controls", async () => {
+	it("stacks two comments and a proposal beside the first place and keeps keyboard focus on the stack controls", async () => {
 		vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(60);
 		const { backend } = mount("doc", { modes: notesMode().modes });
+		await enableReview();
 		await comment("first line", "Say which release.");
 		await comment("second line", "Too vague.");
 		await agentEdit(backend, "third line is long", "third line is short");
 		await click("[data-sample-mark='change']");
 		const stack = await el("[data-host] [data-stack-size='3']");
 		expect(q("[data-document-panel]")).toBeNull();
-		expect(q("[data-document-change]")).toBeTruthy();
+		expect(q("[data-proposal]")).toBeTruthy();
 		expect(q("[data-document-thread]")).toBeNull();
 		expect(q("[data-comment-batch]")!.textContent).toContain("2 not sent");
 		const next = stack.querySelector<HTMLButtonElement>("[aria-label='Next card']")!;
@@ -1907,18 +1957,19 @@ describe("Notes beside the text", () => {
 			await waitFor(() => expect(q("[data-thread-quote]")?.textContent).toBe(quote));
 			expect(document.activeElement).toBe(next);
 		}
-		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-proposal]")).toBeNull();
 	});
 	it("moves the same single column from the text to a source view and back", async () => {
 		const view = notesMode();
 		const { backend } = mount("doc", { modes: view.modes });
+		await enableReview();
 		await comment("first line", "Say which release.");
 		await agentEdit(backend, "third line is long", "third line is short");
 		await el("[data-view='rich'] [data-host] [data-document-thread]");
 		expect(await el("[data-stack-size='2']")).toBeTruthy();
 		await view.split(true);
 		await el("[data-document-margin] [data-document-thread]");
-		await el("[data-document-margin] [data-document-change]");
+		await el("[data-document-margin] [data-proposal]");
 		expect(q("[data-document-panel]")).toBeNull();
 		await click("[data-document-panel-toggle='comments']");
 		await el("[data-document-margin][data-overlay] [data-thread-mark]");
@@ -1933,6 +1984,7 @@ describe("Notes beside the text", () => {
 
 	it("shows no notes in an old version, and shows them again after it", async () => {
 		const { backend } = mount("doc", { modes: notesMode().modes });
+		await enableReview();
 		await comment("first line", "Say which release.");
 		const other = backend.addClient().client.open("doc");
 		await waitFor(() => expect(other.connection.get().state).toBe("live"));
@@ -1943,39 +1995,43 @@ describe("Notes beside the text", () => {
 		await click("[data-show-version]");
 		await el("[data-version-preview]");
 		await el("[data-host]");
-		expect(document.querySelectorAll("[data-note], [data-document-change], [data-document-thread]")).toHaveLength(0);
+		expect(document.querySelectorAll("[data-note], [data-proposal], [data-document-thread]")).toHaveLength(0);
 		await click("[data-close-version]");
 		await waitFor(() => expect(document.querySelectorAll("[data-host] [data-stack-size='2']")).toHaveLength(1));
 	});
 
-	it("goes from change to change in the text, and to the card for one that has no place there", async () => {
+	it("goes from proposal to proposal in the text, and to the card for one that has no place there", async () => {
 		const view = notesMode();
 		const { backend } = mount("doc", { modes: view.modes });
+		await enableReview();
 		await agentEdit(backend, "first line stays", "first line moved");
-		await agentEdit(backend, "third line is long", "third line is short");
+		await agentEdit(backend, "second line", "middle line");
+		await el("[data-document-change-count='2']");
 		await click("[data-next-change]");
 		await click("[data-next-change]");
 		await click("[data-next-change]");
 		expect(new Set(view.shown).size).toBe(2);
 		expect(view.shown[2]).toBe(view.shown[0]);
 		expect(q("[data-document-panel]")).toBeNull();
-		// What was deleted leaves no anchor. It comes last, and only the margin can show it when the view knows no place.
+		// A proposal without an inline place falls back to its card in the margin.
 		let gone = "";
 		await act(async () => {
-			gone = backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "The second line will change.\n", text: "" }]).change.id;
+			backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "The third line is long.", text: "" }]);
+			gone = [...backend.authority("doc").proposalEntries()].at(-1)!.edit.id;
+			view.unplaced.add(gone);
 		});
-		view.unplaced.add(gone);
+		await el("[data-document-change-count='3']");
 		await click("[data-next-change]");
 		expect(q("[data-document-panel]")).toBeNull();
 		await click("[data-next-change]");
 		expect(view.shown).not.toContain(gone);
-		await el(`[data-document-notes] [data-document-change='${gone}'][data-active]`);
+		await el(`[data-document-notes] [data-proposal='${gone}']`);
 		await click("[data-next-change]");
 		expect(q("[data-document-panel]")).toBeNull();
 		await click("[data-change-menu]");
-		expect((await el("[data-change-action='keep']")).textContent).toBe("Keep all3");
-		expect(q("[data-change-action='accept']")).toBeNull();
-		await click("[data-change-action='keep']");
+		expect((await el("[data-change-action='accept']")).textContent).toBe("Accept all3");
+		expect(q("[data-change-action='keep']")).toBeNull();
+		await click("[data-change-action='accept']");
 		await waitFor(() => expect(q("[data-next-change]")).toBeNull());
 	});
 
@@ -2176,6 +2232,47 @@ describe("The old text of a change", () => {
 		fireEvent.click(q("[data-show-edits]")!);
 		expect(document.querySelectorAll("[data-change-edit]")).toHaveLength(5);
 	});
+	it("deduplicates the subtitle when summary already embeds the place label, and always shows Deleted: when visiblePlace is true", () => {
+		const sourceAnchor = [{ kind: "range", data: { file: "main" }, label: "main.tex, line 1", quote: "\\section{Intro}" }];
+		const change = {
+			id: "c-dup",
+			author: { kind: "agent" as const, agent: ATLAS },
+			turnId: "t",
+			createdAt: 0,
+			summary: "Edited main.tex, line 1",
+			anchors: sourceAnchor,
+			status: "pending" as const,
+			revertible: true,
+			edits: [{ kind: "deleted" as const, label: "main.tex, line 1", before: { text: "\\oldline" } }],
+		};
+		cleanup();
+		render(<ChangeNote change={change} visiblePlace active={false} primary readOnly={false} session={{} as DocumentSession} onReveal={() => {}} onHistory={() => {}} notify={() => {}} />);
+		const card = q("[data-document-change='c-dup']")!;
+		// Subtitle is deduplicated because "main.tex, line 1" is already embedded in "Edited main.tex, line 1".
+		expect(card.querySelector("[data-change-place]")).toBeNull();
+		expect(card.textContent).toContain("Edited main.tex, line 1");
+		// Even with visiblePlace=true (Monaco SourceEditor), deleted edits always label "Deleted:" before <del>.
+		expect(card.querySelector("[data-change-edit='deleted']")!.textContent).toContain("Deleted: \\oldline");
+		expect(card.querySelector("del")!.textContent).toBe("\\oldline");
+
+		// Distinct summary still keeps the subtitle.
+		cleanup();
+		render(
+			<ChangeNote
+				change={{ ...change, id: "c-distinct", summary: "Removed obsolete macro" }}
+				visiblePlace={false}
+				active={false}
+				primary
+				readOnly={false}
+				session={{} as DocumentSession}
+				onReveal={() => {}}
+				onHistory={() => {}}
+				notify={() => {}}
+			/>,
+		);
+		const distinct = q("[data-document-change='c-distinct']")!;
+		expect(distinct.querySelector("[data-change-place]")?.textContent).toBe("main.tex, line 1");
+	});
 	it("opens a long text in place, and the history for one that the server cut", () => {
 		const onHistory = vi.fn();
 		note([{ kind: "replaced", label: "§3", before: { text: "长".repeat(400) } }], onHistory);
@@ -2219,7 +2316,7 @@ describe("The bar of a document", () => {
 			expect(agent.getAttribute("aria-label")).toMatch(mark === "working" ? /^Atlas, working/ : /^Atlas(?!, working)/);
 			expect(Boolean(agent.querySelector("[data-avatar-working]"))).toBe(mark === "working");
 			expect(q("[data-presence-self]")!.textContent).toBe("You");
-			expect(q("[data-next-change]")!.textContent).toBe("1 change");
+			expect(q("[data-next-change]")).toBeNull();
 			cleanup();
 		}
 	});
@@ -2535,7 +2632,7 @@ describe("Room for the canvas", () => {
 		}
 	});
 
-	it("shortens a new change count before it can push the toolbar onto the canvas beside History and the agent", async () => {
+	it("shortens a new proposal count before it can push the toolbar onto the canvas beside History and the agent", async () => {
 		const modes: ModeLoaders = { text: async () => ({ default: { ...sampleMode, Toolbar: () => <span data-controls="" /> } }) };
 		widths(() => 1_272);
 		vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
@@ -2546,6 +2643,7 @@ describe("Room for the canvas", () => {
 		});
 		const { backend } = mount("doc", { modes });
 		await field();
+		await enableReview();
 		await toggleHistory();
 		const toolbar = q("[data-workspace-bar] [data-controls]");
 		expect(toolbar).not.toBeNull();
@@ -2594,16 +2692,17 @@ describe("Room for the canvas", () => {
 		}
 	});
 
-	it("says how many changes wait with a sign and the number in a very narrow bar, and in words to who asks", async () => {
+	it("says how many proposals wait with a sign and the number in a very narrow bar, and in words to who asks", async () => {
 		for (const [width, brief] of [[900, false], [899, true]] as const) {
 			widths(() => width);
 			const { backend } = mount("doc");
 			await field();
+			await enableReview();
 			await agentEdit(backend, "third line is long", "third line is short");
 			const next = await el("[data-next-change]");
-			expect([next.textContent, next.querySelector("svg") !== null]).toEqual([brief ? "1" : "1 change", brief]);
-			expect(next.getAttribute("aria-label")).toBe(brief ? "Next change, 1 change waiting" : "Next change, 1 waiting");
-			expect(next.getAttribute("data-tip")!.startsWith("1 change waiting. ")).toBe(brief);
+			expect([next.textContent, next.querySelector("svg") !== null]).toEqual([brief ? "1" : "1 proposal", brief]);
+			expect(next.getAttribute("aria-label")).toBe(brief ? "Next change, 1 proposal waiting" : "Next change, 1 waiting");
+			expect(next.getAttribute("data-tip")!.startsWith("1 proposal waiting. ")).toBe(brief);
 			cleanup();
 		}
 	});
@@ -2642,13 +2741,14 @@ describe("Room for the canvas", () => {
 		expect(q("[data-document-toolbar-row]")).toBeNull();
 	});
 
-	it("keeps both where there is room, even if an agent sends the first change while History is open", async () => {
+	it("keeps both where there is room, even if an agent sends the first proposal while History is open", async () => {
 		widths(() => 1_176);
 		vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
 			return this.matches("[data-document-canvas-area]") ? 548 : 1_200;
 		});
 		const { backend } = mount("doc");
 		await field();
+		await enableReview();
 		await toggleHistory();
 		expect(dock()).toBe("shown");
 		expect(q("[data-document-panel]")).not.toBeNull();
@@ -2910,7 +3010,7 @@ describe("Review agent proposals", () => {
 		expect((await field()).value).toBe(SOURCE);
 	});
 
-	it("identifies the agent who made a place stale while Direct and Review decisions coexist", async () => {
+	it("identifies the agent who made a place stale when switching from Review to Direct while keeping open proposals decidable and adding zero Direct cards", async () => {
 		const { backend } = await start();
 		await click("[data-agent-writes='review']");
 		await click("[data-set-writes='direct']");
@@ -2921,7 +3021,11 @@ describe("Review agent proposals", () => {
 		await el("[data-outdated]");
 		expect(q("[data-outdated]")?.textContent).toContain("Echo edited this place.");
 		expect(q("[data-outdated]")?.textContent).toContain("replacement");
-		expect(q("[data-document-notes]")?.textContent).toContain("Keep");
+		// Open proposal stays decidable; Direct edit creates zero Keep/Revert cards and shows a calm undoable notice.
+		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-keep-change]")).toBeNull();
+		expect(q("[data-proposal-action='reject']")).not.toBeNull();
+		expect(q("[data-document-notice='info']")?.textContent).toContain("Echo");
 	});
 
 	it("asks a cloud author by a sent comment only after the owner submits", async () => {
@@ -3026,43 +3130,44 @@ describe("Review agent proposals", () => {
 		await waitFor(() => expect(overlay.style.top).toBe("80px"));
 	});
 
-	it("shows a grouped Direct change card with per-place Revert and Keep, Revert/Keep all, and Undo of a Revert", async () => {
+	it("surfaces a calm undoable notice and per-place History undo for a grouped Direct edit with zero margin cards", async () => {
 		const { backend } = mount("doc");
 		await field();
-		backend.agent(ATLAS).edit(
-			"doc",
-			[
-				{ op: "replace", expected: "first", text: "opening" },
-				{ op: "replace", expected: "third", text: "final" },
-			],
-			{ changeId: "call_two", turnId: "turn_two" },
-		);
-		await el("[data-document-change-count='2']");
-		if (!q("[data-revert-place]")) await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(document.querySelectorAll("[data-revert-place]").length).toBe(2));
-		expect(document.querySelectorAll("[data-document-change]").length).toBe(1);
-		expect(q("[data-revert-change]")!.textContent).toContain("Revert all 2");
-		expect(q("[data-keep-change]")!.textContent).toContain("Keep all 2");
-
-		const firstPlaceId = q("[data-revert-place]")!.getAttribute("data-revert-place")!;
-		await click(`[data-revert-place='${firstPlaceId}']`);
-		await waitFor(() => expect(body(backend)).toContain("first line"));
+		await act(async () => {
+			backend.agent(ATLAS).edit(
+				"doc",
+				[
+					{ op: "replace", expected: "first", text: "opening" },
+					{ op: "replace", expected: "third", text: "final" },
+				],
+				{ changeId: "call_two", turnId: "turn_two" },
+			);
+		});
+		await waitFor(() => expect(body(backend)).toContain("opening line"));
 		expect(body(backend)).toContain("final line");
+		// Zero right-margin review cards and zero amber change pill.
+		expect(q("[data-document-change]")).toBeNull();
+		expect(q("[data-next-change]")).toBeNull();
+		expect(q("[data-document-change-count]")).toBeNull();
+		const noticeEl = await el("[data-document-notice='info']");
+		expect(noticeEl.textContent).toContain("Atlas edited 2 places.");
+		// Undo from the calm notice reverts both places and offers redo.
+		await click("[data-undo-decision]");
+		await waitFor(() => expect(body(backend)).toContain("first line"));
+		expect(body(backend)).toContain("third line");
 		await el("[data-undo-decision]");
 		await click("[data-undo-decision]");
 		await waitFor(() => expect(body(backend)).toContain("opening line"));
-		await waitFor(() => expect(document.querySelectorAll("[data-revert-place]").length).toBe(2));
-
-		await click(`[data-keep-place='${firstPlaceId}']`);
-		await waitFor(() => expect(document.querySelectorAll("[data-revert-place]").length).toBe(0));
-		expect(q("[data-document-change]")).not.toBeNull();
-		expect(body(backend)).toContain("opening line");
 		expect(body(backend)).toContain("final line");
+		// Per-place undo is also available in History.
+		await toggleHistory();
+		await waitFor(() => expect(document.querySelectorAll("[data-recent-decisions] button[aria-label^='Undo']")).toHaveLength(2));
 	});
 
-	it("shows in a grouped card which place was reverted and which is applied, and names the one the buttons decide", async () => {
-		const { backend } = mount("doc");
-		await field();
+	it("shows in a standalone grouped ChangeNote which place was reverted and which is applied, and names the one the buttons decide", async () => {
+		const backend = memory();
+		const session = backend.client.open("doc");
+		await waitFor(() => expect(session.connection.get().state).toBe("live"));
 		backend.agent(ATLAS).edit(
 			"doc",
 			[
@@ -3072,8 +3177,13 @@ describe("Review agent proposals", () => {
 			],
 			{ changeId: "call_three", turnId: "turn_three" },
 		);
-		await el("[data-document-change-count='3']");
-		if (!q("[data-revert-place]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(session.changes.get()).toHaveLength(3));
+		function LiveGrouped() {
+			const [group, setGroup] = useState(() => session.changes.get());
+			useEffect(() => session.changes.subscribe(() => setGroup(session.changes.get())), []);
+			return <ChangeNote change={group[0]!} group={group} active primary readOnly={false} session={session} onReveal={() => {}} onHistory={() => {}} notify={() => {}} />;
+		}
+		render(<LiveGrouped />);
 		const statuses = () => [...document.querySelectorAll("[data-place-status]")].map((row) => row.getAttribute("data-place-status")).sort();
 		await waitFor(() => expect(statuses()).toEqual(["applied", "applied", "applied"]));
 		await click("[data-revert-place]");
@@ -3084,6 +3194,7 @@ describe("Review agent proposals", () => {
 		expect(q("[data-revert-change]")!.textContent).toBe("Revert remaining");
 		expect(q("[data-keep-change]")!.textContent).toBe("Keep remaining");
 		expect(document.querySelectorAll("[data-document-change]")).toHaveLength(1);
+		session.close();
 	});
 
 	it("shows each slide of one change as it is, and its buttons name and decide the one that is left", async () => {
@@ -3144,121 +3255,144 @@ describe("Review agent proposals", () => {
 	});
 });
 
-describe("solid Keep ownership (Round 3 rules)", () => {
-	it("fills bulk Keep all only after explicit selection, never from the first-visible fallback", async () => {
-		const { backend } = mount("doc");
-		await field();
-		backend.agent(ATLAS).edit(
-			"doc",
-			[
-				{ op: "replace", expected: "first", text: "opening" },
-				{ op: "replace", expected: "third", text: "final" },
-			],
-			{ changeId: "call_bulk", turnId: "turn_bulk" },
-		);
+describe("solid primary button ownership (Round 3 rules)", () => {
+	it("fills bulk Accept all only after explicit selection, never from the first-visible fallback", async () => {
+		const backend = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "deck", type: "slides", title: "Deck" }] });
+		mount("deck", { backend, modes: { slides: async () => ({ default: slidesMode }) } });
+		await waitFor(() => expect(q("[data-slide-stage]")).not.toBeNull());
+		await enableReview();
+		const titleId = document.querySelector("[data-el]")!.getAttribute("data-el")!;
+		await act(async () => {
+			backend.agent(ATLAS).edit(
+				"deck",
+				[
+					{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never,
+					{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never,
+				],
+				{ changeId: "call_bulk", turnId: "turn_bulk" },
+			);
+		});
 		await el("[data-document-change-count='2']");
-		if (!q("[data-revert-place]")) await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(document.querySelectorAll("[data-revert-place]").length).toBe(2));
-		// No explicit selection yet: bulk Keep stays outline (no filled variant class on the button).
-		const bulk = q<HTMLButtonElement>("[data-keep-change]")!;
-		expect(bulk).not.toBeNull();
+		if (!q("[data-proposal]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(q("[data-proposal-places]")).not.toBeNull());
+		const bulk = [...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")].find((b) => b.textContent?.includes("Accept all"))!;
+		expect(bulk).toBeTruthy();
 		expect(bulk.className).not.toContain("bg-accent");
-		expect(bulk.textContent).toContain("Keep all 2");
-		// First-visible fallback fills at most one card; bulk stays outline without explicit selection.
-		const filledBulk = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")].filter((b) => b.className.includes("bg-accent"));
-		expect(filledBulk.length).toBeLessThanOrEqual(1);
-		await click("[data-document-change]");
-		await waitFor(() => expect(q<HTMLButtonElement>("[data-keep-change]")!.className).toContain("bg-accent"));
+		expect(bulk.textContent).toContain("Accept all 2");
+		await click("[data-proposal]");
+		await waitFor(() => expect(bulk.className).toContain("bg-accent"));
 	});
 
-	it("detaches no fill when pendingDecision skips an owner-replaced change", async () => {
-		let live!: ModeProps;
-		function Watch(props: ModeProps) {
-			live = props;
-			return <sampleMode.Canvas {...props} />;
-		}
-		const { backend } = mount("doc", { modes: { text: async () => ({ default: { ...sampleMode, Canvas: Watch } }) } });
-		await field();
-		await agentEdit(backend, "third line is long", "third line is short");
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("1 change"));
-		const { session } = live;
-		const store = session.changes as typeof session.changes & { set(items: AgentChange[]): void };
-		await act(async () => { store.set(store.get().map((item) => ({ ...item, replaced: true as const }))); });
-		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
+	it("renders no Keep/Revert buttons on a standalone ChangeNote for an owner-replaced change", async () => {
+		const change: AgentChange = {
+			id: "chg_replaced",
+			author: { kind: "agent", agent: ATLAS },
+			turnId: "t",
+			createdAt: 0,
+			summary: "Edited a cell",
+			anchors: [],
+			status: "pending",
+			replaced: true,
+			revertible: true,
+		};
+		render(<ChangeNote change={change} active primary readOnly={false} session={{} as DocumentSession} onReveal={() => {}} onHistory={() => {}} notify={() => {}} />);
 		const card = await el("[data-document-change][data-replaced]");
 		expect(card.textContent).toContain("Replaced by you");
 		expect(card.querySelector("[data-keep-change], [data-revert-change]")).toBeNull();
 	});
 });
 
-describe("solid Keep ownership extra rules (Round 3 review)", () => {
+describe("solid primary button ownership extra rules (Round 3 review)", () => {
 	it("does not let wide slides hover steal the fill (hover highlights only)", async () => {
 		const backend = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "deck", type: "slides", title: "Deck" }] });
 		mount("deck", { backend, modes: { slides: async () => ({ default: slidesMode }) } });
 		await waitFor(() => expect(q("[data-slide-stage]")).not.toBeNull());
 		const titleId = document.querySelector("[data-el]")!.getAttribute("data-el")!;
-		backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_hover_a", turnId: "turn_ha" });
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 change"));
-		backend.agent(ECHO).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "call_hover_b", turnId: "turn_hb" });
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		await act(async () => {
+			backend.agent(ATLAS).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "seed_slide", turnId: "turn_seed" });
+		});
+		await waitFor(() => expect(document.querySelectorAll("[data-slide-thumb]")).toHaveLength(2));
+		const thumbs = () => [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
+		await act(async () => { fireEvent.click(thumbs()[1]!); });
+		await waitFor(() => expect(q("[data-slide-stage]")?.textContent).toContain("Second title"));
+		const secondTitleId = [...document.querySelectorAll("[data-el]")].find((node) => node.textContent?.includes("Second title"))!.getAttribute("data-el")!;
+		await act(async () => { fireEvent.click(thumbs()[0]!); });
+		await enableReview();
+		await act(async () => {
+			backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_hover_a", turnId: "turn_ha" });
+		});
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 proposal"));
+		await act(async () => {
+			backend.agent(ECHO).edit("deck", [{ op: "replace_text", id: secondTitleId, find: "Second title", replace: "Updated title" } as never], { changeId: "call_hover_b", turnId: "turn_hb" });
+		});
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 proposals"));
 		await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBe(2));
-		const keeps = () => [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
-		const filledIdx = () => keeps().findIndex((b) => b.className.includes("bg-accent"));
+		await waitFor(() => expect(document.querySelectorAll("[data-proposal-action='accept']").length).toBe(2));
+		const accepts = () => [...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")];
+		const filledIdx = () => accepts().findIndex((b) => b.className.includes("bg-accent"));
 		// Explicitly pick the first card: it owns the fill.
-		await click("[data-document-change]");
+		await click("[data-proposal]");
 		await waitFor(() => expect(filledIdx()).toBe(0));
-		// Hover the second change's mark on its slide: hover may highlight that
-		// mark, but the fill must stay on the explicit first card.
-		const thumbs = [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
-		expect(thumbs).toHaveLength(2);
-		await act(async () => { fireEvent.click(thumbs[1]!); });
-		const second = await el<HTMLElement>("[data-doc-change='call_hover_b']");
-		const inactive = second.className;
-		await act(async () => { fireEvent.pointerMove(second); });
+		// Hover the second proposal's mark on slide 2: hover highlights that mark without stealing the fill.
+		await act(async () => { fireEvent.click(thumbs()[1]!); });
+		const secondEl = await el<HTMLElement>(`[data-el='${secondTitleId}'][data-doc-change]`);
+		const frame = () => q<HTMLElement>(`[data-proposed-element='${secondTitleId}']`)!;
+		const inactiveClass = frame().className;
+		await act(async () => { fireEvent.pointerMove(secondEl); });
 		await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
-		await waitFor(() => expect(second.className).not.toBe(inactive));
-		expect(second.className).toContain("outline-2");
+		await waitFor(() => expect(frame().className).not.toBe(inactiveClass));
+		expect(frame().className).toContain("border-2");
 		expect(filledIdx()).toBe(0);
 	});
 
-	it("skips ghost (non-primary) changes when choosing the filled card", async () => {
+	it("fills at most one first-visible proposal card by fallback, never two", async () => {
 		const { backend } = mount("doc");
 		await field();
-		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "first", text: "opening" }], { changeId: "call_ghost_a", turnId: "turn_ga" });
+		await enableReview();
+		await act(async () => {
+			backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "first", text: "opening" }], { changeId: "call_ghost_a", turnId: "turn_ga" });
+		});
 		await el("[data-document-change-count='1']");
-		backend.agent(ECHO).edit("doc", [{ op: "replace", expected: "third", text: "final" }], { changeId: "call_ghost_b", turnId: "turn_gb" });
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
-		if (!q("[data-keep-change]")) await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBeGreaterThan(0));
-		const keeps = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
-		const filled = keeps.filter((b) => b.className.includes("bg-accent"));
-		// Exactly one filled Keep (first fully visible fallback), never two.
+		await act(async () => {
+			backend.agent(ECHO).edit("doc", [{ op: "replace", expected: "third", text: "final" }], { changeId: "call_ghost_b", turnId: "turn_gb" });
+		});
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 proposals"));
+		if (!q("[data-proposal-action='accept']")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(document.querySelectorAll("[data-proposal-action='accept']").length).toBe(2));
+		const accepts = [...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")];
+		const filled = accepts.filter((b) => b.className.includes("bg-accent"));
+		// Exactly one filled Accept (first fully visible fallback), never two.
 		expect(filled.length).toBe(1);
-		expect(filled[0]).toBe(keeps[0]);
+		expect(filled[0]).toBe(accepts[0]);
 	});
 
 	it("gives no second filled button while the docked agent waits (approval precedence)", async () => {
 		const waitingAtlas = TARGETS.map((target) => (target.ref === ATLAS ? { ...target, mark: "waiting" as const } : target));
 		const { backend } = mount("doc", { targets: waitingAtlas, startActiveId: "n1:atlas" });
 		await field();
-		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third", text: "short" }], { changeId: "call_wait", turnId: "turn_wait" });
+		await enableReview();
+		await act(async () => {
+			backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third", text: "short" }], { changeId: "call_wait", turnId: "turn_wait" });
+		});
 		await el("[data-document-change-count='1']");
-		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(q("[data-keep-change]")).not.toBeNull());
-		const keeps = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
-		// Docked Atlas waits: its approval owns the screen fill, so no Keep is filled.
-		expect(keeps.filter((b) => b.className.includes("bg-accent")).length).toBe(0);
+		if (!q("[data-proposal]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(q("[data-proposal-action='accept']")).not.toBeNull());
+		const accepts = [...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")];
+		// Docked Atlas waits: its approval owns the screen fill, so no Accept is filled.
+		expect(accepts.filter((b) => b.className.includes("bg-accent")).length).toBe(0);
 	});
-	it("fills Keep for a pure text deletion with no anchor spans", async () => {
+	it("fills Accept for a pure text deletion proposal", async () => {
 		const { backend } = mount("doc");
 		await field();
-		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third line is long", text: "" }], { changeId: "call_del", turnId: "turn_del" });
+		await enableReview();
+		await act(async () => {
+			backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third line is long", text: "" }], { changeId: "call_del", turnId: "turn_del" });
+		});
 		await el("[data-document-change-count='1']");
-		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(q("[data-keep-change]")).not.toBeNull());
-		await click("[data-document-change]");
-		await waitFor(() => expect([...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")].filter((b) => b.className.includes("bg-accent")).length).toBe(1));
+		if (!q("[data-proposal]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(q("[data-proposal-action='accept']")).not.toBeNull());
+		await click("[data-proposal]");
+		await waitFor(() => expect([...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")].filter((b) => b.className.includes("bg-accent")).length).toBe(1));
 	});
 
 	it("clears hover highlight on pointer leave (no stuck mark)", async () => {
@@ -3266,32 +3400,45 @@ describe("solid Keep ownership extra rules (Round 3 review)", () => {
 		mount("deck", { backend, modes: { slides: async () => ({ default: slidesMode }) } });
 		await waitFor(() => expect(q("[data-slide-stage]")).not.toBeNull());
 		const titleId = document.querySelector("[data-el]")!.getAttribute("data-el")!;
-		backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_leave_a", turnId: "turn_la" });
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 change"));
-		backend.agent(ECHO).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "call_leave_b", turnId: "turn_lb" });
-		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		await act(async () => {
+			backend.agent(ATLAS).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "seed_leave", turnId: "turn_seed_l" });
+		});
+		await waitFor(() => expect(document.querySelectorAll("[data-slide-thumb]")).toHaveLength(2));
+		const thumbs = () => [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
+		await act(async () => { fireEvent.click(thumbs()[1]!); });
+		await waitFor(() => expect(q("[data-slide-stage]")?.textContent).toContain("Second title"));
+		const secondTitleId = [...document.querySelectorAll("[data-el]")].find((node) => node.textContent?.includes("Second title"))!.getAttribute("data-el")!;
+		await act(async () => { fireEvent.click(thumbs()[0]!); });
+		await enableReview();
+		await act(async () => {
+			backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_leave_a", turnId: "turn_la" });
+		});
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 proposal"));
+		await act(async () => {
+			backend.agent(ECHO).edit("deck", [{ op: "replace_text", id: secondTitleId, find: "Second title", replace: "Updated title" } as never], { changeId: "call_leave_b", turnId: "turn_lb" });
+		});
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 proposals"));
 		await click("[data-document-panel-toggle='comments']");
-		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBe(2));
-		const keeps = () => [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
-		const filledIdx = () => keeps().findIndex((b) => b.className.includes("bg-accent"));
+		await waitFor(() => expect(document.querySelectorAll("[data-proposal-action='accept']").length).toBe(2));
+		const accepts = () => [...document.querySelectorAll<HTMLButtonElement>("[data-proposal-action='accept']")];
+		const filledIdx = () => accepts().findIndex((b) => b.className.includes("bg-accent"));
 		// Explicit first card owns the fill; hover the second mark, then leave.
-		await click("[data-document-change]");
+		await click("[data-proposal]");
 		await waitFor(() => expect(filledIdx()).toBe(0));
-		const thumbs = [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
-		expect(thumbs).toHaveLength(2);
-		await act(async () => { fireEvent.click(thumbs[1]!); });
-		const second = await el<HTMLElement>("[data-doc-change='call_leave_b']");
-		const inactive = second.className;
-		await act(async () => { fireEvent.pointerMove(second); });
+		await act(async () => { fireEvent.click(thumbs()[1]!); });
+		const secondEl = await el<HTMLElement>(`[data-el='${secondTitleId}'][data-doc-change]`);
+		const frame = () => q<HTMLElement>(`[data-proposed-element='${secondTitleId}']`)!;
+		const inactiveClass = frame().className;
+		await act(async () => { fireEvent.pointerMove(secondEl); });
 		await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
-		await waitFor(() => expect(second.className).not.toBe(inactive));
-		expect(second.className).toContain("outline-2");
-		const editor = second.closest<HTMLElement>("[data-document-canvas]")!;
+		await waitFor(() => expect(frame().className).not.toBe(inactiveClass));
+		expect(frame().className).toContain("border-2");
+		const editor = secondEl.closest<HTMLElement>("[data-document-canvas]")!;
 		expect(editor).not.toBeNull();
 		await act(async () => { fireEvent.pointerLeave(editor); });
 		await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
 		// No stuck mark: hover highlight is gone and the explicit fill is unchanged.
-		await waitFor(() => expect(second.className).toBe(inactive));
+		await waitFor(() => expect(frame().className).toBe(inactiveClass));
 		expect(filledIdx()).toBe(0);
 	});
 

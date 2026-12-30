@@ -184,6 +184,21 @@ function SampleCanvas({ session, shell }: ModeProps) {
 			{shell.changes.map((change, index) => (
 				<Mark key={`${change.id}:${index}`} name="change" id={change.id} rect={() => rectOf(change.anchor)} text={text} color="bg-green-glyph/20" onClick={() => shell.activateChange(change.id)} />
 			))}
+			{(shell.review?.groups ?? []).flatMap((proposal) =>
+				proposal.edits.flatMap((edit, index) =>
+					edit.anchor ? (
+						<Mark
+							key={`proposal:${edit.id}:${index}`}
+							name="change"
+							id={edit.id}
+							rect={() => rectOf(edit.anchor!)}
+							text={text}
+							color="bg-green-glyph/20"
+							onClick={() => shell.activateChange(edit.id)}
+						/>
+					) : [],
+				),
+			)}
 			<textarea
 				ref={field}
 				aria-label="Document text"

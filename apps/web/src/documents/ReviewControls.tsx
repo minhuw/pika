@@ -116,6 +116,7 @@ export function CompareViews({ review, onShow }: { review: { count: number; prev
 }
 
 export function RecentDecisions({ review, changes, disabled }: { review: ReviewState; changes: readonly AgentChange[]; disabled: boolean }) {
+	const nameOf = useAuthorName();
 	const items = [
 		...review.entries
 			.filter(({ edit }) => edit.status === "rejected")
@@ -133,6 +134,14 @@ export function RecentDecisions({ review, changes, disabled }: { review: ReviewS
 				at: c.createdAt,
 				label: c.summary.startsWith("Accepted ") ? c.summary : "Accepted · " + c.summary,
 				undo: () => review.undo(c.id),
+			})),
+		...changes
+			.filter((c) => !c.accepted && c.status !== "reverted" && !replacedByOwner(c) && c.revertible)
+			.map((c) => ({
+				id: c.id,
+				at: c.createdAt,
+				label: `${nameOf(c.author)} · ${c.summary}`,
+				undo: () => review.undo(c.id, true),
 			})),
 	].sort((a, b) => b.at - a.at);
 	return <DecisionList items={items} disabled={disabled || review.busy} />;

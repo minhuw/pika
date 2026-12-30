@@ -233,16 +233,18 @@ export function Notes(props: NotesProps) {
 	const cancel = useCallback(() => clearTimeout(delay.current), []);
 	const unsent = props.threads.filter(({ item }) => hasUnsent(item)).map(({ item }) => item);
 	const [inView, setInView] = useState<Set<string>>(() => new Set());
-    useLayoutEffect(() => {
-        if (!flow) return;
-        const visible=new Set<string>();
-        for(const item of props.changes ?? []){
-            if(!("change" in item) || !item.anchor)continue;
-            const rect=handle.rectOf(item.anchor);
-            if(rect && rect.top<window.innerHeight && rect.bottom>0)visible.add(item.id);
-        }
-        setInView(old=>old.size===visible.size && [...old].every(id=>visible.has(id)) ? old : visible);
-    },[flow,handle,props.changes,props.revision]);
+	useLayoutEffect(() => {
+		if (!flow) return;
+		const visible = new Set<string>();
+		for (const item of props.changes ?? []) {
+			if (!("change" in item) || !item.anchor) continue;
+			// Monaco / source and canvas editors never render deleted text inline.
+			if (item.change.edits?.length && item.change.edits.every((edit) => edit.kind === "deleted")) continue;
+			const rect = handle.rectOf(item.anchor);
+			if (rect && rect.top < window.innerHeight && rect.bottom > 0) visible.add(item.id);
+		}
+		setInView((old) => (old.size === visible.size && [...old].every((id) => visible.has(id)) ? old : visible));
+	}, [flow, handle, props.changes, props.revision]);
     const notes: Note[] = [];
 	const resolved = props.threads.filter(({ item }) => item.status === "resolved").length;
 	for (const entry of props.threads) {
@@ -631,7 +633,11 @@ export function Notes(props: NotesProps) {
 					onFocusLost={props.onChangeFocusLost}
 					change={change.change}
 					group={change.change.groupId === undefined ? undefined : props.allChanges?.filter((item) => item.groupId === change.change.groupId)}
-					{...(flow && { visiblePlace: inView.has(change.id) })}
+					{...(flow && {
+						visiblePlace:
+							inView.has(change.id) &&
+							!(change.change.edits?.length && change.change.edits.every((edit) => edit.kind === "deleted")),
+					})}
 					anchor={change.anchor}
 					active={isActive}
 					primary={primary}
@@ -872,12 +878,12 @@ export function Notes(props: NotesProps) {
 										data-unsent={unsent ? "" : undefined}
 										data-waiting={wait ? "true" : undefined}
 										onPointerEnter={() => {
-											if (!props.overlay) return;
+											if (!props.overlay && handle.noteSide !== "right") return;
 											cancel();
 											delay.current = setTimeout(() => onWord.current?.(id, true), 120);
 										}}
 										onPointerLeave={cancel}
-										onClick={() => (open === group && (fromMark || !props.overlay) ? dismiss() : choose(id, true))}
+										onClick={() => (open === group && (fromMark || (!props.overlay && handle.noteSide !== "right")) ? dismiss() : choose(id, true))}
 									>
 										{/* The selection bar can extend this anchor downwards without enlarging the button. */}
 										{open === group && (handle.wordsHost || handle.noteArea) && (

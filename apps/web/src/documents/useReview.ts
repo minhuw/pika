@@ -16,7 +16,7 @@ import * as Y from "yjs";
 import { decisionNotice } from "./decisionNotice";
 import { errorText } from "./hooks";
 import { authorName } from "./parts";
-import { CHANGED_STAYS, keptNothing, placesText, stayedText } from "./revertedText";
+import { CHANGED_STAYS, keptNothing, placesText, revertedText, stayedText } from "./revertedText";
 import type { UndoneView } from "./undoneView";
 
 type Notify = (text: string, tone: "info" | "error", undo?: () => void, focusUndo?: boolean) => void;
@@ -260,14 +260,27 @@ export function useReview(
 			await review.setMode(next);
 			notify(next === "review" ? "Agents will propose changes for you to review." : "Agents now edit directly. Existing proposals still need a decision.", "info");
 		});
-	const undo = (changeId: string) =>
+	const undo = (changeId: string, direct = false) =>
 		void run(async () => {
 			const view = followUndo?.();
 			const result = await (view ?? session).revertChange(changeId);
 			view?.show();
 			if (!result.ok) return notify(result.detail, "error");
+			const redo =
+				direct && session.undoRevertChange
+					? () =>
+							void run(async () => {
+								const res = await session.undoRevertChange!(changeId);
+								if (!res.ok) return notify(res.detail, "error");
+								notify("Reapplied the edit.", "info");
+							})
+					: undefined;
+			if (direct && session.table) {
+				notify(revertedText(result.kept), "info", redo);
+				return;
+			}
 			const stayed = session.table ? stayedText(result.kept) : "";
-			notify("Undid the accepted change." + (stayed ? " " + stayed : placesText(view?.places, 1)), "info");
+			notify((direct ? "Undid the edit." : "Undid the accepted change.") + (stayed ? " " + stayed : placesText(view?.places, 1)), "info", redo);
 		});
 	const reopen = ({ id, revision }: ProposalRef) =>
 		void run(async () => {

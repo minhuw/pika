@@ -1,5 +1,5 @@
 /** One open document: its mode's sidebar, controls, and canvas in the workspace frame, with everything the modes share. */
-import type { AgentChange, DocAnchor, DocumentSession, DocumentSummary, DocumentsClient, DocumentVersion } from "@pika/documents";
+import type { AgentChange, DocAnchor, DocumentSession, DocumentSummary, DocumentsClient, DocumentVersion, RevertKept } from "@pika/documents";
 import { rangeIdsOfAnchor } from "@pika/documents/table";
 import { Check, ChevronLeft, Download, History, MessageSquare, MoreHorizontal, X } from "lucide-react";
 import { type MutableRefObject, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -35,7 +35,8 @@ import { settleFieldEntry } from "../lib/useField";
 import { sessionHolderOf } from "./sessionHolder";
 import { TitleField } from "./TitleField";
 import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } from "./OnlyHere";
-import { AuthorNamesContext, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
+import { authorName, AuthorNamesContext, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
+import { CHANGED_STAYS, keptNothing, placesText, revertedText } from "./revertedText";
 import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions } from "./ReviewControls";
 import { type ModeLoaders, typeInfo } from "./registry";
 import { focusAfterChoice, returnFocusTo } from "./returnFocus";
@@ -312,6 +313,23 @@ const BAR_LINE = <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-l
 
 /** An edit in a transcript and the change it made have the same words, but their times come from two clocks. */
 const SAME_EDIT_MS = 2 * 60_000;
+/** Direct-mode edits apply immediately without right-margin review cards or topbar approval counts. */
+const NO_DIRECT_CHANGES: readonly AgentChange[] = [];
+
+const VERB_PREFIX = /^(?:Added|Changed|Deleted|Edited|Formatted|Inserted|Made|Moved|Removed|Renamed|Replaced|Rewrote|Updated)\s+/;
+
+function directEditMessage(fresh: readonly AgentChange[], targets: DocumentAgents["targets"]): string {
+	const first = fresh[0]!;
+	const who = authorName(first.author, targets);
+	if (fresh.length > 1) {
+		const sameAuthor = fresh.every((c) => authorName(c.author, targets) === who);
+		return sentence(sameAuthor ? `${who} edited ${fresh.length} places` : `Agents made ${fresh.length} edits`);
+	}
+	const summary = sanitize(first.summary).trim();
+	if (!summary) return `${who} edited the document.`;
+	if (VERB_PREFIX.test(summary)) return sentence(`${who} ${summary[0]!.toLowerCase()}${summary.slice(1)}`);
+	return sentence(`${who} edited the document: ${summary}`);
+}
 
 export function OpenDocument(props: OpenDocumentProps) {
 	const session = useDocumentSession(props.client, props.id);
@@ -408,17 +426,51 @@ function DocumentView({
 	const losesText = hasUnpersistedUpdates || lostDrafts.length > 0;
 	const [panel, setPanel] = useState<Panel | null>(null);
 	// Only the opening snapshot and explicit actions choose the column.
+	// Direct-mode pending changes never open the right margin; only open threads and Review proposals do.
 	// A later remote change (even on reconnect) can add a mark, never width.
 	const [notesHidden, setNotesHidden] = useState<boolean>();
-	const [openedWithCards, setOpenedWithCards] = useState(() => session.openedWithCards);
+	const [openedWithCards, setOpenedWithCards] = useState<boolean | undefined>(() => {
+		if (session.openedWithCards === undefined) return undefined;
+		if (!session.openedWithCards) return false;
+		if (
+			session.threads.get().some((t) => t.status === "open") ||
+			!!session.review?.entries.get().some(({ edit }) => edit.status === "open") ||
+			!session.changes.get().some((c) => c.status === "pending")
+		) {
+			return true;
+		}
+		return undefined;
+	});
 	useLayoutEffect(() => {
 		if (openedWithCards !== undefined || connection.state === "connecting") return;
-		setOpenedWithCards(
-			session.openedWithCards ??
-				(threads.some((t) => t.status === "open") ||
-					changes.some((c) => c.status === "pending") ||
-					!!session.review?.entries.get().some(({ edit }) => edit.status === "open")),
-		);
+		const hasOpenThread = threads.some((t) => t.status === "open");
+		const hasOpenProposal = () => !!session.review?.entries.get().some(({ edit }) => edit.status === "open");
+		const hasPendingDirect = changes.some((c) => c.status === "pending");
+		if (hasOpenThread || hasOpenProposal() || (Boolean(session.openedWithCards) && !hasPendingDirect)) {
+			setOpenedWithCards(true);
+			return;
+		}
+		if (!session.openedWithCards || !session.review) {
+			setOpenedWithCards(false);
+			return;
+		}
+		// `session.openedWithCards` was true alongside a pending Direct change; allow initial
+		// proposal frames queued right after `FRAME_UPDATE` to settle before concluding false.
+		let settled = false;
+		const finish = (value: boolean) => {
+			if (settled) return;
+			settled = true;
+			stop();
+			setOpenedWithCards(value);
+		};
+		const stop = session.review.entries.subscribe(() => {
+			if (hasOpenProposal()) finish(true);
+		});
+		queueMicrotask(() => finish(hasOpenProposal()));
+		return () => {
+			settled = true;
+			stop();
+		};
 	}, [openedWithCards, session, connection.state, threads, changes]);
 	const [margin, setMargin] = useState<HTMLDivElement | null>(null);
 	const [activeThread, setActiveThread] = useState<string | null>(null);
@@ -466,6 +518,10 @@ function DocumentView({
 		const next: Notice = { message, tone, ...(undo && { undo, focusUndo }) };
 		setNotice(next);
 		return () => setNotice((now) => (now === next ? null : now));
+	}, []);
+	const notifyQuiet = useCallback((message: string, undo?: () => void) => {
+		const next: Notice = { message, tone: "info", ...(undo && { undo, focusUndo: false }) };
+		setNotice((now) => (now?.tone === "error" ? now : next));
 	}, []);
 	useEffect(() => {
 		// An error stays until it is dismissed.
@@ -527,18 +583,20 @@ function DocumentView({
 	};
 
 	const openThreads = useMemo(() => threads.filter((thread) => thread.status === "open"), [threads]);
-	// Replaced changes keep their card and place in history. They no
-	// longer have a decision, a canvas mark or a stop in Next change.
-	const listed = useMemo(() => changes.filter((change) => change.status === "pending"), [changes]);
-	const pendingChanges = useMemo(() => listed.filter(pendingDecision), [listed]);
 	const placedThreads = usePlaced(session, mode, threads);
-	const places = useWaiting(session, mode, listed, proposals.groups, liveView, layoutRevision);
+	// Direct-mode edits apply immediately with zero right-margin review cards and no topbar approval pill;
+	// only Review proposals and comments belong in the margin column and ChangeMenu.
+	const places = useWaiting(session, mode, NO_DIRECT_CHANGES, proposals.groups, liveView, layoutRevision);
 	const waiting = useMemo(() => places.filter((item) => "edit" in item || pendingDecision(item.change)), [places]);
 	const cards = useMemo(() => places.filter((item) => !item.awaitingLayout), [places]);
 	const phone = usePhoneViewport();
 	const agentOpen = useWorkspaceShellSelector((state) => state.layout.companionOpen) && hasDock && !phone;
 	const compactMargin = useCompactMargin(rootRef, liveView?.canvasMinPx ?? CANVAS_MIN_PX);
-	const folded = useSyncExternalStore(onResize, () => window.innerWidth <= 1280) || compactMargin;
+	const narrowViewport = useSyncExternalStore(onResize, () => window.innerWidth <= 1280);
+	// In LaTeX/source Split view, keep comments and proposals anchored to SourceEditor's built-in 48px line strip
+	// opening over the preview (`noteSide: "right"`), using the wide 260px outer margin only in `source` or `preview`.
+	const splitStrip = !!liveView?.notesHost && liveView.noteSide === "right";
+	const folded = splitStrip || narrowViewport || compactMargin;
 	const rich = !!liveView?.notesHost && !liveView.notePlace;
 	/** The place an anchor is at now, or its own data once it is gone: two anchors on the same text agree. */
 	const placeKey = (anchor: DocAnchor): string => {
@@ -568,12 +626,109 @@ function DocumentView({
 		return margin ? { ...liveView, notesHost: margin } : undefined;
 	}, [commentsShown, liveView, separate, margin]);
 	const measuredWide = useWide(notesView?.notesHost);
-	const notesWide = separate ? expanded : measuredWide;
+	const notesWide = splitStrip ? false : separate ? expanded : measuredWide;
 	const summaries = useMemo(() => new Map(proposals.entries.map(({ edit }) => [edit.id, edit.summary])), [proposals.entries]);
 	const unsentThreads = useMemo(() => openThreads.filter(hasUnsent), [openThreads]);
 	const unsentInBar = !(commentsShown && notesWide) && !rejected && unsentThreads.length > 0;
 	const reserveMargin = available && !!liveView && !rich && !overlay && !notesHidden;
 	const notesVisible = (commentsShown || reserveMargin) && !separate;
+
+	// Live Direct-mode agent edits surface a calm, undoable notice without right-margin review cards.
+	// Pre-existing changes on initial document open are recorded silently so opening a document never spams a toast.
+	const seenRef = useRef<{ session: DocumentSession; changes: Set<string>; fallen: Set<string> } | null>(null);
+	const directNoticeRef = useRef({ targets: agents.targets, comparing, rejected });
+	directNoticeRef.current = { targets: agents.targets, comparing, rejected };
+	const revertDirectChanges = useCallback(
+		async (targets: readonly AgentChange[]) => {
+			const revertible = targets.filter((c) => c.revertible);
+			if (!revertible.length) return;
+			const view = watchUndo();
+			const undone: AgentChange[] = [];
+			const failures: string[] = [];
+			let lastKept: RevertKept | undefined;
+			let left = false;
+			try {
+				for (const item of [...revertible].reverse()) {
+					const result = await (view ?? session).revertChange(item.id);
+					if (result.ok) {
+						undone.push(item);
+						lastKept = result.kept;
+						left ||= !result.kept || !keptNothing(result.kept);
+					} else {
+						failures.push(result.detail);
+					}
+				}
+				view?.show();
+				if (!undone.length) {
+					notify(`Not reverted. ${failures[0] ?? "The change could not be undone."}`, "error");
+					return;
+				}
+				const redo = session.undoRevertChange
+					? () => {
+							void (async () => {
+								const redoFailures: string[] = [];
+								try {
+									for (const item of [...undone].reverse()) {
+										const res = await session.undoRevertChange!(item.id);
+										if (!res.ok) redoFailures.push(res.detail);
+									}
+									if (redoFailures.length) notify(`Could not undo revert: ${redoFailures[0]}`, "error");
+									else notify(undone.length === 1 ? "Reapplied the edit." : `Reapplied ${undone.length} edits.`, "info");
+								} catch (error) {
+									notify(`Could not undo revert: ${errorText(error)}`, "error");
+								}
+							})();
+						}
+					: undefined;
+				if (failures.length) {
+					notify(`Reverted ${undone.length}. ${failures[0]}`, "error", redo);
+				} else if (session.table) {
+					const text =
+						undone.length === 1
+							? revertedText(lastKept)
+							: `Reverted ${undone.length}.${left ? ` ${CHANGED_STAYS}` : ""}`;
+					notify(text, "info", redo);
+				} else {
+					notify(
+						(undone.length === 1 ? "Undid the edit." : `Undid ${undone.length} edits.`) + placesText(view?.places, undone.length),
+						"info",
+						redo,
+					);
+				}
+			} catch (error) {
+				notify(`The change was not reverted: ${errorText(error)}`, "error");
+			}
+		},
+		[notify, session, watchUndo],
+	);
+	useEffect(() => {
+		if (connection.state === "connecting") return;
+		if (seenRef.current?.session !== session) {
+			seenRef.current = {
+				session,
+				changes: new Set(changes.map((c) => c.id)),
+				fallen: new Set(changes.flatMap((c) => (c.fallen ?? []).map((f) => f.id))),
+			};
+			return;
+		}
+		const { changes: seen, fallen: seenFallen } = seenRef.current;
+		const fresh = changes.filter((c) => !seen.has(c.id) && c.status === "pending" && !c.accepted);
+		const freshFallen = changes.flatMap((c) => c.fallen ?? []).filter((f) => !seenFallen.has(f.id));
+		for (const c of changes) {
+			seen.add(c.id);
+			for (const f of c.fallen ?? []) seenFallen.add(f.id);
+		}
+		const { targets, comparing: isComparing, rejected: isRejected } = directNoticeRef.current;
+		if (isRejected || isComparing) return;
+		if (fresh.length > 0) {
+			const base = directEditMessage(fresh, targets);
+			const message = freshFallen.length > 0 ? `${base} Your words from a deleted place were kept in History.` : base;
+			const undo = fresh.some((c) => c.revertible) ? () => void revertDirectChanges(fresh) : undefined;
+			notifyQuiet(message, undo);
+		} else if (freshFallen.length > 0) {
+			notifyQuiet("Your words from a deleted place were kept in History.");
+		}
+	}, [changes, connection.state, notifyQuiet, revertDirectChanges, session]);
 
 	// A refused decision disappears again; say why. A refused comment is listed.
 	const refusal = rejected ? undefined : connection.error;
@@ -790,8 +945,8 @@ function DocumentView({
 		[openThreads, activeThread, hoverThread],
 	);
 	const proposedMarks = useMemo(
-		() => (mode.module.type === "table" || mode.module.reviewPlaces ? proposalMarks(groups, activeChange, highlight ?? focusedPart) : []),
-		[mode.module, groups, activeChange, highlight, focusedPart],
+		() => (mode.module.type === "table" || mode.module.reviewPlaces ? proposalMarks(groups, activeChange, highlight ?? focusedPart, hoverChange) : []),
+		[mode.module, groups, activeChange, highlight, focusedPart, hoverChange],
 	);
 	const [onlyChanged, setOnlyChanged] = useState(false);
 	const tableFilter = mode.module.type === "table" && proposedMarks.some((m) => m.anchor.kind !== "table.column");
@@ -810,13 +965,8 @@ function DocumentView({
 			notesVisible,
 			notesOverlay: overlay,
 			...(notesEdge > 0 && { notesEdge }),
-			changes: [
-				...proposedMarks,
-				...pendingChanges.flatMap(({ id, author, anchors }) =>
-					anchors.map((anchor) => ({ id, anchor, author, active: id === activeChange || id === hoverChange })),
-				),
-			],
-			pending: pendingChanges,
+			changes: proposedMarks,
+			pending: NO_DIRECT_CHANGES,
 			...(inlineReview && { review: inlineReview }),
 			...(tableFilter && onlyChanged && { showAllRows: () => setOnlyChanged(false) }),
 			highlightPlace,
@@ -825,13 +975,11 @@ function DocumentView({
 		[
 			actions,
 			activeChange,
-			hoverChange,
 			threadMarks,
 			machines,
 			notesVisible,
 			overlay,
 			notesEdge,
-			pendingChanges,
 			rejected,
 			inlineReview,
 			proposedMarks,
@@ -1116,10 +1264,6 @@ function DocumentView({
 			open: (edit) => {
 				const found = linksRef.current.changeOf(edit);
 				if (!found) return notify("This place is no longer in the document.", "info");
-				if (found.change.status === "pending") {
-					setActiveChange(found.change.id);
-					setNotesHidden(false);
-				}
 				void linksRef.current.reveal(found.anchor);
 			},
 		}),
