@@ -17,7 +17,7 @@ import { type DocsIdentity, HEADER_AUTH, HEADER_SCOPE, mergeAttribution, parseSc
 import { csvRoute } from "./csv.ts";
 import type { BotMutationPolicy, DocumentObject } from "./document-do.ts";
 import type { Env } from "./env.ts";
-import { binary, empty, JSON_BYTES, json, optionalText, readBody, readJson, text } from "./http.ts";
+import { binary, empty, JSON_BYTES, json, optionalText, readBody, readJson, readOptionalJson, text } from "./http.ts";
 import type { LibraryObject } from "./library-do.ts";
 import { documentName, isAssetId, isDocumentId, libraryName } from "./names.ts";
 import { type ExpectedAgentWrites, type MaxEffect, parseExpectedAgentWrites } from "./outbound.ts";
@@ -367,7 +367,12 @@ async function route(call: Call): Promise<Response> {
 		}
 		case "POST purge": {
 			if (item !== undefined) break;
-			unwrap(await library.delete(uid, id, { requireTrashed: true }));
+			const body = await readOptionalJson(request);
+			const expectedTrashedAt = body.expectedTrashedAt;
+			if (expectedTrashedAt !== undefined && (typeof expectedTrashedAt !== "number" || !Number.isSafeInteger(expectedTrashedAt) || expectedTrashedAt < 0)) {
+				throw new DocumentError("invalid_request", "`expectedTrashedAt` must be a non-negative integer");
+			}
+			unwrap(await library.delete(uid, id, { requireTrashed: true, ...(expectedTrashedAt !== undefined && { expectedTrashedAt }) }));
 			return empty();
 		}
 		case "GET live":

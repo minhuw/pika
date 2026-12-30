@@ -14,7 +14,14 @@ export const DOCUMENT_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export type TrashedDocumentSummary = DocumentSummary & { trashedAt: number; purgeAt: number };
 
-type Row = { id: string; state: "creating" | "ready" | "trashing" | "trashed" | "restoring" | "deleting"; summary: string; trashed_at: number | null; transition_at: number | null };
+type Row = {
+	id: string;
+	state: "creating" | "ready" | "trashing" | "trashed" | "restoring" | "deleting";
+	summary: string;
+	trashed_at: number | null;
+	transition_at: number | null;
+	changed_at: number;
+};
 type LibraryDocumentCalls = Pick<DocumentObject, "disconnect" | "purge" | "markTrashed" | "markRestored">;
 
 export abstract class LibraryObject extends DurableObject<Env> {
@@ -41,7 +48,7 @@ export abstract class LibraryObject extends DurableObject<Env> {
 		return this.ctx.storage.sql;
 	}
 	#row(id: string): Row | undefined {
-		return this.#sql.exec<Row>("SELECT id, state, summary, trashed_at, transition_at FROM documents WHERE id = ?", id).toArray()[0];
+		return this.#sql.exec<Row>("SELECT id, state, summary, trashed_at, transition_at, changed_at FROM documents WHERE id = ?", id).toArray()[0];
 	}
 	async #document(uid: string, id: string): Promise<LibraryDocumentCalls> {
 		const stub: unknown = this.env.DOCUMENT_DO.getByName(await documentName(uid, id));
@@ -255,17 +262,36 @@ export abstract class LibraryObject extends DurableObject<Env> {
 	}
 
 	/** Permanently hides and purges the document (SQLite + R2). If interrupted, the alarm retries until done. */
-	delete(uid: string, id: string, options?: { requireTrashed?: boolean }): Promise<Result<null>> {
+	delete(uid: string, id: string, options?: { requireTrashed?: boolean; expectedTrashedAt?: number }): Promise<Result<null>> {
 		return toResult(async () => {
 			const row = this.#row(id);
 			if (!row) {
 				if (options?.requireTrashed) throw new DocumentError("not_found", "The document does not exist");
 				return null;
 			}
+			const expectedTrashedAt = options?.expectedTrashedAt;
+			if (expectedTrashedAt !== undefined && (row.state !== "trashed" || (row.trashed_at ?? row.changed_at) !== expectedTrashedAt)) {
+				throw new DocumentError("conflict", "This document changed in Trash; refresh the list and try again");
+			}
 			if (options?.requireTrashed && row.state !== "trashed" && row.state !== "trashing" && row.state !== "deleting") {
 				throw new DocumentError("conflict", "Move the document to Trash before permanently purging, or pass ?permanent=1");
 			}
-			this.#sql.exec("UPDATE documents SET state = 'deleting', title = '', summary = '{}', trashed_at = NULL, transition_at = NULL, changed_at = ? WHERE id = ?", Date.now(), id);
+			// The expected trashedAt is part of the UPDATE condition itself, so the stale check and the fence commit
+			// together even if a future refactor adds an await between reading the row and writing it.
+			if (expectedTrashedAt === undefined) {
+				this.#sql.exec("UPDATE documents SET state = 'deleting', title = '', summary = '{}', trashed_at = NULL, transition_at = NULL, changed_at = ? WHERE id = ?", Date.now(), id);
+			} else {
+				this.#sql.exec(
+					"UPDATE documents SET state = 'deleting', title = '', summary = '{}', trashed_at = NULL, transition_at = NULL, changed_at = ? WHERE id = ? AND state = 'trashed' AND COALESCE(trashed_at, changed_at) = ?",
+					Date.now(),
+					id,
+					expectedTrashedAt,
+				);
+				if (this.#sql.exec<{ n: number }>("SELECT changes() AS n").one().n !== 1) {
+					throw new DocumentError("conflict", "This document changed in Trash; refresh the list and try again");
+				}
+			}
+
 			await this.#wakeAt(Date.now() + RETRY_MS);
 			await this.#purge(uid, id);
 			return null;

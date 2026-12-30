@@ -28,16 +28,24 @@ export async function readBody(request: Request, limit: number): Promise<Uint8Ar
 	}
 	return out;
 }
-export async function readJson(request: Request, limit = JSON_BYTES): Promise<Record<string, unknown>> {
+function parseJsonObject(bytes: Uint8Array): Record<string, unknown> {
 	let value: unknown;
 	try {
-		value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBody(request, limit)));
+		value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 	} catch (error) {
 		if (error instanceof DocumentError) throw error;
 		throw new DocumentError("invalid_request", "The body is not valid JSON");
 	}
 	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new DocumentError("invalid_request", "The body must be a JSON object");
 	return value as Record<string, unknown>;
+}
+export async function readJson(request: Request, limit = JSON_BYTES): Promise<Record<string, unknown>> {
+	return parseJsonObject(await readBody(request, limit));
+}
+/** For backwards-compatible mutations whose JSON body is optional: an empty body is `{}`. */
+export async function readOptionalJson(request: Request, limit = JSON_BYTES): Promise<Record<string, unknown>> {
+	const bytes = await readBody(request, limit);
+	return bytes.byteLength === 0 ? {} : parseJsonObject(bytes);
 }
 
 export function text(body: Record<string, unknown>, field: string): string {

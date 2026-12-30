@@ -274,6 +274,52 @@ describe("30-day soft-delete Document Trash", () => {
 		await expect(client.get(directPurgeDoc.id)).rejects.toMatchObject({ code: "not_found" });
 	});
 
+	it("requires matching expectedTrashedAt on POST /purge (409 on stale, 204 on match) and keeps empty-body callers working", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const created = await create(client, "old body");
+		const purge = (body?: string) =>
+			call(uid, "owner", `/documents/${created.id}/purge`, {
+				method: "POST",
+				...(body !== undefined && { headers: { "content-type": "application/json" }, body }),
+			});
+
+		await client.delete(created.id);
+		const first = (await listTrash(uid)).body.items[0]!;
+		// Invalid values are rejected before touching the row.
+		const invalid = await purge(JSON.stringify({ expectedTrashedAt: "soon" }));
+		expect([invalid.status, ((await invalid.json()) as { error: string }).error]).toEqual([400, "invalid_request"]);
+
+		// Another tab restores, renames, and re-trashes the same id: its new trashedAt no longer matches the old dialog.
+		await call(uid, "owner", `/documents/${created.id}/restore`, { method: "POST" });
+		await call(uid, "owner", `/documents/${created.id}`, {
+			method: "PATCH",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "brand new body" }),
+		});
+		await until(async () => (await client.list()).items.find((item) => item.id === created.id)?.title === "brand new body", "rename in library");
+		await client.delete(created.id);
+		const second = (await listTrash(uid)).body.items[0]!;
+		expect(second.trashedAt).not.toBe(first.trashedAt);
+		expect(second.title).toBe("brand new body");
+
+		const stale = await purge(JSON.stringify({ expectedTrashedAt: first.trashedAt }));
+		expect([stale.status, ((await stale.json()) as { error: string }).error]).toEqual([409, "conflict"]);
+		// Nothing was purged by the stale attempt.
+		expect((await listTrash(uid)).body.items.map((item) => item.id)).toEqual([created.id]);
+
+		const matched = await purge(JSON.stringify({ expectedTrashedAt: second.trashedAt }));
+		expect(matched.status).toBe(204);
+		expect((await listTrash(uid)).body.items).toEqual([]);
+		await expect(client.get(created.id)).rejects.toMatchObject({ code: "not_found" });
+
+		// Backwards compatibility: an empty body still purges without an expectedTrashedAt.
+		const legacyDoc = await create(client, "legacy purge");
+		await client.delete(legacyDoc.id);
+		expect((await call(uid, "owner", `/documents/${legacyDoc.id}/purge`, { method: "POST" })).status).toBe(204);
+		expect((await call(uid, "owner", `/documents/${legacyDoc.id}/purge`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status).toBe(404);
+	});
+
 	it("auto-purges expired (>30d) trashed documents in LibraryDO.alarm() while preserving <30d trashed docs and rescheduling alarm", async () => {
 		const uid = newTenant();
 		const client = ownerOf(uid);
