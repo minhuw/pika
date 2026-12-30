@@ -14,6 +14,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import {
 	CLOUD_AGENT_CAPABILITY,
 	PROTOCOL_VERSION,
+	timing,
 	type AgentInfo,
 	type NodeCloudControlSetResult,
 	type NodeCloudControlStatusResult,
@@ -25,11 +26,14 @@ import {
 	computeCloudOpId,
 	computeCloudPayloadDigest,
 	listUnackedSourceTransitions,
+	parseCloudAgentEventUsage,
 	readAgentController,
+	readCloudAgentOp,
 	type CloudAgentRequestFrame,
 	type CloudAuthorityContext,
 	type ConcreteNodeBounds,
 } from "../src/cloud-agent.ts";
+import { cloudTurnUsageFromTelemetry, cloudUsageDelta } from "../src/daemon.ts";
 import { Link } from "../src/link.ts";
 import { openNodeDb } from "../src/node-db.ts";
 import { BUILD_NUMBER, type Paths } from "../src/paths.ts";
@@ -1223,5 +1227,423 @@ describe("RFC-015 P1-5 — Busy Bot-controlled Agent steer routes to Owner Hint 
 		});
 		expect(noHookErr.code).toBe("controller_active_takeover_required");
 		expect(readPromptLog(ctx.promptLog).filter((e) => e.kind === "steer")).toHaveLength(0);
+	});
+});
+
+describe("RFC-015 drift — turn_failed emission & cloud_agent.event usage serialization", () => {
+	it("buildCloudAgentEventFrameFromTransition carries structured usage matching parse_cloud_agent_event_usage", () => {
+		const row = {
+			session_id: "sess-usage",
+			controller_generation: 2,
+			event_seq: 7,
+			pairing_gen: PAIRING_GEN,
+			payload_json: JSON.stringify({
+				type: "turn_settled",
+				botEpoch: 3,
+				admissionId: "adm-usage",
+				opId: "op-usage",
+				usage: {
+					turnUuid: "  sess-usage:2:op-usage  ",
+					usdMicros: 1250.9,
+					tokens: 300,
+					pricingStatus: "priced",
+					priceSourceVersion: "pricer-v9",
+					periodKey: " 2026-12 ",
+				},
+			}),
+			acked: 0,
+			created_at: Date.now(),
+		};
+		const frame = buildCloudAgentEventFrameFromTransition(row, "node-1");
+		expect(frame.type).toBe("cloud_agent.event");
+		expect(frame.eventType).toBe("turn_settled");
+		expect(frame.usage).toEqual({
+			turnUuid: "sess-usage:2:op-usage",
+			usdMicros: 1250,
+			tokens: 300,
+			pricingStatus: "priced",
+			priceSourceVersion: "pricer-v9",
+			periodKey: "2026-12",
+		});
+		// Rust `parse_cloud_agent_event_usage` ignores frames without a non-empty trimmed turnUuid.
+		expect(parseCloudAgentEventUsage({ turnUuid: "   ", tokens: 5 })).toBeUndefined();
+		expect(parseCloudAgentEventUsage({ tokens: 5 })).toBeUndefined();
+		expect(parseCloudAgentEventUsage("nope")).toBeUndefined();
+		// Negative / non-finite deltas clamp to 0 and pricing defaults from usdMicros (Rust parity).
+		expect(parseCloudAgentEventUsage({ turnUuid: "tu-1", usdMicros: -5, tokens: -1 })).toEqual({
+			turnUuid: "tu-1",
+			usdMicros: 0,
+			tokens: 0,
+			pricingStatus: "unpriced",
+			priceSourceVersion: "",
+		});
+		expect(parseCloudAgentEventUsage({ turnUuid: "tu-2", usdMicros: 10 })).toMatchObject({ pricingStatus: "priced" });
+		const bare = buildCloudAgentEventFrameFromTransition(
+			{ ...row, payload_json: JSON.stringify({ type: "turn_settled" }) },
+			"node-1",
+		);
+		expect(bare.usage).toBeUndefined();
+	});
+
+	it("cloudTurnUsageFromTelemetry sums ALL completed turns (multi-step) and omits usage-less turns", () => {
+		const usage = cloudTurnUsageFromTelemetry(
+			{
+				turns: [
+					{ id: "turn-0", turnIndex: 0, ttftMs: 0, thinkingMs: 0, outputMs: 0, toolMs: 0, toolCount: 0, thinkingTokens: 10, outputTokens: 20, costUsd: 0.0001 },
+					{ id: "turn-1", turnIndex: 1, ttftMs: 0, thinkingMs: 0, outputMs: 0, toolMs: 0, toolCount: 0, thinkingTokens: 100, outputTokens: 200, costUsd: 0.00125 },
+				],
+			} as AgentInfo["telemetry"],
+			"sess-1:1:op-1",
+		);
+		expect(usage).toEqual({
+			turnUuid: "sess-1:1:op-1",
+			usdMicros: 1350,
+			tokens: 330,
+			pricingStatus: "priced",
+			priceSourceVersion: "node-telemetry-v1",
+		});
+		// Astra P1-2: per-op delta subtracts the pre-turn watermark (earlier turns excluded).
+		expect(cloudUsageDelta({ tokens: 30, costUsd: 0.0001 }, { tokens: 330, costUsd: 0.00135 }, "tu")).toEqual({
+			turnUuid: "tu",
+			usdMicros: 1250,
+			tokens: 300,
+			pricingStatus: "priced",
+			priceSourceVersion: "node-branch-usage-v1",
+		});
+		expect(cloudUsageDelta(undefined, undefined, "tu")).toBeUndefined();
+		expect(cloudUsageDelta({ tokens: 100, costUsd: 0.001 }, { tokens: 100, costUsd: 0.001 }, "tu")).toBeUndefined();
+		expect(cloudTurnUsageFromTelemetry(undefined, "tu")).toBeUndefined();
+		expect(
+			cloudTurnUsageFromTelemetry(
+				{ turns: [{ id: "t", turnIndex: 0, ttftMs: 0, thinkingMs: 0, outputMs: 0, toolMs: 0, toolCount: 0 }] } as AgentInfo["telemetry"],
+				"tu",
+			),
+		).toBeUndefined();
+	});
+
+	it("worker crash while dispatched emits a durable turn_failed cloud_agent.event and settles the op as unknown", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+
+		const sendReq = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-fail-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "STAY_RUNNING" },
+			taskId: "task-fail-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(sendReq)).ok).toBe(true);
+		const opId = sendReq.opId as string;
+		await until(() => readPromptLog(ctx.promptLog).some((e) => e.message === "STAY_RUNNING"), 10_000, "failing turn running");
+
+		// Crash the worker while the Cloud turn is dispatched. `#onWorkerExit` clears the cloud-turn
+		// marker and invokes `setOnCloudTurnFailed` -> daemon `#cloudOnTurnFailed`, which must persist
+		// a `turn_failed` transition and emit the exact wire frame (not only a local `unknown` settle).
+		ctx.env.daemon.agents.stop(agent.agentId);
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.sessionId === agent.sessionId),
+			10_000,
+			"turn_failed callback emitted",
+		);
+		const failedFrame = ctx.events.find((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed")!;
+		expect(failedFrame).toMatchObject({
+			type: "cloud_agent.event",
+			sessionId: agent.sessionId,
+			controllerGen: 1,
+			eventType: "turn_failed",
+			botEpoch: 1,
+			opId,
+		});
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+			// Astra P1-1: crash + IPC rejection race — exactly one settle wins by opId and it is
+			// `unknown` (never auto-replayed); the loser must not append a second `turn_failed`.
+			expect(JSON.parse(op!.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+			expect(ctx.events.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId)).toHaveLength(1);
+			const failedRows = listUnackedSourceTransitions(db, PAIRING_GEN).filter((r) => r.payload_json.includes("turn_failed"));
+			expect(failedRows).toHaveLength(1);
+			expect(buildCloudAgentEventFrameFromTransition(failedRows[0]!, "local")).toMatchObject({
+				eventType: "turn_failed",
+				opId,
+			});
+		} finally {
+			db.close();
+		}
+	});
+
+	it("prompt IPC timeout (worker never replies) emits exactly one turn_failed by opId", async () => {
+		process.env.PIKA_NODE_AGENT_COMMAND_TIMEOUT_MS = "300";
+		cleanups.push(() => delete process.env.PIKA_NODE_AGENT_COMMAND_TIMEOUT_MS);
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const sendReq = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-timeout-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "NEVER_REPLY" },
+			taskId: "task-timeout-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(sendReq)).ok).toBe(true);
+		const opId = sendReq.opId as string;
+		await until(() => readPromptLog(ctx.promptLog).some((e) => e.message === "NEVER_REPLY"), 10_000, "timeout turn dispatched");
+		// The mock worker never replies to the prompt IPC: `sendCloudPrompt` times out (300 ms),
+		// clears the marker, and MUST settle + emit `turn_failed` exactly once (Astra P1-1) —
+		// before the fix this path settled silently with no event at all.
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+			10_000,
+			"turn_failed on prompt timeout",
+		);
+		await new Promise((r) => setTimeout(r, 350));
+		expect(ctx.events.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId)).toHaveLength(1);
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+			expect(JSON.parse(op!.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("multi-step tool-loop turn usage sums every assistant step (branch delta, not last step only)", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const sendReq = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-multi-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "MULTI_STEP_USAGE" },
+			taskId: "task-multi-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(sendReq)).ok).toBe(true);
+		const opId = sendReq.opId as string;
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_settled" && e.opId === opId),
+			10_000,
+			"multi-step turn_settled",
+		);
+		const settled = ctx.events.find((e) => e.type === "cloud_agent.event" && e.eventType === "turn_settled" && e.opId === opId)!;
+		const usage = settled.usage as { tokens?: number; usdMicros?: number; pricingStatus?: string };
+		// Both steps counted: 140 + 260 tokens, $0.002 + $0.003 (last-step-only would be 260 / 3000).
+		expect(usage.tokens).toBe(400);
+		expect(usage.usdMicros).toBe(5000);
+		expect(usage.pricingStatus).toBe("priced");
+	});
+});
+
+describe("Astra 6.3 root-layer Node fixes — startup timeout turn_failed & concurrent usage delta", () => {
+	it("startup/hydration timeout during a cloud send emits exactly one turn_failed and settles the op unknown", async () => {
+		const originalTimeout = timing.agentStartupTimeoutMs;
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		cleanups.push(() => {
+			timing.agentStartupTimeoutMs = originalTimeout;
+			delete process.env.PIKA_MOCK_NEVER_READY;
+		});
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		// Stop the warm worker so the next cloud send must hydrate a fresh worker, and make the
+		// mock worker never send `ready`; then shrink the startup timeout for a fast deterministic test.
+		ctx.env.daemon.agents.stop(agent.agentId);
+		await until(
+			() => !ctx.env.daemon.agents.workerDiagnostics().some((w) => w.agentId === agent.agentId),
+			5_000,
+			"warm worker stopped",
+		);
+		process.env.PIKA_MOCK_NEVER_READY = "1";
+		timing.agentStartupTimeoutMs = 200;
+
+		const sendReq = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-startup-timeout-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "STARTUP_TIMEOUT" },
+			taskId: "task-startup-timeout-1",
+		});
+		const res = await ctx.env.daemon.handleCloudAgentRequest(sendReq);
+		expect(res.ok).toBe(true);
+		const opId = sendReq.opId as string;
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+			10_000,
+			"turn_failed on startup/hydration timeout",
+		);
+		// Wait past the child-exit race: the exact same opId must still have exactly one turn_failed.
+		await new Promise((r) => setTimeout(r, 350));
+		expect(
+			ctx.events.filter((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+		).toHaveLength(1);
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+			expect(JSON.parse(op?.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("usage delta snapshots before clearing the active marker/awaiting summary so a concurrent next send cannot contaminate it", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const agents = ctx.env.daemon.agents;
+		const originalReadLatest = agents.readLatestAssistantTextAsync.bind(agents);
+		let summaryCalls = 0;
+		let releaseFirstSummary!: () => void;
+		const firstSummaryGate = new Promise<void>((resolve) => {
+			releaseFirstSummary = resolve;
+		});
+		agents.readLatestAssistantTextAsync = async (agentId: string) => {
+			summaryCalls++;
+			if (summaryCalls === 1) await firstSummaryGate;
+			return originalReadLatest(agentId);
+		};
+		cleanups.push(() => {
+			agents.readLatestAssistantTextAsync = originalReadLatest;
+		});
+
+		const op1Req = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-usage-race-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "USAGE 150 0.003" },
+			taskId: "task-usage-race-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(op1Req)).ok).toBe(true);
+		const op1 = op1Req.opId as string;
+		await until(() => summaryCalls >= 1, 10_000, "first settled turn awaiting summary");
+
+		// With the first op paused inside `#cloudOnTurnSettled`'s summary await, a second cloud send
+		// starts and completes concurrently; its usage must NOT leak into the first op's delta.
+		const op2Req = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-usage-race-2",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "USAGE 400 0.009" },
+			taskId: "task-usage-race-2",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(op2Req)).ok).toBe(true);
+		const op2 = op2Req.opId as string;
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_settled" && e.opId === op2),
+			10_000,
+			"concurrent second turn_settled",
+		);
+		releaseFirstSummary();
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_settled" && e.opId === op1),
+			10_000,
+			"first turn_settled",
+		);
+		const settledFor = (opId: string) =>
+			ctx.events.find((e) => e.type === "cloud_agent.event" && e.eventType === "turn_settled" && e.opId === opId) as
+				| { usage?: { tokens?: number; usdMicros?: number } }
+				| undefined;
+		expect(settledFor(op1)?.usage).toMatchObject({ tokens: 150, usdMicros: 3000 });
+		expect(settledFor(op2)?.usage).toMatchObject({ tokens: 400, usdMicros: 9000 });
+	});
+
+	it("idle arriving before prompt rejection emits exactly ONE terminal event (turn_failed)", async () => {
+		const ctx = await makePhase3Env({ mode: "propose-only" });
+		const { agent } = await ctx.client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ctx.ws.dir },
+		});
+		expect((await cloudAssign(ctx, agent, { botId: "bot_1" })).ok).toBe(true);
+		const agents = ctx.env.daemon.agents;
+		const originalReadLatest = agents.readLatestAssistantTextAsync.bind(agents);
+		let summaryCalls = 0;
+		let releaseSummary!: () => void;
+		const summaryGate = new Promise<void>((resolve) => {
+			releaseSummary = resolve;
+		});
+		agents.readLatestAssistantTextAsync = async (agentId: string) => {
+			summaryCalls++;
+			if (summaryCalls === 1) await summaryGate;
+			return originalReadLatest(agentId);
+		};
+		cleanups.push(() => {
+			agents.readLatestAssistantTextAsync = originalReadLatest;
+		});
+
+		const req = makeCloudRequest({
+			op: "agent.send",
+			authority: authorityFor({
+				admissionId: "adm-idle-reject-1",
+				actor: { kind: "bot", id: "bot_1" },
+				controller: { actor: { kind: "bot", id: "bot_1" }, conversationId: "conv-p3", controllerGeneration: 1, botEpoch: 1 },
+			}),
+			params: { sessionId: agent.sessionId, agentId: agent.agentId, message: "IDLE_THEN_REJECT" },
+			taskId: "task-idle-reject-1",
+		});
+		expect((await ctx.env.daemon.handleCloudAgentRequest(req)).ok).toBe(true);
+		const opId = req.opId as string;
+		// Idle arrives first -> #cloudOnTurnSettled consumes the marker and awaits the summary;
+		// then the prompt rejection wins the per-opId terminal guard with `turn_failed`.
+		await until(() => summaryCalls >= 1, 10_000, "idle settled handler awaiting summary");
+		await until(
+			() => ctx.events.some((e) => e.type === "cloud_agent.event" && e.eventType === "turn_failed" && e.opId === opId),
+			10_000,
+			"turn_failed after idle/rejection race",
+		);
+		releaseSummary();
+		await new Promise((r) => setTimeout(r, 300));
+		const terminal = ctx.events.filter(
+			(e) =>
+				e.type === "cloud_agent.event" &&
+				e.opId === opId &&
+				(e.eventType === "turn_failed" || e.eventType === "turn_settled"),
+		);
+		expect(terminal).toHaveLength(1);
+		expect(terminal[0]?.eventType).toBe("turn_failed");
+		const db = openNodeDb(ctx.home.db);
+		try {
+			const op = readCloudAgentOp(db, opId);
+			expect(op?.status).toBe("settled");
+			expect(JSON.parse(op?.response_json ?? "{}")).toMatchObject({ outcome: "unknown" });
+			const settledTransitions = listUnackedSourceTransitions(db, PAIRING_GEN).filter((row) => {
+				try {
+					return JSON.parse(row.payload_json).opId === opId;
+				} catch {
+					return false;
+				}
+			});
+			expect(settledTransitions).toHaveLength(1);
+		} finally {
+			db.close();
+		}
 	});
 });

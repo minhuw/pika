@@ -280,6 +280,65 @@ function mapNotFound<T>(fn: () => T): T {
 	}
 }
 
+/**
+ * Derives the per-turn `usage` payload persisted into a `turn_settled` transition from the
+ * agent's latest completed-turn telemetry (RFC-015 §4.4 sink 3). Returns `undefined` when the
+ * turn reported no token/cost usage so failed or usage-less turns never fabricate spend.
+ * `turnUuid` is the caller-supplied stable per-turn key (`sessionId:controllerGen:opId`), which
+ * `PikaDO` keys the append-only usage ledger as `node:<nodeId>:<sessionId>:<turnUuid>`.
+ */
+export function cloudTurnUsageFromTelemetry(
+	telemetry: AgentInfo["telemetry"],
+	turnUuid: string,
+): { turnUuid: string; usdMicros: number; tokens: number; pricingStatus: "priced" | "unpriced"; priceSourceVersion: string } | undefined {
+	const turns = telemetry?.turns;
+	if (!turns || turns.length === 0) return undefined;
+	// Sum EVERY completed turn in the telemetry window (all model steps of the settled
+	// cloud turn), not just the last entry — a multi-step tool-loop turn is one cloud op
+	// whose intermediate assistant steps each carry their own token/cost usage.
+	let tokens = 0;
+	let costUsd = 0;
+	for (const turn of turns) {
+		tokens += Math.max(0, Math.floor((turn.thinkingTokens ?? 0) + (turn.outputTokens ?? 0)));
+		costUsd += typeof turn.costUsd === "number" && Number.isFinite(turn.costUsd) && turn.costUsd > 0 ? turn.costUsd : 0;
+	}
+	if (tokens === 0 && costUsd === 0) return undefined;
+	const usdMicros = Math.max(0, Math.round(costUsd * 1_000_000));
+	return {
+		turnUuid,
+		usdMicros,
+		tokens,
+		pricingStatus: usdMicros > 0 ? "priced" : "unpriced",
+		priceSourceVersion: "node-telemetry-v1",
+	};
+}
+
+/**
+ * Per-op usage delta (RFC-015 §4.4 sink 3, Astra P1-2): the settled cloud turn's spend is the
+ * post-turn cumulative totals minus the pre-turn watermark captured at dispatch. Preferring the
+ * persisted-branch sum (`readBranchAssistantUsage`, every assistant step incl. tool-loop
+ * intermediates) and falling back to cumulative telemetry `usage` totals keeps multi-step turns
+ * fully accounted even when telemetry `turns[]` only retains the last window entry.
+ */
+export function cloudUsageDelta(
+	before: { tokens: number; costUsd: number } | undefined,
+	after: { tokens: number; costUsd: number } | undefined,
+	turnUuid: string,
+): { turnUuid: string; usdMicros: number; tokens: number; pricingStatus: "priced" | "unpriced"; priceSourceVersion: string } | undefined {
+	if (!after) return undefined;
+	const tokens = Math.max(0, Math.floor(after.tokens - (before?.tokens ?? 0)));
+	const costUsd = Math.max(0, after.costUsd - (before?.costUsd ?? 0));
+	if (tokens === 0 && costUsd === 0) return undefined;
+	const usdMicros = Math.max(0, Math.round(costUsd * 1_000_000));
+	return {
+		turnUuid,
+		tokens,
+		usdMicros,
+		pricingStatus: usdMicros > 0 ? "priced" : "unpriced",
+		priceSourceVersion: "node-branch-usage-v1",
+	};
+}
+
 export class Daemon {
 	readonly paths: Paths;
 	readonly account: Account;
@@ -329,6 +388,8 @@ export class Daemon {
 	#cloudTransitionTimer: NodeJS.Timeout | undefined;
 	#cloudTransitionRetryMs: number;
 	#cloudDisposed = false;
+	/** Per-op pre-turn cumulative usage watermarks (Astra P1-2): keyed by `opId`, captured at dispatch. */
+	#cloudUsageBefore = new Map<string, { tokens: number; costUsd: number }>();
 	onTerminalsChanged: () => void = () => {};
 
 	constructor(options: DaemonOptions) {
@@ -572,7 +633,7 @@ export class Daemon {
 		}
 		this.#cloudLastMode = effectiveCloudControlConfig(this.config()).mode;
 		this.agents.setOnSessionIdle((agentId) => void this.#cloudOnTurnSettled(agentId));
-		this.agents.setOnCloudTurnFailed((agentId) => void this.#cloudOnTurnFailed(agentId));
+		this.agents.setOnCloudTurnFailed((agentId, opId, reason) => void this.#cloudOnTurnFailed(agentId, opId, reason));
 		this.agents.setOnOwnerHint((agentId, command) => this.#handleOwnerHint(agentId, command));
 		this.#cloudModeTimer = setInterval(() => this.#checkCloudModeTightening(), 1_000);
 		this.#cloudModeTimer.unref?.();
@@ -3623,6 +3684,10 @@ export class Daemon {
 					return false;
 				}
 				const images = Array.isArray(command.images) ? (command.images as AgentImage[]) : undefined;
+				// Astra P1-2: capture the pre-turn cumulative watermark BEFORE awaiting the prompt so
+				// `#cloudOnTurnSettled` can delta ALL steps of this op (branch sum preferred).
+				const usageBefore = this.agents.readBranchAssistantUsage(agentId) ?? this.agents.telemetryUsageSnapshot(agentId);
+				if (usageBefore) this.#cloudUsageBefore.set(op.op_id, usageBefore);
 				const epoch = op.bot_epoch ?? outcome.row.bot_epoch ?? 0;
 				this.agents.setCloudBinding(agentId, {
 					...initialBinding,
@@ -3647,7 +3712,18 @@ export class Daemon {
 					});
 					return true;
 				} catch (error) {
-					runInTransaction(db, () => settleCloudAgentOp(db, op.op_id, { outcome: "error", reason: error instanceof Error ? error.message : String(error) }));
+					// `sendCloudPrompt` routes hydration/startup timeouts and prompt IPC failures through
+					// the same `#onCloudTurnFailed` per-opId settle + `turn_failed` emitter. Re-run that
+					// exact emitter here as a safety net if the op is still dispatched (callback not
+					// wired / binding vanished), never a silent raw settle that skips `turn_failed`.
+					const reason = error instanceof Error ? error.message : String(error);
+					this.#cloudUsageBefore.delete(op.op_id);
+					if (readCloudAgentOp(db, op.op_id)?.status === "dispatched") {
+						await this.#cloudOnTurnFailed(agentId, op.op_id, reason).catch(() => {});
+					}
+					if (readCloudAgentOp(db, op.op_id)?.status === "dispatched") {
+						runInTransaction(db, () => settleCloudAgentOp(db, op.op_id, { outcome: "unknown", reason }));
+					}
 					return false;
 				}
 			}
@@ -3658,10 +3734,25 @@ export class Daemon {
 	}
 
 	async #cloudOnTurnSettled(agentId: string): Promise<void> {
+		const preview = this.agents.peekCloudTurn(agentId);
+		if (!preview) return;
+		const binding = this.agents.getCloudBinding(agentId);
+		if (!binding) {
+			this.agents.consumeCloudTurn(agentId);
+			return;
+		}
+		// Snapshot ALL cost/token deltas for the finishing op BEFORE clearing the active/idle
+		// marker or awaiting the summary so a concurrently starting next send cannot contaminate
+		// this op's usage (Astra 6.3 P1 usage-delta race).
+		const turnUuid = `${binding.sessionId}:${binding.controllerGeneration}:${preview.opId ?? preview.admissionId ?? "turn"}`;
+		const usageBefore = preview.opId ? this.#cloudUsageBefore.get(preview.opId) : undefined;
+		const usageAfter = this.agents.readBranchAssistantUsage(agentId) ?? this.agents.telemetryUsageSnapshot(agentId);
+		const usage =
+			cloudUsageDelta(usageBefore, usageAfter, turnUuid) ??
+			(usageBefore ? undefined : cloudTurnUsageFromTelemetry(this.agents.list().agents.find((a) => a.agentId === agentId)?.telemetry, turnUuid));
 		const turn = this.agents.consumeCloudTurn(agentId);
 		if (!turn) return;
-		const binding = this.agents.getCloudBinding(agentId);
-		if (!binding) return;
+		if (turn.opId) this.#cloudUsageBefore.delete(turn.opId);
 		const summary = boundedSummary(await this.agents.readLatestAssistantTextAsync(agentId).catch(() => undefined));
 		const pairingGen = this.#currentCloudPairingGen();
 		const effectiveBotEpoch = turn.botEpoch ?? binding.botEpoch;
@@ -3670,8 +3761,12 @@ export class Daemon {
 		const db = openNodeDb(this.paths.db);
 		try {
 			runInTransaction(db, () => {
-				// P1-4: settle strictly by the turn's own opId (never latest-dispatched guess).
+				// Single atomic terminal-outcome guard per opId across BOTH settle/failure paths:
+				// re-check AFTER `await summary` (idle can arrive before an awaited prompt rejection
+				// settles the same op as `turn_failed`; never overwrite it or emit `turn_settled`).
 				if (turn.opId) {
+					const existing = readCloudAgentOp(db, turn.opId);
+					if (!existing || existing.status === "settled") return;
 					settleCloudAgentOp(db, turn.opId, {
 						outcome: "ok",
 						humanHinted: turn.humanHinted,
@@ -3680,11 +3775,12 @@ export class Daemon {
 						...(summary ? { summary } : {}),
 					});
 				} else {
-					settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
+					const settled = settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
 						outcome: "ok",
 						humanHinted: turn.humanHinted,
 						...(summary ? { summary } : {}),
 					});
+					if (!settled) return;
 				}
 				const eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, pairingGen, {
 					type: "turn_settled",
@@ -3693,6 +3789,7 @@ export class Daemon {
 					...(effectiveBotEpoch !== undefined ? { botEpoch: effectiveBotEpoch } : {}),
 					...(turn.opId ? { opId: turn.opId } : {}),
 					...(summary ? { summary } : {}),
+					...(usage ? { usage } : {}),
 				});
 				transitionRow = readSourceTransition(db, binding.sessionId, binding.controllerGeneration, eventSeq);
 			});
@@ -3702,20 +3799,56 @@ export class Daemon {
 		if (transitionRow) {
 			this.#emitCloudTransition(transitionRow);
 		}
-		await this.#cloudDispatchIdle(agentId).catch(() => {});
+		if (transitionRow) {
+			await this.#cloudDispatchIdle(agentId).catch(() => {});
+		}
 	}
 
-	async #cloudOnTurnFailed(agentId: string): Promise<void> {
+	async #cloudOnTurnFailed(agentId: string, opId?: string, reason?: string): Promise<void> {
 		const binding = this.agents.getCloudBinding(agentId);
 		if (!binding) return;
+		const pairingGen = this.#currentCloudPairingGen();
+		let transitionRow: SourceTransitionRow | undefined;
 		const db = openNodeDb(this.paths.db);
 		try {
 			runInTransaction(db, () => {
-				// Worker crash while dispatched settles `"unknown"` without auto-replay.
-				settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, { outcome: "unknown" });
+				// Exactly-once settlement by the turn's own opId: a prompt timeout/rejection and a
+				// worker exit racing it both invoke this callback, but only the first finds the op
+				// still `dispatched`; the loser sees `settled` and must NOT append a second
+				// `turn_failed`. Fall back to the latest dispatched op only when no opId was carried
+				// (legacy exit path). Failure settles `"unknown"` without auto-replay (RFC-015 §4.2).
+				let settledOpId: string | undefined;
+				let settledBotEpoch = binding.botEpoch;
+				if (opId) {
+					const existing = readCloudAgentOp(db, opId);
+					if (!existing || existing.status === "settled") return;
+					settleCloudAgentOp(db, opId, {
+						outcome: "unknown",
+						...(reason ? { reason: reason.slice(0, 512) } : {}),
+					});
+					settledOpId = opId;
+					if (existing.bot_epoch !== null && existing.bot_epoch !== undefined) settledBotEpoch = existing.bot_epoch;
+				} else {
+					const settled = settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
+						outcome: "unknown",
+						...(reason ? { reason: reason.slice(0, 512) } : {}),
+					});
+					if (!settled) return;
+					settledOpId = settled.op_id;
+					if (settled.bot_epoch !== null && settled.bot_epoch !== undefined) settledBotEpoch = settled.bot_epoch;
+				}
+				const eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, pairingGen, {
+					type: "turn_failed",
+					...(settledBotEpoch !== undefined ? { botEpoch: settledBotEpoch } : {}),
+					opId: settledOpId,
+				});
+				transitionRow = readSourceTransition(db, binding.sessionId, binding.controllerGeneration, eventSeq);
 			});
 		} finally {
 			db.close();
+		}
+		if (transitionRow) {
+			this.#emitCloudTransition(transitionRow);
 		}
 	}
 

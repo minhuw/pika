@@ -187,6 +187,64 @@ function handlePrompt(text, reqId) {
 		reply({ entryId: entry.id, leafId });
 		return;
 	}
+	if (text.startsWith("NEVER_REPLY")) {
+		// Accept the prompt IPC but never reply: the daemon's prompt timeout must settle the
+		// Cloud turn as failed (`turn_failed`) exactly once (Astra P1-1 regression).
+		send({ type: "status", runState: "running", leafId });
+		return;
+	}
+	if (text.startsWith("USAGE ")) {
+		const [, tokensRaw, costRaw] = text.split(/\s+/);
+		const tokens = Math.max(0, Math.floor(Number(tokensRaw) || 0));
+		const costUsd = Math.max(0, Number(costRaw) || 0);
+		appendEntry({ type: "message", message: { role: "user", content: text } });
+		appendEntry({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: `reply:usage-${tokens}` }],
+				usage: {
+					input: tokens,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: tokens,
+					cost: { input: costUsd, output: 0, cacheRead: 0, cacheWrite: 0, total: costUsd },
+				},
+			},
+		});
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "status", runState: "idle", leafId });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("MULTI_STEP_USAGE")) {
+		// Two assistant steps (tool-loop intermediates) each carrying usage, then settle idle.
+		// `readBranchAssistantUsage` must sum BOTH steps (Astra P1-2 regression).
+		appendEntry({ type: "message", message: { role: "user", content: text } });
+		appendEntry({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc-multi-1", name: "bash", arguments: { command: "echo step-one" } }],
+				usage: { input: 100, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 140, cost: { input: 0.001, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.002 } },
+			},
+		});
+		appendEntry({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "reply:multi-step done" }],
+				usage: { input: 200, output: 60, cacheRead: 0, cacheWrite: 0, totalTokens: 260, cost: { input: 0.002, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.003 } },
+			},
+		});
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "status", runState: "idle", leafId });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
 	if (text.startsWith("TURN ")) {
 		// A whole turn as the real worker tells it: "TURN stop", "TURN aborted", "TURN error <the provider's words>".
 		const [, stopReason, errorMessage] = /^TURN (\S+) ?(.*)$/.exec(text);
@@ -203,6 +261,18 @@ function handlePrompt(text, reqId) {
 		send({ type: "ui_request", request: { id, method: "input", title: "Which one?", createdAt: Date.now() } });
 		send({ type: "status", runState: "waiting_input", leafId });
 		reply({ leafId });
+		return;
+	}
+	if (text.startsWith("IDLE_THEN_REJECT")) {
+		// Reproduce the agent-host race where an idle status is emitted before the awaited
+		// prompt rejection arrives: daemon must emit exactly ONE terminal event (turn_failed).
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "status", runState: "idle", leafId });
+		setTimeout(() => {
+			if (reqId) {
+				send({ type: "command_reply", reqId, ok: false, code: "io", message: "prompt rejected after idle" });
+			}
+		}, 15);
 		return;
 	}
 	if (text.startsWith("STAY_RUNNING")) {
@@ -287,6 +357,7 @@ function handlePrompt(text, reqId) {
 process.on("message", (msg) => {
 	if (!msg || typeof msg !== "object") return;
 	if (msg.type === "init") {
+		if (process.env.PIKA_MOCK_NEVER_READY === "1") return;
 		init = msg;
 		currentSessionId = msg.sessionId;
 		currentConversationTools = msg.conversationTools ?? null;

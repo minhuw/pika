@@ -2684,6 +2684,53 @@ export class AgentManager {
 		return readLatestAssistantTextAsync(session.record.sessionFile, session.record.leafId);
 	}
 
+	/**
+	 * Sums persisted assistant `usage` across the whole active branch (every model step of every
+	 * tool-loop iteration, not just the last reply) for RFC-015 turn accounting. Reads the sync
+	 * JSONL branch (`readSessionEntriesFromFile` + `buildBranchOrder`) so cost/token totals include
+	 * intermediate tool-call steps that telemetry `turns[]` collapses into a single last entry.
+	 * Returns cumulative branch totals; callers delta against the pre-turn watermark.
+	 */
+	readBranchAssistantUsage(agentId: string): { tokens: number; costUsd: number } | undefined {
+		const session = this.#sessions.get(agentId);
+		if (!session?.record.sessionFile || !existsSync(session.record.sessionFile)) return undefined;
+		const parsed = readSessionEntriesFromFile(session.record.sessionFile);
+		const branch = buildBranchOrder(parsed, session.record.leafId);
+		let tokens = 0;
+		let costUsd = 0;
+		let seen = false;
+		for (const item of branch) {
+			const entry = item.parsed as {
+				type?: unknown;
+				message?: { role?: unknown; stopReason?: unknown; usage?: { input?: unknown; cacheRead?: unknown; cacheWrite?: unknown; output?: unknown; totalTokens?: unknown; cost?: { total?: unknown } } };
+			} | undefined;
+			if (!entry || entry.type !== "message" || entry.message?.role !== "assistant" || !entry.message.usage) continue;
+			if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+			const u = entry.message.usage;
+			const nonNeg = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+			const sum = nonNeg(u.input) + nonNeg(u.cacheRead) + nonNeg(u.cacheWrite) + nonNeg(u.output);
+			const total = Math.max(nonNeg(u.totalTokens), sum);
+			const cost = typeof u.cost?.total === "number" && Number.isFinite(u.cost.total) && u.cost.total > 0 ? u.cost.total : 0;
+			if (total > 0 || cost > 0) {
+				tokens += total;
+				costUsd += cost;
+				seen = true;
+			}
+		}
+		return seen ? { tokens, costUsd } : undefined;
+	}
+
+	/** Cumulative telemetry usage snapshot for RFC-015 per-op delta accounting (all completed turns + live usage). */
+	telemetryUsageSnapshot(agentId: string): { tokens: number; costUsd: number } | undefined {
+		const session = this.#sessions.get(agentId);
+		const snap = session ? stripTransientChatrooms(session.telemetry) : undefined;
+		const usage = snap?.usage;
+		if (!usage) return undefined;
+		const tokens = Math.max(0, Math.floor(usage.totalTokens ?? 0));
+		const costUsd = typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0 ? usage.costUsd : 0;
+		return tokens > 0 || costUsd > 0 ? { tokens, costUsd } : undefined;
+	}
+
 	/** Extracts the latest assistant text response from a session's persisted JSONL branch (sync compat). */
 	readLatestAssistantText(agentId: string): string | undefined {
 		const session = this.#sessions.get(agentId);
@@ -3554,14 +3601,7 @@ export class AgentManager {
 	}
 
 	#onWorkerExit(session: ManagedSession, worker: LiveWorker, code: number | null, signal: NodeJS.Signals | null): void {
-		if (session.cloudTurnActive) {
-			session.cloudTurnActive = false;
-			session.cloudTurnHumanHinted = undefined;
-			session.cloudTurnAdmissionId = undefined;
-			session.cloudTurnOpId = undefined;
-			session.runningTurnEpoch = undefined;
-			this.#onCloudTurnFailed?.(session.record.agentId);
-		}
+		this.#failCloudTurn(session, `agent host exited (code=${code}, signal=${signal})`);
 		for (const handleId of worker.relayHandleIds) {
 			this.#options.relayBridge?.onDisconnect(handleId);
 		}
@@ -4027,7 +4067,7 @@ export class AgentManager {
 	}
 
 	#onSessionIdle: ((agentId: string) => void) | undefined;
-	#onCloudTurnFailed: ((agentId: string) => void) | undefined;
+	#onCloudTurnFailed: ((agentId: string, opId?: string, reason?: string) => void) | undefined;
 	#onOwnerHint:
 		| ((agentId: string, command: AgentCommand) => Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>)
 		| undefined;
@@ -4036,7 +4076,7 @@ export class AgentManager {
 		this.#onSessionIdle = callback;
 	}
 
-	setOnCloudTurnFailed(callback: ((agentId: string) => void) | undefined): void {
+	setOnCloudTurnFailed(callback: ((agentId: string, opId?: string, reason?: string) => void) | undefined): void {
 		this.#onCloudTurnFailed = callback;
 	}
 
@@ -4057,6 +4097,30 @@ export class AgentManager {
 		if (rs === "running" || rs === "waiting_input" || rs === "waiting_approval" || rs === "queued") return true;
 		if (session.worker?.inTurn) return true;
 		return false;
+	}
+
+	/** Reads the active Cloud turn marker WITHOUT clearing it (safe pre-snapshot for usage deltas). */
+	peekCloudTurn(agentId: string): { humanHinted: boolean; admissionId?: string; botEpoch?: number; opId?: string } | undefined {
+		const session = this.#sessions.get(agentId);
+		if (!session?.cloudTurnActive) return undefined;
+		const humanHinted = session.cloudTurnHumanHinted === true;
+		const admissionId = session.cloudTurnAdmissionId;
+		const botEpoch = session.runningTurnEpoch;
+		const opId = session.cloudTurnOpId;
+		return { humanHinted, ...(admissionId ? { admissionId } : {}), ...(botEpoch !== undefined ? { botEpoch } : {}), ...(opId ? { opId } : {}) };
+	}
+
+	/** Atomically clears a Cloud turn marker and notifies the daemon's per-opId `turn_failed` emitter once. */
+	#failCloudTurn(session: ManagedSession, reason?: string): boolean {
+		if (!session.cloudTurnActive) return false;
+		const failedOpId = session.cloudTurnOpId;
+		session.cloudTurnActive = false;
+		session.cloudTurnHumanHinted = undefined;
+		session.cloudTurnAdmissionId = undefined;
+		session.cloudTurnOpId = undefined;
+		session.runningTurnEpoch = undefined;
+		this.#onCloudTurnFailed?.(session.record.agentId, failedOpId, reason);
+		return true;
 	}
 
 	/** Consumes the completion marker for an in-flight Cloud turn (returns undefined for Human turns). */
@@ -4098,21 +4162,20 @@ export class AgentManager {
 		session.cloudTurnOpId = params.opId;
 		session.runningTurnEpoch = params.botEpoch ?? session.cloud?.botEpoch ?? 0;
 		session.cloudTurnHumanHinted = params.humanHinted === true;
-		if (session.hydrating) await session.hydrating.catch(() => {});
-		await this.#ensureHydrated(session, { queueIfFull: true });
-		const worker = session.worker;
-		if (!worker) {
-			session.cloudTurnActive = false;
-			session.cloudTurnAdmissionId = undefined;
-			session.cloudTurnOpId = undefined;
-			throw new NodeError("exited", `agent ${agentId} worker is not running`);
-		}
-		const command: AgentCommand = {
-			type: "prompt",
-			message: params.message,
-			...(params.images ? { images: params.images } : {}),
-		};
 		try {
+			// Hydration/startup timeout and missing-worker failures take the exact same per-opId
+			// failure path as prompt IPC timeout/rejection (`#onCloudTurnFailed` -> daemon atomic
+			// settle + `turn_failed` exactly once); never let a startup timeout settle early
+			// without `turn_failed`.
+			if (session.hydrating) await session.hydrating.catch(() => {});
+			await this.#ensureHydrated(session, { queueIfFull: true });
+			const worker = session.worker;
+			if (!worker) throw new NodeError("exited", `agent ${agentId} worker is not running`);
+			const command: AgentCommand = {
+				type: "prompt",
+				message: params.message,
+				...(params.images ? { images: params.images } : {}),
+			};
 			return await this.#sendWorkerRequest<AgentCommandResponse>(
 				worker,
 				"cmd",
@@ -4126,14 +4189,13 @@ export class AgentManager {
 						...(params.botEpoch !== undefined ? { botEpoch: params.botEpoch } : {}),
 					},
 				}),
-				{ command: "prompt", timeoutError: "agent prompt timed out" },
+				{ command: "prompt", timeoutError: "agent prompt timed out", timeoutMs: process.env.PIKA_NODE_AGENT_COMMAND_TIMEOUT_MS ? Math.max(1, Math.floor(Number(process.env.PIKA_NODE_AGENT_COMMAND_TIMEOUT_MS) || 0)) || undefined : undefined },
 			);
 		} catch (error) {
-			session.cloudTurnActive = false;
-			session.cloudTurnHumanHinted = undefined;
-			session.cloudTurnAdmissionId = undefined;
-			session.cloudTurnOpId = undefined;
-			session.runningTurnEpoch = undefined;
+			// Any post-reservation failure (hydration/startup timeout, worker missing, prompt IPC
+			// rejection/timeout, worker exit racing the reply) settles the Cloud turn as failed
+			// exactly once by opId. `#failCloudTurn` is idempotent via the active marker.
+			this.#failCloudTurn(session, error instanceof Error ? error.message : String(error));
 			throw error;
 		}
 	}

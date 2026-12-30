@@ -666,6 +666,21 @@ export interface CloudAgentEventFrame {
 	summary?: string;
 	admissionId?: string;
 	opId?: string;
+	/** Structured turn usage parsed by `parse_cloud_agent_event_usage` (`ws_hub/lifecycle.rs`). */
+	usage?: CloudAgentEventUsage;
+}
+
+/**
+ * Wire shape accepted by `parse_cloud_agent_event_usage` in
+ * `crates/pika-backend/src/ws_hub/lifecycle.rs` (`turnUuid` is required; other fields default to 0/`""`).
+ */
+export interface CloudAgentEventUsage {
+	turnUuid: string;
+	usdMicros: number;
+	tokens: number;
+	pricingStatus: "priced" | "unpriced";
+	priceSourceVersion: string;
+	periodKey?: string;
 }
 
 export interface SourceTransitionRow {
@@ -889,6 +904,7 @@ export function buildCloudAgentEventFrameFromTransition(
 	const admissionId =
 		typeof payload.admissionId === "string" && payload.admissionId.length > 0 ? payload.admissionId : undefined;
 	const opId = typeof payload.opId === "string" && payload.opId.length > 0 ? payload.opId : undefined;
+	const usage = parseCloudAgentEventUsage(payload.usage);
 
 	return {
 		type: "cloud_agent.event",
@@ -904,6 +920,39 @@ export function buildCloudAgentEventFrameFromTransition(
 		...(summary ? { summary } : {}),
 		...(admissionId ? { admissionId } : {}),
 		...(opId ? { opId } : {}),
+		...(usage ? { usage } : {}),
+	};
+}
+
+/**
+ * Normalizes a persisted transition `usage` payload into the exact wire shape accepted by
+ * `parse_cloud_agent_event_usage` (trimmed non-empty `turnUuid` required; numbers clamped to
+ * non-negative safe integers; `pricingStatus` defaults from `usdMicros` like the Rust parser).
+ */
+export function parseCloudAgentEventUsage(raw: unknown): CloudAgentEventUsage | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const turnUuid = typeof obj.turnUuid === "string" ? obj.turnUuid.trim() : "";
+	if (!turnUuid) return undefined;
+	const nonNegSafeInt = (value: unknown): number =>
+		typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+	const usdMicros = nonNegSafeInt(obj.usdMicros);
+	const tokens = nonNegSafeInt(obj.tokens);
+	const pricingStatus: "priced" | "unpriced" =
+		obj.pricingStatus === "priced" || obj.pricingStatus === "unpriced"
+			? obj.pricingStatus
+			: usdMicros > 0
+				? "priced"
+				: "unpriced";
+	const priceSourceVersion = typeof obj.priceSourceVersion === "string" ? obj.priceSourceVersion.trim() : "";
+	const periodKey = typeof obj.periodKey === "string" && obj.periodKey.trim().length > 0 ? obj.periodKey.trim() : undefined;
+	return {
+		turnUuid,
+		usdMicros,
+		tokens,
+		pricingStatus,
+		priceSourceVersion,
+		...(periodKey ? { periodKey } : {}),
 	};
 }
 
