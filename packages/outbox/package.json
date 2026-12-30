@@ -1,6 +1,6 @@
 {
 	"name": "@pika/outbox",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"private": true,
 	"description": "One durable local outbox for owner writes: entries, four states, atomic writes, revisions, page-end copies, and single-window claiming.",
 	"type": "module",

@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-text",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"private": true,
 	"description": "Headless model of Pika text documents: Markdown source in a Y.Text, its rich-text projection, block addresses, anchors, and agent edits.",
 	"type": "module",

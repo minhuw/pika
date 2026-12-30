@@ -1,6 +1,6 @@
 {
 	"name": "@pika/docs-source",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"private": true,
 	"description": "Typst and web page document types: model, anchors, and agent interface. No DOM required.",
 	"type": "module",

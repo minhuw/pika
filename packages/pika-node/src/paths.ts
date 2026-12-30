@@ -6,8 +6,8 @@ import { chmod, copyFile, open, rename, stat, truncate } from "node:fs/promises"
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export const VERSION = "0.10.0";
-export const BUILD_NUMBER = 12;
+export const VERSION = "0.11.0";
+export const BUILD_NUMBER = 13;
 
 /** Compile-time release-freeze gate for RFC-011 LSP support. */
 export const LSP_ENABLED: boolean = true;
