@@ -17,7 +17,7 @@ import {
 	resolveWorkspaceFile,
 	type WorkspaceRecentFileIndex,
 } from "../../components/FileTypeIcon";
-import { BUTTON, cx } from "../../components/ui";
+import { Button, cn } from "../../components/ui";
 import {
 	PREWARM_DEBOUNCE_MS,
 	reconcileOptimisticPromptsWithEntries,
@@ -682,16 +682,16 @@ export type AgentThreadController = ReturnType<typeof useAgentThreadController>;
 export function LoadEarlierEntriesButton({ disabled, showLoading, onClick, dataAttr }: { disabled: boolean; showLoading: boolean; onClick: () => void; dataAttr?: string }) {
 	return (
 		<div className="flex justify-center">
-			<button
+			<Button
 				type="button"
+				variant="secondary"
 				disabled={disabled}
 				onClick={onClick}
-				className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-ui")}
 				{...(dataAttr ? { [dataAttr]: "" } : {})}
 			>
 				{showLoading && <WorkingRing size={14} />}
 				<span>{showLoading ? "Loading earlier entries…" : "Load earlier entries"}</span>
-			</button>
+			</Button>
 		</div>
 	);
 }
@@ -727,7 +727,7 @@ export function SlashAutocompleteOptions({
 						onMouseDown={(e) => e.preventDefault()}
 						onMouseEnter={() => onHover(index)}
 						onClick={() => onPick(index)}
-						className={cx("flex min-h-7 cursor-default items-center gap-2 px-2 py-1 text-meta text-ink select-none", optionRadius, active && "bg-menu-hi")}
+						className={cn("flex min-h-7 cursor-default items-center gap-2 px-2 py-1 text-meta text-ink select-none", optionRadius, active && "bg-menu-hi")}
 					>
 						<span className="shrink-0 font-mono text-meta font-medium text-ink">/{sanitize(cmd.name)}</span>
 						{cmd.description && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(cmd.description)}</span>}

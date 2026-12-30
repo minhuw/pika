@@ -2,7 +2,7 @@
 import { UserRound } from "lucide-react";
 import { formatDateTime } from "../lib/format";
 import { uiIcon } from "./icons";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 // The agent spark, drawn at half ink weight: the same four-point path as Lucide's `Sparkle` in its 24-unit canvas, set
 // into a wider 27.4-unit canvas so that at the standard 14px viewport it paints about 9-10px (with a ~0.77px stroke)
@@ -27,7 +27,7 @@ export function Avatar({ kind, working = false }: { kind: "owner" | "agent"; wor
 	return (
 		<span
 			aria-hidden="true"
-			className={cx(
+			className={cn(
 				"relative inline-flex size-5 shrink-0 items-center justify-center rounded-full select-none",
 				kind === "owner" ? "bg-person text-on-person" : "bg-agent text-on-agent",
 			)}

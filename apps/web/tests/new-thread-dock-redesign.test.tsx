@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { PortalContainer } from "../src/components/ui-shadcn/portal";
+import { PortalContainer } from "../src/components/ui/portal";
 import { PikaApi } from "../src/lib/api";
 import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";
 import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";

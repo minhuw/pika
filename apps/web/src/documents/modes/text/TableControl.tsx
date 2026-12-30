@@ -12,7 +12,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import type { ModeProps } from "../../mode";
 import { focusAfterChoice } from "../../returnFocus";

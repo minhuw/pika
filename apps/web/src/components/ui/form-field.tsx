@@ -58,24 +58,34 @@ export function FormError({ className, children, ...props }: FormErrorProps) {
 	);
 }
 
-export interface FormFieldProps {
+export interface FieldProps {
 	label: ReactNode;
 	htmlFor?: string;
 	labelClassName?: string;
 	className?: string;
 	hint?: ReactNode;
 	error?: string;
+	required?: boolean;
 	children: ReactNode;
 }
 
-export function FormField({ label, htmlFor, labelClassName, className, hint, error, children }: FormFieldProps) {
+export type FormFieldProps = FieldProps;
+
+export function Field({ label, htmlFor, labelClassName, className, hint, error, required, children }: FieldProps) {
 	return (
-		<div className={cn("space-y-1", className)}>
-			<label htmlFor={htmlFor} className={cn("block text-ui text-muted", labelClassName)}>
+		<div data-slot="field" className={cn("space-y-1", className)}>
+			<label htmlFor={htmlFor} className={cn("block text-ui font-medium text-muted", labelClassName)}>
 				{label}
+				{required && (
+					<span aria-hidden="true" className="ml-0.5 text-red">
+						*
+					</span>
+				)}
 			</label>
 			{children}
 			{error ? <FormError>{error}</FormError> : hint ? <p className="text-meta text-subtle">{hint}</p> : null}
 		</div>
 	);
 }
+
+export { Field as FormField };

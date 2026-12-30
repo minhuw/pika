@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { PlainTextarea } from "../components/PlainField";
 import { Icon, uiIcon } from "../components/icons";
 import { ShortcutKeys } from "../components/Keycap";
-import { Callout, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
-import { Input } from "../components/ui-shadcn/input";
+import { Callout, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { storageKey } from "../lib/storage";
 import {
 	ACTIONS,
@@ -154,7 +154,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 	const customCount = preview.custom.size;
 
 	return (
-		<div className={cx("text-ui", className)} data-keys-recording={recording ?? undefined}>
+		<div className={cn("text-ui", className)} data-keys-recording={recording ?? undefined}>
 			{/* Toolbar: Filter + Reset custom + JSON toggle */}
 			<div className="flex flex-wrap items-center gap-2">
 				<div className="relative min-w-[180px] flex-1">
@@ -307,7 +307,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 														aria-label={isRecording ? `Recording shortcut for ${spec.label}` : `Rebind ${spec.label}`}
 														title={isRecording ? "Press a key combination (Esc to cancel)" : "Click to record a new shortcut"}
 														data-record-key={spec.id}
-														className={cx(
+														className={cn(
 															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-xs border px-2 font-sans text-ui transition-colors duration-[120ms]",
 															isRecording
 																? "border-blue-glyph bg-page font-medium text-ink outline-2 outline-offset-[-1px] outline-blue-glyph"

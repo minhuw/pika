@@ -1,9 +1,9 @@
 import { type FocusEvent, type InputHTMLAttributes, type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icons, uiIcon } from "../../components/icons";
-import { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } from "../../components/ui-shadcn/autocomplete";
-import { Button } from "../../components/ui-shadcn/button";
-import { Input } from "../../components/ui-shadcn/input";
-import { cn } from "../../components/ui-shadcn/utils";
+import { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } from "../../components/ui/autocomplete";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { cn } from "../../components/ui/utils";
 import { homePath } from "../client";
 import { expandHome } from "../files";
 import { FolderPickerDialog, type FolderQuickRoot, normalizeFolderPath, resolveAbsFolderPath } from "./FolderPickerDialog";
@@ -342,6 +342,7 @@ export function FolderPathField({
 						<Input
 							ref={inputRef}
 							id={inputId}
+							mono
 							value={value}
 							placeholder={placeholder}
 							disabled={disabled}

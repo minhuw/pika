@@ -13,7 +13,7 @@ import {
 	parseInlineFileRef,
 } from "./FileTypeIcon";
 import { InteractiveMarkdownTable } from "./InteractiveMarkdownTable";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export interface MarkdownFileTarget {
 	path: string;
@@ -337,7 +337,7 @@ export const Markdown = memo(function Markdown({
 	streamingState?: "settled";
 }) {
 	return (
-		<div className={cx("prose-pika", className)} data-streaming-markdown={streamingState}>
+		<div className={cn("prose-pika", className)} data-streaming-markdown={streamingState}>
 			<ReactMarkdown
 				remarkPlugins={REMARK_PLUGINS}
 				rehypePlugins={highlightMentions ? REHYPE_MENTIONS : undefined}

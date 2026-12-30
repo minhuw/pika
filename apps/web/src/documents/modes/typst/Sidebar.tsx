@@ -4,9 +4,9 @@ import type { DocumentSession } from "@pika/documents";
 import { MoreHorizontal, Plus } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui-shadcn/dropdown-menu";
-import { Input } from "../../../components/ui-shadcn/input";
+import { cn } from "../../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu";
+import { Input } from "../../../components/ui/input";
 import { isFolderSession } from "../../files/folder";
 import { errorText, isComposing, useComposition, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -41,12 +41,13 @@ function NameField({ session, of, initial, label, field: title, check, write, on
 		<>
 			<Input
 				autoFocus
+				mono
 				aria-label={label}
 				aria-invalid={field.reason !== undefined}
 				aria-describedby={field.reason === undefined ? undefined : problem}
 				{...composition}
 				value={field.words}
-				className="px-[7px] font-sans"
+				className="px-[7px]"
 				onFocus={(event) => event.target.select()}
 				onChange={(event) => field.type(event.target.value)}
 				onBlur={field.commit}
@@ -147,7 +148,7 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 				<button
 					type="button"
 					aria-current={file.id === activeId ? "location" : undefined}
-					className={cx(ROW, "group-hover:bg-hover", hasMenu && "pr-8", file.id === activeId ? "font-medium text-ink" : "text-muted group-hover:text-ink")}
+					className={cn(ROW, "group-hover:bg-hover", hasMenu && "pr-8", file.id === activeId ? "font-medium text-ink" : "text-muted group-hover:text-ink")}
 					title={file.path}
 					disabled={!file.text && !Asset}
 					onClick={() => controller.open(file.id)}
@@ -205,7 +206,7 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 				{canEditFiles && (
 					<li>
 						<DropdownMenu>
-							<DropdownMenuTrigger className={cx(ROW, "text-subtle hover:bg-hover hover:text-ink")} data-typst-add="">
+							<DropdownMenuTrigger className={cn(ROW, "text-subtle hover:bg-hover hover:text-ink")} data-typst-add="">
 								<Plus {...uiIcon(14)} />
 								Add
 							</DropdownMenuTrigger>
@@ -238,7 +239,7 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 							<li key={heading.start}>
 								<button
 									type="button"
-									className={cx(ROW, "text-muted hover:bg-hover hover:text-ink", heading.level > base && "text-meta")}
+									className={cn(ROW, "text-muted hover:bg-hover hover:text-ink", heading.level > base && "text-meta")}
 									style={{ paddingLeft: 8 + 12 * (heading.level - base) }}
 									onClick={() => controller.show({ path: active.path, start: heading.start, end: heading.start })}
 								>

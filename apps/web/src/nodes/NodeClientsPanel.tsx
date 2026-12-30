@@ -1,8 +1,8 @@
 import { QrCode as QrCodeIcon } from "lucide-react";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Icon, uiIcon } from "../components/icons";
-import { BUTTON, Callout, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Callout } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { ApiContext } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatRelative } from "../lib/format";
@@ -160,15 +160,17 @@ function LegacyPendingApproveButton({
 		cooldownKey: listGuardKey,
 	});
 	return (
-		<button
+		<Button
 			type="button"
-			className={cx(BUTTON.primary, "h-7 px-2.5 text-ui max-sm:h-11")}
+			variant="default"
+			size="sm"
+			className="max-sm:h-11"
 			disabled={disabled}
 			onClick={approveGuard.onClick}
 			data-allow-client={entry.fingerprint}
 		>
 			Approve
-		</button>
+		</Button>
 	);
 }
 
@@ -188,15 +190,17 @@ function GuardedRemoveButton({
 		cooldownKey: listGuardKey,
 	});
 	return (
-		<button
+		<Button
 			type="button"
-			className={cx(BUTTON.quiet, "h-7 px-2 text-ui text-red hover:bg-red-soft hover:text-red max-sm:h-11")}
+			variant="ghost"
+			size="sm"
+			className="px-2 text-red hover:bg-red-soft hover:text-red max-sm:h-11"
 			disabled={disabled}
 			onClick={guard.onClick}
 			data-remove-client={fingerprint}
 		>
 			Remove
-		</button>
+		</Button>
 	);
 }
 
@@ -747,15 +751,17 @@ export function NodeClientsPanel({
 							</Button>
 						))
 					) : (
-						<button
+						<Button
 							type="button"
-							className={cx(BUTTON.quiet, "h-7 px-2 text-ui max-sm:h-11")}
+							variant="ghost"
+							size="sm"
+							className="px-2 max-sm:h-11"
 							disabled={loading}
 							onClick={() => void load()}
 							data-refresh-clients-btn=""
 						>
 							Refresh
-						</button>
+						</Button>
 					)}
 				</div>
 			</div>

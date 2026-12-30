@@ -1,6 +1,6 @@
 import { Link as OwnerLink } from "react-router";
 import { PikaLink as Link } from "../components/PikaLink";
-import { BUTTON, cx, PAGE_COLUMN } from "../components/ui";
+import { buttonVariants, cn, PAGE_COLUMN } from "../components/ui";
 import { useApi } from "../lib/api";
 import { inGuestView, setGuestView } from "../lib/guestView";
 
@@ -9,7 +9,7 @@ export function NotFoundPage({ what = "page" }: { what?: string }) {
 	// published. The note is the owner's alone; visitors get the plain page.
 	const ownerNote = useApi().publicView && what === "session" && inGuestView();
 	return (
-		<div className={cx(PAGE_COLUMN, "pt-8")} data-state="not-found">
+		<div className={cn(PAGE_COLUMN, "pt-8")} data-state="not-found">
 			<h1 className="text-title font-semibold">This {what} doesn’t exist</h1>
 			<p className="mt-2 text-talk text-muted">
 				<span className="tnum">404.</span> It may not have been uploaded yet, or the link is wrong.
@@ -23,7 +23,7 @@ export function NotFoundPage({ what = "page" }: { what?: string }) {
 					to share it.
 				</p>
 			)}
-			<Link to="/" className={cx(BUTTON.secondary, "mt-6")}>
+			<Link to="/" className={cn(buttonVariants({ variant: "secondary" }), "mt-6")}>
 				Back to sessions
 			</Link>
 		</div>

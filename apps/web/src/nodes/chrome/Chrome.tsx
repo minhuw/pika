@@ -8,7 +8,7 @@
 import { ChevronDown, GitBranch, PanelRight, Search, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { MajorMode, ShellDomain } from "../workspace/majorMode";
 import { ModeArcSwitcher, type ModeActivityMap, type SwitcherEntry } from "./ModeArcSwitcher";
@@ -24,12 +24,12 @@ function SearchGlyph() {
 }
 
 function HighlightsGlyph({ open = false }: { open?: boolean }) {
-	return <PanelRight {...uiIcon(16)} className={cx("shrink-0", open && "text-ink")} />;
+	return <PanelRight {...uiIcon(16)} className={cn("shrink-0", open && "text-ink")} />;
 }
 
 /** Crisp Lucide right-docked Companion Agent toggle glyph (`[◨]`). */
 export function CompanionGlyph({ open }: { open: boolean }) {
-	return <PanelRight {...uiIcon(16)} className={cx("shrink-0", open && "text-ink")} />;
+	return <PanelRight {...uiIcon(16)} className={cn("shrink-0", open && "text-ink")} />;
 }
 
 /** Crisp Lucide bottom terminal drawer toggle glyph (`[>_]`). */
@@ -142,7 +142,7 @@ export function WorkspaceTopStrip({
 
 	return (
 		<header
-			className={cx(
+			className={cn(
 				"flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-page pr-3.5 max-sm:gap-1 max-sm:px-1.5",
 				topBar.className ?? "pl-4",
 			)}
@@ -175,7 +175,7 @@ export function WorkspaceTopStrip({
 								aria-haspopup={place.onOpen ? "menu" : undefined}
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
-								className={cx(
+								className={cn(
 									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost disabled:opacity-60",
 									place.open && "bg-active text-ink",
 								)}
@@ -264,7 +264,7 @@ export function WorkspaceTopStrip({
 				{(domain === "documents" || (domain === "agents" && majorMode !== "agent")) && companion && (
 					<button
 						type="button"
-						className={cx(BAR_BUTTON, "max-sm:size-11")}
+						className={cn(BAR_BUTTON, "max-sm:size-11")}
 						aria-pressed={companion.open}
 						aria-label={companion.open ? "Hide companion agent" : "Show companion agent"}
 						data-active={companion.open ? "true" : undefined}
@@ -296,7 +296,7 @@ export function WorkspaceTopStrip({
 						<HighlightsGlyph open={highlights.open} />
 						{(highlights.hasActivity || highlights.hasAlert) && !highlights.open && (
 							<span
-								className={cx(
+								className={cn(
 									"pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full ring-2 ring-page",
 									highlights.hasAlert ? "bg-yellow-glyph" : "bg-blue-glyph",
 								)}

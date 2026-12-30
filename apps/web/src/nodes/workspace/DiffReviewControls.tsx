@@ -2,7 +2,7 @@ import { Plus, X } from "lucide-react";
 import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
 import { useEffect, useState, type FormEvent } from "react";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { NodeRequestError } from "../channel";
 import { sanitize, type Expected } from "../contract";
 import type { DiffTab, EditorStore } from "../editor";
@@ -180,7 +180,7 @@ export function InlineReviewNoteComposer({
 					onChange={(event) => setLineDraft(event.target.value)}
 					aria-label="Review note line range"
 					data-review-note-line=""
-					className={cx(NOTE_INPUT_CLASS, "w-16 px-1.5 font-mono text-meta")}
+					className={cn(NOTE_INPUT_CLASS, "w-16 px-1.5 font-mono text-meta")}
 				/>
 			</label>
 			<PlainInput
@@ -196,9 +196,9 @@ export function InlineReviewNoteComposer({
 				placeholder={`Add review note for ${sanitize(baseName(file))}…`}
 				aria-label="Review note"
 				data-review-note-input=""
-				className={cx(NOTE_INPUT_CLASS, "min-w-[200px] flex-1 px-2 text-ui placeholder:text-subtle")}
+				className={cn(NOTE_INPUT_CLASS, "min-w-[200px] flex-1 px-2 text-ui placeholder:text-subtle")}
 			/>
-			<button type="submit" disabled={text.trim().length === 0} data-review-note-submit="" className={cx(PRIMARY_CHIP_BTN, "px-2.5 disabled:opacity-35")}>
+			<button type="submit" disabled={text.trim().length === 0} data-review-note-submit="" className={cn(PRIMARY_CHIP_BTN, "px-2.5 disabled:opacity-35")}>
 				Add note
 			</button>
 			<button type="button" onClick={() => onOpenChange(false)} className="inline-flex h-6 items-center rounded-xs px-2 text-meta ws-ghost">
@@ -224,7 +224,7 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 		<section
 			aria-label={`Review notes (${comments.length})`}
 			data-review-comments-card=""
-			className={cx(
+			className={cn(
 				"ws-float-card flex w-[300px] max-w-[calc(100%-24px)] flex-col gap-2 rounded-md border border-line bg-page p-2.5 text-meta text-ink",
 				className,
 			)}
@@ -245,7 +245,7 @@ export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments,
 							if (prompt) void onSendToAgent(prompt);
 						}}
 						data-send-review-comments=""
-						className={cx(PRIMARY_CHIP_BTN, "px-2 disabled:opacity-40")}
+						className={cn(PRIMARY_CHIP_BTN, "px-2 disabled:opacity-40")}
 					>
 						{sending ? "Sending…" : "Send to Agent"}
 					</button>

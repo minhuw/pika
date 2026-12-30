@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 import { PlainInput } from "../components/PlainField";
-import { BUTTON, Callout, cx, Dialog } from "../components/ui";
+import { Button, Callout, Dialog, DialogContent, DialogTitle } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
@@ -67,9 +67,9 @@ function JoinPairLinkStep({ onSubmit }: { onSubmit: (parsed: ParsedPairLink) => 
 					className="h-7 min-w-0 flex-1 rounded-xs border border-line-strong bg-raised px-2.5 font-mono text-meta text-ink outline-none focus:border-blue-glyph"
 					data-join-pair-link-input=""
 				/>
-				<button type="submit" className={BUTTON.primary} data-join-pair-link-submit="">
+				<Button type="submit" variant="default" data-join-pair-link-submit="">
 					Continue
-				</button>
+				</Button>
 			</div>
 			{error && (
 				<p role="alert" className="text-meta text-red">
@@ -103,6 +103,7 @@ function RouterAwareJoinPairLinkStep({ onClose, onPairLink }: { onClose: () => v
  */
 export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose, onPairLink }: AddNodeModalProps) {
 	const api = useApi();
+	const titleId = useId();
 	const desktop = useDesktop();
 	const inRouter = useInRouterContext();
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
@@ -159,8 +160,16 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose, on
 	const joinCommand = `pika-node join ${serverUrl}`;
 
 	return (
-		<Dialog title="Add Node" onCancel={onClose} label="Add Node">
-			<div className="mt-3 space-y-3 text-ui" data-add-node-modal="">
+		<Dialog
+			open
+			modal
+			onOpenChange={(open) => {
+				if (!open) onClose();
+			}}
+		>
+			<DialogContent aria-labelledby={titleId} data-dialog="Add Node">
+				<DialogTitle id={titleId}>Add Node</DialogTitle>
+				<div className="mt-3 space-y-3 text-ui" data-add-node-modal="">
 				{!pinnedTicket ? (
 					<form
 						className="space-y-3"
@@ -194,24 +203,26 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose, on
 							<Callout tone="red">
 								<div>{error}</div>
 								{forbidden && desktopBridge && webNodesUrl && (
-									<button
+									<Button
 										type="button"
+										variant="secondary"
+										size="sm"
 										onClick={() => void desktopBridge.openExternal(webNodesUrl)}
-										className={cx(BUTTON.secondary, "mt-2 h-7 px-2.5 text-ui")}
+										className="mt-2"
 										data-add-node-open-browser=""
 									>
 										Open Web Hub in Browser ↗
-									</button>
+									</Button>
 								)}
 							</Callout>
 						)}
 						<div className="flex justify-end gap-2 pt-2">
-							<button type="button" className={BUTTON.secondary} onClick={onClose}>
+							<Button type="button" variant="secondary" onClick={onClose}>
 								Cancel
-							</button>
-							<button type="submit" className={BUTTON.primary} disabled={busy} data-mint-join-ticket="">
+							</Button>
+							<Button type="submit" variant="default" disabled={busy} data-mint-join-ticket="">
 								{busy ? "Generating…" : "Generate Join Ticket"}
-							</button>
+							</Button>
 						</div>
 					</form>
 				) : (
@@ -278,13 +289,14 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose, on
 							/>
 						) : null}
 						<div className="flex justify-end pt-2">
-							<button type="button" className={BUTTON.secondary} onClick={onClose}>
+							<Button type="button" variant="secondary" onClick={onClose}>
 								Done
-							</button>
+							</Button>
 						</div>
 					</div>
 				)}
-			</div>
+				</div>
+			</DialogContent>
 		</Dialog>
 	);
 }

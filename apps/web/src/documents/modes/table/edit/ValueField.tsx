@@ -4,7 +4,7 @@
  */
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../../components/ui";
+import { cn } from "../../../../components/ui";
 import { historyOf } from "../../../../lib/fieldHistory";
 import { isComposing, useComposition } from "../../../hooks";
 import { fits } from "../CellView";
@@ -126,7 +126,7 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 
 	return (
 		<div className="relative flex min-h-7 min-w-0 flex-1 items-start" data-value-field={column.id}>
-			<div aria-hidden="true" className={cx("flex min-h-7 min-w-0 flex-1 items-start px-2 py-1", textClass, editing && "invisible")}>
+			<div aria-hidden="true" className={cn("flex min-h-7 min-w-0 flex-1 items-start px-2 py-1", textClass, editing && "invisible")}>
 				{children}
 			</div>
 			<textarea
@@ -168,7 +168,7 @@ export function ValueField({ label, children, autoOpen = false, textClass = "tex
 					// Another window took the focus: the field stays open.
 					if (document.activeElement !== event.currentTarget && !settling.current) editor.leave();
 				}}
-				className={cx(
+				className={cn(
 					"absolute inset-x-0 top-0 block w-full resize-none rounded-xs px-2 py-1 text-ink",
 					textClass,
 					editing

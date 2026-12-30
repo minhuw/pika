@@ -1,8 +1,8 @@
 import { ChevronRight } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
@@ -101,7 +101,7 @@ function HudPopoverCard(props: {
 				onMouseDown={(e) => e.nativeEvent.stopPropagation()}
 				onMouseEnter={props.onMouseEnter}
 				onMouseLeave={props.onMouseLeave}
-				className={cx(
+				className={cn(
 					"surface-popover max-w-[calc(100vw-24px)] rounded-md border border-menu-line bg-float font-sans text-meta text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
 					props.paddingClass ?? "p-3.5",
 					props.widthClass,
@@ -131,7 +131,7 @@ function HudRingPanelSwitcher({ activePanel, onSelect }: { activePanel: HudStrip
 					aria-selected={activePanel === panel}
 					data-hud-ring-panel={panel}
 					onClick={() => onSelect(panel)}
-					className={cx(
+					className={cn(
 						"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 						activePanel === panel ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 					)}
@@ -187,7 +187,7 @@ function HudBreakdownRow(props: {
 
 function HudProportionalBar({ items, total, className }: { items: readonly { key: string; val: number; color: string }[]; total: number; className?: string }) {
 	return (
-		<div className={cx("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft", className)}>
+		<div className={cn("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft", className)}>
 			{items.map((row) =>
 				row.val > 0 && total > 0 ? (
 					<div key={row.key} className="h-full min-w-[2px]" style={{ width: `${((row.val / total) * 100).toFixed(2)}%`, background: row.color }} />
@@ -198,7 +198,7 @@ function HudProportionalBar({ items, total, className }: { items: readonly { key
 }
 
 function HudEmptyNotice({ text, centered = true }: { text: string; centered?: boolean }) {
-	return <div className={cx("mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-meta text-subtle", centered && "text-center")}>{text}</div>;
+	return <div className={cn("mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-meta text-subtle", centered && "text-center")}>{text}</div>;
 }
 
 /** Integrated top telemetry status strip inside `.surface-composer` with five mutually-exclusive popovers. */
@@ -462,7 +462,7 @@ export function ContextTelemetryTrigger({
 			"aria-haspopup": "dialog" as const,
 			"aria-label": ariaLabel,
 			"aria-expanded": open,
-			className: cx(HUD_TRIGGER_BASE, extraClass, open && "bg-hover text-ink"),
+			className: cn(HUD_TRIGGER_BASE, extraClass, open && "bg-hover text-ink"),
 		};
 	};
 
@@ -473,7 +473,7 @@ export function ContextTelemetryTrigger({
 			ref={wrapRef}
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
-			className={cx("group/hud relative flex items-center justify-between gap-2 font-sans text-meta text-muted select-none", variant === "ring" ? "h-7" : "h-7 rounded-t-md px-3")}
+			className={cn("group/hud relative flex items-center justify-between gap-2 font-sans text-meta text-muted select-none", variant === "ring" ? "h-7" : "h-7 rounded-t-md px-3")}
 		>
 			{variant !== "ring" ? (
 			<>
@@ -511,7 +511,7 @@ export function ContextTelemetryTrigger({
 				{...triggerProps(
 					"context",
 					compacting ? "Compacting context…" : contextMap.hasData ? `Context ${contextMap.pct}% used — hover or click for context breakdown` : "Inspect context usage details",
-					cx("min-w-0 flex-1 justify-center gap-2", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
+					cn("min-w-0 flex-1 justify-center gap-2", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
 				)}
 				aria-busy={compacting || undefined}
 				data-hud-telemetry-trigger=""
@@ -535,7 +535,7 @@ export function ContextTelemetryTrigger({
 							))}
 						</span>
 						{contextMap.hasData && (
-							<span className={cx("shrink-0 font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+							<span className={cn("shrink-0 font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
 								{contextMap.pct}%
 							</span>
 						)}
@@ -584,7 +584,7 @@ export function ContextTelemetryTrigger({
 					{...triggerProps(
 						"context",
 						compacting ? "Compacting context…" : contextMap.hasData ? `Context ${contextMap.pct}% used — click for usage details` : "Inspect usage details",
-						cx("gap-1.5", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
+						cn("gap-1.5", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
 					)}
 					aria-busy={compacting || undefined}
 					data-hud-telemetry-trigger=""
@@ -610,7 +610,7 @@ export function ContextTelemetryTrigger({
 						</svg>
 					)}
 					{contextMap.hasData && (
-						<span className={cx("font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+						<span className={cn("font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
 							{contextMap.pct}%
 						</span>
 					)}
@@ -653,7 +653,7 @@ export function ContextTelemetryTrigger({
 						<div className="flex min-w-0 items-center gap-1.5">
 							<span className="text-ui font-semibold text-ink">Context</span>
 							{contextMap.hasData && (
-								<span className={cx("rounded-xs px-1.5 py-0.5 font-mono text-meta font-medium tnum", severityBadgeTone(contextMap.pct))}>
+								<span className={cn("rounded-xs px-1.5 py-0.5 font-mono text-meta font-medium tnum", severityBadgeTone(contextMap.pct))}>
 									{contextMap.pct}%
 								</span>
 							)}
@@ -672,7 +672,7 @@ export function ContextTelemetryTrigger({
 								data-hud-compact-btn=""
 								data-hud-compacting={compacting ? "true" : undefined}
 								data-context-usage-meter=""
-								className={cx(
+								className={cn(
 									"group/compact relative inline-flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded-sm px-2 text-meta font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
 									compacting ? "bg-soft text-muted" : contextMap.pct >= 75 ? "bg-yellow-soft text-yellow hover:bg-yellow hover:text-page" : "bg-soft text-ink hover:bg-ink hover:text-page",
 								)}
@@ -732,7 +732,7 @@ export function ContextTelemetryTrigger({
 								<span className="font-mono text-subtle">
 									{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
 								</span>
-								<span className={cx("font-mono font-medium", severityTextTone(contextMap.pct))}>{fmtTok(contextMap.remaining)} free</span>
+								<span className={cn("font-mono font-medium", severityTextTone(contextMap.pct))}>{fmtTok(contextMap.remaining)} free</span>
 							</div>
 						</>
 					) : (

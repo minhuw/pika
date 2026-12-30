@@ -20,11 +20,12 @@ import {
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { Icon, uiIcon } from "../components/icons";
 import { LateAction, lateDetail, lateTitle } from "../components/LateFailure";
-import { Button } from "../components/ui-shadcn/button";
+import { Button } from "../components/ui/button";
+import { SegmentedControl } from "../components/ui/segmented-control";
 import type { DocumentMachines } from "../documents/host";
 import type { OpenFileProps } from "../documents/OpenFile";
 import { copyText } from "../lib/clipboard";
-import { BUTTON, Callout, cx, Segmented } from "../components/ui";
+import { Callout, cn } from "../components/ui";
 import { keepLoading, late } from "../lib/late";
 import { onDemand, useLate, whenIdle } from "../lib/onDemand";
 import { readLocal, writeLocal } from "../lib/storage";
@@ -325,9 +326,11 @@ export function Explorer(props: ExplorerProps) {
 					<span className="min-w-0 flex-1 truncate">{homePath(sanitize(root), props.home)}</span>
 					<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 				</button>
-				<button
+				<Button
 					type="button"
-					className={cx(BUTTON.quiet, "h-7 px-1.5", hidden && "text-ink")}
+					variant="ghost"
+					size="sm"
+					className={cn("px-1.5", hidden && "text-ink")}
 					aria-pressed={hidden}
 					{...tip(hidden ? "Hide dotfiles" : "Show dotfiles")}
 					onClick={() => props.onHidden(!hidden)}
@@ -335,7 +338,7 @@ export function Explorer(props: ExplorerProps) {
 				>
 					<Icon name="eye" {...uiIcon(14)} />
 					<span className="sr-only">Show dotfiles</span>
-				</button>
+				</Button>
 			</div>
 			<ReviewCopies files={files} open={(path) => props.onOpenFile(path, "open")} />
 			<div
@@ -703,7 +706,7 @@ function VirtualizedFileTree({
 						aria-expanded={folder ? row.open : undefined}
 						aria-selected={row.path === activePath}
 						data-active={row.path === activePath ? "true" : undefined}
-						className={cx(
+						className={cn(
 							"flex h-7 w-full items-center gap-1.5 rounded-xs pr-2 text-left text-ui ws-nav-row",
 							row.path === activePath && "font-medium",
 						)}
@@ -723,12 +726,12 @@ function VirtualizedFileTree({
 							{folder && (
 								<ChevronRight
 									{...uiIcon(14)}
-									className={cx("motion-safe:transition-transform", row.open && "rotate-90")}
+									className={cn("motion-safe:transition-transform", row.open && "rotate-90")}
 								/>
 							)}
 						</span>
 						<FileTypeIcon path={row.path} isDir={row.entry.kind === "dir"} size={14} />
-						<span className={cx("min-w-0 truncate", row.entry.kind === "symlink" && "italic")}>{sanitize(row.entry.name)}</span>
+						<span className={cn("min-w-0 truncate", row.entry.kind === "symlink" && "italic")}>{sanitize(row.entry.name)}</span>
 					</button>
 				);
 			}
@@ -938,7 +941,7 @@ function DocumentBody(props: Omit<OpenFileProps, "onOpenCode" | "codeNotice" | "
 	const notice = !asked || (!error && !slow) ? undefined : (
 		<div
 			role={error ? "alert" : "status"}
-			className={cx("flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2 text-ui text-ink", error ? "bg-yellow-soft" : "bg-soft")}
+			className={cn("flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2 text-ui text-ink", error ? "bg-yellow-soft" : "bg-soft")}
 			data-code-notice={error?.reason ?? (value ? "ready" : "loading")}
 		>
 			<p className="min-w-0 flex-1 basis-[280px]">
@@ -1063,9 +1066,11 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 					<span className="ml-auto flex shrink-0 items-center gap-1">
 						{showsDiff && (
 							<>
-								<button
+								<Button
 									type="button"
-									className={cx(BUTTON.quiet, "h-6 px-1.5")}
+									variant="ghost"
+									size="xs"
+									className="px-1.5"
 									{...tip("Previous change", "diff.previous")}
 									disabled={!diffChanges}
 									onClick={() => props.diffControl.current?.go("previous")}
@@ -1073,10 +1078,12 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 								>
 									<Icon name="arrowDown" {...uiIcon(14)} className="rotate-180" />
 									<span className="sr-only">Previous change</span>
-								</button>
-								<button
+								</Button>
+								<Button
 									type="button"
-									className={cx(BUTTON.quiet, "h-6 px-1.5")}
+									variant="ghost"
+									size="xs"
+									className="px-1.5"
 									{...tip("Next change", "diff.next")}
 									disabled={!diffChanges}
 									onClick={() => props.diffControl.current?.go("next")}
@@ -1084,8 +1091,8 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 								>
 									<Icon name="arrowDown" {...uiIcon(14)} />
 									<span className="sr-only">Next change</span>
-								</button>
-								<Segmented
+								</Button>
+								<SegmentedControl
 									label="Diff layout"
 									size="sm"
 									value={props.diffInline ? "inline" : "split"}
@@ -1097,9 +1104,9 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 								/>
 							</>
 						)}
-						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-ui")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
+						<Button type="button" variant="ghost" size="xs" className="px-1.5 text-ui" onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
 							Refresh
-						</button>
+						</Button>
 					</span>
 				</div>
 				{hasReviewRow && (
@@ -1214,7 +1221,7 @@ function ChangeRowButton({ change, editorKey, activeKey, onOpen }: { change: Cha
 	return (
 		<button
 			type="button"
-			className={cx(
+			className={cn(
 				"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-ui hover:bg-hover disabled:cursor-default disabled:opacity-60",
 				editorKey === activeKey && "bg-hover font-medium",
 			)}
@@ -1229,7 +1236,7 @@ function ChangeRowButton({ change, editorKey, activeKey, onOpen }: { change: Cha
 				{change.code}
 			</span>
 			<FileTypeIcon path={change.path} size={14} />
-			<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
+			<span className={cn("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
 			{dir && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(dir)}</span>}
 		</button>
 	);
@@ -1437,15 +1444,15 @@ function FileStatus({ tab, store, nodeName, offline }: { tab: FileTab; store: Ed
 					</p>
 					{disk.kind !== "deleted" && (
 						<div className="mt-2 flex flex-wrap gap-2">
-							<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => void store.compare(tab.key, !tab.compare)} data-disk-compare="">
+							<Button type="button" variant="secondary" onClick={() => void store.compare(tab.key, !tab.compare)} data-disk-compare="">
 								{tab.compare ? "Hide comparison" : "Compare"}
-							</button>
-							<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => void store.reload(tab.key)} data-disk-reload="">
+							</Button>
+							<Button type="button" variant="secondary" onClick={() => void store.reload(tab.key)} data-disk-reload="">
 								Reload theirs
-							</button>
-							<button type="button" className={cx(BUTTON.primary, "h-7")} disabled={tab.saving} onClick={() => void store.overwrite(tab.key)} data-disk-overwrite="">
+							</Button>
+							<Button type="button" variant="default" disabled={tab.saving} onClick={() => void store.overwrite(tab.key)} data-disk-overwrite="">
 								Overwrite with mine
-							</button>
+							</Button>
 						</div>
 					)}
 					{tab.compare && disk.kind !== "deleted" && (

@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type WheelEvent } from "react";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 
 export type VisualPinMode = "point" | "region";
 
@@ -352,7 +352,7 @@ export function VisualPinOverlay({
 			onMouseUp={stopMouseLeak}
 			onMouseMove={stopMouseLeak}
 			onWheel={stopWheelLeak}
-			className={cx(
+			className={cn(
 				"absolute inset-0 z-20 cursor-crosshair touch-none bg-black/[0.03] ring-1 ring-inset ring-accent/45 outline-none select-none",
 				className,
 			)}

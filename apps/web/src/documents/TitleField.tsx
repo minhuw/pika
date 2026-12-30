@@ -13,7 +13,7 @@
  */
 import { Holder, OpenField, type Outbox } from "@pika/outbox";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import {
 	type FieldEntryData,
 	findReturnedField,
@@ -312,10 +312,10 @@ export function TitleField(props: TitleFieldProps) {
 	}, [holderRef]);
 
 	return (
-		<span className={cx("flex min-w-0 flex-1", below ? "flex-col gap-1" : "flex-col items-stretch gap-0 sm:flex-row sm:items-center sm:gap-2")}>
+		<span className={cn("flex min-w-0 flex-1", below ? "flex-col gap-1" : "flex-col items-stretch gap-0 sm:flex-row sm:items-center sm:gap-2")}>
 			<input
 				ref={input}
-				className={cx("h-6 min-w-0 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none", !below && "w-full sm:w-auto sm:min-w-28 sm:flex-1", className)}
+				className={cn("h-6 min-w-0 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none", !below && "w-full sm:w-auto sm:min-w-28 sm:flex-1", className)}
 				value={words}
 				aria-label={label}
 				aria-invalid={reason !== undefined}
@@ -346,7 +346,7 @@ export function TitleField(props: TitleFieldProps) {
 				data-inline-rename=""
 			/>
 			{reason !== undefined && (
-				<span id={problem} role="alert" className={cx("min-w-0 text-meta text-red", below ? "break-words" : "truncate leading-4 sm:leading-normal")} title={`Not saved: ${reason}.`} data-name-refused="">
+				<span id={problem} role="alert" className={cn("min-w-0 text-meta text-red", below ? "break-words" : "truncate leading-4 sm:leading-normal")} title={`Not saved: ${reason}.`} data-name-refused="">
 					Not saved: {reason}.
 				</span>
 			)}

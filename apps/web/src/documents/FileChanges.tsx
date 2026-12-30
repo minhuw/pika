@@ -2,7 +2,7 @@
 import type { AgentChange } from "@pika/documents";
 import { Check } from "lucide-react";
 import { uiIcon } from "../components/icons";
-import { Button } from "../components/ui-shadcn/button";
+import { Button } from "../components/ui/button";
 import { DECISION } from "./ChangeBlock";
 import { ChangeNote } from "./ChangeNote";
 import type { FileSession } from "./files/session";

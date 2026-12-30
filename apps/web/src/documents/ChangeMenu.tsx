@@ -14,7 +14,7 @@ import {
 	DropdownMenuSubContent,
 	DropdownMenuSubTrigger,
 	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
+} from "../components/ui/dropdown-menu";
 import { tip } from "../nodes/chrome/Tooltips";
 import { type CopyPicture, pictureNoticeLine } from "../nodes/ReviewCopies";
 import type { DocumentMode, ModeHandle } from "./mode";

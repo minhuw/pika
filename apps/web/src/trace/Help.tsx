@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShortcutKeys } from "../components/Keycap";
-import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../components/ui-shadcn/preview-card";
+import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../components/ui/preview-card";
 import { FAMILIES, FAMILY_LABELS } from "./kinds";
 import { KindBullet } from "./parts";
 

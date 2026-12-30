@@ -19,7 +19,7 @@ import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount } from "../lib/format";
 import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 /** Virtualize `<tbody>` via `@tanstack/react-virtual` once rendered rows exceed this threshold. */
 export const TABLE_VIRTUALIZE_THRESHOLD = 100;
@@ -374,7 +374,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							title="Copy table as CSV"
 							aria-label="Copy CSV"
 							data-md-table-copy-csv=""
-							className={cx(
+							className={cn(
 								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 								copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 							)}
@@ -388,7 +388,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							title="Copy table as Markdown"
 							aria-label="Copy Markdown"
 							data-md-table-copy-md=""
-							className={cx(
+							className={cn(
 								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 								copiedMd ? "text-green" : "text-subtle hover:text-ink",
 							)}
@@ -415,7 +415,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 
 			{!filterOpen && (
 				<div
-					className={cx(
+					className={cn(
 						"absolute top-[7px] right-1.5 z-10 inline-flex items-center gap-0.5 rounded-sm border border-line bg-page p-0.5 transition-opacity duration-150",
 						keepToolbarVisible
 							? "opacity-100"
@@ -449,7 +449,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						title="Copy table as CSV"
 						aria-label="Copy CSV"
 						data-md-table-copy-csv=""
-						className={cx(
+						className={cn(
 							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 							copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 						)}
@@ -463,7 +463,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						title="Copy table as Markdown"
 						aria-label="Copy Markdown"
 						data-md-table-copy-md=""
-						className={cx(
+						className={cn(
 							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 							copiedMd ? "text-green" : "text-subtle hover:text-ink",
 						)}
@@ -474,7 +474,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 				</div>
 			)}
 
-			<div ref={setScrollContainer} data-markdown-table-scroll="" className={cx("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
+			<div ref={setScrollContainer} data-markdown-table-scroll="" className={cn("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
 				<table className="!my-0 !w-full">
 					<thead className={shouldVirtualize ? "sticky top-0 z-[1]" : undefined}>
 						{table.getHeaderGroups().map((headerGroup) => (
@@ -495,7 +495,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 												type="button"
 												onClick={header.column.getToggleSortingHandler()}
 												data-md-table-sort={String(colIdx)}
-												className={cx(
+												className={cn(
 													"group/th flex w-full cursor-pointer items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left transition-colors hover:bg-hover/40",
 																colIdx === 0 && "pl-0",
 													align === "right" && "justify-end",

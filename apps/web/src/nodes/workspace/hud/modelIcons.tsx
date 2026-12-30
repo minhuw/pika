@@ -1,6 +1,6 @@
 import { Box, Check, Gauge, Hourglass, Receipt, TrendingUp, Wrench, Zap } from "lucide-react";
 import { UI_ICON_STROKE } from "../../../components/icons";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import type { ServiceTier } from "./types";
 
 export type CatalogMaker = "claude" | "gemini" | "openai" | "deepseek" | "grok" | "zai" | "kimi" | "qwen" | "mistral" | "minimax" | "other";
@@ -80,7 +80,7 @@ export function MakerLogo({ maker, size = 14, className }: { maker: string; size
 	const paths = MAKER_PATHS[maker];
 	if (paths) {
 		return (
-			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker={maker}>
+			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cn("shrink-0", className)} data-hud-maker={maker}>
 				{paths.map((p, i) => <path key={i} fill={p.fill} fillRule={p.fillRule} opacity={p.opacity} d={p.d} />)}
 			</svg>
 		);
@@ -88,7 +88,7 @@ export function MakerLogo({ maker, size = 14, className }: { maker: string; size
 	if (maker === "mistral" || maker === "minimax") {
 		const isMistral = maker === "mistral";
 		return (
-			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker={maker}>
+			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cn("shrink-0", className)} data-hud-maker={maker}>
 				{isMistral
 					? MISTRAL_RECTS.map(([x, y, w, fill], i) => <rect key={i} x={x} y={y} width={w} height="3.6" fill={fill} />)
 					: MINIMAX_RECTS.map(([x, y, h, fill], i) => <rect key={i} x={x} y={y} width="2.8" height={h} rx="1.4" fill={fill} />)}
@@ -96,7 +96,7 @@ export function MakerLogo({ maker, size = 14, className }: { maker: string; size
 		);
 	}
 	return (
-		<svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={1.45} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cx("shrink-0 text-muted", className)} data-hud-maker={maker}>
+		<svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={1.45} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cn("shrink-0 text-muted", className)} data-hud-maker={maker}>
 			<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" />
 			<circle cx="8" cy="8" r="2.2" />
 		</svg>
@@ -121,7 +121,7 @@ export function CompanyLogo({ company, size = 11, className }: { company: string
 	const paths = COMPANY_PATHS[company];
 	if (!paths) return null;
 	return (
-		<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)}>
+		<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cn("shrink-0", className)}>
 			{paths.map((p, i) => <path key={i} fill={p.fill} d={p.d} />)}
 		</svg>
 	);
@@ -131,7 +131,7 @@ const TIER_ICONS: Readonly<Record<ServiceTier, typeof Gauge>> = { flex: Hourglas
 
 export function ServiceTierIcon({ tier, size = 11, className }: { tier: ServiceTier; size?: number; className?: string }) {
 	const TierIcon = TIER_ICONS[tier];
-	return <TierIcon size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
+	return <TierIcon size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cn("shrink-0", className)} />;
 }
 
 const EFFORT_BAR_HEIGHTS = [3.5, 5.5, 7.5, 9.5, 11.5] as const;
@@ -139,7 +139,7 @@ const EFFORT_BAR_HEIGHTS = [3.5, 5.5, 7.5, 9.5, 11.5] as const;
 export function EffortBars({ bars, muted = false, className }: { bars: number; muted?: boolean; className?: string }) {
 	const activeCount = Math.max(0, Math.min(5, Math.round(bars)));
 	return (
-		<span className={cx("inline-flex h-2.5 items-end gap-[1.5px]", className)} aria-hidden="true" data-hud-effort-bars={activeCount}>
+		<span className={cn("inline-flex h-2.5 items-end gap-[1.5px]", className)} aria-hidden="true" data-hud-effort-bars={activeCount}>
 			{EFFORT_BAR_HEIGHTS.map((height, idx) => {
 				const lit = !muted && idx < activeCount;
 				return <span key={height} className="w-[2px]" style={{ height: `${height}px`, background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)", opacity: lit ? 1 : 0.45 }} />;
@@ -149,24 +149,24 @@ export function EffortBars({ bars, muted = false, className }: { bars: number; m
 }
 
 export const CubeTokensIcon = ({ size = 12, className }: { size?: number; className?: string }) => (
-	<Box size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 text-subtle", className)} />
+	<Box size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cn("shrink-0 text-subtle", className)} />
 );
 export const ReceiptCostIcon = ({ size = 12, className }: { size?: number; className?: string }) => (
-	<Receipt size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 text-subtle", className)} />
+	<Receipt size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cn("shrink-0 text-subtle", className)} />
 );
 export const WrenchToolIcon = ({ size = 11, className }: { size?: number; className?: string }) => (
-	<Wrench size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />
+	<Wrench size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cn("shrink-0", className)} />
 );
 export const CompareIcon = ({ size = 11, className }: { size?: number; className?: string }) => (
-	<TrendingUp size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />
+	<TrendingUp size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cn("shrink-0", className)} />
 );
 export const GreenCheckIcon = ({ size = 11, className }: { size?: number; className?: string }) => (
-	<Check size={size} strokeWidth={2} absoluteStrokeWidth stroke="var(--color-green)" aria-hidden="true" className={cx("shrink-0", className)} />
+	<Check size={size} strokeWidth={2} absoluteStrokeWidth stroke="var(--color-green)" aria-hidden="true" className={cn("shrink-0", className)} />
 );
 
 export function WaterfallIcon({ size = 11, className }: { size?: number; className?: string }) {
 	return (
-		<svg width={size} height={size} viewBox="0 0 14 14" fill="currentColor" aria-hidden="true" className={cx("shrink-0", className)}>
+		<svg width={size} height={size} viewBox="0 0 14 14" fill="currentColor" aria-hidden="true" className={cn("shrink-0", className)}>
 			<rect x="1.5" y="2" width="4.5" height="2" rx="0.6" opacity="0.9" />
 			<rect x="4" y="6" width="6.5" height="2" rx="0.6" opacity="0.75" />
 			<rect x="7.5" y="10" width="5" height="2" rx="0.6" opacity="0.6" />
@@ -176,7 +176,7 @@ export function WaterfallIcon({ size = 11, className }: { size?: number; classNa
 
 export function ParetoIcon({ size = 11, className }: { size?: number; className?: string }) {
 	return (
-		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.45} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cx("shrink-0", className)}>
+		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.45} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cn("shrink-0", className)}>
 			<path d="M2.5 12.5 6.5 7.5 13.5 3.5" strokeDasharray="2.5 2" />
 			<circle cx="6.5" cy="7.5" r="1.6" fill="currentColor" stroke="none" />
 			<circle cx="13.5" cy="3.5" r="1.6" fill="currentColor" stroke="none" />
@@ -187,7 +187,7 @@ export function ParetoIcon({ size = 11, className }: { size?: number; className?
 /** Mechanical compress glyph for context compaction (top & bottom chevrons converge inward on button hover). */
 export function CompactCompressIcon({ size = 12, className }: { size?: number; className?: string }) {
 	return (
-		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cx("shrink-0 overflow-visible", className)}>
+		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cn("shrink-0 overflow-visible", className)}>
 			<path d="M5.25 2.5 8 5.25 10.75 2.5" className="transition-transform duration-150 ease-out group-hover/compact:translate-y-[1.25px]" />
 			<line x1="2.75" y1="8" x2="13.25" y2="8" strokeDasharray="1.6 1.8" className="opacity-75" />
 			<path d="M5.25 13.5 8 10.75 10.75 13.5" className="transition-transform duration-150 ease-out group-hover/compact:-translate-y-[1.25px]" />

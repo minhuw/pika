@@ -4,8 +4,8 @@ import { CloudDeleteConfirmDialog } from "../../cloud/CloudDeleteConfirmDialog";
 import { CloudStatusDot } from "../../cloud/CloudStatusDot";
 import { cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
+import { cn } from "../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
 import { CLOUD_NODE_ID, type CloudConversationSummary, type CloudVerifiedExportReceipt } from "../../lib/cloud";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
@@ -160,7 +160,7 @@ export function ConversationsSidebar({
 					className="flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left ws-nav-row"
 				>
 					<CloudStatusDot status={conv.status} lifecycleState={conv.lifecycleState} size={14} />
-					<span className={cx("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+					<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
 						{title}
 					</span>
 					{isDesynced && (
@@ -185,7 +185,7 @@ export function ConversationsSidebar({
 					{ts !== undefined && <span className={ROW_END}>{shortAgo(ts, now)}</span>}
 				</button>
 				{(onTogglePin || onRepairArchive || onExport || onArchive || onUnarchive || onDelete) && (
-					<div className={cx("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)}>
+					<div className={cn("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)}>
 						<DropdownMenu modal={false}>
 							<DropdownMenuTrigger
 								type="button"
@@ -246,7 +246,7 @@ export function ConversationsSidebar({
 			onClick={() => onToggleArchived(!showArchived)}
 			data-cloud-archived-toggle=""
 			{...tip(showArchived ? "Show active conversations" : "Show archived conversations")}
-			className={cx(
+			className={cn(
 				"inline-flex h-5 items-center rounded-xs px-1.5 text-meta transition-colors",
 				showArchived
 					? "bg-active font-medium text-ink"

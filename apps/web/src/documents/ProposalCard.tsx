@@ -4,8 +4,8 @@ import type { Proposal, ProposalEdit, ProposalPart, ProposalRef } from "@pika/do
 import { Check, ChevronDown, ChevronRight, MessageCircle, RotateCw, X } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
@@ -60,7 +60,7 @@ export function DecisionButton({
 			className={
 				compact
 					? "size-6 shrink-0 rounded-xs p-0 focus-visible:-outline-offset-2"
-					: cx("h-6 rounded-xs text-meta", tight ? "gap-0.5 px-1" : "px-2", primary && "border border-transparent")
+					: cn("h-6 rounded-xs text-meta", tight ? "gap-0.5 px-1" : "px-2", primary && "border border-transparent")
 			}
 			aria-label={label}
 			data-proposal-action={action}
@@ -132,7 +132,7 @@ function SuggestedWords({ edit, field, expanded }: { edit: ProposalEdit; field?:
 	return (
 		<div className="my-1.5 text-ui leading-[22px] text-ink">
 			{stale && !field && <p className="mb-1 text-meta text-yellow">{edit.why ?? "This place changed."}</p>}
-			<div className={cx("whitespace-pre-wrap break-words", !expanded && more && !brief && "line-clamp-6")}>
+			<div className={cn("whitespace-pre-wrap break-words", !expanded && more && !brief && "line-clamp-6")}>
 				{brief ? (
 					<>
 						<div className="line-clamp-2">
@@ -524,7 +524,7 @@ function PlaceList({
 							data-place-key={part.key}
 							data-review-stop={(navigation?.id === edit.id && navigation.key === part.key) || undefined}
 							style={{ height: ROW }}
-							className={cx("flex items-center", actions.highlighted === part.key && "rounded-xs bg-yellow-soft")}
+							className={cn("flex items-center", actions.highlighted === part.key && "rounded-xs bg-yellow-soft")}
 							onPointerEnter={() => actions.highlight?.(part.key)}
 							onFocus={() => actions.highlight?.(part.key)}
 							onClickCapture={(e) => {
@@ -555,7 +555,7 @@ function PlaceList({
 								{values ? (
 									<span className="min-w-0 flex-1 leading-5">
 										<span data-place-name="" className="block truncate text-ink">
-											{!cell && <span className={cx("mr-1", part.why ? "text-yellow" : "text-subtle")}>{operation}</span>}
+											{!cell && <span className={cn("mr-1", part.why ? "text-yellow" : "text-subtle")}>{operation}</span>}
 											{name}
 										</span>
 										{values.slice(0, values.length > 3 ? 2 : 3).map((pair, i) => (
@@ -567,7 +567,7 @@ function PlaceList({
 									<Chevron {...uiIcon(14)} className="shrink-0 text-subtle" />
 								) : (
 									<span
-										className={cx(
+										className={cn(
 											"shrink-0 whitespace-nowrap text-subtle",
 											part.anchor?.kind.startsWith("table.") ? "min-w-14" : "min-w-11",
 										)}
@@ -655,7 +655,7 @@ export function ProposalCard({
 				if ((event.target as Element).closest("button, textarea, a") || !window.getSelection()?.isCollapsed) return;
 				onReveal(edit);
 			}}
-			className={cx("min-w-0 [border-left-style:dashed]", cardClass({ active }))}
+			className={cn("min-w-0 [border-left-style:dashed]", cardClass({ active }))}
 			aria-description={inline ? readChange([edit]) : undefined}
 			data-proposal={edit.id}
 			data-revision={edit.revision}

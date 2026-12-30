@@ -12,8 +12,8 @@ import {
 } from "@pika/documents/table";
 import { Check, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Button } from "../../../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem } from "../../../components/ui-shadcn/dropdown-menu";
+import { Button } from "../../../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
 import { isComposing } from "../../hooks";
 import { OptionTag } from "./CellView";
 import { CommitInput } from "./controls";

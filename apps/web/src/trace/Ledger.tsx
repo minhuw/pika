@@ -7,7 +7,7 @@ import { PikaLink as Link } from "../components/PikaLink";
 import { PlainInput } from "../components/PlainField";
 import { Icon } from "../components/icons";
 import { Keycap } from "../components/Keycap";
-import { cx, Skeleton } from "../components/ui";
+import { cn, Skeleton } from "../components/ui";
 import { costStep, formatCount, formatCost, plural, totalTokens } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import type { Interval } from "./axis";
@@ -80,7 +80,7 @@ function columnsFor(width: number): Columns {
 
 function Num({ children, className, title }: { children: ReactNode; className?: string; title?: string }) {
 	return (
-		<span className={cx("tnum truncate text-right text-meta", className)} title={title}>
+		<span className={cn("tnum truncate text-right text-meta", className)} title={title}>
 			{children}
 		</span>
 	);
@@ -101,7 +101,7 @@ function Chevron({ open, onClick, label }: { open: boolean; onClick?: () => void
 			}}
 			className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink"
 		>
-			<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className={cx("transition-transform duration-150", open && "rotate-90")}>
+			<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className={cn("transition-transform duration-150", open && "rotate-90")}>
 				<path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 			</svg>
 		</button>
@@ -156,7 +156,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		);
 	}
 	return (
-		<span className={cx("min-w-0 truncate", record.kind === "llm" && record.text ? "text-ink/85" : "text-muted")} title={text}>
+		<span className={cn("min-w-0 truncate", record.kind === "llm" && record.text ? "text-ink/85" : "text-muted")} title={text}>
 			{text}
 		</span>
 	);
@@ -281,7 +281,7 @@ const RecordRow = memo(function RecordRow({
 	const recordCostStep = record.kind === "llm" ? costStep(record.cost, "record") : 0;
 	return (
 		<div
-			className={cx(rowBase, rowTone(state), state.fresh && "row-in")}
+			className={cn(rowBase, rowTone(state), state.fresh && "row-in")}
 			style={{ gridTemplateColumns: columns.template }}
 			data-ledger-row=""
 			data-kind={family}
@@ -391,7 +391,7 @@ const ChildRow = memo(function ChildRow({
 	const childCostStep = costStep(child.cost, "session");
 	return (
 		<div
-			className={cx(rowBase, rowTone(state))}
+			className={cn(rowBase, rowTone(state))}
 			style={{ gridTemplateColumns: columns.template }}
 			data-ledger-row=""
 			data-kind="agent"
@@ -456,7 +456,7 @@ const TurnRow = memo(function TurnRow({
 	const records = turn.modelCalls + turn.toolCalls;
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"relative grid h-full cursor-default items-center gap-x-2 border-b border-line pr-4 text-meta",
 				selected ? "bg-hover shadow-[inset_2px_0_0_var(--color-accent)]" : "bg-sidebar",
 				sticky && "shadow-[0_2px_6px_-2px_rgb(0_0_0/0.12)] dark:shadow-[0_4px_10px_-2px_rgb(0_0_0/0.4)]",
@@ -601,7 +601,7 @@ function KindGlyph({ families, familyCounts }: { families: readonly Family[]; fa
 	return (
 		<span className="flex items-center gap-[3px] pl-0.5">
 			{present.map((family) => (
-				<span key={family} className={cx("size-[7px] rounded-full", FAMILY_CLASSES[family].dot)} />
+				<span key={family} className={cn("size-[7px] rounded-full", FAMILY_CLASSES[family].dot)} />
 			))}
 		</span>
 	);
@@ -626,13 +626,13 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 					return (
 						<MenuCheck key={family} checked={checked} onToggle={() => toggle(family)} data-family-filter={family}>
 							<KindBullet family={family} size={16} className={empty ? "opacity-40" : undefined} />
-							<span className={cx("min-w-0 flex-1 truncate", checked && "font-medium", empty && "text-muted")}>{FAMILY_LABELS[family]}</span>
+							<span className={cn("min-w-0 flex-1 truncate", checked && "font-medium", empty && "text-muted")}>{FAMILY_LABELS[family]}</span>
 							{familyCounts && (
 								<>
 									{/* The kind's share of the session, in its own line colour. */}
 									<span className="h-1.5 w-14 shrink-0 bg-hover" aria-hidden="true">
 										{count > 0 && (
-											<span className={cx("block h-full", FAMILY_CLASSES[family].bar)} style={{ width: `max(2px, ${(count / Math.max(1, total)) * 100}%)` }} />
+											<span className={cn("block h-full", FAMILY_CLASSES[family].bar)} style={{ width: `max(2px, ${(count / Math.max(1, total)) * 100}%)` }} />
 										)}
 									</span>
 									<span className="tnum w-9 shrink-0 text-right text-meta text-muted">{formatCount(count)}</span>
@@ -685,7 +685,7 @@ function FilterBar({
 		// Shared 40px top bar aligned with the Inspector's header rule across the split.
 		<div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1" data-ledger-filter="">
 			<label
-				className={cx(
+				className={cn(
 					"flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2 text-muted focus-within:border-blue-glyph",
 					narrow ? "w-[150px]" : "w-[200px]",
 				)}
@@ -720,7 +720,7 @@ function FilterBar({
 					type="button"
 					onClick={() => onFilter({ ...filter, errorsOnly: !filter.errorsOnly })}
 					aria-pressed={filter.errorsOnly}
-					className={cx(
+					className={cn(
 						"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-ui transition-colors duration-150",
 						filter.errorsOnly
 							? "border-red/40 bg-red-soft font-medium text-red hover:border-red/60"
@@ -731,7 +731,7 @@ function FilterBar({
 					<Icon name="alert" size={14} className="text-red" />
 					{narrow ? <span className="sr-only">Errors only</span> : "Errors"}
 					{errorCount !== undefined && (
-						<span className={cx("tnum text-meta", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
+						<span className={cn("tnum text-meta", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
 					)}
 				</button>
 			</div>
@@ -774,14 +774,14 @@ function ColumnHeader({ columns }: { columns: Columns }) {
 			style={{ gridTemplateColumns: columns.template }}
 			aria-hidden="true"
 		>
-			<span className={cx(cell, "pl-4")}>Time</span>
+			<span className={cn(cell, "pl-4")}>Time</span>
 			<span className={cell}>Kind</span>
 			<span className={cell}>Record</span>
-			{columns.waterfall && <span className={cx(cell, "px-1")}>Waterfall</span>}
-			<span className={cx(cell, "text-right")}>Duration</span>
-			{columns.performance && <span className={cx(cell, "text-right")} title="TTFT / output tok/s over the whole call">Performance</span>}
-			{columns.tokens && <span className={cx(cell, "text-right")}>Tokens</span>}
-			{columns.cost && <span className={cx(cell, "text-right")}>Cost</span>}
+			{columns.waterfall && <span className={cn(cell, "px-1")}>Waterfall</span>}
+			<span className={cn(cell, "text-right")}>Duration</span>
+			{columns.performance && <span className={cn(cell, "text-right")} title="TTFT / output tok/s over the whole call">Performance</span>}
+			{columns.tokens && <span className={cn(cell, "text-right")}>Tokens</span>}
+			{columns.cost && <span className={cn(cell, "text-right")}>Cost</span>}
 		</div>
 	);
 }
@@ -975,7 +975,7 @@ export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger
 								<div
 									key={item.key}
 									data-index={item.index}
-									className={cx("left-0 w-full", sticky ? "sticky z-[2]" : "absolute top-0")}
+									className={cn("left-0 w-full", sticky ? "sticky z-[2]" : "absolute top-0")}
 									style={
 										sticky
 											? { top: COLUMN_HEADER, height: item.size }

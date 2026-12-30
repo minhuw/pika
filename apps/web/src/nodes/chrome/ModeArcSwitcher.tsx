@@ -16,8 +16,8 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef,
 import { createPortal } from "react-dom";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
-import { cx } from "../../components/ui";
-import { usePortalContainer } from "../../components/ui-shadcn/portal";
+import { cn } from "../../components/ui";
+import { usePortalContainer } from "../../components/ui/portal";
 import { getMajorModeMeta, type MajorMode } from "../workspace/majorMode";
 import { tip } from "./Tooltips";
 
@@ -529,7 +529,7 @@ export function ModeArcSwitcher({
 											event.stopPropagation();
 											commitMode(id);
 										}}
-										className={cx(
+										className={cn(
 											"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-md border pt-2.5 pb-1.5 outline-none motion-reduce:transition-none",
 											"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 										)}
@@ -559,7 +559,7 @@ export function ModeArcSwitcher({
 											{cardActivity?.active && (
 												<span
 													data-mode-activity-dot={id}
-													className={cx("absolute -top-0.5 -right-1 size-1.5 rounded-full", toneDotClass(cardActivity.tone))}
+													className={cn("absolute -top-0.5 -right-1 size-1.5 rounded-full", toneDotClass(cardActivity.tone))}
 													style={{ boxShadow: `0 0 0 2px ${dotRingColor}` }}
 													aria-hidden="true"
 												/>
@@ -589,7 +589,7 @@ export function ModeArcSwitcher({
 				onPointerDown={handleTriggerPointerDown}
 				onClick={handleTriggerClick}
 				{...tip("Switch mode (hold Ctrl)")}
-				className={cx(
+				className={cn(
 					"relative inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-ui font-medium text-ink ws-ghost",
 					"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 					className,
@@ -600,7 +600,7 @@ export function ModeArcSwitcher({
 				{otherActivityTone && (
 					<span
 						data-mode-activity-dot="other"
-						className={cx("size-[5px] shrink-0 rounded-full", toneDotClass(otherActivityTone))}
+						className={cn("size-[5px] shrink-0 rounded-full", toneDotClass(otherActivityTone))}
 						aria-hidden="true"
 					/>
 				)}

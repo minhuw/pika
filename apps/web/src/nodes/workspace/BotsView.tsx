@@ -2,9 +2,9 @@ import { Plus, Shield } from "lucide-react";
 import { type MutableRefObject, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
-import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
+import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import {
 	ApiContext,
 	type BotConversationSummary,
@@ -87,8 +87,8 @@ export interface BotsSidebarProps {
 function UnreadMark({ how }: { how: UnreadTurn }) {
 	const failed = how === "failed";
 	return (
-		<span className={cx("ml-auto flex shrink-0 items-center gap-1.5 pl-2 font-medium tnum", failed ? "text-red" : "text-muted")} data-bot-unread="">
-			<span className={cx("size-1.5 shrink-0 rounded-full", failed ? "bg-red-glyph" : "bg-green-glyph")} aria-hidden="true" data-bot-unread-dot="" />
+		<span className={cn("ml-auto flex shrink-0 items-center gap-1.5 pl-2 font-medium tnum", failed ? "text-red" : "text-muted")} data-bot-unread="">
+			<span className={cn("size-1.5 shrink-0 rounded-full", failed ? "bg-red-glyph" : "bg-green-glyph")} aria-hidden="true" data-bot-unread-dot="" />
 			{failed ? "1 failed" : "1 unread"}
 		</span>
 	);
@@ -192,7 +192,7 @@ export function BotsSidebar({
 										className="group flex min-h-11 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left ws-nav-row focus-visible:-outline-offset-2"
 									>
 										<span
-											className={cx(
+											className={cn(
 												"mt-[5px] size-2 shrink-0 self-start rounded-full",
 												paused ? "bg-yellow-glyph" : "bg-green-glyph",
 											)}
@@ -200,7 +200,7 @@ export function BotsSidebar({
 											aria-hidden="true"
 										/>
 										<span className="min-w-0 flex-1">
-											<span className={cx("block truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+											<span className={cn("block truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
 												{sanitize(bot.name)}
 											</span>
 											<span className="flex min-w-0 items-center text-meta text-subtle">
@@ -569,7 +569,7 @@ export function BotsCanvas({
 		return (
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="">
 				<header
-					className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")}
+					className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")}
 					data-bots-top-strip=""
 					{...topBar.attrs}
 				>
@@ -647,7 +647,7 @@ export function BotsCanvas({
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="" data-bot-id={bot.id}>
 			{/* 44px calm top strip with Bot name, @slug, Cloud status, IAM preset pill, and 4 borderless tabs */}
 			<header
-				className={cx(
+				className={cn(
 					"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page pr-3",
 					topBar.className ?? "pl-4",
 				)}
@@ -668,13 +668,13 @@ export function BotsCanvas({
 
 					{/* Cloud Bot Active / Paused status pill */}
 					<span
-						className={cx(
+						className={cn(
 							"inline-flex h-5 shrink-0 items-center gap-1.5 rounded-xs px-1.5 text-meta font-medium",
 							paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
 						)}
 						data-bot-status-badge=""
 					>
-						<span className={cx("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
+						<span className={cn("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
 						<span>{paused ? "Paused" : "Active"}</span>
 					</span>
 

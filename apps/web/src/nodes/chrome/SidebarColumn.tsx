@@ -7,7 +7,7 @@
 import { PanelLeft } from "lucide-react";
 import { createContext, type ReactNode, type RefObject, useContext, useLayoutEffect, useRef } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { useMediaQuery } from "../../lib/hooks";
 import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import { LAYOUT_BOUNDS, SIDEBAR_NARROW_PX, SIDEBAR_WIDE_PX, SIDEBAR_WIDTH } from "../layout";
@@ -131,7 +131,7 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 	const hideButton = (
 		<button
 			type="button"
-			className={cx("flex shrink-0 items-center justify-center rounded-sm ws-ghost", phone ? "size-11" : "size-7")}
+			className={cn("flex shrink-0 items-center justify-center rounded-sm ws-ghost", phone ? "size-11" : "size-7")}
 			aria-expanded={true}
 			aria-label="Hide sidebar"
 			onClick={() => column.onOpenChange(false)}
@@ -146,7 +146,7 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 			<aside
 				ref={aside}
 				aria-label="Sidebar"
-				className={cx(
+				className={cn(
 					"@container/sidebar flex min-h-0 flex-col bg-sidebar select-none",
 					phone ? "fixed inset-0 z-50 w-full" : "shrink-0",
 				)}
@@ -154,9 +154,9 @@ export function SidebarColumn({ column, darwinDesktop, content, children }: { co
 				data-activity-rail=""
 			>
 				<div
-					className={cx(
+					className={cn(
 						"flex h-11 shrink-0 items-center gap-2 border-b border-line",
-						phone ? "px-1.5" : cx("pr-2", darwinDesktop ? WINDOW_BUTTONS : "pl-4"),
+						phone ? "px-1.5" : cn("pr-2", darwinDesktop ? WINDOW_BUTTONS : "pl-4"),
 					)}
 					{...(darwinDesktop && !phone ? { "data-electron-drag": "", "data-rail-drag": "" } : {})}
 				>

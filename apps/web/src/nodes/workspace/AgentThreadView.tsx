@@ -12,8 +12,8 @@ import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup } from "../../components/Keycap";
 import { Markdown, MarkdownFileResolverContext } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
-import { BUTTON, Callout, cx, Pill } from "../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
+import { Badge, Button, Callout, cn } from "../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount, formatDateTime } from "../../lib/format";
 import { classifyImageContent } from "../../lib/safe-image";
@@ -200,7 +200,7 @@ export const SettledApprovalRow = memo(function SettledApprovalRow({
 	tone, decisionLabel, title, summary, note, syncing = false, animateCheck = true, className,
 }: SettledApprovalRowProps) {
 	return (
-		<div role="status" className={cx("flex min-h-7 items-center gap-2 px-2.5 py-1.5 text-meta", className)} data-approval-settled-row="" data-approval-tone={tone}>
+		<div role="status" className={cn("flex min-h-7 items-center gap-2 px-2.5 py-1.5 text-meta", className)} data-approval-settled-row="" data-approval-tone={tone}>
 			<ApprovalOutcomeGlyph tone={tone} animate={animateCheck} />
 			<span className="shrink-0 font-medium text-ink" data-approval-decision="">{decisionLabel}</span>
 			<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
@@ -297,16 +297,17 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 	};
 
 	const renderButton = (spec: ApprovalChoiceSpec, key?: string) => (
-		<button
+		<Button
 			key={key ?? `${spec.dataAttr}:${spec.dataValue ?? ""}`}
 			type={spec.type ?? "button"}
+			variant={spec.variant === "primary" ? "default" : spec.variant === "quiet" ? "ghost" : "secondary"}
 			disabled={busy}
 			onClick={spec.response ? () => void submit(spec.response!) : undefined}
-			className={cx(BUTTON[spec.variant ?? "secondary"], "text-ui", spec.danger && "text-red", APPROVAL_BTN_PRESS)}
+			className={cn(spec.danger && "text-red", APPROVAL_BTN_PRESS)}
 			{...{ [spec.dataAttr]: spec.dataValue ?? "" }}
 		>
 			{spec.label}
-		</button>
+		</Button>
 	);
 
 	const renderActions = (choices: readonly ApprovalChoiceSpec[], rowClass = "flex flex-wrap gap-2") => (
@@ -351,8 +352,8 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 							isNewFile={req.payload.existed === false}
 							badges={
 								<>
-									{req.payload.tool && <Pill>{req.payload.tool}</Pill>}
-									{req.payload.existed === false && <Pill tone="green">new file</Pill>}
+									{req.payload.tool && <Badge>{req.payload.tool}</Badge>}
+									{req.payload.existed === false && <Badge variant="green">new file</Badge>}
 								</>
 							}
 							maxHeight="26rem"
@@ -379,7 +380,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 									disabled={busy}
 									onClick={() => void submit({ cancelled: true })}
 									data-approval-cancel=""
-									className={cx("inline-flex h-7 cursor-pointer items-center rounded-sm px-2 text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45", APPROVAL_BTN_PRESS)}
+									className={cn("inline-flex h-7 cursor-pointer items-center rounded-sm px-2 text-ui text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45", APPROVAL_BTN_PRESS)}
 								>
 									Cancel
 								</button>
@@ -389,7 +390,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 										disabled={busy}
 										onClick={() => void submit({ choice: "reject", ...notePayload })}
 										data-diff-reject=""
-										className={cx("inline-flex h-7 cursor-pointer items-center rounded-sm px-2.5 text-ui font-medium text-red transition-colors hover:bg-red-soft disabled:opacity-45", APPROVAL_BTN_PRESS)}
+										className={cn("inline-flex h-7 cursor-pointer items-center rounded-sm px-2.5 text-ui font-medium text-red transition-colors hover:bg-red-soft disabled:opacity-45", APPROVAL_BTN_PRESS)}
 									>
 										Reject
 									</button>
@@ -398,7 +399,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 										disabled={busy}
 										onClick={() => void submit({ choice: "approve", ...notePayload })}
 										data-diff-approve=""
-										className={cx("inline-flex h-7 cursor-pointer items-center rounded-sm bg-soft px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45", APPROVAL_BTN_PRESS)}
+										className={cn("inline-flex h-7 cursor-pointer items-center rounded-sm bg-soft px-2.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45", APPROVAL_BTN_PRESS)}
 									>
 										Approve
 									</button>
@@ -407,7 +408,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 										disabled={busy}
 										onClick={() => void submit({ choice: "apply", ...notePayload })}
 										data-diff-apply=""
-										className={cx("inline-flex h-7 cursor-pointer items-center gap-2 rounded-sm bg-ink pl-3 pr-2 text-ui font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40", APPROVAL_BTN_PRESS)}
+										className={cn("inline-flex h-7 cursor-pointer items-center gap-2 rounded-sm bg-ink pl-3 pr-2 text-ui font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40", APPROVAL_BTN_PRESS)}
 									>
 										<span>Apply</span>
 										<span className="hidden sm:inline-flex" data-diff-apply-keys="">
@@ -430,7 +431,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 								return (
 									<li
 										key={finding.id}
-										className={cx(
+										className={cn(
 											"rounded-sm border px-3 py-2 transition-colors",
 											checked ? "border-ink/45 bg-soft" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
 										)}
@@ -455,7 +456,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 													{finding.kind && <span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">{finding.kind}</span>}
 													{finding.effort && <span className="rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">effort: {finding.effort}</span>}
 													{finding.risk && (
-														<span className={cx("rounded-xs px-1.5 py-px font-mono text-meta", finding.risk === "high" ? "bg-red-soft text-red" : "bg-code text-muted")}>
+														<span className={cn("rounded-xs px-1.5 py-px font-mono text-meta", finding.risk === "high" ? "bg-red-soft text-red" : "bg-code text-muted")}>
 															risk: {finding.risk}
 														</span>
 													)}
@@ -550,7 +551,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"relative overflow-hidden transition-[background-color,border-color,border-radius] duration-(--dur-panel) ease-(--ease-out-quint) motion-reduce:transition-none",
 				isResolved
 					? "rounded-xs border border-line bg-soft"
@@ -578,7 +579,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 				/>
 			)}
 			<div
-				className={cx(
+				className={cn(
 					"grid transition-[grid-template-rows,opacity] ease-(--ease-out-quint) motion-reduce:transition-none",
 					isResolved ? "pointer-events-none grid-rows-[0fr] opacity-0 duration-(--dur-panel)" : "grid-rows-[1fr] opacity-100 duration-[200ms]",
 				)}
@@ -607,7 +608,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 											{effectiveRequest.title || "Agent request"}
 										</h3>
 										<span
-											className={cx(
+											className={cn(
 												"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
 												isSafetyApproval ? "bg-yellow/15 text-yellow" : "bg-code text-muted",
 											)}
@@ -644,14 +645,14 @@ function EntryActionBar({
 }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<div className={cx("flex items-center gap-0.5 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none", className)}>
+		<div className={cn("flex items-center gap-0.5 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none", className)}>
 			{copyTextValue && (
 				<button
 					type="button"
 					onClick={() => void copy(copyTextValue)}
 					aria-label={copied ? "Copied response" : "Copy response"}
 					{...tip(copied ? "Copied" : "Copy response")}
-					className={cx("inline-flex size-6 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover", copied ? "text-green" : "text-muted hover:text-ink")}
+					className={cn("inline-flex size-6 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover", copied ? "text-green" : "text-muted hover:text-ink")}
 					data-entry-copy={entryId}
 				>
 					<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
@@ -717,7 +718,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 
 	return (
 		<div
-			className={cx("group/entry space-y-1.5 font-reading text-ink", compact ? "relative text-talk" : "text-read")}
+			className={cn("group/entry space-y-1.5 font-reading text-ink", compact ? "relative text-talk" : "text-read")}
 			data-assistant-surface={surfaceId}
 			{...(streaming
 				? surface === "conversation" ? { "data-conversation-streaming": surfaceId } : { "data-agent-streaming": surfaceId }
@@ -740,7 +741,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				</div>
 			)}
 			{compact ? (
-				<div className={cx(DOCKED_ACTIONS, streaming && "hidden")} data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
+				<div className={cn(DOCKED_ACTIONS, streaming && "hidden")} data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 					{!streaming && runSummary && (
 						<span className="text-meta text-subtle tnum" data-run-checkpoint={entryId ?? surfaceId}>
 							{[`Run #${runSummary.runIndex}`, ...metaParts].join(" · ")}
@@ -756,7 +757,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 			<div className="relative mt-1 flex h-[16px] items-center justify-between gap-2" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 				<span
 					aria-hidden={!streaming}
-					className={cx(
+					className={cn(
 						"inline-flex h-[16px] items-center gap-1.5 text-meta leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
 						streaming ? "opacity-100" : "pointer-events-none opacity-0",
 					)}
@@ -771,7 +772,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 								{metaParts.length > 0 && (
 									<>
 										<span className="text-subtle">·</span>
-										<span className={cx(runSummary.errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
+										<span className={cn(runSummary.errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
 									</>
 								)}
 							</div>
@@ -844,7 +845,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		/>
 	);
 	const mediaNodes = hasRichImages && images && (
-		<div className={cx("flex flex-wrap items-start gap-2", compact ? "mt-1.5" : (displayText || parsed.chips.length > 0) && "mt-2")} data-user-images="">
+		<div className={cn("flex flex-wrap items-start gap-2", compact ? "mt-1.5" : (displayText || parsed.chips.length > 0) && "mt-2")} data-user-images="">
 			{images.map((img) => {
 				const check =
 					img.data && !failedImages.has(img.key)
@@ -866,7 +867,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 									return next;
 								})
 							}
-							className={cx(
+							className={cn(
 								"block rounded-xs border border-line bg-page object-contain",
 								compact ? "max-h-20 max-w-[160px]" : "max-h-28 max-w-[200px]",
 							)}
@@ -895,7 +896,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"group/entry relative first:mt-0",
 				compact ? "mt-4" : "mt-5",
 				optimistic && "pika-bubble-morph",
@@ -920,7 +921,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 			<div className="flex items-start gap-2.5 rounded-sm border border-line/70 bg-soft px-3.5 py-2 transition-colors">
 				{runIndex !== undefined && (
 					<span
-						className={cx(
+						className={cn(
 							"mt-[3px] shrink-0 font-mono text-meta font-medium leading-none text-subtle tnum",
 							optimistic && "text-blue",
 						)}
@@ -932,7 +933,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 					<MessageContextChips chips={parsed.chips} className={displayText ? "mb-1.5" : undefined} />
 					{displayText && (
 						<p
-							className={cx(
+							className={cn(
 								"whitespace-pre-wrap break-words font-reading text-read font-medium text-ink",
 								isLong && !expanded && "line-clamp-4",
 							)}
@@ -999,10 +1000,10 @@ export const SessionEntryView = memo(function SessionEntryView({
 					<span className="font-mono text-meta text-subtle">{entry.type}</span>
 					<span className="tnum text-meta text-muted">{formatBytes(entry.byteLength)}</span>
 					{!loadedContent && onReadEntry && (
-						<button type="button" disabled={!connected || loadingEntry} onClick={() => onReadEntry(entry.id)} className={cx(BUTTON.secondary, "ml-auto inline-flex h-6 items-center gap-1.5 px-2 text-meta")} data-load-oversized={entry.id}>
+						<Button type="button" variant="secondary" size="xs" disabled={!connected || loadingEntry} onClick={() => onReadEntry(entry.id)} className="ml-auto" data-load-oversized={entry.id}>
 							{showLoadingEntry && <WorkingRing size={14} />}
 							<span>{showLoadingEntry ? "Streaming chunks…" : "Load full entry"}</span>
-						</button>
+						</Button>
 					)}
 				</div>
 				{loadedContent ? (
@@ -1169,7 +1170,7 @@ const timeOfItem = (item: WorklogBlock | AssistantProseItem): number | undefined
 function dockedNodes(key: string, nodes: readonly ReactNode[], head: { name: string; at?: number; working: boolean } | undefined): ReactNode[] {
 	return [
 		...(head ? [<span key={`sr:${key}`} className="sr-only">{head.name}{head.working ? ", Working" : head.at !== undefined ? `, ${formatDateTime(head.at)}` : ""}</span>] : []),
-		<div key={key} className={cx("flex min-w-0 flex-col gap-2", head && "mt-1", DOCKED_BODY)} data-docked-turn="">{nodes}</div>,
+		<div key={key} className={cn("flex min-w-0 flex-col gap-2", head && "mt-1", DOCKED_BODY)} data-docked-turn="">{nodes}</div>,
 	];
 }
 
@@ -1378,7 +1379,7 @@ function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProp
 						key={vItem.key}
 						data-index={vItem.index}
 						ref={virtualizer.measureElement}
-						className={cx("absolute top-0 left-0 flex w-full flex-col", surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3", compact && vItem.index > 0 && item.kind === "entry" && isUserAttachEntry(item.entry) && "pt-4")}
+						className={cn("absolute top-0 left-0 flex w-full flex-col", surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3", compact && vItem.index > 0 && item.kind === "entry" && isUserAttachEntry(item.entry) && "pt-4")}
 						style={{ transform: `translateY(${vItem.start}px)` }}
 					>
 						{renderHistoricalItemNodes(item, vItem.index, props)}
@@ -1481,7 +1482,7 @@ const LiveTailRegion = memo(function LiveTailRegion({
 						{emptyMessage}
 					</p>
 				) : (
-					<p key="__empty__" className={cx("text-center text-talk text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
+					<p key="__empty__" className={cn("text-center text-talk text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
 						{emptyMessage}
 					</p>
 				),
@@ -2205,7 +2206,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						<StatusGlyph mark={agentMark({ ...agent, runState })} size={14} />
 						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent, home)}</span>
 						<ActorBadge actor={deriveAgentActor(agent, botNameOf)} explicit className="shrink-0" />
-						<span className={cx("shrink-0 text-meta font-medium", statusMeta.ink)}>{statusMeta.label}</span>
+						<span className={cn("shrink-0 text-meta font-medium", statusMeta.ink)}>{statusMeta.label}</span>
 						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-tip={agent.cwd}>{homePath(agent.cwd, home)}</span>
 					</div>
 
@@ -2240,7 +2241,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 				>
 					<div className="mx-auto w-full max-w-chat">
 						<Callout tone="red" title={restart ? "Interrupted by a restart" : isConversation ? "Conversation worker exited unexpectedly" : "Agent worker exited unexpectedly (interrupted)"}>
-							<div className={cx("flex flex-wrap items-center justify-between gap-2", "text-ui")}>
+							<div className={cn("flex flex-wrap items-center justify-between gap-2", "text-ui")}>
 								<span>
 									{restart ? (
 										<>
@@ -2259,28 +2260,28 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 									)}
 								</span>
 								<span className="flex items-center gap-2">
-									<button
+									<Button
 										type="button"
+										variant="default"
 										disabled={!connected}
 										onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
-										className={cx(BUTTON.primary, "h-7 px-3 text-ui")}
 										{...(!isConversation ? { "data-agent-continue": "" } : {})}
 									>
 										Continue
-									</button>
+									</Button>
 									{restart && onDismissInterruption && (
-										<button
+										<Button
 											type="button"
+											variant="secondary"
 											disabled={!connected}
 											onClick={() => {
 												onCommandError?.(undefined);
 												onDismissInterruption(agentId).catch((failure: unknown) => onCommandError?.(errorMessage(failure)));
 											}}
-											className={cx(BUTTON.secondary, "h-7 px-3 text-ui")}
 											data-agent-dismiss=""
 										>
 											Dismiss
-										</button>
+										</Button>
 									)}
 								</span>
 							</div>
@@ -2298,18 +2299,18 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					/>
 					<div
 						ref={setScrollContainer}
-						className={cx(
+						className={cn(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							"pb-10",
 							isConversation
 								? "px-5 pt-5"
 								: compact
 									? "px-2.5 pt-6"
-									: cx("pt-6 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
+									: cn("pt-6 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-chat gap-2.5" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-chat gap-3")}>
+						<div ref={contentRef} className={cn("mx-auto flex w-full flex-col", isConversation ? "max-w-chat gap-2.5" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-chat gap-3")}>
 							{liveThread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<LoadEarlierEntriesButton
 									disabled={!connected || loadingMore}
@@ -2367,7 +2368,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					<div
 						aria-hidden="true"
 						data-stream-fade-bottom=""
-						className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-page to-transparent", "bottom-0")}
+						className={cn("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-page to-transparent", "bottom-0")}
 					/>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
@@ -2584,9 +2585,9 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						)}
 					</div>
 
-					<div className={cx("shrink-0 bg-page", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
+					<div className={cn("shrink-0 bg-page", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
-							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
+							<div className={cn("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 								<ComposerAlertBanner
 									message={activeError}
 									onDismiss={clearActiveError}

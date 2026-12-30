@@ -12,8 +12,8 @@ import { flushSync } from "react-dom";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
 import { LateFailure } from "../components/LateFailure";
-import { Callout, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Callout, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -22,7 +22,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
+} from "../components/ui/dropdown-menu";
 import { copyText } from "../lib/clipboard";
 import { readLocal, writeLocal } from "../lib/storage";
 import { BAR_BUTTON } from "../nodes/chrome/Chrome";
@@ -1061,12 +1061,12 @@ function FileViewBody({
 					</button>
 				)}
 				<span className="flex min-w-0 items-center gap-1.5 overflow-hidden text-ui text-ink" {...tip(sanitize(shownPath))}>
-					<Monitor {...uiIcon(14)} className={cx("shrink-0 text-subtle", IN_ROOM)} />
-					<span className={cx("min-w-8 truncate", IN_ROOM)}>{sanitize(nodeName)}</span>
+					<Monitor {...uiIcon(14)} className={cn("shrink-0 text-subtle", IN_ROOM)} />
+					<span className={cn("min-w-8 truncate", IN_ROOM)}>{sanitize(nodeName)}</span>
 					{shownBranch && (
 						<>
 							<Slash />
-							<span className={cx("min-w-0 truncate", IN_ROOM)}>{sanitize(shownBranch)}</span>
+							<span className={cn("min-w-0 truncate", IN_ROOM)}>{sanitize(shownBranch)}</span>
 						</>
 					)}
 					<Slash />
@@ -1287,7 +1287,7 @@ function FileViewBody({
 								className="absolute bottom-4 left-1/2 z-30 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-sm border border-menu-line bg-float py-1.5 pr-1.5 pl-3 text-ui text-ink shadow-float group-has-[[data-problems],[data-problem-failure]]/canvas:top-4 group-has-[[data-problems],[data-problem-failure]]/canvas:bottom-auto"
 								data-document-notice={notice.tone}
 							>
-								<span className={cx("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
+								<span className={cn("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
 								{notice.undo && <Button ref={undoButton} type="button" size="sm" variant="ghost" onClick={notice.undo}>Undo</Button>}
 								<button type="button" aria-label="Dismiss" onClick={() => setNotice(null)} className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs ws-ghost">
 									<X {...uiIcon()} />
@@ -1325,7 +1325,7 @@ const IN_ROOM = "@max-[720px]/file:hidden";
 const BAR_WORDS = "@max-[720px]/file:sr-only";
 
 const Slash = () => (
-	<span aria-hidden="true" className={cx("shrink-0 text-meta text-subtle", IN_ROOM)}>
+	<span aria-hidden="true" className={cn("shrink-0 text-meta text-subtle", IN_ROOM)}>
 		/
 	</span>
 );
@@ -1369,7 +1369,7 @@ function SaveState({
 		<span
 			ref={stateRef}
 			role="status"
-			className={cx(
+			className={cn(
 				"min-w-0 shrink truncate text-meta @max-[720px]/file:shrink-0",
 				state === "saved" && "@max-[560px]/file:sr-only",
 				state === "failed" ? "text-red" : waits ? "text-yellow" : "text-subtle",
@@ -1405,7 +1405,7 @@ function AgentChoice({ agents, targetId, onChoose }: { agents: FileAgents; targe
 						key={each.id}
 						disabled={each.disabledReason !== undefined}
 						onClick={() => onChoose(each.id)}
-						className={cx(each.disabledReason !== undefined && "h-auto items-start py-1")}
+						className={cn(each.disabledReason !== undefined && "h-auto items-start py-1")}
 						data-remark-receiver-option={each.id}
 					>
 						<DropdownMenuIcon>{each.id === target?.id ? <Check {...uiIcon()} /> : each.mark ? <StatusGlyph mark={each.mark} size={14} /> : null}</DropdownMenuIcon>

@@ -25,7 +25,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useS
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { type NodeView, nodeHasCapability } from "../client";
 import type { FsSearchFileResult, FsSearchLineMatch, FsSearchResult } from "../contract";
@@ -586,7 +586,7 @@ export function SearchPanel({
 								{...tip("Match Case")}
 								data-search-opt="case"
 								onClick={() => setCaseSensitive((v) => !v)}
-								className={cx(TOGGLE_BTN, caseSensitive && TOGGLE_ACTIVE)}
+								className={cn(TOGGLE_BTN, caseSensitive && TOGGLE_ACTIVE)}
 							>
 								<CaseSensitive {...uiIcon(14)} />
 							</button>
@@ -597,7 +597,7 @@ export function SearchPanel({
 								{...tip("Match Whole Word")}
 								data-search-opt="word"
 								onClick={() => setWholeWord((v) => !v)}
-								className={cx(TOGGLE_BTN, wholeWord && TOGGLE_ACTIVE)}
+								className={cn(TOGGLE_BTN, wholeWord && TOGGLE_ACTIVE)}
 							>
 								<WholeWord {...uiIcon(14)} />
 							</button>
@@ -608,7 +608,7 @@ export function SearchPanel({
 								{...tip("Use Regular Expression")}
 								data-search-opt="regex"
 								onClick={() => setRegex((v) => !v)}
-								className={cx(TOGGLE_BTN, regex && TOGGLE_ACTIVE)}
+								className={cn(TOGGLE_BTN, regex && TOGGLE_ACTIVE)}
 							>
 								<Regex {...uiIcon(14)} />
 							</button>
@@ -641,7 +641,7 @@ export function SearchPanel({
 										{...tip("Preserve Case")}
 										data-replace-preserve-case=""
 										onClick={() => setPreserveCase((v) => !v)}
-										className={cx(TOGGLE_BTN, "text-meta font-semibold", preserveCase && TOGGLE_ACTIVE)}
+										className={cn(TOGGLE_BTN, "text-meta font-semibold", preserveCase && TOGGLE_ACTIVE)}
 									>
 										AB
 									</button>
@@ -704,7 +704,7 @@ export function SearchPanel({
 									{...tip(useIgnoreFiles ? "Respecting .gitignore" : "Searching gitignored files")}
 									data-search-opt="ignore"
 									onClick={() => setUseIgnoreFiles((v) => !v)}
-									className={cx(TOGGLE_BTN, useIgnoreFiles && TOGGLE_ACTIVE)}
+									className={cn(TOGGLE_BTN, useIgnoreFiles && TOGGLE_ACTIVE)}
 								>
 									<Filter {...uiIcon(14)} />
 								</button>
@@ -715,7 +715,7 @@ export function SearchPanel({
 									{...tip(hidden ? "Including dotfiles" : "Hiding dotfiles")}
 									data-search-opt="hidden"
 									onClick={() => setHidden((v) => !v)}
-									className={cx(TOGGLE_BTN, hidden && TOGGLE_ACTIVE)}
+									className={cn(TOGGLE_BTN, hidden && TOGGLE_ACTIVE)}
 								>
 									<Eye {...uiIcon(14)} />
 								</button>
@@ -773,7 +773,7 @@ export function SearchPanel({
 							{...tip("Files to include / exclude")}
 							data-search-toggle-details=""
 							onClick={() => setShowDetails((v) => !v)}
-							className={cx(SMALL_ACTION_BTN, (showDetails || hasActiveFilters) && TOGGLE_ACTIVE)}
+							className={cn(SMALL_ACTION_BTN, (showDetails || hasActiveFilters) && TOGGLE_ACTIVE)}
 						>
 							<SlidersHorizontal {...uiIcon(14)} />
 						</button>

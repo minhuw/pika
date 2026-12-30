@@ -2,7 +2,7 @@ import { useEffect, type ReactNode } from "react";
 import { CodeBlock } from "../components/code";
 import { Icon, type IconName } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { Callout, cx, Pill, Toggle } from "../components/ui";
+import { Badge, Callout, cn, Disclosure } from "../components/ui";
 import { useApi } from "../lib/api";
 import { costStep, formatCount, formatTime } from "../lib/format";
 import { bareModelOf } from "../lib/model";
@@ -74,8 +74,8 @@ export function ToolView({
 			}
 			badges={
 				<>
-					{error && <Pill tone="red">error</Pill>}
-					{!result && <Pill>no result</Pill>}
+					{error && <Badge variant="red">error</Badge>}
+					{!result && <Badge>no result</Badge>}
 				</>
 			}
 			triggerClassName="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] min-w-0 items-center gap-2 rounded-sm px-1.5 text-left text-ui hover:bg-hover"
@@ -119,7 +119,7 @@ function ModelCall({ item }: { item: Extract<TimelineItem, { kind: "model-call" 
 				{hit !== undefined && <span className="tnum text-meta text-muted">{Math.round(hit * 100)}% cached</span>}
 				{callCost ? (
 					<span className="flex items-center gap-1.5">
-						<span className={cx("tnum text-meta", callCostStep === 0 && "text-subtle")}>{formatFineCost(callCost)}</span>
+						<span className={cn("tnum text-meta", callCostStep === 0 && "text-subtle")}>{formatFineCost(callCost)}</span>
 						{callCostStep > 0 && <CostDot cost={callCost} scale="record" />}
 					</span>
 				) : null}
@@ -134,7 +134,7 @@ function RawEntry({ item }: { item: Extract<TimelineItem, { kind: "raw" }> }) {
 	const api = useApi();
 	const { sessionId } = useSessionView();
 	return (
-		<Toggle
+		<Disclosure
 			className="text-ui"
 			label={
 				<span className="text-muted">
@@ -148,7 +148,7 @@ function RawEntry({ item }: { item: Extract<TimelineItem, { kind: "raw" }> }) {
 					View the full entry
 				</a>
 			)}
-		</Toggle>
+		</Disclosure>
 	);
 }
 
@@ -180,9 +180,9 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 			);
 		case "thinking":
 			return (
-				<Toggle className="text-ui text-muted" label={<span className="italic">{item.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+				<Disclosure className="text-ui text-muted" label={<span className="italic">{item.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
 					{item.text ? <Markdown text={item.text} className="max-w-[760px] text-read text-muted" /> : <span className="italic">No visible text</span>}
-				</Toggle>
+				</Disclosure>
 			);
 		case "tool":
 			return <ToolView call={item.call} result={item.result} resultEntry={item.resultEntry} callEntry={item.entry} defaultOpen={item.result?.isError === true} reveal={highlighted} />;
@@ -247,22 +247,22 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 					{item.tokensBefore !== undefined && (
 						<div className="text-ui text-muted">{formatCount(item.tokensBefore)} tokens summarized</div>
 					)}
-					<Toggle className="mt-1 text-ui" label={<span className="text-muted">Summary</span>}>
+					<Disclosure className="mt-1 text-ui" label={<span className="text-muted">Summary</span>}>
 						<Markdown text={item.summary} className="max-w-[760px] text-read" />
-					</Toggle>
+					</Disclosure>
 				</Callout>
 			);
 		case "branch-summary":
 			return (
 				<Callout icon="branch" title="Branch summary">
-					<Toggle className="text-ui" label={<span className="text-muted">Summary</span>}>
+					<Disclosure className="text-ui" label={<span className="text-muted">Summary</span>}>
 						<Markdown text={item.summary} className="max-w-[760px] text-read" />
-					</Toggle>
+					</Disclosure>
 				</Callout>
 			);
 		case "custom-message":
 			return (
-				<div className={cx("max-w-[760px] border-l border-line py-0.5 pl-3", item.hidden && "opacity-80")}>
+				<div className={cn("max-w-[760px] border-l border-line py-0.5 pl-3", item.hidden && "opacity-80")}>
 					<div className="mb-1 text-meta text-muted">
 						Extension message · <span className="mono">{item.customType}</span>
 					</div>

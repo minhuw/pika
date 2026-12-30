@@ -18,7 +18,7 @@ function AutocompleteList({ className, ...props }: AutocompletePrimitive.List.Pr
 	return (
 		<AutocompletePrimitive.List
 			data-slot="autocomplete-list"
-			className={cn("max-h-[180px] overflow-y-auto rounded-sm border border-line p-1 font-mono text-ui empty:hidden", className)}
+			className={cn("max-h-[180px] overflow-y-auto rounded-sm border border-menu-line p-1 font-mono text-ui empty:hidden", className)}
 			{...props}
 		/>
 	);

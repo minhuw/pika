@@ -7,7 +7,7 @@ import { Check, ChevronDown, PanelRightClose, Plus } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef } from "react";
 import { Avatar } from "../../components/Avatar";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import {
 	DropdownMenu,
@@ -17,7 +17,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
+} from "../../components/ui/dropdown-menu";
 import { useTopBar } from "../chrome/SidebarColumn";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
@@ -129,7 +129,7 @@ export function CompanionAgentPane({
 			aria-label="Companion agent"
 			data-companion-agent=""
 			style={phone ? undefined : { width: `${clampedWidth}px` }}
-			className={cx(
+			className={cn(
 				"flex min-h-0 flex-col bg-page",
 				phone ? "fixed inset-0 z-50 w-full" : "relative shrink-0 border-l border-line",
 				className,
@@ -137,7 +137,7 @@ export function CompanionAgentPane({
 		>
 			<div
 				data-companion-header=""
-				className={cx("flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line", phone ? "pr-1.5 pl-3" : "pr-2 pl-3")}
+				className={cn("flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line", phone ? "pr-1.5 pl-3" : "pr-2 pl-3")}
 				{...(dragsWindow ? { "data-electron-drag": "" } : {})}
 			>
 				<DropdownMenu>
@@ -153,7 +153,7 @@ export function CompanionAgentPane({
 									? `${activeLabel} (${activeDetail}). Switch bound session`
 									: "Switch bound session",
 						)}
-						className={cx(
+						className={cn(
 							// As wide as its words where the rest of the header moves the window.
 							atWindowTop ? "shrink" : "flex-1",
 							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none ws-ghost",
@@ -184,7 +184,7 @@ export function CompanionAgentPane({
 									<DropdownMenuIcon>
 										{isSelected ? <Check {...uiIcon()} className="shrink-0" /> : session.mark ? <StatusGlyph mark={session.mark} size={14} /> : null}
 									</DropdownMenuIcon>
-									<span className={cx("min-w-0 truncate", isSelected && "font-medium")}>{sanitize(session.label.trim() || session.id)}</span>
+									<span className={cn("min-w-0 truncate", isSelected && "font-medium")}>{sanitize(session.label.trim() || session.id)}</span>
 									{detail && <DropdownMenuHint className="ml-auto">{detail}</DropdownMenuHint>}
 								</DropdownMenuItem>
 							);
@@ -224,7 +224,7 @@ export function CompanionAgentPane({
 							aria-label="Hide companion agent"
 							data-toggle-companion=""
 							{...tip("Hide companion agent", "companion.toggle")}
-							className={cx(
+							className={cn(
 								"inline-flex shrink-0 items-center justify-center rounded-sm outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph",
 								phone ? "size-11" : "size-7",
 							)}
@@ -248,7 +248,7 @@ export function CompanionAgentPane({
 					onPointerDown={handleResizePointerDown}
 					onKeyDown={handleResizeKeyDown}
 					// Its line lies on the border of the pane.
-					className={cx("absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize [-webkit-app-region:no-drag]", SPLITTER_LINE)}
+					className={cn("absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize [-webkit-app-region:no-drag]", SPLITTER_LINE)}
 				/>
 			)}
 

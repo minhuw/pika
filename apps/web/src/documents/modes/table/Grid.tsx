@@ -13,9 +13,9 @@ import {
 	useState,
 } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import type { Away } from "./away";
 import { CellField } from "./CellField";
 import { DRAG_THRESHOLD } from "../../dragging";
@@ -664,7 +664,7 @@ function GridView({ grid, label, away, actions, menus }: { grid: GridController;
 					<div
 						role="row"
 						aria-rowindex={lines.total + 2}
-						className={cx("sticky bottom-0 flex border-t border-line bg-page", short ? "z-0" : "z-30")}
+						className={cn("sticky bottom-0 flex border-t border-line bg-page", short ? "z-0" : "z-30")}
 						style={{ width, height: SUMMARY_HEIGHT }}
 						data-summary=""
 					>

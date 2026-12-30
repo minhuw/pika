@@ -1,9 +1,9 @@
 import { ChartColumn, ChevronDown, ChevronRight, Search, Sparkle, Star } from "lucide-react";
 import { type FormEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import {
 	Combobox,
 	ComboboxGroup,
@@ -11,11 +11,11 @@ import {
 	ComboboxInput,
 	ComboboxItem,
 	ComboboxList,
-} from "../../components/ui-shadcn/combobox";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
-import { Input } from "../../components/ui-shadcn/input";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
-import { PortalContainer } from "../../components/ui-shadcn/portal";
+} from "../../components/ui/combobox";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
+import { Input } from "../../components/ui/input";
+import { Popover, PopoverContent } from "../../components/ui/popover";
+import { PortalContainer } from "../../components/ui/portal";
 import type { NodesClient } from "../client";
 import { resolveModelQuota } from "../client/magpie-quota";
 import type { AgentThinkingLevel, MagpieQuotaReport } from "../contract";
@@ -240,14 +240,14 @@ function curateProviderRows(allSorted: FlatModelRow[], activeEquippedKey: string
 }
 
 function ChevronGlyph({ className }: { className?: string }) {
-	return <ChevronDown {...uiIcon(14)} className={cx("shrink-0 opacity-65", className)} />;
+	return <ChevronDown {...uiIcon(14)} className={cn("shrink-0 opacity-65", className)} />;
 }
 
 function SideChevronGlyph({ open }: { open: boolean }) {
 	return (
 		<ChevronRight
 			{...uiIcon(14)}
-			className={cx("shrink-0 text-subtle transition-transform duration-100", open && "rotate-90")}
+			className={cn("shrink-0 text-subtle transition-transform duration-100", open && "rotate-90")}
 		/>
 	);
 }
@@ -256,7 +256,7 @@ function TierBadge({ tier }: { tier: ServiceTier }) {
 	if (tier !== "fast" && tier !== "flex") return null;
 	return (
 		<span
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 items-center gap-0.5 rounded-xs px-1.5 py-px text-meta font-medium",
 				tier === "fast" ? "bg-soft text-ink" : "bg-green-soft text-green",
 			)}
@@ -274,7 +274,7 @@ function ClosePickerButton({ onClick, className }: { onClick: () => void; classN
 			onClick={onClick}
 			aria-label="Close Model Picker"
 			data-model-picker-close=""
-			className={cx(
+			className={cn(
 				"flex size-6 shrink-0 items-center justify-center rounded-sm text-ui text-subtle transition-colors hover:bg-hover hover:text-ink",
 				className,
 			)}
@@ -297,7 +297,7 @@ function ServiceTierSwitch(props: {
 		<div
 			{...(props.dataAttr ? { "data-mc-tier-switch": "" } : {})}
 			{...(props.title ? { title: props.title } : {})}
-			className={cx("inline-flex items-center gap-0.5 rounded-sm bg-soft p-0.5 text-meta", props.className)}
+			className={cn("inline-flex items-center gap-0.5 rounded-sm bg-soft p-0.5 text-meta", props.className)}
 		>
 			{props.options.map((t) => {
 				const sel = t === props.value;
@@ -312,7 +312,7 @@ function ServiceTierSwitch(props: {
 							e.stopPropagation();
 							props.onSelect(t);
 						}}
-						className={cx(
+						className={cn(
 							"inline-flex items-center gap-1 rounded-xs px-2 leading-none whitespace-nowrap transition-colors",
 							props.buttonClass,
 							sel ? "bg-raised font-medium" : "text-subtle hover:text-ink",
@@ -918,7 +918,7 @@ export function ModelPickerPopover({
 						schedulePreviewRow(row, { x: e.clientX, y: e.clientY });
 					}
 				}}
-				className={cx(
+				className={cn(
 					"group/row flex w-full cursor-default items-center gap-2 rounded-sm px-2.5 text-left text-ink transition-colors duration-[100ms] select-none hover:bg-hover data-highlighted:bg-hover",
 					hasSubMeta ? "min-h-11 py-1.5" : "min-h-0 h-7 py-0",
 					isSelected ? "bg-soft font-medium data-highlighted:bg-soft" : isPreview && "bg-hover",
@@ -931,7 +931,7 @@ export function ModelPickerPopover({
 				<span className="min-w-0 flex-1">
 					<span className="flex items-center gap-1.5">
 						<span
-							className={cx(
+							className={cn(
 								"hud-model-title truncate text-ui text-ink",
 								isSelected || isPreview ? "font-medium" : "font-normal",
 							)}
@@ -965,7 +965,7 @@ export function ModelPickerPopover({
 							e.stopPropagation();
 							updatePrefs(toggleFavoriteModel(row.providerId, row.model.id, prefs));
 						}}
-						className={cx(
+						className={cn(
 							"inline-flex size-5 items-center justify-center overflow-hidden rounded-xs transition-all outline-none hover:bg-hover focus-visible:w-5 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 							isFavorite
 								? "w-5 text-ink opacity-100"
@@ -985,7 +985,7 @@ export function ModelPickerPopover({
 							data-quota-uncertain={rowQuota.uncertain ? "true" : undefined}
 							data-quota-shared={rowQuota.shared ? "true" : undefined}
 							title={rowQuota.tooltip}
-							className={cx(
+							className={cn(
 								"inline-flex h-5 shrink-0 items-center rounded-xs px-1.5 font-mono text-meta font-medium tnum",
 								rowQuota.tone === "red"
 									? "bg-red-soft text-red"
@@ -1007,7 +1007,7 @@ export function ModelPickerPopover({
 					{row.catalog && (
 						<span
 							data-model-score=""
-							className={cx(
+							className={cn(
 								"inline-flex h-5 min-w-[26px] shrink-0 items-center justify-center rounded-xs px-1.5 font-mono text-meta font-medium tnum",
 								isPreview || isSelected ? "bg-hover text-ink" : "bg-soft text-muted",
 							)}
@@ -1058,13 +1058,13 @@ export function ModelPickerPopover({
 			onMouseMove={(e: ReactMouseEvent<HTMLDivElement>) => pushPointerSample(mouseLocsRef.current, e.clientX, e.clientY, performance.now())}
 			onMouseEnter={onPopoverMouseEnter}
 			onMouseLeave={onPopoverMouseLeave}
-			className={cx("flex overflow-hidden text-meta", lockSplitGeometry ? "h-[min(510px,calc(100vh-120px))] flex-row" : "flex-col")}
+			className={cn("flex overflow-hidden text-meta", lockSplitGeometry ? "h-[min(510px,calc(100vh-120px))] flex-row" : "flex-col")}
 			data-model-intelligence-panel=""
 			data-picker-layout={showRightPane ? "split" : "single"}
 			data-locked-geometry={lockSplitGeometry ? "true" : undefined}
 		>
 			<div
-				className={cx(
+				className={cn(
 					"flex min-h-0 flex-col bg-float",
 					lockSplitGeometry ? "w-[min(296px,100%)] shrink-0" : "w-full",
 					showRightPane && "border-r border-line",
@@ -1123,7 +1123,7 @@ export function ModelPickerPopover({
 								aria-label={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
 								title={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
 								data-model-benchmarks-toggle=""
-								className={cx(
+								className={cn(
 									"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta font-medium transition-colors",
 									showBenchmarks ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 								)}
@@ -1139,7 +1139,7 @@ export function ModelPickerPopover({
 						ref={listRef}
 						aria-label="Models"
 						onMouseLeave={clearHoverIntent}
-						className={cx("no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5", !lockSplitGeometry && "max-h-[340px]")}
+						className={cn("no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5", !lockSplitGeometry && "max-h-[340px]")}
 						data-model-picker-list=""
 					>
 						{!hasAnyCatalogMatches && (
@@ -1332,6 +1332,7 @@ export function ModelPickerPopover({
 						<form onSubmit={handleCustomSubmit} className="mt-2 space-y-1.5 border-t border-line pt-2" data-model-custom-form="">
 							<div className="grid grid-cols-2 gap-1.5">
 								<Input
+									mono
 									value={customProvider}
 									onChange={(e) => setCustomProvider(e.target.value)}
 									placeholder="provider"
@@ -1339,6 +1340,7 @@ export function ModelPickerPopover({
 									data-custom-provider-input=""
 								/>
 								<Input
+									mono
 									value={customModelId}
 									onChange={(e) => setCustomModelId(e.target.value)}
 									placeholder="model id"
@@ -1417,7 +1419,7 @@ export function ModelPickerPopover({
 										<span
 											data-mc-quota=""
 											title={previewQuota.tooltip}
-											className={cx(
+											className={cn(
 												"inline-flex items-center gap-1 font-mono text-meta tnum",
 												previewQuota.tone === "red"
 													? "text-red"
@@ -1468,7 +1470,7 @@ export function ModelPickerPopover({
 										{...(metric.wrapAttr ? { [metric.wrapAttr]: "" } : {})}
 									>
 										<span className="text-meta text-subtle">{metric.label}</span>
-										<strong className={cx("text-meta font-semibold", metric.tone ?? "text-ink")} {...{ [metric.valAttr]: "" }}>
+										<strong className={cn("text-meta font-semibold", metric.tone ?? "text-ink")} {...{ [metric.valAttr]: "" }}>
 											{fmtPrice(metric.value)}
 										</strong>
 									</span>
@@ -1478,7 +1480,7 @@ export function ModelPickerPopover({
 								{tierTag && (
 									<span
 										data-mc-tier-mult=""
-										className={cx(
+										className={cn(
 											"rounded-xs px-1.5 py-px text-meta font-medium",
 											effectivePreviewTier === "fast" ? "bg-soft text-ink" : "bg-green-soft text-green",
 										)}
@@ -1554,7 +1556,7 @@ export function ModelPickerPopover({
 												setShowPareto((prev) => !prev);
 											}}
 											title="Highlight Pareto frontier and fade dominated points"
-											className={cx(
+											className={cn(
 												"inline-flex h-7 items-center gap-1 rounded-sm px-2 text-meta whitespace-nowrap transition-colors",
 												effectiveShowPareto
 													? "bg-hover font-semibold text-ink"
@@ -1681,7 +1683,7 @@ export function ModelPickerPopover({
 				role="dialog"
 				aria-label="Model Picker"
 				data-model-picker-popover=""
-				className={cx(
+				className={cn(
 					"surface-popover hud-pop absolute bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-md border border-menu-line bg-float shadow-[var(--shadow-popover,var(--shadow-float))]",
 					PANEL_WIDTHS[panelWidthKey][0],
 					className,
@@ -1693,7 +1695,7 @@ export function ModelPickerPopover({
 	}
 
 	return (
-		<div className={cx("relative inline-flex", className)}>
+		<div className={cn("relative inline-flex", className)}>
 			{renderTrigger && (
 				<button
 					ref={triggerRef}
@@ -1706,7 +1708,7 @@ export function ModelPickerPopover({
 					data-tip="Switch model"
 					data-tip-keys="⌘⇧M"
 					onClick={() => setOpen(!isOpen)}
-					className={cx(
+					className={cn(
 						"inline-flex h-7 max-w-[248px] items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
 						hasSelection ? "font-medium text-ink" : "text-muted hover:text-ink",
 					)}
@@ -1716,7 +1718,7 @@ export function ModelPickerPopover({
 					{cleanTrigger.extractedContext && (
 						<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum">{cleanTrigger.extractedContext}</span>
 					)}
-					<ChevronGlyph className={cx("transition-transform duration-100", isOpen && "rotate-180")} />
+					<ChevronGlyph className={cn("transition-transform duration-100", isOpen && "rotate-180")} />
 				</button>
 			)}
 
@@ -1745,7 +1747,7 @@ export function ModelPickerPopover({
 								closePopover(true);
 							}
 						}}
-						className={cx(
+						className={cn(
 							"surface-popover menu-in max-w-[calc(100vw-16px)] overflow-hidden rounded-md border border-menu-line bg-float p-0 shadow-[var(--shadow-popover,var(--shadow-float))]",
 							PANEL_WIDTHS[panelWidthKey][1],
 						)}

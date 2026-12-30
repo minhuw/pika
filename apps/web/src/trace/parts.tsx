@@ -2,7 +2,7 @@ import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react
 import { CostDot } from "../components/CostDot";
 import type { GlyphName } from "../components/glyphs";
 import { KindBullet } from "../components/KindBullet";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import type { Entry, ToolCall, TraceRecord } from "../lib/types";
 import { argString, countEditDiff, editPairs, lineCount } from "../session/tools/editDiff";
 import type { Interval } from "./axis";
@@ -50,20 +50,20 @@ export function KindBadge({
 	const resolvedGlyph = glyph ?? (record ? recordGlyph(record) : undefined);
 	if (variant === "dot") {
 		return (
-			<span className={cx("inline-flex w-[64px] shrink-0 items-center gap-2", className)} title={FAMILY_LABELS[kind]}>
+			<span className={cn("inline-flex w-[64px] shrink-0 items-center gap-2", className)} title={FAMILY_LABELS[kind]}>
 				<span
 					aria-hidden="true"
-					className={cx("size-[6px] shrink-0 rounded-full", failed ? "bg-k-error" : FAMILY_CLASSES[kind].dot)}
+					className={cn("size-[6px] shrink-0 rounded-full", failed ? "bg-k-error" : FAMILY_CLASSES[kind].dot)}
 					data-kind-dot={kind}
 				/>
-				<span className={cx("mono min-w-0 truncate text-meta lowercase", failed ? "font-medium text-red" : "text-muted")} data-badge={kind}>
+				<span className={cn("mono min-w-0 truncate text-meta lowercase", failed ? "font-medium text-red" : "text-muted")} data-badge={kind}>
 					{text}
 				</span>
 			</span>
 		);
 	}
 	return (
-		<span className={cx("inline-flex w-[64px] shrink-0 items-center gap-1.5", className)}>
+		<span className={cn("inline-flex w-[64px] shrink-0 items-center gap-1.5", className)}>
 			<KindBullet
 				family={kind}
 				glyph={resolvedGlyph}
@@ -71,7 +71,7 @@ export function KindBadge({
 				error={failed}
 			/>
 			{/* The bullet names the kind; the text beside it is the stop's own name (the tool), so it is set as a quiet label. */}
-			<span className={cx("mono min-w-0 truncate text-meta lowercase", failed ? "text-red" : "text-muted")} data-badge={kind}>
+			<span className={cn("mono min-w-0 truncate text-meta lowercase", failed ? "text-red" : "text-muted")} data-badge={kind}>
 				{text}
 			</span>
 		</span>
@@ -84,7 +84,7 @@ export function PathChip({ path, className }: { path: string; className?: string
 	const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
 	const file = slash >= 0 ? path.slice(slash + 1) : path;
 	return (
-		<span className={cx("mono inline-flex min-w-0 items-center truncate text-meta", className)} title={path}>
+		<span className={cn("mono inline-flex min-w-0 items-center truncate text-meta", className)} title={path}>
 			<span className="text-muted">{dir}</span>
 			<span className="text-ink">{file}</span>
 		</span>
@@ -126,7 +126,7 @@ export function DiffStat({ value }: { value: DiffStatValue }) {
 			<span className="font-medium text-red">−{value.removed}</span>
 			<span aria-hidden="true" className="ml-0.5 inline-flex gap-px">
 				{Array.from({ length: 5 }, (_, i) => (
-					<span key={i} className={cx("size-[6px] rounded-[1.5px]", i < green ? "bg-green-glyph" : i < green + red ? "bg-red-glyph" : "bg-line-strong/60")} />
+					<span key={i} className={cn("size-[6px] rounded-[1.5px]", i < green ? "bg-green-glyph" : i < green + red ? "bg-red-glyph" : "bg-line-strong/60")} />
 				))}
 			</span>
 		</span>
@@ -137,7 +137,7 @@ export function Chip({ tone = "neutral", children, title }: { tone?: "neutral" |
 	return (
 		<span
 			title={title}
-			className={cx(
+			className={cn(
 				"mono tnum inline-flex h-5 items-center rounded-sm px-1.5 text-meta leading-none whitespace-nowrap",
 				tone === "red" && "bg-red-soft text-red",
 				tone === "green" && "bg-green-soft text-green",
@@ -173,7 +173,7 @@ export function Tag({
 	return (
 		<span
 			title={title}
-			className={cx(
+			className={cn(
 				"tnum inline-flex h-6 max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-meta leading-none whitespace-nowrap",
 				tone === "neutral" && "border-line bg-soft text-ink/85",
 				tone === "error" && "border-red/35 bg-red-soft font-medium text-red",
@@ -208,7 +208,7 @@ export function Gauge({ share, family }: { share: number; family: Family }) {
 
 /** A pulsing dot for work still in progress. */
 export function RunningDot({ className }: { className?: string }) {
-	return <span aria-hidden="true" className={cx("running-dot inline-block size-1.5 rounded-full bg-accent", className)} />;
+	return <span aria-hidden="true" className={cn("running-dot inline-block size-1.5 rounded-full bg-accent", className)} />;
 }
 
 /** A model call's phase as the timeline draws it: hatched and pale while waiting for the first token, solid while streaming. */
@@ -216,7 +216,7 @@ export function PhaseSwatch({ phase, className }: { phase: "waiting" | "streamin
 	return (
 		<span
 			aria-hidden="true"
-			className={cx("inline-block h-[8px] w-[14px]", phase === "streaming" && "bg-k-llm", className)}
+			className={cn("inline-block h-[8px] w-[14px]", phase === "streaming" && "bg-k-llm", className)}
 			style={
 				phase === "waiting"
 					? {
@@ -246,7 +246,7 @@ export function WaterfallBar({ record, window, running, tail }: { record: TraceR
 		<span className="relative block h-full" aria-hidden="true">
 			<span className="absolute inset-x-0 top-1/2 h-px bg-line" />
 			<span
-				className={cx(
+				className={cn(
 					"absolute top-1/2 h-[6px] min-w-[2px] -translate-y-1/2 rounded-[1.5px]",
 					error ? "bg-k-error" : FAMILY_CLASSES[family].bar,
 					running && end === undefined && "running-dot",

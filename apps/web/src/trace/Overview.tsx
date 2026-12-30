@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { drawGlyph, type GlyphName } from "../components/glyphs";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { COST_DIAMETERS, costStep, formatCost, formatCount, plural } from "../lib/format";
 import type { SessionTrace } from "../lib/types";
 import {
@@ -781,7 +781,7 @@ function drawNavigator(ctx: CanvasRenderingContext2D, trace: SessionTrace, scale
 	for (const { x0, x1 } of scale.breaks()) if (x1 - x0 >= 3) ctx.fillRect(x0 + 1, 0, x1 - x0 - 2, height);
 }
 
-const ZOOM_BUTTON = cx(
+const ZOOM_BUTTON = cn(
 	"inline-flex shrink-0 items-center justify-center rounded-sm border border-line text-muted transition-colors duration-150",
 	"hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40",
 );
@@ -1189,7 +1189,7 @@ export function Overview({
 		setWindow({ start: (a + b) / 2 - length / 2, end: (a + b) / 2 + length / 2 });
 	};
 	const atMinimum = view !== undefined && view.end - view.start <= Math.min(MIN_WINDOW_MS, axis.activeMs) + 0.5;
-	const button = cx(ZOOM_BUTTON, "h-4 w-[15px]");
+	const button = cn(ZOOM_BUTTON, "h-4 w-[15px]");
 
 	return (
 		<div className="flex select-none" data-overview="" data-zoomed={zoomed || undefined} role="group" aria-label={label}>
@@ -1199,7 +1199,7 @@ export function Overview({
 					{lanes.map((row) => (
 						<span
 							key={row.lane}
-							className={cx(
+							className={cn(
 								"absolute left-0 -translate-y-1/2 text-meta leading-none whitespace-nowrap",
 								row.lane === "agents" && trace.children.length === 0 ? "text-muted/60" : "text-muted",
 							)}
@@ -1247,7 +1247,7 @@ export function Overview({
 			<div ref={plotRef} className="relative min-w-0 flex-1">
 				<div
 					ref={areaRef}
-					className={cx("relative", onSelect && "cursor-pointer")}
+					className={cn("relative", onSelect && "cursor-pointer")}
 					style={{ height }}
 					onPointerDown={onPointerDown}
 					onPointerMove={onPointerMove}

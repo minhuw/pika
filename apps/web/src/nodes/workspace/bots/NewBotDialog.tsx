@@ -2,12 +2,12 @@ import { useForm, useSelector } from "@tanstack/react-form";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
 import { PlainTextarea } from "../../../components/PlainField";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui-shadcn/dialog";
-import { FormField, firstFieldError, firstFormError } from "../../../components/ui-shadcn/form-field";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui/dialog";
+import { FormField, firstFieldError, firstFormError } from "../../../components/ui/form-field";
+import { Input } from "../../../components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import type { CreateBotRequest } from "../../../lib/api";
 import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError } from "../../../lib/relay";
 import { BOT_SOUL_MD_MAX_BYTES, type BotPreset, type LogicalProject } from "../../../lib/types";
@@ -220,7 +220,7 @@ export function NewBotDialog({
 										placeholder="Release Shepherd"
 										autoFocus
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="rounded-sm font-sans text-ui"
+										className="rounded-sm text-ui"
 										data-new-bot-name=""
 									/>
 								</FormField>
@@ -233,6 +233,7 @@ export function NewBotDialog({
 									<FormField label="Slug" htmlFor={slugId} labelClassName="font-medium" error={fieldErr}>
 										<Input
 											id={slugId}
+											mono
 											value={field.state.value}
 											onBlur={field.handleBlur}
 											onChange={(event) => {
@@ -259,7 +260,7 @@ export function NewBotDialog({
 									onBlur={field.handleBlur}
 									onChange={(event) => field.handleChange(event.target.value)}
 									placeholder="Short one-line summary of this bot's role"
-									className="rounded-sm font-sans text-ui"
+									className="rounded-sm text-ui"
 									data-new-bot-description=""
 								/>
 							</FormField>
@@ -308,7 +309,7 @@ export function NewBotDialog({
 											<span className="font-normal text-subtle">(persona &amp; standing instructions)</span>
 										</label>
 										<span
-											className={cx("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
+											className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
 											data-new-bot-soul-bytes=""
 										>
 											{formatSoulByteMeter(soulBytes)}

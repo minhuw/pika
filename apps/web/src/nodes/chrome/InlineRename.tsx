@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { cn } from "../../components/ui-shadcn/utils";
+import { cn } from "../../components/ui/utils";
 import { PlainInput } from "../../components/PlainField";
 
 /**

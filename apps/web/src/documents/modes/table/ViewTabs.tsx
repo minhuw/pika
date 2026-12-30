@@ -3,7 +3,7 @@ import { isKnownView, TABLE_LIMITS, type TableSchema, type TableView, type ViewT
 import { ChevronDown, Plus } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useState } from "react";
 import { flushSync } from "react-dom";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import {
 	AlertDialog,
 	AlertDialogClose,
@@ -11,9 +11,9 @@ import {
 	AlertDialogDescription,
 	AlertDialogFooter,
 	AlertDialogTitle,
-} from "../../../components/ui-shadcn/alert-dialog";
-import { Button } from "../../../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/alert-dialog";
+import { Button } from "../../../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
 import type { ModeProps } from "../../mode";
 import { Rename } from "../../parts";
 import { RING_INSIDE } from "./focusRing";
@@ -63,7 +63,7 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 	const at = menu ? views.findIndex((item) => item.id === menu.view.id) : -1;
 	return (
 		<div className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2" data-view-tabs="">
-			<div role="tablist" aria-label="Views" className={cx("flex min-w-0 items-center gap-1 overflow-x-auto", RING_INSIDE)}>
+			<div role="tablist" aria-label="Views" className={cn("flex min-w-0 items-center gap-1 overflow-x-auto", RING_INSIDE)}>
 				{views.map((item, i) =>
 					renaming === item.id ? (
 						<Rename
@@ -99,7 +99,7 @@ export function ViewTabs({ schema, view, ...props }: ModeProps & { schema: Table
 								event.preventDefault();
 								setMenu({ view: item, anchor: event.currentTarget });
 							}}
-							className={cx(
+							className={cn(
 								"flex h-7 max-w-[200px] shrink-0 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink",
 								item.id === view.id && "bg-hover font-medium text-ink",
 							)}

@@ -4,8 +4,8 @@ import { rangeIdsOfAnchor, rangeOfAnchor } from "@pika/documents/table";
 import { Check, ChevronDown, Clock, MessageSquareDashed, Plus, RotateCcw, Settings } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -14,8 +14,8 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../components/ui-shadcn/popover";
+} from "../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../components/ui/popover";
 import { usePhoneViewport } from "../lib/phone";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
@@ -127,7 +127,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 			data-document-thread={thread.id}
 			data-active={active ? "true" : undefined}
 			data-detached={detached ? "true" : undefined}
-			className={cx("group/note", plain ? "px-2 py-1" : cardClass({ open: thread.status === "open", active }))}
+			className={cn("group/note", plain ? "px-2 py-1" : cardClass({ open: thread.status === "open", active }))}
 			onClick={(event) => {
 				if ((event.target as Element).closest("button, textarea, a") || !window.getSelection()?.isCollapsed) return;
 				onActivate?.();
@@ -150,7 +150,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 					)}
 					{detached && !range && <span className="block text-meta text-subtle" data-thread-removed="">Text removed</span>}
 					{!range && withPlace && label && quote && label !== quote && <span className="block truncate text-muted">{label}</span>}
-					<span className={cx("block truncate", detached && !range && "line-through")} data-thread-quote="">
+					<span className={cn("block truncate", detached && !range && "line-through")} data-thread-quote="">
 						{quote || label || "Comment"}
 					</span>
 					{firstNow && (
@@ -186,7 +186,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 								</span>
 								<span className="ml-auto flex shrink-0 items-center gap-1">
 									{!phone && showEdit && (
-										<button type="button" onClick={() => setEditing(message.id)} className={cx(WORD_BUTTON, ON_HOVER)} data-edit-message="">
+										<button type="button" onClick={() => setEditing(message.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-edit-message="">
 											Edit
 										</button>
 									)}
@@ -223,12 +223,12 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 											{(showEdit || showDelete) && (
 												<span className="ml-auto flex shrink-0 items-center gap-1">
 													{showEdit && (
-														<button type="button" onClick={() => setEditing(message.id)} className={cx(WORD_BUTTON, ON_HOVER)} data-edit-message="">
+														<button type="button" onClick={() => setEditing(message.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-edit-message="">
 															Edit
 														</button>
 													)}
 													{showDelete && (
-														<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cx(WORD_BUTTON, ON_HOVER)} data-delete-thread="">
+														<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cn(WORD_BUTTON, ON_HOVER)} data-delete-thread="">
 															Delete
 														</button>
 													)}
@@ -241,7 +241,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 										<div className="flex h-6 items-center text-meta text-subtle" data-not-sent="">
 											Not sent
 											{neverSent && !readOnly && (
-												<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cx(WORD_BUTTON, ON_HOVER, "ml-auto")} data-delete-thread="">
+												<button type="button" aria-label="Delete comment" onClick={() => session.deleteThread(thread.id)} className={cn(WORD_BUTTON, ON_HOVER, "ml-auto")} data-delete-thread="">
 													Delete
 												</button>
 											)}
@@ -348,7 +348,7 @@ function BatchState({
 						type="button"
 						disabled={busy}
 						onClick={() => void again()}
-						className={cx(WORD_BUTTON, "shrink-0 text-ink")}
+						className={cn(WORD_BUTTON, "shrink-0 text-ink")}
 						data-announce-batch=""
 					>
 						{busy ? "Sending…" : "Send again"}
@@ -375,7 +375,7 @@ function ConversationsFailed({ error, retry }: { error: string; retry: () => Pro
 	return (
 		<p role="status" title={error} className="flex items-start gap-1 text-meta text-muted" data-conversations-failed="">
 			<span className="min-w-0 flex-1">The Cloud Conversations could not be loaded.</span>
-			<button type="button" disabled={busy} onClick={() => void again()} className={cx(WORD_BUTTON, "shrink-0 text-ink")} data-retry-conversations="">
+			<button type="button" disabled={busy} onClick={() => void again()} className={cn(WORD_BUTTON, "shrink-0 text-ink")} data-retry-conversations="">
 				{busy ? "Loading…" : "Try again"}
 			</button>
 		</p>
@@ -542,7 +542,7 @@ export function BatchBar({
 	return (
 		<div className="flex flex-col gap-1" data-comment-batch="">
 			<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-				<span className={cx("shrink-0 text-meta text-subtle tnum", counted && "sr-only")} role="status">
+				<span className={cn("shrink-0 text-meta text-subtle tnum", counted && "sr-only")} role="status">
 					{threads.length} not sent
 				</span>
 				<span className="ml-auto flex min-w-0 max-w-full items-stretch">
@@ -551,7 +551,7 @@ export function BatchBar({
 						variant="outline"
 						disabled={!canSend || sending}
 						onClick={() => void send()}
-						className={cx("h-auto min-h-7 min-w-0 shrink py-1 text-ui whitespace-normal", hasMenu && "rounded-r-none border-r-0")}
+						className={cn("h-auto min-h-7 min-w-0 shrink py-1 text-ui whitespace-normal", hasMenu && "rounded-r-none border-r-0")}
 						data-send-comments=""
 					>
 						<span className="min-w-0 [overflow-wrap:anywhere]">{sending ? "Sending…" : name ? `${what} to ${name}` : what}</span>
@@ -564,7 +564,7 @@ export function BatchBar({
 								className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-r-sm border border-line-strong bg-raised px-1.5 text-ui text-muted hover:bg-hover hover:text-ink"
 								data-comment-receiver=""
 							>
-								<span className={cx(name && "sr-only")}>{name ?? "Choose an agent"}</span>
+								<span className={cn(name && "sr-only")}>{name ?? "Choose an agent"}</span>
 								<ChevronDown {...uiIcon(14)} />
 							</DropdownMenuTrigger>
 							<DropdownMenuContent side="bottom" align="end" className="max-w-[320px] min-w-[232px]" aria-label="Agents">
@@ -577,10 +577,10 @@ export function BatchBar({
 											onClick={() => {
 												if (option.disabledReason === undefined) setChosen(option.id);
 											}}
-											className={cx(stacked && "h-auto items-start py-1")}
+											className={cn(stacked && "h-auto items-start py-1")}
 											data-comment-receiver-option={option.id}
 										>
-											<DropdownMenuIcon className={cx(stacked && "mt-0.5")}>
+											<DropdownMenuIcon className={cn(stacked && "mt-0.5")}>
 												{option.id === existingTarget?.id ? <Check {...uiIcon()} /> : option.mark ? <StatusGlyph mark={option.mark} size={14} /> : null}
 											</DropdownMenuIcon>
 											{option.disabledReason !== undefined ? (

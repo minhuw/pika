@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { PikaLogo } from "../components/icons";
-import { BUTTON, ConfirmDialog, cx, EmptyState, ErrorState, Page, PageTitle, Pill, Segmented, Skeleton, SkeletonLines, Toggle } from "../components/ui";
+import { Badge, Button, ConfirmDialog, cn, Disclosure, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, Skeleton, SkeletonLines } from "../components/ui";
 import { ApiError, apiErrorCode, useApi } from "../lib/api";
 import { formatCount, formatDateTime, formatRelative, plural } from "../lib/format";
 import type {
@@ -96,9 +96,9 @@ function scopeCountLabel(scope: MemoryScopeSummary): string {
 function ArchivalPill({ tier }: { tier: MemoryTier | undefined }) {
 	if (noteTier(tier) !== "archival") return null;
 	return (
-		<Pill title="Archival note: searchable, not pinned in the prompt index">
+		<Badge title="Archival note: searchable, not pinned in the prompt index">
 			archival
-		</Pill>
+		</Badge>
 	);
 }
 
@@ -129,7 +129,7 @@ const PROVENANCE: Record<MemoryProvenance, string> = {
 function Provenance({ value }: { value: MemoryProvenance }) {
 	return (
 		<span data-provenance={value}>
-			<Pill title={PROVENANCE[value]}>{value}</Pill>
+			<Badge title={PROVENANCE[value]}>{value}</Badge>
 		</span>
 	);
 }
@@ -143,7 +143,7 @@ function Sources({ sources }: { sources: MemorySource[] | undefined }) {
 			<ul aria-label="Sources" className="contents">
 				{sources.map((source) => (
 					<li key={`${source.sessionId}:${source.seq}`} className="min-w-0">
-						<Link to={`/s/${encodeURIComponent(source.sessionId)}?seq=${source.seq}`} className={cx(LINK, "mono break-all")}>
+						<Link to={`/s/${encodeURIComponent(source.sessionId)}?seq=${source.seq}`} className={cn(LINK, "mono break-all")}>
 							{source.sessionId} #{source.seq}
 						</Link>
 					</li>
@@ -166,7 +166,7 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			to={{ search: `?${new URLSearchParams({ scope: scope.key })}` }}
 			aria-current={selected ? "true" : undefined}
 			title={scope.key}
-			className={cx(
+			className={cn(
 				"relative block rounded-sm px-2.5 py-2 text-ui transition-colors duration-100",
 				selected
 					? "bg-accent-soft text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
@@ -175,8 +175,8 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			data-memory-scope={scope.key}
 		>
 			<span className="flex min-w-0 items-center gap-2">
-				<span className={cx("min-w-0 flex-1 truncate text-ui", selected ? "font-semibold" : "font-medium")}>{scopeName(scope)}</span>
-				<Pill>{scope.kind}</Pill>
+				<span className={cn("min-w-0 flex-1 truncate text-ui", selected ? "font-semibold" : "font-medium")}>{scopeName(scope)}</span>
+				<Badge>{scope.kind}</Badge>
 			</span>
 			<span className="flex min-w-0 items-center gap-x-3 text-meta text-muted">
 				<span className="tnum">{scopeCountLabel(scope)}</span>
@@ -190,9 +190,9 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 					title={`Pinned index: ${budget.summary}`}
 				>
 					<span className="h-[3px] flex-1 overflow-hidden rounded-full bg-line" aria-hidden="true">
-						<span className={cx("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
+						<span className={cn("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
 					</span>
-					<span className={cx("tnum shrink-0", BUDGET_TEXT[budget.state])}>{budget.rowLabel}</span>
+					<span className={cn("tnum shrink-0", BUDGET_TEXT[budget.state])}>{budget.rowLabel}</span>
 				</span>
 			)}
 		</Link>
@@ -204,10 +204,10 @@ function RevisionRow({ revision }: { revision: MemoryRevision }) {
 	return (
 		<li className="border-b border-line py-1.5 last:border-b-0" data-revision={revision.revision} data-action={revision.action} data-tier={tier}>
 			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
-				<Pill tone={revision.action === "forget" ? "red" : "neutral"}>{revision.action}</Pill>
+				<Badge variant={revision.action === "forget" ? "red" : "neutral"}>{revision.action}</Badge>
 				<span className="tnum">Revision {revision.revision}</span>
 				<When at={revision.at} />
-				<Pill>{revision.category}</Pill>
+				<Badge>{revision.category}</Badge>
 				<ArchivalPill tier={revision.tier} />
 				<Provenance value={revision.provenance} />
 				{revision.batchId && (
@@ -253,7 +253,7 @@ function NoteRow({ note }: { note: MemoryNote }) {
 	return (
 		<article className="border-b border-line py-3 last:border-b-0" aria-labelledby={`memory-note-${note.id}`} data-memory-note={note.id} data-tier={tier}>
 			<div className="flex min-w-0 flex-wrap items-center gap-2">
-				<Pill>{note.category}</Pill>
+				<Badge>{note.category}</Badge>
 				<ArchivalPill tier={note.tier} />
 				<h3 id={`memory-note-${note.id}`} className="min-w-0 flex-1 text-read font-semibold break-words">
 					{note.title}
@@ -275,9 +275,9 @@ function NoteRow({ note }: { note: MemoryNote }) {
 			<div className="mt-1">
 				<Sources sources={note.sources} />
 			</div>
-			<Toggle className="mt-1.5 text-ui" label={<span className="text-muted">History</span>}>
+			<Disclosure className="mt-1.5 text-ui" label={<span className="text-muted">History</span>}>
 				<NoteHistory id={note.id} />
-			</Toggle>
+			</Disclosure>
 		</article>
 	);
 }
@@ -306,7 +306,7 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 	return (
 		<li className="border-b border-line py-3 last:border-b-0" data-memory-batch={batch.id} data-reverted={batch.revertedAt ? "true" : "false"}>
 			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
-				<Pill title={batch.mode === "auto" ? "Dreamt on its own after the sessions went idle" : "Dreamt on request"}>{batch.mode}</Pill>
+				<Badge title={batch.mode === "auto" ? "Dreamt on its own after the sessions went idle" : "Dreamt on request"}>{batch.mode}</Badge>
 				<When at={batch.at} />
 				{batch.dreamSessionId && (
 					<Link to={`/s/${encodeURIComponent(batch.dreamSessionId)}`} className={LINK}>
@@ -319,15 +319,16 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 							Reverted <When at={batch.revertedAt} />
 						</span>
 					) : (
-						<button
+						<Button
 							type="button"
+							variant="ghost"
 							onClick={onUndo}
 							disabled={busy}
-							className={cx(BUTTON.quiet, "!px-2")}
+							className="!px-2"
 							aria-label={`Undo the dream of ${formatDateTime(batch.at)}`}
 						>
 							Undo
-						</button>
+						</Button>
 					)}
 				</span>
 			</div>
@@ -342,7 +343,7 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 					<ul aria-label="Consolidated sessions" className="contents">
 						{batch.sessions.map((id) => (
 							<li key={id} className="min-w-0">
-								<Link to={`/s/${encodeURIComponent(id)}`} className={cx(LINK, "mono break-all")}>
+								<Link to={`/s/${encodeURIComponent(id)}`} className={cn(LINK, "mono break-all")}>
 									{id}
 								</Link>
 							</li>
@@ -359,7 +360,7 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 							data-change={change.noteId}
 							data-action={changeLabel(change)}
 						>
-							<Pill tone={change.action === "forget" ? "red" : "neutral"}>{changeLabel(change)}</Pill>
+							<Badge variant={change.action === "forget" ? "red" : "neutral"}>{changeLabel(change)}</Badge>
 							<span className="min-w-0 flex-1 truncate" title={change.title}>
 								{change.title}
 							</span>
@@ -480,7 +481,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 				<h2 id="memory-scope-title" className="text-heading font-semibold">
 					{scopeName(scope)}
 				</h2>
-				<Pill>{scope.kind}</Pill>
+				<Badge>{scope.kind}</Badge>
 				<span className="mono min-w-0 truncate text-meta text-subtle">{scope.key}</span>
 				{budget && (
 					<span
@@ -490,15 +491,15 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 						title={`Pinned index: ${budget.summary}`}
 					>
 						<span className="h-[3px] w-16 overflow-hidden rounded-full bg-line" aria-hidden="true">
-							<span className={cx("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
+							<span className={cn("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
 						</span>
-						<span className={cx("tnum", BUDGET_TEXT[budget.state])}>{budget.summary}</span>
+						<span className={cn("tnum", BUDGET_TEXT[budget.state])}>{budget.summary}</span>
 					</span>
 				)}
 			</div>
 			{hasArchival && (
 				<div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2" data-tier-filter="">
-					<Segmented label="Note tier" size="sm" value={activeTier} onChange={setTierFilter} options={TIER_OPTIONS} />
+					<SegmentedControl label="Note tier" size="sm" value={activeTier} onChange={setTierFilter} options={TIER_OPTIONS} />
 					<span className="tnum text-meta text-muted">
 						{formatCount(displayPinnedCount)} pinned · {formatCount(displayArchivalCount)} archival
 					</span>

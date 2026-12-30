@@ -3,8 +3,8 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { PlainInput } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import type {
 	BotConversationSummary,
 	BotPauseDrainStatus,
@@ -49,7 +49,7 @@ import {
 /** The session of a run on its own page. */
 function SessionLink({ id, className }: { id: string; className?: string }) {
 	return (
-		<Link to={`/s/${encodeURIComponent(id)}`} className={cx("text-muted underline decoration-line-strong hover:text-ink", className)} data-bot-run-session={id}>
+		<Link to={`/s/${encodeURIComponent(id)}`} className={cn("text-muted underline decoration-line-strong hover:text-ink", className)} data-bot-run-session={id}>
 			Open session
 		</Link>
 	);
@@ -244,13 +244,13 @@ export function BotOverviewTab({
 				<section aria-label="Bot status" className="space-y-2 border-b border-line pb-4" data-bot-status-summary="">
 					<div className="flex flex-wrap items-center gap-2 text-meta">
 						<span
-							className={cx(
+							className={cn(
 								"inline-flex h-5 items-center gap-1.5 rounded-xs px-1.5 text-meta font-medium",
 								paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
 							)}
 							data-bot-overview-status=""
 						>
-							<span className={cx("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
+							<span className={cn("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
 							<span>{paused ? "Paused" : "Active"}</span>
 						</span>
 						<span
@@ -370,7 +370,7 @@ export function BotOverviewTab({
 											<div className="min-w-0 flex-1 space-y-1">
 												<div className="flex flex-wrap items-center gap-1.5">
 													<span
-														className={cx(
+														className={cn(
 															"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
 															failure ? needFailureBadgeClass(failure.kind) : needKindBadgeClass(needKind),
 														)}
@@ -378,7 +378,7 @@ export function BotOverviewTab({
 													>
 														{failure ? BOT_NEED_FAILURE_LABELS[failure.kind] : needKindLabel(needKind)}
 													</span>
-													<span className={cx("text-ui font-medium", isOpen ? "text-ink" : "text-muted line-through")}>
+													<span className={cn("text-ui font-medium", isOpen ? "text-ink" : "text-muted line-through")}>
 														{titleText}
 													</span>
 													<span className="text-meta text-subtle tnum">{formatTimeAgo(failure?.lastAt ?? need.createdAt, now)}</span>
@@ -576,7 +576,7 @@ export function BotOverviewTab({
 													data-bot-conv-open={conv.id}
 												>
 													<div className="flex flex-wrap items-center gap-2 text-meta">
-														<span className={cx("size-2 shrink-0 rounded-full", convStatusDotClass(conv.status))} aria-hidden="true" />
+														<span className={cn("size-2 shrink-0 rounded-full", convStatusDotClass(conv.status))} aria-hidden="true" />
 														<span className="text-ui font-medium text-blue hover:underline">
 															{sanitize(conv.name?.trim() || "Direct conversation")}
 														</span>
@@ -648,8 +648,8 @@ export function BotOverviewTab({
 										<div className="flex items-start justify-between gap-3">
 											<div className="min-w-0 flex-1 space-y-1">
 												<div className="flex flex-wrap items-center gap-2 text-meta">
-													<span className={cx("size-2 shrink-0 rounded-full", runStatusDotClass(run.status))} aria-hidden="true" />
-													<span className={cx("font-medium", runStatusTextClass(run.status))}>{BOT_RUN_STATUS_LABELS[run.status]}</span>
+													<span className={cn("size-2 shrink-0 rounded-full", runStatusDotClass(run.status))} aria-hidden="true" />
+													<span className={cn("font-medium", runStatusTextClass(run.status))}>{BOT_RUN_STATUS_LABELS[run.status]}</span>
 													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
 														{BOT_TRIGGER_LABELS[run.triggerKind] ?? run.triggerKind}
 													</span>

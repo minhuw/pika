@@ -1,21 +1,14 @@
 import { formatDateTime } from "../../lib/format";
-import { cx } from "../ui";
+import { Badge } from "../ui/badge";
+import { StatusDot } from "../ui/status";
 import { relayReasonMessage, relayShortReason } from "./helpers";
 import type { ChatMessage, PeerState } from "./types";
 
 /** Busy is a pulsing semantic blue dot; idle (online) is semantic green; offline is a subtle hollow ring. */
 export function StateDot({ state }: { state: PeerState }) {
-	return (
-		<span
-			aria-hidden="true"
-			className={cx(
-				"inline-block size-2 shrink-0 rounded-full",
-				state === "busy" && "running-dot bg-blue-glyph",
-				state === "idle" && "bg-green-glyph",
-				state === "offline" && "border border-subtle/75 bg-transparent",
-			)}
-		/>
-	);
+	if (state === "busy") return <StatusDot tone="blue" pulse />;
+	if (state === "idle") return <StatusDot tone="green" />;
+	return <StatusDot hollow />;
 }
 
 /** A session's handle with its title after it, for a line that truncates: the title is cut first. Just the label without a handle. */
@@ -28,19 +21,17 @@ export function SessionName({ label, title }: { label: string; title?: string })
 	);
 }
 
-/** Marks a room's representative with a borderless micro badge matching Graphite Flat Compact. */
+/** Marks a room's representative with a borderless micro badge built on the shared `Badge` primitive. */
 export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 	return (
-		<span
+		<Badge
+			variant="neutral"
 			title="Representative"
 			data-imessage-representative=""
-			className={cx(
-				"inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium",
-				inverted ? "bg-page/20 text-page" : "bg-soft text-muted",
-			)}
+			className={inverted ? "h-4 shrink-0 bg-page/20 leading-none text-page" : "h-4 shrink-0 leading-none"}
 		>
 			rep
-		</span>
+		</Badge>
 	);
 }
 
@@ -54,30 +45,21 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 			);
 		case "queued":
 			return (
-				<span
-					className="inline-flex items-center rounded-xs bg-yellow-soft px-1.5 py-0.5 text-meta font-medium text-yellow"
-					title="Waiting for the session to take it; dropped after 5 minutes"
-				>
+				<Badge variant="yellow" title="Waiting for the session to take it; dropped after 5 minutes">
 					Queued
-				</span>
+				</Badge>
 			);
 		case "expired":
 			return (
-				<span
-					className="inline-flex items-center rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-muted"
-					title="Not delivered within 5 minutes, so it was dropped"
-				>
+				<Badge variant="neutral" title="Not delivered within 5 minutes, so it was dropped">
 					Expired
-				</span>
+				</Badge>
 			);
 		case "rejected":
 			return (
-				<span
-					className="inline-flex items-center rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red"
-					title={relayReasonMessage(message.reason ?? "")}
-				>
+				<Badge variant="red" title={relayReasonMessage(message.reason ?? "")}>
 					Not delivered: {relayShortReason(message.reason)}
-				</span>
+				</Badge>
 			);
 		default:
 			return null;

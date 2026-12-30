@@ -6,9 +6,9 @@ import { type MutableRefObject, type ReactNode, type RefObject, useCallback, use
 import { LateFailure } from "../components/LateFailure";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
-import { Callout, ConfirmDialog, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "../components/ui-shadcn/dropdown-menu";
+import { Callout, ConfirmDialog, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../lib/phone";
 import { BAR_BUTTON } from "../nodes/chrome/Chrome";
 import { tip } from "../nodes/chrome/Tooltips";
@@ -1379,7 +1379,7 @@ function DocumentView({
 						onClick={() => setRenaming(true)}
 						disabled={rejected}
 						aria-label={`Rename ${title}`}
-						className={cx(
+						className={cn(
 							"min-w-0 truncate rounded-sm px-1 py-1 text-ui font-medium text-ink not-disabled:hover:bg-hover",
 							phone ? "min-h-11 flex-1 text-left" : "shrink",
 						)}
@@ -1419,7 +1419,7 @@ function DocumentView({
 				)}
 				<button
 					type="button"
-					className={cx(BAR_PILL, "ws-ghost max-sm:h-11 max-sm:min-w-11", pressed && PRESSED)}
+					className={cn(BAR_PILL, "ws-ghost max-sm:h-11 max-sm:min-w-11", pressed && PRESSED)}
 					aria-label={openThreads.length > 0 ? `Comments (${openThreads.length})` : "Comments"}
 					aria-pressed={pressed}
 					disabled={comparing}
@@ -1447,7 +1447,7 @@ function DocumentView({
 						ref={menuButton}
 						type="button"
 						aria-label="More"
-						className={cx(BAR_BUTTON, "max-sm:size-11", panel === "history" && PRESSED)}
+						className={cn(BAR_BUTTON, "max-sm:size-11", panel === "history" && PRESSED)}
 						{...tip("More")}
 						data-document-menu=""
 					>
@@ -1611,7 +1611,7 @@ function DocumentView({
 									data-document-margin=""
 									style={{ width: marginWidth, ...(overlay && marginTop > 0 ? { top: marginTop } : {}) }}
 									data-overlay={overlay ? "" : undefined}
-									className={cx("max-w-2/5 shrink-0 overflow-y-auto px-2 py-3",
+									className={cn("max-w-2/5 shrink-0 overflow-y-auto px-2 py-3",
 										overlay && "pointer-events-none absolute inset-y-0 right-0 z-10 [&_button]:pointer-events-auto")}
 									ref={setMargin}
 								/>
@@ -1705,13 +1705,13 @@ function DocumentView({
 						{notice && !presenting && (
 							<div
 								role={notice.tone === "error" ? "alert" : "status"}
-								className={cx(
+								className={cn(
 									"absolute left-1/2 z-30 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-sm border border-menu-line bg-float py-1.5 pr-1.5 pl-3 text-ui text-ink shadow-float group-has-[[data-problems],[data-problem-failure]]/canvas:top-4 group-has-[[data-problems],[data-problem-failure]]/canvas:bottom-auto",
 									notice.noAgent && selection?.ownActions ? "bottom-10" : "bottom-4",
 								)}
 								data-document-notice={notice.tone}
 							>
-								<span className={cx("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
+								<span className={cn("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
 								{notice.noAgent && agents.openAgents && (
 									<Button type="button" size="sm" variant="ghost" data-open-agents="" onClick={agents.openAgents}>
 										Open Agents

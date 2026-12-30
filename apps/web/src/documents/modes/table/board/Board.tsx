@@ -8,8 +8,8 @@ import type { TableSession, ViewId } from "@pika/documents/table";
 import { TriangleAlert, X } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../../components/ui";
-import { Button } from "../../../../components/ui-shadcn/button";
+import { cn } from "../../../../components/ui";
+import { Button } from "../../../../components/ui/button";
 import { DRAG_THRESHOLD, edgeScroll } from "../../../dragging";
 import { errorText, isComposing, useStore as useSessionStore } from "../../../hooks";
 import type { ModeShell } from "../../../mode";
@@ -460,7 +460,7 @@ function BoardStatus({ board }: { board: BoardController }) {
 	if (!query) return null;
 	const { waiting, total, ignored } = query;
 	return (
-		<div className={cx("@container flex min-h-7 shrink-0 items-center gap-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-board-status="">
+		<div className={cn("@container flex min-h-7 shrink-0 items-center gap-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-board-status="">
 			{waiting.count > 0 && (
 				<Button variant="ghost" size="sm" className="gap-2 text-yellow not-disabled:hover:text-yellow" onClick={() => board.apply()} data-waiting="">
 					<span className="size-2 shrink-0 rounded-full bg-yellow-glyph" />

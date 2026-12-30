@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { SandboxDiagnosticRow } from "../components/settings/NodeSandboxSettingsPanel";
-import { BUTTON, Callout, cx, Dialog, Pill } from "../components/ui";
+import { Badge, Button, Callout, Dialog, DialogContent, DialogTitle } from "../components/ui";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
 import type { ClientRole, NodeDiagnosticsResult, NodeDiskUsage } from "./contract";
@@ -38,6 +38,7 @@ export interface NodeDiagnosticsModalProps {
  * `admin`-only redacted log tails (`<= 64 KiB`), and E2E `Request.id`.
  */
 export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onClose }: NodeDiagnosticsModalProps) {
+	const titleId = useId();
 	const isAdmin = clientRole === "admin";
 	const [includeLogs, setIncludeLogs] = useState(false);
 	const [loading, setLoading] = useState(true);
@@ -77,42 +78,50 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 			: undefined;
 
 	return (
-		<Dialog title={`Node Diagnostics · ${nodeName}`} onCancel={onClose} label="Node Diagnostics">
-			<div className="mt-3 space-y-4 text-ui" data-node-diagnostics-modal={nodeId}>
-				<div className="flex flex-wrap items-center justify-between gap-2">
-					<div className="flex flex-wrap items-center gap-2">
-						{requestId && (
-							<span className="rounded-sm bg-soft px-2 py-0.5 font-mono text-meta text-muted" data-diagnostics-request-id={requestId}>
-								Request ID: {requestId}
-							</span>
-						)}
-						{anyLowSpace && (
-							<Pill tone="red">
-								<span data-low-space-warning="">Low disk space (&lt; 10% free)</span>
-							</Pill>
-						)}
+		<Dialog
+			open
+			modal
+			onOpenChange={(open) => {
+				if (!open) onClose();
+			}}
+		>
+			<DialogContent aria-labelledby={titleId} data-dialog="Node Diagnostics">
+				<DialogTitle id={titleId}>{`Node Diagnostics · ${nodeName}`}</DialogTitle>
+				<div className="mt-3 space-y-4 text-ui" data-node-diagnostics-modal={nodeId}>
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<div className="flex flex-wrap items-center gap-2">
+							{requestId && (
+								<span className="rounded-sm bg-soft px-2 py-0.5 font-mono text-meta text-muted" data-diagnostics-request-id={requestId}>
+									Request ID: {requestId}
+								</span>
+							)}
+							{anyLowSpace && (
+								<Badge variant="red">
+									<span data-low-space-warning="">Low disk space (&lt; 10% free)</span>
+								</Badge>
+							)}
+						</div>
+						<div className="flex items-center gap-2">
+							{isAdmin ? (
+								<label className="inline-flex cursor-pointer items-center gap-1.5 text-ui text-muted">
+									<input
+										type="checkbox"
+										checked={includeLogs}
+										onChange={(event) => setIncludeLogs(event.target.checked)}
+										data-diagnostics-include-logs=""
+									/>
+									Include redacted logs (&le; 64 KiB)
+								</label>
+							) : (
+								<span className="text-meta text-subtle" data-diagnostics-logs-locked="">
+									Log tails require admin role
+								</span>
+							)}
+							<Button type="button" variant="secondary" size="sm" className="px-2" disabled={loading} onClick={() => void load(includeLogs)}>
+								{loading ? "Loading…" : "Refresh"}
+							</Button>
+						</div>
 					</div>
-					<div className="flex items-center gap-2">
-						{isAdmin ? (
-							<label className="inline-flex cursor-pointer items-center gap-1.5 text-ui text-muted">
-								<input
-									type="checkbox"
-									checked={includeLogs}
-									onChange={(event) => setIncludeLogs(event.target.checked)}
-									data-diagnostics-include-logs=""
-								/>
-								Include redacted logs (&le; 64 KiB)
-							</label>
-						) : (
-							<span className="text-meta text-subtle" data-diagnostics-logs-locked="">
-								Log tails require admin role
-							</span>
-						)}
-						<button type="button" className={cx(BUTTON.secondary, "h-7 px-2 text-ui")} disabled={loading} onClick={() => void load(includeLogs)}>
-							{loading ? "Loading…" : "Refresh"}
-						</button>
-					</div>
-				</div>
 
 				{error && <Callout tone="red">{error}</Callout>}
 
@@ -214,7 +223,7 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 							<section className="space-y-2" data-diagnostics-logs="">
 								<div className="flex items-center gap-2">
 									<h3 className="text-meta font-medium text-muted">Redacted log tails</h3>
-									{diagnostics.logs.truncated && <Pill tone="yellow">Truncated to &le; 64 KiB</Pill>}
+									{diagnostics.logs.truncated && <Badge variant="yellow">Truncated to &le; 64 KiB</Badge>}
 								</div>
 								{diagnostics.logs.daemonLog && (
 									<div>
@@ -239,11 +248,12 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 				)}
 
 				<div className="flex justify-end pt-1">
-					<button type="button" className={BUTTON.secondary} onClick={onClose}>
+					<Button type="button" variant="secondary" onClick={onClose}>
 						Close
-					</button>
+					</Button>
 				</div>
-			</div>
+				</div>
+			</DialogContent>
 		</Dialog>
 	);
 }
@@ -266,7 +276,7 @@ function DiskRow({ usage }: { usage: NodeDiskUsage }) {
 				{formatBytes(usage.freeBytes)} ({usage.freePercent.toFixed(1)}%)
 			</td>
 			<td className="px-2 py-1 font-mono text-muted">{formatBytes(usage.totalBytes)}</td>
-			<td className="px-2 py-1">{low ? <Pill tone="red">&lt; 10% free</Pill> : <Pill tone="green">OK</Pill>}</td>
+			<td className="px-2 py-1">{low ? <Badge variant="red">&lt; 10% free</Badge> : <Badge variant="green">OK</Badge>}</td>
 		</tr>
 	);
 }

@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router";
 import { ModelName, modelMaker, type ModelMaker } from "../components/ModelName";
 import { SystemCostView } from "../components/SystemCostView";
 import { VisitorOriginsSection } from "../components/VisitorOrigins";
-import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Segmented, Skeleton } from "../components/ui";
+import { Button, cn, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, Skeleton } from "../components/ui";
 import { cacheReadShare, completionShare, UsageBreakdowns } from "../components/UsageBreakdowns";
 import { useApi } from "../lib/api";
 import { bareModel } from "../lib/model";
@@ -343,8 +343,8 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 			<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
 				<h2 id="usage-chart-title" className="text-heading font-semibold">Usage over time</h2>
 				<div className="flex flex-wrap items-center gap-2">
-					<Segmented size="sm" label="Chart metric" value={metric} options={METRICS} onChange={setMetric} />
-					<Segmented size="sm" label="Split" value={split} options={SPLITS} onChange={onSplit} />
+					<SegmentedControl size="sm" label="Chart metric" value={metric} options={METRICS} onChange={setMetric} />
+					<SegmentedControl size="sm" label="Split" value={split} options={SPLITS} onChange={onSplit} />
 				</div>
 			</div>
 			<div className="mt-11 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5">
@@ -399,7 +399,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						</div>
 					)}
 					<div
-						className={cx("absolute inset-0 flex items-end", gap)}
+						className={cn("absolute inset-0 flex items-end", gap)}
 						role="group"
 						aria-label={`${METRICS.find(([key]) => key === metric)![1]} by UTC date`}
 						onMouseLeave={() => setInspecting(false)}
@@ -449,8 +449,8 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 				<span />
 				<div className="relative h-6 text-meta text-subtle" aria-hidden="true">
 					{dates.map((tick, n) => (
-						<span key={tick.index} className={cx("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")} style={hang(at(tick.index), 4)}>
-							<span className={cx("h-1.5 w-px bg-line-strong", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
+						<span key={tick.index} className={cn("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")} style={hang(at(tick.index), 4)}>
+							<span className={cn("h-1.5 w-px bg-line-strong", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
 							<span className="mt-1 leading-none whitespace-nowrap">{tick.text}</span>
 						</span>
 					))}
@@ -459,7 +459,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 			{layers.length > 0 && activeParts && (
 				<ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-meta" aria-label={active ? `${label(active)} by ${byType ? "token type" : split}` : "Layers"} data-chart-legend="">
 					{layers.map((s, k) => (
-						<li key={s.id} className={cx("flex min-w-0 items-center gap-1.5 transition-opacity duration-150", activeParts && !activeParts[k] && "opacity-45")} data-legend={s.label}>
+						<li key={s.id} className={cn("flex min-w-0 items-center gap-1.5 transition-opacity duration-150", activeParts && !activeParts[k] && "opacity-45")} data-legend={s.label}>
 							<span className={SWATCH} style={{ background: s.fill }} aria-hidden="true" />
 							{s.model ? <ModelName model={s.model} keepName className="mono" /> : <span className="text-muted">{s.label}</span>}
 							<span className="tnum text-muted">{activeParts ? valueText(activeParts[k]) : "—"}</span>
@@ -506,7 +506,7 @@ function Figures({ data }: { data: UsageStatistics }) {
 	].join("");
 	const costDetail = estimated > 0 ? `incl. ${formatCost(estimated)} estimated` : totals.activeDays > 0 && totals.cost > 0 ? `${formatCost(totals.cost / totals.activeDays)} / active day` : undefined;
 	return (
-		<dl className={cx("mt-6 grid overflow-hidden rounded-md border border-line bg-raised", FIGURE_GRID)} data-usage-totals="">
+		<dl className={cn("mt-6 grid overflow-hidden rounded-md border border-line bg-raised", FIGURE_GRID)} data-usage-totals="">
 			<Figure kpi="tokens" label="Tokens" value={formatCount(tokens)} detail={cached !== undefined && tokens > 0 ? `${Math.round(cached * 100)}% cache reads` : undefined} title={`${exact(tokens)} tokens: input, output, cache read, and cache write. Cache reads are a share of recorded prompt tokens.`} />
 			<Figure kpi="cost" label={estimated > 0 ? "Cost" : "Recorded cost"} value={formatCost(totals.cost)} detail={costDetail} title={costTitle} />
 			<Figure
@@ -641,7 +641,7 @@ export function StatisticsPage() {
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
 						{!api.publicView && (
-							<Segmented
+							<SegmentedControl
 								label="Statistics view"
 								value={view}
 								options={VIEWS}
@@ -650,13 +650,13 @@ export function StatisticsPage() {
 						)}
 						{view === "usage" ? (
 							<>
-								<button type="button" disabled={statistics.isFetching} onClick={() => void statistics.refetch()} className={BUTTON.quiet} title="Statistics also refresh every minute">
+								<Button type="button" variant="ghost" disabled={statistics.isFetching} onClick={() => void statistics.refetch()} title="Statistics also refresh every minute">
 									{statistics.isFetching && !statistics.isPending ? "Refreshing…" : "Refresh"}
-								</button>
-								<Segmented label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
+								</Button>
+								<SegmentedControl label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
 							</>
 						) : view === "system" ? (
-							<Segmented
+							<SegmentedControl
 								label="Telemetry period"
 								value={String(telemetryDays) as "7" | "30" | "90"}
 								options={TELEMETRY_RANGES}
@@ -678,7 +678,7 @@ export function StatisticsPage() {
 						<ErrorState error={statistics.error} onRetry={() => void statistics.refetch()} />
 					</div>
 				) : (
-					<div className={cx("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-55")} aria-busy={statistics.isPlaceholderData || undefined}>
+					<div className={cn("transition-opacity duration-150", statistics.isPlaceholderData && "opacity-55")} aria-busy={statistics.isPlaceholderData || undefined}>
 						<StatisticsData
 							data={statistics.data}
 							split={split}

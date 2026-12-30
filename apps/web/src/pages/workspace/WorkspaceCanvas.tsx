@@ -3,8 +3,8 @@ import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { Icon } from "../../components/icons";
-import { BUTTON, Callout, cx } from "../../components/ui";
-import { PortalContainer } from "../../components/ui-shadcn/portal";
+import { Button, Callout } from "../../components/ui";
+import { PortalContainer } from "../../components/ui/portal";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
@@ -712,9 +712,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 							</span>
 						)}
 						{actionError && (
-							<button type="button" className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")} onClick={shell.clearActionError}>
+							<Button type="button" variant="ghost" size="xs" className="ml-2 px-1.5" onClick={shell.clearActionError}>
 								Dismiss
-							</button>
+							</Button>
 						)}
 					</Callout>
 				</div>

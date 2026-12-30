@@ -7,12 +7,12 @@ import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } fr
 import type { LogicalProject, OnlineSession, RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
-import { cx } from "../ui";
-import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../ui-shadcn/alert-dialog";
-import { Button } from "../ui-shadcn/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../ui-shadcn/dialog";
-import { Input } from "../ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
+import { cn } from "../ui";
+import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../ui/alert-dialog";
+import { Button } from "../ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../ui/dialog";
+import { Input } from "../ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { formatError, projectDisplayName, ROOM_NAME_RE, STATE_WORD } from "./helpers";
 import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
@@ -145,13 +145,13 @@ export function NewRoomDialog({
 							ref={nameRef}
 							id={roomNameId}
 							type="text"
+							mono
 							value={roomName}
 							onChange={(e) => {
 								setRoomName(e.target.value);
 								setFormError(null);
 							}}
 							placeholder="auth-sync"
-							className="mono"
 						/>
 					</div>
 
@@ -251,7 +251,7 @@ export function NewRoomDialog({
 												className="accent-accent"
 											/>
 											<StateDot state={s.state} />
-											<span className={cx("min-w-0 truncate font-medium text-ink", !s.named && "mono")}>
+											<span className={cn("min-w-0 truncate font-medium text-ink", !s.named && "mono")}>
 												<SessionName label={s.label} title={s.title} />
 											</span>
 											<span className="ml-auto shrink-0 text-meta text-subtle">{s.project}</span>
@@ -357,7 +357,7 @@ export function MessageSessionDialog({
 				>
 					<StateDot state={c.state} />
 					<span className="min-w-0 flex-1">
-						<span className={cx("block truncate text-ui font-medium text-ink", !c.named && "mono")}>
+						<span className={cn("block truncate text-ui font-medium text-ink", !c.named && "mono")}>
 							<SessionName label={c.label} title={c.title} />
 						</span>
 						{meta && (
@@ -428,11 +428,12 @@ export function MessageSessionDialog({
 					>
 						<Input
 							type="text"
+							mono
 							value={customSessionId}
 							onChange={(e) => setCustomSessionId(e.target.value)}
 							placeholder="Or paste a session ID…"
 							aria-label="Session ID to message"
-							className="mono flex-1 text-meta placeholder:font-sans"
+							className="flex-1 text-meta placeholder:font-sans"
 						/>
 						<Button type="submit" variant="outline" disabled={!customSessionId.trim()}>
 							Open

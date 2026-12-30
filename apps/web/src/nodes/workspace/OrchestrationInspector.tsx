@@ -3,7 +3,7 @@ import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
 import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
-import { BUTTON, cx } from "../../components/ui";
+import { Button, cn } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
 import type { Turn } from "../../lib/types";
 import { tip } from "../chrome/Tooltips";
@@ -365,7 +365,7 @@ function MemberListSection({
 						className="flex items-center justify-between gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-talk"
 					>
 						<span className="inline-flex min-w-0 items-center gap-1.5">
-							<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
+							<span className={cn("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
 							<span className="truncate text-ink">{item.label}</span>
 							{item.branch && (
 								<span className="hidden shrink-0 rounded-xs bg-hover px-1 py-px font-mono text-meta text-subtle sm:inline">
@@ -391,7 +391,7 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 			aria-label="Worktree"
 			data-orchestration-worktree=""
 			data-orchestration-worktree-status={worktree?.status ?? "active"}
-			className={cx(
+			className={cn(
 				"space-y-2 rounded-sm px-3 py-2.5",
 				isConflict ? "bg-yellow-soft/45" : "bg-soft",
 			)}
@@ -406,7 +406,7 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 				{worktree && (
 					<span
 						data-worktree-status-pill={worktree.status}
-						className={cx("shrink-0 rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium", worktreeStatusPillClass(worktree.status))}
+						className={cn("shrink-0 rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium", worktreeStatusPillClass(worktree.status))}
 					>
 						{worktreeBadgeLabel(worktree.status)}
 					</span>
@@ -627,7 +627,7 @@ export function OrchestrationInspector({
 							</span>
 						)}
 						<span className="inline-flex items-center gap-1 text-ink" data-orchestration-status={details.status}>
-							<span className={cx("size-1.5 rounded-full", statusDotClass(details.status))} aria-hidden="true" />
+							<span className={cn("size-1.5 rounded-full", statusDotClass(details.status))} aria-hidden="true" />
 							<span>{details.status}</span>
 						</span>
 					</div>
@@ -665,7 +665,7 @@ export function OrchestrationInspector({
 					>
 						<div className="flex items-center justify-between gap-2">
 							<span className="inline-flex min-w-0 items-center gap-1.5 font-sans text-meta font-medium text-ink">
-								<span className={cx("size-1.5 shrink-0 rounded-full", statusDotClass(details.linkedWorker.status))} aria-hidden="true" />
+								<span className={cn("size-1.5 shrink-0 rounded-full", statusDotClass(details.linkedWorker.status))} aria-hidden="true" />
 								<span className="truncate">{details.linkedWorker.role}</span>
 							</span>
 							<span className="shrink-0 font-sans text-meta text-subtle">{details.linkedWorker.status}</span>
@@ -752,15 +752,17 @@ export function OrchestrationInspector({
 						{turnsNextCursor !== null && (
 							<div className="flex items-center justify-between gap-2 border-t border-line pt-2.5" data-orchestration-turns-truncated="">
 								<span className="font-sans text-meta text-subtle">More turns available</span>
-								<button
+								<Button
 									type="button"
+									variant="secondary"
+									size="sm"
 									disabled={loadingMoreTurns}
 									onClick={() => void loadMoreTurns()}
 									data-orchestration-load-more-turns=""
-									className={cx(BUTTON.secondary, "h-7 rounded-sm px-2.5 font-sans text-ui")}
+									className="font-sans"
 								>
 									{loadingMoreTurns ? "Loading…" : "Load more turns"}
-								</button>
+								</Button>
 							</div>
 						)}
 					</div>
@@ -791,12 +793,14 @@ export function OrchestrationInspector({
 									data-orchestration-steer-input=""
 									className="h-7 min-w-0 flex-1 rounded-sm border border-line-strong bg-raised px-2.5 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph disabled:opacity-45"
 								/>
-								<button
+								<Button
 									type="submit"
+									variant="default"
+									size="sm"
 									disabled={!connected || steering || steerDraft.trim().length === 0}
 									aria-label="Send steering instruction"
 									data-orchestration-steer-submit=""
-									className={cx(BUTTON.primary, "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2.5 font-sans text-ui")}
+									className="font-sans"
 								>
 									{steering ? (
 										<WorkingRing size={14} />
@@ -804,7 +808,7 @@ export function OrchestrationInspector({
 										<Send {...uiIcon(14)} className="shrink-0" />
 									)}
 									<span>{steering ? "Sending…" : "Steer"}</span>
-								</button>
+								</Button>
 							</div>
 							{steerStatus && (
 								<p role="status" className="font-sans text-meta text-green" data-orchestration-steer-status="">
@@ -826,19 +830,21 @@ export function OrchestrationInspector({
 									const ledgerPending = Boolean(mutationMeta?.stoppingTasks.has(stopTaskTargetKey(btn.target)));
 									const busy = stoppingKind === btn.target.kind || ledgerPending;
 									return (
-										<button
+										<Button
 											key={btn.target.kind}
 											type="button"
+											variant={btn.variant === "danger" ? "destructive" : "secondary"}
+											size="sm"
 											disabled={!connected || stoppingKind !== null || ledgerPending}
 											aria-busy={busy || undefined}
 											onClick={() => void triggerStop(btn)}
 											data-stop-task={btn.target.kind}
 											data-stop-target={btn.targetId}
-											className={cx(BUTTON[btn.variant], "inline-flex h-7 items-center gap-1.5 rounded-sm px-2.5 font-sans text-ui")}
+											className="font-sans"
 										>
 											{busy ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />}
 											<span>{busy ? btn.busyLabel : btn.idleLabel}</span>
-										</button>
+										</Button>
 									);
 								})}
 							</div>

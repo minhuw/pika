@@ -13,8 +13,9 @@ import {
 	type NodeCloudControlMode,
 	type NodeCloudControlStatusResult,
 } from "../../nodes/contract";
-import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
-import { Segmented } from "../ui";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
+import { Row } from "../ui/section";
+import { SegmentedControl } from "../ui/segmented-control";
 
 export interface NodeCloudControlPanelProps {
 	nodeId: string;
@@ -116,11 +117,11 @@ export function NodeCloudControlPanel({
 				<p className="text-meta text-muted">Loading Cloud control status…</p>
 			) : status ? (
 				<>
-					<SettingRow
+					<Row
 						title="Cloud Bot control"
 						description="Cloud Bots may assign agents on this node at this ceiling. Propose only keeps writes in isolated worktrees and scratch."
 						right={
-							<Segmented
+							<SegmentedControl
 								label="Cloud Bot control mode"
 								value={status.mode}
 								options={[

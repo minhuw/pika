@@ -5,7 +5,7 @@ import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
 import { PlainTextarea } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import {
 	AlertDialog,
 	AlertDialogClose,
@@ -13,12 +13,12 @@ import {
 	AlertDialogDescription,
 	AlertDialogFooter,
 	AlertDialogTitle,
-} from "../../../components/ui-shadcn/alert-dialog";
-import { Button } from "../../../components/ui-shadcn/button";
-import { FormError, firstFieldError } from "../../../components/ui-shadcn/form-field";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
-import { Switch } from "../../../components/ui-shadcn/switch";
+} from "../../../components/ui/alert-dialog";
+import { Button } from "../../../components/ui/button";
+import { FormError, firstFieldError } from "../../../components/ui/form-field";
+import { Input } from "../../../components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
+import { Switch } from "../../../components/ui/switch";
 import {
 	ApiContext,
 	type BotBudgetPeriod,
@@ -730,7 +730,7 @@ export function BotIdentityTab({
 						</div>
 						<div className="flex shrink-0 items-center gap-2">
 							<span
-								className={cx("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
+								className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
 								data-bot-soul-bytes=""
 							>
 								{formatSoulByteMeter(soulBytes)}
@@ -783,7 +783,7 @@ export function BotIdentityTab({
 							<div className="flex items-center gap-2">
 								<h2 className="text-ui font-semibold text-ink">Execution fence</h2>
 								<span
-									className={cx(
+									className={cn(
 										"inline-flex h-5 items-center gap-1 rounded-xs px-1.5 text-meta font-medium",
 										effectivePaused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
 									)}
@@ -1010,7 +1010,7 @@ export function BotIdentityTab({
 														onBlur={field.handleBlur}
 														onChange={(event) => field.handleChange(event.target.value)}
 														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm font-sans text-ui"
+														className="rounded-sm text-ui"
 														data-bot-settings-name=""
 													/>
 													<FormError>{err}</FormError>
@@ -1025,13 +1025,14 @@ export function BotIdentityTab({
 												<div className="space-y-1">
 													<Input
 														id={slugId}
+														mono
 														aria-label="Bot slug"
 														value={field.state.value}
 														onBlur={field.handleBlur}
 														onChange={(event) => field.handleChange(event.target.value)}
 														placeholder="bot-slug"
 														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm font-mono text-ui"
+														className="rounded-sm text-ui"
 														data-bot-settings-slug=""
 													/>
 													{err && (
@@ -1055,7 +1056,7 @@ export function BotIdentityTab({
 											{slugs.map((entry) => (
 												<span
 													key={`${entry.slug}:${entry.slugRev}`}
-													className={cx(
+													className={cn(
 														"inline-flex h-6 items-center gap-1.5 rounded-xs px-2 font-mono text-meta",
 														entry.status === "active"
 															? "bg-green-soft text-green"
@@ -1088,7 +1089,7 @@ export function BotIdentityTab({
 										onBlur={field.handleBlur}
 										onChange={(event) => field.handleChange(event.target.value)}
 										placeholder="Short one-line summary"
-										className="rounded-sm font-sans text-ui"
+										className="rounded-sm text-ui"
 										data-bot-settings-description=""
 									/>
 								)}
@@ -1135,6 +1136,7 @@ export function BotIdentityTab({
 									{(field) => (
 										<Input
 											id={modelId}
+											mono
 											value={field.state.value}
 											onBlur={field.handleBlur}
 											onChange={(event) => field.handleChange(event.target.value)}

@@ -5,8 +5,8 @@ import { type ReactNode, useContext, useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { threadSelectionKey } from "../../components/messenger/helpers";
-import { cx } from "../../components/ui";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import { cn } from "../../components/ui";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { ApiContext } from "../../lib/api";
 import { tip } from "../chrome/Tooltips";
 import { homePath, paneLabel } from "../client/normalize";
@@ -186,7 +186,7 @@ function WorktreeMiniBadge({ status, branch }: { status: OrchestrationWorktreeSt
 		<span
 			data-worker-worktree-status={status}
 			{...(branch ? tip(`${branch} (${status})`) : {})}
-			className={cx("inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-sans text-meta font-medium", worktreeBadgeTone(status))}
+			className={cn("inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-sans text-meta font-medium", worktreeBadgeTone(status))}
 		>
 			<GitBranch {...uiIcon(14)} className="shrink-0" />
 			<span>{worktreeBadgeLabel(status)}</span>
@@ -215,7 +215,7 @@ function HighlightsSection(props: {
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<ChevronRight
 								{...uiIcon(14)}
-								className={cx("shrink-0 text-subtle transition-transform duration-[120ms]", props.open && "rotate-90")}
+								className={cn("shrink-0 text-subtle transition-transform duration-[120ms]", props.open && "rotate-90")}
 							/>
 							<h3 className="font-sans text-meta font-medium text-subtle">{props.title}</h3>
 							{props.count !== undefined && (
@@ -281,10 +281,10 @@ function DescendantSubRows<T extends { label: string; status: string; worktreeBr
 							className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 						>
 							<span className="inline-flex min-w-0 items-center gap-2 font-reading text-meta text-muted hover:text-ink">
-								<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
+								<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
 								<span className="truncate">{item.label}</span>
 							</span>
-							<span className={cx("shrink-0 font-sans text-meta", statusTextTone(item.status))}>{item.status}</span>
+							<span className={cn("shrink-0 font-sans text-meta", statusTextTone(item.status))}>{item.status}</span>
 						</button>
 					</li>
 				);
@@ -499,7 +499,7 @@ export function FloatingHighlightsCard({
 					setDrilldown(null);
 				}
 			}}
-			className={cx(
+			className={cn(
 				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden surface-inspector text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none max-sm:fixed max-sm:inset-0 max-sm:z-40 max-sm:h-dvh max-sm:max-h-none max-sm:w-full max-sm:rounded-none max-sm:border-0 max-sm:bg-page",
 				isDrilledDown
 					? "h-[min(560px,calc(100%-24px))] w-[368px] xl:w-[392px]"
@@ -624,7 +624,7 @@ export function FloatingHighlightsCard({
 													key={entry.key}
 													data-highlights-swarm-card={card.id}
 													data-swarm-card-status={card.status}
-													className={cx(
+													className={cn(
 														"rounded-sm transition-colors duration-[120ms]",
 														(card.status === "blocked" || isConflict) && "bg-yellow-soft/45",
 													)}
@@ -638,9 +638,9 @@ export function FloatingHighlightsCard({
 														>
 															<div className="flex items-start justify-between gap-2">
 																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																	<span className={cx("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])} aria-hidden="true" />
+																	<span className={cn("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])} aria-hidden="true" />
 																	<span
-																		className={cx(
+																		className={cn(
 																			"truncate",
 																			(card.status === "done" || card.status === "dropped") && "text-muted",
 																			card.status === "dropped" && "line-through",
@@ -649,7 +649,7 @@ export function FloatingHighlightsCard({
 																		{card.title}
 																	</span>
 																</span>
-																<span className={cx("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
+																<span className={cn("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
 																	{card.status}
 																</span>
 															</div>
@@ -720,14 +720,14 @@ export function FloatingHighlightsCard({
 														<button
 															type="button"
 															onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
-															className={cx("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+															className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
 														>
 															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
 																<ListChecks {...uiIcon(14)} className="shrink-0 text-muted" />
-																<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
+																<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
 																<span className="truncate">{run.title}</span>
 															</span>
-															<span className={cx("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
+															<span className={cn("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
 														</button>
 														{run.running && canStop && (
 															<StopTaskMiniButton
@@ -777,7 +777,7 @@ export function FloatingHighlightsCard({
 													data-highlights-worker={worker.id}
 													data-highlights-subagent={worker.id}
 													data-subagent-depth={worker.depth}
-													className={cx("rounded-sm", isConflict && "bg-yellow-soft/45")}
+													className={cn("rounded-sm", isConflict && "bg-yellow-soft/45")}
 												>
 													<div className="flex items-start gap-1">
 														<button
@@ -789,10 +789,10 @@ export function FloatingHighlightsCard({
 															<div className="flex items-center justify-between gap-2">
 																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
 																	<GitFork {...uiIcon(14)} className="shrink-0 text-muted" />
-																	<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(worker.status))} aria-hidden="true" />
+																	<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(worker.status))} aria-hidden="true" />
 																	<span className="truncate">{worker.label}</span>
 																</span>
-																<span className={cx("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>{worker.status}</span>
+																<span className={cn("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>{worker.status}</span>
 															</div>
 															{(worker.activeTool || worker.worktree) && (
 																<div className="mt-0.5 flex items-center justify-between gap-1.5 pl-6 font-sans text-meta text-subtle">
@@ -838,14 +838,14 @@ export function FloatingHighlightsCard({
 													<button
 														type="button"
 														onClick={() => onSelectDescendant?.({ kind: "council", council })}
-														className={cx("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+														className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
 													>
 														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
 															<MessageSquare {...uiIcon(14)} className="shrink-0 text-muted" />
-															<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
+															<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
 															<span className="truncate">{council.title}</span>
 														</span>
-														<span className={cx("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
+														<span className={cn("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
 													</button>
 													{council.running && canStop && (
 														<StopTaskMiniButton
@@ -938,7 +938,7 @@ export function FloatingHighlightsCard({
 											key={terminal.terminalId}
 											data-highlights-terminal-item={terminal.terminalId}
 											data-terminal-state={running ? "running" : "exited"}
-											className={cx(
+											className={cn(
 												"flex items-start gap-1 rounded-sm transition-colors duration-[120ms]",
 												active && "bg-nav-active",
 											)}
@@ -954,17 +954,17 @@ export function FloatingHighlightsCard({
 												<div className="flex items-center justify-between gap-2">
 													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
 														<span
-															className={cx(
+															className={cn(
 																"size-1.5 shrink-0 rounded-full",
 																running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
 															)}
 															aria-hidden="true"
 														/>
-														<span className={cx("truncate", !running && "text-muted")}>{label}</span>
+														<span className={cn("truncate", !running && "text-muted")}>{label}</span>
 													</span>
 													{statusLabel && (
 														<span
-															className={cx(
+															className={cn(
 																"shrink-0 font-sans text-meta tnum",
 																exitFailed ? "text-red" : "text-subtle",
 															)}
@@ -1098,7 +1098,7 @@ export function FloatingHighlightsCard({
 												else onSelectChatroom?.(room.room);
 											}}
 											data-highlights-chatroom={room.room}
-											className={cx(
+											className={cn(
 												"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11",
 												rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
 											)}
@@ -1235,7 +1235,7 @@ export function FloatingHighlightsCard({
 												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
 													<span
 														aria-hidden="true"
-														className={cx(
+														className={cn(
 															"size-1.5 shrink-0 rounded-full",
 															item.sessionAction === "saved"
 																? "bg-green-glyph"
@@ -1248,7 +1248,7 @@ export function FloatingHighlightsCard({
 												</span>
 												{item.sessionAction ? (
 													<span
-														className={cx(
+														className={cn(
 															"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
 															item.sessionAction === "saved" ? "bg-green-soft text-green" : "bg-blue-soft text-blue",
 														)}
@@ -1301,7 +1301,7 @@ export function FloatingHighlightsCard({
 												<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
 												<span className="truncate">{label}</span>
 											</span>
-											<span className={cx("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
+											<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
 										</li>
 									);
 								})}
@@ -1329,7 +1329,7 @@ export function FloatingHighlightsCard({
 										onClick={() => onSelectChangedFile?.(file.path)}
 										data-highlights-file={file.path}
 										{...tip(sanitize(file.path))}
-										className={cx(HIGHLIGHT_ROW_BTN, "focus-visible:outline-offset-1")}
+										className={cn(HIGHLIGHT_ROW_BTN, "focus-visible:outline-offset-1")}
 									>
 										<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
 											<FileDiff {...uiIcon(14)} className="shrink-0 text-muted" />

@@ -1,6 +1,6 @@
 /** Tells the owner of unsaved text that no open tab shows: it is on this device only, and the file does not have it. */
 import { useEffect, useState } from "react";
-import { Button } from "../components/ui-shadcn/button";
+import { Button } from "../components/ui/button";
 import { copyText } from "../lib/clipboard";
 import { tip } from "./chrome/Tooltips";
 import { sanitize } from "./contract";

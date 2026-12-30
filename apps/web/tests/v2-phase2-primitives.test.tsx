@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PortalContainer } from "../src/components/ui-shadcn/portal";
+import { PortalContainer } from "../src/components/ui/portal";
 import { ARC_HOLD_THRESHOLD_MS, ARC_MODE_ORDER, CTRL_HOLD_THRESHOLD_MS, type ModeActivityMap, ModeArcSwitcher } from "../src/nodes/chrome/ModeArcSwitcher";
 import { LIMITS } from "../src/nodes/contract";
 import { SidebarFrameProvider } from "../src/nodes/chrome/SidebarColumn";

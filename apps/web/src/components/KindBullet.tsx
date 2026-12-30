@@ -1,7 +1,7 @@
 import { FAMILY_CLASSES, FAMILY_GLYPHS, FAMILY_LABELS, type Family } from "../lib/turnKinds";
 import { Glyph, type GlyphName } from "./glyphs";
 import { ModelMark, modelMaker } from "./ModelName";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 /**
  * A family's round bullet with its glyph, used on landmarks (turn headers, inspector header, subagent spawns, legends).
@@ -27,7 +27,7 @@ export function KindBullet({
 		return (
 			<span
 				aria-hidden="true"
-				className={cx("inline-flex shrink-0 items-center justify-center text-ink", className)}
+				className={cn("inline-flex shrink-0 items-center justify-center text-ink", className)}
 				style={{ width: size, height: size }}
 				data-bullet={family}
 				title={FAMILY_LABELS[family]}
@@ -40,7 +40,7 @@ export function KindBullet({
 	return (
 		<span
 			aria-hidden="true"
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 items-center justify-center rounded-full",
 				error ? "bg-k-error text-k-error-ink" : FAMILY_CLASSES[family].badge,
 				className,

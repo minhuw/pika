@@ -4,12 +4,12 @@ import { useEffect, useId, useMemo, useState } from "react";
 import * as v from "valibot";
 import { PlainTextarea } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { FormField, firstFieldError } from "../../../components/ui-shadcn/form-field";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
-import { Switch } from "../../../components/ui-shadcn/switch";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { FormField, firstFieldError } from "../../../components/ui/form-field";
+import { Input } from "../../../components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
+import { Switch } from "../../../components/ui/switch";
 import type {
 	BotAutomationConversationMode,
 	BotAutomationOverlapPolicy,
@@ -604,7 +604,7 @@ export function BotAutomationsTab({
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder="Morning CI triage"
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-sm font-sans text-ui"
+													className="rounded-sm text-ui"
 													data-automation-name=""
 												/>
 											</FormField>
@@ -640,6 +640,7 @@ export function BotAutomationsTab({
 										{(field) => (
 											<FormField label="Schedule">
 												<Input
+													mono
 													value={field.state.value}
 													onBlur={field.handleBlur}
 													onChange={(event) => field.handleChange(event.target.value)}
@@ -752,6 +753,7 @@ export function BotAutomationsTab({
 									{(field) => (
 										<FormField label="Timezone">
 											<Input
+												mono
 												value={field.state.value}
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
@@ -830,7 +832,7 @@ export function BotAutomationsTab({
 										<div className="flex items-start justify-between gap-3">
 											<div className="min-w-0 flex-1 space-y-1">
 												<div className="flex flex-wrap items-center gap-2">
-													<span className={cx("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
+													<span className={cn("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
 														{sanitize(auto.name)}
 													</span>
 													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
@@ -859,7 +861,7 @@ export function BotAutomationsTab({
 												<div className="flex flex-wrap items-center gap-2 text-meta text-subtle tnum">
 													{auto.lastStatus && (
 														<span className="inline-flex items-center gap-1">
-															<span className={cx("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
+															<span className={cn("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
 															<span>Last {auto.lastStatus}</span>
 														</span>
 													)}
@@ -1042,7 +1044,7 @@ export function BotAutomationsTab({
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder="GitHub CI"
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-sm font-sans text-ui"
+													className="rounded-sm text-ui"
 													data-webhook-name=""
 												/>
 											</FormField>
@@ -1128,6 +1130,7 @@ export function BotAutomationsTab({
 									{(field) => (
 										<FormField label="Events filter">
 											<Input
+												mono
 												value={field.state.value}
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
@@ -1142,6 +1145,7 @@ export function BotAutomationsTab({
 									{(field) => (
 										<FormField label="Actions filter">
 											<Input
+												mono
 												value={field.state.value}
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
@@ -1156,6 +1160,7 @@ export function BotAutomationsTab({
 									{(field) => (
 										<FormField label="Repos filter">
 											<Input
+												mono
 												value={field.state.value}
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
@@ -1339,7 +1344,7 @@ export function BotAutomationsTab({
 																	data-delivery-status={del.status}
 																>
 																	<span
-																		className={cx(
+																		className={cn(
 																			"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
 																			deliveryStatusBadgeClass(del.status),
 																		)}

@@ -2,7 +2,7 @@ import { Terminal, type Ghostty, type ILink, type ITerminalOptions, type ITheme,
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
 import { PlainInput } from "../components/PlainField";
-import { BUTTON, Callout, cx } from "../components/ui";
+import { Button, Callout, cn } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { AttachStream, type ScreenOp } from "./attach";
 import { NodeRequestError, type NodeChannel } from "./channel";
@@ -814,9 +814,9 @@ export function TerminalView({
 						{terminal.exited!.code !== null ? ` with code ${terminal.exited!.code}` : ""}
 						{terminal.exited!.signal ? ` by ${terminal.exited!.signal}` : ""}. Its last screen stays until you remove it.
 					</span>
-					<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-2")} onClick={onKill} data-kill-terminal="">
+					<Button type="button" variant="ghost" size="xs" onClick={onKill} data-kill-terminal="">
 						Remove
-					</button>
+					</Button>
 				</div>
 			)}
 			{phase.kind === "failed" && (
@@ -876,7 +876,7 @@ export function TerminalView({
 							}}
 							data-find-input=""
 						/>
-						<span className={cx("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.total === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
+						<span className={cn("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.total === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
 							{results}
 						</span>
 						<FindButton label="Previous match" keys={IS_MAC ? "⇧↩" : "Shift+Enter"} onClick={() => find(search.query, true)} disabled={!search.query} data="data-find-previous">
@@ -899,7 +899,7 @@ export function TerminalView({
 				)}
 				{sizeHint && phase.kind === "live" && (
 					<div className="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
-						<span className={cx(CHIP, "text-ui tabular-nums")} data-terminal-size="">
+						<span className={cn(CHIP, "text-ui tabular-nums")} data-terminal-size="">
 							{size.cols}×{size.rows}
 						</span>
 					</div>
@@ -912,24 +912,24 @@ export function TerminalView({
 							</span>
 						)}
 						{hoverLink && (
-							<span className={cx(CHIP, "block truncate")} data-link-hint="">
+							<span className={cn(CHIP, "block truncate")} data-link-hint="">
 								{LINK_MODIFIER}-click opens {hoverLink}
 							</span>
 						)}
 					</span>
 					<span className="flex min-w-0 shrink-0 flex-col items-end gap-1.5">
 						{uploadError && (
-							<span className={cx(CHIP, "pointer-events-auto max-w-[420px] gap-2")} role="alert" data-upload-error="">
+							<span className={cn(CHIP, "pointer-events-auto max-w-[420px] gap-2")} role="alert" data-upload-error="">
 								<span className="min-w-0 truncate text-red" {...tip(uploadError)}>
 									Upload failed: {uploadError}
 								</span>
-								<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-1.5")} onClick={() => setUploadError(null)}>
+								<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={() => setUploadError(null)}>
 									Dismiss
-								</button>
+								</Button>
 							</span>
 						)}
 						{upload && (
-							<span className={cx(CHIP, "pointer-events-auto max-w-[420px] gap-2")} role="status" data-upload-progress={percent}>
+							<span className={cn(CHIP, "pointer-events-auto max-w-[420px] gap-2")} role="status" data-upload-progress={percent}>
 								<span className="min-w-0 truncate">
 									Uploading {upload.progress.name}
 									{upload.progress.count > 1 ? ` (${upload.progress.index + 1} of ${upload.progress.count})` : ""}
@@ -940,19 +940,19 @@ export function TerminalView({
 								<span className="shrink-0 tabular-nums text-subtle">
 									{bytes(upload.progress.sent)} of {bytes(upload.progress.total)}
 								</span>
-								<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-1.5")} onClick={() => upload.abort.abort()} data-upload-cancel="">
+								<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={() => upload.abort.abort()} data-upload-cancel="">
 									Cancel
-								</button>
+								</Button>
 							</span>
 						)}
 						{fitBanner && (
-							<span className={cx(CHIP, "pointer-events-auto gap-2")} data-size-owner="elsewhere">
+							<span className={cn(CHIP, "pointer-events-auto gap-2")} data-size-owner="elsewhere">
 								<span className="tabular-nums">
 									Sized by another window · {size.cols}×{size.rows}
 								</span>
-								<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-1.5")} onClick={fitHere} {...tip("Resize the terminal to this window")} data-fit-here="">
+								<Button type="button" variant="ghost" size="xs" className="px-1.5" onClick={fitHere} {...tip("Resize the terminal to this window")} data-fit-here="">
 									Fit here
-								</button>
+								</Button>
 							</span>
 						)}
 					</span>

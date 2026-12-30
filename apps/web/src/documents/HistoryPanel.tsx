@@ -3,8 +3,8 @@ import type { DocumentSession, DocumentVersion, FallenText } from "@pika/documen
 import { Pencil, Plus } from "lucide-react";
 import { uiIcon } from "../components/icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatDateTime } from "../lib/format";
 import { tip } from "../nodes/chrome/Tooltips";
@@ -142,13 +142,13 @@ export function HistoryPanel({
 									type="button"
 									aria-current={version.id === shownId ? "true" : undefined}
 									onClick={() => onShow(version.id === shownId ? null : version)}
-									className={cx(
+									className={cn(
 										"min-w-0 flex-1 rounded-sm py-1 pr-8 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
 										version.id === shownId ? "bg-active" : "hover:bg-hover",
 									)}
 									data-show-version=""
 								>
-									<span className={cx("block truncate text-ui text-ink tnum", version.name && "font-medium")}>{versionTitle(version)}</span>
+									<span className={cn("block truncate text-ui text-ink tnum", version.name && "font-medium")}>{versionTitle(version)}</span>
 									<span
 										className="block truncate text-meta text-subtle tnum"
 										{...tip(version.authors.map(nameOf).join(", "))}

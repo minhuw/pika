@@ -4,8 +4,8 @@ import { type CellValue, type ColumnId, type FileValue, type RowId, TABLE_LIMITS
 import { Paperclip, Plus } from "lucide-react";
 import { createContext, type DragEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { createStore, type StoreApi, useStore } from "zustand";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import { WorkingRing } from "../../../nodes/workspace/status";
 import { errorText, useStore as useSessionStore } from "../../hooks";
 import type { ModeShell } from "../../mode";
@@ -241,7 +241,7 @@ export function FileList({ cell, value, closed }: { cell: FileCell; value: CellV
 		}
 	};
 	return (
-		<div {...handlers} className={cx("min-w-0 flex-1 rounded-sm", over && "outline-2 outline-accent")} data-file-list="">
+		<div {...handlers} className={cn("min-w-0 flex-1 rounded-sm", over && "outline-2 outline-accent")} data-file-list="">
 			<ul aria-label={`Files in ${cell.column.name}`}>
 				{files.map((file, i) => (
 					<li key={`${i} ${file.id}`} className="flex h-7 items-center gap-2 pl-1 text-ui" data-file={file.id}>

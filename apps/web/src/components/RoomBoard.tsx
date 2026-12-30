@@ -7,7 +7,7 @@ import type { SwarmBoard, SwarmCard, SwarmCardStatus } from "../lib/types";
 import { useSigningOut } from "./Layout";
 import { SessionName } from "./messenger/primitives";
 import { ErrorState, SkeletonLines } from "./ui";
-import { Badge } from "./ui-shadcn/badge";
+import { Badge } from "./ui/badge";
 
 /** The board's columns; failed and dropped cards sit under Done with a marker. */
 const COLUMNS: readonly { key: string; title: string; statuses: readonly SwarmCardStatus[] }[] = [

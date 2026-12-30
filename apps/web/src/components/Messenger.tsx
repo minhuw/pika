@@ -15,8 +15,8 @@ import { DmHeader, RoomHeader } from "./messenger/ThreadHeader";
 import type { ThreadSelection } from "./messenger/types";
 import { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
 import { RoomBoard } from "./RoomBoard";
-import { cx } from "./ui";
-import { Button } from "./ui-shadcn/button";
+import { cn } from "./ui";
+import { Button } from "./ui/button";
 
 export type { ThreadSelection } from "./messenger/types";
 export { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
@@ -80,7 +80,7 @@ export function MessengerCanvasView({
 	const fallbackBar = embeddedInShell ? (
 		<header
 			data-imessage-header=""
-			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
+			className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
 			{...topBar.attrs}
 		>
 			<ShowSidebarButton />
@@ -112,7 +112,7 @@ export function MessengerCanvasView({
 		<div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
 			{/* Center Conversation Sheet */}
 			<div
-				className={cx(
+				className={cn(
 					"flex min-h-0 min-w-0 flex-1 flex-col bg-page",
 					!embeddedInShell && ctrl.mobileView === "list" && "max-md:hidden",
 				)}

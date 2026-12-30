@@ -3,9 +3,9 @@ import { useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { Check, ChevronDown } from "lucide-react";
 import { uiIcon } from "../components/icons";
-import { Button } from "../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui-shadcn/dropdown-menu";
-import { Switch, SwitchItem } from "./Switch";
+import { Button } from "../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
+import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { replacedByOwner } from "./changeDescription";
@@ -100,18 +100,20 @@ export function AgentWritesMenu({
 
 export function CompareViews({ review, onShow }: { review: { count: number; preview: unknown }; onShow: (show: boolean) => void }) {
 	return (
-		<Switch
+		<SegmentedControl
 			label="Show document"
 			data-proposed-preview={review.preview ? "" : undefined}
 			value={review.preview ? "Proposed" : "Current"}
-			onChoose={(next) => onShow(next === "Proposed")}
+			onChange={(next) => onShow(next === "Proposed")}
+			size="sm"
+			variant="quiet"
 		>
 			{views.map((name) => (
-				<SwitchItem key={name} value={name} disabled={!review.count && name === "Proposed"} data-compare-view={name}>
+				<SegmentedControlItem key={name} value={name} disabled={!review.count && name === "Proposed"} data-compare-view={name}>
 					{name}
-				</SwitchItem>
+				</SegmentedControlItem>
 			))}
-		</Switch>
+		</SegmentedControl>
 	);
 }
 

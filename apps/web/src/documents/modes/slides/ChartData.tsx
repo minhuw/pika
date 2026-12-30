@@ -4,7 +4,7 @@ import { Plus, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { useField } from "../../../lib/useField";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { useComposition } from "../../hooks";
@@ -141,7 +141,7 @@ export function ChartData({ view, el }: { view: SlidesView; el: ChartElement }) 
 		<section
 			ref={frame}
 			aria-label="Chart data"
-			className={cx(
+			className={cn(
 				// The name of the surface also tells the bar at the selection to stay off it.
 				"absolute z-10 flex flex-col surface-popover",
 				place?.dock
@@ -224,7 +224,7 @@ export function ChartData({ view, el }: { view: SlidesView; el: ChartElement }) 
 								{el.series.map((series, c) => (
 									<td key={series.id} className="p-0">
 										{/* The numbers end where the name does, before the button beside it. */}
-										<div className={cx("flex", el.series.length > 1 && "pr-6")}>
+										<div className={cn("flex", el.series.length > 1 && "pr-6")}>
 											<Cell
 												label={`${series.name}, ${cat.label}`}
 												numeric

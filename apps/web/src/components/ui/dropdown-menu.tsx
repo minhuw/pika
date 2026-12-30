@@ -8,7 +8,9 @@
  * anchor) or under an element without a `Trigger`.
  */
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
+import { ChevronRight } from "lucide-react";
 import type { ComponentProps } from "react";
+import { uiIcon } from "../icons";
 import { ShortcutKeys } from "../Keycap";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
@@ -22,7 +24,7 @@ function DropdownMenuTrigger(props: MenuPrimitive.Trigger.Props) {
 }
 
 const POPUP =
-	"z-50 max-h-(--available-height) max-sm:max-h-[min(var(--available-height,calc(100dvh-4rem)),calc(100dvh-4rem))] min-w-[216px] max-w-[380px] origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-md border border-menu-line bg-float p-1 text-ui text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
+	"z-50 max-h-(--available-height) max-sm:max-h-[min(var(--available-height,calc(100dvh-4rem)),calc(100dvh-4rem))] min-w-[216px] max-w-[380px] origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-md border border-menu-line bg-float p-1 text-ui text-ink shadow-popover outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
 
 function DropdownMenuContent({
 	anchor,
@@ -108,7 +110,7 @@ function DropdownMenuShortcut({ className, children, ...props }: ComponentProps<
 }
 
 function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
-	return <MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-line", className)} {...props} />;
+	return <MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-menu-line", className)} {...props} />;
 }
 
 function DropdownMenuSub(props: MenuPrimitive.SubmenuRoot.Props) {
@@ -119,15 +121,10 @@ function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive
 	return (
 		<MenuPrimitive.SubmenuTrigger data-slot="dropdown-menu-sub-trigger" className={cn(ITEM, "data-popup-open:bg-menu-hi", className)} {...props}>
 			{children}
-			<svg
-				width="10"
-				height="10"
-				viewBox="0 0 10 10"
+			<ChevronRight
+				{...uiIcon(14)}
 				className="ml-auto shrink-0 text-subtle group-data-highlighted/menu-item:text-muted group-data-popup-open/menu-item:text-muted"
-				aria-hidden="true"
-			>
-				<path d="M3.75 2.25 6.5 5 3.75 7.75" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-			</svg>
+			/>
 		</MenuPrimitive.SubmenuTrigger>
 	);
 }

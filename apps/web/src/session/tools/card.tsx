@@ -1,7 +1,7 @@
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 
@@ -36,7 +36,7 @@ export function ToolCopyIconButton({
 			onClick={onClick}
 			title={copied ? "Copied" : label}
 			aria-label={copied ? "Copied" : label}
-			className={cx(
+			className={cn(
 				"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 				copied ? "text-green" : "text-subtle hover:text-ink",
 				className,
@@ -66,7 +66,7 @@ export function ToolCardSegmentedToggle<T extends string>({
 }) {
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"inline-flex items-center rounded-xs p-0.5 font-sans text-meta",
 				surface === "code" ? "bg-line/70" : "bg-hover/80",
 			)}
@@ -80,7 +80,7 @@ export function ToolCardSegmentedToggle<T extends string>({
 					type="button"
 					onClick={() => onChange(option.value)}
 					aria-pressed={value === option.value}
-					className={cx(
+					className={cn(
 						"cursor-pointer rounded-xs px-1.5 py-px transition-colors",
 						value === option.value ? "bg-page font-medium text-ink" : "text-subtle hover:text-ink",
 					)}
@@ -103,13 +103,13 @@ export function ToolCardStatusBadge({
 }) {
 	return (
 		<span
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 items-center gap-1.5 rounded-xs px-1.5 py-px font-mono text-meta tnum",
 				tone === "green" ? "bg-green-soft text-green" : "bg-red-soft font-medium text-red",
 			)}
 			{...dataAttr}
 		>
-			<span className={cx("size-1.5 rounded-full", tone === "green" ? "bg-green" : "bg-red")} aria-hidden="true" />
+			<span className={cn("size-1.5 rounded-full", tone === "green" ? "bg-green" : "bg-red")} aria-hidden="true" />
 			<span>{label}</span>
 		</span>
 	);
@@ -259,7 +259,7 @@ export function ToolCardOutputSection({
 	const tooManyChars = expanded && output.length > DISPLAY_CHAR_LIMIT && !showAllChars;
 	const renderedFull = tooManyChars ? output.slice(0, DISPLAY_CHAR_LIMIT) : output;
 
-	const preClass = cx(
+	const preClass = cn(
 		"m-0 font-mono text-meta whitespace-pre-wrap break-words",
 		isError ? "text-ink" : "text-ink/90",
 	);
@@ -300,13 +300,13 @@ export function ToolCardOutputSection({
 	return (
 		<div
 			role={isError ? "alert" : undefined}
-			className={cx(
+			className={cn(
 				"border-t px-3 py-2",
 				isError ? "border-red/30 bg-red-soft/50" : "border-line bg-code/65",
 			)}
 			{...rootAttrs}
 		>
-			<div className={cx("flex items-center justify-between gap-2", hasBody && "mb-1.5")}>
+			<div className={cn("flex items-center justify-between gap-2", hasBody && "mb-1.5")}>
 				<div className="flex min-w-0 items-center gap-1.5">
 					{isError ? (
 						<>
@@ -331,7 +331,7 @@ export function ToolCardOutputSection({
 							title={filterOpen ? "Close output filter" : "Filter output lines"}
 							aria-label={filterOpen ? "Close output filter" : "Filter output lines"}
 							{...{ [`data-${attrPrefix}-filter-toggle`]: "" }}
-							className={cx(
+							className={cn(
 								"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 								filterOpen ? "bg-page text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 							)}
@@ -364,7 +364,7 @@ export function ToolCardOutputSection({
 
 			{canFilter && filterOpen && (
 				<div
-					className={cx(
+					className={cn(
 						"mb-1.5 flex items-center gap-1.5 rounded-xs border bg-page/90 px-2 py-1",
 						filterResult.error ? "border-red/50" : "border-line",
 					)}
@@ -390,7 +390,7 @@ export function ToolCardOutputSection({
 					/>
 					{filterResult.active && (
 						<span
-							className={cx(
+							className={cn(
 								"shrink-0 font-mono text-meta tnum",
 								filterResult.error || filterResult.matches.length === 0 ? "text-red" : "text-subtle",
 							)}
@@ -406,7 +406,7 @@ export function ToolCardOutputSection({
 						title="Use regular expression"
 						aria-label="Use regular expression"
 						{...{ [`data-${attrPrefix}-filter-regex`]: "" }}
-						className={cx(
+						className={cn(
 							"inline-flex h-4 shrink-0 cursor-pointer items-center rounded-xs px-1 font-mono text-meta transition-colors",
 							filterRegex ? "bg-blue/15 font-medium text-blue" : "text-subtle hover:bg-hover hover:text-ink",
 						)}
@@ -443,7 +443,7 @@ export function ToolCardOutputSection({
 						{filterResult.matches.slice(0, 500).map((item) => (
 							<div key={item.lineNo} className="flex items-start gap-2.5">
 								<span className="w-[4ch] shrink-0 select-none text-right text-meta text-subtle tnum">{item.lineNo}</span>
-								<span className={cx("min-w-0 flex-1 whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90")}>
+								<span className={cn("min-w-0 flex-1 whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90")}>
 									{filterResult.matcher ? renderHighlightedLine(item.text, filterResult.matcher) : item.text}
 								</span>
 							</div>
@@ -460,7 +460,7 @@ export function ToolCardOutputSection({
 					<pre className={preClass}>{output}</pre>
 				) : expanded ? (
 					<>
-						<pre className={cx(preClass, "max-h-[420px] overflow-auto pr-1")} {...{ [`data-${attrPrefix}-output-full`]: "" }}>
+						<pre className={cn(preClass, "max-h-[420px] overflow-auto pr-1")} {...{ [`data-${attrPrefix}-output-full`]: "" }}>
 							{renderedFull}
 						</pre>
 						{tooManyChars && (

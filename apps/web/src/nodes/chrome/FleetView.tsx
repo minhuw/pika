@@ -9,8 +9,8 @@
 import { useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
-import { Callout, cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
+import { Callout, cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import { ActiveSessionsPage } from "../../pages/ActiveSessions";
 import type { Renderer } from "../renderer";
 import { tip } from "./Tooltips";
@@ -81,7 +81,7 @@ export function resolveFleetHealthTone(socket: string, needs: number, failed: nu
 function StatusDot({ tone, allNodesOffline }: { tone: FleetHealthTone; allNodesOffline: boolean }) {
 	return (
 		<span
-			className={cx(
+			className={cn(
 				"block size-[8px] shrink-0 rounded-full transition-colors duration-[140ms]",
 				tone === "reconnecting"
 					? "border-[1.5px] border-dashed border-subtle"
@@ -134,7 +134,7 @@ export function FleetCanvas({
 	return (
 		<div
 			ref={setScrollRoot}
-			className={cx("min-h-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
+			className={cn("min-h-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
 			data-fleet-canvas=""
 			data-scroll-root=""
 		>
@@ -236,7 +236,7 @@ export function FleetCanvas({
 											>
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
-														className={cx(
+														className={cn(
 															"size-[6px] shrink-0 rounded-full",
 															node.online === false ? "bg-subtle" : "bg-green-glyph",
 														)}
@@ -245,7 +245,7 @@ export function FleetCanvas({
 													<span className="truncate font-medium">{node.name}</span>
 													{node.detail && <span className="truncate font-mono text-meta text-subtle">{node.detail}</span>}
 												</span>
-												<span className={cx("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
+												<span className={cn("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
 													{node.online === false ? "Offline" : "Online"}
 												</span>
 											</button>
@@ -253,7 +253,7 @@ export function FleetCanvas({
 											<div className="flex items-center justify-between gap-3 py-2 text-ui">
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
-														className={cx(
+														className={cn(
 															"size-[6px] shrink-0 rounded-full",
 															node.online === false ? "bg-subtle" : "bg-green-glyph",
 														)}
@@ -262,7 +262,7 @@ export function FleetCanvas({
 													<span className="truncate font-medium">{node.name}</span>
 													{node.detail && <span className="truncate font-mono text-meta text-subtle">{node.detail}</span>}
 												</span>
-												<span className={cx("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
+												<span className={cn("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
 													{node.online === false ? "Offline" : "Online"}
 												</span>
 											</div>

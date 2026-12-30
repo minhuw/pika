@@ -8,12 +8,14 @@ import { applyThemePreference, readThemePreference, subscribeThemePreference, ty
 import type { AdoptLocalCandidate } from "../../lib/types";
 import type { NodesClient, NodeView } from "../../nodes/client";
 import type { HarnessModelProvider } from "../../nodes/workspace/modelPreferences";
-import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon } from "../icons";
-import { Callout, cx, Dialog, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
-import { ToggleGroup, ToggleGroupItem } from "../ui-shadcn/toggle-group";
+import { Callout, cn, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
+import { Button } from "../ui/button";
+import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
+import { Input } from "../ui/input";
+import { Row, RowList } from "../ui/section";
+import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 
 /**
  * Settings sections shared by the routed Settings page (`pages/Settings.tsx`), the in-app settings view
@@ -82,75 +84,85 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	};
 
 	return (
-		<Dialog title={`Delete ${target.project}?`} onCancel={onCancel} label="delete-project" locked={busy} initialFocus={inputRef}>
-			<form
-				onSubmit={(e) => {
-					e.preventDefault();
-					void confirm();
-				}}
-			>
-				<p className="mt-1 font-mono text-meta text-subtle" data-deletion-project-key={target.projectKey}>
-					{target.projectKey}
-				</p>
+		<Dialog
+			open
+			modal
+			disablePointerDismissal={busy}
+			onOpenChange={(open) => {
+				if (!open && !busy) onCancel();
+			}}
+		>
+			<DialogContent data-dialog="delete-project" initialFocus={inputRef}>
+				<DialogTitle>Delete {target.project}?</DialogTitle>
+				<form
+					onSubmit={(e) => {
+						e.preventDefault();
+						void confirm();
+					}}
+				>
+					<p className="mt-1 font-mono text-meta text-subtle" data-deletion-project-key={target.projectKey}>
+						{target.projectKey}
+					</p>
 
-				<p className="mt-2 text-talk text-muted" data-deletion-count="">
-					{count.isPending
-						? "Counting what it holds…"
-						: count.data
-							? <>This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.</>
-							: "This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."}{" "}
-					<strong className="font-medium text-ink">It cannot be undone.</strong>
-				</p>
+					<p className="mt-2 text-talk text-muted" data-deletion-count="">
+						{count.isPending
+							? "Counting what it holds…"
+							: count.data
+								? <>This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.</>
+								: "This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."}{" "}
+						<strong className="font-medium text-ink">It cannot be undone.</strong>
+					</p>
 
-				{crossChildren.length > 0 && (
-					<div className="mt-3" data-cross-project-children="">
-						<Callout tone="yellow" title={`${plural(crossChildren.length, "child session")} in other projects will also be deleted`}>
-							<ul className="mt-1 max-h-36 space-y-1 overflow-y-auto">
-								{crossChildren.map((child) => (
-									<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-meta text-muted">
-										<span className="min-w-0 truncate">
-											<span className="font-mono text-ink">{child.sessionId.slice(0, 12)}</span>
-											{child.agentType ? ` · ${child.agentType}` : ""}
-										</span>
-										<span className="shrink-0 font-mono text-meta text-subtle">{child.projectName || child.projectKey || "other project"}</span>
-									</li>
-								))}
-							</ul>
-						</Callout>
-					</div>
-				)}
+					{crossChildren.length > 0 && (
+						<div className="mt-3" data-cross-project-children="">
+							<Callout tone="yellow" title={`${plural(crossChildren.length, "child session")} in other projects will also be deleted`}>
+								<ul className="mt-1 max-h-36 space-y-1 overflow-y-auto">
+									{crossChildren.map((child) => (
+										<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-meta text-muted">
+											<span className="min-w-0 truncate">
+												<span className="font-mono text-ink">{child.sessionId.slice(0, 12)}</span>
+												{child.agentType ? ` · ${child.agentType}` : ""}
+											</span>
+											<span className="shrink-0 font-mono text-meta text-subtle">{child.projectName || child.projectKey || "other project"}</span>
+										</li>
+									))}
+								</ul>
+							</Callout>
+						</div>
+					)}
 
-				<label htmlFor={inputId} className="mt-3 block text-meta text-muted">
-					Type <code className="font-mono text-ink">{target.project}</code> to confirm
-				</label>
-				<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-ui" />
-				{cloudConflict && (
-					<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-delete-project-error="" data-cloud-session-active-error="">
-						<p>{cloudConflict.message}</p>
-						<Link
-							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
-							onClick={onCancel}
-							data-cloud-session-active-link=""
-							className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"
-						>
-							Open Cloud Conversation
-						</Link>
+					<label htmlFor={inputId} className="mt-3 block text-meta text-muted">
+						Type <code className="font-mono text-ink">{target.project}</code> to confirm
+					</label>
+					<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-ui" />
+					{cloudConflict && (
+						<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-delete-project-error="" data-cloud-session-active-error="">
+							<p>{cloudConflict.message}</p>
+							<Link
+								to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
+								onClick={onCancel}
+								data-cloud-session-active-link=""
+								className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"
+							>
+								Open Cloud Conversation
+							</Link>
+						</div>
+					)}
+					{error && (
+						<div role="alert" className="mt-2 text-meta text-red" data-delete-project-error="">
+							Could not delete it: {error}
+						</div>
+					)}
+					<div className="mt-4 flex justify-end gap-2">
+						<Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+							Cancel
+						</Button>
+						<Button type="submit" variant="destructive" disabled={!matches || busy || count.isPending}>
+							Delete project
+						</Button>
 					</div>
-				)}
-				{error && (
-					<div role="alert" className="mt-2 text-meta text-red" data-delete-project-error="">
-						Could not delete it: {error}
-					</div>
-				)}
-				<div className="mt-4 flex justify-end gap-2">
-					<Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
-						Cancel
-					</Button>
-					<Button type="submit" variant="destructive" disabled={!matches || busy || count.isPending}>
-						Delete project
-					</Button>
-				</div>
-			</form>
+				</form>
+			</DialogContent>
 		</Dialog>
 	);
 }
@@ -241,8 +253,8 @@ export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedb
 					Appearance
 				</h2>
 			)}
-			<div className={hideHeading ? undefined : "mt-3 border-t border-line"}>
-				<SettingRow
+			<RowList topBorder={!hideHeading} className={hideHeading ? undefined : "mt-3"}>
+				<Row
 					stackOnMobile
 					title="Color theme"
 					description="Follows your OS setting when set to System."
@@ -257,7 +269,7 @@ export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedb
 						</ToggleGroup>
 					}
 				/>
-			</div>
+			</RowList>
 		</section>
 	);
 }
@@ -371,7 +383,7 @@ export function PublishingDataSection({
 									data-publishing-project-key={projectKey}
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span className={cx("shrink-0", published ? "text-green" : "text-subtle")} title={published ? "Public in gallery" : "Private"}>
+										<span className={cn("shrink-0", published ? "text-green" : "text-subtle")} title={published ? "Public in gallery" : "Private"}>
 											<Icon name={published ? "globe" : "lock"} size={14} />
 										</span>
 										<div className="min-w-0 flex-1">

@@ -6,7 +6,7 @@ import type { ArenaRanking } from "../lib/types";
 import { inferMaker, MakerLogo } from "../nodes/workspace/hud/modelIcons";
 import { Icon } from "./icons";
 import { ModelMark, modelMaker, modelTextClass } from "./ModelName";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 const PREVIEW_ROWS = 5;
 
@@ -99,7 +99,7 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 					<tbody>
 						{rows.map(({ row: { provider, modelId, elo, wins, draws, losses }, rank }) => (
 							<tr key={JSON.stringify([provider, modelId])} className="border-b border-line text-ink last:border-b-0 hover:bg-hover">
-								<td className={cx("text-center", rank === 1 ? "font-semibold text-accent" : "text-subtle")}>{rank}</td>
+								<td className={cn("text-center", rank === 1 ? "font-semibold text-accent" : "text-subtle")}>{rank}</td>
 								<th scope="row" className="py-1.5 text-left font-medium" title={`${provider}/${modelId}`}>
 									<div className="flex items-center gap-1.5 pr-1">
 										<span className="min-w-0 [overflow-wrap:anywhere]">{arenaModelLabel(modelId)}</span>
@@ -110,7 +110,7 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 								<td>{wins + draws + losses}</td>
 								<td className={wins ? "text-green" : "text-subtle"}>{wins}</td>
 								<td className="text-subtle">{draws}</td>
-								<td className={cx("pr-3 sm:pr-4", losses ? "text-red" : "text-subtle")}>{losses}</td>
+								<td className={cn("pr-3 sm:pr-4", losses ? "text-red" : "text-subtle")}>{losses}</td>
 								<td className="hidden px-4 lg:table-cell">
 									<div aria-hidden="true" className="flex h-1.5 overflow-hidden rounded-full">
 										<span className="bg-green/75" style={{ flex: wins }} />

@@ -4,7 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
-import { PortalContainer } from "../src/components/ui-shadcn/portal";
+import { PortalContainer } from "../src/components/ui/portal";
 import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
 import { sha256TextHex } from "../src/lib/sha256";
 import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";

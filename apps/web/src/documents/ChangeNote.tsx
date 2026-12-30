@@ -3,8 +3,8 @@ import type { AgentChange, DirectPlace, DocAnchor, DocumentSession, EditPair, Fa
 import { Check, Undo2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
@@ -241,7 +241,7 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 			data-document-change={group && group.filter((item) => item.status === "pending").length > 1 ? (change.groupId ?? change.id) : change.id}
 			data-replaced={replaced ? "" : undefined}
 			data-active={active ? "true" : undefined}
-			className={cx("whitespace-normal", cardClass({ active, open: !replaced }))}
+			className={cn("whitespace-normal", cardClass({ active, open: !replaced }))}
 		>
 			<div className="flex h-6 items-center gap-2" data-note-heading="">
 				<button
@@ -461,7 +461,7 @@ function Edit({ edit, named, onHistory, visible }: { visible: boolean; edit: Edi
 	return (
 		<div className="text-talk text-ink" data-change-edit={edit.kind}>
 			{named && edit.label && <p className="mt-1 truncate text-meta text-subtle">{sanitize(edit.label)}</p>}
-			<p className={cx("break-words", long && !whole && "line-clamp-5")}>
+			<p className={cn("break-words", long && !whole && "line-clamp-5")}>
 				{prefix}
 				{prefix && shown?.text ? " " : ""}
 				{shown?.text &&
@@ -473,7 +473,7 @@ function Edit({ edit, named, onHistory, visible }: { visible: boolean; edit: Edi
 				{shown?.text && shown.cut && "…"}
 			</p>
 			{added?.text && (
-				<p className={cx("break-words", long && !whole && "line-clamp-5")}>
+				<p className={cn("break-words", long && !whole && "line-clamp-5")}>
 					After: <ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(added.text)}</ins>{added.cut && "…"}
 				</p>
 			)}

@@ -11,7 +11,7 @@ import {
 } from "react";
 import { PlainInput } from "../../components/PlainField";
 import { Icon, uiIcon } from "../../components/icons";
-import { BUTTON, Callout, cx, Pill } from "../../components/ui";
+import { Badge, Button, Callout, cn } from "../../components/ui";
 import type { NodeChannel } from "../channel";
 import { sanitize, type BrowserInputEvent, type BrowserInspectResult, type ControlMode } from "../contract";
 import {
@@ -483,10 +483,10 @@ export function BrowserTab({
 					<span className="max-w-[180px] truncate font-medium" title={title || url || "Browser"}>
 						{title || "Agent Browser"}
 					</span>
-					<Pill tone={interactive ? "yellow" : "neutral"} data-browser-mode-badge="">
+					<Badge variant={interactive ? "yellow" : "neutral"} data-browser-mode-badge="">
 						{interactive ? "Interactive Lease" : "View Only"}
-					</Pill>
-					{dataChannel?.readyState === "open" && <Pill tone="green">pika-browser/1</Pill>}
+					</Badge>
+					{dataChannel?.readyState === "open" && <Badge variant="green">pika-browser/1</Badge>}
 					<form
 						className="flex min-w-[160px] flex-1 items-center gap-1"
 						onSubmit={(event) => {
@@ -494,40 +494,46 @@ export function BrowserTab({
 							if (interactive && urlDraft.trim()) navigateUrl("goto", urlDraft.trim());
 						}}
 					>
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
+							className="px-1.5"
 							disabled={!interactive}
 							onClick={() => navigateUrl("back")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Back"
 						>
 							<NavSvg>
 								<path d="M19 12H5M11 18l-6-6 6-6" />
 							</NavSvg>
-						</button>
-						<button
+						</Button>
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
+							className="px-1.5"
 							disabled={!interactive}
 							onClick={() => navigateUrl("forward")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Forward"
 						>
 							<NavSvg>
 								<path d="M5 12h14M13 6l6 6-6 6" />
 							</NavSvg>
-						</button>
-						<button
+						</Button>
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
+							className="px-1.5"
 							disabled={!interactive}
 							onClick={() => navigateUrl("reload")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Reload"
 						>
 							<NavSvg>
 								<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
 								<path d="M21 3v5h-5" />
 							</NavSvg>
-						</button>
+						</Button>
 						<PlainInput
 							type="url"
 							value={urlDraft || url}
@@ -542,36 +548,42 @@ export function BrowserTab({
 					<div className="flex shrink-0 items-center gap-1.5">
 						{!interactive ? (
 							<>
-								<button
+								<Button
 									type="button"
+									variant="secondary"
+									size="sm"
+									className="px-2"
 									disabled={!channel || busy}
 									onClick={() => void setControl("interactive", false)}
-									className={cx(BUTTON.secondary, "h-7 px-2 text-ui")}
 									data-browser-take-control=""
 								>
 									Take Control
-								</button>
-								<button
+								</Button>
+								<Button
 									type="button"
+									variant="default"
+									size="sm"
+									className="px-2"
 									disabled={!channel || busy}
 									onClick={() => void setControl("interactive", true)}
-									className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 									title={agentRunning ? "Pause active agent turn and acquire Human Browser Lease" : "Pause run and take control"}
 									data-browser-pause-take-control=""
 								>
 									Pause Run &amp; Take Control
-								</button>
+								</Button>
 							</>
 						) : (
-							<button
+							<Button
 								type="button"
+								variant="default"
+								size="sm"
+								className="px-2"
 								disabled={!channel || busy}
 								onClick={() => void setControl("view_only", false)}
-								className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 								data-browser-hand-back=""
 							>
 								Hand Back to Agent
-							</button>
+							</Button>
 						)}
 					</div>
 				</header>
@@ -599,7 +611,7 @@ export function BrowserTab({
 
 			<div
 				tabIndex={interactive ? 0 : -1}
-				className={cx(
+				className={cn(
 					"relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-soft/60 p-3 outline-none",
 					interactive && "ring-1 ring-inset ring-yellow-glyph/40",
 				)}

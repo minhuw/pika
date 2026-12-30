@@ -1,7 +1,7 @@
 import { CircleAlert, TriangleAlert } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 
 /** A problem of the document. The Typst engine and the running web page both report these. */
 export interface Problem {
@@ -43,13 +43,13 @@ export function Problems({ problems, failure, lineOf, onShow, onFix, onRetry }: 
 					</Button>
 				</div>
 			)}
-			<ul className={cx("min-h-0 overflow-y-auto pb-1", !(errors.length > 1 && onFix) && "pt-1")}>
+			<ul className={cn("min-h-0 overflow-y-auto pb-1", !(errors.length > 1 && onFix) && "pt-1")}>
 				{problems.map((problem, index) => {
 					const Icon = problem.severity === "error" ? CircleAlert : TriangleAlert;
 					const where = lineOf(problem);
 					return (
 						<li key={index} className="group relative flex items-start gap-2 py-0.5 pr-2 pl-3 hover:bg-hover max-sm:flex-wrap max-sm:py-1">
-							<Icon {...uiIcon(14)} className={cx("mt-1.5 shrink-0 max-sm:mt-3", problem.severity === "error" ? "text-red-glyph" : "text-yellow-glyph")} />
+							<Icon {...uiIcon(14)} className={cn("mt-1.5 shrink-0 max-sm:mt-3", problem.severity === "error" ? "text-red-glyph" : "text-yellow-glyph")} />
 							<button type="button" className="min-w-0 flex-1 rounded-xs py-[3px] text-left text-ui text-ink focus-visible:-outline-offset-2 max-sm:min-h-11 max-sm:min-w-[180px] max-sm:py-2" onClick={() => onShow(problem)}>
 								<span className="break-words">{problem.message}</span>
 								{where && <span className="ml-2 text-meta whitespace-nowrap text-subtle tnum">{where}</span>}
@@ -64,7 +64,7 @@ export function Problems({ problems, failure, lineOf, onShow, onFix, onRetry }: 
 								<Button
 									size="sm"
 									variant="outline"
-									className={cx("focus-visible:-outline-offset-2 max-sm:h-11", errors.length > 1 && "absolute top-0.5 right-2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-sm:hidden")}
+									className={cn("focus-visible:-outline-offset-2 max-sm:h-11", errors.length > 1 && "absolute top-0.5 right-2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-sm:hidden")}
 									onClick={() => onFix([problem])}
 								>
 									Fix with agent

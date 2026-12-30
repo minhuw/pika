@@ -11,7 +11,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuShortcut,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
 import { actionShortcut } from "../../../nodes/keys";
 import { useStore, useStorePart } from "../../hooks";
 import type { ModeProps } from "../../mode";

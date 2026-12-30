@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/icons";
 import { Markdown, MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { StatusGlyph } from "../nodes/workspace/status";
 
 type CadenceId = "coalesced" | "bursty" | "jagged";
@@ -157,7 +157,7 @@ export function StreamingPreview() {
 									type="button"
 									onClick={() => setViewMode(item.id)}
 									aria-pressed={viewMode === item.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										viewMode === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -198,7 +198,7 @@ export function StreamingPreview() {
 									onClick={() => setCadenceId(item.id)}
 									aria-pressed={cadenceId === item.id}
 									data-stream-cadence={item.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										cadenceId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -218,7 +218,7 @@ export function StreamingPreview() {
 									onClick={() => setScenarioId(item.id)}
 									aria-pressed={scenarioId === item.id}
 									data-stream-scenario={item.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										scenarioId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -231,7 +231,7 @@ export function StreamingPreview() {
 				</div>
 
 				<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-					<div className={cx("mx-auto grid gap-5", viewMode === "compare" ? "max-w-[1280px] lg:grid-cols-2" : "max-w-[720px]")}>
+					<div className={cn("mx-auto grid gap-5", viewMode === "compare" ? "max-w-[1280px] lg:grid-cols-2" : "max-w-[720px]")}>
 						{viewMode === "compare" && (
 							<section className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page" data-stream-pane="before">
 								<header className="flex min-h-7 items-center justify-between border-b border-line bg-sidebar/70 px-3.5 py-1.5">

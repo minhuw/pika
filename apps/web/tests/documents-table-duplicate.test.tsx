@@ -13,7 +13,7 @@ import {
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { DropdownMenu, DropdownMenuContent } from "../src/components/ui-shadcn/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent } from "../src/components/ui/dropdown-menu";
 import type { ModeProps, ModeShell } from "../src/documents/mode";
 import { Board, type BoardController } from "../src/documents/modes/table/board";
 import { Canvas } from "../src/documents/modes/table/Canvas";

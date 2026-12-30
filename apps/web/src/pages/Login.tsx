@@ -4,7 +4,7 @@ import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { useGalleryOpen, useMe } from "../components/AuthGate";
 import { PikaLogo } from "../components/icons";
 import { ServerVersion } from "../components/Layout";
-import { BUTTON, cx } from "../components/ui";
+import { Button } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { normalizeBase, withBase } from "../lib/base";
 import { formatWait } from "../lib/format";
@@ -138,9 +138,9 @@ export function LoginPage() {
 						{error}
 					</div>
 				)}
-				<button type="submit" disabled={busy || password === ""} className={cx(BUTTON.primary, "mt-4 h-7 w-full justify-center")}>
+				<Button type="submit" variant="default" disabled={busy || password === ""} className="mt-4 w-full justify-center">
 					{busy ? "Signing in…" : "Continue"}
-				</button>
+				</Button>
 			</form>
 			{gallery.data && (
 				<Link

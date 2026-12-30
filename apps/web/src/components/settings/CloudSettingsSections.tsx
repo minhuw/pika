@@ -11,11 +11,12 @@ import {
 	validateCloudHttpsOrigin,
 } from "../../lib/cloud";
 import { invalidateHealthCache, invalidateHealthOnDegradedStatus } from "../../lib/relay";
-import { SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
 import { UI_ICON_STROKE } from "../icons";
-import { Callout, cx, Pill, SkeletonLines, Switch } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
+import { Callout, cn, SkeletonLines, Switch } from "../ui";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Disclosure } from "../ui/section";
 
 function cloneCustomHeaders(raw: Record<string, string> | undefined | null): Record<string, string> {
 	if (!raw || typeof raw !== "object") return {};
@@ -290,9 +291,10 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 
 	return (
 		<section className="border-t border-line pt-5" aria-labelledby="cloud-mcp-title" data-cloud-mcp-settings="">
-			<SettingsDisclosure
+			<Disclosure
+				variant="row"
 				open={open}
-				onToggle={() => setOpen((v) => !v)}
+				onOpenChange={setOpen}
 				iconSize={14}
 				title={
 					<h2 id="cloud-mcp-title" className="flex items-center gap-2 text-ui font-semibold text-ink">
@@ -302,9 +304,9 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 				}
 				titleClassName=""
 				subtitle={`Owner-allowlisted remote HTTPS Streamable HTTP MCP servers (up to ${CLOUD_MCP_MAX_SERVERS}, stored in vault:cloud_mcp).`}
-				badge={<Pill tone="neutral">{rows.length}</Pill>}
-				buttonClassName="gap-3"
-				buttonAttrs={{ "data-cloud-mcp-toggle": "" }}
+				badge={<Badge variant="neutral">{rows.length}</Badge>}
+				triggerClassName="gap-3"
+				triggerAttrs={{ "data-cloud-mcp-toggle": "" }}
 				panelClassName="mt-3 pl-5"
 			>
 				{query.isPending ? (
@@ -374,6 +376,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 
 										<div className="grid gap-2 sm:grid-cols-2">
 											<Input
+												mono
 												value={row.id}
 												disabled={busy}
 												onChange={(e) => {
@@ -396,6 +399,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 												aria-label={`MCP Server name ${idx + 1}`}
 											/>
 											<Input
+												mono
 												type="url"
 												value={row.url}
 												disabled={busy}
@@ -414,6 +418,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 												data-cloud-mcp-url={idx}
 											/>
 											<Input
+												mono
 												type="password"
 												value={row.authToken}
 												disabled={busy || row.clearAuthToken}
@@ -455,7 +460,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 																),
 															);
 														}}
-														className={cx(
+														className={cn(
 															"h-6 rounded-xs px-2 transition-colors",
 															row.allowedToolsMode === "all"
 																? "bg-raised font-medium text-ink"
@@ -477,7 +482,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 																),
 															);
 														}}
-														className={cx(
+														className={cn(
 															"h-6 rounded-xs px-2 transition-colors",
 															row.allowedToolsMode === "allowlist"
 																? "bg-raised font-medium text-ink"
@@ -548,6 +553,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 													)}
 													<div className="flex items-center gap-1.5">
 														<Input
+															mono
 															value={row.newAllowedTool}
 															disabled={busy}
 															onChange={(e) => {
@@ -585,7 +591,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 										{headerKeys.length > 0 && (
 											<div
 												data-cloud-mcp-headers-bar={idx}
-												className={cx(
+												className={cn(
 													"flex flex-wrap items-center justify-between gap-2 rounded-xs border px-2.5 py-1.5 text-meta",
 													rowOriginChanged && !row.headersCleared
 														? "border-yellow/35 bg-yellow-soft/60 text-ink"
@@ -721,7 +727,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 						</div>
 					</form>
 				)}
-			</SettingsDisclosure>
+			</Disclosure>
 		</section>
 	);
 }

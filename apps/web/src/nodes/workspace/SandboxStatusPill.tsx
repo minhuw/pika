@@ -8,9 +8,12 @@
 import { Lock, RefreshCw, Shield, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
-import { Switch } from "../../components/ui-shadcn/switch";
+import { cn } from "../../components/ui";
+import { Button, IconButton } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Popover, PopoverContent } from "../../components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
+import { Switch } from "../../components/ui/switch";
 import type { AgentSandboxState } from "../contract";
 import { errorMessage } from "./threadCanvasHooks";
 
@@ -210,7 +213,7 @@ export function SandboxStatusPill({
 				data-sandbox-status-pill=""
 				data-sandbox-state={tone}
 				data-sandbox-source={effective.source}
-				className={cx(
+				className={cn(
 					"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 					toneClass,
 					className,
@@ -271,7 +274,7 @@ export function SandboxStatusPill({
 					<div className="mb-2 space-y-1" data-sandbox-blocked-note="">
 						{effective.reason && (
 							<p
-								className={cx("rounded-xs px-2 py-1 text-meta", blocked ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow")}
+								className={cn("rounded-xs px-2 py-1 text-meta", blocked ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow")}
 								role={blocked ? "alert" : undefined}
 							>
 								{effective.reason}
@@ -285,16 +288,18 @@ export function SandboxStatusPill({
 							</p>
 						)}
 						{onRefreshProbe && (
-							<button
+							<Button
 								type="button"
+								variant="ghost"
+								size="sm"
 								disabled={busyKey !== null}
 								onClick={() => void runAction("probe", () => onRefreshProbe())}
 								data-sandbox-action="refresh-probe"
-								className="inline-flex h-7 items-center gap-1.5 rounded-xs px-2 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+								className="px-2 text-ink"
 							>
 								<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
 								<span>{busyKey === "probe" ? "Re-checking…" : "Re-check probe"}</span>
-							</button>
+							</Button>
 						)}
 					</div>
 				)}
@@ -351,8 +356,9 @@ export function SandboxStatusPill({
 
 					{onAllow && (
 						<div className="flex items-center gap-1 px-1 pt-1" data-sandbox-allow-form="">
-							<input
+							<Input
 								type="text"
+								mono
 								value={pathDraft}
 								onChange={(event) => setPathDraft(event.target.value)}
 								onKeyDown={(event) => {
@@ -364,27 +370,37 @@ export function SandboxStatusPill({
 								placeholder="/absolute/path"
 								aria-label="Path to approve"
 								data-sandbox-allow-path=""
-								className="h-7 min-w-0 flex-1 rounded-xs border border-line bg-raised px-2 font-mono text-ui text-ink outline-none placeholder:text-subtle focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+								className="min-w-0 flex-1 px-2"
 							/>
-							<select
+							<Select
+								items={{ project: "Project", session: "Session" }}
 								value={allowScope}
-								onChange={(event) => setAllowScope(event.target.value === "session" ? "session" : "project")}
-								aria-label="Approval scope"
-								data-sandbox-allow-scope=""
-								className="h-7 rounded-xs border border-line bg-raised px-1 text-ui text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+								onValueChange={(next) => setAllowScope(next === "session" ? "session" : "project")}
 							>
-								<option value="project">Project</option>
-								<option value="session">Session</option>
-							</select>
-							<button
+								<SelectTrigger
+									size="sm"
+									aria-label="Approval scope"
+									data-sandbox-allow-scope=""
+									className="w-auto shrink-0 gap-1 px-2"
+								>
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									<SelectItem value="project">Project</SelectItem>
+									<SelectItem value="session">Session</SelectItem>
+								</SelectContent>
+							</Select>
+							<Button
 								type="button"
+								variant="secondary"
+								size="sm"
 								disabled={busyKey !== null || pathDraft.trim().length === 0}
 								onClick={submitAllow}
 								data-sandbox-action="allow-path"
-								className="inline-flex h-7 shrink-0 items-center rounded-xs bg-soft px-2 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+								className="px-2"
 							>
 								Approve
-							</button>
+							</Button>
 						</div>
 					)}
 				</div>
@@ -412,16 +428,18 @@ function GrantRow({
 			<span className="shrink-0 text-meta text-subtle">
 				{scopeLabel} · {grantKindLabel(grant)}
 			</span>
-			<button
+			<IconButton
 				type="button"
+				size="icon-xs"
+				variant="ghost"
 				disabled={disabled}
 				onClick={onRevoke}
-				aria-label={`Revoke ${grant.path}`}
+				label={`Revoke ${grant.path}`}
 				data-sandbox-action="revoke-path"
-				className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-red disabled:opacity-45"
+				className="hover:text-red"
 			>
 				<X {...uiIcon(14)} />
-			</button>
+			</IconButton>
 		</div>
 	);
 }

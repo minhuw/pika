@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
-import { BUTTON } from "../../components/ui";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui-shadcn/dialog";
-import { Input } from "../../components/ui-shadcn/input";
+import { Button } from "../../components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
 import { ApiError, apiErrorCode } from "../../lib/api";
 import type { WorkspaceSummary } from "../../lib/types";
 import { errorMessage } from "./threadCanvasHooks";
@@ -57,18 +57,18 @@ function WorkspaceDialogShell(props: {
 }) {
 	const footer = (
 		<div className={props.isForm ? "flex justify-end gap-2 pt-2" : "mt-5 flex justify-end gap-2"}>
-			<button type="button" disabled={props.busy} onClick={props.onCancel} className={BUTTON.secondary}>
+			<Button type="button" variant="secondary" disabled={props.busy} onClick={props.onCancel}>
 				Cancel
-			</button>
-			<button
+			</Button>
+			<Button
 				type={props.isForm ? "submit" : "button"}
+				variant={props.submitVariant === "danger" ? "destructive" : "default"}
 				disabled={props.submitDisabled || props.busy}
 				onClick={props.isForm ? undefined : props.onSubmit}
-				className={BUTTON[props.submitVariant ?? "primary"]}
 				{...{ [props.submitAttr]: "" }}
 			>
 				{props.submitLabel}
-			</button>
+			</Button>
 		</div>
 	);
 	const errorEl = props.error && (
@@ -157,6 +157,7 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 				</label>
 				<Input
 					id={slugId}
+					mono
 					value={slug}
 					onChange={(e) => {
 						setSlug(e.target.value);
@@ -165,7 +166,7 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 					placeholder="auth-refactor"
 					disabled={busy}
 					maxLength={48}
-					className="mt-1 font-mono text-ui"
+					className="mt-1"
 					data-workspace-slug-input=""
 				/>
 				<p className="mt-1 text-meta text-subtle">

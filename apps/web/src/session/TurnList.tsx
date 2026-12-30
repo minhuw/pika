@@ -3,7 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useScrollRoot } from "../components/Layout";
 import { Markdown } from "../components/Markdown";
-import { cx, EmptyState, ErrorState, Pill, Skeleton, SkeletonLines } from "../components/ui";
+import { Badge, cn, EmptyState, ErrorState, Skeleton, SkeletonLines } from "../components/ui";
 import { useApi } from "../lib/api";
 import { dataId } from "../lib/dataId";
 import { formatCost, formatDateTime, formatDuration, plural } from "../lib/format";
@@ -93,7 +93,7 @@ function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean
 		>
 			<Chevron open={expanded} />
 			<span className="truncate">{parts.join(" · ")}</span>
-			{turn.toolErrors > 0 && <Pill tone="red">{plural(turn.toolErrors, "error")}</Pill>}
+			{turn.toolErrors > 0 && <Badge variant="red">{plural(turn.toolErrors, "error")}</Badge>}
 		</button>
 	);
 }
@@ -113,7 +113,7 @@ function TurnHead({
 	const start = turnStart(turn);
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"border-t px-5 pt-4 pb-2 transition-colors duration-700",
 				active ? "border-accent shadow-[inset_2px_0_0_var(--color-accent)]" : "border-line",
 				highlighted && "bg-accent-soft",
@@ -143,7 +143,7 @@ function TurnHead({
 function TurnFoot({ turn }: { turn: Turn }) {
 	return (
 		<div className="pb-4">
-			<div className={cx("px-5 pb-3.5", turn.finalText ? "pt-2" : "pt-1")}>
+			<div className={cn("px-5 pb-3.5", turn.finalText ? "pt-2" : "pt-1")}>
 				{turn.finalText && (
 					<div className="border-t border-line pt-3" data-final-answer={turn.index}>
 						<div className="mb-1.5 flex items-center gap-2 text-meta text-muted">
@@ -171,7 +171,7 @@ function ItemShell({
 }) {
 	return (
 		<div
-			className={cx("px-5 transition-colors duration-700", active && "shadow-[inset_2px_0_0_var(--color-accent)]", highlighted && "bg-accent-soft")}
+			className={cn("px-5 transition-colors duration-700", active && "shadow-[inset_2px_0_0_var(--color-accent)]", highlighted && "bg-accent-soft")}
 			data-entry-seq={seq}
 			data-highlighted={highlighted || undefined}
 		>

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { AppToastProvider } from "../src/components/ui/toast";
 import { NodeRequestError } from "../src/nodes/channel";
 import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, settingsFrom, type UndoNotice, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { gitCheckout } from "./support/checkouts";
@@ -179,7 +180,11 @@ describe("Add Repository", () => {
 describe("the undo notice", () => {
 	it("says so in place when the undo fails, and offers no second Undo", async () => {
 		const done = vi.fn();
-		render(<UndoToast notice={{ id: 3, message: "Removed repo from Workspace", undo: () => Promise.reject(new Error("node is offline")) }} onDone={done} />);
+		render(
+			<AppToastProvider>
+				<UndoToast notice={{ id: 3, message: "Removed repo from Workspace", undo: () => Promise.reject(new Error("node is offline")) }} onDone={done} />
+			</AppToastProvider>,
+		);
 		const toast = q("[data-undo-notice]")!;
 		click("[data-undo]");
 		await waitFor(() => expect(txt("[data-undo-notice]")).toBe("Undo failed: node is offline"));
@@ -190,7 +195,13 @@ describe("the undo notice", () => {
 	it("is replaced by a newer notice without that one being dismissed, under StrictMode too", async () => {
 		const done = vi.fn();
 		let show: (notice: UndoNotice) => void = () => {};
-		render(<StrictMode><UndoOwner done={done} onShow={(fn) => { show = fn; }} /></StrictMode>);
+		render(
+			<StrictMode>
+				<AppToastProvider>
+					<UndoOwner done={done} onShow={(fn) => { show = fn; }} />
+				</AppToastProvider>
+			</StrictMode>,
+		);
 		await waitFor(() => expect(txt("[data-undo-notice]")).toContain("Removed alpha"));
 		act(() => show({ id: 2, message: "Removed beta from Workspace", undo: () => {} }));
 		await waitFor(() => expect(txt("[data-undo-notice]")).toContain("Removed beta"));
@@ -198,7 +209,11 @@ describe("the undo notice", () => {
 	});
 
 	it("only says what happened when there is nothing to undo", () => {
-		render(<UndoToast notice={{ id: 5, message: "Removed the worktree and the branch fix" }} onDone={() => {}} />);
+		render(
+			<AppToastProvider>
+				<UndoToast notice={{ id: 5, message: "Removed the worktree and the branch fix" }} onDone={() => {}} />
+			</AppToastProvider>,
+		);
 		expect([txt("[data-undo-notice]"), q("[data-undo]")]).toEqual(["Removed the worktree and the branch fix", null]);
 	});
 
@@ -206,7 +221,11 @@ describe("the undo notice", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 		try {
 			const done = vi.fn();
-			render(<UndoToast notice={{ id: 4, message: "Removed", undo: () => {} }} onDone={done} />);
+			render(
+				<AppToastProvider>
+					<UndoToast notice={{ id: 4, message: "Removed", undo: () => {} }} onDone={done} />
+				</AppToastProvider>,
+			);
 			act(() => vi.advanceTimersByTime(4_900));
 			expect(done).not.toHaveBeenCalled();
 			act(() => vi.advanceTimersByTime(200));

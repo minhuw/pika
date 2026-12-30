@@ -5,7 +5,7 @@
  */
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { historyOf } from "../../../lib/fieldHistory";
 import { isComposing, useComposition } from "../../hooks";
 import type { GridController } from "./controller";
@@ -197,7 +197,7 @@ export function CellField({
 					if (wantsFiles) grid.takeFiles({ row, col }, files);
 					else void grid.paste(event.clipboardData.getData("text/plain"));
 				}}
-				className={cx(
+				className={cn(
 					"block resize-none overflow-hidden px-2 py-1 text-ui text-ink",
 					editing
 						? "field-sizing-content max-h-[240px] overflow-y-auto pointer-events-auto bg-raised shadow-float outline-2 -outline-offset-2 outline-accent"

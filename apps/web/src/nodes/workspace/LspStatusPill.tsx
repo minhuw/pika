@@ -6,8 +6,8 @@
 import { AlertCircle, CheckCircle2, Download, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { cn } from "../../components/ui";
+import { Popover, PopoverContent } from "../../components/ui/popover";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import type { ClientRole } from "../contract";
 import { getLspBridge, type LspTabStatusSummary, subscribeLspBridge } from "../lsp-bridge-handle";
@@ -182,7 +182,7 @@ export function LspStatusPill({
 				aria-label={`Language server status: ${pill.label}`}
 				data-lsp-status-pill=""
 				data-lsp-state={status.state}
-				className={cx(
+				className={cn(
 					variant === "status-bar"
 						? "inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 						: "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",

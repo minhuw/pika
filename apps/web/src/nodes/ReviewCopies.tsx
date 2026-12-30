@@ -1,7 +1,7 @@
 /** A copy may outlive the file, a branch, or the document tab. Keep recovery reachable from Files too. */
 import { useEffect, useState } from "react";
 import { ConfirmDialog } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Button } from "../components/ui/button";
 import { copyText } from "../lib/clipboard";
 import { sanitize, type FileProposal, type FileReview } from "./contract";
 import type { NodeFiles } from "./files";

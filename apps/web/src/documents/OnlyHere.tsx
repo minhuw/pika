@@ -6,8 +6,8 @@ import { type ConnectionState, createStore, type DocumentSession, type LostText,
 import { docAddress, singleCellOf, type TableItem } from "@pika/documents/browser";
 import type { Outbox, OutboxError } from "@pika/outbox";
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
-import { Callout, ConfirmDialog, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Callout, ConfirmDialog, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { discardFieldEntry, type ReturnedFieldEntry } from "../lib/useField";
 import { sanitize } from "../nodes/contract";
@@ -203,7 +203,7 @@ export function LeftList({ left, isWhole = false }: { left: readonly Left[]; isW
 			ref={list}
 			tabIndex={-1}
 			aria-label="Only on this device"
-			className={cx(
+			className={cn(
 				"overflow-y-auto bg-page outline-none",
 				isWhole ? "min-h-0 flex-1 py-2" : left.length > 0 && "max-h-2/5 shrink-0 border-b border-line",
 				left.length > 0 && "focus:inset-ring focus:inset-ring-line-strong",

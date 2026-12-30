@@ -5,7 +5,7 @@ import { ArenaModelMark, ArenaRankings, arenaModelTextClass } from "../component
 import { PlainInput } from "../components/PlainField";
 import { Icon } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
-import { BUTTON, Callout, cx, EmptyState, ErrorState, Page, PageTitle, Pill, Skeleton } from "../components/ui";
+import { Badge, Button, Callout, cn, EmptyState, ErrorState, Page, PageTitle, Skeleton } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import {
 	adoptionNote,
@@ -69,9 +69,9 @@ function errorMessage(error: unknown): string {
 function StatusPills({ match }: { match: ArenaView }) {
 	return (
 		<>
-			<Pill tone={statusTone(match.phase)}>{statusLabel(match)}</Pill>
-			{match.verdict && <Pill title="The judge’s blind verdict">Judge: {match.verdict}</Pill>}
-			{match.adopted && <Pill tone="blue" title="What the coordinator adopted after the reveal">Adopted: {match.adopted}</Pill>}
+			<Badge variant={statusTone(match.phase)}>{statusLabel(match)}</Badge>
+			{match.verdict && <Badge title="The judge’s blind verdict">Judge: {match.verdict}</Badge>}
+			{match.adopted && <Badge variant="blue" title="What the coordinator adopted after the reveal">Adopted: {match.adopted}</Badge>}
 		</>
 	);
 }
@@ -84,7 +84,7 @@ function MatchRow({ match, selected, onSelect }: { match: ArenaView; selected: b
 				onClick={() => onSelect(match.matchId)}
 				aria-current={selected ? "true" : undefined}
 				data-arena-match={match.matchId}
-				className={cx(
+				className={cn(
 					"relative flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors duration-100",
 					selected
 						? "bg-accent-soft text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-r-full before:bg-accent"
@@ -112,13 +112,13 @@ function IdentityLine({ identity }: { identity: ArenaIdentity }) {
 	return (
 		<span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
 			<span
-				className={cx("flex min-w-0 max-w-full items-center gap-1", arenaModelTextClass(identity.modelId))}
+				className={cn("flex min-w-0 max-w-full items-center gap-1", arenaModelTextClass(identity.modelId))}
 				title={`${identity.provider}/${identity.modelId}`}
 			>
 				<span className="min-w-0 text-ui font-medium [overflow-wrap:anywhere]">{arenaModelLabel(identity.modelId)}</span>
 				<ArenaModelMark modelId={identity.modelId} size={14} className="shrink-0" />
 			</span>
-			{identity.thinking && <Pill title="Thinking level" className="mono">{identity.thinking}</Pill>}
+			{identity.thinking && <Badge title="Thinking level" className="mono">{identity.thinking}</Badge>}
 		</span>
 	);
 }
@@ -131,15 +131,15 @@ function SideHead({ side, match }: { side: ArenaSide; match: ArenaView }) {
 	return (
 		<div className="flex min-w-0 flex-col gap-1" data-arena-side={side}>
 			<div className="flex min-w-0 items-start gap-1.5 max-sm:flex-col">
-				<span className={cx(SIDE_BADGE, side === "A" ? "bg-accent-soft text-accent" : "bg-blue-soft text-blue")}>{side}</span>
+				<span className={cn(SIDE_BADGE, side === "A" ? "bg-accent-soft text-accent" : "bg-blue-soft text-blue")}>{side}</span>
 				<span className="min-w-0 text-ui font-medium">
 					{candidate ? <IdentityLine identity={candidate} /> : <span className="text-meta font-normal text-muted">Not recorded</span>}
 				</span>
 			</div>
 			{(picked || adopted) && (
 				<div className="flex flex-wrap items-center gap-1">
-					{picked && <Pill tone="accent">Judge’s pick</Pill>}
-					{adopted && <Pill tone="blue">Adopted</Pill>}
+					{picked && <Badge variant="accent">Judge’s pick</Badge>}
+					{adopted && <Badge variant="blue">Adopted</Badge>}
 				</div>
 			)}
 		</div>
@@ -155,7 +155,7 @@ function Measure({ value, max, format, color }: { value: number | undefined; max
 			<span className="tnum text-ui text-ink">{format(value)}</span>
 			{width > 0 && (
 				<span className="mt-1 block h-1.5 w-full overflow-hidden rounded-full bg-soft" aria-hidden="true">
-					<span className={cx("block h-full rounded-full", color)} style={{ width: `${width}%` }} />
+					<span className={cn("block h-full rounded-full", color)} style={{ width: `${width}%` }} />
 				</span>
 			)}
 		</div>
@@ -180,7 +180,7 @@ function SessionCell({ side, candidate }: { side: ArenaSide; candidate: ArenaCan
 			to={`/s/${encodeURIComponent(candidate.sessionId)}`}
 			aria-label={`Worker ${side} session`}
 			title={candidate.sessionId}
-			className={cx(LINK, "inline-flex max-w-full items-center gap-1 text-meta")}
+			className={cn(LINK, "inline-flex max-w-full items-center gap-1 text-meta")}
 		>
 			<Icon name="children" size={14} className="shrink-0" />
 			<span className="truncate">Session</span>
@@ -280,9 +280,9 @@ function AdoptionBlock({ match }: { match: ArenaView }) {
 					{match.repaired !== undefined && (
 						<div className="mt-1.5 flex flex-wrap items-center gap-1">
 							{match.repaired ? (
-								<Pill tone="yellow" title="The adopted changes needed repair while they were integrated">Repaired</Pill>
+								<Badge variant="yellow" title="The adopted changes needed repair while they were integrated">Repaired</Badge>
 							) : (
-								<Pill title="The adopted changes went in as the worker delivered them">No repairs</Pill>
+								<Badge title="The adopted changes went in as the worker delivered them">No repairs</Badge>
 							)}
 						</div>
 					)}
@@ -315,16 +315,16 @@ function MatchDetail({ match, onBack }: { match: ArenaView; onBack?: () => void 
 	return (
 		<section aria-labelledby={titleId} className="min-w-0" data-arena-detail={match.matchId}>
 			{onBack && (
-				<button type="button" onClick={onBack} data-arena-back="" className={cx(BUTTON.secondary, "h-7 px-2 text-meta")}>
+				<Button type="button" variant="secondary" onClick={onBack} data-arena-back="" className="px-2 text-meta">
 					<Icon name="arrowLeft" size={14} />
 					All matches
-				</button>
+				</Button>
 			)}
 			<h2
 				ref={heading}
 				id={titleId}
 				tabIndex={onBack ? -1 : undefined}
-				className={cx("text-heading font-semibold [overflow-wrap:anywhere]", onBack && "mt-3")}
+				className={cn("text-heading font-semibold [overflow-wrap:anywhere]", onBack && "mt-3")}
 			>
 				{taskOf(match)}
 			</h2>
@@ -352,7 +352,7 @@ function MatchDetail({ match, onBack }: { match: ArenaView; onBack?: () => void 
 					<Link
 						to={`/s/${encodeURIComponent(match.sessionId)}`}
 						title={match.sessionId}
-						className={cx(LINK, "inline-flex items-center gap-1 text-meta")}
+						className={cn(LINK, "inline-flex items-center gap-1 text-meta")}
 					>
 						<Icon name="parent" size={14} className="shrink-0" />
 						Parent session
@@ -491,17 +491,17 @@ export function ArenaPage() {
 						<PageTitle>Arena</PageTitle>
 						<p className="mt-1.5 hidden text-talk text-muted sm:block">Compare Foreman’s blind verdicts with the changes it integrated.</p>
 					</div>
-					<button
+					<Button
 						type="button"
+						variant="secondary"
 						onClick={() => void matches.refetch()}
 						disabled={matches.isFetching}
 						aria-busy={matches.isFetching}
 						data-arena-refresh=""
-						className={cx(BUTTON.secondary, "h-7")}
 					>
 						<Icon name="refresh" size={14} />
 						{matches.isPending ? "Loading…" : refreshing ? "Refreshing…" : "Refresh"}
-					</button>
+					</Button>
 				</div>
 
 				{matches.isPending ? (
@@ -522,13 +522,14 @@ export function ArenaPage() {
 							<p className="mx-auto max-w-[54ch]">
 								This Pika server does not expose the Arena endpoint yet. Upgrade your server to view Foreman Arena standings and match history.
 							</p>
-							<button
+							<Button
 								type="button"
+								variant="secondary"
 								onClick={() => void matches.refetch()}
-								className={cx(BUTTON.secondary, "mt-4 h-7")}
+								className="mt-4"
 							>
 								Check again
-							</button>
+							</Button>
 						</EmptyState>
 					</div>
 				) : matches.isError && loaded.items.length === 0 ? (
@@ -559,7 +560,7 @@ export function ArenaPage() {
 										aria-label={`${label}: ${countOf(key)}`}
 										onClick={() => update({ status: key === "all" ? null : key })}
 										data-arena-status={key}
-										className={cx(
+										className={cn(
 											"flex h-7 min-w-0 items-center justify-between gap-2 rounded-sm px-2.5 text-left transition-colors duration-150",
 											status === key
 												? "bg-accent-soft font-medium text-ink"
@@ -599,13 +600,14 @@ export function ArenaPage() {
 										<div className="border-t border-line py-10 text-center" data-state="no-results">
 											<p className="text-talk font-medium">No matches match these filters</p>
 											<p className="mx-auto mt-1 max-w-[40ch] text-meta text-muted">Try another status, or clear the search.</p>
-											<button
+											<Button
 												type="button"
+												variant="secondary"
 												onClick={() => update({ status: null, q: null })}
-												className={cx(BUTTON.secondary, "mt-3 h-7")}
+												className="mt-3"
 											>
 												Clear filters
-											</button>
+											</Button>
 										</div>
 									) : (
 										<div className="lg:max-h-[max(12rem,calc(100dvh-20rem))] lg:overflow-y-auto">
@@ -622,14 +624,15 @@ export function ArenaPage() {
 										</div>
 									)}
 									{matches.hasNextPage && (
-										<button
+										<Button
 											type="button"
+											variant="secondary"
 											disabled={matches.isFetching}
 											onClick={() => void matches.fetchNextPage()}
-											className={cx(BUTTON.secondary, "mt-3 h-7 w-full")}
+											className="mt-3 w-full"
 										>
 											{matches.isFetchingNextPage ? "Loading…" : "Load more"}
-										</button>
+										</Button>
 									)}
 									{matches.isError && (
 										<div

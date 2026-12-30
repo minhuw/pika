@@ -7,7 +7,7 @@
  */
 import { useMemo } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import {
 	Select,
 	SelectContent,
@@ -17,7 +17,7 @@ import {
 	SelectSeparator,
 	SelectTrigger,
 	SelectValue,
-} from "../../components/ui-shadcn/select";
+} from "../../components/ui/select";
 import type { LogicalProject } from "../../lib/types";
 import { projectDisplayName, resolveDefaultProjectContext, sortLogicalProjects } from "./projectContext";
 
@@ -77,7 +77,7 @@ export function ProjectContextSelector({
 		const label = projectDisplayName(singleProject);
 		return (
 			<div
-				className={cx("inline-flex min-w-0 items-center gap-1.5", className)}
+				className={cn("inline-flex min-w-0 items-center gap-1.5", className)}
 				data-project-context-mode="single"
 				data-project-context-id={resolved.projectId ?? ""}
 			>
@@ -86,7 +86,7 @@ export function ProjectContextSelector({
 					aria-label={`Project context: ${label}`}
 					title={`Project: ${label}`}
 					data-project-context-chip=""
-					className={cx(
+					className={cn(
 						"inline-flex h-6 min-w-0 items-center gap-1.5 rounded-xs bg-soft px-2 text-meta font-medium text-muted select-none",
 						compact ? "max-w-[180px]" : "max-w-[240px]",
 					)}
@@ -124,7 +124,7 @@ export function ProjectContextSelector({
 
 	return (
 		<div
-			className={cx("inline-flex min-w-0 items-center gap-1.5", className)}
+			className={cn("inline-flex min-w-0 items-center gap-1.5", className)}
 			data-project-context-mode={resolved.mode}
 			data-project-context-id={selectedProjectId ?? ""}
 		>
@@ -143,18 +143,18 @@ export function ProjectContextSelector({
 					data-project-context-select=""
 					className={
 						variant === "quiet"
-							? cx(
+							? cn(
 									"h-6 w-auto min-w-0 gap-1 rounded-sm border-0 bg-transparent px-1.5 text-meta font-normal text-muted hover:bg-soft hover:text-ink data-popup-open:bg-soft data-popup-open:text-ink",
 									compact ? "max-w-[132px]" : "max-w-[180px]",
 								)
-							: cx("w-auto min-w-[140px]", compact ? "h-6 max-w-[200px]" : "h-7 max-w-[240px]")
+							: cn("w-auto min-w-[140px]", compact ? "h-6 max-w-[200px]" : "h-7 max-w-[240px]")
 					}
 				>
-					<span className={cx("inline-flex min-w-0 items-center", variant === "quiet" ? "gap-1" : "gap-1.5")}>
+					<span className={cn("inline-flex min-w-0 items-center", variant === "quiet" ? "gap-1" : "gap-1.5")}>
 						<Icon
 							name={variant === "quiet" ? "folder" : "tokens"}
 							{...uiIcon(14)}
-							className={cx("shrink-0", variant === "quiet" ? "opacity-80" : "text-muted")}
+							className={cn("shrink-0", variant === "quiet" ? "opacity-80" : "text-muted")}
 						/>
 						<SelectValue placeholder="Choose project…" />
 					</span>
@@ -187,7 +187,7 @@ export function ProjectContextSelector({
 					aria-label="Manage projects"
 					title="Manage projects and repository links"
 					data-project-context-manage=""
-					className={cx(
+					className={cn(
 						"inline-flex shrink-0 items-center rounded-sm px-2 text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45",
 						compact ? "h-6" : "h-7",
 					)}

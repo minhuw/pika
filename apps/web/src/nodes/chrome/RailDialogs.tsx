@@ -8,13 +8,13 @@
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { PlainTextarea } from "../../components/PlainField";
-import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../../components/ui-shadcn/alert-dialog";
-import { Button } from "../../components/ui-shadcn/button";
-import { Checkbox } from "../../components/ui-shadcn/checkbox";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
-import { Input } from "../../components/ui-shadcn/input";
-import { Toast, ToastAction, ToastProvider, ToastTitle, ToastViewport, useToastManager } from "../../components/ui-shadcn/toast";
-import { cn } from "../../components/ui-shadcn/utils";
+import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../../components/ui/alert-dialog";
+import { Button } from "../../components/ui/button";
+import { Checkbox } from "../../components/ui/checkbox";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
+import { useToast } from "../../components/ui/toast";
+import { cn } from "../../components/ui/utils";
 import { NodeRequestError } from "../channel";
 import { homePath } from "../client";
 import type { Checkout, CheckoutSettings } from "../contract";
@@ -220,6 +220,7 @@ export function NewWorktreeDialog({
 				</label>
 				<Input
 					id={`${id}-name`}
+					mono
 					className="mt-1"
 					value={name}
 					placeholder="feature/name"
@@ -237,7 +238,7 @@ export function NewWorktreeDialog({
 				<label className={LABEL} htmlFor={`${id}-base`}>
 					Start from
 				</label>
-				<Input id={`${id}-base`} className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
+				<Input id={`${id}-base`} mono className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
 				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-meta" data-worktree-preview="">
 					<dt className="text-subtle">Branch</dt>
 					<dd className="truncate font-mono text-ink" data-worktree-branch-preview="">
@@ -444,6 +445,7 @@ export function CheckoutSettingsDialog({
 				</label>
 				<Input
 					id={`${id}-location`}
+					mono
 					className="mt-1"
 					value={location}
 					placeholder={homePath(parent, home)}
@@ -460,6 +462,7 @@ export function CheckoutSettingsDialog({
 				</label>
 				<Input
 					id={`${id}-base`}
+					mono
 					className="mt-1"
 					value={base}
 					placeholder="HEAD"
@@ -567,52 +570,48 @@ export interface UndoNotice {
 export const UNDO_MS = 5_000;
 
 /**
- * A removal's notice with its Undo, for five seconds: Base UI's toast holds the timer while the pointer or focus is
- * on it. A failed undo says so in place of the message, for another five seconds.
+ * A removal's notice with its Undo, for five seconds, emitted onto the single root `AppToastProvider` (`App.tsx`).
+ * Base UI's toast holds the timer while the pointer or focus is on it; a failed undo says so in place of the
+ * message, for another five seconds.
  */
 export function UndoToast({ notice, onDone }: { notice: UndoNotice; onDone: () => void }) {
-	return (
-		<ToastProvider timeout={UNDO_MS} limit={1}>
-			<UndoToastShown notice={notice} onDone={onDone} />
-		</ToastProvider>
-	);
-}
-
-function UndoToastShown({ notice, onDone }: { notice: UndoNotice; onDone: () => void }) {
-	const manager = useToastManager();
+	const toast = useToast();
 	const done = useRef(onDone);
 	done.current = onDone;
 	useEffect(() => {
 		// Base UI calls `onClose` for any close, ours too: one on unmount (a newer notice replacing this one, or
 		// StrictMode's second mount) must not report this notice done, or it would clear the newer one.
 		let mounted = true;
-		const id = manager.add({ title: notice.message, onClose: () => mounted && done.current() });
+		const undoFn = notice.undo;
+		const id = toast.show(notice.message, {
+			timeout: UNDO_MS,
+			onClose: () => mounted && done.current(),
+			data: {
+				undoNotice: true,
+				...(undoFn
+					? {
+							actionLabel: "Undo",
+							actionAttrs: { "data-undo": "" },
+							onAction: (toastId, manager) => {
+								void Promise.resolve(undoFn()).then(
+									() => manager.close(toastId),
+									(error: unknown) =>
+										manager.update(toastId, {
+											title: `Undo failed: ${errorText(error)}`,
+											type: "failed",
+											timeout: UNDO_MS,
+										}),
+								);
+							},
+						}
+					: {}),
+			},
+		});
 		return () => {
 			mounted = false;
-			manager.close(id);
+			toast.dismiss(id);
 		};
 		// One toast per notice; `UndoToast` is keyed by it.
 	}, []);
-	return (
-		<ToastViewport>
-			{manager.toasts.map((toast) => (
-				<Toast key={toast.id} toast={toast} data-undo-notice="">
-					<ToastTitle>{toast.title}</ToastTitle>
-					{toast.type !== "failed" && notice.undo && (
-						<ToastAction
-							onClick={() =>
-								void Promise.resolve(notice.undo?.()).then(
-									() => manager.close(toast.id),
-									(error: unknown) => manager.update(toast.id, { title: `Undo failed: ${errorText(error)}`, type: "failed", timeout: UNDO_MS }),
-								)
-							}
-							data-undo=""
-						>
-							Undo
-						</ToastAction>
-					)}
-				</Toast>
-			))}
-		</ToastViewport>
-	);
+	return null;
 }

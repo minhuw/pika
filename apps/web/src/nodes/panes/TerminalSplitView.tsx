@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { hasLeaf, leaves, MIN_PANE_PX, moveLeaf, sameTree, setRatio, type PaneDirection, type PaneEdge, type PanePath, type PaneTree } from "./pane-tree";
 import { useTerminalSlots, type TerminalSlots } from "./slot-contract";
 
@@ -228,7 +228,7 @@ function Node({ node, path, context, style }: { node: PaneTree; path: PanePath; 
     if (node.type === "leaf") return <Pane terminalId={node.terminalId} context={context} style={style} />;
     return (
         <div
-            className={cx("flex min-h-0 min-w-0", node.direction === "row" ? "flex-row" : "flex-col")}
+            className={cn("flex min-h-0 min-w-0", node.direction === "row" ? "flex-row" : "flex-col")}
             style={style}
             data-pane-split={path.join("/")}
             data-direction={node.direction}
@@ -271,7 +271,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
     return (
         <div
             ref={paneRef}
-            className={cx(
+            className={cn(
                 "relative flex min-h-0 min-w-0 flex-col overflow-hidden",
                 multi && "border",
                 multi && (focused ? "border-accent" : "border-line"),
@@ -283,7 +283,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
             data-focused={focused ? "" : undefined}
         >
             {multi && (
-                <div className={cx("flex h-6 shrink-0 items-center gap-1 border-b border-line pl-1 text-meta", focused ? "bg-hover text-ink" : "bg-soft text-muted")}>
+                <div className={cn("flex h-6 shrink-0 items-center gap-1 border-b border-line pl-1 text-meta", focused ? "bg-hover text-ink" : "bg-soft text-muted")}>
                     <span
                         className="flex h-5 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm hover:bg-page"
                         onPointerDown={(event) => context.startMove(terminalId, event)}
@@ -537,7 +537,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
             onPointerDown={down}
             onKeyDown={key}
             onDoubleClick={() => commitRatio(0.5)}
-            className={cx(
+            className={cn(
                 // A real gap, so the terminal layer drawn over the slots never covers the hit area; a 1px rule in it.
                 "relative shrink-0 touch-none outline-none before:absolute before:bg-line hover:before:bg-line-strong focus-visible:before:bg-blue-glyph",
                 row ? "w-[5px] cursor-col-resize before:inset-y-0 before:left-[2px] before:w-px" : "h-[5px] cursor-row-resize before:inset-x-0 before:top-[2px] before:h-px",

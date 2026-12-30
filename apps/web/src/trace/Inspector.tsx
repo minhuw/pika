@@ -6,8 +6,8 @@ import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { Markdown } from "../components/Markdown";
 import { modelTextClass } from "../components/ModelName";
-import { Callout, cx, ErrorState, SkeletonLines, Toggle } from "../components/ui";
-import { Tabs, TabsList, TabsTab } from "../components/ui-shadcn/tabs";
+import { Callout, cn, Disclosure, ErrorState, SkeletonLines } from "../components/ui";
+import { Tabs, TabsList, TabsTab } from "../components/ui/tabs";
 import { ContextView } from "../context/ContextDrawer";
 import { useApi } from "../lib/api";
 import { formatCount, formatDateTime, plural, totalTokens, type CostScale } from "../lib/format";
@@ -149,9 +149,9 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 			)}
 			{blocks.map((block, index) =>
 				block.type === "thinking" ? (
-					<Toggle key={index} className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+					<Disclosure key={index} className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
 						{block.thinking ? <Markdown text={block.thinking} className="text-talk text-muted" /> : <span className="italic">No visible text</span>}
-					</Toggle>
+					</Disclosure>
 				) : block.type === "text" && block.text.trim() ? (
 					<Markdown key={index} text={block.text} className="text-talk" />
 				) : null,
@@ -365,15 +365,15 @@ function buildHeaderParts({
 			name = /^(read|write|edit|ls)$/i.test(toolName(record)) ? (
 				<PathChip path={text} className="text-ui" />
 			) : (
-				<span className={cx("truncate font-medium", family === "agent" ? "text-ui" : "mono text-meta")} title={text}>
+				<span className={cn("truncate font-medium", family === "agent" ? "text-ui" : "mono text-meta")} title={text}>
 					{text}
 				</span>
 			);
 		} else {
-			name = record.kind === "llm" && record.model ? <span className={cx("truncate", modelTextClass(record.model))}>{record.model}</span> : recordName(record);
+			name = record.kind === "llm" && record.model ? <span className={cn("truncate", modelTextClass(record.model))}>{record.model}</span> : recordName(record);
 			summary =
 				text && !hideTextSummary ? (
-					<div className={cx("line-clamp-3 text-talk [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
+					<div className={cn("line-clamp-3 text-talk [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
 				) : null;
 		}
 		const { start } = recordSpan(record);
@@ -585,7 +585,7 @@ export const Inspector = memo(forwardRef<HTMLDivElement, InspectorProps>(functio
 				{record?.kind === "llm" && record.text ? (
 					<p className="text-talk">{record.text}</p>
 				) : record ? (
-					<p className={cx("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
+					<p className={cn("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
 						{recordSummary(record) || recordName(record)}
 					</p>
 				) : null}

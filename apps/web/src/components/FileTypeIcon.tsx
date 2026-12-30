@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export type FileIconKind =
 	| "folder"
@@ -746,7 +746,7 @@ export function FileTypeIcon({ path, isDir = false, size = 14, className }: File
 			viewBox="0 0 16 16"
 			aria-hidden="true"
 			data-file-icon={kind}
-			className={cx("inline-block shrink-0 file-icon", `file-icon-${kind}`, className)}
+			className={cn("inline-block shrink-0 file-icon", `file-icon-${kind}`, className)}
 		>
 			{renderGlyph(kind)}
 		</svg>

@@ -24,13 +24,13 @@ const tabsListVariants = cva("relative flex min-w-0 shrink-0 items-center", {
 });
 
 const tabsTabVariants = cva(
-	"inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap transition-colors duration-[120ms] outline-none select-none disabled:pointer-events-none disabled:opacity-45 data-disabled:pointer-events-none data-disabled:opacity-45 motion-reduce:transition-none",
+	"inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap transition-colors duration-(--dur-fast) outline-none select-none disabled:pointer-events-none disabled:opacity-45 data-disabled:pointer-events-none data-disabled:opacity-45 motion-reduce:transition-none",
 	{
 		variants: {
 			variant: {
 				pill: "h-7 rounded-sm px-2.5 text-ui text-muted hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph data-active:bg-active data-active:font-medium data-active:text-ink",
 				underline:
-					"relative h-full text-ui font-medium text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph data-active:text-ink after:pointer-events-none after:absolute after:inset-x-0 after:bottom-[-1px] after:h-[2px] after:rounded-t-[1px] after:bg-transparent after:transition-colors data-active:after:bg-[var(--tab-accent,var(--color-accent))]",
+					"relative h-full text-ui font-medium text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph data-active:text-ink after:pointer-events-none after:absolute after:inset-x-0 after:bottom-[-1px] after:h-[2px] after:bg-transparent after:transition-colors data-active:after:bg-[var(--tab-accent,var(--color-accent))]",
 				bare: "text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 			},
 		},
@@ -88,7 +88,7 @@ function TabsPanel({ className, ...props }: TabsPrimitive.Panel.Props) {
 }
 
 const TABS_INDICATOR =
-	"pointer-events-none absolute bottom-[-1px] left-0 h-[2px] w-(--active-tab-width) translate-x-(--active-tab-left) rounded-t-[1px] bg-[var(--tab-accent,var(--color-accent))] transition-[translate,width] duration-(--dur-fast) ease-(--ease-out-expo) motion-reduce:transition-none";
+	"pointer-events-none absolute bottom-[-1px] left-0 h-[2px] w-(--active-tab-width) translate-x-(--active-tab-left) bg-[var(--tab-accent,var(--color-accent))] transition-[translate,width] duration-(--dur-fast) ease-(--ease-out-expo) motion-reduce:transition-none";
 
 function TabsIndicator({ className, ...props }: TabsPrimitive.Indicator.Props) {
 	return (

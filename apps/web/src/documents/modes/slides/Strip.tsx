@@ -3,8 +3,8 @@ import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useRef,
 import { createPortal } from "react-dom";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
-import { Button } from "../../../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui-shadcn/dropdown-menu";
+import { Button } from "../../../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { markWords, pictureClass, StripDot, StripFrame, useClosePhoneStrip } from "../../canvas/Strip";
 import { TypedAway } from "../../canvas/typedAway";

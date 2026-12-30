@@ -1,10 +1,10 @@
 import { File, Hash, MessageSquare, MessagesSquare, Pin, Search } from "lucide-react";
 import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui-shadcn/combobox";
-import { Dialog, DialogContent } from "../components/ui-shadcn/dialog";
-import { Tabs, TabsList, TabsTab } from "../components/ui-shadcn/tabs";
+import { cn } from "../components/ui";
+import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui/combobox";
+import { Dialog, DialogContent } from "../components/ui/dialog";
+import { Tabs, TabsList, TabsTab } from "../components/ui/tabs";
 import { NodeRequestError } from "./channel";
 import { homePath } from "./client";
 import { sanitize, type TerminalInfo } from "./contract";
@@ -344,7 +344,7 @@ export function QuickOpen({
 
 	const renderRow = (row: QuickOpenRow, index: number) => {
 		const isDefaultHighlight = highlightedIndex < 0 && index === 0;
-		const itemClassName = cx(
+		const itemClassName = cn(
 			"min-h-0 h-7 cursor-pointer rounded-sm px-2.5 py-0 text-ui transition-colors duration-[100ms] data-highlighted:bg-hover data-highlighted:text-ink",
 			isDefaultHighlight ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60",
 		);
@@ -562,7 +562,7 @@ export function QuickOpen({
 									<ComboboxGroup key={group.kind}>
 										<ComboboxGroupLabel
 											data-quick-open-section={group.kind}
-											className={cx(
+											className={cn(
 												"px-2.5 pb-1 text-meta font-medium text-subtle select-none",
 												groupIdx > 0 ? "pt-2.5" : "pt-1",
 											)}

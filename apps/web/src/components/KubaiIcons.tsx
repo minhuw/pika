@@ -9,7 +9,7 @@
  * All high-frequency `11–16px` UI controls remain crisp single-stroke Lucide icons (`components/icons.tsx`).
  */
 
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export interface KubaiHeroIconProps {
 	size?: number;
@@ -29,7 +29,7 @@ export function KubaiWorkspaceEmptyHero({ size = 44, className }: KubaiHeroIconP
 			fill="none"
 			aria-hidden="true"
 			data-kubai-hero="workspace-empty"
-			className={cx("group/hero shrink-0 text-ink select-none", className)}
+			className={cn("group/hero shrink-0 text-ink select-none", className)}
 		>
 			{/* Layer 1: tilted soft back plate */}
 			<rect
@@ -96,7 +96,7 @@ export function KubaiCodeEmptyHero({ size = 44, className }: KubaiHeroIconProps)
 			fill="none"
 			aria-hidden="true"
 			data-kubai-hero="code-empty"
-			className={cx("shrink-0 text-ink select-none", className)}
+			className={cn("shrink-0 text-ink select-none", className)}
 		>
 			<rect
 				x="13"
@@ -144,7 +144,7 @@ export function KubaiConversationHero({ size = 44, className }: KubaiHeroIconPro
 			fill="none"
 			aria-hidden="true"
 			data-kubai-hero="conversation-empty"
-			className={cx("shrink-0 text-ink select-none", className)}
+			className={cn("shrink-0 text-ink select-none", className)}
 		>
 			{/* Back reply bubble */}
 			<rect
@@ -192,7 +192,7 @@ export function KubaiBotsEmptyHero({ size = 44, className }: KubaiHeroIconProps)
 			fill="none"
 			aria-hidden="true"
 			data-kubai-hero="bots-empty"
-			className={cx("shrink-0 text-ink select-none", className)}
+			className={cn("shrink-0 text-ink select-none", className)}
 		>
 			{/* Layer 1: tilted soft back plate */}
 			<rect
@@ -243,7 +243,7 @@ export function KubaiInspectorEmptyHero({ size = 32, className }: KubaiHeroIconP
 			fill="none"
 			aria-hidden="true"
 			data-kubai-hero="inspector-empty"
-			className={cx("shrink-0 text-ink select-none", className)}
+			className={cn("shrink-0 text-ink select-none", className)}
 		>
 			<rect
 				x="8"

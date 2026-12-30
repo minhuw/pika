@@ -1,6 +1,6 @@
 import { useMemo, type ReactNode } from "react";
-import { cx } from "../components/ui";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui-shadcn/collapsible";
+import { cn } from "../components/ui";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui/collapsible";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
 import { formatSpan, splitSpanParts } from "../trace/format";
 import { firstStringArg } from "../trace/kinds";
@@ -59,7 +59,7 @@ const DURATION_TIER_CLASS: Record<DurationTier, string> = {
 export function AlignedSpan({ ms, className, dataAttr = false }: { ms?: number; className?: string; dataAttr?: boolean }) {
 	if (ms === undefined) {
 		return (
-			<span aria-hidden="true" className={cx("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className)}>
+			<span aria-hidden="true" className={cn("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className)}>
 				<span className="inline-block min-w-[4ch]" />
 				<span className="inline-block w-[2ch]" />
 			</span>
@@ -69,7 +69,7 @@ export function AlignedSpan({ ms, className, dataAttr = false }: { ms?: number; 
 	const tier = classifyDurationTier(ms);
 	return (
 		<span
-			className={cx("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className, DURATION_TIER_CLASS[tier])}
+			className={cn("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className, DURATION_TIER_CLASS[tier])}
 			data-duration-tier={tier}
 			{...(dataAttr ? { "data-step-duration": "" } : {})}
 		>
@@ -129,11 +129,11 @@ export function TranscriptToolRow({
 				<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
 					{summary &&
 						(interactiveSummary ? (
-							<span className={cx("flex min-w-0 max-w-full items-center font-mono", summaryClassName)} title={summaryTitle}>
+							<span className={cn("flex min-w-0 max-w-full items-center font-mono", summaryClassName)} title={summaryTitle}>
 								{summary}
 							</span>
 						) : (
-							<span className={cx("min-w-0 truncate font-mono", summaryClassName)} title={summaryTitle}>
+							<span className={cn("min-w-0 truncate font-mono", summaryClassName)} title={summaryTitle}>
 								{summary}
 							</span>
 						))}
@@ -144,7 +144,7 @@ export function TranscriptToolRow({
 	);
 
 	const trailingContent = (
-		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 tnum", interactiveSummary && "pointer-events-none relative z-10", trailingClassName)}>
+		<span className={cn("ml-auto flex shrink-0 items-center justify-end gap-1.5 tnum", interactiveSummary && "pointer-events-none relative z-10", trailingClassName)}>
 			{trailing}
 			{alignDurationUnits ? (
 				durationMs !== undefined || reserveDurationColumn ? (
@@ -156,7 +156,7 @@ export function TranscriptToolRow({
 				<span aria-hidden="true" className={durationClassName} />
 			) : null}
 			{badges}
-			<span className={cx("inline-flex w-3 shrink-0 items-center justify-center", chevronClassName)}>
+			<span className={cn("inline-flex w-3 shrink-0 items-center justify-center", chevronClassName)}>
 				<Chevron open={open} size={chevronSize} />
 			</span>
 		</span>
@@ -165,7 +165,7 @@ export function TranscriptToolRow({
 	return (
 		<Collapsible open={open} onOpenChange={onOpenChange} data-tool={renderer.id} data-tool-name={call.name} {...rootAttrs}>
 			{interactiveSummary ? (
-				<div className={cx(triggerClassName, "relative")}>
+				<div className={cn(triggerClassName, "relative")}>
 					<CollapsibleTrigger
 						type="button"
 						aria-label={triggerAriaLabel ?? `Toggle ${call.name} details`}

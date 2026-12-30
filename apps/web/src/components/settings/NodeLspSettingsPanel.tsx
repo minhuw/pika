@@ -6,9 +6,11 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { NodesClient } from "../../nodes/client";
 import type { NodeLspSnapshot } from "../../nodes/client/lsp";
 import type { ClientRole, LspCatalogEntry } from "../../nodes/contract";
-import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
-import { Pill, Segmented } from "../ui";
-import { Button } from "../ui-shadcn/button";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Row, RowList } from "../ui/section";
+import { SegmentedControl } from "../ui/segmented-control";
 
 const NOOP = () => () => {};
 const EMPTY_SNAP: NodeLspSnapshot = {
@@ -124,66 +126,68 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 				<p className="text-meta text-muted">Loading language server status…</p>
 			) : snap.supported ? (
 				<>
-					<SettingRow
-						title="Auto-install policy"
-						description="Controls how Pika installs bundled language servers when opening supported files."
-						right={
-							<Segmented
-								label="Auto-install policy"
-								value={policy}
-								options={[
-									["prompt", "Prompt"],
-									["auto", "Auto"],
-									["manual", "Manual"],
-								]}
-								onChange={(value) => {
-									if (!isAdmin || busyKey !== null) return;
-									updatePolicy(value as "prompt" | "auto" | "manual");
-								}}
-							/>
-						}
-					/>
+					<RowList>
+						<Row
+							title="Auto-install policy"
+							description="Controls how Pika installs bundled language servers when opening supported files."
+							right={
+								<SegmentedControl
+									label="Auto-install policy"
+									value={policy}
+									options={[
+										["prompt", "Prompt"],
+										["auto", "Auto"],
+										["manual", "Manual"],
+									]}
+									onChange={(value) => {
+										if (!isAdmin || busyKey !== null) return;
+										updatePolicy(value as "prompt" | "auto" | "manual");
+									}}
+								/>
+							}
+						/>
 
-					<SettingRow
-						title="Idle shutdown"
-						description="Stop inactive language servers after this many minutes without edits or queries."
-						right={
-							<Segmented
-								label="Idle shutdown"
-								value={String(idleMinutes)}
-								options={[
-									["5", "5m"],
-									["15", "15m"],
-									["30", "30m"],
-								]}
-								onChange={(value) => {
-									if (!isAdmin || busyKey !== null) return;
-									updateIdle(Number(value));
-								}}
-							/>
-						}
-					/>
+						<Row
+							title="Idle shutdown"
+							description="Stop inactive language servers after this many minutes without edits or queries."
+							right={
+								<SegmentedControl
+									label="Idle shutdown"
+									value={String(idleMinutes)}
+									options={[
+										["5", "5m"],
+										["15", "15m"],
+										["30", "30m"],
+									]}
+									onChange={(value) => {
+										if (!isAdmin || busyKey !== null) return;
+										updateIdle(Number(value));
+									}}
+								/>
+							}
+						/>
 
-					<SettingRow
-						title="Concurrent server limit"
-						description="Maximum active language server instances on this node (agents always take memory priority)."
-						right={
-							<Segmented
-								label="Concurrent server limit"
-								value={String(maxServers)}
-								options={[
-									["1", "1"],
-									["2", "2"],
-									["3", "3"],
-									["4", "4"],
-								]}
-								onChange={(value) => {
-									if (!isAdmin || busyKey !== null) return;
-									updateMaxServers(Number(value));
-								}}
-							/>
-						}
-					/>
+						<Row
+							title="Concurrent server limit"
+							description="Maximum active language server instances on this node (agents always take memory priority)."
+							right={
+								<SegmentedControl
+									label="Concurrent server limit"
+									value={String(maxServers)}
+									options={[
+										["1", "1"],
+										["2", "2"],
+										["3", "3"],
+										["4", "4"],
+									]}
+									onChange={(value) => {
+										if (!isAdmin || busyKey !== null) return;
+										updateMaxServers(Number(value));
+									}}
+								/>
+							}
+						/>
+					</RowList>
 
 					<div className="pt-1">
 						<div className="text-meta font-medium text-ink">Language server catalog</div>
@@ -208,17 +212,17 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 												<span className="font-medium text-ink">{entry.displayName}</span>
 												<span className="font-mono text-meta text-subtle">{entry.serverId}</span>
 												{progress ? (
-													<Pill tone="blue">
+													<Badge variant="blue">
 														Installing{progress.percent !== undefined ? ` ${Math.round(progress.percent)}%` : "…"}
-													</Pill>
+													</Badge>
 												) : activeServer ? (
-													<Pill tone={activeServer.state === "ready" ? "green" : "neutral"}>
+													<Badge variant={activeServer.state === "ready" ? "green" : "neutral"}>
 														{activeServer.state}
-													</Pill>
+													</Badge>
 												) : isAvailable ? (
-													<Pill tone="green">{hasManaged ? "Installed" : "Host detected"}</Pill>
+													<Badge variant="green">{hasManaged ? "Installed" : "Host detected"}</Badge>
 												) : (
-													<Pill tone="neutral">Not installed</Pill>
+													<Badge variant="neutral">Not installed</Badge>
 												)}
 											</div>
 											<div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-meta text-muted">

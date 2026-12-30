@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MarkdownFileResolverContext } from "../../components/Markdown";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { ApiContext, ApiError, apiErrorCode, type PikaApi } from "../../lib/api";
 import { agentLabel, type AgentThreadState } from "../client";
 import { isAgentSandboxState, type NodeCloudControlMode } from "../contract";
@@ -381,7 +381,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					)
 			: undefined;
 		return (
-			<div className={cx("mx-auto mb-2 w-full space-y-1.5", !compact && "max-w-chat")} data-agent-collaboration="">
+			<div className={cn("mx-auto mb-2 w-full space-y-1.5", !compact && "max-w-chat")} data-agent-collaboration="">
 				<NeedsUpgradeBanner
 					nodeName={nodeName}
 					{...(collabNodeVersion ? { version: collabNodeVersion } : {})}
@@ -555,12 +555,12 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		<AgentStreamTargetProvider value={streamTarget}>
 			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
 			<div
-				className={cx("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
+				className={cn("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
 				data-thread-shell={isDraft ? "draft" : "agent"}
 				data-thread-mount-key={mountKey}
 				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent, home) } : {})}
 			>
-				<div className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
+				<div className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
 					{!isDraft && (agent ? (
 						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
 							<AgentThreadTranscriptBody
@@ -625,7 +625,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					{(isDraft || agent) && (
 						<div
 							ref={composerSlotRef}
-							className={cx(
+							className={cn(
 								"shrink-0 bg-page",
 								isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
 								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
@@ -633,7 +633,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}
 						>
 							{!isDraft && ctrl.commandError && (
-								<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
+								<div className={cn("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 									<ComposerAlertBanner
 										message={ctrl.commandError}
 										onDismiss={() => ctrl.setCommandError(undefined)}

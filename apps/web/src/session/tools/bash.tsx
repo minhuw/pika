@@ -2,7 +2,7 @@ import { useContext, useMemo, useState } from "react";
 import { OutputBlock } from "../../components/code";
 import { Icon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { Callout, cx, Pill } from "../../components/ui";
+import { Badge, Callout, cn } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 import {
@@ -65,13 +65,13 @@ function BashTruncationFooter({
 	if (!canOpenPath) {
 		const parts = [info.prefix, pathValue ? `full output in ${pathValue}` : undefined].filter(Boolean);
 		return (
-			<div className={cx("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
+			<div className={cn("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
 				{parts.join("; ")}
 			</div>
 		);
 	}
 	return (
-		<div className={cx("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
+		<div className={cn("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
 			{info.prefix}
 			{info.prefix ? "; " : null}
 			{"full output in "}
@@ -136,9 +136,9 @@ export function BashOutput({
 		<div className="mb-1 flex items-center gap-2 text-ui text-muted">
 			<span>Output</span>
 			{exitCode !== null ? (
-				<Pill tone={exitCode === 0 ? "neutral" : "red"}>exit {exitCode}</Pill>
+				<Badge variant={exitCode === 0 ? "neutral" : "red"}>exit {exitCode}</Badge>
 			) : isError ? (
-				<Pill tone="red">failed</Pill>
+				<Badge variant="red">failed</Badge>
 			) : null}
 		</div>
 	);
@@ -219,7 +219,7 @@ function BashStageLine({
 	const isPiped = Boolean(stage.pipeFrom);
 	return (
 		<div
-			className={cx("flex flex-wrap items-baseline gap-x-1.5 gap-y-1 leading-[1.5]", isPiped && "pl-3.5")}
+			className={cn("flex flex-wrap items-baseline gap-x-1.5 gap-y-1 leading-[1.5]", isPiped && "pl-3.5")}
 			data-bash-stage={stage.binary}
 			data-bash-piped={isPiped ? "true" : "false"}
 		>
@@ -279,7 +279,7 @@ function BashStepRow({
 		<div className="group/bstep flex items-start gap-2.5 py-1.5" data-bash-step-index={String(index + 1)}>
 			{showIndex && (
 				<span
-					className={cx(
+					className={cn(
 						"mt-[2px] w-4 shrink-0 text-right font-mono text-meta select-none tnum",
 						step.operator === "||" ? "font-medium text-muted" : "text-subtle",
 					)}
@@ -306,7 +306,7 @@ function BashStepRow({
 					data-bash-copy-step={String(index + 1)}
 					title={copied ? "Copied step" : "Copy step command"}
 					aria-label={copied ? "Copied step" : `Copy step ${index + 1}`}
-					className={cx(
+					className={cn(
 						"mt-[2px] inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1 py-0.5 font-sans text-meta text-subtle transition-opacity duration-100 hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 						copied ? "opacity-100 text-green" : "opacity-0 group-hover/bstep:opacity-100",
 					)}

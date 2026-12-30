@@ -3,7 +3,7 @@
  * the last screen, and this says how the script ended and offers what comes next (DESIGN_SYSTEM.md, "Terminals").
  */
 import { useState } from "react";
-import { Button } from "../../components/ui-shadcn/button";
+import { Button } from "../../components/ui/button";
 import type { TerminalInfo } from "../contract";
 import { StatusGlyph, type PaneMark } from "./status";
 

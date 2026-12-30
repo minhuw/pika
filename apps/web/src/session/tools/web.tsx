@@ -1,6 +1,6 @@
 import { OutputBlock } from "../../components/code";
 import { Icon } from "../../components/icons";
-import { cx, Toggle } from "../../components/ui";
+import { cn, Disclosure } from "../../components/ui";
 import { args, argString, okResult, PendingResult, resultText, ToolErrorCallout, type ToolRenderProps } from "./shared";
 
 export interface WebLink {
@@ -79,7 +79,7 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 			href={link.url}
 			target="_blank"
 			rel="noreferrer noopener"
-			className={cx(
+			className={cn(
 				"flex min-w-0 items-start transition-colors",
 				compact
 					? "gap-2 rounded-xs px-1.5 py-1.5 hover:bg-page/75"
@@ -87,10 +87,10 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 			)}
 			data-link-card=""
 		>
-			<Icon name="globe" size={compact ? 12 : undefined} className={cx("shrink-0", compact ? "mt-0.5 text-subtle" : "mt-1 text-muted")} />
+			<Icon name="globe" size={compact ? 12 : undefined} className={cn("shrink-0", compact ? "mt-0.5 text-subtle" : "mt-1 text-muted")} />
 			<span className="min-w-0 flex-1">
 				<span
-					className={cx(
+					className={cn(
 						"block truncate font-medium",
 						compact
 							? "font-sans text-meta text-ink"
@@ -99,7 +99,7 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 				>
 					{link.title ?? host}
 				</span>
-				<span className={cx("block truncate", compact ? "font-mono text-meta text-subtle" : "text-meta text-muted")}>
+				<span className={cn("block truncate", compact ? "font-mono text-meta text-subtle" : "text-meta text-muted")}>
 					{host}
 					{rest}
 				</span>
@@ -123,9 +123,9 @@ export function WebTool({ call, result }: ToolRenderProps) {
 			)}
 			{links.length > 0 && <div className="mt-2 grid gap-x-6 border-t border-line sm:grid-cols-2">{links.map((link) => <LinkCard key={link.url} link={link} />)}</div>}
 			{ok && text && (
-				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Result text</span>}>
+				<Disclosure className="mt-2 text-ui" label={<span className="text-muted">Result text</span>}>
 					<OutputBlock text={text} />
-				</Toggle>
+				</Disclosure>
 			)}
 			{result?.isError && (
 				<div className="mt-2">

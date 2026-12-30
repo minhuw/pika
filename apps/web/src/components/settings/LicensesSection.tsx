@@ -5,9 +5,9 @@
  */
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
-import { SettingRow } from "../../nodes/workspace/settingsPrimitives";
-import { Button } from "../ui-shadcn/button";
-import { Dialog, DialogClose, DialogContent, DialogFooter, DialogTitle } from "../ui-shadcn/dialog";
+import { Button } from "../ui/button";
+import { Dialog, DialogClose, DialogContent, DialogFooter, DialogTitle } from "../ui/dialog";
+import { Row, RowList } from "../ui/section";
 
 const FILES = {
 	...import.meta.glob<string>("../../../public/licenses/*.txt", { query: "?raw", import: "default" }),
@@ -45,23 +45,25 @@ export function LicensesSection() {
 	};
 	return (
 		<section aria-label="Third-party licenses" className="border-t border-line">
-			<SettingRow
-				title="Third-party licenses"
-				description="Licenses of the fonts and components included in pika."
-				right={
-					<Button
-						type="button"
-						variant="outline"
-						onClick={() => {
-							setShown(null);
-							setOpen(true);
-						}}
-						data-settings-licenses=""
-					>
-						Show
-					</Button>
-				}
-			/>
+			<RowList>
+				<Row
+					title="Third-party licenses"
+					description="Licenses of the fonts and components included in pika."
+					right={
+						<Button
+							type="button"
+							variant="outline"
+							onClick={() => {
+								setShown(null);
+								setOpen(true);
+							}}
+							data-settings-licenses=""
+						>
+							Show
+						</Button>
+					}
+				/>
+			</RowList>
 			<Dialog open={open} onOpenChange={setOpen}>
 				<DialogContent className="flex max-h-[80vh] max-w-[720px] flex-col rounded-md p-4">
 					<div className="flex min-h-7 items-center gap-2">

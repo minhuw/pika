@@ -1,9 +1,9 @@
 /** Writes the table to a CSV file: this view or everything, with what a spreadsheet program needs. */
 import type { CsvExportInfo, TableQueryInput, TableSession } from "@pika/documents/table";
 import { useEffect, useRef, useState } from "react";
-import { Button } from "../../../../components/ui-shadcn/button";
-import { Dialog, DialogFooter } from "../../../../components/ui-shadcn/dialog";
-import { ToggleGroup, ToggleGroupItem } from "../../../../components/ui-shadcn/toggle-group";
+import { Button } from "../../../../components/ui/button";
+import { Dialog, DialogFooter } from "../../../../components/ui/dialog";
+import { ToggleGroup, ToggleGroupItem } from "../../../../components/ui/toggle-group";
 import { formatBytes } from "../../../../trace/format";
 import { downloadBlob } from "../../../transfer";
 import { useProposalCount } from "../marks";

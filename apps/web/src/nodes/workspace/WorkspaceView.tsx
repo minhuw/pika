@@ -8,7 +8,7 @@ import {
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { Icon, uiIcon } from "../../components/icons";
 import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
-import { BUTTON, cx } from "../../components/ui";
+import { Button, cn } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
@@ -401,7 +401,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 					)}
 					{target && (
 						<div
-							className={cx("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
+							className={cn("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
 							style={target.preview}
 							data-tab-drop={`${target.groupId}:${target.zone}`}
 						/>
@@ -441,7 +441,7 @@ function SplitNode({
 	const ratio = live ?? node.ratio;
 	const row = node.direction === "row";
 	return (
-		<div className={cx("flex min-h-0 min-w-0", row ? "flex-row" : "flex-col")} style={style} data-group-split={path.join("/")} data-direction={node.direction}>
+		<div className={cn("flex min-h-0 min-w-0", row ? "flex-row" : "flex-col")} style={style} data-group-split={path.join("/")} data-direction={node.direction}>
 			<SplitNode node={node.first} path={[...path, "first"]} view={view} groupElements={groupElements} onMenu={onMenu} rename={rename} style={{ flex: `${ratio} 1 0%` }} />
 			<GroupDivider
 				row={row} ratio={node.ratio} onLive={setLive}
@@ -506,7 +506,7 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 			onPointerDown={down} onPointerMove={move} onPointerUp={(e) => finish(false, e.pointerId)}
 			onPointerCancel={() => finish(true)} onLostPointerCapture={(e) => finish(false, e.pointerId)}
 			onDoubleClick={() => onCommit(0.5)} onKeyDown={key} data-group-divider=""
-			className={cx("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-blue-glyph", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
+			className={cn("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-blue-glyph", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
 		/>
 	);
 }
@@ -550,7 +550,7 @@ function GroupPanel({
 					<EmptyCanvas
 						attr="data-code-empty" hero={<KubaiCodeEmptyHero size={46} />} maxWidth="max-w-[320px]"
 						message="Select a file or changed diff from the sidebar to inspect or edit."
-						action={view.onQuickOpen && <button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={view.onQuickOpen}>Open file</button>}
+						action={view.onQuickOpen && <Button type="button" variant="secondary" onClick={view.onQuickOpen}>Open file</Button>}
 					/>
 				) : active ? (
 					<TabBody tab={active} groupId={group.id} view={view} />
@@ -561,15 +561,15 @@ function GroupPanel({
 						action={
 							<div className="flex flex-wrap justify-center gap-2">
 								{!listsFiles && view.onShowFiles && (
-									<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={view.onShowFiles} data-show-files="">
+									<Button type="button" variant="secondary" onClick={view.onShowFiles} data-show-files="">
 										<Icon name="file" {...uiIcon(14)} />
 										Show files in Code
-									</button>
+									</Button>
 								)}
-								<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => actions.newTerminal(group.id)}>
+								<Button type="button" variant="secondary" onClick={() => actions.newTerminal(group.id)}>
 									<Icon name="plus" {...uiIcon(14)} />
 									New terminal
-								</button>
+								</Button>
 							</div>
 						}
 					/>
@@ -583,7 +583,7 @@ function EmptyCanvas({ attr, hero, maxWidth, message, action }: { attr: string; 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-ui text-muted" {...{ [attr]: "" }}>
 			{hero}
-			<p className={cx(maxWidth, "leading-[1.5]")}>{message}</p>
+			<p className={cn(maxWidth, "leading-[1.5]")}>{message}</p>
 			{action}
 		</div>
 	);
@@ -704,7 +704,7 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 	const { actions, terminals } = view;
 	if (tab.kind === "agent" || tab.kind === "draft") return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
 	const wrap = (body: ReactNode, col = false) => (
-		<div className={cx("flex min-h-0 min-w-0 flex-1", col && "flex-col")} data-tab-body={tab.id}>
+		<div className={cn("flex min-h-0 min-w-0 flex-1", col && "flex-col")} data-tab-body={tab.id}>
 			{body}
 		</div>
 	);
@@ -805,7 +805,7 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 	return (
 		<div
 			ref={strip} style={{ height: TAB_STRIP_HEIGHT }} data-tab-strip={group.id}
-			className={cx("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
+			className={cn("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
 		>
 			<div ref={tabListRef} className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
 				{group.tabOrder.map((id) => {
@@ -950,7 +950,7 @@ function TabItem({
 	return (
 		<div
 			ref={setRef}
-			className={cx(
+			className={cn(
 				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-meta",
 				active ? "bg-page font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 				isDragging && "opacity-40",
@@ -999,7 +999,7 @@ function TabItem({
 					) : (
 						<Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} {...uiIcon(14)} className="shrink-0" />
 					)}
-					<span className={cx("min-w-0 truncate", preview && "italic")}>{name}</span>
+					<span className={cn("min-w-0 truncate", preview && "italic")}>{name}</span>
 					{detail && <span className="shrink-0 text-meta text-muted">{detail}</span>}
 				</button>
 			)}
@@ -1014,7 +1014,7 @@ function TabItem({
 						<Icon name="close" {...uiIcon(14)} className="hidden group-hover:block" />
 					</>
 				) : (
-					<Icon name="close" {...uiIcon(14)} className={cx(!active && "opacity-0 group-hover:opacity-100")} />
+					<Icon name="close" {...uiIcon(14)} className={cn(!active && "opacity-0 group-hover:opacity-100")} />
 				)}
 			</button>
 		</div>

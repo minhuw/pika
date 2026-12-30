@@ -4,7 +4,7 @@ import { PikaLink as Link } from "../components/PikaLink";
 import { CodeBlock } from "../components/code";
 import { Icon } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { Pill, Toggle } from "../components/ui";
+import { Badge, Disclosure } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatDuration, plural } from "../lib/format";
 import { childLabel } from "../lib/labels";
@@ -133,9 +133,9 @@ function WorkflowTool({ call, result }: ToolRenderProps) {
 				<span className="text-ui text-muted">{plural(children.length, "agent")}</span>
 			</div>
 			{script && (
-				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Script</span>}>
+				<Disclosure className="mt-2 text-ui" label={<span className="text-muted">Script</span>}>
 					<CodeBlock code={script} language="javascript" />
-				</Toggle>
+				</Disclosure>
 			)}
 			{[...groups].map(([workflowId, group]) => (
 				<div key={workflowId} className="mt-2 border-t border-line pt-2" data-workflow-group={workflowId}>
@@ -148,7 +148,7 @@ function WorkflowTool({ call, result }: ToolRenderProps) {
 								child={child}
 								label={
 									<>
-										<Pill>{type}</Pill>
+										<Badge>{type}</Badge>
 										<span className="min-w-0 flex-1 truncate text-ink">{description}</span>
 										<span className="tnum shrink-0">{formatDuration(child.durationMs)}</span>
 									</>
@@ -159,9 +159,9 @@ function WorkflowTool({ call, result }: ToolRenderProps) {
 				</div>
 			))}
 			{report && (
-				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Result</span>}>
+				<Disclosure className="mt-2 text-ui" label={<span className="text-muted">Result</span>}>
 					<Markdown text={report} className="text-talk" />
-				</Toggle>
+				</Disclosure>
 			)}
 		</div>
 	);

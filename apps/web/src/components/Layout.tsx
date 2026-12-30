@@ -13,8 +13,8 @@ import { DesktopUpdateBanner } from "./DesktopUpdateBanner";
 import { PlainInput } from "./PlainField";
 import { Icon, PikaLogo, type IconName } from "./icons";
 import { Keycap } from "./Keycap";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
-import { cx } from "./ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
+import { cn } from "./ui";
 
 export const ScrollRootContext = createContext<HTMLElement | null>(null);
 
@@ -49,7 +49,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
 	return (
 		<header
-			className={cx(
+			className={cn(
 				"relative flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-band pr-2 text-band-ink sm:gap-2 sm:pr-3.5",
 				darwinDesktop ? "pl-[84px]" : "pl-3 sm:pl-4",
 			)}
@@ -74,7 +74,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 				<button
 					type="button"
 					onClick={workspace.toggleWorkspace}
-					className={cx(BAND_CONTROL, "border border-line-strong/60 bg-raised/60 px-2 text-band-ink")}
+					className={cn(BAND_CONTROL, "border border-line-strong/60 bg-raised/60 px-2 text-band-ink")}
 					title="Switch to Workspace (⌘⇧D)"
 					aria-label="Switch to Workspace"
 					data-workspace-toggle=""
@@ -137,7 +137,7 @@ export function NavItem({
 			to={to}
 			aria-current={current ? "page" : inside ? "true" : undefined}
 			title={compact && typeof children === "string" ? children : undefined}
-			className={cx(
+			className={cn(
 				// Phones, where the tabs are icons, set them tighter so all of them fit down to a 320px screen.
 				"relative flex h-11 shrink-0 items-center gap-1.5 px-1.5 text-ui font-medium whitespace-nowrap transition-colors duration-150 sm:px-2.5",
 				"after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:rounded-t-[1px] sm:after:inset-x-2.5",
@@ -146,7 +146,7 @@ export function NavItem({
 			)}
 		>
 			{/* Phones keep only the icons; the names stay for assistive technology. */}
-			<Icon name={icon} size={14} className={cx("shrink-0", !compact && (fit === "names" ? "md:hidden" : fit !== "icons" && "md:max-lg:hidden"))} />
+			<Icon name={icon} size={14} className={cn("shrink-0", !compact && (fit === "names" ? "md:hidden" : fit !== "icons" && "md:max-lg:hidden"))} />
 			{/* A crowded band drops the names of the compact tabs first, then of the sections. */}
 			<span className={compact ? (fit === "full" ? "max-xl:sr-only" : "sr-only") : fit === "icons" ? "sr-only" : "max-md:sr-only"}>{children}</span>
 			{badge}
@@ -187,7 +187,7 @@ export function BandSearch({ path, label, inputRef }: { path: string; label: str
 					leave();
 					navigate(query.trim() ? `${path}?${new URLSearchParams({ q: query })}` : path);
 				}}
-				className={cx(
+				className={cn(
 					"group flex h-7 max-w-[320px] min-w-[112px] flex-1 cursor-text items-center gap-2 self-center rounded-sm border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-blue-glyph focus-within:text-ink max-sm:hidden",
 					crowded && "hidden",
 				)}
@@ -314,7 +314,7 @@ function MoreMenu() {
 				type="button"
 				aria-current={active ? "true" : undefined}
 				data-more-menu=""
-				className={cx(
+				className={cn(
 					"relative flex h-11 shrink-0 items-center gap-1 px-1.5 text-ui font-medium whitespace-nowrap transition-colors duration-150 outline-none sm:px-2.5",
 					"after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:rounded-t-[1px] sm:after:inset-x-2.5",
 					active
@@ -355,13 +355,13 @@ function MoreMenu() {
 							<DropdownMenuItem
 								aria-current={state}
 								onClick={() => navigate(item.to)}
-								className={cx(
+								className={cn(
 									"cursor-pointer text-ink data-highlighted:bg-menu-hi",
 									state && "font-medium text-accent",
 								)}
 							>
 								<DropdownMenuIcon
-									className={cx(
+									className={cn(
 										"text-muted group-data-highlighted/menu-item:text-ink",
 										state && "text-accent group-data-highlighted/menu-item:text-accent",
 									)}
@@ -450,7 +450,7 @@ export function ServerVersion({ className }: { className?: string }) {
 	const build = data.revision ? `${data.version} (${data.revision})` : data.version;
 	return (
 		<div
-			className={cx("select-text text-meta whitespace-nowrap", className)}
+			className={cn("select-text text-meta whitespace-nowrap", className)}
 			title={data.revision ? `pika ${data.version}, built from commit ${data.revision}` : `pika ${data.version}`}
 			data-server-version=""
 		>

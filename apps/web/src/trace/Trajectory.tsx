@@ -1,7 +1,7 @@
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { useApi } from "../lib/api";
 import { readLocal, writeLocal } from "../lib/storage";
 import { dataId } from "../lib/dataId";
@@ -88,7 +88,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 			<button
 				type="button"
 				onClick={() => dispatch({ type: "toggle" })}
-				className={cx(
+				className={cn(
 					"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-meta font-medium transition-colors duration-150",
 					playing ? "border-accent bg-accent text-on-accent hover:bg-accent/90" : "border-line-strong bg-raised text-ink hover:bg-hover",
 				)}
@@ -114,7 +114,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 						type="button"
 						onClick={() => dispatch({ type: "speed", speed })}
 						aria-pressed={state.speed === speed}
-						className={cx(
+						className={cn(
 							"tnum h-full rounded-xs px-1.5 text-meta font-medium transition-colors duration-150",
 							state.speed === speed ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 						)}
@@ -752,7 +752,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 			</section>
 			<div ref={splitContainer} className="relative flex min-h-0 flex-1">
 				<div
-					className={cx("min-w-0", wide && paneShown ? "shrink-0" : "flex-1")}
+					className={cn("min-w-0", wide && paneShown ? "shrink-0" : "flex-1")}
 					style={wide && paneShown ? { width: `${ledgerShare}%` } : undefined}
 				>
 					<Ledger
@@ -808,7 +808,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 				)}
 				<aside
 					ref={aside}
-					className={cx(
+					className={cn(
 						"flex flex-col border-l border-line-strong bg-page min-[1200px]:border-l-0",
 						"fixed inset-y-0 right-0 z-30 w-[min(560px,100vw)] transition-transform duration-150",
 						// The shadow only while open: off screen it would still darken the page's right edge.

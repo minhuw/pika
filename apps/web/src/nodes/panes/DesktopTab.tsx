@@ -10,7 +10,7 @@ import {
 } from "react";
 import { PlainInput } from "../../components/PlainField";
 import { Icon, uiIcon } from "../../components/icons";
-import { BUTTON, Callout, cx, Pill } from "../../components/ui";
+import { Badge, Button, Callout, cn } from "../../components/ui";
 import type { IceServersResponse } from "../../lib/types";
 import type { NodeChannel } from "../channel";
 import type { ClientRole, ControlMode } from "../contract";
@@ -89,22 +89,22 @@ export interface DesktopTabProps {
 export function RtcTransportBadge({ transport }: { transport: RtcTransportKind }) {
 	if (transport === "p2p") {
 		return (
-			<Pill tone="green" data-rtc-transport="p2p" title="Direct peer-to-peer WebRTC transport ($0 relay egress)">
+			<Badge variant="green" data-rtc-transport="p2p" title="Direct peer-to-peer WebRTC transport ($0 relay egress)">
 				P2P
-			</Pill>
+			</Badge>
 		);
 	}
 	if (transport === "relay") {
 		return (
-			<Pill tone="neutral" data-rtc-transport="relay" title="Cloudflare TURN Relay fallback ($0.05/GB egress)">
+			<Badge variant="neutral" data-rtc-transport="relay" title="Cloudflare TURN Relay fallback ($0.05/GB egress)">
 				TURN Relay
-			</Pill>
+			</Badge>
 		);
 	}
 	return (
-		<Pill tone="neutral" data-rtc-transport="unknown">
+		<Badge variant="neutral" data-rtc-transport="unknown">
 			Connecting…
-		</Pill>
+		</Badge>
 	);
 }
 
@@ -368,42 +368,48 @@ export function DesktopTab({
 					<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
 					<span className="font-medium">{nodeName} Desktop</span>
 					<RtcTransportBadge transport={snapshot.transport} />
-					<Pill tone={interactive ? "yellow" : "neutral"} data-desktop-mode-badge="">
+					<Badge variant={interactive ? "yellow" : "neutral"} data-desktop-mode-badge="">
 						{interactive ? "Interactive Lease" : "View Only"}
-					</Pill>
+					</Badge>
 					<div className="ml-auto flex flex-wrap items-center gap-1.5">
 						{isAdmin ? (
 							!interactive ? (
 								<>
-									<button
+									<Button
 										type="button"
+										variant="secondary"
+										size="sm"
+										className="px-2"
 										disabled={!canControl || snapshot.state !== "connected" || busy}
 										onClick={() => void setControl("interactive", false)}
-										className={cx(BUTTON.secondary, "h-7 px-2 text-ui")}
 										data-desktop-take-control=""
 									>
 										Take Control
-									</button>
-									<button
+									</Button>
+									<Button
 										type="button"
+										variant="default"
+										size="sm"
+										className="px-2"
 										disabled={!canControl || snapshot.state !== "connected" || busy}
 										onClick={() => void setControl("interactive", true)}
-										className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 										data-desktop-pause-take-control=""
 									>
 										Pause Run &amp; Take Control
-									</button>
+									</Button>
 								</>
 							) : (
-								<button
+								<Button
 									type="button"
+									variant="default"
+									size="sm"
+									className="px-2"
 									disabled={busy}
 									onClick={() => void setControl("view_only", false)}
-									className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 									data-desktop-hand-back=""
 								>
 									Hand Back to Agent
-								</button>
+								</Button>
 							)
 						) : (
 							<span className="text-meta text-subtle" data-desktop-admin-only="">
@@ -435,14 +441,15 @@ export function DesktopTab({
 							className="h-6 w-48 rounded-xs border border-line-strong bg-page px-2 text-meta text-ink outline-none focus:border-blue-glyph"
 							data-desktop-clipboard-input=""
 						/>
-						<button
+						<Button
 							type="submit"
+							variant="secondary"
+							size="xs"
 							disabled={busy || !clipboardText}
-							className={cx(BUTTON.secondary, "h-6 px-2 text-meta")}
 							data-desktop-send-clipboard=""
 						>
 							Send Clipboard
-						</button>
+						</Button>
 					</form>
 					{clipboardStatus && <span className="text-green">{clipboardStatus}</span>}
 				</div>
@@ -475,7 +482,7 @@ export function DesktopTab({
 
 			<div
 				tabIndex={interactive ? 0 : -1}
-				className={cx(
+				className={cn(
 					"relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black/90 outline-none",
 					interactive && "ring-2 ring-inset ring-yellow-glyph/60",
 				)}

@@ -2,7 +2,7 @@
 
 import { Crosshair, Globe } from "lucide-react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
 import { ModeSidebarSectionCard, SidebarHeader, SidebarRowRemoveButton } from "./sidebarShared";
@@ -111,7 +111,7 @@ export function BrowserModeSidebar({
 	const pages = buildPageEntries(activeUrl, activeTitle, recentPages);
 
 	return (
-		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-browser-sidebar="">
+		<div className={cn("flex min-h-0 flex-1 flex-col select-none", className)} data-browser-sidebar="">
 			<SidebarHeader heading={heading} />
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
@@ -132,11 +132,11 @@ export function BrowserModeSidebar({
 											data-browser-page-row={page.url}
 											onClick={() => onNavigate?.(page.url)}
 											{...tip(page.title ? `${page.title} · ${page.url}` : page.url)}
-											className={cx("group flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", hasTitle ? "py-1.5" : "h-7")}
+											className={cn("group flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", hasTitle ? "py-1.5" : "h-7")}
 										>
-											<Globe {...uiIcon(14)} className={cx("shrink-0 transition-colors duration-[140ms]", page.active ? "text-ink" : "text-subtle group-hover:text-ink")} />
+											<Globe {...uiIcon(14)} className={cn("shrink-0 transition-colors duration-[140ms]", page.active ? "text-ink" : "text-subtle group-hover:text-ink")} />
 											<span className="min-w-0 flex-1">
-												<span className={cx("block truncate text-ui", page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{hasTitle ? page.title : shortUrl}</span>
+												<span className={cn("block truncate text-ui", page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{hasTitle ? page.title : shortUrl}</span>
 												{hasTitle && <span className="block truncate font-mono text-meta text-subtle">{shortUrl}</span>}
 											</span>
 										</button>
@@ -162,7 +162,7 @@ export function BrowserModeSidebar({
 											data-browser-pin-row={pin.id}
 											onClick={() => onSelectPin?.(pin)}
 											{...tip(excerpt ? `${selector} · ${excerpt}` : selector)}
-											className={cx("flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", excerpt ? "py-1.5" : "h-7", onRemovePin && "pr-7")}
+											className={cn("flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", excerpt ? "py-1.5" : "h-7", onRemovePin && "pr-7")}
 										>
 											<Crosshair {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
 											<span className="min-w-0 flex-1">

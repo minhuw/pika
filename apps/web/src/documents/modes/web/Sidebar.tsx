@@ -3,7 +3,7 @@ import { cleanAssetName, type PageElement, textOf, webAssets } from "@pika/docs-
 import { ChevronRight, Plus, X } from "lucide-react";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { isFolderSession } from "../../files/folder";
 import { errorText, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -80,7 +80,7 @@ export function WebSidebar({ session, shell }: ModeProps) {
 							type="button"
 							aria-label={open ? "Collapse" : "Expand"}
 							aria-expanded={open}
-							className={cx("absolute top-0.5 z-10 flex size-6 items-center justify-center rounded-xs text-subtle hover:text-ink focus-visible:-outline-offset-2", inner.length === 0 && "invisible")}
+							className={cn("absolute top-0.5 z-10 flex size-6 items-center justify-center rounded-xs text-subtle hover:text-ink focus-visible:-outline-offset-2", inner.length === 0 && "invisible")}
 							style={{ left: 3 + 12 * depth }}
 							onClick={() => {
 								const next = new Set(toggled);
@@ -88,12 +88,12 @@ export function WebSidebar({ session, shell }: ModeProps) {
 								setToggled(next);
 							}}
 						>
-							<ChevronRight {...uiIcon(14)} className={cx("transition-transform duration-[120ms]", open && "rotate-90")} />
+							<ChevronRight {...uiIcon(14)} className={cn("transition-transform duration-[120ms]", open && "rotate-90")} />
 						</button>
 						<button
 							type="button"
 							aria-current={isSelected ? "location" : undefined}
-							className={cx("flex h-7 w-full items-center gap-1.5 rounded-sm pr-2 text-left text-meta group-hover:bg-hover group-hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11", isSelected ? "text-ink" : "text-muted")}
+							className={cn("flex h-7 w-full items-center gap-1.5 rounded-sm pr-2 text-left text-meta group-hover:bg-hover group-hover:text-ink focus-visible:-outline-offset-2 max-sm:h-11", isSelected ? "text-ink" : "text-muted")}
 							style={{ paddingLeft: 26 + 12 * depth }}
 							onClick={() => {
 								if (folder) controller.open("main");
@@ -119,7 +119,7 @@ export function WebSidebar({ session, shell }: ModeProps) {
 								<button
 									type="button"
 									aria-current={activeFileId === "main" ? "location" : undefined}
-									className={cx(ROW, "hover:bg-hover", activeFileId === "main" ? "font-medium text-ink" : "text-muted hover:text-ink")}
+									className={cn(ROW, "hover:bg-hover", activeFileId === "main" ? "font-medium text-ink" : "text-muted hover:text-ink")}
 									title={mainPath}
 									onClick={() => controller.open("main")}
 								>
@@ -137,7 +137,7 @@ export function WebSidebar({ session, shell }: ModeProps) {
 									<button
 										type="button"
 										aria-current={active ? "location" : undefined}
-										className={cx(
+										className={cn(
 											ROW,
 											file.text && "hover:bg-hover",
 											active ? "font-medium text-ink" : file.text ? "text-muted hover:text-ink" : "text-subtle",

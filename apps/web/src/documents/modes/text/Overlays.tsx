@@ -5,8 +5,8 @@ import { isInTable } from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -15,9 +15,9 @@ import {
 	DropdownMenuItem,
 	DropdownMenuLabel,
 	DropdownMenuSeparator,
-} from "../../../components/ui-shadcn/dropdown-menu";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+} from "../../../components/ui/dropdown-menu";
+import { Input } from "../../../components/ui/input";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { useComposition } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -110,7 +110,7 @@ export function SlashMenu({ session, onImage }: ModeProps & { onImage: () => voi
 						choose(item);
 					}}
 					onMouseMove={() => i !== index && setIndex(i)}
-					className={cx("flex h-7 cursor-default items-center gap-2 rounded-xs px-2 text-ui text-ink", i === index && "bg-menu-hi")}
+					className={cn("flex h-7 cursor-default items-center gap-2 rounded-xs px-2 text-ui text-ink", i === index && "bg-menu-hi")}
 				>
 					<item.icon {...uiIcon(14)} className="shrink-0 text-muted" />
 					{item.label}
@@ -178,6 +178,7 @@ function LinkForm({ session, view, close }: { session: ModeProps["session"]; vie
 					setTyped(value);
 				}}
 				autoFocus
+				mono
 				value={value}
 				onChange={(event) => setTyped(event.target.value)}
 				placeholder="https://"
@@ -329,7 +330,7 @@ export function BlockHandle({ session, scroller }: { session: ModeProps["session
 				tabIndex={-1}
 				aria-label="Move block"
 				data-block-handle=""
-				className={cx(GUTTER_BUTTON, "cursor-grab")}
+				className={cn(GUTTER_BUTTON, "cursor-grab")}
 				style={{ width: spot.width }}
 				onClick={() => {
 					if (select()) view.focus();

@@ -1,10 +1,10 @@
 import { type FormEvent, useState } from "react";
 import { normalizeAgentLanguage } from "../../nodes/contract";
 import { loadDefaultLanguage, saveDefaultLanguage } from "../../nodes/workspace/modelPreferences";
-import { Pill } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
-import { ToggleGroup, ToggleGroupItem } from "../ui-shadcn/toggle-group";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 
 const AUTO_PRESET = "__auto__";
 
@@ -106,7 +106,7 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 							</div>
 						</div>
 						<span className="shrink-0" data-default-language-value="">
-							<Pill tone={activeLanguage ? "accent" : "neutral"}>{activeLanguage ?? "Auto"}</Pill>
+							<Badge variant={activeLanguage ? "accent" : "neutral"}>{activeLanguage ?? "Auto"}</Badge>
 						</span>
 					</div>
 

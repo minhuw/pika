@@ -3,9 +3,9 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { uiIcon } from "../../../components/icons";
 import { KubaiBotsEmptyHero } from "../../../components/KubaiIcons";
 import { Markdown } from "../../../components/Markdown";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import { ApiContext, type BotConversationSummary, type CloudBotRecord, type LogicalProject } from "../../../lib/api";
 import {
 	CLOUD_NODE_ID,
@@ -290,7 +290,7 @@ function BotChatTranscriptRow({ entry }: { entry: CloudMessageEntry }) {
 			.join("\n");
 		return (
 			<div
-				className={cx("rounded-sm px-3 py-2 text-meta", isError ? "bg-red-soft text-red" : "bg-soft/60 text-muted")}
+				className={cn("rounded-sm px-3 py-2 text-meta", isError ? "bg-red-soft text-red" : "bg-soft/60 text-muted")}
 				data-bot-chat-message="toolResult"
 				data-bot-chat-entry-id={entry.id}
 			>
@@ -888,7 +888,7 @@ export function BotChatTab({
 							onClick={() => setActiveConvId(undefined)}
 							data-bot-new-chat=""
 							data-active={!activeConvId ? "true" : undefined}
-							className={cx(
+							className={cn(
 								"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors",
 								!activeConvId ? "bg-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 							)}
@@ -906,7 +906,7 @@ export function BotChatTab({
 									onClick={() => setActiveConvId(conv.id)}
 									data-bot-conv-item={conv.id}
 									data-active={selected ? "true" : undefined}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 max-w-[200px] shrink-0 items-center gap-1.5 rounded-sm px-2 text-meta transition-colors",
 										selected ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
@@ -985,7 +985,7 @@ export function BotChatTab({
 								</span>
 								<span className="font-mono text-meta text-subtle">@{sanitize(bot.slug)}</span>
 								<span className="inline-flex items-center gap-1.5 text-meta text-muted">
-									<span className={cx("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
+									<span className={cn("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
 									<span>Cloud</span>
 								</span>
 							</div>

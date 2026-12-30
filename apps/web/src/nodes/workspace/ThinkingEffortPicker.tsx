@@ -2,8 +2,8 @@ import { ChevronDown } from "lucide-react";
 import { type KeyboardEvent, useRef, useState } from "react";
 import { KeycapGroup } from "../../components/Keycap";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { cn } from "../../components/ui";
+import { Popover, PopoverContent } from "../../components/ui/popover";
 import type { AgentThinkingLevel } from "../contract";
 import { EffortBars } from "./hud/modelIcons";
 
@@ -154,7 +154,7 @@ export function ThinkingEffortPicker({
 				data-thinking-picker=""
 				data-thinking-unsupported="true"
 				data-tip="This model does not support extended thinking"
-				className={cx("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink select-none", className)}
+				className={cn("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink select-none", className)}
 			>
 				<EffortBars bars={0} muted />
 				<span>No thinking</span>
@@ -233,7 +233,7 @@ export function ThinkingEffortPicker({
 					if (disabled) return;
 					setOpen(!isOpen);
 				}}
-				className={cx(
+				className={cn(
 					"inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60",
 					className,
 					isOpen && "bg-hover text-ink",
@@ -249,7 +249,7 @@ export function ThinkingEffortPicker({
 				side={side}
 				align={align}
 				sideOffset={6}
-				className={cx("p-2.5", includeMax ? "w-[324px]" : "w-[282px]")}
+				className={cn("p-2.5", includeMax ? "w-[324px]" : "w-[282px]")}
 				data-thinking-menu=""
 			>
 				<div className="flex items-center justify-between gap-2 px-0.5 pb-2">
@@ -292,7 +292,7 @@ export function ThinkingEffortPicker({
 								onFocus={() => setHoveredLevel(option.level)}
 								data-thinking-option={option.level}
 								data-selected={isSelected ? "true" : undefined}
-								className={cx(
+								className={cn(
 									"relative flex h-[60px] flex-col items-center justify-end gap-1.5 rounded-xs border px-0.5 pt-2 pb-1.5 outline-none transition-[background-color,border-color,color] duration-100 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 									isSelected
 										? "border-line-strong bg-raised text-ink shadow-inset"
@@ -330,7 +330,7 @@ export function ThinkingEffortPicker({
 								</span>
 								<span
 									aria-hidden={option.shortLabel !== option.label ? "true" : undefined}
-									className={cx(
+									className={cn(
 										"font-mono text-meta leading-none tnum",
 										isSelected ? "font-semibold text-ink" : isHovered ? "font-medium text-ink" : "font-normal",
 									)}
@@ -356,7 +356,7 @@ export function ThinkingEffortPicker({
 						</span>
 					</div>
 					<span
-						className={cx(
+						className={cn(
 							"shrink-0 font-mono text-meta leading-none tnum",
 							previewOption.level === "max"
 								? "font-medium text-[var(--color-hud-think)]"

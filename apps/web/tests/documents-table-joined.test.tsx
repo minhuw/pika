@@ -5,7 +5,7 @@ import { cellAnchor, columnAnchor, rangeLabel, rangeOfAnchor, rowAnchor, type Ta
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOCUMENT_TOOLS } from "../../../packages/agent-modules/shared/document-tools";
-import { DropdownMenu, DropdownMenuContent } from "../src/components/ui-shadcn/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent } from "../src/components/ui/dropdown-menu";
 import type { ModeHandle, ModeProps, ModeSelection, ModeShell } from "../src/documents/mode";
 import { Canvas } from "../src/documents/modes/table/Canvas";
 import { HEADER_HEIGHT, ROW_HEIGHT, SUMMARY_HEIGHT } from "../src/documents/modes/table/geometry";

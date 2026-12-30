@@ -27,7 +27,7 @@
  */
 import { useId, type ReactNode } from "react";
 import { bareModel } from "../lib/model";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export type ModelMaker = "openai" | "claude" | "gemini" | "grok" | "deepseek" | "kimi" | "zai";
 
@@ -143,11 +143,11 @@ export function ModelName({ model, keepName = false, className }: { model: strin
 	// Gradient ids must be unique on the page and plain enough for `url(#…)`.
 	const id = `model-${useId().replace(/[^\w-]/g, "")}`;
 	const known = modelMaker(model);
-	if (!known) return <span className={cx("min-w-0 shrink truncate", className)}>{model}</span>;
+	if (!known) return <span className={cn("min-w-0 shrink truncate", className)}>{model}</span>;
 	const { maker, text, mark } = MAKERS[known];
 	return (
-		<span className={cx("flex min-w-0 shrink items-center gap-1", text, className)} title={`${model}, by ${maker}`}>
-			<span className={cx("min-w-0 truncate", !keepName && "max-sm:sr-only")}>{model}</span>
+		<span className={cn("flex min-w-0 shrink items-center gap-1", text, className)} title={`${model}, by ${maker}`}>
+			<span className={cn("min-w-0 truncate", !keepName && "max-sm:sr-only")}>{model}</span>
 			<svg viewBox="0 0 24 24" width="12" height="12" className="shrink-0" aria-hidden="true" data-model-mark={known}>
 				{mark(id, false)}
 			</svg>

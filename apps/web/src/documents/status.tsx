@@ -1,7 +1,7 @@
 /** Who is in the document, and whether what was written is safe. */
 import { type ConnectionState, createStore, type DocumentSession, type PresenceEntry, type Store } from "@pika/documents";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { edits, losesEdits, notSaved } from "./held";
@@ -125,7 +125,7 @@ export function ConnectionStatus({ session, onShow, brief = false, whole = false
 	return (
 		<span
 			role="status"
-			className={cx("text-meta", brief && saved && "sr-only", tone === "quiet" && !whole ? "min-w-0 shrink-[100] truncate" : "shrink-0", tone === "error" ? "font-medium text-red" : tone === "warn" ? "text-yellow" : "text-subtle")}
+			className={cn("text-meta", brief && saved && "sr-only", tone === "quiet" && !whole ? "min-w-0 shrink-[100] truncate" : "shrink-0", tone === "error" ? "font-medium text-red" : tone === "warn" ? "text-yellow" : "text-subtle")}
 			data-document-connection={connection.state}
 			data-unsaved={connection.unsavedUpdates}
 			{...(text ? tip(detail) : {})}

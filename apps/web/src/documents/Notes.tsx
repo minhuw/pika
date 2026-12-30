@@ -9,8 +9,8 @@ import { ChevronDown, ChevronLeft, ChevronRight, MessageSquare, PenLine, X } fro
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Popover, PopoverContent } from "../components/ui-shadcn/popover";
+import { cn } from "../components/ui";
+import { Popover, PopoverContent } from "../components/ui/popover";
 import { usePhoneBack, usePhoneViewport, useVisualViewportInset } from "../lib/phone";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
@@ -570,7 +570,7 @@ export function Notes(props: NotesProps) {
 						aria-expanded={showResolved}
 						onClick={() => setShowResolved(!showResolved)}
 					>
-						<ChevronDown {...uiIcon(14)} className={cx(!showResolved && "-rotate-90")} />
+						<ChevronDown {...uiIcon(14)} className={cn(!showResolved && "-rotate-90")} />
 						{wide && "Resolved "}
 						{item.resolved}
 					</button>
@@ -670,7 +670,7 @@ export function Notes(props: NotesProps) {
 		};
 		return (
 			<div
-				className={cx(
+				className={cn(
 					"relative isolate",
 					ids.length > 1 && (ids.length > 9 ? "[&_[data-note-heading]]:pr-24" : "[&_[data-note-heading]]:pr-20"),
 					wide && ids.length > 1 && "mb-2",
@@ -809,7 +809,7 @@ export function Notes(props: NotesProps) {
 					ref={root}
 					tabIndex={-1}
 					aria-label="Comments and changes"
-					className={cx("text-ui outline-none", flow ? "flex flex-col gap-3" : "absolute inset-0")}
+					className={cn("text-ui outline-none", flow ? "flex flex-col gap-3" : "absolute inset-0")}
 					data-document-notes={wide ? "beside" : "marks"}
 					onKeyDown={(event) => {
 						if (event.key !== "Escape" || event.defaultPrevented || isComposing(event) || !event.currentTarget.contains(event.target as Node)) return;
@@ -855,13 +855,13 @@ export function Notes(props: NotesProps) {
 											: waitsForOwner(item.thread.item) ? ", Waits for you" : hasUnsent(item.thread.item) ? "" : ", Waits for an answer")
 									: "Resolved comments";
 						return (
-							<li key={ids[0]} className={cx(!flow && "absolute inset-x-0")} data-top={group.top} data-note={id} style={flow && lock ? { height: lock.heights.get(id) } : undefined}>
+							<li key={ids[0]} className={cn(!flow && "absolute inset-x-0")} data-top={group.top} data-note={id} style={flow && lock ? { height: lock.heights.get(id) } : undefined}>
 								{wide || "resolved" in item ? (
 									card(group)
 								) : (
 									<button
 										type="button"
-										className={cx(
+										className={cn(
 											"relative inline-flex h-6 items-center justify-center gap-0.5 rounded-sm border px-0.5 text-meta tnum max-sm:h-11 max-sm:px-1.5",
 											wait ? "border-transparent bg-yellow-soft text-yellow" : "border-line bg-page text-muted",
 											(unsent || unposted) && "border-dashed",
@@ -972,7 +972,7 @@ export function Notes(props: NotesProps) {
 							collisionBoundary={handle.wordsHost?.closest("[data-document-canvas-area]") ?? undefined}
 							side={handle.noteSide ?? (handle.wordsHost ? "top" : "bottom")}
 							align={handle.noteSide === "right" ? "start" : "end"}
-							className={cx("w-[288px] rounded-sm border-0 bg-page p-0 motion-reduce:transition-none", handle.notePlace && AWAY_WITH_MARK)}
+							className={cn("w-[288px] rounded-sm border-0 bg-page p-0 motion-reduce:transition-none", handle.notePlace && AWAY_WITH_MARK)}
 							aria-label={"change" in open.item ? "Change" : "Comment"}
 							initialFocus={fromMark || (!!navigation && selected === open.id && selected === ofChange(navigation.id) && !fromWords.current)}
 							finalFocus={fromMark ? returnFocusTo(() => mark(open.id)?.focus({ preventScroll: true })) : false}

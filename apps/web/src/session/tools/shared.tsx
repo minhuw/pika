@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react";
-import { Callout, cx } from "../../components/ui";
+import { Callout, cn } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
 import { contentImages, contentText } from "../timeline";
@@ -40,7 +40,7 @@ export function Chevron({ open, size = 14, className }: { open: boolean; size?: 
 			size={size}
 			strokeWidth={1.6}
 			aria-hidden="true"
-			className={cx("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90", className)}
+			className={cn("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90", className)}
 		/>
 	);
 }

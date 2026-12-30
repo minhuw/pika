@@ -5,7 +5,7 @@ import { Icon } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
 import { useScrollRoot, useSigningOut } from "../components/Layout";
 import { MessageDialog } from "../components/MessageDialog";
-import { BUTTON, Callout, cx, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines } from "../components/ui";
+import { Badge, Button, buttonVariants, Callout, cn, EmptyState, ErrorState, Page, PageTitle, SkeletonLines } from "../components/ui";
 import { formatDateTime, formatRelative, plural } from "../lib/format";
 import { bareModelOf } from "../lib/model";
 import { LAYOUT_GUARD_MS, useSettling } from "../lib/hooks";
@@ -63,7 +63,7 @@ function StateIndicator({ state, since }: { state: RelaySessionState; since: str
 		>
 			<span
 				aria-hidden="true"
-				className={cx("h-2 w-2 shrink-0 rounded-full", busy ? "running-dot bg-green-glyph" : "border border-line-strong")}
+				className={cn("h-2 w-2 shrink-0 rounded-full", busy ? "running-dot bg-green-glyph" : "border border-line-strong")}
 			/>
 			<span className={busy ? "font-medium text-green" : "text-muted"}>{busy ? "Busy" : "Idle"}</span>
 		</span>
@@ -86,7 +86,7 @@ function SessionRow({
 	const named = Boolean(session.name || session.title);
 	// Relay reports the model id as pi has it; pika shows its bare name.
 	const model = bareModelOf(session.model);
-	const labelClass = cx("min-w-0 truncate font-medium", !named && "mono");
+	const labelClass = cn("min-w-0 truncate font-medium", !named && "mono");
 	return (
 		<li
 			className="flex items-start gap-3 border-b border-line px-1.5 py-1.5 last:border-b-0 hover:bg-hover"
@@ -98,7 +98,7 @@ function SessionRow({
 					{session.recorded ? (
 						<Link
 							to={`/s/${encodeURIComponent(session.id)}`}
-							className={cx(labelClass, "underline decoration-transparent underline-offset-[3px] hover:decoration-ink")}
+							className={cn(labelClass, "underline decoration-transparent underline-offset-[3px] hover:decoration-ink")}
 							title={session.id}
 						>
 							{label}
@@ -131,16 +131,16 @@ function SessionRow({
 					</span>
 				</div>
 			</div>
-			<button
+			<Button
 				type="button"
+				variant="secondary"
 				onClick={() => onMessage(session)}
 				disabled={settling}
-				className={cx(BUTTON.secondary, "h-7 shrink-0 gap-1.5")}
 				aria-label={`Message ${label}`}
 			>
 				<Icon name="message" size={14} />
 				Message
-			</button>
+			</Button>
 		</li>
 	);
 }
@@ -166,26 +166,26 @@ function StatusBadge({ event }: { event: RelayEvent }) {
 	switch (event.status) {
 		case "delivered":
 			return (
-				<Pill tone="green" title={event.deliveredAt ? `Delivered ${formatDateTime(event.deliveredAt)}` : undefined}>
+				<Badge variant="green" title={event.deliveredAt ? `Delivered ${formatDateTime(event.deliveredAt)}` : undefined}>
 					delivered
-				</Pill>
+				</Badge>
 			);
 		case "queued":
 			return (
-				<Pill tone="yellow" title="Not delivered yet; dropped after 5 minutes">
+				<Badge variant="yellow" title="Not delivered yet; dropped after 5 minutes">
 					queued
-				</Pill>
+				</Badge>
 			);
 		case "expired":
 			return (
-				<Pill title="Not delivered within 5 minutes, so it was dropped">
+				<Badge title="Not delivered within 5 minutes, so it was dropped">
 					expired
-				</Pill>
+				</Badge>
 			);
 		case "rejected":
-			return <Pill tone="red">rejected: {shortReason(event.reason)}</Pill>;
+			return <Badge variant="red">rejected: {shortReason(event.reason)}</Badge>;
 		default:
-			return <Pill>{String(event.status)}</Pill>;
+			return <Badge>{String(event.status)}</Badge>;
 	}
 }
 
@@ -224,7 +224,7 @@ const EventItem = memo(function EventItem({
 			ref={measureRef}
 			data-index={virtualIndex}
 			style={style}
-			className={cx(
+			className={cn(
 				"px-1.5 py-2",
 				style ? "absolute top-0 left-0 w-full" : "last:border-b-0",
 				!isLast && "border-b border-line",
@@ -239,7 +239,7 @@ const EventItem = memo(function EventItem({
 					title={from.kind === "session" ? from.sessionId : undefined}
 				>
 					<Icon name={from.kind === "web" ? "user" : "terminal"} size={14} className="shrink-0 text-muted" />
-					<span className={cx("min-w-0", bareSender ? "truncate" : "break-words")}>{senderLabel(from)}</span>
+					<span className={cn("min-w-0", bareSender ? "truncate" : "break-words")}>{senderLabel(from)}</span>
 				</span>
 				<span className="text-muted" aria-hidden="true">
 					→
@@ -256,14 +256,14 @@ const EventItem = memo(function EventItem({
 					</Link>
 				) : (
 					<span
-						className={cx("max-w-full min-w-0 font-medium", bareTarget ? "truncate" : "break-words")}
+						className={cn("max-w-full min-w-0 font-medium", bareTarget ? "truncate" : "break-words")}
 						data-target=""
 						title={event.to.sessionId}
 					>
 						{targetLabel(event.to)}
 					</span>
 				)}
-				{event.urgent && <Pill tone="red">urgent</Pill>}
+				{event.urgent && <Badge variant="red">urgent</Badge>}
 				{event.replyTo && (
 					<span className="text-ui text-muted" title={`Replying to ${event.replyTo}`}>
 						reply
@@ -278,7 +278,7 @@ const EventItem = memo(function EventItem({
 			</div>
 			<div
 				id={textId}
-				className={cx("mt-0.5 text-talk break-words whitespace-pre-wrap", !expanded && "line-clamp-3")}
+				className={cn("mt-0.5 text-talk break-words whitespace-pre-wrap", !expanded && "line-clamp-3")}
 				data-event-text=""
 				data-expanded={expanded ? "" : undefined}
 			>
@@ -402,7 +402,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 	else
 		body = (
 			<>
-				<H2 aside={items.length > 0 && <Pill tone="accent">{items.length}</Pill>}>Online</H2>
+				<H2 aside={items.length > 0 && <Badge variant="accent">{items.length}</Badge>}>Online</H2>
 				{sessions.isPending ? (
 					<SkeletonLines lines={3} />
 				) : sessions.isError && !sessions.data ? (
@@ -465,7 +465,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 			<div className="flex flex-wrap items-center justify-between gap-3">
 				{embedded ? <h2 className="text-heading font-semibold text-ink">Active sessions</h2> : <PageTitle>Active sessions</PageTitle>}
 				{availability === "on" && (
-					<Link to={chatroomsPath} className={BUTTON.secondary}>
+					<Link to={chatroomsPath} className={buttonVariants({ variant: "secondary" })}>
 						<Icon name="message" size={14} />
 						Chatrooms
 					</Link>

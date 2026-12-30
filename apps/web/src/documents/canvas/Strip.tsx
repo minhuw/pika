@@ -12,7 +12,7 @@
 import { ChevronsLeft, ChevronsRight } from "lucide-react";
 import { createContext, type ReactNode, type RefObject, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { useMediaQuery } from "../../lib/hooks";
 import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import { readLocal, writeLocal } from "../../lib/storage";
@@ -33,7 +33,7 @@ const COLUMN_PX = 37;
  * ring stands off by a pixel, or it would vanish around a white picture in the dark theme: leave 3 px around the picture.
  */
 export const pictureClass = ({ current, chosen = current }: { current: boolean; chosen?: boolean }): string =>
-	cx(
+	cn(
 		"overflow-hidden rounded-xs border border-line-strong",
 		chosen && "outline-2 outline-offset-1",
 		chosen && (current ? "outline-ink" : "outline-subtle"),
@@ -287,7 +287,7 @@ export function StripFrame({
 					aria-label={name}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={toggle}
-					className={cx("flex min-h-7 w-7 shrink-0 flex-col items-center justify-center gap-1.5 rounded-sm ws-ghost", !open && "py-1.5")}
+					className={cn("flex min-h-7 w-7 shrink-0 flex-col items-center justify-center gap-1.5 rounded-sm ws-ghost", !open && "py-1.5")}
 					{...tip(name)}
 					data-toggle-strip=""
 				>

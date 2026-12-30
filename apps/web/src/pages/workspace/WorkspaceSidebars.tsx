@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react
 import { useNavigate } from "react-router";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { uiIcon } from "../../components/icons";
-import { BUTTON, Callout, cx } from "../../components/ui";
+import { Callout, cn } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
@@ -23,8 +23,8 @@ import {
 import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../../nodes/pair";
 import { PairCommandBox, PairErrorView, PairFlow } from "../../nodes/PairFlow";
 import { Icon } from "../../components/icons";
-import { Button } from "../../components/ui-shadcn/button";
-import { Input } from "../../components/ui-shadcn/input";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 import type { EditorStore } from "../../nodes/editor";
 import { ChangesPanel, Explorer, type useChanges } from "../../nodes/FilePanel";
 import { AgentRail, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
@@ -360,7 +360,7 @@ export function CodeSidebar({
 }) {
 	const changeCount = changesView.status === "ready" ? changesView.count : 0;
 	const tabBtn = (active: boolean) =>
-		cx(
+		cn(
 			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 			active
 				? "bg-hover text-ink"
@@ -382,7 +382,7 @@ export function CodeSidebar({
 						data-activity="files"
 						onClick={() => onSidebar("files")}
 						{...tip("Files")}
-						className={cx(tabBtn(sidebar === "files"), "w-7")}
+						className={cn(tabBtn(sidebar === "files"), "w-7")}
 					>
 						<Files {...uiIcon(16)} />
 					</button>
@@ -394,7 +394,7 @@ export function CodeSidebar({
 						data-activity="search"
 						onClick={() => onSidebar("search")}
 						{...tip("Search", "search.files")}
-						className={cx(tabBtn(sidebar === "search"), "w-7")}
+						className={cn(tabBtn(sidebar === "search"), "w-7")}
 					>
 						<Search {...uiIcon(16)} />
 					</button>
@@ -406,7 +406,7 @@ export function CodeSidebar({
 						data-activity="changes"
 						onClick={() => onSidebar("changes")}
 						{...tip("Changes")}
-						className={cx(tabBtn(sidebar === "changes"), changeCount > 0 ? "px-1.5" : "w-7")}
+						className={cn(tabBtn(sidebar === "changes"), changeCount > 0 ? "px-1.5" : "w-7")}
 					>
 						<GitBranch {...uiIcon(16)} />
 						{changeCount > 0 && (
@@ -555,14 +555,15 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 					</p>
 					{link.pinnedFingerprint && <Fingerprint label="Pinned key" value={link.pinnedFingerprint} attr="pinned-fingerprint" />}
 					{link.nodeFingerprint && <Fingerprint label="Key it presented" value={link.nodeFingerprint} attr="presented-fingerprint" />}
-					<button
+					<Button
 						type="button"
-						className={cx(BUTTON.secondary, "mt-4")}
+						variant="secondary"
+						className="mt-4"
 						disabled={busy}
 						onClick={() => void run(() => client.forgetPin(view.info.id))}
 					>
 						Forget the pin
-					</button>
+					</Button>
 				</Callout>
 			</Panel>
 		);
@@ -606,9 +607,9 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 				<Fingerprint label="This browser" value={link.clientFingerprint} attr="enrol-client" />
 				<Fingerprint label={name} value={link.nodeFingerprint} attr="enrol-node" />
 				<p className="mt-4 text-muted">The request expires 10 minutes after this attempt.</p>
-				<button type="button" className={cx(BUTTON.primary, "mt-4")} onClick={() => client.pair(view.info.id)} data-enrol-done="">
+				<Button type="button" variant="default" className="mt-4" onClick={() => client.pair(view.info.id)} data-enrol-done="">
 					I ran it
-				</button>
+				</Button>
 			</Panel>
 		);
 	}
@@ -624,18 +625,18 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 				</p>
 				<Fingerprint label={name} value={link.nodeFingerprint} attr="confirm-node" />
 				<div className="mt-5 flex gap-2">
-					<button
+					<Button
 						type="button"
-						className={BUTTON.primary}
+						variant="default"
 						disabled={busy}
 						onClick={() => void run(() => client.confirmPin(view.info.id))}
 						data-confirm-pin=""
 					>
 						It matches, pin it
-					</button>
-					<button type="button" className={BUTTON.secondary} disabled={busy} onClick={() => client.rejectPin(view.info.id)}>
+					</Button>
+					<Button type="button" variant="secondary" disabled={busy} onClick={() => client.rejectPin(view.info.id)}>
 						It doesn't match
-					</button>
+					</Button>
 				</div>
 				{actionError && <p className="mt-3 text-red">{actionError}</p>}
 			</Panel>
@@ -833,15 +834,15 @@ export function NodeLinkState({
 				)}
 				{showLocalControls && (
 					<div className="mt-4 flex flex-wrap items-center gap-3">
-						<button
+						<Button
 							type="button"
-							className={BUTTON.primary}
+							variant="default"
 							disabled={startingLocal}
 							onClick={() => void handleStartLocalNode()}
 							data-start-local-node=""
 						>
 							{startingLocal ? "Starting local node…" : localStatus?.running ? "Restart local node" : "Start local node"}
-						</button>
+						</Button>
 						{localStatus?.running && !startingLocal && (
 							<span className="text-meta text-muted" role="status" data-local-node-status-text="">
 								{localStatus.linkError
@@ -934,6 +935,7 @@ export function NodeLinkState({
 						>
 							<div className="flex items-center gap-2 max-sm:flex-col max-sm:items-stretch">
 								<Input
+									mono
 									value={pasteValue}
 									onChange={(event) => {
 										setPasteValue(event.target.value);
@@ -943,7 +945,7 @@ export function NodeLinkState({
 									aria-label="Paste pair link"
 									spellCheck={false}
 									autoComplete="off"
-									className="flex-1 font-mono text-meta"
+									className="flex-1 text-meta"
 									data-paste-pair-link-input=""
 								/>
 								<Button type="submit" data-paste-pair-link-submit="">
@@ -992,9 +994,9 @@ export function NodeLinkState({
 					</Callout>
 				</div>
 			)}
-			<button type="button" className={cx(BUTTON.secondary, "mt-4")} onClick={() => client.retry(id)}>
+			<Button type="button" variant="secondary" className="mt-4" onClick={() => client.retry(id)}>
 				Try again
-			</button>
+			</Button>
 		</>
 	);
 }

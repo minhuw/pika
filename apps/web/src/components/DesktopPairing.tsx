@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { PlainInput } from "./PlainField";
 import { PikaLogo } from "./icons";
-import { BUTTON, Callout, cx } from "./ui";
+import { Button, Callout } from "./ui";
 import { desktopConfigChanged, useDesktop, type DesktopConfig, type PikaDesktopBridge } from "../lib/desktop";
 
 function initialServerUrl(config?: DesktopConfig): string {
@@ -192,13 +192,13 @@ export function DesktopPairing({
 				)}
 
 				<div className="mt-4 flex gap-2">
-					<button type="submit" disabled={pairing || serverUrl.trim() === ""} className={cx(BUTTON.primary, "h-7 flex-1 justify-center")}>
+					<Button type="submit" variant="default" disabled={pairing || serverUrl.trim() === ""} className="flex-1 justify-center">
 						{pairing ? "Waiting for browser…" : "Sign in with browser"}
-					</button>
+					</Button>
 					{pairing && (
-						<button type="button" onClick={() => void cancel()} className={cx(BUTTON.secondary, "h-7 px-3")}>
+						<Button type="button" variant="secondary" onClick={() => void cancel()}>
 							Cancel
-						</button>
+						</Button>
 					)}
 				</div>
 			</form>

@@ -3,8 +3,8 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
-import { BUTTON, Callout, cx, ErrorState, Pill, SkeletonLines, Toggle } from "../components/ui";
-import { Drawer, DrawerContent, DrawerTitle } from "../components/ui-shadcn/drawer";
+import { Badge, Button, Callout, cn, Disclosure, ErrorState, SkeletonLines } from "../components/ui";
+import { Drawer, DrawerContent, DrawerTitle } from "../components/ui/drawer";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount, formatDateTime, plural } from "../lib/format";
@@ -314,7 +314,7 @@ function LongText({ text, mono = false }: { text: string; mono?: boolean }) {
 	return (
 		<div>
 			<div
-				className={cx(
+				className={cn(
 					"whitespace-pre-wrap [overflow-wrap:anywhere]",
 					mono ? "mono max-h-[32rem] overflow-auto rounded-sm border border-line bg-soft px-3 py-2" : "text-ui",
 				)}
@@ -336,9 +336,9 @@ function BlockView({ block }: { block: Block }) {
 			return <LongText text={block.text} />;
 		case "thinking":
 			return (
-				<Toggle className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+				<Disclosure className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
 					{block.text ? <LongText text={block.text} /> : <span className="italic">No visible text</span>}
-				</Toggle>
+				</Disclosure>
 			);
 		case "tool-call":
 			return (
@@ -360,7 +360,7 @@ function BlockView({ block }: { block: Block }) {
 						<Icon name="terminal" size={14} />
 						<span>Result{block.name ? ` of ${block.name}` : ""}</span>
 						{block.id && <span className="mono truncate text-meta">{block.id}</span>}
-						{block.isError && <Pill tone="red">error</Pill>}
+						{block.isError && <Badge variant="red">error</Badge>}
 					</div>
 					<div className="mt-1">
 						<LongText text={block.text} mono />
@@ -382,9 +382,9 @@ function BlockView({ block }: { block: Block }) {
 			);
 		case "json":
 			return (
-				<Toggle className="text-ui" label={<span className="text-muted">{block.label}</span>}>
+				<Disclosure className="text-ui" label={<span className="text-muted">{block.label}</span>}>
 					<JsonTree value={block.value} />
-				</Toggle>
+				</Disclosure>
 			);
 	}
 }
@@ -392,12 +392,12 @@ function BlockView({ block }: { block: Block }) {
 const MessageRow = memo(function MessageRow({ message, index, isNew }: { message: NormalMessage; index: number; isNew: boolean }) {
 	return (
 		<div
-			className={cx("border-b border-line px-3 py-2.5", isNew && "bg-accent-soft shadow-[inset_2px_0_0_var(--color-accent)]")}
+			className={cn("border-b border-line px-3 py-2.5", isNew && "bg-accent-soft shadow-[inset_2px_0_0_var(--color-accent)]")}
 			data-context-message={index}
 			data-new={isNew || undefined}
 		>
 			<div className="mb-1 flex items-center gap-2 text-meta text-muted">
-				<Pill tone={roleTone(message.role)}>{message.role}</Pill>
+				<Badge variant={roleTone(message.role)}>{message.role}</Badge>
 				<span className="tnum">#{index + 1}</span>
 				{isNew && <span className="ml-auto font-medium text-accent">new</span>}
 			</div>
@@ -455,7 +455,7 @@ function SystemPrompt({ text }: { text: string }) {
 		<div className="space-y-1" data-system-sections={sections.length}>
 			{sections.map((section, index) =>
 				section.title ? (
-					<Toggle
+					<Disclosure
 						key={index}
 						className="text-ui"
 						label={
@@ -465,7 +465,7 @@ function SystemPrompt({ text }: { text: string }) {
 						}
 					>
 						<LongText text={section.text} />
-					</Toggle>
+					</Disclosure>
 				) : (
 					<LongText key={index} text={section.text} />
 				),
@@ -482,7 +482,7 @@ function ToolList({ tools }: { tools: ToolDeclaration[] }) {
 					<BlockView key={`missing:${index}`} block={{ kind: "missing", hash: tool.missing }} />
 				) : (
 					<div key={`${tool.name}:${index}`} data-tool-decl={tool.name}>
-						<Toggle
+						<Disclosure
 							className="text-ui"
 							label={
 								<span className="flex min-w-0 items-center gap-2">
@@ -493,7 +493,7 @@ function ToolList({ tools }: { tools: ToolDeclaration[] }) {
 						>
 							{tool.description && <LongText text={tool.description} />}
 							{tool.parameters !== undefined && <JsonTree value={tool.parameters} className="mt-2" />}
-						</Toggle>
+						</Disclosure>
 					</div>
 				),
 			)}
@@ -510,9 +510,9 @@ function RawJson({ payload }: { payload: unknown }) {
 		<div data-raw-json="">
 			<div className="mb-1 flex items-center gap-2 text-meta text-muted">
 				<span>{formatCount(text.length)} characters</span>
-				<button type="button" onClick={() => void copy(text)} className={cx(BUTTON.secondary, "ml-auto h-7")}>
+				<Button type="button" variant="secondary" size="sm" onClick={() => void copy(text)} className="ml-auto">
 					{copied ? "Copied" : "Copy JSON"}
-				</button>
+				</Button>
 			</div>
 			<pre className="code-block" style={{ maxHeight: "32rem" }}>
 				<code>{shown}</code>
@@ -555,11 +555,11 @@ function RequestBody({
 	return (
 		<>
 			<div className="flex flex-wrap items-center gap-2">
-				<Pill tone="yellow" title="Capture fidelity">
+				<Badge variant="yellow" title="Capture fidelity">
 					{request.fidelity}
-				</Pill>
-				<Pill>{SHAPE_LABELS[normal.shape]}</Pill>
-				{!request.complete && <Pill tone="red">incomplete</Pill>}
+				</Badge>
+				<Badge>{SHAPE_LABELS[normal.shape]}</Badge>
+				{!request.complete && <Badge variant="red">incomplete</Badge>}
 			</div>
 			<dl className="mt-3 grid grid-cols-[96px_1fr] gap-y-1 text-ui">
 				{(
@@ -607,9 +607,9 @@ function RequestBody({
 					</Section>
 					<Section title="Tools">
 						{normal.tools.length ? (
-							<Toggle label={<span className="text-ui">{plural(normal.tools.length, "tool declaration")}</span>}>
+							<Disclosure label={<span className="text-ui">{plural(normal.tools.length, "tool declaration")}</span>}>
 								<ToolList tools={normal.tools} />
-							</Toggle>
+							</Disclosure>
 						) : (
 							<div className="text-ui text-muted italic">None</div>
 						)}
@@ -632,9 +632,9 @@ function RequestBody({
 				</>
 			)}
 			<Section title="Raw JSON">
-				<Toggle label={<span className="text-ui text-muted">Show the reconstructed request</span>}>
+				<Disclosure label={<span className="text-ui text-muted">Show the reconstructed request</span>}>
 					<RawJson payload={request.payload} />
-				</Toggle>
+				</Disclosure>
 			</Section>
 		</>
 	);
@@ -710,16 +710,15 @@ export function ContextDrawer({ target, onClose }: { target: ContextTarget; onCl
 				showBackdrop={false}
 				viewportClassName="z-30"
 				className="w-[min(680px,100vw)]"
-				role="dialog"
 				aria-label="What the model saw"
 				data-context-drawer={String(target.seq)}
 			>
 				<div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-5">
 					<Icon name="eye" className="text-muted" />
 					<DrawerTitle className="text-heading font-semibold">What the model saw</DrawerTitle>
-					<button type="button" onClick={onClose} className={cx(BUTTON.quiet, "ml-auto")} aria-label="Close">
+					<Button type="button" variant="ghost" size="sm" onClick={onClose} className="ml-auto" aria-label="Close">
 						Close
-					</button>
+					</Button>
 				</div>
 				<div ref={setScrollPane} className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 pt-4 pb-16" data-scroll-pane="">
 					<ContextView target={target} scrollPane={scrollPane} />

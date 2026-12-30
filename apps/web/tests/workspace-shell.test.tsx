@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { Dialog, DialogContent, DialogTitle } from "../src/components/ui-shadcn/dialog";
+import { Dialog, DialogContent, DialogTitle } from "../src/components/ui/dialog";
 import { type MenuEntry, menuBelow, useMenu } from "../src/nodes/chrome/Menu";
 import { tip, WorkspaceTooltips } from "../src/nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../src/nodes/chrome/tokens";

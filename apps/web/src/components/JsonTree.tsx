@@ -1,7 +1,7 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { UI_ICON_STROKE } from "./icons";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 const CHILD_PAGE = 100;
 const STRING_PREVIEW = 300;
@@ -19,7 +19,7 @@ function Chevron({ open }: { open: boolean }) {
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
-			className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+			className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
 		/>
 	);
 }
@@ -81,7 +81,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 				<span className="text-subtle">{preview(value)}</span>
 			</button>
 			{open && (
-				<div className={cx("ml-1.5 border-l border-line pl-1", depth > 12 && "pl-1")}>
+				<div className={cn("ml-1.5 border-l border-line pl-1", depth > 12 && "pl-1")}>
 					{entries.slice(0, shown).map(([key, child]) => (
 						<Node key={key} name={key} value={child} depth={depth + 1} defaultOpen={false} />
 					))}
@@ -104,7 +104,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 export function JsonTree({ value, className }: { value: unknown; className?: string }) {
 	return (
 		<div
-			className={cx("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-meta", className)}
+			className={cn("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-meta", className)}
 			data-json-tree=""
 		>
 			<Node value={value} depth={0} defaultOpen />

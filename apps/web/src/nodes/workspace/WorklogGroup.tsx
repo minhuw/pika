@@ -6,8 +6,8 @@ import { FileTypeIcon, formatFileLinkTitle } from "../../components/FileTypeIcon
 import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
-import { cx } from "../../components/ui";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import { cn } from "../../components/ui";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { formatCount } from "../../lib/format";
 import { cliToneForCommand, extractBashCommands } from "../../lib/shell-commands";
 import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "../../lib/types";
@@ -952,7 +952,7 @@ export function WorklogThinkingRow({
 				<span className="ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta text-subtle tnum">
 					<AlignedSpan ms={visibleDuration} dataAttr />
 					{hasDetail && (
-						<span className={cx("inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100", !open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100")}>
+						<span className={cn("inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100", !open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100")}>
 							<Chevron open={open} size={14} />
 						</span>
 					)}
@@ -982,7 +982,7 @@ export function WorklogThinkingRow({
 			data-step-kind="thinking"
 			data-step-status={step.status}
 		>
-			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={cx(STEP_TRIGGER_CLASS, "text-muted hover:text-ink")}>
+			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={cn(STEP_TRIGGER_CLASS, "text-muted hover:text-ink")}>
 				{rowContent}
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
@@ -1003,14 +1003,14 @@ function ToolEntityChip({ name, kind }: { name: string; kind: "bash" | "mcp" }) 
 	const mcpClass = kind === "mcp" ? "cli-chip-mcp" : undefined;
 	if (logoKind) {
 		return (
-			<span {...attrs} className={cx("cli-chip cli-chip-branded", mcpClass)}>
+			<span {...attrs} className={cn("cli-chip cli-chip-branded", mcpClass)}>
 				<CliToolLogo kind={logoKind} size={14} />
 				<span>{displayLabel}</span>
 			</span>
 		);
 	}
 	return (
-		<span {...attrs} data-cli-tone={cliToneForCommand(name)} className={cx("cli-chip", mcpClass)}>
+		<span {...attrs} data-cli-tone={cliToneForCommand(name)} className={cn("cli-chip", mcpClass)}>
 			{displayLabel}
 		</span>
 	);
@@ -1160,7 +1160,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 			summaryTitle={display.title}
 			interactiveSummary={display.interactive}
 			triggerAriaLabel={display.triggerAriaLabel}
-			summaryClassName={cx(
+			summaryClassName={cn(
 				display.isChips ? "inline-flex items-center" : "text-meta",
 				!display.isChips &&
 					(summaryTone === "blue"
@@ -1174,7 +1174,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 			durationDataAttr
 			reserveDurationColumn
 			alignDurationUnits
-			chevronClassName={cx(
+			chevronClassName={cn(
 				"text-subtle transition-opacity duration-100",
 				!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
 			)}
@@ -1192,7 +1192,7 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 						)}
 					</span>
 					<span
-						className={cx(
+						className={cn(
 							"shrink-0 font-medium transition-colors",
 							step.status === "error"
 								? "text-red"
@@ -1450,7 +1450,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 						<BashCliChips commands={bashCommands} />
 					</span>
 				) : singleFilePath ? (
-					<span className={cx("min-w-0 font-mono text-meta", interactive ? "flex max-w-full items-center" : "truncate text-subtle")}>
+					<span className={cn("min-w-0 font-mono text-meta", interactive ? "flex max-w-full items-center" : "truncate text-subtle")}>
 						<WorklogFileTargetLabel displayPath={singleFilePath} fileTarget={singleFileTarget} onOpenFile={openFile} />
 					</span>
 				) : preview ? (
@@ -1476,10 +1476,10 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	);
 
 	const trailingContent = (
-		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta tnum", interactive && "pointer-events-none relative z-10")}>
+		<span className={cn("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta tnum", interactive && "pointer-events-none relative z-10")}>
 			<AlignedSpan ms={totalDurationMs} />
 			<span
-				className={cx(
+				className={cn(
 					"inline-flex w-3 shrink-0 items-center justify-center text-subtle transition-opacity duration-100",
 					!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
 				)}
@@ -1492,7 +1492,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	return (
 		<Collapsible open={open} onOpenChange={setOpen} data-worklog-bundle={bundle.bucket} data-worklog-bundle-count={String(bundle.steps.length)}>
 			{interactive ? (
-				<div className={cx(STEP_TRIGGER_CLASS, "relative")}>
+				<div className={cn(STEP_TRIGGER_CLASS, "relative")}>
 					<CollapsibleTrigger
 						type="button"
 						aria-label={`Toggle ${bundle.steps.length} ${meta.noun} for ${singleFilePath}`}
@@ -1598,7 +1598,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 		<Collapsible
 			open={expanded}
 			onOpenChange={handleOpenChange}
-			className={cx("space-y-1 text-ink", className)}
+			className={cn("space-y-1 text-ink", className)}
 			data-worklog-group=""
 			data-worklog-id={block.id}
 			data-worklog-live={isLive ? "true" : "false"}
@@ -1609,7 +1609,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				{isLive ? <StatusGlyph mark="working" size={14} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={14} /> : null}
 
 				{displayThinkingCount > 0 && (
-					<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
+					<span className={cn("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
 						{!isThinkingLive && stats.thinkingDurationMs !== undefined && stats.thinkingDurationMs > 0 ? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}` : thinkingVerb}
 					</span>
 				)}
@@ -1620,7 +1620,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 					return (
 						<>
 							{localToolCount > 0 && (
-								<span className={cx("shrink-0 tnum transition-colors", displayThinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
+								<span className={cn("shrink-0 tnum transition-colors", displayThinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
 									{localToolCount} {localToolCount === 1 ? "tool" : "tools"}
 									{stats.mcpCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
 								</span>
@@ -1654,7 +1654,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				)}
 
 				{livePreview && (
-					<span className={cx("min-w-0 truncate text-meta text-subtle", livePreview.mono && "font-mono")} data-worklog-live-preview="">
+					<span className={cn("min-w-0 truncate text-meta text-subtle", livePreview.mono && "font-mono")} data-worklog-live-preview="">
 						{livePreview.text}
 					</span>
 				)}
@@ -1666,7 +1666,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 
 			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="" data-worklog-layout={layout}>
 				{expanded && (
-					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
+					<div className={cn(WORKLOG_PANEL_CLASS, "space-y-1")}>
 						{layout === "actions" && displayThinkingCount > 0 && (
 							<div className="mb-1 flex items-center justify-between px-1.5 text-meta text-subtle">
 								<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
@@ -1772,7 +1772,7 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
 				<Chevron open={open} size={14} />
 				{isLive && <StatusGlyph mark="working" size={14} />}
-				<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}>
+				<span className={cn("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}>
 					{durationMs !== undefined && durationMs > 0 ? `${verb} ${formatSpan(durationMs)}` : verb}
 				</span>
 				{!open && isLive && preview && <span className="min-w-0 truncate text-meta text-subtle">{preview}</span>}
@@ -1812,7 +1812,7 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-bash-body="">
 				{open && (
-					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-2")}>
+					<div className={cn(WORKLOG_PANEL_CLASS, "space-y-2")}>
 						{command && <CodeBlock code={command} language="bash" wrap />}
 						{stdout && <OutputBlock text={stdout} />}
 						{stderr && <pre className="max-h-60 overflow-auto rounded-xs border border-red/25 bg-red-soft p-2 font-mono text-meta whitespace-pre-wrap text-red">{stderr}</pre>}

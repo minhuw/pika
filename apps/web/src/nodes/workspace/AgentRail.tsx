@@ -8,8 +8,8 @@ import {
 } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { ShortcutKeys } from "../../components/Keycap";
-import { cx } from "../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
+import { cn } from "../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
 import { copyText } from "../../lib/clipboard";
 import { storageKey } from "../../lib/storage";
 import type { WorkspaceSummary } from "../../lib/types";
@@ -837,7 +837,7 @@ export function AgentRail(props: AgentRailProps) {
 						onClick={newAgentEnabled ? onNewThread : undefined}
 						{...tip(newAgentEnabled ? "New Agent" : "Connect a machine to start an agent", newAgentEnabled ? "agent.new" : undefined)}
 						data-new-rpc-agent=""
-						className={cx(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
+						className={cn(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
 					>
 						<SquarePen {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 						<span className="min-w-0 flex-1 truncate">New Agent</span>
@@ -863,7 +863,7 @@ export function AgentRail(props: AgentRailProps) {
 						{AGENT_GROUP_BY_OPTIONS.map((option) => (
 							<DropdownMenuItem key={option.id} data-group-by-option={option.id} onClick={() => setPrefs({ view: option.id })}>
 								<DropdownMenuIcon>{prefs.view === option.id ? <Icon name="check" {...uiIcon(14)} /> : null}</DropdownMenuIcon>
-								<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
+								<span className={cn(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
 							</DropdownMenuItem>
 						))}
 					</DropdownMenuContent>
@@ -961,14 +961,14 @@ function ToolbarButton({
 	className?: string | undefined; attrs?: Record<string, string | boolean | undefined>; children: ReactNode;
 }) {
 	return (
-		<button type="button" aria-label={label} disabled={disabled} onClick={onClick} {...tip(tipText)} className={cx("flex size-7 items-center justify-center rounded-sm ws-ghost", className)} {...attrs}>
+		<button type="button" aria-label={label} disabled={disabled} onClick={onClick} {...tip(tipText)} className={cn("flex size-7 items-center justify-center rounded-sm ws-ghost", className)} {...attrs}>
 			{children}
 		</button>
 	);
 }
 
 function Chevron({ open }: { open: boolean }) {
-	return <ChevronRight {...uiIcon(14)} className={cx("shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
+	return <ChevronRight {...uiIcon(14)} className={cn("shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
 }
 
 interface GroupCardProps {
@@ -987,13 +987,13 @@ function GroupCard({
 }: GroupCardProps) {
 	const inlineRestRight = Boolean(restRight && !headerOverride);
 	return (
-		<section aria-label={label} className={cx("ws-card", sectionClassName)} {...sectionAttrs} {...(onMenu ? contextMenuOnly(onMenu) : {})}>
+		<section aria-label={label} className={cn("ws-card", sectionClassName)} {...sectionAttrs} {...(onMenu ? contextMenuOnly(onMenu) : {})}>
 			<div className="group relative">
 				<div className="relative flex items-center gap-1">
 					{headerOverride ?? (
 						<button
 							type="button" aria-expanded={open}
-							className={cx(CARD_HEADING_BTN, Boolean(hoverActions) && "group-has-[:focus-visible]:pr-[52px] group-hover:pr-[52px]", buttonClassName)}
+							className={cn(CARD_HEADING_BTN, Boolean(hoverActions) && "group-has-[:focus-visible]:pr-[52px] group-hover:pr-[52px]", buttonClassName)}
 							{...(tipText ? tip(tipText) : {})} onClick={onToggle} {...(onMenu ? menuEvents(onMenu) : {})}
 							data-sidebar-row={row} data-sidebar-parent={parent} {...buttonAttrs}
 						>
@@ -1001,15 +1001,15 @@ function GroupCard({
 							{icon}
 							<span className={titleClassName} {...titleAttrs}>{title}</span>
 							{headerExtra}
-							{inlineRestRight && <span className={cx("ml-auto shrink-0", hoverActions && HOVER_HIDE)}>{restRight}</span>}
+							{inlineRestRight && <span className={cn("ml-auto shrink-0", hoverActions && HOVER_HIDE)}>{restRight}</span>}
 						</button>
 					)}
 					{!inlineRestRight && restRight && (
 						<div className="flex shrink-0 items-center gap-0.5 pr-1">
-							<span className={cx(hoverActions && HOVER_HIDE)}>{restRight}</span>
+							<span className={cn(hoverActions && HOVER_HIDE)}>{restRight}</span>
 						</div>
 					)}
-					{hoverActions && <span className={cx("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>{hoverActions}</span>}
+					{hoverActions && <span className={cn("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>{hoverActions}</span>}
 				</div>
 			</div>
 			{open && children}
@@ -1193,7 +1193,7 @@ function NeedsMoreRow({ more, parent, hasAttention = false }: { more: NeedsFold<
 			ref={more.button} type="button" aria-expanded={more.open} aria-controls={more.listId} onClick={more.toggle}
 			aria-label={more.open ? (hasAttention ? "Fewer items that need you" : "Fewer agents that need you") : `${more.hidden} more ${noun} you`}
 			data-sidebar-row="needs-more" data-sidebar-parent={parent} data-needs-more=""
-			className={cx("mt-0.5 flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-meta text-subtle ws-nav-row", RING_INSIDE)}
+			className={cn("mt-0.5 flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-meta text-subtle ws-nav-row", RING_INSIDE)}
 		>
 			<span className="inline-flex size-3 shrink-0 items-center justify-center"><Chevron open={more.open} /></span>
 			{more.open ? "Fewer" : `${more.hidden} more`}
@@ -1211,7 +1211,7 @@ function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNode
 	const id = "section:needs";
 	const hasAttention = visibleAttentionItems.length > 0;
 	return (
-		<section aria-label={SECTION_LABELS.needs} data-rail-section="needs" className={cx("overflow-hidden ws-card", NEEDS_GROUND)}>
+		<section aria-label={SECTION_LABELS.needs} data-rail-section="needs" className={cn("overflow-hidden ws-card", NEEDS_GROUND)}>
 			<button
 				type="button" aria-expanded={open} onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, "needs") })}
 				data-sidebar-row={id} data-section-toggle="needs" className={SECTION_TOGGLE}
@@ -1314,7 +1314,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 				return (
 					<button
 						key={view.info.id} type="button" aria-current={current ? "page" : undefined} data-active={current ? "true" : undefined}
-						className={cx(
+						className={cn(
 							"flex h-6 max-w-full items-center gap-1.5 rounded-sm px-1.5 text-meta ws-nav-row",
 							current ? "font-medium text-ink" : "text-muted hover:text-ink",
 						)}
@@ -1395,14 +1395,14 @@ function PinnedNeedsYou(props: ViewProps) {
 						<li key={key} className="ws-row group relative">
 							<button
 								type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-								className={cx("flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left ws-nav-row", RING_INSIDE)}
+								className={cn("flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left ws-nav-row", RING_INSIDE)}
 								{...tip(sessionTip(agent, attention, agent.node.info.name, props.homeOf(agent.node.info.id)))}
 								onClick={() => onAgent(key)} {...menuEvents((at) => onRowMenu(key, at))}
 								data-sidebar-row={`needs:${key}`} data-pinned-needs-row={railItemId(agent)}
 							>
 								<ThreadGlyph mark={sectionMark(placement.section, target, placement.stale)} />
 								<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{railItemLabel(agent)}</span>
-								{tag && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)}>{tag}</span>}
+								{tag && <span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)}>{tag}</span>}
 								<span className="shrink-0 text-meta text-subtle tnum" data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 							</button>
 						</li>
@@ -1474,7 +1474,7 @@ function WorkspaceGroupView(props: ViewProps) {
 								<span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" aria-label={`${running} running`} data-running-count={running} />
 							) : null}
 							{activeMemberCount > 0 && (
-								<span className={cx("text-meta tnum", running > 0 ? "font-medium text-blue" : "text-subtle")} data-workspace-count="">
+								<span className={cn("text-meta tnum", running > 0 ? "font-medium text-blue" : "text-subtle")} data-workspace-count="">
 									{activeMemberCount}
 								</span>
 							)}
@@ -1591,7 +1591,7 @@ function MachineGroupView(props: ViewProps) {
 					.join(" · ");
 				const restRight = !online ? (
 					<span
-						className={cx(
+						className={cn(
 							"text-meta",
 							state === "error" ? "rounded-xs bg-red-soft px-1.5 py-px font-medium text-red" : "text-subtle",
 						)}
@@ -1616,7 +1616,7 @@ function MachineGroupView(props: ViewProps) {
 							onNode(nodeId);
 						}}
 						onMenu={ops ? (at) => onNodeMenu(nodeId, at, true, foldKey) : undefined}
-						sectionClassName={cx("ws-tree-group", !online && "opacity-75")}
+						sectionClassName={cn("ws-tree-group", !online && "opacity-75")}
 						sectionAttrs={{ "data-machine-group": nodeId, "data-node-projects": nodeId, "data-node-state": state }}
 						buttonClassName={online && canCreateThread ? "group-has-[:focus-visible]:pr-[76px] group-hover:pr-[76px]" : undefined}
 						buttonAttrs={{ "aria-current": nodeId === currentNode ? "page" : undefined, "data-node": nodeId, "data-node-state": state }}
@@ -1758,7 +1758,7 @@ function RailActionButton({
 }) {
 	return (
 		<button
-			type="button" tabIndex={-1} className={cx("flex h-6 items-center justify-center rounded-sm ws-ghost", slim ? "w-5" : "w-6")}
+			type="button" tabIndex={-1} className={cn("flex h-6 items-center justify-center rounded-sm ws-ghost", slim ? "w-5" : "w-6")}
 			aria-label={label} aria-haspopup={hasPopup ? "menu" : undefined} {...tip(tipText ?? label)}
 			onClick={(event) => {
 				event.stopPropagation();
@@ -2003,7 +2003,7 @@ function ProjectCard({ isGitRepo, qualifier, metaBadge, list, inbox, hideRight, 
 			{...card}
 			title={card.label}
 			titleAttrs={{ "data-project-name": "" }}
-			sectionClassName={cx("ws-tree-group", sectionClassName)}
+			sectionClassName={cn("ws-tree-group", sectionClassName)}
 			icon={
 				isGitRepo ? (
 					<FolderGit2 {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
@@ -2109,7 +2109,7 @@ function CanonicalProjectBlock(
 			}
 		>
 			{(flatAgents.length > 0 || matchingWorktreeCards.length > 0) && (
-				<div className={cx(TREE_BRANCH_LIST, "space-y-0.5")}>
+				<div className={cn(TREE_BRANCH_LIST, "space-y-0.5")}>
 					{flatAgents.length > 0 && (
 						<AgentRowList viewProps={props} agents={flatAgents} parent={row} ariaLabel={`Threads in ${group.displayName}`} className="space-y-0.5" showNodeBadge={showNodeBadge} />
 					)}
@@ -2218,7 +2218,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 					</div>
 				)
 			) : (
-				<div className={cx(TREE_BRANCH_LIST, "space-y-0.5")}>
+				<div className={cn(TREE_BRANCH_LIST, "space-y-0.5")}>
 					{project.checkouts.map(({ checkout, worktrees }) => (
 						<CheckoutBlock key={checkout.id} {...props} showNodeBadge={false} checkout={checkout} worktrees={worktrees} showPath={project.showPaths} parent={row} projectHit={projectHit} />
 					))}
@@ -2251,7 +2251,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						</div>
 					) : (
 						<button
-							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-subtle ws-nav-row", ops && "group-has-[:focus-visible]:pr-8 group-hover:pr-8")}
+							type="button" className={cn("flex h-6 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-subtle ws-nav-row", ops && "group-has-[:focus-visible]:pr-8 group-hover:pr-8")}
 							{...tip(checkout.path)} onClick={() => main && onPlace(node, main.place)}
 							onDoubleClick={() => ops?.connected(node) && setRenaming(row)}
 							{...(ops ? menuEvents((at) => onCheckoutMenu(node, checkout, at)) : {})}
@@ -2263,7 +2263,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						</button>
 					)}
 					{ops && renaming !== row && (
-						<span className={cx("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>
+						<span className={cn("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>
 							<CardMoreButton label={`${path} actions`} rowKey={row} onClick={(btn) => onCheckoutMenu(node, checkout, menuBelow(btn))} />
 						</span>
 					)}
@@ -2291,7 +2291,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 			<div className="group relative flex items-center">
 				<button
 					type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-					className={cx("flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
+					className={cn("flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
 					{...tip(`${worktree.title} · ${homePath(sanitize(worktree.path), home)}`)} onClick={() => onPlace(node, worktree.place)}
 					{...(ops ? menuEvents((at) => onWorktreeMenu(node, checkout, worktree, at)) : {})}
 					data-sidebar-row={row} data-sidebar-parent={parent} data-worktree-open="" data-main={worktree.isMain ? "" : undefined}
@@ -2303,7 +2303,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					</span>
 				</button>
 				{ops && (
-					<span className={cx("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>
+					<span className={cn("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>
 						{canStartThread && (
 							<NewThreadButton label={`New thread in ${worktree.label}`} rowKey={row} onClick={() => ops.newRpcAgent!(node, worktree.place)} attrs={{ "data-worktree-new-thread": worktree.path }} />
 						)}
@@ -2372,7 +2372,7 @@ function ThreadGlyph({ mark, unread = false }: { mark: PaneMark; unread?: boolea
 	if (mark === "idle" || mark === "exited") return null;
 	return (
 		<span className="inline-flex size-3 shrink-0 items-center justify-center" role="img" aria-label={unread ? "Unread" : markLabel(mark)} data-pane-mark={mark} {...(unread ? { "data-unread": "" } : {})}>
-			{mark === "working" ? <WorkingRing size={14} /> : <span className={cx("block rounded-full", MARK_DOT_CLASS[mark])} />}
+			{mark === "working" ? <WorkingRing size={14} /> : <span className={cn("block rounded-full", MARK_DOT_CLASS[mark])} />}
 		</span>
 	);
 }
@@ -2414,7 +2414,7 @@ function AgentRow({
 		<li className="ws-row group relative" data-terminal={rowId} data-pane-state={mark} data-section={placement.section}>
 			<button
 				type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-				className={cx(
+				className={cn(
 					"flex h-7 w-full items-center gap-1.5 rounded-sm text-left ws-nav-row",
 					RING_INSIDE,
 					ROW_INDENT_CLASS[indent],
@@ -2427,16 +2427,16 @@ function AgentRow({
 				{...(state !== "online" ? { "data-row-node-state": state } : {})}
 			>
 				<ThreadGlyph mark={mark} unread={unread} />
-				<span className={cx("min-w-0 flex-1 truncate text-ui", current || strong ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")} data-agent-label="">
+				<span className={cn("min-w-0 flex-1 truncate text-ui", current || strong ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")} data-agent-label="">
 					{label}
 				</span>
-				{showNodeBadge && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
-				{!showNodeBadge && secondaryTag && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">{secondaryTag}</span>}
+				{showNodeBadge && <span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
+				{!showNodeBadge && secondaryTag && <span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">{secondaryTag}</span>}
 				<ActorBadge actor={actor} className="max-w-[96px] shrink-0" />
 				<RowDraft node={node.info.id} conversation={target.agentId} />
 				<span className={ROW_END} data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 			</button>
-			<span className={cx(ROW_ACTIONS, HOVER_ACTIONS_CLASS)} data-row-actions="">
+			<span className={cn(ROW_ACTIONS, HOVER_ACTIONS_CLASS)} data-row-actions="">
 				<RailActionButton label={`Actions for ${label}`} onClick={(btn) => onRowMenu(key, menuBelow(btn))} rowKey={key} action="more" hasPopup slim>
 					<Ellipsis {...uiIcon(14)} className="shrink-0" />
 				</RailActionButton>

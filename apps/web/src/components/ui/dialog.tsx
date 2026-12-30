@@ -21,7 +21,7 @@ export const DIALOG_BACKDROP =
 	"fixed inset-0 isolate z-50 bg-black/30 transition-[opacity] duration-(--dur-dialog-in) ease-(--ease-out-quint) data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-(--dur-dialog-out) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none dark:bg-black/50";
 
 export const DIALOG_SHEET =
-	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-md border border-menu-line bg-float px-5 py-4 text-ink shadow-float outline-none transition-[opacity,scale,transform] duration-(--dur-dialog-in) ease-(--ease-out-quint) data-starting-style:opacity-0 data-starting-style:scale-[0.975] data-starting-style:[transform:translateY(4px)] data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:[transform:translateY(2px)] data-ending-style:duration-(--dur-dialog-out) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none";
+	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-md border border-menu-line bg-float px-5 py-4 text-ink shadow-popover outline-none transition-[opacity,scale,transform] duration-(--dur-dialog-in) ease-(--ease-out-quint) data-starting-style:opacity-0 data-starting-style:scale-[0.975] data-starting-style:[transform:translateY(4px)] data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:[transform:translateY(2px)] data-ending-style:duration-(--dur-dialog-out) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none";
 
 function DialogContent({
 	className,
@@ -56,7 +56,7 @@ function DialogFooter({ className, ...props }: ComponentProps<"div">) {
 }
 
 function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
-	return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-ui font-semibold break-words", className)} {...props} />;
+	return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-section font-semibold break-words", className)} {...props} />;
 }
 
 function DialogDescription({ className, ...props }: DialogPrimitive.Description.Props) {

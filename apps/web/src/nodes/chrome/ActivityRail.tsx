@@ -7,7 +7,7 @@
 import { Activity, Archive, Bot, FileText, type LucideIcon, MessageSquare, Settings, Sparkles } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { ShellDomain } from "../workspace/majorMode";
 import { connectionLabel, type FleetHealthTone, resolveFleetHealthTone } from "./FleetView";
@@ -55,7 +55,7 @@ function RailRow({ icon: Glyph, label, active, children, ...props }: { icon: Luc
 			type="button"
 			aria-label={label}
 			aria-pressed={active}
-			className={cx("flex h-7 w-full shrink-0 items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row max-sm:h-11", active && "font-medium")}
+			className={cn("flex h-7 w-full shrink-0 items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row max-sm:h-11", active && "font-medium")}
 			{...props}
 			data-active={active ? "true" : undefined}
 		>
@@ -145,7 +145,7 @@ export function ActivityRail({
 				>
 					{attentionCount > 0 && (
 						<span className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum" aria-hidden="true" data-rail-attention-count="">
-							<span className={cx(DOT, "bg-yellow-glyph")} data-rail-dot="attention" />
+							<span className={cn(DOT, "bg-yellow-glyph")} data-rail-dot="attention" />
 							{attentionCount}
 						</span>
 					)}
@@ -153,8 +153,8 @@ export function ActivityRail({
 				{showConversations && <RailRow icon={MessageSquare} label="Conversations" {...place("conversations")} />}
 				<RailRow icon={Bot} label="Bots" {...place("bots")} aria-label={botCount ? `Bots (${botSummary})` : "Bots"} {...tip(botCount ? botSummary : undefined)}>
 					{botCount > 0 && (
-						<span className={cx("flex shrink-0 items-center gap-1.5 text-meta font-medium tnum", botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle")} aria-hidden="true">
-							<span className={cx(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")} data-rail-dot="bots" />
+						<span className={cn("flex shrink-0 items-center gap-1.5 text-meta font-medium tnum", botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle")} aria-hidden="true">
+							<span className={cn(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")} data-rail-dot="bots" />
 							{botsFailed ? `${botFailed} failed` : botCount}
 						</span>
 					)}
@@ -176,9 +176,9 @@ export function ActivityRail({
 					data-health-tone={healthTone}
 					{...tip(`Active fleet · ${fleetSummary}`)}
 				>
-					<span className={cx("flex min-w-0 items-center gap-1.5 text-meta font-normal tnum", FLEET_INK[healthTone])} aria-hidden="true">
+					<span className={cn("flex min-w-0 items-center gap-1.5 text-meta font-normal tnum", FLEET_INK[healthTone])} aria-hidden="true">
 						<span
-							className={cx(DOT, connected && healthTone === "connected" && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
+							className={cn(DOT, connected && healthTone === "connected" && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
 							data-health-dot={healthTone}
 						/>
 						<span className="truncate" data-fleet-state="">

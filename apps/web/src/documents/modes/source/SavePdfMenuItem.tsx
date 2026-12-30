@@ -7,7 +7,7 @@ import {
 	DropdownMenuIcon,
 	DropdownMenuItem,
 	DropdownMenuSeparator,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
 import { baseName } from "../../../nodes/files";
 import { isFolderSession } from "../../files/folder";
 import { errorText, useStore } from "../../hooks";

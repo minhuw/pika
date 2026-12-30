@@ -1,0 +1,166 @@
+/**
+ * Canonical Pika UI primitive and composite library (`apps/web/src/components/ui/`), built on `@base-ui/react` + CVA + Tailwind 4.
+ * Internal files in `components/ui/` import sibling modules directly (never `./index`) to avoid circular dependencies.
+ */
+export { ActionRow, type ActionRowMenuItem, type ActionRowProps } from "./action-row";
+export {
+	AlertDialog,
+	AlertDialogClose,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogTitle,
+} from "./alert-dialog";
+export { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } from "./autocomplete";
+export { Badge, badgeVariants } from "./badge";
+export { Button, type ButtonProps, buttonVariants, IconButton, type IconButtonProps } from "./button";
+export { Callout, DismissibleNotice, type Tone } from "./callout";
+export { Checkbox } from "./checkbox";
+export { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./collapsible";
+export {
+	Combobox,
+	ComboboxCollection,
+	ComboboxContent,
+	ComboboxEmpty,
+	ComboboxGroup,
+	ComboboxGroupLabel,
+	ComboboxInput,
+	ComboboxItem,
+	ComboboxItemIndicator,
+	ComboboxList,
+	ComboboxSeparator,
+	ComboboxTrigger,
+	ComboboxValue,
+	useComboboxFilter,
+} from "./combobox";
+export {
+	ComposerFrame,
+	type ComposerFrameProps,
+	ComposerSubmitButton,
+	type ComposerSubmitButtonProps,
+} from "./composer-frame";
+export { ConfirmDialog } from "./confirm-dialog";
+export {
+	DIALOG_BACKDROP,
+	DIALOG_SHEET,
+	Dialog,
+	DialogClose,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogTitle,
+} from "./dialog";
+export {
+	DRAWER_BACKDROP,
+	Drawer,
+	DrawerBackdrop,
+	DrawerClose,
+	DrawerContent,
+	DrawerDescription,
+	type DrawerSide,
+	DrawerTitle,
+	DrawerTrigger,
+} from "./drawer";
+export {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuHint,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+	DropdownMenuShortcut,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger,
+	DropdownMenuTrigger,
+} from "./dropdown-menu";
+export { EmptyState, ErrorState } from "./empty-state";
+export {
+	Field,
+	type FieldProps,
+	FormError,
+	type FormErrorProps,
+	FormField,
+	type FormFieldProps,
+	firstFieldError,
+	firstFormError,
+} from "./form-field";
+export { INPUT, Input, type InputProps } from "./input";
+export { PAGE_COLUMN, Page, PageTitle } from "./page";
+export { PaneHeader, type PaneHeaderProps } from "./pane-header";
+export { Popover, PopoverContent, PopoverTrigger } from "./popover";
+export { PortalContainer, usePortalContainer } from "./portal";
+export { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "./preview-card";
+export { Properties, type Property } from "./properties";
+export { SaveBar, type SaveBarProps } from "./save-bar";
+export {
+	Disclosure,
+	type DisclosureProps,
+	Row,
+	RowList,
+	type RowListProps,
+	type RowProps,
+	Section,
+	type SectionProps,
+} from "./section";
+export {
+	SegmentedControl,
+	SegmentedControlItem,
+	type SegmentedControlItemProps,
+	type SegmentedControlProps,
+	type SegmentedOption,
+} from "./segmented-control";
+export {
+	Select,
+	SelectContent,
+	SelectGroup,
+	SelectIcon,
+	SelectItem,
+	SelectLabel,
+	SelectSeparator,
+	SelectTrigger,
+	SelectValue,
+	selectTriggerVariants,
+} from "./select";
+export { Skeleton, SkeletonLines } from "./skeleton";
+export {
+	MetaLine,
+	type MetaLineProps,
+	StatusDot,
+	type StatusDotProps,
+	StatusLabel,
+	type StatusLabelProps,
+	type StatusTone,
+} from "./status";
+export { Switch } from "./switch";
+export {
+	Tabs,
+	TabsIndicator,
+	TabsList,
+	TabsPanel,
+	TabsTab,
+	type TabsVariant,
+	tabsListVariants,
+	tabsTabVariants,
+} from "./tabs";
+export { TEXTAREA, Textarea, type TextareaProps } from "./textarea";
+export {
+	type AppToastData,
+	AppToastProvider,
+	createToastManager,
+	type ShowToastOptions,
+	Toast,
+	ToastAction,
+	type ToastController,
+	ToastProvider,
+	ToastTitle,
+	ToastViewport,
+	toast,
+	useToast,
+	useToastManager,
+} from "./toast";
+export { ToggleGroup, ToggleGroupItem, toggleGroupItemVariants, toggleGroupVariants } from "./toggle-group";
+export { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
+export { cn } from "./utils";

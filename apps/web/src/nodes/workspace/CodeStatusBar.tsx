@@ -7,7 +7,7 @@
 import { AlertTriangle, CircleX, GitBranch, Lock } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import { type ClientRole, sanitize } from "../contract";
@@ -94,7 +94,7 @@ export function CodeStatusBar({
 						<button
 							type="button"
 							onClick={(event) => onOpenPlaceMenu(event.currentTarget)}
-							className={cx(ITEM_BTN, "max-w-[180px]")}
+							className={cn(ITEM_BTN, "max-w-[180px]")}
 							{...tip("Switch worktree / branch")}
 							data-status-branch=""
 						>
@@ -102,7 +102,7 @@ export function CodeStatusBar({
 							<span className="truncate font-medium">{sanitize(branch)}</span>
 						</button>
 					) : (
-						<span className={cx(ITEM_STATIC, "max-w-[180px]")} data-status-branch="">
+						<span className={cn(ITEM_STATIC, "max-w-[180px]")} data-status-branch="">
 							<GitBranch {...uiIcon(14)} className="shrink-0" />
 							<span className="truncate font-medium">{sanitize(branch)}</span>
 						</span>
@@ -134,13 +134,13 @@ export function CodeStatusBar({
 						aria-label={`Problems: ${counts.errors} errors, ${counts.warnings} warnings`}
 						{...tip("Go to next problem (F8)")}
 						data-status-problems=""
-						className={cx(ITEM_BTN, "gap-1.5 disabled:hover:bg-transparent disabled:hover:text-muted")}
+						className={cn(ITEM_BTN, "gap-1.5 disabled:hover:bg-transparent disabled:hover:text-muted")}
 					>
-						<span className={cx("inline-flex items-center gap-0.5 tnum", counts.errors > 0 && "text-red")}>
+						<span className={cn("inline-flex items-center gap-0.5 tnum", counts.errors > 0 && "text-red")}>
 							<CircleX {...uiIcon(14)} className="shrink-0" />
 							<span data-status-errors={counts.errors}>{counts.errors}</span>
 						</span>
-						<span className={cx("inline-flex items-center gap-0.5 tnum", counts.warnings > 0 && "text-yellow")}>
+						<span className={cn("inline-flex items-center gap-0.5 tnum", counts.warnings > 0 && "text-yellow")}>
 							<AlertTriangle {...uiIcon(14)} className="shrink-0" />
 							<span data-status-warnings={counts.warnings}>{counts.warnings}</span>
 						</span>
@@ -171,20 +171,20 @@ export function CodeStatusBar({
 								<span>Read-only</span>
 							</span>
 						)}
-						<span className={cx(ITEM_STATIC, "tnum")} data-status-cursor="">
+						<span className={cn(ITEM_STATIC, "tnum")} data-status-cursor="">
 							Ln {liveStatus.line}, Col {liveStatus.column}
 							{selectionLabel ? ` ${selectionLabel}` : ""}
 						</span>
-						<span className={cx(ITEM_STATIC, "tnum hidden sm:inline-flex")} data-status-indent="">
+						<span className={cn(ITEM_STATIC, "tnum hidden sm:inline-flex")} data-status-indent="">
 							{liveStatus.insertSpaces ? `Spaces: ${liveStatus.tabSize}` : `Tab Size: ${liveStatus.tabSize}`}
 						</span>
-						<span className={cx(ITEM_STATIC, "hidden md:inline-flex")} data-status-encoding="">
+						<span className={cn(ITEM_STATIC, "hidden md:inline-flex")} data-status-encoding="">
 							{liveStatus.encoding}
 						</span>
-						<span className={cx(ITEM_STATIC, "hidden sm:inline-flex")} data-status-eol="">
+						<span className={cn(ITEM_STATIC, "hidden sm:inline-flex")} data-status-eol="">
 							{liveStatus.eol}
 						</span>
-						<span className={cx(ITEM_STATIC, "font-medium text-ink")} data-status-language="">
+						<span className={cn(ITEM_STATIC, "font-medium text-ink")} data-status-language="">
 							{liveStatus.languageLabel}
 						</span>
 					</>

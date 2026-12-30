@@ -1,6 +1,6 @@
 import { ICON_NAMES, ICONS } from "@pika/docs-diagram";
 import { useState } from "react";
-import { Input } from "../../../components/ui-shadcn/input";
+import { Input } from "../../../components/ui/input";
 import { Tool } from "../../canvas/controls";
 import { isComposing, useComposition } from "../../hooks";
 

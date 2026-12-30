@@ -1,10 +1,10 @@
 import { ArrowUp, ChevronRight, Home } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Icons, uiIcon } from "../../components/icons";
-import { Button } from "../../components/ui-shadcn/button";
-import { Combobox, ComboboxInput, ComboboxItem, ComboboxList } from "../../components/ui-shadcn/combobox";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../components/ui-shadcn/dialog";
-import { cn } from "../../components/ui-shadcn/utils";
+import { Button } from "../../components/ui/button";
+import { Combobox, ComboboxInput, ComboboxItem, ComboboxList } from "../../components/ui/combobox";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
+import { cn } from "../../components/ui/utils";
 import { homePath } from "../client";
 import { dirName, expandHome, joinPath } from "../files";
 

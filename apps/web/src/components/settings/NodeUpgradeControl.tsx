@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { NodeRequestError } from "../../nodes/channel";
 import type { NodesClient } from "../../nodes/client";
 import type { NodeUpgradeResult, NodeUpgradeStatusResult } from "../../nodes/contract";
-import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
-import { Callout, Pill, Switch } from "../ui";
-import { Button } from "../ui-shadcn/button";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
+import { Callout, Switch } from "../ui";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Row, RowList } from "../ui/section";
 
 export interface NodeUpgradeControlProps {
 	nodeId: string;
@@ -112,26 +114,26 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 
 	const statusBadge = (() => {
 		if (upgrading || status?.state === "upgrading" || upgradeResult?.status === "upgrading") {
-			return <Pill tone="accent">Updating…</Pill>;
+			return <Badge variant="accent">Updating…</Badge>;
 		}
 		if (status?.state === "staged" && status.stagedVersion) {
-			return <Pill tone="accent">v{status.stagedVersion} staged · waiting for idle</Pill>;
+			return <Badge variant="accent">v{status.stagedVersion} staged · waiting for idle</Badge>;
 		}
 		if (hasUpdate && targetVersion) {
-			return <Pill tone="accent">v{targetVersion} available</Pill>;
+			return <Badge variant="accent">v{targetVersion} available</Badge>;
 		}
 		if (status?.state === "checking" || checking) {
-			return <Pill tone="neutral">Checking…</Pill>;
+			return <Badge variant="neutral">Checking…</Badge>;
 		}
 		if (upgradeResult?.status === "up_to_date" || (status && status.lastCheckedAt && status.state === "idle")) {
-			return <Pill tone="green">Up to date</Pill>;
+			return <Badge variant="green">Up to date</Badge>;
 		}
 		return null;
 	})();
 
 	return (
-		<div data-node-upgrade-section={nodeId}>
-			<SettingRow
+		<RowList data-node-upgrade-section={nodeId}>
+			<Row
 				stackOnMobile
 				title="Node software"
 				description={
@@ -207,10 +209,10 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 						</Callout>
 					</div>
 				)}
-			</SettingRow>
+			</Row>
 
 			{!statusUnsupported && status && (
-				<SettingRow
+				<Row
 					title="Auto-upgrade when idle"
 					description={
 						status.managedRuntime
@@ -229,6 +231,6 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 					}
 				/>
 			)}
-		</div>
+		</RowList>
 	);
 }

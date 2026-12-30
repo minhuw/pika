@@ -5,7 +5,7 @@ import type { RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { KeycapGroup } from "../Keycap";
 import { PlainTextarea } from "../PlainField";
-import { cx } from "../ui";
+import { cn } from "../ui";
 import { formatBotRoutingSummary, memberDevice } from "./helpers";
 import { RepBadge } from "./primitives";
 import type { DmThread, ReplyDraft, ThreadSelection } from "./types";
@@ -69,14 +69,14 @@ export function Composer({
 					<div
 						role="status"
 						data-imessage-bot-routing=""
-						className={cx(
+						className={cn(
 							"mb-2 flex items-start gap-2 rounded-sm px-3 py-1.5 text-meta",
 							botRouting.suppressedBots.length > 0 ? "bg-yellow-soft text-ink" : "bg-soft text-ink",
 						)}
 					>
 						<Bot
 							{...uiIcon(14)}
-							className={cx(
+							className={cn(
 								"mt-0.5 shrink-0",
 								botRouting.suppressedBots.length > 0 ? "text-yellow" : "text-blue",
 							)}
@@ -124,7 +124,7 @@ export function Composer({
 											onClick={() => composer.onInsertMention(candidate)}
 											data-imessage-mention-option={candidate.token}
 											data-imessage-mention-kind={kind}
-											className={cx(
+											className={cn(
 												"flex h-7 w-full items-center gap-2 rounded-sm px-2.5 text-left text-meta transition-colors duration-[100ms] max-sm:h-11",
 												active ? "bg-menu-hi text-ink" : "text-ink hover:bg-hover",
 											)}
@@ -178,7 +178,7 @@ export function Composer({
 										data-imessage-notify-chip="all"
 										aria-pressed={composer.selectedMentions.has("all")}
 										title="Humans & agents only — never wakes Bots"
-										className={cx(
+										className={cn(
 											"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 											composer.selectedMentions.has("all")
 												? "bg-accent text-on-accent"
@@ -198,7 +198,7 @@ export function Composer({
 												composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)
 											}
 											title="Notify the room's representative"
-											className={cx(
+											className={cn(
 												"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 												composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)
 													? "bg-accent text-on-accent"
@@ -221,7 +221,7 @@ export function Composer({
 												data-imessage-notify-chip={m.sessionId}
 												aria-pressed={active}
 												title={[relayTitle(m), m.project, memberDevice(m)].filter(Boolean).join(" · ") || m.sessionId}
-												className={cx(
+												className={cn(
 													"inline-flex h-6 max-w-[22ch] items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 													active
 														? "bg-accent text-on-accent"
@@ -270,7 +270,7 @@ export function Composer({
 								aria-pressed={composer.urgent}
 								data-imessage-urgent=""
 								title="Steer into a busy session's current turn instead of waiting for it to finish"
-								className={cx(
+								className={cn(
 									"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] max-sm:h-11",
 									composer.urgent
 										? "bg-red-soft text-red"
@@ -286,7 +286,7 @@ export function Composer({
 							</span>
 							<span
 								data-imessage-bytes=""
-								className={cx("tnum ml-auto text-meta", composer.tooLong ? "font-medium text-red" : "text-subtle")}
+								className={cn("tnum ml-auto text-meta", composer.tooLong ? "font-medium text-red" : "text-subtle")}
 							>
 								{formatBytes(composer.bytes)} / 32 KB
 							</span>
@@ -317,7 +317,7 @@ export function Composer({
 					<p
 						data-imessage-feedback={composer.sendFeedback.tone}
 						role={composer.sendFeedback.tone === "error" ? "alert" : "status"}
-						className={cx("mt-1.5 text-meta", composer.sendFeedback.tone === "error" ? "text-red" : "text-muted")}
+						className={cn("mt-1.5 text-meta", composer.sendFeedback.tone === "error" ? "text-red" : "text-muted")}
 					>
 						{composer.sendFeedback.message}
 					</p>

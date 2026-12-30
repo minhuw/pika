@@ -1,6 +1,6 @@
 /** The typeset pages. Each page is an image, so nothing in a document can run or reach the page around it. */
 import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import type { ModeShell } from "../../mode";
 import { errorText, useStore } from "../../hooks";
 import type { SourceController } from "../source/controller";
@@ -100,7 +100,7 @@ function Page({ controller, page, index, scale, resolution, failed, root, marks,
 		<div
 			ref={box}
 			// White paper without content would look like an empty document.
-			className={cx("relative mx-auto shrink-0", !missing && "bg-white shadow-composer")}
+			className={cn("relative mx-auto shrink-0", !missing && "bg-white shadow-composer")}
 			style={{ width: page.width * scale, height: page.height * scale }}
 			data-typst-page={index + 1}
 		>

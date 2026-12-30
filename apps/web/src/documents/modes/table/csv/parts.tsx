@@ -1,10 +1,10 @@
 /** What the two CSV dialogs share. */
 import type { InvalidCsvCell } from "@pika/documents/table";
 import type { ReactNode } from "react";
-import { Checkbox } from "../../../../components/ui-shadcn/checkbox";
-import { DialogContent, DialogTitle } from "../../../../components/ui-shadcn/dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../../components/ui-shadcn/select";
-import { cn } from "../../../../components/ui-shadcn/utils";
+import { Checkbox } from "../../../../components/ui/checkbox";
+import { DialogContent, DialogTitle } from "../../../../components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../../components/ui/select";
+import { cn } from "../../../../components/ui/utils";
 import { sanitize } from "../../../../nodes/contract";
 import type { CsvProblem } from "./errors";
 

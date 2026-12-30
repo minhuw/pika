@@ -2,13 +2,13 @@
 import { decodeSource, replaceAll, sourceAnchor, standalonePage, webModule, webSource } from "@pika/docs-source";
 import { Check, Monitor, MousePointer2, Smartphone, SquareDashedMousePointer, Tablet } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui-shadcn/dropdown-menu";
+import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
+import { SegmentedControl, SegmentedControlItem } from "../../../components/ui/segmented-control";
 import { usePhoneViewport } from "../../../lib/phone";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { changedRange } from "../../changedText";
 import { useStore } from "../../hooks";
 import type { DocumentMode, ModeProps } from "../../mode";
-import { Switch, SwitchItem } from "../../Switch";
 import type { Device } from "../source/layout";
 import { ViewSwitch } from "../source/ViewSwitch";
 import { WebCanvas } from "./Canvas";
@@ -33,20 +33,34 @@ function WebToolbar({ session }: ModeProps) {
 			<ViewSwitch view={view} onChange={(next) => controller.patch({ view: next })} />
 			{view !== "source" && (
 				<>
-					{enclosed === true && <Switch label="Pointer" value={pointer} onChoose={(next: WebState["pointer"]) => controller.patch({ pointer: next })}>
-						{POINTER_ITEMS.map(({ id, label, Icon }) => (
-							<SwitchItem key={id} icon value={id} aria-label={label} {...tip(label)}>
-								<Icon {...uiIcon(14)} />
-							</SwitchItem>
-						))}
-					</Switch>}
-					<Switch label="Width of the page" value={device} onChoose={(next: Device) => controller.patch({ device: next })}>
+					{enclosed === true && (
+						<SegmentedControl
+							label="Pointer"
+							value={pointer}
+							onChange={(next: WebState["pointer"]) => controller.patch({ pointer: next })}
+							size="sm"
+							variant="quiet"
+						>
+							{POINTER_ITEMS.map(({ id, label, Icon }) => (
+								<SegmentedControlItem key={id} icon value={id} aria-label={label} {...tip(label)}>
+									<Icon {...uiIcon(14)} />
+								</SegmentedControlItem>
+							))}
+						</SegmentedControl>
+					)}
+					<SegmentedControl
+						label="Width of the page"
+						value={device}
+						onChange={(next: Device) => controller.patch({ device: next })}
+						size="sm"
+						variant="quiet"
+					>
 						{DEVICE_ITEMS.map(({ id, label, Icon }) => (
-							<SwitchItem key={id} icon value={id} aria-label={label} {...tip(label)}>
+							<SegmentedControlItem key={id} icon value={id} aria-label={label} {...tip(label)}>
 								<Icon {...uiIcon(14)} />
-							</SwitchItem>
+							</SegmentedControlItem>
 						))}
-					</Switch>
+					</SegmentedControl>
 				</>
 			)}
 		</div>

@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon, type IconName } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
-import { cx, Pill } from "../components/ui";
+import { Badge, cn } from "../components/ui";
 import { useCopyFeedback } from "../lib/clipboard";
 import { deviceLabel } from "../lib/devices";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
@@ -17,7 +17,7 @@ export type SessionViewMode = "trajectory" | "transcript" | "agents";
 
 function Chip({ icon, children, title, className }: { icon: IconName; children: ReactNode; title?: string; className?: string }) {
 	return (
-		<span className={cx("inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted", className)} title={title}>
+		<span className={cn("inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted", className)} title={title}>
 			<Icon name={icon} size={14} className="shrink-0 opacity-80" />
 			{children}
 		</span>
@@ -184,13 +184,13 @@ function Tile({
 }) {
 	return (
 		<div
-			className={cx("group relative inline-flex min-w-0 items-baseline gap-x-1.5 py-0.5", primary && "pr-1")}
+			className={cn("group relative inline-flex min-w-0 items-baseline gap-x-1.5 py-0.5", primary && "pr-1")}
 			data-kpi={kpi}
 			title={title}
 		>
 			<span className="shrink-0 text-meta text-muted">{label}</span>
 			<span
-				className={cx(
+				className={cn(
 					"tnum shrink-0 leading-none font-semibold text-ink",
 					primary ? "text-read" : "text-ui",
 				)}
@@ -267,7 +267,7 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 			>
 				{TOKEN_PARTS.map(([key, label, color]) => (
 					<span key={key} className="flex items-center gap-2 py-0.5">
-						<span className={cx("size-2 rounded-[2px]", color)} />
+						<span className={cn("size-2 rounded-[2px]", color)} />
 						<span className="text-muted">{label}</span>
 						<span className="mono tnum ml-auto text-meta text-ink">{tokens[key].toLocaleString("en-US")}</span>
 					</span>
@@ -429,7 +429,7 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 					data-trace-truncated=""
 					title="This trace payload was capped at the server response budget; switch to Transcript to inspect all entries."
 				>
-					<Pill tone="yellow">Partial trace</Pill>
+					<Badge variant="yellow">Partial trace</Badge>
 				</span>
 			)}
 		</div>
@@ -457,7 +457,7 @@ export function ViewSwitch({ view, onChange, agents = false }: { view: SessionVi
 					role="radio"
 					aria-checked={view === value}
 					onClick={() => onChange(value)}
-					className={cx(
+					className={cn(
 						"inline-flex items-center justify-center rounded-xs px-3 text-ui font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph",
 						view === value ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 					)}

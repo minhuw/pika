@@ -1,7 +1,7 @@
 import { type ReactNode, useMemo } from "react";
 import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
-import { cx } from "../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
+import { cn } from "../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import type { SwitcherEntry } from "../../nodes/chrome/ModeArcSwitcher";
@@ -435,7 +435,7 @@ export function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
 		<span
-			className={cx("inline-flex items-center gap-1 text-meta font-medium", ink[mark] ?? "text-muted")}
+			className={cn("inline-flex items-center gap-1 text-meta font-medium", ink[mark] ?? "text-muted")}
 			data-pane-badge={mark}
 		>
 			<StatusGlyph mark={mark} size={14} />

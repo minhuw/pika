@@ -2,10 +2,10 @@
 import { authorKey, type Sort, TABLE_LIMITS, type TableSchema, type TableView, type ViewSettings } from "@pika/documents/table";
 import { ArrowDown, ArrowUp, MoreHorizontal, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button } from "../../../components/ui-shadcn/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui-shadcn/dropdown-menu";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Switch } from "../../../components/ui-shadcn/switch";
+import { Button } from "../../../components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
+import { Input } from "../../../components/ui/input";
+import { Switch } from "../../../components/ui/switch";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { useComposition, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";

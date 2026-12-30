@@ -10,8 +10,8 @@ import type { MemoryTables } from "@pika/docs-table/memory";
 import type { AgentRowEdit } from "@pika/documents/table";
 import { createMemoryDocuments, type MemoryDocuments } from "@pika/documents/memory";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
@@ -305,7 +305,7 @@ function AgentBar({ backend, documentId, agent }: { backend: MemoryDocuments; do
 			>
 				{theme === "dark" ? "Light" : "Dark"}
 			</Button>
-			<output className={cx("max-w-[280px] truncate font-mono text-[11px] text-muted")}>{result}</output>
+			<output className={cn("max-w-[280px] truncate font-mono text-[11px] text-muted")}>{result}</output>
 		</div>
 	);
 }

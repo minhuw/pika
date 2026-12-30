@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "../components/icons";
-import { Callout, cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Callout, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import type { NodesClient, NodeView } from "./client";
 import type { ParsedPairLink } from "./contract";
@@ -796,7 +796,7 @@ export function PairFlow({ client, parsed, view, onCancel, onConnected }: PairFl
 				</div>
 			)}
 
-			<div className={cx("mt-5 flex items-center gap-2 max-sm:flex-col max-sm:items-stretch")}>
+			<div className={cn("mt-5 flex items-center gap-2 max-sm:flex-col max-sm:items-stretch")}>
 				<Button
 					ref={cancelRef}
 					type="button"

@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { sanitize } from "../../contract";
 import { fmtDurationMs, TURN_WALL_PHASES, type AgentToolStatsTelemetry, type AgentTurnTelemetry } from "./types";
 
@@ -107,7 +107,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 					)}
 
 					{sortedTools.length > 0 && (
-						<div className={cx("mt-2.5", wallSplit && "border-t border-line pt-2.5")} data-tool-breakdown-list="">
+						<div className={cn("mt-2.5", wallSplit && "border-t border-line pt-2.5")} data-tool-breakdown-list="">
 							<div className="mb-1 flex items-center gap-2 text-meta text-subtle">
 								<span className="min-w-0 flex-1">Tool</span>
 								{showShareBar && <span className="w-11 shrink-0" aria-hidden="true" />}
@@ -166,7 +166,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 											className="group -mx-1.5 flex w-[calc(100%+12px)] items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
 										>
 											<span
-												className={cx(
+												className={cn(
 													"shrink-0 rounded-xs px-1.5 py-px font-mono text-meta",
 													spot.isError ? "bg-red-soft font-medium text-red" : "bg-soft text-muted",
 												)}
@@ -178,7 +178,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 												{displaySummary}
 											</span>
 											<span
-												className={cx(
+												className={cn(
 													"shrink-0 font-mono text-meta font-medium tnum",
 													spot.isError ? "text-red" : "text-ink",
 												)}

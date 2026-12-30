@@ -7,7 +7,7 @@ import { formatError, names, senderName, threadSelectionKey } from "../../compon
 import { RepBadge } from "../../components/messenger/primitives";
 import { useThreadDraft } from "../../components/messenger/useThreadDraft";
 import { PlainInput, PlainTextarea } from "../../components/PlainField";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
 import { isComposing } from "../../lib/composition";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -234,7 +234,7 @@ export function InspectorRoomDrilldown({
 								type="button"
 								onClick={() => toggleMention("all")}
 								aria-pressed={selectedMentions.has("all")}
-								className={cx(
+								className={cn(
 									"inline-flex h-6 items-center rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 									selectedMentions.has("all") ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 								)}
@@ -250,7 +250,7 @@ export function InspectorRoomDrilldown({
 										type="button"
 										onClick={() => toggleMention(m.sessionId)}
 										aria-pressed={active}
-										className={cx(
+										className={cn(
 											"inline-flex h-6 max-w-[160px] items-center gap-1 rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 											active ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 										)}
@@ -348,7 +348,7 @@ function MemoryNoteDrillCard({
 					) : null}
 				</div>
 				{note.hook && (
-					<p className={cx("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>
+					<p className={cn("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>
 				)}
 				<div className="flex items-center justify-between gap-2 font-sans text-meta text-subtle tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
@@ -497,7 +497,7 @@ export function InspectorMemoryDrilldown({
 					type="button"
 					onClick={() => setActiveTab("__recent__")}
 					data-memory-scope-tab="recent"
-					className={cx(
+					className={cn(
 						"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
 						activeTab === "__recent__" ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 					)}
@@ -517,7 +517,7 @@ export function InspectorMemoryDrilldown({
 								if (!memory.notesByScope.has(scope.key)) memory.loadScope?.(scope.key);
 							}}
 							data-memory-scope-tab={scope.key}
-							className={cx(
+							className={cn(
 								"inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
 								active ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 							)}
@@ -549,7 +549,7 @@ export function InspectorMemoryDrilldown({
 						</div>
 						<div className="h-[3px] overflow-hidden rounded-full bg-hover">
 							<div
-								className={cx("h-full rounded-full", budgetLine.over ? "bg-red-glyph" : "bg-ink/45")}
+								className={cn("h-full rounded-full", budgetLine.over ? "bg-red-glyph" : "bg-ink/45")}
 								style={{ width: `${budgetLine.pct}%` }}
 							/>
 						</div>

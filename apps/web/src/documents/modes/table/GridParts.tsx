@@ -18,7 +18,7 @@ import {
 	UserRound,
 } from "lucide-react";
 import { type MouseEvent, memo } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { CellView, formatNumber, GroupName, SummaryView, shownText } from "./CellView";
 import type { ShownColumn } from "./columns";
 import { GUTTER_WIDTH, ROW_HEIGHT, type Span } from "./geometry";
@@ -72,7 +72,7 @@ export function HeaderCell({
 		<div
 			role="columnheader"
 			aria-colindex={col + 2}
-			className={cx(
+			className={cn(
 				"group/header flex h-full items-center gap-2 border-r border-line px-2 text-ui text-muted hover:bg-hover",
 				left !== undefined ? "absolute top-0" : "relative shrink-0",
 				selected && "bg-accent-soft text-ink",
@@ -90,7 +90,7 @@ export function HeaderCell({
 					tabIndex={-1}
 					aria-label={`Menu of ${column.name}`}
 					onClick={(event: MouseEvent<HTMLElement>) => onMenu(column.id, event.currentTarget)}
-					className={cx(
+					className={cn(
 						"absolute right-2 flex size-6 items-center justify-center rounded-xs bg-soft hover:text-ink focus-visible:opacity-100",
 						selected ? "opacity-100" : "opacity-0 group-hover/header:opacity-100",
 					)}
@@ -141,7 +141,7 @@ export const GridRow = memo(function GridRow({
 				role="gridcell"
 				aria-colindex={col + 2}
 				aria-selected={caret === col}
-				className={cx(
+				className={cn(
 					"flex h-full items-center overflow-hidden border-r border-line px-2 text-ui whitespace-nowrap",
 					col > 0 ? "absolute top-0" : "relative",
 					stale ? "bg-mark-wait" : markLook(mark),
@@ -167,7 +167,7 @@ export const GridRow = memo(function GridRow({
 						tabIndex={-1}
 						aria-label={`Open the page of row ${index + 1}`}
 						onClick={(event) => onOpen(row, event.detail)}
-						className={cx(
+						className={cn(
 							"absolute h-6 rounded-xs border border-line bg-raised px-1 text-meta text-muted hover:text-ink",
 							mark?.thread && mark.change ? "right-[52px]" : mark ? "right-7" : "right-0.5",
 							caret < 0 && "opacity-0 group-hover/row:opacity-100",
@@ -188,7 +188,7 @@ export const GridRow = memo(function GridRow({
 			aria-rowindex={line + 2}
 			aria-busy={row ? undefined : true}
 			aria-disabled={row?.deleted ? true : undefined}
-			className={cx("group/row absolute left-0 border-b border-line [contain:layout_style]", row?.deleted && "text-subtle line-through")}
+			className={cn("group/row absolute left-0 border-b border-line [contain:layout_style]", row?.deleted && "text-subtle line-through")}
 			style={{ top: line * ROW_HEIGHT, width, height: ROW_HEIGHT }}
 			data-row={row?.id}
 			data-moved={row?.moved ? "" : undefined}
@@ -197,7 +197,7 @@ export const GridRow = memo(function GridRow({
 				<div
 					role="rowheader"
 					aria-colindex={1}
-					className={cx(
+					className={cn(
 						"relative flex h-full shrink-0 items-center justify-end pr-2 text-meta tnum",
 						row?.moved ? "text-ink" : "text-subtle",
 						marks.row?.change && markLook(marks.row),
@@ -345,11 +345,11 @@ export function Highlight({
 	const to = frozen ? 0 : right;
 	if (frozen ? left > 0 : to < from) return null;
 	const style = { top: lines.from * ROW_HEIGHT, height: (lines.to - lines.from) * ROW_HEIGHT, width: offsets[to + 1]! - offsets[from]! };
-	const look = cx("pointer-events-none", caret ? "border-2 border-accent" : "bg-accent-soft");
-	if (!frozen) return <div role="presentation" className={cx("absolute z-[5]", look)} style={{ ...style, left: offsets[from] }} />;
+	const look = cn("pointer-events-none", caret ? "border-2 border-accent" : "bg-accent-soft");
+	if (!frozen) return <div role="presentation" className={cn("absolute z-[5]", look)} style={{ ...style, left: offsets[from] }} />;
 	return (
 		<div role="presentation" className="pointer-events-none absolute inset-x-0 z-20" style={{ top: style.top, height: style.height }}>
-			<div className={cx("sticky h-full", look)} style={{ left: GUTTER_WIDTH, marginLeft: GUTTER_WIDTH, width: style.width }} />
+			<div className={cn("sticky h-full", look)} style={{ left: GUTTER_WIDTH, marginLeft: GUTTER_WIDTH, width: style.width }} />
 		</div>
 	);
 }

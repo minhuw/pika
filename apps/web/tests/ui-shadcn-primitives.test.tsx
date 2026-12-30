@@ -14,10 +14,10 @@ import {
 	ComboboxList,
 	ComboboxSeparator,
 	ComboboxTrigger,
-} from "../src/components/ui-shadcn/combobox";
-import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle, DrawerTrigger } from "../src/components/ui-shadcn/drawer";
-import { PortalContainer } from "../src/components/ui-shadcn/portal";
-import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../src/components/ui-shadcn/preview-card";
+} from "../src/components/ui/combobox";
+import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle, DrawerTrigger } from "../src/components/ui/drawer";
+import { PortalContainer } from "../src/components/ui/portal";
+import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../src/components/ui/preview-card";
 import {
 	Select,
 	SelectContent,
@@ -27,8 +27,8 @@ import {
 	SelectSeparator,
 	SelectTrigger,
 	SelectValue,
-} from "../src/components/ui-shadcn/select";
-import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "../src/components/ui-shadcn/tabs";
+} from "../src/components/ui/select";
+import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "../src/components/ui/tabs";
 
 const TRIGGER_ITEMS = {
 	cron: "Cron schedule",

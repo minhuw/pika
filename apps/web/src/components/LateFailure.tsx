@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { type LateReason, needsReload } from "../lib/late";
 import { Callout } from "./ui";
-import { Button } from "./ui-shadcn/button";
+import { Button } from "./ui/button";
 
 export interface LateFailureProps {
 	/** As in "The code editor". */

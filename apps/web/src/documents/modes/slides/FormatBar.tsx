@@ -35,7 +35,7 @@ import {
 import { useState } from "react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
-import { Button } from "../../../components/ui-shadcn/button";
+import { Button } from "../../../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -43,9 +43,9 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuShortcut,
-} from "../../../components/ui-shadcn/dropdown-menu";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+} from "../../../components/ui/dropdown-menu";
+import { Input } from "../../../components/ui/input";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { useComposition } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import { focusAfterChoice } from "../../returnFocus";
@@ -462,6 +462,7 @@ function LinkTool({ view, value }: { view: SlidesView; value: string | undefined
 					>
 						<Input
 							autoFocus
+							mono
 							aria-label="Address"
 							placeholder="https://"
 							{...composition}

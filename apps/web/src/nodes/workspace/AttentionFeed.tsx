@@ -15,9 +15,9 @@ import {
 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
-import { Input } from "../../components/ui-shadcn/input";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 import { tip } from "../chrome/Tooltips";
 import {
 	sanitize,
@@ -119,7 +119,7 @@ export function attentionMatchesFilter(item: AttentionItem, query: string): bool
 }
 
 function AttentionKindGlyph({ kind, className }: { kind: AttentionItemKind; className?: string }) {
-	const iconProps = { ...uiIcon(14), className: cx("shrink-0", className) };
+	const iconProps = { ...uiIcon(14), className: cn("shrink-0", className) };
 	switch (kind) {
 		case "host_approval":
 			return <ShieldAlert {...iconProps} />;
@@ -152,7 +152,7 @@ function AttentionDot({ kind }: { kind: AttentionItemKind }) {
 			aria-label={attentionKindLabel(kind)}
 			data-attention-dot={kind}
 		>
-			<span className={cx("block size-[6px] rounded-full", tone)} />
+			<span className={cn("block size-[6px] rounded-full", tone)} />
 		</span>
 	);
 }
@@ -275,7 +275,7 @@ function AttentionItemBody({
 								type="button"
 								variant="outline"
 								size="sm"
-								className={cx(btnClass, "text-red")}
+								className={cn(btnClass, "text-red")}
 								disabled={busy}
 								aria-busy={busyAction === "deny"}
 								data-attention-action="deny"
@@ -309,7 +309,7 @@ function AttentionItemBody({
 						placeholder="Type your answer…"
 						aria-label={`Answer ${title}`}
 						disabled={busy}
-						className={cx("font-sans", compact && "h-6 px-2 text-meta")}
+						className={cn("font-sans", compact && "h-6 px-2 text-meta")}
 						data-attention-answer-input={item.itemId}
 					/>
 					<div className="flex flex-wrap items-center gap-1.5">
@@ -578,7 +578,7 @@ export function AttentionSidebarRow({
 				</span>
 				<ChevronRight
 					{...uiIcon(14)}
-					className={cx(
+					className={cn(
 						"shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none",
 						expanded && "rotate-90",
 					)}
@@ -626,7 +626,7 @@ export function AttentionFeed({
 	if (ordered.length === 0) {
 		if (!emptyText) return null;
 		return (
-			<p className={cx("text-talk text-subtle", className)} data-attention-empty="">
+			<p className={cn("text-talk text-subtle", className)} data-attention-empty="">
 				{emptyText}
 			</p>
 		);
@@ -634,7 +634,7 @@ export function AttentionFeed({
 
 	if (mode === "sidebar") {
 		return (
-			<ul className={cx("space-y-0.5", className)} aria-label="Needs you items" data-attention-feed="sidebar">
+			<ul className={cn("space-y-0.5", className)} aria-label="Needs you items" data-attention-feed="sidebar">
 				{ordered.map((item) => (
 					<AttentionSidebarRow
 						key={item.itemId}
@@ -655,7 +655,7 @@ export function AttentionFeed({
 
 	return (
 		<ul
-			className={cx("divide-y divide-line rounded-sm bg-yellow-soft", className)}
+			className={cn("divide-y divide-line rounded-sm bg-yellow-soft", className)}
 			aria-label="Needs you"
 			data-attention-feed="cards"
 		>
@@ -679,7 +679,7 @@ export function AttentionFeed({
 								<span className="min-w-0 truncate text-ui font-medium text-ink">{title}</span>
 							</div>
 							<div className="flex shrink-0 items-center gap-2 text-meta text-subtle tnum">
-								<span className={cx("font-medium", isFailure ? "text-red" : "text-yellow")}>
+								<span className={cn("font-medium", isFailure ? "text-red" : "text-yellow")}>
 									{kindLabel}
 								</span>
 								<span data-attention-age={item.itemId}>{shortAgo(item.createdAt, now)}</span>

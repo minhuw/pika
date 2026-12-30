@@ -9,8 +9,8 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { ChevronDown, FileQuestion, MoreHorizontal, Plus, Search, Upload } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { Callout, ConfirmDialog, cx, SkeletonLines } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Callout, ConfirmDialog, cn, SkeletonLines } from "../components/ui";
+import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -19,7 +19,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
+} from "../components/ui/dropdown-menu";
 import { useFailure } from "../lib/hooks";
 import { sanitize } from "../nodes/contract";
 import { edits, editsAtRisk, notSaved, takeHeld } from "./held";
@@ -495,7 +495,7 @@ export function DocumentsList({
 											>
 												<Icon {...uiIcon()} className="shrink-0 text-muted" />
 												<span className="min-w-0 flex-1">
-													<span className={cx("block truncate text-ui font-medium", canOpen ? "text-ink" : "text-muted")} title={title}>{title}</span>
+													<span className={cn("block truncate text-ui font-medium", canOpen ? "text-ink" : "text-muted")} title={title}>{title}</span>
 													<span className="block truncate text-meta text-subtle">
 														{mark && (
 															<span className={item.deleted ? "text-red" : "text-yellow"} data-document-mark={item.deleted ? "deleted" : "waiting"}>

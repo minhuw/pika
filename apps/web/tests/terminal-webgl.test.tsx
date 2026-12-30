@@ -2,6 +2,7 @@ import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
+import { WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
 import type { Renderer } from "../src/nodes/renderer";
 import { resetWebgl2AvailableCacheForTest, TerminalView, webgl2Available } from "../src/nodes/TerminalView";
 import { createCanvas2dStub } from "./setup";
@@ -105,7 +106,7 @@ describe("TerminalView WebGL2 probing", () => {
 		await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
 		const term = open.mock.contexts[0] as Terminal;
 		view.rerender(<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
-		expect(term.options.theme.background).toBe("#ffffff");
+		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.light.ground);
 		expect(warn).not.toHaveBeenCalled();
 		view.unmount();
 	});

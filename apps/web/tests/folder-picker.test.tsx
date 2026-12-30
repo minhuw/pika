@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Dialog, DialogContent, DialogTitle } from "../src/components/ui-shadcn/dialog";
+import { Dialog, DialogContent, DialogTitle } from "../src/components/ui/dialog";
 import { type PikaDesktopBridge, pickDesktopDirectory } from "../src/lib/desktop";
 import { FolderPathField, type FolderPathFieldProps, formatDisplayPath } from "../src/nodes/chrome/FolderPathField";
 import { FolderPickerDialog, type FolderQuickRoot } from "../src/nodes/chrome/FolderPickerDialog";

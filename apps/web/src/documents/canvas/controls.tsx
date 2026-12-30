@@ -2,9 +2,9 @@ import { COLOR_TOKENS, resolveColor, type Theme } from "@pika/docs-canvas";
 import { Check, Minus, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Input } from "../../components/ui-shadcn/input";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { cn } from "../../components/ui";
+import { Input } from "../../components/ui/input";
+import { Popover, PopoverContent } from "../../components/ui/popover";
 import { tip } from "../../nodes/chrome/Tooltips";
 import { IS_MAC } from "../../nodes/keys";
 import { isComposing, useComposition } from "../hooks";
@@ -67,7 +67,7 @@ export function Tool({
 			disabled={disabled}
 			onMouseDown={keepFocus}
 			onClick={onClick}
-			className={cx(
+			className={cn(
 				"flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm text-ui outline-none hover:bg-hover hover:text-ink disabled:opacity-50 disabled:hover:bg-transparent",
 				RING,
 				outlined ? "border border-line-strong bg-raised px-2 font-medium text-ink" : "px-1.5",
@@ -158,7 +158,7 @@ export function ColorTool({
 								aria-label={TOKEN_NAMES[token]}
 								aria-pressed={value === token}
 								onClick={() => pick(token)}
-								className={cx(
+								className={cn(
 									"flex size-6 items-center justify-center rounded-xs border outline-none",
 									RING,
 									value === token ? CHOSEN : "border-line-strong",
@@ -179,19 +179,20 @@ export function ColorTool({
 					>
 						<span className="size-6 shrink-0 rounded-xs border border-line-strong" style={{ background: free ?? "transparent" }} />
 						<Input
+							mono
 							aria-label="Colour as #rrggbb"
 							placeholder="#rrggbb"
 							{...composition}
 							value={custom}
 							onChange={(event) => setCustom(event.target.value)}
-							className="min-w-0 flex-1 font-mono"
+							className="min-w-0 flex-1"
 						/>
 					</form>
 					{none && (
 						<button
 							type="button"
 							onClick={() => pick(null)}
-							className={cx("mt-2 h-7 w-full rounded-sm text-ui text-muted outline-none hover:bg-hover hover:text-ink", RING)}
+							className={cn("mt-2 h-7 w-full rounded-sm text-ui text-muted outline-none hover:bg-hover hover:text-ink", RING)}
 						>
 							{none}
 						</button>

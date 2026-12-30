@@ -28,8 +28,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { SandboxDiagnosticRow } from "../../components/settings/NodeSandboxSettingsPanel";
-import { Callout, cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
+import { Callout, cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import { agentLabel, homePath, type NodesClient, type NodeView, paneLabel } from "../client";
 import {
 	type AgentInfo,
@@ -91,7 +91,7 @@ function MeterBar({ ratio, tone }: { ratio: number; tone?: "default" | "warn" | 
 	return (
 		<div className="h-[4px] w-full overflow-hidden rounded-full bg-soft" aria-hidden="true">
 			<div
-				className={cx(
+				className={cn(
 					"h-full rounded-full transition-[width] duration-[200ms]",
 					resolvedTone === "danger" ? "bg-red-glyph" : resolvedTone === "warn" ? "bg-yellow-glyph" : "bg-accent",
 				)}
@@ -331,7 +331,7 @@ export function MachineCanvas({
 						<div className="min-w-0 space-y-1.5">
 							<div className="flex flex-wrap items-center gap-2.5">
 								<span
-									className={cx(
+									className={cn(
 										"size-[8px] shrink-0 rounded-full",
 										online
 											? "bg-green-glyph"
@@ -347,7 +347,7 @@ export function MachineCanvas({
 									{nodeView.info.name}
 								</h1>
 								<span
-									className={cx(
+									className={cn(
 										"rounded-xs px-1.5 py-0.5 text-meta font-medium",
 										online ? "bg-green-soft text-green" : state === "error" ? "bg-red-soft text-red" : "bg-soft text-muted",
 									)}
@@ -525,7 +525,7 @@ export function MachineCanvas({
 									</span>
 									{primaryDisk && (
 										<span
-											className={cx(
+											className={cn(
 												"font-mono tnum",
 												primaryDisk.lowSpace ? "font-semibold text-red" : "text-subtle",
 											)}
@@ -610,7 +610,7 @@ export function MachineCanvas({
 											role="tab"
 											aria-selected={agentFilter === "all"}
 											onClick={() => setAgentFilter("all")}
-											className={cx(
+											className={cn(
 												"h-6 rounded-xs px-2 font-medium transition-colors",
 												agentFilter === "all" ? "bg-raised text-ink" : "text-muted hover:text-ink",
 											)}
@@ -622,7 +622,7 @@ export function MachineCanvas({
 											role="tab"
 											aria-selected={agentFilter === "active"}
 											onClick={() => setAgentFilter("active")}
-											className={cx(
+											className={cn(
 												"h-6 rounded-xs px-2 font-medium transition-colors",
 												agentFilter === "active" ? "bg-raised text-ink" : "text-muted hover:text-ink",
 											)}
@@ -686,7 +686,7 @@ export function MachineCanvas({
 													<span className="flex items-center gap-2">
 														<span className="truncate text-ui font-medium text-ink">{agentLabel(agent, home)}</span>
 														<span
-															className={cx(
+															className={cn(
 																"shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium",
 																badge.tone === "blue"
 																	? "bg-blue-soft text-blue"
@@ -927,7 +927,7 @@ export function MachineCanvas({
 										{extraDisks.map((disk) => (
 											<li key={disk.path} className="flex items-center justify-between gap-3 px-3.5 py-2">
 												<span className="min-w-0 truncate font-mono text-muted">{homePath(sanitize(disk.path), home)}</span>
-												<span className={cx("shrink-0 font-mono", disk.lowSpace ? "font-semibold text-red" : "text-ink")}>
+												<span className={cn("shrink-0 font-mono", disk.lowSpace ? "font-semibold text-red" : "text-ink")}>
 													{formatBytes(disk.freeBytes)} free ({disk.freePercent.toFixed(0)}%)
 												</span>
 											</li>

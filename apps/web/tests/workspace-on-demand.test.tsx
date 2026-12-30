@@ -1,6 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { useEffect, useState, type ReactElement } from "react";
 import { describe, expect, it } from "vitest";
+import { AppToastProvider } from "../src/components/ui/toast";
 import { onDemand } from "../src/lib/onDemand";
 import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../src/nodes/chrome/OnDemand";
 import type { NodeFiles } from "../src/nodes/files";
@@ -21,7 +22,7 @@ const OVERLAYS: [string, () => ReactElement, () => HTMLElement | Promise<HTMLEle
 	["Remove worktree", () => <RemoveWorktreeDialog nodeName="mac" path={`${DEFAULT_HOME}/code/atlas-fix`} home={DEFAULT_HOME} branch="fix" prunable={false} liveTerminals={0} onRemove={asyncNoop} onCancel={noop} />, role("alertdialog", "Remove the worktree fix?")],
 	["worktree settings", () => <CheckoutSettingsDialog checkoutName="atlas" checkout={ATLAS} home={DEFAULT_HOME} onSave={asyncNoop} onCancel={noop} />, role("dialog", "Worktree settings of atlas")],
 	["quick open", () => <QuickOpen files={files} home={DEFAULT_HOME} onPick={noop} onClose={noop} />, role("dialog", "Quick search")],
-	["undo notice", () => <UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: noop }} onDone={noop} />, () => screen.findByText("Removed repo from Workspace", {}, firstRender)],
+	["undo notice", () => <AppToastProvider><UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: noop }} onDone={noop} /></AppToastProvider>, () => screen.findByText("Removed repo from Workspace", {}, firstRender)],
 ];
 
 describe("Workspace's overlays, loaded on demand", () => {

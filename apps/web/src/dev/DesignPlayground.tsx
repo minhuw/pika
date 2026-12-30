@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import type {
 	BotWebhookSecretResponse,
 	CreateBotAutomationRequest,
@@ -740,7 +740,7 @@ function ControlGroup<T extends string>({
 					onClick={() => onChange(item.id)}
 					aria-pressed={value === item.id}
 					{...{ [attr]: item.id }}
-					className={cx(
+					className={cn(
 						"inline-flex h-6 items-center rounded-sm px-2 text-meta transition-colors",
 						value === item.id ? "bg-hover font-medium text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 					)}

@@ -3,14 +3,14 @@ import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon } from "../components/icons";
-import { BUTTON, ConfirmDialog, cx, Pill } from "../components/ui";
+import { Badge, ConfirmDialog, IconButton } from "../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuIcon,
 	DropdownMenuItem,
 	DropdownMenuSeparator,
-} from "../components/ui-shadcn/dropdown-menu";
+} from "../components/ui/dropdown-menu";
 import { useApi } from "../lib/api";
 import { extractCloudSessionActiveError } from "../lib/cloud";
 import { isCloudDevice } from "../lib/devices";
@@ -28,7 +28,7 @@ export function CloudRuntimeBadge({ session }: { session: Pick<SessionSummary, "
 	if (!isCloudDevice(session.device)) return null;
 	return (
 		<span className="flex shrink-0" data-cloud-runtime-badge="" title="Hosted in Pika Cloud">
-			<Pill tone="neutral">Cloud</Pill>
+			<Badge variant="neutral">Cloud</Badge>
 		</span>
 	);
 }
@@ -42,7 +42,7 @@ export function HiddenBadge({ session }: { session: SessionSummary }) {
 		: "Hidden from public: visitors cannot see it, or the sessions it started, even when its project is published";
 	return (
 		<span className="flex shrink-0" data-hidden-badge="" title={title}>
-			<Pill tone="yellow">Hidden from public</Pill>
+			<Badge variant="yellow">Hidden from public</Badge>
 		</span>
 	);
 }
@@ -100,14 +100,15 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 				</span>
 			)}
 			<div className="relative" data-filter-menu={menuOpen ? "" : undefined}>
-				<button
+				<IconButton
 					ref={triggerRef}
 					type="button"
-					aria-label="Session actions"
+					variant="secondary"
+					size="icon"
+					label="Session actions"
 					aria-haspopup="menu"
 					aria-expanded={menuOpen}
 					onClick={() => setMenuOpen((current) => !current)}
-					className={cx(BUTTON.secondary, "w-8 justify-center px-0")}
 					title="Session actions"
 					data-session-actions=""
 				>
@@ -116,7 +117,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 						<circle cx="8" cy="8" r="1.25" />
 						<circle cx="12.75" cy="8" r="1.25" />
 					</svg>
-				</button>
+				</IconButton>
 				{menuOpen && (
 					<DropdownMenu
 						open

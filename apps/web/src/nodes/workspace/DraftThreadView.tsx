@@ -1,11 +1,11 @@
 import { Check, ChevronDown, MoreHorizontal } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
-import { Input } from "../../components/ui-shadcn/input";
-import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui-shadcn/popover";
-import { Switch } from "../../components/ui-shadcn/switch";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui/popover";
+import { Switch } from "../../components/ui/switch";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { formatDisplayPath } from "../chrome/FolderPathField";
 import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from "../chrome/FolderPickerDialog";
@@ -166,10 +166,10 @@ function TargetOptionRow({
 	onClick: () => void;
 }) {
 	return (
-		<button type="button" disabled={disabled} className={cx(POPOVER_ROW_CLS, active && "bg-soft")} {...dataAttr} onClick={onClick}>
+		<button type="button" disabled={disabled} className={cn(POPOVER_ROW_CLS, active && "bg-soft")} {...dataAttr} onClick={onClick}>
 			<PopoverRowCheck active={active} />
 			<Icon name={icon} {...uiIcon(14)} className="shrink-0 text-muted" />
-			<span className={cx("shrink-0", active && "font-medium")}>{label}</span>
+			<span className={cn("shrink-0", active && "font-medium")}>{label}</span>
 			<span className="ml-auto min-w-0 shrink-[1000] truncate font-mono text-meta text-subtle">{hint}</span>
 		</button>
 	);
@@ -588,7 +588,7 @@ export function DraftTargetRail({
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"mt-2 flex min-w-0 items-center justify-between gap-2 px-0.5 text-meta text-muted",
 				!compact && "mx-auto w-full max-w-chat",
 			)}
@@ -616,7 +616,7 @@ export function DraftTargetRail({
 						side="top"
 						align="start"
 						sideOffset={6}
-						className={cx(
+						className={cn(
 							"surface-popover p-2 text-meta",
 							compact ? "w-[min(312px,calc(100vw-24px))]" : "w-[min(360px,calc(100vw-24px))]",
 						)}
@@ -636,7 +636,7 @@ export function DraftTargetRail({
 												disabled={disabled}
 												aria-pressed={active}
 												data-draft-node-option={n.id}
-												className={cx(POPOVER_ROW_CLS, active && "bg-soft")}
+												className={cn(POPOVER_ROW_CLS, active && "bg-soft")}
 												onClick={() => {
 													if (n.id !== nodeId) onSelectNode!(n.id, c.workspaceId ? { workspaceId: c.workspaceId } : undefined);
 													setPopoverOpen(false);
@@ -644,7 +644,7 @@ export function DraftTargetRail({
 											>
 												<PopoverRowCheck active={active} />
 												<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
-												<span className={cx("min-w-0 flex-1 truncate", active && "font-medium")}>{n.name}</span>
+												<span className={cn("min-w-0 flex-1 truncate", active && "font-medium")}>{n.name}</span>
 											</button>
 										);
 									})}
@@ -757,14 +757,14 @@ export function DraftTargetRail({
 										type="button"
 										disabled={controlsDisabled}
 										data-draft-workspace-option=""
-										className={cx(POPOVER_ROW_CLS, !c.workspaceId && "bg-soft")}
+										className={cn(POPOVER_ROW_CLS, !c.workspaceId && "bg-soft")}
 										onClick={() => {
 											c.setWorkspaceId(undefined);
 											setPopoverOpen(false);
 										}}
 									>
 										<PopoverRowCheck active={!c.workspaceId} />
-										<span className={cx("min-w-0 flex-1 truncate", !c.workspaceId && "font-medium")}>No workspace</span>
+										<span className={cn("min-w-0 flex-1 truncate", !c.workspaceId && "font-medium")}>No workspace</span>
 										<span className="ml-auto shrink-0 text-meta text-subtle">Ungrouped</span>
 									</button>
 									{workspaces.map((ws) => {
@@ -775,14 +775,14 @@ export function DraftTargetRail({
 												type="button"
 												disabled={controlsDisabled}
 												data-draft-workspace-option={ws.id}
-												className={cx(POPOVER_ROW_CLS, active && "bg-soft")}
+												className={cn(POPOVER_ROW_CLS, active && "bg-soft")}
 												onClick={() => {
 													c.setWorkspaceId(ws.id);
 													setPopoverOpen(false);
 												}}
 											>
 												<PopoverRowCheck active={active} />
-												<span className={cx("min-w-0 flex-1 truncate", active && "font-medium")}>{ws.name}</span>
+												<span className={cn("min-w-0 flex-1 truncate", active && "font-medium")}>{ws.name}</span>
 												<span className="ml-auto shrink-0 font-mono text-meta text-subtle">#{ws.roomName}</span>
 											</button>
 										);
@@ -835,6 +835,7 @@ export function DraftTargetRail({
 										<div className="mt-1.5 space-y-1" data-draft-branch-row="">
 											<Input
 												id={branchInputId}
+												mono
 												value={c.branchName}
 												disabled={controlsDisabled}
 												onChange={(event) => {
@@ -868,6 +869,7 @@ export function DraftTargetRail({
 							<div className="flex items-center gap-1.5">
 								<Input
 									id={customPathInputId}
+									mono
 									value={pathInputValue}
 									disabled={controlsDisabled}
 									aria-label="Custom directory"
@@ -1011,14 +1013,14 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-page text-ink",
 				compact ? "justify-end px-3 py-3" : "items-center justify-center px-5 py-8",
 				className,
 			)}
 			data-draft-thread=""
 		>
-			<div className={cx("mx-auto flex w-full flex-col", !compact && "max-w-chat")}>
+			<div className={cn("mx-auto flex w-full flex-col", !compact && "max-w-chat")}>
 				<ComposerDock
 					{...(props.nodeId ? { nodeId: props.nodeId } : {})}
 					providers={providers}

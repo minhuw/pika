@@ -1,6 +1,6 @@
 /** Undo and redo in the menu "More" of the top bar, for the mouse. */
 import { Redo2, Undo2 } from "lucide-react";
-import { DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "../../../components/ui-shadcn/dropdown-menu";
+import { DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "../../../components/ui/dropdown-menu";
 import { useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import { takeBack } from "./edit/send";

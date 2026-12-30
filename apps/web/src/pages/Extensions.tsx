@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useSearchParams } from "react-router";
-import { cx, EmptyState, ErrorState, Page, PageTitle, Segmented, Skeleton } from "../components/ui";
+import { cn, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, Skeleton } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatCount, formatDateTime, formatRelative } from "../lib/format";
 import type { CommandUsage, ExtensionUsage, ToolUsage } from "../lib/types";
@@ -10,15 +10,15 @@ const RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["365", "
 type Range = (typeof RANGES)[number][0];
 
 const TH = "h-7 px-2 pb-1.5 text-left align-bottom text-meta font-medium whitespace-nowrap text-subtle";
-const TH_NUM = cx(TH, "text-right");
+const TH_NUM = cn(TH, "text-right");
 const TD = "px-2 py-2 align-middle";
-const TD_NUM = cx(TD, "tnum text-right whitespace-nowrap");
+const TD_NUM = cn(TD, "tnum text-right whitespace-nowrap");
 
 const errorRate = (tool: ToolUsage) => (tool.calls > 0 ? `${((tool.errors / tool.calls) * 100).toFixed(1)}%` : "—");
 
 function LastUsed({ at }: { at: number | null }) {
 	return (
-		<td className={cx(TD, "tnum whitespace-nowrap text-muted")} title={at === null ? undefined : formatDateTime(at)}>
+		<td className={cn(TD, "tnum whitespace-nowrap text-muted")} title={at === null ? undefined : formatDateTime(at)}>
 			{at === null ? "—" : formatRelative(new Date(at).toISOString())}
 		</td>
 	);
@@ -50,10 +50,10 @@ function ToolsTable({ tools }: { tools: ToolUsage[] }) {
 			<tbody>
 				{tools.map((tool) => (
 					<tr key={tool.name} className="border-b border-line hover:bg-hover" data-tool={tool.name}>
-						<td className={cx(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>{tool.name}</td>
+						<td className={cn(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>{tool.name}</td>
 						<td className={TD_NUM}>{formatCount(tool.calls)}</td>
 						<td className={TD_NUM}>{formatCount(tool.sessions)}</td>
-						<td className={cx(TD_NUM, tool.errors > 0 ? "font-medium text-red" : "text-subtle")} title={`${tool.errors} of ${tool.calls} calls failed`}>
+						<td className={cn(TD_NUM, tool.errors > 0 ? "font-medium text-red" : "text-subtle")} title={`${tool.errors} of ${tool.calls} calls failed`}>
 							{errorRate(tool)}
 						</td>
 						<LastUsed at={tool.lastAt} />
@@ -81,9 +81,9 @@ function CommandsTable({ commands }: { commands: CommandUsage[] }) {
 			<tbody>
 				{commands.map((command) => (
 					<tr key={`${command.kind}:${command.extension ?? ""}:${command.command}`} className="border-b border-line hover:bg-hover" data-command={command.command}>
-						<td className={cx(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>/{command.command}</td>
-						<td className={cx(TD, "text-muted")}>{command.kind}</td>
-						<td className={cx(TD, "text-muted [overflow-wrap:anywhere]")}>{command.extension ?? "—"}</td>
+						<td className={cn(TD, "font-mono text-meta [overflow-wrap:anywhere]")}>/{command.command}</td>
+						<td className={cn(TD, "text-muted")}>{command.kind}</td>
+						<td className={cn(TD, "text-muted [overflow-wrap:anywhere]")}>{command.extension ?? "—"}</td>
 						<td className={TD_NUM}>{formatCount(command.uses)}</td>
 						<td className={TD_NUM}>{formatCount(command.sessions)}</td>
 						<LastUsed at={command.lastAt} />
@@ -134,7 +134,7 @@ export function ExtensionsPage() {
 							{usage.data ? `Tool calls and commands since ${formatDateTime(usage.data.since)}` : "Tool calls and commands"}
 						</p>
 					</div>
-					<Segmented label="Usage period" value={days} options={RANGES} onChange={change} />
+					<SegmentedControl label="Usage period" value={days} options={RANGES} onChange={change} />
 				</div>
 				{usage.isPending ? (
 					<div className="mt-9" aria-busy="true" aria-label="Loading extension usage">
@@ -145,7 +145,7 @@ export function ExtensionsPage() {
 						<ErrorState error={usage.error} onRetry={() => void usage.refetch()} />
 					</div>
 				) : (
-					<div className={cx("transition-opacity duration-150", usage.isPlaceholderData && "opacity-55")} aria-busy={usage.isPlaceholderData || undefined}>
+					<div className={cn("transition-opacity duration-150", usage.isPlaceholderData && "opacity-55")} aria-busy={usage.isPlaceholderData || undefined}>
 						<ExtensionUsageData data={usage.data} />
 					</div>
 				)}

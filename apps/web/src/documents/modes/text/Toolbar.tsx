@@ -8,11 +8,11 @@ import {
 	DropdownMenuLabel,
 	DropdownMenuSeparator,
 	DropdownMenuShortcut,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
+import { SegmentedControl, SegmentedControlItem } from "../../../components/ui/segmented-control";
 import { usePhoneViewport } from "../../../lib/phone";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import type { ModeProps } from "../../mode";
-import { Switch, SwitchItem } from "../../Switch";
 import { SHORTCUTS } from "./shortcuts";
 import { setViewKind, undoStep, useUndoState, useView, type ViewKind } from "./state";
 
@@ -25,13 +25,28 @@ const VIEWS: { kind: ViewKind; label: string; icon: LucideIcon }[] = [
 export function Toolbar({ session }: ModeProps) {
 	const kind = useView(session, (state) => state.kind);
 	return (
-		<Switch label="View" value={kind} onChoose={(next) => setViewKind(session, next)} data-text-toolbar="" data-text-control="view">
+		<SegmentedControl
+			label="View"
+			value={kind}
+			onChange={(next) => setViewKind(session, next)}
+			size="sm"
+			variant="quiet"
+			data-text-toolbar=""
+			data-text-control="view"
+		>
 			{VIEWS.map((view) => (
-				<SwitchItem key={view.kind} icon value={view.kind} aria-label={view.label} data-text-control={`view-${view.kind}`} {...tip(view.label)}>
+				<SegmentedControlItem
+					key={view.kind}
+					icon
+					value={view.kind}
+					aria-label={view.label}
+					data-text-control={`view-${view.kind}`}
+					{...tip(view.label)}
+				>
 					<view.icon {...uiIcon(14)} />
-				</SwitchItem>
+				</SegmentedControlItem>
 			))}
-		</Switch>
+		</SegmentedControl>
 	);
 }
 

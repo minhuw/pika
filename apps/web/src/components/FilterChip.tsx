@@ -1,8 +1,8 @@
 import { Check, ChevronDown } from "lucide-react";
 import { type ButtonHTMLAttributes, type ReactNode, useState } from "react";
 import { Icon, type IconName, UI_ICON_STROKE, uiIcon } from "./icons";
-import { cx } from "./ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
+import { cn } from "./ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
 
 /**
  * A compact filter control backed by a portaled, collision-flipped Base UI Menu (`ui-shadcn/dropdown-menu`).
@@ -32,7 +32,7 @@ export function FilterChip({
 			<DropdownMenu open={open} onOpenChange={setOpen} modal={false}>
 				<DropdownMenuTrigger
 					title={value && glyph ? `${label}: ${value}` : undefined}
-					className={cx(
+					className={cn(
 						"flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-ui transition-colors duration-150",
 						value
 							? "border-accent/45 bg-accent-soft text-accent hover:border-accent/65"
@@ -43,7 +43,7 @@ export function FilterChip({
 					<span className="flex min-w-0 items-center">
 						{label}
 						{value && (
-							<span className={cx("font-medium", glyph ? "sr-only" : "inline-flex max-w-[180px] min-w-0 items-center gap-1")}>
+							<span className={cn("font-medium", glyph ? "sr-only" : "inline-flex max-w-[180px] min-w-0 items-center gap-1")}>
 								<span className="truncate">: {value}</span>
 								{mark}
 							</span>
@@ -59,7 +59,7 @@ export function FilterChip({
 						strokeWidth={UI_ICON_STROKE}
 						absoluteStrokeWidth
 						aria-hidden="true"
-						className={cx("shrink-0 opacity-70 transition-transform duration-150", open && "rotate-180")}
+						className={cn("shrink-0 opacity-70 transition-transform duration-150", open && "rotate-180")}
 					/>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent
@@ -105,7 +105,7 @@ export function MenuOption({ selected, onSelect, children }: { selected?: boolea
 			role="menuitemradio"
 			aria-checked={selected ?? false}
 			onClick={onSelect}
-			className={cx("h-7 px-2 text-ui", selected && "font-medium")}
+			className={cn("h-7 px-2 text-ui", selected && "font-medium")}
 		>
 			<span className="flex w-3.5 shrink-0 items-center justify-center text-accent" aria-hidden="true">
 				{selected ? (
@@ -141,11 +141,11 @@ export function MenuCheck({
 			onClick={onToggle}
 			nativeButton
 			render={<button type="button" {...rest} />}
-			className={cx("h-7 gap-2.5 px-2 text-ui", className)}
+			className={cn("h-7 gap-2.5 px-2 text-ui", className)}
 		>
 			<span
 				aria-hidden="true"
-				className={cx(
+				className={cn(
 					"flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors duration-150",
 					checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-raised",
 				)}

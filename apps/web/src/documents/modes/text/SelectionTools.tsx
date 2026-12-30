@@ -5,14 +5,14 @@ import type { MarkType } from "prosemirror-model";
 import type { Command, EditorState } from "prosemirror-state";
 import { isInTable } from "prosemirror-tables";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuIcon,
 	DropdownMenuItem,
 	DropdownMenuTrigger,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import type { ModeProps } from "../../mode";
 import { focusAfterChoice } from "../../returnFocus";
@@ -58,7 +58,7 @@ export function SelectionTools({ session, shell }: ModeProps) {
 					type="button"
 					aria-label={`Paragraph style: ${style.label}`}
 					disabled={isInTable(state) || !state.selection.$from.parent.isTextblock}
-					className={cx(BUTTON, "px-2")}
+					className={cn(BUTTON, "px-2")}
 					data-text-control="paragraph style"
 					{...tip("Paragraph style")}
 				>
@@ -119,7 +119,7 @@ function Tool({
 			aria-pressed={pressed}
 			disabled={disabled}
 			onClick={onClick}
-			className={cx(BUTTON, pressed && "bg-hover text-ink")}
+			className={cn(BUTTON, pressed && "bg-hover text-ink")}
 			data-text-control={name}
 			{...tip(label)}
 			data-tip-keys={keys}

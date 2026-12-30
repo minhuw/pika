@@ -8,7 +8,7 @@ import { shortAgo } from "../../nodes/workspace/inbox";
 import { SidebarSearch } from "../../nodes/workspace/SidebarSearch";
 import { SidebarHeader, ThreadDraft } from "../../nodes/workspace/sidebarShared";
 import { uiIcon } from "../icons";
-import { cx } from "../ui";
+import { cn } from "../ui";
 import { formatError, isProjectRoomVisible, projectDisplayName, roomKindOf, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadItem, ThreadSelection } from "./types";
@@ -48,7 +48,7 @@ function ThreadRow({
 					data-imessage-thread={item.key}
 					data-active={selected ? "true" : undefined}
 					aria-current={selected ? "true" : undefined}
-					className={cx(
+					className={cn(
 						"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
 						hasPreview ? "py-1.5" : "h-7 justify-center",
 					)}
@@ -59,9 +59,9 @@ function ThreadRow({
 								<StateDot state="busy" />
 							</span>
 						) : (
-							<Hash {...uiIcon(14)} className={cx("shrink-0", selected ? "text-ink" : "text-subtle group-hover:text-muted")} />
+							<Hash {...uiIcon(14)} className={cn("shrink-0", selected ? "text-ink" : "text-subtle group-hover:text-muted")} />
 						)}
-						<span className={cx("min-w-0 flex-1 truncate text-ui leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
+						<span className={cn("min-w-0 flex-1 truncate text-ui leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
 							{item.room.name}
 						</span>
 						{logicalProjectId && logicalProjectLabel && (
@@ -101,7 +101,7 @@ function ThreadRow({
 				data-imessage-thread={item.key}
 				data-active={selected ? "true" : undefined}
 				aria-current={selected ? "true" : undefined}
-				className={cx(
+				className={cn(
 					"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
 					secondary ? "py-1.5" : "h-7 justify-center",
 				)}
@@ -111,7 +111,7 @@ function ThreadRow({
 						<StateDot state={item.state} />
 					</span>
 					<span
-						className={cx(
+						className={cn(
 							"min-w-0 flex-1 truncate text-ui leading-[1.35]",
 							selected ? "font-medium text-ink" : "text-ink/90",
 							!item.named && "mono",
@@ -294,7 +294,7 @@ export function Sidebar({
 			aria-pressed={searchOpen || isSearching}
 			data-imessage-search-toggle=""
 			{...tip("Filter rooms or sessions")}
-			className={cx(
+			className={cn(
 				"flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost max-sm:size-11",
 				(searchOpen || isSearching) && "bg-hover text-ink",
 			)}
@@ -413,7 +413,7 @@ export function Sidebar({
 		<aside
 			aria-label="Thread directory"
 			data-chatrooms-sidebar=""
-			className={cx(
+			className={cn(
 				"flex min-h-0 w-full flex-col border-line bg-sidebar select-none md:w-[272px] md:shrink-0 md:border-r",
 				hiddenOnMobile && "max-md:hidden",
 			)}

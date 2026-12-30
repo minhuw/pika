@@ -40,8 +40,8 @@ import { uiIcon } from "../components/icons";
 import { KubaiConversationHero } from "../components/KubaiIcons";
 import { Markdown } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
-import { Callout, ConfirmDialog, cx, Pill } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Badge, Callout, ConfirmDialog, cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -49,8 +49,8 @@ import {
 	DropdownMenuItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
-import { Input } from "../components/ui-shadcn/input";
+} from "../components/ui/dropdown-menu";
+import { Input } from "../components/ui/input";
 import {
 	CLOUD_NODE_ID,
 	type CloudConversationDetail,
@@ -299,7 +299,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 			.join("\n");
 		return (
 			<div
-				className={cx(
+				className={cn(
 					"rounded-sm border px-3 py-2 text-meta",
 					isError ? "border-red/25 bg-red-soft text-red" : "border-line bg-soft/50 text-muted",
 				)}
@@ -309,7 +309,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 				<div className="flex items-center gap-1.5 font-medium text-ink">
 					<Wrench {...uiIcon(14)} className="text-subtle" />
 					<span>{toolName}</span>
-					{isError && <Pill tone="red">Error</Pill>}
+					{isError && <Badge variant="red">Error</Badge>}
 				</div>
 				{summary && (
 					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-muted">
@@ -382,7 +382,7 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 							data-cloud-active-tool={tool.id}
 							data-cloud-tool-status={tool.status}
 							aria-label={`${tool.name}: ${tool.status === "error" ? "failed" : tool.status === "done" ? "succeeded" : "running"}`}
-							className={cx(
+							className={cn(
 								"inline-flex items-center gap-1.5 rounded-xs border px-2 py-0.5 font-mono text-meta",
 								tool.status === "error"
 									? "border-red/25 bg-red-soft text-red"
@@ -1054,7 +1054,7 @@ export function CloudConversationCanvas({
 			data-cloud-conversation-id={detail?.id ?? "draft"}
 		>
 			{/* Calm top header bar */}
-			<header className={cx("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-3.5", topBar.className ?? "pl-4")} {...topBar.attrs}>
+			<header className={cn("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-3.5", topBar.className ?? "pl-4")} {...topBar.attrs}>
 				<div className="flex min-w-0 items-center gap-2">
 					<ShowSidebarButton />
 					{detail ? (
@@ -1575,7 +1575,7 @@ export function CloudConversationCanvas({
 								}}
 								onDragLeave={() => setDragActive(false)}
 								onDrop={handleDrop}
-								className={cx(
+								className={cn(
 									"surface-composer",
 									dragActive && "border-accent bg-accent-soft/20",
 								)}
@@ -1611,7 +1611,7 @@ export function CloudConversationCanvas({
 										))}
 										<span
 											data-cloud-wire-budget=""
-											className={cx("ml-auto font-mono text-meta tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
+											className={cn("ml-auto font-mono text-meta tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
 										>
 											{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
 											{wireBudget.queued ? " queued" : ""}
@@ -1624,7 +1624,7 @@ export function CloudConversationCanvas({
 										role={wireBudget.severity === "error" ? "alert" : "status"}
 										data-cloud-budget-warning=""
 										data-cloud-budget-severity={wireBudget.severity}
-										className={cx(
+										className={cn(
 											"flex items-start gap-1.5 border-b border-line px-3 py-1.5 text-meta",
 											wireBudget.severity === "error" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow",
 										)}
@@ -1724,7 +1724,7 @@ export function CloudConversationCanvas({
 												aria-expanded={modelPickerOpen}
 												aria-label="Select cloud model"
 												data-cloud-model-trigger=""
-												className={cx(
+												className={cn(
 													"inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-sm px-2 text-ui font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
 													modelPickerOpen && "bg-hover",
 												)}
@@ -1833,7 +1833,7 @@ export function CloudConversationCanvas({
 														data-active={enabled ? "true" : undefined}
 														data-locked={lockedOut ? "true" : undefined}
 														{...tip(tooltip)}
-														className={cx(
+														className={cn(
 															"inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-not-allowed disabled:opacity-45",
 															enabled
 																? "bg-soft font-medium text-ink ring-1 ring-inset ring-line-strong"

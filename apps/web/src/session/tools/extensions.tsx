@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { Markdown } from "../../components/Markdown";
-import { cx, Toggle } from "../../components/ui";
+import { cn, Disclosure } from "../../components/ui";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
 import { asRecord } from "../timeline";
@@ -68,14 +68,14 @@ function joinParts(...parts: (string | undefined)[]): string | undefined {
 }
 
 function MetaRow({ children, className }: { children: ReactNode; className?: string }) {
-	return <div className={cx("flex flex-wrap items-baseline gap-x-3 gap-y-1 text-meta text-muted", className)}>{children}</div>;
+	return <div className={cn("flex flex-wrap items-baseline gap-x-3 gap-y-1 text-meta text-muted", className)}>{children}</div>;
 }
 
 function MetaField({ label, value, mono = false, tone = "default" }: { label?: string; value: ReactNode; mono?: boolean; tone?: Tone }) {
 	return (
 		<span className="inline-flex min-w-0 items-baseline gap-1.5">
 			{label && <span className="shrink-0 text-meta text-subtle">{label}</span>}
-			<span className={cx("min-w-0 break-all", mono && "font-mono", TONE_CLASS[tone])}>{value}</span>
+			<span className={cn("min-w-0 break-all", mono && "font-mono", TONE_CLASS[tone])}>{value}</span>
 		</span>
 	);
 }
@@ -219,9 +219,9 @@ function FffList<T>({ items, label, text, renderRow }: { items: T[]; label: stri
 		<div className="border-t border-line/70">
 			{items.slice(0, maxRows).map(renderRow)}
 			{items.length > maxRows && (
-				<Toggle className="mt-1.5 text-meta" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
+				<Disclosure className="mt-1.5 text-meta" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
 					<OutputBlock text={text} />
-				</Toggle>
+				</Disclosure>
 			)}
 		</div>
 	);
@@ -407,7 +407,7 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 								<span className="font-mono text-ink">{String(s.name ?? s.title ?? s.id ?? "session")}</span>
 								{typeof s.project === "string" && <span className="truncate font-mono text-meta text-muted">{s.project}</span>}
 								{typeof s.state === "string" && (
-									<span className={cx("ml-auto font-mono text-meta", s.state === "busy" ? "text-blue" : "text-subtle")}>{s.state}</span>
+									<span className={cn("ml-auto font-mono text-meta", s.state === "busy" ? "text-blue" : "text-subtle")}>{s.state}</span>
 								)}
 							</div>
 						))}
@@ -915,9 +915,9 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 					<ResultImages result={ok} />
 					{output && (
 						hasImage && output.length > 400 ? (
-							<Toggle className="text-meta" label={<span className="text-muted">Snapshot / output</span>}>
+							<Disclosure className="text-meta" label={<span className="text-muted">Snapshot / output</span>}>
 								<OutputBlock text={output} />
-							</Toggle>
+							</Disclosure>
 						) : (
 							<OutputBlock text={output} />
 						)

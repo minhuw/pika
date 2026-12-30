@@ -1,5 +1,5 @@
 import { useRef, type KeyboardEvent, type PointerEvent } from "react";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 
 /** The line of a divider in a hit area of 7px or 8px: stronger under the pointer, blue with the focus. */
 export const SPLITTER_LINE =
@@ -93,7 +93,7 @@ export function Splitter({
 			onPointerUp={up}
 			onPointerCancel={up}
 			onKeyDown={key}
-			className={cx(
+			className={cn(
 				// A 1px rule with a wider hit area over it.
 				"relative z-10 -mx-[3px] w-[7px] shrink-0 cursor-col-resize touch-none",
 				subtle

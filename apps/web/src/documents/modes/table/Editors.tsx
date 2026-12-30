@@ -3,9 +3,9 @@ import { parseCell } from "@pika/docs-table";
 import type { CellValue, DateValue, TableColumn } from "@pika/documents/table";
 import { Check, ChevronLeft, ChevronRight, Plus, X } from "lucide-react";
 import { type MouseEvent, useEffect, useRef, useState } from "react";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { OptionTag, shownName, shownText } from "./CellView";
 import { type AuthorOf, type By, type Editing, type Picker, shorten, writerOf } from "./edit/value";
 import { ICON } from "./icons";
@@ -44,7 +44,7 @@ export function CellPopover({
 				finalFocus={false}
 				onMouseDown={keepFocus}
 				data-cell-list=""
-				className={cx("rounded-md p-1 tracking-normal", options ? "max-h-[280px] w-[240px]" : "w-[232px]")}
+				className={cn("rounded-md p-1 tracking-normal", options ? "max-h-[280px] w-[240px]" : "w-[232px]")}
 			>
 				{options ? (
 					<OptionList editor={editor} column={column} editing={editing} listId={listId} />
@@ -122,7 +122,7 @@ function OptionList({ editor, column, editing, listId }: { editor: Picker; colum
 						tabIndex={-1}
 						aria-selected={chosen}
 						onClick={() => editor.pick(i)}
-						className={cx(
+						className={cn(
 							"flex h-7 items-center gap-2 rounded-sm px-2 text-ui hover:bg-menu-hi",
 							i === index && "bg-menu-hi",
 						)}
@@ -208,7 +208,7 @@ function Month({ editor, column, text }: { editor: Picker; column: TableColumn; 
 							aria-pressed={day === value}
 							onClick={() => editor.pickDate(withDay(date, day))}
 							style={i === 0 ? { gridColumnStart: blank + 1 } : undefined}
-							className={cx(
+							className={cn(
 								"h-7 rounded-sm hover:bg-menu-hi",
 								day === today && "font-medium underline underline-offset-4",
 								day === value && "bg-accent text-on-accent hover:bg-accent",

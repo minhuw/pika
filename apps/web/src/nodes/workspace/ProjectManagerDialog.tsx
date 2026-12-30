@@ -8,22 +8,22 @@
  */
 import { useEffect, useId, useMemo, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { Button } from "../../components/ui-shadcn/button";
+import { Button } from "../../components/ui/button";
 import {
 	Dialog,
 	DialogContent,
 	DialogDescription,
 	DialogFooter,
 	DialogTitle,
-} from "../../components/ui-shadcn/dialog";
-import { Input } from "../../components/ui-shadcn/input";
+} from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
 import {
 	Select,
 	SelectContent,
 	SelectItem,
 	SelectTrigger,
 	SelectValue,
-} from "../../components/ui-shadcn/select";
+} from "../../components/ui/select";
 import { apiErrorCode } from "../../lib/api";
 import type { LogicalProject } from "../../lib/types";
 import { validProjectName } from "../workspace-projects";
@@ -328,7 +328,7 @@ export function ProjectManagerDialog({
 									placeholder="Platform core, Product docs…"
 									disabled={busy}
 									autoFocus
-									className="mt-1 font-sans"
+									className="mt-1"
 									data-project-create-name=""
 								/>
 							</div>
@@ -376,6 +376,7 @@ export function ProjectManagerDialog({
 								)}
 								<Input
 									id={createRepoId}
+									mono
 									value={newRepoInput}
 									onChange={(event) => {
 										setNewRepoInput(event.target.value);
@@ -563,7 +564,7 @@ export function ProjectManagerDialog({
 														}}
 														disabled={busy}
 														autoFocus
-														className="flex-1 font-sans"
+														className="flex-1"
 														data-project-rename-input={project.id}
 													/>
 													<Button
@@ -624,6 +625,7 @@ export function ProjectManagerDialog({
 														</Select>
 													)}
 													<Input
+														mono
 														aria-label={`Canonical repository key to link to ${displayName}`}
 														value={linkInput}
 														onChange={(event) => {

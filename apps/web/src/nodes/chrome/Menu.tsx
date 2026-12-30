@@ -31,8 +31,8 @@ import {
 	DropdownMenuSub,
 	DropdownMenuSubContent,
 	DropdownMenuSubTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
-import { Tooltip, TooltipContent } from "../../components/ui-shadcn/tooltip";
+} from "../../components/ui/dropdown-menu";
+import { Tooltip, TooltipContent } from "../../components/ui/tooltip";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
 
 /** An item's icon: one of the shared icons, or a glyph only menus draw. */

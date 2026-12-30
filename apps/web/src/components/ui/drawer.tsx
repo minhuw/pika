@@ -46,13 +46,13 @@ const DRAWER_VIEWPORT_SIDE: Record<DrawerSide, string> = {
 };
 
 const DRAWER_POPUP_BASE =
-	"pointer-events-auto flex flex-col bg-page text-ink shadow-float outline-none transition-[transform,opacity] duration-(--dur-panel) ease-(--ease-out-quint) data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-(--dur-dialog-out) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none";
+	"pointer-events-auto flex flex-col bg-page text-ink shadow-float outline-none transition-[transform,opacity] duration-(--dur-panel) ease-(--ease-out-quint) data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-(--dur-dialog-out) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none dark:bg-[#1c1c1a]";
 
 const DRAWER_POPUP_SIDE: Record<DrawerSide, string> = {
 	right: "h-full w-[min(480px,100vw)] border-l border-line-strong data-starting-style:translate-x-4 data-ending-style:translate-x-4",
 	left: "h-full w-[min(480px,100vw)] border-r border-line-strong data-starting-style:-translate-x-4 data-ending-style:-translate-x-4",
 	bottom:
-		"max-h-[85vh] w-full rounded-t-[12px] border-t border-line-strong data-starting-style:translate-y-4 data-ending-style:translate-y-4",
+		"max-h-[85vh] w-full rounded-t-md border-t border-line-strong data-starting-style:translate-y-4 data-ending-style:translate-y-4",
 };
 
 function DrawerContent({
@@ -101,7 +101,7 @@ function DrawerContent({
 }
 
 function DrawerTitle({ className, ...props }: DrawerPrimitive.Title.Props) {
-	const base = "text-ui font-semibold text-ink break-words";
+	const base = "text-section font-semibold text-ink break-words";
 	return (
 		<DrawerPrimitive.Title
 			data-slot="drawer-title"

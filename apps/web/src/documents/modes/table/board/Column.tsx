@@ -2,8 +2,8 @@
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../../components/ui";
-import { Button } from "../../../../components/ui-shadcn/button";
+import { cn } from "../../../../components/ui";
+import { Button } from "../../../../components/ui/button";
 import { formatNumber, GroupName } from "../CellView";
 import { INLINE_ICON } from "../icons";
 import { Card } from "./Card";
@@ -33,7 +33,7 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 
 	if (!group) return null;
 	const isTarget = over !== undefined && !refused && (sorted || collapsed);
-	const frame = cx("absolute inset-y-4 flex flex-col rounded-md bg-soft", isTarget && "outline-2 outline-accent", refused && "opacity-50");
+	const frame = cn("absolute inset-y-4 flex flex-col rounded-md bg-soft", isTarget && "outline-2 outline-accent", refused && "opacity-50");
 	const movable = board.canMoveColumn(list);
 	const onHeadKey = (event: KeyboardEvent) => {
 		if (!movable || !event.altKey || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
@@ -66,7 +66,7 @@ export function Column({ board, list, left, describedBy }: { board: BoardControl
 	}
 	return (
 		<section aria-label={`${name}, ${formatNumber(count)}`} className={frame} style={{ left, width: COLUMN_WIDTH }} data-column={key}>
-			<div className={cx("mx-2 mt-1 flex h-7 shrink-0 items-center gap-2 text-ui", movable && "cursor-grab")} data-column-head={key}>
+			<div className={cn("mx-2 mt-1 flex h-7 shrink-0 items-center gap-2 text-ui", movable && "cursor-grab")} data-column-head={key}>
 				<h3 className="flex min-w-0 font-medium">
 					<GroupName column={group} value={value} />
 				</h3>

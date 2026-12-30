@@ -2,7 +2,7 @@
 import type { TableRow } from "@pika/documents/table";
 import { Pencil } from "lucide-react";
 import { useStore } from "zustand";
-import { cx } from "../../../../components/ui";
+import { cn } from "../../../../components/ui";
 import { CellView, shownText } from "../CellView";
 import { ValueField } from "../edit/ValueField";
 import { UploadMark } from "../files";
@@ -32,7 +32,7 @@ export function Card({ board, listKey, index, row, top, describedBy }: { board: 
 				aria-roledescription="card"
 				aria-describedby={describedBy}
 				aria-label={title}
-				className={cx(
+				className={cn(
 					"h-full rounded-sm border border-line bg-raised p-2 text-ui outline-none select-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
 					isSelected ? "border-accent" : "hover:border-line-strong",
 					(carried || row.deleted) && "opacity-50",
@@ -42,13 +42,13 @@ export function Card({ board, listKey, index, row, top, describedBy }: { board: 
 				data-list={listKey}
 				data-index={index}
 			>
-				<div className={cx("h-5 truncate font-medium", marks.any && (marks.any.thread && marks.any.change ? "mr-12" : "mr-6"), title === "Untitled" && "text-subtle", row.deleted && "line-through", editing && "invisible")}>
+				<div className={cn("h-5 truncate font-medium", marks.any && (marks.any.thread && marks.any.change ? "mr-12" : "mr-6"), title === "Untitled" && "text-subtle", row.deleted && "line-through", editing && "invisible")}>
 					{hasOptions(primary) ? <CellView column={primary} value={row.cells[primary.id]} /> : title.replaceAll("\n", " ")}
 				</div>
 				{properties.length > 0 && (
 					<dl className="mt-1">
 						{properties.map((column) => (
-							<div key={column.id} className={cx("-mx-1 flex h-6 min-w-0 items-center gap-2 rounded-xs px-1", markLook(marks.cell(column.id)))} data-property={column.id} title={`${column.name}: ${shownText(column, row.cells[column.id] ?? null)}`}>
+							<div key={column.id} className={cn("-mx-1 flex h-6 min-w-0 items-center gap-2 rounded-xs px-1", markLook(marks.cell(column.id)))} data-property={column.id} title={`${column.name}: ${shownText(column, row.cells[column.id] ?? null)}`}>
 								<dt className="w-20 shrink-0 truncate text-meta text-subtle">{column.name}</dt>
 								<dd className="flex min-w-0 flex-1 items-center">
 									<CellView column={column} value={row.cells[column.id]} />

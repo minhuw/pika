@@ -4,8 +4,8 @@ import { type PageElement, type PageTree, resolveInsideWebFolder, textOffsetToSo
 import { ArrowLeft } from "lucide-react";
 import { type PointerEvent, type Ref, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import { withBase, readBasePath } from "../../../lib/base";
 import { usePhoneViewport } from "../../../lib/phone";
 import { sanitize } from "../../../nodes/contract";
@@ -496,7 +496,7 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 				</div>
 			)}
 			<div ref={pane} className="relative flex min-h-0 flex-1 justify-center overflow-hidden bg-sidebar" style={{ padding: `${gap}px 0` }} data-web-preview={pointer}>
-			<div ref={holder} className={cx("relative shrink-0 overflow-hidden bg-white", gap > 0 && "shadow-composer")} style={{ width: width * scale, height: height * scale }}>
+			<div ref={holder} className={cn("relative shrink-0 overflow-hidden bg-white", gap > 0 && "shadow-composer")} style={{ width: width * scale, height: height * scale }}>
 				{!stopped && <iframe
 					key={restarts}
 					ref={iframe}
@@ -527,7 +527,7 @@ export function Preview({ ref, controller, session, shell, marks, selected, onPi
 							const at = box(mark.element);
 							// A change can cover the whole page, so it has no fill that would falsify the colours.
 							const color = mark.kind === "thread" ? "border-yellow-glyph bg-yellow-glyph/10" : "border-green-glyph";
-							return at && <div key={`${mark.kind}:${mark.id}:${mark.element}`} className={cx("absolute rounded-xs border", color, mark.active && "border-2")} style={at} data-web-mark={mark.kind} data-doc-change={mark.kind === "change" ? mark.id : undefined} data-doc-thread={mark.kind === "thread" ? mark.id : undefined} />;
+							return at && <div key={`${mark.kind}:${mark.id}:${mark.element}`} className={cn("absolute rounded-xs border", color, mark.active && "border-2")} style={at} data-web-mark={mark.kind} data-doc-change={mark.kind === "change" ? mark.id : undefined} data-doc-thread={mark.kind === "thread" ? mark.id : undefined} />;
 						})}
 						{hovered !== null && hovered !== selected && box(hovered) && <div className="absolute rounded-xs border border-dashed border-blue-glyph" style={box(hovered)} data-web-hover="" />}
 						{box(selected) && <div className="absolute rounded-xs border-2 border-blue-glyph" style={box(selected)} data-web-selected="" />}

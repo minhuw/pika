@@ -5,9 +5,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEve
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
-import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
+import { cn } from "../../components/ui";
+import { Popover, PopoverContent } from "../../components/ui/popover";
+import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
 import { paneLabel } from "../client";
@@ -34,7 +34,7 @@ function StudioLeaseToggleButton(props: {
 			disabled={props.disabled}
 			onClick={props.interactive ? props.onHandBackAndContinue : props.onTakeControl}
 			{...{ [`data-${props.prefix}-lease-toggle`]: "", [props.interactive ? `data-${props.prefix}-hand-back` : `data-${props.prefix}-take-control`]: "" }}
-			className={cx(
+			className={cn(
 				"inline-flex h-7 shrink-0 items-center rounded-sm px-2.5 text-ui font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
 				props.interactive ? "bg-ink text-page hover:opacity-85" : "bg-soft text-ink hover:bg-hover",
 			)}
@@ -124,7 +124,7 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 							data-active={active ? "true" : undefined}
 							data-dirty={dirty ? "" : undefined}
 							onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
-							className={cx(
+							className={cn(
 								"group relative flex h-7 max-w-[210px] shrink-0 items-center rounded-sm pr-1 pl-2 text-meta transition-colors",
 								active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 							)}
@@ -141,7 +141,7 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 								) : (
 									<FileTypeIcon path={tab.path} size={14} />
 								)}
-								<span className={cx("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
+								<span className={cn("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
 								{detail && <span className="shrink-0 text-meta font-normal text-subtle">{detail}</span>}
 								{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}
 							</TabsTab>
@@ -153,7 +153,7 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 									e.stopPropagation();
 									onClose(tab.id);
 								}}
-								className={cx(
+								className={cn(
 									"inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink",
 									!active && "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100",
 								)}
@@ -347,7 +347,7 @@ export function BrowserTopActions({
 				data-browser-pin-toggle=""
 				onClick={onTogglePinMode}
 				{...tip(pinMode ? "Cancel element pin (Esc)" : "Pin element on page")}
-				className={cx(STUDIO_GHOST_BTN, pinMode && "bg-active text-ink")}
+				className={cn(STUDIO_GHOST_BTN, pinMode && "bg-active text-ink")}
 			>
 				<Crosshair {...uiIcon(14)} className="shrink-0" />
 				<span>Pin</span>
@@ -366,7 +366,7 @@ export function DesktopTopLeft({ nodeName, displayLabel, transport }: { nodeName
 				{sanitize(nodeName)} · {sanitize(displayLabel)}
 			</span>
 			<span data-desktop-transport={transport} data-rtc-transport={transport} className="inline-flex shrink-0 items-center gap-1.5 text-meta text-subtle">
-				<span className={cx("size-[6px] rounded-full", dotClass)} aria-hidden="true" />
+				<span className={cn("size-[6px] rounded-full", dotClass)} aria-hidden="true" />
 				<span>{transportLabel}</span>
 			</span>
 		</div>
@@ -476,7 +476,7 @@ export function DesktopTopActions({
 				data-desktop-snapshot-toggle=""
 				onClick={onToggleSnapshotMode}
 				{...tip(snapshotMode ? "Cancel snapshot (Esc)" : "Attach frame or drag crop region")}
-				className={cx(STUDIO_GHOST_BTN, snapshotMode && "bg-active text-ink")}
+				className={cn(STUDIO_GHOST_BTN, snapshotMode && "bg-active text-ink")}
 			>
 				<Crop {...uiIcon(14)} className="shrink-0" />
 				<span>Snapshot</span>

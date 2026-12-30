@@ -12,8 +12,8 @@ import type {
 import { SELECT_COLORS, TABLE_LIMITS } from "@pika/documents/table";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Dialog, DialogFooter } from "../../../components/ui-shadcn/dialog";
+import { Button } from "../../../components/ui/button";
+import { Dialog, DialogFooter } from "../../../components/ui/dialog";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -22,7 +22,7 @@ import {
 	DropdownMenuSub,
 	DropdownMenuSubContent,
 	DropdownMenuSubTrigger,
-} from "../../../components/ui-shadcn/dropdown-menu";
+} from "../../../components/ui/dropdown-menu";
 import { errorText, useComposition } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import { formatNumber, OptionTag } from "./CellView";

@@ -25,7 +25,7 @@ import type {
 import { NodeDiagnosticsModal } from "../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
 import { UI_ICON_STROKE, uiIcon } from "./icons";
-import { BUTTON, cx, ErrorState, Pill, Skeleton } from "./ui";
+import { Badge, Button, cn, ErrorState, Skeleton } from "./ui";
 
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] };
 const noop = () => () => {};
@@ -56,7 +56,7 @@ function ProvenanceBadge({ provenance }: { provenance: TelemetryProvenance }) {
 			data-provenance={`${provenance.unit}|${provenance.observer}|${provenance.quality}`}
 			title={`Unit: ${provenance.unit}, Observer: ${provenance.observer}, Quality: ${provenance.quality}`}
 		>
-			<Pill tone={tone}>{provenance.quality}</Pill>
+			<Badge variant={tone}>{provenance.quality}</Badge>
 			<span className="font-mono text-meta">
 				{provenance.unit} · {provenance.observer}
 			</span>
@@ -195,13 +195,13 @@ function QueryTagsTable({ queryTags }: { queryTags: Record<string, TelemetryQuer
 										key={header.id}
 										scope="col"
 										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
-										className={cx("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
+										className={cn("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
 									>
 										{header.column.getCanSort() ? (
 											<button
 												type="button"
 												onClick={header.column.getToggleSortingHandler()}
-												className={cx(
+												className={cn(
 													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 													isRight && "flex-row-reverse",
 													sorted && "font-semibold text-ink",
@@ -223,7 +223,7 @@ function QueryTagsTable({ queryTags }: { queryTags: Record<string, TelemetryQuer
 					{table.getRowModel().rows.map((row) => (
 						<tr key={row.id} className="border-b border-line last:border-b-0">
 							{row.getAllCells().map((cell) => (
-								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+								<td key={cell.id} className={cn("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
 									<table.FlexRender cell={cell} />
 								</td>
 							))}
@@ -341,12 +341,12 @@ function StageLatenciesTable({ latency }: { latency: TelemetryReport["latency"] 
 										key={header.id}
 										scope="col"
 										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
-										className={cx("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
+										className={cn("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
 									>
 										<button
 											type="button"
 											onClick={header.column.getToggleSortingHandler()}
-											className={cx(
+											className={cn(
 												"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 												isRight && "flex-row-reverse",
 												sorted && "font-semibold text-ink",
@@ -365,7 +365,7 @@ function StageLatenciesTable({ latency }: { latency: TelemetryReport["latency"] 
 					{table.getRowModel().rows.map((row) => (
 						<tr key={row.id} className="border-b border-line last:border-b-0">
 							{row.getAllCells().map((cell) => (
-								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+								<td key={cell.id} className={cn("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
 									<table.FlexRender cell={cell} />
 								</td>
 							))}
@@ -416,7 +416,7 @@ const ANOMALY_COLUMNS = anomalyColumnHelper.columns([
 		sortDescFirst: false,
 		cell: ({ getValue }) => {
 			const kind = getValue();
-			return <Pill tone={kind.includes("5xx") || kind.includes("503") || kind.includes("error") ? "red" : "yellow"}>{kind}</Pill>;
+			return <Badge variant={kind.includes("5xx") || kind.includes("503") || kind.includes("error") ? "red" : "yellow"}>{kind}</Badge>;
 		},
 	}),
 	anomalyColumnHelper.accessor("entry", {
@@ -471,13 +471,13 @@ function RecentAnomaliesTable({ anomalies }: { anomalies: TelemetryAnomalyRow[] 
 										key={header.id}
 										scope="col"
 										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
-										className={cx("px-2 py-1.5 font-medium", meta?.headerClassName)}
+										className={cn("px-2 py-1.5 font-medium", meta?.headerClassName)}
 									>
 										{header.column.getCanSort() ? (
 											<button
 												type="button"
 												onClick={header.column.getToggleSortingHandler()}
-												className={cx(
+												className={cn(
 													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 													sorted && "font-semibold text-ink",
 												)}
@@ -498,7 +498,7 @@ function RecentAnomaliesTable({ anomalies }: { anomalies: TelemetryAnomalyRow[] 
 					{table.getRowModel().rows.map((row) => (
 						<tr key={row.id} className="border-b border-line last:border-b-0">
 							{row.getAllCells().map((cell) => (
-								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+								<td key={cell.id} className={cn("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
 									<table.FlexRender cell={cell} />
 								</td>
 							))}
@@ -579,24 +579,28 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 				</span>
 				<div className="flex flex-wrap items-center gap-2">
 					{readyNodes.map((node) => (
-						<button
+						<Button
 							key={node.info.id}
 							type="button"
-							className={cx(BUTTON.secondary, "h-7 px-2.5 text-meta")}
+							variant="secondary"
+							size="sm"
+							className="text-meta"
 							onClick={() => setDiagNode({ id: node.info.id, name: node.info.name })}
 							data-open-node-diagnostics={node.info.id}
 						>
 							Node Diagnostics · {node.info.name}
-						</button>
+						</Button>
 					))}
-					<button
+					<Button
 						type="button"
-						className={cx(BUTTON.quiet, "h-7 px-2 text-meta")}
+						variant="ghost"
+						size="sm"
+						className="px-2 text-meta"
 						disabled={telemetry.isFetching}
 						onClick={() => void telemetry.refetch()}
 					>
 						{telemetry.isFetching ? "Refreshing…" : "Refresh"}
-					</button>
+					</Button>
 				</div>
 			</div>
 
@@ -606,9 +610,9 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					<div className="flex items-center gap-2">
 						<h2 className="text-read font-semibold">10 GB DO SQLite Capacity &amp; Runway</h2>
 						{capWarn && (
-							<Pill tone="red">
+							<Badge variant="red">
 								<span data-capacity-warn-badge="">Capacity Warning (&ge; 7.0 GB or &lt; 90d)</span>
-							</Pill>
+							</Badge>
 						)}
 					</div>
 					<ProvenanceBadge provenance={cap.provenance} />
@@ -624,7 +628,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					<MetricTile label="Table Rows" value={formatCount(totalTableRows)} sub={`${Object.keys(cap.tableRows).length} tables`} />
 				</div>
 				<div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-soft">
-					<div className={cx("h-full transition-all", capWarn ? "bg-red" : "bg-accent")} style={{ width: `${capPct}%` }} />
+					<div className={cn("h-full transition-all", capWarn ? "bg-red" : "bg-accent")} style={{ width: `${capPct}%` }} />
 				</div>
 			</section>
 

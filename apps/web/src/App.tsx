@@ -7,7 +7,8 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
 import { Skeleton, SkeletonLines } from "./components/ui";
-import { PortalContainer } from "./components/ui-shadcn/portal";
+import { PortalContainer } from "./components/ui/portal";
+import { AppToastProvider } from "./components/ui/toast";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
 import { latePart } from "./lib/onDemand";
@@ -454,7 +455,9 @@ export function AppProviders({
 	const inner = (
 		<ApiContext.Provider value={api}>
 			<QueryClientProvider client={queryClient}>
-				<PortalContainer.Provider value={defaultPortal}>{children}</PortalContainer.Provider>
+				<PortalContainer.Provider value={defaultPortal}>
+					<AppToastProvider>{children}</AppToastProvider>
+				</PortalContainer.Provider>
 			</QueryClientProvider>
 		</ApiContext.Provider>
 	);

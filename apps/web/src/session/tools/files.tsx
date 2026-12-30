@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { cx, Toggle } from "../../components/ui";
+import { cn, Disclosure } from "../../components/ui";
 import type { DiffLine } from "../../lib/diff";
 import { languageForPath } from "../../lib/highlight";
 import { computeEditPairsDiff, editPairs, readRange, toolPath } from "./editDiff";
@@ -71,14 +71,14 @@ export function DiffView({ lines }: { lines: DiffLine[] }) {
 				}
 				const style = DIFF_STYLE[line.kind];
 				return (
-					<div key={index} className={cx("flex w-max min-w-full items-baseline", skipped ? "bg-sidebar/60 py-0.5" : style.row)}>
-						<span aria-hidden="true" className={cx("tnum w-8 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
+					<div key={index} className={cn("flex w-max min-w-full items-baseline", skipped ? "bg-sidebar/60 py-0.5" : style.row)}>
+						<span aria-hidden="true" className={cn("tnum w-8 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 							{oldLabel}
 						</span>
-						<span aria-hidden="true" className={cx("tnum w-8 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
+						<span aria-hidden="true" className={cn("tnum w-8 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 							{newLabel}
 						</span>
-						<span className={cx("min-w-0 flex-1 px-2.5", skipped ? "text-muted italic" : style.code)} data-diff-line={line.kind}>
+						<span className={cn("min-w-0 flex-1 px-2.5", skipped ? "text-muted italic" : style.code)} data-diff-line={line.kind}>
 							<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
 							{line.text}
 						</span>
@@ -126,9 +126,9 @@ export function WriteTool({ call, result }: ToolRenderProps) {
 	return (
 		<div>
 			<PathLine path={path} />
-			<Toggle className="mt-1 text-ui" label={<span className="text-muted">Content · {lines} line{lines === 1 ? "" : "s"}</span>}>
+			<Disclosure className="mt-1 text-ui" label={<span className="text-muted">Content · {lines} line{lines === 1 ? "" : "s"}</span>}>
 				<CodeBlock code={content} language={languageForPath(path)} />
-			</Toggle>
+			</Disclosure>
 			{ok && resultText(ok) && <div className="mt-1 text-ui text-muted">{resultText(ok)}</div>}
 			{!result && <PendingResult />}
 		</div>

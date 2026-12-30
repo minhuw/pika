@@ -1,6 +1,6 @@
 import { Lock } from "lucide-react";
 import { UI_ICON_STROKE } from "../components/icons";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import type { CloudConversationStatus, CloudLifecycleState } from "../lib/cloud";
 import { WorkingRing } from "../nodes/workspace/status";
 
@@ -38,7 +38,7 @@ export function CloudStatusDot({
 				aria-label={label}
 				title={label}
 				data-cloud-status="sealed"
-				className={cx("inline-flex shrink-0 items-center justify-center text-subtle", className)}
+				className={cn("inline-flex shrink-0 items-center justify-center text-subtle", className)}
 				style={{ width: size, height: size }}
 			>
 				<Lock size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
@@ -53,7 +53,7 @@ export function CloudStatusDot({
 				aria-label={label}
 				title={label}
 				data-cloud-status="running"
-				className={cx("inline-flex shrink-0 items-center justify-center", className)}
+				className={cn("inline-flex shrink-0 items-center justify-center", className)}
 				style={{ width: size, height: size }}
 			>
 				<WorkingRing size={size} />
@@ -76,10 +76,10 @@ export function CloudStatusDot({
 			aria-label={label}
 			title={label}
 			data-cloud-status={status}
-			className={cx("inline-flex shrink-0 items-center justify-center", className)}
+			className={cn("inline-flex shrink-0 items-center justify-center", className)}
 			style={{ width: size, height: size }}
 		>
-			<span className={cx("block size-[7px] rounded-full", dotClass)} />
+			<span className={cn("block size-[7px] rounded-full", dotClass)} />
 		</span>
 	);
 }

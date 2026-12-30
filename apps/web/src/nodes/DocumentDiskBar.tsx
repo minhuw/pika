@@ -1,7 +1,7 @@
 /** What happened to a file on the disk that its owner has to decide on. The document view and the code view both show it. */
 import { copyText } from "../lib/clipboard";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { sanitize } from "./contract";
 import { type EditorStore, type FileTab, isDirty } from "./editor";
 import { whenOf } from "./KeptTextBar";
@@ -24,7 +24,7 @@ export function DocumentDiskBar(props: { tab: FileTab; store: EditorStore; nodeN
 				</p>
 			)}
 			{restored !== undefined && !tab.disk && tab.document?.unreadable === undefined && (
-				<div className={cx(BAR, "bg-soft")} role="status" data-text-restored="">
+				<div className={cn(BAR, "bg-soft")} role="status" data-text-restored="">
 					<p className={WORDS}>
 						{`What you typed on ${whenOf(restored)} was not saved then. It is back here.`}
 					</p>
@@ -66,7 +66,7 @@ function DiskBar({ tab, store, nodeName, connected }: { tab: FileTab; store: Edi
 			: `${name} was changed on ${nodeName} in the same place as your unsaved words${typed}. Nothing is saved until you choose.`,
 	}[kind];
 	return (
-		<div className={cx(BAR, "bg-yellow-soft")} role="alert" data-disk-change={kind}>
+		<div className={cn(BAR, "bg-yellow-soft")} role="alert" data-disk-change={kind}>
 			<p className={WORDS}>{words}</p>
 			<span className="flex shrink-0 items-center gap-1.5">
 				{(kind === "conflict" || kind === "branch" || kind === "sent") && (

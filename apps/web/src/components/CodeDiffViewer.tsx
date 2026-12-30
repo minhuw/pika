@@ -5,7 +5,7 @@ import { latePart } from "../lib/onDemand";
 import { useAppliedTheme } from "../lib/theme";
 import { FileTypeIcon } from "./FileTypeIcon";
 import type PierreDiffSurface from "./PierreDiffSurface";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 /** Without it the plain diff stays, which has all lines. The highlighted one takes its place when the connection is back. */
 const LazyPierreDiffSurface = latePart<ComponentProps<typeof PierreDiffSurface> & { plain: ReactNode }>(
@@ -146,14 +146,14 @@ function FallbackDiffRow({ row, wrap }: { row: ParsedFallbackLine; wrap: boolean
 	const style = FALLBACK_STYLE[row.kind];
 	const lineKind = row.kind === "hunk" ? "context" : row.kind;
 	return (
-		<div className={cx("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
-			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
+		<div className={cn("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
+			<span aria-hidden="true" className={cn("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 				{row.oldLabel}
 			</span>
-			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
+			<span aria-hidden="true" className={cn("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 				{row.newLabel}
 			</span>
-			<span className={cx("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
+			<span className={cn("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
 				<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
 				{row.text}
 			</span>
@@ -200,7 +200,7 @@ function VirtualizedFallbackDiff({
 	return (
 		<pre
 			ref={setScroller}
-			className={cx(
+			className={cn(
 				"font-mono text-meta bg-page overflow-auto",
 				!bare && "rounded-xs border border-line",
 				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
@@ -266,7 +266,7 @@ export function FallbackDiffView({ before, after, patch, lines, wrap = false, ba
 
 	return (
 		<pre
-			className={cx(
+			className={cn(
 				"font-mono text-meta bg-page overflow-auto",
 				!bare && "rounded-xs border border-line",
 				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
@@ -396,7 +396,7 @@ export function CodeDiffViewer({
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"overflow-hidden bg-page",
 				!seamless && "rounded-sm border border-line",
 				className,
@@ -407,7 +407,7 @@ export function CodeDiffViewer({
 			data-diff-wrap={wrap ? "true" : "false"}
 		>
 			<div
-				className={cx(
+				className={cn(
 					"flex min-h-7 flex-wrap items-center justify-between gap-2 border-b text-meta",
 					seamless ? "border-line bg-sidebar/35 px-3.5 py-1.5" : "border-line/80 bg-sidebar/75 px-2.5 py-1",
 				)}
@@ -438,7 +438,7 @@ export function CodeDiffViewer({
 								onClick={() => setDiffStyle("unified")}
 								aria-pressed={diffStyle === "unified"}
 								data-diff-toggle="unified"
-								className={cx(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
+								className={cn(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Unified
 							</button>
@@ -447,7 +447,7 @@ export function CodeDiffViewer({
 								onClick={() => setDiffStyle("split")}
 								aria-pressed={diffStyle === "split"}
 								data-diff-toggle="split"
-								className={cx(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
+								className={cn(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Split
 							</button>
@@ -457,7 +457,7 @@ export function CodeDiffViewer({
 							onClick={() => setWrap((prev) => !prev)}
 							aria-pressed={wrap}
 							data-diff-toggle="wrap"
-							className={cx(TOGGLE_BTN_BASE, wrap ? "bg-soft text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
+							className={cn(TOGGLE_BTN_BASE, wrap ? "bg-soft text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
 						>
 							Wrap
 						</button>

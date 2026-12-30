@@ -12,10 +12,10 @@ import {
 	toggleFavoriteModel,
 } from "../../nodes/workspace/modelPreferences";
 import { Icon } from "../icons";
-import { cx } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
-import { ToggleGroup, ToggleGroupItem } from "../ui-shadcn/toggle-group";
+import { cn } from "../ui";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 
 const THINKING_CHOICES: readonly { id: AgentThinkingLevel; label: string; shortLabel: string }[] = [
 	{ id: "off", label: "Off", shortLabel: "Off" },
@@ -198,7 +198,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 											}
 										}}
 										data-favorite-model-chip={key}
-										className={cx(
+										className={cn(
 											"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors duration-[120ms]",
 											isDefault
 												? "bg-accent text-on-accent"
@@ -260,7 +260,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 													title={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
 													aria-label={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
 													data-toggle-favorite-model={choice.key}
-													className={cx(
+													className={cn(
 														"inline-flex size-6 shrink-0 items-center justify-center rounded-xs transition-colors duration-[120ms] hover:bg-hover",
 														isFav ? "text-ink" : "text-subtle hover:text-ink",
 													)}

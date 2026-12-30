@@ -4,8 +4,8 @@ import { PlainInput } from "../../../components/PlainField";
 import { CodeBlock } from "../../../components/code";
 import { uiIcon } from "../../../components/icons";
 import { Markdown } from "../../../components/Markdown";
-import { cx } from "../../../components/ui";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../../components/ui-shadcn/dialog";
+import { cn } from "../../../components/ui";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../../components/ui/dialog";
 import { sectionsToSystemText, systemSections } from "../../../context/payload";
 import { useCopyFeedback } from "../../../lib/clipboard";
 import type { AgentThreadState } from "../../client";
@@ -487,7 +487,7 @@ function CopyIconButton({ text, label = "Copy", compact = false }: { text: strin
 			}}
 			aria-label={copied ? "Copied" : label}
 			title={copied ? "Copied" : label}
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 items-center gap-1 rounded-xs text-meta font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 				compact ? "h-6 px-1.5 text-subtle hover:bg-hover hover:text-ink" : "h-7 px-2 text-muted hover:bg-hover hover:text-ink",
 			)}
@@ -684,7 +684,7 @@ function ExpandableContent({
 			{mode === "markdown" ? (
 				<Markdown
 					text={display}
-					className={cx("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-meta" : "text-ui")}
+					className={cn("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-meta" : "text-ui")}
 				/>
 			) : mode === "json" ? (
 				<CodeBlock code={display} language="json" maxHeight="22rem" wrap />
@@ -1062,7 +1062,7 @@ export function ContextDetailsDialog({
 						<DialogTitle className="shrink-0 text-ui font-semibold text-ink">Context Inspector</DialogTitle>
 						<DialogDescription className="sr-only">Inspect the system prompt, active tool definitions, and messages in the current context window.</DialogDescription>
 						{sourceBadge && (
-							<span title={sourceBadge.title} className={cx("shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium", sourceBadge.cls)}>
+							<span title={sourceBadge.title} className={cn("shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium", sourceBadge.cls)}>
 								{sourceBadge.label}
 							</span>
 						)}
@@ -1104,7 +1104,7 @@ export function ContextDetailsDialog({
 								tabIndex={-1}
 								title={`${seg.label}: ${fmtTok(seg.val)} tokens`}
 								onClick={() => handleSelectCategory(seg.key)}
-								className={cx("h-full cursor-pointer transition-opacity hover:opacity-100", seg.key === category ? "opacity-100" : "opacity-65")}
+								className={cn("h-full cursor-pointer transition-opacity hover:opacity-100", seg.key === category ? "opacity-100" : "opacity-65")}
 								style={{ width: `${seg.width.toFixed(2)}%`, background: seg.color }}
 							/>
 						))}
@@ -1130,7 +1130,7 @@ export function ContextDetailsDialog({
 										onClick={() => handleSelectCategory(cat.key)}
 										data-ctx-tab={cat.key}
 										aria-current={active ? "page" : undefined}
-										className={cx(
+										className={cn(
 											"flex h-7 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-ui transition-colors outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 											active ? "bg-selected font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 										)}
@@ -1221,7 +1221,7 @@ export function ContextDetailsDialog({
 													type="button"
 													onClick={() => setSystemView(mode.id)}
 													data-ctx-sys-view={mode.id}
-													className={cx(
+													className={cn(
 														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 														systemView === mode.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 													)}
@@ -1252,7 +1252,7 @@ export function ContextDetailsDialog({
 													key={opt.id}
 													type="button"
 													onClick={() => setToolSort(opt.id)}
-													className={cx(
+													className={cn(
 														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 														toolSort === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 													)}
@@ -1291,7 +1291,7 @@ export function ContextDetailsDialog({
 														type="button"
 														onClick={() => setItemRenderModes((prev) => ({ ...prev, [category]: opt.id }))}
 														data-ctx-item-view={opt.id}
-														className={cx(
+														className={cn(
 															"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 															activeMode === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 														)}
@@ -1504,7 +1504,7 @@ export function ContextDetailsDialog({
 															<ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />
 														)}
 														<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.index}</span>
-														<span className={cx("shrink-0 text-meta font-medium text-ink", isToolTab && "font-mono")}>{title}</span>
+														<span className={cn("shrink-0 text-meta font-medium text-ink", isToolTab && "font-mono")}>{title}</span>
 														{hasError && (
 															<span className="shrink-0 rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red">error</span>
 														)}

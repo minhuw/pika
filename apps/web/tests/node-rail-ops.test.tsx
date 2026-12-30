@@ -1,5 +1,6 @@
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppToastProvider } from "../src/components/ui/toast";
 import { cleanTerminal, paneLabel } from "../src/nodes/client";
 import type { AgentInfo, Checkout, TerminalInfo } from "../src/nodes/contract";
 import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
@@ -582,7 +583,11 @@ describe("the undo notice", () => {
 	it("offers Undo for five seconds, held while hovered", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 		const done = vi.fn();
-		render(<UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: vi.fn() }} onDone={done} />);
+		render(
+			<AppToastProvider>
+				<UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: vi.fn() }} onDone={done} />
+			</AppToastProvider>,
+		);
 		const toast = q(document, "[data-undo-notice]");
 		expect(toast.textContent).toContain("Removed repo from Workspace");
 		act(() => vi.advanceTimersByTime(UNDO_MS - 1_000));
@@ -598,7 +603,11 @@ describe("the undo notice", () => {
 	it("runs the undo and closes", async () => {
 		const done = vi.fn();
 		const undo = vi.fn(async () => {});
-		render(<UndoToast notice={{ id: 2, message: "Removed", undo }} onDone={done} />);
+		render(
+			<AppToastProvider>
+				<UndoToast notice={{ id: 2, message: "Removed", undo }} onDone={done} />
+			</AppToastProvider>,
+		);
 		fireEvent.click(q(document, "[data-undo]"));
 		await waitFor(() => expect(done).toHaveBeenCalled());
 		expect(undo).toHaveBeenCalledTimes(1);

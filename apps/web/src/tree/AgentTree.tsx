@@ -5,7 +5,7 @@ import { CostDot } from "../components/CostDot";
 import { Icon } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
 import { PikaLink as Link } from "../components/PikaLink";
-import { Callout, cx, ErrorState, Pill } from "../components/ui";
+import { Badge, Callout, cn, ErrorState } from "../components/ui";
 import { useApi } from "../lib/api";
 import { costStep, formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
 import { useViewState } from "../lib/viewState";
@@ -36,7 +36,7 @@ function sessionPath(id: string, view: string): string {
 
 function TimelineBar({ node, family, kind }: { node: FamilyNode; family: FamilyTree; kind: Kind }) {
 	const span = family.span;
-	if (!span || node.start === undefined || node.end === undefined) return <span className={cx("h-[6px]", WIDE)} />;
+	if (!span || node.start === undefined || node.end === undefined) return <span className={cn("h-[6px]", WIDE)} />;
 	const length = Math.max(1, span.end - span.start);
 	const left = ((node.start - span.start) / length) * 100;
 	const width = Math.max(0.6, ((node.end - node.start) / length) * 100);
@@ -44,7 +44,7 @@ function TimelineBar({ node, family, kind }: { node: FamilyNode; family: FamilyT
 	return (
 		<span className="relative hidden h-[6px] bg-hover lg:block" title={title} data-tree-bar="">
 			<span
-				className={cx("absolute inset-y-0", KIND_CLASSES[kind].bar)}
+				className={cn("absolute inset-y-0", KIND_CLASSES[kind].bar)}
 				style={{ left: `${Math.min(left, 99.4)}%`, width: `${Math.min(width, 100 - Math.min(left, 99.4))}%` }}
 			/>
 		</span>
@@ -53,7 +53,7 @@ function TimelineBar({ node, family, kind }: { node: FamilyNode; family: FamilyT
 
 function Num({ children, title, className }: { children: string; title?: string; className?: string }) {
 	return (
-		<span className={cx("tnum truncate text-right text-meta", className)} title={title}>
+		<span className={cn("tnum truncate text-right text-meta", className)} title={title}>
 			{children}
 		</span>
 	);
@@ -90,7 +90,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 			tabIndex={focused ? 0 : -1}
 			onFocus={() => onFocus(node.id)}
 			style={style}
-			className={cx(
+			className={cn(
 				GRID,
 				style && "absolute top-0 left-0 w-full",
 				"group h-7 border-b border-line px-2 text-ui outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph",
@@ -138,7 +138,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 				)}
 				{node.live && (
 					<span className="shrink-0" data-live="">
-						<Pill tone="green">live</Pill>
+						<Badge variant="green">live</Badge>
 					</span>
 				)}
 				<Link
@@ -161,7 +161,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 				{costStep(node.session.cost, "session") > 0 && <CostDot cost={node.session.cost} scale="session" />}
 				<Num className={costStep(node.session.cost, "session") === 0 ? "text-subtle" : undefined}>{formatCost(node.session.cost)}</Num>
 			</span>
-			<span className={cx("tnum truncate text-right text-meta text-muted", WIDE)} data-tree-subtree="">
+			<span className={cn("tnum truncate text-right text-meta text-muted", WIDE)} data-tree-subtree="">
 				{expandable ? formatCost(node.subtreeCost) : ""}
 			</span>
 		</div>
@@ -315,13 +315,13 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 			)}
 			{/* The header scrolls with the rows when even the narrowest grid does not fit. */}
 			<div className="mt-2 overflow-x-auto">
-				<div className={cx(GRID, "h-7 border-b border-line bg-sidebar/60 px-2 text-meta font-medium text-muted")} aria-hidden="true">
+				<div className={cn(GRID, "h-7 border-b border-line bg-sidebar/60 px-2 text-meta font-medium text-muted")} aria-hidden="true">
 					<span>Session</span>
 					<span className={WIDE}>Timeline</span>
 					<span className="text-right">Duration</span>
-					<span className={cx("text-right", WIDEST)}>Tokens</span>
+					<span className={cn("text-right", WIDEST)}>Tokens</span>
 					<span className="text-right">Cost</span>
-					<span className={cx("text-right", WIDE)}>Subtree</span>
+					<span className={cn("text-right", WIDE)}>Subtree</span>
 				</div>
 				<div
 					ref={listRef}

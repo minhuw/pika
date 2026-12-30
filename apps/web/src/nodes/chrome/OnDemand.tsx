@@ -5,7 +5,7 @@
  */
 import type { ComponentType } from "react";
 import { LateAction, lateDetail, lateTitle } from "../../components/LateFailure";
-import { Button } from "../../components/ui-shadcn/button";
+import { Button } from "../../components/ui/button";
 import { late } from "../../lib/late";
 import { onDemand } from "../../lib/onDemand";
 

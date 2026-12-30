@@ -10,7 +10,7 @@ import type { OnlineSession } from "../lib/types";
 import { PlainTextarea } from "./PlainField";
 import { Icon } from "./icons";
 import { KeycapGroup } from "./Keycap";
-import { BUTTON, Callout, cx, Dialog } from "./ui";
+import { Button, Callout, cn, Dialog, DialogContent, DialogTitle } from "./ui";
 
 type Result = { status: "delivered" | "queued" | "rejected"; text: string };
 
@@ -29,6 +29,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const textId = useId();
+	const titleId = useId();
 	const [text, setText] = useState("");
 	const [urgent, setUrgent] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -101,14 +102,22 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 
 	return (
 		<Dialog
-			title={`Message ${label}`}
-			initialFocus={textRef}
-			onCancel={() => {
+			open
+			modal
+			onOpenChange={(open, details) => {
+				if (open) return;
 				// The backdrop closes only an empty composer; Escape is handled above, in the capture phase, and stops there.
-				if (textValue.current === "" && !busyRef.current) close.current();
+				if (textValue.current === "" && !busyRef.current) {
+					close.current();
+					return;
+				}
+				details.cancel();
+				if (details.reason === "escape-key") details.event?.preventDefault();
 			}}
 		>
-			<div data-message-dialog={session.id}>
+			<DialogContent aria-labelledby={titleId} initialFocus={textRef}>
+				<DialogTitle id={titleId}>{`Message ${label}`}</DialogTitle>
+				<div data-message-dialog={session.id}>
 				<div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ui text-muted">
 					<span className="flex items-center gap-1">
 						<Icon name="device" size={14} />
@@ -159,19 +168,19 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 						<span>to send</span>
 					</span>
 					<span className="inline-flex gap-2">
-						<button type="button" onClick={onClose} disabled={busy} className={BUTTON.secondary}>
+						<Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
 							Close
-						</button>
-						<button type="button" onClick={() => void send()} disabled={!canSend} className={BUTTON.primary}>
+						</Button>
+						<Button type="button" variant="default" onClick={() => void send()} disabled={!canSend}>
 							{busy ? "Sending…" : "Send"}
-						</button>
+						</Button>
 					</span>
 				</div>
 				{/* Below the buttons, so neither appearing nor changing moves them. */}
 				{tooLong && <div className="mt-2 text-ui text-red">The message is too long: the limit is 32 KiB.</div>}
 				{result && (
 					<div
-						className={cx("mt-3 transition-opacity", busy && "opacity-50")}
+						className={cn("mt-3 transition-opacity", busy && "opacity-50")}
 						role={result.status === "rejected" ? undefined : "status"}
 						aria-busy={busy || undefined}
 						data-send-result={result.status}
@@ -181,7 +190,8 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 						</Callout>
 					</div>
 				)}
-			</div>
+				</div>
+			</DialogContent>
 		</Dialog>
 	);
 }

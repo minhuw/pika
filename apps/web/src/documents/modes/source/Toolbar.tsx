@@ -1,8 +1,8 @@
 /** The controls of a typeset document in the top bar: the view, the zoom, and what the engine is doing. */
 import { Check, Minus, Plus } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
-import { cx } from "../../../components/ui";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui-shadcn/dropdown-menu";
+import { cn } from "../../../components/ui";
+import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../../../lib/phone";
 import { BAR_BUTTON } from "../../../nodes/chrome/Chrome";
 import { tip } from "../../../nodes/chrome/Tooltips";
@@ -68,7 +68,7 @@ export function SourceToolbar({ controller, doing }: { controller: SourceControl
 					</span>
 				</button>
 			) : (
-				<span role="status" className={cx("truncate text-meta tnum", bad ? "text-red" : "text-subtle", calm && "max-[1499px]:sr-only")} data-typst-status={state.phase}>
+				<span role="status" className={cn("truncate text-meta tnum", bad ? "text-red" : "text-subtle", calm && "max-[1499px]:sr-only")} data-typst-status={state.phase}>
 					{label}
 				</span>
 			)}

@@ -3,7 +3,7 @@ import { CliToolLogo, classifyCliToolLogo, formatMcpServerName } from "../../com
 import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 import { contentImages } from "../timeline";
@@ -289,7 +289,7 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 					type="button"
 					onClick={() => copyCsv(toCsv(data.columns, visibleRows))}
 					data-mcp-table-copy-csv=""
-					className={cx(
+					className={cn(
 						"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-page",
 						copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 					)}
@@ -496,7 +496,7 @@ function McpParamRow({
 				data-mcp-copy-param={name}
 				title={copied ? "Copied value" : `Copy ${name}`}
 				aria-label={copied ? "Copied value" : `Copy ${name}`}
-				className={cx(
+				className={cn(
 					"mt-[1px] inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-opacity duration-100 hover:bg-hover focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 					copied ? "opacity-100 text-green" : "opacity-0 text-subtle hover:text-ink group-hover/mparam:opacity-100",
 				)}

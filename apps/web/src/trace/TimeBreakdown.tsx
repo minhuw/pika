@@ -1,6 +1,6 @@
 import { memo, useId, useMemo, useState } from "react";
 import { ModelName } from "../components/ModelName";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { plural } from "../lib/format";
 import { readLocal, writeLocal } from "../lib/storage";
 import type { SessionTrace } from "../lib/types";
@@ -136,7 +136,7 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 										onClick={() => setMode(option.mode)}
 										aria-pressed={mode === option.mode}
 										title={option.title}
-										className={cx(
+										className={cn(
 											"h-full rounded-xs px-2 text-meta font-medium transition-colors duration-150",
 											mode === option.mode ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 										)}
@@ -200,7 +200,7 @@ function BreakdownBar({ breakdown }: { breakdown: Breakdown }) {
 				family.ms > 0 ? (
 					<span
 						key={family.family}
-						className={cx("h-full min-w-[2px] first:rounded-l-[2px] last:rounded-r-[2px]", FAMILY_CLASSES[family.family].bar)}
+						className={cn("h-full min-w-[2px] first:rounded-l-[2px] last:rounded-r-[2px]", FAMILY_CLASSES[family.family].bar)}
 						style={{ flexGrow: family.ms, flexBasis: 0 }}
 						title={`${FAMILY_LABELS[family.family]}: ${formatSpan(family.ms)}, ${percent(share(family.ms, breakdown.ms))}`}
 						data-segment={family.family}

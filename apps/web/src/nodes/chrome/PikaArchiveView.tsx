@@ -11,7 +11,7 @@
 import { Suspense, useState } from "react";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
-import { cx, Skeleton, SkeletonLines } from "../../components/ui";
+import { cn, Skeleton, SkeletonLines } from "../../components/ui";
 import { latePart } from "../../lib/onDemand";
 import { ExtensionsPage } from "../../pages/Extensions";
 import { HerderRunsPage } from "../../pages/HerderRuns";
@@ -82,19 +82,19 @@ export function PikaArchiveSidebar({
 				data-pika-section={item.id}
 				data-active={active ? "true" : undefined}
 				onClick={() => onSelectSection(item.id)}
-				className={cx(
+				className={cn(
 					"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row",
 					active && "font-medium text-ink",
 				)}
 			>
-				<Icon name={item.icon} {...uiIcon(16)} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
+				<Icon name={item.icon} {...uiIcon(16)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
 				<span className="min-w-0 flex-1 truncate">{item.label}</span>
 			</button>
 		);
 	};
 
 	return (
-		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-pika-archive-sidebar="">
+		<div className={cn("flex min-h-0 flex-1 flex-col select-none", className)} data-pika-archive-sidebar="">
 			<nav className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3" aria-label="Pika Archive sections">
 				<div className="space-y-0.5 ws-card">{PIKA_ARCHIVE_SECTIONS.map(renderRow)}</div>
 			</nav>
@@ -124,7 +124,7 @@ export function PikaArchiveCanvas({ section, className }: PikaArchiveCanvasProps
 	return (
 		<div
 			ref={setScrollRoot}
-			className={cx("relative min-h-0 min-w-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
+			className={cn("relative min-h-0 min-w-0 flex-1 overflow-y-auto scroll-stable bg-page text-ink", className)}
 			data-scroll-root=""
 			data-pika-archive-canvas={section}
 		>

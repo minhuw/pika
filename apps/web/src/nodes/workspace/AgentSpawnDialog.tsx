@@ -1,8 +1,8 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
-import { Button } from "../../components/ui-shadcn/button";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
-import { Input } from "../../components/ui-shadcn/input";
-import { Switch } from "../../components/ui-shadcn/switch";
+import { Button } from "../../components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
+import { Switch } from "../../components/ui/switch";
 import { FolderPathField, type FolderQuickRoot } from "../chrome/FolderPathField";
 import { homePath } from "../client";
 import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";

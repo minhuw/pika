@@ -8,7 +8,7 @@ import {
 	type ThreadSelection,
 	useMessengerController,
 } from "../../components/Messenger";
-import { cx, ErrorState, SkeletonLines } from "../../components/ui";
+import { cn, ErrorState, SkeletonLines } from "../../components/ui";
 import { useRelayLiveFeed } from "../../lib/relay";
 import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
 import type { PageCommands } from "../../nodes/keys";
@@ -122,7 +122,7 @@ export function ChatroomsWorkbenchCanvas({ ctrl }: { ctrl: ChatroomsWorkspaceCon
 	const fallbackBar = (
 		<header
 			data-imessage-header=""
-			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
+			className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
 			{...topBar.attrs}
 		>
 			<ShowSidebarButton />

@@ -2,7 +2,7 @@
 import { type ColumnLike, columnType, fits, shownValue } from "@pika/docs-table";
 import type { CellValue, FileValue, LinkValue, SelectColor, SelectOption, Summaries, SummaryKind, TableColumn } from "@pika/documents/table";
 import { Check, Paperclip } from "lucide-react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { sanitize } from "../../../nodes/contract";
 import { INLINE_ICON } from "./icons";
 import { chosenOptions, hasOptions } from "./options";
@@ -24,7 +24,7 @@ export const toneOf = (color: SelectColor): string => TONES[color] ?? TONES.gray
 
 export function OptionTag({ option }: { option: Pick<SelectOption, "name" | "color"> }) {
 	return (
-		<span className={cx("max-w-full shrink-0 truncate rounded-xs px-1 text-meta", toneOf(option.color))}>
+		<span className={cn("max-w-full shrink-0 truncate rounded-xs px-1 text-meta", toneOf(option.color))}>
 			{option.name}
 		</span>
 	);
@@ -47,7 +47,7 @@ export function CellView({ column, value }: { column: TableColumn; value: CellVa
 	if (column.type === "checkbox") {
 		return (
 			<span
-				className={cx(
+				className={cn(
 					"flex size-4 items-center justify-center rounded-xs border",
 					value === true ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-raised",
 				)}
@@ -99,7 +99,7 @@ export function CellView({ column, value }: { column: TableColumn; value: CellVa
 	const tabular = columnType(column.type).sortKeyKind === "number" || column.type === "date";
 	return (
 		<span
-			className={cx(
+			className={cn(
 				"truncate",
 				column.type === "number" && "ml-auto",
 				tabular && "tnum",

@@ -1,12 +1,12 @@
 import { useForm, useSelector } from "@tanstack/react-form";
 import { useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
-import { Segmented } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
-import { Checkbox } from "../components/ui-shadcn/checkbox";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../components/ui-shadcn/dialog";
-import { FormField, firstFieldError, firstFormError } from "../components/ui-shadcn/form-field";
-import { Input } from "../components/ui-shadcn/input";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../components/ui/dialog";
+import { FormField, firstFieldError, firstFormError } from "../components/ui/form-field";
+import { Input } from "../components/ui/input";
+import { SegmentedControl } from "../components/ui/segmented-control";
 import { FolderPathField, type FolderQuickRoot, formatDisplayPath } from "./chrome/FolderPathField";
 import { isCloneUrl, type Requests } from "./contract";
 import { expandHome } from "./files";
@@ -276,7 +276,7 @@ export function CloneCheckoutDialog({
 					{mode === "clone" ? `Clone a git repository directly onto ${nodeName}.` : `Create a new project folder on ${nodeName}.`}
 				</DialogDescription>
 				<div className="mt-3">
-					<Segmented
+					<SegmentedControl
 						label="Repository creation mode"
 						value={mode}
 						options={MODES}
@@ -301,6 +301,7 @@ export function CloneCheckoutDialog({
 								<FormField label="Repository URL" htmlFor={urlId} labelClassName="font-medium">
 									<Input
 										id={urlId}
+										mono
 										value={field.state.value}
 										onBlur={field.handleBlur}
 										onChange={(e) => handleUrlChange(e.target.value)}
@@ -308,7 +309,6 @@ export function CloneCheckoutDialog({
 										disabled={busy}
 										autoFocus
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="font-mono text-ui"
 										data-clone-url=""
 									/>
 								</FormField>
@@ -352,13 +352,13 @@ export function CloneCheckoutDialog({
 								>
 									<Input
 										id={branchId}
+										mono
 										value={field.state.value}
 										onBlur={field.handleBlur}
 										onChange={(e) => field.handleChange(e.target.value)}
 										placeholder="main"
 										disabled={busy}
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="font-mono text-ui"
 										data-clone-branch=""
 									/>
 								</FormField>

@@ -2,8 +2,8 @@
 import type { AgentRef, DocumentSession, Thread } from "@pika/documents";
 import { MessageSquareMore } from "lucide-react";
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from "react";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { useCopyFeedback } from "../lib/clipboard";
 import { sanitize } from "../nodes/contract";
 import { type Draft, type DraftBook, type DraftTarget, draftName } from "./drafts";
@@ -125,7 +125,7 @@ export function Discard({ onDiscard, children }: { onDiscard: () => void; childr
 	return asked ? (
 		<>
 			<span className="text-meta text-muted">Discard this text?</span>
-			<Button type="button" variant="ghost" size="sm" className={cx(SMALL, "text-red")} onClick={onDiscard} data-discard-draft="">
+			<Button type="button" variant="ghost" size="sm" className={cn(SMALL, "text-red")} onClick={onDiscard} data-discard-draft="">
 				Discard
 			</Button>
 			<Button type="button" variant="ghost" size="sm" autoFocus className={SMALL} onClick={() => setAsked(false)}>
@@ -218,7 +218,7 @@ export function DraftNote({
 					className="min-w-0 flex-1 rounded-xs text-left text-meta text-subtle not-disabled:hover:text-ink"
 				>
 					{withPlace && label && label !== quote && <span className="block truncate text-muted">{label}</span>}
-					<span className={cx("block truncate", detached && "line-through")}>{quote || label || name}</span>
+					<span className={cn("block truncate", detached && "line-through")}>{quote || label || name}</span>
 				</button>
 			</div>
 			<p className="mb-1 text-meta font-medium text-ink">{name}</p>

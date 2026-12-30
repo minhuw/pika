@@ -1,9 +1,9 @@
 /** Small controls the views, the filters, and the column menus share. */
 import { type ComponentProps, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
-import { Input } from "../../../components/ui-shadcn/input";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
+import { Input } from "../../../components/ui/input";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { isComposing, useComposition } from "../../hooks";
 import type { PanelRequest } from "./state";
 
@@ -67,7 +67,7 @@ export function CommitInput({
 					setDraft(undefined);
 				}
 			}}
-			className={cx("rounded-sm font-sans text-ui", className)}
+			className={cn("rounded-sm font-sans text-ui", className)}
 		/>
 	);
 }
@@ -106,7 +106,7 @@ export function PanelButton({
 			<Button
 				ref={button}
 				variant="ghost"
-				className={cx("rounded-sm px-2 text-ui", (active || anchor) && "bg-hover text-ink")}
+				className={cn("rounded-sm px-2 text-ui", (active || anchor) && "bg-hover text-ink")}
 				aria-haspopup="dialog"
 				aria-expanded={anchor !== null}
 				onClick={(event) => {

@@ -5,9 +5,9 @@ import type { CellValue, LinkValue, OpenRow, RefusedEdit, RowId, RowTextSession,
 import { ChevronDown, ChevronUp, ExternalLink, Maximize2, Minimize2, X } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { cx } from "../../../../components/ui";
-import { Button } from "../../../../components/ui-shadcn/button";
-import { Checkbox } from "../../../../components/ui-shadcn/checkbox";
+import { cn } from "../../../../components/ui";
+import { Button } from "../../../../components/ui/button";
+import { Checkbox } from "../../../../components/ui/checkbox";
 import { latePart } from "../../../../lib/onDemand";
 import { sanitize } from "../../../../nodes/contract";
 import { errorText, isComposing, useStorePart, useStore as useSessionStore } from "../../../hooks";
@@ -91,7 +91,7 @@ export function RowPageFrame({ session, shell, view, withDrafts, children }: Row
 			{table && !isGone && <RefusedWork session={session} table={table} readOnly={shell.readOnly || session.readOnly} withDrafts={(withDrafts || covers) && !session.readOnly} />}
 			<div className="relative flex min-h-0 min-w-0 flex-1" style={shell.notesEdge ? { paddingRight: shell.notesEdge } : undefined}>
 				{/* Isolated: the fixed header and column of the grid must not lie over a page that covers them. */}
-				<div className={cx("isolate flex min-h-0 min-w-0 flex-1 flex-col", Boolean(shell.notesEdge) && !isOpen && "border-r border-line")} inert={covers} data-table-rows-area="">
+				<div className={cn("isolate flex min-h-0 min-w-0 flex-1 flex-col", Boolean(shell.notesEdge) && !isOpen && "border-r border-line")} inert={covers} data-table-rows-area="">
 					{children}
 				</div>
 				{isOpen && <Panel session={session} shell={shell} table={table} view={view} rowId={rowId} full={full} narrow={narrow} />}
@@ -232,7 +232,7 @@ function Panel({
 			ref={frame}
 			tabIndex={-1}
 			aria-label="Page of the row"
-			className={cx(
+			className={cn(
 				"flex min-h-0 flex-col bg-page outline-none",
 				full || narrow ? "absolute inset-0 z-20" : "w-[480px] max-w-[60%] shrink-0 border-l border-line",
 			)}
@@ -406,7 +406,7 @@ function RowContent({
 		say,
 		notify: shell.notify,
 	});
-	const look = (column: TableColumn) => cx(markLook(marks.cell(column.id)), selected === column.id && "inset-ring inset-ring-line-strong");
+	const look = (column: TableColumn) => cn(markLook(marks.cell(column.id)), selected === column.id && "inset-ring inset-ring-line-strong");
 	return (
 		<div ref={content} className="min-h-0 flex-1 overflow-y-auto pb-8" data-row-content="">
 			<div className="mx-auto max-w-[760px]">
@@ -417,7 +417,7 @@ function RowContent({
 				)}
 				{cells && (
 					<>
-						<div className={cx("mx-4 mt-4 flex items-start rounded-xs", look(primary))} data-field={primary.id}>
+						<div className={cn("mx-4 mt-4 flex items-start rounded-xs", look(primary))} data-field={primary.id}>
 							<FieldValue {...field(primary)} title />
 							<MarkButtons mark={marks.cell(primary.id)} of={primary.name} />
 							<MarkButtons mark={marks.row} of="the row" />
@@ -426,7 +426,7 @@ function RowContent({
 							{schema.columns
 								.filter((column) => column !== primary)
 								.map((column) => (
-									<div key={column.id} className={cx("flex min-h-7 items-start gap-2 rounded-xs", look(column))} data-field={column.id}>
+									<div key={column.id} className={cn("flex min-h-7 items-start gap-2 rounded-xs", look(column))} data-field={column.id}>
 										<dt className="w-32 shrink-0 truncate px-2 py-1 text-ui text-muted" title={column.name}>
 											{column.name}
 										</dt>
@@ -496,7 +496,7 @@ function FieldValue({ title = false, say, ...cell }: FieldValueProps) {
 	if (!takesText(column) || (closed !== undefined && !composing)) {
 		const why = closed === undefined && !isEditable(column) ? "Filled in automatically" : undefined;
 		return (
-			<div className={cx("flex min-h-7 min-w-0 flex-1 items-start px-2 py-1", textClass)} title={why} data-closed-field={column.id}>
+			<div className={cn("flex min-h-7 min-w-0 flex-1 items-start px-2 py-1", textClass)} title={why} data-closed-field={column.id}>
 				{shown}
 			</div>
 		);

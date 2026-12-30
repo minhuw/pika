@@ -1,7 +1,7 @@
 import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import type { PageCommands } from "../keys";
 import { threadPlace, useHasDraft } from "../message-drafts";
@@ -96,7 +96,7 @@ export function useDebouncedAgentPrefetch(onPrefetchAgent?: (nodeId: string, age
  */
 export function SidebarHeader({ heading, quiet = false, headerAttr = "data-rail-header", right }: { heading: string; quiet?: boolean; headerAttr?: string; right?: ReactNode }) {
 	return (
-		<div className={cx("shrink-0", quiet && !right ? "sr-only" : "flex h-7 items-center gap-1 pr-2 pl-4")} {...{ [headerAttr]: "" }}>
+		<div className={cn("shrink-0", quiet && !right ? "sr-only" : "flex h-7 items-center gap-1 pr-2 pl-4")} {...{ [headerAttr]: "" }}>
 			<h2 className={quiet ? "sr-only" : "min-w-0 flex-1 truncate text-meta font-medium text-subtle"} data-sidebar-heading="">
 				{heading}
 			</h2>

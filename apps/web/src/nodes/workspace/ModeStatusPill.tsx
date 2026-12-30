@@ -1,7 +1,7 @@
 import { Layers, Shield, X } from "lucide-react";
 import { useMemo } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import type { BotPermissionMode, OrchestrationStateSnapshot } from "../contract";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { parseOrchestrationView } from "./orchestration";
@@ -123,19 +123,19 @@ export function ModeStatusPill({
 		<>
 			<Layers {...uiIcon(14)} className="shrink-0 opacity-80" />
 			<span>Swarm</span>
-			{swarmBadgeText && <span className={cx("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
+			{swarmBadgeText && <span className={cn("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
 		</>
 	);
 
 	return (
-		<div className={cx("inline-flex items-center gap-1", className)} data-mode-bar="">
+		<div className={cn("inline-flex items-center gap-1", className)} data-mode-bar="">
 			{botPermissionMeta && botPermissionMode && (
 				<span
 					role="status"
 					aria-label={`Bot permission: ${botPermissionMeta.label}`}
 					data-bot-permission-pill={botPermissionMode}
 					data-tip={botPermissionMeta.description}
-					className={cx(
+					className={cn(
 						"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium select-none",
 						botPermissionMode === "full-access"
 							? "bg-yellow-soft text-yellow"
@@ -159,7 +159,7 @@ export function ModeStatusPill({
 							data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 							data-tip={swarmTooltip}
-							className={cx(
+							className={cn(
 								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 								hasSwarmAlert
 									? "bg-yellow-soft text-yellow hover:opacity-85"
@@ -179,7 +179,7 @@ export function ModeStatusPill({
 							data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 							data-tip={swarmTooltip}
-							className={cx(
+							className={cn(
 								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium select-none",
 								hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 							)}

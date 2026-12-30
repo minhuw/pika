@@ -5,8 +5,8 @@ import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { uiIcon } from "../components/icons";
-import { cx } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { cn } from "../components/ui";
+import { Button } from "../components/ui/button";
 import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { MARGIN } from "./floating";
@@ -181,7 +181,7 @@ function Floating({
 			role="group"
 			aria-label={label}
 			style={{ width, opacity: 0 }}
-			className={cx("fixed z-30 border border-menu-line bg-float text-ink shadow-float", className)}
+			className={cn("fixed z-30 border border-menu-line bg-float text-ink shadow-float", className)}
 			data-document-floating=""
 		>
 			{children}
@@ -215,7 +215,7 @@ export function SelectionActions({
 	const hidden = dismissed === place;
 	useToolbarKeys(row, hidden, (hide) => setDismissed(hide ? place : undefined));
 	return (
-		<Floating rect={selection.rect} keep={selection.avoid} of={place} revision={revision} label="Selection" className={cx(tools ? "rounded-md has-data-[selection-tools=busy]:invisible" : "rounded-sm", hidden && "invisible")}>
+		<Floating rect={selection.rect} keep={selection.avoid} of={place} revision={revision} label="Selection" className={cn(tools ? "rounded-md has-data-[selection-tools=busy]:invisible" : "rounded-sm", hidden && "invisible")}>
 			{/* A press must not take the focus, and with it the selection, from the canvas. */}
 			<div
 				ref={row}
@@ -296,7 +296,7 @@ export function AtPlace({ draft, revision, title, children }: { draft: CommentDr
 	return (
 		<Floating rect={draft.rect} revision={revision} width={280} label={title}>
 			<div className="p-2" data-new-comment="">
-				<p className={cx("mb-1.5 text-meta text-subtle", rangeOfAnchor(draft.anchor) === undefined ? "truncate" : "break-words")}>{sanitize(draft.label)}</p>
+				<p className={cn("mb-1.5 text-meta text-subtle", rangeOfAnchor(draft.anchor) === undefined ? "truncate" : "break-words")}>{sanitize(draft.label)}</p>
 				{children}
 			</div>
 		</Floating>

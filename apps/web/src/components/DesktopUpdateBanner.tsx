@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { useDesktopUpdater } from "../lib/desktop";
 import { Icon, uiIcon } from "./icons";
-import { Button } from "./ui-shadcn/button";
+import { Button } from "./ui/button";
 
 let dismissedUpdateKey: string | null = null;
 const dismissListeners = new Set<() => void>();

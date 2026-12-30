@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../components/CliToolLogo";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import { cliToneForCommand } from "../lib/shell-commands";
 import type { AgentAttachEntry } from "../nodes/contract";
 import { groupTranscriptEntries, stripCwdPrefix, WorklogGroupView, type WorklogBlock, type WorklogLayout } from "../nodes/workspace/WorklogGroup";
@@ -542,7 +542,7 @@ export function WorklogVariantsPreview() {
 							onClick={() => setScope(opt.id)}
 							aria-pressed={scope === opt.id}
 							data-worklog-preview-scope={opt.id}
-							className={cx(
+							className={cn(
 								"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 								scope === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 							)}
@@ -555,7 +555,7 @@ export function WorklogVariantsPreview() {
 
 			<MarkdownFileOpenerContext.Provider value={handleOpenFile}>
 				<div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text">
-					<div className={cx("mx-auto grid gap-5", scope === "all" ? "max-w-[1440px] lg:grid-cols-3" : "max-w-[780px] grid-cols-1")}>
+					<div className={cn("mx-auto grid gap-5", scope === "all" ? "max-w-[1440px] lg:grid-cols-3" : "max-w-[780px] grid-cols-1")}>
 						{visibleVariants.map((variant) => (
 							<section
 								key={variant.id}
@@ -586,7 +586,7 @@ export function WorklogVariantsPreview() {
 					</div>
 
 					<section
-						className={cx("mx-auto mt-5 space-y-3 rounded-sm border border-line bg-page px-4 py-3", scope === "all" ? "max-w-[1440px]" : "max-w-[780px]")}
+						className={cn("mx-auto mt-5 space-y-3 rounded-sm border border-line bg-page px-4 py-3", scope === "all" ? "max-w-[1440px]" : "max-w-[780px]")}
 						data-cli-logo-showcase=""
 					>
 						<div>

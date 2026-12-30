@@ -5,7 +5,7 @@ import { formatDateTime, plural } from "../../lib/format";
 import { formatBytes, messageShape, relayName } from "../../lib/relay";
 import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
-import { cx } from "../ui";
+import { cn } from "../ui";
 import { MAX_BOT_ROOM_HOPS, names, relayReasonMessage, senderDetailLabel, senderName } from "./helpers";
 import type { ChatMessage } from "./types";
 
@@ -98,7 +98,7 @@ export function MessageReader({
 								type="button"
 								aria-pressed={active}
 								onClick={() => setView(val)}
-								className={cx(
+								className={cn(
 									"inline-flex h-6 items-center rounded-xs px-2 font-medium transition-colors duration-[120ms]",
 									active ? "bg-raised text-ink" : "text-muted hover:text-ink",
 								)}

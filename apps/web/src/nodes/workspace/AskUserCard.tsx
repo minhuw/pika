@@ -2,8 +2,8 @@ import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import { Icon, uiIcon } from "../../components/icons";
 import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
 import { PlainInput, PlainTextarea } from "../../components/PlainField";
-import { cx } from "../../components/ui";
-import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
+import { cn } from "../../components/ui";
+import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { getDesktopBridge } from "../../lib/desktop";
 import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
 import { IS_MAC } from "../keys";
@@ -94,7 +94,7 @@ function SelectionGlyph({ kind, checked }: { kind: "single" | "multi"; checked: 
 		return (
 			<span
 				aria-hidden="true"
-				className={cx(
+				className={cn(
 					"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
 					checked ? "border-accent bg-accent" : "border-line-strong bg-page",
 				)}
@@ -106,7 +106,7 @@ function SelectionGlyph({ kind, checked }: { kind: "single" | "multi"; checked: 
 	return (
 		<span
 			aria-hidden="true"
-			className={cx(
+			className={cn(
 				"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors",
 				checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-page text-transparent",
 			)}
@@ -418,7 +418,7 @@ export function AskUserCard({
 									className="h-6 rounded-xs px-2 text-meta text-muted hover:bg-hover/65 hover:text-ink data-active:bg-page data-active:font-medium data-active:text-ink"
 								>
 									<span
-										className={cx(
+										className={cn(
 											"inline-flex size-4 shrink-0 items-center justify-center rounded-full font-mono text-meta leading-none tnum",
 											answered ? "bg-green-soft text-green" : "bg-code text-subtle",
 										)}
@@ -484,7 +484,7 @@ export function AskUserCard({
 									onClick={() => selectOption(opt.id)}
 									data-ask-user-option={opt.id}
 									data-selected={checked ? "true" : "false"}
-									className={cx(
+									className={cn(
 										"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-sm border px-3 py-2 text-left transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-default disabled:opacity-60",
 										checked
 											? "border-ink/45 bg-soft"
@@ -533,7 +533,7 @@ export function AskUserCard({
 
 						{allowOther && (
 							<div
-								className={cx(
+								className={cn(
 									"group/opt flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
 									activeDraft.otherActive
 										? "border-ink/45 bg-soft"
@@ -663,7 +663,7 @@ export function AskUserCard({
 						disabled={!canSubmit}
 						onClick={handleSubmit}
 						data-ask-user-submit=""
-						className={cx(
+						className={cn(
 							"inline-flex h-7 cursor-pointer items-center gap-2 rounded-sm bg-ink text-ui font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40",
 							isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? "px-3" : "pl-3 pr-2",
 						)}

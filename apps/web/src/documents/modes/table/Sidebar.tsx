@@ -1,6 +1,6 @@
 /** The views of the table, and the columns the open one shows, which lead to their headers. */
 import { useRef } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { GroupHeading } from "../../parts";
 import type { ModeProps } from "../../mode";
 import { shownColumns, viewColumns } from "./columns";
@@ -47,7 +47,7 @@ export function Sidebar({ session, shell }: ModeProps) {
 							type="button"
 							aria-current={id === view.id ? "true" : undefined}
 							onClick={() => tableStore(session).setState({ viewId: id })}
-							className={cx(
+							className={cn(
 								ROW,
 								id === view.id ? "bg-nav-active font-medium text-ink" : "text-muted",
 							)}
@@ -81,7 +81,7 @@ export function Sidebar({ session, shell }: ModeProps) {
 									aria-label={`Go to column ${name}`}
 									aria-description={typeName(type)}
 									onClick={() => tableStore(session).getState().goToColumn?.(id)}
-									className={cx(ROW, "gap-2 text-muted")}
+									className={cn(ROW, "gap-2 text-muted")}
 									data-go-to-column={id}
 								>
 									{content}
@@ -95,14 +95,14 @@ export function Sidebar({ session, shell }: ModeProps) {
 				{firstHidden && (
 					<li>
 						{shell.readOnly ? (
-							<div className={cx("flex h-7 items-center pr-2", BELOW_NAMES)}>{hiddenText}</div>
+							<div className={cn("flex h-7 items-center pr-2", BELOW_NAMES)}>{hiddenText}</div>
 						) : (
 							<button
 								type="button"
 								aria-label={`${hidden.length} hidden ${hidden.length === 1 ? "column" : "columns"}. Show the list`}
 								aria-haspopup="dialog"
 								onClick={() => showHidden(firstHidden.columnId)}
-								className={cx(ROW, BELOW_NAMES)}
+								className={cn(ROW, BELOW_NAMES)}
 								data-hidden-columns=""
 							>
 								{hiddenText}

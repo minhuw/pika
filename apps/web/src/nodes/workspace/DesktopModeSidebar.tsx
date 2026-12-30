@@ -3,7 +3,7 @@
 import { Image, Monitor } from "lucide-react";
 import { useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
 import { ModeSidebarSectionCard, SidebarHeader, SidebarRowRemoveButton } from "./sidebarShared";
@@ -94,7 +94,7 @@ export function DesktopModeSidebar({
 	const clockNow = useClockNow(now, snapshots.length > 0);
 
 	return (
-		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-desktop-sidebar="">
+		<div className={cn("flex min-h-0 flex-1 flex-col select-none", className)} data-desktop-sidebar="">
 			<SidebarHeader heading={heading} />
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
@@ -119,10 +119,10 @@ export function DesktopModeSidebar({
 											data-node-rtc={node.rtcCapable ? "true" : "false"}
 											onClick={() => onSelectNode?.(node.id)}
 											{...tip(tooltip)}
-											className={cx(ROW_CLS, !node.online && "opacity-65")}
+											className={cn(ROW_CLS, !node.online && "opacity-65")}
 										>
-											<span className={cx("size-[6px] shrink-0 rounded-full", node.online ? "bg-green-glyph" : "bg-subtle/40")} data-node-status-dot={node.online ? "online" : "offline"} aria-hidden="true" />
-											<span className={cx("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanName}</span>
+											<span className={cn("size-[6px] shrink-0 rounded-full", node.online ? "bg-green-glyph" : "bg-subtle/40")} data-node-status-dot={node.online ? "online" : "offline"} aria-hidden="true" />
+											<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanName}</span>
 											{statusHint && <span className="shrink-0 text-meta text-subtle">{statusHint}</span>}
 										</button>
 									</li>
@@ -136,8 +136,8 @@ export function DesktopModeSidebar({
 					title="Displays"
 					sectionAttr="data-desktop-displays-section"
 					right={
-						<span className={cx("inline-flex shrink-0 items-center gap-1.5 text-meta", interactive ? "font-medium text-ink" : "text-subtle")} data-desktop-lease-indicator={leaseMode} {...tip(leaseTip)}>
-							<span className={cx("size-[6px] shrink-0 rounded-full", interactive ? "bg-yellow-glyph" : "bg-subtle/40")} aria-hidden="true" />
+						<span className={cn("inline-flex shrink-0 items-center gap-1.5 text-meta", interactive ? "font-medium text-ink" : "text-subtle")} data-desktop-lease-indicator={leaseMode} {...tip(leaseTip)}>
+							<span className={cn("size-[6px] shrink-0 rounded-full", interactive ? "bg-yellow-glyph" : "bg-subtle/40")} aria-hidden="true" />
 							<span>{interactive ? "Interactive" : "View-only"}</span>
 						</span>
 					}
@@ -161,8 +161,8 @@ export function DesktopModeSidebar({
 											{...tip(cleanResolution ? `${cleanLabel} (${cleanResolution})` : cleanLabel)}
 											className={ROW_CLS}
 										>
-											<Monitor {...uiIcon(14)} className={cx("shrink-0 transition-colors duration-[140ms]", active ? "text-ink" : "text-subtle group-hover:text-ink")} />
-											<span className={cx("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanLabel}</span>
+											<Monitor {...uiIcon(14)} className={cn("shrink-0 transition-colors duration-[140ms]", active ? "text-ink" : "text-subtle group-hover:text-ink")} />
+											<span className={cn("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanLabel}</span>
 											{cleanResolution && <span className="shrink-0 text-meta text-subtle tnum">{cleanResolution}</span>}
 										</button>
 									</li>
@@ -187,12 +187,12 @@ export function DesktopModeSidebar({
 											data-desktop-snapshot-row={snapshot.id}
 											onClick={() => onSelectSnapshot?.(snapshot)}
 											{...tip(`Attach ${cleanLabel} to Agent`)}
-											className={cx("flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7")}
+											className={cn("flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7")}
 										>
 											<Image {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
 											<span className="min-w-0 flex-1 truncate text-ui text-muted group-hover:text-ink">{cleanLabel}</span>
 											{age && (
-												<span className={cx("shrink-0 text-meta text-subtle tnum", onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden")} data-snapshot-age="">
+												<span className={cn("shrink-0 text-meta text-subtle tnum", onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden")} data-snapshot-age="">
 													{age}
 												</span>
 											)}

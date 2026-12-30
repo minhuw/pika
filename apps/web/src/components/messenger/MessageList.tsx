@@ -24,8 +24,8 @@ import { formatDateTime, formatRelative, plural } from "../../lib/format";
 import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTitle, shortId } from "../../lib/relay";
 import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
-import { cx } from "../ui";
-import { Button } from "../ui-shadcn/button";
+import { cn } from "../ui";
+import { Button } from "../ui/button";
 import { formatError, isBotTarget, MAX_BOT_ROOM_HOPS, names, senderName, senderWhere, STICK_PX } from "./helpers";
 import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
@@ -134,7 +134,7 @@ function MessageRecord({
 			data-selected={selected ? "" : undefined}
 			data-highlighted={highlighted ? "" : undefined}
 			style={rowStyle}
-			className={cx(
+			className={cn(
 				"group min-w-0 px-5 py-3 transition-colors duration-[120ms] max-sm:px-4",
 				selected ? "bg-accent-soft" : highlighted ? "bg-accent-soft/75 ring-1 ring-inset ring-accent/35" : "hover:bg-soft/65",
 				rowClassName,
@@ -160,7 +160,7 @@ function MessageRecord({
 								to={`/s/${encodeURIComponent(message.from.sessionId)}`}
 								data-sender=""
 								title={message.from.sessionId}
-								className={cx(
+								className={cn(
 									"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate",
 									bareSender && "mono",
 								)}
@@ -169,7 +169,7 @@ function MessageRecord({
 							</Link>
 						) : (
 							<span
-								className={cx("text-ui font-semibold text-ink max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate", bareSender && "mono")}
+								className={cn("text-ui font-semibold text-ink max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate", bareSender && "mono")}
 								data-sender=""
 								data-sender-kind={message.from.kind === "bot" ? "bot" : undefined}
 								title={
@@ -227,7 +227,7 @@ function MessageRecord({
 									<Link
 										to={`/s/${encodeURIComponent(message.to.sessionId)}`}
 										title={message.to.sessionId}
-										className={cx(
+										className={cn(
 											"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:min-w-0 max-sm:truncate",
 											bareRecipient && "mono",
 										)}
@@ -235,7 +235,7 @@ function MessageRecord({
 										{relayName(message.to)}
 									</Link>
 								) : (
-									<span className={cx("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")} title={message.to.sessionId}>
+									<span className={cn("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")} title={message.to.sessionId}>
 										{relayName(message.to)}
 									</span>
 								)}
@@ -260,7 +260,7 @@ function MessageRecord({
 										? `Server-computed hop ${message.hops} exceeds MAX_BOT_ROOM_HOPS (${MAX_BOT_ROOM_HOPS}); Cloud Bots are not woken`
 										: `Server-computed relay hop ${message.hops} (${MAX_BOT_ROOM_HOPS} max for Cloud Bot wakes)`
 								}
-								className={cx(
+								className={cn(
 									"tnum inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium max-sm:shrink-0",
 									hopsLimitReached ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 								)}
@@ -275,7 +275,7 @@ function MessageRecord({
 							{formatRelative(message.at, now)}
 						</time>
 						<span
-							className={cx(
+							className={cn(
 								"inline-flex items-center gap-0.5 transition-opacity duration-[120ms]",
 								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-sm:opacity-100",
 							)}
@@ -306,7 +306,7 @@ function MessageRecord({
 									data-imessage-inspect={message.id}
 									aria-label={selected ? "Close inspector" : "Inspect message"}
 									title={selected ? "Close inspector" : "Open in message reader"}
-									className={cx(
+									className={cn(
 										"inline-flex size-6 items-center justify-center rounded-sm transition-colors duration-[120ms]",
 										selected ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
@@ -346,7 +346,7 @@ function MessageRecord({
 					<div
 						id={bodyId}
 						data-message-body=""
-						className={cx(
+						className={cn(
 							"font-reading mt-1.5 min-w-0 text-talk leading-[1.6] text-ink",
 							!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
 						)}
@@ -363,7 +363,7 @@ function MessageRecord({
 							{...(readerMode
 								? { "aria-pressed": selected }
 								: { "aria-expanded": expanded, "aria-controls": bodyId })}
-							className={cx(
+							className={cn(
 								"mt-2 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11",
 								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-float",
 							)}
@@ -662,7 +662,7 @@ export function MessageList({
 					userScrolledUpRef.current = !atBottom;
 					onAtBottomChange(atBottom);
 				}}
-				className={cx("min-h-0 flex-1 overflow-y-auto scroll-stable pt-3", showJump ? "pb-1" : "pb-10")}
+				className={cn("min-h-0 flex-1 overflow-y-auto scroll-stable pt-3", showJump ? "pb-1" : "pb-10")}
 			>
 				{messages.length === 0 ? (
 					roomLoadError !== null && roomLoadError !== undefined ? (

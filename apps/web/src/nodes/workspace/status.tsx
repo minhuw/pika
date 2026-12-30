@@ -1,7 +1,7 @@
 import { Moon } from "lucide-react";
 import type { AnimationEvent } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import type { AgentInfo, AgentRunState, TerminalInfo } from "../contract";
 import { agentRawSection, cutOffByRestart, rawSection, type Section, type UnreadTurn } from "./inbox";
@@ -88,7 +88,7 @@ export function WorkingRing({ size = 12, className }: WorkingRingProps) {
 			fill="none"
 			aria-hidden="true"
 			data-working-ring=""
-			className={cx("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
+			className={cn("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
 			onAnimationStart={syncPhase}
 		>
 			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" className="motion-reduce:opacity-45" />
@@ -115,7 +115,7 @@ export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; cl
 	const label = MARK_LABELS[mark];
 	return (
 		<span
-			className={cx("inline-flex shrink-0 items-center justify-center", className)}
+			className={cn("inline-flex shrink-0 items-center justify-center", className)}
 			style={{ width: size, height: size }}
 			role="img"
 			aria-label={label}
@@ -200,7 +200,7 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 	return (
 		<span
 			role="status"
-			className={cx("inline-flex h-6 shrink-0 items-center gap-1.5 px-1.5 text-meta font-medium", ink[mark] ?? "text-muted")}
+			className={cn("inline-flex h-6 shrink-0 items-center gap-1.5 px-1.5 text-meta font-medium", ink[mark] ?? "text-muted")}
 			data-pane-badge={mark}
 			data-agent-header-status={runState}
 		>

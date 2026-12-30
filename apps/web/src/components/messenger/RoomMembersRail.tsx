@@ -8,9 +8,9 @@ import { relayName, relayTitle, sessionLabel, shortId } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
-import { cx } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
+import { cn } from "../ui";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { botPresetLabel, formatError, isBotPaused, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
@@ -207,7 +207,7 @@ export function RoomMembersRail({
 												{canLink ? (
 													<Link
 														to={`/s/${encodeURIComponent(m.sessionId)}`}
-														className={cx(
+														className={cn(
 															"min-w-0 truncate font-medium text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink",
 															!named && "mono",
 														)}
@@ -216,7 +216,7 @@ export function RoomMembersRail({
 														{name}
 													</Link>
 												) : (
-													<span className={cx("min-w-0 truncate font-medium text-ink", !named && "mono")} title={m.sessionId}>
+													<span className={cn("min-w-0 truncate font-medium text-ink", !named && "mono")} title={m.sessionId}>
 														{name}
 													</span>
 												)}
@@ -238,7 +238,7 @@ export function RoomMembersRail({
 												disabled={memberBusyId === m.sessionId}
 												onClick={() => void handleRepresentativeToggle(m.sessionId, isRep)}
 												data-imessage-represent-member={m.sessionId}
-												className={cx(
+												className={cn(
 													"h-6 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] disabled:cursor-default disabled:opacity-45 max-sm:h-11",
 													isRep ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 												)}
@@ -292,7 +292,7 @@ export function RoomMembersRail({
 													{bot.name || (slug ? `@${slug}` : botKey)}
 												</span>
 												<span
-													className={cx(
+													className={cn(
 														"inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium",
 														paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
 													)}
@@ -378,7 +378,7 @@ export function RoomMembersRail({
 										>
 											<StateDot state={c.state} />
 											<div className="min-w-0 flex-1">
-												<div className={cx("truncate text-ui font-medium text-ink", !c.named && "mono")}>
+												<div className={cn("truncate text-ui font-medium text-ink", !c.named && "mono")}>
 													<SessionName label={c.label} title={c.title} />
 												</div>
 												<div className="truncate text-meta text-subtle">
@@ -412,6 +412,7 @@ export function RoomMembersRail({
 								<div className="flex items-center gap-1.5">
 									<Input
 										type="text"
+										mono
 										value={customSessionId}
 										onChange={(e) => {
 											setCustomSessionId(e.target.value);
@@ -419,7 +420,7 @@ export function RoomMembersRail({
 										}}
 										placeholder="00000000-0000-4000-8000-000000000000"
 										aria-label="Session ID to add"
-										className="mono min-w-0 flex-1 text-meta placeholder:font-sans"
+										className="min-w-0 flex-1 text-meta placeholder:font-sans"
 									/>
 									<Button type="submit" variant="outline" disabled={!customSessionId.trim() || memberBusyId !== null}>
 										Add

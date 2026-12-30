@@ -9,8 +9,8 @@
 import { Bot, User } from "lucide-react";
 import { useState } from "react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
+import { cn } from "../../components/ui";
+import { Button } from "../../components/ui/button";
 import type { BotPauseDrainStatus } from "../../lib/types";
 import type { AgentRunState, NodeCloudControlMode } from "../contract";
 import {
@@ -51,7 +51,7 @@ export function ActorBadge({
 				title={detail}
 				data-actor-badge="human"
 				{...(actor.generation !== undefined ? { "data-controller-generation": String(actor.generation) } : {})}
-				className={cx(
+				className={cn(
 					"inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none",
 					className,
 				)}
@@ -71,7 +71,7 @@ export function ActorBadge({
 			data-controller-generation={String(actor.generation)}
 			{...(actor.botId ? { "data-actor-bot-id": actor.botId } : {})}
 			{...(actor.execFloor ? { "data-exec-floor": actor.execFloor } : {})}
-			className={cx(
+			className={cn(
 				"inline-flex h-6 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted select-none",
 				className,
 			)}
@@ -104,7 +104,7 @@ export function NeedsUpgradeBanner({
 		<div
 			role="status"
 			data-needs-upgrade-banner=""
-			className={cx("flex items-center gap-2 rounded-sm border border-yellow/30 bg-yellow-soft/60 px-3 py-2 text-meta text-yellow", className)}
+			className={cn("flex items-center gap-2 rounded-sm border border-yellow/30 bg-yellow-soft/60 px-3 py-2 text-meta text-yellow", className)}
 		>
 			<span className="min-w-0">
 				{nodeName} needs upgrade — Cloud Bot control (Assign, Take over) needs pika-node 0.11.0
@@ -123,7 +123,7 @@ export function NeedsUpgradeBanner({
 export function ComposerOwnerHintCue({ actor, className }: { actor: AgentActor; className?: string }) {
 	if (actor.kind !== "bot") return null;
 	return (
-		<p role="note" data-owner-hint-cue="" className={cx("text-meta text-subtle", className)}>
+		<p role="note" data-owner-hint-cue="" className={cn("text-meta text-subtle", className)}>
 			Owner Hint — {actor.label} stays in control. Take over to drive this Agent yourself.
 		</p>
 	);
@@ -197,7 +197,7 @@ export function BotCollaborationBar({
 		return (
 			<div className="space-y-1.5" data-bot-collaboration-bar="bot">
 				<div className="flex flex-wrap items-center gap-2">
-					<p role="note" data-owner-hint-line="" className={cx("min-w-0 text-meta text-subtle", !hint.enabled && "text-muted")}>
+					<p role="note" data-owner-hint-line="" className={cn("min-w-0 text-meta text-subtle", !hint.enabled && "text-muted")}>
 						Controlled by {actor.label}. Typing sends an Owner Hint — {actor.label} stays in control.
 					</p>
 					{onTakeOver && (

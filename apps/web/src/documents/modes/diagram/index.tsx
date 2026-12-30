@@ -2,7 +2,7 @@ import { diagramModule } from "@pika/docs-diagram";
 import { Redo2, Undo2 } from "lucide-react";
 import { useStore as useZustand } from "zustand";
 import { uiIcon } from "../../../components/icons";
-import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui-shadcn/dropdown-menu";
+import { DropdownMenuGroup, DropdownMenuIcon, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../../../components/ui/dropdown-menu";
 import { usePhoneViewport } from "../../../lib/phone";
 import { nearestPage } from "../../canvas/nearestPage";
 import type { DocumentMode, ModeProps } from "../../mode";

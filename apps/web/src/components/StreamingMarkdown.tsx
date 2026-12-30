@@ -9,7 +9,7 @@ import { normalizeLanguage } from "../lib/highlight";
 import { parseInlineFileRef } from "./FileTypeIcon";
 import { Icon } from "./icons";
 import { Markdown, markdownComponents, markdownUrlTransform, REHYPE_MENTIONS, REMARK_PLUGINS, streamingMarkdownComponents } from "./Markdown";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export type MarkdownBlockKind = "fence" | "table" | "list" | "heading" | "blockquote" | "thematic_break" | "paragraph";
 
@@ -948,7 +948,7 @@ const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }:
 					aria-label="Copy code"
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
-					className={cx(
+					className={cn(
 						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 						copied ? "text-green" : "text-subtle hover:text-ink",
 					)}
@@ -989,7 +989,7 @@ const LiveStreamingMarkdown = memo(function LiveStreamingMarkdown({
 
 	return (
 		<div
-			className={cx("prose-pika", className)}
+			className={cn("prose-pika", className)}
 			data-streaming-markdown={streaming ? "live" : "settled"}
 			data-streaming-cursor={showInlineCursor ? "true" : undefined}
 		>

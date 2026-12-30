@@ -1,6 +1,6 @@
 /** The field above the page in which the text of one element is edited directly. */
 import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
-import { Button } from "../../../components/ui-shadcn/button";
+import { Button } from "../../../components/ui/button";
 import { useCopyFeedback } from "../../../lib/clipboard";
 import type { OutboxField } from "../../../lib/useField";
 import { isComposing, useComposition } from "../../hooks";

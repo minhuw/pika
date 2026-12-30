@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export type CliToolLogoKind =
 	| "git"
@@ -844,7 +844,7 @@ export function CliToolLogo({ kind, size = 12, className }: CliToolLogoProps) {
 			viewBox="0 0 16 16"
 			aria-hidden="true"
 			data-cli-logo={kind}
-			className={cx("inline-block shrink-0 cli-logo", `cli-logo-${kind}`, className)}
+			className={cn("inline-block shrink-0 cli-logo", `cli-logo-${kind}`, className)}
 		>
 			{renderCliLogo(kind)}
 		</svg>

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../components/icons";
 import { Markdown, MarkdownFileOpenerContext } from "../components/Markdown";
-import { cx } from "../components/ui";
+import { cn } from "../components/ui";
 import type { AgentUIResponse, PendingAgentUIRequest, SessionEntryRecord } from "../nodes/contract";
 import { buildResolvedApprovalRecord, type ResolvedApprovalRecord, settleApprovalRecord } from "../nodes/optimistic-ledger";
 import { ApprovalCard } from "../nodes/workspace/AgentThreadView";
@@ -523,7 +523,7 @@ export function RunTimelinePreview() {
 									onClick={() => setCompareMode(m.id)}
 									aria-pressed={compareMode === m.id}
 									data-timeline-mode={m.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										compareMode === m.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -561,7 +561,7 @@ export function RunTimelinePreview() {
 									onClick={() => setReceiptPosition(opt.id)}
 									aria-pressed={receiptPosition === opt.id}
 									data-timeline-receipt-pos={opt.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										receiptPosition === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -587,7 +587,7 @@ export function RunTimelinePreview() {
 									onClick={() => setActionVisibility(opt.id)}
 									aria-pressed={actionVisibility === opt.id}
 									data-timeline-actions-vis={opt.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										actionVisibility === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -613,7 +613,7 @@ export function RunTimelinePreview() {
 									onClick={() => setRailStyle(opt.id)}
 									aria-pressed={railStyle === opt.id}
 									data-timeline-rail={opt.id}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										railStyle === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
@@ -629,12 +629,12 @@ export function RunTimelinePreview() {
 						onClick={() => setShowLiveRun((v) => !v)}
 						aria-pressed={showLiveRun}
 						data-timeline-live-toggle=""
-						className={cx(
+						className={cn(
 							"ml-auto inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors",
 							showLiveRun ? "bg-blue/10 text-blue" : "bg-sidebar text-subtle hover:text-ink",
 						)}
 					>
-						<span className={cx("size-1.5 rounded-full", showLiveRun ? "bg-blue" : "bg-subtle/60")} aria-hidden="true" />
+						<span className={cn("size-1.5 rounded-full", showLiveRun ? "bg-blue" : "bg-subtle/60")} aria-hidden="true" />
 						<span>Show Live Run #3</span>
 					</button>
 				</div>

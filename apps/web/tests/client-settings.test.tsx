@@ -12,6 +12,7 @@ import {
 	describeLocalNodeLinkIssue,
 	type PikaDesktopBridge,
 } from "../src/lib/desktop";
+import { useToast } from "../src/components/ui";
 import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
 import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { loadDefaultLanguage, loadModelPreferences, saveLastSelection } from "../src/nodes/workspace/modelPreferences";
@@ -22,6 +23,15 @@ import { jsonResponse, makeNodeView, MULTI_PROVIDER_CATALOG } from "./support/wo
 const noop = () => {};
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
 const waitEl = <T extends Element = HTMLElement>(sel: string) => waitFor(() => { const el = document.querySelector<T>(sel); if (!el) throw new Error(`${sel} not ready`); return el; });
+
+function SettingsToastTrigger() {
+	const toast = useToast();
+	return (
+		<button type="button" data-emit-settings-toast onClick={() => toast.show("Settings saved", { timeout: 2200, data: { settingsToast: true } })}>
+			Emit settings toast
+		</button>
+	);
+}
 
 function renderWithDesktop(ui: ReactNode, fetchImpl: typeof fetch, desktop: DesktopState, path = "/workspace") {
 	const api = new PikaApi("/", fetchImpl);
@@ -124,6 +134,30 @@ describe("ClientSettingsView", () => {
 		await waitFor(() => expect(q("[data-client-settings='general']")).not.toBeNull());
 		fireEvent.keyDown(window, { key: "Escape" });
 		await waitFor(() => expect(q("[data-client-settings]")).toBeNull());
+	});
+
+	it("keeps Client Settings open on Escape from inside the toast viewport, but still closes on Escape from outside while a toast is visible", async () => {
+		const onClose = vi.fn();
+		renderWithApi(
+			<>
+				<ClientSettingsView section="general" onSelectSection={noop} onClose={onClose} />
+				<SettingsToastTrigger />
+			</>,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			"/settings",
+		);
+		fireEvent.click(q("[data-emit-settings-toast]")!);
+		const toast = await waitEl("[data-settings-toast]");
+		const viewport = toast.closest("[data-slot='toast-viewport']");
+		expect(viewport).not.toBeNull();
+		fireEvent.keyDown(toast, { key: "Escape" });
+		expect(q("[data-client-settings]")).not.toBeNull();
+		expect(onClose).not.toHaveBeenCalled();
+		if (!q("[data-settings-toast]")) fireEvent.click(q("[data-emit-settings-toast]")!);
+		const visibleToast = await waitEl("[data-settings-toast]");
+		expect(visibleToast.closest("[data-slot='toast-viewport']")).not.toBeNull();
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
 	it("opens Client Settings on top of Workspace when Desktop macOS menu sends /settings navigation", async () => {

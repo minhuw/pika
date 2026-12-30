@@ -2,8 +2,8 @@ import { Check, Languages } from "lucide-react";
 import { type FormEvent, useMemo, useRef, useState } from "react";
 import { PlainInput } from "../../components/PlainField";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { cn } from "../../components/ui";
+import { Popover, PopoverContent } from "../../components/ui/popover";
 import { normalizeAgentLanguage } from "../contract";
 import { COMPOSER_LANGUAGE_PRESETS } from "./sessionLanguage";
 
@@ -125,7 +125,7 @@ export function ComposerLanguagePicker({
 						return next;
 					});
 				}}
-				className={cx(
+				className={cn(
 					"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
 					open && "bg-hover",
 					switched ? "font-medium text-ink" : "text-muted hover:text-ink",
@@ -173,7 +173,7 @@ export function ComposerLanguagePicker({
 							<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
 								{!active && <Check {...uiIcon(14)} />}
 							</span>
-							<span className={cx("min-w-0 flex-1 truncate", !active && "font-medium")}>Auto</span>
+							<span className={cn("min-w-0 flex-1 truncate", !active && "font-medium")}>Auto</span>
 							<span className="shrink-0 text-meta text-subtle">Follow prompt</span>
 						</button>
 					)}
@@ -193,7 +193,7 @@ export function ComposerLanguagePicker({
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
 									{isSelected && <Check {...uiIcon(14)} />}
 								</span>
-								<span className={cx("min-w-0 flex-1 truncate", isSelected && "font-medium")}>{name}</span>
+								<span className={cn("min-w-0 flex-1 truncate", isSelected && "font-medium")}>{name}</span>
 								{isDefault && <span className="shrink-0 text-meta text-subtle">Default</span>}
 							</button>
 						);

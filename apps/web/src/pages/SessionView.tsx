@@ -5,7 +5,7 @@ import { PikaLink as Link } from "../components/PikaLink";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Icon } from "../components/icons";
 import { MessageDialog } from "../components/MessageDialog";
-import { BUTTON, Callout, cx, ErrorState, Pill, Skeleton, SkeletonLines } from "../components/ui";
+import { Badge, Button, Callout, cn, ErrorState, Skeleton, SkeletonLines } from "../components/ui";
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
 import { isCloudDevice } from "../lib/devices";
@@ -67,8 +67,8 @@ function SessionTimeline({
 	framed?: boolean;
 }) {
 	return (
-		<div className={cx(framed ? TRANSCRIPT_COLUMN : TRAJECTORY_COLUMN, "mt-3")} data-transcript-overview="">
-			<div className={cx("min-h-[84px] pt-2 pb-1.5", framed ? "rounded-md border border-line bg-raised px-4" : "-mx-6 border-y border-line px-6")}>
+		<div className={cn(framed ? TRANSCRIPT_COLUMN : TRAJECTORY_COLUMN, "mt-3")} data-transcript-overview="">
+			<div className={cn("min-h-[84px] pt-2 pb-1.5", framed ? "rounded-md border border-line bg-raised px-4" : "-mx-6 border-y border-line px-6")}>
 				<ErrorBoundary
 					label="the transcript's timeline"
 					resetKey={trace}
@@ -222,7 +222,7 @@ function SessionPage({ id }: { id: string }) {
 
 	const live = session.data ? isLive(session.data.lastAt) : false;
 	const header = session.data && (
-		<header className={cx(TRAJECTORY_COLUMN, "pt-3")} data-session-header="">
+		<header className={cn(TRAJECTORY_COLUMN, "pt-3")} data-session-header="">
 			<div className="flex items-start gap-4 max-md:flex-col">
 				<div className="min-w-0 flex-1">
 					<div className="flex min-w-0 items-start gap-2.5">
@@ -237,15 +237,15 @@ function SessionPage({ id }: { id: string }) {
 								<CloudRuntimeBadge session={session.data} />
 								{live && (
 									<span data-live="">
-										<Pill tone="green">
+										<Badge variant="green">
 											<span aria-hidden="true" className="running-dot size-1.5 rounded-full bg-green-glyph" />
 											live
-										</Pill>
+										</Badge>
 									</span>
 								)}
 								{online && (
 									<span data-online="" title="Connected to pika relay right now">
-										<Pill tone="green">Online</Pill>
+										<Badge variant="green">Online</Badge>
 									</span>
 								)}
 								<HiddenBadge session={session.data} />
@@ -262,10 +262,10 @@ function SessionPage({ id }: { id: string }) {
 						</label>
 					)}
 					{online && (
-						<button type="button" onClick={() => setMessaging(online)} aria-label="Message this session" className={BUTTON.primary}>
+						<Button type="button" variant="default" onClick={() => setMessaging(online)} aria-label="Message this session">
 							<Icon name="message" size={14} />
 							Message
-						</button>
+						</Button>
 					)}
 					<SessionManageActions session={session.data} exportUrl={!api.publicView ? api.exportUrl(id) : undefined} />
 					<div className="ml-0.5">
@@ -282,14 +282,14 @@ function SessionPage({ id }: { id: string }) {
 	return (
 		<SessionViewContext.Provider value={context}>
 			{session.isPending ? (
-				<div className={cx(TRAJECTORY_COLUMN, "pt-5")}>
+				<div className={cn(TRAJECTORY_COLUMN, "pt-5")}>
 					<Breadcrumb />
 					<div className="mt-2.5">
 						<HeaderSkeleton />
 					</div>
 				</div>
 			) : session.isError ? (
-				<div className={cx(TRANSCRIPT_COLUMN, "pt-5")}>
+				<div className={cn(TRANSCRIPT_COLUMN, "pt-5")}>
 					<Breadcrumb />
 					{session.error instanceof ApiError && session.error.status === 401 ? (
 						<Callout tone="yellow" title="Sign in required">
@@ -334,7 +334,7 @@ function SessionPage({ id }: { id: string }) {
 				<div className="pb-32" data-session-page="transcript">
 					{header}
 					{trace.data && trace.data.records.length > 0 && <SessionTimeline trace={trace.data} onSelect={selectOverview} framed />}
-					<div className={cx(TRANSCRIPT_COLUMN, "mt-4")} data-transcript-body="">
+					<div className={cn(TRANSCRIPT_COLUMN, "mt-4")} data-transcript-body="">
 						<TurnList key={id} sessionId={id} showHidden={showHidden} focusSeq={focusSeq} onFocusHandled={clearFocus} />
 					</div>
 				</div>

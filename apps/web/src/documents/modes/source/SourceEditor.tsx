@@ -2,7 +2,7 @@
 import type { DocumentSession } from "@pika/documents";
 import { type Ref, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { useAppliedTheme } from "../../../lib/theme";
 import { MONO_FONT_FAMILY } from "../../../nodes/fonts";
 import { monaco, themeName } from "../../../nodes/monaco/setup";
@@ -326,7 +326,7 @@ export function SourceEditor(props: Props) {
 		<div className="relative flex h-full min-h-0 w-full min-w-0">
 			<div className="min-h-0 min-w-0 flex-1 overflow-hidden">{lines}</div>
 			<div
-				className={cx(
+				className={cn(
 					"w-12 shrink-0 overflow-clip",
 					notes === "overlay" ? "pointer-events-none absolute inset-y-0 right-0 z-10 [&_button]:pointer-events-auto" : "relative",
 					notes === "hidden" && "hidden",

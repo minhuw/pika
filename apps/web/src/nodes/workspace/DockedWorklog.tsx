@@ -7,8 +7,8 @@ import { memo, type ReactNode, useContext, useMemo, useState, useSyncExternalSto
 import { formatFileLinkTitle } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
-import { cx } from "../../components/ui";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import { cn } from "../../components/ui";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { useNow } from "../../lib/hooks";
 import { argString, Chevron, parseToolName } from "../../session/tools/shared";
 import { findToolRenderer } from "../../session/tools/registry";
@@ -142,7 +142,7 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 		</>
 	);
 	// The live link reads as plain blue text; a mention that cannot be jumped to stays muted ink, with no fill either way.
-	const look = cx(
+	const look = cn(
 		"inline-flex h-6 min-w-0 items-center text-left font-medium",
 		open ? "text-blue" : "text-muted",
 	);
@@ -152,7 +152,7 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 			onClick={open}
 			aria-label={`Show in document: ${full}`}
 			{...tip(full)}
-			className={cx(look, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
+			className={cn(look, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
 			data-document-link={documentId}
 		>
 			{inside}
@@ -216,7 +216,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 						type="button"
 						onClick={() => openFile({ path: file, isDir: false, ...range })}
 						title={`Open ${formatFileLinkTitle({ path: file, ...range })}`}
-						className={cx(CODE, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
+						className={cn(CODE, "pointer-events-auto cursor-pointer hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph")}
 						data-worklog-open-file={file}
 					>
 						{base}
@@ -270,14 +270,14 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 					data-worklog-step-trigger={step.id}
 				/>
 				<span
-					className={cx("pointer-events-none relative flex w-5 shrink-0 items-center justify-center", isDocument && target ? "h-6" : "h-5")}
+					className={cn("pointer-events-none relative flex w-5 shrink-0 items-center justify-center", isDocument && target ? "h-6" : "h-5")}
 					aria-hidden="true"
 				>
 					<StepSign of={now} />
 				</span>
 				<div className="pointer-events-none relative min-w-0 flex-1">
 					<div className="flex min-w-0 items-center gap-x-1.5">
-						<span className={cx("shrink-0", now === "error" && "text-red")}>{verb}</span>
+						<span className={cn("shrink-0", now === "error" && "text-red")}>{verb}</span>
 						{target}
 						{meta && (
 							<span className="shrink-0 text-subtle tnum [&_*]:font-sans" data-step-meta="">

@@ -7,9 +7,11 @@
 import { useCallback, useEffect, useState } from "react";
 import type { NodesClient } from "../../nodes/client";
 import type { ClientRole, NodeSandboxDiagnostic, NodeSandboxStatusResult } from "../../nodes/contract";
-import { errorMessage, SettingRow } from "../../nodes/workspace/settingsPrimitives";
-import { Pill, Segmented } from "../ui";
-import { Button } from "../ui-shadcn/button";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Row, RowList } from "../ui/section";
+import { SegmentedControl } from "../ui/segmented-control";
 
 export interface NodeSandboxSettingsPanelProps {
 	nodeId: string;
@@ -29,15 +31,15 @@ const LADDER_META: Readonly<Record<LadderLevel, { label: string; description: st
 	},
 	session: {
 		label: "This session",
-		description: "The per-session switch in the composer (`pika.sandbox`). It wins over every node-level default.",
+		description: "The per-session switch in the composer. It wins over every node-level default.",
 	},
 	sandbox_json: {
 		label: "sandbox.json override",
-		description: "The operator override file (`<agentDir>/sandbox.json`) pins the default for new sessions.",
+		description: "The operator override file (sandbox.json) pins the default for new sessions.",
 	},
 	config: {
 		label: "Node config",
-		description: "The node default in `config.json` (`sandbox.enabled`).",
+		description: "The node default in config.json.",
 	},
 	platform: {
 		label: "Platform default",
@@ -88,9 +90,9 @@ export function SandboxDiagnosticRow({ diagnostic }: { diagnostic: NodeSandboxDi
 		<div className="space-y-1 rounded-sm bg-soft px-2.5 py-2 text-meta" data-sandbox-diagnostic-row="">
 			<div className="flex flex-wrap items-center gap-2">
 				<span className="font-medium text-ink">Command sandbox</span>
-				<Pill tone={failed || unsupported ? "red" : diagnostic.defaultEnabled ? "green" : "yellow"}>
+				<Badge variant={failed || unsupported ? "red" : diagnostic.defaultEnabled ? "green" : "yellow"}>
 					{failed ? "Probe failed" : unsupported ? "Unsupported" : diagnostic.defaultEnabled ? "On by default" : "Off by default"}
-				</Pill>
+				</Badge>
 				<span className="text-muted">{backendLabel(diagnostic.backend)}</span>
 			</div>
 			<div className="flex flex-wrap items-center gap-x-2 text-muted">
@@ -243,7 +245,7 @@ export function NodeSandboxSettingsPanel({
 							}
 						>
 							<span className={isWinning ? "font-medium text-ink" : "font-medium"}>{meta.label}</span>
-							{isWinning && <Pill tone="green">Winning</Pill>}
+							{isWinning && <Badge variant="green">Winning</Badge>}
 							<span className="min-w-0 flex-1">{levelDescription(level, diagnostic, overrideFilePresent)}</span>
 						</div>
 					);
@@ -255,68 +257,70 @@ export function NodeSandboxSettingsPanel({
 				</p>
 			</div>
 
-			<SettingRow
-				title="sandbox.json override file"
-				description={
-					overrideFilePath ? (
-						<span className="font-mono break-all">{overrideFilePath}</span>
-					) : (
-						"Operator override that pins the default for new sessions."
-					)
-				}
-				right={
-					<span className="flex shrink-0 items-center gap-1.5">
-						{overrideFilePresent ? <Pill tone="yellow">Present</Pill> : <Pill tone="neutral">Absent</Pill>}
-						<Button
-							type="button"
-							variant="outline"
-							disabled={!isAdmin || busyKey !== null || !overrideFilePresent}
-							onClick={() =>
-								void run(
-									"clearOverride",
-									() => client.nodeSandboxConfig(nodeId, { clearOverrideFile: true }),
-									`Cleared the sandbox.json override file on ${nodeName}.`,
-								)
-							}
-							data-sandbox-action="clear-override"
-						>
-							{busyKey === "clearOverride" ? "Clearing…" : "Clear override file"}
-						</Button>
-					</span>
-				}
-			/>
+			<RowList>
+				<Row
+					title="sandbox.json override file"
+					description={
+						overrideFilePath ? (
+							<span className="font-mono break-all">{overrideFilePath}</span>
+						) : (
+							"Operator override that pins the default for new sessions."
+						)
+					}
+					right={
+						<span className="flex shrink-0 items-center gap-1.5">
+							{overrideFilePresent ? <Badge variant="yellow">Present</Badge> : <Badge variant="neutral">Absent</Badge>}
+							<Button
+								type="button"
+								variant="outline"
+								disabled={!isAdmin || busyKey !== null || !overrideFilePresent}
+								onClick={() =>
+									void run(
+										"clearOverride",
+										() => client.nodeSandboxConfig(nodeId, { clearOverrideFile: true }),
+										`Cleared the sandbox.json override file on ${nodeName}.`,
+									)
+								}
+								data-sandbox-action="clear-override"
+							>
+								{busyKey === "clearOverride" ? "Clearing…" : "Clear override file"}
+							</Button>
+						</span>
+					}
+				/>
 
-			<SettingRow
-				title="Node default"
-				description="Stored in config.json (`sandbox.enabled`). Platform default removes the key."
-				right={
-					<Segmented
-						label="Node sandbox default"
-						value={configValue}
-						options={[
-							["on", "On"],
-							["off", "Off"],
-							["platform", "Platform default"],
-						]}
-						onChange={(value) => {
-							if (!isAdmin || busyKey !== null) return;
-							const enabled = value === "platform" ? null : value === "on";
-							void run(
-								"config",
-								() => client.nodeSandboxConfig(nodeId, { enabled }),
-								`Updated the command sandbox default on ${nodeName}.`,
-							);
-						}}
-					/>
-				}
-			/>
+				<Row
+					title="Node default"
+					description="Stored in config.json. Platform default removes the key."
+					right={
+						<SegmentedControl
+							label="Node sandbox default"
+							value={configValue}
+							options={[
+								["on", "On"],
+								["off", "Off"],
+								["platform", "Platform default"],
+							]}
+							onChange={(value) => {
+								if (!isAdmin || busyKey !== null) return;
+								const enabled = value === "platform" ? null : value === "on";
+								void run(
+									"config",
+									() => client.nodeSandboxConfig(nodeId, { enabled }),
+									`Updated the command sandbox default on ${nodeName}.`,
+								);
+							}}
+						/>
+					}
+				/>
+			</RowList>
 
 			<div className="space-y-1 rounded-sm bg-soft px-2.5 py-2 text-meta" data-sandbox-probe="">
 				<div className="flex flex-wrap items-center gap-2">
 					<span className="font-medium text-ink">Backend probe</span>
-					<Pill tone={probeFailed || probeUnsupported ? "red" : "green"}>
+					<Badge variant={probeFailed || probeUnsupported ? "red" : "green"}>
 						{probeFailed ? "Probe failed" : probeUnsupported ? "Unsupported" : diagnostic.probeStatus}
-					</Pill>
+					</Badge>
 					<span className="text-muted">{backendLabel(diagnostic.backend)}</span>
 				</div>
 				<div className="flex flex-wrap items-center gap-x-2 text-muted">

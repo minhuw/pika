@@ -31,8 +31,8 @@ import {
 	DropdownMenuIcon,
 	DropdownMenuItem,
 	DropdownMenuSeparator,
-} from "../../../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+} from "../../../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { ColorTool, Divider, Stepper, Tool } from "../../canvas/controls";
 import { IconPicker } from "./IconPicker";
 import { DRAWN, HEAD_NAMES, ROUTE_NAMES, SHAPE_NAMES, ShapeIcon } from "./shapes";

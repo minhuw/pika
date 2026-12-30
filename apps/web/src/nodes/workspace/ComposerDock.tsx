@@ -19,7 +19,7 @@ import {
 	type RefObject,
 } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -29,8 +29,8 @@ import {
 	DropdownMenuItem,
 	DropdownMenuLabel,
 	DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+} from "../../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../../components/ui/popover";
 import { isComposing, useComposition } from "../../lib/composition";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { ShrinkDeps } from "../../lib/shrinkImage";
@@ -280,7 +280,7 @@ export function ComposerAlertBanner({
 	return (
 		<div
 			role="alert"
-			className={cx(
+			className={cn(
 				"flex items-start gap-2 rounded-sm border border-red/20 bg-red-soft px-3 py-2 text-meta text-red",
 				className,
 			)}
@@ -335,7 +335,7 @@ export function ContextUsageMeter({
 			data-hud-compacting={compacting ? "true" : undefined}
 			data-tip={tipText}
 			data-context-pct={pct}
-			className={cx(
+			className={cn(
 				"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 				// 75/90 severity tones, matching `HudBezel.severityTextTone`.
 				pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted",
@@ -1167,7 +1167,7 @@ export const ComposerDock = memo(function ComposerDock({
 					"aria-label": `Service tier: ${TIER_META[effectiveTierForModel].name}`,
 					"data-hud-tier-pill": "",
 					"data-service-tier": effectiveTierForModel,
-					className: cx(
+					className: cn(
 						TOOLBAR_TRIGGER_BASE,
 						"font-medium",
 						effectiveTierForModel === "fast" ? "bg-soft text-ink hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
@@ -1186,7 +1186,7 @@ export const ComposerDock = memo(function ComposerDock({
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cx("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-chat", className)}
+			className={cn("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-chat", className)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -1250,7 +1250,7 @@ export const ComposerDock = memo(function ComposerDock({
 						void appendImageFiles(imageFiles);
 					}
 				}}
-				className={cx(
+				className={cn(
 					"surface-composer",
 					compact && "overflow-hidden",
 					dragActive && "shadow-composer ring-2 ring-accent/40",
@@ -1295,7 +1295,7 @@ export const ComposerDock = memo(function ComposerDock({
 											onMouseDown={(e) => e.preventDefault()}
 											onMouseEnter={() => setAutocompleteIndex(index)}
 											onClick={() => applyAutocomplete(index)}
-											className={cx(
+											className={cn(
 												"flex h-7 cursor-default items-center gap-2 rounded-sm px-2 text-meta text-ink select-none",
 												active && "bg-menu-hi",
 											)}
@@ -1336,7 +1336,7 @@ export const ComposerDock = memo(function ComposerDock({
 
 				{surfaceChips && surfaceChips.length > 0 && (
 					<div
-						className={cx(
+						className={cn(
 							"flex flex-wrap items-center gap-1.5",
 							compact ? "px-3 pt-2.5 pb-0.5" : "px-4 pt-3 pb-0.5",
 						)}
@@ -1363,7 +1363,7 @@ export const ComposerDock = memo(function ComposerDock({
 									data-surface-chip={chip.id}
 									data-surface-chip-kind={chip.kind}
 									title={chipTitle}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 max-w-full items-center gap-1 rounded-xs bg-soft text-meta font-medium text-ink",
 										hasDismiss ? "pr-1 pl-2" : "px-2",
 									)}
@@ -1379,7 +1379,7 @@ export const ComposerDock = memo(function ComposerDock({
 											<span className="truncate">{displayLabel}</span>
 										</button>
 									) : (
-										<span className={cx("inline-flex min-w-0 items-center gap-1.5 text-ink", !compact && "max-w-[240px]")}>
+										<span className={cn("inline-flex min-w-0 items-center gap-1.5 text-ink", !compact && "max-w-[240px]")}>
 											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
 											<span className="truncate">{displayLabel}</span>
 										</span>
@@ -1493,13 +1493,13 @@ export const ComposerDock = memo(function ComposerDock({
 					onBlur={followStored}
 					data-composer-textarea=""
 					{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
-					className={cx(
+					className={cn(
 						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
 						compact ? "min-h-[40px] px-3 pt-2 pb-1 text-talk" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-read",
 					)}
 				/>
 
-				<div className={cx("flex flex-wrap items-center justify-between pt-1 pb-2", compact ? "gap-0.5 px-1.5" : "gap-1.5 px-2.5")} data-composer-controls="">
+				<div className={cn("flex flex-wrap items-center justify-between pt-1 pb-2", compact ? "gap-0.5 px-1.5" : "gap-1.5 px-2.5")} data-composer-controls="">
 					<div className="flex flex-wrap items-center gap-0.5">
 						{enableImages && (
 							<>
@@ -1558,7 +1558,7 @@ export const ComposerDock = memo(function ComposerDock({
 								data-tip={isModelSyncing ? "Switching model…" : "Switch model"}
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
-								className={cx(
+								className={cn(
 									"relative max-w-[248px] overflow-hidden hover:bg-hover @max-[308px]:max-w-[140px]",
 									TOOLBAR_TRIGGER_BASE,
 									modelPickerOpen && "bg-hover",
@@ -1573,7 +1573,7 @@ export const ComposerDock = memo(function ComposerDock({
 										<MakerLogo maker={activeMaker} size={14} />
 									</span>
 								)}
-								<span className={cx("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
+								<span className={cn("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
 								{!compact && activeCleanModel.contextTag && (
 									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
@@ -1600,7 +1600,7 @@ export const ComposerDock = memo(function ComposerDock({
 								}}
 								showChevron={compact}
 								showBars
-								className={cx(
+								className={cn(
 									TOOLBAR_TRIGGER_BASE,
 									"text-muted hover:bg-hover hover:text-ink",
 									// Compact speaks one calm voice with the model label: text-meta, medium, muted.
@@ -1629,7 +1629,7 @@ export const ComposerDock = memo(function ComposerDock({
 													>
 														<MenuCheckIcon active={active} />
 														<ServiceTierIcon tier={tier} size={14} />
-														<span className={cx("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
+														<span className={cn("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
 														{TIER_META[tier].tag && <DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>}
 													</DropdownMenuItem>
 												);
@@ -1656,7 +1656,7 @@ export const ComposerDock = memo(function ComposerDock({
 						)}
 					</div>
 
-					<div className={cx("ml-auto flex items-center", compact ? "gap-0.5" : "gap-1.5")}>
+					<div className={cn("ml-auto flex items-center", compact ? "gap-0.5" : "gap-1.5")}>
 						{toolsBar}
 						{/* The language stays one slash away (`/language`) even when this resting compact row omits it. */}
 						{onChangeResponseLanguage &&
@@ -1698,7 +1698,7 @@ export const ComposerDock = memo(function ComposerDock({
 									{DELIVERY_OPTIONS.map((opt) => (
 										<DropdownMenuItem key={opt.mode} onClick={() => setDelivery(opt.mode)} data-delivery-option={opt.mode}>
 											<MenuCheckIcon active={delivery === opt.mode} />
-											<span className={cx("shrink-0", delivery === opt.mode && "font-medium")}>{opt.label}</span>
+											<span className={cn("shrink-0", delivery === opt.mode && "font-medium")}>{opt.label}</span>
 											<DropdownMenuHint className="ml-auto">{opt.hint}</DropdownMenuHint>
 										</DropdownMenuItem>
 									))}
@@ -1753,7 +1753,7 @@ export const ComposerDock = memo(function ComposerDock({
 								{...(isConversation
 									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
 									: {})}
-								className={cx(
+								className={cn(
 									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:opacity-60 motion-reduce:transition-none",
 									isAborting ? "bg-soft px-2.5 text-ui font-medium text-muted" : "size-7 bg-ink text-page hover:opacity-85",
 								)}
@@ -1771,7 +1771,7 @@ export const ComposerDock = memo(function ComposerDock({
 								data-tip-keys="Enter"
 								data-composer-send=""
 								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
-								className={cx(
+								className={cn(
 									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:bg-soft disabled:text-subtle disabled:opacity-100 motion-reduce:transition-none",
 									running && hasDraft ? "px-2.5 text-ui font-medium" : "size-7",
 								)}

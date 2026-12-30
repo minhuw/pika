@@ -6,7 +6,7 @@ import { PlainInput } from "../components/PlainField";
 import { Icon, type IconName } from "../components/icons";
 import { Keycap } from "../components/Keycap";
 import { PikaLink as Link } from "../components/PikaLink";
-import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Segmented, SkeletonLines } from "../components/ui";
+import { Button, EmptyState, ErrorState, Page, PageTitle, SegmentedControl, SkeletonLines } from "../components/ui";
 import { useApi, type SearchSort } from "../lib/api";
 import { deviceOptions } from "../lib/devices";
 import { formatRelative } from "../lib/format";
@@ -119,14 +119,14 @@ function SearchFilters() {
 				</FilterChip>
 			))}
 			<div className="ml-auto flex flex-wrap items-center gap-2">
-				<Segmented
+				<SegmentedControl
 					size="sm"
 					label="Sort"
 					value={sort}
 					options={SORT_OPTIONS}
 					onChange={(value) => set("sort", value === "relevance" ? "relevance" : undefined)}
 				/>
-				<Segmented
+				<SegmentedControl
 					size="sm"
 					label="Group"
 					value={group}
@@ -317,14 +317,15 @@ export function SearchPage() {
 						<ErrorState error={sessionResults.error} onRetry={() => void sessionResults.fetchNextPage()} />
 					)}
 					{sessionResults.hasNextPage ? (
-						<button
+						<Button
 							type="button"
+							variant="secondary"
 							disabled={sessionResults.isFetchingNextPage}
 							onClick={() => void sessionResults.fetchNextPage()}
-							className={cx(BUTTON.secondary, "mt-4")}
+							className="mt-4"
 						>
 							{sessionResults.isFetchingNextPage ? "Loading…" : "Load more"}
-						</button>
+						</Button>
 					) : (
 						groups.length === SESSION_LIMIT && (
 							<p className="mt-4 px-1.5 text-meta text-muted">
@@ -380,14 +381,15 @@ export function SearchPage() {
 						<ErrorState error={entryResults.error} onRetry={() => void entryResults.fetchNextPage()} />
 					)}
 					{entryResults.hasNextPage ? (
-						<button
+						<Button
 							type="button"
+							variant="secondary"
 							disabled={entryResults.isFetchingNextPage}
 							onClick={() => void entryResults.fetchNextPage()}
-							className={cx(BUTTON.secondary, "mt-4")}
+							className="mt-4"
 						>
 							{entryResults.isFetchingNextPage ? "Loading…" : "Load more"}
-						</button>
+						</Button>
 					) : (
 						sort === "relevance" &&
 						entries.length === ENTRY_LIMIT && (

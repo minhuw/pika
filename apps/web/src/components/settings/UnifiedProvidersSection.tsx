@@ -27,12 +27,13 @@ import type {
 	PutProviderInput,
 	PutProviderModelInput,
 } from "../../lib/types";
-import { errorMessage } from "../../nodes/workspace/settingsPrimitives";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon, uiIcon } from "../icons";
-import { Callout, cx, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
+import { Callout, cn, ErrorState, SkeletonLines, Switch } from "../ui";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 
 export const PROVIDERS_SETTINGS_KEY = ["settings", "providers"] as const;
 
@@ -707,22 +708,22 @@ export function UnifiedProvidersSection({
 						Model Providers
 					</h2>
 					{!data.vaultConfigured ? (
-						<Pill tone="yellow">Vault key not set</Pill>
+						<Badge variant="yellow">Vault key not set</Badge>
 					) : savedProviders.length > 0 ? (
-						<Pill tone="green" title={`AES-256-GCM encrypted · snapshot rev #${tenantRev}`}>
+						<Badge variant="green" title={`AES-256-GCM encrypted · snapshot rev #${tenantRev}`}>
 							<span data-providers-summary="">
 								{savedProviders.length} {savedProviders.length === 1 ? "provider" : "providers"}
 								{nodes.length > 0 && tenantRev > 0 ? ` · ${syncedNodesCount}/${nodes.length} synced` : ""}
 							</span>
-						</Pill>
+						</Badge>
 					) : (
-						<Pill tone="neutral">Not configured</Pill>
+						<Badge variant="neutral">Not configured</Badge>
 					)}
-					<Pill tone="neutral" title={`Tenant snapshot revision #${tenantRev}`}>
+					<Badge variant="neutral" title={`Tenant snapshot revision #${tenantRev}`}>
 						<span data-providers-snapshot-rev="" className="font-mono tnum">
 							rev #{tenantRev}
 						</span>
-					</Pill>
+					</Badge>
 				</div>
 				<div className="flex items-center gap-2">
 					<span className="inline-flex items-center gap-1 text-meta text-subtle" title="AES-256-GCM encrypted tenant vault">
@@ -813,18 +814,18 @@ export function UnifiedProvidersSection({
 													}}
 												/>
 												<span className="truncate text-ui font-medium text-ink">{label}</span>
-												<Pill tone="neutral">{row.kind === "magpie" ? "Magpie" : "Direct"}</Pill>
+												<Badge variant="neutral">{row.kind === "magpie" ? "Magpie" : "Direct"}</Badge>
 												{cloudEnabled &&
 													row.fromServer &&
 													typeof row.cloudReady === "boolean" &&
 													(row.cloudReady ? (
-														<Pill tone="green" title="Public HTTPS URL and API key ready for Cloud Conversations & Bots">
+														<Badge variant="green" title="Public HTTPS URL and API key ready for Cloud Conversations & Bots">
 															<span data-provider-cloud-status="ready">Cloud ready</span>
-														</Pill>
+														</Badge>
 													) : (
-														<Pill tone="yellow" title={row.cloudIssue ?? "Synced to nodes only"}>
+														<Badge variant="yellow" title={row.cloudIssue ?? "Synced to nodes only"}>
 															<span data-provider-cloud-status="nodes-only">Nodes only</span>
-														</Pill>
+														</Badge>
 													))}
 											</div>
 											<button
@@ -851,24 +852,25 @@ export function UnifiedProvidersSection({
 
 										<div className="grid gap-2 sm:grid-cols-2">
 											<div className="min-w-0">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-id`} className="mb-1 block text-meta font-medium text-muted">
 													Provider ID
-													<Input
-														value={row.id}
-														disabled={busy}
-														onChange={(e) => {
-															setDirty(true);
-															setFormError(null);
-															setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, id: e.target.value } : r)));
-														}}
-														placeholder={row.kind === "magpie" ? "magpie" : "e.g. anthropic, openai, ollama"}
-														aria-label={`Provider ID ${idx + 1}`}
-														spellCheck={false}
-														autoComplete="off"
-														data-provider-id={idx}
-														className="mt-1"
-													/>
 												</label>
+												<Input
+													id={`${formId}-${idx}-id`}
+													mono
+													value={row.id}
+													disabled={busy}
+													onChange={(e) => {
+														setDirty(true);
+														setFormError(null);
+														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, id: e.target.value } : r)));
+													}}
+													placeholder={row.kind === "magpie" ? "magpie" : "e.g. anthropic, openai, ollama"}
+													aria-label={`Provider ID ${idx + 1}`}
+													spellCheck={false}
+													autoComplete="off"
+													data-provider-id={idx}
+												/>
 												{isReservedMagpieId && row.kind !== "magpie" && (
 													<p className="mt-0.5 text-meta text-yellow">
 														ID <code className="code-chip">magpie</code> is reserved for Magpie Gateway.
@@ -877,23 +879,23 @@ export function UnifiedProvidersSection({
 											</div>
 
 											<div className="min-w-0">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-name`} className="mb-1 block text-meta font-medium text-muted">
 													Display name
-													<Input
-														value={row.name}
-														disabled={busy}
-														onChange={(e) => {
-															setDirty(true);
-															setFormError(null);
-															setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)));
-														}}
-														placeholder={row.kind === "magpie" ? "Magpie" : "e.g. Anthropic Direct"}
-														aria-label={`Provider name ${idx + 1}`}
-														autoComplete="off"
-														data-provider-name={idx}
-														className="mt-1 font-sans"
-													/>
 												</label>
+												<Input
+													id={`${formId}-${idx}-name`}
+													value={row.name}
+													disabled={busy}
+													onChange={(e) => {
+														setDirty(true);
+														setFormError(null);
+														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)));
+													}}
+													placeholder={row.kind === "magpie" ? "Magpie" : "e.g. Anthropic Direct"}
+													aria-label={`Provider name ${idx + 1}`}
+													autoComplete="off"
+													data-provider-name={idx}
+												/>
 											</div>
 
 											<div className="min-w-0">
@@ -957,29 +959,30 @@ export function UnifiedProvidersSection({
 											</div>
 
 											<div className="min-w-0 sm:col-span-2">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-url`} className="mb-1 block text-meta font-medium text-muted">
 													Base URL
-													<Input
-														type="url"
-														value={row.baseUrl}
-														disabled={busy}
-														onChange={(e) => {
-															setDirty(true);
-															setFormError(null);
-															setRows((prev) =>
-																prev.map((r, i) =>
-																	i === idx ? { ...r, baseUrl: e.target.value, confirmHeadersForNewOrigin: false } : r,
-																),
-															);
-														}}
-														placeholder={row.kind === "magpie" ? "https://magpie.example.com" : "https://api.openai.com/v1"}
-														aria-label={`Provider Base URL ${idx + 1}`}
-														spellCheck={false}
-														autoComplete="off"
-														data-provider-url={idx}
-														className="mt-1"
-													/>
 												</label>
+												<Input
+													id={`${formId}-${idx}-url`}
+													mono
+													type="url"
+													value={row.baseUrl}
+													disabled={busy}
+													onChange={(e) => {
+														setDirty(true);
+														setFormError(null);
+														setRows((prev) =>
+															prev.map((r, i) =>
+																i === idx ? { ...r, baseUrl: e.target.value, confirmHeadersForNewOrigin: false } : r,
+															),
+														);
+													}}
+													placeholder={row.kind === "magpie" ? "https://magpie.example.com" : "https://api.openai.com/v1"}
+													aria-label={`Provider Base URL ${idx + 1}`}
+													spellCheck={false}
+													autoComplete="off"
+													data-provider-url={idx}
+												/>
 												<p className="mt-0.5 text-meta text-subtle" data-provider-url-hint={idx}>
 													{row.kind === "magpie"
 														? "Gateway origin, e.g. https://magpie.example.com or http://127.0.0.1:3425"
@@ -988,56 +991,58 @@ export function UnifiedProvidersSection({
 											</div>
 
 											<div className="min-w-0 sm:col-span-2">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-key`} className="mb-1 block text-meta font-medium text-muted">
 													API Key
-													<div className="relative mt-1 flex items-center">
-														<Input
-															type="password"
-															value={row.apiKey}
-															disabled={busy || row.clearApiKey}
-															onChange={(e) => {
+												</label>
+												<div className="relative flex items-center">
+													<Input
+														id={`${formId}-${idx}-key`}
+														mono
+														type="password"
+														value={row.apiKey}
+														disabled={busy || row.clearApiKey}
+														onChange={(e) => {
+															setDirty(true);
+															setFormError(null);
+															setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, apiKey: e.target.value } : r)));
+														}}
+														placeholder={
+															row.clearApiKey
+																? "Saved key will be removed on save"
+																: row.hasApiKey && originChanged
+																	? "Origin changed — enter new key or clear saved key"
+																	: row.hasApiKey
+																		? "Leave blank to keep saved key"
+																		: "sk-..."
+														}
+														aria-label={`Provider API Key ${idx + 1}`}
+														spellCheck={false}
+														autoComplete="new-password"
+														data-provider-key={idx}
+														className={row.hasApiKey ? "pr-7" : undefined}
+													/>
+													{row.hasApiKey && (
+														<button
+															type="button"
+															disabled={busy}
+															onClick={() => {
 																setDirty(true);
 																setFormError(null);
-																setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, apiKey: e.target.value } : r)));
+																setRows((prev) =>
+																	prev.map((r, i) =>
+																		i === idx ? { ...r, clearApiKey: !r.clearApiKey, apiKey: "" } : r,
+																	),
+																);
 															}}
-															placeholder={
-																row.clearApiKey
-																	? "Saved key will be removed on save"
-																	: row.hasApiKey && originChanged
-																		? "Origin changed — enter new key or clear saved key"
-																		: row.hasApiKey
-																			? "Leave blank to keep saved key"
-																			: "sk-..."
-															}
-															aria-label={`Provider API Key ${idx + 1}`}
-															spellCheck={false}
-															autoComplete="new-password"
-															data-provider-key={idx}
-															className={row.hasApiKey ? "pr-7" : undefined}
-														/>
-														{row.hasApiKey && (
-															<button
-																type="button"
-																disabled={busy}
-																onClick={() => {
-																	setDirty(true);
-																	setFormError(null);
-																	setRows((prev) =>
-																		prev.map((r, i) =>
-																			i === idx ? { ...r, clearApiKey: !r.clearApiKey, apiKey: "" } : r,
-																		),
-																	);
-																}}
-																title={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
-																aria-label={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
-																data-provider-clear-key={idx}
-																className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
-															>
-																<Icon name={row.clearApiKey ? "rotateCcw" : "close"} {...uiIcon(14)} />
-															</button>
-														)}
-													</div>
-												</label>
+															title={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
+															aria-label={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
+															data-provider-clear-key={idx}
+															className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+														>
+															<Icon name={row.clearApiKey ? "rotateCcw" : "close"} {...uiIcon(14)} />
+														</button>
+													)}
+												</div>
 												<p className="mt-0.5 text-meta text-subtle" data-provider-key-hint={idx}>
 													{row.clearApiKey
 														? "Saved API key will be removed when saved."
@@ -1048,62 +1053,64 @@ export function UnifiedProvidersSection({
 											</div>
 
 											<div className="min-w-0">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-context-window`} className="mb-1 block text-meta font-medium text-muted">
 													Context window (optional)
-													<Input
-														type="number"
-														inputMode="numeric"
-														min={CLOUD_MIN_CONTEXT_WINDOW}
-														max={CLOUD_MAX_CONTEXT_WINDOW}
-														step={1}
-														value={row.contextWindowText}
-														disabled={busy}
-														onChange={(e) => {
-															setDirty(true);
-															setFormError(null);
-															setRows((prev) =>
-																prev.map((r, i) => (i === idx ? { ...r, contextWindowText: e.target.value } : r)),
-															);
-														}}
-														placeholder="e.g. 128000"
-														aria-label={`Provider context window ${idx + 1}`}
-														data-provider-context-window={idx}
-														className="mt-1"
-													/>
 												</label>
+												<Input
+													id={`${formId}-${idx}-context-window`}
+													type="number"
+													inputMode="numeric"
+													min={CLOUD_MIN_CONTEXT_WINDOW}
+													max={CLOUD_MAX_CONTEXT_WINDOW}
+													step={1}
+													value={row.contextWindowText}
+													disabled={busy}
+													onChange={(e) => {
+														setDirty(true);
+														setFormError(null);
+														setRows((prev) =>
+															prev.map((r, i) => (i === idx ? { ...r, contextWindowText: e.target.value } : r)),
+														);
+													}}
+													placeholder="e.g. 128000"
+													aria-label={`Provider context window ${idx + 1}`}
+													data-provider-context-window={idx}
+													className="tnum"
+												/>
 											</div>
 
 											<div className="min-w-0">
-												<label className="mb-1 block text-meta font-medium text-muted">
+												<label htmlFor={`${formId}-${idx}-max-tokens`} className="mb-1 block text-meta font-medium text-muted">
 													Max output tokens (optional)
-													<Input
-														type="number"
-														inputMode="numeric"
-														min={CLOUD_MIN_MAX_TOKENS}
-														max={CLOUD_MAX_MAX_TOKENS}
-														step={1}
-														value={row.maxTokensText}
-														disabled={busy}
-														onChange={(e) => {
-															setDirty(true);
-															setFormError(null);
-															setRows((prev) =>
-																prev.map((r, i) => (i === idx ? { ...r, maxTokensText: e.target.value } : r)),
-															);
-														}}
-														placeholder="e.g. 8192"
-														aria-label={`Provider max output tokens ${idx + 1}`}
-														data-provider-max-tokens={idx}
-														className="mt-1"
-													/>
 												</label>
+												<Input
+													id={`${formId}-${idx}-max-tokens`}
+													type="number"
+													inputMode="numeric"
+													min={CLOUD_MIN_MAX_TOKENS}
+													max={CLOUD_MAX_MAX_TOKENS}
+													step={1}
+													value={row.maxTokensText}
+													disabled={busy}
+													onChange={(e) => {
+														setDirty(true);
+														setFormError(null);
+														setRows((prev) =>
+															prev.map((r, i) => (i === idx ? { ...r, maxTokensText: e.target.value } : r)),
+														);
+													}}
+													placeholder="e.g. 8192"
+													aria-label={`Provider max output tokens ${idx + 1}`}
+													data-provider-max-tokens={idx}
+													className="tnum"
+												/>
 											</div>
 										</div>
 
 										{headerKeys.length > 0 && (
 											<div
 												data-provider-headers-bar={idx}
-												className={cx(
+												className={cn(
 													"flex flex-wrap items-center justify-between gap-2 rounded-xs px-2.5 py-1.5 text-meta",
 													originChanged && !row.headersCleared
 														? "bg-yellow-soft/60 text-ink"
@@ -1264,6 +1271,7 @@ export function UnifiedProvidersSection({
 
 													<div className="grid gap-1.5 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_auto] sm:items-center" data-provider-model-add-row={idx}>
 														<Input
+															mono
 															value={row.newModelId}
 															disabled={busy}
 															onChange={(e) =>
@@ -1443,14 +1451,14 @@ export function UnifiedProvidersSection({
 								>
 									<div className="flex min-w-0 items-center gap-2">
 										<span
-											className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
+											className={cn("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
 											title={node.online ? "Online" : "Offline"}
 										/>
 										<span className="min-w-0 truncate text-meta font-medium text-ink">{node.name}</span>
 										{needsUpgrade && (
-											<Pill tone="yellow" title="Upgrade to pika-node 0.11.0+ for automatic provider snapshot sync">
+											<Badge variant="yellow" title="Upgrade to pika-node 0.11.0+ for automatic provider snapshot sync">
 												<span data-provider-node-needs-upgrade={node.nodeId}>Needs upgrade</span>
-											</Pill>
+											</Badge>
 										)}
 									</div>
 

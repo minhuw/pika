@@ -11,7 +11,7 @@ import {
 	Option,
 } from "lucide-react";
 import { IS_MAC } from "../nodes/keys";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 export type KeycapToken =
 	| "cmd"
@@ -278,11 +278,11 @@ export function Keycap({
 	return (
 		<Tag
 			data-keycap={token}
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 select-none items-center justify-center font-sans text-meta font-medium leading-none transition-colors tnum",
 				tone === "plain"
 					? "h-4 min-w-[12px] text-current"
-					: cx(
+					: cn(
 							"rounded-xs",
 							size === "xs"
 								? wide
@@ -338,7 +338,7 @@ export function KeycapGroup({
 }: KeycapGroupProps) {
 	return (
 		<span
-			className={cx(
+			className={cn(
 				"inline-flex shrink-0 items-center",
 				tone === "plain" ? "gap-[2px]" : size === "xs" ? "gap-[2px]" : "gap-[3px]",
 				className,

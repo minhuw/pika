@@ -27,7 +27,7 @@ import { formatTokenRate } from "../trace/performance";
 import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
 import { ModelName } from "./ModelName";
-import { BUTTON, cx } from "./ui";
+import { Button, cn } from "./ui";
 
 export function cacheReadShare(tokens: Tokens): number | undefined {
 	const prompt = tokens.input + tokens.cacheRead + tokens.cacheWrite;
@@ -57,7 +57,7 @@ function SortArrow({ ascending }: { ascending: boolean }) {
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
-			className={cx("shrink-0 text-accent transition-transform duration-150", ascending && "rotate-180")}
+			className={cn("shrink-0 text-accent transition-transform duration-150", ascending && "rotate-180")}
 		/>
 	);
 }
@@ -69,7 +69,7 @@ function Chevron({ open }: { open: boolean }) {
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
-			className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+			className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
 		/>
 	);
 }
@@ -224,7 +224,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 					{item.kind === "model" && !sentinel ? (
 						<ModelName model={name} keepName className="mono text-meta font-medium" />
 					) : (
-						<span className={cx("min-w-0 truncate", sentinel ? "text-muted" : "font-medium text-ink")}>{name}</span>
+						<span className={cn("min-w-0 truncate", sentinel ? "text-muted" : "font-medium text-ink")}>{name}</span>
 					)}
 				</button>
 			);
@@ -493,7 +493,7 @@ export function UsageBreakdowns({
 										<th
 											key={header.id}
 											scope="col"
-											className={cx("pl-5 font-medium", meta?.width, meta?.hide)}
+											className={cn("pl-5 font-medium", meta?.width, meta?.hide)}
 											aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
 											title={meta?.headerTitle}
 										>
@@ -501,7 +501,7 @@ export function UsageBreakdowns({
 												<button
 													type="button"
 													onClick={header.column.getToggleSortingHandler()}
-													className={cx(
+													className={cn(
 														"-mx-1 inline-flex h-6 items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
 														sorted && "font-semibold text-ink",
 													)}
@@ -533,7 +533,7 @@ export function UsageBreakdowns({
 								return (
 									<Fragment key={row.id}>
 										<tr
-											className={cx(
+											className={cn(
 												"border-b border-line transition-colors duration-100",
 												open ? "bg-soft/55 border-b-transparent" : "hover:bg-hover",
 											)}
@@ -551,7 +551,7 @@ export function UsageBreakdowns({
 												return (
 													<td
 														key={cell.id}
-														className={cx("pl-5", meta?.hide, meta?.cellClassName?.(row.original))}
+														className={cn("pl-5", meta?.hide, meta?.cellClassName?.(row.original))}
 														title={meta?.cellTitle?.(row.original)}
 													>
 														<table.FlexRender cell={cell} />
@@ -578,12 +578,12 @@ export function UsageBreakdowns({
 					<span className="tnum mr-2">
 						{currentPage * PAGE_SIZE + 1}–{Math.min(filteredCount, (currentPage + 1) * PAGE_SIZE)} of {filteredCount}
 					</span>
-					<button type="button" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()} className={BUTTON.quiet}>
+					<Button type="button" variant="ghost" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}>
 						Previous
-					</button>
-					<button type="button" disabled={!table.getCanNextPage()} onClick={() => table.nextPage()} className={BUTTON.quiet}>
+					</Button>
+					<Button type="button" variant="ghost" disabled={!table.getCanNextPage()} onClick={() => table.nextPage()}>
 						Next
-					</button>
+					</Button>
 				</div>
 			)}
 		</section>

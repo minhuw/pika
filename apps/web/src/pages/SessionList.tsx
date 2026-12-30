@@ -7,10 +7,9 @@ import { FilterChip, MenuOption, optionLabel, plainOptions, type FilterOption } 
 import { Icon, PikaLogo } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
 import { ModelMark, ModelName } from "../components/ModelName";
-import { cx, EmptyState, ErrorState, Page, PageTitle, Pill, Skeleton } from "../components/ui";
+import { Badge, cn, EmptyState, ErrorState, Page, PageTitle, Skeleton } from "../components/ui";
 import { useApi, type SessionFilters } from "../lib/api";
 import { deviceLabel, deviceOptions } from "../lib/devices";
-import { Badge } from "../components/ui-shadcn/badge";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
 import { isLive } from "../lib/liveness";
 import type { Facets, SessionSummary, Tokens } from "../lib/types";
@@ -107,7 +106,7 @@ function TokenMeter({ tokens }: { tokens: Tokens }) {
 	const breakdown = TOKEN_PARTS.map(([key, label]) => `${tokens[key].toLocaleString("en-US")} ${label}`).join(" · ");
 	const cached = cacheShare(tokens);
 	return (
-		<span className={cx("flex min-w-0 flex-col items-end gap-0.5", WIDE)}>
+		<span className={cn("flex min-w-0 flex-col items-end gap-0.5", WIDE)}>
 			<span className="flex items-center gap-1.5" title={breakdown}>
 				<span className="tnum text-meta whitespace-nowrap text-ink">{formatCount(total)} tokens</span>
 				{total > 0 && (
@@ -134,7 +133,7 @@ function cacheShare(tokens: Tokens): number | undefined {
 /** Context in the name plate's second line: muted text, separated by thin gaps. */
 function Context({ children, title, className }: { children: ReactNode; title?: string; className?: string }) {
 	return (
-		<span className={cx("min-w-0 shrink truncate", className)} title={title}>
+		<span className={cn("min-w-0 shrink truncate", className)} title={title}>
 			{children}
 		</span>
 	);
@@ -156,7 +155,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 	const card = (
 		<Link
 			to={`/s/${encodeURIComponent(session.id)}`}
-			className={cx(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-ui transition-colors duration-100 hover:bg-hover")}
+			className={cn(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-ui transition-colors duration-100 hover:bg-hover")}
 			title={session.title && session.title !== title ? session.title : undefined}
 			data-session-row={nested ? undefined : session.id}
 		>
@@ -167,7 +166,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					<span className="mono shrink-0 text-meta text-subtle max-md:hidden">{session.id.slice(0, 8)}</span>
 					{isLive(session.lastAt) && (
 						<span className="flex shrink-0" data-live="">
-							<Pill tone="green">Live</Pill>
+							<Badge variant="green">Live</Badge>
 						</span>
 					)}
 					<CloudRuntimeBadge session={session} />
@@ -199,7 +198,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 						</Badge>
 					)}
 				</span>
-				<span className={cx("flex min-w-0 items-center gap-x-2 text-meta text-muted", tree && "pl-6")}>
+				<span className={cn("flex min-w-0 items-center gap-x-2 text-meta text-muted", tree && "pl-6")}>
 					{/* Below the top, a row leaves out where it ran when that is where its parent ran. */}
 					{/* Conversations show a dedicated Conversation chip rather than a folder project chip. */}
 					{session.kind === "conversation" ? (
@@ -226,7 +225,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 						</Context>
 					)}
 					{session.models.slice(0, 2).map((model, index) => (
-						<ModelName key={model} model={model} className={cx("mono text-meta", index > 0 && "max-sm:hidden")} />
+						<ModelName key={model} model={model} className={cn("mono text-meta", index > 0 && "max-sm:hidden")} />
 					))}
 					{session.models.length > 2 && <Context title={session.models.slice(2).join(", ")} className="max-sm:hidden">+{session.models.length - 2}</Context>}
 					{session.childCount > 0 && (
@@ -246,7 +245,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 				<CostDot cost={session.cost} scale="session" />
 				<span className="tnum font-medium text-ink">{formatCost(session.cost)}</span>
 			</span>
-			<span className={cx("tnum text-right text-muted", WIDE)} title="Duration">
+			<span className={cn("tnum text-right text-muted", WIDE)} title="Duration">
 				{formatDuration(session.durationMs)}
 			</span>
 			<span className="tnum truncate text-right text-subtle" title={formatDateTime(session.startedAt)}>
@@ -382,7 +381,7 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 						<li key={item.value}>
 							<Link
 								to={`/?${param}=${encodeURIComponent(item.value)}`}
-								className={cx(
+								className={cn(
 									"relative flex h-7 min-w-0 items-center rounded-sm px-2 text-ui transition-colors duration-100",
 									current
 										? "bg-accent-soft font-medium text-ink before:absolute before:inset-y-1 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
@@ -516,7 +515,7 @@ function Filters() {
 								aria-pressed={selected}
 								data-session-kind-option={option.id}
 								onClick={() => setKind(option.id)}
-								className={cx(
+								className={cn(
 									"h-6 rounded-xs px-2 transition-colors duration-100",
 									selected ? "bg-page font-medium text-ink shadow-xs" : "text-muted hover:text-ink",
 								)}
@@ -652,7 +651,7 @@ export function SessionListPage() {
 						{session ? (
 							// The hairline below a session is part of its measured row. With the tree, it sets each session and its
 							// subagents apart from the next.
-							<div className={cx("border-b border-line", showFamilies && "pb-1")} data-family-divider={showFamilies && row.index > 0 ? "" : undefined}>
+							<div className={cn("border-b border-line", showFamilies && "pb-1")} data-family-divider={showFamilies && row.index > 0 ? "" : undefined}>
 								{showFamilies && session.childCount > 0 ? (
 									<FamilyCards
 										root={session}
@@ -680,15 +679,15 @@ export function SessionListPage() {
 			<div className="mt-5">
 				<Filters />
 			</div>
-			<div className={cx("mt-5", browseColumn && "min-[1100px]:grid min-[1100px]:grid-cols-[196px_minmax(0,1fr)] min-[1100px]:gap-x-8")}>
+			<div className={cn("mt-5", browseColumn && "min-[1100px]:grid min-[1100px]:grid-cols-[196px_minmax(0,1fr)] min-[1100px]:gap-x-8")}>
 				{browsable && <BrowseIndex facets={facets.data} />}
-				<div className={cx("min-w-0", browseColumn && "min-[1100px]:col-start-2")}>
+				<div className={cn("min-w-0", browseColumn && "min-[1100px]:col-start-2")}>
 					{/* The columns' names over the header rule; the rows below share their widths. */}
-					<div className={cx(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-meta font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
+					<div className={cn(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-meta font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
 						<span>Session</span>
-						<span className={cx("text-right", WIDE)}>Tokens</span>
+						<span className={cn("text-right", WIDE)}>Tokens</span>
 						<span className="text-right">Cost</span>
-						<span className={cx("text-right", WIDE)}>Duration</span>
+						<span className={cn("text-right", WIDE)}>Duration</span>
 						<span className="text-right">Started</span>
 					</div>
 					{list}

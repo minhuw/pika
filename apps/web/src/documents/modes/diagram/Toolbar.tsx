@@ -2,9 +2,9 @@ import { type Flow, THEMES } from "@pika/docs-diagram";
 import { Grid3x3, Image as ImageIcon, Network, Palette, Redo2, Shapes, Smile, Spline, SquareDashed, Sun, Type, Undo2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
-import { cx } from "../../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { useAppliedTheme } from "../../../lib/theme";
 import { CHOSEN, Divider, Tool } from "../../canvas/controls";
 import type { ModeProps } from "../../mode";
@@ -127,7 +127,7 @@ export function Toolbar({ session, shell }: ModeProps) {
 							type="button"
 							aria-pressed={diagram.theme.id === theme.id}
 							onClick={act(() => view.setTheme(theme.id))}
-							className={cx(
+							className={cn(
 								"flex h-11 items-center justify-between rounded-[4px] border px-3 text-[13px]",
 								diagram.theme.id === theme.id ? CHOSEN : "border-line-strong",
 							)}

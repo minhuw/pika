@@ -6,7 +6,7 @@ import type { ColumnId, RowId, TableRow } from "@pika/documents/table";
 import { placeOfAnchor } from "@pika/documents/table";
 import { CircleDashed, MessageSquare, Pencil } from "lucide-react";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import type { ModeShell } from "../../mode";
 import { INLINE_ICON } from "./icons";
 
@@ -119,7 +119,7 @@ export function useColumnMark(columnId: ColumnId): Mark | undefined {
 /** The ground of a marked place: what an agent wrote is green, a comment that waits for the owner amber. One that waits for somebody else has only its sign. */
 export const markLook = (mark: Mark | undefined): string | undefined =>
 	mark &&
-	cx(
+	cn(
 		mark.change && !mark.proposed && (mark.active ? "bg-green-soft inset-ring inset-ring-green-glyph" : "bg-green-soft"),
 		mark.proposed && mark.active && "inset-ring inset-ring-yellow-glyph",
 		mark.thread && !mark.change && (mark.waiting ? (mark.active ? "bg-mark-wait-active" : "bg-mark-wait") : mark.active && "bg-hover"),
@@ -132,14 +132,14 @@ export function MarkButtons({ mark, of, className, stale }: { mark: Mark | undef
 	const { thread, change, waiting } = mark;
 	const button = "flex size-6 shrink-0 items-center justify-center rounded-xs hover:bg-hover";
 	return (
-		<span className={cx("flex shrink-0 items-center", className)} data-mark="">
+		<span className={cn("flex shrink-0 items-center", className)} data-mark="">
 			{change && (
 				<button
 					type="button"
 					tabIndex={-1}
 					aria-label={stale ? "Outdated proposal in " + of : mark.proposed ? "Proposed change in " + of : `Change by an agent in ${of}`}
 					title={stale ? "This cell changed after the proposal." : mark.proposed ? "Proposed change. Accept or reject it" : "Changed by an agent. Keep or revert it"}
-					className={cx(button, mark.proposed ? "text-yellow" : "text-green")}
+					className={cn(button, mark.proposed ? "text-yellow" : "text-green")}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={() => activateChange(change)}
 					data-mark-change={change}
@@ -153,7 +153,7 @@ export function MarkButtons({ mark, of, className, stale }: { mark: Mark | undef
 					tabIndex={-1}
 					aria-label={`Comment on ${of}${waiting ? ", waits for you" : ""}`}
 					title={waiting ? "A comment waits for you" : "Show the comment"}
-					className={cx(button, "relative", waiting ? "text-yellow" : mark.active ? "text-ink" : "text-muted")}
+					className={cn(button, "relative", waiting ? "text-yellow" : mark.active ? "text-ink" : "text-muted")}
 					onMouseDown={(event) => event.preventDefault()}
 					onClick={() => activateThread(thread)}
 					data-mark-thread={thread}
@@ -183,7 +183,7 @@ export function RowNumber({ mark, index }: { mark: Mark | undefined; index: numb
 					data-mark=""
 					data-mark-change={change}
 				>
-					<span className={cx("block h-full w-0.5 group-hover/added:w-1", mark?.proposed ? "border-l-2 border-dashed border-yellow-glyph" : "bg-green-glyph")} />
+					<span className={cn("block h-full w-0.5 group-hover/added:w-1", mark?.proposed ? "border-l-2 border-dashed border-yellow-glyph" : "bg-green-glyph")} />
 				</button>
 			)}
 			{thread ? (
@@ -192,7 +192,7 @@ export function RowNumber({ mark, index }: { mark: Mark | undefined; index: numb
 					tabIndex={-1}
 					aria-label={`Comment on row ${index + 1}${waiting ? ", waits for you" : ""}`}
 					title={waiting ? "A comment waits for you" : "Show the comment"}
-					className={cx(
+					className={cn(
 						"h-6 rounded-xs px-1 underline decoration-dotted decoration-1 underline-offset-4 hover:bg-hover hover:text-ink",
 						mark!.active && "bg-hover text-ink",
 						waiting && "text-yellow",

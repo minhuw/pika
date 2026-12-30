@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import {
 	getDevLatencyController,
 	getDevLatencyState,
@@ -43,7 +43,7 @@ export function DevLatencyHud() {
 							aria-pressed={active}
 							data-dev-latency-preset={option.preset}
 							onClick={() => controller.setPreset(option.preset)}
-							className={cx(
+							className={cn(
 								"h-6 rounded-xs px-1.5 text-meta transition-colors duration-(--dur-micro) outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 								active
 									? option.preset === "off"

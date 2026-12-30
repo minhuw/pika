@@ -3,8 +3,8 @@ import { MessageSquarePlus, Plus, Sparkles, TriangleAlert, X } from "lucide-reac
 import { type MouseEvent, type ReactNode, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
-import { cx } from "../../../components/ui";
-import { Button } from "../../../components/ui-shadcn/button";
+import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import { useCopyFeedback } from "../../../lib/clipboard";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { WorkingRing } from "../../../nodes/workspace/status";
@@ -60,7 +60,7 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 	const cells = total > 0 && !lost ? cellCount(range) : 0;
 	const room = busy || notice || lost || draft || names.length > 0 ? ROOM.sentence : waiting.count > 0 ? ROOM.waiting : ROOM.quiet;
 	return (
-		<div className={cx("@container flex min-h-7 shrink-0 flex-wrap items-center gap-x-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-status="">
+		<div className={cn("@container flex min-h-7 shrink-0 flex-wrap items-center gap-x-2 border-t border-line bg-page px-2 text-meta text-muted", RING_INSIDE)} data-status="">
 			{!grid.readOnly && !isAway && (
 				<Button
 					variant="ghost"
@@ -78,9 +78,9 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 				</Button>
 			)}
 			{(cells > 1 || (cells === 1 && actions)) && (
-				<div className={cx("flex shrink-0 items-center gap-1", room.rest)} data-selected-cells="">
+				<div className={cn("flex shrink-0 items-center gap-1", room.rest)} data-selected-cells="">
 					<span
-						className={cx("min-w-12 px-1 tnum", room.count)}
+						className={cn("min-w-12 px-1 tnum", room.count)}
 						title={`${formatNumber(rangeRows(range))} × ${formatNumber(rangeCols(range))}`}
 						data-cell-count=""
 					>
@@ -120,7 +120,7 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 				</span>
 			)}
 			{/* Where it is narrow, a notice or a text of the owner gets lines of its own. */}
-			<span role="status" className={cx("flex min-w-0 flex-1 items-center gap-1", (notice !== null || lostText !== undefined || (draft && !isBehind)) && "@max-[760px]:order-last @max-[760px]:basis-full")}>
+			<span role="status" className={cn("flex min-w-0 flex-1 items-center gap-1", (notice !== null || lostText !== undefined || (draft && !isBehind)) && "@max-[760px]:order-last @max-[760px]:basis-full")}>
 				{!asked && (
 					<>
 						{busy && (
@@ -201,7 +201,7 @@ export function StatusLine({ grid, actions, isAway = false }: { grid: GridContro
 				)}
 			</span>
 			<StepsRunning table={grid.table} />
-			{!isAway && <span className={cx("shrink-0 text-subtle tnum", room.rest)}>{total === 1 ? "1 row" : `${formatNumber(total)} rows`}</span>}
+			{!isAway && <span className={cn("shrink-0 text-subtle tnum", room.rest)}>{total === 1 ? "1 row" : `${formatNumber(total)} rows`}</span>}
 		</div>
 	);
 }
@@ -255,7 +255,7 @@ function Failed({ text, title = text, ownLine = false, children }: { text: strin
 	return (
 		<>
 			<X {...INLINE_ICON} className="shrink-0 text-red" />
-			<span className={cx("truncate text-ink", ownLine && "@max-[480px]:basis-[calc(100%-20px)]")} title={title} data-notice="">
+			<span className={cn("truncate text-ink", ownLine && "@max-[480px]:basis-[calc(100%-20px)]")} title={title} data-notice="">
 				{text}
 			</span>
 			{children}

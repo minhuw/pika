@@ -9,8 +9,9 @@ import type { BrowserSession } from "../../lib/types";
 import { ME_KEY, SIGNED_OUT, useMe } from "../AuthGate";
 import { Icon } from "../icons";
 import { useSigningOut } from "../Layout";
-import { Callout, ErrorState, Pill, SkeletonLines } from "../ui";
-import { Button } from "../ui-shadcn/button";
+import { Callout, ErrorState, SkeletonLines } from "../ui";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 
 export const BROWSER_SESSIONS_KEY = ["browser-sessions"] as const;
 
@@ -256,7 +257,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 													<span className="truncate text-ui font-medium text-ink" title={session.userAgent}>
 														{label}
 													</span>
-													{session.current && <Pill tone="green">Current</Pill>}
+													{session.current && <Badge variant="green">Current</Badge>}
 												</div>
 												<div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-subtle tnum">
 													<span className="inline-flex items-center gap-1 font-mono" title="IP address">

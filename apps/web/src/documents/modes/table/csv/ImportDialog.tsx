@@ -2,9 +2,9 @@
 import type { ColumnId, CsvColumnTarget, CsvFormat, CsvPreview, ImportJob, ImportResult, TableSchema, TableSession } from "@pika/documents/table";
 import { Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Button } from "../../../../components/ui-shadcn/button";
-import { Dialog, DialogFooter } from "../../../../components/ui-shadcn/dialog";
-import { cn } from "../../../../components/ui-shadcn/utils";
+import { Button } from "../../../../components/ui/button";
+import { Dialog, DialogFooter } from "../../../../components/ui/dialog";
+import { cn } from "../../../../components/ui/utils";
 import { sanitize } from "../../../../nodes/contract";
 import { formatBytes } from "../../../../trace/format";
 import { useStore } from "../../../hooks";

@@ -11,9 +11,9 @@ import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
 import { tip } from "../../nodes/chrome/Tooltips";
 import { uiIcon } from "../icons";
 import { ModelMark } from "../ModelName";
-import { cx } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
+import { cn } from "../ui";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { formatError, isManagedRoom, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
@@ -137,7 +137,7 @@ export function RoomHeader({
 	return (
 		<div data-imessage-header="" className="@container/room-hdr shrink-0">
 			<header
-				className={cx("flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+				className={cn("flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
 				{...(embeddedInShell ? topBar.attrs : {})}
 			>
 				{embeddedInShell && <ShowSidebarButton />}
@@ -258,7 +258,7 @@ export function RoomHeader({
 									type="button"
 									aria-pressed={active}
 									onClick={() => onRoomViewChange(val)}
-									className={cx(
+									className={cn(
 										"inline-flex h-6 items-center rounded-xs px-2 font-medium transition-colors duration-[120ms] max-sm:h-full",
 										active ? "bg-raised text-ink" : "text-muted hover:text-ink",
 									)}
@@ -275,7 +275,7 @@ export function RoomHeader({
 						data-imessage-manage-members=""
 						aria-expanded={managingMembers}
 						{...tip("Room members")}
-						className={cx(
+						className={cn(
 							"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] max-sm:h-11",
 							managingMembers ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
 						)}
@@ -362,7 +362,7 @@ export function DmHeader({
 	return (
 		<header
 			data-imessage-header=""
-			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+			className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
 			{...(embeddedInShell ? topBar.attrs : {})}
 		>
 			{embeddedInShell && <ShowSidebarButton />}
@@ -387,7 +387,7 @@ export function DmHeader({
 				{dm.recorded ? (
 					<Link
 						to={`/s/${encodeURIComponent(dm.sessionId)}`}
-						className={cx(
+						className={cn(
 							"min-w-0 truncate underline decoration-line underline-offset-[3px] hover:decoration-accent",
 							!dm.named && "mono",
 						)}
@@ -395,7 +395,7 @@ export function DmHeader({
 						<SessionName label={dm.label} title={dm.title} />
 					</Link>
 				) : (
-					<span className={cx("min-w-0 truncate", !dm.named && "mono")}>
+					<span className={cn("min-w-0 truncate", !dm.named && "mono")}>
 						<SessionName label={dm.label} title={dm.title} />
 					</span>
 				)}

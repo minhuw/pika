@@ -3,7 +3,7 @@ import { type ReactNode, useContext, useState } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext } from "../../components/Markdown";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount } from "../../lib/format";
 import { asRecord } from "../../session/timeline";
@@ -267,7 +267,7 @@ export function RunDirectiveHeader({
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"group/directive relative flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
 				isLive
 					? "border-blue/35 bg-blue/[0.04]"
@@ -278,7 +278,7 @@ export function RunDirectiveHeader({
 			data-run-directive={String(runIndex)}
 		>
 			<span
-				className={cx(
+				className={cn(
 					"mt-[3px] inline-flex h-[18px] shrink-0 items-center gap-1 rounded-xs border px-1.5 font-mono text-meta font-medium leading-none tnum",
 					isLive
 						? "border-blue/35 bg-blue/10 text-blue"
@@ -291,7 +291,7 @@ export function RunDirectiveHeader({
 
 			<div className="min-w-0 flex-1">
 				<p
-					className={cx(
+					className={cn(
 						"whitespace-pre-wrap break-words font-reading text-read font-medium text-ink",
 						isLong && !expanded && "line-clamp-3",
 					)}
@@ -322,7 +322,7 @@ export function RunDirectiveHeader({
 						onClick={() => void copy(text)}
 						aria-label="Copy directive"
 						{...tip(copied ? "Copied" : "Copy directive")}
-						className={cx(
+						className={cn(
 							"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-subtle hover:text-ink",
 						)}
@@ -381,10 +381,10 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 				<div className="flex flex-wrap items-center gap-1.5">
 					{/* One file: its own chip already carries the path and its delta, so no count prefix and no repeated total. */}
 					{receipt.files.length > 1 && (
-						<span className={cx("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
+						<span className={cn("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
 							<span>{formatCount(receipt.files.length)} files</span>
 							{(receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
-								<span className={cx("inline-flex items-center gap-1 font-mono", small)}>
+								<span className={cn("inline-flex items-center gap-1 font-mono", small)}>
 									{receipt.totalAdded > 0 && <span className="text-green">+{receipt.totalAdded}</span>}
 									{receipt.totalRemoved > 0 && <span className="text-red">−{receipt.totalRemoved}</span>}
 								</span>
@@ -399,7 +399,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 							onClick={() => handleOpenFile(file.path)}
 							title={file.displayPath}
 							data-receipt-file={file.displayPath}
-							className={cx(
+							className={cn(
 								"inline-flex max-w-[180px] items-center gap-1 rounded-xs px-1.5 font-sans text-ink transition-colors",
 								small,
 								"h-6",
@@ -409,7 +409,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 							<FileTypeIcon path={file.displayPath} size={14} />
 							<span className="truncate">{file.basename}</span>
 							{(file.added > 0 || file.removed > 0) && (
-								<span className={cx("shrink-0 text-subtle tnum", small)}>
+								<span className={cn("shrink-0 text-subtle tnum", small)}>
 									{file.added > 0 ? `+${file.added}` : ""}
 									{file.removed > 0 ? ` −${file.removed}` : ""}
 								</span>
@@ -420,7 +420,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 						<button
 							type="button"
 							onClick={() => setShowAllFiles(true)}
-							className={cx("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, "h-6")}
+							className={cn("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, "h-6")}
 						>
 							+{hiddenFileCount}
 						</button>
@@ -431,14 +431,14 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 			{(receipt.workerCount > 0 || receipt.errorCount > 0) && (
 				<div className="flex shrink-0 items-center gap-2">
 					{receipt.workerCount > 0 && (
-						<span className={cx("inline-flex items-center gap-1 font-sans text-muted tnum", small)} data-receipt-workers="">
+						<span className={cn("inline-flex items-center gap-1 font-sans text-muted tnum", small)} data-receipt-workers="">
 							<Users {...sign} className="text-subtle" />
 							<span>{receipt.workerCount} {receipt.workerCount === 1 ? "worker" : "workers"}</span>
 						</span>
 					)}
 					{receipt.errorCount > 0 && (
 						<span
-							className={cx("inline-flex items-center gap-1 font-sans font-medium text-red tnum", small)}
+							className={cn("inline-flex items-center gap-1 font-sans font-medium text-red tnum", small)}
 							data-receipt-errors=""
 						>
 							<AlertCircle {...sign} />
@@ -490,7 +490,7 @@ export function RunCheckpointFooter({
 
 	return (
 		<div
-			className={cx(
+			className={cn(
 				"flex min-h-7 items-center justify-between gap-2 pt-1.5",
 				railStyle === "clean" && "border-t border-line/65",
 			)}
@@ -504,7 +504,7 @@ export function RunCheckpointFooter({
 				{metaParts.length > 0 && (
 					<>
 						<span className="text-line-strong">·</span>
-						<span className={cx(errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
+						<span className={cn(errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
 					</>
 				)}
 				{branchCount > 1 && onNavigateTree && (
@@ -523,7 +523,7 @@ export function RunCheckpointFooter({
 			</div>
 
 			<div
-				className={cx(
+				className={cn(
 					"flex shrink-0 items-center gap-0.5 transition-opacity duration-150",
 					actionVisibility === "subtle"
 						? "opacity-45 group-hover/run:opacity-100 focus-within:opacity-100"
@@ -538,7 +538,7 @@ export function RunCheckpointFooter({
 						aria-label={copied ? "Copied briefing" : "Copy briefing"}
 						{...tip(copied ? "Copied" : "Copy response")}
 						data-entry-copy={entryId}
-						className={cx(
+						className={cn(
 							"inline-flex size-6 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-muted hover:text-ink",
 						)}
@@ -607,10 +607,10 @@ export function RunSection({
 		<article className="group/run flex flex-col gap-2" data-agent-run={String(runIndex)}>
 			{directive}
 			<div
-				className={cx(
+				className={cn(
 					"flex flex-col gap-2.5",
 					railStyle === "spine"
-						? cx("ml-[11px] border-l pl-4", isLive ? "border-blue/40" : "border-line/75")
+						? cn("ml-[11px] border-l pl-4", isLive ? "border-blue/40" : "border-line/75")
 						: "px-0.5",
 				)}
 			>

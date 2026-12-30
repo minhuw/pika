@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { PikaLogo } from "../components/icons";
 import { Callout } from "../components/ui";
-import { Button } from "../components/ui-shadcn/button";
+import { Button } from "../components/ui/button";
 import type { NodesSnapshot } from "../nodes/client";
 import { parsePairLink, type ParsedPairLink } from "../nodes/contract";
 import {

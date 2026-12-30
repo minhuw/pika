@@ -3,7 +3,7 @@ import { PikaLink as Link } from "../../components/PikaLink";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { Markdown } from "../../components/Markdown";
 import { ModelMark } from "../../components/ModelName";
-import { Pill, Toggle } from "../../components/ui";
+import { Badge, Disclosure } from "../../components/ui";
 import { formatCount, formatDuration, totalTokens } from "../../lib/format";
 import { bareModelOf } from "../../lib/model";
 import { useSessionSlots, useSessionView } from "../context";
@@ -58,7 +58,7 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 				<KindBullet family="agent" />
 				<span className="mono shrink-0 text-meta text-ink">{type}</span>
 				<span className="min-w-0 flex-1 truncate font-medium">{description ?? "Subagent"}</span>
-				<Pill tone={statusTone(status)}>{status}</Pill>
+				<Badge variant={statusTone(status)}>{status}</Badge>
 			</div>
 			<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-ui text-muted">
 				{model && (
@@ -78,14 +78,14 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 			</div>
 			{details.error && <div className="mt-2 text-ui text-red">{details.error}</div>}
 			{prompt && (
-				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Prompt</span>}>
+				<Disclosure className="mt-2 text-ui" label={<span className="text-muted">Prompt</span>}>
 					<Markdown text={prompt} className="text-talk" />
-				</Toggle>
+				</Disclosure>
 			)}
 			{report && (
-				<Toggle className="mt-1 text-ui" label={<span className="text-muted">Report</span>}>
+				<Disclosure className="mt-1 text-ui" label={<span className="text-muted">Report</span>}>
 					<Markdown text={report} className="text-talk" />
-				</Toggle>
+				</Disclosure>
 			)}
 			{child && AgentChild && <AgentChild child={child} toolCallId={call.id} />}
 		</div>

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import { fmtCost, fmtDurationMs, fmtTok, TURN_WALL_PHASES, type AgentTurnTelemetry } from "./types";
 
 export interface WaterfallPopoverProps {
@@ -89,7 +89,7 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 									data-waterfall-row={turn.id}
 									onMouseEnter={() => setHoveredId(turn.id)}
 									onFocus={() => setHoveredId(turn.id)}
-									className={cx(
+									className={cn(
 										"flex w-full cursor-default items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover",
 										isSelected && "bg-hover",
 									)}

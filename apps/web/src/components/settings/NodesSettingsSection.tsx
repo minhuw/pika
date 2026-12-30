@@ -23,18 +23,21 @@ import { clientIdentity, IndexedDbKeyStore } from "../../nodes/identity";
 import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
-import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
 import { NeedsUpgradeBanner } from "../../nodes/workspace/AgentCollaboration";
 import { hasCloudCapability, needsCloudUpgrade } from "../../nodes/workspace/cloudCollaboration";
+import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
+import { Icon } from "../icons";
+import { Callout, cn, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { DismissibleNotice } from "../ui/callout";
+import { Input } from "../ui/input";
+import { Disclosure, Row, RowList } from "../ui/section";
 import { NodeCloudControlPanel } from "./NodeCloudControlPanel";
 import { NodeLspSettingsPanel } from "./NodeLspSettingsPanel";
 import { NodeSandboxSettingsPanel } from "./NodeSandboxSettingsPanel";
 import { NodeUpgradeControl } from "./NodeUpgradeControl";
 import type { SettingsWorkspaceContext } from "./SettingsSections";
-import { Icon } from "../icons";
-import { Callout, cx, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
-import { Button } from "../ui-shadcn/button";
-import { Input } from "../ui-shadcn/input";
 
 export const NODES_QUERY_KEY = ["nodes"] as const;
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] as NodeView[] };
@@ -346,7 +349,7 @@ export function NodesSettingsSection({
 
 					<div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
 						<div className="flex min-w-0 items-center gap-2">
-							<span className={cx("size-2 shrink-0 rounded-full", activeNode.online ? "bg-green" : "bg-subtle/45")} />
+							<span className={cn("size-2 shrink-0 rounded-full", activeNode.online ? "bg-green" : "bg-subtle/45")} />
 							{renaming ? (
 								<form
 									className="flex flex-wrap items-center gap-1.5"
@@ -365,7 +368,7 @@ export function NodesSettingsSection({
 										aria-label="Node name"
 										spellCheck={false}
 										autoComplete="off"
-										className="w-[200px] font-sans font-medium"
+										className="w-[200px]"
 										data-rename-node-input=""
 									/>
 									<Button type="submit" disabled={!isValidDeviceName(renameDraft) || renameBusy} data-rename-node-save="">
@@ -406,7 +409,7 @@ export function NodesSettingsSection({
 								</>
 							)}
 						</div>
-						<Pill tone={activeNode.online ? "green" : "neutral"}>{channelLabel}</Pill>
+						<Badge variant={activeNode.online ? "green" : "neutral"}>{channelLabel}</Badge>
 					</div>
 
 					{renaming && !isValidDeviceName(renameDraft) && <p className="mt-1.5 text-meta text-red">{DEVICE_NAME_RULE}</p>}
@@ -449,9 +452,9 @@ export function NodesSettingsSection({
 				<div className="mt-6 space-y-8">
 					<div>
 						<h3 className="text-ui font-semibold text-ink">Permissions &amp; routing</h3>
-						<div className="mt-3 border-t border-line">
+						<RowList topBorder className="mt-3">
 							{!restricted && (
-								<SettingRow
+								<Row
 									title="Agents can read trajectories"
 									description="Off by default. Allows agents on this node to search and read prior sessions (credentials scrubbed)."
 									right={
@@ -467,7 +470,7 @@ export function NodesSettingsSection({
 								/>
 							)}
 							{!restricted && documentsEnabled && activeNode.documentAccess !== undefined && (
-								<SettingRow
+								<Row
 									title="Agents can use documents"
 									description="Off by default. Allows agents on this node to read, create, and edit all your documents and to answer comments."
 									right={
@@ -482,7 +485,7 @@ export function NodesSettingsSection({
 									}
 								/>
 							)}
-						</div>
+						</RowList>
 					</div>
 
 					<div data-node-clients-container="">
@@ -510,11 +513,12 @@ export function NodesSettingsSection({
 						<p className="mt-1 text-meta text-muted" data-node-providers-sync-note="">
 							Model providers sync automatically from Settings › Models &amp; Providers.
 						</p>
-						<div className="mt-3 border-t border-line">
-							<div className="border-b border-line py-2.5">
-								<SettingsDisclosure
+						<RowList topBorder className="mt-3">
+							<div className="py-2.5">
+								<Disclosure
+									variant="row"
 									open={lspOpen}
-									onToggle={() => setLspOpen((o) => !o)}
+									onOpenChange={setLspOpen}
 									title="Language servers (LSP)"
 									badge={
 										<span className="text-meta text-muted">
@@ -523,7 +527,7 @@ export function NodesSettingsSection({
 												: "Code intelligence"}
 										</span>
 									}
-									buttonAttrs={{ "data-toggle-node-lsp": "" }}
+									triggerAttrs={{ "data-toggle-node-lsp": "" }}
 									panelAttrs={{ "data-node-lsp-container": "" }}
 								>
 									{activeConnected && client && activeLive ? (
@@ -546,13 +550,14 @@ export function NodesSettingsSection({
 											Connect this node over an active E2E channel to manage language servers.
 										</p>
 									)}
-								</SettingsDisclosure>
+								</Disclosure>
 							</div>
 
-							<div className="border-b border-line py-2.5">
-								<SettingsDisclosure
+							<div className="py-2.5">
+								<Disclosure
+									variant="row"
 									open={sandboxOpen}
-									onToggle={() => setSandboxOpen((o) => !o)}
+									onOpenChange={setSandboxOpen}
 									title="Command sandbox"
 									badge={
 										<span className="text-meta text-muted">
@@ -561,7 +566,7 @@ export function NodesSettingsSection({
 												: "OS-level isolation"}
 										</span>
 									}
-									buttonAttrs={{ "data-toggle-node-sandbox": "" }}
+									triggerAttrs={{ "data-toggle-node-sandbox": "" }}
 									panelAttrs={{ "data-node-sandbox-container": "" }}
 								>
 									{activeConnected && client && activeLive ? (
@@ -582,27 +587,31 @@ export function NodesSettingsSection({
 									) : (
 										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage the command sandbox.</p>
 									)}
-								</SettingsDisclosure>
+								</Disclosure>
 							</div>
 
-							<NeedsUpgradeBanner
-								nodeName={activeNode.name}
-								{...(activeNodeVersion ? { version: activeNodeVersion } : {})}
-								needsUpgrade={activeNeedsCloudUpgrade}
-								className="my-3"
-							/>
+							{activeNeedsCloudUpgrade && (
+								<div className="py-3">
+									<NeedsUpgradeBanner
+										nodeName={activeNode.name}
+										{...(activeNodeVersion ? { version: activeNodeVersion } : {})}
+										needsUpgrade={activeNeedsCloudUpgrade}
+									/>
+								</div>
+							)}
 
-							<div className="border-b border-line py-2.5">
-								<SettingsDisclosure
+							<div className="py-2.5">
+								<Disclosure
+									variant="row"
 									open={cloudOpen}
-									onToggle={() => setCloudOpen((o) => !o)}
+									onOpenChange={setCloudOpen}
 									title="Cloud Bot control"
 									badge={
 										<span className="text-meta text-muted">
 											{activeNeedsCloudUpgrade ? "Needs upgrade" : "Ceiling for Cloud Bots"}
 										</span>
 									}
-									buttonAttrs={{ "data-toggle-node-cloud-control": "" }}
+									triggerAttrs={{ "data-toggle-node-cloud-control": "" }}
 									panelAttrs={{ "data-node-cloud-control-container": "" }}
 								>
 									{activeConnected && client && activeLive ? (
@@ -618,7 +627,7 @@ export function NodesSettingsSection({
 									) : (
 										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage Cloud Bot control.</p>
 									)}
-								</SettingsDisclosure>
+								</Disclosure>
 							</div>
 
 							{activeConnected && client && (
@@ -633,7 +642,7 @@ export function NodesSettingsSection({
 							)}
 
 							{activeConnected && (
-								<SettingRow
+								<Row
 									stackOnMobile
 									title="Tools"
 									description="Channel diagnostics or clone a repository onto this node."
@@ -651,14 +660,14 @@ export function NodesSettingsSection({
 									}
 								/>
 							)}
-						</div>
+						</RowList>
 					</div>
 
 					{!restricted && (
 						<div>
 							<h3 className="text-ui font-semibold text-red">Danger zone</h3>
-							<div className="mt-3 border-t border-line">
-								<SettingRow
+							<RowList topBorder className="mt-3">
+								<Row
 									title="Revoke node"
 									description={
 										<>
@@ -698,8 +707,8 @@ export function NodesSettingsSection({
 											</Callout>
 										</div>
 									)}
-								</SettingRow>
-							</div>
+								</Row>
+							</RowList>
 						</div>
 					)}
 				</div>
@@ -802,7 +811,7 @@ export function NodesSettingsSection({
 									className="flex w-full items-center justify-between gap-3 px-1.5 py-2.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
+										<span className={cn("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-1.5">
 												<span className="truncate text-ui font-medium text-ink">{node.name}</span>
@@ -823,7 +832,7 @@ export function NodesSettingsSection({
 										</div>
 									</div>
 									<div className="flex shrink-0 items-center gap-2">
-										<Pill tone={node.online ? "green" : "neutral"}>{formatChannelLabel(live?.link.kind, node.online, "Online")}</Pill>
+										<Badge variant={node.online ? "green" : "neutral"}>{formatChannelLabel(live?.link.kind, node.online, "Online")}</Badge>
 										<Icon name="chevronRight" size={14} className="text-subtle" />
 									</div>
 								</button>

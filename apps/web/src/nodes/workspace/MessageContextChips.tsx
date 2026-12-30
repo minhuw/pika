@@ -1,7 +1,7 @@
 /** Displays attached `<workspace_context>` items as compact chips inside user messages. */
 import { Code, FileText, Globe, Paperclip, Terminal } from "lucide-react";
 import { uiIcon } from "../../components/icons";
-import { cx } from "../../components/ui";
+import { cn } from "../../components/ui";
 import { sanitize } from "../contract";
 import type { ParsedContextChip } from "./surfaceContext";
 
@@ -23,7 +23,7 @@ export function MessageContextChips({
 }) {
 	if (chips.length === 0) return null;
 	return (
-		<div className={cx("flex flex-wrap items-center gap-1.5", className)} data-message-context-chips="">
+		<div className={cn("flex flex-wrap items-center gap-1.5", className)} data-message-context-chips="">
 			{chips.map((chip, index) => {
 				const label = sanitize(chip.label);
 				return (

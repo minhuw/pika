@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { getCachedHighlight, highlightCodeSync, loadHighlighter, normalizeLanguage } from "../lib/highlight";
 import { Icon } from "./icons";
-import { cx } from "./ui";
+import { cn } from "./ui";
 
 const HIGHLIGHT_LIMIT = 200_000;
 export const CODE_DISPLAY_LIMIT = 50_000;
@@ -122,7 +122,7 @@ export function CodeBlock({
 			: null;
 
 	return (
-		<div className={cx("min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft", className)} data-code-block="">
+		<div className={cn("min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft", className)} data-code-block="">
 			<div className="flex h-7 items-center justify-between border-b border-line px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
 				<button
@@ -131,7 +131,7 @@ export function CodeBlock({
 					aria-label="Copy code"
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
-					className={cx(
+					className={cn(
 						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 						copied ? "text-green" : "text-subtle hover:text-ink",
 					)}
@@ -140,7 +140,7 @@ export function CodeBlock({
 				</button>
 			</div>
 			<pre
-				className={cx("code-block !rounded-none !border-0", wrap && "wrap")}
+				className={cn("code-block !rounded-none !border-0", wrap && "wrap")}
 				style={{ maxHeight }}
 				data-language={lang}
 			>

@@ -2,9 +2,9 @@ import { CHART_KINDS, SHAPES, type ShapeKind, shapePath, THEMES } from "@pika/do
 import { ChartColumn, Image as ImageIcon, MoveUpRight, Palette, Play, Plus, Redo2, Shapes, Table, Type, Undo2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { useStore as useZustand } from "zustand";
-import { cx } from "../../../components/ui";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
+import { cn } from "../../../components/ui";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "../../../components/ui/dropdown-menu";
+import { Popover, PopoverContent } from "../../../components/ui/popover";
 import { tip } from "../../../nodes/chrome/Tooltips";
 import { errorText } from "../../hooks";
 import type { ModeProps } from "../../mode";
@@ -166,7 +166,7 @@ function TableSize({ onPick }: { onPick: (rows: number, cols: number) => void })
 							onMouseEnter={() => setOver([rows, cols])}
 							onFocus={() => setOver([rows, cols])}
 							onClick={() => onPick(rows, cols)}
-							className={cx(
+							className={cn(
 								"size-5 rounded-xs border",
 								rows <= over[0] && cols <= over[1] ? "border-blue-glyph bg-blue-soft" : "border-line-strong",
 							)}
@@ -198,7 +198,7 @@ function Design({ view }: { view: SlidesView }) {
 							type="button"
 							aria-pressed={deck.theme.id === theme.id}
 							onClick={() => view.setTheme(theme.id)}
-							className={cx(
+							className={cn(
 								"flex h-12 items-end justify-between rounded-sm border px-2 py-1.5 text-ui",
 								deck.theme.id === theme.id ? CHOSEN : "border-line-strong",
 							)}
@@ -229,7 +229,7 @@ function Design({ view }: { view: SlidesView }) {
 								aria-pressed={slide.layout === layout.id}
 								{...tip(layout.name)}
 								onClick={() => view.setLayout(layout.id)}
-								className={cx("overflow-hidden rounded-xs border bg-raised", slide.layout === layout.id ? CHOSEN : "border-line-strong")}
+								className={cn("overflow-hidden rounded-xs border bg-raised", slide.layout === layout.id ? CHOSEN : "border-line-strong")}
 								data-layout-choice={layout.id}
 							>
 								<svg viewBox={`0 0 ${deck.size.w} ${deck.size.h}`} aria-hidden="true">

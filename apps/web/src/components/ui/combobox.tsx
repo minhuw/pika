@@ -17,7 +17,7 @@ const ComboboxCollection = ComboboxPrimitive.Collection;
 const useComboboxFilter = ComboboxPrimitive.useFilter;
 
 const COMBOBOX_INPUT =
-	"h-7 w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45";
+	"h-7 w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 font-sans font-normal text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)] disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45 aria-invalid:border-red-glyph";
 
 function ComboboxInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
 	return (
@@ -43,7 +43,7 @@ function ComboboxTrigger({ className, ...props }: ComboboxPrimitive.Trigger.Prop
 }
 
 const COMBOBOX_POPUP =
-	"surface-popover z-50 max-h-(--available-height) min-w-(--anchor-width) origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-md border border-menu-line bg-float p-1 text-ui text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
+	"surface-popover z-50 max-h-(--available-height) min-w-(--anchor-width) origin-(--transform-origin) overflow-x-hidden overflow-y-auto p-1 text-ui text-ink outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
 
 function ComboboxContent({
 	anchor,
@@ -153,7 +153,7 @@ function ComboboxGroupLabel({ className, ...props }: ComboboxPrimitive.GroupLabe
 }
 
 function ComboboxSeparator({ className, ...props }: ComboboxPrimitive.Separator.Props) {
-	const base = "mx-1.5 my-1 h-px bg-line";
+	const base = "mx-1.5 my-1 h-px bg-menu-line";
 	return (
 		<ComboboxPrimitive.Separator
 			data-slot="combobox-separator"

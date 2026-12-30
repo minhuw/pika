@@ -1,5 +1,5 @@
 import { textModule } from "@pika/docs-text";
-import { cx } from "../../../components/ui";
+import { cn } from "../../../components/ui";
 import type { ModeProps } from "../../mode";
 import { useHeadings, useView } from "./state";
 
@@ -48,7 +48,7 @@ export function Outline({ session, shell }: ModeProps) {
 								onClick={() => goTo?.(from)}
 								aria-current={index === current ? "location" : undefined}
 								title={text}
-								className={cx(
+								className={cn(
 									"relative flex h-7 w-full items-center gap-1.5 rounded-sm pr-2 text-left hover:bg-hover max-sm:h-11",
 									depth > 0 ? "text-meta" : "text-ui",
 									index === current ? "font-medium text-ink" : "text-muted",

@@ -17,11 +17,12 @@ import { ResponseLanguageSection } from "../../components/settings/ResponseLangu
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
 import { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
 import { PROVIDERS_SETTINGS_KEY, UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
-import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
-import { Input } from "../../components/ui-shadcn/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
-import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
+import { Badge, Callout, cn, Disclosure, Row, RowList, SkeletonLines, Switch } from "../../components/ui";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
+import { useToast } from "../../components/ui/toast";
+import { ToggleGroup, ToggleGroupItem } from "../../components/ui/toggle-group";
 import { useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import {
@@ -42,7 +43,7 @@ import { KeysHelpContent } from "../KeysHelp";
 import { useCoversThreads } from "../onScreen";
 import type { Renderer } from "../renderer";
 import { useOptionalWorkspaceRuntime } from "../runtime";
-import { errorMessage, SettingRow, SettingsDisclosure } from "../workspace/settingsPrimitives";
+import { errorMessage } from "../workspace/threadCanvasHooks";
 import { WORKSPACE_ROOT } from "./tokens";
 
 export type ClientSettingsSection =
@@ -378,14 +379,14 @@ function MagpieQuotaSection({
 							<div className="flex flex-wrap items-center gap-2">
 								<span className="text-ui font-medium text-ink">{group.provider}</span>
 								{group.shared && (
-									<Pill tone="neutral">
+									<Badge variant="neutral">
 										<span data-magpie-quota-shared="">Shared limit</span>
-									</Pill>
+									</Badge>
 								)}
 								{group.uncertain && (
-									<Pill tone="yellow">
+									<Badge variant="yellow">
 										<span data-magpie-quota-uncertain="">{group.cards.length > 0 ? "Provider-level" : "Unknown"}</span>
-									</Pill>
+									</Badge>
 								)}
 							</div>
 
@@ -423,7 +424,7 @@ function MagpieQuotaSection({
 																	{barPct !== undefined && (
 																		<span className="inline-flex h-1.5 w-16 overflow-hidden rounded-full bg-soft" aria-hidden="true">
 																			<span
-																				className={cx(
+																				className={cn(
 																					"h-full rounded-full transition-[width] duration-[180ms]",
 																					tone === "red"
 																						? "bg-red"
@@ -439,7 +440,7 @@ function MagpieQuotaSection({
 																	)}
 																	<span
 																		data-magpie-quota-remaining=""
-																		className={cx(
+																		className={cn(
 																			"min-w-[44px] text-right font-mono text-meta font-medium tnum",
 																			tone === "red"
 																				? "text-red"
@@ -504,24 +505,24 @@ function ClientGeneralSection({
 				<h2 id="client-notifications-title" className="text-ui font-semibold text-ink">
 					Notifications
 				</h2>
-				<div className="mt-3 border-t border-line">
-					<SettingRow
+				<RowList topBorder className="mt-3">
+					<Row
 						title="Attention alerts"
 						description={meta.desc}
 						right={
 							meta.pill ? (
-								<Pill tone={meta.pill.tone}>{meta.pill.label}</Pill>
+								<Badge variant={meta.pill.tone}>{meta.pill.label}</Badge>
 							) : onEnableNotifications ? (
-								<Button type="button" variant="outline" onClick={onEnableNotifications} data-settings-enable-notify="">
+								<Button type="button" variant="secondary" onClick={onEnableNotifications} data-settings-enable-notify="">
 									<Icon name="bell" {...uiIcon(14)} />
 									<span>Enable</span>
 								</Button>
 							) : (
-								<Pill tone="neutral">Unavailable</Pill>
+								<Badge variant="neutral">Unavailable</Badge>
 							)
 						}
 					/>
-				</div>
+				</RowList>
 			</section>
 
 			<LicensesSection />
@@ -730,9 +731,9 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 								<div className="flex items-center gap-2">
 									<span className="text-ui font-medium text-ink">Daemon status</span>
 									<span data-local-node-pill="">
-										<Pill tone={status.running ? "green" : "neutral"}>
+										<Badge variant={status.running ? "green" : "neutral"}>
 											{status.running ? "Running" : status.installed ? "Stopped" : "Not installed"}
-										</Pill>
+										</Badge>
 									</span>
 									{status.running && status.daemonVersion && (
 										<span className="font-mono text-meta text-subtle tnum">v{status.daemonVersion}</span>
@@ -771,7 +772,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						</div>
 
 						{localNode.setStopOnQuit && (
-							<SettingRow
+							<Row
 								title="Stop local node when quitting app"
 								description="Leave off to keep background agents and terminals alive after quitting Pika Desktop."
 								right={
@@ -794,9 +795,9 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 					<h2 id="desktop-remote-title" className="text-ui font-semibold text-ink">
 						Remote desktop access
 					</h2>
-					<div className="mt-3 border-t border-line">
+					<RowList topBorder className="mt-3">
 						{localNode.setDesktopPolicy && (
-							<SettingRow
+							<Row
 								stackOnMobile
 								title="Access policy"
 								description={DESKTOP_POLICY_OPTIONS.find((item) => item.id === currentPolicy)?.description}
@@ -844,39 +845,40 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 										</Callout>
 									</div>
 								)}
-							</SettingRow>
+							</Row>
 						)}
 
 						{rtcHelper?.supported && (
-							<SettingRow
+							<Row
 								title="Screen capture helper"
 								description={<span className="block truncate font-mono text-meta text-subtle">{rtcHelper.bundleId}</span>}
 								right={
 									rtcHelper.installed && rtcHelper.plistValid ? (
-										<Pill tone="green">Installed</Pill>
+										<Badge variant="green">Installed</Badge>
 									) : localNode.installRtcHelper ? (
-										<Button type="button" variant="outline" disabled={busyAction !== null} onClick={installRtcHelper} data-local-node-install-rtc="">
+										<Button type="button" variant="secondary" disabled={busyAction !== null} onClick={installRtcHelper} data-local-node-install-rtc="">
 											{busyAction === "rtcHelper" ? "Installing…" : "Install helper"}
 										</Button>
 									) : (
-										<Pill tone="neutral">Not installed</Pill>
+										<Badge variant="neutral">Not installed</Badge>
 									)
 								}
 							/>
 						)}
-					</div>
+					</RowList>
 				</section>
 			)}
 
 			{status && (advancedRows.length > 0 || status.lingerGuidance) && (
 				<section>
-					<SettingsDisclosure
+					<Disclosure
+						variant="row"
 						open={advancedOpen}
-						onToggle={() => setAdvancedOpen((v) => !v)}
+						onOpenChange={setAdvancedOpen}
 						title="Local node paths & key fingerprint"
 						titleClassName="text-meta font-medium text-ink"
 						badge={<span className="text-meta text-subtle">Advanced</span>}
-						buttonAttrs={{ "data-desktop-advanced-toggle": "" }}
+						triggerAttrs={{ "data-desktop-advanced-toggle": "" }}
 						panelClassName="mt-2 border-t border-line pl-5 text-meta"
 					>
 						{advancedRows.map((row) => (
@@ -891,7 +893,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 								{status.lingerGuidance}
 							</div>
 						)}
-					</SettingsDisclosure>
+					</Disclosure>
 				</section>
 			)}
 		</div>
@@ -986,7 +988,7 @@ function ClientAboutSection({
 									<span className="text-ui font-medium text-ink">Pika Desktop</span>
 									{updateSummary.pill && (
 										<span data-desktop-update-pill="">
-											<Pill tone={updateSummary.pill.tone}>{updateSummary.pill.text}</Pill>
+											<Badge variant={updateSummary.pill.tone}>{updateSummary.pill.text}</Badge>
 										</span>
 									)}
 								</div>
@@ -1044,7 +1046,7 @@ function ClientAboutSection({
 								<Icon name={row.icon} {...uiIcon(14)} className="text-subtle" />
 								<span>{row.label}</span>
 							</span>
-							<span className={cx("text-meta text-muted", row.mono ? "font-mono" : "tnum")}>{row.value}</span>
+							<span className={cn("text-meta text-muted", row.mono ? "font-mono" : "tnum")}>{row.value}</span>
 						</div>
 					))}
 				</div>
@@ -1143,8 +1145,8 @@ export function ClientSettingsView({
 	const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 	const [internalNodeId, setInternalNodeId] = useState<string | null>(null);
 	const [magpieQuotaRefreshTick, setMagpieQuotaRefreshTick] = useState(0);
-	const [toast, setToast] = useState<string | null>(null);
-	const toastTimerRef = useRef<number | null>(null);
+	const toast = useToast();
+	const activeToastIdRef = useRef<string | null>(null);
 
 	const activeNodeId = controlledNodeId !== undefined ? controlledNodeId : internalNodeId;
 	const setActiveNodeId = useCallback(
@@ -1152,20 +1154,22 @@ export function ClientSettingsView({
 		[onSelectNodeId],
 	);
 
-	const showFeedback = useCallback((message: string) => {
-		setToast(message);
-		if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-		toastTimerRef.current = window.setTimeout(() => {
-			setToast(null);
-			toastTimerRef.current = null;
-		}, 2200);
-	}, []);
+	const showFeedback = useCallback(
+		(message: string) => {
+			if (activeToastIdRef.current) toast.dismiss(activeToastIdRef.current);
+			activeToastIdRef.current = toast.show(message, {
+				timeout: 2200,
+				data: { settingsToast: true },
+			});
+		},
+		[toast],
+	);
 
 	useEffect(
 		() => () => {
-			if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+			if (activeToastIdRef.current) toast.dismiss(activeToastIdRef.current);
 		},
-		[],
+		[toast],
 	);
 
 	const visibleSections = useMemo(
@@ -1197,8 +1201,9 @@ export function ClientSettingsView({
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing) return;
-			if (document.querySelector("[data-keys-recording], [role='dialog'][aria-modal='true'], [data-base-ui-portal] [role='dialog']")) return;
+			if (document.querySelector("[data-keys-recording], [role='dialog'][aria-modal='true'], [data-base-ui-portal] [role='dialog']:not([data-slot='toast'])")) return;
 			const target = event.target as HTMLElement | null;
+			if (event.target instanceof Element && event.target.closest("[data-slot='toast-viewport']")) return;
 			const inEditable = Boolean(
 				target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable),
 			);
@@ -1328,9 +1333,9 @@ export function ClientSettingsView({
 												data-client-settings-nav={item.id}
 												data-active={active ? "true" : undefined}
 												onClick={() => selectSection(item.id)}
-												className={cx(NAV_ROW_CLS, active && "font-medium text-ink")}
+												className={cn(NAV_ROW_CLS, active && "font-medium text-ink")}
 											>
-												<Icon name={item.icon} {...uiIcon(14)} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
+												<Icon name={item.icon} {...uiIcon(14)} className={cn("shrink-0", active ? "text-ink" : "opacity-65")} />
 												<span className="min-w-0 flex-1 truncate">{item.label}</span>
 											</button>
 										);
@@ -1362,7 +1367,7 @@ export function ClientSettingsView({
 
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-page text-ink">
 				<div
-					className={cx("flex shrink-0 flex-col gap-2 border-b border-line bg-sidebar px-3 py-2 md:hidden", darwinDesktop && "pt-10")}
+					className={cn("flex shrink-0 flex-col gap-2 border-b border-line bg-sidebar px-3 py-2 md:hidden", darwinDesktop && "pt-10")}
 					data-settings-mobile-bar=""
 					{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 				>
@@ -1394,7 +1399,7 @@ export function ClientSettingsView({
 								key={item.id}
 								type="button"
 								onClick={() => selectSection(item.id)}
-								className={cx(
+								className={cn(
 									"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-xs px-2 text-ui font-medium transition-colors max-sm:h-11 max-sm:px-3",
 									activeSection === item.id ? "bg-page text-ink" : "text-muted hover:text-ink",
 								)}
@@ -1482,16 +1487,6 @@ export function ClientSettingsView({
 						</div>
 					</ScrollRootContext.Provider>
 				</div>
-
-				{toast && (
-					<div
-						role="status"
-						data-settings-toast=""
-						className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-sm border border-line-strong bg-float px-3 py-1.5 text-meta font-medium text-ink shadow-float"
-					>
-						{toast}
-					</div>
-				)}
 			</div>
 		</div>
 	);

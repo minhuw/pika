@@ -3,7 +3,7 @@ import { useMemo, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { Icon, PikaLogo } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Pill, Properties, Skeleton, SkeletonLines, Toggle, type Property } from "../components/ui";
+import { Badge, Button, cn, Disclosure, EmptyState, ErrorState, Page, PageTitle, Properties, Skeleton, SkeletonLines, type Property } from "../components/ui";
 import {
 	buildRunView,
 	label,
@@ -36,7 +36,7 @@ function RunRow({ run }: { run: RunSummary }) {
 	return (
 		<Link
 			to={`/runs/${encodeURIComponent(run.runId)}`}
-			className={cx(RUN_COLUMNS, "items-start border-b border-line px-1.5 py-2 text-ui transition-colors duration-100 hover:bg-hover")}
+			className={cn(RUN_COLUMNS, "items-start border-b border-line px-1.5 py-2 text-ui transition-colors duration-100 hover:bg-hover")}
 			data-run-row={run.runId}
 		>
 			<span className="flex min-w-0 flex-col">
@@ -49,11 +49,11 @@ function RunRow({ run }: { run: RunSummary }) {
 					<span className="min-w-0 truncate">{deviceLabel(run)}</span>
 				</span>
 			</span>
-			<span className={cx("flex min-w-0 flex-wrap items-center gap-1 pt-px", WIDE)}>
-				<Pill tone={runStatusTone(run.status)}>{label(run.status)}</Pill>
-				{run.verdict && <Pill tone={verdictTone(run.verdict)}>{label(run.verdict)}</Pill>}
+			<span className={cn("flex min-w-0 flex-wrap items-center gap-1 pt-px", WIDE)}>
+				<Badge variant={runStatusTone(run.status)}>{label(run.status)}</Badge>
+				{run.verdict && <Badge variant={verdictTone(run.verdict)}>{label(run.verdict)}</Badge>}
 			</span>
-			<span className={cx("tnum text-right text-muted", WIDE)}>{plural(run.stepCount, "step")}</span>
+			<span className={cn("tnum text-right text-muted", WIDE)}>{plural(run.stepCount, "step")}</span>
 			<span className="tnum truncate text-right text-muted" title={run.startedAt}>
 				{formatRelative(run.startedAt)}
 			</span>
@@ -73,10 +73,10 @@ export function HerderRunsPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Herder runs</PageTitle>
-			<div className={cx(RUN_COLUMNS, "mt-5 h-7 items-end border-b border-line-strong px-1.5 pb-1.5 text-meta font-medium text-subtle")} aria-hidden="true">
+			<div className={cn(RUN_COLUMNS, "mt-5 h-7 items-end border-b border-line-strong px-1.5 pb-1.5 text-meta font-medium text-subtle")} aria-hidden="true">
 				<span>Run</span>
 				<span className={WIDE}>Status</span>
-				<span className={cx("text-right", WIDE)}>Steps</span>
+				<span className={cn("text-right", WIDE)}>Steps</span>
 				<span className="text-right">Started</span>
 			</div>
 			{runs.isPending ? (
@@ -100,14 +100,15 @@ export function HerderRunsPage() {
 						<RunRow key={run.runId} run={run} />
 					))}
 					{runs.hasNextPage && (
-						<button
+						<Button
 							type="button"
+							variant="secondary"
 							disabled={runs.isFetchingNextPage}
 							onClick={() => void runs.fetchNextPage()}
-							className={cx(BUTTON.secondary, "mt-3")}
+							className="mt-3"
 						>
 							{runs.isFetchingNextPage ? "Loading…" : "Load more"}
-						</button>
+						</Button>
 					)}
 				</div>
 			)}
@@ -121,10 +122,10 @@ function H2({ children }: { children: ReactNode }) {
 
 function CheckPill({ check }: { check: CheckRun }) {
 	return (
-		<Pill tone={check.passed ? "green" : "red"} title={check.timedOut ? "timed out" : `exit ${check.exitCode ?? "?"}`}>
+		<Badge variant={check.passed ? "green" : "red"} title={check.timedOut ? "timed out" : `exit ${check.exitCode ?? "?"}`}>
 			<Icon name={check.passed ? "check" : "close"} size={14} className="shrink-0" />
 			<span>{check.id}</span>
-		</Pill>
+		</Badge>
 	);
 }
 
@@ -142,11 +143,11 @@ function CheckList({ checks }: { checks: CheckRun[] }) {
 						{check.durationMs !== undefined && <span className="tnum ml-auto text-muted">{formatDuration(check.durationMs)}</span>}
 					</div>
 					{check.tail && (
-						<Toggle className="mt-0.5 text-ui" label={<span className="text-muted">Tail</span>}>
+						<Disclosure className="mt-0.5 text-ui" label={<span className="text-muted">Tail</span>}>
 							<pre className="code-block wrap" style={{ maxHeight: "20rem" }}>
 								{check.tail}
 							</pre>
-						</Toggle>
+						</Disclosure>
 					)}
 				</div>
 			))}
@@ -158,9 +159,9 @@ function StepRow({ step }: { step: StepView }) {
 	return (
 		<div className="border-b border-line py-1.5 last:border-b-0" data-step={step.key}>
 			<div className="flex min-w-0 flex-wrap items-center gap-2 text-ui">
-				<Pill>{step.role}</Pill>
+				<Badge>{step.role}</Badge>
 				<span className="min-w-0 flex-1 truncate font-medium">{step.label || step.task || step.id}</span>
-				<Pill tone={runStatusTone(step.status)}>{label(step.status)}</Pill>
+				<Badge variant={runStatusTone(step.status)}>{label(step.status)}</Badge>
 			</div>
 			<div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-muted">
 				{step.task && <span>{step.task}</span>}
@@ -174,7 +175,7 @@ function StepRow({ step }: { step: StepView }) {
 					</span>
 				)}
 				{step.sessionId && (
-					<Link to={`/s/${encodeURIComponent(step.sessionId)}`} className={cx("ml-auto", LINK)}>
+					<Link to={`/s/${encodeURIComponent(step.sessionId)}`} className={cn("ml-auto", LINK)}>
 						Session →
 					</Link>
 				)}
@@ -199,7 +200,7 @@ function LaunchBlock({ group }: { group: LaunchGroup }) {
 		<div className="mt-5 first:mt-0" data-launch={group.launch ?? "none"}>
 			<div className="flex min-h-7 flex-wrap items-center gap-2 border-b border-line-strong pb-1.5 text-ui">
 				<span className="font-medium">{group.launch === null ? "Other steps" : `Launch ${group.launch}`}</span>
-				{group.status && <Pill tone={runStatusTone(group.status)}>{label(group.status)}</Pill>}
+				{group.status && <Badge variant={runStatusTone(group.status)}>{label(group.status)}</Badge>}
 				{counts.length > 0 && <span className="tnum text-muted">{counts.join(" · ")}</span>}
 				{group.at && <span className="tnum ml-auto text-muted">{formatDateTime(group.at)}</span>}
 			</div>
@@ -214,14 +215,14 @@ function LaunchBlock({ group }: { group: LaunchGroup }) {
 function runProperties(detail: RunDetail, sessionId?: string): Property[] {
 	const { run } = detail;
 	const items: Property[] = [
-		{ icon: "info", label: "Status", value: <Pill tone={runStatusTone(run.status)}>{label(run.status)}</Pill> },
+		{ icon: "info", label: "Status", value: <Badge variant={runStatusTone(run.status)}>{label(run.status)}</Badge> },
 		{
 			icon: "sparkle",
 			label: "Verdict",
-			value: run.verdict ? <Pill tone={verdictTone(run.verdict)}>{label(run.verdict)}</Pill> : <span className="text-muted">—</span>,
+			value: run.verdict ? <Badge variant={verdictTone(run.verdict)}>{label(run.verdict)}</Badge> : <span className="text-muted">—</span>,
 		},
 		{ icon: "folder", label: "Repo", value: run.repo || "—" },
-		{ icon: "device", label: "Device", value: <Pill title={run.device}>{deviceLabel(run)}</Pill> },
+		{ icon: "device", label: "Device", value: <Badge title={run.device}>{deviceLabel(run)}</Badge> },
 		{
 			icon: "calendar",
 			label: "Started",
@@ -287,7 +288,7 @@ export function HerderRunPage() {
 	return (
 		<Page className="pb-32">
 			<nav className="mb-6 flex items-center gap-1.5 text-ui text-muted" aria-label="Breadcrumb">
-				<Link to="/runs" className={cx("px-1", LINK)}>
+				<Link to="/runs" className={cn("px-1", LINK)}>
 					Herder runs
 				</Link>
 				{mergedDetail?.run.repo && (
@@ -308,12 +309,12 @@ export function HerderRunPage() {
 						<PageTitle>{mergedDetail.run.title || mergedDetail.run.runId}</PageTitle>
 						<Properties items={runProperties(mergedDetail, view.sessionId)} />
 						<div className="space-y-1 border-y border-line py-2">
-							<Toggle label={<span className="font-medium">Goal</span>}>
+							<Disclosure label={<span className="font-medium">Goal</span>}>
 								{mergedDetail.goal ? <Markdown text={mergedDetail.goal} className="pb-3" /> : <div className="pb-2 text-ui text-muted">No goal uploaded</div>}
-							</Toggle>
-							<Toggle label={<span className="font-medium">Plan</span>}>
+							</Disclosure>
+							<Disclosure label={<span className="font-medium">Plan</span>}>
 								{mergedDetail.plan ? <Markdown text={mergedDetail.plan} className="pb-3" /> : <div className="pb-2 text-ui text-muted">No plan uploaded</div>}
-							</Toggle>
+							</Disclosure>
 						</div>
 						{mergedDetail.truncated && (
 							<div
@@ -326,15 +327,15 @@ export function HerderRunPage() {
 									{mergedDetail.totalEvents !== undefined ? ` of ${mergedDetail.totalEvents}` : ""} journal events; later events are truncated to fit the response budget.
 								</span>
 								{run.hasNextPage && (
-									<button
+									<Button
 										type="button"
+										variant="secondary"
 										disabled={run.isFetchingNextPage}
 										onClick={() => void run.fetchNextPage()}
-										className={BUTTON.secondary}
 										data-herder-load-more=""
 									>
 										{run.isFetchingNextPage ? "Loading…" : "Load more events"}
-									</button>
+									</Button>
 								)}
 							</div>
 						)}
@@ -359,7 +360,7 @@ export function HerderRunPage() {
 								{view.integrations.map((item, index) => (
 									<div key={index} className="border-b border-line py-1.5 last:border-b-0" data-integration={item.key}>
 										<div className="flex flex-wrap items-center gap-2 text-ui">
-											<Pill tone={item.ok ? "green" : "red"}>{item.ok ? "integrated" : label(item.reason ?? "failed")}</Pill>
+											<Badge variant={item.ok ? "green" : "red"}>{item.ok ? "integrated" : label(item.reason ?? "failed")}</Badge>
 											<span className="min-w-0 flex-1 truncate font-medium">{item.message ?? item.key}</span>
 											{item.head && <span className="mono text-meta text-muted">{shortSha(item.head)}</span>}
 										</div>
@@ -386,7 +387,7 @@ export function HerderRunPage() {
 							<section data-section="verification">
 								<H2>Verification</H2>
 								<div className="flex flex-wrap items-center gap-2">
-									<Pill tone={verdictTone(view.verification.verdict)}>{label(view.verification.verdict)}</Pill>
+									<Badge variant={verdictTone(view.verification.verdict)}>{label(view.verification.verdict)}</Badge>
 									{view.verification.head && <span className="mono text-meta text-muted">{shortSha(view.verification.head)}</span>}
 									<span className="tnum text-ui text-muted">{formatDateTime(view.verification.at)}</span>
 								</div>
@@ -396,7 +397,7 @@ export function HerderRunPage() {
 											<div key={criterion.id} className="flex gap-3 border-b border-line py-1.5 text-ui last:border-b-0" data-criterion={criterion.id}>
 												<span className="mono w-16 shrink-0 pt-px text-meta">{criterion.id}</span>
 												<div className="min-w-0 flex-1">
-													<Pill tone={verdictTone(criterion.status)}>{label(criterion.status)}</Pill>
+													<Badge variant={verdictTone(criterion.status)}>{label(criterion.status)}</Badge>
 													{criterion.evidence && <div className="mt-0.5 text-muted">{criterion.evidence}</div>}
 												</div>
 											</div>
@@ -407,7 +408,7 @@ export function HerderRunPage() {
 									<div className="mt-3 text-ui">
 										{view.verification.gaps.map((gap, index) => (
 											<div key={index} className="border-b border-line py-1.5 last:border-b-0">
-												<Pill tone="yellow">{gap.kind}</Pill> {gap.criteria.join(", ")} <span className="text-muted">{gap.text}</span>
+												<Badge variant="yellow">{gap.kind}</Badge> {gap.criteria.join(", ")} <span className="text-muted">{gap.text}</span>
 											</div>
 										))}
 									</div>
@@ -436,7 +437,7 @@ export function HerderRunPage() {
 							<section data-section="delivery">
 								<H2>Delivery</H2>
 								<div className="flex flex-wrap items-center gap-2 text-ui">
-									<Pill tone={view.delivery.done ? "green" : "neutral"}>{view.delivery.done ? "delivered" : "delivering"}</Pill>
+									<Badge variant={view.delivery.done ? "green" : "neutral"}>{view.delivery.done ? "delivered" : "delivering"}</Badge>
 									{view.delivery.mode && <span>{view.delivery.mode}</span>}
 									{view.delivery.target && <span className="mono text-ui">{view.delivery.target}</span>}
 									{view.delivery.tip && <span className="mono text-meta text-muted">{shortSha(view.delivery.tip)}</span>}
