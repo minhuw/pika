@@ -1,4 +1,7 @@
 // Contract between process substrate (src/manager.ts, src/core/) and Pi facade.
+import type { LaunchGate } from "../../sandbox-contract.ts";
+
+export type { LaunchGate };
 export type ProcessStatus = "starting" | "running" | "ready" | "stopping" | "exited" | "stopped";
 
 export const isLiveStatus = (status: ProcessStatus): boolean =>
@@ -80,11 +83,13 @@ export interface ProcessManager {
 	logs(idOrName: string, query?: LogQuery): Promise<LogRead>;
 	stop(idOrName: string, graceMs?: number): Promise<StopResult>;
 	/**
-	 * Restart after `prepare` authorizes the replacement launch. The prepare
-	 * callback runs BEFORE the running process is stopped, so a refused
-	 * authorization leaves the live service untouched.
+	 * Restart after `prepare` authorizes the replacement launch, and the
+	 * freshly resolved `launchGate` for THIS call. Both run BEFORE the running
+	 * process is stopped, so a refused authorization (or a gate whose owner
+	 * no longer matches the process's) leaves the live service untouched.
+	 * Restarts never reuse the gate captured at the original start.
 	 */
-	restart(idOrName: string, prepare?: () => Promise<void> | void): Promise<ProcessInfo>;
+	restart(idOrName: string, prepare?: () => Promise<void> | void, launchGate?: LaunchGate): Promise<ProcessInfo>;
 	wait(idOrName: string, options: WaitOptions): string;
 	cancelWait(waitId: string): boolean;
 	detach(idOrName: string): ProcessInfo;

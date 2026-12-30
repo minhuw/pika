@@ -10,6 +10,7 @@ import { httpUp, pollUntil, tcpOpen } from "./core/probes.ts";
 import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/text.ts";
 import { assertTimerLimit } from "./core/timeout.ts";
 import { isLiveStatus } from "./types.ts";
+import type { GroupHold, PreparedLaunch, ShellLaunch } from "../../sandbox-contract.ts";
 import type { LogQuery, LogRead, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, StopResult, WaitOptions } from "./types.ts";
 
 const DEFAULTS = { maxLive: 16, maxExited: 32, maxLogBytes: 32 * 1024 * 1024, retentionMs: 7 * 86_400_000, errorCooldownMs: 30_000, graceMs: 3000, readySec: 120, waitSec: 600 };
@@ -24,6 +25,7 @@ interface Run {
 	autoProbing: boolean;
 	stopProbes: Array<() => void>;
 	stopWatchdog?: () => void;
+	finishHold?: (outcome: "not-started" | "gone" | "unknown") => Promise<void>;
 	readyTimer?: NodeJS.Timeout;
 	errorLines: string[];
 	suppressed: number;
@@ -164,13 +166,61 @@ function createManagerCore(options: ManagerOptions) {
 		return name;
 	}
 
-	function launch(record: ProcessRecord): Promise<void> {
+	const shellLaunchFor = (start: StartOptions): ShellLaunch => ({
+		file: options.shell.shell,
+		args: [...options.shell.args, start.command],
+		env: { ...process.env, ...start.env },
+	});
+	/** Per-start gate wins; the manager default is the retained fallback. */
+	const gateFor = (start: StartOptions) => start.launchGate ?? options.launchGate;
+	/** Validates a gate-prepared launch; anything malformed (incl. null/empty) refuses to spawn. */
+	function checkedPreparedLaunch(prepared: PreparedLaunch, fallbackEnv: NodeJS.ProcessEnv): ShellLaunch {
+		if (!prepared || typeof prepared !== "object") throw new Error("Launch gate returned no prepared launch; refusing to spawn.");
+		const launch = prepared.launch;
+		if (!launch || typeof launch.file !== "string" || launch.file === "" || !Array.isArray(launch.args) || launch.args.some((a) => typeof a !== "string") || (launch.env !== undefined && (typeof launch.env !== "object" || launch.env === null)) || typeof prepared.key !== "string" || prepared.key === "" || typeof prepared.commit !== "function") {
+			throw new Error("Launch gate returned a malformed prepared launch; refusing to spawn.");
+		}
+		return { file: launch.file, args: launch.args, env: launch.env ?? fallbackEnv };
+	}
+
+	/** A configured gate whose prepare yields nothing valid fails closed; there is no unsandboxed fallback. */
+	async function prepareChecked(gate: import("../../sandbox-contract.ts").LaunchGate, operation: import("../../sandbox-contract.ts").SandboxOperation, shell: ShellLaunch): Promise<PreparedLaunch> {
+		const prepared = await gate.prepare(operation, shell);
+		checkedPreparedLaunch(prepared, shell.env);
+		return prepared;
+	}
+
+	function launch(record: ProcessRecord, kind: "start" | "restart" = "start", carried?: PreparedLaunch | null): Promise<void> {
 		return trackInFlight(async () => {
 			assertNotShuttingDown();
 			const { options: start, plan } = record;
-			const child = spawn(options.shell.shell, [...options.shell.args, start.command], {
-				cwd: start.cwd, env: { ...process.env, ...start.env }, detached: true, stdio: ["ignore", "pipe", "pipe"],
-			});
+			const shellLaunch = shellLaunchFor(start);
+			let prepared = carried;
+			if (prepared === undefined) {
+				const gate = gateFor(start);
+				if (gate) prepared = await prepareChecked(gate, { kind, command: start.command, cwd: start.cwd }, shellLaunch);
+				else if (options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to spawn an unsandboxed process.");
+			}
+			if (prepared === null) throw new Error("Launch gate returned no prepared launch; refusing to spawn.");
+			const launchSpec = prepared ? checkedPreparedLaunch(prepared, shellLaunch.env) : shellLaunch;
+			if (prepared) record.info.sandboxKey = prepared.key;
+			let hold: GroupHold | undefined;
+			let holdFinished = false;
+			const finishHold = async (outcome: "not-started" | "gone" | "unknown"): Promise<void> => {
+				if (!hold || holdFinished) return;
+				holdFinished = true;
+				try { await hold.finish(outcome); } catch {}
+			};
+			assertNotShuttingDown();
+			const spawnChild = (holdArg?: GroupHold) => {
+				hold = holdArg;
+				return spawn(launchSpec.file, launchSpec.args, {
+					cwd: start.cwd, env: launchSpec.env, detached: true, stdio: ["ignore", "pipe", "pipe"],
+				});
+			};
+			// The spawn runs inside the prepared commit: locked revalidation
+			// immediately precedes it, and a denied preparation never spawns.
+			const child = prepared ? await prepared.commit(spawnChild) : spawnChild();
 			const initialPid = child.pid;
 			if (initialPid !== undefined) spawningPids.add(initialPid);
 			const releaseSpawn = (extraPid?: number, closePipes = true) => {
@@ -186,12 +236,22 @@ function createManagerCore(options: ManagerOptions) {
 					child.once("error", onError);
 					child.once("spawn", () => { child.off("error", onError); resolve(); });
 				});
-			} catch (error) { releaseSpawn(); throw error; }
+			} catch (error) { await finishHold("not-started"); releaseSpawn(); throw error; }
 			const pid = child.pid;
-			if (pid === undefined) { releaseSpawn(); throw new Error(`Spawned "${start.command}" without a pid.`); }
+			if (pid === undefined) { await finishHold("not-started"); releaseSpawn(); throw new Error(`Spawned "${start.command}" without a pid.`); }
+			if (hold) {
+				try { await hold.started(pid); }
+				catch (error) {
+					try { if ((await terminateGroup(pid, DEFAULTS.graceMs)) !== "stuck") await exited; } catch {}
+					await finishHold(groupAlive(pid) ? "unknown" : "gone");
+					releaseSpawn(pid);
+					throw new Error(`Failed to record the sandbox launch hold for "${start.command}" in ${start.cwd}: ${(error as Error).message}`);
+				}
+			}
 			if (shuttingDown) {
 				try { if ((await terminateGroup(pid, DEFAULTS.graceMs)) !== "stuck") await exited; }
 				finally { releaseSpawn(pid); }
+				await finishHold(groupAlive(pid) ? "unknown" : "gone");
 				throw new Error("Process manager is shutting down.");
 			}
 			const pending = new Set<string>([...(plan.pattern ? ["pattern"] : []), ...(plan.port !== undefined ? ["port"] : []), ...(plan.url !== undefined ? ["url"] : [])]);
@@ -199,6 +259,7 @@ function createManagerCore(options: ManagerOptions) {
 			const run: Run = {
 				child, pid, pending, autoProbing: false, stopProbes: [],
 				stopWatchdog: record.info.attached ? undefined : attachWatchdog(pid),
+				finishHold: prepared ? finishHold : undefined,
 				errorLines: [], suppressed: 0, errorMuted: false, exited: false, finished: Promise.resolve(),
 			};
 			if (record.run) { stopReadiness(record.run); clearTimeout(record.run.errorTimer); }
@@ -283,7 +344,9 @@ function createManagerCore(options: ManagerOptions) {
 			clearTimeout(timer);
 			clearTimeout(run.errorTimer);
 			destroyPipes(run.child);
-			if (!groupAlive(run.pid)) run.stopWatchdog?.();
+			const groupDead = !groupAlive(run.pid);
+			if (groupDead) run.stopWatchdog?.();
+			await run.finishHold?.(groupDead ? "gone" : "unknown");
 			if (current(record, run)) await closeLogQuietly(record);
 		}
 		if (!current(record, run)) return;
@@ -379,10 +442,19 @@ function createManagerCore(options: ManagerOptions) {
 		return run.stopping;
 	}
 
-	async function restartRecord(record: ProcessRecord, prepare?: () => Promise<void> | void): Promise<ProcessInfo> {
+	async function restartRecord(record: ProcessRecord, prepare?: () => Promise<void> | void, freshGate?: import("../../sandbox-contract.ts").LaunchGate): Promise<ProcessInfo> {
 		assertNotShuttingDown();
 		// Authorization first: a refused replacement must never kill the live service.
 		if (prepare) await prepare();
+		assertNotShuttingDown();
+		// THIS call's freshly resolved gate only; the gate captured at the
+		// original start may be stale after a sandbox switch toggle. Prepared
+		// (and strictly validated) before the stop; commit() revalidates under
+		// lock immediately before spawning.
+		const gate = freshGate ?? options.launchGate;
+		let preparedRestart: PreparedLaunch | undefined;
+		if (gate) preparedRestart = await prepareChecked(gate, { kind: "restart", command: record.options.command, cwd: record.options.cwd }, shellLaunchFor(record.options));
+		else if (options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to restart unsandboxed.");
 		assertNotShuttingDown();
 		return trackInFlight(async () => {
 			const next = (record.restarting ?? Promise.resolve()).then(async () => {
@@ -402,7 +474,7 @@ function createManagerCore(options: ManagerOptions) {
 				record.log.append(Buffer.from(`${record.lastByte === undefined || record.lastByte === 10 ? "" : "\n"}--- restart ${record.info.restarts} ---\n`));
 				record.lastByte = 10;
 				record.info.logBytes = record.log.bytes;
-				try { await launch(record); }
+				try { await launch(record, "restart", preparedRestart); }
 				catch (error) { await closeLogQuietly(record); throw error; }
 				return snapshot(record);
 			});
@@ -422,11 +494,17 @@ function createManagerCore(options: ManagerOptions) {
 				if (!start.command.trim()) throw new Error("command must not be empty.");
 				if (!path.isAbsolute(start.cwd)) throw new Error(`cwd must be absolute, got "${start.cwd}".`);
 				const plan = compile(start);
+				// A sandboxed session must never reuse (or start) outside its gate:
+				// the gate's prepared key is what a reuse has to match.
+				const gate = gateFor(start);
+				const preparedForReuse = gate ? await prepareChecked(gate, { kind: "start", command: start.command, cwd: start.cwd }, shellLaunchFor(start)) : undefined;
+				if (!gate && options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to spawn an unsandboxed process.");
+				const preparedKey = preparedForReuse?.key;
 				const twin = start.reuse === false ? undefined : live().find((r) =>
 					!r.info.attached && (start.name === undefined ? r.options.command === start.command && r.options.cwd === start.cwd : r.info.name === start.name),
 				);
 				if (twin) {
-					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd || twin.options.owner !== start.owner || (twin.options.sandboxKey ?? "") !== (start.sandboxKey ?? "")) {
+					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd || twin.options.owner !== start.owner || (twin.info.sandboxKey ?? "") !== (preparedKey ?? start.sandboxKey ?? "")) {
 						throw new Error(`Process "${twin.info.name}" is already running "${twin.options.command}" in ${twin.options.cwd}; stop it or pick another name.`);
 					}
 					return { process: snapshot(twin), reused: true };
@@ -447,7 +525,7 @@ function createManagerCore(options: ManagerOptions) {
 				};
 				records.set(id, record);
 				try {
-					await launch(record);
+					await launch(record, "start", preparedForReuse);
 				} catch (error) {
 					if (!record.run || !isLiveStatus(record.info.status)) {
 						forWaits(record, (w) => { clearTimeout(w.timer); waits.delete(w.id); });
@@ -466,7 +544,7 @@ function createManagerCore(options: ManagerOptions) {
 			return record.log.read(query, !isLiveStatus(record.info.status));
 		},
 		stop: (idOrName, graceMs = DEFAULTS.graceMs) => stop(find(idOrName), graceMs),
-		async restart(idOrName, prepare) { assertNotShuttingDown(); return restartRecord(find(idOrName), prepare); },
+		async restart(idOrName, prepare, launchGate) { assertNotShuttingDown(); return restartRecord(find(idOrName), prepare, launchGate); },
 		wait(idOrName, waitOptions) {
 			const record = find(idOrName);
 			const { until } = waitOptions;
