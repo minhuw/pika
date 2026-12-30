@@ -82,6 +82,25 @@ export interface ToolchainOptions {
 
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
+/** Deterministic minimal Fontconfig XML indexing only the pinned bundle's font data directory. */
+export function renderFontsConf(dataDir: string): string {
+	const escaped = dataDir
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&apos;");
+	return [
+		'<?xml version="1.0"?>',
+		'<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">',
+		"<fontconfig>",
+		`<dir>${escaped}</dir>`,
+		'<cachedir prefix="xdg">fontconfig</cachedir>',
+		"</fontconfig>",
+		"",
+	].join("\n");
+}
+
 /** Resolves `target` through symlinks using `realpathSync.native` on its deepest existing ancestor. */
 export function canonicalPath(target: string): string {
 	const abs = resolve(target);
@@ -128,11 +147,31 @@ export class Toolchain {
 	get cacheDir(): string {
 		return realpathSync.native(join(this.#root, "cache"));
 	}
+	get fontsConf(): string {
+		return join(this.cacheDir, "fonts.conf");
+	}
 	get #archive() {
 		return this.#pins.archives[this.#options.platform ?? `${process.platform}-${process.arch}`];
 	}
 	#dataDir(root = this.#root): string {
 		return join(root, "cache", "bundles", "data", this.#pins.bundle.digest);
+	}
+
+	/** Ensures `cacheDir/fonts.conf` exists and indexes the canonical bundle data directory (also for pre-existing installs). */
+	async ensureFontsConf(): Promise<string> {
+		const cacheDir = this.cacheDir;
+		const target = join(cacheDir, "fonts.conf");
+		const dataDir = join(cacheDir, "bundles", "data", this.#pins.bundle.digest);
+		const expected = renderFontsConf(dataDir);
+		try {
+			if (readFileSync(target, "utf8") === expected) return target;
+		} catch {
+			// Missing or unreadable; write atomically below.
+		}
+		const temporary = join(cacheDir, `.fonts.${randomBytes(6).toString("hex")}.tmp`);
+		await writeFile(temporary, expected, { mode: 0o600 });
+		await rename(temporary, target);
+		return target;
 	}
 
 	/** Installs once; calls during an installation wait for the same one. Nothing half finished is ever used. */
@@ -185,6 +224,7 @@ export class Toolchain {
 			onProgress({ step: "format", done: 0, total: 1 });
 			await this.#buildFormat(stage, signal);
 			onProgress({ step: "format", done: 1, total: 1 });
+			await writeFile(join(stage, "cache", "fonts.conf"), renderFontsConf(this.#dataDir(this.#root)), { mode: 0o600 });
 			await rename(stage, this.#root);
 			this.#options.log(`latex: installed Tectonic ${this.#pins.version} with ${total} package files`);
 		} catch (error) {
@@ -200,6 +240,8 @@ export class Toolchain {
 		const workDir = join(root, "cache");
 		const cacheDir = join(root, "empty");
 		await mkdir(cacheDir);
+		await mkdir(join(workDir, ".cache", "fontconfig"), { recursive: true, mode: 0o700 });
+		await writeFile(join(cacheDir, "fonts.conf"), renderFontsConf(join(workDir, "bundles", "data", this.#pins.bundle.digest)), { mode: 0o600 });
 		await writeFile(join(workDir, "format.tex"), "\\documentclass{article}\\begin{document}x\\end{document}");
 		const limits = { cpuSeconds: 180, fileBytes: 256 * MiB, memoryBytes: 2048 * MiB };
 		const launch: Launch = (this.#options.launch ?? confine)(

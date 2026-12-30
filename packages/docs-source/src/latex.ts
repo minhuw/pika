@@ -51,6 +51,7 @@ Text in "expected", "before" and "after" must occur exactly once in the addresse
 {"op":"set_main","address":"main.tex"}
 Paths in \\input and \\includegraphics start at the folder of the main file.
 The document is compiled with Tectonic (XeTeX) and packages of TeX Live 2022, on one of the owner's machines while the document is open. After an edit, call document_output for the errors of the last compilation.
+Fonts: Tectonic defaults to TU-encoded Latin Modern OpenType fonts, so \\usepackage{lmodern} and \\usepackage[T1]{fontenc} are unnecessary; bundle OpenType fonts work directly with fontspec (e.g. \\setmainfont{...}) without relying on host system fonts.
 Not available: biber (use BibTeX, not biblatex), shell escape (no minted), EPS figures, \\DocumentMetadata (ignored with a warning).`,
 });
 

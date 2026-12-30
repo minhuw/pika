@@ -2,7 +2,7 @@ import { DocumentError, type DocumentOutputReport } from "@pika/documents";
 import { createMemoryDocuments } from "@pika/documents/memory";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { addSourceFile, latexKeys, latexMain, latexModule, latexOutline, setLatexMain, sourceFiles, typstModule } from "../src/index.ts";
+import { addSourceFile, latexKeys, latexMain, latexModule, latexOutline, resolveFileAnchor, revisionOf, setLatexMain, sourceFiles, typstModule } from "../src/index.ts";
 
 const make = (source?: string, title = "T") => {
 	const doc = new Y.Doc();
@@ -34,7 +34,110 @@ describe("latex document", () => {
 		expect(result.anchors.at(-1)).toMatchObject({ kind: "range", label: "parts/b.tex, line 1" });
 		expect(sourceFiles(doc).map((file) => file.path)).toEqual(["figures/a.pdf", "main.tex", "parts/b.tex"]);
 	});
-	it("fits its help into the limit", () => expect(new TextEncoder().encode(latexModule.help).length).toBeLessThanOrEqual(6 * 1024));
+	it("anchors rewrite edits tightly to the changed line instead of line 1 / whole file", () => {
+		const source = [
+			"\\documentclass{article}",
+			"\\title{Demo}",
+			"\\begin{document}",
+			"\\maketitle",
+			"Old result is 42.",
+			"\\end{document}",
+			"",
+		].join("\n");
+		const doc = make(source);
+		const next = source.replace("Old result is 42.", "New result is 42.");
+		const result = latexModule.apply(doc, [{ op: "rewrite", address: "main.tex", base: revisionOf(source), content: next }]);
+		expect(result.summary).toBe("Edited main.tex, line 5");
+		expect(result.anchors).toHaveLength(1);
+		expect(result.anchors[0]).toMatchObject({ kind: "range", label: "main.tex, line 5", quote: "New" });
+		const resolved = resolveFileAnchor(doc, result.anchors[0]!);
+		expect(resolved).not.toBeNull();
+		expect(next.slice(resolved!.from, resolved!.to)).toBe("New");
+		expect(latexModule.resolveAnchor(doc, result.anchors[0]!)).toMatchObject({
+			state: "attached",
+			address: "main.tex:5-5",
+			label: "main.tex, line 5",
+			excerpt: "New",
+		});
+	});
+	it("keeps a resolvable deletion anchor and true line number for pure deletions via replace and rewrite", () => {
+		const source = [
+			"\\documentclass{article}",
+			"\\usepackage{lmodern}",
+			"\\begin{document}",
+			"Keep alpha.",
+			"Delete me.",
+			"Keep beta.",
+			"\\end{document}",
+			"",
+		].join("\n");
+		// 1. Deleting a line with `replace` (content: "")
+		const doc1 = make(source);
+		const delReplace = latexModule.apply(doc1, [{ op: "replace", address: "main.tex", expected: "Delete me.\n", content: "" }]);
+		expect(delReplace.summary).toBe("Edited main.tex, line 5");
+		expect(delReplace.anchors).toHaveLength(1);
+		expect(delReplace.anchors[0]).toMatchObject({ kind: "range", label: "main.tex, line 5" });
+		const place1 = resolveFileAnchor(doc1, delReplace.anchors[0]!);
+		expect(place1).not.toBeNull();
+		expect(place1!.to).toBeGreaterThan(place1!.from);
+		expect(latexModule.resolveAnchor(doc1, delReplace.anchors[0]!)).toMatchObject({
+			state: "attached",
+			address: "main.tex:5-5",
+			label: "main.tex, line 5",
+		});
+
+		// 2. Deleting a line with `rewrite`
+		const doc2 = make(source);
+		const withoutLmodern = source.replace("\\usepackage{lmodern}\n", "");
+		const delRewrite = latexModule.apply(doc2, [{ op: "rewrite", address: "main.tex", base: revisionOf(source), content: withoutLmodern }]);
+		expect(delRewrite.summary).toBe("Edited main.tex, line 2");
+		expect(delRewrite.anchors).toHaveLength(1);
+		expect(delRewrite.anchors[0]).toMatchObject({ kind: "range", label: "main.tex, line 2" });
+		expect(latexModule.resolveAnchor(doc2, delRewrite.anchors[0]!)).toMatchObject({
+			state: "attached",
+			address: "main.tex:2-2",
+			label: "main.tex, line 2",
+		});
+
+		// 3. Deleting line content while keeping its newline stays anchored on that empty line
+		const doc3 = make("line1\nremove\nline3\n");
+		const delEmpty = latexModule.apply(doc3, [{ op: "replace", expected: "remove", content: "" }]);
+		expect(delEmpty.summary).toBe("Edited main.tex, line 2");
+		expect(delEmpty.anchors).toHaveLength(1);
+		expect(latexModule.resolveAnchor(doc3, delEmpty.anchors[0]!)).toMatchObject({
+			state: "attached",
+			address: "main.tex:2-2",
+			label: "main.tex, line 2",
+		});
+
+		// 4. Deleting at the end of a line and deleting all content of a file
+		const doc4 = make("line1\nfoo bar\nline3\n");
+		const delEol = latexModule.apply(doc4, [{ op: "replace", expected: " bar", content: "" }]);
+		expect(delEol.summary).toBe("Edited main.tex, line 2");
+		expect(latexModule.resolveAnchor(doc4, delEol.anchors[0]!)).toMatchObject({ state: "attached", address: "main.tex:2-2", label: "main.tex, line 2" });
+
+		const doc5 = make("only line");
+		const delAll = latexModule.apply(doc5, [{ op: "replace", expected: "only line", content: "" }]);
+		expect(delAll.summary).toBe("Edited main.tex, line 1");
+		expect(delAll.anchors).toEqual([]);
+
+		// 5. Pure deletion through the document authority preserves a resolvable change anchor
+		const memory = createMemoryDocuments({ modules: [latexModule], seed: [{ id: "doc-del", type: "latex", title: "D", source }] });
+		const { change } = memory.agent(agent).edit("doc-del", [{ op: "replace", expected: "Delete me.\n", content: "" }]);
+		expect(change.summary).toBe("Edited main.tex, line 5");
+		expect(change.anchors).toHaveLength(1);
+		expect(latexModule.resolveAnchor(memory.authority("doc-del").doc, change.anchors[0]!)).toMatchObject({
+			state: "attached",
+			address: "main.tex:5-5",
+			label: "main.tex, line 5",
+		});
+	});
+	it("documents Tectonic's TU Latin Modern default and fits its help into the limit", () => {
+		expect(latexModule.help).toContain("Latin Modern");
+		expect(latexModule.help).toContain("\\usepackage{lmodern}");
+		expect(latexModule.help).toContain("fontspec");
+		expect(new TextEncoder().encode(latexModule.help).length).toBeLessThanOrEqual(6 * 1024);
+	});
 });
 
 describe("latex structure", () => {

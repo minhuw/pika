@@ -89,11 +89,50 @@ export function lineOf(content: string, offset: number): number {
 
 /** Above this many compared pairs of lines, a rewrite replaces the changed middle as one piece. */
 const MAX_DIFF_CELLS = 4_000_000;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+/** Letters of scripts that separate words with spaces, matching `@pika/documents`'s `replaceText`. */
+const WORD = /[0-9A-Za-z_\u00c0-\u052f]/;
+const MAX_WORD = 64;
 
-/** Turns the text into `next`, line by line, so that places in lines that stay keep their identity. */
-export function rewriteText(text: Y.Text, next: string): void {
+function splitsWord(text: string, at: number): boolean {
+	if (at <= 0 || at >= text.length) return false;
+	return isLowSurrogate(text.charCodeAt(at)) || (WORD.test(text[at - 1]!) && WORD.test(text[at]!));
+}
+
+/** Tight changed `[from, to)` span in `wantedText` between `oldMiddle` and `newMiddle` starting at `base`. */
+function tightChangedRange(wantedText: string, base: number, oldMiddle: string, newMiddle: string): { from: number; to: number } {
+	if (oldMiddle === newMiddle) return { from: 0, to: 0 };
+	let start = 0;
+	while (start < oldMiddle.length && start < newMiddle.length && oldMiddle[start] === newMiddle[start]) start++;
+	for (let i = 0; i < MAX_WORD && (splitsWord(oldMiddle, start) || splitsWord(newMiddle, start)); i++) start--;
+	if (start > 0 && (isLowSurrogate(oldMiddle.charCodeAt(start)) || isLowSurrogate(newMiddle.charCodeAt(start)))) start--;
+	let end = 0;
+	while (
+		end < oldMiddle.length - start &&
+		end < newMiddle.length - start &&
+		oldMiddle[oldMiddle.length - 1 - end] === newMiddle[newMiddle.length - 1 - end]
+	) {
+		end++;
+	}
+	for (let i = 0; i < MAX_WORD && end > 0 && (splitsWord(oldMiddle, oldMiddle.length - end) || splitsWord(newMiddle, newMiddle.length - end)); i++) end--;
+	if (
+		end > 0 &&
+		(isLowSurrogate(oldMiddle.charCodeAt(oldMiddle.length - end)) || isLowSurrogate(newMiddle.charCodeAt(newMiddle.length - end)))
+	) {
+		end--;
+	}
+	let from = base + start;
+	const to = base + newMiddle.length - end;
+	// Appending a new line to text without a trailing newline starts with the inserted `\n` at the end of the unchanged line; step onto the new line.
+	if (from > 0 && wantedText[from - 1] !== "\n" && to > from + 1 && wantedText[from] === "\n") from++;
+	return { from, to };
+}
+
+/** Turns the text into `next`, line by line, so that places in lines that stay keep their identity. Returns the tight changed span in the post-edit text. */
+export function rewriteText(text: Y.Text, next: string): { from: number; to: number } {
+	const wantedText = normalizeNewlines(next);
 	const old = text.toString().split(/(?<=\n)/);
-	const wanted = normalizeNewlines(next).split(/(?<=\n)/);
+	const wanted = wantedText.split(/(?<=\n)/);
 	let head = 0;
 	while (head < old.length && head < wanted.length && old[head] === wanted[head]) head++;
 	let tail = 0;
@@ -101,9 +140,12 @@ export function rewriteText(text: Y.Text, next: string): void {
 	const a = old.slice(head, old.length - tail);
 	const b = wanted.slice(head, wanted.length - tail);
 	const base = old.slice(0, head).join("").length;
+	const oldMiddle = a.join("");
+	const newMiddle = b.join("");
+	const range = tightChangedRange(wantedText, base, oldMiddle, newMiddle);
 	if (a.length * b.length > MAX_DIFF_CELLS) {
-		replaceText(text, base, base + a.join("").length, b.join(""));
-		return;
+		replaceText(text, base, base + oldMiddle.length, newMiddle);
+		return range;
 	}
 	const width = b.length + 1;
 	const common = new Uint32Array((a.length + 1) * width);
@@ -132,6 +174,7 @@ export function rewriteText(text: Y.Text, next: string): void {
 		edits.push({ from, to: at, content });
 	}
 	for (const edit of edits.reverse()) replaceText(text, edit.from, edit.to, edit.content);
+	return range;
 }
 
 export function checkBase(op: AgentOp, address: string, current: string): void {
@@ -171,8 +214,7 @@ export function applyTextOp(text: Y.Text, op: AgentOp, area: { address: string; 
 		case "rewrite": {
 			const next = stringField(op, "content");
 			checkBase(op, area.address, content);
-			rewriteText(text, next);
-			return { from: 0, to: next.length };
+			return rewriteText(text, next);
 		}
 		default:
 			return null;

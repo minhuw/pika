@@ -73,6 +73,33 @@ export interface FileAnchorData extends TextRangeData {
 	file: string;
 }
 
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+/** A non-empty range at a pure deletion site on the same line (when possible), so `resolveTextRange` stays attached. */
+function deletionAnchorRange(content: string, at: number): { from: number; to: number } | null {
+	if (content.length === 0) return null;
+	const clamped = Math.max(0, Math.min(content.length, at));
+	const prevNl = clamped > 0 ? content.lastIndexOf("\n", clamped - 1) : -1;
+	const lineStart = prevNl < 0 ? 0 : prevNl + 1;
+	const nextNl = content.indexOf("\n", clamped);
+	const lineEnd = nextNl < 0 ? content.length : nextNl;
+	if (clamped < lineEnd) {
+		const from = clamped > lineStart && isLowSurrogate(content.charCodeAt(clamped)) ? clamped - 1 : clamped;
+		const to = from + (from + 1 < lineEnd && isHighSurrogate(content.charCodeAt(from)) ? 2 : 1);
+		return { from, to };
+	}
+	if (lineEnd > lineStart) {
+		const to = lineEnd;
+		const from = to - (to - 2 >= lineStart && isLowSurrogate(content.charCodeAt(to - 1)) ? 2 : 1);
+		return { from, to };
+	}
+	if (clamped < content.length) {
+		return { from: clamped, to: clamped + 1 };
+	}
+	return { from: content.length - 1, to: content.length };
+}
+
 export function fileAnchor(file: SourceFile, from: number, to: number): DocAnchor {
 	if (!file.text) throw new Error(`${file.path} has no text`);
 	const content = file.text.toString();
@@ -240,10 +267,16 @@ export function filesDocument<T extends KnownDocumentType>(options: FilesType<T>
 						return `Made ${path} the main file`;
 				}
 				if (!file.text) throw new DocumentError("invalid_operation", `${path} is not a source file`);
+				const beforeLength = file.text.length;
 				const range = applyTextOp(file.text, op, { address: op.address ?? path, ...(lines ?? { from: 0, to: file.text.length }) });
 				if (!range) throw new DocumentError("invalid_operation", `${label} documents have no operation "${op.op}"`);
+				const content = file.text.toString();
 				if (range.to > range.from) anchors.push(fileAnchor(file, range.from, range.to));
-				return `Edited ${path}, line ${lineOf(file.text.toString(), range.from)}`;
+				else if (content.length < beforeLength) {
+					const deletion = deletionAnchorRange(content, range.from);
+					if (deletion) anchors.push(fileAnchor(file, deletion.from, deletion.to));
+				}
+				return `Edited ${path}, line ${lineOf(content, range.from)}`;
 			};
 			for (const op of ops) done.push(one(op));
 			return {
@@ -257,7 +290,7 @@ export function filesDocument<T extends KnownDocumentType>(options: FilesType<T>
 			const place = resolveFileAnchor(doc, anchor);
 			if (!place) return { state: "detached" };
 			const content = place.file.text!.toString();
-			const [first, last] = [lineOf(content, place.from), lineOf(content, place.to)];
+			const [first, last] = [lineOf(content, place.from), lineOf(content, Math.max(place.from, place.to - 1))];
 			const before = sourceFiles(doc).findIndex((file) => file.id === place.file.id);
 			return {
 				state: "attached",

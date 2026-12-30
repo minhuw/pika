@@ -6,7 +6,7 @@
  * the daemon fetches packages. There is no unconfined way to run it: without a working backend, callers refuse.
  */
 import { execFile } from "node:child_process";
-import { constants, accessSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { promisify } from "node:util";
@@ -26,7 +26,7 @@ export interface Limits {
     cpuSeconds: number;
     /** Largest single file it may write. */
     fileBytes: number;
-    /** Address space on Linux; macOS has no such limit, so the runner watches the resident size on both. */
+    /** Resident memory limit enforced by the runner on both macOS and Linux. */
     memoryBytes: number;
 }
 
@@ -86,18 +86,25 @@ function requirePlaces({ program, cacheDir, workDir }: Places): void {
     if (overlaps(workDir, cacheDir) || program.startsWith(workDir + sep)) throw new Error("the working directory must be apart from the program and the package cache");
 }
 
-/** The command line that runs `program args` confined. Throws when this system has no confinement. */
-export function confine(places: Places, args: readonly string[], limits: Limits, extraEnv: Record<string, string> = {}, platform: NodeJS.Platform = process.platform): Launch {
-    requirePlaces(places);
+/** Builds the confined launch specification for `platform` without probing host binaries. Call {@link confine} in production. */
+export function buildConfineLaunch(places: Places, args: readonly string[], limits: Limits, extraEnv: Record<string, string> = {}, platform: NodeJS.Platform = process.platform): Launch {
     const { program, cacheDir, workDir } = places;
     // Nothing of the daemon's environment is passed on: it can hold credentials.
-    const env: Record<string, string> = { PATH: "/usr/bin:/bin", HOME: "/var/empty", LANG: "C.UTF-8", TMPDIR: workDir, ...extraEnv };
+    const env: Record<string, string> = {
+        PATH: "/usr/bin:/bin",
+        HOME: "/var/empty",
+        LANG: "C.UTF-8",
+        TMPDIR: workDir,
+        ...(platform === "linux" && {
+            FONTCONFIG_FILE: join(cacheDir, "fonts.conf"),
+            XDG_CACHE_HOME: join(workDir, ".cache"),
+        }),
+        ...extraEnv,
+    };
     let inner: string[];
     if (platform === "darwin") {
-        requireSystemProgram(SANDBOX_EXEC);
         inner = [SANDBOX_EXEC, "-D", `PROGRAM=${program}`, "-D", `CACHE=${cacheDir}`, "-D", `WORK=${workDir}`, "-p", SEATBELT_PROFILE, program, ...args];
     } else if (platform === "linux") {
-        requireSystemProgram(BWRAP);
         inner = [
             BWRAP, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--proc", "/proc", "--dev", "/dev", "--dir", "/var/empty",
@@ -111,14 +118,22 @@ export function confine(places: Places, args: readonly string[], limits: Limits,
     } else {
         throw new Error(`there is no confinement for ${platform}`);
     }
-    // `ulimit -f` counts blocks of 512 bytes, `-v` KiB.
+    // `ulimit -f` counts blocks of 512 bytes. Virtual address space is not capped with `ulimit -v` because
+    // static musl Tectonic mmap reservations can exceed RSS and trigger SIGABRT; `runLimited` enforces RSS.
     const ulimits = [
         "ulimit -c 0",
         `ulimit -t ${Math.ceil(limits.cpuSeconds)}`,
         `ulimit -f ${Math.ceil(limits.fileBytes / 512)}`,
-        ...(platform === "linux" ? [`ulimit -v ${Math.ceil(limits.memoryBytes / 1024)}`] : []),
     ];
     return { file: "/bin/sh", args: ["-c", `${ulimits.join(" && ")} && exec "$@"`, "sh", ...inner], env, cwd: workDir };
+}
+
+/** The command line that runs `program args` confined. Throws when this system has no confinement. */
+export function confine(places: Places, args: readonly string[], limits: Limits, extraEnv: Record<string, string> = {}, platform: NodeJS.Platform = process.platform): Launch {
+    requirePlaces(places);
+    const launch = buildConfineLaunch(places, args, limits, extraEnv, platform);
+    requireSystemProgram(platform === "darwin" ? SANDBOX_EXEC : BWRAP);
+    return launch;
 }
 
 const PROBE_LIMITS: Limits = { cpuSeconds: 10, fileBytes: 1024 * 1024, memoryBytes: 4 * 1024 ** 3 };
@@ -151,6 +166,7 @@ export async function confinementProblem(program: string, cacheDir: string): Pro
         writeFileSync(outside, "PIKAOUTSIDE");
         if (process.platform !== "darwin") {
             // No other program can start in there: it holds no system libraries. So the installed engine itself tries to read.
+            mkdirSync(join(workDir, ".cache", "fontconfig"), { recursive: true });
             writeFileSync(join(workDir, "probe.tex"), probeDocument(inside, outside));
             const tried = await run(confine({ program, cacheDir, workDir }, PROBE_ARGS, PROBE_LIMITS, { TECTONIC_CACHE_DIR: cacheDir }));
             if (!tried.ok) return `the confined engine did not typeset the test document: ${tried.output}`;

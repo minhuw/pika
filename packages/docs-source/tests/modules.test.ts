@@ -22,17 +22,39 @@ const codeOf = (run: () => unknown) => {
 };
 
 describe("source text", () => {
-	it("rewrites by lines and keeps places in lines that stay", () => {
+	it("rewrites by lines, keeps places in lines that stay, and returns the tight changed range", () => {
 		const doc = make(typstModule, "a\nkeep one\nb\nkeep two\nc\n");
 		const file = typstMain(doc)!;
 		const at = file.text!.toString().indexOf("keep two");
 		const anchor = typstAnchor(file, at, at + 8);
 		const next = "new\nkeep one\nB\nBB\nkeep two\n";
-		rewriteText(file.text!, next);
+		const span = rewriteText(file.text!, next);
 		expect(file.text!.toString()).toBe(next);
+		expect(next.slice(span.from, span.to)).toBe("new\nkeep one\nB\nBB\nkeep two");
 		expect(typstModule.resolveAnchor(doc, anchor)).toMatchObject({ state: "attached", address: "main.typ:5-5", excerpt: "keep two" });
+
+		// Single-line rewrite in the middle returns only the changed span on that line.
+		const single = "line 1\nline 2\nhello world\nline 4\n";
+		const t2 = new Y.Doc().getText("t");
+		t2.insert(0, single);
+		const updated = "line 1\nline 2\nhello pika\nline 4\n";
+		const tight = rewriteText(t2, updated);
+		expect(updated.slice(tight.from, tight.to)).toBe("pika");
+
+		// Appending a new line without trailing newline lands on the appended line.
+		const t3 = new Y.Doc().getText("t");
+		t3.insert(0, "line 1\nline 2");
+		const appended = "line 1\nline 2\nline 3";
+		const appendedSpan = rewriteText(t3, appended);
+		expect(appended.slice(appendedSpan.from, appendedSpan.to)).toBe("line 3");
+
+		// Pure line deletion returns a collapsed range at the exact deletion offset.
+		const t4 = new Y.Doc().getText("t");
+		t4.insert(0, "line 1\nline 2\nline 3\n");
+		const delSpan = rewriteText(t4, "line 1\nline 3\n");
+		expect(delSpan).toEqual({ from: 7, to: 7 });
 	});
-	it("rewrites random texts exactly", () => {
+	it("rewrites random texts exactly and returns a valid post-edit range", () => {
 		let seed = 7;
 		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
 		const make1 = () => Array.from({ length: random(9) }, () => ["a", "b", "中", "😀 x", ""][random(5)]).join("\n");
@@ -40,8 +62,11 @@ describe("source text", () => {
 			const text = new Y.Doc().getText("t");
 			text.insert(0, make1());
 			const next = make1();
-			rewriteText(text, next);
+			const range = rewriteText(text, next);
 			expect(text.toString()).toBe(next);
+			expect(range.from).toBeGreaterThanOrEqual(0);
+			expect(range.to).toBeGreaterThanOrEqual(range.from);
+			expect(range.to).toBeLessThanOrEqual(next.length);
 		}
 	});
 	it("pages through a long read without loss", () => {

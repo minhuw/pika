@@ -7,10 +7,11 @@ import { execFileSync } from "node:child_process";
 import { LATEX_CAPABILITY, type LatexCompileResult, type NodeMessage, parseClientMessage } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Peer } from "../src/daemon.ts";
-import { confine, type Launch, probeDocument, SEATBELT_PROFILE } from "../src/latex/confine.ts";
+import { buildConfineLaunch, confine, type Launch, probeDocument, SEATBELT_PROFILE } from "../src/latex/confine.ts";
 import { METADATA_MARK, readDiagnostics } from "../src/latex/diagnostics.ts";
+import { collectProcessTree, parseProcStatLine, parseProcStatusRssBytes, parsePsTreeOutput, runLimited } from "../src/latex/run.ts";
 import { LatexService } from "../src/latex/service.ts";
-import { parseIndex, type Pins, relatedFiles } from "../src/latex/toolchain.ts";
+import { parseIndex, type Pins, relatedFiles, renderFontsConf } from "../src/latex/toolchain.ts";
 
 const sha = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const cleanups: (() => unknown)[] = [];
@@ -38,6 +39,17 @@ if grep -q NEEDPKG "$last" && [ ! -f "$TECTONIC_CACHE_DIR/bundles/data/DIGEST/ex
 if grep -q SLOW "$last"; then sleep 20; fi
 if grep -q LINK "$last"; then ln -s "$(sed -n 's/^LINK //p' "$last")" "$stem.pdf"; exit 0; fi
 if grep -q BROKEN "$last"; then echo "error: $last:1: Undefined control sequence"; exit 1; fi
+if grep -q PANIC "$last"; then
+	printf 'This is XeTeX, Version 3.141592653\npartial log before abort\n' > "$stem.log"
+	printf "Fontconfig error: Cannot load default config file: No such file: (null)\n" >&2
+	printf "thread 'main' panicked at crates/xetex_layout/src/fontconfig.rs:123:5:\nfailed to initialize fontconfig\nnote: run with \`RUST_BACKTRACE=1\` environment variable to display a backtrace\n" >&2
+	exit 134
+fi
+if grep -q OOM_ABORT "$last"; then
+	printf 'partial tex log\n' > "$stem.log"
+	printf "memory allocation of 134217728 bytes failed\n" >&2
+	exit 134
+fi
 cp "$last" "$stem.pdf"; echo log > "$stem.log"
 `;
 
@@ -118,6 +130,39 @@ describe("LaTeX confinement rules", () => {
 		symlinkSync(places.workDir, join(root, "link"));
 		expect(() => confine({ ...places, workDir: join(root, "link") }, [], limits)).toThrow(/canonical/);
 		expect(() => confine(places, [], limits, {}, "win32")).toThrow(/no confinement/);
+	});
+
+	it("passes FONTCONFIG_FILE and writable XDG_CACHE_HOME on Linux without mounting host paths or capping virtual address space with ulimit -v", () => {
+		const root = temporary();
+		for (const name of ["cache", "work"]) mkdirSync(join(root, name));
+		writeFileSync(join(root, "engine"), "");
+		const places = { program: join(root, "engine"), cacheDir: join(root, "cache"), workDir: join(root, "work") };
+		const limits = { cpuSeconds: 120, fileBytes: 100 * 1024 * 1024, memoryBytes: 2048 * 1024 * 1024 };
+		const launch = buildConfineLaunch(places, ["-X", "compile", "main.tex"], limits, { TECTONIC_CACHE_DIR: places.cacheDir }, "linux");
+		expect(launch.env).toEqual({
+			PATH: "/usr/bin:/bin",
+			HOME: "/var/empty",
+			LANG: "C.UTF-8",
+			TMPDIR: places.workDir,
+			FONTCONFIG_FILE: join(places.cacheDir, "fonts.conf"),
+			XDG_CACHE_HOME: join(places.workDir, ".cache"),
+			TECTONIC_CACHE_DIR: places.cacheDir,
+		});
+		const shellScript = launch.args[1]!;
+		expect(shellScript).toContain("ulimit -c 0");
+		expect(shellScript).toContain("ulimit -t 120");
+		expect(shellScript).toContain(`ulimit -f ${Math.ceil(limits.fileBytes / 512)}`);
+		expect(shellScript).not.toContain("ulimit -v");
+		// Bubblewrap mounts only program (ro), cacheDir (ro), workDir (rw), and /proc, /dev, /var/empty.
+		expect(launch.args).toContain("/usr/bin/bwrap");
+		const roIdx = launch.args.indexOf("--ro-bind");
+		expect(roIdx).toBeGreaterThan(-1);
+		expect(launch.args).not.toContain("/etc");
+		expect(launch.args).not.toContain("/usr/share/fonts");
+		const cacheBindIdx = launch.args.indexOf(places.cacheDir);
+		expect(launch.args[cacheBindIdx - 1]).toBe("--ro-bind");
+		const workBindIdx = launch.args.indexOf(places.workDir);
+		expect(launch.args[workBindIdx - 1]).toBe("--bind");
 	});
 });
 
@@ -378,6 +423,49 @@ describe("LaTeX service", () => {
 		await expect(compile({ "main.tex": "x", "Main.tex": "y" })).rejects.toThrow(/same name/);
 		await expect(compile({ "-Zshell-escape.tex": "x" }, "-Zshell-escape.tex")).rejects.toThrow(/main file/);
 	});
+
+	it("generates cacheDir/fonts.conf indexing the canonical bundle data dir during install and lazily if missing", async () => {
+		const { root, compile } = setup();
+		expect(done(await compile({ "main.tex": "hello" })).ok).toBe(true);
+		const installRoot = join(root, "tools", `test-${"d".repeat(12)}`);
+		const cacheDir = join(installRoot, "cache");
+		const fontsConfPath = join(cacheDir, "fonts.conf");
+		const expectedDataDir = join(cacheDir, "bundles", "data", "d".repeat(64));
+		expect(existsSync(fontsConfPath)).toBe(true);
+		const xml = readFileSync(fontsConfPath, "utf8");
+		expect(xml).toBe(renderFontsConf(expectedDataDir));
+		expect(xml).toContain(`<dir>${expectedDataDir}</dir>`);
+		expect(xml).toContain('<cachedir prefix="xdg">fontconfig</cachedir>');
+		expect(xml).not.toContain(".stage-");
+
+		// Simulate an existing node install created before fonts.conf existed: next compile lazily restores it.
+		rmSync(fontsConfPath);
+		expect(existsSync(fontsConfPath)).toBe(false);
+		expect(done(await compile({ "main.tex": "again" })).ok).toBe(true);
+		expect(readFileSync(fontsConfPath, "utf8")).toBe(renderFontsConf(expectedDataDir));
+	});
+
+	it("preserves full Rust panic context and engine stderr alongside a partial .log on non-zero exit (code 134)", async () => {
+		const { compile } = setup();
+		const panicked = done(await compile({ "main.tex": "PANIC" }));
+		expect(panicked.ok).toBe(false);
+		expect(panicked.diagnostics).toHaveLength(1);
+		const msg = panicked.diagnostics[0]!.message;
+		expect(msg).toContain("code 134");
+		expect(msg).toContain("thread 'main' panicked at crates/xetex_layout/src/fontconfig.rs:123:5:");
+		expect(msg).toContain("failed to initialize fontconfig");
+		// Both the partial .log and engine stderr output must be preserved in done.log.
+		expect(panicked.log).toContain("partial log before abort");
+		expect(panicked.log).toContain("Fontconfig error: Cannot load default config file");
+		expect(panicked.log).toContain("failed to initialize fontconfig");
+
+		// Non-panic SIGABRT (e.g., OOM allocation abort) preserves trailing output lines and partial .log too.
+		const oom = done(await compile({ "main.tex": "OOM_ABORT" }));
+		expect(oom.ok).toBe(false);
+		expect(oom.diagnostics[0]!.message).toContain("memory allocation of 134217728 bytes failed");
+		expect(oom.log).toContain("partial tex log");
+		expect(oom.log).toContain("memory allocation of 134217728 bytes failed");
+	});
 });
 
 describe("LaTeX diagnostics", () => {
@@ -425,11 +513,105 @@ describe("LaTeX packages", () => {
 		expect(relatedFiles("x.sty", Buffer.from(source)).sort()).toEqual(["base.cls", "one.sty", "pgfa.code.tex", "two.sty"]);
 		expect(relatedFiles("x.otf", Buffer.from(source))).toEqual([]);
 	});
+	it("escapes XML special characters when rendering fonts.conf", () => {
+		const xml = renderFontsConf(`/tmp/a&b/<dir>/"quote"/'apos'`);
+		expect(xml).toContain("<dir>/tmp/a&amp;b/&lt;dir&gt;/&quot;quote&quot;/&apos;apos&apos;</dir>");
+		expect(xml).toContain('<cachedir prefix="xdg">fontconfig</cachedir>');
+	});
 });
 
 describe("the test document of the Linux confinement", () => {
 	it("does not read from a file that did not open, because TeX would stop there", () => {
 		const source = probeDocument("/in", "/out");
 		expect(source.match(/\\openin\\f=\/(?:in|out) \\ifeof\\f\\else\\read\\f to\\x /g)).toHaveLength(2);
+	});
+});
+
+describe("LaTeX process-tree memory limit across sessions/PGIDs", () => {
+	it("parses ps and Linux /proc formats and sums RSS across bwrap --new-session descendant PGIDs", () => {
+		const MiB = 1024 * 1024;
+		// Simulate bwrap (pid 100, pgid 100) launching Tectonic in a new session (pid 101, ppid 100, pgid 101),
+		// plus a Tectonic child (pid 102), a reparented member of pgid 101 (pid 103), and an unrelated host process (pid 200).
+		const psOutput = [
+			"  100    50   100    2048",
+			"  101   100   101 1536000",
+			"  102   101   101  614400",
+			"  103     1   101   51200",
+			"  104   101   999   10240",
+			"  200     1   200 4096000",
+			"  999     1   999 8192000",
+		].join("\n");
+		const samples = parsePsTreeOutput(psOutput);
+		const tree = collectProcessTree(samples, 100);
+		expect(tree).toBeDefined();
+		expect(tree!.pids.sort((a, b) => a - b)).toEqual([100, 101, 102, 103, 104]);
+		// Only rootPid (100) and descendant-owned PGID leaders (101) are included; foreign PGID 999 is NEVER pulled in.
+		expect(tree!.pgids.sort((a, b) => a - b)).toEqual([100, 101]);
+		expect(tree!.rssBytes).toBe((2048 + 1536000 + 614400 + 51200 + 10240) * 1024);
+		expect(tree!.rssBytes).toBeGreaterThan(2048 * MiB);
+
+		// Missing root/descendants returns undefined.
+		expect(collectProcessTree(samples, 555)).toBeUndefined();
+
+		// Linux /proc/<pid>/stat & /proc/<pid>/status parsers handle spaces/parens in comm and page-size-independent VmRSS.
+		expect(parseProcStatLine("101 (bwrap (inner)) S 100 101 101 0 -1 4194304 0 0 0 0")).toEqual({
+			pid: 101,
+			ppid: 100,
+			pgid: 101,
+		});
+		expect(parseProcStatusRssBytes("Name:\ttectonic\nVmSize:\t3145728 kB\nVmRSS:\t2097152 kB\nThreads:\t1\n")).toBe(2048 * MiB);
+	});
+
+	it("stops a live run on memory limit when a detached setsid grandchild exceeds the cap and kills the grandchild cleanly", async () => {
+		const root = temporary();
+		const MiB = 1024 * 1024;
+		// Parent stays tiny (~40 MiB Node), spawns a detached grandchild in a NEW session/PGID that touches 96 MiB of RAM.
+		// Limit is 96 MiB: strictly above the outer launcher PGID alone, strictly below parent + setsid grandchild.
+		const grandchildScript = [
+			"const buf = Buffer.alloc(96 * 1024 * 1024, 1);",
+			"let acc = 0;",
+			"const id = setInterval(() => { acc = (acc + buf[0]) & 255; }, 500);",
+			"setTimeout(() => clearInterval(id), 15000);",
+		].join(" ");
+		const parentScript = [
+			'const { spawn } = require("node:child_process");',
+			`const child = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { detached: true, stdio: "ignore" });`,
+			'process.stdout.write("GRANDCHILD_PID=" + child.pid + "\\n");',
+			"setTimeout(() => {}, 15000);",
+		].join(" ");
+
+		let grandchildPid: number | undefined;
+		const isAlive = (pid: number): boolean => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code !== "ESRCH";
+			}
+		};
+		try {
+			const result = await runLimited(
+				{ file: process.execPath, args: ["-e", parentScript], env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cwd: root },
+				{ timeoutMs: 10_000, memoryBytes: 96 * MiB, maxOutputBytes: MiB },
+			);
+			const match = /^GRANDCHILD_PID=(\d+)$/m.exec(result.output);
+			expect(match).not.toBeNull();
+			grandchildPid = Number.parseInt(match![1]!, 10);
+			expect(result.stopped).toBe("memory");
+			await expect.poll(() => isAlive(grandchildPid!), { timeout: 2_000 }).toBe(false);
+		} finally {
+			if (grandchildPid) {
+				try {
+					process.kill(-grandchildPid, "SIGKILL");
+				} catch {
+					// Already dead.
+				}
+				try {
+					process.kill(grandchildPid, "SIGKILL");
+				} catch {
+					// Already dead.
+				}
+			}
+		}
 	});
 });

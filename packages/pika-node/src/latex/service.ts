@@ -112,6 +112,37 @@ interface PlacedEntry {
 
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+const MAX_FAILURE_OUTPUT_CHARS = 800;
+
+/** Extracts Rust panic context or trailing engine lines from `run.output` for an unnamed non-zero exit. */
+function failureContext(output: string): string {
+	const lines = output
+		.split("\n")
+		.map((line) => line.trimEnd())
+		.filter((line) => line.trim().length > 0);
+	if (lines.length === 0) return "";
+	const panicIdx = lines.findLastIndex((line) => /panicked at\b/i.test(line));
+	const slice = panicIdx >= 0 ? lines.slice(panicIdx) : lines.slice(-8);
+	const joined = slice.join("\n").trim();
+	if (joined.length <= MAX_FAILURE_OUTPUT_CHARS) return joined;
+	return panicIdx >= 0 ? `${joined.slice(0, MAX_FAILURE_OUTPUT_CHARS - 1)}…` : `…${joined.slice(-(MAX_FAILURE_OUTPUT_CHARS - 1))}`;
+}
+
+/** Preserves engine stdout/stderr alongside a partial `.log` file on non-zero or stopped runs. */
+function collectLog(log: string, output: string, failedRun: boolean): string {
+	const max = LATEX_LIMITS.logChars;
+	if (!failedRun) return (log || output).slice(-max);
+	const trimmedLog = log.trimEnd();
+	const trimmedOut = output.trim();
+	if (!trimmedLog) return trimmedOut.slice(-max);
+	if (!trimmedOut) return trimmedLog.slice(-max);
+	const sep = "\n\n--- engine output ---\n";
+	const outBudget = Math.min(trimmedOut.length, Math.floor(max / 2));
+	const outPart = trimmedOut.slice(-outBudget);
+	const logBudget = max - sep.length - outPart.length;
+	const logPart = logBudget > 0 ? trimmedLog.slice(-logBudget) : "";
+	return (logPart ? `${logPart}${sep}${outPart}` : outPart).slice(-max);
+}
 
 /** Never through a link, whatever the engine may have left there. */
 async function readRegular(path: string, maxBytes: number): Promise<Buffer | undefined> {
@@ -201,6 +232,7 @@ export class LatexService {
 		const probe = this.#options.probe ?? confinementProblem;
 		let problem: string | undefined;
 		if (this.#toolchain.installed) {
+			await this.#toolchain.ensureFontsConf();
 			problem = await probe(this.#toolchain.program, this.#toolchain.cacheDir);
 			this.#confined = !problem;
 		} else if (!this.#options.probe && process.platform === "linux") {
@@ -944,8 +976,11 @@ export class LatexService {
 		const found: string[] = [];
 		for (const entry of (await readdir(join(directory, prefix), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
 			const path = prefix + entry.name;
-			if (entry.isDirectory()) found.push(await this.#intermediates(directory, isSource, `${path}/`));
-			else if (entry.isFile() && !isSource.has(path) && !/\.(log|blg|pdf|synctex\.gz|xdv)$/.test(path)) {
+			if (path === ".cache/fontconfig") continue;
+			if (entry.isDirectory()) {
+				const nested = await this.#intermediates(directory, isSource, `${path}/`);
+				if (nested) found.push(nested);
+			} else if (entry.isFile() && !isSource.has(path) && !/\.(log|blg|pdf|synctex\.gz|xdv)$/.test(path)) {
 				const content = await readRegular(join(directory, path), LIMITS.fileBytes);
 				if (content) found.push(JSON.stringify([path, sha256(content)]));
 			}
@@ -958,6 +993,7 @@ export class LatexService {
 		let moved = false;
 		for (const entry of await readdir(join(from, prefix), { withFileTypes: true })) {
 			const path = prefix + entry.name;
+			if (path === ".cache/fontconfig") continue;
 			if (entry.isDirectory()) moved = (await this.#moveIntermediates(from, to, except, protect, `${path}/`)) || moved;
 			else if (entry.isFile() && !except.has(path) && !protect.has(path) && !/\.(log|blg|pdf|synctex\.gz)$/.test(path)) {
 				await mkdir(join(to, prefix), { recursive: true, mode: 0o700 });
@@ -970,7 +1006,9 @@ export class LatexService {
 
 	/** Runs the engine until it needs no further package. */
 	async #engine(work: string, main: string, signal: AbortSignal, progress: (step: string, more?: { done?: number; name?: string }) => void, options: readonly string[] = []): Promise<RunResult> {
+		await this.#toolchain.ensureFontsConf();
 		const { program, cacheDir } = this.#toolchain;
+		await mkdir(join(work, ".cache", "fontconfig"), { recursive: true, mode: 0o700 });
 		const args = ["--color", "never", "-X", "compile", "--untrusted", "--keep-intermediates", "--keep-logs", "--synctex", ...options, "-b", SEALED_BUNDLE_URL, main];
 		const deadline = performance.now() + TOTAL_MS;
 		const stem = main.replace(/\.tex$/, "");
@@ -996,6 +1034,8 @@ export class LatexService {
 			if (++fetched > MAX_FETCHES || performance.now() > deadline) throw new NodeError("limit", "the document needs too many packages");
 			progress("fetch", { name: needed, done: fetched });
 			const added = await this.#toolchain.fetchPackage(needed, signal);
+			await rm(join(work, ".cache", "fontconfig"), { recursive: true, force: true });
+			await mkdir(join(work, ".cache", "fontconfig"), { recursive: true, mode: 0o700 });
 			this.#options.log(`latex: fetched ${added.length} package files for ${needed}`);
 			progress("compile");
 		}
@@ -1006,7 +1046,8 @@ export class LatexService {
 		const text = async (extension: string) => (await readRegular(`${stem}.${extension}`, 16 * MiB))?.toString("utf8") ?? "";
 		const [log, bibLog] = [await text("log"), await text("blg")];
 		const diagnostics = readDiagnostics({ output: run.output, log, bibLog, sources, base: main.includes("/") ? main.slice(0, main.lastIndexOf("/") + 1) : "" });
-		const done = { state: "done", milliseconds, log: (log || run.output).slice(-LATEX_LIMITS.logChars) } as const;
+		const failedRun = run.stopped !== undefined || run.code !== 0;
+		const done = { state: "done", milliseconds, log: collectLog(log, run.output, failedRun) } as const;
 		const failed = (message?: string): DoneResult => ({
 			...done,
 			ok: false,
@@ -1023,7 +1064,10 @@ export class LatexService {
 			}[run.stopped];
 			return { ...done, ok: false, diagnostics: [{ severity: "error", message: why, hints: [] }, ...diagnostics] };
 		}
-		if (run.code !== 0) return failed(`The engine stopped without naming an error (${run.signal ?? `code ${run.code}`}): ${run.output.trim().split("\n").at(-1) ?? ""}`);
+		if (run.code !== 0) {
+			const detail = failureContext(run.output);
+			return failed(`The engine stopped without naming an error (${run.signal ?? `code ${run.code}`})${detail ? `: ${detail}` : ""}`);
+		}
 		const pdf = await readRegular(`${stem}.pdf`, LATEX_LIMITS.pdfBytes);
 		if (!pdf) return failed("The document has no pages.");
 		const synctex = await readRegular(`${stem}.synctex.gz`, LATEX_LIMITS.pdfBytes);
