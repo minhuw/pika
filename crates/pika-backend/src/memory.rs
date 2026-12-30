@@ -1482,6 +1482,166 @@ pub fn handle_forget_note<M: Meta>(
     to_json_value(&written)
 }
 
+/// Renders pinned notes (title, hook, id, and scrubbed body) for exactly `scopes`, capped at
+/// 16 KiB with note bodies truncated on a char boundary (`RFC-014` pinned auto-inject).
+pub fn render_pinned_memory_in_scopes(
+    r: &dyn MetaRead,
+    scopes: &[MemoryScope],
+) -> anyhow::Result<String> {
+    const CAP: usize = 16 * 1024;
+    let mut out = String::new();
+    for raw_scope in scopes {
+        if out.len() >= CAP {
+            break;
+        }
+        let scope = stored_scope(r, raw_scope.clone())?;
+        let mut notes: Vec<MemoryNote> = pinned_notes(r, &scope.key)?;
+        if notes.is_empty() {
+            continue;
+        }
+        notes.sort_by(|a, b| {
+            (category_rank(&a.category), &a.category, a.created_at, &a.id).cmp(&(
+                category_rank(&b.category),
+                &b.category,
+                b.created_at,
+                &b.id,
+            ))
+        });
+        let heading = match scope.kind.as_str() {
+            USER_SCOPE_KEY => "# User memory\n".to_owned(),
+            BOT_SCOPE_KIND => format!("# Bot memory: {}\n", one_line(&scope.label)),
+            ROOM_SCOPE_KIND => format!("# Room memory: {}\n", one_line(&scope.label)),
+            _ => format!("# Project memory: {}\n", one_line(&scope.label)),
+        };
+        if out.len() + heading.len() > CAP {
+            break;
+        }
+        out.push_str(&heading);
+        let mut category: Option<String> = None;
+        for note in &notes {
+            if out.len() >= CAP {
+                break;
+            }
+            if category.as_deref() != Some(note.category.as_str()) {
+                out.push_str(&format!("## {}\n", scrubbed(&note.category, true)));
+                category = Some(note.category.clone());
+            }
+            let header = format!(
+                "- {} \u{2014} {} [{}]\n",
+                scrubbed(&note.title, true),
+                scrubbed(&note.hook, true),
+                note.id
+            );
+            if out.len() + header.len() > CAP {
+                break;
+            }
+            out.push_str(&header);
+            let body = scrubbed(&note.body, false);
+            let remaining = CAP.saturating_sub(out.len());
+            if body.len() <= remaining {
+                out.push_str(&body);
+                if !body.is_empty() && !body.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                let cut = util::cut_bytes(&body, remaining.saturating_sub(1).max(1));
+                out.push_str(cut);
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Like [`handle_view_memory`] but restricted to exactly the caller-authorized `scopes`
+/// (`RFC-014` node-turn verify: never widening to user/room scopes).
+pub fn handle_view_memory_in_scopes<M: Meta>(
+    meta: &M,
+    scopes: &[MemoryScope],
+    mode: ViewMode,
+) -> Result<Value, MemoryError> {
+    let view = meta
+        .read(|r| {
+            let mut stored: Vec<MemoryScope> = Vec::with_capacity(scopes.len());
+            for s in scopes {
+                stored.push(stored_scope(r, s.clone())?);
+            }
+            let (notes, index) = match mode {
+                ViewMode::Full => {
+                    let full = load_groups(r, stored.clone(), false)?;
+                    let idx = Index::new(&load_groups(r, stored.clone(), true)?);
+                    (
+                        full.into_iter().flat_map(|(_, notes)| notes).collect(),
+                        idx,
+                    )
+                }
+                ViewMode::Index => (Vec::new(), Index::new(&load_groups(r, stored.clone(), true)?)),
+            };
+            let mut archival_counts = ArchivalCounts::default();
+            for scope in &stored {
+                let count = archival_count(r, &scope.key)?;
+                match scope.kind.as_str() {
+                    USER_SCOPE_KEY => archival_counts.user = count,
+                    ROOM_SCOPE_KIND => archival_counts.room += count,
+                    BOT_SCOPE_KIND => archival_counts.project += count,
+                    _ => archival_counts.project = count,
+                }
+            }
+            let archival_total =
+                archival_counts.user + archival_counts.project + archival_counts.room;
+            Ok(View {
+                scopes: stored,
+                notes,
+                index,
+                tiers: true,
+                archival_count: archival_total,
+                archival_counts,
+            })
+        })
+        .map_err(MemoryError::from_err)?;
+    to_json_value(&view)
+}
+
+/// Forgets a note strictly within the caller-authorized `scopes` (`RFC-014` node-turn verify).
+#[allow(clippy::too_many_arguments)]
+pub fn handle_forget_note_in_scope<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    device_id: &str,
+    id: &str,
+    scopes: &[MemoryScope],
+    expected_revision: i64,
+    reason: Option<String>,
+    session_id: Option<String>,
+) -> Result<Value, MemoryError> {
+    check_revision(expected_revision)?;
+    let reason = validate_reason(reason.as_deref())?;
+    let session_id = validate_session_id(session_id.as_deref())?;
+    let now = clock.now_ms();
+    let written = meta
+        .tx(|tx| {
+            let mut stored: Vec<MemoryScope> = Vec::with_capacity(scopes.len());
+            for s in scopes {
+                stored.push(stored_scope(tx, s.clone())?);
+            }
+            let author = Author {
+                device: Some(device_id),
+                session_id,
+                provenance: AGENT,
+                sources: Vec::new(),
+                batch_id: None,
+                reason,
+                now,
+            };
+            let note = remove_note(tx, id, expected_revision, &stored, &author)?;
+            let project = (note.scope.kind == PROJECT_SCOPE_KIND)
+                .then(|| note.scope.clone());
+            written_response(tx, note, project)
+        })
+        .map_err(MemoryError::from_tx)?;
+    to_json_value(&written)
+}
+
 pub fn handle_owner_delete_note<M: Meta>(
     meta: &M,
     clock: &dyn Clock,

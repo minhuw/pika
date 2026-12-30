@@ -52,6 +52,7 @@ pub enum EdgeCloudInternalRoute {
     Waits,
     CloudAgent,
     DocBatchAdmit,
+    ConvTools,
 }
 
 impl EdgeCloudInternalRoute {
@@ -65,7 +66,8 @@ impl EdgeCloudInternalRoute {
             | Self::PolicyDecision
             | Self::Waits
             | Self::CloudAgent
-            | Self::DocBatchAdmit => method == "POST",
+            | Self::DocBatchAdmit
+            | Self::ConvTools => method == "POST",
         }
     }
 
@@ -79,7 +81,8 @@ impl EdgeCloudInternalRoute {
             | Self::PolicyDecision
             | Self::Waits
             | Self::CloudAgent
-            | Self::DocBatchAdmit => "POST",
+            | Self::DocBatchAdmit
+            | Self::ConvTools => "POST",
         }
     }
 }
@@ -104,6 +107,7 @@ pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudIntern
         "__internal/cloud-conv/policy-decision" => {
             return Some(EdgeCloudInternalRoute::PolicyDecision);
         }
+        "__internal/cloud-conv/tools" => return Some(EdgeCloudInternalRoute::ConvTools),
         "__internal/cloud-conv/waits" => return Some(EdgeCloudInternalRoute::Waits),
         "__internal/cloud-agent" => return Some(EdgeCloudInternalRoute::CloudAgent),
         "__internal/doc-batch-admit" => return Some(EdgeCloudInternalRoute::DocBatchAdmit),
@@ -468,6 +472,62 @@ pub fn build_approval_deny_command(approval_id: &str, reason: Option<&str>) -> V
     body
 }
 
+/// Inserts `pinnedMemory` into an admit body only when non-empty (RFC-014 drift closure).
+pub fn attach_pinned_memory(body: &mut Value, pinned: Option<String>) {
+    if let Some(p) = pinned
+        && !p.trim().is_empty()
+    {
+        body["pinnedMemory"] = Value::String(p);
+    }
+}
+
+/// Builds docs identity/attribution headers from a verified node turn (RFC-014 §3.1).
+/// Never copies raw client `X-Pika-Docs-*`/`X-Pika-*` turn headers.
+pub fn docs_identity_headers_for_turn(
+    verified: Option<&pika_backend::split_rpc::VerifiedNodeTurnResp>,
+    uid: &str,
+    pairing_gen: Option<i64>,
+) -> Vec<(&'static str, String)> {
+    let Some(v) = verified else { return Vec::new() };
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    if let Some(ref bot_id) = v.bot_id
+        && !bot_id.trim().is_empty()
+    {
+        out.push((pika_backend::docs_auth::HEADER_ACTOR, format!("bot:{bot_id}")));
+    }
+    if let Some(ref eff) = v.docs_max_effect {
+        let s = eff.trim().to_owned();
+        if !s.is_empty() {
+            out.push((pika_backend::docs_auth::HEADER_MAX_EFFECT, s));
+        }
+    }
+    if let Some(pairing_generation) = pairing_gen {
+        out.push((
+            pika_backend::docs_auth::HEADER_ATTRIBUTION_PAIRING_ID,
+            format!("{uid}:{pairing_generation}"),
+        ));
+    }
+    out.push((
+        pika_backend::docs_auth::HEADER_ATTRIBUTION_SESSION_ID,
+        v.session_id.clone(),
+    ));
+    out.push((
+        pika_backend::docs_auth::HEADER_ATTRIBUTION_CONTROLLER_GEN,
+        v.controller_gen.to_string(),
+    ));
+    out.push((
+        pika_backend::docs_auth::HEADER_ATTRIBUTION_ISSUING_ADMISSION_ID,
+        v.issuing_admission_id.clone(),
+    ));
+    if let Some(epoch) = v.bot_epoch {
+        out.push((
+            pika_backend::docs_auth::HEADER_ATTRIBUTION_BOT_EPOCH,
+            epoch.to_string(),
+        ));
+    }
+    out
+}
+
 /// Builds the `ConversationDO POST /__internal/admit` payload when the owner answers a
 /// `bot_question` via `POST /api/v1/attention/:id/resolve` (`action: "answer"`):
 /// `producer: "pika_attention"`, `occurrenceId: "attention_answer:<itemId>"`, `kind: "user_chat"`,
@@ -510,6 +570,8 @@ pub fn build_attention_answer_admit_body(
     if let Some(ref scopes) = lookup.allowed_memory_scopes {
         body["allowedMemoryScopes"] = json!(scopes);
     }
+    let pinned = lookup.pinned_memory.clone();
+    attach_pinned_memory(&mut body, pinned);
     body
 }
 
@@ -1291,6 +1353,7 @@ pub(crate) mod wasm {
         CloudConvDeleteRpcResp, CloudConvListRpcReq, CloudConvListRpcResp, CloudConvMetaRpcReq,
         CloudConvPatchRpcReq, CloudConvPatchRpcResp, CloudConvPauseCutoffAckRpcReq,
         CloudConvPauseCutoffAckRpcResp, CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq,
+        CloudConvToolRpcReq,
         CloudConvReleaseRpcResp, CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp,
         CloudConvRepairCompleteRpcReq, CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq,
         CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp,
@@ -4047,6 +4110,7 @@ pub(crate) mod wasm {
             | EdgeCloudInternalRoute::PauseCutoffAck
             | EdgeCloudInternalRoute::PolicyDecision
             | EdgeCloudInternalRoute::Waits
+            | EdgeCloudInternalRoute::ConvTools
             | EdgeCloudInternalRoute::CloudAgent => {
                 let cid = find_hdr(HEADER_CONV_ID)
                     .map(str::trim)
@@ -4832,6 +4896,63 @@ pub(crate) mod wasm {
                     req_id,
                     Vec::new(),
                     &dispatched,
+                )?))
+            }
+            EdgeCloudInternalRoute::ConvTools => {
+                let body_bytes = match read_request_bounded(req, 512 * 1024).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let tool_req: CloudConvToolRpcReq =
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                ApiError::bad_request("invalid conv tool JSON body"),
+                                req_id,
+                            )?));
+                        }
+                    };
+                if tool_req.conversation_id != conv_id {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-tools",
+                    &tool_req,
+                    512 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
                 )?))
             }
             EdgeCloudInternalRoute::Backend(_)

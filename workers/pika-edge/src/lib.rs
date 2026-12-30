@@ -2949,6 +2949,10 @@ mod entrypoints {
                 );
             }
             let is_ws = matched.id == RouteId::OwnerDocumentLive;
+            let mut turn_verified: Option<(
+                pika_backend::split_rpc::VerifiedNodeTurnResp,
+                Option<i64>,
+            )> = None;
             let scope = if matches!(matched.id, RouteId::AgentDocuments | RouteId::AgentDocument) {
                 if !cfg.agent_enabled {
                     return json_err(404, &req_id, "not_found");
@@ -2971,7 +2975,41 @@ mod entrypoints {
                             &req_id,
                         );
                     }
-                    Ok(node) => DocsScope::Node(node.node_id),
+                    Ok(node) => {
+                        let node_id = node.node_id.clone();
+                        let headers_vec: Vec<(String, String)> =
+                            req.headers().entries().collect();
+                        match pika_backend::split_rpc::NodeTurnAttribution::from_headers(
+                            &headers_vec,
+                        ) {
+                            Ok(Some(attr)) => {
+                                let pairing_gen = attr.pairing_id.as_deref().and_then(|p| {
+                                    p.rsplit(':').next().and_then(|s| s.parse::<i64>().ok())
+                                });
+                                let verified: pika_backend::split_rpc::VerifiedNodeTurnResp =
+                                    match crate::cloud_edge::wasm::call_do_cloud_rpc(
+                                        &stub,
+                                        &resolved.uid,
+                                        &req_id,
+                                        "/__internal/cloud-conv-node-turn-verify",
+                                        &pika_backend::split_rpc::CloudConvNodeTurnVerifyRpcReq {
+                                            node_id: node_id.clone(),
+                                            attribution: attr,
+                                        },
+                                        64 * 1024,
+                                    )
+                                    .await
+                                    {
+                                        Ok(v) => v,
+                                        Err(api) => return api_err_response(api, &req_id),
+                                    };
+                                turn_verified = Some((verified, pairing_gen));
+                            }
+                            Ok(None) => {}
+                            Err(api) => return api_err_response(api, &req_id),
+                        }
+                        DocsScope::Node(node.node_id)
+                    }
                     Err(err) => return do_rpc_err_response(&err, &req_id),
                 }
             } else {
@@ -3022,7 +3060,16 @@ mod entrypoints {
                 return http_resp_to_worker(*resp, &req_id);
             }
             return crate::document_edge::forward_to_documents(
-                req, &env, &cfg, &resolved.uid, &scope, &resolved.rel_path, &query, is_ws, &req_id,
+                req,
+                &env,
+                &cfg,
+                &resolved.uid,
+                &scope,
+                &resolved.rel_path,
+                &query,
+                is_ws,
+                &req_id,
+                turn_verified.as_ref(),
             )
             .await;
         }

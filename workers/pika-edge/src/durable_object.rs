@@ -41,11 +41,20 @@ pub fn prepare_wait_fired_admit_body(
         wait.target_doc_id.as_deref(),
         wait.target_room.as_deref(),
     )?;
-    Ok(Some(crate::cloud_edge::build_wait_fired_admit_body(
+    let pinned = pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+        r,
+        &conv,
+        trigger_kind,
+        wait.target_doc_id.as_deref(),
+        wait.target_room.as_deref(),
+    )?;
+    let mut body = crate::cloud_edge::build_wait_fired_admit_body(
         wait,
         &conv,
         turn_policy.as_ref(),
-    )))
+    );
+    crate::cloud_edge::attach_pinned_memory(&mut body, pinned);
+    Ok(Some(body))
 }
 
 /// Host-testable preparation result for draining a pending `cloud_agent_inbox` wake (`RFC-015` §4.4).
@@ -122,14 +131,23 @@ pub fn prepare_cloud_agent_wake_admit_body(
         binding.as_ref().and_then(|b| b.target_doc_id.as_deref()),
         binding.as_ref().and_then(|b| b.target_room.as_deref()),
     )?;
+    let pinned = pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+        r,
+        &conv,
+        trigger_kind,
+        binding.as_ref().and_then(|b| b.target_doc_id.as_deref()),
+        binding.as_ref().and_then(|b| b.target_room.as_deref()),
+    )?;
+    let mut body = crate::cloud_edge::build_cloud_agent_wake_admit_body(
+        row,
+        &conv,
+        binding.as_ref(),
+        turn_policy.as_ref(),
+    );
+    crate::cloud_edge::attach_pinned_memory(&mut body, pinned);
     Ok(CloudAgentWakePrep::Ready {
         conv_id: conv.id.clone(),
-        body: crate::cloud_edge::build_cloud_agent_wake_admit_body(
-            row,
-            &conv,
-            binding.as_ref(),
-            turn_policy.as_ref(),
-        ),
+        body,
     })
 }
 
@@ -438,13 +456,22 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                 } else {
                     (None, None, None)
                 };
-                let admit_body = crate::cloud_edge::build_doc_batch_admit_body(
+                let pinned =
+                    pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+                        r,
+                        &conv,
+                        TriggerKind::OwnerDocBatch,
+                        Some(doc_id),
+                        None,
+                    )?;
+                let mut admit_body = crate::cloud_edge::build_doc_batch_admit_body(
                     req,
                     &conv.id,
                     conv.project_id.as_deref(),
                     bot_epoch,
                     turn_policy.as_ref(),
                 );
+                crate::cloud_edge::attach_pinned_memory(&mut admit_body, pinned);
                 let (tool_effects, allowed_memory_scopes) = match turn_policy {
                     Some((effects, scopes)) => (Some(effects), Some(scopes)),
                     None => (None, None),
@@ -489,6 +516,7 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
             bot: Box<catalog::BotV2Row>,
             conv: Box<catalog::CloudConversationRow>,
             turn_policy: Option<TurnPolicy>,
+            pinned_memory: Option<String>,
         },
         NeedsCreate(Box<catalog::BotV2Row>),
     }
@@ -530,13 +558,22 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
         match conv.lifecycle_state {
             CloudLifecycleState::Active => {
                 let bot_epoch = Some(bot.bot_epoch.max(1));
-                let admit_body = crate::cloud_edge::build_doc_batch_admit_body(
+                let pinned =
+                    pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+                        r,
+                        &conv,
+                        TriggerKind::OwnerDocBatch,
+                        Some(doc_id),
+                        None,
+                    )?;
+                let mut admit_body = crate::cloud_edge::build_doc_batch_admit_body(
                     req,
                     &conv.id,
                     conv.project_id.as_deref(),
                     bot_epoch,
                     turn_policy.as_ref(),
                 );
+                crate::cloud_edge::attach_pinned_memory(&mut admit_body, pinned);
                 let (tool_effects, allowed_memory_scopes) = match turn_policy {
                     Some((effects, scopes)) => (Some(effects), Some(scopes)),
                     None => (None, None),
@@ -553,11 +590,22 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                     },
                 ))))
             }
-            CloudLifecycleState::Initializing => Ok(Ok(BotLookupState::Initializing {
-                bot: Box::new(bot),
-                conv: Box::new(conv),
-                turn_policy,
-            })),
+            CloudLifecycleState::Initializing => {
+                let pinned_memory =
+                    pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+                        r,
+                        &conv,
+                        TriggerKind::OwnerDocBatch,
+                        Some(doc_id),
+                        None,
+                    )?;
+                Ok(Ok(BotLookupState::Initializing {
+                    bot: Box::new(bot),
+                    conv: Box::new(conv),
+                    turn_policy,
+                    pinned_memory,
+                }))
+            }
             _ => Ok(Ok(BotLookupState::NeedsCreate(Box::new(bot)))),
         }
     });
@@ -578,6 +626,7 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
             bot,
             conv,
             turn_policy,
+            pinned_memory,
         } => {
             let now_ms = clock.now_ms();
             let Some(deadline) = conv.init_deadline_ms.filter(|&d| d > now_ms) else {
@@ -618,13 +667,14 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                 Err(err) => return CloudDoRpcResult::err(err),
             };
             let bot_epoch = Some(bot.bot_epoch.max(1));
-            let admit_body = crate::cloud_edge::build_doc_batch_admit_body(
+            let mut admit_body = crate::cloud_edge::build_doc_batch_admit_body(
                 req,
                 &conv.id,
                 conv.project_id.as_deref(),
                 bot_epoch,
                 turn_policy.as_ref(),
             );
+            crate::cloud_edge::attach_pinned_memory(&mut admit_body, pinned_memory);
             let (tool_effects, allowed_memory_scopes) = match turn_policy {
                 Some((effects, scopes)) => (Some(effects), Some(scopes)),
                 None => (None, None),
@@ -692,11 +742,23 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                     )?),
                     None => None,
                 };
-                Ok((conv, policy))
+                let pinned = match conv.as_ref() {
+                    Some(c) => pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+                        r,
+                        c,
+                        TriggerKind::OwnerDocBatch,
+                        Some(doc_id),
+                        None,
+                    )?,
+                    None => None,
+                };
+                Ok((conv, policy, pinned))
             });
-            let (conv, turn_policy) = match loaded {
-                Ok((Some(c), p)) => (c, p),
-                Ok((None, _)) => return CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+            let (conv, turn_policy, pinned_memory) = match loaded {
+                Ok((Some(c), p, pin)) => (c, p, pin),
+                Ok((None, _, _)) => {
+                    return CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+                }
                 Err(e) => {
                     return CloudDoRpcResult::err(
                         CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
@@ -722,13 +784,14 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                 None => None,
             };
             let bot_epoch = Some(bot.bot_epoch.max(1));
-            let admit_body = crate::cloud_edge::build_doc_batch_admit_body(
+            let mut admit_body = crate::cloud_edge::build_doc_batch_admit_body(
                 req,
                 &conv.id,
                 conv.project_id.as_deref(),
                 bot_epoch,
                 turn_policy.as_ref(),
             );
+            crate::cloud_edge::attach_pinned_memory(&mut admit_body, pinned_memory);
             let (tool_effects, allowed_memory_scopes) = match turn_policy {
                 Some((effects, scopes)) => (Some(effects), Some(scopes)),
                 None => (None, None),
@@ -1072,12 +1135,21 @@ pub fn prepare_webhook_outbox_admit_body(
         None,
         None,
     )?;
-    Ok(Some(crate::cloud_edge::build_webhook_admit_body(
+    let pinned = pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+        r,
+        conv,
+        TriggerKind::ExternalWebhook,
+        None,
+        None,
+    )?;
+    let mut body = crate::cloud_edge::build_webhook_admit_body(
         row,
         conv,
         bot_epoch,
         turn_policy.as_ref(),
-    )))
+    );
+    crate::cloud_edge::attach_pinned_memory(&mut body, pinned);
+    Ok(Some(body))
 }
 
 /// Settles a `bot_webhook_outbox` row after a `ConversationDO POST /__internal/admit` attempt:
@@ -1187,11 +1259,20 @@ pub fn prepare_room_delivery_admit_body(
         None,
         Some(&delivery.room),
     )?;
-    Ok(Some(crate::cloud_edge::build_room_mention_admit_body(
+    let pinned = pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+        r,
+        conv,
+        trigger_kind,
+        None,
+        Some(&delivery.room),
+    )?;
+    let mut body = crate::cloud_edge::build_room_mention_admit_body(
         delivery,
         conv,
         turn_policy.as_ref(),
-    )))
+    );
+    crate::cloud_edge::attach_pinned_memory(&mut body, pinned);
+    Ok(Some(body))
 }
 
 /// Settles or schedules retry backoff for a `relay_cloud_deliveries` row after a
@@ -1471,7 +1552,8 @@ mod wasm_do {
         CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPauseCutoffAckRpcReq,
         CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq, CloudConvRepairBeginRpcReq,
         CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
-        CloudConvWaitAction, CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq, CloudDoRpcError,
+        CloudConvNodeTurnVerifyRpcReq, CloudConvToolRpcReq, CloudConvWaitAction,
+        CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq, CloudDoRpcError,
         CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq,
         CloudMemoryReadRpcReq, CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq,
         HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects,
@@ -1486,7 +1568,8 @@ mod wasm_do {
         do_cloud_conv_get, do_cloud_conv_latch, do_cloud_conv_list,
         do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
         do_cloud_conv_patch, do_cloud_conv_pause_cutoff_ack, do_cloud_conv_policy_decision,
-        do_cloud_conv_release, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
+        do_cloud_conv_node_turn_verify, do_cloud_conv_release, do_cloud_conv_repair_begin,
+        do_cloud_conv_repair_complete, do_cloud_conv_tool,
         do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_conv_wait_settle,
         do_cloud_conv_waits, do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
         do_cloud_maint_defer_disabled, do_cloud_model_sources, do_commit_batch,
@@ -2717,6 +2800,19 @@ mod wasm_do {
                     let resp = do_cloud_conv_policy_decision(meta, &parsed);
                     json_response(200, &resp)
                 }
+                "/__internal/cloud-conv-tools" => {
+                    let parsed: CloudConvToolRpcReq = parse_rpc!(&body);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let id_gen = WasmIdGen::default();
+                    let resp =
+                        do_cloud_conv_tool(meta, &ws_transport, &clock, &id_gen, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-node-turn-verify" => {
+                    let parsed: CloudConvNodeTurnVerifyRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_node_turn_verify(meta, &parsed);
+                    json_response(200, &resp)
+                }
                 "/__internal/cloud-conv-waits" => {
                     let parsed: CloudConvWaitsRpcReq = parse_rpc!(&body);
                     let id_gen = WasmIdGen::default();
@@ -3846,13 +3942,38 @@ mod wasm_do {
                         continue;
                     };
 
-                    let admit_body = crate::cloud_edge::build_schedule_admit_body(
+                    let mut admit_body = crate::cloud_edge::build_schedule_admit_body(
                         &auto,
                         &bot,
                         &conv_id,
                         &occurrence_id,
                         &admission_id,
                     );
+                    {
+                        let sched_trigger = if auto.trigger_kind == "look_around" {
+                            pika_core::policy::TriggerKind::LookAround
+                        } else {
+                            pika_core::policy::TriggerKind::OwnerSchedule
+                        };
+                        let pinned = counted_meta
+                            .read(|r| -> anyhow::Result<Option<String>> {
+                                match catalog::get_cloud_conversation(r, &conv_id)? {
+                                    Some(conv_row) => {
+                                        pika_backend::split_rpc::resolve_bot_pinned_memory_for_trigger(
+                                            r,
+                                            &conv_row,
+                                            sched_trigger,
+                                            None,
+                                            None,
+                                        )
+                                    }
+                                    None => Ok(None),
+                                }
+                            })
+                            .ok()
+                            .flatten();
+                        crate::cloud_edge::attach_pinned_memory(&mut admit_body, pinned);
+                    }
                     let frozen_envelope_json = admit_body.to_string();
                     let content_digest =
                         pika_core::util::sha256_hex(frozen_envelope_json.as_bytes());

@@ -75,9 +75,23 @@ pub(crate) async fn forward_to_documents(
     raw_query: &str,
     is_ws: bool,
     req_id: &str,
+    turn: Option<&(pika_backend::split_rpc::VerifiedNodeTurnResp, Option<i64>)>,
 ) -> Result<Response> {
     if !validate_cloud_uid(uid) {
         return api_err_resp(ApiError::new(400, "unsupported_cloud_uid"), req_id);
+    }
+    if let Some((verified, _)) = turn
+        && verified.bot_id.is_some()
+        && verified.docs_max_effect.is_none()
+        && !req.method().to_string().eq_ignore_ascii_case("GET")
+        && !req.method().to_string().eq_ignore_ascii_case("HEAD")
+    {
+        return api_err_resp(
+            ApiError::new(403, "policy_denied")
+                .with_message("bot turn has no document effect")
+                .with_no_store(),
+            req_id,
+        );
     }
     let Some(secret) = cfg.documents_secret.as_deref() else {
         return api_err_resp(unavailable("PIKA_DOCS_SECRET is not set"), req_id);
@@ -120,6 +134,25 @@ pub(crate) async fn forward_to_documents(
     headers.set(HEADER_SCOPE, &scope.header_value()).map_err(js)?;
     headers.set(HEADER_AUTH, &auth).map_err(js)?;
     headers.set(HEADER_REQ_ID, req_id).map_err(js)?;
+    if let Some((verified, pairing_gen)) = turn {
+        // Synthetic headers only from the verified binding; inbound X-Pika-Docs-*/X-Pika-* are
+        // not copied (allowlist above copies only content-type/accept).
+        for (name, value) in crate::cloud_edge::docs_identity_headers_for_turn(
+            Some(verified),
+            uid,
+            *pairing_gen,
+        ) {
+            headers.set(name, &value).map_err(js)?;
+        }
+        if let Some(ref bot_id) = verified.bot_id
+            && !bot_id.trim().is_empty()
+            && !headers.get(pika_backend::docs_auth::HEADER_ACTOR).map_err(js)?.is_some()
+        {
+            headers
+                .set(pika_backend::docs_auth::HEADER_ACTOR, &format!("bot:{bot_id}"))
+                .map_err(js)?;
+        }
+    }
 
     let init = worker::web_sys::RequestInit::new();
     init.set_method(&method);

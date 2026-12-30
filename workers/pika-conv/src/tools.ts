@@ -161,6 +161,8 @@ export interface BotPolicyDecisionRequest {
 		documentMode?: "direct" | "review";
 		memoryScope?: BotMemoryScopeKind;
 		waitKind?: "timer" | "node_online";
+		relayRoomAction?: "list" | "history" | "send";
+		relaySendTarget?: "room" | "human_or_own_agent" | "bot_dm";
 		execFloor?: "read_only" | "propose_only" | "full";
 	};
 	args?: JsonObject;
@@ -206,6 +208,7 @@ export interface CloudToolHost {
 	// RFC-014 / RFC-015 / RFC-016 optional Bot & approval hooks (defaults safely to Human behavior in unit tests)
 	getOwnerKind?: () => CloudOwnerKind;
 	getBotId?: () => string | null;
+	getProjectId?: () => string | null;
 	getBotEpoch?: () => number;
 	getTriggerKind?: () => TriggerKind | null;
 	getTargetDocId?: () => string | null;
@@ -615,6 +618,770 @@ async function resolveBotToolPolicy(opts: {
 		}
 	}
 	return { kind: "allow" };
+}
+
+type ToolReturn =
+	| { kind: "allow" }
+	| { kind: "park"; value: ToolPark<{ budgetYields: number }> }
+	| { kind: "return"; value: { isError?: boolean; output: Array<{ type: "text"; text: string }> } }
+	| { kind: "ok"; text: string };
+
+function toolError(text: string): { kind: "return"; value: { isError: boolean; output: Array<{ type: "text"; text: string }> } } {
+	return { kind: "return", value: { isError: true, output: [{ type: "text", text }] } };
+}
+
+/**
+ * Concrete-decision gate for argument-dependent Bot tools (RFC-014): when the host can resolve a
+ * dynamic decision, ask it with `{toolName, target, argsHint, args}`; deny -> policy_denied,
+ * ask -> park-style waiting_for_owner via requestToolApproval, allow -> proceed. Without a dynamic
+ * fn, fall back to the static `resolveBotToolPolicy` map. Human owners always allow (static helper
+ * already short-circuits there, and the dynamic path is Bot-only).
+ */
+async function resolveBotConcreteToolPolicy(opts: {
+	host: CloudToolHost;
+	toolName: string;
+	replaySafety: ApprovalReplaySafety;
+	args: JsonObject;
+	normalizedArgs: unknown;
+	target?: { projectId?: string; roomName?: string };
+	argsHint?: BotPolicyDecisionRequest["argsHint"];
+	targetSummary: string;
+	api: { taskId?: unknown; conversationId?: unknown; checkpoint?: unknown; snapshot?: (...a: any[]) => Promise<any> } | undefined;
+	context: unknown;
+}): Promise<ToolReturn> {
+	const ownerKind = opts.host.getOwnerKind?.() ?? "human";
+	if (ownerKind === "human") return { kind: "allow" };
+	if (!opts.host.requestBotPolicyDecision) {
+		return resolveBotToolPolicy({
+			host: opts.host,
+			toolName: opts.toolName,
+			replaySafety: opts.replaySafety,
+			normalizedArgs: opts.normalizedArgs,
+			frozenPolicyTarget: {
+				toolName: opts.toolName,
+				...(opts.target?.projectId ? { targetProjectId: opts.target.projectId } : {}),
+				...(opts.target?.roomName ? { targetRoomName: opts.target.roomName } : {}),
+				...(opts.argsHint ? { argsHint: opts.argsHint } : {}),
+			},
+			targetSummary: opts.targetSummary,
+			api: opts.api,
+			context: opts.context,
+		});
+	}
+	let decision: BotPolicyDecision;
+	try {
+		decision = await opts.host.requestBotPolicyDecision({
+			toolName: opts.toolName,
+			...(opts.target && Object.keys(opts.target).length > 0 ? { target: opts.target } : {}),
+			...(opts.argsHint ? { argsHint: opts.argsHint } : {}),
+			args: opts.args,
+		});
+	} catch (err) {
+		if (err instanceof ServiceBindingBudgetExhaustedError) {
+			return { kind: "park", value: await parkToolForBudgetYield(opts.host, opts.api) };
+		}
+		return toolError(`policy_decision_failed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (decision.effect === "deny") {
+		return toolError(`policy_denied: ${decision.reason ?? `tool "${opts.toolName}" is denied by policy.`}`);
+	}
+	if (decision.effect === "ask") {
+		if (!opts.host.requestToolApproval) {
+			return toolError(`approval_unavailable: tool "${opts.toolName}" requires owner approval.`);
+		}
+		let runEpoch = Number(opts.api?.taskId ?? 0) || 0;
+		try {
+			const live = await opts.api?.snapshot?.(LiveDoc, opts.api.conversationId, opts.context);
+			if (typeof live?.run?.first === "number") runEpoch = live.run.first;
+		} catch {
+			// fallback to taskId-derived epoch
+		}
+		const triggerKind = decision.resolvedTriggerKind ?? opts.host.getTriggerKind?.() ?? null;
+		const targetRoom = decision.resolvedTargetRoom !== undefined ? decision.resolvedTargetRoom : (opts.host.getTargetRoom?.() ?? null);
+		const frozenPolicyTarget: Record<string, unknown> = {
+			...(decision.frozenPolicyTarget ?? {}),
+			toolName: opts.toolName,
+			...(triggerKind ? { triggerKind } : {}),
+			...(targetRoom ? { contextRoom: targetRoom, targetRoom } : {}),
+			...(opts.target?.projectId ? { targetProjectId: opts.target.projectId } : {}),
+			...(opts.target?.roomName ? { targetRoomName: opts.target.roomName } : {}),
+			...(opts.argsHint ? { argsHint: opts.argsHint } : {}),
+		};
+		try {
+			const opened = await opts.host.requestToolApproval({
+				toolName: opts.toolName,
+				taskId: String(opts.api?.taskId ?? "0"),
+				runEpoch,
+				normalizedArgs: opts.normalizedArgs,
+				frozenPolicyTarget,
+				targetSummary: decision.targetSummary ?? opts.targetSummary,
+				replaySafety: opts.replaySafety,
+			});
+			return {
+				kind: "return",
+				value: { output: [{ type: "text", text: JSON.stringify({ status: "waiting_for_owner", approvalId: opened.approvalId, expiresAt: opened.expiresAt }) }] },
+			};
+		} catch (err) {
+			return toolError(`approval_open_failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	return { kind: "allow" };
+}
+
+/**
+ * Shared executor for RFC-014 cloud-conv tools: budget-checked signed POST to
+ * `/__internal/cloud-conv/tools`; response text is clamped as tool output, non-ok becomes
+ * `"<tool> failed (HTTP <status>): ..."`. Returns raw body text on success so callers
+ * (relay_list / relay_status) can filter client-side.
+ */
+async function callCloudConvTool(opts: {
+	host: CloudToolHost;
+	tool: string;
+	args: Record<string, unknown>;
+	api: { taskId?: unknown; checkpoint?: unknown } | undefined;
+	context: { abortSignal?: AbortSignal };
+	ownerApproved?: boolean;
+	consumeBudget?: boolean;
+}): Promise<Exclude<ToolReturn, { kind: "allow" }>> {
+	if (opts.consumeBudget !== false && !opts.host.getServiceBindingBudget().tryConsume("general")) {
+		return { kind: "park", value: await parkToolForBudgetYield(opts.host, opts.api) };
+	}
+	const relPath = "/__internal/cloud-conv/tools";
+	const url = buildEdgeInternalUrl(opts.host.env.PIKA_BASE_PATH, opts.host.uid, relPath);
+	const headers = await signCloudConvHeaders(opts.host.env, {
+		dir: "c2e",
+		uid: opts.host.uid,
+		convId: opts.host.conversationId,
+		method: "POST",
+		relPath,
+		nowMs: opts.host.now(),
+	});
+	const hops = opts.host.getHops?.();
+	const payload: Record<string, unknown> = {
+		conversationId: opts.host.conversationId,
+		taskId: String(opts.api?.taskId ?? "0"),
+		tool: opts.tool,
+		args: opts.args,
+		...(opts.ownerApproved !== undefined ? { ownerApproved: opts.ownerApproved } : {}),
+		...(typeof hops === "number" && Number.isSafeInteger(hops) && hops >= 0 ? { hops } : {}),
+	};
+	const resp = await opts.host.env.PIKA_EDGE.fetch(url, {
+		method: "POST",
+		headers: { ...headers, "content-type": "application/json; charset=utf-8" },
+		body: JSON.stringify(payload),
+		signal: opts.context.abortSignal,
+	});
+	const bodyText = await resp.text();
+	if (!resp.ok) {
+		return toolError(`${opts.tool} failed (HTTP ${resp.status}): ${clampToolText(bodyText, 2048)}`);
+	}
+	return { kind: "ok", text: clampToolText(bodyText, MAX_TOOL_OUTPUT_BYTES) };
+}
+
+function strArg(args: JsonObject, name: string): string {
+	const v = args[name];
+	return typeof v === "string" ? sanitizeWellFormed(v) : "";
+}
+
+function optStrArg(args: JsonObject, name: string): string | undefined {
+	const v = strArg(args, name).trim();
+	return v ? v : undefined;
+}
+
+function textArg(args: JsonObject, name = "text"): string | null {
+	const v = strArg(args, name);
+	if (!v.trim()) return null;
+	if (utf8ByteLength(v) > 32 * 1024) return null;
+	return v;
+}
+
+function strArrayArg(args: JsonObject, name: string): string[] | undefined {
+	const v = args[name];
+	if (!Array.isArray(v)) return undefined;
+	return v.filter((x): x is string => typeof x === "string");
+}
+
+function numArg(args: JsonObject, name: string): number | undefined {
+	const v = args[name];
+	return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : undefined;
+}
+
+function boolArg(args: JsonObject, name: string): boolean | undefined {
+	const v = args[name];
+	return typeof v === "boolean" ? v : undefined;
+}
+
+/** Project target for recall tools: explicit `project` param, else the host project when scoped. */
+function recallProjectTarget(host: CloudToolHost, args: JsonObject): string | undefined {
+	const explicit = optStrArg(args, "project");
+	if (explicit) return explicit;
+	if (strArg(args, "scope").trim() === "project") return host.getProjectId?.() ?? undefined;
+	return undefined;
+}
+
+const MAX_MESSAGE_TEXT_BYTES = 32 * 1024;
+
+export function createRoomReadTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "room_read",
+		description: "Read recent messages from a Pika chatroom.",
+		parameters: {
+			type: "object",
+			properties: {
+				room: { type: "string", description: "Room name to read." },
+				limit: { type: "number", description: "Optional max messages to return." },
+				after: { type: "number", description: "Optional seq; only messages with seq > after." },
+			},
+			required: ["room"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const room = optStrArg(args, "room");
+			if (!room) return toolError("invalid_argument: room_read requires a non-empty room.").value;
+			const limit = numArg(args, "limit");
+			const after = numArg(args, "after");
+			const normalized: Record<string, unknown> = { room, ...(limit !== undefined ? { limit } : {}), ...(after !== undefined ? { after } : {}) };
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "room_read", replaySafety: "safe", args, normalizedArgs: normalized,
+				target: { roomName: room }, targetSummary: `Read room #${room}`, api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "room_read", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRoomPostTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "room_post",
+		description: "Post a message to a Pika chatroom.",
+		parameters: {
+			type: "object",
+			properties: {
+				room: { type: "string", description: "Room name to post to." },
+				text: { type: "string", description: "Message text (at most 32 KiB)." },
+				mentions: { type: "array", items: { type: "string" }, description: "Members to notify (names, session ids, or 'all')." },
+				urgent: { type: "boolean", description: "Steer into mentioned members' active turns." },
+				replyTo: { type: "string", description: "Message id being answered." },
+			},
+			required: ["room", "text"],
+			additionalProperties: false,
+		},
+		replay: "unsafe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const room = optStrArg(args, "room");
+			if (!room) return toolError("invalid_argument: room_post requires a non-empty room.").value;
+			const text = textArg(args);
+			if (!text) return toolError(`invalid_argument: room_post requires non-empty text <= ${MAX_MESSAGE_TEXT_BYTES} bytes.`).value;
+			const mentions = strArrayArg(args, "mentions");
+			const urgent = boolArg(args, "urgent");
+			const replyTo = optStrArg(args, "replyTo");
+			const normalized: Record<string, unknown> = {
+				room, text,
+				...(mentions ? { mentions } : {}),
+				...(urgent !== undefined ? { urgent } : {}),
+				...(replyTo ? { replyTo } : {}),
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "room_post", replaySafety: "unsafe", args, normalizedArgs: normalized,
+				target: { roomName: room }, targetSummary: `Post to room #${room}`, api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "room_post", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRelayRoomTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "relay_room",
+		description: "List Pika chatrooms, read a room's history, or post to a room. `action: \"list\"` lists rooms; `history` reads `room`; `send` posts `text` to `room`.",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["list", "history", "send"], description: "Operation: list, history, or send." },
+				room: { type: "string", description: "Room name (required for history and send)." },
+				text: { type: "string", description: "Message text when action is 'send' (at most 32 KiB)." },
+				mentions: { type: "array", items: { type: "string" }, description: "Members to notify when action is 'send'." },
+				urgent: { type: "boolean", description: "Steer into mentioned members' active turns when action is 'send'." },
+				replyTo: { type: "string", description: "Message id being answered when action is 'send'." },
+				limit: { type: "number", description: "Max messages in 'history' (default 50, max 200)." },
+				after: { type: "number", description: "Only messages with seq > after in 'history'." },
+			},
+			required: ["action"],
+			additionalProperties: false,
+		},
+		replay: "unsafe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const actionRaw = strArg(args, "action").trim();
+			if (actionRaw !== "list" && actionRaw !== "history" && actionRaw !== "send") {
+				return toolError('invalid_argument: relay_room action must be "list", "history", or "send".').value;
+			}
+			const action = actionRaw;
+			const room = optStrArg(args, "room");
+			if (action !== "list" && !room) {
+				return toolError(`invalid_argument: relay_room (${action}) requires a room name.`).value;
+			}
+			let text: string | undefined;
+			if (action === "send") {
+				const t = textArg(args);
+				if (!t) return toolError(`invalid_argument: relay_room (send) requires non-empty text <= ${MAX_MESSAGE_TEXT_BYTES} bytes.`).value;
+				text = t;
+			}
+			const mentions = strArrayArg(args, "mentions");
+			const urgent = boolArg(args, "urgent");
+			const replyTo = optStrArg(args, "replyTo");
+			const limitRaw = numArg(args, "limit");
+			const limit = limitRaw !== undefined && limitRaw > 0 ? Math.min(200, limitRaw) : undefined;
+			const afterRaw = numArg(args, "after");
+			const after = afterRaw !== undefined && afterRaw > 0 ? afterRaw : undefined;
+			const normalized: Record<string, unknown> = {
+				action,
+				...(room ? { room } : {}),
+				...(text !== undefined ? { text } : {}),
+				...(mentions ? { mentions } : {}),
+				...(urgent !== undefined ? { urgent } : {}),
+				...(replyTo ? { replyTo } : {}),
+				...(limit !== undefined ? { limit } : {}),
+				...(after !== undefined ? { after } : {}),
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "relay_room", replaySafety: action === "send" ? "unsafe" : "safe", args, normalizedArgs: normalized,
+				...(room ? { target: { roomName: room } } : {}),
+				argsHint: { relayRoomAction: action },
+				targetSummary: action === "list" ? "List relay rooms" : `${action === "send" ? "Post to" : "Read"} room #${room}`,
+				api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "relay_room", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRelayListTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "relay_list",
+		description: "List other Pika sessions reachable through relay. Optional filters: device and project match exactly (case-insensitive); query matches handle, id, name, title, or working directory (case-insensitive substring).",
+		parameters: {
+			type: "object",
+			properties: {
+				device: { type: "string", description: "Only sessions on this device (its name or id)." },
+				project: { type: "string", description: "Only sessions in this project." },
+				query: { type: "string", description: "Text to find in the session's handle, id, name, title, or working directory." },
+			},
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const device = optStrArg(args, "device");
+			const project = optStrArg(args, "project");
+			const query = optStrArg(args, "query");
+			const normalized: Record<string, unknown> = {
+				...(device ? { device } : {}),
+				...(project ? { project } : {}),
+				...(query ? { query } : {}),
+			};
+			const gate = await resolveBotToolPolicy({
+				host, toolName: "relay_list", replaySafety: "safe", normalizedArgs: normalized,
+				frozenPolicyTarget: { toolName: "relay_list" }, targetSummary: "List relay sessions", api, context,
+			});
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "relay_list", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(res.text);
+			} catch {
+				return { output: [{ type: "text", text: res.text }] };
+			}
+			const items = parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items)
+				? ((parsed as { items: unknown[] }).items)
+				: null;
+			if (!items) return { output: [{ type: "text", text: res.text }] };
+			const lower = (v: unknown) => (typeof v === "string" ? v.toLowerCase() : "");
+			const filtered = items.filter((it) => {
+				if (!it || typeof it !== "object") return false;
+				const s = it as Record<string, unknown>;
+				if (device && ![s.deviceName, s.device].some((v) => lower(v) === lower(device))) return false;
+				if (project && lower(s.project) !== lower(project)) return false;
+				if (query) {
+					const q = lower(query);
+					if (![s.handle, s.id, s.name, s.title, s.cwd].some((v) => lower(v).includes(q))) return false;
+				}
+				return true;
+			});
+			return { output: [{ type: "text", text: clampToolText(JSON.stringify({ items: filtered })) }] };
+		},
+	});
+}
+
+export function createRelayStatusTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "relay_status",
+		description: "Show delivery state of relay messages sent by this conversation. Pass `id` for one message.",
+		parameters: {
+			type: "object",
+			properties: { id: { type: "string", description: "A message id from relay_send." } },
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const id = optStrArg(args, "id");
+			const normalized: Record<string, unknown> = { ...(id ? { id } : {}) };
+			const gate = await resolveBotToolPolicy({
+				host, toolName: "relay_status", replaySafety: "safe", normalizedArgs: normalized,
+				frozenPolicyTarget: { toolName: "relay_status" }, targetSummary: "Relay delivery status", api, context,
+			});
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "relay_status", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			if (!id) return { output: [{ type: "text", text: res.text }] };
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(res.text);
+			} catch {
+				return { output: [{ type: "text", text: res.text }] };
+			}
+			const items = parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items)
+				? ((parsed as { items: unknown[] }).items)
+				: null;
+			if (!items) return { output: [{ type: "text", text: res.text }] };
+			const filtered = items.filter((it) => it && typeof it === "object" && (it as Record<string, unknown>).id === id);
+			return { output: [{ type: "text", text: clampToolText(JSON.stringify({ items: filtered })) }] };
+		},
+	});
+}
+
+export function createRelaySendTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "relay_send",
+		description: "Send a text message to another Pika session (`to`) or to a chatroom (`room`, or `to: \"#room\"`). Direct messages to Bots are refused; coordinate via a room instead.",
+		parameters: {
+			type: "object",
+			properties: {
+				to: { type: "string", description: "Target session's name or id (or #roomName for a chatroom)." },
+				room: { type: "string", description: "Chatroom name to post to (alternative to `to`)." },
+				mentions: { type: "array", items: { type: "string" }, description: "In a chatroom, members to notify." },
+				text: { type: "string", description: "Message text (at most 32 KiB)." },
+				urgent: { type: "boolean", description: "Steer into the target's current turn." },
+				replyTo: { type: "string", description: "Id of the relay message this answers." },
+			},
+			required: ["text"],
+			additionalProperties: false,
+		},
+		replay: "unsafe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const textRaw = textArg(args);
+			if (!textRaw) return toolError(`invalid_argument: relay_send requires non-empty text <= ${MAX_MESSAGE_TEXT_BYTES} bytes.`).value;
+			const rawTo = optStrArg(args, "to") ?? "";
+			const roomParam = optStrArg(args, "room")?.replace(/^#+/, "");
+			let room: string | undefined;
+			let sendTarget: "room" | "human_or_own_agent" | "bot_dm";
+			if (roomParam) {
+				room = roomParam;
+				sendTarget = "room";
+			} else if (rawTo.startsWith("#")) {
+				room = rawTo.replace(/^#+/, "");
+				if (!room) return toolError("invalid_argument: relay_send requires either `to` or `room`.").value;
+				sendTarget = "room";
+			} else if (rawTo) {
+				if (/^actor:bot:/.test(rawTo) || /^bot:/.test(rawTo) || /^bot_/.test(rawTo)) {
+					sendTarget = "bot_dm";
+				} else {
+					sendTarget = "human_or_own_agent";
+				}
+			} else {
+				return toolError("invalid_argument: relay_send requires either `to` (a name or session id) or `room` (a chatroom name).").value;
+			}
+			if (sendTarget === "bot_dm") {
+				return toolError("policy_denied: bot_dm_refused_use_room: direct messages to Bots are refused; coordinate via #room.").value;
+			}
+			const mentions = strArrayArg(args, "mentions");
+			const urgent = boolArg(args, "urgent");
+			const replyTo = optStrArg(args, "replyTo");
+			const normalized: Record<string, unknown> = {
+				...(rawTo ? { to: rawTo } : {}),
+				...(room ? { room } : {}),
+				...(mentions ? { mentions } : {}),
+				text: textRaw,
+				...(urgent !== undefined ? { urgent } : {}),
+				...(replyTo ? { replyTo } : {}),
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "relay_send", replaySafety: "unsafe", args, normalizedArgs: normalized,
+				...(room ? { target: { roomName: room } } : {}),
+				argsHint: { relaySendTarget: sendTarget },
+				targetSummary: sendTarget === "room" ? `Send to room #${room}` : `Send relay message to ${rawTo}`,
+				api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "relay_send", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRecallSearchTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "recall_search",
+		description: "Search the user's past Pika sessions for text in prompts, answers, tool calls, and tool results. Every word of `query` must match.",
+		parameters: {
+			type: "object",
+			properties: {
+				query: { type: "string", description: "Words that must all match." },
+				scope: { type: "string", enum: ["all", "project"], description: '"all" (default) searches every project; "project" only the current one.' },
+				project: { type: "string", description: "Search only this project; wins over scope." },
+				sort: { type: "string", enum: ["relevance", "newest"], description: 'Sort order (default "relevance").' },
+				limit: { type: "number", description: "At most this many sessions (default 8, 1..20)." },
+			},
+			required: ["query"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const query = strArg(args, "query").trim();
+			if (!query) return toolError("invalid_argument: recall_search needs a non-empty query.").value;
+			const scopeRaw = strArg(args, "scope").trim();
+			const scope = scopeRaw === "project" ? "project" : "all";
+			const project = recallProjectTarget(host, args);
+			const sortRaw = strArg(args, "sort").trim();
+			const sort = sortRaw === "newest" ? "newest" : "relevance";
+			const limit = Math.min(20, Math.max(1, numArg(args, "limit") ?? 8));
+			const normalized: Record<string, unknown> = {
+				query, scope, sort, limit,
+				...(project ? { project } : {}),
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "recall_search", replaySafety: "safe", args, normalizedArgs: normalized,
+				...(project ? { target: { projectId: project } } : {}),
+				targetSummary: `Search past sessions: ${query.slice(0, 80)}`, api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "recall_search", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRecallReadTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "recall_read",
+		description: "Read one past Pika session by sessionId: a turn overview, entries around `seq`, or sequential entries from `fromSeq`. Use only one range; two or more nonzero values are an error.",
+		parameters: {
+			type: "object",
+			properties: {
+				sessionId: { type: "string", description: "The full session ID." },
+				seq: { type: "number", description: "Entries around this seq." },
+				fromSeq: { type: "number", description: "Sequential entries starting at this seq." },
+				fromTurn: { type: "number", description: "The overview's first turn." },
+			},
+			required: ["sessionId"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const sessionId = optStrArg(args, "sessionId");
+			if (!sessionId) return toolError("invalid_argument: recall_read needs a sessionId.").value;
+			const seq = numArg(args, "seq");
+			const fromSeq = numArg(args, "fromSeq");
+			const fromTurn = numArg(args, "fromTurn");
+			const nonzero = [seq, fromSeq, fromTurn].filter((v) => v !== undefined && v !== 0).length;
+			if (nonzero > 1) {
+				return toolError("invalid_argument: recall_read: choose either seq, fromTurn, or fromSeq, not multiple nonzero ranges.").value;
+			}
+			const normalized: Record<string, unknown> = {
+				sessionId,
+				...(seq !== undefined ? { seq } : {}),
+				...(fromSeq !== undefined ? { fromSeq } : {}),
+				...(fromTurn !== undefined ? { fromTurn } : {}),
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "recall_read", replaySafety: "safe", args, normalizedArgs: normalized,
+				targetSummary: `Read past session ${sessionId}`, api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "recall_read", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createRecallHerderTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "recall_herder",
+		description: "List past Herder runs, newest first, or read one by runId.",
+		parameters: {
+			type: "object",
+			properties: {
+				runId: { type: "string", description: "Read this run instead of listing runs." },
+				fromEvent: { type: "number", description: "With runId: the journal's first event (default 0)." },
+				scope: { type: "string", enum: ["all", "project"], description: 'Listing: "all" lists every project; "project" only the current one.' },
+				project: { type: "string", description: "Listing: only this project's runs; wins over scope." },
+				limit: { type: "number", description: "At most this many runs (default 10, 1..50)." },
+			},
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const runId = optStrArg(args, "runId");
+			const fromEvent = numArg(args, "fromEvent");
+			const scopeRaw = strArg(args, "scope").trim();
+			const scope = scopeRaw === "project" ? "project" : "all";
+			const project = recallProjectTarget(host, args);
+			const limitRaw = numArg(args, "limit");
+			const limit = Math.min(50, Math.max(1, limitRaw ?? 10));
+			const normalized: Record<string, unknown> = {
+				...(runId ? { runId } : {}),
+				...(fromEvent !== undefined ? { fromEvent } : {}),
+				scope,
+				...(project ? { project } : {}),
+				limit,
+			};
+			const gate = await resolveBotConcreteToolPolicy({
+				host, toolName: "recall_herder", replaySafety: "safe", args, normalizedArgs: normalized,
+				...(project ? { target: { projectId: project } } : {}),
+				targetSummary: runId ? `Read Herder run ${runId}` : "List Herder runs", api, context,
+			});
+			if (gate.kind === "park") return gate.value;
+			if (gate.kind === "return") return gate.value;
+			const res = await callCloudConvTool({ host, tool: "recall_herder", args: normalized, api, context });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
+}
+
+export function createCloudMemoryForgetTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "memory_forget",
+		description: "Forget a Pika memory note by id and its current revision. The note leaves the index for later sessions; its history stays on the server.",
+		parameters: {
+			type: "object",
+			properties: {
+				id: { type: "string", description: "The note id from memory_read." },
+				expectedRevision: { type: "number", description: "The note's current revision from memory_read." },
+				scopeKey: {
+					type: "string",
+					description:
+						'Optional Bot memory scope key ("user" | "bot:<botId>" | "project:<id>" | "room:<room>"). Rejected in human conversations.',
+				},
+				reason: { type: "string", description: "Optional reason for forgetting the note." },
+			},
+			required: ["id", "expectedRevision"],
+			additionalProperties: false,
+		},
+		replay: "unsafe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			const id = optStrArg(args, "id");
+			if (!id) return toolError("invalid_argument: memory_forget needs the id of a note; memory_read lists them.").value;
+			const expectedRevision = numArg(args, "expectedRevision");
+			if (expectedRevision === undefined) return toolError("invalid_argument: memory_forget needs expectedRevision.").value;
+			const reason = optStrArg(args, "reason");
+			let scopeKey = "user";
+			let gateArgs: JsonObject = args;
+			if (ownerKind !== "human") {
+				const parsed = parseBotMemoryScopeKey(args.scopeKey);
+				if (!parsed.ok) return toolError(parsed.error).value;
+				scopeKey = parsed.value.scopeKey;
+				const ownBotId = host.getBotId?.() ?? null;
+				if (parsed.value.targetBotId !== undefined && ownBotId && parsed.value.targetBotId !== ownBotId) {
+					return toolError(`policy_denied: bot "${ownBotId}" cannot access memory scope "${scopeKey}".`).value;
+				}
+				gateArgs = { ...args, scopeKey };
+				const normalized: Record<string, unknown> = { id, expectedRevision, scopeKey, ...(reason ? { reason } : {}) };
+				const target: { projectId?: string; roomName?: string } = {};
+				if (parsed.value.targetProjectId) target.projectId = parsed.value.targetProjectId;
+				if (parsed.value.targetRoomName) target.roomName = parsed.value.targetRoomName;
+				const gate = await resolveBotConcreteToolPolicy({
+					host, toolName: "memory_forget", replaySafety: "unsafe", args: gateArgs, normalizedArgs: normalized,
+					...(Object.keys(target).length > 0 ? { target } : {}),
+					argsHint: { memoryScope: parsed.value.memoryScope },
+					targetSummary: `Forget memory note ${id} (${scopeKey})`, api, context,
+				});
+				if (gate.kind === "park") return gate.value;
+				if (gate.kind === "return") return gate.value;
+			} else {
+				if (args.scopeKey !== undefined) {
+					return toolError('Forbidden parameter "scopeKey": cloud memory_forget is locked to user scope.').value;
+				}
+				if (!host.getToolsConfig().memory) {
+					return toolError("memory_forget is disabled for this conversation.").value;
+				}
+				if (host.getDataAccessMode() === "external_tools") {
+					return toolError("memory_tainted: cannot forget private memory after external tools were enabled.").value;
+				}
+			}
+			if (!host.getServiceBindingBudget().tryConsume("general")) {
+				return parkToolForBudgetYield(host, api);
+			}
+			if (ownerKind === "human" && host.getDataAccessMode() === "unrestricted") {
+				try {
+					await host.setDataAccessMode("private_memory", "memory");
+				} catch (err) {
+					if (err instanceof ServiceBindingBudgetExhaustedError) return parkToolForBudgetYield(host, api);
+					return toolError("memory_tainted: failed to acquire private_memory latch.").value;
+				}
+				if (host.getDataAccessMode() !== "private_memory") {
+					return toolError("memory_tainted: cannot forget private memory after external tools were enabled.").value;
+				}
+			}
+			const normalizedArgs: Record<string, unknown> = {
+				id, expectedRevision, scopeKey,
+				...(reason ? { reason } : {}),
+			};
+			const res = await callCloudConvTool({ host, tool: "memory_forget", args: normalizedArgs, api, context, consumeBudget: false });
+			if (res.kind === "park") return res.value;
+			if (res.kind === "return") return res.value;
+			if (ownerKind === "human") await host.setDataAccessMode("private_memory");
+			return { output: [{ type: "text", text: res.text }] };
+		},
+	});
 }
 
 export function createCloudMemoryReadTool(host: CloudToolHost): ToolRegistration<any, any, any> {
@@ -1802,6 +2569,16 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 			createRemoteMcpTool(host),
 			createBotReportNeedTool(host),
 			createBotProposeMemoryTool(host),
+			createRoomReadTool(host),
+			createRoomPostTool(host),
+			createRelayRoomTool(host),
+			createRelayListTool(host),
+			createRelayStatusTool(host),
+			createRelaySendTool(host),
+			createRecallSearchTool(host),
+			createRecallReadTool(host),
+			createRecallHerderTool(host),
+			createCloudMemoryForgetTool(host),
 			...createDocumentTools(host, parkToolForBudgetYield),
 			...createCloudAgentTools(host, parkToolForBudgetYield),
 		],

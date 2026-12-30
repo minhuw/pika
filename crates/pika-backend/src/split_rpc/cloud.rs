@@ -24,7 +24,8 @@ use pika_core::catalog::{
     WaitState,
 };
 pub use pika_core::catalog::CloudToolsConfig;
-use pika_core::memory_search::MemoryScope;
+use pika_core::memory_search::{MemoryScope, resolve_target_scope};
+use pika_core::read_pin::ReadScope;
 use pika_core::model_catalog::ModelCatalogResponse;
 use pika_core::policy::{
     Actor, AgentControllerBinding, AgentExecFloor, BotPreset, Capability, DocumentWriteMode,
@@ -51,7 +52,17 @@ use crate::cloud_auth::{
 };
 use crate::memory::{
     create_cloud_archival_note_in_scope_tx, create_cloud_archival_note_tx,
-    read_cloud_scoped_memory_bounded_tx, read_cloud_user_memory_bounded_tx,
+    handle_forget_note_in_scope, read_cloud_scoped_memory_bounded_tx,
+    read_cloud_user_memory_bounded_tx, render_pinned_memory_in_scopes,
+};
+use crate::read::{
+    HerderListQuery, ReadError as CloudReadError, SessionListQuery, handle_get_session,
+    handle_herder_runs, handle_list_sessions,
+};
+use crate::ws_hub::{
+    CloudBotRoomPostInput, HubHttpError, PostRelayMessageInput, http_relay_events,
+    http_relay_post_message, http_relay_room_detail, http_relay_rooms_list_with_options,
+    http_relay_sessions, post_cloud_bot_room_message,
 };
 use crate::vault::{
     CloudDirectProviderPlain, MAX_CLOUD_CONTEXT_WINDOW, MAX_CLOUD_MAX_TOKENS,
@@ -3760,6 +3771,77 @@ pub fn resolve_bot_turn_policy_for_trigger(
     Ok(Some((tool_effects, memory_vis.allowed_read_scopes)))
 }
 
+fn pinned_scopes_from_auto_inject(auto_inject_scopes: &[String]) -> Vec<MemoryScope> {
+    let mut out: Vec<MemoryScope> = Vec::new();
+    for raw in auto_inject_scopes {
+        if let Ok(scope) = resolve_target_scope(raw, None)
+            && !out.iter().any(|s: &MemoryScope| s.key == scope.key)
+        {
+            out.push(scope);
+        }
+    }
+    out
+}
+
+/// Renders pinned notes for `auto_inject_scopes` ONLY (never the broader `allowed_read_scopes`),
+/// returning `None` when the render is empty (`RFC-014` pinned auto-inject).
+fn bot_pinned_memory_for_context(
+    r: &dyn MetaRead,
+    ctx: &PolicyContext,
+) -> anyhow::Result<Option<String>> {
+    let visibility = resolve_bot_memory_visibility_for_context(ctx);
+    let scopes = pinned_scopes_from_auto_inject(&visibility.auto_inject_scopes);
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+    let rendered = render_pinned_memory_in_scopes(r, &scopes)?;
+    if rendered.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rendered))
+    }
+}
+
+/// Resolves pinned auto-inject memory for a Bot turn under `trigger_kind` (`RFC-014`).
+/// Returns `None` for Human conversations, trigger/trust mismatches, and missing/disabled/paused Bots.
+pub fn resolve_bot_pinned_memory_for_trigger(
+    r: &dyn MetaRead,
+    conv: &CloudConversationRow,
+    trigger_kind: TriggerKind,
+    target_doc_id: Option<&str>,
+    target_room: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(ref bid) = conv.bot_id else {
+        return Ok(None);
+    };
+    let trust_class = to_policy_trust_class(conv.trust_class);
+    if trigger_kind.expected_trust_class() != trust_class {
+        return Ok(None);
+    }
+    let Some(bot) = catalog::get_bot_by_id(r, bid)? else {
+        return Ok(None);
+    };
+    if !bot.enabled || bot.paused {
+        return Ok(None);
+    }
+    let bot_projects = catalog::list_bot_projects(r, bid)?;
+    let preset = BotPreset::parse(&bot.preset).unwrap_or(BotPreset::Proposer);
+    let ctx = PolicyContext {
+        origin: ExecutionOrigin::CloudBot,
+        actor: Actor::bot(bot.bot_id),
+        preset,
+        trigger_kind,
+        trust_class,
+        conversation_id: conv.id.clone(),
+        project_id: conv.project_id.clone(),
+        bot_projects,
+        target_doc_id: clean_non_empty_opt_str(target_doc_id),
+        target_room: clean_non_empty_opt_str(target_room),
+        bot_epoch: Some(u64::try_from(bot.bot_epoch.max(1)).unwrap_or(1)),
+    };
+    bot_pinned_memory_for_context(r, &ctx)
+}
+
 pub fn do_cloud_conv_config<M: Meta>(
     meta: &M,
     worker_cfg: &WorkerConfig,
@@ -3964,6 +4046,24 @@ pub fn do_cloud_conv_config<M: Meta>(
                 };
                 let tool_effects = resolve_conversation_tool_effects(&ctx, None);
                 let memory_vis = resolve_bot_memory_visibility_for_context(&ctx);
+                // Pinned auto-inject (`RFC-014`): only `auto_inject_scopes`, only for an enabled,
+                // unpaused Bot; paused/disabled bots omit the key entirely.
+                if bot.enabled && !bot.paused {
+                    let scopes = pinned_scopes_from_auto_inject(&memory_vis.auto_inject_scopes);
+                    let pinned = meta.read(|r| render_pinned_memory_in_scopes(r, &scopes));
+                    match pinned {
+                        Ok(rendered) if !rendered.trim().is_empty() => {
+                            payload["pinnedMemory"] = Value::String(rendered);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return CloudDoRpcResult::err(
+                                CloudDoRpcError::new(500, "internal_error")
+                                    .with_message(e.to_string()),
+                            );
+                        }
+                    }
+                }
                 payload["botId"] = Value::String(bot.bot_id);
                 payload["botSlug"] = Value::String(bot.slug);
                 payload["botPreset"] = Value::String(bot.preset);
@@ -5969,6 +6069,8 @@ pub struct AttentionLookupRpcResp {
     pub tool_effects: Option<BTreeMap<String, PolicyEffect>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_memory_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_memory: Option<String>,
 }
 
 /// Fetches a single `AttentionItem` plus owning Conversation/Bot context (`POST /__internal/attention-lookup`)
@@ -6015,15 +6117,19 @@ pub fn do_attention_lookup<M: Meta>(
                     .filter(|tk| tk.expected_trust_class() == expected_trust)
                     .unwrap_or_else(|| default_trigger_for_trust(expected_trust))
             });
-            let (tool_effects, allowed_memory_scopes) = match (conv.as_ref(), trigger_kind) {
-                (Some(c), Some(tk)) => {
-                    match resolve_bot_turn_policy_for_trigger(&rt, c, tk, None, None)? {
-                        Some((effects, scopes)) => (Some(effects), Some(scopes)),
-                        None => (None, None),
+            let (tool_effects, allowed_memory_scopes, pinned_memory) =
+                match (conv.as_ref(), trigger_kind) {
+                    (Some(c), Some(tk)) => {
+                        let pinned = resolve_bot_pinned_memory_for_trigger(
+                            &rt, c, tk, None, None,
+                        )?;
+                        match resolve_bot_turn_policy_for_trigger(&rt, c, tk, None, None)? {
+                            Some((effects, scopes)) => (Some(effects), Some(scopes), pinned),
+                            None => (None, None, None),
+                        }
                     }
-                }
-                _ => (None, None),
-            };
+                    _ => (None, None, None),
+                };
             Ok(Ok(AttentionLookupRpcResp {
                 item_id: item.item_id,
                 kind: item.kind,
@@ -6037,6 +6143,7 @@ pub fn do_attention_lookup<M: Meta>(
                 bot_epoch: bot.map(|b| b.bot_epoch),
                 tool_effects,
                 allowed_memory_scopes,
+                pinned_memory,
             }))
         },
     );
@@ -7397,6 +7504,1067 @@ pub fn do_cloud_conv_bot_budget_record<M: Meta>(
     match res {
         Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
         Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// RFC-014 Cloud Conv Tool Execution (`POST /__internal/cloud-conv-tools`)
+// ============================================================================
+//
+// Meta-side execution only: room/relay/memory paths are meta-backed, but recall
+// entries/turns/trace and herder detail event bodies live in Objects and are NOT
+// reachable from PikaDO. `recall_read` therefore returns the meta-side session
+// overview (`handle_get_session`), `recall_herder` returns the meta-side run list
+// (`handle_herder_runs`), and herder detail returns 501 `recall_requires_edge_reads`.
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvToolRpcReq {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub owner_approved: bool,
+    #[serde(default)]
+    pub hops: i64,
+}
+
+fn bad_tool_args(msg: impl Into<String>) -> CloudDoRpcError {
+    CloudDoRpcError::new(400, "bad_request").with_message(msg.into())
+}
+
+fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn arg_u64(args: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_u64))
+}
+
+fn arg_bool(args: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_bool))
+}
+
+fn arg_str_vec(args: &Value, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        if let Some(arr) = args.get(*k).and_then(Value::as_array) {
+            return arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn hub_err_to_rpc(e: HubHttpError) -> CloudDoRpcError {
+    CloudDoRpcError::new(e.status, e.error)
+}
+
+fn read_err_to_rpc(e: CloudReadError) -> CloudDoRpcError {
+    let api: ApiError = e.into();
+    CloudDoRpcError::from_api(api)
+}
+
+fn policy_hint_for_tool(tool: &str, args: &Value) -> ToolArgsHint {
+    let mut hint = ToolArgsHint::default();
+    match tool {
+        "memory_read" | "memory_save" | "memory_forget" => {
+            if let Some(raw) = arg_str(args, &["memoryScope", "scopeKind", "scope"])
+                .or_else(|| arg_str(args, &["scopeKey"]).and_then(|k| MemoryScopeKind::parse_scope_key(k).map(|(kind, _)| kind.as_str())))
+            {
+                hint.memory_scope = match raw {
+                    "bot" => Some(MemoryScopeKind::Bot),
+                    "project" => Some(MemoryScopeKind::Project),
+                    "room" => Some(MemoryScopeKind::Room),
+                    "user" => Some(MemoryScopeKind::User),
+                    _ => None,
+                };
+            }
+            if hint.memory_scope.is_none()
+                && let Some(sk) = arg_str(args, &["scopeKey", "scope_key"])
+                && let Some((kind, _)) = MemoryScopeKind::parse_scope_key(sk)
+            {
+                hint.memory_scope = Some(kind);
+            }
+        }
+        "relay_room" => {
+            let action = arg_str(args, &["action", "relayRoomAction"])
+                .unwrap_or("send");
+            hint.relay_room_action = match action {
+                "list" => Some(RelayRoomAction::List),
+                "history" => Some(RelayRoomAction::History),
+                _ => Some(RelayRoomAction::Send),
+            };
+        }
+        "relay_send" => {
+            let target = arg_str(args, &["target", "relaySendTarget", "kind"]);
+            let room = arg_str(args, &["room", "roomName"]);
+            hint.relay_send_target = match target {
+                Some("bot_dm") => Some(RelaySendTarget::BotDm),
+                Some("room") => Some(RelaySendTarget::Room),
+                Some(_) => Some(RelaySendTarget::HumanOrOwnAgent),
+                None if room.is_some() || arg_str(args, &["to"]).is_some_and(|t| t.starts_with('#')) => {
+                    Some(RelaySendTarget::Room)
+                }
+                None => Some(RelaySendTarget::HumanOrOwnAgent),
+            };
+            if hint.relay_send_target == Some(RelaySendTarget::HumanOrOwnAgent)
+                && let Some(to) = arg_str(args, &["to", "targetId", "sessionId"])
+                && (to.starts_with("bot:") || to.starts_with("actor:bot:") || to.starts_with("bot_"))
+            {
+                hint.relay_send_target = Some(RelaySendTarget::BotDm);
+            }
+        }
+        _ => {}
+    }
+    hint
+}
+
+fn check_policy_decision(
+    decision: PolicyDecision,
+    owner_approved: bool,
+) -> Result<(), CloudDoRpcError> {
+    match decision.effect {
+        PolicyEffect::Deny => Err(CloudDoRpcError::new(403, "policy_denied")
+            .with_message(decision.reason)
+            .with_details(json!({ "reason": decision.reason }))),
+        PolicyEffect::Ask if !owner_approved => {
+            Err(CloudDoRpcError::new(403, "approval_required")
+                .with_message(decision.reason)
+                .with_details(json!({ "reason": decision.reason })))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn authorize_bot_memory_forget_scope(
+    r: &dyn MetaRead,
+    conv: &CloudConversationRow,
+    bot: &catalog::BotV2Row,
+    args: &Value,
+    owner_approved: bool,
+) -> Result<MemoryScope, CloudDoRpcError> {
+    let raw_scope_key = arg_str(args, &["scopeKey", "scope_key", "memoryScopeKey"])
+        .unwrap_or("user");
+    let Some((scope_kind, scope_target_id)) = MemoryScopeKind::parse_scope_key(raw_scope_key)
+    else {
+        return Err(CloudDoRpcError::new(400, "invalid_scope_key")
+            .with_message(format!("invalid memory scopeKey {raw_scope_key:?}")));
+    };
+    let target_scope = match (scope_kind, scope_target_id) {
+        (MemoryScopeKind::User, None) => MemoryScope::user(),
+        (MemoryScopeKind::Bot, Some(id)) => {
+            if id != bot.bot_id {
+                return Err(CloudDoRpcError::new(403, "policy_denied")
+                    .with_message("cross_bot_memory_scope_denied"));
+            }
+            MemoryScope::bot(&bot.bot_id)
+        }
+        (MemoryScopeKind::Project, Some(pid)) => MemoryScope::project_id(pid, Some(pid)),
+        (MemoryScopeKind::Room, Some(room)) => MemoryScope::room(room),
+        _ => {
+            return Err(
+                CloudDoRpcError::new(400, "invalid_scope_key")
+                    .with_message(format!("invalid memory scopeKey {raw_scope_key:?}")),
+            );
+        }
+    };
+    let trust_class = to_policy_trust_class(conv.trust_class);
+    let trigger_kind = default_trigger_for_trust(trust_class);
+    let bot_projects = catalog::list_bot_projects(r, &bot.bot_id)
+        .map_err(|e| CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()))?;
+    let preset = BotPreset::parse(&bot.preset).unwrap_or(BotPreset::Proposer);
+    let ctx = PolicyContext {
+        origin: ExecutionOrigin::CloudBot,
+        actor: Actor::bot(bot.bot_id.clone()),
+        preset,
+        trigger_kind,
+        trust_class,
+        conversation_id: conv.id.clone(),
+        project_id: conv.project_id.clone(),
+        bot_projects,
+        target_doc_id: None,
+        target_room: clean_non_empty_opt_str(
+            arg_str(args, &["room", "roomName", "targetRoom"]),
+        ),
+        bot_epoch: Some(u64::try_from(bot.bot_epoch.max(1)).unwrap_or(1)),
+    };
+    let mut target = PolicyTarget::for_context(Capability::MemoryForget, &ctx);
+    match (scope_kind, scope_target_id) {
+        (MemoryScopeKind::Project, Some(pid)) => target.project_id = Some(pid.to_owned()),
+        (MemoryScopeKind::Room, Some(room)) => target.room_name = Some(room.to_owned()),
+        _ => {}
+    }
+    let hint = ToolArgsHint {
+        memory_scope: Some(scope_kind),
+        ..ToolArgsHint::default()
+    };
+    let decision = evaluate_tool_call(&ctx, "memory_forget", Some(&hint), &target, None)
+        .unwrap_or_else(|_| PolicyDecision::deny("policy_denied"));
+    check_policy_decision(decision, owner_approved)?;
+    Ok(target_scope)
+}
+
+pub fn do_cloud_conv_tool<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    req: &CloudConvToolRpcReq,
+) -> CloudDoRpcResult<Value> {
+    if !validate_conversation_id(&req.conversation_id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let tool = req.tool.trim();
+    const KNOWN_TOOLS: &[&str] = &[
+        "room_read", "room_post", "relay_room", "relay_list", "relay_status", "relay_send",
+        "recall_search", "recall_read", "recall_herder", "memory_forget",
+    ];
+    if !KNOWN_TOOLS.contains(&tool) {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request").with_message("unknown tool"),
+        );
+    }
+    let args = &req.args;
+
+    // Load conversation + bot (deleted -> 410, missing -> 404, non-Active lifecycle -> 409/410).
+    let loaded = meta.read(|r| -> anyhow::Result<Result<(CloudConversationRow, Option<catalog::BotV2Row>), CloudDoRpcError>> {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        if let Some(del) = catalog::get_deleted_cloud_conversation(&rt, &req.conversation_id)? {
+            return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": del.conversation_id,
+                "initNonce": del.init_nonce,
+            }))));
+        }
+        let Some(conv) = catalog::get_cloud_conversation(&rt, &req.conversation_id)? else {
+            return Ok(Err(CloudDoRpcError::new(404, "not_found")));
+        };
+        let bot = match conv.bot_id.as_deref() {
+            Some(bid) => catalog::get_bot_by_id(&rt, bid)?,
+            None => None,
+        };
+        Ok(Ok((conv, bot)))
+    });
+    let (conv, bot) = match loaded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return CloudDoRpcResult::err(e),
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+    match conv.lifecycle_state {
+        CloudLifecycleState::Active => {}
+        CloudLifecycleState::Released => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(410, "conversation_released"));
+        }
+        CloudLifecycleState::Sealed => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"));
+        }
+        CloudLifecycleState::Initializing => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(409, "conversation_initializing"),
+            );
+        }
+        CloudLifecycleState::Deleting => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                    "conversationId": conv.id,
+                    "initNonce": conv.init_nonce,
+                })),
+            );
+        }
+    }
+
+    let is_bot = conv.bot_id.is_some();
+    let room_name = arg_str(args, &["roomName", "room"]);
+    let text = arg_str(args, &["text", "message"]);
+    let target_project = arg_str(args, &["projectId", "project"]);
+
+    // Bot DM refused unconditionally before policy evaluation (RFC-014 §3.1).
+    if is_bot && tool == "relay_send" {
+        let hint = policy_hint_for_tool(tool, args);
+        if hint.relay_send_target == Some(RelaySendTarget::BotDm) {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(403, "policy_denied")
+                .with_message("bot_dm_refused_use_room")
+                .with_details(json!({ "reason": "bot_dm_refused_use_room" })));
+        }
+    }
+
+    // Authorization BEFORE execution.
+    if is_bot {
+        let Some(ref bot_row) = bot else {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(404, "bot_not_found"));
+        };
+        if !bot_row.enabled {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(409, "bot_disabled"));
+        }
+        if bot_row.paused {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(409, "bot_paused"));
+        }
+        if tool == "memory_forget" {
+            let auth_res = meta.read(|r| -> anyhow::Result<Result<MemoryScope, CloudDoRpcError>> {
+                let rt = r.tagged(QueryTag::TraceMeta);
+                Ok(authorize_bot_memory_forget_scope(
+                    &rt, &conv, bot_row, args, req.owner_approved,
+                ))
+            });
+            match auth_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return CloudDoRpcResult::err(e),
+                Err(e) => {
+                    return CloudDoRpcResult::err(
+                        CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+                    );
+                }
+            }
+        } else {
+            let trust_class = to_policy_trust_class(conv.trust_class);
+            let trigger_kind = default_trigger_for_trust(trust_class);
+            let auth_res = meta.read(|r| -> anyhow::Result<Result<(), CloudDoRpcError>> {
+                let rt = r.tagged(QueryTag::TraceMeta);
+                let projects = catalog::list_bot_projects(&rt, &bot_row.bot_id)?;
+                let preset = BotPreset::parse(&bot_row.preset).unwrap_or(BotPreset::Proposer);
+                let trigger_arg = arg_str(args, &["triggerKind", "trigger_kind"])
+                    .and_then(TriggerKind::parse)
+                    .unwrap_or(trigger_kind);
+                let effective_trigger = if trigger_arg.expected_trust_class() == trust_class {
+                    trigger_arg
+                } else {
+                    trigger_kind
+                };
+                let ctx = PolicyContext {
+                    origin: ExecutionOrigin::CloudBot,
+                    actor: Actor::bot(bot_row.bot_id.clone()),
+                    preset,
+                    trigger_kind: effective_trigger,
+                    trust_class,
+                    conversation_id: conv.id.clone(),
+                    project_id: target_project
+                        .map(str::to_owned)
+                        .or_else(|| conv.project_id.clone()),
+                    bot_projects: projects,
+                    target_doc_id: clean_non_empty_opt_str(
+                        arg_str(args, &["docId", "targetDocId"]),
+                    ),
+                    target_room: clean_non_empty_opt_str(room_name.or_else(|| {
+                        arg_str(args, &["targetRoom", "contextRoom"])
+                    })),
+                    bot_epoch: Some(u64::try_from(bot_row.bot_epoch.max(1)).unwrap_or(1)),
+                };
+                let cap_tool = tool;
+                let cap = tool_to_capability(cap_tool, Some(&policy_hint_for_tool(tool, args)))
+                    .map(|c| c.capabilities().first().copied());
+                let capability = match cap {
+                    Ok(Some(c)) => c,
+                    Ok(None) => Capability::RoomRead,
+                    Err(_) => {
+                        return Ok(Err(CloudDoRpcError::new(400, "bad_request")
+                            .with_message("unknown tool")));
+                    }
+                };
+                let mut target = PolicyTarget::for_context(capability, &ctx);
+                if let Some(rn) = room_name {
+                    target.room_name = Some(rn.to_owned());
+                }
+                if tool == "recall_search" || tool == "recall_read" || tool == "recall_herder" {
+                    target.project_id = target_project
+                        .map(str::to_owned)
+                        .or_else(|| conv.project_id.clone());
+                }
+                if let Some(pid) = target_project
+                    && tool == "recall_search"
+                {
+                    target.project_id = Some(pid.to_owned());
+                }
+                let decision =
+                    evaluate_tool_call(&ctx, tool, Some(&policy_hint_for_tool(tool, args)), &target, None)
+                        .unwrap_or_else(|_| PolicyDecision::deny("policy_denied"));
+                Ok(check_policy_decision(decision, req.owner_approved))
+            });
+            match auth_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return CloudDoRpcResult::err(e),
+                Err(e) => {
+                    return CloudDoRpcResult::err(
+                        CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+
+    // Execution mapping.
+    let result: Result<Value, CloudDoRpcError> = match tool {
+        "room_read" => {
+            let Some(room) = room_name else {
+                return CloudDoRpcResult::err(bad_tool_args("room is required"));
+            };
+            let limit = arg_u64(args, &["limit"]).unwrap_or(50).clamp(1, 500) as usize;
+            let after = arg_u64(args, &["after", "fromSeq"]).unwrap_or(0);
+            http_relay_room_detail(meta, room, limit, after)
+                .map_err(hub_err_to_rpc)
+                .and_then(|v| {
+                    v.ok_or_else(|| CloudDoRpcError::new(404, "room_not_found"))
+                })
+        }
+        "room_post" => {
+            let Some(room) = room_name else {
+                return CloudDoRpcResult::err(bad_tool_args("room is required"));
+            };
+            let Some(text) = text else {
+                return CloudDoRpcResult::err(bad_tool_args("text is required"));
+            };
+            let mentions = arg_str_vec(args, &["mentions"]);
+            let urgent = arg_bool(args, &["urgent"]).unwrap_or(false);
+            let reply_to = arg_str(args, &["replyTo", "reply_to"]).map(str::to_owned);
+            if let (Some(bot_row), Some(bid)) = (&bot, conv.bot_id.as_deref()) {
+                let _ = bot_row;
+                post_cloud_bot_room_message(
+                    meta,
+                    ws_transport,
+                    clock,
+                    id_gen,
+                    CloudBotRoomPostInput {
+                        conv_id: Some(conv.id.clone()),
+                        bot_id: bid.to_owned(),
+                        room: room.to_owned(),
+                        text: text.to_owned(),
+                        parent_hops: req.hops,
+                        sender_trust_class: conv.trust_class,
+                        urgent,
+                        reply_to,
+                        mentions,
+                        id: None,
+                    },
+                )
+                .map_err(hub_err_to_rpc)
+            } else {
+                http_relay_post_message(
+                    meta,
+                    ws_transport,
+                    clock,
+                    id_gen,
+                    PostRelayMessageInput {
+                        id: None,
+                        to: None,
+                        room: Some(room.to_owned()),
+                        text: text.to_owned(),
+                        urgent,
+                        reply_to,
+                        mentions,
+                    },
+                )
+                .map_err(hub_err_to_rpc)
+            }
+        }
+        "relay_room" => {
+            let action = arg_str(args, &["action", "relayRoomAction"]).unwrap_or("send");
+            match action {
+                "list" => http_relay_rooms_list_with_options(meta, false).map_err(hub_err_to_rpc),
+                "history" => {
+                    let Some(room) = room_name else {
+                        return CloudDoRpcResult::err(bad_tool_args("room is required"));
+                    };
+                    let limit = arg_u64(args, &["limit"]).unwrap_or(50).clamp(1, 500) as usize;
+                    let after = arg_u64(args, &["after", "fromSeq"]).unwrap_or(0);
+                    http_relay_room_detail(meta, room, limit, after)
+                        .map_err(hub_err_to_rpc)
+                        .and_then(|v| {
+                            v.ok_or_else(|| CloudDoRpcError::new(404, "room_not_found"))
+                        })
+                }
+                _ => {
+                    // send -> room_post path (re-dispatch by reusing room_post logic inline)
+                    let Some(room) = room_name else {
+                        return CloudDoRpcResult::err(bad_tool_args("room is required"));
+                    };
+                    let Some(text) = text else {
+                        return CloudDoRpcResult::err(bad_tool_args("text is required"));
+                    };
+                    let mentions = arg_str_vec(args, &["mentions"]);
+                    let urgent = arg_bool(args, &["urgent"]).unwrap_or(false);
+                    let reply_to = arg_str(args, &["replyTo", "reply_to"]).map(str::to_owned);
+                    if let Some(bid) = conv.bot_id.as_deref() {
+                        post_cloud_bot_room_message(
+                            meta,
+                            ws_transport,
+                            clock,
+                            id_gen,
+                            CloudBotRoomPostInput {
+                                conv_id: Some(conv.id.clone()),
+                                bot_id: bid.to_owned(),
+                                room: room.to_owned(),
+                                text: text.to_owned(),
+                                parent_hops: req.hops,
+                                sender_trust_class: conv.trust_class,
+                                urgent,
+                                reply_to,
+                                mentions,
+                                id: None,
+                            },
+                        )
+                        .map_err(hub_err_to_rpc)
+                    } else {
+                        http_relay_post_message(
+                            meta,
+                            ws_transport,
+                            clock,
+                            id_gen,
+                            PostRelayMessageInput {
+                                id: None,
+                                to: None,
+                                room: Some(room.to_owned()),
+                                text: text.to_owned(),
+                                urgent,
+                                reply_to,
+                                mentions,
+                            },
+                        )
+                        .map_err(hub_err_to_rpc)
+                    }
+                }
+            }
+        }
+        "relay_list" => http_relay_sessions(meta).map_err(hub_err_to_rpc),
+        "relay_status" => {
+            let events = match http_relay_events(meta, 50, None).map_err(hub_err_to_rpc) {
+                Ok(v) => v,
+                Err(e) => return CloudDoRpcResult::err(e),
+            };
+            let id_filter = arg_str(args, &["id"]);
+            let items = events
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|ev| {
+                    let from = ev.get("from");
+                    let matches_conv = from
+                        .and_then(|f| f.get("conversationId"))
+                        .and_then(Value::as_str)
+                        == Some(conv.id.as_str());
+                    let matches_bot = conv.bot_id.as_deref().is_some_and(|bid| {
+                        from.and_then(|f| f.get("botId")).and_then(Value::as_str) == Some(bid)
+                    });
+                    let matches_id = id_filter.is_none_or(|want| {
+                        ev.get("id").and_then(Value::as_str) == Some(want)
+                    });
+                    (matches_conv || matches_bot) && matches_id
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "items": items }))
+        }
+        "relay_send" => {
+            let hint = policy_hint_for_tool(tool, args);
+            if hint.relay_send_target == Some(RelaySendTarget::Room) || room_name.is_some() {
+                let Some(room) = room_name else {
+                    return CloudDoRpcResult::err(bad_tool_args("room is required"));
+                };
+                let Some(text) = text else {
+                    return CloudDoRpcResult::err(bad_tool_args("text is required"));
+                };
+                let mentions = arg_str_vec(args, &["mentions"]);
+                let urgent = arg_bool(args, &["urgent"]).unwrap_or(false);
+                let reply_to = arg_str(args, &["replyTo", "reply_to"]).map(str::to_owned);
+                if let Some(bid) = conv.bot_id.as_deref() {
+                    post_cloud_bot_room_message(
+                        meta,
+                        ws_transport,
+                        clock,
+                        id_gen,
+                        CloudBotRoomPostInput {
+                            conv_id: Some(conv.id.clone()),
+                            bot_id: bid.to_owned(),
+                            room: room.to_owned(),
+                            text: text.to_owned(),
+                            parent_hops: req.hops,
+                            sender_trust_class: conv.trust_class,
+                            urgent,
+                            reply_to,
+                            mentions,
+                            id: None,
+                        },
+                    )
+                    .map_err(hub_err_to_rpc)
+                } else {
+                    http_relay_post_message(
+                        meta,
+                        ws_transport,
+                        clock,
+                        id_gen,
+                        PostRelayMessageInput {
+                            id: None,
+                            to: None,
+                            room: Some(room.to_owned()),
+                            text: text.to_owned(),
+                            urgent,
+                            reply_to,
+                            mentions,
+                        },
+                    )
+                    .map_err(hub_err_to_rpc)
+                }
+            } else {
+                let Some(to) = arg_str(args, &["to", "targetId", "sessionId"]) else {
+                    return CloudDoRpcResult::err(bad_tool_args("to is required"));
+                };
+                let Some(text) = text else {
+                    return CloudDoRpcResult::err(bad_tool_args("text is required"));
+                };
+                http_relay_post_message(
+                    meta,
+                    ws_transport,
+                    clock,
+                    id_gen,
+                    PostRelayMessageInput {
+                        id: None,
+                        to: Some(to.to_owned()),
+                        room: None,
+                        text: text.to_owned(),
+                        urgent: arg_bool(args, &["urgent"]).unwrap_or(false),
+                        reply_to: arg_str(args, &["replyTo", "reply_to"]).map(str::to_owned),
+                        mentions: arg_str_vec(args, &["mentions"]),
+                    },
+                )
+                .map_err(hub_err_to_rpc)
+            }
+        }
+        "recall_search" => {
+            let Some(query) = arg_str(args, &["query", "q"]) else {
+                return CloudDoRpcResult::err(bad_tool_args("query is required"));
+            };
+            let scope = if is_bot { ReadScope::Agent } else { ReadScope::Owner };
+            // Project filter: explicit arg, else the conversation binding project.
+            let q = SessionListQuery {
+                q: Some(query.to_owned()),
+                limit: Some(arg_u64(args, &["limit"]).unwrap_or(20).clamp(1, 100) as i64),
+                project: target_project
+                    .map(str::to_owned)
+                    .or_else(|| conv.project_id.clone()),
+                ..Default::default()
+            };
+            handle_list_sessions(meta, scope, q)
+                .map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                .map_err(read_err_to_rpc)
+        }
+        "recall_read" => {
+            let Some(session_id) = arg_str(args, &["sessionId", "session_id", "id"]) else {
+                return CloudDoRpcResult::err(bad_tool_args("sessionId is required"));
+            };
+            let scope = if is_bot { ReadScope::Agent } else { ReadScope::Owner };
+            handle_get_session(meta, scope, session_id)
+                .map(|detail| serde_json::to_value(&detail).unwrap_or(Value::Null))
+                .map_err(read_err_to_rpc)
+                .and_then(|v| {
+                    if v.get("id").and_then(Value::as_str) == Some(session_id) {
+                        Ok(v)
+                    } else if v.is_null() || v.get("id").is_none() {
+                        Err(CloudDoRpcError::new(404, "not_found"))
+                    } else {
+                        Ok(v)
+                    }
+                })
+        }
+        "recall_herder" => {
+            let scope = if is_bot { ReadScope::Agent } else { ReadScope::Owner };
+            if let Some(run_id) = arg_str(args, &["runId", "run_id", "herderRunId"]) {
+                let _ = run_id;
+                // Herder detail event bodies require Objects (Edge reads); meta-only in PikaDO is
+                // limited to the run summary/steps, so fail loudly instead of fabricating events.
+                Err(CloudDoRpcError::new(501, "recall_requires_edge_reads")
+                    .with_message("herder detail requires edge object reads"))
+            } else {
+                let q = HerderListQuery {
+                    limit: Some(arg_u64(args, &["limit"]).unwrap_or(20).clamp(1, 100) as i64),
+                    repo: arg_str(args, &["repo", "repository", "projectId", "project"])
+                        .map(str::to_owned)
+                        .or_else(|| conv.project_id.clone()),
+                    ..Default::default()
+                };
+                handle_herder_runs(meta, scope, q)
+                    .map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                    .map_err(read_err_to_rpc)
+            }
+        }
+        "memory_forget" => {
+            let Some(note_id) = arg_str(args, &["noteId", "id"]) else {
+                return CloudDoRpcResult::err(bad_tool_args("id is required"));
+            };
+            let expected = args
+                .get("expectedRevision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let reason = arg_str(args, &["reason"]).map(str::to_owned);
+            if is_bot {
+                let Some(ref bot_row) = bot else {
+                    return CloudDoRpcResult::err(CloudDoRpcError::new(404, "bot_not_found"));
+                };
+                let scope_res = meta.read(|r| -> anyhow::Result<Result<MemoryScope, CloudDoRpcError>> {
+                    let rt = r.tagged(QueryTag::TraceMeta);
+                    Ok(authorize_bot_memory_forget_scope(
+                        &rt, &conv, bot_row, args, req.owner_approved,
+                    ))
+                });
+                let scope = match scope_res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return CloudDoRpcResult::err(e),
+                    Err(e) => {
+                        return CloudDoRpcResult::err(
+                            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+                        );
+                    }
+                };
+                handle_forget_note_in_scope(
+                    meta,
+                    clock,
+                    &conv.id,
+                    note_id,
+                    &[scope],
+                    expected,
+                    reason.map(Some).unwrap_or(None),
+                    None,
+                )
+                .map_err(|e| CloudDoRpcError::from_api(e.error))
+            } else {
+                // Human: latch private memory, then forget strictly in user scope.
+                let latch = meta.tx(|tx| -> anyhow::Result<Result<CloudConversationRow, CloudDoRpcError>> {
+                    let mut t = tx.tagged_tx(QueryTag::MemoryRw);
+                    match latch_private_memory_tx(
+                        &mut t,
+                        &conv.id,
+                        clock.now_ms(),
+                        "cannot forget private memory after external tools were used",
+                    ) {
+                        Ok(row) => Ok(Ok(row)),
+                        Err(e) => match e.downcast::<CloudMemoryRefusal>() {
+                            Ok(r) => Ok(Err(r.0)),
+                            Err(e) => Ok(Err(CloudDoRpcError::new(500, "internal_error")
+                                .with_message(e.to_string()))),
+                        },
+                    }
+                });
+                match latch {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return CloudDoRpcResult::err(e),
+                    Err(e) => {
+                        return CloudDoRpcResult::err(
+                            CloudDoRpcError::new(500, "internal_error")
+                                .with_message(e.to_string()),
+                        );
+                    }
+                }
+                handle_forget_note_in_scope(
+                    meta,
+                    clock,
+                    &conv.id,
+                    note_id,
+                    &[MemoryScope::user()],
+                    expected,
+                    reason.map(Some).unwrap_or(None),
+                    None,
+                )
+                .map_err(|e| CloudDoRpcError::from_api(e.error))
+            }
+        }
+        _ => Err(CloudDoRpcError::new(400, "bad_request").with_message("unknown tool")),
+    };
+    match result {
+        Ok(v) => CloudDoRpcResult::ok(v),
+        Err(e) => CloudDoRpcResult::err(e),
+    }
+}
+
+// ============================================================================
+// RFC-014 Node-Turn Verify (`POST /__internal/cloud-conv-node-turn-verify`)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTurnAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_gen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuing_admission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_epoch: Option<i64>,
+}
+
+impl NodeTurnAttribution {
+    /// Parses turn-attribution headers. Returns `Some` iff ANY recognized header is present
+    /// (non-empty); `Err` on malformed integer headers. Empty strings count as absent.
+    pub fn from_headers(
+        headers: &[(String, String)],
+    ) -> Result<Option<Self>, ApiError> {
+        fn get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+        }
+        fn parse_i64(
+            headers: &[(String, String)],
+            name: &str,
+        ) -> Result<Option<i64>, ApiError> {
+            match get(headers, name) {
+                None => Ok(None),
+                Some(raw) => raw.parse::<i64>().map(Some).map_err(|_| {
+                    ApiError::new(403, "stale_turn_binding")
+                        .with_message(format!("malformed {name} header"))
+                }),
+            }
+        }
+        let pairing_id = get(headers, "x-pika-pairing-id").map(str::to_owned);
+        let session_id = get(headers, "x-pika-session-id").map(str::to_owned);
+        let agent_id = get(headers, "x-pika-agent-id").map(str::to_owned);
+        let controller_gen = parse_i64(headers, "x-pika-controller-gen")?;
+        let issuing_admission_id =
+            get(headers, "x-pika-issuing-admission-id").map(str::to_owned);
+        let bot_epoch = parse_i64(headers, "x-pika-bot-epoch")?;
+        let any_present = pairing_id.is_some()
+            || session_id.is_some()
+            || agent_id.is_some()
+            || controller_gen.is_some()
+            || issuing_admission_id.is_some()
+            || bot_epoch.is_some();
+        if !any_present {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            pairing_id,
+            session_id,
+            agent_id,
+            controller_gen,
+            issuing_admission_id,
+            bot_epoch,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedNodeTurnResp {
+    pub node_id: String,
+    pub session_id: String,
+    pub controller_gen: i64,
+    pub issuing_admission_id: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_epoch: Option<i64>,
+    pub trigger_kind: String,
+    pub trust_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_room: Option<String>,
+    pub allowed_memory_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_max_effect: Option<String>,
+}
+
+fn stale_binding(msg: impl Into<String>) -> ApiError {
+    ApiError::new(403, "stale_turn_binding").with_message(msg.into())
+}
+
+/// Verifies a node turn attribution against the durable `cloud_agent_turn_bindings` row
+/// (`RFC-014` / `RFC-015` §4.3). Stored pairing generation lives in `vault` settings keyed by
+/// `&M: Meta` (not `&dyn MetaRead`), so the stored-gen compare is best-effort skipped here;
+/// tenant + `gen >= 1` are always enforced.
+pub fn verify_node_turn_attribution(
+    r: &dyn MetaRead,
+    uid: &str,
+    node_id: &str,
+    attr: &NodeTurnAttribution,
+) -> Result<VerifiedNodeTurnResp, ApiError> {
+    let Some(ref session_id) = attr.session_id else {
+        return Err(stale_binding("missing sessionId"));
+    };
+    let Some(controller_gen) = attr.controller_gen else {
+        return Err(stale_binding("missing controllerGen"));
+    };
+    let binding = catalog::get_cloud_agent_turn_binding(r, node_id, session_id, controller_gen)
+        .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))?
+        .ok_or_else(|| stale_binding("turn binding not found"))?;
+
+    if let Some(ref pairing) = attr.pairing_id {
+        let Some((tenant, gen_str)) = pairing.split_once(':') else {
+            return Err(ApiError::new(403, "pairing_mismatch")
+                .with_message("malformed pairingId"));
+        };
+        let pairing_gen: i64 = gen_str.parse().unwrap_or(0);
+        if tenant != uid || pairing_gen < 1 {
+            return Err(ApiError::new(403, "pairing_mismatch")
+                .with_message("pairing tenant/gen mismatch"));
+        }
+    }
+
+    let header_admission = attr.issuing_admission_id.as_deref();
+    if binding.bot_id.is_some() {
+        if header_admission != Some(binding.issuing_admission_id.as_str()) {
+            return Err(ApiError::new(403, "issuing_admission_mismatch")
+                .with_message("issuing admission mismatch"));
+        }
+    } else if let Some(h) = header_admission
+        && h != binding.issuing_admission_id.as_str()
+    {
+        return Err(ApiError::new(403, "issuing_admission_mismatch")
+            .with_message("issuing admission mismatch"));
+    }
+
+    let mut bot_row: Option<catalog::BotV2Row> = None;
+    if let Some(ref bid) = binding.bot_id {
+        let header_epoch = attr.bot_epoch;
+        if header_epoch != binding.bot_epoch {
+            return Err(stale_binding("botEpoch mismatch"));
+        }
+        let bot = catalog::get_bot_by_id(r, bid)
+            .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))?;
+        let Some(bot) = bot else {
+            return Err(ApiError::new(403, "bot_paused").with_message("bot not found"));
+        };
+        if bot.paused {
+            return Err(ApiError::new(403, "bot_paused").with_message("bot is paused"));
+        }
+        if !bot.enabled {
+            return Err(ApiError::new(403, "bot_disabled").with_message("bot is disabled"));
+        }
+        if header_epoch != Some(bot.bot_epoch) {
+            return Err(stale_binding("botEpoch stale"));
+        }
+        bot_row = Some(bot);
+    } else if let (Some(h), Some(b)) = (attr.bot_epoch, binding.bot_epoch)
+        && h != b
+    {
+        return Err(stale_binding("botEpoch mismatch"));
+    }
+
+    let allowed_memory_scopes: Vec<String> = serde_json::from_str(&binding.allowed_memory_scopes_json)
+        .unwrap_or_default();
+
+    // Docs max effect for Bot bindings: DocEdit allow -> "edit", else DocPropose allow -> "propose".
+    let docs_max_effect: Option<String> = match (&bot_row, binding.bot_id.as_deref()) {
+        (Some(bot), Some(_)) => {
+            let trust_class = TrustClass::parse(&binding.trust_class)
+                .unwrap_or(TrustClass::OwnerTrusted);
+            let trigger_kind = TriggerKind::parse(&binding.trigger_kind)
+                .filter(|tk| tk.expected_trust_class() == trust_class)
+                .unwrap_or_else(|| default_trigger_for_trust(trust_class));
+            let bot_projects = catalog::list_bot_projects(r, &bot.bot_id)
+                .map_err(|e| ApiError::new(500, "internal_error").with_message(e.to_string()))?;
+            let preset = BotPreset::parse(&bot.preset).unwrap_or(BotPreset::Proposer);
+            let ctx = PolicyContext {
+                origin: ExecutionOrigin::CloudBot,
+                actor: Actor::bot(bot.bot_id.clone()),
+                preset,
+                trigger_kind,
+                trust_class,
+                conversation_id: binding.conversation_id.clone(),
+                project_id: binding.project_id.clone(),
+                bot_projects,
+                target_doc_id: binding.target_doc_id.clone(),
+                target_room: binding.target_room.clone(),
+                bot_epoch: Some(u64::try_from(bot.bot_epoch.max(1)).unwrap_or(1)),
+            };
+            let edit_target = PolicyTarget::for_context(Capability::DocEdit, &ctx)
+                .with_doc_id(binding.target_doc_id.clone().unwrap_or_default())
+                .with_project(binding.project_id.clone().unwrap_or_default());
+            let edit_decision =
+                evaluate_tool_call(&ctx, "document_edit", None, &edit_target, None)
+                    .unwrap_or_else(|_| PolicyDecision::deny("policy_denied"));
+            if edit_decision.effect == PolicyEffect::Allow {
+                Some("edit".to_owned())
+            } else {
+                let propose_hint = ToolArgsHint {
+                    document_mode: Some(DocumentWriteMode::Review),
+                    ..ToolArgsHint::default()
+                };
+                let propose_target = PolicyTarget::for_context(Capability::DocPropose, &ctx)
+                    .with_doc_id(binding.target_doc_id.clone().unwrap_or_default())
+                    .with_project(binding.project_id.clone().unwrap_or_default());
+                let propose_decision = evaluate_tool_call(
+                    &ctx,
+                    "document_edit",
+                    Some(&propose_hint),
+                    &propose_target,
+                    None,
+                )
+                .unwrap_or_else(|_| PolicyDecision::deny("policy_denied"));
+                if propose_decision.effect == PolicyEffect::Allow {
+                    Some("propose".to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    Ok(VerifiedNodeTurnResp {
+        node_id: binding.node_id,
+        session_id: binding.session_id,
+        controller_gen: binding.controller_gen,
+        issuing_admission_id: binding.issuing_admission_id,
+        conversation_id: binding.conversation_id,
+        bot_id: binding.bot_id,
+        bot_epoch: binding.bot_epoch,
+        trigger_kind: binding.trigger_kind,
+        trust_class: binding.trust_class,
+        project_id: binding.project_id,
+        target_doc_id: binding.target_doc_id,
+        target_room: binding.target_room,
+        allowed_memory_scopes,
+        docs_max_effect,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvNodeTurnVerifyRpcReq {
+    pub node_id: String,
+    pub attribution: NodeTurnAttribution,
+}
+
+pub fn do_cloud_conv_node_turn_verify<M: Meta>(
+    meta: &M,
+    req: &CloudConvNodeTurnVerifyRpcReq,
+) -> CloudDoRpcResult<VerifiedNodeTurnResp> {
+    let res = meta.read(|r| -> anyhow::Result<Result<VerifiedNodeTurnResp, CloudDoRpcError>> {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        Ok(verify_node_turn_attribution(&rt, "", &req.node_id, &req.attribution)
+            .map_err(CloudDoRpcError::from_api))
+    });
+    match res {
+        Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
+        Ok(Err(e)) => CloudDoRpcResult::err(e),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),

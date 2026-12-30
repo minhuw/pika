@@ -5,6 +5,13 @@ use pika_core::util::hmac_sha256;
 
 pub const HEADER_SCOPE: &str = "X-Pika-Docs-Scope";
 pub const HEADER_AUTH: &str = "X-Pika-Docs-Auth";
+pub const HEADER_ACTOR: &str = "X-Pika-Docs-Actor";
+pub const HEADER_MAX_EFFECT: &str = "X-Pika-Docs-Max-Effect";
+pub const HEADER_ATTRIBUTION_PAIRING_ID: &str = "X-Pika-Docs-Pairing-Id";
+pub const HEADER_ATTRIBUTION_SESSION_ID: &str = "X-Pika-Docs-Session-Id";
+pub const HEADER_ATTRIBUTION_CONTROLLER_GEN: &str = "X-Pika-Docs-Controller-Gen";
+pub const HEADER_ATTRIBUTION_ISSUING_ADMISSION_ID: &str = "X-Pika-Docs-Issuing-Admission-Id";
+pub const HEADER_ATTRIBUTION_BOT_EPOCH: &str = "X-Pika-Docs-Bot-Epoch";
 
 /// Who is asking, as the edge found out.
 #[derive(Clone, Debug, PartialEq, Eq)]
