@@ -77,6 +77,7 @@ import {
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
 import { turnFailureReason } from "./agent-summary.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
+import { bindWorktreeAllocation, detachAllocationsForDeletedSessions } from "./allocations.ts";
 import type { DirectoryRemovalLease } from "./directory-lease.ts";
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
 import { sampleProcessRssBytes } from "./diagnostics.ts";
@@ -1544,18 +1545,30 @@ export class AgentManager {
 		this.#flushDirtyCatalog();
 	}
 
-	#flushDirtyCatalog(): void {
+	#flushDirtyCatalog(extra?: {
+		detachAllocations?: {
+			deletedAgentIds: ReadonlySet<string>;
+			deletedSessionIds: ReadonlySet<string>;
+			deletedRealCwds: ReadonlySet<string>;
+		};
+	}): void {
 		if (this.#catalogFlushTimer) {
 			clearTimeout(this.#catalogFlushTimer);
 			this.#catalogFlushTimer = undefined;
 		}
+		const hasDetach =
+			extra?.detachAllocations !== undefined &&
+			(extra.detachAllocations.deletedAgentIds.size > 0 ||
+				extra.detachAllocations.deletedSessionIds.size > 0 ||
+				extra.detachAllocations.deletedRealCwds.size > 0);
 		if (
 			this.#dirtySessions.size === 0 &&
 			this.#deletedSessions.size === 0 &&
 			this.#dirtyIndex.size === 0 &&
 			this.#deletedIndex.size === 0 &&
 			this.#dirtyLineage.length === 0 &&
-			this.#deletedLineageSids.size === 0
+			this.#deletedLineageSids.size === 0 &&
+			!hasDetach
 		) {
 			return;
 		}
@@ -1608,6 +1621,9 @@ export class AgentManager {
 				}
 				for (const sid of deletedLineageSids) {
 					this.#stmtDeleteLineageBySession!.run(sid, sid);
+				}
+				if (hasDetach && extra?.detachAllocations) {
+					detachAllocationsForDeletedSessions(db, extra.detachAllocations);
 				}
 			});
 		} catch (error) {
@@ -3901,6 +3917,21 @@ export class AgentManager {
 		this.#recordSessionLink(session, setup.sessionId);
 		if (attached && peer) session.attachments.add(peer);
 		this.#persistSessionNow(session);
+		if (setup.kind === "agent") {
+			const db = this.#openDb(false);
+			if (db) {
+				try {
+					bindWorktreeAllocation(db, {
+						agentId: setup.agentId,
+						sessionId: setup.sessionId,
+						realCwd: setup.realCwd,
+						...(setup.cloud?.allocationId ? { allocationId: setup.cloud.allocationId } : {}),
+					});
+				} catch {
+					/* best effort */
+				}
+			}
+		}
 
 		const broadcastCreated = (info: AgentInfo) => {
 			this.#options.broadcast(
@@ -3962,7 +3993,18 @@ export class AgentManager {
 			this.#markSessionDeleted(setup.agentId);
 			this.#markIndexDeleted(setup.sessionId);
 			setup.onFailCleanup?.();
-			this.#flushDirtyCatalog();
+			// Roll back the allocation binding too: `bindWorktreeAllocation` above already
+			// pointed the allocation at this stillborn session, and `#deleteBatch`'s detach
+			// would only run through `delete()`. Without this the row stays `active`-bound to a
+			// session that never existed (P1-4). `detachAllocationsForDeletedSessions` re-checks
+			// survivors/ops/controllers, so a shared allocation is rebound, never stranded.
+			this.#flushDirtyCatalog({
+				detachAllocations: {
+					deletedAgentIds: new Set([setup.agentId]),
+					deletedSessionIds: new Set([setup.sessionId]),
+					deletedRealCwds: new Set([setup.realCwd]),
+				},
+			});
 			throw error;
 		}
 
@@ -5247,13 +5289,145 @@ export class AgentManager {
 	}
 
 	/**
-	 * Recursive owner-first `agent.delete({ sessionId })` (RFC-004 §3.3.2):
-	 * Kills lineage workers & tracked service PIDs, purges spool cursors, unlinks root + child `.jsonl` files
-	 * idempotently, removes catalog records, and notifies Relay.
+	 * Recursive owner-first `agent.delete({ sessionId })` (RFC-004 §3.3.2, RFC-017 §4.2):
+	 * Enforces explicit Take over before deleting a Bot-controlled agent, kills lineage workers & tracked
+	 * service PIDs, purges spool cursors, unlinks root + child `.jsonl` files idempotently, removes
+	 * catalog records, transitions unreferenced bound `node_allocations` rows `active -> closing`, and
+	 * notifies Relay.
 	 */
-	async delete(sessionId: string): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }> {
-		const [res] = await this.#deleteBatch([sessionId]);
+	async delete(
+		sessionId: string,
+		options?: { allowBotControlled?: boolean },
+	): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }> {
+		// Fast in-memory preflight first (covers the common single-owner case with the exact
+		// error the RPC surface expects); `#deleteBatch` re-checks the full lineage against its
+		// freshly built graph so a Bot descendant discovered only during the disk scan (or
+		// committed to `agent_controllers` since) still refuses before ANY row/file mutation.
+		if (!options?.allowBotControlled) {
+			this.#assertNoActiveBotControllerForDelete(sessionId);
+		}
+		const [res] = await this.#deleteBatch([sessionId], { skipBotPreflight: options?.allowBotControlled === true });
 		return res ?? { sessionId, deleted: true, deletedFiles: 0 };
+	}
+
+	/**
+	 * Preflight for `agent.delete` / pending-delete drains: refuse deletion when the target root OR
+	 * any recursive descendant (in-memory lineage winners, `session_lineage` rows, or Bot-shaped
+	 * `agent_controllers` rows) is still Bot-controlled. Runs BEFORE any row/file mutation so a
+	 * refused multi-root batch leaves every target untouched.
+	 */
+	#assertNoActiveBotControllerForDelete(sessionId: string, lineageGraph?: { childrenByParent: Map<string, Set<string>> }): void {
+		const checkSession = (session: ManagedSession | undefined): void => {
+			if (session?.cloud?.controllerActor?.startsWith("actor:bot:")) {
+				throw new NodeError(
+					"controller_active_takeover_required",
+					"Bot-controlled agent requires explicit Take over before deleting",
+				);
+			}
+		};
+		// One in-memory BFS over the full lineage: `childrenByParent` when the caller already built
+		// the session-file graph (`#deleteBatch`), otherwise the in-memory root fan-out.
+		const lineageIds = new Set<string>([sessionId]);
+		const queue = [sessionId];
+		while (queue.length > 0) {
+			const current = queue.shift()!;
+			for (const kid of lineageGraph?.childrenByParent.get(current) ?? this.#lineageChildrenInMemory(current)) {
+				if (!lineageIds.has(kid)) {
+					lineageIds.add(kid);
+					queue.push(kid);
+				}
+			}
+		}
+		for (const sid of lineageIds) {
+			checkSession(this.#resolveSessionBySid(sid));
+			const indexed = this.#sessionIndex.get(sid);
+			if (indexed?.agentId) checkSession(this.#sessions.get(indexed.agentId));
+		}
+		const db = this.#openDb(false);
+		if (db) {
+			const agentIds = new Set<string>();
+			for (const sid of lineageIds) {
+				const resolved = this.#resolveSessionBySid(sid);
+				if (resolved?.record.agentId) agentIds.add(resolved.record.agentId);
+				const indexed = this.#sessionIndex.get(sid);
+				if (indexed?.agentId) agentIds.add(indexed.agentId);
+			}
+			const sessionPlaceholders = [...lineageIds].map(() => "?").join(",");
+			const agentPlaceholders = [...agentIds].map(() => "?").join(",");
+			const clauses: string[] = [];
+			const params: string[] = [];
+			if (sessionPlaceholders) {
+				clauses.push(`session_id IN (${sessionPlaceholders})`);
+				params.push(...lineageIds);
+			}
+			if (agentPlaceholders) {
+				clauses.push(`agent_id IN (${agentPlaceholders})`);
+				params.push(...agentIds);
+			}
+			if (clauses.length > 0) {
+				const row = db
+					.prepare(
+						`SELECT 1 AS hit FROM agent_controllers
+						 WHERE (${clauses.join(" OR ")})
+						   AND controller_actor LIKE 'actor:bot:%'
+						 LIMIT 1`,
+					)
+					.get(...params) as { hit?: number } | undefined;
+				if (row?.hit) {
+					throw new NodeError(
+						"controller_active_takeover_required",
+						"Bot-controlled agent requires explicit Take over before deleting",
+					);
+				}
+			}
+			// Walk the persisted lineage edges in the same pass: memory may lag behind (e.g. a
+			// descendant controller already committed to the DB but its file not yet scanned).
+			// Reuse `lineageIds` as the visited set so the walk stays a single BFS.
+			try {
+				this.#ensureStatements(db);
+				const dbQueue = [...lineageIds];
+				while (dbQueue.length > 0) {
+					const parent = dbQueue.shift()!;
+					const rows = this.#stmtSelectLineageByParent!.all(parent) as Array<{ child_session_id?: string }>;
+					for (const row of rows) {
+						if (!row.child_session_id) continue;
+						checkSession(this.#resolveSessionBySid(row.child_session_id));
+						const indexed = this.#sessionIndex.get(row.child_session_id);
+						if (indexed?.agentId) checkSession(this.#sessions.get(indexed.agentId));
+						if (!lineageIds.has(row.child_session_id)) {
+							lineageIds.add(row.child_session_id);
+							dbQueue.push(row.child_session_id);
+						}
+					}
+				}
+				// One controller lookup over the (now complete) lineage id set — covers DB-only descendants.
+				const placeholders = [...lineageIds].map(() => "?").join(",");
+				const bySession = db
+					.prepare(`SELECT 1 AS hit FROM agent_controllers WHERE session_id IN (${placeholders}) AND controller_actor LIKE 'actor:bot:%' LIMIT 1`)
+					.get(...lineageIds) as { hit?: number } | undefined;
+				if (bySession?.hit) {
+					throw new NodeError(
+						"controller_active_takeover_required",
+						"Bot-controlled agent requires explicit Take over before deleting",
+					);
+				}
+			} catch (error) {
+				if (error instanceof NodeError && error.code === "controller_active_takeover_required") throw error;
+				/* lineage table/statement unavailable: in-memory + controller preflight already ran */
+			}
+		}
+	}
+
+	/** Direct in-memory children of one session id (root fan-out + linked session ids). */
+	#lineageChildrenInMemory(parentSid: string): Set<string> {
+		const out = new Set<string>();
+		for (const s of this.#sessions.values()) {
+			if (s.record.rootSessionId !== parentSid) continue;
+			for (const sid of normalizeSessionIds(s.record.rootSessionId, s.record.sessionId, s.record.sessionIds)) {
+				if (sid !== parentSid) out.add(sid);
+			}
+		}
+		return out;
 	}
 
 	/**
@@ -5266,14 +5440,35 @@ export class AgentManager {
 		return this.#deleteBatch(validIds);
 	}
 
-	async #deleteBatch(rootSessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
+	async #deleteBatch(
+		rootSessionIds: readonly string[],
+		options?: { skipBotPreflight?: boolean },
+	): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
 		this.#flushDirtyCatalog();
 		const lineageGraph = await this.#buildLineageGraphAsync(rootSessionIds);
+		// Bot Take-over preflight over the FULL lineage of every root, BEFORE any worker kill,
+		// file unlink, or catalog mutation. A refused root is skipped (not deleted) and excluded
+		// from `results`, so `drainPendingDeletes` callers can ack only actually-completed roots.
+		// (#deleteBatch is only reached from `delete()` / `drainPendingDeletes();` the one
+		// allowBotControlled caller — Cloud spawn rollback — passes `skipBotPreflight`.)
+		const blockedRoots = new Set<string>();
+		if (!options?.skipBotPreflight) {
+			for (const rootSessionId of rootSessionIds) {
+				try {
+					this.#assertNoActiveBotControllerForDelete(rootSessionId, lineageGraph);
+				} catch {
+					blockedRoots.add(rootSessionId);
+				}
+			}
+		}
+		const deletableRootIds = rootSessionIds.filter((id) => !blockedRoots.has(id));
 		const allDeletedSessionIds = new Set<string>();
+		const allDeletedAgentIds = new Set<string>();
+		const allDeletedRealCwds = new Set<string>();
 		const removedConversationDirs = new Set<string>();
 		const results: { sessionId: string; deleted: boolean; deletedFiles: number }[] = [];
 
-		for (const rootSessionId of rootSessionIds) {
+		for (const rootSessionId of deletableRootIds) {
 			const targetSessionIds = new Set<string>([rootSessionId]);
 			const targetFiles = new Set<string>();
 			const queue = [rootSessionId];
@@ -5307,10 +5502,24 @@ export class AgentManager {
 							removedConversationDirs.add(dirname(indexed.sessionFile));
 						}
 					}
-					if (indexed?.agentId) this.#markSessionDeleted(indexed.agentId);
+					if (indexed?.agentId) {
+						allDeletedAgentIds.add(indexed.agentId);
+						this.#markSessionDeleted(indexed.agentId);
+					}
 					if (this.#sessionIndex.delete(sid)) this.#markIndexDeleted(sid);
 					this.#deletedLineageSids.add(sid);
 					continue;
+				}
+				allDeletedAgentIds.add(session.record.agentId);
+				if (session.record.realCwd) allDeletedRealCwds.add(session.record.realCwd);
+				session.cancelled = true;
+				for (let qi = this.#hydrationQueue.length - 1; qi >= 0; qi--) {
+					if (this.#hydrationQueue[qi]!.agentId === session.record.agentId) {
+						const [queued] = this.#hydrationQueue.splice(qi, 1);
+						queued?.releaseLease?.();
+						if (queued) queued.releaseLease = undefined;
+						queued?.reject(new NodeError("exited", `agent ${session.record.agentId} deleted while queued`));
+					}
 				}
 				if (session.worker) {
 					session.worker.deleting = true;
@@ -5381,9 +5590,15 @@ export class AgentManager {
 			}
 		}
 
-		// Purge spool cursors in ONE pass for the entire batch
+		// Purge spool cursors in ONE pass and detach unreferenced allocations atomically in the catalog TX.
 		this.#purgeSpoolCursors(allDeletedSessionIds);
-		this.#flushDirtyCatalog();
+		this.#flushDirtyCatalog({
+			detachAllocations: {
+				deletedAgentIds: allDeletedAgentIds,
+				deletedSessionIds: allDeletedSessionIds,
+				deletedRealCwds: allDeletedRealCwds,
+			},
+		});
 		this.#options.onChanged?.();
 		this.#drainHydrationQueue();
 

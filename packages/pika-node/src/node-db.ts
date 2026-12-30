@@ -269,6 +269,36 @@ function ensureAdditiveV2Tables(db: DatabaseSync): void {
 	}
 }
 
+/**
+ * Additive RFC-017 columns & indexes on `node_allocations` (preserving `NODE_DB_SCHEMA_VERSION = 2`
+ * and `PRAGMA user_version` for N/N-1 rollback compatibility).
+ */
+function ensureNodeAllocationGcColumns(db: DatabaseSync): void {
+	const hasCol = (col: string) =>
+		db.prepare("SELECT 1 FROM pragma_table_info('node_allocations') WHERE name = ?").get(col) !== undefined;
+	const hasIdx = (name: string) =>
+		db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(name) !== undefined;
+	const cols: ReadonlyArray<[string, string]> = [
+		["agent_id", "TEXT"],
+		["session_id", "TEXT"],
+		["detached_at", "INTEGER"],
+		["removing_at", "INTEGER"],
+		["purpose", "TEXT"],
+	];
+	const missingCols = cols.some(([col]) => !hasCol(col));
+	const missingIdx = !hasIdx("idx_node_allocations_status") || !hasIdx("idx_node_allocations_agent");
+	if (!missingCols && !missingIdx) return;
+	runInTransaction(db, () => {
+		for (const [col, type] of cols) {
+			if (!hasCol(col)) db.exec(`ALTER TABLE node_allocations ADD COLUMN ${col} ${type}`);
+		}
+		db.exec(`
+CREATE INDEX IF NOT EXISTS idx_node_allocations_status ON node_allocations(status, detached_at);
+CREATE INDEX IF NOT EXISTS idx_node_allocations_agent ON node_allocations(agent_id);
+`);
+	});
+}
+
 function ensureAdditiveV1Objects(db: DatabaseSync): void {
 	// Old sessions start read. Recheck under the writer lock when Desktop and
 	// the daemon first open an existing catalog at the same time.
@@ -400,6 +430,7 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		ensureSandboxColumns(db);
 		ensureProjectIdColumns(db);
 		ensureAdditiveV2Tables(db);
+		ensureNodeAllocationGcColumns(db);
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);
 		tightenMode(`${dbPath}-shm`);

@@ -6,10 +6,10 @@
  * and unified allowlisted client privileges.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
@@ -43,6 +43,14 @@ import {
 	type Worktree,
 } from "@pika/protocol/protocol";
 import { AgentManager, type AgentManagerOptions } from "./agent.ts";
+import {
+	bindWorktreeAllocation,
+	dirIdentityOfPath,
+	ensurePrivateAgentDir,
+	markWorktreeAllocationReleased,
+	upsertPrivateAgentAllocation,
+	upsertUserWorktreeAllocation,
+} from "./allocations.ts";
 import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
@@ -1029,6 +1037,7 @@ export class Daemon {
 					deleteBranch: request.deleteBranch === true,
 					ready: (checkout, worktree) => this.#releaseWorktree(checkout, worktree, request.force === true),
 					verifyUnderRemoveLease: (checkout, worktree) => this.#verifyWorktreeRemovalUnderLease(checkout, worktree),
+					afterRemove: (checkout, worktree) => this.#afterWorktreeRemoved(checkout, worktree),
 				});
 
 			// Headless agent-host pool (RFC-004 §3.2–3.3, Wave 2 polymorphic `agent.spawn`)
@@ -1887,7 +1896,22 @@ export class Daemon {
 	async #worktreeCreate(peer: Peer, request: Requests["worktree.create"]): Promise<object> {
 		let setupTerminal: TerminalInfo | undefined;
 		const { checkout, worktree } = await this.checkouts.createWorktree(request.checkoutId, request.name, request.base, {
-			onCreated: ({ checkout: freshCheckout, worktree: createdWorktree, main }) => {
+			onCreated: ({ checkout: freshCheckout, worktree: createdWorktree, main, commonDir, slug }) => {
+				const dirIdentity = dirIdentityOfPath(createdWorktree.path) ?? dirIdentityOf(createdWorktree.path);
+				const db = openNodeDb(this.paths.db);
+				try {
+					upsertUserWorktreeAllocation(db, {
+						commonDir,
+						checkoutId: freshCheckout.id,
+						mainPath: main,
+						worktreePath: createdWorktree.path,
+						slug,
+						...(createdWorktree.branch ? { branch: createdWorktree.branch } : {}),
+						dirIdentity,
+					});
+				} finally {
+					db.close();
+				}
 				const script = freshCheckout.settings.setupScript;
 				if (!script) return;
 				try {
@@ -1917,6 +1941,30 @@ export class Daemon {
 	}
 
 	async #releaseWorktree(checkout: Checkout, worktree: Worktree, force: boolean): Promise<void> {
+		if (existsSync(this.paths.db)) {
+			const db = openNodeDb(this.paths.db);
+			try {
+				const botBound = db
+					.prepare(
+						`SELECT 1 AS hit
+						 FROM node_allocations a
+						 JOIN agent_controllers c ON c.allocation_id = a.allocation_id
+						 WHERE a.kind = 'worktree' AND a.status = 'active'
+						   AND a.canonical_dest = ?
+						   AND c.controller_actor LIKE 'actor:bot:%'
+						 LIMIT 1`,
+					)
+					.get(worktree.path) as { hit?: number } | undefined;
+				if (botBound?.hit) {
+					throw new NodeError(
+						"controller_active_takeover_required",
+						`worktree ${worktree.path} is bound to a Bot-controlled agent; take over before removing`,
+					);
+				}
+			} finally {
+				db.close();
+			}
+		}
 		await this.#pollCwds();
 		const using = () =>
 			[...this.#terminals.values()].filter(
@@ -1962,6 +2010,26 @@ export class Daemon {
 			throw new NodeError("busy", `${worktree.path} became busy before removal`);
 		}
 		await this.lsp?.onWorktreeRemoved(worktree.path);
+	}
+
+	#afterWorktreeRemoved(checkout: Checkout, worktree: Worktree): void {
+		const commonDir = checkout.commonDir ?? checkout.path;
+		const cloudRoot = join(commonDir, "pika", "worktrees", "cloud");
+		if (inside(worktree.path, cloudRoot) && worktree.path !== cloudRoot) {
+			try {
+				rmSync(join(dirname(worktree.path), `${basename(worktree.path)}.claim.json`), { force: true });
+			} catch {
+				/* best effort */
+			}
+		}
+		if (existsSync(this.paths.db)) {
+			const db = openNodeDb(this.paths.db);
+			try {
+				markWorktreeAllocationReleased(db, worktree.path);
+			} finally {
+				db.close();
+			}
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -2710,6 +2778,9 @@ export class Daemon {
 			if (!exact) return this.#cloudError(opId, connGen, "model_unavailable", `model ${provider}/${model} is not registered`);
 		}
 		const requestedAgentId = typeof params.agentId === "string" && params.agentId.length > 0 ? params.agentId : undefined;
+		// Generate agentId and sessionId FIRST so agent-scratch/<agentId> and agent-tmp/<agentId> match the final agentId.
+		const agentId = requestedAgentId ?? `a${randomBytes(8).toString("hex")}`;
+		const sessionId = `sess_${randomBytes(12).toString("hex")}`;
 		const name = typeof params.name === "string" ? params.name : undefined;
 		const thinking = typeof params.thinking === "string" ? params.thinking : undefined;
 		let cwd = typeof params.cwd === "string" ? params.cwd : bounds.worktreePath;
@@ -2733,21 +2804,31 @@ export class Daemon {
 			}
 		}
 		if (!cwd) {
-			const scratchId = requestedAgentId ?? `scratch-${randomBytes(8).toString("hex")}`;
-			cwd = join(this.paths.home, "agent-scratch", scratchId);
+			cwd = join(this.paths.home, "agent-scratch", agentId);
 			allowManagedRoot = true;
 		}
-		const releaseCwdLease = this.directoryLease.tryAcquireUse(cwd);
+		const tmpDirPath = join(this.paths.home, "agent-tmp", agentId);
+		const resolvedCwd = cwd;
+		const releaseCwdLease = this.directoryLease.tryAcquireUse(resolvedCwd);
 		if (!releaseCwdLease) {
-			return this.#cloudError(opId, connGen, "busy", `${cwd} is currently being removed`);
+			return this.#cloudError(opId, connGen, "busy", `${resolvedCwd} is currently being removed`);
+		}
+		const releaseTmpLease = this.directoryLease.tryAcquireUse(tmpDirPath);
+		if (!releaseTmpLease) {
+			releaseCwdLease();
+			return this.#cloudError(opId, connGen, "busy", `${tmpDirPath} is currently being removed`);
 		}
 		try {
+			const scratchInfo = allowManagedRoot ? ensurePrivateAgentDir(this.paths.home, "agent_scratch", agentId) : undefined;
+			const effectiveCwd = scratchInfo ? scratchInfo.destDir : resolvedCwd;
+			const tmpInfo = ensurePrivateAgentDir(this.paths.home, "agent_tmp", agentId);
+			const effectiveAllocationId = bounds.allocationId ?? (scratchInfo ? `alloc_scratch_${agentId}` : undefined);
 			const binding: CloudAgentSessionBinding = {
 				pairingId: `${this.#cloudTenantId ?? ""}:${this.#cloudPairingGen}`,
 				...(this.#cloudTenantId ? { tenantId: this.#cloudTenantId } : {}),
 				pairingGen: this.#cloudPairingGen,
-				sessionId: "",
-				agentId: requestedAgentId ?? "",
+				sessionId,
+				agentId,
 				controllerActor: this.#cloudControllerActor(authority),
 				...(authority.actor.kind === "bot" ? { botId: authority.actor.id } : {}),
 				...(authority.controller?.conversationId ? { conversationId: authority.controller.conversationId } : {}),
@@ -2757,7 +2838,7 @@ export class Daemon {
 				trustClass: authority.trustClass,
 				projectId: authority.projectId,
 				execFloor,
-				...(bounds.allocationId ? { allocationId: bounds.allocationId } : {}),
+				...(effectiveAllocationId ? { allocationId: effectiveAllocationId } : {}),
 				allowedTools: [...(bounds.allowedTools ?? [])],
 				allowedMemoryScopes: [...(bounds.allowedMemoryScopes ?? [])],
 				...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
@@ -2768,16 +2849,43 @@ export class Daemon {
 					: params.message && typeof params.message === "string"
 						? { message: params.message }
 						: undefined;
-			// P1-3: pre-allocate ids and commit controller+receipt BEFORE hydration. If the pool
-			// returns busy_queued the session is queued FIFO with its durable binding already
-			// committed — never persisted-without-controller (orphaned).
-			const agentId = requestedAgentId ?? `a${randomBytes(8).toString("hex")}`;
-			const sessionId = `sess_${randomBytes(12).toString("hex")}`;
+			// P1-3: pre-allocate ids and commit private dir allocations + controller + receipt BEFORE hydration.
 			let committed: AgentControllerRow;
 			try {
 				committed = commitCloudControllerActivation(
 					this.paths,
 					(tx) => {
+						const createdByJson = JSON.stringify(authority.actor);
+						const controllerJson = JSON.stringify(authority.controller);
+						const allocGen = binding.controllerGeneration;
+						if (scratchInfo) {
+							upsertPrivateAgentAllocation(tx, {
+								kind: "agent_scratch",
+								agentId,
+								sessionId,
+								...scratchInfo,
+								createdByJson,
+								controllerJson,
+								controllerGeneration: allocGen,
+							});
+						}
+						upsertPrivateAgentAllocation(tx, {
+							kind: "agent_tmp",
+							agentId,
+							sessionId,
+							...tmpInfo,
+							createdByJson,
+							controllerJson,
+							controllerGeneration: allocGen,
+						});
+						if (bounds.allocationId) {
+							bindWorktreeAllocation(tx, {
+								agentId,
+								sessionId,
+								realCwd: effectiveCwd,
+								allocationId: bounds.allocationId,
+							});
+						}
 						const row = upsertAgentController(tx, {
 							sessionId,
 							agentId,
@@ -2790,7 +2898,7 @@ export class Daemon {
 							trustClass: authority.trustClass,
 							projectId: authority.projectId,
 							execFloor,
-							allocationId: bounds.allocationId ?? null,
+							allocationId: effectiveAllocationId ?? null,
 							allowedTools: binding.allowedTools,
 							allowedMemoryScopes: binding.allowedMemoryScopes,
 							maxTurns: bounds.maxTurns ?? null,
@@ -2836,7 +2944,7 @@ export class Daemon {
 					agentId,
 					sessionId,
 					...(name ? { name } : {}),
-					cwd,
+					cwd: effectiveCwd,
 					allowManagedRoot,
 					...(provider ? { provider } : {}),
 					...(model ? { model } : {}),
@@ -2853,7 +2961,21 @@ export class Daemon {
 					this.agents.setCloudBinding(agentId, fullBinding);
 					return this.#cloudOk(opId, connGen, { agentId, sessionId, controllerGeneration: committed.controller_generation, runState: "queued" });
 				}
-				await this.agents.delete(sessionId).catch(() => {});
+				// P1-4: settle the failed Cloud op FIRST (atomically, in one TX) and only then detach
+				// the allocation via `agent.delete`'s rollback. Settling first makes the op invisible to
+				// `detachAllocationsForDeletedSessions`' active-op fence, so the scratch/tmp/worktree
+				// allocations committed above transition `active -> closing` instead of staying stuck
+				// `active` behind a still-`queued` op. `busy_queued` above never reaches here (the
+				// session legitimately waits in the pool).
+				runInTransaction(db, () => {
+					settleCloudAgentOp(db, opId, {
+						outcome: "error",
+						reason: error instanceof Error ? error.message : String(error),
+						agentId,
+						sessionId,
+					});
+				});
+				await this.agents.delete(sessionId, { allowBotControlled: true }).catch(() => {});
 				throw error;
 			}
 			const session = this.agents.findBySessionId(sessionId);
@@ -2876,6 +2998,7 @@ export class Daemon {
 				runState: session?.runState ?? spawned.agent.runState ?? "hibernated",
 			});
 		} finally {
+			releaseTmpLease();
 			releaseCwdLease();
 		}
 	}
@@ -2959,6 +3082,7 @@ export class Daemon {
 		const scratchRestricted = execFloor === "propose-only";
 		const expectedGen = typeof params.expectedControllerGeneration === "number" ? params.expectedControllerGeneration : undefined;
 		const assignEpoch = authority.controller?.botEpoch ?? 0;
+		const assignTmpInfo = ensurePrivateAgentDir(this.paths.home, "agent_tmp", resolvedAgentId);
 		const committed = commitCloudControllerActivation(
 			this.paths,
 			(tx) => {
@@ -2972,6 +3096,23 @@ export class Daemon {
 				if (assignEpoch < freshMin) throw new NodeError("stale_bot_epoch", "botEpoch is behind max(minEpoch, sessionBotEpoch)");
 				if (locatedBusy(this.agents, resolvedAgentId)) throw new NodeError("busy", "agent is busy; stop the active turn before assigning");
 				const nextGeneration = (fresh?.controller_generation ?? 0) + 1;
+				upsertPrivateAgentAllocation(tx, {
+					kind: "agent_tmp",
+					agentId: resolvedAgentId,
+					sessionId: resolvedSessionId,
+					...assignTmpInfo,
+					createdByJson: JSON.stringify(authority.actor),
+					controllerJson: JSON.stringify(authority.controller),
+					controllerGeneration: nextGeneration,
+				});
+				if (bounds.allocationId) {
+					bindWorktreeAllocation(tx, {
+						agentId: resolvedAgentId,
+						sessionId: resolvedSessionId,
+						realCwd: this.agents.resolveForBrowser(resolvedAgentId)?.cwd ?? "",
+						allocationId: bounds.allocationId,
+					});
+				}
 				const row = upsertAgentController(tx, {
 					sessionId: resolvedSessionId,
 					agentId: resolvedAgentId,
@@ -3223,10 +3364,10 @@ export class Daemon {
 			runInTransaction(db, () => {
 				db.prepare(
 					`INSERT OR REPLACE INTO node_allocations (
-						allocation_id, unique_claim_id, kind, canonical_source, canonical_dest, parent_identity, dir_identity,
+						allocation_id, unique_claim_id, kind, purpose, canonical_source, canonical_dest, parent_identity, dir_identity,
 						checkout_id, branch, created_by_json, controller_json, controller_generation,
 						protected_root_exception, status, created_at
-					) VALUES (?, ?, 'worktree', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
+					) VALUES (?, ?, 'worktree', 'cloud', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
 				).run(
 					allocationId,
 					uniqueClaimId,

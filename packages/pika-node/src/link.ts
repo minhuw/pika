@@ -246,9 +246,20 @@ export class Link {
 		if (!Array.isArray(rawList)) return;
 		const ids = rawList.filter((s): s is string => typeof s === "string" && s.length > 0);
 		if (ids.length === 0) return;
-		void this.#daemon.agents.drainPendingDeletes(ids).then(() => {
-			this.sendRaw({ type: "pending_deletes_ack", sessionIds: ids });
-		});
+		// Ack ONLY roots the node actually deleted: a Bot-controlled lineage that still needs
+		// an explicit Take over (or any other refused root) must stay pending on the hub so it
+		// is redelivered after the owner takes over, instead of being silently dropped here.
+		void this.#daemon.agents
+			.drainPendingDeletes(ids)
+			.then((results) => {
+				const completedIds = results.filter((r) => r.deleted).map((r) => r.sessionId);
+				if (completedIds.length > 0) {
+					this.sendRaw({ type: "pending_deletes_ack", sessionIds: completedIds });
+				}
+			})
+			.catch(() => {
+				/* stay pending on the hub; the next reconnect redelivers */
+			});
 	}
 
 	#setState(patch: Omit<LinkState, "since" | "channels">): void {
