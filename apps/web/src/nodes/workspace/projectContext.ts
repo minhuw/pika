@@ -381,7 +381,7 @@ export function saveAgentProjectBinding(
  * - No explicit binding (`undefined`) -> falls back to physical `agent.projectKey` / `agent.projectName`.
  */
 export function resolveAgentMemoryScope(opts: {
-	agent?: { agentId: string; projectKey?: string; projectName?: string; cwd?: string } | undefined;
+	agent?: { agentId: string; projectId?: string | null; projectKey?: string; projectName?: string; cwd?: string } | undefined;
 	nodeId?: string | undefined;
 	explicitProjectId?: string | null | undefined;
 	agentProjectByKey?: Readonly<Record<string, string | null>> | undefined;
@@ -392,9 +392,11 @@ export function resolveAgentMemoryScope(opts: {
 	const remembered =
 		opts.explicitProjectId !== undefined
 			? opts.explicitProjectId
-			: key && opts.agentProjectByKey && key in opts.agentProjectByKey
-				? opts.agentProjectByKey[key]
-				: undefined;
+			: opts.agent?.projectId !== undefined
+				? opts.agent.projectId
+				: key && opts.agentProjectByKey && key in opts.agentProjectByKey
+					? opts.agentProjectByKey[key]
+					: undefined;
 
 	if (remembered === null) {
 		return { projectKey: null, projectName: null };

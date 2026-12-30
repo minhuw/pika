@@ -145,7 +145,14 @@ export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = crea
 	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo): Record<string, unknown> {
 		const manager = ctx.sessionManager;
 		const parentSession = manager.getHeader()?.parentSession;
-		return { sessionId: manager.getSessionId(), cwd: cwdOf(ctx), ...(parentSession ? { parentSession } : {}), ...repository };
+		const projectId = host.config.projectId;
+		return {
+			sessionId: manager.getSessionId(),
+			cwd: cwdOf(ctx),
+			...(parentSession ? { parentSession } : {}),
+			...repository,
+			...(projectId !== undefined ? { projectId } : {}),
+		};
 	}
 
 	function start(ctx: ExtensionContext): void {

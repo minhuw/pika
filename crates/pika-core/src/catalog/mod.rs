@@ -167,7 +167,8 @@ pub use schema::{
     get_blob_setting, get_project, get_published_projects, get_u64_setting, init_schema,
     is_session_published, link_project_repo, list_project_repos, list_projects,
     list_projects_for_repo, list_published_project_ids, patch_project,
-    resolve_legacy_physical_project_id, resolve_physical_keys_for_project,
+    resolve_legacy_physical_keys_for_project, resolve_legacy_physical_project_id,
+    resolve_physical_keys_for_project,
     resolve_project_key_rebind, set_attention_acked_seq, set_blob_setting, set_published_projects,
     set_u64_setting, unlink_project_repo, upsert_project_key_rebind,
 };

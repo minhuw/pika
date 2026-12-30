@@ -638,6 +638,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		sessionModes,
 		kind,
 		workspaceId,
+		projectId,
 		projectKey,
 		projectName,
 		projectRoot,
@@ -665,6 +666,11 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		const s = optSanitized(v);
 		if (s !== undefined) optStrings[k] = s;
 	}
+	const cleanProjectId: string | null | undefined = isConv
+		? undefined
+		: projectId === null
+			? null
+			: optTrimmed(projectId);
 	if (!isConv) {
 		for (const [k, v] of [
 			["workspaceId", workspaceId],
@@ -687,6 +693,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		leafId: typeof info.leafId === "string" ? sanitize(info.leafId) : null,
 		cwd: optSanitized(info.cwd) ?? "",
 		...(name ? { name } : {}),
+		...(cleanProjectId !== undefined ? { projectId: cleanProjectId } : {}),
 		...optStrings,
 		...(cleanContextUsage ? { contextUsage: cleanContextUsage } : {}),
 		...(cleanSessionModes !== undefined ? { sessionModes: cleanSessionModes } : {}),

@@ -3,7 +3,16 @@ import type { DreamMode, Outcome } from "./dream/run.ts";
 export const PIN_ENTRY = "pika-memory";
 
 /** `index` is null when the fetch failed, timed out, or pika was logged out, so the session never gains a section. */
-export interface MemoryPin { index: string | null; archivalCount?: number; fetchedAt: string; project?: string; repository?: string; error?: string }
+export interface MemoryPin {
+	index: string | null;
+	archivalCount?: number;
+	fetchedAt: string;
+	/** Tri-state logical Project binding active when this pin was captured (`string` | `null` explicit unscoped | `undefined` legacy default). */
+	projectId?: string | null;
+	project?: string;
+	repository?: string;
+	error?: string;
+}
 
 export const DREAM_ENTRY = "pika-memory-dream";
 

@@ -300,8 +300,9 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	}, [agent, checkouts]);
 	const explicitAssignProjectId =
 		agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
+	const boundAgentProjectId = agent?.projectId !== undefined ? agent.projectId : rememberedProjectId;
 	const effectiveExplicitProjectId =
-		explicitAssignProjectId !== undefined ? explicitAssignProjectId : rememberedProjectId;
+		explicitAssignProjectId !== undefined ? explicitAssignProjectId : boundAgentProjectId;
 	const agentProjectContext = useMemo(
 		() =>
 			resolveDefaultProjectContext({
@@ -315,14 +316,14 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const effectiveAssignProjectId = projectId !== undefined ? projectId : agentProjectContext.projectId;
 	const agentMemoryScope = useMemo(
 		() =>
-			rememberedProjectId !== undefined
+			boundAgentProjectId !== undefined
 				? resolveAgentMemoryScope({
 						agent,
-						explicitProjectId: rememberedProjectId,
+						explicitProjectId: boundAgentProjectId,
 						logicalProjects,
 					})
 				: undefined,
-		[agent, logicalProjects, rememberedProjectId],
+		[agent, boundAgentProjectId, logicalProjects],
 	);
 
 	const [collabBusy, setCollabBusy] = useState(false);
@@ -372,7 +373,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							projects={logicalProjects ?? EMPTY_LOGICAL_PROJECTS}
 							repoKey={agentRepoKey}
 							activeSidebarProjectId={activeProjectId ?? null}
-							value={explicitAssignProjectId}
+							value={effectiveExplicitProjectId}
 							onChange={(nextProjectId) =>
 								setAssignProjectSelection({ agentId: agent.agentId, projectId: nextProjectId })
 							}
@@ -416,7 +417,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		connected,
 		ctrl.runState,
 		effectiveAssignProjectId,
-		explicitAssignProjectId,
+		effectiveExplicitProjectId,
 		isDraft,
 		logicalProjects,
 		node,

@@ -552,6 +552,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     node_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation')),
     project TEXT,
+    project_id TEXT,
+    project_id_explicit INTEGER NOT NULL DEFAULT 0,
     project_key TEXT,
     cwd TEXT,
     name TEXT,

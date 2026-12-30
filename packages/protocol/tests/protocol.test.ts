@@ -13,7 +13,7 @@ import {
 	isAttentionListResponse, isAttentionResolveRequest, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
+	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
@@ -2418,6 +2418,58 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 		expect(isAgentInfo(makeAgent({ kind: "agent", controller: proposeBotController }))).toBe(true);
 		expect(isAgentInfo(makeAgent({ kind: "agent" }))).toBe(true);
 		expect(isAgentInfo(makeAgent({ kind: "agent", controller: { ...fullBotController, actorKind: "invalid" as "bot" } }))).toBe(false);
+	});
+
+	it("validates tri-state projectId (string, null, omitted) on agent.spawn and AgentInfo", () => {
+		expectPred(isProjectId, ["proj_a", "proj-b", "proj.123", "p", "01967c2d-8f4e-7a12-9b34-567890abcdef"], [
+			"", "   ", "proj a", "proj\nb", "../escape", "a/b", "a\\b",
+			"project:proj_a", "repo:https://github.com/acme/shared", "local:n1:0123456789abcdef",
+			"-leading-dash", "a".repeat(129), null, undefined, 42, true, {}, [],
+		]);
+
+		const withProject = parseClientMessage({ type: "agent.spawn", id: "p1", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "proj_b" });
+		expect(withProject).toEqual({
+			ok: true,
+			message: { type: "agent.spawn", id: "p1", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "proj_b" },
+		});
+
+		const withUnscoped = parseClientMessage({ type: "agent.spawn", id: "p2", profile: { kind: "coding", cwd: "/w/repo" }, projectId: null });
+		expect(withUnscoped).toEqual({
+			ok: true,
+			message: { type: "agent.spawn", id: "p2", profile: { kind: "coding", cwd: "/w/repo" }, projectId: null },
+		});
+
+		const omitted = parseClientMessage({ type: "agent.spawn", id: "p3", profile: { kind: "coding", cwd: "/w/repo" } });
+		expect(omitted).toEqual({
+			ok: true,
+			message: { type: "agent.spawn", id: "p3", profile: { kind: "coding", cwd: "/w/repo" } },
+		});
+		expect(omitted.ok && "projectId" in omitted.message).toBe(false);
+
+		expectParsed(parseClientMessage, [
+			{ type: "agent.spawn", id: "pv1", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "proj-b" },
+			{ type: "agent.spawn", id: "pv2", profile: { kind: "coding", cwd: "/w/repo" }, projectId: null },
+			{ type: "agent.spawn", id: "pv3", profile: { kind: "coding", cwd: "/w/repo" } },
+		], [
+			{ type: "agent.spawn", id: "pe1", profile: { kind: "coding", cwd: "/w/repo" }, projectId: 123 },
+			{ type: "agent.spawn", id: "pe2", profile: { kind: "coding", cwd: "/w/repo" }, projectId: true },
+			{ type: "agent.spawn", id: "pe3", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "" },
+			{ type: "agent.spawn", id: "pe4", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "project:proj_b" },
+			{ type: "agent.spawn", id: "pe5", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "repo:https://github.com/acme/shared" },
+			{ type: "agent.spawn", id: "pe6", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "has space" },
+			{ type: "agent.spawn", id: "pe7", profile: { kind: "coding", cwd: "/w/repo" }, projectId: "../escape" },
+			{ type: "agent.spawn", id: "pe8", profile: { kind: "coding", cwd: "/w/repo" }, projectId: {} },
+		]);
+
+		// Authoritative AgentInfo.projectId tri-state validation.
+		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: "proj_b" }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: null }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent" }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: "" }))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: "project:proj_b" }))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: 123 as unknown as string }))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "conversation", projectId: "proj_b" }))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "conversation", projectId: null }))).toBe(false);
 	});
 });
 

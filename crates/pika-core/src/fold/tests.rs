@@ -22,6 +22,8 @@ fn retract_dream_subtree_uses_entry_count_before_stream_line_count_updated() {
                 device: "mac".into(),
                 kind: "agent".into(),
                 project: Some("proj".into()),
+                project_id: None,
+                project_id_explicit: false,
                 project_key: None,
                 cwd: None,
                 name: None,

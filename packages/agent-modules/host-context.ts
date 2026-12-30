@@ -156,6 +156,13 @@ export interface AgentHostConfig {
 	relay?: RuntimeHostRelayConfig;
 	/** Optional client-selected default response language for brand-new sessions (overrides `<agentDir>/language.json` until `/language default ...` changes it). */
 	defaultLanguage?: string;
+	/**
+	 * Explicit tri-state logical Project binding for this Agent session:
+	 * - `string`: explicitly bound to logical Project `project:<id>` (never falls back to physical repo default)
+	 * - `null`: explicitly Unscoped (no project memory scope; never falls back to physical repo default)
+	 * - `undefined` (omitted): legacy default repo→project resolution
+	 */
+	projectId?: string | null;
 }
 
 // ---------------------------------------------------------------------------

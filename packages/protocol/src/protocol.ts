@@ -405,6 +405,7 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const MESSAGE_ID = /^[\x21-\x7E]{1,64}$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const B64URL = /^[A-Za-z0-9_-]*$/;
 const B64_ANY = /^[A-Za-z0-9+/_-]*={0,2}$/;
@@ -431,6 +432,8 @@ const messageIdSchema = regexStr(MESSAGE_ID);
 export const isMessageId = s.guard(messageIdSchema);
 const safeId = s.str(v => typeof v === "string" && SAFE_ID.test(v) && !v.includes(".."));
 export const isSafeId = s.guard(safeId);
+const projectIdSchema = s.str(v => typeof v === "string" && PROJECT_ID.test(v) && !v.includes(".."));
+export const isProjectId = s.guard(projectIdSchema);
 const botSlug = regexStr(BOT_SLUG);
 export const isBotSlug = s.guard(botSlug);
 const int = (min: number, max = Number.MAX_SAFE_INTEGER) => s.num(v => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max);
@@ -1738,6 +1741,7 @@ const agentInfoSchema = s.obj(
 		sessionFile: s.opt(absPath), exited: s.opt(exitStatus), checkoutId: s.opt(checkoutIdSchema), worktreePath: s.opt(absPath),
 		contextUsage: s.opt(agentContextUsageSchema), telemetry: s.opt(agentTelemetrySnapshotSchema),
 		sessionModes: s.opt(s.arr(label(64), 64)), kind: s.opt(agentKindSchema), workspaceId: s.opt(safeId),
+		projectId: s.opt(s.nullable(projectIdSchema)),
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
 		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema), sandbox: s.opt(agentSandboxStateSchema),
@@ -1747,7 +1751,7 @@ const agentInfoSchema = s.obj(
 		refine: info => {
 			if (utf8Length(JSON.stringify(info)) > LIMITS.maxAgentEventBytes) return false;
 			if (info.kind === "conversation") {
-				return info.workspaceId === undefined && info.projectKey === undefined && info.projectName === undefined
+				return info.workspaceId === undefined && info.projectId === undefined && info.projectKey === undefined && info.projectName === undefined
 					&& info.projectRoot === undefined;
 			}
 			return info.conversationTools === undefined;
@@ -2470,6 +2474,7 @@ const spawnBase = {
 	agentId: s.opt(id),
 	name: s.opt(label(LIMITS.maxAgentName)), provider: s.opt(agentIdent), model: s.opt(agentModelId),
 	thinking: s.opt(agentThinkingLevel), serviceTier: s.opt(serviceTierSchema), language: s.opt(agentLanguageName),
+	projectId: s.opt(s.nullable(projectIdSchema)),
 	clientNonce: s.opt(safeId),
 	autoAttach: s.opt(s.bool), initialPrompt: s.opt(agentInitialPromptSchema), deferHydration: s.opt(s.bool), sandbox: s.opt(s.bool),
 };

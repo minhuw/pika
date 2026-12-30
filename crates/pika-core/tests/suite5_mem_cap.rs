@@ -929,6 +929,8 @@ async fn four_split_100k_doc_merge_index_segments_under_64mib() {
                     device: "node-1".into(),
                     kind: "agent".into(),
                     project: Some("proj".into()),
+                    project_id: None,
+                    project_id_explicit: false,
                     project_key: None,
                     cwd: None,
                     name: None,

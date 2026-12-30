@@ -27,6 +27,7 @@ import type {
 	DaemonIngestIpcBridge,
 } from "@pika/agent-modules/host-context";
 import {
+	isProjectId,
 	isServiceTier,
 	LIMITS,
 	normalizeAgentLanguage,
@@ -178,6 +179,7 @@ function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 		...(info.failedTurn ? { failedTurn: info.failedTurn } : {}),
 		pendingRequests: [],
 		...(info.kind ? { kind: info.kind } : {}),
+		...(info.projectId !== undefined ? { projectId: info.projectId } : {}),
 		...(info.interruptedByRestart ? { interruptedByRestart: info.interruptedByRestart } : {}),
 		...(info.controller ? { controller: info.controller } : {}),
 	};
@@ -299,6 +301,8 @@ export interface CatalogAgentRecord {
 	serviceTier?: ServiceTier;
 	contextWindow?: number;
 	sessionFile?: string;
+	/** Tri-state logical Project binding: `string` = explicit logical Project ID, `null` = explicitly Unscoped, `undefined` = legacy default repo→project resolution. */
+	projectId?: string | null;
 	projectKey?: string;
 	projectName?: string;
 	projectRoot?: string;
@@ -949,10 +953,10 @@ export class AgentManager {
 			INSERT INTO sessions (
 				agent_id, session_id, root_session_id, session_ids_json, kind, cwd, real_cwd, name,
 				archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
-				context_window, session_file, workspace_id, project_key, project_name, project_root,
+				context_window, session_file, workspace_id, project_id, project_id_explicit, project_key, project_name, project_root,
 				conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
 				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, sandbox_enabled, sandbox_pending_override, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(agent_id) DO UPDATE SET
 				session_id = excluded.session_id,
 				root_session_id = excluded.root_session_id,
@@ -972,6 +976,8 @@ export class AgentManager {
 				context_window = excluded.context_window,
 				session_file = excluded.session_file,
 				workspace_id = excluded.workspace_id,
+				project_id = excluded.project_id,
+				project_id_explicit = excluded.project_id_explicit,
 				project_key = excluded.project_key,
 				project_name = excluded.project_name,
 				project_root = excluded.project_root,
@@ -1176,6 +1182,8 @@ export class AgentManager {
 			context_window: number | null;
 			session_file: string | null;
 			workspace_id: string | null;
+			project_id?: string | null;
+			project_id_explicit?: number | null;
 			project_key: string | null;
 			project_name: string | null;
 			project_root: string | null;
@@ -1219,6 +1227,13 @@ export class AgentManager {
 			const sessionIds = normalizeSessionIds(rootSessionId, row.session_id, parsedSids);
 			const resolvedName = normalizeAgentSessionName(row.name ?? undefined);
 
+			const persistedProjectId: string | null | undefined =
+				typeof row.project_id === "string" && isProjectId(row.project_id)
+					? row.project_id
+					: row.project_id_explicit === 1
+						? null
+						: undefined;
+
 			const normalized: CatalogAgentRecord = {
 				agentId: row.agent_id,
 				sessionId: row.session_id,
@@ -1241,6 +1256,7 @@ export class AgentManager {
 					? { contextWindow: Math.round(row.context_window) }
 					: {}),
 				...(row.session_file ? { sessionFile: row.session_file } : {}),
+				...(persistedProjectId !== undefined ? { projectId: persistedProjectId } : {}),
 				...(row.project_key ? { projectKey: row.project_key } : {}),
 				...(row.project_name ? { projectName: row.project_name } : {}),
 				...(row.project_root ? { projectRoot: row.project_root } : {}),
@@ -1352,6 +1368,8 @@ export class AgentManager {
 			r.contextWindow ?? null,
 			r.sessionFile ?? null,
 			kind === "agent" ? (r.workspaceId ?? null) : null,
+			kind === "agent" && typeof r.projectId === "string" && r.projectId.length > 0 ? r.projectId : null,
+			kind === "agent" && r.projectId !== undefined ? 1 : null,
 			kind === "agent" ? (r.projectKey ?? null) : null,
 			kind === "agent" ? (r.projectName ?? null) : null,
 			kind === "agent" ? (r.projectRoot ?? null) : null,
@@ -1725,6 +1743,13 @@ export class AgentManager {
 		return true;
 	}
 
+	#effectiveProjectId(session: ManagedSession): string | null | undefined {
+		const raw = session.cloud ? session.cloud.projectId : session.record.projectId;
+		if (raw === null) return null;
+		if (typeof raw === "string" && isProjectId(raw)) return raw;
+		return undefined;
+	}
+
 	#info(session: ManagedSession): AgentInfo {
 		const r = session.record;
 		const runState = this.#shownState(session);
@@ -1732,6 +1757,7 @@ export class AgentManager {
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
 		const telemetry = this.#telemetryForInfo(session);
 		const safeName = normalizeAgentSessionName(r.name);
+		const effectiveProjectId = kind === "agent" ? this.#effectiveProjectId(session) : undefined;
 		return {
 			agentId: r.agentId,
 			sessionId: r.sessionId,
@@ -1764,6 +1790,7 @@ export class AgentManager {
 			...(session.sessionModes !== undefined ? { sessionModes: session.sessionModes } : {}),
 			kind,
 			...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+			...(effectiveProjectId !== undefined ? { projectId: effectiveProjectId } : {}),
 			...(r.projectKey ? { projectKey: r.projectKey } : {}),
 			...(r.projectName ? { projectName: r.projectName } : {}),
 			...(r.projectRoot ? { projectRoot: r.projectRoot } : {}),
@@ -2374,6 +2401,7 @@ export class AgentManager {
 						...(cfg.memory ?? {}),
 					}
 				: undefined;
+		const effectiveProjectId = sessionKind === "agent" ? this.#effectiveProjectId(session) : undefined;
 		const hostConfig: HostConfigPayload = {
 			// Security invariant (Wave 2): NEVER pass `pkn_` credentials to worker processes.
 			// Workers receive only the non-secret server URL for status display; all server HTTP/WS runs in daemon.
@@ -2385,6 +2413,7 @@ export class AgentManager {
 			...(memoryConfig ? { memory: memoryConfig } : {}),
 			...(cfg.relay ? { relay: { ...cfg.relay } } : {}),
 			...(session.initialLanguage ? { defaultLanguage: session.initialLanguage } : {}),
+			...(effectiveProjectId !== undefined ? { projectId: effectiveProjectId } : {}),
 			...(sessionKind === "agent" ? { sandbox: this.#sandboxHostConfig(session, cfg) } : {}),
 		};
 
@@ -2747,43 +2776,88 @@ export class AgentManager {
 		session: ManagedSession,
 		request: Omit<DaemonAgentHttpRequest, "signal">,
 	): Promise<DaemonAgentHttpResponse> {
+		const explicitProjectId = this.#effectiveProjectId(session);
+		const isProjectMemoryPath =
+			request.path === "/memory" ||
+			request.path === "/memory/search" ||
+			request.path === "/memory/used" ||
+			request.path === "/memory/dream/lease" ||
+			(request.path.startsWith("/memory/notes/") && request.path.endsWith("/forget"));
+		const applyProjectScope =
+			request.resolveProjectScope === true ||
+			(explicitProjectId !== undefined && isProjectMemoryPath);
+
 		let resolvedScopeKey: string | undefined;
 		let resolvedProjectName: string | undefined;
-		if (request.resolveProjectScope) {
-			const targetCwd = request.cwd || session.record.cwd;
-			if (targetCwd) {
-				try {
-					const ident = await resolveDirectoryProjectIdentity(safeRealpath(targetCwd), this.#nodeId());
-					resolvedScopeKey = ident.projectKey;
-					resolvedProjectName = ident.projectName;
-				} catch {
-					/* fall back to session metadata */
+		if (applyProjectScope) {
+			if (explicitProjectId === null) {
+				// Explicitly Unscoped: never resolve physical repo/folder identity or fall back to default Project A.
+				resolvedScopeKey = undefined;
+				resolvedProjectName = undefined;
+			} else if (typeof explicitProjectId === "string" && explicitProjectId.length > 0) {
+				// Explicitly bound logical Project ID: route directly to `project:<id>`.
+				resolvedScopeKey = `project:${explicitProjectId}`;
+				resolvedProjectName = undefined;
+			} else {
+				const targetCwd = request.cwd || session.record.cwd;
+				if (targetCwd) {
+					try {
+						const ident = await resolveDirectoryProjectIdentity(safeRealpath(targetCwd), this.#nodeId());
+						resolvedScopeKey = ident.projectKey;
+						resolvedProjectName = ident.projectName;
+					} catch {
+						/* fall back to session metadata */
+					}
 				}
+				resolvedScopeKey ??= session.record.projectKey;
+				resolvedProjectName ??= session.record.projectName;
 			}
-			resolvedScopeKey ??= session.record.projectKey;
-			resolvedProjectName ??= session.record.projectName;
 		}
 
-		const enrichedQuery =
-			request.method === "GET" && request.resolveProjectScope
-				? {
-						...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
-						...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
-						...(request.query ?? {}),
-					}
-				: request.query;
+		let enrichedQuery = request.query;
+		if (request.method === "GET" && applyProjectScope) {
+			if (explicitProjectId === null) {
+				if (request.query) {
+					const { scopeKey: _droppedSk, projectName: _droppedPn, ...restQuery } = request.query;
+					enrichedQuery = restQuery;
+				}
+			} else if (typeof explicitProjectId === "string" && explicitProjectId.length > 0) {
+				const { scopeKey: _droppedSk, projectName: _droppedPn, ...restQuery } = request.query ?? {};
+				enrichedQuery = {
+					...restQuery,
+					...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				};
+			} else {
+				enrichedQuery = {
+					...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+					...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+					...(request.query ?? {}),
+				};
+			}
+		}
 
 		let enrichedBody = request.body;
-		if (request.method !== "GET" && request.resolveProjectScope) {
+		if (request.method !== "GET" && applyProjectScope) {
 			const baseBody =
 				request.body && typeof request.body === "object" && !Array.isArray(request.body)
 					? (request.body as Record<string, unknown>)
 					: {};
-			enrichedBody = {
-				...(resolvedScopeKey && baseBody.scopeKey === undefined ? { scopeKey: resolvedScopeKey } : {}),
-				...(resolvedProjectName && baseBody.projectName === undefined ? { projectName: resolvedProjectName } : {}),
-				...baseBody,
-			};
+			if (explicitProjectId === null) {
+				const { scopeKey: _droppedSk, projectName: _droppedPn, ...restBody } = baseBody;
+				enrichedBody = restBody;
+			} else if (typeof explicitProjectId === "string" && explicitProjectId.length > 0) {
+				const { scopeKey: _droppedSk, projectName: _droppedPn, ...restBody } = baseBody;
+				enrichedBody = {
+					...restBody,
+					...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				};
+			} else {
+				enrichedBody = {
+					...(resolvedScopeKey && baseBody.scopeKey === undefined ? { scopeKey: resolvedScopeKey } : {}),
+					...(resolvedProjectName && baseBody.projectName === undefined ? { projectName: resolvedProjectName } : {}),
+					...baseBody,
+				};
+			}
 		}
 
 		if (this.#options.agentHttpHandler) {
@@ -2932,6 +3006,15 @@ export class AgentManager {
 				...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
 			};
 		}
+	}
+
+	#enrichIngestMeta(
+		session: ManagedSession,
+		rawMeta: Record<string, unknown> | undefined,
+	): Record<string, unknown> | undefined {
+		const effectiveProjectId = this.#effectiveProjectId(session);
+		if (effectiveProjectId === undefined) return rawMeta;
+		return { ...(rawMeta ?? {}), projectId: effectiveProjectId };
 	}
 
 	#replyBridgeCall(worker: LiveWorker, type: "fff.reply", callId: string, promise: Promise<unknown>): void {
@@ -3158,16 +3241,18 @@ export class AgentManager {
 			}
 			case "ingest.open_stream": {
 				worker.openIngestStreams.add(msg.sessionId);
+				const meta = this.#enrichIngestMeta(session, msg.meta);
 				this.#options.ingestBridge?.openStream({
 					sessionId: msg.sessionId,
 					sessionFile: msg.sessionFile,
 					cwd: msg.cwd,
-					...(msg.meta ? { meta: msg.meta } : {}),
+					...(meta ? { meta } : {}),
 				});
 				return;
 			}
 			case "ingest.set_meta": {
-				this.#options.ingestBridge?.setMeta({ sessionId: msg.sessionId, meta: msg.meta });
+				const meta = this.#enrichIngestMeta(session, msg.meta) ?? msg.meta;
+				this.#options.ingestBridge?.setMeta({ sessionId: msg.sessionId, meta });
 				return;
 			}
 			case "ingest.poke": {
@@ -3837,8 +3922,16 @@ export class AgentManager {
 	setCloudBinding(agentId: string, binding: CloudAgentSessionBinding | undefined): void {
 		const session = this.#sessions.get(agentId);
 		if (!session) return;
-		if (binding) session.cloud = binding;
-		else delete session.cloud;
+		if (binding) {
+			session.cloud = binding;
+			if (binding.projectId !== undefined && session.record.projectId !== binding.projectId) {
+				session.record.projectId = binding.projectId;
+				session.record.updatedAt = Date.now();
+				this.#persistSessionNow(session);
+			}
+		} else {
+			delete session.cloud;
+		}
 	}
 
 	getCloudBinding(agentId: string): CloudAgentSessionBinding | undefined {
@@ -3938,7 +4031,8 @@ export class AgentManager {
 			}
 		}
 		session.servicePids.clear();
-		// Clear stale saved memory pins (worker-side memory extension re-reads on next launch).
+		// Clear transient memory_pin mode flag; worker-side memoryExtension scopes JSONL `pika-memory`
+		// pins by `host.config.projectId` and re-fetches whenever `Assign`/`Take over` changes project.
 		session.sessionModes = (session.sessionModes ?? []).filter((mode) => mode !== "memory_pin");
 	}
 
@@ -4019,6 +4113,7 @@ export class AgentManager {
 					placed: this.#options.place(realCwd),
 					extraRecord: {
 						...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: realCwd } : {}),
+						...(params.cloud.projectId !== undefined ? { projectId: params.cloud.projectId } : {}),
 					},
 					...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
 					cloud: params.cloud,
@@ -4098,6 +4193,7 @@ export class AgentManager {
 						projectKey: project.projectKey,
 						projectName: project.projectName,
 						projectRoot: project.projectRoot,
+						...(base.projectId !== undefined ? { projectId: base.projectId } : {}),
 					},
 				},
 				base,

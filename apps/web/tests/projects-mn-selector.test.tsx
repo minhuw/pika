@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
 import { PortalContainer } from "../src/components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
 import type { LogicalProject, ProjectRepoLink } from "../src/lib/types";
-import { NodesClient } from "../src/nodes/client";
-import type { AgentInfo, ClientMessage } from "../src/nodes/contract";
+import { cleanAgent, NodesClient } from "../src/nodes/client";
+import type { AgentInfo, ClientMessage, Request } from "../src/nodes/contract";
 import { NodesClientFactory, useWorkspaceRuntime, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
 import { CLOUD_AGENT_CAPABILITY } from "../src/nodes/workspace/cloudCollaboration";
 import { DraftThreadView, type DraftThreadSubmitParams } from "../src/nodes/workspace/DraftThreadView";
@@ -25,8 +25,11 @@ import {
 } from "../src/nodes/workspace/projectContext";
 import { ProjectContextSelector, UNSCOPED_PROJECT_VALUE } from "../src/nodes/workspace/ProjectContextSelector";
 import { ProjectManagerDialog } from "../src/nodes/workspace/ProjectManagerDialog";
+import { OTHER, WorkspaceHub } from "../src/nodes/workspace/store";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { collectKnownReposFromSnapshot, useWorkspaceProjects } from "../src/nodes/workspace/useWorkspaceProjects";
+import { WorkspaceShellStore } from "../src/pages/workspace/store";
+import { type LatestWorkspaceRefs, useAgentWorkspaceActions } from "../src/pages/workspace/useAgentWorkspaceActions";
 import { gitCheckout } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { DEFAULT_HOME, jsonResponse, makeAgent, makeNodeView, makeThread, pinFakeNode, reply, SAMPLE_CATALOG } from "./support/workspace";
@@ -927,6 +930,232 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				sessionId: "sess-rem-null",
 				expectedControllerGeneration: 4,
 			});
+
+			// 4. Reconnecting web client with EMPTY sessionStorage (no rememberedProjectId prop) honors
+			//    daemon-authoritative AgentInfo.projectId ("proj_b" AND explicit null = Unscoped)!
+			const cleanB = cleanAgent(makeAgent({ agentId: "ag-wire-b", projectId: "proj_b", projectKey: REPO_SHARED }));
+			const cleanNull = cleanAgent(makeAgent({ agentId: "ag-wire-null", projectId: null, projectKey: REPO_SHARED }));
+			const cleanLegacy = cleanAgent(makeAgent({ agentId: "ag-wire-leg", projectKey: REPO_SHARED }));
+			expect(cleanB.projectId).toBe("proj_b");
+			expect(cleanNull.projectId).toBeNull();
+			expect("projectId" in cleanLegacy).toBe(false);
+
+			expect(
+				resolveAgentMemoryScope({
+					agent: cleanB,
+					nodeId: "n1",
+					logicalProjects: [projSingle, projA, projB],
+				}),
+			).toEqual({ projectKey: "project:proj_b", projectName: "Customer Portal" });
+			expect(
+				resolveAgentMemoryScope({
+					agent: cleanNull,
+					nodeId: "n1",
+					logicalProjects: [projSingle, projA, projB],
+				}),
+			).toEqual({ projectKey: null, projectName: null });
+
+			const agAuthoritativeB = makeAgent({
+				agentId: "ag-auth-b",
+				sessionId: "sess-auth-b",
+				projectId: "proj_b",
+				projectKey: REPO_SHARED,
+				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 5 },
+			});
+			rerender(renderShell(agAuthoritativeB, [projSingle, projA, projB]));
+			expect(q("[data-project-context-select]", q("[data-assign-project-context]")!)?.textContent).toContain("Customer Portal");
+			fireEvent.click(q("[data-assign-bot='bot-1']")!);
+			fireEvent.click(q("[data-assign-confirm-action]")!);
+			await waitFor(() => expect(assignBodies).toHaveLength(6));
+			expect(assignBodies[5]).toEqual({
+				botId: "bot-1",
+				sessionId: "sess-auth-b",
+				projectId: "proj_b",
+				expectedControllerGeneration: 5,
+			});
+
+			const agAuthoritativeNull = makeAgent({
+				agentId: "ag-auth-null",
+				sessionId: "sess-auth-null",
+				projectId: null,
+				projectKey: REPO_SHARED,
+				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 6 },
+			});
+			rerender(renderShell(agAuthoritativeNull, [projSingle, projA, projB]));
+			expect(q("[data-project-context-select]", q("[data-assign-project-context]")!)?.textContent).toContain("Unscoped");
+			fireEvent.click(q("[data-assign-bot='bot-1']")!);
+			fireEvent.click(q("[data-assign-confirm-action]")!);
+			await waitFor(() => expect(assignBodies).toHaveLength(7));
+			expect(assignBodies[6]).toEqual({
+				botId: "bot-1",
+				sessionId: "sess-auth-null",
+				expectedControllerGeneration: 6,
+			});
+		} finally {
+			portalRoot.remove();
+			client.dispose();
+		}
+	});
+
+	it("passes explicit projectId ('proj_b' and null) through E2E agent.spawn from an M:N repo and omits projectId when unlinked", async () => {
+		const fake = await FakeNode.create("n1");
+		const spawnRequests: Array<Request<"agent.spawn">> = [];
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (msg: ClientMessage, node) => {
+			if ("id" in msg && msg.type === "agent.spawn") {
+				spawnRequests.push(msg);
+				const agentId = msg.agentId ?? `ag-${spawnRequests.length}`;
+				reply(node, msg.id, {
+					agent: makeAgent({
+						agentId,
+						sessionId: `sess-${spawnRequests.length}`,
+						cwd: msg.profile.kind === "coding" ? msg.profile.cwd : DEFAULT_HOME,
+						projectKey: REPO_SHARED,
+						...(msg.projectId !== undefined ? { projectId: msg.projectId } : {}),
+					}),
+					attached: true,
+					promptAccepted: true,
+				});
+				return;
+			}
+			if ("id" in msg && msg.type === "agent.attach") {
+				reply(node, msg.id, {
+					generation: 1,
+					sessionId: "sess-1",
+					leafId: null,
+					entries: [],
+					hasMoreBefore: false,
+					resync: false,
+					runState: "idle",
+					pendingRequests: [],
+				});
+				return;
+			}
+			baseOnMessage(msg, node);
+		};
+		const { store } = await pinFakeNode(fake, "n1");
+		const client = new NodesClient({ socketUrl: "ws://local", store, label: "admin", socket: { create: socketTo(fake) } });
+		const hub = new WorkspaceHub();
+		const shell = new WorkspaceShellStore({ routeView: "workspace", hasNodeTarget: true, defaultDomain: "agents" });
+		const remembered: Array<{ node: string; agentId: string; projectId: string | null }> = [];
+		const repo = gitCheckout("a", `${DEFAULT_HOME}/shared-core`, { repository: "https://github.com/acme/shared-core" });
+		const projA = makeProject("proj_a", "Platform Core", [makeLink("proj_a", REPO_SHARED, { isLegacyDefault: true })]);
+		const projB = makeProject("proj_b", "Customer Portal", [makeLink("proj_b", REPO_SHARED)]);
+		const portalRoot = document.createElement("div");
+		document.body.appendChild(portalRoot);
+
+		try {
+			client.start();
+			await waitFor(() => expect(client.channel("n1")).toBeDefined());
+
+			const { result } = renderHook(() => {
+				const latest = useRef<LatestWorkspaceRefs>({
+					snapshot: client.getSnapshot(),
+					railNodes: new Map(),
+					nodeId: "n1",
+					routeTerminal: undefined,
+					domain: "agents",
+				});
+				const revealed = useRef<string | undefined>(undefined);
+				return useAgentWorkspaceActions({
+					client,
+					hub,
+					snapshot: client.getSnapshot(),
+					shell,
+					majorMode: "agent",
+					ready: client.getSnapshot().nodes.find((n) => n.info.id === "n1"),
+					place: OTHER,
+					resumeSessionId: null,
+					setSearchParams: vi.fn(),
+					navigate: vi.fn(),
+					latest,
+					revealed,
+					viewOf: (id) => client.getSnapshot().nodes.find((n) => n.info.id === id),
+					agentOf: (id, agId) => client.getSnapshot().nodes.find((n) => n.info.id === id)?.agents?.find((a) => a.agentId === agId),
+					placeFor: () => OTHER,
+					placeShown: () => OTHER,
+					newTerminal: vi.fn(),
+					openBrowserTab: vi.fn(),
+					onRememberAgentProject: (targetNodeId, agentId, projectId) => {
+						remembered.push({ node: targetNodeId, agentId, projectId });
+					},
+				});
+			});
+
+			// 1. M:N repo -> select Project B -> submit via DraftThreadView -> wire agent.spawn carries projectId: "proj_b"!
+			const { unmount } = render(
+				<PortalContainer.Provider value={portalRoot}>
+					<DraftThreadView
+						nodeId="n1"
+						nodeName="Studio Mac"
+						home={DEFAULT_HOME}
+						checkouts={[repo]}
+						logicalProjects={[projA, projB]}
+						providers={SAMPLE_CATALOG}
+						onSubmitDraft={async (params) => {
+							await result.current.submitDraftThread("n1", OTHER, "draft:1", params);
+						}}
+					/>
+				</PortalContainer.Provider>,
+			);
+
+			const trigger = q("[data-project-context-select]")!;
+			expect(trigger.textContent).toContain("Platform Core");
+			fireEvent.click(trigger);
+			const optB = await waitFor(() => {
+				const el = q("[data-project-context-option='proj_b']", portalRoot);
+				if (!el) throw new Error("waiting for proj_b");
+				return el;
+			});
+			pickSelectOption(optB);
+			await waitFor(() => expect(trigger.textContent).toContain("Customer Portal"));
+
+			const textarea = screen.getByRole("textbox");
+			fireEvent.change(textarea, { target: { value: "Work on Customer Portal" } });
+			fireEvent.keyDown(textarea, { key: "Enter" });
+
+			await waitFor(() => expect(spawnRequests).toHaveLength(1));
+			expect(spawnRequests[0]).toMatchObject({
+				type: "agent.spawn",
+				profile: { kind: "coding", cwd: `${DEFAULT_HOME}/shared-core` },
+				projectId: "proj_b",
+			});
+			expect(client.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === spawnRequests[0]!.agentId)?.projectId).toBe("proj_b");
+			expect(remembered[0]?.projectId).toBe("proj_b");
+
+			// 2. Switch to explicit Unscoped (null) -> wire agent.spawn carries projectId: null!
+			fireEvent.click(trigger);
+			const optUnscoped = await waitFor(() => {
+				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
+				if (!el) throw new Error("waiting for unscoped");
+				return el;
+			});
+			pickSelectOption(optUnscoped);
+			await waitFor(() => expect(trigger.textContent).toContain("Unscoped"));
+
+			fireEvent.change(textarea, { target: { value: "Work unscoped" } });
+			fireEvent.keyDown(textarea, { key: "Enter" });
+
+			await waitFor(() => expect(spawnRequests).toHaveLength(2));
+			expect(spawnRequests[1]).toMatchObject({
+				type: "agent.spawn",
+				profile: { kind: "coding", cwd: `${DEFAULT_HOME}/shared-core` },
+				projectId: null,
+			});
+			expect(client.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === spawnRequests[1]!.agentId)?.projectId).toBeNull();
+			expect(remembered[1]?.projectId).toBeNull();
+			unmount();
+
+			// 3. Unlinked directory (no explicit choice) -> wire agent.spawn omits projectId!
+			await act(async () => {
+				await result.current.submitDraftThread("n1", OTHER, "draft:3", {
+					cwd: `${DEFAULT_HOME}/scratch`,
+					message: "Legacy unlinked spawn",
+					images: [],
+				});
+			});
+			await waitFor(() => expect(spawnRequests).toHaveLength(3));
+			expect("projectId" in spawnRequests[2]!).toBe(false);
 		} finally {
 			portalRoot.remove();
 			client.dispose();

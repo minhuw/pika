@@ -560,3 +560,178 @@ async fn audit_23_repeated_commit_returns_the_stored_batch_after_a_session_was_h
     assert_eq!((f.checkpoint("gone"), f.checkpoint("kept")), (Some(1), Some(1)));
     assert_eq!(f.h.query_i64("SELECT COUNT(*) FROM memory_dream_batches", &[]), 1);
 }
+
+#[tokio::test]
+async fn audit_23_mn_project_dream_isolates_explicit_unscoped_and_other_project_transcripts() {
+    let mut f = Fixture::new().await;
+    let shared_repo = "https://github.com/acme/shared-core";
+    let shared_repo_key = format!("repo:{shared_repo}");
+
+    // Create two logical Projects sharing the same physical M:N Git repo:
+    // Project A is the legacy default (`isLegacyDefault = true`), Project B is secondary (`false`).
+    let proj_a_resp = f
+        .h
+        .post_json(
+            "/api/v1/projects",
+            vec![],
+            json!({ "name": "Project A", "repos": [shared_repo_key] }),
+        )
+        .await;
+    assert_eq!(proj_a_resp.status, 201, "{}", body_str(&proj_a_resp));
+    let proj_a_id = json_body(&proj_a_resp)["id"].as_str().unwrap().to_owned();
+
+    let proj_b_resp = f
+        .h
+        .post_json(
+            "/api/v1/projects",
+            vec![],
+            json!({ "name": "Project B", "repos": [] }),
+        )
+        .await;
+    assert_eq!(proj_b_resp.status, 201, "{}", body_str(&proj_b_resp));
+    let proj_b_id = json_body(&proj_b_resp)["id"].as_str().unwrap().to_owned();
+
+    let link_b = f
+        .h
+        .post_json(
+            &format!("/api/v1/projects/{proj_b_id}/repos"),
+            vec![],
+            json!({ "repoKey": shared_repo_key, "isLegacyDefault": false }),
+        )
+        .await;
+    assert_eq!(link_b.status, 200, "{}", body_str(&link_b));
+
+    async fn ingest_with_meta(f: &mut Fixture, id: &str, cwd: &str, meta: Value) {
+        let auth = f.auth.clone();
+        let header = json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-06-01T10:00:00Z",
+            "cwd": cwd,
+        })
+        .to_string();
+        let msg = user_msg(&format!("m-{id}"), "2026-06-01T10:01:00Z", format!("hello {id}"));
+        let batch = json!({
+            "streams": [{
+                "key": format!("session:{id}"),
+                "kind": "session",
+                "offset": 0,
+                "lines": [header, msg],
+                "meta": meta,
+            }]
+        });
+        let resp = f.h.ingest_batch(&auth, batch).await;
+        assert_eq!(resp.status, 200, "ingest {id}: {}", body_str(&resp));
+    }
+
+    // 1. Explicitly bound to Project A in shared repo.
+    ingest_with_meta(
+        &mut f,
+        "sess-a",
+        CWD,
+        json!({ "project": "shared-core", "repository": shared_repo, "projectId": proj_a_id }),
+    )
+    .await;
+    // 2. Explicitly bound to Project B in shared repo.
+    ingest_with_meta(
+        &mut f,
+        "sess-b",
+        CWD,
+        json!({ "project": "shared-core", "repository": shared_repo, "projectId": proj_b_id }),
+    )
+    .await;
+    // 3. Explicitly Unscoped (`projectId: null`) in shared repo.
+    ingest_with_meta(
+        &mut f,
+        "sess-unscoped",
+        CWD,
+        json!({ "project": "shared-core", "repository": shared_repo, "projectId": Value::Null }),
+    )
+    .await;
+    // 4. Legacy unbound (`projectId` omitted) in shared repo.
+    ingest_with_meta(
+        &mut f,
+        "sess-legacy",
+        CWD,
+        json!({ "project": "shared-core", "repository": shared_repo }),
+    )
+    .await;
+    // 5. Explicitly bound to Project B from a non-Git folder outside `project_repos`.
+    ingest_with_meta(
+        &mut f,
+        "sess-b-nongit",
+        "/tmp/plain-docs",
+        json!({ "projectId": proj_b_id }),
+    )
+    .await;
+
+    // Dream for Project B MUST see ONLY Project B transcripts — never Project A, Unscoped, or legacy default!
+    let lease_b = f.lease_of(&format!("project:{proj_b_id}")).await;
+    let ids_b: BTreeSet<&str> = lease_b.ids().into_iter().collect();
+    assert_eq!(ids_b, BTreeSet::from(["sess-b", "sess-b-nongit"]));
+    f.release(lease_b).await;
+
+    // Dream for Project A (`is_legacy_default = 1`) preserves legacy unbound rows while strictly
+    // excluding Project B and explicitly Unscoped transcripts!
+    let lease_a = f.lease_of(&format!("project:{proj_a_id}")).await;
+    let ids_a: BTreeSet<&str> = lease_a.ids().into_iter().collect();
+    assert_eq!(ids_a, BTreeSet::from(["sess-a", "sess-legacy"]));
+    f.release(lease_a).await;
+
+    // Metadata-only update (simulating Assign rebinding `sess-a` -> `proj_b`, then -> `null` Unscoped).
+    let sess_a_len = f.h.query_i64("SELECT length FROM streams WHERE key = 'session:sess-a'", &[]);
+    let rebind_b = f
+        .h
+        .ingest_batch(
+            &f.auth,
+            json!({
+                "streams": [{
+                    "key": "session:sess-a",
+                    "kind": "session",
+                    "offset": sess_a_len,
+                    "lines": [],
+                    "meta": { "project": "shared-core", "repository": shared_repo, "projectId": proj_b_id },
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(rebind_b.status, 200, "{}", body_str(&rebind_b));
+
+    let lease_b2 = f.lease_of(&format!("project:{proj_b_id}")).await;
+    assert_eq!(
+        lease_b2.ids().into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["sess-a", "sess-b", "sess-b-nongit"])
+    );
+    f.release(lease_b2).await;
+    let lease_a2 = f.lease_of(&format!("project:{proj_a_id}")).await;
+    assert_eq!(lease_a2.ids(), vec!["sess-legacy"]);
+    f.release(lease_a2).await;
+
+    let rebind_unscoped = f
+        .h
+        .ingest_batch(
+            &f.auth,
+            json!({
+                "streams": [{
+                    "key": "session:sess-a",
+                    "kind": "session",
+                    "offset": sess_a_len,
+                    "lines": [],
+                    "meta": { "project": "shared-core", "repository": shared_repo, "projectId": Value::Null },
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(rebind_unscoped.status, 200, "{}", body_str(&rebind_unscoped));
+
+    let lease_b3 = f.lease_of(&format!("project:{proj_b_id}")).await;
+    assert_eq!(
+        lease_b3.ids().into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["sess-b", "sess-b-nongit"])
+    );
+    f.release(lease_b3).await;
+    let lease_a3 = f.lease_of(&format!("project:{proj_a_id}")).await;
+    assert_eq!(lease_a3.ids(), vec!["sess-legacy"]);
+    f.release(lease_a3).await;
+}

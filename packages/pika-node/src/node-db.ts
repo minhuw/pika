@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	context_window INTEGER,
 	session_file TEXT,
 	workspace_id TEXT,
+	project_id TEXT,
+	project_id_explicit INTEGER,
 	project_key TEXT,
 	project_name TEXT,
 	project_root TEXT,
@@ -306,6 +308,17 @@ function ensureSandboxColumns(db: DatabaseSync): void {
 	});
 }
 
+/** Additive v1 columns for tri-state logical Project binding (`string` | `null` explicit unscoped | `undefined` legacy default). */
+function ensureProjectIdColumns(db: DatabaseSync): void {
+	const hasProjectId = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'project_id'").get() !== undefined;
+	const hasExplicit = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'project_id_explicit'").get() !== undefined;
+	if (hasProjectId() && hasExplicit()) return;
+	runInTransaction(db, () => {
+		if (!hasProjectId()) db.exec("ALTER TABLE sessions ADD COLUMN project_id TEXT");
+		if (!hasExplicit()) db.exec("ALTER TABLE sessions ADD COLUMN project_id_explicit INTEGER");
+	});
+}
+
 function ensureMessageIdsColumn(db: DatabaseSync): void {
 	const missing = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'message_ids_json'").get() === undefined;
 	if (!missing()) return;
@@ -385,6 +398,7 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		ensureActivityColumn(db);
 		ensureMessageIdsColumn(db);
 		ensureSandboxColumns(db);
+		ensureProjectIdColumns(db);
 		ensureAdditiveV2Tables(db);
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);

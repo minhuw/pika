@@ -355,6 +355,7 @@ export function useAgentWorkspaceActions(params: {
 				kind: "agent",
 				cwd,
 				...(submitParams.checkoutId ? { checkoutId: submitParams.checkoutId } : {}),
+				...(submitParams.projectId !== undefined ? { projectId: submitParams.projectId } : {}),
 				...optionalModelFields(submitParams),
 				message: submitParams.message,
 				images: submitParams.images,
@@ -425,6 +426,7 @@ export function useAgentWorkspaceActions(params: {
 				spawnRes = await client.spawnAgentDetailed(node, {
 					agentId: spawn.agentId,
 					profile: { kind: "coding", cwd },
+					...(submitParams.projectId !== undefined ? { projectId: submitParams.projectId } : {}),
 					...optionalModelFields(submitParams),
 					...buildFastSpawnFields(message, { images: submitParams.images, ...(submitParams.messageId ? { messageId: submitParams.messageId } : {}) }),
 				});

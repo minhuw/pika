@@ -108,6 +108,7 @@ export interface BeginThreadSpawnParams {
 	name?: string;
 	checkoutId?: string;
 	worktreePath?: string;
+	projectId?: string | null;
 	provider?: string;
 	model?: string;
 	thinking?: string;

@@ -1506,6 +1506,71 @@ fn logical_projects_multi_repo_memory_adopt_local_and_deck_retirement() {
         .collect();
     assert_eq!(dream_sids, vec!["sess_api", "sess_web"]);
 
+    // Link `repo_a` to a second logical Project B (`is_legacy_default = false`) and verify Dream
+    // strictly isolates explicitly bound Project A, Project B, and Unscoped transcripts on M:N repos!
+    let proj_b = http_project_create(
+        &meta,
+        &clock,
+        &ids,
+        ProjectCreateInput {
+            name: Some("Project B".to_owned()),
+            collapsed: false,
+            repos: vec![],
+            key: None,
+        },
+    )
+    .unwrap();
+    let proj_b_id = proj_b["id"].as_str().unwrap().to_owned();
+    http_project_repo_link(
+        &meta,
+        &clock,
+        &proj_b_id,
+        ProjectRepoLinkInput {
+            repo_key: repo_a.to_owned(),
+            is_legacy_default: Some(false),
+        },
+    )
+    .unwrap();
+    meta.tx(|tx| {
+        for (sid_num, sid, pid, explicit) in [
+            (10i64, "sess_explicit_a", Some(proj_id.as_str()), 1i64),
+            (11i64, "sess_explicit_b", Some(proj_b_id.as_str()), 1i64),
+            (12i64, "sess_explicit_unscoped", None, 1i64),
+        ] {
+            tx.execute(
+                "INSERT INTO streams (id, key, kind, node_id) VALUES (?1, ?2, 'session', 'node-1')",
+                pika_core::sql_params!(sid_num, format!("session:{sid}")),
+            )?;
+            tx.execute(
+                "INSERT INTO sessions (sid, id, node_id, project, project_id, project_id_explicit, project_key, entry_count, started_at, last_at) \
+                 VALUES (?1, ?2, 'node-1', 'Platform', ?3, ?4, ?5, 5, 1000, 2000)",
+                pika_core::sql_params!(sid_num, sid, pid, explicit, repo_a),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let lease_b = handle_acquire_dream_lease(
+        &meta,
+        &clock,
+        &ids,
+        "node-1",
+        DreamLeaseRequest {
+            scope_key: format!("project:{proj_b_id}"),
+            project_name: None,
+            session_id: None,
+            mode: "manual".to_owned(),
+        },
+    )
+    .unwrap();
+    let dream_b_sids: Vec<&str> = lease_b["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(dream_b_sids, vec!["sess_explicit_b"]);
+
     // Save `user` note and `bot:bot_1` note; no-user search strictly isolates `bot:bot_1`.
     handle_save_note(
         &meta,

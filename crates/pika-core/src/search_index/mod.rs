@@ -57,6 +57,8 @@ mod tests {
             device: device.into(),
             kind: "agent".into(),
             project: Some("proj".into()),
+            project_id: None,
+            project_id_explicit: false,
             project_key: None,
             cwd: None,
             name: None,

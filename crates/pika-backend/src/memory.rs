@@ -1634,15 +1634,22 @@ macro_rules! scope_sessions_sql {
     };
 }
 
-const SCOPE_PROJECT_KEY_SESSIONS_SQL: &str = scope_sessions_sql!("s.project_key = ?1", "?2");
+const SCOPE_PROJECT_KEY_SESSIONS_SQL: &str =
+    scope_sessions_sql!("s.project_key = ?1 AND s.project_id_explicit = 0", "?2");
+const SCOPE_LOGICAL_PROJECT_ID_SESSIONS_SQL: &str =
+    scope_sessions_sql!("s.project_id = ?2", "?3");
 const SCOPE_LOGICAL_PROJECT_KEY_SESSIONS_SQL: &str =
-    scope_sessions_sql!("s.project_key = ?2", "?3");
-const SCOPE_LOCAL_SESSIONS_SQL: &str =
-    scope_sessions_sql!("s.node_id = ?2 AND s.project = ?3", "?4");
-const SCOPE_REPO_ONE_SESSIONS_SQL: &str =
-    scope_sessions_sql!("s.repository IS NOT NULL AND s.repository = ?2", "?3");
+    scope_sessions_sql!("s.project_key = ?2 AND s.project_id_explicit = 0", "?3");
+const SCOPE_LOCAL_SESSIONS_SQL: &str = scope_sessions_sql!(
+    "s.node_id = ?2 AND s.project = ?3 AND s.project_id_explicit = 0",
+    "?4"
+);
+const SCOPE_REPO_ONE_SESSIONS_SQL: &str = scope_sessions_sql!(
+    "s.repository IS NOT NULL AND s.repository = ?2 AND s.project_id_explicit = 0",
+    "?3"
+);
 const SCOPE_REPO_MANY_SESSIONS_SQL: &str = scope_sessions_sql!(
-    "s.repository IS NOT NULL AND s.repository IN (SELECT value FROM json_each(?2))",
+    "s.repository IS NOT NULL AND s.repository IN (SELECT value FROM json_each(?2)) AND s.project_id_explicit = 0",
     "?3"
 );
 
@@ -1718,9 +1725,25 @@ fn collect_repo_sessions(
 fn scope_sessions(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<DreamSession>> {
     let limit = DREAM_SESSION_LIMIT as i64;
     if let Some(proj_id) = key.strip_prefix("project:") {
-        let physical_keys = catalog::resolve_physical_keys_for_project(r, proj_id)?;
         let mut by_id: std::collections::BTreeMap<String, DreamSession> =
             std::collections::BTreeMap::new();
+        // 1. Sessions explicitly bound to this logical Project ID (M:N shared repos, multi-repo
+        //    Projects, and zero-repo/non-Git directories alike).
+        for row in r.query(
+            SCOPE_LOGICAL_PROJECT_ID_SESSIONS_SQL,
+            &[
+                SqlVal::Text(key.to_owned()),
+                SqlVal::Text(proj_id.to_owned()),
+                SqlVal::Int(limit),
+            ],
+        )? {
+            let ds = dream_session_from_row(&row)?;
+            by_id.insert(ds.id.clone(), ds);
+        }
+        // 2. Legacy unbound sessions (`project_id_explicit = 0`) strictly from physical keys
+        //    owned by this Project as legacy default or sole linked Project. Explicitly bound
+        //    other-project and Unscoped transcripts are strictly excluded.
+        let physical_keys = catalog::resolve_legacy_physical_keys_for_project(r, proj_id)?;
         for phys_key in &physical_keys {
             if let Some(url) = phys_key.strip_prefix("repo:") {
                 collect_repo_sessions(r, key, phys_key, url, limit, &mut by_id)?;

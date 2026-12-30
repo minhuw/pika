@@ -64,6 +64,27 @@ export function scopeParamsFromRepo(info: RepositoryInfo): MemoryScopeParams {
 	};
 }
 
+/**
+ * Resolves memory scope parameters honoring an Agent's explicit tri-state logical `projectId` binding:
+ * - `projectId: "proj_..."` -> `{ scopeKey: "project:proj_...", resolveProjectScope: false }` (already resolved; avoids physical `cwd` fallback even in non-Git dirs)
+ * - `projectId: null` -> `{ resolveProjectScope: false }` (explicitly Unscoped; never falls back to default repo project)
+ * - `projectId: undefined` -> legacy default `scopeParamsFromRepo(info)`
+ */
+export function resolveMemoryScopeParams(info: RepositoryInfo, host?: AgentHostContext): MemoryScopeParams {
+	const explicitProjectId = host?.config.projectId;
+	if (explicitProjectId === null) {
+		return { resolveProjectScope: false };
+	}
+	if (typeof explicitProjectId === "string" && explicitProjectId.trim().length > 0) {
+		const id = explicitProjectId.trim();
+		return {
+			scopeKey: id.startsWith("project:") ? id : `project:${id}`,
+			resolveProjectScope: false,
+		};
+	}
+	return scopeParamsFromRepo(info);
+}
+
 export function failure(text: string): AgentToolResult<WriteDetails>;
 export function failure<D extends object = WriteDetails>(text: string, details: D): AgentToolResult<D & { error: string }>;
 export function failure<D extends object = WriteDetails>(text: string, details = {} as D): AgentToolResult<D & { error: string }> {
@@ -182,7 +203,7 @@ async function runWrite(
 	let scopeParams: MemoryScopeParams = { resolveProjectScope: false };
 	try {
 		repository = await repoOf(cwd);
-		scopeParams = scopeParamsFromRepo(repository);
+		scopeParams = resolveMemoryScopeParams(repository, host);
 		return await run(cwd, repository, scopeParams, sessionId);
 	} catch (error) {
 		return explain(error, { host, cwd, ...meta, scopeParams, sessionId, signal });
@@ -227,7 +248,7 @@ export function memoryReadTool(
 			try {
 				const cwd = cwdOf(ctx);
 				const repository = await repoOf(cwd);
-				const scopeParams = scopeParamsFromRepo(repository);
+				const scopeParams = resolveMemoryScopeParams(repository, host);
 				const sessionId = ctx.sessionManager.getSessionId();
 				const effectiveScope = params.scope as ScopeKind | undefined;
 				const ids = params.ids?.map(noteId).filter(Boolean);
@@ -311,8 +332,13 @@ export function memorySaveTool(host: AgentHostContext = createAgentHostContext()
 				return failure(`\`room\` names a chatroom, so it goes only with scope "room", not scope "${effectiveScope}". Nothing was saved. Use scope "room" for a note of room #${room}, or leave \`room\` out.`);
 			}
 			return runWrite(host, ctx, signal, { id, scope: effectiveScope, room, expected: params.expectedRevision, tool: "memory_save" }, async (cwd, repository, scopeParams, sessionId) => {
-				if (effectiveScope === "project" && !repository.project && !repository.repository) {
-					return failure(`this session's working directory (${cwd}) is not in a git repository pika can name, so it has no project memory. Save the note with scope "user" if it applies to every project.`);
+				if (effectiveScope === "project") {
+					if (host.config.projectId === null) {
+						return failure('this session is unscoped (no project memory scope). Save the note with scope "user" if it applies to every project.');
+					}
+					if (!scopeParams.scopeKey && !repository.project && !repository.repository) {
+						return failure(`this session's working directory (${cwd}) is not in a git repository pika can name, so it has no project memory. Save the note with scope "user" if it applies to every project.`);
+					}
 				}
 				const isRoom = effectiveScope === "room";
 				const isUser = effectiveScope === "user";

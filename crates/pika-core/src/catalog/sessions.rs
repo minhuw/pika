@@ -259,6 +259,8 @@ pub struct SessionCatalogRow {
     pub device: String,
     pub kind: String,
     pub project: Option<String>,
+    pub project_id: Option<String>,
+    pub project_id_explicit: bool,
     pub project_key: Option<String>,
     pub cwd: Option<String>,
     pub name: Option<String>,
@@ -289,16 +291,18 @@ macro_rules! session_upsert_sql {
     ($cost_expr:literal) => {
         concat!(
             "INSERT INTO sessions (
-                sid, id, node_id, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
+                sid, id, node_id, kind, project, project_id, project_id_explicit, project_key, cwd, name, title, first_prompt, version, header_parent,
                 started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
                 cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
              )
              ON CONFLICT(sid) DO UPDATE SET
-                kind = excluded.kind, project = excluded.project, project_key = excluded.project_key,
+                kind = excluded.kind, project = excluded.project,
+                project_id = excluded.project_id, project_id_explicit = excluded.project_id_explicit,
+                project_key = excluded.project_key,
                 cwd = excluded.cwd, name = excluded.name, title = excluded.title,
                 first_prompt = excluded.first_prompt, version = excluded.version,
                 header_parent = excluded.header_parent, started_at = excluded.started_at,
@@ -332,6 +336,8 @@ fn upsert_session_inner(
         &s.device,
         kind,
         s.project.as_deref(),
+        s.project_id.as_deref(),
+        s.project_id_explicit,
         s.project_key.as_deref(),
         s.cwd.as_deref(),
         s.name.as_deref(),
@@ -361,7 +367,7 @@ fn upsert_session_inner(
     let sql = match cost_delta {
         Some(delta) => {
             params.push(delta.into());
-            session_upsert_sql!("MAX(0.0, sessions.cost + ?30)")
+            session_upsert_sql!("MAX(0.0, sessions.cost + ?32)")
         }
         None => session_upsert_sql!("excluded.cost"),
     };

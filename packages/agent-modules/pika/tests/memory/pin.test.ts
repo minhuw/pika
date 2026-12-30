@@ -121,3 +121,102 @@ it("child sessions get neither the memory tools nor the memory section through t
 	const requests = fetches();
 	expect([child.session.getAllTools().map((t) => t.name).filter((n) => n.startsWith("memory_")), memorySection(await child.run("child")), fetches(), child.pins()]).toEqual([[], undefined, requests, []]);
 });
+
+describe("Assign projectId change invalidates stale JSONL memory pin (P1-2)", () => {
+	const USER_INDEX = "# User memory\n## feedback\n- Tabs — indent with tabs [aaaaaaaaaaaa]\n";
+	const PROJ_A_INDEX = `${USER_INDEX}# Project memory: Project A\n## project\n- Secret A — only for Project A [aaaaaaaaaa01]\n`;
+	const PROJ_B_INDEX = `${USER_INDEX}# Project memory: Project B\n## project\n- Rule B — only for Project B [bbbbbbbbbb02]\n`;
+
+	it("re-evaluates the JSONL memory pin when Assign changes projectId A -> B -> null (Unscoped) and fails closed on fetch error", async () => {
+		env.pika.routes.set("GET memory", (req) => {
+			const sk = req.query.get("scopeKey");
+			if (sk === "project:proj-a") return { body: { scopes: [USER_SCOPE], notes: [], index: PROJ_A_INDEX } };
+			if (sk === "project:proj-b") return { body: { scopes: [USER_SCOPE], notes: [], index: PROJ_B_INDEX } };
+			if (!sk) return { body: { scopes: [USER_SCOPE], notes: [], index: USER_INDEX } };
+			return { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [], index: PROJ_A_INDEX } };
+		});
+
+		// Turn 1: Human spawns in Project A -> pins Project A index with projectId: "proj-a".
+		env.workspace.enable({ pika: env.pika, config: { projectId: "proj-a" } });
+		const hA = await env.start({ mode: "rpc" });
+		const sysA = await hA.run("turn 1 in project A");
+		expect(memorySection(sysA)).toBe(sectionText(PROJ_A_INDEX));
+		expect(fetches()).toBe(1);
+		expect(hA.pins()).toEqual([expect.objectContaining({ projectId: "proj-a", index: PROJ_A_INDEX })]);
+		const file = hA.session.sessionFile!;
+		await hA.shutdown();
+
+		// Turn 2: Assign changes active project A -> B on the SAME JSONL session!
+		// Must NOT reuse Project A's stale pin; must fetch project:proj-b and append fresh pin.
+		env.workspace.enable({ pika: env.pika, config: { projectId: "proj-b" } });
+		const hB = await env.start({ mode: "rpc", sessionManager: SessionManager.open(file, env.workspace.sessionDir) });
+		const sysB1 = await hB.run("turn 2 assigned to project B");
+		expect(memorySection(sysB1)).toBe(sectionText(PROJ_B_INDEX));
+		expect(memorySection(sysB1)).not.toContain("Secret A");
+		expect(fetches()).toBe(2);
+		expect(Object.fromEntries(env.pika.requestsTo("memory")[1]!.query)).toEqual({ view: "index", scopeKey: "project:proj-b" });
+		expect(hB.pins().at(-1)).toEqual(expect.objectContaining({ projectId: "proj-b", index: PROJ_B_INDEX }));
+
+		// Turn 3 (still Project B): reuses Project B's pin with ZERO extra fetches (prompt prefix cache preserved!).
+		const sysB2 = await hB.run("turn 3 still in project B");
+		expect(sysB2).toBe(sysB1);
+		expect(fetches()).toBe(2);
+		await hB.shutdown();
+
+		// Turn 4: Assign changes active project B -> null (explicitly Unscoped) on the SAME JSONL session!
+		// Must NOT reuse Project B or Project A; fetches user-only index with NO scopeKey.
+		env.workspace.enable({ pika: env.pika, config: { projectId: null } });
+		const hU = await env.start({ mode: "rpc", sessionManager: SessionManager.open(file, env.workspace.sessionDir) });
+		const sysU1 = await hU.run("turn 4 assigned unscoped");
+		expect(memorySection(sysU1)).toBe(sectionText(USER_INDEX));
+		expect(memorySection(sysU1)).not.toContain("Secret A");
+		expect(memorySection(sysU1)).not.toContain("Rule B");
+		expect(fetches()).toBe(3);
+		expect(Object.fromEntries(env.pika.requestsTo("memory")[2]!.query)).toEqual({ view: "index" });
+		expect(hU.pins().at(-1)).toEqual(expect.objectContaining({ projectId: null, index: USER_INDEX }));
+		const sysU2 = await hU.run("turn 5 still unscoped");
+		expect(sysU2).toBe(sysU1);
+		expect(fetches()).toBe(3);
+		await hU.shutdown();
+
+		// Turn 6: Fail-closed when refresh fails (HTTP 500) after switching to Project C -> NEVER falls back to stale pin!
+		env.pika.routes.set("GET memory", { status: 500, body: { error: "internal" } });
+		env.workspace.enable({ pika: env.pika, config: { projectId: "proj-c" } });
+		const hC = await env.start({ mode: "rpc", sessionManager: SessionManager.open(file, env.workspace.sessionDir) });
+		const sysC = await hC.run("turn 6 project C server error");
+		expect(memorySection(sysC)).toBeUndefined();
+		expect(hC.pins().at(-1)).toEqual(expect.objectContaining({ projectId: "proj-c", index: null }));
+		await hC.shutdown();
+	});
+
+	it("invalidates a legacy (projectId omitted) JSONL pin when Assign switches to explicit project B or Unscoped null", async () => {
+		env.pika.routes.set("GET memory", (req) => {
+			const sk = req.query.get("scopeKey");
+			if (sk === "project:proj-b") return { body: { scopes: [USER_SCOPE], notes: [], index: PROJ_B_INDEX } };
+			if (!sk) return { body: { scopes: [USER_SCOPE], notes: [], index: "" } };
+			return { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [], index: PROJ_A_INDEX } };
+		});
+
+		// Turn 1: Legacy unbound session (no projectId) pins legacy repo default (Project A).
+		env.workspace.enable({ pika: env.pika });
+		const hLegacy = await env.start({ mode: "rpc" });
+		expect(memorySection(await hLegacy.run("legacy turn"))).toBe(sectionText(PROJ_A_INDEX));
+		expect(Object.hasOwn(hLegacy.pins()[0] as Record<string, unknown>, "projectId")).toBe(false);
+		const file = hLegacy.session.sessionFile!;
+		await hLegacy.shutdown();
+
+		// Assign to Unscoped (null) with empty user index -> clears <memory> completely!
+		env.workspace.enable({ pika: env.pika, config: { projectId: null } });
+		const hUnscoped = await env.start({ mode: "rpc", sessionManager: SessionManager.open(file, env.workspace.sessionDir) });
+		expect(memorySection(await hUnscoped.run("unscoped turn"))).toBeUndefined();
+		expect(hUnscoped.pins().at(-1)).toEqual(expect.objectContaining({ projectId: null, index: "" }));
+		await hUnscoped.shutdown();
+
+		// Assign to Project B -> loads Project B cleanly!
+		env.workspace.enable({ pika: env.pika, config: { projectId: "proj-b" } });
+		const hB = await env.start({ mode: "rpc", sessionManager: SessionManager.open(file, env.workspace.sessionDir) });
+		expect(memorySection(await hB.run("proj B turn"))).toBe(sectionText(PROJ_B_INDEX));
+		expect(hB.pins().at(-1)).toEqual(expect.objectContaining({ projectId: "proj-b", index: PROJ_B_INDEX }));
+		await hB.shutdown();
+	});
+});

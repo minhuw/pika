@@ -721,6 +721,7 @@ export function beginThreadSpawnState(
 		...(derivedName ? { name: derivedName } : {}),
 		...(params.checkoutId ? { checkoutId: params.checkoutId } : {}),
 		...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+		...(params.projectId !== undefined ? { projectId: params.projectId } : {}),
 		...(params.provider ? { provider: params.provider } : {}),
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),

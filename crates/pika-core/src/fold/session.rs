@@ -14,7 +14,9 @@ use super::rollup::{
     OUTCOME_UNKNOWN, PricedCallTuple, SessionDayAgg, call_outcome, compute_timing_metrics,
     for_each_priced_call_in_chunk, pack_priced_calls_chunks, peek_priced_calls_count,
 };
-use super::state::{recompute_session_meta_fields, restore_session_link};
+use super::state::{
+    compute_session_project_binding, recompute_session_meta_fields, restore_session_link,
+};
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
 use crate::pdx::{LastLlmTiming, SessionFoldCheckpoint};
 use crate::pricing::{ESTIMATED, PriceTable, UNPRICED};
@@ -893,6 +895,7 @@ pub fn fold_session_lines_with_prices(
     let is_new_session =
         !tx.exists("SELECT 1 FROM sessions WHERE sid = ?1", sql_params!(stream_id))?;
     let cost_delta = (fold.recorded_cost - prev_recorded_cost) + inline_estimated_delta;
+    let (project_id, project_id_explicit) = compute_session_project_binding(&fold.kind, meta_json);
     catalog::upsert_session_with_cost_delta(
         tx,
         &SessionCatalogRow {
@@ -901,6 +904,8 @@ pub fn fold_session_lines_with_prices(
             device: fold.device.clone(),
             kind: fold.kind.clone(),
             project: fold.project.clone(),
+            project_id,
+            project_id_explicit,
             project_key: fold.project_key.clone(),
             cwd: fold.cwd.clone(),
             name: fold.name.clone(),

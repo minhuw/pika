@@ -50,6 +50,9 @@ pub const SETTING_MIGRATION_VAULT_PROVIDERS_V1: &str = "migration:vault_provider
 /// Set once `waits` frozen context columns (`trigger_kind`, `target_doc_id`, `target_room`,
 /// `bot_epoch`) are present.
 const SETTING_WAITS_CONTEXT_COLS_ADDED: &str = "migration:waits_context_cols";
+/// Set once `sessions.project_id`, `sessions.project_id_explicit`, and `sessions_project_id`
+/// index exist for M:N Dream cross-project transcript isolation.
+const SETTING_SESSIONS_PROJECT_ID_ADDED: &str = "migration:sessions_project_id_cols";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -313,6 +316,30 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         )?;
         set_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE, 1)?;
     }
+
+    // Additive tri-state `sessions.project_id` + `sessions.project_id_explicit` columns for M:N
+    // Dream cross-project transcript isolation (backwards-compatible: existing rows default to `0`).
+    if get_u64_setting(tx, SETTING_SESSIONS_PROJECT_ID_ADDED)?.is_none() {
+        let sessions_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !ddl_has_column(&sessions_ddl, "project_id") {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN project_id TEXT;")?;
+        }
+        if !ddl_has_column(&sessions_ddl, "project_id_explicit") {
+            tx.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN project_id_explicit INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        set_u64_setting(tx, SETTING_SESSIONS_PROJECT_ID_ADDED, 1)?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS sessions_project_id \
+         ON sessions(project_id, last_at, id) WHERE project_id IS NOT NULL;",
+    )?;
 
     Ok(())
 }
@@ -874,6 +901,43 @@ pub fn resolve_physical_keys_for_project(
          ORDER BY repo_key ASC",
         sql_params!(project_id),
     )
+}
+
+/// Returns non-rebound physical `repo_key`s linked to logical `project_id` whose legacy unbound
+/// transcripts (`sessions.project_id_explicit = 0`) belong to `project_id`:
+/// - Any link marked `is_legacy_default = 1`, OR
+/// - Any link where `project_id` is the sole non-rebound logical Project linked to that `repo_key`.
+///
+/// Prevents legacy unbound transcripts on a shared M:N repo from bleeding into a secondary Project.
+pub fn resolve_legacy_physical_keys_for_project(
+    r: &dyn MetaRead,
+    project_id: &str,
+) -> Result<Vec<String>> {
+    let rows = r.query(
+        "SELECT repo_key, is_legacy_default FROM project_repos \
+         WHERE project_id = ?1 AND rebound_to IS NULL \
+         ORDER BY repo_key ASC",
+        sql_params!(project_id),
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let repo_key = row.get_str(0)?.to_owned();
+        let is_default = row.get_i64(1)? != 0;
+        if is_default {
+            out.push(repo_key);
+            continue;
+        }
+        let linked: Vec<String> = r.query_col(
+            "SELECT project_id FROM project_repos \
+             WHERE repo_key = ?1 AND rebound_to IS NULL \
+             LIMIT 2",
+            sql_params!(&repo_key),
+        )?;
+        if linked.len() <= 1 {
+            out.push(repo_key);
+        }
+    }
+    Ok(out)
 }
 
 /// Returns logical `projects.id` values currently marked `published = 1`.

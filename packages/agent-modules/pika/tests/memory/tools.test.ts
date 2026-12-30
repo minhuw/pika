@@ -433,3 +433,63 @@ it.skipIf(process.platform === "win32")("resolves the repository again after git
 		expect(env.pika.requestsTo("memory/notes")[0]!.body).toMatchObject({ scopeKey: PROJECT_SCOPE.key, projectName: PROJECT });
 	} finally { process.env.PATH = savedPath; }
 });
+
+it("honors explicit tri-state host.config.projectId (logical Project B, explicit Unscoped null, and non-Git dir)", async () => {
+	const projBScope = { key: "project:proj-b", kind: "project" as const, label: "Project B" };
+	onSave({ body: written(note({ scope: projBScope })) });
+	onForget("n-b", { body: written(note({ id: "n-b", revision: 2, scope: projBScope })) });
+	env.pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE, projBScope], notes: [] } });
+	env.pika.routes.set("GET memory/search", { body: { scopes: [USER_SCOPE, projBScope], notes: [], mode: "lexical", total: 0 } });
+
+	// 1. Explicit logical projectId ("proj-b") overrides repo physical key on read, search, save, forget.
+	env.workspace.enable({ pika: env.pika, config: { projectId: "proj-b" } });
+	expect((await read()).isError).toBe(false);
+	expect(Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)).toEqual({
+		scopeKey: "project:proj-b",
+		sessionId: env.h.session.sessionId,
+	});
+	expect((await read({ query: "migration" })).isError).toBe(false);
+	expect(Object.fromEntries(env.pika.requestsTo("memory/search")[0]!.query)).toMatchObject({
+		q: "migration",
+		scopeKey: "project:proj-b",
+	});
+	expect((await save(PROJ)).isError).toBe(false);
+	expect(env.pika.requestsTo("memory/notes")[0]!.body).toMatchObject({ scopeKey: "project:proj-b" });
+	expect((env.pika.requestsTo("memory/notes")[0]!.body as Record<string, unknown>).projectName).toBeUndefined();
+	expect((await save({ ...PROJ, scope: "user" })).isError).toBe(false);
+	expect(env.pika.requestsTo("memory/notes")[1]!.body).toMatchObject({ scopeKey: "user" });
+	expect((await forget({ id: "n-b", expectedRevision: 1 })).isError).toBe(false);
+	expect(env.pika.requestsTo("memory/notes/n-b/forget")[0]!.body).toMatchObject({ scopeKey: "project:proj-b" });
+
+	// Works for scope: "project" even in a non-Git directory when explicit projectId is set.
+	const bare = await Workspace.create({ git: false });
+	try {
+		bare.enable({ pika: env.pika, config: { projectId: "proj-b" } });
+		const plainH = await env.start({ workspace: bare, mode: "print" });
+		expect((await save(PROJ, plainH)).isError).toBe(false);
+		expect(env.pika.requestsTo("memory/notes").at(-1)!.body).toMatchObject({ scopeKey: "project:proj-b" });
+	} finally {
+		await bare.cleanup();
+	}
+
+	// 2. Explicit Unscoped (projectId: null) strips repo scope on read/search/forget and refuses scope: "project" save.
+	env.pika.requests.length = 0;
+	env.workspace.enable({ pika: env.pika, config: { projectId: null } });
+	expect((await read()).isError).toBe(false);
+	expect(Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)).toEqual({
+		sessionId: env.h.session.sessionId,
+	});
+	expect((await read({ query: "migration" })).isError).toBe(false);
+	const searchQ = Object.fromEntries(env.pika.requestsTo("memory/search")[0]!.query);
+	expect(searchQ.scopeKey).toBeUndefined();
+	expect(searchQ.projectName).toBeUndefined();
+
+	await expectErr(save(PROJ), /this session is unscoped \(no project memory scope\)/);
+	expect(env.pika.requestsTo("memory/notes")).toEqual([]);
+	expect((await save({ ...PROJ, scope: "user" })).isError).toBe(false);
+	expect(env.pika.requestsTo("memory/notes")[0]!.body).toMatchObject({ scopeKey: "user" });
+	expect((await forget({ id: "n-b", expectedRevision: 1 })).isError).toBe(false);
+	const forgetBody = env.pika.requestsTo("memory/notes/n-b/forget")[0]!.body as Record<string, unknown>;
+	expect(forgetBody.scopeKey).toBeUndefined();
+	expect(forgetBody.projectName).toBeUndefined();
+});

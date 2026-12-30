@@ -7,7 +7,7 @@ import { MemoryServerError } from "../client.ts";
 import { DREAM_ENTRY, type DreamRecord } from "../entries.ts";
 import type { MemoryView } from "../format.ts";
 import { memoryLogItems, showMemoryLog } from "../log.ts";
-import { scopeParamsFromRepo, where } from "../tools.ts";
+import { resolveMemoryScopeParams, where } from "../tools.ts";
 import { READ_TOOLS, SESSION_LINK_TYPE, spawnDreamChild } from "./child.ts";
 import { kickoffText } from "./prompt.ts";
 import { daemonAccessChange, type DreamChild, type DreamMode, DreamRun, dreamLimits, type Grant, type SpawnOptions } from "./run.ts";
@@ -153,11 +153,14 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 		const cancelled = () => starting.cancelled ?? daemonAccessChange(host, server, cwd);
 		try {
 			await raceTimeout(state.released?.catch(() => {}), RELEASE_WAIT_MS, true);
+			if (host.config.projectId === null) return { text: "this session is unscoped, so it has no project memory to dream over" };
 			const repository = where(await resolveRepository(cwd));
 			let why = cancelled();
 			if (why) return { text: why };
-			if (!repository.project && !repository.repository) return { text: `${cwd} is not in a git repository pika can name, so it has no project memory to dream over` };
-			const scopeParams = scopeParamsFromRepo(repository);
+			const scopeParams = resolveMemoryScopeParams(repository, host);
+			if (!scopeParams.scopeKey && !repository.project && !repository.repository) {
+				return { text: `${cwd} is not in a git repository pika can name, so it has no project memory to dream over` };
+			}
 			const parentSessionId = ctx.sessionManager.getSessionId();
 			const parentSessionFile = ctx.sessionManager.getSessionFile();
 			let grant: Grant;

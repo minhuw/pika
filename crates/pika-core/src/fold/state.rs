@@ -334,6 +334,46 @@ fn compute_project_key_common(
         .map(|p| local_project_key(device, p))
 }
 
+fn is_valid_logical_project_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Extracts tri-state logical `Project` binding from `streams.meta` JSON:
+/// - `meta.projectId = "proj_b"` -> `(Some("proj_b"), true)` (explicitly bound to logical Project B)
+/// - `meta.projectId = null` -> `(None, true)` (explicitly Unscoped; never falls back to default repo Project)
+/// - `meta.projectId` omitted / invalid / `kind == "conversation"` -> `(None, false)` (legacy unbound)
+pub fn compute_session_project_binding(
+    kind: &str,
+    meta_json: Option<&str>,
+) -> (Option<String>, bool) {
+    if kind == "conversation" {
+        return (None, false);
+    }
+    let meta = parse_meta(meta_json);
+    let Some(obj) = meta.as_object() else {
+        return (None, false);
+    };
+    match obj.get("projectId") {
+        None => (None, false),
+        Some(Value::Null) => (None, true),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            let clean = trimmed.strip_prefix("project:").unwrap_or(trimmed);
+            if is_valid_logical_project_id(clean) {
+                (Some(clean.to_owned()), true)
+            } else {
+                (None, false)
+            }
+        }
+        Some(_) => (None, false),
+    }
+}
+
 pub fn compute_session_kind(meta_json: Option<&str>, entry_kind: Option<&str>) -> &'static str {
     if entry_kind == Some("conversation")
         || str_field(&parse_meta(meta_json), "kind") == Some("conversation")
@@ -484,7 +524,16 @@ pub fn refresh_stream_meta(
             let prev_parent = s.parent_session_id.clone();
             restore_session_link(tx, stream_id, s)?;
             recompute_session_meta_fields(tx, meta_json, s)?;
-            if write_session_meta(tx, stream_id, prev_parent.as_deref(), s)? {
+            let (project_id, project_id_explicit) =
+                compute_session_project_binding(&s.kind, meta_json);
+            if write_session_meta(
+                tx,
+                stream_id,
+                prev_parent.as_deref(),
+                s,
+                project_id.as_deref(),
+                project_id_explicit,
+            )? {
                 retract_unsearchable_subtree(tx, &s.session_id, now_ms)?;
             }
         }
@@ -506,10 +555,13 @@ fn write_session_meta(
     sid: i64,
     prev_parent: Option<&str>,
     s: &SessionFoldCheckpoint,
+    project_id: Option<&str>,
+    project_id_explicit: bool,
 ) -> CoreResult<bool> {
     tx.execute(
         "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5,
-            link = COALESCE(?6, link), herder_run_id = COALESCE(?7, herder_run_id)
+            link = COALESCE(?6, link), herder_run_id = COALESCE(?7, herder_run_id),
+            project_id = ?8, project_id_explicit = ?9
          WHERE sid = ?1",
         sql_params!(
             sid,
@@ -519,6 +571,8 @@ fn write_session_meta(
             s.repository.as_deref(),
             s.link.as_deref(),
             s.herder_run_id.as_deref(),
+            project_id,
+            project_id_explicit,
         ),
     )?;
     if !s.is_child_link {
@@ -542,10 +596,18 @@ fn write_session_meta(
 /// `StorageInconsistency` means that this session cannot be restored and that nothing was written.
 /// After any other error the transaction must be rolled back.
 pub fn restore_dropped_session_link(tx: &mut dyn MetaTx, sid: i64) -> CoreResult<()> {
-    let (prev_parent, row, bytes) = read_restored_session(tx, sid)
-        .map_err(|e| CoreError::StorageInconsistency(format!("link of session {sid}: {e:#}")))?;
+    let (prev_parent, row, project_id, project_id_explicit, bytes) =
+        read_restored_session(tx, sid)
+            .map_err(|e| CoreError::StorageInconsistency(format!("link of session {sid}: {e:#}")))?;
 
-    let moved = write_session_meta(tx, sid, prev_parent.as_deref(), &row)?;
+    let moved = write_session_meta(
+        tx,
+        sid,
+        prev_parent.as_deref(),
+        &row,
+        project_id.as_deref(),
+        project_id_explicit,
+    )?;
     tx.execute("UPDATE streams SET fold = ?2 WHERE id = ?1", sql_params!(sid, bytes.as_slice()))?;
     if moved && catalog::is_session_unsearchable(tx, sid)? {
         let now_ms = sqlite_now_ms(tx)?;
@@ -555,10 +617,11 @@ pub fn restore_dropped_session_link(tx: &mut dyn MetaTx, sid: i64) -> CoreResult
 }
 
 /// The parent that a session had without its link, and its row and its checkpoint with it.
+#[allow(clippy::type_complexity)]
 fn read_restored_session(
     r: &dyn MetaRead,
     sid: i64,
-) -> anyhow::Result<(Option<String>, SessionFoldCheckpoint, Vec<u8>)> {
+) -> anyhow::Result<(Option<String>, SessionFoldCheckpoint, Option<String>, bool, Vec<u8>)> {
     let stream = catalog::get_stream_by_id(r, sid)?.context("no stream")?;
     let bytes = stream.fold.context("no checkpoint")?;
     let mut fold =
@@ -572,8 +635,10 @@ fn read_restored_session(
         bail!("no stored copy");
     }
     recompute_session_meta_fields(r, stream.meta.as_deref(), s)?;
+    let (project_id, project_id_explicit) =
+        compute_session_project_binding(&s.kind, stream.meta.as_deref());
     let row = s.clone();
-    Ok((prev_parent, row, fold.encode_bounded()?))
+    Ok((prev_parent, row, project_id, project_id_explicit, fold.encode_bounded()?))
 }
 
 /// The time for a pass that is given no clock.
