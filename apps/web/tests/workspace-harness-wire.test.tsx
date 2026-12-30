@@ -407,8 +407,10 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 		fireEvent.click(await waitForEl("[data-model-section='provider:openai'] [data-model-row='openai/gpt-5']"));
-		fireEvent.click(q("[data-draft-worktree-toggle]")!);
+		fireEvent.click(q("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitForEl("[data-draft-worktree-toggle]"));
 		fireEvent.change(await waitForEl<HTMLInputElement>("[data-draft-branch-input]"), { target: { value: "feat/auth" } });
+		fireEvent.keyDown(q("[data-draft-branch-input]")!, { key: "Enter" });
 		expect(q("[data-mode-pill]")).toBeNull();
 		fireEvent.change(q<HTMLTextAreaElement>("[data-agent-composer]")!, { target: { value: "Implement OAuth callback" } });
 		fireEvent.click(q("[data-agent-send]")!);

@@ -225,7 +225,7 @@ function MenuCheckIcon({ active }: { active: boolean }) {
 
 function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {
 	const Glyph = SURFACE_CHIP_ICONS[kind];
-	return <Glyph {...uiIcon(14)} className="shrink-0 text-subtle" />;
+	return <Glyph {...uiIcon(14)} className="shrink-0 text-muted" />;
 }
 
 /** A supported slash command at the start of the raw draft: `/compact`, `/language …`, or a name in `availableCommands`. Absolute paths such as `/Users/…` never match. */
@@ -1335,12 +1335,19 @@ export const ComposerDock = memo(function ComposerDock({
 				</Popover>
 
 				{surfaceChips && surfaceChips.length > 0 && (
-					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-sidebar px-2.5 py-1.5" : "rounded-t-md border-b border-line bg-soft px-3.5 py-1.5")} data-surface-context-strip="">
+					<div
+						className={cx(
+							"flex flex-wrap items-center gap-1.5",
+							compact ? "px-3 pt-2.5 pb-0.5" : "px-4 pt-3 pb-0.5",
+						)}
+						data-surface-context-strip=""
+					>
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
 							const chipPicture = chipPictures.get(chip.id);
 							const chipThumb = chipPicture && classifyImageContent(chipPicture).kind === "allowed";
 							const canJump = Boolean(chip.file && onSelectSurfaceChip);
+							const hasDismiss = chip.dismissible !== false && Boolean(onDismissSurfaceChip);
 							const chipTitle = chip.file
 								? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
 								: cleanLabel;
@@ -1357,8 +1364,8 @@ export const ComposerDock = memo(function ComposerDock({
 									data-surface-chip-kind={chip.kind}
 									title={chipTitle}
 									className={cx(
-										"inline-flex max-w-full items-center gap-1 pr-1.5 pl-2",
-										compact ? "h-6 rounded-xs bg-raised text-meta text-muted" : "rounded-xs bg-raised py-0.5 text-meta text-muted",
+										"inline-flex h-6 max-w-full items-center gap-1 rounded-xs bg-soft text-meta font-medium text-ink",
+										hasDismiss ? "pr-1 pl-2" : "px-2",
 									)}
 								>
 									{canJump ? (
@@ -1372,18 +1379,18 @@ export const ComposerDock = memo(function ComposerDock({
 											<span className="truncate">{displayLabel}</span>
 										</button>
 									) : (
-										<span className={cx("inline-flex min-w-0 items-center gap-1.5", compact ? "text-muted" : "max-w-[240px] text-ink")}>
+										<span className={cx("inline-flex min-w-0 items-center gap-1.5 text-ink", !compact && "max-w-[240px]")}>
 											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
 											<span className="truncate">{displayLabel}</span>
 										</span>
 									)}
 									{chipPicture && <PictureNotes problem={plan.problems.get(chipPicture.data)} still={plan.stills.has(chipPicture.data)} />}
 									{chip.image && <UnkeptPicture image={chip.image} />}
-									{chip.dismissible !== false && onDismissSurfaceChip && (
+									{hasDismiss && (
 										<button
 											type="button"
 											disabled={disabled}
-											onClick={() => onDismissSurfaceChip(chip.id)}
+											onClick={() => onDismissSurfaceChip?.(chip.id)}
 											aria-label={`Remove ${displayLabel}`}
 											data-dismiss-surface-chip={chip.id}
 											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"

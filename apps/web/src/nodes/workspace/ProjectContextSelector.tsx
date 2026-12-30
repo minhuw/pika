@@ -34,6 +34,8 @@ export interface ProjectContextSelectorProps {
 	allowAllWhenUnlinked?: boolean;
 	/** Optional callback to open the M:N Project Manager dialog. */
 	onOpenProjectManager?: () => void;
+	/** `"quiet"` renders a borderless 12px muted trigger for the bottom target rail. */
+	variant?: "default" | "quiet";
 	disabled?: boolean;
 	compact?: boolean;
 	ariaLabel?: string;
@@ -48,6 +50,7 @@ export function ProjectContextSelector({
 	onChange,
 	allowAllWhenUnlinked = false,
 	onOpenProjectManager,
+	variant = "default",
 	disabled = false,
 	compact = false,
 	ariaLabel,
@@ -138,17 +141,25 @@ export function ProjectContextSelector({
 					aria-label={triggerAriaLabel}
 					title={triggerTooltip}
 					data-project-context-select=""
-					className={cx(
-						"w-auto min-w-[140px]",
-						compact ? "h-6 max-w-[200px]" : "h-7 max-w-[240px]",
-					)}
+					className={
+						variant === "quiet"
+							? cx(
+									"h-6 w-auto min-w-0 gap-1 rounded-sm border-0 bg-transparent px-1.5 text-meta font-normal text-muted hover:bg-soft hover:text-ink data-popup-open:bg-soft data-popup-open:text-ink",
+									compact ? "max-w-[132px]" : "max-w-[180px]",
+								)
+							: cx("w-auto min-w-[140px]", compact ? "h-6 max-w-[200px]" : "h-7 max-w-[240px]")
+					}
 				>
-					<span className="inline-flex min-w-0 items-center gap-1.5">
-						<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-muted" />
+					<span className={cx("inline-flex min-w-0 items-center", variant === "quiet" ? "gap-1" : "gap-1.5")}>
+						<Icon
+							name={variant === "quiet" ? "folder" : "tokens"}
+							{...uiIcon(14)}
+							className={cx("shrink-0", variant === "quiet" ? "opacity-80" : "text-muted")}
+						/>
 						<SelectValue placeholder="Choose project…" />
 					</span>
 				</SelectTrigger>
-				<SelectContent>
+				<SelectContent side={variant === "quiet" ? "top" : "bottom"}>
 					<SelectGroup>
 						<SelectLabel>{isMulti ? `Projects for this repo (${options.length})` : "Projects"}</SelectLabel>
 						{options.map((project) => (
@@ -168,7 +179,7 @@ export function ProjectContextSelector({
 				</SelectContent>
 			</Select>
 
-			{onOpenProjectManager && (
+			{onOpenProjectManager && variant !== "quiet" && (
 				<button
 					type="button"
 					disabled={disabled}

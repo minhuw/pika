@@ -864,7 +864,7 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		expect(trigger.className).toContain("font-medium");
 	});
 
-	it("recesses the compact tray to bg-sidebar and shortens only a tracked document chip to its section", () => {
+	it("renders borderless soft context chips directly inside the single-box composer and shortens only a tracked document chip to its section", () => {
 		const trackedChip: SurfaceContextChip = {
 			id: "document:doc-1:§2",
 			kind: "document-selection",
@@ -876,11 +876,13 @@ describe("serene compact footer, slash-command bypass, and recessed tray", () =>
 		};
 		const { container } = render(dockEl({ compact: true, surfaceChips: [trackedChip], onDismissSurfaceChip: noop }));
 		const strip = q(container, "[data-surface-context-strip]")!;
-		expect(strip.className).toContain("bg-sidebar");
+		expect(strip.className).not.toContain("bg-sidebar");
 		expect(strip.className).not.toContain("bg-soft");
+		expect(strip.className).not.toContain("border-b");
 		const chip = q(container, "[data-surface-chip='document:doc-1:§2']")!;
-		expect(chip.className).toContain("bg-raised");
+		expect(chip.className).toContain("bg-soft");
 		expect(chip.className).toContain("rounded-xs");
+		expect(chip.className).not.toContain("border");
 		expect(chip.textContent).toContain("§2 Method");
 		expect(chip.textContent).not.toContain("Paper");
 		expect(chip.getAttribute("title")).toBe("Paper · §2 Method");

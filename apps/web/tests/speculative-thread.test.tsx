@@ -418,8 +418,10 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		expect((client.getSnapshot().nodes[0]?.agents ?? []).map((a) => a.agentId)).toEqual(["ag-intact"]);
 
 		// Worktree failure rollback
-		fireEvent.click(q("[data-draft-worktree-toggle]")!);
+		fireEvent.click(q("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitForEl("[data-draft-worktree-toggle]"));
 		fireEvent.change(await waitForEl<HTMLInputElement>("[data-draft-branch-input]"), { target: { value: "feat/bad" } });
+		fireEvent.keyDown(q("[data-draft-branch-input]")!, { key: "Enter" });
 		fireEvent.click(q<HTMLButtonElement>("[data-agent-send]")!);
 
 		await waitFor(() => expect(q("[data-agent-optimistic-prompt]")?.textContent).toContain("Deploy emergency fix"));

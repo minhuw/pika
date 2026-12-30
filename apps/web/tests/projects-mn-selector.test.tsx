@@ -647,7 +647,7 @@ describe("useWorkspaceProjects M:N logical projects & legacy fallback", () => {
 });
 
 describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
-	it("DraftThreadView renders quiet chip for 1-project repo and submits logical projectId automatically", async () => {
+	it("DraftThreadView keeps quiet bottom rail uncluttered for 1-project repo and submits logical projectId automatically", async () => {
 		const submitted: DraftThreadSubmitParams[] = [];
 		const repo = gitCheckout("a", `${DEFAULT_HOME}/web-app`, { repository: "https://github.com/acme/web-app" });
 		const single = makeProject("proj_web", "Web App", [makeLink("proj_web", REPO_WEB, { isLegacyDefault: true })]);
@@ -666,7 +666,7 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			/>,
 		);
 
-		expect(q("[data-project-context-mode='single']")?.textContent).toContain("Web App");
+		expect(q("[data-project-context-mode]")).toBeNull();
 		expect(q("[data-project-context-select]")).toBeNull();
 
 		const textarea = screen.getByRole("textbox");

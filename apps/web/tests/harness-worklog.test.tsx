@@ -129,23 +129,30 @@ describe("WorklogGroupView", () => {
 });
 
 describe("DraftThreadView", () => {
-	it("pre-fills sticky model preferences, supports isolated worktree toggle + branch preview, and submits draft payload", async () => {
+	it("pre-fills sticky model preferences, renders quiet bottom target rail without New Agent heading, supports isolated worktree toggle + branch preview, and submits draft payload", async () => {
 		saveLastSelection({ provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "high" });
 		const repo = gitCheckout("a", `${HOME}/pika`, { linked: [worktree(`${HOME}/pika-fix`, "fix/ui")] });
 		const onSubmitDraft = vi.fn(async () => {});
 		render(<DraftThreadView nodeName="macbook" home={HOME} checkouts={[repo, folderCheckout("b", `${HOME}/notes`)]} activeWorktreePath={`${HOME}/pika-fix`} providers={PROVIDERS} onSubmitDraft={onSubmitDraft} />);
 
-		expect(screen.getByRole("heading", { name: "New Agent" })).toBeTruthy();
+		expect(screen.queryByRole("heading", { name: "New Agent" })).toBeNull();
 		expect(document.querySelector("[data-draft-node='macbook']")).not.toBeNull();
-		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("pika · fix/ui");
+		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("macbook / pika · fix/ui");
+		expect(document.querySelector("[data-draft-custom-path-row]")).toBeNull();
 		expect(document.querySelector("[data-model-picker-trigger]")!.textContent).toContain("Claude Sonnet 4.5");
 		expect(document.querySelector("[data-thinking-picker]")!.textContent).toContain("High");
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		expect(document.activeElement).toBe(textarea);
 
-		fireEvent.click(document.querySelector("[data-draft-worktree-toggle]")!);
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitFor(() => {
+			const el = document.querySelector("[data-draft-worktree-toggle]");
+			if (!el) throw new Error("missing worktree toggle");
+			return el;
+		}));
 		fireEvent.change(document.querySelector<HTMLInputElement>("[data-draft-branch-input]")!, { target: { value: "feat/harness-ui" } });
 		expect(document.querySelector("[data-draft-worktree-preview]")?.textContent).toContain("~/pika-feat-harness-ui");
+		fireEvent.keyDown(document.querySelector<HTMLInputElement>("[data-draft-branch-input]")!, { key: "Enter" });
 
 		fireEvent.change(textarea, { target: { value: "Implement composer dock" } });
 		fireEvent.click(document.querySelector("[data-composer-send]")!);
@@ -157,7 +164,7 @@ describe("DraftThreadView", () => {
 		);
 	});
 
-	it("supports Machine switching and optional Workspace selection in DraftTargetHeader", async () => {
+	it("supports Machine switching and optional Workspace selection in DraftTargetRail popover", async () => {
 		const onSubmitDraft = vi.fn(async () => {});
 		const onSelectNode = vi.fn();
 		const wsList = [
@@ -179,14 +186,22 @@ describe("DraftThreadView", () => {
 			/>,
 		);
 
-		expect(document.querySelector("[data-draft-workspace-picker]")?.textContent).toContain("v0.4 Launch");
-		fireEvent.click(document.querySelector("[data-draft-node-picker]")!);
-		fireEvent.click(await screen.findByRole("menuitem", { name: "Linux Box" }));
+		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("v0.4 Launch");
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitFor(() => {
+			const el = document.querySelector("[data-draft-node-option='linux']");
+			if (!el) throw new Error("missing linux node option");
+			return el;
+		}));
 		expect(onSelectNode).toHaveBeenCalledWith("linux", { workspaceId: "ws-launch" });
 
-		fireEvent.click(document.querySelector("[data-draft-workspace-picker]")!);
-		fireEvent.click(await screen.findByText("Docs Sprint"));
-		expect(document.querySelector("[data-draft-workspace-picker]")?.textContent).toContain("Docs Sprint");
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitFor(() => {
+			const el = document.querySelector("[data-draft-workspace-option='ws-docs']");
+			if (!el) throw new Error("missing ws-docs option");
+			return el;
+		}));
+		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("Docs Sprint");
 
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Kick off launch checklist" } });
@@ -200,14 +215,19 @@ describe("DraftThreadView", () => {
 		);
 	});
 
-	it("hides isolated worktree toggle on plain folders, supports Custom path escape hatch, and shows inline errors on spawn failure", async () => {
+	it("hides isolated worktree toggle on plain folders, supports Custom path inside popover, and shows inline errors on spawn failure", async () => {
 		const onSubmitDraft = vi.fn(async () => { throw new Error("Node rejected spawn"); });
 		render(<DraftThreadView nodeName="linux-box" home={HOME} checkouts={[folderCheckout("b", `${HOME}/notes`)]} providers={PROVIDERS} onSubmitDraft={onSubmitDraft} />);
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).not.toBeNull());
 		expect(document.querySelector("[data-draft-worktree-toggle]")).toBeNull();
 
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
-		fireEvent.click(await screen.findByText("Custom path…"));
-		fireEvent.change(document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!, { target: { value: "~/scratch/demo" } });
+		const pathInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
+		fireEvent.change(pathInput, { target: { value: "~/scratch/demo" } });
+		fireEvent.keyDown(pathInput, { key: "Enter" });
+		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).toBeNull());
+		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("linux-box / ~/scratch/demo");
+
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Hello from custom dir" } });
 		fireEvent.click(document.querySelector("[data-composer-send]")!);
@@ -220,7 +240,13 @@ describe("DraftThreadView", () => {
 	it("validates non-empty branch name when isolated worktree toggle is enabled", async () => {
 		const onSubmitDraft = vi.fn(async () => {});
 		render(<DraftThreadView nodeName="macbook" home={HOME} checkouts={[gitCheckout("a", `${HOME}/pika`)]} providers={PROVIDERS} onSubmitDraft={onSubmitDraft} />);
-		fireEvent.click(document.querySelector("[data-draft-worktree-toggle]")!);
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(await waitFor(() => {
+			const el = document.querySelector("[data-draft-worktree-toggle]");
+			if (!el) throw new Error("missing worktree toggle");
+			return el;
+		}));
+		fireEvent.keyDown(document.querySelector("[data-draft-target-popover]")!, { key: "Escape" });
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Start work" } });
 		fireEvent.click(document.querySelector("[data-composer-send]")!);
@@ -236,13 +262,17 @@ describe("DraftThreadView", () => {
 		render(<DraftThreadView nodeName="macbook" home={HOME} checkouts={[gitCheckout("a", `${HOME}/pika`)]} files={{ request } as unknown as NodeFiles} providers={PROVIDERS} onSubmitDraft={vi.fn(async () => {})} />);
 
 		await waitFor(() => expect(request).toHaveBeenCalledWith("fs.list", { root: `${HOME}/pika` }));
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
-		fireEvent.click(await screen.findByText("Custom path…"));
+		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		const pathInput = await waitFor(() => {
+			const el = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]");
+			if (!el) throw new Error("missing custom path input");
+			return el;
+		});
+		fireEvent.change(pathInput, { target: { value: "~/scratch/demo" } });
+		fireEvent.keyDown(pathInput, { key: "Enter" });
+		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).toBeNull());
 		await new Promise((r) => setTimeout(r, 20));
 		expect(request).not.toHaveBeenCalledWith("fs.list", { root: HOME });
-
-		fireEvent.change(document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!, { target: { value: "~/scratch/demo" } });
-		await new Promise((r) => setTimeout(r, 20));
 		expect(request).not.toHaveBeenCalledWith("fs.list", { root: `${HOME}/scratch/demo` });
 
 		fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Inspect @app", selectionStart: 12 } });

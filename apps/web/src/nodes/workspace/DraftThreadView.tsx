@@ -1,15 +1,13 @@
-import { Check, ChevronDown } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, MoreHorizontal } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
-import {
-	DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuHint, DropdownMenuIcon,
-	DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
+import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
+import { Popover, PopoverContent, PopoverTrigger } from "../../components/ui-shadcn/popover";
 import { Switch } from "../../components/ui-shadcn/switch";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import { FolderPathField, formatDisplayPath } from "../chrome/FolderPathField";
+import { formatDisplayPath } from "../chrome/FolderPathField";
 import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from "../chrome/FolderPickerDialog";
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
 import { homePath } from "../client";
@@ -139,32 +137,41 @@ export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetO
 	return options;
 }
 
-function DraftCheckmark({ active }: { active: boolean }) {
-	return <DropdownMenuIcon>{active ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>;
-}
-
-function TargetOptionItem({
-	label, path, home, active, dataAttr, onClick,
-}: {
-	label: string; path: string; home: string; active: boolean; dataAttr: Record<string, string>; onClick: () => void;
-}) {
+function PopoverRowCheck({ active }: { active: boolean }) {
 	return (
-		<DropdownMenuItem {...dataAttr} onClick={onClick}>
-			<DraftCheckmark active={active} />
-			<span className={cx("shrink-0", active && "font-medium")}>{label}</span>
-			<DropdownMenuHint className="ml-auto font-mono text-meta">{homePath(path, home)}</DropdownMenuHint>
-		</DropdownMenuItem>
+		<span className="inline-flex w-4 shrink-0 items-center justify-center text-ink" aria-hidden="true">
+			{active ? <Check {...uiIcon(14)} /> : null}
+		</span>
 	);
 }
 
-function DraftFieldRow({ inputId, label, dataAttr, children }: { inputId: string; label: string; dataAttr: string; children: ReactNode }) {
+const POPOVER_ROW_CLS =
+	"flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-menu-hi focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45";
+
+function TargetOptionRow({
+	icon,
+	label,
+	hint,
+	active,
+	disabled = false,
+	dataAttr,
+	onClick,
+}: {
+	icon: "branch" | "folder";
+	label: string;
+	hint: string;
+	active: boolean;
+	disabled?: boolean;
+	dataAttr: Record<string, string>;
+	onClick: () => void;
+}) {
 	return (
-		<div className="flex flex-wrap items-center gap-2 rounded-xs border border-line bg-soft px-2.5 py-1.5" {...{ [dataAttr]: "" }}>
-			<label htmlFor={inputId} className="shrink-0 text-ui font-medium text-muted">
-				{label}
-			</label>
-			{children}
-		</div>
+		<button type="button" disabled={disabled} className={cx(POPOVER_ROW_CLS, active && "bg-soft")} {...dataAttr} onClick={onClick}>
+			<PopoverRowCheck active={active} />
+			<Icon name={icon} {...uiIcon(14)} className="shrink-0 text-muted" />
+			<span className={cx("shrink-0", active && "font-medium")}>{label}</span>
+			<span className="ml-auto min-w-0 shrink-[1000] truncate font-mono text-meta text-subtle">{hint}</span>
+		</button>
 	);
 }
 
@@ -255,13 +262,17 @@ export function useDraftTargetController({
 		[activeProjectId, effectiveRepoKey, explicitProjectId, logicalProjects],
 	);
 
-	const targetPathSet = useMemo(() => new Set(targets.map((item) => normalizeDirPath(item.path))), [targets]);
-	const filteredRecentFolders = useMemo(
-		() => recentFolders.filter((path) => !targetPathSet.has(normalizeDirPath(path))),
-		[recentFolders, targetPathSet],
-	);
-
 	const normalizedHome = useMemo(() => normalizeDirPath(home), [home]);
+	const targetPathSet = useMemo(() => new Set(targets.map((item) => normalizeDirPath(item.path))), [targets]);
+	const showHomeOption = Boolean(normalizedHome && !targetPathSet.has(normalizedHome));
+	const filteredRecentFolders = useMemo(
+		() =>
+			recentFolders.filter((path) => {
+				const norm = normalizeDirPath(path);
+				return !targetPathSet.has(norm) && (!normalizedHome || norm !== normalizedHome);
+			}),
+		[normalizedHome, recentFolders, targetPathSet],
+	);
 	const activeDirectory = useMemo(
 		() => normalizeFileListRoot(isCustomMode ? customPath.trim() : selectedTarget.path, home),
 		[customPath, home, isCustomMode, selectedTarget],
@@ -297,7 +308,7 @@ export function useDraftTargetController({
 	const applyPickedFolder = (pickedAbsPath: string) => {
 		const abs = normalizeFolderPath(pickedAbsPath);
 		if (!abs) return;
-		const matched = targets.find((item) => normalizeDirPath(item.path) === abs);
+		const matched = targets.find((item) => normalizeFolderPath(item.path) === abs);
 		if (matched) {
 			setUseCustomPath(false);
 			setSelectedTargetKey(matched.key);
@@ -310,7 +321,9 @@ export function useDraftTargetController({
 		setCustomPath(formatDisplayPath(abs, home));
 		setMentionRequested(false);
 		setError(undefined);
-		setRecentFolders(saveRecentFolder(recentKey, abs));
+		if (!normalizedHome || abs !== normalizedHome) {
+			setRecentFolders(saveRecentFolder(recentKey, abs));
+		}
 	};
 
 	const handleMenuBrowseFolder = async (disabled = false) => {
@@ -425,7 +438,11 @@ export function useDraftTargetController({
 			...(payload.messageId && { messageId: payload.messageId }),
 			images: payload.images,
 		};
-		const saveCustomCwd = isCustomMode && !targetPathSet.has(normalizeDirPath(resolvedCwd)) ? resolvedCwd : undefined;
+		const normalizedResolvedCwd = normalizeDirPath(resolvedCwd);
+		const saveCustomCwd =
+			isCustomMode && !targetPathSet.has(normalizedResolvedCwd) && (!normalizedHome || normalizedResolvedCwd !== normalizedHome)
+				? resolvedCwd
+				: undefined;
 		return { params, ...(saveCustomCwd ? { saveCustomCwd } : {}) };
 	};
 
@@ -468,6 +485,7 @@ export function useDraftTargetController({
 
 	return {
 		targets, selectedTarget, isCustomMode, canIsolateWorktree, isolateActive, groupedByCheckout, filteredRecentFolders,
+		normalizedHome, showHomeOption,
 		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
 		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
@@ -481,7 +499,7 @@ export function useDraftTargetController({
 
 export type DraftTargetController = ReturnType<typeof useDraftTargetController>;
 
-export interface DraftTargetHeaderProps {
+export interface DraftTargetRailProps {
 	nodeId?: string;
 	nodeName: string;
 	availableNodes?: readonly DraftNodeOption[];
@@ -500,279 +518,446 @@ export interface DraftTargetHeaderProps {
 	onOpenSpawnDialog?: (context?: OpenSpawnDialogContext) => void;
 }
 
-export function DraftTargetHeader({
-	nodeId, nodeName, availableNodes, onSelectNode, workspaces, onCreateWorkspace, logicalProjects, repoKey, activeProjectId, onOpenProjectManager, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog,
-}: DraftTargetHeaderProps) {
+/** Codex-style quiet borderless bottom target rail (`<node> / <folder> ⌄` + inline M:N project selector + `⋯`). */
+export function DraftTargetRail({
+	nodeId,
+	nodeName,
+	availableNodes,
+	onSelectNode,
+	workspaces,
+	onCreateWorkspace,
+	logicalProjects,
+	repoKey,
+	activeProjectId,
+	home,
+	controller: c,
+	connected,
+	disabled = false,
+	compact = false,
+	onOpenSpawnDialog,
+}: DraftTargetRailProps) {
 	const branchInputId = useId();
 	const customPathInputId = useId();
 	const worktreeToggleId = useId();
+	const committedDisplayPath = c.isCustomMode || !c.selectedTarget ? c.customPath : formatDisplayPath(c.selectedTarget.path, home);
+	const [popoverOpen, setPopoverOpen] = useState(false);
+	const [pathInputValue, setPathInputValue] = useState(() => committedDisplayPath);
+	const [pathInputError, setPathInputError] = useState<string>();
+
 	const controlsDisabled = !connected || disabled;
 	const canSwitchNode = Boolean(availableNodes && availableNodes.length > 1 && onSelectNode);
+	const triggerDisabled = canSwitchNode ? disabled : controlsDisabled;
 	const selectedWorkspace = workspaces?.find((w) => w.id === c.workspaceId);
+	const showMultiProject = Boolean(logicalProjects && logicalProjects.length > 0 && c.projectContext.mode === "multi");
+	const pathInputDirty = pathInputValue.trim() !== committedDisplayPath.trim();
+
+	const handlePopoverOpenChange = (next: boolean) => {
+		setPathInputValue(committedDisplayPath);
+		setPathInputError(undefined);
+		setPopoverOpen(next);
+	};
 
 	const selectCustom = (folderPath?: string) => {
 		c.setUseCustomPath(true);
 		c.setCreateWorktree(false);
 		if (folderPath !== undefined) {
-			c.setCustomPath(formatDisplayPath(folderPath, home));
+			const display = formatDisplayPath(folderPath, home);
+			c.setCustomPath(display);
+			setPathInputValue(display);
 			c.setMentionRequested(false);
 		}
 		c.setError(undefined);
+		setPathInputError(undefined);
 	};
 
-	const triggerHeight = compact ? "h-6 max-w-full" : "h-7 max-w-[340px]";
-	const pickerCls = cx(
-		"inline-flex min-w-0 items-center gap-1.5 rounded-sm border border-line bg-sidebar px-2 text-ui text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
-		triggerHeight,
-	);
+	const confirmCustomPath = () => {
+		const expanded = expandHome(pathInputValue.trim(), c.normalizedHome || "/");
+		const abs = expanded ? normalizeFolderPath(expanded) : "";
+		if (!abs) {
+			setPathInputError("Working directory must be an absolute path or start with ~.");
+			return;
+		}
+		setPathInputError(undefined);
+		c.applyPickedFolder(abs);
+		setPopoverOpen(false);
+	};
+
+	const isolateSuffix = c.isolateActive ? (c.branchName.trim() ? ` · +${c.branchName.trim()}` : " · new worktree") : "";
+	const workspaceSuffix = selectedWorkspace ? ` · ${selectedWorkspace.name}` : "";
+	const triggerText = `${nodeName} / ${c.targetTriggerLabel}${isolateSuffix}${workspaceSuffix}`;
 
 	return (
-		<div className="space-y-2 px-0.5">
-			<h1 className="text-heading font-semibold text-ink">New Agent</h1>
-
-			<div className="flex flex-wrap items-center gap-2 text-meta text-muted" data-draft-target-bar="">
-				{canSwitchNode ? (
-					<DropdownMenu modal={false}>
-						<DropdownMenuTrigger
-							type="button"
-							disabled={disabled}
-							aria-label={`Target machine: ${nodeName}`}
-							data-draft-node={nodeName}
-							data-draft-node-picker=""
-							className={pickerCls}
-						>
-							<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
-							<span className="min-w-0 truncate font-medium">{nodeName}</span>
-							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
-						</DropdownMenuTrigger>
-						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[200px]" data-draft-node-menu="">
-							<DropdownMenuGroup>
-								<DropdownMenuLabel>Machine</DropdownMenuLabel>
-								{availableNodes!.map((n) => (
-									<DropdownMenuItem
-										key={n.id}
-										data-draft-node-option={n.id}
-										onClick={() => {
-											if (n.id !== nodeId) onSelectNode!(n.id, c.workspaceId ? { workspaceId: c.workspaceId } : undefined);
-										}}
-									>
-										<DraftCheckmark active={n.id === nodeId} />
-										<span className={cx("truncate", n.id === nodeId && "font-medium")}>{n.name}</span>
-									</DropdownMenuItem>
-								))}
-							</DropdownMenuGroup>
-						</DropdownMenuContent>
-					</DropdownMenu>
-				) : (
-					<span className="inline-flex items-center gap-1.5 text-ink" data-draft-node={nodeName}>
-						<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
-						<span className="font-medium">{nodeName}</span>
-					</span>
-				)}
-				<span className="text-subtle" aria-hidden="true">·</span>
-
-				<DropdownMenu modal={false}>
-					<DropdownMenuTrigger
+		<div
+			className={cx(
+				"mt-2 flex min-w-0 items-center justify-between gap-2 px-0.5 text-meta text-muted",
+				!compact && "mx-auto w-full max-w-chat",
+			)}
+			data-draft-target-rail=""
+			data-draft-target-bar=""
+		>
+			<div className="flex min-w-0 flex-1 items-center gap-1">
+				<Popover open={popoverOpen} onOpenChange={handlePopoverOpenChange} modal={false}>
+					<PopoverTrigger
 						type="button"
-						disabled={controlsDisabled}
-						aria-label={`Target directory: ${c.targetTriggerLabel}`}
+						disabled={triggerDisabled}
+						aria-label={`Target: ${triggerText}`}
+						data-tip={triggerText}
+						data-draft-target-trigger=""
 						data-draft-worktree-picker=""
-						className={pickerCls}
+						data-draft-node={nodeName}
+						className="-ml-1.5 inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-soft hover:text-ink data-popup-open:bg-soft data-popup-open:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 					>
-						<Icon name={!c.isCustomMode && c.selectedTarget?.checkout.kind === "git" ? "branch" : "folder"} {...uiIcon(14)} className="shrink-0 text-muted" />
-						<span className="min-w-0 truncate font-medium">{c.targetTriggerLabel}</span>
+						<Icon name="device" {...uiIcon(14)} className="shrink-0 opacity-80" />
+						<span className="min-w-0 truncate">{triggerText}</span>
 						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
-					</DropdownMenuTrigger>
-					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[260px]" data-draft-worktree-menu="">
-						{c.groupedByCheckout.map((group) => (
-							<DropdownMenuGroup key={group.checkout.id}>
-								<DropdownMenuLabel>{group.name}</DropdownMenuLabel>
-								{group.items.map((item) => (
-									<TargetOptionItem
-										key={item.key}
-										label={item.branch ?? baseName(item.path)}
-										path={item.path}
-										home={home}
-										active={!c.isCustomMode && c.selectedTarget?.key === item.key}
-										dataAttr={{ "data-draft-worktree-option": item.path }}
+					</PopoverTrigger>
+
+					<PopoverContent
+						side="top"
+						align="start"
+						sideOffset={6}
+						className={cx(
+							"surface-popover p-2 text-meta",
+							compact ? "w-[min(312px,calc(100vw-24px))]" : "w-[min(360px,calc(100vw-24px))]",
+						)}
+						data-draft-target-popover=""
+						data-draft-worktree-menu=""
+					>
+						{canSwitchNode ? (
+							<>
+								<div className="px-2 pt-0.5 pb-1 text-meta font-medium text-subtle">Machine</div>
+								<div className="space-y-0.5" data-draft-node-menu="">
+									{availableNodes!.map((n) => {
+										const active = n.id === nodeId;
+										return (
+											<button
+												key={n.id}
+												type="button"
+												disabled={disabled}
+												aria-pressed={active}
+												data-draft-node-option={n.id}
+												className={cx(POPOVER_ROW_CLS, active && "bg-soft")}
+												onClick={() => {
+													if (n.id !== nodeId) onSelectNode!(n.id, c.workspaceId ? { workspaceId: c.workspaceId } : undefined);
+													setPopoverOpen(false);
+												}}
+											>
+												<PopoverRowCheck active={active} />
+												<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
+												<span className={cx("min-w-0 flex-1 truncate", active && "font-medium")}>{n.name}</span>
+											</button>
+										);
+									})}
+								</div>
+								<div className="my-1.5 h-px bg-line" />
+								<div className="px-2 pb-1 text-meta font-medium text-subtle">Folder</div>
+							</>
+						) : (
+							<div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1">
+								<span className="text-meta font-medium text-subtle">Folder</span>
+								<span className="inline-flex min-w-0 items-center gap-1 text-meta text-muted" data-draft-popover-node={nodeName}>
+									<Icon name="device" {...uiIcon(14)} className="shrink-0 opacity-75" />
+									<span className="truncate">{nodeName}</span>
+								</span>
+							</div>
+						)}
+
+						<div className="max-h-56 space-y-0.5 overflow-y-auto">
+							{c.groupedByCheckout.map((group) =>
+								group.items.length === 1 ? (
+									<TargetOptionRow
+										key={group.items[0]!.key}
+										icon={group.items[0]!.checkout.kind === "git" ? "branch" : "folder"}
+										label={
+											group.items[0]!.branch
+												? `${group.items[0]!.checkoutName} · ${group.items[0]!.branch}`
+												: group.items[0]!.checkoutName
+										}
+										hint={homePath(group.items[0]!.path, home)}
+										active={!c.isCustomMode && c.selectedTarget?.key === group.items[0]!.key}
+										disabled={controlsDisabled}
+										dataAttr={{ "data-draft-worktree-option": group.items[0]!.path }}
 										onClick={() => {
+											const item = group.items[0]!;
 											c.setUseCustomPath(false);
 											c.setSelectedTargetKey(item.key);
 											if (!item.canCreateWorktree) c.setCreateWorktree(false);
 											c.setError(undefined);
+											setPopoverOpen(false);
 										}}
 									/>
-								))}
-							</DropdownMenuGroup>
-						))}
-						{c.filteredRecentFolders.length > 0 && (
-							<>
-								{c.groupedByCheckout.length > 0 && <DropdownMenuSeparator />}
-								<DropdownMenuGroup>
-									<DropdownMenuLabel>Recent folders</DropdownMenuLabel>
+								) : (
+									<div key={group.checkout.id} className="space-y-0.5">
+										<div className="px-2 pt-1.5 pb-0.5 text-meta font-medium text-subtle">{group.name}</div>
+										{group.items.map((item) => (
+											<TargetOptionRow
+												key={item.key}
+												icon="branch"
+												label={item.branch ?? baseName(item.path)}
+												hint={homePath(item.path, home)}
+												active={!c.isCustomMode && c.selectedTarget?.key === item.key}
+												disabled={controlsDisabled}
+												dataAttr={{ "data-draft-worktree-option": item.path }}
+												onClick={() => {
+													c.setUseCustomPath(false);
+													c.setSelectedTargetKey(item.key);
+													if (!item.canCreateWorktree) c.setCreateWorktree(false);
+													c.setError(undefined);
+													setPopoverOpen(false);
+												}}
+											/>
+										))}
+									</div>
+								),
+							)}
+
+							{c.showHomeOption && (
+								<TargetOptionRow
+									icon="folder"
+									label="~ (Home)"
+									hint="~"
+									active={c.isCustomMode && c.activeDirectory === c.normalizedHome}
+									disabled={controlsDisabled}
+									dataAttr={{ "data-draft-home-option": "" }}
+									onClick={() => {
+										selectCustom(c.normalizedHome);
+										setPopoverOpen(false);
+									}}
+								/>
+							)}
+
+							{c.filteredRecentFolders.length > 0 && (
+								<div className="space-y-0.5">
+									<div className="px-2 pt-1.5 pb-0.5 text-meta font-medium text-subtle">Recent folders</div>
 									{c.filteredRecentFolders.map((folderPath) => (
-										<TargetOptionItem
+										<TargetOptionRow
 											key={folderPath}
+											icon="folder"
 											label={baseName(folderPath) || folderPath}
-											path={folderPath}
-											home={home}
+											hint={homePath(folderPath, home)}
 											active={c.isCustomMode && c.activeDirectory === normalizeDirPath(folderPath)}
+											disabled={controlsDisabled}
 											dataAttr={{ "data-draft-recent-folder-option": folderPath }}
-											onClick={() => selectCustom(folderPath)}
+											onClick={() => {
+												selectCustom(folderPath);
+												setPopoverOpen(false);
+											}}
 										/>
 									))}
-								</DropdownMenuGroup>
+								</div>
+							)}
+						</div>
+
+						{workspaces !== undefined && (
+							<>
+								<div className="my-1.5 h-px bg-line" />
+								<div className="px-2 pb-1 text-meta font-medium text-subtle">Workspace</div>
+								<div className="max-h-36 space-y-0.5 overflow-y-auto" data-draft-workspace-menu="">
+									<button
+										type="button"
+										disabled={controlsDisabled}
+										data-draft-workspace-option=""
+										className={cx(POPOVER_ROW_CLS, !c.workspaceId && "bg-soft")}
+										onClick={() => {
+											c.setWorkspaceId(undefined);
+											setPopoverOpen(false);
+										}}
+									>
+										<PopoverRowCheck active={!c.workspaceId} />
+										<span className={cx("min-w-0 flex-1 truncate", !c.workspaceId && "font-medium")}>No workspace</span>
+										<span className="ml-auto shrink-0 text-meta text-subtle">Ungrouped</span>
+									</button>
+									{workspaces.map((ws) => {
+										const active = c.workspaceId === ws.id;
+										return (
+											<button
+												key={ws.id}
+												type="button"
+												disabled={controlsDisabled}
+												data-draft-workspace-option={ws.id}
+												className={cx(POPOVER_ROW_CLS, active && "bg-soft")}
+												onClick={() => {
+													c.setWorkspaceId(ws.id);
+													setPopoverOpen(false);
+												}}
+											>
+												<PopoverRowCheck active={active} />
+												<span className={cx("min-w-0 flex-1 truncate", active && "font-medium")}>{ws.name}</span>
+												<span className="ml-auto shrink-0 font-mono text-meta text-subtle">#{ws.roomName}</span>
+											</button>
+										);
+									})}
+									{onCreateWorkspace && (
+										<button
+											type="button"
+											disabled={controlsDisabled}
+											data-draft-create-workspace=""
+											className={POPOVER_ROW_CLS}
+											onClick={() => {
+												setPopoverOpen(false);
+												onCreateWorkspace();
+											}}
+										>
+											<span className="inline-flex w-4 shrink-0 items-center justify-center text-muted" aria-hidden="true">
+												<Icon name="plus" {...uiIcon(14)} />
+											</span>
+											<span>New Workspace…</span>
+										</button>
+									)}
+								</div>
 							</>
 						)}
-						{(c.groupedByCheckout.length > 0 || c.filteredRecentFolders.length > 0) && <DropdownMenuSeparator />}
-						{c.canBrowseFolder && (
-							<DropdownMenuItem data-draft-browse-folder-option="" onClick={() => void c.handleMenuBrowseFolder(disabled)}>
-								<DropdownMenuIcon><Icon name="folder" {...uiIcon(14)} className="text-muted" /></DropdownMenuIcon>
-								<span>Browse folder…</span>
-							</DropdownMenuItem>
-						)}
-						<DropdownMenuItem data-draft-custom-path-option="" onClick={() => selectCustom()}>
-							<DraftCheckmark active={c.isCustomMode} />
-							<span className={cx(c.isCustomMode && "font-medium")}>Custom path…</span>
-						</DropdownMenuItem>
-					</DropdownMenuContent>
-				</DropdownMenu>
 
-				{logicalProjects && logicalProjects.length > 0 && (
-					<ProjectContextSelector
-						projects={logicalProjects}
-						repoKey={c.effectiveRepoKey ?? repoKey ?? null}
-						activeSidebarProjectId={activeProjectId ?? null}
-						value={c.explicitProjectId}
-						onChange={c.setExplicitProjectId}
-						{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
-						disabled={controlsDisabled}
-						compact={compact}
-					/>
-				)}
-
-				{workspaces !== undefined && (
-					<DropdownMenu modal={false}>
-						<DropdownMenuTrigger
-							type="button"
-							disabled={controlsDisabled}
-							aria-label={`Target workspace: ${selectedWorkspace ? selectedWorkspace.name : "No workspace"}`}
-							data-draft-workspace-picker=""
-							className={cx(
-								"inline-flex min-w-0 items-center gap-1.5 rounded-sm border border-line bg-sidebar px-2 text-ui outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
-								selectedWorkspace ? "text-ink" : "text-muted",
-								compact ? "h-6 max-w-full" : "h-7 max-w-[220px]",
-							)}
-						>
-							<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-muted" />
-							<span className={cx("min-w-0 truncate", selectedWorkspace && "font-medium")}>
-								{selectedWorkspace ? selectedWorkspace.name : "No workspace"}
-							</span>
-							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
-						</DropdownMenuTrigger>
-						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[220px]" data-draft-workspace-menu="">
-							<DropdownMenuGroup>
-								<DropdownMenuLabel>Workspace (optional)</DropdownMenuLabel>
-								<DropdownMenuItem
-									data-draft-workspace-option=""
-									onClick={() => c.setWorkspaceId(undefined)}
-								>
-									<DraftCheckmark active={!c.workspaceId} />
-									<span className={cx(!c.workspaceId && "font-medium")}>No workspace</span>
-									<DropdownMenuHint className="ml-auto text-meta">Ungrouped</DropdownMenuHint>
-								</DropdownMenuItem>
-								{workspaces.length > 0 && <DropdownMenuSeparator />}
-								{workspaces.map((ws) => (
-									<DropdownMenuItem
-										key={ws.id}
-										data-draft-workspace-option={ws.id}
-										onClick={() => c.setWorkspaceId(ws.id)}
+						{c.canIsolateWorktree && (
+							<>
+								<div className="my-1.5 h-px bg-line" />
+								<div className="px-2 py-1">
+									<label
+										htmlFor={worktreeToggleId}
+										className="flex cursor-pointer items-center justify-between gap-2 text-ui text-ink select-none"
 									>
-										<DraftCheckmark active={c.workspaceId === ws.id} />
-										<span className={cx("truncate", c.workspaceId === ws.id && "font-medium")}>{ws.name}</span>
-										<DropdownMenuHint className="ml-auto font-mono text-meta">#{ws.roomName}</DropdownMenuHint>
-									</DropdownMenuItem>
-								))}
-							</DropdownMenuGroup>
-							{onCreateWorkspace && (
-								<>
-									<DropdownMenuSeparator />
-									<DropdownMenuItem data-draft-create-workspace="" onClick={onCreateWorkspace}>
-										<DropdownMenuIcon><Icon name="plus" {...uiIcon(14)} className="text-muted" /></DropdownMenuIcon>
-										<span>New Workspace…</span>
-									</DropdownMenuItem>
-								</>
+										<span className="inline-flex items-center gap-1.5">
+											<Icon name="branch" {...uiIcon(14)} className="shrink-0 text-muted" />
+											<span>New isolated worktree</span>
+										</span>
+										<Switch
+											id={worktreeToggleId}
+											checked={c.createWorktree}
+											disabled={controlsDisabled}
+											onCheckedChange={(checked) => {
+												c.setCreateWorktree(checked);
+												c.setError(undefined);
+											}}
+											data-draft-worktree-toggle=""
+										/>
+									</label>
+									{c.isolateActive && (
+										<div className="mt-1.5 space-y-1" data-draft-branch-row="">
+											<Input
+												id={branchInputId}
+												value={c.branchName}
+												disabled={controlsDisabled}
+												onChange={(event) => {
+													c.setBranchName(event.target.value);
+													if (c.error) c.setError(undefined);
+												}}
+												onKeyDown={(event) => {
+													if (event.key === "Enter") {
+														event.preventDefault();
+														setPopoverOpen(false);
+													}
+												}}
+												placeholder="feat/new-branch"
+												aria-label="Worktree branch name"
+												className="h-7 font-mono text-meta"
+												data-draft-branch-input=""
+											/>
+											{c.previewWorktreePath && (
+												<div className="truncate font-mono text-meta text-subtle" data-draft-worktree-preview="">
+													{homePath(c.previewWorktreePath, home)}
+												</div>
+											)}
+										</div>
+									)}
+								</div>
+							</>
+						)}
+
+						<div className="my-1.5 h-px bg-line" />
+						<div className="space-y-1 px-0.5 pt-0.5" data-draft-custom-path-row="">
+							<div className="flex items-center gap-1.5">
+								<Input
+									id={customPathInputId}
+									value={pathInputValue}
+									disabled={controlsDisabled}
+									aria-label="Custom directory"
+									aria-invalid={pathInputError ? true : undefined}
+									placeholder="/path/to/repo or ~/project"
+									spellCheck={false}
+									autoComplete="off"
+									className="h-7 min-w-0 flex-1 font-mono text-meta"
+									data-draft-custom-path-input=""
+									onChange={(event) => {
+										setPathInputValue(event.target.value);
+										if (pathInputError) setPathInputError(undefined);
+									}}
+									onKeyDown={(event) => {
+										if (event.key === "Enter") {
+											event.preventDefault();
+											confirmCustomPath();
+										}
+									}}
+								/>
+								{pathInputDirty && (
+									<button
+										type="button"
+										disabled={controlsDisabled}
+										onClick={confirmCustomPath}
+										aria-label="Apply directory"
+										data-tip="Apply directory"
+										data-draft-custom-path-apply=""
+										className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm bg-ink text-page transition-opacity duration-[120ms] outline-none hover:opacity-85 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									>
+										<Check {...uiIcon(14)} />
+									</button>
+								)}
+								{c.canBrowseFolder && (
+									<Button
+										type="button"
+										variant="outline"
+										disabled={controlsDisabled}
+										onClick={() => {
+											setPopoverOpen(false);
+											void c.handleMenuBrowseFolder(disabled);
+										}}
+										className="h-7 shrink-0 gap-1.5 px-2 text-ui"
+										data-draft-browse-folder-option=""
+										data-folder-browse=""
+									>
+										<Icon name="folder" {...uiIcon(14)} className="shrink-0 text-muted" />
+										<span>Browse…</span>
+									</Button>
+								)}
+							</div>
+							{pathInputError && (
+								<p role="alert" className="px-0.5 text-meta text-red" data-draft-path-error="">
+									{pathInputError}
+								</p>
 							)}
-						</DropdownMenuContent>
-					</DropdownMenu>
-				)}
+						</div>
+					</PopoverContent>
+				</Popover>
 
-				{c.canIsolateWorktree && (
-					<label htmlFor={worktreeToggleId} className="ml-1 inline-flex items-center gap-1.5 text-ui text-muted select-none hover:text-ink">
-						<Switch
-							id={worktreeToggleId}
-							checked={c.createWorktree}
+				{showMultiProject && (
+					<>
+						<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
+						<ProjectContextSelector
+							projects={logicalProjects!}
+							repoKey={c.effectiveRepoKey ?? repoKey ?? null}
+							activeSidebarProjectId={activeProjectId ?? null}
+							value={c.explicitProjectId}
+							onChange={c.setExplicitProjectId}
 							disabled={controlsDisabled}
-							onCheckedChange={(checked) => { c.setCreateWorktree(checked); c.setError(undefined); }}
-							data-draft-worktree-toggle=""
+							compact={compact}
+							variant="quiet"
+							className="min-w-0 shrink"
 						/>
-						<span>New isolated worktree</span>
-					</label>
-				)}
-
-				{onOpenSpawnDialog && (
-					<button
-						type="button"
-						disabled={controlsDisabled}
-						onClick={() => onOpenSpawnDialog(c.spawnDialogContext)}
-						className="ml-auto shrink-0 rounded-xs px-1.5 py-0.5 text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
-						data-draft-open-spawn-dialog=""
-					>
-						More options…
-					</button>
+					</>
 				)}
 			</div>
 
-			{c.isolateActive && (
-				<DraftFieldRow inputId={branchInputId} label="Branch" dataAttr="data-draft-branch-row">
-					<Input
-						id={branchInputId}
-						value={c.branchName}
-						disabled={controlsDisabled}
-						onChange={(event) => { c.setBranchName(event.target.value); if (c.error) c.setError(undefined); }}
-						placeholder="feat/new-branch"
-						className={cx(compact ? "h-6" : "h-7", "max-w-[260px] flex-1")}
-						data-draft-branch-input=""
-					/>
-					{c.previewWorktreePath && (
-						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-draft-worktree-preview="">
-							{homePath(c.previewWorktreePath, home)}
-						</span>
-					)}
-				</DraftFieldRow>
-			)}
-
-			{c.isCustomMode && (
-				<DraftFieldRow inputId={customPathInputId} label="Directory" dataAttr="data-draft-custom-path-row">
-					<FolderPathField
-						id={customPathInputId}
-						className="min-w-0 flex-1"
-						value={c.customPath}
-						onChange={(next) => { c.setCustomPath(next); c.setMentionRequested(false); if (c.error) c.setError(undefined); }}
-						onBrowseSelect={c.applyPickedFolder}
-						home={home}
-						nodeName={nodeName}
-						{...(c.resolvedListFolders ? { listFolders: c.resolvedListFolders } : {})}
-						quickRoots={c.quickRoots}
-						{...(c.onPickNative ? { onPickNative: c.onPickNative } : {})}
-						placeholder="/path/to/repo or ~/project"
-						disabled={controlsDisabled}
-						compact={compact}
-						browseTitle={`Choose working directory on ${nodeName}`}
-						browseConfirmLabel="Select Folder"
-						inputProps={{ "data-draft-custom-path-input": "" }}
-					/>
-				</DraftFieldRow>
+			{onOpenSpawnDialog && (
+				<button
+					type="button"
+					disabled={controlsDisabled}
+					onClick={() => onOpenSpawnDialog(c.spawnDialogContext)}
+					aria-label="More options"
+					data-tip="More options"
+					data-draft-open-spawn-dialog=""
+					className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] outline-none hover:bg-soft hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+				>
+					<MoreHorizontal {...uiIcon(14)} />
+				</button>
 			)}
 		</div>
 	);
@@ -833,26 +1018,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 			)}
 			data-draft-thread=""
 		>
-			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-chat")}>
-				<DraftTargetHeader
-					nodeId={props.nodeId}
-					nodeName={nodeName}
-					availableNodes={props.availableNodes}
-					onSelectNode={props.onSelectNode}
-					workspaces={props.workspaces}
-					onCreateWorkspace={props.onCreateWorkspace}
-					logicalProjects={props.logicalProjects}
-					repoKey={props.repoKey}
-					activeProjectId={props.activeProjectId}
-					onOpenProjectManager={props.onOpenProjectManager}
-					home={home}
-					controller={controller}
-					connected={connected}
-					disabled={submitting}
-					compact={compact}
-					onOpenSpawnDialog={onOpenSpawnDialog}
-				/>
-
+			<div className={cx("mx-auto flex w-full flex-col", !compact && "max-w-chat")}>
 				<ComposerDock
 					{...(props.nodeId ? { nodeId: props.nodeId } : {})}
 					providers={providers}
@@ -886,6 +1052,25 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					onModelPreferencesChange={controller.setPrefs}
 					compact={compact}
 					{...(compact ? { className: "max-w-none" } : {})}
+				/>
+
+				<DraftTargetRail
+					nodeId={props.nodeId}
+					nodeName={nodeName}
+					availableNodes={props.availableNodes}
+					onSelectNode={props.onSelectNode}
+					workspaces={props.workspaces}
+					onCreateWorkspace={props.onCreateWorkspace}
+					logicalProjects={props.logicalProjects}
+					repoKey={props.repoKey}
+					activeProjectId={props.activeProjectId}
+					onOpenProjectManager={props.onOpenProjectManager}
+					home={home}
+					controller={controller}
+					connected={connected}
+					disabled={submitting}
+					compact={compact}
+					onOpenSpawnDialog={onOpenSpawnDialog}
 				/>
 			</div>
 

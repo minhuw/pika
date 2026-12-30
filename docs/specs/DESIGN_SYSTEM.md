@@ -120,7 +120,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 | Fact | Its one home | Not in |
 | --- | --- | --- |
 | State of the thread | Bar, or the head of the docked agent, and the sign in its sidebar row | Inspector |
-| Folder and branch | Bar; in a draft, its head | Composer |
+| Folder and branch | Bar; in a draft, the quiet rail below the composer | Composer |
 | Model, effort and mode | Controls of the composer | Inspector |
 | Use of the context | Standalone: ring in the composer controls opens the details popover (speed, tools, tokens, cost, context + Compact). Docked: ring in the controls compacts directly | A strip above the prompt, inspector |
 | Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |

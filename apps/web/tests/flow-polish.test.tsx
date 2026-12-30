@@ -296,22 +296,31 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		click("[data-folder-picker-confirm]", picker);
 
 		await waitFor(() => expect(document.querySelector("[data-dialog='folder-picker']")).toBeNull());
-		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~/scratch/demo");
+		// No permanently visible Directory form bar at rest; trigger reflects the picked folder.
+		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
+		expect(q("[data-draft-worktree-picker]").textContent).toContain("~/scratch/demo");
 		expect(loadRecentFolders("node-mac")).toEqual([`${HOME}/scratch/demo`]);
 
 		click("[data-draft-worktree-picker]");
 		await waitFor(() => expect(document.querySelector(`[data-draft-recent-folder-option="${HOME}/scratch/demo"]`)).not.toBeNull());
+		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~/scratch/demo");
 		fireEvent.keyDown(q("[data-draft-worktree-menu]"), { key: "Escape" });
 
 		// Smart-match: picking an existing checkout path via Browse switches back to that checkout target.
 		unmount();
 		renderDraft({ checkouts: [repo], onPickNative: vi.fn(async () => `${HOME}/pika`) });
 		click("[data-draft-worktree-picker]");
-		fireEvent.click(await screen.findByText("Custom path…"));
+		const pathInput = await waitForEl<HTMLInputElement>("[data-draft-custom-path-input]");
+		typeIn(pathInput, "~/scratch/other");
+		fireEvent.keyDown(pathInput, { key: "Enter" });
+		await waitFor(() => expect(q("[data-draft-worktree-picker]").textContent).toContain("~/scratch/other"));
+		click("[data-draft-worktree-picker]");
+		await waitFor(() => expect(document.querySelector("[data-draft-custom-path-input]")).not.toBeNull());
 		expect(document.querySelector("[data-draft-worktree-toggle]")).toBeNull();
 		click("[data-folder-browse]");
+		await waitFor(() => expect(q("[data-draft-worktree-picker]").textContent).toContain("pika"));
+		click("[data-draft-worktree-picker]");
 		await waitFor(() => expect(document.querySelector("[data-draft-worktree-toggle]")).not.toBeNull());
-		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
 	});
 
 	it("AgentSpawnDialog initializes cwd with ~ shorthand, supports Browse fill, and clears errors when editing cwd or name", async () => {
@@ -353,11 +362,15 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		await waitFor(() => expect(document.querySelector("[data-folder='repo']")).not.toBeNull());
 	});
 
-	it("DraftThreadView initializes custom directory input with ~ shorthand matching the target trigger", async () => {
+	it("DraftThreadView keeps custom directory hidden at rest and initializes popover input with ~ shorthand matching the target trigger", async () => {
 		const onSubmitDraft = vi.fn(asyncNoop);
 		renderDraft({ nodeId: "node-empty", onSubmitDraft });
-		expect(q("[data-draft-worktree-picker]").textContent).toContain("~");
-		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~");
+		expect(q("[data-draft-worktree-picker]").textContent).toContain("macbook / ~");
+		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
+		click("[data-draft-worktree-picker]");
+		expect((await waitForEl<HTMLInputElement>("[data-draft-custom-path-input]")).value).toBe("~");
+		fireEvent.keyDown(q("[data-draft-target-popover]"), { key: "Escape" });
+		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).toBeNull());
 		typeIn(q<HTMLTextAreaElement>("[data-composer-textarea]"), "Hello home");
 		click("[data-composer-send]");
 		await waitFor(() => expect(onSubmitDraft).toHaveBeenCalledWith(expect.objectContaining({ cwd: HOME, message: "Hello home" })));

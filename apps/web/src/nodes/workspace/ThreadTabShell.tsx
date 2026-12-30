@@ -34,7 +34,7 @@ import {
 	needsCloudUpgrade,
 } from "./cloudCollaboration";
 import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
-import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "./DraftThreadView";
+import { DraftFolderPickerModal, DraftTargetRail, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams, type OpenSpawnDialogContext } from "./DraftThreadView";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { computeLocalProjectKey, normalizeCanonicalRepoKey, resolveAgentMemoryScope, resolveCheckoutRepoKey, resolveDefaultProjectContext } from "./projectContext";
@@ -449,23 +449,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	]);
 
 	const [rollbackNudge, setRollbackNudge] = useState(false);
-	const [draftHeaderExiting, setDraftHeaderExiting] = useState(false);
-	const [draftHeaderExitActive, setDraftHeaderExitActive] = useState(false);
 	const [inspectedContextCategory, setInspectedContextCategory] = useState<AgentContextCategory | null>(null);
 
 	const composerSlotRef = useRef<HTMLDivElement>(null);
 	const prevComposerTopRef = useRef<number | null>(null);
 	const prevModeRef = useRef<"draft" | "agent">(mode);
-	const draftExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const draftExitRafRef = useRef<number | null>(null);
-
-	useEffect(
-		() => () => {
-			if (draftExitTimerRef.current !== null) clearTimeout(draftExitTimerRef.current);
-			if (draftExitRafRef.current !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(draftExitRafRef.current);
-		},
-		[],
-	);
 
 	useLayoutEffect(() => {
 		const previousMode = prevModeRef.current;
@@ -506,27 +494,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		};
 	}, [mode]);
 
-	const triggerDraftHeaderFadeOut = useCallback(() => {
-		if (prefersReducedMotion()) return;
-		if (draftExitTimerRef.current !== null) clearTimeout(draftExitTimerRef.current);
-		if (draftExitRafRef.current !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(draftExitRafRef.current);
-		setDraftHeaderExiting(true);
-		setDraftHeaderExitActive(false);
-		if (typeof requestAnimationFrame === "function") {
-			draftExitRafRef.current = requestAnimationFrame(() => {
-				draftExitRafRef.current = null;
-				setDraftHeaderExitActive(true);
-			});
-		} else {
-			setDraftHeaderExitActive(true);
-		}
-		draftExitTimerRef.current = setTimeout(() => {
-			draftExitTimerRef.current = null;
-			setDraftHeaderExiting(false);
-			setDraftHeaderExitActive(false);
-		}, 130);
-	}, []);
-
 	const streamTarget = useMemo(
 		() => (!isDraft && resolvedStreamSource && ctrl.agentId ? { source: resolvedStreamSource, node, agentId: ctrl.agentId } : null),
 		[ctrl.agentId, isDraft, node, resolvedStreamSource],
@@ -550,10 +517,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		}
 		const rollbackDraft = (failure: unknown, asyncRollback: boolean) => {
 			prevComposerTopRef.current = composerSlotRef.current?.getBoundingClientRect().top ?? null;
-			if (asyncRollback) {
-				setDraftHeaderExiting(false);
-				setDraftHeaderExitActive(false);
-			}
 			composerRef.current?.restoreLastDraft();
 			draftController.setError(errorMessage(failure));
 			setRollbackNudge(true);
@@ -564,7 +527,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		setRollbackNudge(false);
 		ctrl.setCommandError(undefined);
 		ctrl.setScrollPinTrigger((n) => n + 1);
-		triggerDraftHeaderFadeOut();
 
 		let submitPromise: Promise<SendOutcome>;
 		try {
@@ -598,50 +560,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				{...(isDraft ? { "data-draft-thread": "" } : agent ? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent) } : {})}
 			>
 				<div className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
-					{isDraft ? (
-						<div className={cx("mx-auto w-full shrink-0", compact ? "px-3 pt-3 pb-2" : "px-5 pt-8 pb-3")} data-draft-header-slot="">
-							<div className={cx(!compact && "mx-auto max-w-chat")}>
-							<DraftTargetHeader
-								nodeId={node}
-								nodeName={nodeName}
-								availableNodes={props.availableNodes}
-								onSelectNode={props.onSelectNode}
-								workspaces={props.workspaces}
-								onCreateWorkspace={props.onCreateWorkspace}
-								logicalProjects={logicalProjects}
-								repoKey={repoKey}
-								activeProjectId={activeProjectId}
-								onOpenProjectManager={onOpenProjectManager}
-								home={home}
-								controller={draftController}
-								connected={connected}
-								compact={compact}
-								onOpenSpawnDialog={onOpenSpawnDialog}
-							/>
-							</div>
-						</div>
-					) : agent ? (
+					{!isDraft && (agent ? (
 						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-							{draftHeaderExiting && (
-								<div
-									aria-hidden="true"
-									data-draft-header-exiting=""
-									className={cx(
-										"pointer-events-none absolute inset-x-0 top-0 z-10 mx-auto w-full transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
-										compact ? "px-3 pt-3" : "px-5 pt-6",
-										draftHeaderExitActive ? "opacity-0" : "opacity-100",
-									)}
-								>
-									<div className={cx("space-y-2 px-0.5", !compact && "mx-auto max-w-chat")}>
-										<div className="text-heading font-semibold text-ink">New Agent</div>
-										<div className="flex flex-wrap items-center gap-2 text-meta text-muted">
-											<span className="font-medium text-ink">{nodeName}</span>
-											<span className="text-subtle">·</span>
-											<span className="truncate font-medium text-ink">{draftController.targetTriggerLabel}</span>
-										</div>
-									</div>
-								</div>
-							)}
 							<AgentThreadTranscriptBody
 								{...props}
 								agent={agent}
@@ -699,14 +619,14 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
 							Agent session is not available on {nodeName}.
 						</div>
-					)}
+					))}
 
 					{(isDraft || agent) && (
 						<div
 							ref={composerSlotRef}
 							className={cx(
 								"shrink-0 bg-[var(--ws-inset,var(--color-page))]",
-								isDraft ? (compact ? "px-3 pt-1 pb-3" : "px-5 pt-0 pb-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
+								isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
 								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
 							)}
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}
@@ -763,6 +683,25 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								{...composerHudProps}
 								{...(compact ? { className: "max-w-none" } : {})}
 							/>
+							{isDraft && (
+								<DraftTargetRail
+									nodeId={node}
+									nodeName={nodeName}
+									availableNodes={props.availableNodes}
+									onSelectNode={props.onSelectNode}
+									workspaces={props.workspaces}
+									onCreateWorkspace={props.onCreateWorkspace}
+									logicalProjects={logicalProjects}
+									repoKey={repoKey}
+									activeProjectId={activeProjectId}
+									onOpenProjectManager={onOpenProjectManager}
+									home={home}
+									controller={draftController}
+									connected={connected}
+									compact={compact}
+									onOpenSpawnDialog={onOpenSpawnDialog}
+								/>
+							)}
 						</div>
 					)}
 				</div>
