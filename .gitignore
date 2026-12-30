@@ -17,6 +17,7 @@ packages/pika-node/.node-path.tmp
 
 # Local runtime / test scratch
 .pi/
+apps/web/.ui-showcase/
 
 # Local 1Password secret reference files
 .env.op

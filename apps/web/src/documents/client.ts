@@ -24,6 +24,12 @@ function apiPath(path: string): string {
  * and only this client knows the server to restore or purge it from there.
  */
 export function documentsClientFor(api: PikaApi): DocumentsClientWithTrash {
+	// Dev-only showcase harness hook: the screenshot runner seeds an in-memory document backend.
+	// That client has no server Trash routes, which `trashOf` treats as unsupported.
+	if (import.meta.env.DEV) {
+		const showcase = (window as unknown as { __PIKA_SHOWCASE_DOCUMENTS_CLIENT__?: DocumentsClient }).__PIKA_SHOWCASE_DOCUMENTS_CLIENT__;
+		if (showcase) return showcase as DocumentsClientWithTrash;
+	}
 	const known = clients.get(api);
 	if (known) return known;
 	if (api.desktopMode && !api.origin) throw new Error("Documents need a server. Connect this app to one first.");

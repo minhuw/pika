@@ -42,7 +42,8 @@
 		"worker:clippy": "cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings",
 		"release:bump": "node scripts/bump-version.mjs",
 		"release:check-versions": "node scripts/bump-version.mjs --check",
-		"check": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check"
+		"check": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check",
+		"ui:showcase": "node scripts/ui-showcase/capture.mjs"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.9",
