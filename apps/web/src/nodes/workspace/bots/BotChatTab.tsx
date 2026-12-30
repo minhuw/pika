@@ -4,7 +4,7 @@ import { uiIcon } from "../../../components/icons";
 import { KubaiBotsEmptyHero } from "../../../components/KubaiIcons";
 import { Markdown } from "../../../components/Markdown";
 import { cn } from "../../../components/ui";
-import { Button } from "../../../components/ui/button";
+import { Button, IconButton } from "../../../components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import { ApiContext, type BotConversationSummary, type CloudBotRecord, type LogicalProject } from "../../../lib/api";
 import {
@@ -238,15 +238,17 @@ function ThinkingBlock({ text }: { text: string }) {
 	if (!text.trim()) return null;
 	return (
 		<div className="mb-1.5 rounded-sm bg-soft/60 text-meta">
-			<button
+			<Button
 				type="button"
+				variant="ghost"
+				size="xs"
 				onClick={() => setOpen((prev) => !prev)}
 				aria-expanded={open}
-				className="flex h-6 w-full items-center gap-1.5 px-2 text-left text-meta font-medium text-muted hover:text-ink"
+				className="w-full justify-start gap-1.5 px-2 font-medium"
 			>
 				{open ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 				<span>Thought process</span>
-			</button>
+			</Button>
 			{open && <div className="border-t border-line px-2.5 py-2 whitespace-pre-wrap text-meta text-muted">{text}</div>}
 		</div>
 	);
@@ -883,37 +885,35 @@ export function BotChatTab({
 					data-bot-chat-bar=""
 				>
 					<div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-						<button
+						<Button
 							type="button"
+							variant="ghost"
+							size="xs"
 							onClick={() => setActiveConvId(undefined)}
 							data-bot-new-chat=""
 							data-active={!activeConvId ? "true" : undefined}
-							className={cn(
-								"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors",
-								!activeConvId ? "bg-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
-							)}
+							className={cn("shrink-0 gap-1 font-medium", !activeConvId && "bg-soft text-ink")}
 						>
 							<Plus {...uiIcon(14)} />
 							<span>New chat</span>
-						</button>
+						</Button>
 						{allConversations.map((conv) => {
 							const selected = conv.id === activeConvId;
 							const when = conv.lastTurnAt ?? conv.updatedAt ?? conv.createdAt;
 							return (
-								<button
+								<Button
 									key={conv.id}
 									type="button"
+									variant="ghost"
+									size="xs"
 									onClick={() => setActiveConvId(conv.id)}
 									data-bot-conv-item={conv.id}
 									data-active={selected ? "true" : undefined}
-									className={cn(
-										"inline-flex h-6 max-w-[200px] shrink-0 items-center gap-1.5 rounded-sm px-2 text-meta transition-colors",
-										selected ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
-									)}
+									className={cn("max-w-[200px] shrink-0 gap-1.5", selected && "bg-soft font-medium text-ink")}
 								>
 									<span className="truncate">{sanitize(conv.name?.trim() || "Direct chat")}</span>
 									{when && <span className="shrink-0 text-subtle tnum">{formatTimeAgo(when)}</span>}
-								</button>
+								</Button>
 							);
 						})}
 					</div>
@@ -930,22 +930,22 @@ export function BotChatTab({
 								</span>
 							)}
 							{cloudApi && (
-								<button
+								<IconButton
 									type="button"
-									aria-label="Refresh conversation"
+									label="Refresh conversation"
+									size="icon-xs"
 									aria-busy={loadingConv || undefined}
 									disabled={loadingConv}
 									onClick={() => void refreshActiveConversation(activeConvId)}
-									className="flex size-6 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
 									data-bot-chat-refresh=""
 								>
 									<RefreshCw {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							)}
 							{isActiveTurn && cloudApi && (
 								<Button
 									type="button"
-									variant="outline"
+									variant="secondary"
 									size="sm"
 									disabled={stopping}
 									onClick={() => void handleAbort()}

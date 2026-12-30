@@ -16,6 +16,7 @@ import {
 	type LogicalProject,
 	RESERVED_BOT_SLUGS,
 } from "../../../lib/types";
+import type { StatusTone } from "../../../components/ui/status";
 import type { NodeView } from "../../client";
 import {
 	type BotNeedFailure,
@@ -239,77 +240,59 @@ export const BOT_DELIVERY_STATUS_LABELS: Readonly<Record<string, string>> = {
 	rejected: "Rejected",
 };
 
-export function runStatusDotClass(status: BotRunStatus): string {
+export function runStatusTone(status: BotRunStatus): StatusTone {
 	switch (status) {
 		case "running":
 		case "queued":
-			return "bg-blue-glyph running-dot";
+			return "blue";
 		case "succeeded":
-			return "bg-green-glyph";
+			return "green";
 		case "failed":
-			return "bg-red-glyph";
+			return "red";
 		case "stopped":
-			return "bg-subtle";
+			return "neutral";
 	}
 }
 
-export function runStatusTextClass(status: BotRunStatus): string {
-	switch (status) {
-		case "running":
-		case "queued":
-			return "text-blue";
-		case "succeeded":
-			return "text-green";
-		case "failed":
-			return "text-red";
-		case "stopped":
-			return "text-subtle";
-	}
-}
-
-export function deliveryStatusBadgeClass(status: string): string {
+export function deliveryStatusTone(status: string): StatusTone {
 	switch (status) {
 		case "pending":
 		case "buffered":
-			return "bg-yellow-soft text-yellow";
+			return "yellow";
 		case "dispatched":
-			return "bg-blue-soft text-blue";
+			return "blue";
 		case "settled":
 		case "acked":
-			return "bg-green-soft text-green";
+			return "green";
 		case "rejected":
-			return "bg-red-soft text-red";
-		case "filtered":
-			return "bg-soft text-muted";
+			return "red";
 		default:
-			return "bg-soft text-subtle";
+			return "neutral";
 	}
 }
 
-export function needKindBadgeClass(kind: string): string {
+export function needKindTone(kind: string): StatusTone {
 	switch (kind) {
 		case "approval":
 		case "host_approval":
 		case "question":
 		case "bot_paused":
 		case "node_offline":
-			return "bg-yellow-soft text-yellow";
+			return "yellow";
 		case "proposal":
 		case "bot_question":
-			return "bg-blue-soft text-blue";
+			return "blue";
 		case "bot_failure":
-			return "bg-red-soft text-red";
-		case "bot_memory_proposal":
-		case "doc_proposal":
-		case "suggestion":
+			return "red";
 		default:
-			return "bg-soft text-muted";
+			return "neutral";
 	}
 }
 
 /** Red failed; amber waits for the owner. */
-export const needFailureBadgeClass = (kind: BotNeedFailure["kind"]): string =>
-	kind === "failed" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow";
+export function needFailureTone(kind: BotNeedFailure["kind"]): StatusTone {
+	return kind === "failed" ? "red" : "yellow";
+}
 
 export const BOT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 

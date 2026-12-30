@@ -1,10 +1,14 @@
-import { Check, ExternalLink, GitBranch, MessageSquare, Play, Shield, Square, X } from "lucide-react";
+import { Check, ExternalLink, GitBranch, MessageSquare, Play, Square, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
-import { PlainInput } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
+import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
+import { DismissibleNotice } from "../../../components/ui/callout";
+import { Input } from "../../../components/ui/input";
+import { Row, RowList, Section } from "../../../components/ui/section";
+import { MetaLine, StatusDot, StatusLabel, type StatusTone } from "../../../components/ui/status";
 import type {
 	BotConversationSummary,
 	BotPauseDrainStatus,
@@ -28,7 +32,6 @@ import { useRecordedSessions } from "./recordedSessions";
 import {
 	BOT_NEED_FAILURE_LABELS,
 	BOT_PERMISSION_LABEL,
-	BOT_PRESET_LABEL,
 	BOT_RUN_STATUS_LABELS,
 	BOT_TRIGGER_LABELS,
 	errorText,
@@ -36,14 +39,12 @@ import {
 	formatTimeAgo,
 	isBotPaused,
 	isSafeHttpUrl,
-	needFailureBadgeClass,
-	needKindBadgeClass,
+	needFailureTone,
 	needKindLabel,
-	resolveBotPreset,
+	needKindTone,
 	resolveNodeName,
 	resolveProjectName,
-	runStatusDotClass,
-	runStatusTextClass,
+	runStatusTone,
 } from "./types";
 
 /** The session of a run on its own page. */
@@ -55,18 +56,18 @@ function SessionLink({ id, className }: { id: string; className?: string }) {
 	);
 }
 
-function convStatusDotClass(status: string | undefined): string {
+function convStatusTone(status: string | undefined): StatusTone {
 	switch (status) {
 		case "running":
 		case "queued":
-			return "bg-blue-glyph running-dot";
+			return "blue";
 		case "error":
-			return "bg-red-glyph";
+			return "red";
 		case "paused":
 		case "interrupted":
-			return "bg-yellow-glyph";
+			return "yellow";
 		default:
-			return "bg-green-glyph";
+			return "green";
 	}
 }
 
@@ -163,7 +164,6 @@ export function BotOverviewTab({
 	const closedNeeds = useMemo(() => needs.filter((item) => item.status !== "open"), [needs]);
 	const visibleNeeds = showResolved ? needs : openNeeds;
 
-	const preset = resolveBotPreset(bot);
 	const paused = isBotPaused(bot);
 	const effectiveProjectIds = grantedProjectIds ?? bot.projectIds ?? [];
 	const currentBotEpoch = typeof bot.botEpoch === "number" ? bot.botEpoch : undefined;
@@ -230,99 +230,73 @@ export function BotOverviewTab({
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-overview-tab="">
-			<div className="mx-auto max-w-[820px] space-y-6">
-				{actionError && (
-					<div role="alert" className="flex items-center justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red">
-						<span>{actionError}</span>
-						<button type="button" onClick={() => setActionError(null)} className="text-ui underline">
-							Dismiss
-						</button>
-					</div>
-				)}
+			<div className="mx-auto max-w-[820px] space-y-7">
+				{actionError && <DismissibleNotice tone="red" text={actionError} onDismiss={() => setActionError(null)} />}
 
-				{/* Cloud Bot status summary */}
-				<section aria-label="Bot status" className="space-y-2 border-b border-line pb-4" data-bot-status-summary="">
-					<div className="flex flex-wrap items-center gap-2 text-meta">
-						<span
-							className={cn(
-								"inline-flex h-5 items-center gap-1.5 rounded-xs px-1.5 text-meta font-medium",
-								paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
-							)}
-							data-bot-overview-status=""
-						>
-							<span className={cn("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
-							<span>{paused ? "Paused" : "Active"}</span>
-						</span>
-						<span
-							className="inline-flex h-5 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted"
-							data-bot-overview-preset=""
-						>
-							<Shield {...uiIcon(14)} />
-							<span>{BOT_PRESET_LABEL[preset]}</span>
-						</span>
-						<span className="font-mono text-meta text-subtle">@{sanitize(bot.slug)}</span>
-						<span className="text-meta text-subtle tnum" data-bot-overview-epoch="">
-							Epoch {currentBotEpoch ?? 1}
-						</span>
-						<span className="text-meta text-subtle tnum" data-bot-overview-projects-count="">
-							{effectiveProjectIds.length} {effectiveProjectIds.length === 1 ? "project" : "projects"}
-						</span>
-						{onOpenChat && (
-							<Button type="button" variant="outline" size="sm" className="ml-auto" onClick={onOpenChat} data-bot-overview-open-chat="">
-								<MessageSquare {...uiIcon(14)} />
-								<span>Open chat</span>
-							</Button>
-						)}
+				{/* Quiet status summary — identity already stands once in the PaneHeader */}
+				<div className="flex flex-wrap items-start justify-between gap-4" data-bot-status-summary="">
+					<div className="min-w-0 flex-1 space-y-1.5">
+						{bot.description && <p className="text-talk text-muted">{sanitize(bot.description)}</p>}
+						<MetaLine
+							items={[
+								<span key="epoch" className="tnum" data-bot-overview-epoch="">
+									Epoch {currentBotEpoch ?? 1}
+								</span>,
+								<span key="projects-count" className="tnum" data-bot-overview-projects-count="">
+									{effectiveProjectIds.length} {effectiveProjectIds.length === 1 ? "project" : "projects"}
+								</span>,
+								effectiveProjectIds.length > 0 ? (
+									<span key="projects">
+										{effectiveProjectIds.map((projectId) => sanitize(resolveProjectName(projects, projectId))).join(" · ")}
+									</span>
+								) : null,
+							]}
+						/>
+						<PauseStatusLine
+							pauseStatus={pauseStatus ?? null}
+							{...(currentBotEpoch !== undefined ? { currentBotEpoch } : {})}
+							{...(nodeNames.length > 0 ? { nodes: nodeNames } : {})}
+						/>
 					</div>
-					{bot.description && <p className="text-talk text-muted">{sanitize(bot.description)}</p>}
-					{effectiveProjectIds.length > 0 && (
-						<div className="flex flex-wrap items-center gap-1.5" data-bot-overview-projects="">
-							{effectiveProjectIds.map((projectId) => (
-								<span key={projectId} className="inline-flex h-5 items-center rounded-xs bg-soft px-1.5 text-meta text-muted">
-									{sanitize(resolveProjectName(projects, projectId))}
-								</span>
-							))}
-						</div>
+					{onOpenChat && (
+						<Button type="button" variant="secondary" size="sm" onClick={onOpenChat} data-bot-overview-open-chat="">
+							<MessageSquare {...uiIcon(14)} />
+							<span>Open chat</span>
+						</Button>
 					)}
-					<PauseStatusLine
-						pauseStatus={pauseStatus ?? null}
-						{...(currentBotEpoch !== undefined ? { currentBotEpoch } : {})}
-						{...(nodeNames.length > 0 ? { nodes: nodeNames } : {})}
-					/>
-				</section>
+				</div>
 
 				{/* Needs you queue */}
-				<section aria-label="Needs you" data-bot-needs-section="">
-					<div className="flex items-center justify-between gap-2 pb-2.5">
-						<div className="flex items-center gap-2">
-							<h2 className="text-ui font-semibold text-ink">Needs you</h2>
+				<Section
+					title="Needs you"
+					actions={
+						<>
 							{openNeeds.length > 0 && (
-								<span
-									className="inline-flex h-5 items-center rounded-xs bg-yellow-soft px-1.5 text-meta font-medium text-yellow tnum"
-									data-bot-open-needs-count={openNeeds.length}
-								>
+								<Badge variant="yellow" data-bot-open-needs-count={openNeeds.length}>
 									{openNeeds.length}
-								</span>
+								</Badge>
 							)}
-						</div>
-						{closedNeeds.length > 0 && (
-							<button
-								type="button"
-								onClick={() => setShowResolved((cur) => !cur)}
-								className="rounded-sm px-2 py-1 text-ui text-muted transition-colors hover:bg-hover hover:text-ink"
-								data-bot-toggle-resolved-needs=""
-							>
-								{showResolved ? "Hide resolved" : `Show resolved (${closedNeeds.length})`}
-							</button>
-						)}
-					</div>
-
+							{closedNeeds.length > 0 && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									onClick={() => setShowResolved((cur) => !cur)}
+									data-bot-toggle-resolved-needs=""
+								>
+									{showResolved ? "Hide resolved" : `Show resolved (${closedNeeds.length})`}
+								</Button>
+							)}
+						</>
+					}
+					data-bot-needs-section=""
+				>
 					{visibleNeeds.length === 0 ? (
-						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-needs-empty="">
+						<p className="py-4 text-talk text-subtle" data-bot-needs-empty="">
 							All clear — nothing needs your attention.
 						</p>
 					) : (
-						<ul className="divide-y divide-line border-t border-line">
+						<RowList as="ul">
 							{visibleNeeds.map((need) => {
 								const isOpen = need.status === "open";
 								const isBusy = busyNeedIds.has(need.id);
@@ -369,15 +343,12 @@ export function BotOverviewTab({
 										<div className="flex items-start justify-between gap-3">
 											<div className="min-w-0 flex-1 space-y-1">
 												<div className="flex flex-wrap items-center gap-1.5">
-													<span
-														className={cn(
-															"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
-															failure ? needFailureBadgeClass(failure.kind) : needKindBadgeClass(needKind),
-														)}
+													<StatusLabel
+														tone={failure ? needFailureTone(failure.kind) : needKindTone(needKind)}
 														data-bot-need-badge={need.id}
 													>
 														{failure ? BOT_NEED_FAILURE_LABELS[failure.kind] : needKindLabel(needKind)}
-													</span>
+													</StatusLabel>
 													<span className={cn("text-ui font-medium", isOpen ? "text-ink" : "text-muted line-through")}>
 														{titleText}
 													</span>
@@ -417,14 +388,16 @@ export function BotOverviewTab({
 															</a>
 														)}
 														{convId && onOpenConversation && (
-															<button
+															<Button
 																type="button"
+																variant="ghost"
+																size="xs"
 																onClick={() => onOpenConversation(convId)}
-																className="text-ui text-blue hover:underline"
+																className="h-auto px-0 text-blue hover:bg-transparent hover:underline"
 																data-bot-need-open-conv={need.id}
 															>
 																Open conversation
-															</button>
+															</Button>
 														)}
 														{need.hostNodeId && <span>{resolveNodeName(nodes, need.hostNodeId)}</span>}
 													</div>
@@ -436,12 +409,12 @@ export function BotOverviewTab({
 
 												{isOpen && (isBotQuestion || expandedNoteId === need.id) && (
 													<div className="pt-1.5">
-														<PlainInput
+														<Input
 															type="text"
 															value={noteByNeed[need.id] ?? ""}
 															onChange={(event) => setNoteByNeed((prev) => ({ ...prev, [need.id]: event.target.value }))}
 															placeholder={isBotQuestion ? "Type your answer…" : "Optional resolution note…"}
-															className="h-7 w-full max-w-[380px] rounded-sm border border-line-strong bg-raised px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
+															className="max-w-[380px]"
 															data-bot-need-note={need.id}
 														/>
 													</div>
@@ -454,7 +427,7 @@ export function BotOverviewTab({
 														canRunAgain && (
 															<Button
 																type="button"
-																variant="outline"
+																variant="secondary"
 																size="sm"
 																disabled={isBusy || runningAgain}
 																onClick={() => void handleRunAgain(need.id, failure)}
@@ -467,7 +440,7 @@ export function BotOverviewTab({
 													) : isHostApproval ? (
 														<Button
 															type="button"
-															variant="outline"
+															variant="secondary"
 															size="sm"
 															disabled={isBusy}
 															onClick={() => void handleResolve(need.id, "resolved")}
@@ -479,7 +452,7 @@ export function BotOverviewTab({
 													) : isBotQuestion ? (
 														<Button
 															type="button"
-															variant="outline"
+															variant="secondary"
 															size="sm"
 															disabled={isBusy || !(noteByNeed[need.id] ?? "").trim()}
 															onClick={() => void handleResolve(need.id, "resolved")}
@@ -491,7 +464,7 @@ export function BotOverviewTab({
 													) : isMemoryProposal ? (
 														<Button
 															type="button"
-															variant="outline"
+															variant="secondary"
 															size="sm"
 															disabled={isBusy}
 															onClick={() => void handleResolve(need.id, "resolved")}
@@ -514,7 +487,7 @@ export function BotOverviewTab({
 															</Button>
 															<Button
 																type="button"
-																variant="outline"
+																variant="secondary"
 																size="sm"
 																disabled={isBusy}
 																onClick={() => void handleResolve(need.id, "resolved")}
@@ -542,58 +515,72 @@ export function BotOverviewTab({
 									</li>
 								);
 							})}
-						</ul>
+						</RowList>
 					)}
-				</section>
+				</Section>
 
 				{/* Recent Cloud Bot conversations */}
 				{(cloudConversations.length > 0 || legacyRuns.length === 0) && (
-					<section aria-label="Recent conversations" data-bot-conversations-section="">
-						<div className="flex items-center justify-between gap-2 pb-2.5">
-							<h2 className="text-ui font-semibold text-ink">Recent conversations</h2>
-							{cloudConversations.length > 0 && <span className="text-meta text-subtle tnum">{cloudConversations.length}</span>}
-						</div>
-
+					<Section
+						title="Recent conversations"
+						actions={
+							cloudConversations.length > 0 ? (
+								<span className="text-meta text-subtle tnum">{cloudConversations.length}</span>
+							) : undefined
+						}
+						data-bot-conversations-section=""
+					>
 						{cloudConversations.length === 0 ? (
-							<p className="border-t border-line py-4 text-talk text-subtle" data-bot-conversations-empty="">
+							<p className="py-4 text-talk text-subtle" data-bot-conversations-empty="">
 								No Cloud conversations yet. Start a direct chat or trigger a schedule to see conversations here.
 							</p>
 						) : (
-							<ul className="divide-y divide-line border-t border-line">
+							<RowList>
 								{cloudConversations.map((conv) => {
 									const active = conv.status === "running" || conv.status === "queued";
 									const stopping = busyRunIds.has(conv.id);
 									const projectLabel = resolveProjectName(projects, conv.projectId);
 									const when = conv.lastTurnAt ?? conv.updatedAt ?? conv.createdAt;
 									return (
-										<li key={conv.id} className="py-2.5" data-bot-conv-row={conv.id} data-bot-conv-status={conv.status ?? "idle"}>
-											<div className="flex items-start justify-between gap-3">
-												<button
+										<Row
+											key={conv.id}
+											data-bot-conv-row={conv.id}
+											data-bot-conv-status={conv.status ?? "idle"}
+											leading={
+												<StatusDot
+													tone={convStatusTone(conv.status)}
+													pulse={active}
+													label={convStatusLabel(conv.status)}
+												/>
+											}
+											title={
+												<Button
 													type="button"
+													variant="ghost"
+													size="xs"
 													onClick={() => onOpenConversation?.(conv.id)}
 													disabled={!onOpenConversation}
-													className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-default"
+													className="h-auto max-w-full px-0 text-left text-ui font-medium text-blue hover:bg-transparent hover:underline disabled:text-muted"
 													data-bot-conv-open={conv.id}
 												>
-													<div className="flex flex-wrap items-center gap-2 text-meta">
-														<span className={cn("size-2 shrink-0 rounded-full", convStatusDotClass(conv.status))} aria-hidden="true" />
-														<span className="text-ui font-medium text-blue hover:underline">
-															{sanitize(conv.name?.trim() || "Direct conversation")}
-														</span>
-														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-															{conv.ownerKind === "bot_automated" ? "Automated" : "Direct chat"}
-														</span>
-														<span className="text-meta text-subtle">{convStatusLabel(conv.status)}</span>
-														{projectLabel && (
-															<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-																{sanitize(projectLabel)}
+													{sanitize(conv.name?.trim() || "Direct conversation")}
+												</Button>
+											}
+											description={
+												<MetaLine
+													items={[
+														conv.ownerKind === "bot_automated" ? "Automated" : "Direct chat",
+														convStatusLabel(conv.status),
+														projectLabel ? sanitize(projectLabel) : null,
+														when ? (
+															<span key="when" className="tnum">
+																{formatTimeAgo(when, now)}
 															</span>
-														)}
-														{when && <span className="text-subtle tnum">{formatTimeAgo(when, now)}</span>}
-													</div>
-													{conv.lastError && <p className="text-talk text-red">{sanitize(conv.lastError)}</p>}
-												</button>
-
+														) : null,
+													]}
+												/>
+											}
+											right={
 												<div className="flex shrink-0 items-center gap-1.5">
 													{onOpenConversation && (
 														<Button
@@ -609,7 +596,7 @@ export function BotOverviewTab({
 													{active && onStopRun && (
 														<Button
 															type="button"
-															variant="outline"
+															variant="secondary"
 															size="sm"
 															disabled={stopping}
 															onClick={() => void handleStop(conv.id)}
@@ -620,85 +607,98 @@ export function BotOverviewTab({
 														</Button>
 													)}
 												</div>
-											</div>
-										</li>
+											}
+										>
+											{conv.lastError ? <p className="mt-1 text-talk text-red">{sanitize(conv.lastError)}</p> : undefined}
+										</Row>
 									);
 								})}
-							</ul>
+							</RowList>
 						)}
-					</section>
+					</Section>
 				)}
 
 				{/* Legacy runs (rendered when historical run records exist) */}
 				{legacyRuns.length > 0 && (
-					<section aria-label="Recent runs" data-bot-runs-section="">
-						<div className="flex items-center justify-between gap-2 pb-2.5">
-							<h2 className="text-ui font-semibold text-ink">Recent runs</h2>
-							<span className="text-meta text-subtle tnum">{legacyRuns.length}</span>
-						</div>
-
-						<ul className="divide-y divide-line border-t border-line">
+					<Section
+						title="Recent runs"
+						actions={<span className="text-meta text-subtle tnum">{legacyRuns.length}</span>}
+						data-bot-runs-section=""
+					>
+						<RowList as="ul">
 							{legacyRuns.map((run) => {
 								const active = run.status === "running" || run.status === "queued";
 								const duration = formatRunDuration(run.startedAt, run.finishedAt);
 								const stopping = busyRunIds.has(run.id);
 								const sessionId = run.sessionId && recorded.has(run.sessionId) ? run.sessionId : undefined;
 								return (
-									<li key={run.id} className="py-2.5" data-bot-run-row={run.id} data-bot-run-status={run.status}>
-										<div className="flex items-start justify-between gap-3">
-											<div className="min-w-0 flex-1 space-y-1">
-												<div className="flex flex-wrap items-center gap-2 text-meta">
-													<span className={cn("size-2 shrink-0 rounded-full", runStatusDotClass(run.status))} aria-hidden="true" />
-													<span className={cn("font-medium", runStatusTextClass(run.status))}>{BOT_RUN_STATUS_LABELS[run.status]}</span>
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-														{BOT_TRIGGER_LABELS[run.triggerKind] ?? run.triggerKind}
-													</span>
-													<span className="text-muted">{resolveNodeName(nodes, run.hostNodeId)}</span>
-													<span className="text-subtle tnum">{formatTimeAgo(run.startedAt, now)}</span>
-													{duration && <span className="text-subtle tnum">{duration}</span>}
-													{run.permissionMode && bot.permissionMode && run.permissionMode !== bot.permissionMode && (
-														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle">
-															{BOT_PERMISSION_LABEL[run.permissionMode]}
-														</span>
-													)}
-													{run.workerBranch && (
-														<span className="inline-flex items-center gap-1 rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
-															<GitBranch {...uiIcon(14)} />
-															<span>{sanitize(run.workerBranch)}</span>
-														</span>
+									<li key={run.id} data-bot-run-row={run.id} data-bot-run-status={run.status}>
+										<Row
+											leading={
+												<StatusDot
+													tone={runStatusTone(run.status)}
+													pulse={active}
+													label={BOT_RUN_STATUS_LABELS[run.status]}
+												/>
+											}
+											title={BOT_RUN_STATUS_LABELS[run.status]}
+											description={
+												<MetaLine
+													items={[
+														BOT_TRIGGER_LABELS[run.triggerKind] ?? run.triggerKind,
+														resolveNodeName(nodes, run.hostNodeId),
+														<span key="when" className="tnum">
+															{formatTimeAgo(run.startedAt, now)}
+														</span>,
+														duration ? (
+															<span key="duration" className="tnum">
+																{duration}
+															</span>
+														) : null,
+														run.permissionMode && bot.permissionMode && run.permissionMode !== bot.permissionMode
+															? BOT_PERMISSION_LABEL[run.permissionMode]
+															: null,
+														run.workerBranch ? (
+															<span key="branch" className="inline-flex items-center gap-1 font-mono">
+																<GitBranch {...uiIcon(14)} />
+																<span>{sanitize(run.workerBranch)}</span>
+															</span>
+														) : null,
+													]}
+												/>
+											}
+											right={
+												<div className="flex shrink-0 items-center gap-1.5">
+													{sessionId && <SessionLink id={sessionId} className="shrink-0 text-ui leading-6" />}
+													{active && onStopRun && (
+														<Button
+															type="button"
+															variant="secondary"
+															size="sm"
+															disabled={stopping}
+															onClick={() => void handleStop(run.id)}
+															data-bot-run-stop={run.id}
+														>
+															<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />
+															<span>{stopping ? "Stopping…" : "Stop"}</span>
+														</Button>
 													)}
 												</div>
-
-												{run.summary && <p className="text-talk text-ink">{sanitize(run.summary)}</p>}
-												{isBotRunSummaryCut(run) && (
-													<p className="text-talk text-muted" data-bot-run-cut="">
-														Cut here, the answer is longer. {sessionId && <SessionLink id={sessionId} />}
-													</p>
-												)}
-												{run.error && <p className="text-talk text-red">{sanitize(run.error)}</p>}
-											</div>
-
-											{sessionId && <SessionLink id={sessionId} className="shrink-0 text-ui leading-6" />}
-
-											{active && onStopRun && (
-												<Button
-													type="button"
-													variant="outline"
-													size="sm"
-													disabled={stopping}
-													onClick={() => void handleStop(run.id)}
-													data-bot-run-stop={run.id}
-												>
-													<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />
-													<span>{stopping ? "Stopping…" : "Stop"}</span>
-												</Button>
+											}
+										>
+											{run.summary && <p className="mt-1 text-talk text-ink">{sanitize(run.summary)}</p>}
+											{isBotRunSummaryCut(run) && (
+												<p className="mt-1 text-talk text-muted" data-bot-run-cut="">
+													Cut here, the answer is longer. {sessionId && <SessionLink id={sessionId} />}
+												</p>
 											)}
-										</div>
+											{run.error && <p className="mt-1 text-talk text-red">{sanitize(run.error)}</p>}
+										</Row>
 									</li>
 								);
 							})}
-						</ul>
-					</section>
+						</RowList>
+					</Section>
 				)}
 			</div>
 		</div>

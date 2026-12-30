@@ -3,7 +3,10 @@ import { type MutableRefObject, useCallback, useContext, useEffect, useId, useMe
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
 import { cn } from "../../components/ui";
+import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
+import { PaneHeader } from "../../components/ui/pane-header";
+import { StatusDot, StatusLabel } from "../../components/ui/status";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import {
 	ApiContext,
@@ -144,8 +147,10 @@ export function BotsSidebar({
 			/>
 
 			<div className="shrink-0 space-y-1.5 px-2 pb-2">
-				<button
+				<Button
 					type="button"
+					variant="ghost"
+					size="sm"
 					disabled={cloudUnavailable}
 					title={cloudUnavailable ? unavailableMessage : undefined}
 					aria-describedby={cloudUnavailable ? unavailableReasonId : undefined}
@@ -153,11 +158,11 @@ export function BotsSidebar({
 						if (!cloudUnavailable) setCreateOpen(true);
 					}}
 					data-new-bot=""
-					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-50"
+					className="group w-full justify-start gap-2 px-2 text-left text-ui font-medium text-ink ws-nav-row"
 				>
 					<Plus {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New bot</span>
-				</button>
+				</Button>
 			</div>
 
 			<div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-bots-list="">
@@ -183,42 +188,44 @@ export function BotsSidebar({
 							const unread = unreadChats?.get(bot.id);
 							return (
 								<li key={bot.id}>
-									<button
+									<Button
 										type="button"
+										variant="ghost"
+										size="sm"
 										aria-current={active ? "true" : undefined}
 										data-active={active ? "true" : undefined}
 										data-bot-row={bot.id}
 										onClick={() => onSelectBot(bot.id)}
-										className="group flex min-h-11 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left ws-nav-row focus-visible:-outline-offset-2"
+										className="group h-auto min-h-11 w-full justify-start gap-2 rounded-sm px-2 py-1.5 text-left whitespace-normal ws-nav-row focus-visible:-outline-offset-2"
 									>
-										<span
-											className={cn(
-												"mt-[5px] size-2 shrink-0 self-start rounded-full",
-												paused ? "bg-yellow-glyph" : "bg-green-glyph",
-											)}
-											title={paused ? "Paused" : "Active"}
-											aria-hidden="true"
+										<StatusDot
+											tone={paused ? "yellow" : "green"}
+											size="sm"
+											label={paused ? "Paused" : "Active"}
+											data-bot-status-dot={paused ? "paused" : "active"}
+											className="mt-[5px] self-start"
 										/>
 										<span className="min-w-0 flex-1">
-											<span className={cn("block truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
-												{sanitize(bot.name)}
-											</span>
-											<span className="flex min-w-0 items-center text-meta text-subtle">
-												<span className="min-w-0 truncate font-mono">@{sanitize(bot.slug)}</span>
-												<span className="shrink-0 whitespace-pre"> · {BOT_PRESET_LABEL[preset]}</span>
-												<span className="shrink-0 whitespace-pre">{paused ? " · Paused" : " · Active"}</span>
+											<span className="flex min-w-0 items-center gap-2">
+												<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{sanitize(bot.name)}</span>
 												{unread && <UnreadMark how={unread} />}
+											</span>
+											<span className="block min-w-0 truncate text-meta text-subtle">
+												<span className="font-mono">@{sanitize(bot.slug)}</span>
+												<span> · {BOT_PRESET_LABEL[preset]}</span>
+												{paused && <span> · Paused</span>}
 											</span>
 										</span>
 										{needsCount > 0 && (
-											<span
-												className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-xs bg-yellow-soft px-1 text-meta font-medium text-yellow tnum"
+											<Badge
+												variant="yellow"
+												className="h-[18px] min-w-[18px] shrink-0 justify-center px-1"
 												data-bot-needs-badge={bot.id}
 											>
 												{needsCount}
-											</span>
+											</Badge>
 										)}
-									</button>
+									</Button>
 								</li>
 							);
 						})}
@@ -557,9 +564,9 @@ export function BotsCanvas({
 			<div className="mx-auto flex max-w-[820px] items-center justify-between gap-2">
 				<span>{visibleError}</span>
 				{onDismissError && (
-					<button type="button" onClick={onDismissError} className="text-ui underline">
+					<Button type="button" variant="ghost" size="xs" onClick={onDismissError} className="text-red">
 						Dismiss
-					</button>
+					</Button>
 				)}
 			</div>
 		</div>
@@ -568,14 +575,13 @@ export function BotsCanvas({
 	if (!bot) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="">
-				<header
-					className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")}
+				<PaneHeader
+					className={cn(topBar.className ?? "pl-4", "pr-3")}
 					data-bots-top-strip=""
 					{...topBar.attrs}
-				>
-					<ShowSidebarButton />
-					<span className="text-ui font-semibold text-ink">Bots</span>
-				</header>
+					leading={<ShowSidebarButton />}
+					title="Bots"
+				/>
 				{errorBar}
 				<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-bots-empty="">
 					{loading && bots.length > 0 ? (
@@ -645,77 +651,52 @@ export function BotsCanvas({
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-bots-canvas="" data-bot-id={bot.id}>
-			{/* 44px calm top strip with Bot name, @slug, Cloud status, IAM preset pill, and 4 borderless tabs */}
-			<header
-				className={cn(
-					"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page pr-3",
-					topBar.className ?? "pl-4",
-				)}
+			{/* 44px calm top strip: identity once, and the four workspace tabs */}
+			<PaneHeader
+				className={cn(topBar.className ?? "pl-4", "pr-3")}
 				data-bots-top-strip=""
 				{...topBar.attrs}
-			>
-				<div className="flex min-w-0 items-center gap-2">
-					<ShowSidebarButton />
-					<h1 className="min-w-0 truncate text-ui font-semibold text-ink" data-bot-title="">
-						{sanitize(bot.name)}
-					</h1>
-
-					<span className="shrink-0 font-mono text-meta text-subtle" data-bot-slug-badge="">
+				leading={<ShowSidebarButton />}
+				title={<span data-bot-title="">{sanitize(bot.name)}</span>}
+				subtitle={
+					<span className="font-mono" data-bot-slug-badge="">
 						@{sanitize(bot.slug)}
 					</span>
-
-					<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
-
-					{/* Cloud Bot Active / Paused status pill */}
-					<span
-						className={cn(
-							"inline-flex h-5 shrink-0 items-center gap-1.5 rounded-xs px-1.5 text-meta font-medium",
-							paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
-						)}
-						data-bot-status-badge=""
+				}
+				actions={
+					<Tabs
+						value={activeTab}
+						onValueChange={(value) => {
+							if (typeof value === "string") onSelectTab(value as BotWorkspaceTab);
+						}}
+						className="shrink-0"
 					>
-						<span className={cn("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
-						<span>{paused ? "Paused" : "Active"}</span>
-					</span>
-
-					{/* IAM Preset pill */}
-					<span
-						className="inline-flex h-5 shrink-0 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted"
-						data-bot-preset-badge={preset}
-					>
-						<Shield {...uiIcon(14)} />
-						<span>{BOT_PRESET_LABEL[preset]}</span>
-					</span>
-				</div>
-
-				{/* 4 clean borderless tabs */}
-				<Tabs
-					value={activeTab}
-					onValueChange={(value) => {
-						if (typeof value === "string") onSelectTab(value as BotWorkspaceTab);
-					}}
-					className="shrink-0"
-				>
-					<TabsList variant="pill" render={<nav />} aria-label="Bot workspace sections" data-bot-tabs="">
-						{BOT_WORKSPACE_TABS.map((tab) => {
-							const selected = activeTab === tab.id;
-							return (
-								<TabsTab key={tab.id} value={tab.id} data-bot-tab={tab.id} data-active={selected ? "true" : undefined}>
-									<span>{tab.label}</span>
-									{tab.id === "overview" && openNeedsCount > 0 && (
-										<span
-											className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-xs bg-yellow-soft px-1 text-meta font-medium text-yellow tnum"
-											data-bot-tab-needs-count={openNeedsCount}
-										>
-											{openNeedsCount}
-										</span>
-									)}
-								</TabsTab>
-							);
-						})}
-					</TabsList>
-				</Tabs>
-			</header>
+						<TabsList variant="pill" render={<nav />} aria-label="Bot workspace sections" data-bot-tabs="">
+							{BOT_WORKSPACE_TABS.map((tab) => {
+								const selected = activeTab === tab.id;
+								return (
+									<TabsTab key={tab.id} value={tab.id} data-bot-tab={tab.id} data-active={selected ? "true" : undefined}>
+										<span>{tab.label}</span>
+										{tab.id === "overview" && openNeedsCount > 0 && (
+											<Badge variant="yellow" className="h-[18px] min-w-[18px] justify-center px-1" data-bot-tab-needs-count={openNeedsCount}>
+												{openNeedsCount}
+											</Badge>
+										)}
+									</TabsTab>
+								);
+							})}
+						</TabsList>
+					</Tabs>
+				}
+			>
+				<StatusLabel tone={paused ? "yellow" : "green"} data-bot-status-badge="">
+					{paused ? "Paused" : "Active"}
+				</StatusLabel>
+				<Badge variant="neutral" data-bot-preset-badge={preset}>
+					<Shield {...uiIcon(14)} />
+					<span>{BOT_PRESET_LABEL[preset]}</span>
+				</Badge>
+			</PaneHeader>
 
 			{errorBar}
 
@@ -763,6 +744,7 @@ export function BotsCanvas({
 
 			{activeTab === "automations" && (
 				<BotAutomationsTab
+					key={bot.id}
 					bot={bot}
 					automations={detail?.automations ?? []}
 					webhooks={detail?.webhooks ?? []}

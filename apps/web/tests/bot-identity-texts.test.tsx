@@ -14,6 +14,19 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+const saveSoulButton = (container: HTMLElement) => {
+	const buttons = [...container.querySelectorAll<HTMLButtonElement>("[data-bot-soul-savebar] button")];
+	const button = buttons[buttons.length - 1];
+	if (!button) throw new Error("Missing SOUL.md save button");
+	return button;
+};
+const saveSettingsButton = (container: HTMLElement) => {
+	const buttons = [...container.querySelectorAll<HTMLButtonElement>("[data-bot-settings-savebar] button")];
+	const button = buttons[buttons.length - 1];
+	if (!button) throw new Error("Missing settings save button");
+	return button;
+};
+
 function makeBot(overrides: Partial<CloudBotRecord> = {}): CloudBotRecord {
 	return {
 		id: "b1",
@@ -85,26 +98,27 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		expect(view.container.querySelector("[data-bot-soul-error]")?.textContent).toContain("8,192");
 
 		await act(async () => {
-			fireEvent.click(view.container.querySelector("[data-save-soul]")!);
+			fireEvent.click(saveSoulButton(view.container));
 		});
 		expect(onUpdateBot).not.toHaveBeenCalled();
 
 		// Valid persona within cap saves cleanly
 		fireEvent.change(soul(), { target: { value: "Updated soul persona" } });
 		await act(async () => {
-			fireEvent.click(view.container.querySelector("[data-save-soul]")!);
+			fireEvent.click(saveSoulButton(view.container));
 		});
 		expect(onUpdateBot).toHaveBeenCalledWith({ soulMd: "Updated soul persona" });
 		expect(soul().value).toBe("Updated soul persona");
 	});
 
-	it("keeps unsaved SOUL.md across Enabled toggles and unrelated bot updates", async () => {
-		const { view, soul, updateServer } = mountTab();
+	it("keeps unsaved SOUL.md across Enabled toggles and unrelated bot updates, and saves Enabled with the settings form only", async () => {
+		const { view, soul, updateServer, onUpdateBot } = mountTab();
 		fireEvent.change(soul(), { target: { value: "My soul draft" } });
 
 		await act(async () => {
 			fireEvent.click(view.container.querySelector("[data-bot-enabled-toggle]")!);
 		});
+		expect(onUpdateBot).not.toHaveBeenCalled();
 		expect(soul().value).toBe("My soul draft");
 
 		updateServer({ description: "Updated remotely", revision: 9 });
@@ -164,13 +178,13 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		const view = render(<Harness />);
 		const soul = () => view.container.querySelector<HTMLTextAreaElement>("[data-bot-soul-editor]")!;
 		fireEvent.change(soul(), { target: { value: "First draft" } });
-		fireEvent.click(view.container.querySelector("[data-save-soul]")!);
+		fireEvent.click(saveSoulButton(view.container));
 		fireEvent.change(soul(), { target: { value: "First draft + extra" } });
 		await act(async () => {
 			release();
 			await Promise.resolve();
 		});
-		await waitFor(() => expect(view.container.querySelector("[data-save-soul]")?.textContent).toContain("Save"));
+		await waitFor(() => expect(saveSoulButton(view.container).textContent).toContain("Save"));
 		expect(soul().value).toBe("First draft + extra");
 		expect(view.container.querySelector("[data-bot-soul-conflict]")).toBeNull();
 	});
@@ -199,7 +213,7 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		const soul = () => view.container.querySelector<HTMLTextAreaElement>("[data-bot-soul-editor]")!;
 		fireEvent.change(soul(), { target: { value: "Saved text" } });
 		await act(async () => {
-			fireEvent.click(view.container.querySelector("[data-save-soul]")!);
+			fireEvent.click(saveSoulButton(view.container));
 			await Promise.resolve();
 		});
 		expect(soul().value).toBe("Saved text");
@@ -208,7 +222,29 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		act(() => setBotRef((prev) => ({ ...prev, soulMd: "Saved text", revision: (prev.revision ?? 1) + 1 })));
 		expect(soul().value).toBe("Saved text");
 		expect(view.container.querySelector("[data-bot-soul-conflict]")).toBeNull();
-		expect(view.container.querySelector<HTMLButtonElement>("[data-save-soul]")?.disabled).toBe(true);
+		expect(saveSoulButton(view.container).disabled).toBe(true);
+	});
+
+	it("rebases untouched fields on remote bot updates and PATCHes only locally modified fields", async () => {
+		const { view, updateServer, onUpdateBot } = mountTab(makeBot({ enabled: true, description: "Initial description" }));
+		const nameInput = () => view.container.querySelector<HTMLInputElement>("[data-bot-settings-name]")!;
+		const descriptionInput = () => view.container.querySelector<HTMLInputElement>("[data-bot-settings-description]")!;
+		const enabledSwitch = () => view.container.querySelector<HTMLButtonElement>("[data-bot-enabled-toggle]")!;
+		expect(enabledSwitch().getAttribute("aria-checked")).toBe("true");
+
+		fireEvent.change(nameInput(), { target: { value: "Renamed Bot" } });
+		updateServer({ enabled: false, description: "Remote description", soulMd: "Remote soul", revision: 4 });
+
+		expect(nameInput().value).toBe("Renamed Bot");
+		expect(descriptionInput().value).toBe("Remote description");
+		expect(enabledSwitch().getAttribute("aria-checked")).toBe("false");
+		expect(onUpdateBot).not.toHaveBeenCalled();
+
+		await act(async () => {
+			fireEvent.click(saveSettingsButton(view.container));
+		});
+		expect(onUpdateBot).toHaveBeenCalledTimes(1);
+		expect(onUpdateBot).toHaveBeenCalledWith({ name: "Renamed Bot" });
 	});
 
 	it("keeps typing made during and after Save when onUpdateBot resolves before the bot prop updates, then detects a real remote edit", async () => {
@@ -228,7 +264,7 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		const view = render(<Harness />);
 		const soul = () => view.container.querySelector<HTMLTextAreaElement>("[data-bot-soul-editor]")!;
 		fireEvent.change(soul(), { target: { value: "Draft 1" } });
-		fireEvent.click(view.container.querySelector("[data-save-soul]")!);
+		fireEvent.click(saveSoulButton(view.container));
 		fireEvent.change(soul(), { target: { value: "Draft 1 + during" } });
 		await act(async () => {
 			release();
@@ -244,7 +280,7 @@ describe("BotIdentityTab preserves unsaved SOUL.md text and enforces 8,192-byte 
 		act(() => setBotRef((prev) => ({ ...prev, soulMd: "Draft 1", revision: (prev.revision ?? 1) + 1 })));
 		expect(soul().value).toBe("Draft 1 + during + after");
 		expect(view.container.querySelector("[data-bot-soul-conflict]")).toBeNull();
-		expect(view.container.querySelector<HTMLButtonElement>("[data-save-soul]")?.disabled).toBe(false);
+		expect(saveSoulButton(view.container).disabled).toBe(false);
 
 		act(() => setBotRef((prev) => ({ ...prev, soulMd: "Edited elsewhere", revision: (prev.revision ?? 1) + 1 })));
 		expect(soul().value).toBe("Draft 1 + during + after");

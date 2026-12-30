@@ -1,15 +1,19 @@
 import { useForm, useSelector } from "@tanstack/react-form";
-import { Check, ChevronDown, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, Webhook, X } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Copy, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
 import * as v from "valibot";
-import { PlainTextarea } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
-import { cn } from "../../../components/ui";
-import { Button } from "../../../components/ui/button";
-import { FormField, firstFieldError } from "../../../components/ui/form-field";
+import { ActionRow } from "../../../components/ui/action-row";
+import { Button, IconButton } from "../../../components/ui/button";
+import { DismissibleNotice } from "../../../components/ui/callout";
+import { ConfirmDialog } from "../../../components/ui/confirm-dialog";
+import { Field, firstFieldError } from "../../../components/ui/form-field";
 import { Input } from "../../../components/ui/input";
+import { RowList, Section } from "../../../components/ui/section";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
+import { StatusDot, type StatusTone } from "../../../components/ui/status";
 import { Switch } from "../../../components/ui/switch";
+import { Textarea } from "../../../components/ui/textarea";
 import type {
 	BotAutomationConversationMode,
 	BotAutomationOverlapPolicy,
@@ -40,12 +44,11 @@ import {
 	BOT_OVERLAP_POLICY_LABELS,
 	BOT_OVERLAP_POLICY_OPTIONS,
 	BOT_TRIGGER_LABELS,
-	deliveryStatusBadgeClass,
+	deliveryStatusTone,
 	errorText,
 	formatTimeAgo,
 	isBotPaused,
 	resolveProjectName,
-	runStatusDotClass,
 	type WebhookDeliveriesMap,
 } from "./types";
 
@@ -257,6 +260,49 @@ function formatFutureOrAgo(ms: number | null | undefined, now: number): string {
 	return `in ${diffDays}d`;
 }
 
+function formatIntervalWords(spec: string): string {
+	const clean = spec.trim().replace(/^every\s+/i, "");
+	const matches = [...clean.matchAll(/(\d+)\s*([smhd])/gi)];
+	if (matches.length === 0) return clean;
+	let consumed = 0;
+	const parts: string[] = [];
+	for (const match of matches) {
+		if (clean.slice(consumed, match.index).trim()) return clean;
+		consumed = (match.index ?? 0) + match[0].length;
+		const qty = Number.parseInt(match[1]!, 10);
+		const unit = match[2]!.toLowerCase();
+		const name = unit === "s" ? "second" : unit === "m" ? "minute" : unit === "h" ? "hour" : "day";
+		parts.push(`${qty} ${name}${qty === 1 ? "" : "s"}`);
+	}
+	return consumed === clean.length && parts.length > 0 ? parts.join(" ") : clean;
+}
+
+function scheduleCadence(auto: CloudBotAutomation): string {
+	const spec = auto.scheduleSpec?.trim() ?? "";
+	const timezone = auto.timezone?.trim() && auto.timezone.trim() !== "UTC" ? ` (${auto.timezone.trim()})` : "";
+	switch (auto.triggerKind) {
+		case "look_around":
+			return `Look around every ${formatIntervalWords(spec || "4h")}${timezone}`;
+		case "interval":
+			return spec ? `Every ${formatIntervalWords(spec)}${timezone}` : `Interval${timezone}`;
+		case "once":
+			return spec ? `Once at ${spec}${timezone}` : "Runs once";
+		case "cron":
+			return spec ? `Cron ${spec}${timezone}` : "Cron schedule";
+		default:
+			return `${BOT_TRIGGER_LABELS[auto.triggerKind] ?? auto.triggerKind}${timezone}`;
+	}
+}
+
+function automationStatus(auto: CloudBotAutomation): { tone: StatusTone; label: string; pulse?: boolean } {
+	if (!auto.enabled) return { tone: "yellow", label: "Paused" };
+	if (auto.lastStatus === "failed") return { tone: "red", label: "Failed" };
+	if (auto.lastStatus === "running" || auto.lastStatus === "queued") {
+		return { tone: "blue", label: auto.lastStatus === "queued" ? "Queued" : "Running", pulse: true };
+	}
+	return { tone: "green", label: "Active" };
+}
+
 export interface BotAutomationsTabProps {
 	bot: CloudBotRecord;
 	automations: readonly CloudBotAutomation[];
@@ -312,6 +358,9 @@ export function BotAutomationsTab({
 	const [expandedDeliveries, setExpandedDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [loadingDeliveries, setLoadingDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
+	const [pendingDeleteAuto, setPendingDeleteAuto] = useState<CloudBotAutomation | null>(null);
+	const [pendingDeleteHook, setPendingDeleteHook] = useState<CloudBotWebhook | null>(null);
+	const [pendingRotateHook, setPendingRotateHook] = useState<CloudBotWebhook | null>(null);
 	const secretCopy = useCopyFeedback();
 
 	const autoNameId = useId();
@@ -547,27 +596,19 @@ export function BotAutomationsTab({
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-automations-tab="">
 			<div className="mx-auto max-w-[820px] space-y-7">
-				{actionError && (
-					<div role="alert" className="flex items-center justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red">
-						<span>{actionError}</span>
-						<button type="button" onClick={() => setActionError(null)} className="text-ui underline">
-							Dismiss
-						</button>
-					</div>
-				)}
+				{actionError && <DismissibleNotice tone="red" text={actionError} onDismiss={() => setActionError(null)} />}
 
 				{/* Section 1: Cloud Schedules */}
-				<section aria-label="Schedules" data-bot-schedules-section="">
-					<div className="flex items-center justify-between gap-2 pb-2.5">
-						<div className="flex items-center gap-2">
-							<h2 className="text-ui font-semibold text-ink">Schedules</h2>
-							<span className="text-meta text-subtle tnum">{automations.length}</span>
-						</div>
-						<Button type="button" variant="outline" size="sm" onClick={openCreateAuto} data-add-automation="">
+				<Section
+					title="Schedules"
+					actions={
+						<Button type="button" variant="secondary" size="sm" onClick={openCreateAuto} data-add-automation="">
 							<Plus {...uiIcon(14)} />
 							<span>Add schedule</span>
 						</Button>
-					</div>
+					}
+					data-bot-schedules-section=""
+				>
 
 					{scheduleSeed && (
 						<form
@@ -576,19 +617,14 @@ export function BotAutomationsTab({
 								event.preventDefault();
 								void scheduleForm.handleSubmit();
 							}}
-							className="mb-3 space-y-3 rounded-sm border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-3 rounded-md bg-soft p-4"
 							data-automation-form=""
 						>
 							<div className="flex items-center justify-between">
 								<h3 className="text-ui font-semibold text-ink">{editingAutoId ? "Edit schedule" : "New schedule"}</h3>
-								<button
-									type="button"
-									aria-label="Close schedule form"
-									onClick={closeAutoForm}
-									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
-								>
+								<IconButton type="button" label="Close schedule form" size="icon-xs" onClick={closeAutoForm}>
 									<X {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							</div>
 
 							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
@@ -596,7 +632,7 @@ export function BotAutomationsTab({
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
 										return (
-											<FormField label="Name" htmlFor={autoNameId} error={err}>
+											<Field label="Name" htmlFor={autoNameId} error={err}>
 												<Input
 													id={autoNameId}
 													value={field.state.value}
@@ -607,14 +643,14 @@ export function BotAutomationsTab({
 													className="rounded-sm text-ui"
 													data-automation-name=""
 												/>
-											</FormField>
+											</Field>
 										);
 									}}
 								</scheduleForm.Field>
 								<div className="grid grid-cols-2 gap-2">
 									<scheduleForm.Field name="triggerKind">
 										{(field) => (
-											<FormField label="Trigger" htmlFor={autoTriggerId}>
+											<Field label="Trigger" htmlFor={autoTriggerId}>
 												<Select
 													items={SCHEDULE_TRIGGER_KINDS}
 													value={field.state.value}
@@ -633,12 +669,12 @@ export function BotAutomationsTab({
 														))}
 													</SelectContent>
 												</Select>
-											</FormField>
+											</Field>
 										)}
 									</scheduleForm.Field>
 									<scheduleForm.Field name="scheduleSpec">
 										{(field) => (
-											<FormField label="Schedule">
+											<Field label="Schedule">
 												<Input
 													mono
 													value={field.state.value}
@@ -648,7 +684,7 @@ export function BotAutomationsTab({
 													className="rounded-sm"
 													data-automation-spec=""
 												/>
-											</FormField>
+											</Field>
 										)}
 									</scheduleForm.Field>
 								</div>
@@ -658,8 +694,8 @@ export function BotAutomationsTab({
 								{(field) => {
 									const err = firstFieldError(field.state.meta.errors);
 									return (
-										<FormField label="Prompt" htmlFor={autoPromptId} error={err}>
-											<PlainTextarea
+										<Field label="Prompt" htmlFor={autoPromptId} error={err}>
+											<Textarea
 												id={autoPromptId}
 												rows={3}
 												value={field.state.value}
@@ -667,10 +703,10 @@ export function BotAutomationsTab({
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="Check overnight test failures and open a Needs you proposal if any regression is reproducible."
 												aria-invalid={Boolean(err) || undefined}
-												className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph aria-invalid:border-red-glyph"
+												className="resize-y"
 												data-automation-prompt=""
 											/>
-										</FormField>
+										</Field>
 									);
 								}}
 							</scheduleForm.Field>
@@ -678,7 +714,7 @@ export function BotAutomationsTab({
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
 								<scheduleForm.Field name="conversationMode">
 									{(field) => (
-										<FormField label="Conversation mode" htmlFor={autoConvModeId}>
+										<Field label="Conversation mode" htmlFor={autoConvModeId}>
 											<Select
 												items={BOT_CONVERSATION_MODE_OPTIONS}
 												value={field.state.value}
@@ -697,12 +733,12 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</scheduleForm.Field>
 								<scheduleForm.Field name="overlapPolicy">
 									{(field) => (
-										<FormField label="Overlap policy" htmlFor={autoOverlapId}>
+										<Field label="Overlap policy" htmlFor={autoOverlapId}>
 											<Select
 												items={BOT_OVERLAP_POLICY_OPTIONS}
 												value={field.state.value}
@@ -721,12 +757,12 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</scheduleForm.Field>
 								<scheduleForm.Field name="projectId">
 									{(field) => (
-										<FormField label="Project" htmlFor={autoProjectIdField}>
+										<Field label="Project" htmlFor={autoProjectIdField}>
 											<Select
 												items={projectItems}
 												value={field.state.value}
@@ -743,7 +779,7 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</scheduleForm.Field>
 							</div>
@@ -751,7 +787,7 @@ export function BotAutomationsTab({
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
 								<scheduleForm.Field name="timezone">
 									{(field) => (
-										<FormField label="Timezone">
+										<Field label="Timezone">
 											<Input
 												mono
 												value={field.state.value}
@@ -761,14 +797,14 @@ export function BotAutomationsTab({
 												className="rounded-sm"
 												data-automation-timezone=""
 											/>
-										</FormField>
+										</Field>
 									)}
 								</scheduleForm.Field>
 								<scheduleForm.Field name="maxTurns">
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
 										return (
-											<FormField label="Max turns" error={err}>
+											<Field label="Max turns" error={err}>
 												<Input
 													type="number"
 													min={1}
@@ -780,7 +816,7 @@ export function BotAutomationsTab({
 													className="rounded-sm tnum"
 													data-automation-max-turns=""
 												/>
-											</FormField>
+											</Field>
 										);
 									}}
 								</scheduleForm.Field>
@@ -788,7 +824,7 @@ export function BotAutomationsTab({
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
 										return (
-											<FormField label="Missed grace (min)" error={err}>
+											<Field label="Missed grace (min)" error={err}>
 												<Input
 													type="number"
 													min={0}
@@ -800,7 +836,7 @@ export function BotAutomationsTab({
 													className="rounded-sm tnum"
 													data-automation-grace-min=""
 												/>
-											</FormField>
+											</Field>
 										);
 									}}
 								</scheduleForm.Field>
@@ -818,79 +854,62 @@ export function BotAutomationsTab({
 					)}
 
 					{automations.length === 0 ? (
-						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-automations-empty="">
+						<p className="py-4 text-talk text-subtle" data-bot-automations-empty="">
 							No scheduled automations yet.
 						</p>
 					) : (
-						<ul className="divide-y divide-line border-t border-line">
+						<RowList as="ul">
 							{automations.map((auto) => {
 								const convMode = auto.conversationMode === "fresh" ? "fresh" : "persistent";
 								const overlap = auto.overlapPolicy === "queue_one" ? "queue_one" : "skip";
 								const projectLabel = resolveProjectName(projects, auto.projectId);
+								const status = automationStatus(auto);
+								const lastRun = auto.lastRunAt ? formatTimeAgo(auto.lastRunAt, now) : "";
+								const nextRun = auto.nextRunAt ? formatFutureOrAgo(auto.nextRunAt, now) : "";
+								const meta: ReactNode[] = [
+									scheduleCadence(auto),
+									auto.lastRunAt
+										? auto.lastStatus === "failed"
+											? `Last failed ${lastRun}`
+											: `Last ran ${lastRun}`
+										: auto.lastStatus && auto.lastStatus !== "succeeded"
+											? `Last ${auto.lastStatus}`
+											: null,
+									nextRun ? <span key="next" data-automation-next-run={auto.id}>Next run {nextRun}</span> : null,
+									projectLabel ? `Runs in ${sanitize(projectLabel)}` : null,
+									BOT_CONVERSATION_MODE_LABELS[convMode],
+									BOT_OVERLAP_POLICY_LABELS[overlap],
+									auto.lastConvId
+										? onOpenConversation
+											? (
+													<Button
+														key="conv"
+														type="button"
+														variant="ghost"
+														size="xs"
+														onClick={() => onOpenConversation(auto.lastConvId!)}
+														className="h-auto px-0 text-blue hover:bg-transparent hover:underline"
+														data-automation-last-conv={auto.id}
+													>
+														Last conversation
+													</Button>
+												)
+											: (
+													<span key="conv" className="font-mono" data-automation-last-conv={auto.id}>
+														{sanitize(auto.lastConvId)}
+													</span>
+												)
+										: null,
+								];
 								return (
-									<li key={auto.id} className="py-3" data-automation-row={auto.id}>
-										<div className="flex items-start justify-between gap-3">
-											<div className="min-w-0 flex-1 space-y-1">
-												<div className="flex flex-wrap items-center gap-2">
-													<span className={cn("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
-														{sanitize(auto.name)}
-													</span>
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-														{BOT_TRIGGER_LABELS[auto.triggerKind] ?? auto.triggerKind}
-													</span>
-													{auto.scheduleSpec && (
-														<code className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
-															{sanitize(auto.scheduleSpec)}
-														</code>
-													)}
-													{auto.timezone && <span className="text-meta text-subtle">{sanitize(auto.timezone)}</span>}
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-automation-mode-badge={auto.id}>
-														{BOT_CONVERSATION_MODE_LABELS[convMode]}
-													</span>
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle" data-automation-overlap-badge={auto.id}>
-														{BOT_OVERLAP_POLICY_LABELS[overlap]}
-													</span>
-													{projectLabel && (
-														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-automation-project-badge={auto.id}>
-															{sanitize(projectLabel)}
-														</span>
-													)}
-													{!auto.enabled && <span className="text-meta text-subtle">Paused</span>}
-												</div>
-												<p className="line-clamp-2 text-talk text-muted">{sanitize(auto.prompt)}</p>
-												<div className="flex flex-wrap items-center gap-2 text-meta text-subtle tnum">
-													{auto.lastStatus && (
-														<span className="inline-flex items-center gap-1">
-															<span className={cn("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
-															<span>Last {auto.lastStatus}</span>
-														</span>
-													)}
-													{auto.nextRunAt && (
-														<span data-automation-next-run={auto.id}>Next {formatFutureOrAgo(auto.nextRunAt, now)}</span>
-													)}
-													{auto.lastRunAt && <span>{formatTimeAgo(auto.lastRunAt, now)}</span>}
-													{auto.maxTurns !== undefined && <span>Max {auto.maxTurns} turns</span>}
-													{auto.missedRunGraceMin !== undefined && <span>Grace {auto.missedRunGraceMin}m</span>}
-													{auto.lastConvId &&
-														(onOpenConversation ? (
-															<button
-																type="button"
-																onClick={() => onOpenConversation(auto.lastConvId!)}
-																className="text-blue hover:underline"
-																data-automation-last-conv={auto.id}
-															>
-																Open last conversation
-															</button>
-														) : (
-															<span className="font-mono text-meta text-subtle" data-automation-last-conv={auto.id}>
-																{sanitize(auto.lastConvId)}
-															</span>
-														))}
-												</div>
-											</div>
-
-											<div className="flex shrink-0 items-center gap-1.5">
-												{onTriggerRun && (
+									<li key={auto.id} data-automation-row={auto.id}>
+										<ActionRow
+											leading={<StatusDot tone={status.tone} pulse={status.pulse} label={status.label} data-automation-status={auto.id} />}
+											title={sanitize(auto.name)}
+											meta={meta}
+											description={<span className="line-clamp-2">{sanitize(auto.prompt)}</span>}
+											action={
+												onTriggerRun ? (
 													<Button
 														type="button"
 														variant="ghost"
@@ -901,52 +920,53 @@ export function BotAutomationsTab({
 														title={paused ? "Resume bot before running" : "Run now in Cloud"}
 													>
 														<Play {...uiIcon(14)} />
-														<span>{runningAutoId === auto.id ? "Running…" : "Run now"}</span>
+														<span>{runningAutoId === auto.id ? "Running…" : "Run"}</span>
 													</Button>
-												)}
-												<Switch
-													checked={auto.enabled}
-													aria-label={auto.enabled ? `Pause ${auto.name}` : `Resume ${auto.name}`}
-													onCheckedChange={(checked) => void onUpdateAutomation(auto.id, { enabled: checked })}
-													data-automation-toggle={auto.id}
-												/>
-												<button
-													type="button"
-													aria-label={`Edit ${auto.name}`}
-													onClick={() => openEditAuto(auto)}
-													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
-													data-automation-edit={auto.id}
-												>
-													<Pencil {...uiIcon(14)} />
-												</button>
-												<button
-													type="button"
-													aria-label={`Delete ${auto.name}`}
-													onClick={() => void onDeleteAutomation(auto.id).catch((failure) => setActionError(errorText(failure)))}
-													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
-													data-automation-delete={auto.id}
-												>
-													<Trash2 {...uiIcon(14)} />
-												</button>
-											</div>
-										</div>
+												) : !auto.enabled ? undefined : (
+													<Switch
+														checked={auto.enabled}
+														aria-label={`Pause ${auto.name}`}
+														onCheckedChange={(checked) => void onUpdateAutomation(auto.id, { enabled: checked })}
+														data-automation-toggle={auto.id}
+													/>
+												)
+											}
+											menuLabel={`Actions for ${auto.name}`}
+											menuItems={[
+												{ id: "edit", label: "Edit", icon: <Pencil {...uiIcon(14)} />, onSelect: () => openEditAuto(auto) },
+												{
+													id: "toggle",
+													label: auto.enabled ? "Pause" : "Resume",
+													icon: auto.enabled ? <Pause {...uiIcon(14)} /> : <Play {...uiIcon(14)} />,
+													onSelect: () =>
+														void onUpdateAutomation(auto.id, { enabled: !auto.enabled }).catch((failure) =>
+															setActionError(errorText(failure)),
+														),
+												},
+												"separator",
+												{
+													id: "delete",
+													label: "Delete",
+													icon: <Trash2 {...uiIcon(14)} />,
+													destructive: true,
+													onSelect: () => setPendingDeleteAuto(auto),
+												},
+											]}
+										/>
 									</li>
 								);
 							})}
-						</ul>
+						</RowList>
 					)}
-				</section>
+				</Section>
 
 				{/* Section 2: Ingest-Filtered Signed Webhooks */}
-				<section aria-label="Signed webhooks" data-bot-webhooks-section="">
-					<div className="flex items-center justify-between gap-2 pb-2.5">
-						<div className="flex items-center gap-2">
-							<h2 className="text-ui font-semibold text-ink">Signed webhooks</h2>
-							<span className="text-meta text-subtle tnum">{webhooks.length}</span>
-						</div>
+				<Section
+					title="Signed webhooks"
+					actions={
 						<Button
 							type="button"
-							variant="outline"
+							variant="secondary"
 							size="sm"
 							onClick={() => {
 								if (hookSeed && !hookSeed.editingId) {
@@ -960,12 +980,14 @@ export function BotAutomationsTab({
 							<Plus {...uiIcon(14)} />
 							<span>Add webhook</span>
 						</Button>
-					</div>
+					}
+					data-bot-webhooks-section=""
+				>
 
 					{revealedSecret && (
 						<div
 							role="status"
-							className="mb-3 space-y-2 rounded-sm border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-2 rounded-md bg-yellow-soft/60 p-4"
 							data-webhook-secret-reveal=""
 						>
 							<div className="flex items-start justify-between gap-2">
@@ -979,14 +1001,9 @@ export function BotAutomationsTab({
 										Shown once — copy and save this HMAC-SHA256 signing secret now. It cannot be viewed again.
 									</p>
 								</div>
-								<button
-									type="button"
-									aria-label="Dismiss signing secret"
-									onClick={() => setRevealedSecret(null)}
-									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
-								>
+								<IconButton type="button" label="Dismiss signing secret" size="icon-xs" onClick={() => setRevealedSecret(null)}>
 									<X {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							</div>
 							<div className="flex items-center gap-2">
 								<code
@@ -1016,19 +1033,14 @@ export function BotAutomationsTab({
 								event.preventDefault();
 								void webhookForm.handleSubmit();
 							}}
-							className="mb-3 space-y-3 rounded-sm border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-3 rounded-md bg-soft p-4"
 							data-webhook-form=""
 						>
 							<div className="flex items-center justify-between">
 								<h3 className="text-ui font-semibold text-ink">{editingHookId ? "Edit signed webhook" : "New signed webhook"}</h3>
-								<button
-									type="button"
-									aria-label="Close webhook form"
-									onClick={closeHookForm}
-									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
-								>
+								<IconButton type="button" label="Close webhook form" size="icon-xs" onClick={closeHookForm}>
 									<X {...uiIcon(14)} />
-								</button>
+								</IconButton>
 							</div>
 
 							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
@@ -1036,7 +1048,7 @@ export function BotAutomationsTab({
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
 										return (
-											<FormField label="Name" htmlFor={hookNameId} error={err}>
+											<Field label="Name" htmlFor={hookNameId} error={err}>
 												<Input
 													id={hookNameId}
 													value={field.state.value}
@@ -1047,13 +1059,13 @@ export function BotAutomationsTab({
 													className="rounded-sm text-ui"
 													data-webhook-name=""
 												/>
-											</FormField>
+											</Field>
 										);
 									}}
 								</webhookForm.Field>
 								<webhookForm.Field name="provider">
 									{(field) => (
-										<FormField label="Provider" htmlFor={hookProviderId}>
+										<Field label="Provider" htmlFor={hookProviderId}>
 											<Select
 												items={WEBHOOK_PROVIDER_OPTIONS}
 												value={field.state.value}
@@ -1072,7 +1084,7 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 							</div>
@@ -1080,7 +1092,7 @@ export function BotAutomationsTab({
 							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
 								<webhookForm.Field name="projectId">
 									{(field) => (
-										<FormField label="Project" htmlFor={hookProjectIdField}>
+										<Field label="Project" htmlFor={hookProjectIdField}>
 											<Select
 												items={projectItems}
 												value={field.state.value}
@@ -1097,12 +1109,12 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 								<webhookForm.Field name="automationId">
 									{(field) => (
-										<FormField label="Linked schedule" htmlFor={hookAutomationIdField}>
+										<Field label="Linked schedule" htmlFor={hookAutomationIdField}>
 											<Select
 												items={linkedAutomationItems}
 												value={field.state.value}
@@ -1120,7 +1132,7 @@ export function BotAutomationsTab({
 													))}
 												</SelectContent>
 											</Select>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 							</div>
@@ -1128,7 +1140,7 @@ export function BotAutomationsTab({
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
 								<webhookForm.Field name="events">
 									{(field) => (
-										<FormField label="Events filter">
+										<Field label="Events filter">
 											<Input
 												mono
 												value={field.state.value}
@@ -1138,12 +1150,12 @@ export function BotAutomationsTab({
 												className="rounded-sm"
 												data-webhook-filter-events=""
 											/>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 								<webhookForm.Field name="actions">
 									{(field) => (
-										<FormField label="Actions filter">
+										<Field label="Actions filter">
 											<Input
 												mono
 												value={field.state.value}
@@ -1153,12 +1165,12 @@ export function BotAutomationsTab({
 												className="rounded-sm"
 												data-webhook-filter-actions=""
 											/>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 								<webhookForm.Field name="repos">
 									{(field) => (
-										<FormField label="Repos filter">
+										<Field label="Repos filter">
 											<Input
 												mono
 												value={field.state.value}
@@ -1168,7 +1180,7 @@ export function BotAutomationsTab({
 												className="rounded-sm"
 												data-webhook-filter-repos=""
 											/>
-										</FormField>
+										</Field>
 									)}
 								</webhookForm.Field>
 							</div>
@@ -1185,11 +1197,11 @@ export function BotAutomationsTab({
 					)}
 
 					{webhooks.length === 0 ? (
-						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-webhooks-empty="">
+						<p className="py-4 text-talk text-subtle" data-bot-webhooks-empty="">
 							No signed webhooks configured. Matching signed deliveries enqueue directly into Cloud outbox with ingest-time event filtering.
 						</p>
 					) : (
-						<ul className="divide-y divide-line border-t border-line">
+						<RowList as="ul">
 							{webhooks.map((hook) => {
 								const expanded = expandedDeliveries.has(hook.id);
 								const deliveries = deliveriesByWebhook.get(hook.id) ?? [];
@@ -1197,135 +1209,115 @@ export function BotAutomationsTab({
 								const projectLabel = resolveProjectName(projects, hook.projectId);
 								const linkedAuto = hook.automationId ? automations.find((a) => a.id === hook.automationId) : undefined;
 								const filter = hook.eventFilter;
-								const hasFilters = Boolean(
-									filter &&
-										((filter.events?.length ?? 0) > 0 ||
-											(filter.actions?.length ?? 0) > 0 ||
-											(filter.repos?.length ?? 0) > 0),
-								);
+								const filterText = [
+									filter?.events && filter.events.length > 0 ? `events: ${filter.events.join(", ")}` : null,
+									filter?.actions && filter.actions.length > 0 ? `actions: ${filter.actions.join(", ")}` : null,
+									filter?.repos && filter.repos.length > 0 ? `repos: ${filter.repos.join(", ")}` : null,
+								]
+									.filter(Boolean)
+									.join(" · ");
+								const meta: ReactNode[] = [
+									hook.provider === "github" ? "GitHub" : "Generic",
+									projectLabel ? <span key="project" data-webhook-project-badge={hook.id}>{sanitize(projectLabel)}</span> : null,
+									linkedAuto ? `Linked to ${sanitize(linkedAuto.name)}` : null,
+									filterText ? <span key="filters" data-webhook-filters={hook.id}>{filterText}</span> : null,
+									hook.secretPreview ? (
+										<span key="secret" className="font-mono" data-webhook-secret-preview={hook.id}>
+											{sanitize(hook.secretPreview)}
+										</span>
+									) : null,
+									hook.lastDeliveryAt ? `Last delivery ${formatTimeAgo(hook.lastDeliveryAt, now)}` : null,
+								];
 								return (
-									<li key={hook.id} className="py-3" data-webhook-row={hook.id}>
-										<div className="flex items-start justify-between gap-3">
-											<div className="min-w-0 flex-1 space-y-1.5">
-												<div className="flex flex-wrap items-center gap-2">
-													<Webhook {...uiIcon(14)} className="shrink-0 text-muted" />
-													<span className="text-ui font-medium text-ink">{sanitize(hook.name)}</span>
-													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-														{hook.provider === "github" ? "GitHub" : "Generic"}
-													</span>
-													{projectLabel && (
-														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-webhook-project-badge={hook.id}>
-															{sanitize(projectLabel)}
-														</span>
-													)}
-													{linkedAuto && (
-														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle">
-															{sanitize(linkedAuto.name)}
-														</span>
-													)}
-													{hook.secretPreview && (
-														<span className="font-mono text-meta text-subtle" data-webhook-secret-preview={hook.id}>
-															{sanitize(hook.secretPreview)}
-														</span>
-													)}
-													{hook.lastDeliveryAt && (
-														<span className="text-meta text-subtle tnum">Last delivery {formatTimeAgo(hook.lastDeliveryAt, now)}</span>
-													)}
-												</div>
-
-												{hasFilters && filter && (
-													<div className="flex flex-wrap items-center gap-1.5 text-meta text-subtle" data-webhook-filters={hook.id}>
-														{filter.events && filter.events.length > 0 && (
-															<span className="rounded-xs bg-soft px-1.5 py-0.5">events: {filter.events.join(", ")}</span>
-														)}
-														{filter.actions && filter.actions.length > 0 && (
-															<span className="rounded-xs bg-soft px-1.5 py-0.5">actions: {filter.actions.join(", ")}</span>
-														)}
-														{filter.repos && filter.repos.length > 0 && (
-															<span className="rounded-xs bg-soft px-1.5 py-0.5">repos: {filter.repos.join(", ")}</span>
-														)}
-													</div>
-												)}
-
-												{hook.ingestUrl && (
-													<div className="flex flex-wrap items-center gap-x-0.5">
-														<code className="max-w-full truncate rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
+									<li key={hook.id} data-webhook-row={hook.id}>
+										<ActionRow
+											leading={
+												<StatusDot
+													tone={hook.enabled ? "green" : "yellow"}
+													label={hook.enabled ? "Enabled" : "Paused"}
+													data-webhook-status={hook.id}
+												/>
+											}
+											title={sanitize(hook.name)}
+											meta={meta}
+											description={
+												hook.ingestUrl ? (
+													<span className="flex min-w-0 items-center gap-1">
+														<code className="min-w-0 truncate rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
 															{sanitize(hook.ingestUrl)}
 														</code>
-														<button
+														<Button
 															type="button"
+															variant="ghost"
+															size="xs"
 															onClick={() => void handleCopyIngestUrl(hook)}
-															className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta whitespace-nowrap text-muted hover:bg-hover hover:text-ink"
+															className="shrink-0"
 															data-webhook-copy-url={hook.id}
 														>
 															{copiedUrlId === hook.id ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 															<span>{copiedUrlId === hook.id ? "Copied" : "Copy URL"}</span>
-														</button>
-													</div>
-												)}
-											</div>
-
-											<div className="flex shrink-0 items-center gap-1.5">
-												<button
-													type="button"
-													onClick={() => void handleToggleDeliveries(hook.id)}
-													className="inline-flex h-6 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
-													data-webhook-deliveries-toggle={hook.id}
-												>
-													{expanded ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
-													<span>Deliveries</span>
-												</button>
+														</Button>
+													</span>
+												) : undefined
+											}
+											action={
 												<Button
 													type="button"
 													variant="ghost"
 													size="sm"
-													onClick={() => void handleRotateSecret(hook)}
-													data-webhook-rotate={hook.id}
+													aria-expanded={expanded}
+													onClick={() => void handleToggleDeliveries(hook.id)}
+													data-webhook-deliveries-toggle={hook.id}
 												>
-													<RotateCcw {...uiIcon(14)} />
-													<span>Rotate secret</span>
+													{expanded ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
+													<span>Deliveries</span>
 												</Button>
-												<Switch
-													checked={hook.enabled}
-													aria-label={hook.enabled ? `Disable ${hook.name}` : `Enable ${hook.name}`}
-													onCheckedChange={(checked) => void onUpdateWebhook(hook.id, { enabled: checked })}
-													data-webhook-toggle={hook.id}
-												/>
-												<button
-													type="button"
-													aria-label={`Edit ${hook.name}`}
-													onClick={() => openEditHook(hook)}
-													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
-													data-webhook-edit={hook.id}
-												>
-													<Pencil {...uiIcon(14)} />
-												</button>
-												<button
-													type="button"
-													aria-label={`Delete ${hook.name}`}
-													onClick={() => void onDeleteWebhook(hook.id).catch((failure) => setActionError(errorText(failure)))}
-													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
-													data-webhook-delete={hook.id}
-												>
-													<Trash2 {...uiIcon(14)} />
-												</button>
-											</div>
-										</div>
+											}
+											menuLabel={`Actions for ${hook.name}`}
+											menuItems={[
+												{ id: "edit", label: "Edit", icon: <Pencil {...uiIcon(14)} />, onSelect: () => openEditHook(hook) },
+												{
+													id: "rotate",
+													label: "Rotate secret",
+													icon: <RotateCcw {...uiIcon(14)} />,
+													onSelect: () => setPendingRotateHook(hook),
+												},
+												"separator",
+												{
+													id: "toggle",
+													label: hook.enabled ? "Disable" : "Enable",
+													icon: hook.enabled ? <Pause {...uiIcon(14)} /> : <Play {...uiIcon(14)} />,
+													onSelect: () =>
+														void onUpdateWebhook(hook.id, { enabled: !hook.enabled }).catch((failure) =>
+															setActionError(errorText(failure)),
+														),
+												},
+												"separator",
+												{
+													id: "delete",
+													label: "Delete",
+													icon: <Trash2 {...uiIcon(14)} />,
+													destructive: true,
+													onSelect: () => setPendingDeleteHook(hook),
+												},
+											]}
+										/>
 
 										{expanded && (
 											<div className="mt-2.5 ml-5 border-l border-line pl-3" data-webhook-deliveries={hook.id}>
 												<div className="flex items-center justify-between pb-1.5">
 													<span className="text-meta font-medium text-subtle">Outbox deliveries</span>
-													<button
+													<Button
 														type="button"
+														variant="ghost"
+														size="xs"
 														aria-busy={loadingLog || undefined}
 														disabled={loadingLog}
 														onClick={() => void refreshDeliveries(hook.id)}
-														className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-meta text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
 													>
 														<RefreshCw {...uiIcon(14)} />
 														<span>{loadingLog ? "Refreshing…" : "Refresh"}</span>
-													</button>
+													</Button>
 												</div>
 												{deliveries.length === 0 ? (
 													<p className="py-2 text-talk text-subtle">
@@ -1343,14 +1335,8 @@ export function BotAutomationsTab({
 																	data-delivery-row={del.id}
 																	data-delivery-status={del.status}
 																>
-																	<span
-																		className={cn(
-																			"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
-																			deliveryStatusBadgeClass(del.status),
-																		)}
-																	>
-																		{statusLabel}
-																	</span>
+																	<StatusDot tone={deliveryStatusTone(del.status)} label={statusLabel} />
+																	<span className="text-meta font-medium text-ink">{statusLabel}</span>
 																	{del.eventName && (
 																		<span className="font-mono text-meta text-ink">{sanitize(del.eventName)}</span>
 																	)}
@@ -1370,14 +1356,16 @@ export function BotAutomationsTab({
 																	)}
 																	{del.convId &&
 																		(onOpenConversation ? (
-																			<button
+																			<Button
 																				type="button"
+																				variant="ghost"
+																				size="xs"
 																				onClick={() => onOpenConversation(del.convId!)}
-																				className="font-mono text-meta text-blue hover:underline"
+																				className="h-auto px-0 font-mono text-blue hover:bg-transparent hover:underline"
 																				data-delivery-conv-id={del.id}
 																			>
 																				{sanitize(del.convId)}
-																			</button>
+																			</Button>
 																		) : (
 																			<span className="font-mono text-meta text-subtle" data-delivery-conv-id={del.id}>
 																				{sanitize(del.convId)}
@@ -1404,10 +1392,62 @@ export function BotAutomationsTab({
 									</li>
 								);
 							})}
-						</ul>
+						</RowList>
 					)}
-				</section>
+				</Section>
 			</div>
+
+			{pendingDeleteAuto && (
+				<ConfirmDialog
+					title={`Delete ${pendingDeleteAuto.name}?`}
+					confirmLabel="Delete schedule"
+					label="confirm-delete-automation"
+					onCancel={() => setPendingDeleteAuto(null)}
+					onConfirm={() => {
+						const target = pendingDeleteAuto;
+						setPendingDeleteAuto(null);
+						void onDeleteAutomation(target.id).catch((failure) => setActionError(errorText(failure)));
+					}}
+				>
+					This permanently deletes the schedule <strong className="font-medium text-ink">{pendingDeleteAuto.name}</strong> and its run
+					history. This cannot be undone.
+				</ConfirmDialog>
+			)}
+
+			{pendingDeleteHook && (
+				<ConfirmDialog
+					title={`Delete ${pendingDeleteHook.name}?`}
+					confirmLabel="Delete webhook"
+					label="confirm-delete-webhook"
+					onCancel={() => setPendingDeleteHook(null)}
+					onConfirm={() => {
+						const target = pendingDeleteHook;
+						setPendingDeleteHook(null);
+						void onDeleteWebhook(target.id).catch((failure) => setActionError(errorText(failure)));
+					}}
+				>
+					This permanently deletes the signed webhook <strong className="font-medium text-ink">{pendingDeleteHook.name}</strong>, its
+					signing secret, and delivery logs. Incoming signed events will stop routing. This cannot be undone.
+				</ConfirmDialog>
+			)}
+
+			{pendingRotateHook && (
+				<ConfirmDialog
+					title={`Rotate secret for ${pendingRotateHook.name}?`}
+					confirmLabel="Rotate secret"
+					label="confirm-rotate-webhook"
+					onCancel={() => setPendingRotateHook(null)}
+					onConfirm={() => {
+						const target = pendingRotateHook;
+						setPendingRotateHook(null);
+						void handleRotateSecret(target);
+					}}
+				>
+					Rotating immediately invalidates the current HMAC-SHA256 signing secret for{" "}
+					<strong className="font-medium text-ink">{pendingRotateHook.name}</strong>. The new secret is shown once and cannot be viewed
+					again.
+				</ConfirmDialog>
+			)}
 		</div>
 	);
 }

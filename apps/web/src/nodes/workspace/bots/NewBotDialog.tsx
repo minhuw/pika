@@ -1,13 +1,14 @@
 import { useForm, useSelector } from "@tanstack/react-form";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
-import { PlainTextarea } from "../../../components/PlainField";
 import { cn } from "../../../components/ui";
 import { Button } from "../../../components/ui/button";
+import { Checkbox } from "../../../components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui/dialog";
-import { FormField, firstFieldError, firstFormError } from "../../../components/ui/form-field";
+import { Field, firstFieldError, firstFormError } from "../../../components/ui/form-field";
 import { Input } from "../../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
+import { Textarea } from "../../../components/ui/textarea";
 import type { CreateBotRequest } from "../../../lib/api";
 import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError } from "../../../lib/relay";
 import { BOT_SOUL_MD_MAX_BYTES, type BotPreset, type LogicalProject } from "../../../lib/types";
@@ -205,7 +206,7 @@ export function NewBotDialog({
 					<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
 						<form.Field name="name">
 							{(field) => (
-								<FormField label="Name" htmlFor={nameId} labelClassName="font-medium">
+								<Field label="Name" htmlFor={nameId} labelClassName="font-medium">
 									<Input
 										id={nameId}
 										value={field.state.value}
@@ -223,14 +224,14 @@ export function NewBotDialog({
 										className="rounded-sm text-ui"
 										data-new-bot-name=""
 									/>
-								</FormField>
+								</Field>
 							)}
 						</form.Field>
 						<form.Field name="slug">
 							{(field) => {
 								const fieldErr = firstFieldError(field.state.meta.errors) ?? liveSlugError ?? undefined;
 								return (
-									<FormField label="Slug" htmlFor={slugId} labelClassName="font-medium" error={fieldErr}>
+									<Field label="Slug" htmlFor={slugId} labelClassName="font-medium" error={fieldErr}>
 										<Input
 											id={slugId}
 											mono
@@ -245,7 +246,7 @@ export function NewBotDialog({
 											className="rounded-sm"
 											data-new-bot-slug=""
 										/>
-									</FormField>
+									</Field>
 								);
 							}}
 						</form.Field>
@@ -253,7 +254,7 @@ export function NewBotDialog({
 
 					<form.Field name="description">
 						{(field) => (
-							<FormField label="Description" htmlFor={descriptionId} labelClassName="font-medium">
+							<Field label="Description" htmlFor={descriptionId} labelClassName="font-medium">
 								<Input
 									id={descriptionId}
 									value={field.state.value}
@@ -263,13 +264,13 @@ export function NewBotDialog({
 									className="rounded-sm text-ui"
 									data-new-bot-description=""
 								/>
-							</FormField>
+							</Field>
 						)}
 					</form.Field>
 
 					<form.Field name="preset">
 						{(field) => (
-							<FormField label="IAM preset" htmlFor={presetId} labelClassName="font-medium">
+							<Field label="IAM preset" htmlFor={presetId} labelClassName="font-medium">
 								<Select
 									items={BOT_PRESET_SELECT_ITEMS}
 									value={field.state.value}
@@ -288,7 +289,7 @@ export function NewBotDialog({
 										))}
 									</SelectContent>
 								</Select>
-							</FormField>
+							</Field>
 						)}
 					</form.Field>
 
@@ -302,12 +303,8 @@ export function NewBotDialog({
 								firstFieldError(field.state.meta.errors) ??
 								(soulOverLimit ? validateSoulMd(field.state.value) ?? undefined : undefined);
 							return (
-								<div className="space-y-1">
-									<div className="flex items-center justify-between gap-2">
-										<label htmlFor={soulId} className="text-ui font-medium text-ink">
-											<span className="font-mono">SOUL.md</span>{" "}
-											<span className="font-normal text-subtle">(persona &amp; standing instructions)</span>
-										</label>
+								<Field label="SOUL.md persona & standing instructions" htmlFor={soulId}>
+									<div className="flex items-center justify-end">
 										<span
 											className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
 											data-new-bot-soul-bytes=""
@@ -315,7 +312,7 @@ export function NewBotDialog({
 											{formatSoulByteMeter(soulBytes)}
 										</span>
 									</div>
-									<PlainTextarea
+									<Textarea
 										id={soulId}
 										rows={4}
 										value={field.state.value}
@@ -323,7 +320,7 @@ export function NewBotDialog({
 										onChange={(event) => field.handleChange(event.target.value)}
 										placeholder="# Persona&#10;&#10;Watch CI failures, summarize regressions, and propose bounded fixes."
 										aria-invalid={Boolean(fieldErr) || undefined}
-										className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph aria-invalid:border-red-glyph"
+										className="resize-y"
 										data-new-bot-soul=""
 									/>
 									{fieldErr && (
@@ -331,7 +328,7 @@ export function NewBotDialog({
 											{fieldErr}
 										</p>
 									)}
-								</div>
+								</Field>
 							);
 						}}
 					</form.Field>
@@ -352,11 +349,10 @@ export function NewBotDialog({
 											className="flex min-w-0 cursor-pointer items-start gap-2.5 px-2.5 py-2 text-ui text-ink hover:bg-hover"
 											data-new-bot-project-row={project.id}
 										>
-											<input
-												type="checkbox"
+											<Checkbox
 												checked={checked}
-												onChange={() => toggleProject(project.id)}
-												className="mt-[3px] size-3.5 shrink-0 accent-accent"
+												onCheckedChange={() => toggleProject(project.id)}
+												className="mt-[3px]"
 												data-new-bot-project={project.id}
 											/>
 											<span className="min-w-0 flex-1 overflow-hidden">

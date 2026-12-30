@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	ApiContext,
@@ -61,6 +61,17 @@ const pickSelect = async (trigger: HTMLElement, optionLabel: string) => {
 	const option = await screen.findByRole("option", { name: optionLabel });
 	fireEvent.pointerDown(option);
 	fireEvent.click(option);
+};
+const saveSettingsButton = (root: ParentNode = document) => {
+	const buttons = [...root.querySelectorAll<HTMLButtonElement>("[data-bot-settings-savebar] button")];
+	const button = buttons[buttons.length - 1];
+	if (!button) throw new Error("Missing settings save button");
+	return button;
+};
+const chooseRowMenuAction = async (rowSelector: string, menuName: string, itemName: string) => {
+	const row = q(rowSelector)!;
+	fireEvent.click(within(row).getByRole("button", { name: menuName }));
+	fireEvent.click(await screen.findByRole("menuitem", { name: itemName }));
 };
 
 const NOW_MS = Date.now() - 60_000;
@@ -269,8 +280,9 @@ describe("Cloud Bot v2 — Creation with 0 nodes, reserved slugs, 8 KiB SOUL.md,
 
 		expect(q("[data-bot-row='b1']")?.textContent).toContain("@reader-bot");
 		expect(q("[data-bot-row='b1']")?.textContent).toContain("Reader");
-		expect(q("[data-bot-row='b1']")?.textContent).toContain("Active");
+		expect(q("[data-bot-row='b1'] [data-bot-status-dot]")?.getAttribute("data-bot-status-dot")).toBe("active");
 		expect(q("[data-bot-row='b2']")?.textContent).toContain("Paused");
+		expect(q("[data-bot-row='b2'] [data-bot-status-dot]")?.getAttribute("data-bot-status-dot")).toBe("paused");
 		expect(q("[data-bot-row='b3']")?.textContent).toContain("Operator");
 	});
 });
@@ -293,7 +305,7 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 		// Rejects reserved slugs case-insensitively on rename
 		fireEvent.change(q<HTMLInputElement>("[data-bot-settings-slug]")!, { target: { value: "ALL" } });
 		expect(q("[data-bot-slug-error]")?.textContent).toContain("reserved");
-		fireEvent.click(q("[data-save-bot-settings]")!);
+		fireEvent.click(saveSettingsButton());
 		await act(async () => void (await Promise.resolve()));
 		expect(props.onUpdateBot).not.toHaveBeenCalled();
 
@@ -305,7 +317,7 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 		await pickSelect(q("[data-bot-budget-period]")!, "Daily (UTC)");
 		fireEvent.click(q("[data-bot-budget-block-unpriced]")!);
 
-		fireEvent.click(q("[data-save-bot-settings]")!);
+		fireEvent.click(saveSettingsButton());
 		await waitFor(() =>
 			expect(props.onUpdateBot).toHaveBeenCalledWith(
 				"bot_cloud_1",
@@ -537,7 +549,7 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 		);
 
 		// Edit existing schedule (switch conversationMode & overlapPolicy)
-		fireEvent.click(q("[data-automation-edit='auto_existing']")!);
+		await chooseRowMenuAction("[data-automation-row='auto_existing']", "Actions for Nightly Scan", "Edit");
 		await pickSelect(q("[data-automation-conversation-mode]")!, "Fresh conversation");
 		await pickSelect(q("[data-automation-overlap-policy]")!, "Queue one");
 		fireEvent.click(q("[data-automation-save]")!);
@@ -675,7 +687,7 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 		expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_once_secret_abc");
 
 		// Edit existing webhook
-		fireEvent.click(q("[data-webhook-edit='whk_1']")!);
+		await chooseRowMenuAction("[data-webhook-row='whk_1']", "Actions for GitHub PRs", "Edit");
 		expect(q("[data-webhook-filter-rooms]")).toBeNull();
 		fireEvent.change(q<HTMLInputElement>("[data-webhook-filter-repos]")!, { target: { value: "pika/core" } });
 		fireEvent.click(q("[data-webhook-save]")!);
@@ -689,8 +701,10 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 			),
 		);
 
-		// Rotate secret
-		fireEvent.click(q("[data-webhook-rotate='whk_1']")!);
+		// Rotate secret (confirmation required)
+		await chooseRowMenuAction("[data-webhook-row='whk_1']", "Actions for GitHub PRs", "Rotate secret");
+		const rotateDialog = await waitForEl("[data-dialog='confirm-rotate-webhook']");
+		fireEvent.click(within(rotateDialog).getByRole("button", { name: "Rotate secret" }));
 		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_xyz"));
 	});
 });
@@ -716,8 +730,13 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		});
 		render(<BotsCanvas {...props} />);
 
-		expect(q("[data-bot-overview-status]")?.textContent).toContain("Active");
-		expect(q("[data-bot-overview-preset]")?.textContent).toContain("Proposer");
+		// Identity stands once in the PaneHeader, not repeated in the Overview body.
+		expect(q("[data-bot-overview-status]")).toBeNull();
+		expect(q("[data-bot-overview-preset]")).toBeNull();
+		expect(q("[data-bot-title]")?.textContent).toBe("Release Bot");
+		expect(q("[data-bot-slug-badge]")?.textContent).toBe("@release-bot");
+		expect(q("[data-bot-status-badge]")?.textContent).toContain("Active");
+		expect(q("[data-bot-preset-badge='proposer']")?.textContent).toContain("Proposer");
 		expect(q("[data-bot-overview-epoch]")?.textContent).toContain("Epoch 3");
 		expect(q("[data-bot-overview-projects-count]")?.textContent).toContain("1 project");
 

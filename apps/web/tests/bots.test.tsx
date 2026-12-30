@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type CloudBotAutomation, type CloudBotRecord, type CloudBotWebhook, PikaApi } from "../src/lib/api";
 import type { AgentThreadState, NodeView } from "../src/nodes/client";
@@ -50,6 +50,19 @@ const pickSelect = async (trigger: HTMLElement, optionLabel: string) => {
 	const option = await screen.findByRole("option", { name: optionLabel });
 	fireEvent.pointerDown(option);
 	fireEvent.click(option);
+};
+const lastButtonIn = (root: ParentNode, selector: string) => {
+	const buttons = [...root.querySelectorAll<HTMLButtonElement>(`${selector} button`)];
+	const button = buttons[buttons.length - 1];
+	if (!button) throw new Error(`Missing button in ${selector}`);
+	return button;
+};
+const saveSoulButton = (root: ParentNode = document) => lastButtonIn(root, "[data-bot-soul-savebar]");
+const saveSettingsButton = (root: ParentNode = document) => lastButtonIn(root, "[data-bot-settings-savebar]");
+const chooseRowMenuAction = async (rowSelector: string, menuName: string, itemName: string) => {
+	const row = q(rowSelector)!;
+	fireEvent.click(within(row).getByRole("button", { name: menuName }));
+	fireEvent.click(await screen.findByRole("menuitem", { name: itemName }));
 };
 
 const NOW_MS = Date.now() - 60_000;
@@ -376,12 +389,14 @@ describe("BotsSidebar & NewBotDialog", () => {
 		expect(row1.textContent).toContain("Release Shepherd");
 		expect(row1.textContent).toContain("@release-shepherd");
 		expect(row1.textContent).toContain("Proposer");
-		expect(row1.textContent).toContain("Active");
+		expect(q("[data-bot-status-dot]", row1)?.getAttribute("data-bot-status-dot")).toBe("active");
+		expect(q("[data-bot-status-dot]", row1)?.getAttribute("aria-label")).toBe("Active");
 		expect(q("[data-bot-needs-badge]", row1)?.textContent).toBe("2");
 
 		const row2 = q("[data-bot-row='b2']")!;
 		expect(row2.textContent).toContain("Paused");
 		expect(row2.textContent).toContain("Reader");
+		expect(q("[data-bot-status-dot]", row2)?.getAttribute("data-bot-status-dot")).toBe("paused");
 		fireEvent.click(row2);
 		expect(onSelectBot).toHaveBeenCalledWith("b2");
 
@@ -529,6 +544,14 @@ describe("BotsCanvas 4-tab workspace", () => {
 		fireEvent.click(q("[data-automation-run='auto_1']")!);
 		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1", triggerKind: "cron" }));
 
+		// Overflow menu keeps secondary/destructive actions out of the row controls
+		await chooseRowMenuAction("[data-automation-row='auto_1']", "Actions for Morning CI sweep", "Pause");
+		await waitFor(() => expect(props.onUpdateAutomation).toHaveBeenCalledWith("bot_1", "auto_1", { enabled: false }));
+		await chooseRowMenuAction("[data-automation-row='auto_1']", "Actions for Morning CI sweep", "Delete");
+		const deleteAutoDialog = await waitForEl("[data-dialog='confirm-delete-automation']");
+		fireEvent.click(within(deleteAutoDialog).getByRole("button", { name: "Delete schedule" }));
+		await waitFor(() => expect(props.onDeleteAutomation).toHaveBeenCalledWith("bot_1", "auto_1"));
+
 		fireEvent.click(q("[data-add-automation]")!);
 		expect(q("[data-automation-trigger]")?.textContent).toContain("Cron");
 		expect(q("[data-automation-conversation-mode]")?.textContent).toContain("Persistent thread");
@@ -550,6 +573,10 @@ describe("BotsCanvas 4-tab workspace", () => {
 				}),
 			),
 		);
+
+		// Webhook overflow menu toggles enablement without a row button matrix
+		await chooseRowMenuAction("[data-webhook-row='wh_1']", "Actions for GitHub main push", "Disable");
+		await waitFor(() => expect(props.onUpdateWebhook).toHaveBeenCalledWith("bot_1", "wh_1", { enabled: false }));
 
 		// Expand deliveries log on existing webhook
 		fireEvent.click(q("[data-webhook-deliveries-toggle='wh_1']")!);
@@ -574,8 +601,10 @@ describe("BotsCanvas 4-tab workspace", () => {
 		expect(reveal.textContent).toContain("Shown once");
 		expect(q("[data-webhook-secret-value]", reveal)?.textContent).toBe("whsec_once_secret_1234");
 
-		// Rotate secret -> reveals rotated secret
-		fireEvent.click(q("[data-webhook-rotate='wh_1']")!);
+		// Rotate secret -> confirms, then reveals rotated secret
+		await chooseRowMenuAction("[data-webhook-row='wh_1']", "Actions for GitHub main push", "Rotate secret");
+		const rotateDialog = await waitForEl("[data-dialog='confirm-rotate-webhook']");
+		fireEvent.click(within(rotateDialog).getByRole("button", { name: "Rotate secret" }));
 		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_secret_9999"));
 	});
 
@@ -584,14 +613,14 @@ describe("BotsCanvas 4-tab workspace", () => {
 		render(<BotsCanvas {...props} />);
 
 		fireEvent.change(q<HTMLTextAreaElement>("[data-bot-soul-editor]")!, { target: { value: "# Updated Soul\nBe concise." } });
-		fireEvent.click(q("[data-save-soul]")!);
+		fireEvent.click(saveSoulButton());
 		await waitFor(() => expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", { soulMd: "# Updated Soul\nBe concise." }));
 
 		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Medium");
 		await pickSelect(q("[data-bot-settings-preset]")!, "Reader");
 		await pickSelect(q("[data-bot-settings-thinking]")!, "Model default");
 		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Model default");
-		fireEvent.click(q("[data-save-bot-settings]")!);
+		fireEvent.click(saveSettingsButton());
 		await waitFor(() =>
 			expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", expect.objectContaining({ preset: "reader", defaultThinking: null })),
 		);
@@ -600,6 +629,73 @@ describe("BotsCanvas 4-tab workspace", () => {
 		const dialog = await waitForEl("[data-delete-bot-dialog]");
 		fireEvent.click(q("[data-confirm-delete-bot]", dialog)!);
 		await waitFor(() => expect(props.onDeleteBot).toHaveBeenCalledWith("bot_1"));
+	});
+
+	it("clears a revealed webhook signing secret when switching to another bot", async () => {
+		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
+		const secondBot = sampleBot({ id: "bot_2", slug: "second-bot", name: "Second Bot" });
+		const { rerender } = render(<BotsCanvas {...props} />);
+
+		fireEvent.click(q("[data-add-webhook]")!);
+		fireEvent.change(q<HTMLInputElement>("[data-webhook-name]")!, { target: { value: "Buildkite" } });
+		fireEvent.click(q("[data-webhook-save]")!);
+		expect((await waitForEl("[data-webhook-secret-value]")).textContent).toBe("whsec_once_secret_1234");
+
+		rerender(
+			<BotsCanvas
+				{...props}
+				bots={[sampleBot(), secondBot]}
+				detail={{ bot: secondBot, automations: [], webhooks: [], runs: [], needs: [] }}
+			/>,
+		);
+		expect(q("[data-webhook-secret-reveal]")).toBeNull();
+		expect(q("[data-webhook-secret-value]")).toBeNull();
+	});
+
+	it("requires target-specific confirmation naming the schedule or webhook before deleting or rotating secrets", async () => {
+		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
+		render(<BotsCanvas {...props} />);
+
+		// Schedule deletion
+		await chooseRowMenuAction("[data-automation-row='auto_1']", "Actions for Morning CI sweep", "Delete");
+		const deleteAuto = await waitForEl("[data-dialog='confirm-delete-automation']");
+		expect(deleteAuto.textContent).toContain("Morning CI sweep");
+		const deleteAutoCancel = within(deleteAuto).getByRole("button", { name: "Cancel" });
+		await waitFor(() => expect(document.activeElement).toBe(deleteAutoCancel));
+		expect(props.onDeleteAutomation).not.toHaveBeenCalled();
+		fireEvent.click(deleteAutoCancel);
+		await waitFor(() => expect(q("[data-dialog='confirm-delete-automation']")).toBeNull());
+		expect(props.onDeleteAutomation).not.toHaveBeenCalled();
+		await chooseRowMenuAction("[data-automation-row='auto_1']", "Actions for Morning CI sweep", "Delete");
+		const deleteAutoAgain = await waitForEl("[data-dialog='confirm-delete-automation']");
+		fireEvent.click(within(deleteAutoAgain).getByRole("button", { name: "Delete schedule" }));
+		await waitFor(() => expect(props.onDeleteAutomation).toHaveBeenCalledWith("bot_1", "auto_1"));
+
+		// Webhook deletion
+		await chooseRowMenuAction("[data-webhook-row='wh_1']", "Actions for GitHub main push", "Delete");
+		const deleteHook = await waitForEl("[data-dialog='confirm-delete-webhook']");
+		expect(deleteHook.textContent).toContain("GitHub main push");
+		const deleteHookCancel = within(deleteHook).getByRole("button", { name: "Cancel" });
+		await waitFor(() => expect(document.activeElement).toBe(deleteHookCancel));
+		expect(props.onDeleteWebhook).not.toHaveBeenCalled();
+		fireEvent.click(within(deleteHook).getByRole("button", { name: "Delete webhook" }));
+		await waitFor(() => expect(props.onDeleteWebhook).toHaveBeenCalledWith("bot_1", "wh_1"));
+
+		// Signing-secret rotation
+		await chooseRowMenuAction("[data-webhook-row='wh_1']", "Actions for GitHub main push", "Rotate secret");
+		const rotate = await waitForEl("[data-dialog='confirm-rotate-webhook']");
+		expect(rotate.textContent).toContain("GitHub main push");
+		const rotateCancel = within(rotate).getByRole("button", { name: "Cancel" });
+		await waitFor(() => expect(document.activeElement).toBe(rotateCancel));
+		expect(props.onRotateWebhook).not.toHaveBeenCalled();
+		fireEvent.click(rotateCancel);
+		await waitFor(() => expect(q("[data-dialog='confirm-rotate-webhook']")).toBeNull());
+		expect(props.onRotateWebhook).not.toHaveBeenCalled();
+		await chooseRowMenuAction("[data-webhook-row='wh_1']", "Actions for GitHub main push", "Rotate secret");
+		const rotateAgain = await waitForEl("[data-dialog='confirm-rotate-webhook']");
+		fireEvent.click(within(rotateAgain).getByRole("button", { name: "Rotate secret" }));
+		await waitFor(() => expect(props.onRotateWebhook).toHaveBeenCalledWith("bot_1", "wh_1"));
+		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_secret_9999"));
 	});
 
 	it("renders Chat tab draft spawn with 0 nodes and shows paused notice when paused", async () => {
@@ -724,7 +820,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 		expect(modelInput.placeholder).toContain("anthropic/");
 
 		fireEvent.change(slugInput, { target: { value: "Everyone" } });
-		fireEvent.click(q("[data-save-bot-settings]")!);
+		fireEvent.click(saveSettingsButton());
 		await waitFor(() => expect(q("[data-bot-slug-error]")?.textContent).toContain("reserved"));
 		expect(idProps.onUpdateBot).not.toHaveBeenCalled();
 	});

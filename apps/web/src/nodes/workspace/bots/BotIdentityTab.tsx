@@ -1,9 +1,8 @@
 import { type Holder, OpenField } from "@pika/outbox";
 import { useForm, useSelector } from "@tanstack/react-form";
-import { Pause, Play, Plus, RefreshCw, Save, Trash2, X } from "lucide-react";
+import { Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
-import { PlainTextarea } from "../../../components/PlainField";
 import { uiIcon } from "../../../components/icons";
 import { cn } from "../../../components/ui";
 import {
@@ -15,10 +14,15 @@ import {
 	AlertDialogTitle,
 } from "../../../components/ui/alert-dialog";
 import { Button } from "../../../components/ui/button";
-import { FormError, firstFieldError } from "../../../components/ui/form-field";
+import { DismissibleNotice } from "../../../components/ui/callout";
+import { Field, firstFieldError } from "../../../components/ui/form-field";
 import { Input } from "../../../components/ui/input";
+import { SaveBar } from "../../../components/ui/save-bar";
+import { Row, RowList, Section } from "../../../components/ui/section";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
+import { MetaLine, StatusDot, StatusLabel } from "../../../components/ui/status";
 import { Switch } from "../../../components/ui/switch";
+import { Textarea } from "../../../components/ui/textarea";
 import {
 	ApiContext,
 	type BotBudgetPeriod,
@@ -68,6 +72,7 @@ const THINKING_OPTIONS: readonly { value: "" | AgentThinkingLevel; label: string
 ];
 
 interface BotSettingsFormValues {
+	enabled: boolean;
 	name: string;
 	slug: string;
 	description: string;
@@ -81,6 +86,7 @@ interface BotSettingsFormValues {
 }
 
 const botSettingsSchema = v.object({
+	enabled: v.boolean(),
 	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Bot name cannot be empty.")),
 	slug: v.pipe(
 		v.string(),
@@ -110,19 +116,106 @@ const botSettingsSchema = v.object({
 	blockUnpricedModels: v.boolean(),
 });
 
+type BotSettingsField = keyof BotSettingsFormValues;
+
+const BOT_SETTINGS_FIELDS: readonly BotSettingsField[] = [
+	"enabled",
+	"name",
+	"slug",
+	"description",
+	"preset",
+	"defaultModel",
+	"defaultThinking",
+	"budgetUsd",
+	"budgetTokens",
+	"budgetPeriod",
+	"blockUnpricedModels",
+];
+
+function settingsFieldDiffers(field: BotSettingsField, values: BotSettingsFormValues, defaults: BotSettingsFormValues): boolean {
+	switch (field) {
+		case "name":
+			return values.name.trim() !== defaults.name;
+		case "slug":
+			return values.slug.trim() !== defaults.slug;
+		case "description":
+			return values.description.trim() !== defaults.description;
+		case "defaultModel":
+			return values.defaultModel.trim() !== defaults.defaultModel;
+		case "budgetUsd":
+			return values.budgetUsd.trim() !== defaults.budgetUsd;
+		case "budgetTokens":
+			return values.budgetTokens.trim() !== defaults.budgetTokens;
+		default:
+			return values[field] !== defaults[field];
+	}
+}
+
 function isBotSettingsDirty(values: BotSettingsFormValues, defaults: BotSettingsFormValues): boolean {
-	return (
-		values.name.trim() !== defaults.name ||
-		values.slug.trim() !== defaults.slug ||
-		values.description.trim() !== defaults.description ||
-		values.preset !== defaults.preset ||
-		values.defaultModel.trim() !== defaults.defaultModel ||
-		values.defaultThinking !== defaults.defaultThinking ||
-		values.budgetUsd.trim() !== defaults.budgetUsd ||
-		values.budgetTokens.trim() !== defaults.budgetTokens ||
-		values.budgetPeriod !== defaults.budgetPeriod ||
-		values.blockUnpricedModels !== defaults.blockUnpricedModels
-	);
+	return BOT_SETTINGS_FIELDS.some((field) => settingsFieldDiffers(field, values, defaults));
+}
+
+/** Keep locally modified fields while rebasing every untouched field onto fresh server defaults. */
+function rebaseBotSettingsValues(
+	current: BotSettingsFormValues,
+	previousDefaults: BotSettingsFormValues,
+	nextDefaults: BotSettingsFormValues,
+): BotSettingsFormValues {
+	const keep = (field: BotSettingsField) => settingsFieldDiffers(field, current, previousDefaults);
+	return {
+		enabled: keep("enabled") ? current.enabled : nextDefaults.enabled,
+		name: keep("name") ? current.name : nextDefaults.name,
+		slug: keep("slug") ? current.slug : nextDefaults.slug,
+		description: keep("description") ? current.description : nextDefaults.description,
+		preset: keep("preset") ? current.preset : nextDefaults.preset,
+		defaultModel: keep("defaultModel") ? current.defaultModel : nextDefaults.defaultModel,
+		defaultThinking: keep("defaultThinking") ? current.defaultThinking : nextDefaults.defaultThinking,
+		budgetUsd: keep("budgetUsd") ? current.budgetUsd : nextDefaults.budgetUsd,
+		budgetTokens: keep("budgetTokens") ? current.budgetTokens : nextDefaults.budgetTokens,
+		budgetPeriod: keep("budgetPeriod") ? current.budgetPeriod : nextDefaults.budgetPeriod,
+		blockUnpricedModels: keep("blockUnpricedModels") ? current.blockUnpricedModels : nextDefaults.blockUnpricedModels,
+	};
+}
+
+function buildBotSettingsPatch(
+	values: BotSettingsFormValues,
+	defaults: BotSettingsFormValues,
+	parsedMicros: number | null,
+	parsedTokens: number | null,
+): UpdateBotRequest {
+	const patch: UpdateBotRequest = {};
+	if (values.enabled !== defaults.enabled) patch.enabled = values.enabled;
+
+	const name = values.name.trim();
+	if (name !== defaults.name) patch.name = name;
+
+	const slug = values.slug.trim();
+	if (slug !== defaults.slug) patch.slug = slug;
+
+	const description = values.description.trim();
+	if (description !== defaults.description) patch.description = description;
+
+	if (values.preset !== defaults.preset) patch.preset = values.preset;
+
+	const defaultModel = values.defaultModel.trim() || null;
+	const defaultModelBase = defaults.defaultModel.trim() || null;
+	if (defaultModel !== defaultModelBase) patch.defaultModel = defaultModel;
+
+	const defaultThinking = values.defaultThinking || null;
+	const defaultThinkingBase = defaults.defaultThinking || null;
+	if (defaultThinking !== defaultThinkingBase) patch.defaultThinking = defaultThinking;
+
+	const defaultMicros = parseUsdToMicros(defaults.budgetUsd);
+	const normalizedDefaultMicros = defaultMicros === "invalid" ? null : defaultMicros;
+	if (parsedMicros !== normalizedDefaultMicros) patch.budgetCapUsdMicros = parsedMicros;
+
+	const cleanDefaultTokens = defaults.budgetTokens.trim();
+	const normalizedDefaultTokens = cleanDefaultTokens ? Number.parseInt(cleanDefaultTokens, 10) : null;
+	if (parsedTokens !== normalizedDefaultTokens) patch.budgetCapTokens = parsedTokens;
+
+	if (values.budgetPeriod !== defaults.budgetPeriod) patch.budgetPeriod = values.budgetPeriod;
+	if (values.blockUnpricedModels !== defaults.blockUnpricedModels) patch.blockUnpricedModels = values.blockUnpricedModels;
+	return patch;
 }
 
 function useTrackedText(botId: string, serverText: string, holder: Holder | undefined, fieldKey: "soul", label: string) {
@@ -368,12 +461,12 @@ export function BotIdentityTab({
 	const budgetUsdId = useId();
 	const budgetTokensId = useId();
 	const budgetPeriodId = useId();
+	const settingsFormId = useId();
 
 	const serverSoul = bot.soulMd ?? "";
 	const soul = useTrackedText(bot.id, serverSoul, botHolder, "soul", "SOUL.md");
 	const [savingSoul, setSavingSoul] = useState(false);
 
-	const [enabled, setEnabled] = useState(bot.enabled);
 	const [localPauseStatus, setLocalPauseStatus] = useState<BotPauseDrainStatus | null | undefined>(undefined);
 	const [localPaused, setLocalPaused] = useState<boolean | undefined>(undefined);
 	const [localEpoch, setLocalEpoch] = useState<number | undefined>(undefined);
@@ -449,6 +542,7 @@ export function BotIdentityTab({
 
 	const settingsDefaults = useMemo<BotSettingsFormValues>(
 		() => ({
+			enabled: bot.enabled,
 			name: bot.name,
 			slug: bot.slug,
 			description: bot.description ?? "",
@@ -462,6 +556,7 @@ export function BotIdentityTab({
 		}),
 		[
 			bot.blockUnpricedModels,
+			bot.enabled,
 			bot.budgetCapTokens,
 			bot.budgetCapUsdMicros,
 			bot.budgetPeriod,
@@ -496,20 +591,10 @@ export function BotIdentityTab({
 			}
 			const cleanTokens = value.budgetTokens.trim();
 			const parsedTokens = cleanTokens ? Number.parseInt(cleanTokens, 10) : null;
+			const patch = buildBotSettingsPatch(value, settingsDefaults, parsedMicros, parsedTokens);
+			if (Object.keys(patch).length === 0) return;
 			try {
-				await onUpdateBot({
-					name: value.name.trim(),
-					...(cleanSlug !== bot.slug ? { slug: cleanSlug } : {}),
-					description: value.description.trim(),
-					preset: value.preset,
-					defaultModel: value.defaultModel.trim() || null,
-					defaultThinking: value.defaultThinking || null,
-					budgetCapUsdMicros: parsedMicros,
-					budgetCapTokens: parsedTokens,
-					budgetPeriod: value.budgetPeriod,
-					blockUnpricedModels: value.blockUnpricedModels,
-					enabled,
-				});
+				await onUpdateBot(patch);
 				setFeedback({ tone: "ok", text: "Saved bot settings." });
 			} catch (failure) {
 				setFeedback({ tone: "error", text: errorText(failure) });
@@ -520,16 +605,13 @@ export function BotIdentityTab({
 	const lastBotId = useRef(bot.id);
 	const lastSettingsDefaults = useRef(settingsDefaults);
 	useEffect(() => {
-		setEnabled(bot.enabled);
-	}, [bot.id, bot.enabled]);
-	useEffect(() => {
 		const switched = lastBotId.current !== bot.id;
 		const previous = lastSettingsDefaults.current;
 		lastBotId.current = bot.id;
 		lastSettingsDefaults.current = settingsDefaults;
-		if (switched || !isBotSettingsDirty(settingsForm.state.values, previous)) {
-			settingsForm.reset(settingsDefaults);
-		}
+		settingsForm.reset(
+			switched ? settingsDefaults : rebaseBotSettingsValues(settingsForm.state.values, previous, settingsDefaults),
+		);
 	}, [bot.id, settingsDefaults, settingsForm]);
 
 	const soulBytes = utf8Length(soul.text);
@@ -561,17 +643,6 @@ export function BotIdentityTab({
 			setFeedback({ tone: "error", text: errorText(failure) });
 		} finally {
 			setSavingSoul(false);
-		}
-	};
-
-	const handleToggleEnabled = async (checked: boolean) => {
-		setEnabled(checked);
-		setFeedback(null);
-		try {
-			await onUpdateBot({ enabled: checked });
-		} catch (failure) {
-			setEnabled(bot.enabled);
-			setFeedback({ tone: "error", text: errorText(failure) });
 		}
 	};
 
@@ -699,61 +770,50 @@ export function BotIdentityTab({
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-identity-tab="">
 			<div className="mx-auto max-w-[820px] space-y-7">
 				{feedback && (
-					<div
-						role={feedback.tone === "error" ? "alert" : "status"}
-						className={
-							feedback.tone === "error"
-								? "flex items-center justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red"
-								: "flex items-center justify-between gap-2 rounded-sm bg-green-soft px-3 py-2 text-meta text-green"
-						}
-					>
-						<span>{feedback.text}</span>
-						<button type="button" onClick={() => setFeedback(null)} className="text-ui underline">
-							Dismiss
-						</button>
-					</div>
+					<DismissibleNotice
+						tone={feedback.tone === "error" ? "red" : "green"}
+						text={feedback.text}
+						onDismiss={() => setFeedback(null)}
+					/>
 				)}
 
-				{/* SOUL.md persona editor */}
-				<section aria-label="SOUL.md" className="space-y-2" data-bot-soul-section="">
-					<div className="flex items-center justify-between gap-2">
-						<div className="min-w-0">
-							<div className="flex items-center gap-2">
-								<label htmlFor={soulId} className="font-mono text-ui font-semibold text-ink">
-									SOUL.md
-								</label>
-								<span className="text-meta text-subtle">Persona and standing instructions</span>
-							</div>
-							<p className="text-meta text-subtle">
-								Persona only — curated long-term memory lives in <code className="code-chip">memory_notes</code>.
-							</p>
-						</div>
-						<div className="flex shrink-0 items-center gap-2">
-							<span
-								className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
-								data-bot-soul-bytes=""
-							>
-								{formatSoulByteMeter(soulBytes)}
-							</span>
-							<Button
-								type="button"
-								variant={soulDirty && !soul.conflict && !soulOverLimit ? "default" : "outline"}
-								size="sm"
-								disabled={savingSoul || !soulDirty}
-								onClick={() => void handleSaveSoul()}
-								data-save-soul=""
-							>
-								<Save {...uiIcon(14)} />
-								<span>{savingSoul ? "Saving…" : "Save"}</span>
-							</Button>
-						</div>
-					</div>
+				{/* SOUL.md persona editor — one explicit Save model */}
+				<Section
+					title="Persona"
+					description={
+						<>
+							SOUL.md holds this bot&apos;s persona and standing instructions. Curated long-term memory lives in{" "}
+							<code className="code-chip">memory_notes</code>.
+						</>
+					}
+					actions={
+						<span
+							className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
+							data-bot-soul-bytes=""
+						>
+							{formatSoulByteMeter(soulBytes)}
+						</span>
+					}
+					data-bot-soul-section=""
+				>
+					<Field label="SOUL.md" htmlFor={soulId}>
+						<Textarea
+							id={soulId}
+							rows={8}
+							value={soul.text}
+							onChange={(event) => soul.setText(event.target.value)}
+							placeholder="# Purpose&#10;&#10;Describe this bot's persona, standing instructions, and boundaries."
+							aria-invalid={soulOverLimit || undefined}
+							className="resize-y"
+							data-bot-soul-editor=""
+						/>
+					</Field>
 					{soulOverLimit && (
-						<p role="alert" className="text-meta text-red" data-bot-soul-error="">
+						<p role="alert" className="mt-1 text-meta text-red" data-bot-soul-error="">
 							{validateSoulMd(soul.text)}
 						</p>
 					)}
-					{soul.conflict && (
+					{soul.conflict ? (
 						<ConflictBar
 							label="SOUL.md"
 							serverText={serverSoul}
@@ -763,70 +823,56 @@ export function BotIdentityTab({
 							onUseSaved={soul.useSaved}
 							onSaveMine={() => void handleSaveSoul()}
 						/>
+					) : (
+						<SaveBar
+							dirty={soulDirty}
+							saving={savingSoul}
+							disabled={soulOverLimit}
+							alwaysVisible
+							onDiscard={soul.useSaved}
+							onSave={() => void handleSaveSoul()}
+							saveLabel="Save SOUL.md"
+							savingLabel="Saving…"
+							status={soulDirty ? undefined : <span className="text-meta text-subtle">No unsaved changes</span>}
+							className="mt-2.5 rounded-md border-t-0 bg-soft px-3 py-2"
+							data-bot-soul-savebar=""
+						/>
 					)}
-					<PlainTextarea
-						id={soulId}
-						rows={8}
-						value={soul.text}
-						onChange={(event) => soul.setText(event.target.value)}
-						placeholder="# Purpose&#10;&#10;Describe this bot's persona, standing instructions, and boundaries."
-						aria-invalid={soulOverLimit || undefined}
-						className="w-full resize-y rounded-sm border border-line-strong bg-raised px-3 py-2.5 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph aria-invalid:border-red-glyph"
-						data-bot-soul-editor=""
-					/>
-				</section>
+				</Section>
 
 				{/* Pause / Resume & authoritative PauseStatusLine */}
-				<section aria-label="Pause and resume" className="border-t border-line pt-6" data-bot-pause-section="">
-					<div className="flex flex-wrap items-start justify-between gap-4">
-						<div className="min-w-0 flex-1 space-y-1">
-							<div className="flex items-center gap-2">
-								<h2 className="text-ui font-semibold text-ink">Execution fence</h2>
-								<span
-									className={cn(
-										"inline-flex h-5 items-center gap-1 rounded-xs px-1.5 text-meta font-medium",
-										effectivePaused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
-									)}
-									data-bot-pause-badge=""
-								>
-									{effectivePaused ? "Paused" : "Active"}
+				<Section
+					title="Execution fence"
+					description="Pausing increments the bot epoch, aborts active Cloud conversations, and fences connected nodes immediately."
+					actions={
+						<>
+							<StatusLabel tone={effectivePaused ? "yellow" : "green"} data-bot-pause-badge="">
+								{effectivePaused ? "Paused" : "Active"}
+							</StatusLabel>
+							{effectiveBotEpoch !== undefined && (
+								<span className="text-meta text-subtle tnum" data-bot-epoch="">
+									Epoch {effectiveBotEpoch}
 								</span>
-								{effectiveBotEpoch !== undefined && (
-									<span className="text-meta text-subtle tnum" data-bot-epoch="">
-										Epoch {effectiveBotEpoch}
-									</span>
-								)}
-							</div>
-							<p className="text-meta text-subtle">
-								Pausing increments the bot epoch, aborts active Cloud conversations, and fences connected nodes immediately.
-							</p>
-							<PauseStatusLine
-								pauseStatus={effectivePauseStatus}
-								{...(effectiveBotEpoch !== undefined ? { currentBotEpoch: effectiveBotEpoch } : {})}
-								{...(nodes ? { nodes } : {})}
-							/>
-						</div>
-
-						{canManagePause && (
-							<div className="flex shrink-0 items-center gap-1.5">
-								{effectivePauseStatus?.status === "pause_committed" && (
+							)}
+							{canManagePause && effectivePauseStatus?.status === "pause_committed" && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									aria-busy={refreshingPause || undefined}
+									disabled={refreshingPause}
+									onClick={() => void handleManualRefreshPause()}
+									data-bot-pause-refresh=""
+								>
+									<RefreshCw {...uiIcon(14)} />
+									<span>{refreshingPause ? "Checking…" : "Refresh"}</span>
+								</Button>
+							)}
+							{canManagePause &&
+								(effectivePaused ? (
 									<Button
 										type="button"
-										variant="ghost"
-										size="sm"
-										aria-busy={refreshingPause || undefined}
-										disabled={refreshingPause}
-										onClick={() => void handleManualRefreshPause()}
-										data-bot-pause-refresh=""
-									>
-										<RefreshCw {...uiIcon(14)} />
-										<span>{refreshingPause ? "Checking…" : "Refresh"}</span>
-									</Button>
-								)}
-								{effectivePaused ? (
-									<Button
-										type="button"
-										variant="outline"
+										variant="secondary"
 										size="sm"
 										disabled={pauseBusy}
 										onClick={() => void handleResume()}
@@ -838,7 +884,7 @@ export function BotIdentityTab({
 								) : (
 									<Button
 										type="button"
-										variant="outline"
+										variant="secondary"
 										size="sm"
 										disabled={pauseBusy}
 										onClick={() => void handlePause()}
@@ -847,50 +893,53 @@ export function BotIdentityTab({
 										<Pause {...uiIcon(14)} />
 										<span>{pauseBusy ? "Pausing…" : "Pause bot"}</span>
 									</Button>
-								)}
-							</div>
-						)}
-					</div>
-				</section>
+								))}
+						</>
+					}
+					divider
+					data-bot-pause-section=""
+				>
+					<PauseStatusLine
+						pauseStatus={effectivePauseStatus}
+						{...(effectiveBotEpoch !== undefined ? { currentBotEpoch: effectiveBotEpoch } : {})}
+						{...(nodes ? { nodes } : {})}
+					/>
+				</Section>
 
 				{/* M:N Bot <-> Project access grants */}
-				<section aria-label="Project access" className="space-y-3 border-t border-line pt-6" data-bot-projects-section="">
-					<div className="flex items-center justify-between gap-2">
-						<div>
-							<h2 className="text-ui font-semibold text-ink">Project access</h2>
-							<p className="text-meta text-subtle">
-								Projects this bot may access in Cloud conversations, schedules, and webhooks.
-							</p>
-						</div>
+				<Section
+					title="Project access"
+					description="Projects this bot may access in Cloud conversations, schedules, and webhooks."
+					actions={
 						<span className="text-meta text-subtle tnum" data-bot-projects-count="">
 							{effectiveProjectIds.length} granted
 						</span>
-					</div>
-
-					<div className="space-y-2" data-bot-granted-projects="">
-						{effectiveProjectIds.length === 0 ? (
-							<p className="text-talk text-subtle" data-bot-projects-empty="">
-								No projects granted yet.
-							</p>
-						) : (
-							<ul className="divide-y divide-line border-t border-line">
-								{effectiveProjectIds.map((projectId) => {
-									const proj = projects?.find((p) => p.id === projectId);
-									const label = resolveProjectName(projects, projectId);
-									const busy = busyProjectId === projectId;
-									return (
-										<li
-											key={projectId}
-											className="flex items-center justify-between gap-3 py-2"
-											data-bot-granted-project={projectId}
-										>
-											<div className="flex min-w-0 items-center gap-2">
-												<span className="truncate text-ui font-medium text-ink">{label}</span>
-												{proj && proj.name?.trim() && proj.name.trim() !== proj.key && (
-													<span className="shrink-0 font-mono text-meta text-subtle">{proj.key}</span>
-												)}
-											</div>
-											{canManageProjects && (
+					}
+					divider
+					data-bot-projects-section=""
+				>
+					{effectiveProjectIds.length === 0 ? (
+						<p className="text-talk text-subtle" data-bot-projects-empty="">
+							No projects granted yet.
+						</p>
+					) : (
+						<RowList>
+							{effectiveProjectIds.map((projectId) => {
+								const proj = projects?.find((p) => p.id === projectId);
+								const label = resolveProjectName(projects, projectId);
+								const busy = busyProjectId === projectId;
+								return (
+									<Row
+										key={projectId}
+										data-bot-granted-project={projectId}
+										title={label}
+										description={
+											proj && proj.name?.trim() && proj.name.trim() !== proj.key ? (
+												<span className="font-mono">{proj.key}</span>
+											) : undefined
+										}
+										right={
+											canManageProjects && (
 												<Button
 													type="button"
 													variant="ghost"
@@ -902,16 +951,16 @@ export function BotIdentityTab({
 													<X {...uiIcon(14)} />
 													<span>{busy ? "Revoking…" : "Revoke"}</span>
 												</Button>
-											)}
-										</li>
-									);
-								})}
-							</ul>
-						)}
-					</div>
+											)
+										}
+									/>
+								);
+							})}
+						</RowList>
+					)}
 
 					{canManageProjects && ungrantedProjects.length > 0 && (
-						<div className="space-y-1.5 pt-1" data-bot-available-projects="">
+						<div className="space-y-1.5 pt-2" data-bot-available-projects="">
 							<div className="text-meta font-medium text-subtle">Available projects</div>
 							<div className="flex flex-wrap gap-1.5">
 								{ungrantedProjects.map((project) => {
@@ -921,7 +970,7 @@ export function BotIdentityTab({
 										<Button
 											key={project.id}
 											type="button"
-											variant="outline"
+											variant="secondary"
 											size="sm"
 											disabled={busy}
 											onClick={() => void handleGrantProject(project.id)}
@@ -935,174 +984,127 @@ export function BotIdentityTab({
 							</div>
 						</div>
 					)}
-				</section>
+				</Section>
 
-				{/* Settings rows */}
+				{/* Settings — one explicit manual-save form */}
 				<form
+					id={settingsFormId}
 					noValidate
 					onSubmit={(event) => {
 						event.preventDefault();
 						void settingsForm.handleSubmit();
 					}}
-					className="border-t border-line pt-6"
 					data-bot-settings-form=""
 				>
-					<div className="flex items-center justify-between pb-3">
-						<h2 className="text-ui font-semibold text-ink">Settings</h2>
-						<div className="flex items-center gap-1.5">
-							{settingsDirty && (
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									disabled={savingSettings}
-									onClick={() => {
-										settingsForm.reset(settingsDefaults);
-										setFeedback(null);
-									}}
-									data-reset-bot-settings=""
-								>
-									Reset
-								</Button>
-							)}
-							<Button
-								type="submit"
-								variant={settingsDirty ? "default" : "outline"}
-								size="sm"
-								disabled={savingSettings || !settingsDirty}
-								data-save-bot-settings=""
-							>
-								{savingSettings ? "Saving…" : "Save settings"}
-							</Button>
-						</div>
-					</div>
-
-					<div className="divide-y divide-line border-t border-line">
-						<div className="flex items-center justify-between gap-4 py-3">
-							<div className="min-w-0">
-								<div className="text-ui font-medium text-ink">Enabled</div>
-								<p className="text-meta text-subtle">
-									When disabled, schedules, webhooks, and room mentions will not wake this bot.
-								</p>
-							</div>
-							<Switch
-								checked={enabled}
-								aria-label="Enable bot"
-								onCheckedChange={(checked) => void handleToggleEnabled(checked)}
-								data-bot-enabled-toggle=""
+					<Section title="Settings" divider data-bot-settings-section="">
+						<RowList>
+							<Row
+								title="Enabled"
+								description="When disabled, schedules, webhooks, and room mentions will not wake this bot."
+								right={
+									<settingsForm.Field name="enabled">
+										{(field) => (
+											<Switch
+												checked={field.state.value}
+												aria-label="Enable bot"
+												onCheckedChange={(checked) => field.handleChange(checked)}
+												data-bot-enabled-toggle=""
+											/>
+										)}
+									</settingsForm.Field>
+								}
 							/>
-						</div>
 
-						<div className="grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1">
-							<label htmlFor={nameId} className="pt-1 text-ui font-medium text-ink">
-								Name &amp; handle
-							</label>
-							<div className="space-y-2">
-								<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
-									<settingsForm.Field name="name">
-										{(field) => {
-											const err = firstFieldError(field.state.meta.errors);
-											return (
-												<div className="space-y-1">
-													<Input
-														id={nameId}
-														value={field.state.value}
-														onBlur={field.handleBlur}
-														onChange={(event) => field.handleChange(event.target.value)}
-														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm text-ui"
-														data-bot-settings-name=""
-													/>
-													<FormError>{err}</FormError>
-												</div>
-											);
-										}}
-									</settingsForm.Field>
-									<settingsForm.Field name="slug">
-										{(field) => {
-											const err = firstFieldError(field.state.meta.errors) ?? liveSlugError ?? undefined;
-											return (
-												<div className="space-y-1">
-													<Input
-														id={slugId}
-														mono
-														aria-label="Bot slug"
-														value={field.state.value}
-														onBlur={field.handleBlur}
-														onChange={(event) => field.handleChange(event.target.value)}
-														placeholder="bot-slug"
-														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm text-ui"
-														data-bot-settings-slug=""
-													/>
-													{err && (
-														<p role="alert" className="text-meta text-red" data-bot-slug-error="">
-															{err}
-														</p>
-													)}
-												</div>
-											);
-										}}
-									</settingsForm.Field>
-								</div>
-								<p className="text-meta text-subtle">
-									Mention <code className="code-chip">@{bot.slug}</code> in rooms to route messages to this bot. Handles{" "}
-									<code className="code-chip">all</code> and <code className="code-chip">everyone</code> are reserved.
-								</p>
-								{slugs && slugs.length > 0 && (
-									<div className="space-y-1 pt-0.5" data-bot-slugs-list="">
-										<div className="text-meta font-medium text-subtle">Handle history</div>
-										<div className="flex flex-wrap gap-1.5">
-											{slugs.map((entry) => (
-												<span
-													key={`${entry.slug}:${entry.slugRev}`}
-													className={cn(
-														"inline-flex h-6 items-center gap-1.5 rounded-xs px-2 font-mono text-meta",
-														entry.status === "active"
-															? "bg-green-soft text-green"
-															: "bg-soft text-subtle line-through",
-													)}
-													data-bot-slug-entry={entry.slug}
-													data-bot-slug-status={entry.status}
-												>
-													<span>@{entry.slug}</span>
-													<span className="font-sans text-meta no-underline">
-														{entry.status === "active" ? "active" : "tombstone"}
-													</span>
-												</span>
-											))}
-										</div>
+							<Row layout="form" title="Name & handle" description="Display name and room mention handle.">
+								<div className="space-y-2">
+									<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+										<settingsForm.Field name="name">
+											{(field) => {
+												const err = firstFieldError(field.state.meta.errors);
+												return (
+													<Field label="Display name" htmlFor={nameId} error={err}>
+														<Input
+															id={nameId}
+															value={field.state.value}
+															onBlur={field.handleBlur}
+															onChange={(event) => field.handleChange(event.target.value)}
+															aria-invalid={Boolean(err) || undefined}
+															data-bot-settings-name=""
+														/>
+													</Field>
+												);
+											}}
+										</settingsForm.Field>
+										<settingsForm.Field name="slug">
+											{(field) => {
+												const err = firstFieldError(field.state.meta.errors) ?? liveSlugError ?? undefined;
+												return (
+													<Field label="Slug" htmlFor={slugId}>
+														<Input
+															id={slugId}
+															mono
+															aria-label="Bot slug"
+															value={field.state.value}
+															onBlur={field.handleBlur}
+															onChange={(event) => field.handleChange(event.target.value)}
+															placeholder="bot-slug"
+															aria-invalid={Boolean(err) || undefined}
+															data-bot-settings-slug=""
+														/>
+														{err && (
+															<p role="alert" className="text-meta text-red" data-bot-slug-error="">
+																{err}
+															</p>
+														)}
+													</Field>
+												);
+											}}
+										</settingsForm.Field>
 									</div>
-								)}
-							</div>
-						</div>
+									<p className="text-meta text-subtle">
+										Mention <code className="code-chip">@{bot.slug}</code> in rooms to route messages to this bot. Handles{" "}
+										<code className="code-chip">all</code> and <code className="code-chip">everyone</code> are reserved.
+									</p>
+									{slugs && slugs.length > 0 && (
+										<div className="space-y-1 pt-0.5" data-bot-slugs-list="">
+											<div className="text-meta font-medium text-subtle">Handle history</div>
+											<MetaLine
+												items={slugs.map((entry) => (
+													<span
+														key={`${entry.slug}:${entry.slugRev}`}
+														className="inline-flex items-center gap-1.5"
+														data-bot-slug-entry={entry.slug}
+														data-bot-slug-status={entry.status}
+													>
+														<StatusDot tone={entry.status === "active" ? "green" : "neutral"} size="sm" />
+														<span className={cn("font-mono", entry.status !== "active" && "text-subtle line-through")}>@{entry.slug}</span>
+														<span className="text-subtle">{entry.status === "active" ? "active" : "tombstone"}</span>
+													</span>
+												))}
+											/>
+										</div>
+									)}
+								</div>
+							</Row>
 
-						<div className="grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1">
-							<label htmlFor={descriptionId} className="pt-1 text-ui font-medium text-ink">
-								Description
-							</label>
-							<settingsForm.Field name="description">
-								{(field) => (
-									<Input
-										id={descriptionId}
-										value={field.state.value}
-										onBlur={field.handleBlur}
-										onChange={(event) => field.handleChange(event.target.value)}
-										placeholder="Short one-line summary"
-										className="rounded-sm text-ui"
-										data-bot-settings-description=""
-									/>
-								)}
-							</settingsForm.Field>
-						</div>
+							<Row layout="form" title="Description" htmlFor={descriptionId}>
+								<settingsForm.Field name="description">
+									{(field) => (
+										<Input
+											id={descriptionId}
+											value={field.state.value}
+											onBlur={field.handleBlur}
+											onChange={(event) => field.handleChange(event.target.value)}
+											placeholder="Short one-line summary"
+											data-bot-settings-description=""
+										/>
+									)}
+								</settingsForm.Field>
+							</Row>
 
-						<div className="grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1">
-							<label htmlFor={presetId} className="pt-1 text-ui font-medium text-ink">
-								IAM preset
-							</label>
-							<settingsForm.Field name="preset">
-								{(field) => (
-									<div className="space-y-1">
+							<Row layout="form" title="IAM preset" description={selectedPresetMeta.description} htmlFor={presetId}>
+								<settingsForm.Field name="preset">
+									{(field) => (
 										<Select
 											items={BOT_PRESET_SELECT_ITEMS}
 											value={field.state.value}
@@ -1121,176 +1123,172 @@ export function BotIdentityTab({
 												))}
 											</SelectContent>
 										</Select>
-										<p className="text-meta text-subtle">{selectedPresetMeta.description}</p>
-									</div>
-								)}
-							</settingsForm.Field>
-						</div>
-
-						<div className="grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1">
-							<label htmlFor={modelId} className="pt-1 text-ui font-medium text-ink">
-								Default model &amp; effort
-							</label>
-							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
-								<settingsForm.Field name="defaultModel">
-									{(field) => (
-										<Input
-											id={modelId}
-											mono
-											value={field.state.value}
-											onBlur={field.handleBlur}
-											onChange={(event) => field.handleChange(event.target.value)}
-											placeholder="e.g. anthropic/claude-sonnet-4-5"
-											className="rounded-sm"
-											data-bot-settings-model=""
-										/>
 									)}
 								</settingsForm.Field>
-								<settingsForm.Field name="defaultThinking">
-									{(field) => (
-										<Select
-											items={THINKING_OPTIONS}
-											value={field.state.value}
-											onValueChange={(next) => field.handleChange((next ?? "") as "" | AgentThinkingLevel)}
-										>
-											<SelectTrigger
-												id={thinkingId}
-												size="sm"
-												aria-label="Default effort"
-												className="text-ui"
-												data-bot-settings-thinking=""
-											>
-												<SelectValue className="data-placeholder:text-ink" />
-											</SelectTrigger>
-											<SelectContent>
-												{THINKING_OPTIONS.map((opt) => (
-													<SelectItem key={opt.value || "default"} value={opt.value}>
-														{opt.label}
-													</SelectItem>
-												))}
-											</SelectContent>
-										</Select>
-									)}
-								</settingsForm.Field>
-							</div>
-						</div>
+							</Row>
 
-						{/* Optional budget settings */}
-						<div className="grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1" data-bot-budget-section="">
-							<div className="pt-1">
-								<div className="text-ui font-medium text-ink">Budget limits</div>
-								<p className="text-meta text-subtle">Optional spend and token ceilings.</p>
-							</div>
-							<div className="space-y-3">
-								<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-									<settingsForm.Field name="budgetUsd">
-										{(field) => {
-											const err = firstFieldError(field.state.meta.errors);
-											return (
-												<div className="space-y-1">
-													<label htmlFor={budgetUsdId} className="block text-meta text-subtle">
-														USD cap
-													</label>
-													<Input
-														id={budgetUsdId}
-														value={field.state.value}
-														onBlur={field.handleBlur}
-														onChange={(event) => field.handleChange(event.target.value)}
-														placeholder="Unlimited"
-														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm tnum"
-														data-bot-budget-usd=""
-													/>
-													<FormError>{err}</FormError>
-												</div>
-											);
-										}}
-									</settingsForm.Field>
-									<settingsForm.Field name="budgetTokens">
-										{(field) => {
-											const err = firstFieldError(field.state.meta.errors);
-											return (
-												<div className="space-y-1">
-													<label htmlFor={budgetTokensId} className="block text-meta text-subtle">
-														Token cap
-													</label>
-													<Input
-														id={budgetTokensId}
-														value={field.state.value}
-														onBlur={field.handleBlur}
-														onChange={(event) => field.handleChange(event.target.value)}
-														placeholder="Unlimited"
-														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm tnum"
-														data-bot-budget-tokens=""
-													/>
-													<FormError>{err}</FormError>
-												</div>
-											);
-										}}
-									</settingsForm.Field>
-									<settingsForm.Field name="budgetPeriod">
+							<Row layout="form" title="Default model & effort">
+								<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+									<settingsForm.Field name="defaultModel">
 										{(field) => (
-											<div className="space-y-1">
-												<label htmlFor={budgetPeriodId} className="block text-meta text-subtle">
-													Period
-												</label>
-												<Select
-													items={BOT_BUDGET_PERIOD_OPTIONS}
+											<Field label="Model" htmlFor={modelId}>
+												<Input
+													id={modelId}
+													mono
 													value={field.state.value}
-													onValueChange={(next) => {
-														if (next) field.handleChange(next);
-													}}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													placeholder="e.g. anthropic/claude-sonnet-4-5"
+													data-bot-settings-model=""
+												/>
+											</Field>
+										)}
+									</settingsForm.Field>
+									<settingsForm.Field name="defaultThinking">
+										{(field) => (
+											<Field label="Effort" htmlFor={thinkingId}>
+												<Select
+													items={THINKING_OPTIONS}
+													value={field.state.value}
+													onValueChange={(next) => field.handleChange((next ?? "") as "" | AgentThinkingLevel)}
 												>
-													<SelectTrigger id={budgetPeriodId} size="sm" className="text-ui" data-bot-budget-period="">
-														<SelectValue />
+													<SelectTrigger
+														id={thinkingId}
+														size="sm"
+														aria-label="Default effort"
+														data-bot-settings-thinking=""
+													>
+														<SelectValue className="data-placeholder:text-ink" />
 													</SelectTrigger>
 													<SelectContent>
-														{BOT_BUDGET_PERIOD_OPTIONS.map((opt) => (
-															<SelectItem key={opt.value} value={opt.value}>
+														{THINKING_OPTIONS.map((opt) => (
+															<SelectItem key={opt.value || "default"} value={opt.value}>
 																{opt.label}
 															</SelectItem>
 														))}
 													</SelectContent>
 												</Select>
+											</Field>
+										)}
+									</settingsForm.Field>
+								</div>
+							</Row>
+
+							<Row layout="form" title="Budget limits" description="Optional spend and token ceilings." data-bot-budget-section="">
+								<div className="space-y-3">
+									<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+										<settingsForm.Field name="budgetUsd">
+											{(field) => {
+												const err = firstFieldError(field.state.meta.errors);
+												return (
+													<Field label="USD cap" htmlFor={budgetUsdId} error={err}>
+														<Input
+															id={budgetUsdId}
+															value={field.state.value}
+															onBlur={field.handleBlur}
+															onChange={(event) => field.handleChange(event.target.value)}
+															placeholder="Unlimited"
+															aria-invalid={Boolean(err) || undefined}
+															className="tnum"
+															data-bot-budget-usd=""
+														/>
+													</Field>
+												);
+											}}
+										</settingsForm.Field>
+										<settingsForm.Field name="budgetTokens">
+											{(field) => {
+												const err = firstFieldError(field.state.meta.errors);
+												return (
+													<Field label="Token cap" htmlFor={budgetTokensId} error={err}>
+														<Input
+															id={budgetTokensId}
+															value={field.state.value}
+															onBlur={field.handleBlur}
+															onChange={(event) => field.handleChange(event.target.value)}
+															placeholder="Unlimited"
+															aria-invalid={Boolean(err) || undefined}
+															className="tnum"
+															data-bot-budget-tokens=""
+														/>
+													</Field>
+												);
+											}}
+										</settingsForm.Field>
+										<settingsForm.Field name="budgetPeriod">
+											{(field) => (
+												<Field label="Period" htmlFor={budgetPeriodId}>
+													<Select
+														items={BOT_BUDGET_PERIOD_OPTIONS}
+														value={field.state.value}
+														onValueChange={(next) => {
+															if (next) field.handleChange(next);
+														}}
+													>
+														<SelectTrigger id={budgetPeriodId} size="sm" data-bot-budget-period="">
+															<SelectValue />
+														</SelectTrigger>
+														<SelectContent>
+															{BOT_BUDGET_PERIOD_OPTIONS.map((opt) => (
+																<SelectItem key={opt.value} value={opt.value}>
+																	{opt.label}
+																</SelectItem>
+															))}
+														</SelectContent>
+													</Select>
+												</Field>
+											)}
+										</settingsForm.Field>
+									</div>
+
+									<settingsForm.Field name="blockUnpricedModels">
+										{(field) => (
+											<div className="flex items-center justify-between gap-3">
+												<span className="text-meta text-muted">Block models without pricing metadata</span>
+												<Switch
+													checked={field.state.value}
+													aria-label="Block unpriced models"
+													onCheckedChange={(checked) => field.handleChange(checked)}
+													data-bot-budget-block-unpriced=""
+												/>
 											</div>
 										)}
 									</settingsForm.Field>
 								</div>
-
-								<settingsForm.Field name="blockUnpricedModels">
-									{(field) => (
-										<div className="flex items-center justify-between gap-3">
-											<span className="text-meta text-muted">Block models without pricing metadata</span>
-											<Switch
-												checked={field.state.value}
-												aria-label="Block unpriced models"
-												onCheckedChange={(checked) => field.handleChange(checked)}
-												data-bot-budget-block-unpriced=""
-											/>
-										</div>
-									)}
-								</settingsForm.Field>
-							</div>
-						</div>
-					</div>
+							</Row>
+						</RowList>
+					</Section>
+					<SaveBar
+						dirty={settingsDirty}
+						saving={savingSettings}
+						alwaysVisible
+						onDiscard={() => {
+							settingsForm.reset(settingsDefaults);
+							setFeedback(null);
+						}}
+						discardLabel="Reset"
+						onSave={() => void settingsForm.handleSubmit()}
+						saveLabel="Save settings"
+						savingLabel="Saving…"
+						status={settingsDirty ? undefined : <span className="text-meta text-subtle">No unsaved changes</span>}
+						className="mt-2.5 rounded-md border-t-0 bg-soft px-3 py-2"
+						data-bot-settings-savebar=""
+					/>
 				</form>
 
 				{/* Danger zone */}
-				<section aria-label="Danger zone" className="border-t border-line pt-5" data-bot-danger-zone="">
-					<div className="flex items-center justify-between gap-4">
-						<div>
-							<h2 className="text-ui font-semibold text-ink">Delete bot</h2>
-							<p className="text-meta text-subtle">
-								Permanently removes this bot, its schedules, signed webhooks, delivery logs, and Needs you queue.
-							</p>
-						</div>
+				<Section
+					title="Delete bot"
+					description="Permanently removes this bot, its schedules, signed webhooks, delivery logs, and Needs you queue."
+					actions={
 						<Button type="button" variant="destructive" size="default" onClick={() => setDeleteConfirmOpen(true)} data-delete-bot="">
 							<Trash2 {...uiIcon(14)} />
 							<span>Delete bot</span>
 						</Button>
-					</div>
-				</section>
+					}
+					divider
+					data-bot-danger-zone=""
+				/>
 
 				<AlertDialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
 					<AlertDialogContent className="rounded-md" data-delete-bot-dialog="">
