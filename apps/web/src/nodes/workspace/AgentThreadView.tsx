@@ -2013,7 +2013,15 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
 	mutationMeta: AgentMutationMeta; highlightsHudProps: Partial<FloatingHighlightsCardProps>;
 	connected: boolean;
+	/** Explicit logical memory scope override (`"project:<id>"` or `null` for Unscoped; `undefined` uses `agent.projectKey`). */
+	resolvedProjectKey?: string | null;
+	resolvedProjectName?: string | null;
 }) {
+	const hasExplicitScope = opts.resolvedProjectKey !== undefined;
+	const memoryProjectKey = hasExplicitScope ? (opts.resolvedProjectKey ?? undefined) : opts.agent.projectKey;
+	const memoryProjectName = hasExplicitScope
+		? (opts.resolvedProjectName ?? undefined)
+		: (opts.agent.projectName ?? (opts.agent.cwd ? opts.agent.cwd.split(/[\\/]/).filter(Boolean).at(-1) || opts.agent.cwd : undefined));
 	return (
 		<FloatingHighlightsCard
 			open={opts.open}
@@ -2030,10 +2038,8 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 			processes={opts.thread?.processes}
 			{...(opts.agent.sessionId ? { agentSessionId: opts.agent.sessionId } : {})}
 			{...(opts.thread?.entries ? { entries: opts.thread.entries } : {})}
-			{...(opts.agent.projectKey ? { projectKey: opts.agent.projectKey } : {})}
-			{...(opts.agent.projectName || opts.agent.cwd
-				? { projectName: opts.agent.projectName ?? (opts.agent.cwd.split(/[\\/]/).filter(Boolean).at(-1) || opts.agent.cwd) }
-				: {})}
+			{...(memoryProjectKey ? { projectKey: memoryProjectKey } : {})}
+			{...(memoryProjectName ? { projectName: memoryProjectName } : {})}
 			changedFiles={opts.changedFileItems}
 			onSelectChangedFile={opts.onSelectChangedFile}
 			onSelectDescendant={opts.onSelectDescendant}

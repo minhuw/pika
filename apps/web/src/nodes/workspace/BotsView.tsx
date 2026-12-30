@@ -1,19 +1,28 @@
-import { Plus, Server } from "lucide-react";
-import { type MutableRefObject, useMemo, useRef, useState } from "react";
+import { Plus, Shield } from "lucide-react";
+import { type MutableRefObject, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
-import type {
-	BotWebhookSecretResponse,
-	CreateBotAutomationRequest,
-	CreateBotRequest,
-	CreateBotWebhookRequest,
-	UpdateBotAutomationRequest,
-	UpdateBotRequest,
-	UpdateBotWebhookRequest,
+import {
+	ApiContext,
+	type BotConversationSummary,
+	type BotPauseActionResult,
+	type BotPauseDrainStatus,
+	type BotResumeActionResult,
+	type BotWebhookSecretResponse,
+	type CloudBotRecord,
+	type CloudBotWebhookDelivery,
+	type CreateBotAutomationRequest,
+	type CreateBotRequest,
+	type CreateBotWebhookRequest,
+	type LogicalProject,
+	type UpdateBotAutomationRequest,
+	type UpdateBotRequest,
+	type UpdateBotWebhookRequest,
 } from "../../lib/api";
+import { CloudApiClient, type CloudConversationSummary } from "../../lib/cloud";
 import { ShowSidebarButton, useTopBar } from "../chrome/SidebarColumn";
 import type { NodeView } from "../client";
 import {
@@ -25,9 +34,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentUIResponse,
 	type BotNeedResolutionStatus,
-	type BotRecord,
 	type BotRunTriggerKind,
-	type BotWebhookDeliveryRecord,
 	type ClientRole,
 	type ServiceTier,
 	type StopTaskTarget,
@@ -39,7 +46,15 @@ import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
 import { BotIdentityTab } from "./bots/BotIdentityTab";
 import { BotOverviewTab } from "./bots/BotOverviewTab";
 import { NewBotDialog } from "./bots/NewBotDialog";
-import { BOT_WORKSPACE_TABS, type BotDetailData, type BotWorkspaceTab, resolveNodeName, type WebhookDeliveriesMap } from "./bots/types";
+import {
+	BOT_PRESET_LABEL,
+	BOT_WORKSPACE_TABS,
+	type BotDetailData,
+	type BotWorkspaceTab,
+	isBotPaused,
+	resolveBotPreset,
+	type WebhookDeliveriesMap,
+} from "./bots/types";
 import type { UnreadTurn } from "./inbox";
 import type { HarnessModelProvider } from "./modelPreferences";
 import { SidebarSearch } from "./SidebarSearch";
@@ -47,12 +62,14 @@ import { SidebarHeader, useSidebarSearch } from "./sidebarShared";
 
 export type { BotChatSpawnInput } from "./bots/BotChatTab";
 export { NewBotDialog } from "./bots/NewBotDialog";
-export type { BotDetailData, BotWorkspaceTab, WebhookDeliveriesMap } from "./bots/types";
-
+export type { BotDetailData, BotViewRecord, BotWorkspaceTab, WebhookDeliveriesMap } from "./bots/types";
 
 export interface BotsSidebarProps {
-	bots: readonly BotRecord[];
-	nodes: readonly NodeView[];
+	bots: readonly CloudBotRecord[];
+	/** Optional for backward compatibility; Cloud Bots require zero host nodes. */
+	nodes?: readonly NodeView[];
+	/** Optional logical Projects passed through to `NewBotDialog`. */
+	projects?: readonly LogicalProject[];
 	selectedBotId?: string;
 	loading?: boolean;
 	/** By bot: how the unread turn of the chat ended that its page opens. */
@@ -75,6 +92,7 @@ function UnreadMark({ how }: { how: UnreadTurn }) {
 export function BotsSidebar({
 	bots,
 	nodes,
+	projects,
 	selectedBotId,
 	loading = false,
 	unreadChats,
@@ -86,19 +104,19 @@ export function BotsSidebar({
 	const [createOpen, setCreateOpen] = useState(false);
 	const listRef = useRef<HTMLDivElement>(null);
 
-	const nodeById = useMemo(() => new Map(nodes.map((n) => [n.info.id, n] as const)), [nodes]);
 	const needle = query.trim().toLowerCase();
 	const filtered = useMemo(() => {
 		if (!needle) return bots;
 		return bots.filter((bot) => {
-			const hostName = bot.hostNodeId ? (nodeById.get(bot.hostNodeId)?.info.name ?? bot.hostNodeId) : "";
+			const presetLabel = BOT_PRESET_LABEL[resolveBotPreset(bot)].toLowerCase();
 			return (
 				bot.name.toLowerCase().includes(needle) ||
 				bot.slug.toLowerCase().includes(needle) ||
-				hostName.toLowerCase().includes(needle)
+				presetLabel.includes(needle) ||
+				(bot.description ?? "").toLowerCase().includes(needle)
 			);
 		});
-	}, [bots, needle, nodeById]);
+	}, [bots, needle]);
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-bots-sidebar="">
@@ -139,9 +157,8 @@ export function BotsSidebar({
 					<ul className="space-y-0.5">
 						{filtered.map((bot) => {
 							const active = bot.id === selectedBotId;
-							const host = bot.hostNodeId ? nodeById.get(bot.hostNodeId) : undefined;
-							const online = Boolean(host?.info.online);
-							const hostName = host?.info.name ?? (bot.hostNodeId || "Unassigned");
+							const paused = isBotPaused(bot);
+							const preset = resolveBotPreset(bot);
 							const needsCount = bot.openNeedsCount ?? 0;
 							const unread = unreadChats?.get(bot.id);
 							return (
@@ -157,18 +174,19 @@ export function BotsSidebar({
 										<span
 											className={cx(
 												"mt-[5px] size-2 shrink-0 self-start rounded-full",
-												!bot.enabled ? "bg-subtle/60" : online ? "bg-green-glyph" : "bg-subtle",
+												paused ? "bg-yellow-glyph" : "bg-green-glyph",
 											)}
-											title={!bot.enabled ? "Paused" : online ? `${hostName} online` : `${hostName} offline`}
+											title={paused ? "Paused" : "Active"}
 											aria-hidden="true"
 										/>
 										<span className="min-w-0 flex-1">
 											<span className={cx("block truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
 												{sanitize(bot.name)}
 											</span>
-											<span className="flex min-w-0 text-meta text-subtle">
-												<span className="min-w-0 truncate">{sanitize(hostName)}</span>
-												<span className="shrink-0 whitespace-pre">{!bot.enabled ? " · Paused" : bot.hostNodeId && !online ? " · Offline" : ""}</span>
+											<span className="flex min-w-0 items-center text-meta text-subtle">
+												<span className="min-w-0 truncate font-mono">@{sanitize(bot.slug)}</span>
+												<span className="shrink-0 whitespace-pre"> · {BOT_PRESET_LABEL[preset]}</span>
+												<span className="shrink-0 whitespace-pre">{paused ? " · Paused" : " · Active"}</span>
 												{unread && <UnreadMark how={unread} />}
 											</span>
 										</span>
@@ -188,15 +206,37 @@ export function BotsSidebar({
 				)}
 			</div>
 
-			<NewBotDialog open={createOpen} nodes={nodes} onOpenChange={setCreateOpen} onCreate={onCreateBot} />
+			<NewBotDialog
+				open={createOpen}
+				{...(nodes ? { nodes } : {})}
+				{...(projects ? { projects } : {})}
+				onOpenChange={setCreateOpen}
+				onCreate={onCreateBot}
+			/>
 		</div>
 	);
 }
 
+interface LocalBotOverride {
+	paused?: boolean;
+	botEpoch?: number;
+	pauseStatus?: BotPauseDrainStatus | null;
+	projectIds?: readonly string[];
+	conversations?: readonly BotConversationSummary[];
+}
+
 export interface BotsCanvasProps {
-	bots: readonly BotRecord[];
-	detail: BotDetailData | null;
-	nodes: readonly NodeView[];
+	bots: readonly CloudBotRecord[];
+	detail: BotDetailData<CloudBotRecord> | null;
+	nodes?: readonly NodeView[];
+	projects?: readonly LogicalProject[];
+	cloudClient?: CloudApiClient | null;
+	/** Authoritative Cloud model providers from `GET /api/v1/cloud/models`. */
+	cloudProviders?: readonly HarnessModelProvider[];
+	/** Whether the server advertises Cloud SSE streaming (`capabilities.has("sse")`). */
+	sseSupported?: boolean;
+	selectedConversationId?: string;
+	onSelectConversation?: (convId: string | undefined) => void;
 	loading?: boolean;
 	error?: string | null;
 	onDismissError?: () => void;
@@ -211,29 +251,35 @@ export interface BotsCanvasProps {
 	onCreateBot: (input: CreateBotRequest) => Promise<void>;
 	onUpdateBot: (botId: string, input: UpdateBotRequest) => Promise<void>;
 	onDeleteBot: (botId: string) => Promise<void>;
-	onUndoMemory: (botId: string) => Promise<void>;
+	onPauseBot?: (botId: string) => Promise<BotPauseActionResult | void>;
+	onResumeBot?: (botId: string) => Promise<BotResumeActionResult | void>;
+	onRefreshPauseStatus?: (botId: string) => Promise<BotPauseDrainStatus | null | void>;
+	onGrantProject?: (botId: string, projectId: string) => Promise<void>;
+	onRevokeProject?: (botId: string, projectId: string) => Promise<void>;
+	/** Retained optional for legacy caller compatibility. */
+	onUndoMemory?: (botId: string) => Promise<void>;
 	onCreateAutomation: (botId: string, input: CreateBotAutomationRequest) => Promise<void>;
 	onUpdateAutomation: (botId: string, autoId: string, input: UpdateBotAutomationRequest) => Promise<void>;
 	onDeleteAutomation: (botId: string, autoId: string) => Promise<void>;
-	onTriggerRun: (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => Promise<void>;
+	onTriggerRun?: (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => Promise<void>;
 	onStopRun?: (botId: string, runId: string) => Promise<void>;
 	onCreateWebhook: (botId: string, input: CreateBotWebhookRequest) => Promise<BotWebhookSecretResponse>;
 	onUpdateWebhook: (botId: string, hookId: string, input: UpdateBotWebhookRequest) => Promise<void>;
 	onDeleteWebhook: (botId: string, hookId: string) => Promise<void>;
 	onRotateWebhook: (botId: string, hookId: string) => Promise<BotWebhookSecretResponse>;
-	onLoadDeliveries: (botId: string, hookId: string) => Promise<readonly BotWebhookDeliveryRecord[]>;
+	onLoadDeliveries: (botId: string, hookId: string) => Promise<readonly CloudBotWebhookDelivery[]>;
 	onResolveNeed: (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => Promise<void>;
-	onSpawnBotChat: (nodeId: string, botId: string, input: BotChatSpawnInput) => Promise<void>;
-	onAttachAgent: (nodeId: string, agentId: string) => void;
-	onDetachAgent: (nodeId: string, agentId: string) => void;
+	/** Retained optional for legacy caller/test compatibility; Cloud Bot chat runs via `CloudApiClient`. */
+	onSpawnBotChat?: (nodeId: string, botId: string, input: BotChatSpawnInput) => Promise<void>;
+	onAttachAgent?: (nodeId: string, agentId: string) => void;
+	onDetachAgent?: (nodeId: string, agentId: string) => void;
 	onLoadMoreEntries?: (nodeId: string, agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
 	onReadContextDetails?: (nodeId: string, agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
-	onCommandAgent: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
+	onCommandAgent?: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarmAgent?: (nodeId: string, agentId: string) => void;
-	onRespondAgent: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
-	onStopAgent: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
-	/** The way to dismiss the notice of a restart on a node; undefined for a node that is too old for it. */
+	onRespondAgent?: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
+	onStopAgent?: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
 	dismissInterruptionOn?: (nodeId: string) => ((agentId: string) => Promise<void>) | undefined;
 	onStopAgentTask?: (nodeId: string, agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onChangeServiceTier?: (nodeId: string, agentId: string, tier: ServiceTier) => void | Promise<void>;
@@ -243,7 +289,13 @@ export interface BotsCanvasProps {
 export function BotsCanvas({
 	bots,
 	detail,
-	nodes,
+	nodes = [],
+	projects,
+	cloudClient,
+	cloudProviders,
+	sseSupported = false,
+	selectedConversationId,
+	onSelectConversation,
 	loading = false,
 	error,
 	onDismissError,
@@ -253,12 +305,15 @@ export function BotsCanvas({
 	providersByNode,
 	clientRoleOf,
 	resolveCommands,
-	storeOwnedOptimistic = false,
 	onConnectProvider,
 	onCreateBot,
 	onUpdateBot,
 	onDeleteBot,
-	onUndoMemory,
+	onPauseBot,
+	onResumeBot,
+	onRefreshPauseStatus,
+	onGrantProject,
+	onRevokeProject,
 	onCreateAutomation,
 	onUpdateAutomation,
 	onDeleteAutomation,
@@ -271,34 +326,197 @@ export function BotsCanvas({
 	onLoadDeliveries,
 	onResolveNeed,
 	onSpawnBotChat,
-	onAttachAgent,
-	onDetachAgent,
-	onLoadMoreEntries,
-	onReadEntry,
-	onReadContextDetails,
-	onCommandAgent,
-	onPrewarmAgent,
-	onRespondAgent,
-	onStopAgent,
-	dismissInterruptionOn,
-	onStopAgentTask,
-	onChangeServiceTier: _onChangeServiceTier,
 	onSelectChatroom,
 }: BotsCanvasProps) {
+	const api = useContext(ApiContext);
+	const resolvedCloudClient = useMemo(() => cloudClient ?? (api ? new CloudApiClient(api) : null), [api, cloudClient]);
 	const topBar = useTopBar();
 	const [createOpen, setCreateOpen] = useState(false);
+	const [localConvId, setLocalConvId] = useState<string | undefined>(undefined);
+	const [overridesByBot, setOverridesByBot] = useState<Record<string, LocalBotOverride>>({});
+	const [loadedCloudProviders, setLoadedCloudProviders] = useState<readonly HarnessModelProvider[]>([]);
 
-	const bot = detail?.bot ?? null;
+	// Load `/api/v1/cloud/models` on demand when Chat tab is open and caller did not supply `cloudProviders`.
+	useEffect(() => {
+		if (activeTab !== "chat" || cloudProviders !== undefined || !resolvedCloudClient) return;
+		let cancelled = false;
+		void resolvedCloudClient
+			.listModels()
+			.then((res) => {
+				if (!cancelled && Array.isArray(res?.providers)) {
+					setLoadedCloudProviders(res.providers);
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [activeTab, cloudProviders, resolvedCloudClient]);
+
+	const rawBot = detail?.bot ?? null;
+	const botId = rawBot?.id;
+
+	// Clear stale local overrides when the bot prop updates from the server.
+	useEffect(() => {
+		if (!botId) return;
+		setLocalConvId(undefined);
+	}, [botId]);
+
+	const activeConvId = selectedConversationId !== undefined ? selectedConversationId : localConvId;
+	const handleSelectConv = useCallback(
+		(convId: string | undefined) => {
+			setLocalConvId(convId);
+			onSelectConversation?.(convId);
+		},
+		[onSelectConversation],
+	);
+
+	const handleOpenConversation = useCallback(
+		(convId: string) => {
+			handleSelectConv(convId);
+			onSelectTab("chat");
+		},
+		[handleSelectConv, onSelectTab],
+	);
+
+	const handleOpenChat = useCallback(() => {
+		onSelectTab("chat");
+	}, [onSelectTab]);
+
+	const override = botId ? overridesByBot[botId] : undefined;
+	const bot = useMemo<CloudBotRecord | null>(() => {
+		if (!rawBot) return null;
+		return {
+			...rawBot,
+			...(override?.paused !== undefined ? { paused: override.paused } : {}),
+			...(override?.botEpoch !== undefined ? { botEpoch: override.botEpoch } : {}),
+			...(override?.projectIds !== undefined ? { projectIds: [...override.projectIds] } : {}),
+		};
+	}, [override, rawBot]);
+
+	const effectivePauseStatus = override && "pauseStatus" in override ? (override.pauseStatus ?? null) : (detail?.pauseStatus ?? null);
+	const effectiveProjectIds = override?.projectIds ?? detail?.projectIds ?? bot?.projectIds ?? [];
+	const effectiveConversations = useMemo<readonly BotConversationSummary[]>(() => {
+		const base = detail?.conversations ?? [];
+		const added = override?.conversations ?? [];
+		if (added.length === 0) return base;
+		const map = new Map<string, BotConversationSummary>();
+		for (const c of base) map.set(c.id, c);
+		for (const c of added) map.set(c.id, c);
+		return [...map.values()];
+	}, [detail?.conversations, override?.conversations]);
+
 	const hostNode = useMemo(() => (bot?.hostNodeId ? nodes.find((n) => n.info.id === bot.hostNodeId) : undefined), [bot?.hostNodeId, nodes]);
 	const nodeNames = useMemo(() => nodes.map((n) => ({ id: n.info.id, name: n.info.name })), [nodes]);
-	const hostCanRpc = Boolean(hostNode && hostNode.link.kind === "ready");
 
 	const openNeedsCount = useMemo(() => {
 		if (!detail) return 0;
 		return detail.needs.filter((item) => item.status === "open").length;
 	}, [detail]);
 
-	const hostProviders = hostNode && providersByNode ? (providersByNode.get(hostNode.info.id) ?? []) : [];
+	const chatProviders = useMemo(() => {
+		const cloudCatalog = cloudProviders && cloudProviders.length > 0 ? cloudProviders : loadedCloudProviders;
+		if (cloudCatalog.length > 0) return cloudCatalog;
+		if (hostNode && providersByNode) return providersByNode.get(hostNode.info.id) ?? [];
+		if (providersByNode) {
+			for (const list of providersByNode.values()) {
+				if (list.length > 0) return list;
+			}
+		}
+		return [];
+	}, [cloudProviders, hostNode, loadedCloudProviders, providersByNode]);
+
+	const patchOverride = useCallback((id: string, patch: Partial<LocalBotOverride>) => {
+		setOverridesByBot((prev) => ({
+			...prev,
+			[id]: { ...(prev[id] ?? {}), ...patch },
+		}));
+	}, []);
+
+	const handlePauseBot = useCallback(async () => {
+		if (!bot) return;
+		const res = onPauseBot ? await onPauseBot(bot.id) : api ? await api.pauseBot(bot.id) : undefined;
+		if (res && typeof res === "object" && "drainStatus" in res) {
+			patchOverride(bot.id, { paused: true, botEpoch: res.botEpoch, pauseStatus: res.drainStatus });
+		} else {
+			patchOverride(bot.id, { paused: true });
+		}
+		return res;
+	}, [api, bot, onPauseBot, patchOverride]);
+
+	const handleResumeBot = useCallback(async () => {
+		if (!bot) return;
+		const res = onResumeBot ? await onResumeBot(bot.id) : api ? await api.resumeBot(bot.id) : undefined;
+		if (res && typeof res === "object" && "botEpoch" in res) {
+			patchOverride(bot.id, { paused: false, botEpoch: res.botEpoch, pauseStatus: null });
+		} else {
+			patchOverride(bot.id, { paused: false, pauseStatus: null });
+		}
+		return res;
+	}, [api, bot, onResumeBot, patchOverride]);
+
+	const handleRefreshPauseStatus = useCallback(async () => {
+		if (!bot) return null;
+		const next = onRefreshPauseStatus ? await onRefreshPauseStatus(bot.id) : api ? await api.botPauseStatus(bot.id) : null;
+		if (next) {
+			patchOverride(bot.id, { paused: next.paused, botEpoch: next.botEpoch, pauseStatus: next });
+		}
+		return next;
+	}, [api, bot, onRefreshPauseStatus, patchOverride]);
+
+	const handleGrantProject = useCallback(
+		async (projectId: string) => {
+			if (!bot) return;
+			if (onGrantProject) {
+				await onGrantProject(bot.id, projectId);
+				if (!effectiveProjectIds.includes(projectId)) {
+					patchOverride(bot.id, { projectIds: [...effectiveProjectIds, projectId] });
+				}
+			} else if (api) {
+				const res = await api.grantBotProject(bot.id, projectId);
+				patchOverride(bot.id, { projectIds: res.projectIds });
+			}
+		},
+		[api, bot, effectiveProjectIds, onGrantProject, patchOverride],
+	);
+
+	const handleRevokeProject = useCallback(
+		async (projectId: string) => {
+			if (!bot) return;
+			if (onRevokeProject) {
+				await onRevokeProject(bot.id, projectId);
+				patchOverride(bot.id, { projectIds: effectiveProjectIds.filter((id) => id !== projectId) });
+			} else if (api) {
+				const res = await api.revokeBotProject(bot.id, projectId);
+				patchOverride(bot.id, { projectIds: res.projectIds });
+			}
+		},
+		[api, bot, effectiveProjectIds, onRevokeProject, patchOverride],
+	);
+
+	const handleConversationCreated = useCallback(
+		(conv: CloudConversationSummary) => {
+			if (!bot) return;
+			const summary: BotConversationSummary = {
+				id: conv.id,
+				sessionId: conv.sessionId,
+				name: conv.name,
+				lifecycleState: conv.lifecycleState,
+				status: conv.status,
+				projectId: conv.projectId ?? null,
+				ownerKind: conv.ownerKind ?? "bot_persistent",
+				botId: conv.botId ?? bot.id,
+				createdAt: conv.createdAt,
+				updatedAt: conv.updatedAt,
+				lastTurnAt: conv.lastTurnAt ?? null,
+				lastError: conv.lastError ?? null,
+			};
+			patchOverride(bot.id, {
+				conversations: [summary, ...effectiveConversations.filter((c) => c.id !== conv.id)],
+			});
+		},
+		[bot, effectiveConversations, patchOverride],
+	);
 
 	const errorBar = error && (
 		<div className="shrink-0 border-b border-line bg-red-soft px-4 py-2 text-meta text-red" role="alert" data-bots-error="">
@@ -316,7 +534,11 @@ export function BotsCanvas({
 	if (!bot) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="">
-				<header className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")} data-bots-top-strip="" {...topBar.attrs}>
+				<header
+					className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")}
+					data-bots-top-strip=""
+					{...topBar.attrs}
+				>
 					<ShowSidebarButton />
 					<span className="text-ui font-semibold text-ink">Bots</span>
 				</header>
@@ -335,9 +557,8 @@ export function BotsCanvas({
 								{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}
 							</h2>
 							<p className="text-talk text-muted">
-								Named autonomous assistants with portable <code className="code-chip">SOUL.md</code> and{" "}
-								<code className="code-chip">MEMORY.md</code>, runtime-enforced permissions, schedules, signed webhooks, and a cross-machine
-								Needs you inbox.
+								Cloud Bots with a bounded <code className="code-chip">SOUL.md</code> persona, IAM presets, schedules, ingest-filtered
+								webhooks, and direct Cloud conversations.
 							</p>
 							<div className="pt-1">
 								<Button type="button" size="md" onClick={() => setCreateOpen(true)} data-empty-new-bot="">
@@ -348,46 +569,62 @@ export function BotsCanvas({
 						</div>
 					)}
 				</div>
-				<NewBotDialog open={createOpen} nodes={nodes} onOpenChange={setCreateOpen} onCreate={onCreateBot} />
+				<NewBotDialog
+					open={createOpen}
+					nodes={nodes}
+					{...(projects ? { projects } : {})}
+					onOpenChange={setCreateOpen}
+					onCreate={onCreateBot}
+				/>
 			</div>
 		);
 	}
 
-	const hostName = resolveNodeName(nodes, bot.hostNodeId);
-	const hostOnline = Boolean(hostNode?.info.online);
+	const paused = isBotPaused(bot);
+	const preset = resolveBotPreset(bot);
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="" data-bot-id={bot.id}>
-			{/* 44px calm top strip with Bot name, Host Machine Switcher, and 4 borderless tabs */}
+			{/* 44px calm top strip with Bot name, @slug, Cloud status, IAM preset pill, and 4 borderless tabs */}
 			<header
-				className={cx("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3", topBar.className ?? "pl-4")}
+				className={cx(
+					"flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3",
+					topBar.className ?? "pl-4",
+				)}
 				data-bots-top-strip=""
 				{...topBar.attrs}
 			>
-				<div className="flex min-w-0 items-center gap-1.5">
+				<div className="flex min-w-0 items-center gap-2">
 					<ShowSidebarButton />
 					<h1 className="min-w-0 truncate text-ui font-semibold text-ink" data-bot-title="">
 						{sanitize(bot.name)}
 					</h1>
 
-					{!bot.enabled && (
-						<span className="shrink-0 rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-subtle">Paused</span>
-					)}
+					<span className="shrink-0 font-mono text-meta text-subtle" data-bot-slug-badge="">
+						@{sanitize(bot.slug)}
+					</span>
 
 					<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
-					{/* Host Machine Status */}
+					{/* Cloud Bot Active / Paused status pill */}
 					<span
-						className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-sm px-2 text-ui text-muted"
-						data-bot-host-badge=""
+						className={cx(
+							"inline-flex h-5 shrink-0 items-center gap-1.5 rounded-xs px-1.5 text-meta font-medium",
+							paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
+						)}
+						data-bot-status-badge=""
 					>
-						<span
-							className={cx("size-1.5 shrink-0 rounded-full", bot.hostNodeId ? (hostOnline ? "bg-green-glyph" : "bg-subtle") : "bg-subtle/60")}
-							aria-hidden="true"
-						/>
-						<Server {...uiIcon(14)} className="shrink-0 text-muted" />
-						<span className="min-w-0 truncate text-ink">{sanitize(hostName)}</span>
-						{bot.hostNodeId && !hostOnline && <span className="shrink-0 text-meta text-subtle">offline</span>}
+						<span className={cx("size-1.5 rounded-full", paused ? "bg-yellow-glyph" : "bg-green-glyph")} aria-hidden="true" />
+						<span>{paused ? "Paused" : "Active"}</span>
+					</span>
+
+					{/* IAM Preset pill */}
+					<span
+						className="inline-flex h-5 shrink-0 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted"
+						data-bot-preset-badge={preset}
+					>
+						<Shield {...uiIcon(14)} />
+						<span>{BOT_PRESET_LABEL[preset]}</span>
 					</span>
 				</div>
 
@@ -426,32 +663,21 @@ export function BotsCanvas({
 				<BotChatTab
 					key={bot.id}
 					bot={bot}
+					cloudClient={resolvedCloudClient}
+					conversations={effectiveConversations}
+					selectedConversationId={activeConvId}
+					onSelectConversation={handleSelectConv}
+					onConversationCreated={handleConversationCreated}
+					{...(projects ? { projects } : {})}
+					grantedProjectIds={effectiveProjectIds}
+					sseSupported={sseSupported}
 					hostNode={hostNode}
-					chatAgent={undefined}
-					chatThread={undefined}
-					providers={hostProviders}
+					providers={chatProviders}
 					clientRole={hostNode && clientRoleOf ? clientRoleOf(hostNode.info.id) : undefined}
-					mutationMeta={undefined}
 					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, undefined) : undefined}
-					storeOwnedOptimistic={storeOwnedOptimistic}
-					onConnectProvider={hostNode && onConnectProvider ? (providerId) => onConnectProvider(hostNode.info.id, providerId) : undefined}
-					onSpawnChat={(input) => (hostNode ? onSpawnBotChat(hostNode.info.id, bot.id, input) : Promise.resolve())}
-					onAttach={(agentId) => hostNode && onAttachAgent(hostNode.info.id, agentId)}
-					onDetach={(agentId) => hostNode && onDetachAgent(hostNode.info.id, agentId)}
-					onLoadMore={
-						hostNode && onLoadMoreEntries ? (agentId, beforeEntryId) => onLoadMoreEntries(hostNode.info.id, agentId, beforeEntryId) : undefined
-					}
-					onReadEntry={hostNode && onReadEntry ? (agentId, entryId) => onReadEntry(hostNode.info.id, agentId, entryId) : undefined}
-					onReadContextDetails={
-						hostNode && onReadContextDetails ? (agentId, category) => onReadContextDetails(hostNode.info.id, agentId, category) : undefined
-					}
-					onCommand={(agentId, command) => (hostNode ? onCommandAgent(hostNode.info.id, agentId, command) : Promise.resolve())}
-					onPrewarm={hostNode && onPrewarmAgent ? (agentId) => onPrewarmAgent(hostNode.info.id, agentId) : undefined}
-					onRespond={(agentId, reqId, resp) => (hostNode ? onRespondAgent(hostNode.info.id, agentId, reqId, resp) : Promise.resolve())}
-					onStop={(agentId, signal) => (hostNode ? onStopAgent(hostNode.info.id, agentId, signal) : Promise.resolve())}
-					onDismissInterruption={hostNode ? dismissInterruptionOn?.(hostNode.info.id) : undefined}
-					onStopTask={
-						hostNode && onStopAgentTask ? (agentId, target) => onStopAgentTask(hostNode.info.id, agentId, target) : undefined
+					onConnectProvider={onConnectProvider ? (providerId) => onConnectProvider(hostNode?.info.id ?? "cloud", providerId) : undefined}
+					onSpawnChat={
+						onSpawnBotChat ? (input) => onSpawnBotChat(hostNode?.info.id ?? "cloud", bot.id, input) : undefined
 					}
 				/>
 			)}
@@ -460,11 +686,16 @@ export function BotsCanvas({
 				<BotOverviewTab
 					bot={bot}
 					nodes={nodes}
+					{...(projects ? { projects } : {})}
+					grantedProjectIds={effectiveProjectIds}
+					pauseStatus={effectivePauseStatus}
+					conversations={effectiveConversations}
 					runs={detail?.runs ?? []}
 					needs={detail?.needs ?? []}
 					automations={detail?.automations ?? []}
-					hostCanRpc={hostCanRpc}
-					onTriggerRun={(input) => onTriggerRun(bot.id, input)}
+					onOpenConversation={handleOpenConversation}
+					onOpenChat={handleOpenChat}
+					onTriggerRun={onTriggerRun ? (input) => onTriggerRun(bot.id, input) : undefined}
 					onResolveNeed={(needId, status, resolution) => onResolveNeed(bot.id, needId, status, resolution)}
 					onStopRun={onStopRun ? (runId) => onStopRun(bot.id, runId) : undefined}
 				/>
@@ -476,18 +707,18 @@ export function BotsCanvas({
 					automations={detail?.automations ?? []}
 					webhooks={detail?.webhooks ?? []}
 					deliveriesByWebhook={deliveriesByWebhook}
-					hostCanRpc={hostCanRpc}
+					{...(projects ? { projects } : {})}
+					onOpenConversation={handleOpenConversation}
 					onCreateAutomation={(input) => onCreateAutomation(bot.id, input)}
 					onUpdateAutomation={(autoId, input) => onUpdateAutomation(bot.id, autoId, input)}
 					onDeleteAutomation={(autoId) => onDeleteAutomation(bot.id, autoId)}
-					onTriggerRun={(input) => onTriggerRun(bot.id, input)}
+					onTriggerRun={onTriggerRun ? (input) => onTriggerRun(bot.id, input) : undefined}
 					onCreateWebhook={(input) => onCreateWebhook(bot.id, input)}
 					onUpdateWebhook={(hookId, input) => onUpdateWebhook(bot.id, hookId, input)}
 					onDeleteWebhook={(hookId) => onDeleteWebhook(bot.id, hookId)}
 					onRotateWebhook={(hookId) => onRotateWebhook(bot.id, hookId)}
 					onLoadDeliveries={(hookId) => onLoadDeliveries(bot.id, hookId)}
 					onUpdateBot={(input) => onUpdateBot(bot.id, input)}
-					onUndoMemory={() => onUndoMemory(bot.id)}
 				/>
 			)}
 
@@ -495,10 +726,17 @@ export function BotsCanvas({
 				<BotIdentityTab
 					key={bot.id}
 					bot={bot}
-					pauseStatus={detail?.pauseStatus ?? null}
+					pauseStatus={effectivePauseStatus}
+					slugs={detail?.slugs}
+					{...(projects ? { projects } : {})}
+					grantedProjectIds={effectiveProjectIds}
 					nodes={nodeNames}
 					onUpdateBot={(input) => onUpdateBot(bot.id, input)}
-					onUndoMemory={() => onUndoMemory(bot.id)}
+					onPauseBot={onPauseBot || api ? handlePauseBot : undefined}
+					onResumeBot={onResumeBot || api ? handleResumeBot : undefined}
+					onRefreshPauseStatus={onRefreshPauseStatus || api ? handleRefreshPauseStatus : undefined}
+					onGrantProject={onGrantProject || api ? handleGrantProject : undefined}
+					onRevokeProject={onRevokeProject || api ? handleRevokeProject : undefined}
 					onDeleteBot={() => onDeleteBot(bot.id)}
 					{...(onSelectChatroom ? { onSelectChatroom } : {})}
 				/>

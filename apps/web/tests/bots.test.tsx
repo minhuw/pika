@@ -1,22 +1,18 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PikaApi } from "../src/lib/api";
+import { type CloudBotAutomation, type CloudBotRecord, type CloudBotWebhook, PikaApi } from "../src/lib/api";
 import type { AgentThreadState, NodeView } from "../src/nodes/client";
 import type {
 	AgentInfo,
-	BotAutomation,
 	BotNeedRecord,
-	BotRecord,
 	BotRunRecord,
 	BotWebhookDeliveryRecord,
-	BotWebhookRecord,
 } from "../src/nodes/contract";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
 import { type BotDetailData, BotsCanvas, type BotsCanvasProps, BotsSidebar } from "../src/nodes/workspace/BotsView";
 import { parseLookAroundScheduleInput } from "../src/nodes/workspace/bots/BotAutomationsTab";
 import { resolveBotChatModelSelection } from "../src/nodes/workspace/bots/BotChatTab";
 import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
-import { renderHook } from "@testing-library/react";
 import { mergeBotNeeds, useBotsWorkspace } from "../src/pages/workspace/useBotsWorkspace";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { connectFakeClient, jsonResponse, makeAgent } from "./support/workspace";
@@ -26,7 +22,14 @@ beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 	Element.prototype.scrollIntoView = () => {};
 	if (typeof ResizeObserver === "undefined") {
-		vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
 	}
 });
 
@@ -52,7 +55,7 @@ const pickSelect = async (trigger: HTMLElement, optionLabel: string) => {
 const NOW_MS = Date.now() - 60_000;
 const EXPIRES_MS = Date.now() + 86_400_000;
 
-function sampleBot(overrides: Partial<BotRecord> = {}): BotRecord {
+function sampleBot(overrides: Partial<CloudBotRecord> = {}): CloudBotRecord {
 	return {
 		id: "bot_1",
 		slug: "release-shepherd",
@@ -61,15 +64,13 @@ function sampleBot(overrides: Partial<BotRecord> = {}): BotRecord {
 		hostNodeId: "n1",
 		hostGeneration: 1,
 		soulMd: "# Release Shepherd\n\nWatch CI and propose fixes.",
-		memoryMd: "## Facts\n- Keep pika last in manifest.",
-		hasUndo: true,
+		preset: "proposer",
+		paused: false,
+		botEpoch: 1,
+		projectIds: [],
 		permissionMode: "propose-only",
 		defaultModel: "claude-sonnet-4-5",
 		defaultThinking: "medium",
-		defaultCwd: "/home/dev/pika",
-		chatrooms: ["ops"],
-		lookAround: { enabled: false, scheduleSpec: "0 */4 * * *", targets: ["crates/pika-server"], maxProposalsPerDay: 3 },
-		memoryUpkeep: { enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC" },
 		enabled: true,
 		revision: 2,
 		createdAt: NOW_MS,
@@ -79,7 +80,7 @@ function sampleBot(overrides: Partial<BotRecord> = {}): BotRecord {
 	};
 }
 
-function sampleAutomation(overrides: Partial<BotAutomation> = {}): BotAutomation {
+function sampleAutomation(overrides: Partial<CloudBotAutomation> = {}): CloudBotAutomation {
 	return {
 		id: "auto_1",
 		botId: "bot_1",
@@ -88,9 +89,12 @@ function sampleAutomation(overrides: Partial<BotAutomation> = {}): BotAutomation
 		triggerKind: "cron",
 		scheduleSpec: "0 9 * * 1-5",
 		timezone: "UTC",
+		conversationMode: "persistent",
+		overlapPolicy: "skip",
 		permissionMode: null,
 		enabled: true,
 		maxTurns: 16,
+		missedRunGraceMin: 60,
 		lastRunAt: NOW_MS,
 		lastStatus: "succeeded",
 		createdAt: NOW_MS,
@@ -99,7 +103,7 @@ function sampleAutomation(overrides: Partial<BotAutomation> = {}): BotAutomation
 	};
 }
 
-function sampleWebhook(overrides: Partial<BotWebhookRecord> = {}): BotWebhookRecord {
+function sampleWebhook(overrides: Partial<CloudBotWebhook> = {}): CloudBotWebhook {
 	return {
 		id: "wh_1",
 		botId: "bot_1",
@@ -191,7 +195,7 @@ function makeNode(
 
 function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanvasProps {
 	const bot = sampleBot();
-	const detail: BotDetailData = {
+	const detail: BotDetailData<CloudBotRecord> = {
 		bot,
 		automations: [sampleAutomation()],
 		webhooks: [sampleWebhook()],
@@ -217,7 +221,6 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		onCreateBot: vi.fn(async () => {}),
 		onUpdateBot: vi.fn(async () => {}),
 		onDeleteBot: vi.fn(async () => {}),
-		onUndoMemory: vi.fn(async () => {}),
 		onCreateAutomation: vi.fn(async () => {}),
 		onUpdateAutomation: vi.fn(async () => {}),
 		onDeleteAutomation: vi.fn(async () => {}),
@@ -285,7 +288,7 @@ describe("PikaApi /api/v1/bots/* HTTP client", () => {
 		const api = new PikaApi("", fetcher);
 		expect((await api.bots()).bots).toHaveLength(1);
 		expect((await api.bot("bot_1")).webhooks).toHaveLength(1);
-		expect((await api.createBot({ name: "Release Shepherd", slug: "release-shepherd", permissionMode: "propose-only" })).id).toBe("bot_1");
+		expect((await api.createBot({ name: "Release Shepherd", slug: "release-shepherd", preset: "proposer" })).id).toBe("bot_1");
 		expect((await api.updateBot("bot_1", { name: "Renamed" })).name).toBe("Renamed");
 		expect((await api.moveBot("bot_1", "n2")).hostNodeId).toBe("n2");
 		expect((await api.undoBotMemory("bot_1")).hasUndo).toBe(false);
@@ -349,19 +352,18 @@ describe("the link to a bot (`?bot=`)", () => {
 });
 
 describe("BotsSidebar & NewBotDialog", () => {
-	it("renders bot rows with host badge, paused state, and Needs you count, and creates a bot with auto-derived slug", async () => {
+	it("renders Cloud Bot rows with @slug, IAM preset, status, and Needs you count, and creates a bot with 0 nodes", async () => {
 		const onSelectBot = vi.fn();
 		const onCreateBot = vi.fn(async () => {});
 		const bots = [
-			sampleBot({ id: "b1", name: "Release Shepherd", hostNodeId: "n1", openNeedsCount: 2 }),
-			sampleBot({ id: "b2", name: "Docs Gardener", slug: "docs-gardener", hostNodeId: "n2", enabled: false, openNeedsCount: 0 }),
+			sampleBot({ id: "b1", name: "Release Shepherd", slug: "release-shepherd", preset: "proposer", openNeedsCount: 2 }),
+			sampleBot({ id: "b2", name: "Docs Gardener", slug: "docs-gardener", preset: "reader", paused: true, openNeedsCount: 0 }),
 		];
-		const nodes = [makeNode("n1", "mac-studio"), makeNode("n2", "gpu-dev-01", { online: false })];
 
 		render(
 			<BotsSidebar
 				bots={bots}
-				nodes={nodes}
+				nodes={[]}
 				selectedBotId="b1"
 				onSelectBot={onSelectBot}
 				onCreateBot={onCreateBot}
@@ -371,11 +373,14 @@ describe("BotsSidebar & NewBotDialog", () => {
 		const row1 = q("[data-bot-row='b1']")!;
 		expect(row1.dataset.active).toBe("true");
 		expect(row1.textContent).toContain("Release Shepherd");
-		expect(row1.textContent).toContain("mac-studio");
+		expect(row1.textContent).toContain("@release-shepherd");
+		expect(row1.textContent).toContain("Proposer");
+		expect(row1.textContent).toContain("Active");
 		expect(q("[data-bot-needs-badge]", row1)?.textContent).toBe("2");
 
 		const row2 = q("[data-bot-row='b2']")!;
 		expect(row2.textContent).toContain("Paused");
+		expect(row2.textContent).toContain("Reader");
 		fireEvent.click(row2);
 		expect(onSelectBot).toHaveBeenCalledWith("b2");
 
@@ -383,9 +388,8 @@ describe("BotsSidebar & NewBotDialog", () => {
 		const dialog = await waitForEl("[data-new-bot-dialog]");
 		fireEvent.change(q<HTMLInputElement>("[data-new-bot-name]", dialog)!, { target: { value: "QA Triage Bot" } });
 		expect(q<HTMLInputElement>("[data-new-bot-slug]", dialog)?.value).toBe("qa-triage-bot");
-		expect(q("[data-new-bot-host]", dialog)?.textContent).toContain("mac-studio (online)");
-		expect(q("[data-new-bot-permission]", dialog)?.textContent).toContain("Propose only");
-		fireEvent.change(q<HTMLTextAreaElement>("[data-new-bot-purpose]", dialog)!, { target: { value: "Triage nightly flake logs." } });
+		expect(q("[data-new-bot-preset]", dialog)?.textContent).toContain("Proposer");
+		fireEvent.change(q<HTMLTextAreaElement>("[data-new-bot-soul]", dialog)!, { target: { value: "Triage nightly flake logs." } });
 		fireEvent.click(q("[data-new-bot-submit]", dialog)!);
 
 		await waitFor(() =>
@@ -393,8 +397,8 @@ describe("BotsSidebar & NewBotDialog", () => {
 				expect.objectContaining({
 					name: "QA Triage Bot",
 					slug: "qa-triage-bot",
-					hostNodeId: "n1",
-					permissionMode: "propose-only",
+					soulMd: "Triage nightly flake logs.",
+					preset: "proposer",
 					enabled: true,
 				}),
 			),
@@ -403,13 +407,16 @@ describe("BotsSidebar & NewBotDialog", () => {
 });
 
 describe("BotsCanvas 4-tab workspace", () => {
-	it("renders top strip with host badge and needs count without legacy MoveHostDialog switcher", () => {
+	it("renders Cloud Bot top strip with @slug, Active status, IAM preset pill, and needs count (no host machine badge)", () => {
 		const props = makeBotCanvasProps();
 		render(<BotsCanvas {...props} />);
 
 		expect(q("[data-bots-top-strip]")?.className).toContain("h-11");
 		expect(q("[data-bot-tab-needs-count]")?.textContent).toBe("1");
-		expect(q("[data-bot-host-badge]")?.textContent).toContain("mac-studio");
+		expect(q("[data-bot-slug-badge]")?.textContent).toBe("@release-shepherd");
+		expect(q("[data-bot-status-badge]")?.textContent).toContain("Active");
+		expect(q("[data-bot-preset-badge='proposer']")?.textContent).toContain("Proposer");
+		expect(q("[data-bot-host-badge]")).toBeNull();
 		expect(q("[data-bot-host-switcher]")).toBeNull();
 	});
 
@@ -444,10 +451,14 @@ describe("BotsCanvas 4-tab workspace", () => {
 			metadata: { failure },
 			createdAt: Date.now() - 3 * 86_400_000,
 		});
-		const missed = sampleNeed({ ...failed, id: "need_m", title: "Look around missed a run", metadata: { failure: { ...failure, kind: "missed", task: "__look_around__", triggerKind: "look_around", automationId: undefined } } });
+		const missed = sampleNeed({
+			...failed,
+			id: "need_m",
+			title: "Look around missed a run",
+			metadata: { failure: { ...failure, kind: "missed", task: "__look_around__", triggerKind: "look_around", automationId: undefined } },
+		});
 		const gone = sampleNeed({ ...failed, id: "need_gone", metadata: { failure: { ...failure, task: "auto_x", automationId: "auto_x" } } });
 		const hook = sampleNeed({ ...failed, id: "need_h", title: "PR triage failed", metadata: { failure: { ...failure, task: "webhook:auto_1", triggerKind: "webhook" } } });
-		// What an older app and an older node make of it: a suggestion with a title, a text, and Resolve.
 		const broken = sampleNeed({ ...failed, id: "need_old", metadata: { failure: { kind: "later" } } });
 		const props = makeBotCanvasProps();
 		props.detail = { ...props.detail!, runs: [], needs: [failed, missed, gone, hook, broken] };
@@ -463,7 +474,6 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_f", "dismissed", undefined));
 		expect(q("[data-bot-need-run-again='need_gone']")).toBeNull();
 		expect(q("[data-bot-need-dismiss='need_gone']")).not.toBeNull();
-		// An older node does not say which events were lost.
 		expect(q("[data-bot-need-row='need_h']")!.textContent).toContain("FailedPR triage failed");
 		expect(q("[data-bot-need-run-again='need_h']")).toBeNull();
 		expect(q("[data-bot-need-dismiss='need_h']")).not.toBeNull();
@@ -471,16 +481,24 @@ describe("BotsCanvas 4-tab workspace", () => {
 		expect(q("[data-bot-need-resolve='need_old']")).not.toBeNull();
 	});
 
-	it("runs the newest lost event of a webhook again, and only where that can be done", async () => {
+	it("runs the newest lost event of a webhook again when unexpired and enabled", async () => {
 		const lost = {
-			kind: "failed", task: "webhook:auto_1", triggerKind: "webhook", automationId: "auto_1", count: 3, lastAt: Date.now() - 60_000,
-			deliveries: [{ id: "whd_2", expiresAt: Date.now() + 60_000 }, { id: "whd_1", expiresAt: Date.now() + 30_000 }],
+			kind: "failed",
+			task: "webhook:auto_1",
+			triggerKind: "webhook",
+			automationId: "auto_1",
+			count: 3,
+			lastAt: Date.now() - 60_000,
+			deliveries: [
+				{ id: "whd_2", expiresAt: Date.now() + 60_000 },
+				{ id: "whd_1", expiresAt: Date.now() + 30_000 },
+			],
 		};
-		const entry = (failure: Record<string, unknown> = {}) => sampleNeed({ id: "need_h", kind: "suggestion", title: "PR triage failed 3 times", metadata: { failure: { ...lost, ...failure } } });
-		const able = makeNode("n1", "mac-studio", { capabilities: ["agent", "bots", "webhook-run-again"] });
-		const show = (over: { need?: ReturnType<typeof entry>; node?: NodeView; bot?: Partial<BotRecord>; auto?: Partial<BotAutomation>; run?: BotRunRecord } = {}) => {
+		const entry = (failure: Record<string, unknown> = {}) =>
+			sampleNeed({ id: "need_h", kind: "suggestion", title: "PR triage failed 3 times", metadata: { failure: { ...lost, ...failure } } });
+		const show = (over: { need?: ReturnType<typeof entry>; bot?: Partial<CloudBotRecord>; auto?: Partial<CloudBotAutomation>; run?: BotRunRecord } = {}) => {
 			cleanup();
-			const props = makeBotCanvasProps({ nodes: [over.node ?? able] });
+			const props = makeBotCanvasProps({ nodes: [] });
 			const bot = sampleBot(over.bot);
 			props.bots = [bot];
 			props.detail = { ...props.detail!, bot, automations: [sampleAutomation(over.auto)], runs: over.run ? [over.run] : [], needs: [over.need ?? entry()] };
@@ -494,41 +512,41 @@ describe("BotsCanvas 4-tab workspace", () => {
 
 		const running = sampleRun({ id: "run_again", status: "running", triggerKind: "webhook", automationId: "auto_1" });
 		expect(show({ need: entry({ againRunId: "run_again" }), run: running }).button!.textContent).toBe("Running…");
-		// A run of another event does not stand in the way.
 		expect(show({ run: running }).button!.disabled).toBe(false);
-		// The machine is off: as for every other task.
-		expect(show({ node: makeNode("n1", "mac-studio", { online: false }) }).button!.disabled).toBe(true);
-
-		expect(show({ node: makeNode("n1", "mac-studio") }).button).toBeNull();
 		expect(show({ bot: { enabled: false } }).button).toBeNull();
+		expect(show({ bot: { paused: true } }).button).toBeNull();
 		expect(show({ auto: { enabled: false } }).button).toBeNull();
 		expect(show({ auto: { id: "auto_2" } }).button).toBeNull();
 		expect(show({ need: entry({ deliveries: [] }) }).button).toBeNull();
 		expect(show({ need: entry({ deliveries: [{ id: "whd_1", expiresAt: Date.now() - 1 }] }) }).button).toBeNull();
 	});
 
-	it("renders Automations tab: Schedules CRUD, Signed Webhooks with one-time secret reveal & deliveries log, and proactive jobs with Memory Undo", async () => {
-		const props = makeBotCanvasProps({ activeTab: "automations" });
+	it("renders Automations tab: Cloud Schedules CRUD & Signed Webhooks with one-time secret reveal & deliveries log", async () => {
+		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
 		render(<BotsCanvas {...props} />);
 
-		// Run existing schedule & add a new schedule
 		fireEvent.click(q("[data-automation-run='auto_1']")!);
 		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1", triggerKind: "cron" }));
 
 		fireEvent.click(q("[data-add-automation]")!);
 		expect(q("[data-automation-trigger]")?.textContent).toContain("Cron");
-		expect(q("[data-automation-permission]")?.textContent).toContain("Bot default (Propose only)");
-		await pickSelect(q("[data-automation-permission]")!, "Read only");
-		expect(q("[data-automation-permission]")?.textContent).toContain("Read only");
-		await pickSelect(q("[data-automation-permission]")!, "Bot default (Propose only)");
-		expect(q("[data-automation-permission]")?.textContent).toContain("Bot default (Propose only)");
+		expect(q("[data-automation-conversation-mode]")?.textContent).toContain("Persistent thread");
+		expect(q("[data-automation-overlap-policy]")?.textContent).toContain("Skip if busy");
+		await pickSelect(q("[data-automation-conversation-mode]")!, "Fresh conversation");
+		await pickSelect(q("[data-automation-overlap-policy]")!, "Queue one");
 		fireEvent.change(q<HTMLInputElement>("[data-automation-name]")!, { target: { value: "Hourly audit" } });
 		fireEvent.change(q<HTMLTextAreaElement>("[data-automation-prompt]")!, { target: { value: "Audit open PRs." } });
 		fireEvent.click(q("[data-automation-save]")!);
 		await waitFor(() =>
 			expect(props.onCreateAutomation).toHaveBeenCalledWith(
 				"bot_1",
-				expect.objectContaining({ name: "Hourly audit", prompt: "Audit open PRs.", triggerKind: "cron", permissionMode: null }),
+				expect.objectContaining({
+					name: "Hourly audit",
+					prompt: "Audit open PRs.",
+					triggerKind: "cron",
+					conversationMode: "fresh",
+					overlapPolicy: "queue_one",
+				}),
 			),
 		);
 
@@ -558,13 +576,9 @@ describe("BotsCanvas 4-tab workspace", () => {
 		// Rotate secret -> reveals rotated secret
 		fireEvent.click(q("[data-webhook-rotate='wh_1']")!);
 		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_secret_9999"));
-
-		// Built-in proactive jobs: Memory upkeep Undo button
-		fireEvent.click(q("[data-bot-memory-undo]")!);
-		await waitFor(() => expect(props.onUndoMemory).toHaveBeenCalledWith("bot_1"));
 	});
 
-	it("renders Identity tab: SOUL.md & MEMORY.md editors with Save/Undo, settings save, and Delete confirmation", async () => {
+	it("renders Identity tab: SOUL.md editor, IAM preset settings save, and Delete confirmation", async () => {
 		const props = makeBotCanvasProps({ activeTab: "identity" });
 		render(<BotsCanvas {...props} />);
 
@@ -572,20 +586,13 @@ describe("BotsCanvas 4-tab workspace", () => {
 		fireEvent.click(q("[data-save-soul]")!);
 		await waitFor(() => expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", { soulMd: "# Updated Soul\nBe concise." }));
 
-		fireEvent.change(q<HTMLTextAreaElement>("[data-bot-memory-editor]")!, { target: { value: "## Updated Memory\n- Fact A" } });
-		fireEvent.click(q("[data-save-memory]")!);
-		await waitFor(() => expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", { memoryMd: "## Updated Memory\n- Fact A" }));
-
-		fireEvent.click(q("[data-undo-memory]")!);
-		await waitFor(() => expect(props.onUndoMemory).toHaveBeenCalledWith("bot_1"));
-
 		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Medium");
-		await pickSelect(q("[data-bot-settings-permission]")!, "Read only");
+		await pickSelect(q("[data-bot-settings-preset]")!, "Reader");
 		await pickSelect(q("[data-bot-settings-thinking]")!, "Model default");
 		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Model default");
 		fireEvent.click(q("[data-save-bot-settings]")!);
 		await waitFor(() =>
-			expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", expect.objectContaining({ permissionMode: "read-only", defaultThinking: null })),
+			expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", expect.objectContaining({ preset: "reader", defaultThinking: null })),
 		);
 
 		fireEvent.click(q("[data-delete-bot]")!);
@@ -594,31 +601,30 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(props.onDeleteBot).toHaveBeenCalledWith("bot_1"));
 	});
 
-	it("renders Chat tab draft spawn and graceful offline notice", async () => {
-		// Draft chat spawn when no chat agent exists yet
-		const draftProps = makeBotCanvasProps({ activeTab: "chat" });
+	it("renders Chat tab draft spawn with 0 nodes and shows paused notice when paused", async () => {
+		// Draft chat spawn works cleanly with 0 nodes connected
+		const draftProps = makeBotCanvasProps({ activeTab: "chat", nodes: [] });
 		const draftView = render(<BotsCanvas {...draftProps} />);
-		expect(q("[data-bot-permission-pill='propose-only']")).not.toBeNull();
+		expect(q("[data-bot-chat-preset='proposer']")).not.toBeNull();
 		expect(q("[data-mode-pill]")).toBeNull();
 		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Summarize nightly status" } });
 		fireEvent.click(q("[data-composer-send]")!);
 		await waitFor(() =>
-			expect(draftProps.onSpawnBotChat).toHaveBeenCalledWith("n1", "bot_1", expect.objectContaining({ message: "Summarize nightly status" })),
+			expect(draftProps.onSpawnBotChat).toHaveBeenCalledWith("cloud", "bot_1", expect.objectContaining({ message: "Summarize nightly status" })),
 		);
 		draftView.unmount();
 
-		// Offline host machine notice
-		const offlineBot = sampleBot({ hostNodeId: "n2" });
-		const offlineProps = makeBotCanvasProps({
+		// Paused bot banner
+		const pausedBot = sampleBot({ paused: true });
+		const pausedProps = makeBotCanvasProps({
 			activeTab: "chat",
-			bots: [offlineBot],
-			detail: { bot: offlineBot, automations: [], webhooks: [], runs: [], needs: [] },
-			nodes: [makeNode("n1", "mac-studio", { online: true }), makeNode("n2", "gpu-dev-01", { online: false })],
+			bots: [pausedBot],
+			detail: { bot: pausedBot, automations: [], webhooks: [], runs: [], needs: [] },
+			nodes: [],
 		});
-		render(<BotsCanvas {...offlineProps} />);
-		const offlineEl = q("[data-bot-chat-offline]")!;
-		expect(offlineEl.textContent).toContain("gpu-dev-01 is offline");
-		expect(q("[data-bot-move-cta]", offlineEl)).toBeNull();
+		render(<BotsCanvas {...pausedProps} />);
+		const pausedBanner = q("[data-bot-chat-paused]")!;
+		expect(pausedBanner.textContent).toContain("is paused");
 	});
 
 	it("prevents stale open live needs from overwriting server-resolved needs", () => {
@@ -653,20 +659,16 @@ describe("BotsCanvas 4-tab workspace", () => {
 			},
 		];
 
-		// Splitting provider/model never pairs with unrelated prefs.lastModel.provider
 		expect(
 			resolveBotChatModelSelection("anthropic/claude-sonnet-4-5", providers, { provider: "openai", modelId: "gpt-5" }),
 		).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
-		// Bare model ID resolves provider from catalog
 		expect(
 			resolveBotChatModelSelection("claude-sonnet-4-5", providers, { provider: "openai", modelId: "gpt-5" }),
 		).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
-		// Unknown bare model ID does NOT inherit unrelated provider
 		expect(
 			resolveBotChatModelSelection("custom-local-model", providers, { provider: "openai", modelId: "gpt-5" }),
 		).toEqual({ modelId: "custom-local-model" });
 
-		// Switching bot mounts fresh BotChatTab via key={bot.id} with each bot's own model/thinking
 		saveLastSelection({ provider: "openai", modelId: "gpt-5", thinking: "low" }, { favorites: [], recents: [] });
 		const botA = sampleBot({ id: "bot_a", name: "Bot A", defaultModel: "anthropic/claude-sonnet-4-5", defaultThinking: "high" });
 		const botB = sampleBot({ id: "bot_b", name: "Bot B", defaultModel: "openai/gpt-5", defaultThinking: "low" });
@@ -707,45 +709,22 @@ describe("BotsCanvas 4-tab workspace", () => {
 		unmount();
 	});
 
-	it("normalizes Look around interval schedules, preserves maxProposalsPerDay = 0, and validates absolute CWD in Identity tab", async () => {
+	it("normalizes Look around interval schedules and rejects reserved slugs in Identity tab", async () => {
 		expect(parseLookAroundScheduleInput("every 4h")).toEqual({ intervalMinutes: 240, scheduleSpec: "4h" });
 		expect(parseLookAroundScheduleInput("every 1d")).toEqual({ intervalMinutes: 1440, scheduleSpec: "1d" });
 		expect(parseLookAroundScheduleInput("every 240m")).toEqual({ intervalMinutes: 240 });
 		expect(parseLookAroundScheduleInput("0 */4 * * *")).toEqual({ scheduleSpec: "0 */4 * * *" });
 		expect("error" in parseLookAroundScheduleInput("not-a-schedule")).toBe(true);
 
-		const autoProps = makeBotCanvasProps({ activeTab: "automations" });
-		const autoView = render(<BotsCanvas {...autoProps} />);
-		fireEvent.change(q<HTMLInputElement>("[data-look-around-schedule]")!, { target: { value: "every 4h" } });
-		fireEvent.change(q<HTMLInputElement>("[data-look-around-cap]")!, { target: { value: "0" } });
-		const saveLookBtn = Array.from(document.querySelectorAll("button")).find(
-			(btn) => btn.textContent?.trim() === "Save" && btn.closest("[data-proactive-look-around]"),
-		)!;
-		fireEvent.click(saveLookBtn);
-		await waitFor(() =>
-			expect(autoProps.onUpdateBot).toHaveBeenCalledWith(
-				"bot_1",
-				expect.objectContaining({
-					lookAround: expect.objectContaining({
-						intervalMinutes: 240,
-						scheduleSpec: "4h",
-						maxProposalsPerDay: 0,
-					}),
-				}),
-			),
-		);
-		autoView.unmount();
-
 		const idProps = makeBotCanvasProps({ activeTab: "identity" });
 		render(<BotsCanvas {...idProps} />);
 		const modelInput = q<HTMLInputElement>("[data-bot-settings-model]")!;
-		const cwdInput = q<HTMLInputElement>("[data-bot-settings-cwd]")!;
+		const slugInput = q<HTMLInputElement>("[data-bot-settings-slug]")!;
 		expect(modelInput.placeholder).toContain("anthropic/");
-		expect(cwdInput.placeholder.startsWith("/")).toBe(true);
 
-		fireEvent.change(cwdInput, { target: { value: "~/relative/path" } });
+		fireEvent.change(slugInput, { target: { value: "Everyone" } });
 		fireEvent.click(q("[data-save-bot-settings]")!);
-		await waitFor(() => expect(q("[role='alert']")?.textContent).toContain("absolute path"));
+		await waitFor(() => expect(q("[data-bot-slug-error]")?.textContent).toContain("reserved"));
 		expect(idProps.onUpdateBot).not.toHaveBeenCalled();
 	});
 
@@ -767,7 +746,6 @@ describe("BotsCanvas 4-tab workspace", () => {
 			metadata: { failureKind: "failed", triggerKind: "cron", automationId: "auto_1", lastAt: NOW_MS + 10_000 },
 		});
 
-		// Stale "running" entry in hostNode.botRuns must not regress a terminal "failed" run from /api/v1/bots/:id.
 		const api = {
 			bots: vi.fn(async () => ({ bots: [bot] })),
 			bot: vi.fn(async () => ({

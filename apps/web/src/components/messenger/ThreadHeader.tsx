@@ -1,12 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { ArrowLeft, Check, Copy, Folder, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { plural } from "../../lib/format";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, shortId } from "../../lib/relay";
-import type { RelayRoom } from "../../lib/types";
+import type { LogicalProject, RelayRoom } from "../../lib/types";
 import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
 import { tip } from "../../nodes/chrome/Tooltips";
 import { uiIcon } from "../icons";
@@ -14,7 +14,7 @@ import { ModelMark } from "../ModelName";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
-import { formatError, isManagedRoom, STATE_WORD } from "./helpers";
+import { formatError, isManagedRoom, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
 
@@ -99,6 +99,7 @@ export function useTopicEditor({
 
 export function RoomHeader({
 	room,
+	projectsById,
 	roomView,
 	onRoomViewChange,
 	managingMembers,
@@ -109,6 +110,7 @@ export function RoomHeader({
 	embeddedInShell = false,
 }: {
 	room: RelayRoom;
+	projectsById?: ReadonlyMap<string, LogicalProject>;
 	roomView: "messages" | "board";
 	onRoomViewChange: (next: "messages" | "board") => void;
 	managingMembers: boolean;
@@ -124,6 +126,13 @@ export function RoomHeader({
 		? room.members.find((m) => m.sessionId === room.representative)
 		: undefined;
 	const managed = isManagedRoom(room);
+	const logicalProjectId = roomLogicalProjectId(room);
+	const logicalProject = logicalProjectId ? projectsById?.get(logicalProjectId) : undefined;
+	const logicalProjectLabel = logicalProjectId
+		? logicalProject
+			? projectDisplayName(logicalProject)
+			: logicalProjectId
+		: null;
 
 	return (
 		<div data-imessage-header="" className="@container/room-hdr shrink-0">
@@ -151,6 +160,17 @@ export function RoomHeader({
 					>
 						#{room.name}
 					</h2>
+
+					{logicalProjectId && logicalProjectLabel && (
+						<span
+							data-imessage-room-project={logicalProjectId}
+							title={`Logical project scope: ${logicalProjectLabel} (decoupled from physical checkouts)`}
+							className="inline-flex h-5 max-w-[22ch] shrink-0 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta leading-none font-medium text-muted"
+						>
+							<Folder {...uiIcon(14)} className="shrink-0 text-subtle" />
+							<span className="truncate">{logicalProjectLabel}</span>
+						</span>
+					)}
 
 					{!topicEditor.editing && (
 						<div className="hidden min-w-0 flex-1 items-center gap-1.5 @[520px]/room-hdr:flex">

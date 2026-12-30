@@ -29,9 +29,14 @@ import type {
 	AdoptLocalResult,
 	ArenaMatchPage,
 	AssignAgentWorkspaceResult,
+	BotAutomationConversationMode,
+	BotAutomationOverlapPolicy,
+	BotBudgetPeriod,
 	BotPauseActionResult,
 	BotPauseDrainStatus,
+	BotPreset,
 	BotResumeActionResult,
+	BotSlugEntry,
 	BrowserSession,
 	CreateJoinTicketRequest,
 	CrossProjectChild,
@@ -41,6 +46,7 @@ import type {
 	Health,
 	IceServersResponse,
 	JoinTicketIssued,
+	LogicalProject,
 	Me,
 	MemoryBatch,
 	MemoryNote,
@@ -57,6 +63,7 @@ import type {
 	OwnerNodeTakeOverResult,
 	Page,
 	OnlineSession,
+	ProjectRepoLink,
 	ProviderKind,
 	ProviderModelEntry,
 	ProviderNodeSyncView,
@@ -275,21 +282,95 @@ export interface WorkspaceProjectRow {
 // --- Pika Bots HTTP API types (`docs/specs/BOTS.md` §5.1) --------------------------------------------------
 
 export type {
+	BotAutomationConversationMode,
+	BotAutomationOverlapPolicy,
+	BotBudgetPeriod,
 	BotPauseActionResult,
 	BotPauseDrainStatus,
+	BotPreset,
 	BotResumeActionResult,
+	BotSlugEntry,
+	LogicalProject,
 	NodeCloudControlStatusView,
 	OfflineBotNode,
 	OwnerNodeAssignRequest,
 	OwnerNodeAssignResult,
 	OwnerNodeTakeOverRequest,
 	OwnerNodeTakeOverResult,
+	ProjectRepoLink,
 };
 
+/** Cloud Bot v2 record returned by `GET /api/v1/bots` & `GET /api/v1/bots/:id` (tolerating legacy fields in fixtures). */
+export interface CloudBotRecord extends Omit<BotRecord, "hostGeneration" | "permissionMode" | "revision"> {
+	botId?: string;
+	preset?: BotPreset;
+	paused?: boolean;
+	botEpoch?: number;
+	projectIds?: string[];
+	budgetCapUsdMicros?: number | null;
+	budgetCapTokens?: number | null;
+	budgetPeriod?: BotBudgetPeriod;
+	blockUnpricedModels?: boolean;
+	hostGeneration?: number;
+	permissionMode?: BotPermissionMode;
+	revision?: number;
+}
+
+/** Cloud Bot v2 automation returned by `GET /api/v1/bots/:id/automations`. */
+export interface CloudBotAutomation extends BotAutomation {
+	projectId?: string | null;
+	conversationMode?: BotAutomationConversationMode;
+	overlapPolicy?: BotAutomationOverlapPolicy;
+	revoked?: boolean;
+	scheduleRev?: number;
+	nextRunAt?: number | null;
+	lastConvId?: string | null;
+}
+
+/** Cloud Bot v2 webhook returned by `GET /api/v1/bots/:id/webhooks`. */
+export interface CloudBotWebhook extends BotWebhookRecord {
+	projectId?: string | null;
+}
+
+/** Cloud Bot v2 webhook outbox delivery record (`GET /api/v1/bots/:id/webhooks/:hookId/deliveries`). */
+export interface CloudBotWebhookDelivery extends Omit<BotWebhookDeliveryRecord, "provider" | "status" | "receivedAt"> {
+	receiptId?: string;
+	dedupKey?: string;
+	convId?: string;
+	frozenAdmissionId?: string;
+	contentDigest?: string;
+	provider?: BotWebhookProvider;
+	status: BotWebhookDeliveryRecord["status"] | "pending" | "settled" | "filtered" | (string & {});
+	receivedAt?: number;
+	createdAt?: number;
+	updatedAt?: number;
+}
+
+/** Compact Bot conversation summary returned in `GET /api/v1/bots/:id` (`conversations` / `runs`). */
+export interface BotConversationSummary {
+	id: string;
+	sessionId?: string;
+	name?: string | null;
+	lifecycleState?: string;
+	status?: string;
+	projectId?: string | null;
+	ownerKind?: string;
+	botId?: string | null;
+	trustClass?: string;
+	logicalKey?: string | null;
+	createdAt?: number;
+	updatedAt?: number;
+	lastTurnAt?: number | null;
+	lastError?: string | null;
+}
+
 export interface BotDetailResponse {
-	bot: BotRecord;
-	automations: BotAutomation[];
-	webhooks: BotWebhookRecord[];
+	bot: CloudBotRecord;
+	projectIds?: string[];
+	slugs?: BotSlugEntry[];
+	automations: CloudBotAutomation[];
+	webhooks: CloudBotWebhook[];
+	conversations?: BotConversationSummary[];
 	runs: BotRunRecord[];
 	needs: BotNeedRecord[];
 	pauseStatus?: BotPauseDrainStatus | null;
@@ -303,10 +384,16 @@ export interface CreateBotRequest {
 	hostNodeId?: string | null;
 	soulMd?: string;
 	memoryMd?: string;
+	preset?: BotPreset;
 	permissionMode?: BotPermissionMode;
 	defaultModel?: string | null;
 	defaultThinking?: AgentThinkingLevel | null;
 	defaultCwd?: string | null;
+	budgetCapUsdMicros?: number | null;
+	budgetCapTokens?: number | null;
+	budgetPeriod?: BotBudgetPeriod;
+	blockUnpricedModels?: boolean;
+	projectIds?: string[];
 	tools?: BotToolsConfig;
 	chatrooms?: string[];
 	lookAround?: BotLookAroundConfig;
@@ -321,10 +408,15 @@ export interface UpdateBotRequest {
 	avatar?: string;
 	soulMd?: string;
 	memoryMd?: string;
+	preset?: BotPreset;
 	permissionMode?: BotPermissionMode;
 	defaultModel?: string | null;
 	defaultThinking?: AgentThinkingLevel | null;
 	defaultCwd?: string | null;
+	budgetCapUsdMicros?: number | null;
+	budgetCapTokens?: number | null;
+	budgetPeriod?: BotBudgetPeriod;
+	blockUnpricedModels?: boolean;
 	tools?: BotToolsConfig;
 	chatrooms?: string[];
 	lookAround?: BotLookAroundConfig;
@@ -350,12 +442,16 @@ export interface CreateBotAutomationRequest {
 	triggerKind: BotTriggerKind;
 	scheduleSpec?: string;
 	timezone?: string;
+	projectId?: string | null;
+	conversationMode?: BotAutomationConversationMode;
+	overlapPolicy?: BotAutomationOverlapPolicy;
 	eventFilter?: BotEventFilter;
 	permissionMode?: BotPermissionMode | null;
 	cwd?: string | null;
 	enabled?: boolean;
 	missedRunGraceMin?: number;
 	maxTurns?: number;
+	nextRunAt?: number | null;
 }
 
 export interface UpdateBotAutomationRequest {
@@ -364,18 +460,24 @@ export interface UpdateBotAutomationRequest {
 	triggerKind?: BotTriggerKind;
 	scheduleSpec?: string;
 	timezone?: string;
+	projectId?: string | null;
+	conversationMode?: BotAutomationConversationMode;
+	overlapPolicy?: BotAutomationOverlapPolicy;
 	eventFilter?: BotEventFilter;
 	permissionMode?: BotPermissionMode | null;
 	cwd?: string | null;
 	enabled?: boolean;
+	revoked?: boolean;
 	missedRunGraceMin?: number;
 	maxTurns?: number;
+	nextRunAt?: number | null;
 }
 
 export interface CreateBotWebhookRequest {
 	name: string;
 	provider?: BotWebhookProvider;
 	automationId?: string | null;
+	projectId?: string | null;
 	eventFilter?: BotEventFilter;
 	enabled?: boolean;
 }
@@ -384,12 +486,13 @@ export interface UpdateBotWebhookRequest {
 	name?: string;
 	provider?: BotWebhookProvider;
 	automationId?: string | null;
+	projectId?: string | null;
 	eventFilter?: BotEventFilter;
 	enabled?: boolean;
 }
 
 export interface BotWebhookSecretResponse {
-	webhook: BotWebhookRecord;
+	webhook: CloudBotWebhook;
 	secret: string;
 }
 
@@ -909,7 +1012,7 @@ export class PikaApi {
 		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}/boards`);
 	}
 
-	saveRelayRoom(body: { name: string; topic?: string | null; members?: string[] }): Promise<RelayRoomDetail> {
+	saveRelayRoom(body: { name: string; topic?: string | null; members?: string[]; projectId?: string | null; projectKey?: string | null }): Promise<RelayRoomDetail> {
 		return this.send("relay/rooms", "POST", body);
 	}
 
@@ -941,31 +1044,88 @@ export class PikaApi {
 		return this.send(`workspace/projects/${encodeURIComponent(key)}`, "DELETE");
 	}
 
-	// --- Pika Bots (`docs/specs/BOTS.md` §5.1) ---------------------------------------------------------------
+	// --- RFC-016 M:N Logical Projects (`projects` + `project_repos`) -----------------------------------------
+
+	/** Lists all logical Projects with their linked `project_repos` (`GET /api/v1/projects`). */
+	projects(): Promise<{ projects: LogicalProject[] }> {
+		return this.request("projects");
+	}
+
+	/** Fetches one logical Project by ID (`GET /api/v1/projects/:id`). */
+	project(id: string): Promise<{ project: LogicalProject }> {
+		return this.request(`projects/${encodeURIComponent(id)}`);
+	}
+
+	/** Creates a logical Project with optional initial repo links (`POST /api/v1/projects`). */
+	createProject(body: { name?: string; collapsed?: boolean; repos?: string[]; key?: string }): Promise<LogicalProject> {
+		return this.send("projects", "POST", body);
+	}
+
+	/** Updates a logical Project's name, collapsed state, or published flag (`PATCH /api/v1/projects/:id`). */
+	patchProject(id: string, body: { name?: string | null; collapsed?: boolean; published?: boolean }): Promise<LogicalProject> {
+		return this.send(`projects/${encodeURIComponent(id)}`, "PATCH", body);
+	}
+
+	/** Deletes a logical Project by ID (`DELETE /api/v1/projects/:id`). */
+	deleteProject(id: string): Promise<{ deleted: boolean }> {
+		return this.send(`projects/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Lists canonical repo keys linked to a logical Project (`GET /api/v1/projects/:id/repos`). */
+	projectRepos(id: string): Promise<{ projectId: string; repos: ProjectRepoLink[] }> {
+		return this.request(`projects/${encodeURIComponent(id)}/repos`);
+	}
+
+	/** Links a canonical `repo:` or `local:` key to a logical Project (`POST /api/v1/projects/:id/repos`). */
+	linkProjectRepo(id: string, body: { repoKey: string; isLegacyDefault?: boolean }): Promise<{ projectId: string; repoKey: string; repos: ProjectRepoLink[] }> {
+		return this.send(`projects/${encodeURIComponent(id)}/repos`, "POST", body);
+	}
+
+	/** Unlinks a canonical `repo:` or `local:` key from a logical Project (`DELETE /api/v1/projects/:id/repos/:repoKey`). */
+	unlinkProjectRepo(id: string, repoKey: string): Promise<{ projectId: string; repoKey: string; unlinked: boolean }> {
+		return this.send(`projects/${encodeURIComponent(id)}/repos/${encodeURIComponent(repoKey)}`, "DELETE");
+	}
+
+	// --- Pika Bots (`docs/specs/BOTS.md` §5.1 / RFC-016 Cloud Bot v2) ----------------------------------------
 
 	/** Lists all Bots with open needs, automation, and webhook counts (`GET /api/v1/bots`). */
-	bots(): Promise<{ bots: BotRecord[] }> {
+	bots(): Promise<{ bots: CloudBotRecord[] }> {
 		return this.request("bots");
 	}
 
-	/** Fetches full Bot details including automations, webhooks, recent runs, and needs (`GET /api/v1/bots/:id`). */
+	/** Fetches full Bot details including automations, webhooks, conversations, slugs, pauseStatus, and needs (`GET /api/v1/bots/:id`). */
 	bot(id: string): Promise<BotDetailResponse> {
 		return this.request(`bots/${encodeURIComponent(id)}`);
 	}
 
 	/** Creates a new Bot (`POST /api/v1/bots`). */
-	async createBot(body: CreateBotRequest): Promise<BotRecord> {
-		return (await this.send<{ bot: BotRecord }>("bots", "POST", body)).bot;
+	async createBot(body: CreateBotRequest): Promise<CloudBotRecord> {
+		return (await this.send<{ bot: CloudBotRecord }>("bots", "POST", body)).bot;
 	}
 
 	/** Updates mutable Bot fields (`PATCH /api/v1/bots/:id`). */
-	async updateBot(id: string, body: UpdateBotRequest): Promise<BotRecord> {
-		return (await this.send<{ bot: BotRecord }>(`bots/${encodeURIComponent(id)}`, "PATCH", body)).bot;
+	async updateBot(id: string, body: UpdateBotRequest): Promise<CloudBotRecord> {
+		return (await this.send<{ bot: CloudBotRecord }>(`bots/${encodeURIComponent(id)}`, "PATCH", body)).bot;
 	}
 
 	/** Deletes a Bot and cascades its automations, webhooks, deliveries, runs, and needs (`DELETE /api/v1/bots/:id`). */
 	deleteBot(id: string): Promise<void> {
 		return this.send(`bots/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Lists logical Project IDs granted to a Bot (`GET /api/v1/bots/:id/projects`). */
+	botProjects(botId: string): Promise<{ botId: string; projectIds: string[] }> {
+		return this.request(`bots/${encodeURIComponent(botId)}/projects`);
+	}
+
+	/** Grants a Bot M:N access to a logical Project (`POST /api/v1/bots/:id/projects`). */
+	grantBotProject(botId: string, projectId: string): Promise<{ botId: string; projectIds: string[] }> {
+		return this.send(`bots/${encodeURIComponent(botId)}/projects`, "POST", { projectId });
+	}
+
+	/** Revokes a Bot's access to a logical Project (`DELETE /api/v1/bots/:id/projects/:projectId`). */
+	revokeBotProject(botId: string, projectId: string): Promise<{ botId: string; projectIds: string[] }> {
+		return this.send(`bots/${encodeURIComponent(botId)}/projects/${encodeURIComponent(projectId)}`, "DELETE");
 	}
 
 	/** Atomically pauses a Bot and pushes `bot_epoch_sync` (`POST /api/v1/bots/:id/pause`). */
@@ -999,14 +1159,14 @@ export class PikaApi {
 	}
 
 	/** Creates a scheduled/triggered Bot automation (`POST /api/v1/bots/:id/automations`). */
-	async createBotAutomation(botId: string, body: CreateBotAutomationRequest): Promise<BotAutomation> {
-		return (await this.send<{ automation: BotAutomation }>(`bots/${encodeURIComponent(botId)}/automations`, "POST", body)).automation;
+	async createBotAutomation(botId: string, body: CreateBotAutomationRequest): Promise<CloudBotAutomation> {
+		return (await this.send<{ automation: CloudBotAutomation }>(`bots/${encodeURIComponent(botId)}/automations`, "POST", body)).automation;
 	}
 
 	/** Updates a Bot automation (`PATCH /api/v1/bots/:id/automations/:autoId`). */
-	async updateBotAutomation(botId: string, autoId: string, body: UpdateBotAutomationRequest): Promise<BotAutomation> {
+	async updateBotAutomation(botId: string, autoId: string, body: UpdateBotAutomationRequest): Promise<CloudBotAutomation> {
 		return (
-			await this.send<{ automation: BotAutomation }>(
+			await this.send<{ automation: CloudBotAutomation }>(
 				`bots/${encodeURIComponent(botId)}/automations/${encodeURIComponent(autoId)}`,
 				"PATCH",
 				body,
@@ -1025,9 +1185,9 @@ export class PikaApi {
 	}
 
 	/** Updates a Bot webhook (`PATCH /api/v1/bots/:id/webhooks/:hookId`). */
-	async updateBotWebhook(botId: string, hookId: string, body: UpdateBotWebhookRequest): Promise<BotWebhookRecord> {
+	async updateBotWebhook(botId: string, hookId: string, body: UpdateBotWebhookRequest): Promise<CloudBotWebhook> {
 		return (
-			await this.send<{ webhook: BotWebhookRecord }>(
+			await this.send<{ webhook: CloudBotWebhook }>(
 				`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}`,
 				"PATCH",
 				body,
@@ -1046,7 +1206,7 @@ export class PikaApi {
 	}
 
 	/** Lists recent deliveries for a Bot webhook (`GET /api/v1/bots/:id/webhooks/:hookId/deliveries`). */
-	botWebhookDeliveries(botId: string, hookId: string): Promise<{ deliveries: BotWebhookDeliveryRecord[] }> {
+	botWebhookDeliveries(botId: string, hookId: string): Promise<{ deliveries: CloudBotWebhookDelivery[] }> {
 		return this.request(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/deliveries`);
 	}
 

@@ -5,7 +5,7 @@ import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { Icon } from "../../components/icons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
-import type { IceServersResponse, WorkspaceSummary } from "../../lib/types";
+import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "../../nodes/chrome/SidebarColumn";
@@ -22,6 +22,7 @@ import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
 import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
+import { resolveAgentMemoryScope } from "../../nodes/workspace/projectContext";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
@@ -166,6 +167,9 @@ export interface WorkspaceMainCanvasProps {
 	lingerWarning: boolean;
 	canAgent: boolean;
 	workspaces?: readonly WorkspaceSummary[];
+	logicalProjects?: readonly LogicalProject[];
+	agentProjectByKey?: Readonly<Record<string, string | null>>;
+	onOpenProjectManager?: () => void;
 	onCreateWorkspace?: () => void;
 	changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
@@ -227,6 +231,9 @@ export type CompanionDockProps = Pick<
 	| "placeRoot"
 	| "modelCatalogs"
 	| "canAgent"
+	| "logicalProjects"
+	| "agentProjectByKey"
+	| "onOpenProjectManager"
 	| "onSelectSurfaceChip"
 	| "onSelectChatroom"
 	| "onConnectProvider"
@@ -263,6 +270,9 @@ export function CompanionDock({
 	placeRoot,
 	modelCatalogs,
 	canAgent,
+	logicalProjects,
+	agentProjectByKey,
+	onOpenProjectManager,
 	onSelectSurfaceChip,
 	onSelectChatroom,
 	onConnectProvider,
@@ -381,6 +391,11 @@ export function CompanionDock({
 				{...(readyFiles ? { files: readyFiles } : {})}
 				checkouts={ready.checkouts ?? []}
 				activeWorktreePath={placeRoot}
+				{...(logicalProjects !== undefined ? { logicalProjects } : {})}
+				{...(boundAgentInfo && agentProjectByKey && `${ready.info.id}:${boundAgentInfo.agentId}` in agentProjectByKey
+					? { rememberedProjectId: agentProjectByKey[`${ready.info.id}:${boundAgentInfo.agentId}`] }
+					: {})}
+				{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 				{...(readyListFolders ? { listFolders: readyListFolders } : {})}
 				{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 				{...(place ? { onOpenSpawnDialog: () => shell.setSpawningAgent({ node: ready.info.id, place }) } : {})}
@@ -470,6 +485,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		lingerWarning,
 		canAgent,
 		workspaces,
+		logicalProjects,
+		onOpenProjectManager,
 		onCreateWorkspace,
 		changedFileItems,
 		projectTerminals,
@@ -562,6 +579,12 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					bots={botsCtrl.bots}
 					detail={botsCtrl.detail}
 					nodes={snapshot.nodes}
+					{...(logicalProjects !== undefined ? { projects: logicalProjects } : {})}
+					cloudClient={botsCtrl.cloudClient}
+					cloudProviders={cloudCtrl.models?.providers ?? EMPTY_MODEL_PROVIDERS}
+					sseSupported={cloudCtrl.capabilities.has("sse")}
+					selectedConversationId={botsCtrl.selectedConversationId}
+					onSelectConversation={botsCtrl.setSelectedConversationId}
 					loading={botsCtrl.loadingList || botsCtrl.loadingDetail}
 					error={botsCtrl.error}
 					onDismissError={botsCtrl.clearError}
@@ -578,6 +601,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onCreateBot={botsCtrl.handleCreateBot}
 					onUpdateBot={botsCtrl.handleUpdateBot}
 					onDeleteBot={botsCtrl.handleDeleteBot}
+					onPauseBot={botsCtrl.handlePauseBot}
+					onResumeBot={botsCtrl.handleResumeBot}
+					onRefreshPauseStatus={botsCtrl.handleRefreshPauseStatus}
+					onGrantProject={botsCtrl.handleGrantProject}
+					onRevokeProject={botsCtrl.handleRevokeProject}
 					onUndoMemory={botsCtrl.handleUndoMemory}
 					onCreateAutomation={botsCtrl.handleCreateAutomation}
 					onUpdateAutomation={botsCtrl.handleUpdateAutomation}
@@ -630,6 +658,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
 					<CloudConversationCanvas
 						ctrl={cloudCtrl}
+						{...(logicalProjects !== undefined ? { logicalProjects } : {})}
+						{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 						onOpenCloudSettings={() => shell.openClientSettings("models")}
 						onQuickOpen={() => shell.setQuickOpen(true)}
 					/>
@@ -792,6 +822,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								availableNodes={availableAgentNodes}
 								onSelectDraftNode={(nextNodeId, opts) => agentCtrl.openDraftThread(nextNodeId, undefined, opts)}
 								{...(workspaces !== undefined ? { workspaces } : {})}
+								{...(logicalProjects !== undefined ? { logicalProjects } : {})}
+								{...(props.agentProjectByKey !== undefined ? { agentProjectByKey: props.agentProjectByKey } : {})}
+								{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 								bots={botsCtrl.bots}
 								{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
 								{...(readyFiles ? { files: readyFiles } : {})}
@@ -807,10 +840,19 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								onSelectChangedFile={onSelectChangedFile}
 								onSelectChatroom={onSelectChatroom}
 								{...(onOpenMemory ? { onOpenMemory } : {})}
-								{...(boundAgentInfo?.projectKey ? { projectKey: boundAgentInfo.projectKey } : {})}
-								{...(boundAgentInfo?.projectName || placeRoot
-									? { projectName: boundAgentInfo?.projectName ?? (placeRoot?.split(/[\\/]/).filter(Boolean).at(-1) || placeRoot) }
-									: {})}
+								{...(() => {
+									const memScope = resolveAgentMemoryScope({
+										agent: boundAgentInfo,
+										nodeId: ready.info.id,
+										agentProjectByKey: props.agentProjectByKey,
+										logicalProjects,
+										fallbackRoot: placeRoot,
+									});
+									return {
+										...(memScope.projectKey ? { projectKey: memScope.projectKey } : {}),
+										...(memScope.projectName ? { projectName: memScope.projectName } : {}),
+									};
+								})()}
 								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
 								onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
 								onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}

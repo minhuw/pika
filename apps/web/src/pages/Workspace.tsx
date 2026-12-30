@@ -53,10 +53,13 @@ import {
 } from "./workspace/useAgentWorkspaceActions";
 import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
 import { useAttention } from "../nodes/useAttention";
+import { ProjectManagerDialog } from "../nodes/workspace/ProjectManagerDialog";
+import { loadAgentProjectBindings, saveAgentProjectBinding } from "../nodes/workspace/projectContext";
 import { useBotsWorkspace } from "./workspace/useBotsWorkspace";
 import {
 	buildCompanionSessions,
 	buildDesktopSidebarNodes,
+	collectKnownReposFromSnapshot,
 	EMPTY_EDITORS_SNAPSHOT,
 	focusedAgent,
 	focusedTerminal,
@@ -249,9 +252,49 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const registry = useMemo(() => new SlotRegistry(), []);
 	const rendererFallback = useSyncExternalStore(registry.subscribeRenderers, registry.fallback);
 	const api = useApi();
-	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
+	const {
+		keys,
+		keysVersion,
+		presentation,
+		projects: workspaceProjects,
+		logicalProjects,
+		createLogicalProject,
+		updateLogicalProject,
+		deleteLogicalProject,
+		linkRepo,
+		unlinkRepo,
+	} = useWorkspaceProjects(api, snapshot);
+	const [projectManagerOpen, setProjectManagerOpen] = useState(false);
+	const [agentProjectByKey, setAgentProjectByKey] = useState<Record<string, string | null>>(() => loadAgentProjectBindings());
+	const rememberAgentProject = useCallback((targetNodeId: string, agentId: string, projectId: string | null) => {
+		const key = `${targetNodeId}:${agentId}`;
+		setAgentProjectByKey((prev) => (prev[key] === projectId ? prev : saveAgentProjectBinding(prev, key, projectId)));
+	}, []);
+	const knownProjectRepos = useMemo(
+		() => collectKnownReposFromSnapshot(snapshot, keys),
+		[snapshot, keys, keysVersion],
+	);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
-	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain });
+	const cloudCtrl = useCloudConversations({
+		enabled: cloudEnabled,
+		capabilities: cloudCapabilities,
+		cloudMode,
+		client,
+		socketStatus: snapshot.status,
+		routeConversationId: routeView === "cloud" ? routeCloudId : undefined,
+		onNavigateCloud: (id) => {
+			if (routeView === "cloud" || domain === "conversations") {
+				navigate(cloudConversationWorkspaceUrl(id), { replace: true });
+			}
+		},
+	});
+	const botsCtrl = useBotsWorkspace({
+		api,
+		client,
+		snapshot,
+		domain,
+		...(cloudCtrl.models?.providers ? { cloudProviders: cloudCtrl.models.providers } : {}),
+	});
 	const attentionCtrl = useAttention({ api, client });
 	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
 	// `?bot=` opens a bot's overview (an alert's click, a link in a room). It is taken out again, so the next one counts.
@@ -272,19 +315,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			{ replace: true },
 		);
 	}, [linkedBot, openBot, setSearchParams, shell]);
-	const cloudCtrl = useCloudConversations({
-		enabled: cloudEnabled,
-		capabilities: cloudCapabilities,
-		cloudMode,
-		client,
-		socketStatus: snapshot.status,
-		routeConversationId: routeView === "cloud" ? routeCloudId : undefined,
-		onNavigateCloud: (id) => {
-			if (routeView === "cloud" || domain === "conversations") {
-				navigate(cloudConversationWorkspaceUrl(id), { replace: true });
-			}
-		},
-	});
 
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
@@ -461,6 +491,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		newTerminal,
 		openBrowserTab,
 		onAssignAgentWorkspace: serverWorkspaces.handleAssignAgentWorkspace,
+		onRememberAgentProject: rememberAgentProject,
 	});
 
 	openBrowserTabRef.current = (node, agentId) => {
@@ -1037,63 +1068,76 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	const codeChangedCount = changedFiles?.count ?? 0;
 
 	const overlays = (
-		<WorkspaceDialogsLayer
-			discardUnsaved={(node, tabId) => peekEditor(node)?.discardUnsaved(tabId)}
-			api={api}
-			client={client}
-			hub={hub}
-			snapshot={snapshot}
-			darwinDesktop={darwinDesktop}
-			aggregatedModelProviders={aggregatedModelProviders}
-			refreshAllModels={refreshAllModels}
-			permission={permission}
-			requestPermission={requestPermission}
-			rendererFallback={rendererFallback}
-			healthVersion={health.data?.version}
-			healthRevision={health.data?.revision}
-			navigate={navigate}
-			signOut={signOut}
-			placeMenuNode={placeMenu.menu}
-			ready={ready}
-			readyFiles={readyFiles}
-			onScreenInfo={onScreenInfo}
-			place={place}
-			roots={roots}
-			home={home}
-			railNodes={railNodes}
-			agentMap={agentMap}
-			modelCatalogs={modelCatalogs}
-			viewOf={viewOf}
-			checkoutOf={checkoutOf}
-			homeOf={homeOf}
-			folderPickerProps={folderPickerProps}
-			nodeClient={nodeClient}
-			openPlace={openPlace}
-			openEditor={terminalCtrl.openEditor}
-			cloudConversations={cloudCtrl.enabled ? cloudCtrl.conversations : []}
-			relayOn={relayOn}
-			onSelectThread={(key) => {
-				if (domain !== "agents") {
-					shell.setDomain("agents");
-					shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
-				} else if (layout.majorMode !== "agent") {
-					cmd.selectMajorMode("agent");
-				}
-				void cmd.goKey(key, agentMap.get(key)?.place);
-			}}
-			onSelectConversation={(id) => {
-				cloudCtrl.selectConversation(id);
-				if (domain !== "conversations") cmd.handleSelectDomain("conversations");
-			}}
-			onSelectChatroom={cmd.handleSelectChatroom}
-			onOpenChatrooms={() => cmd.handleSelectDomain("chatrooms")}
-			newTerminal={newTerminal}
-			handleConnectProvider={handleConnectProvider}
-			refreshWorkspaces={serverWorkspaces.refreshWorkspaces}
-			workspaceSyncSeqRef={serverWorkspaces.workspaceSyncSeqRef}
-			setAgentWorkspaceOverrides={serverWorkspaces.setAgentWorkspaceOverrides}
-			onConfirmRemoveProject={terminalCtrl.executeRemoveProject}
-		/>
+		<>
+			<WorkspaceDialogsLayer
+				discardUnsaved={(node, tabId) => peekEditor(node)?.discardUnsaved(tabId)}
+				api={api}
+				client={client}
+				hub={hub}
+				snapshot={snapshot}
+				darwinDesktop={darwinDesktop}
+				aggregatedModelProviders={aggregatedModelProviders}
+				refreshAllModels={refreshAllModels}
+				permission={permission}
+				requestPermission={requestPermission}
+				rendererFallback={rendererFallback}
+				healthVersion={health.data?.version}
+				healthRevision={health.data?.revision}
+				navigate={navigate}
+				signOut={signOut}
+				placeMenuNode={placeMenu.menu}
+				ready={ready}
+				readyFiles={readyFiles}
+				onScreenInfo={onScreenInfo}
+				place={place}
+				roots={roots}
+				home={home}
+				railNodes={railNodes}
+				agentMap={agentMap}
+				modelCatalogs={modelCatalogs}
+				viewOf={viewOf}
+				checkoutOf={checkoutOf}
+				homeOf={homeOf}
+				folderPickerProps={folderPickerProps}
+				nodeClient={nodeClient}
+				openPlace={openPlace}
+				openEditor={terminalCtrl.openEditor}
+				cloudConversations={cloudCtrl.enabled ? cloudCtrl.conversations : []}
+				relayOn={relayOn}
+				onSelectThread={(key) => {
+					if (domain !== "agents") {
+						shell.setDomain("agents");
+						shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
+					} else if (layout.majorMode !== "agent") {
+						cmd.selectMajorMode("agent");
+					}
+					void cmd.goKey(key, agentMap.get(key)?.place);
+				}}
+				onSelectConversation={(id) => {
+					cloudCtrl.selectConversation(id);
+					if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+				}}
+				onSelectChatroom={cmd.handleSelectChatroom}
+				onOpenChatrooms={() => cmd.handleSelectDomain("chatrooms")}
+				newTerminal={newTerminal}
+				handleConnectProvider={handleConnectProvider}
+				refreshWorkspaces={serverWorkspaces.refreshWorkspaces}
+				workspaceSyncSeqRef={serverWorkspaces.workspaceSyncSeqRef}
+				setAgentWorkspaceOverrides={serverWorkspaces.setAgentWorkspaceOverrides}
+				onConfirmRemoveProject={terminalCtrl.executeRemoveProject}
+			/>
+			<ProjectManagerDialog
+				open={projectManagerOpen}
+				onOpenChange={setProjectManagerOpen}
+				projects={logicalProjects}
+				knownRepos={knownProjectRepos}
+				onCreateProject={createLogicalProject}
+				onUpdateProject={updateLogicalProject}
+				onDeleteProject={deleteLogicalProject}
+				onLinkRepo={(projectId, repoKey) => linkRepo(projectId, repoKey)}
+				onUnlinkRepo={(projectId, repoKey) => unlinkRepo(projectId, repoKey)}
+			/>
+		</>
 	);
 
 	if (domain === "documents" && documentsEnabled) {
@@ -1166,6 +1210,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									agentCtrl={agentCtrl}
 									surfaces={surfaces}
 									bots={botsCtrl.bots}
+									logicalProjects={logicalProjects}
+									agentProjectByKey={agentProjectByKey}
+									onOpenProjectManager={() => setProjectManagerOpen(true)}
 									sessionChoice={{ sessions: documentAgents.dockable, activeId: documentAgents.activeId, onSelect: documentAgents.select }}
 								/>
 							) : undefined
@@ -1259,6 +1306,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 								cloudCtrl.selectConversation(convId);
 								if (domain !== "conversations") cmd.handleSelectDomain("conversations");
 							}}
+							logicalProjects={logicalProjects}
+							onOpenProjectManager={() => setProjectManagerOpen(true)}
 						/>
 					) : undefined
 				}
@@ -1336,6 +1385,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 					lingerWarning={lingerWarning}
 					canAgent={canAgent}
 					workspaces={serverWorkspaces.workspaces}
+					logicalProjects={logicalProjects}
+					agentProjectByKey={agentProjectByKey}
+					onOpenProjectManager={() => setProjectManagerOpen(true)}
 					onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
 					changedFileItems={changedFileItems}
 					projectTerminals={projectTerminals}

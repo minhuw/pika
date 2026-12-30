@@ -8,7 +8,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Input } from "../../components/ui-shadcn/input";
 import { Switch } from "../../components/ui-shadcn/switch";
-import type { WorkspaceSummary } from "../../lib/types";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FolderPathField, formatDisplayPath } from "../chrome/FolderPathField";
 import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from "../chrome/FolderPickerDialog";
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
@@ -21,6 +21,8 @@ import type { DraftPlace } from "../message-drafts";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
+import { normalizeCanonicalRepoKey, resolveDefaultProjectContext } from "./projectContext";
+import { ProjectContextSelector } from "./ProjectContextSelector";
 import type { SurfaceContextChip } from "./surfaceContext";
 import { clampThinkingToSupported } from "./ThinkingEffortPicker";
 import { errorMessage, useDraftLanguage, useWorkspaceFilePaths } from "./threadCanvasHooks";
@@ -31,6 +33,8 @@ export interface DraftThreadSubmitParams {
 	checkoutId?: string;
 	createWorktreeBranch?: string;
 	workspaceId?: string;
+	/** Resolved logical Project ID (`proj_...`), or `null` when explicitly unscoped. */
+	projectId?: string | null;
 	provider?: string;
 	model?: string;
 	thinking?: AgentThinkingLevel;
@@ -55,6 +59,14 @@ export interface DraftTargetControllerOptions {
 	checkouts: readonly Checkout[];
 	activeWorktreePath?: string;
 	initialWorkspaceId?: string;
+	/** Logical Projects (`GET /api/v1/projects`) for M:N repo↔project context resolution. */
+	logicalProjects?: readonly LogicalProject[];
+	/** Canonical physical repo key (`repo:...` or `local:<nodeId>:<16hex>`) when known from `ProjectKeys`. */
+	repoKey?: string | null;
+	/** Currently active sidebar logical Project ID (`proj_...`) used as default when a repo belongs to 2+ Projects. */
+	activeProjectId?: string | null;
+	/** Opens the M:N Project Manager dialog. */
+	onOpenProjectManager?: () => void;
 	providers?: readonly HarnessModelProvider[];
 	filePaths?: readonly string[];
 	files?: NodeFiles;
@@ -93,6 +105,7 @@ export interface DraftTargetOption {
 }
 
 const normalizeDirPath = (path: string | undefined) => (!path ? "" : path.length > 1 ? path.replace(/\/+$/, "") : path);
+const EMPTY_LOGICAL_PROJECTS: readonly LogicalProject[] = [];
 
 export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetOption[] {
 	const options: DraftTargetOption[] = [];
@@ -146,7 +159,7 @@ function DraftFieldRow({ inputId, label, dataAttr, children }: { inputId: string
 
 /** Shared stateful controller for Draft Thread target directory, isolated worktree, sticky prefs, and SWR `@file` candidates. */
 export function useDraftTargetController({
-	nodeId, nodeName, home, checkouts, activeWorktreePath, initialWorkspaceId, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
+	nodeId, nodeName, home, checkouts, activeWorktreePath, initialWorkspaceId, logicalProjects = EMPTY_LOGICAL_PROJECTS, repoKey, activeProjectId, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
 }: DraftTargetControllerOptions) {
 	const targets = useMemo(() => buildTargetOptions(checkouts), [checkouts]);
 	const initialTarget = useMemo(
@@ -162,6 +175,7 @@ export function useDraftTargetController({
 	const [createWorktree, setCreateWorktree] = useState(false);
 	const [branchName, setBranchName] = useState("");
 	const [workspaceId, setWorkspaceId] = useState<string | undefined>(() => initialWorkspaceId);
+	const [projectSelection, setProjectSelection] = useState<{ repoKey: string | null; projectId: string | null } | null>(null);
 	const [menuPickerOpen, setMenuPickerOpen] = useState(false);
 	const [menuPickerInitialPath, setMenuPickerInitialPath] = useState(() => resolveAbsFolderPath(activeWorktreePath || home || "/", home));
 	const [menuPickerNotice, setMenuPickerNotice] = useState<string>();
@@ -190,6 +204,32 @@ export function useDraftTargetController({
 	const isCustomMode = useCustomPath || !selectedTarget;
 	const canIsolateWorktree = !isCustomMode && Boolean(selectedTarget?.canCreateWorktree);
 	const isolateActive = canIsolateWorktree && createWorktree;
+
+	const effectiveRepoKey = useMemo(() => {
+		if (targets.length === 0) return repoKey ?? null;
+		if (isCustomMode) return null;
+		if (repoKey && selectedTarget?.key === initialTarget?.key) return repoKey;
+		if (selectedTarget?.checkout.repository) {
+			return normalizeCanonicalRepoKey(selectedTarget.checkout.repository);
+		}
+		return null;
+	}, [initialTarget?.key, isCustomMode, repoKey, selectedTarget, targets.length]);
+
+	const explicitProjectId =
+		projectSelection && projectSelection.repoKey === effectiveRepoKey ? projectSelection.projectId : undefined;
+	const setExplicitProjectId = (nextProjectId: string | null) => {
+		setProjectSelection({ repoKey: effectiveRepoKey, projectId: nextProjectId });
+	};
+	const projectContext = useMemo(
+		() =>
+			resolveDefaultProjectContext({
+				projects: logicalProjects,
+				repoKey: effectiveRepoKey,
+				activeSidebarProjectId: activeProjectId ?? null,
+				explicitProjectId,
+			}),
+		[activeProjectId, effectiveRepoKey, explicitProjectId, logicalProjects],
+	);
 
 	const targetPathSet = useMemo(() => new Set(targets.map((item) => normalizeDirPath(item.path))), [targets]);
 	const filteredRecentFolders = useMemo(
@@ -341,11 +381,17 @@ export function useDraftTargetController({
 			...(serviceTier ? { serviceTier } : {}),
 		}, prefs));
 
+		const includeProjectId =
+			projectContext.mode !== "none" ||
+			explicitProjectId !== undefined ||
+			projectContext.projectId !== null;
+
 		const params: DraftThreadSubmitParams = {
 			cwd: resolvedCwd,
 			...(checkoutId ? { checkoutId } : {}),
 			...(createWorktreeBranch ? { createWorktreeBranch } : {}),
 			...(workspaceId ? { workspaceId } : {}),
+			...(includeProjectId ? { projectId: projectContext.projectId } : {}),
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
 			...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
@@ -374,6 +420,7 @@ export function useDraftTargetController({
 		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
 		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
+		effectiveRepoKey, projectContext, explicitProjectId, setExplicitProjectId,
 		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
 		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, responseLanguage,
 		handleSelectModel, handleThinkingChange, handleServiceTierChange, handleResponseLanguageChange, error, setError,
@@ -390,6 +437,10 @@ export interface DraftTargetHeaderProps {
 	onSelectNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
 	workspaces?: readonly WorkspaceSummary[];
 	onCreateWorkspace?: () => void;
+	logicalProjects?: readonly LogicalProject[];
+	repoKey?: string | null;
+	activeProjectId?: string | null;
+	onOpenProjectManager?: () => void;
 	home: string;
 	controller: DraftTargetController;
 	connected: boolean;
@@ -399,7 +450,7 @@ export interface DraftTargetHeaderProps {
 }
 
 export function DraftTargetHeader({
-	nodeId, nodeName, availableNodes, onSelectNode, workspaces, onCreateWorkspace, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog,
+	nodeId, nodeName, availableNodes, onSelectNode, workspaces, onCreateWorkspace, logicalProjects, repoKey, activeProjectId, onOpenProjectManager, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog,
 }: DraftTargetHeaderProps) {
 	const branchInputId = useId();
 	const customPathInputId = useId();
@@ -535,6 +586,19 @@ export function DraftTargetHeader({
 						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
+
+				{logicalProjects && logicalProjects.length > 0 && (
+					<ProjectContextSelector
+						projects={logicalProjects}
+						repoKey={c.effectiveRepoKey ?? repoKey ?? null}
+						activeSidebarProjectId={activeProjectId ?? null}
+						value={c.explicitProjectId}
+						onChange={c.setExplicitProjectId}
+						{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
+						disabled={controlsDisabled}
+						compact={compact}
+					/>
+				)}
 
 				{workspaces !== undefined && (
 					<DropdownMenu modal={false}>
@@ -726,6 +790,10 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					onSelectNode={props.onSelectNode}
 					workspaces={props.workspaces}
 					onCreateWorkspace={props.onCreateWorkspace}
+					logicalProjects={props.logicalProjects}
+					repoKey={props.repoKey}
+					activeProjectId={props.activeProjectId}
+					onOpenProjectManager={props.onOpenProjectManager}
 					home={home}
 					controller={controller}
 					connected={connected}

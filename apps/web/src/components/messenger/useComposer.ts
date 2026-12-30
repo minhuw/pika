@@ -1,14 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
-import { useApi } from "../../lib/api";
+import { type CloudBotRecord, useApi } from "../../lib/api";
 import { isComposing } from "../../lib/composition";
 import { plural } from "../../lib/format";
 import { MAX_TEXT_BYTES, RELAY_EVENTS_KEY, RELAY_ROOMS_KEY, relayRoomKey, utf8Length } from "../../lib/relay";
 import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { RelayRoom } from "../../lib/types";
 import type { ThreadDraftMeta } from "../../nodes/message-drafts";
-import { buildMentionCandidates, detectActiveMention, formatError, names } from "./helpers";
-import type { DmThread, MentionCandidate, ReplyDraft, SendFeedback, ThreadSelection } from "./types";
+import { buildMentionCandidates, detectActiveMention, formatError, isBotTarget, names } from "./helpers";
+import type { BotRoutingFeedback, DmThread, MentionCandidate, ReplyDraft, SendFeedback, ThreadSelection } from "./types";
 import { useThreadDraft } from "./useThreadDraft";
 
 export interface ComposerController {
@@ -20,6 +20,7 @@ export interface ComposerController {
 	selectedMentions: ReadonlySet<string>;
 	sending: boolean;
 	sendFeedback: SendFeedback | null;
+	botRoutingFeedback?: BotRoutingFeedback | null;
 	activeMentionMatch: { query: string; atIndex: number } | null;
 	mentionCandidates: MentionCandidate[];
 	activeMentionIndex: number;
@@ -32,6 +33,8 @@ export interface ComposerController {
 	onToggleUrgent: () => void;
 	onToggleMention: (token: string) => void;
 	onInsertMention: (candidate: MentionCandidate) => void;
+	appendMentionToken?: (token: string) => void;
+	dismissBotRoutingFeedback?: () => void;
 	onKeyDown: (e: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
 	onSend: () => Promise<void>;
 	focusInput: () => void;
@@ -43,6 +46,7 @@ export function useComposer({
 	resolvedKeyRef,
 	activeRoom,
 	activeDm,
+	bots = [],
 	replyTo,
 	onClearReply,
 	onReplySent,
@@ -55,6 +59,7 @@ export function useComposer({
 	resolvedKeyRef: RefObject<string>;
 	activeRoom?: RelayRoom;
 	activeDm?: DmThread;
+	bots?: readonly CloudBotRecord[];
 	replyTo: ReplyDraft | null;
 	onClearReply: () => void;
 	/** Its message is posted. The owner can have chosen another one meanwhile. */
@@ -76,12 +81,14 @@ export function useComposer({
 	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set(meta?.mentions ?? []));
 	const [sending, setSending] = useState(false);
 	const [sendFeedback, setSendFeedback] = useState<SendFeedback | null>(null);
+	const [botRoutingFeedback, setBotRoutingFeedback] = useState<BotRoutingFeedback | null>(null);
 
 	const [prevThreadKey, setPrevThreadKey] = useState(resolvedKey);
 	if (prevThreadKey !== resolvedKey) {
 		setPrevThreadKey(resolvedKey);
 		setSelectedMentions(new Set(meta?.mentions ?? []));
 		setSendFeedback(null);
+		setBotRoutingFeedback(null);
 		setDismissedMentionAt(null);
 		setCursorPos(0);
 		setUrgent(Boolean(meta?.urgent));
@@ -134,8 +141,8 @@ export function useComposer({
 
 	const mentionCandidates = useMemo<MentionCandidate[]>(() => {
 		if (!activeMentionMatch || !activeRoom) return [];
-		return buildMentionCandidates(activeRoom, activeMentionMatch.query);
-	}, [activeMentionMatch, activeRoom]);
+		return buildMentionCandidates(activeRoom, activeMentionMatch.query, bots);
+	}, [activeMentionMatch, activeRoom, bots]);
 
 	useEffect(() => {
 		setActiveMentionIndex(0);
@@ -175,12 +182,30 @@ export function useComposer({
 		setMeta(buildMeta({ mentions: next }));
 	};
 
+	const appendMentionToken = (token: string) => {
+		if (composingRef.current) return;
+		const clean = token.trim().replace(/^@/, "");
+		if (!clean) return;
+		onWrite();
+		const prefix = text && !/\s$/.test(text) ? `${text} ` : text;
+		const nextText = `${prefix}@${clean} `;
+		setText(nextText);
+		setCursorPos(nextText.length);
+		setDismissedMentionAt(null);
+		requestAnimationFrame(() => {
+			const node = inputRef.current;
+			if (!node) return;
+			node.focus();
+			node.setSelectionRange(nextText.length, nextText.length);
+		});
+	};
+
 	const bytes = utf8Length(text);
 	const tooLong = bytes > MAX_TEXT_BYTES;
 	const canSend = Boolean(resolvedSelection && (activeRoom || activeDm)) && text.trim() !== "" && !tooLong && !sending;
 
 	const mentionHint = selectedMentions.has("all")
-		? "Wakes every member"
+		? "Humans & agents only — never wakes Bots"
 		: selectedMentions.size > 0
 			? `Wakes ${plural(selectedMentions.size, "agent")}`
 			: "History only unless @mentioned";
@@ -190,6 +215,7 @@ export function useComposer({
 		const targetKey = resolvedKey;
 		setSending(true);
 		setSendFeedback(null);
+		setBotRoutingFeedback(null);
 		const sendMeta = buildMeta();
 		const message = send(sendMeta);
 		setCursorPos(0);
@@ -238,14 +264,28 @@ export function useComposer({
 					setUrgent(false);
 					onReplySent(replyTo);
 					setSelectedMentions((current) => (current === selectedMentions ? new Set() : current));
-					const notified = sent.notified?.length ?? 0;
+					const wokenBots = sent.wokenBots ?? [];
+					const suppressedBots = sent.suppressedBots ?? [];
+					const notifiedAgents = (sent.notified ?? []).filter((target) => !isBotTarget(target)).length;
+					const hasBotRouting = wokenBots.length > 0 || suppressedBots.length > 0;
+					setBotRoutingFeedback(hasBotRouting ? { wokenBots, suppressedBots } : null);
 					const ambiguous = sent.ambiguous ?? [];
 					// The server lists an ambiguous token among the unmatched too, for older clients.
 					const unmatched = (sent.unmatched ?? []).filter((token) => !ambiguous.some((item) => item.token === token));
+					const summaryLead = hasBotRouting
+						? (() => {
+								const parts: string[] = [];
+								if (notifiedAgents > 0) parts.push(`notified ${plural(notifiedAgents, "agent")}`);
+								if (wokenBots.length > 0) parts.push(`woke ${plural(wokenBots.length, "bot")}`);
+								return parts.length > 0 ? `Posted and ${parts.join(", ")}` : "Posted to the room's history";
+							})()
+						: notifiedAgents > 0
+							? `Posted and notified ${plural(notifiedAgents, "agent")}`
+							: "Posted to the room's history";
 					setSendFeedback({
 						tone: "ok",
 						message:
-							(notified > 0 ? `Posted and notified ${plural(notified, "agent")}` : "Posted to the room's history")
+							summaryLead
 							+ (unmatched.length > 0
 								? `. Not members: ${unmatched.map((token) => `@${token.replace(/^@/, "")}`).join(", ")}`
 								: "")
@@ -316,6 +356,7 @@ export function useComposer({
 		selectedMentions,
 		sending,
 		sendFeedback,
+		botRoutingFeedback,
 		activeMentionMatch,
 		mentionCandidates,
 		activeMentionIndex,
@@ -337,6 +378,8 @@ export function useComposer({
 		},
 		onToggleMention: toggleMention,
 		onInsertMention: insertMentionCandidate,
+		appendMentionToken,
+		dismissBotRoutingFeedback: () => setBotRoutingFeedback(null),
 		onKeyDown: onComposerKeyDown,
 		onSend: handleSend,
 		focusInput: () => inputRef.current?.focus(),

@@ -9,79 +9,84 @@ import { FormField, firstFieldError, firstFormError } from "../../../components/
 import { Input } from "../../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
 import type { CreateBotRequest } from "../../../lib/api";
+import { BOT_SOUL_MD_MAX_BYTES, type BotPreset, type LogicalProject } from "../../../lib/types";
 import type { NodeView } from "../../client";
-import type { BotPermissionMode } from "../../contract";
-import { BOT_PERMISSION_OPTIONS, deriveBotSlug, errorText } from "./types";
+import { utf8Length } from "../../contract";
+import {
+	BOT_PRESET_OPTIONS,
+	deriveBotSlug,
+	errorText,
+	formatSoulByteMeter,
+	validateBotSlug,
+	validateSoulMd,
+} from "./types";
 
-const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-const BOT_PERMISSION_SELECT_ITEMS: readonly { value: BotPermissionMode; label: string }[] = BOT_PERMISSION_OPTIONS.map((opt) => ({
-	value: opt.mode,
+const BOT_PRESET_SELECT_ITEMS: readonly { value: BotPreset; label: string }[] = BOT_PRESET_OPTIONS.map((opt) => ({
+	value: opt.preset,
 	label: opt.label,
 }));
 
 interface NewBotFormValues {
 	name: string;
 	slug: string;
-	purpose: string;
-	hostNodeId: string;
-	permissionMode: BotPermissionMode;
+	description: string;
+	preset: BotPreset;
+	soulMd: string;
 }
 
 const newBotSchema = v.object({
 	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a name for this bot.")),
-	slug: v.pipe(v.string(), v.trim(), v.regex(SLUG_RE, "Slug must start with a lowercase letter or digit and use only a-z, 0-9, -, or _.")),
-	purpose: v.string(),
-	hostNodeId: v.string(),
-	permissionMode: v.picklist(["read-only", "propose-only", "full-access"]),
+	slug: v.pipe(
+		v.string(),
+		v.rawCheck(({ dataset, addIssue }) => {
+			if (!dataset.typed) return;
+			const err = validateBotSlug(dataset.value);
+			if (err) addIssue({ message: err });
+		}),
+	),
+	description: v.string(),
+	preset: v.picklist(["reader", "proposer", "operator"]),
+	soulMd: v.pipe(
+		v.string(),
+		v.rawCheck(({ dataset, addIssue }) => {
+			if (!dataset.typed) return;
+			const err = validateSoulMd(dataset.value);
+			if (err) addIssue({ message: err });
+		}),
+	),
 });
 
 export interface NewBotDialogProps {
 	open: boolean;
-	nodes: readonly NodeView[];
+	/** Optional for backward compatibility; Cloud Bots require zero connected nodes. */
+	nodes?: readonly NodeView[];
+	/** Optional logical Projects for initial M:N Bot <-> Project access grants. */
+	projects?: readonly LogicalProject[];
 	onOpenChange: (open: boolean) => void;
 	onCreate: (input: CreateBotRequest) => Promise<void>;
 }
 
-export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDialogProps) {
+const DEFAULT_VALUES: NewBotFormValues = {
+	name: "",
+	slug: "",
+	description: "",
+	preset: "proposer",
+	soulMd: "",
+};
+
+export function NewBotDialog({ open, projects, onOpenChange, onCreate }: NewBotDialogProps) {
 	const nameId = useId();
 	const slugId = useId();
-	const purposeId = useId();
-	const hostId = useId();
-	const modeId = useId();
-
-	const sortedNodes = useMemo(
-		() => [...nodes].sort((a, b) => Number(b.info.online) - Number(a.info.online) || a.info.name.localeCompare(b.info.name)),
-		[nodes],
-	);
-	const hostItems = useMemo(
-		() => [
-			{ value: "", label: "Unassigned" },
-			...sortedNodes.map((node) => ({
-				value: node.info.id,
-				label: `${node.info.name}${node.info.online ? " (online)" : " (offline)"}`,
-			})),
-		],
-		[sortedNodes],
-	);
-	const defaultHostId = sortedNodes.find((n) => n.info.online)?.info.id ?? sortedNodes[0]?.info.id ?? "";
+	const descriptionId = useId();
+	const presetId = useId();
+	const soulId = useId();
 
 	const slugTouchedRef = useRef(false);
+	const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
 	const [submitError, setSubmitError] = useState<string | null>(null);
 
-	const defaultValues = useMemo<NewBotFormValues>(
-		() => ({
-			name: "",
-			slug: "",
-			purpose: "",
-			hostNodeId: defaultHostId,
-			permissionMode: "propose-only",
-		}),
-		[defaultHostId],
-	);
-
 	const form = useForm({
-		defaultValues,
+		defaultValues: DEFAULT_VALUES,
 		validators: { onSubmit: newBotSchema },
 		listeners: {
 			onChange: () => {
@@ -95,16 +100,25 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 			setSubmitError(null);
 			const cleanName = value.name.trim();
 			const cleanSlug = value.slug.trim();
-			const cleanPurpose = value.purpose.trim();
-			const soulMd = cleanPurpose ? `# ${cleanName}\n\n${cleanPurpose}\n` : `# ${cleanName}\n`;
+			const slugErr = validateBotSlug(cleanSlug);
+			if (slugErr) {
+				setSubmitError(slugErr);
+				return;
+			}
+			const soulErr = validateSoulMd(value.soulMd);
+			if (soulErr) {
+				setSubmitError(soulErr);
+				return;
+			}
+			const cleanDescription = value.description.trim();
 			try {
 				await onCreate({
 					name: cleanName,
 					slug: cleanSlug,
-					...(cleanPurpose ? { description: cleanPurpose.slice(0, 240) } : {}),
-					hostNodeId: value.hostNodeId || null,
-					soulMd,
-					permissionMode: value.permissionMode,
+					...(cleanDescription ? { description: cleanDescription } : {}),
+					soulMd: value.soulMd,
+					preset: value.preset,
+					...(selectedProjectIds.length > 0 ? { projectIds: selectedProjectIds } : {}),
 					enabled: true,
 				});
 				onOpenChange(false);
@@ -120,23 +134,37 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 		wasOpenRef.current = open;
 		if (!openedNow) return;
 		slugTouchedRef.current = false;
+		setSelectedProjectIds([]);
 		setSubmitError(null);
-		form.reset(defaultValues);
-	}, [defaultValues, form, open]);
+		form.reset(DEFAULT_VALUES);
+	}, [form, open]);
 
-	const permissionMode = useSelector(form.store, (s) => s.values.permissionMode);
+	const preset = useSelector(form.store, (s) => s.values.preset);
+	const slugValue = useSelector(form.store, (s) => s.values.slug);
+	const soulValue = useSelector(form.store, (s) => s.values.soulMd);
 	const submitting = useSelector(form.store, (s) => s.isSubmitting);
 	const hasName = useSelector(form.store, (s) => s.values.name.trim().length > 0);
 	const validationError = useSelector(form.store, (s) => firstFormError(s.errors, s.fieldMeta));
 
-	const selectedModeMeta = BOT_PERMISSION_OPTIONS.find((item) => item.mode === permissionMode) ?? BOT_PERMISSION_OPTIONS[0]!;
+	const soulBytes = useMemo(() => utf8Length(soulValue), [soulValue]);
+	const soulOverLimit = soulBytes > BOT_SOUL_MD_MAX_BYTES;
+	const liveSlugError = slugValue.trim() ? validateBotSlug(slugValue) : null;
+	const selectedPresetMeta = BOT_PRESET_OPTIONS.find((item) => item.preset === preset) ?? BOT_PRESET_OPTIONS[0]!;
 	const error = submitError ?? validationError;
+
+	const toggleProject = (projectId: string) => {
+		setSelectedProjectIds((prev) =>
+			prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
+		);
+	};
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-w-[460px] rounded-md" data-new-bot-dialog="">
+			<DialogContent className="max-w-[500px] rounded-md" data-new-bot-dialog="">
 				<DialogTitle>New bot</DialogTitle>
-				<DialogDescription>Create a named autonomous assistant backed by server state and assigned to one host machine.</DialogDescription>
+				<DialogDescription>
+					Create a Cloud Bot with a bounded <code className="code-chip">SOUL.md</code> persona, an IAM preset, and optional project access.
+				</DialogDescription>
 
 				<form
 					noValidate
@@ -171,101 +199,148 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 							)}
 						</form.Field>
 						<form.Field name="slug">
-							{(field) => (
-								<FormField label="Slug" htmlFor={slugId} labelClassName="font-medium">
-									<Input
-										id={slugId}
-										value={field.state.value}
-										onBlur={field.handleBlur}
-										onChange={(event) => {
-											slugTouchedRef.current = true;
-											field.handleChange(event.target.value.toLowerCase());
-										}}
-										placeholder="release-shepherd"
-										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="rounded-sm"
-										data-new-bot-slug=""
-									/>
-								</FormField>
-							)}
+							{(field) => {
+								const fieldErr = firstFieldError(field.state.meta.errors) ?? liveSlugError ?? undefined;
+								return (
+									<FormField label="Slug" htmlFor={slugId} labelClassName="font-medium" error={fieldErr}>
+										<Input
+											id={slugId}
+											value={field.state.value}
+											onBlur={field.handleBlur}
+											onChange={(event) => {
+												slugTouchedRef.current = true;
+												field.handleChange(event.target.value);
+											}}
+											placeholder="release-shepherd"
+											aria-invalid={Boolean(fieldErr) || undefined}
+											className="rounded-sm"
+											data-new-bot-slug=""
+										/>
+									</FormField>
+								);
+							}}
 						</form.Field>
 					</div>
 
-					<form.Field name="purpose">
+					<form.Field name="description">
 						{(field) => (
-							<FormField
-								label={
-									<>
-										Purpose <span className="font-normal text-subtle">(SOUL.md starter)</span>
-									</>
-								}
-								htmlFor={purposeId}
-								labelClassName="font-medium"
-							>
-								<PlainTextarea
-									id={purposeId}
-									rows={3}
+							<FormField label="Description" htmlFor={descriptionId} labelClassName="font-medium">
+								<Input
+									id={descriptionId}
 									value={field.state.value}
 									onBlur={field.handleBlur}
 									onChange={(event) => field.handleChange(event.target.value)}
-									placeholder="Watch CI failures, summarize regressions, and propose bounded fixes on feature branches."
-									className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
-									data-new-bot-purpose=""
+									placeholder="Short one-line summary of this bot's role"
+									className="rounded-sm font-sans text-ui"
+									data-new-bot-description=""
 								/>
 							</FormField>
 						)}
 					</form.Field>
 
-					<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
-						<form.Field name="hostNodeId">
-							{(field) => (
-								<FormField label="Host machine" htmlFor={hostId} labelClassName="font-medium">
-									<Select items={hostItems} value={field.state.value} onValueChange={(next) => field.handleChange(next ?? "")}>
-										<SelectTrigger id={hostId} size="sm" className="text-ui" data-new-bot-host="">
-											<SelectValue className="data-placeholder:text-ink" />
-										</SelectTrigger>
-										<SelectContent>
-											{hostItems.map((opt) => (
-												<SelectItem key={opt.value || "__unassigned__"} value={opt.value}>
-													{opt.label}
-												</SelectItem>
-											))}
-										</SelectContent>
-									</Select>
-								</FormField>
-							)}
-						</form.Field>
+					<form.Field name="preset">
+						{(field) => (
+							<FormField label="IAM preset" htmlFor={presetId} labelClassName="font-medium">
+								<Select
+									items={BOT_PRESET_SELECT_ITEMS}
+									value={field.state.value}
+									onValueChange={(next) => {
+										if (next) field.handleChange(next);
+									}}
+								>
+									<SelectTrigger id={presetId} size="sm" className="text-ui" data-new-bot-preset="">
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										{BOT_PRESET_OPTIONS.map((opt) => (
+											<SelectItem key={opt.preset} value={opt.preset}>
+												{opt.label}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+							</FormField>
+						)}
+					</form.Field>
 
-						<form.Field name="permissionMode">
-							{(field) => (
-								<FormField label="Default permission" htmlFor={modeId} labelClassName="font-medium">
-									<Select
-										items={BOT_PERMISSION_SELECT_ITEMS}
+					<p className="text-meta text-subtle" data-new-bot-preset-desc="">
+						{selectedPresetMeta.description}
+					</p>
+
+					<form.Field name="soulMd">
+						{(field) => {
+							const fieldErr =
+								firstFieldError(field.state.meta.errors) ??
+								(soulOverLimit ? validateSoulMd(field.state.value) ?? undefined : undefined);
+							return (
+								<div className="space-y-1">
+									<div className="flex items-center justify-between gap-2">
+										<label htmlFor={soulId} className="text-ui font-medium text-ink">
+											<span className="font-mono">SOUL.md</span>{" "}
+											<span className="font-normal text-subtle">(persona &amp; standing instructions)</span>
+										</label>
+										<span
+											className={cx("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")}
+											data-new-bot-soul-bytes=""
+										>
+											{formatSoulByteMeter(soulBytes)}
+										</span>
+									</div>
+									<PlainTextarea
+										id={soulId}
+										rows={4}
 										value={field.state.value}
-										onValueChange={(next) => {
-											if (next) field.handleChange(next);
-										}}
-									>
-										<SelectTrigger id={modeId} size="sm" className="text-ui" data-new-bot-permission="">
-											<SelectValue />
-										</SelectTrigger>
-										<SelectContent>
-											{BOT_PERMISSION_OPTIONS.map((opt) => (
-												<SelectItem key={opt.mode} value={opt.mode}>
-													{opt.label}
-												</SelectItem>
-											))}
-										</SelectContent>
-									</Select>
-								</FormField>
-							)}
-						</form.Field>
-					</div>
+										onBlur={field.handleBlur}
+										onChange={(event) => field.handleChange(event.target.value)}
+										placeholder="# Persona&#10;&#10;Watch CI failures, summarize regressions, and propose bounded fixes."
+										aria-invalid={Boolean(fieldErr) || undefined}
+										className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 font-mono text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph aria-invalid:border-red-glyph"
+										data-new-bot-soul=""
+									/>
+									{fieldErr && (
+										<p role="alert" className="text-meta text-red" data-new-bot-soul-error="">
+											{fieldErr}
+										</p>
+									)}
+								</div>
+							);
+						}}
+					</form.Field>
 
-					<p className="text-talk text-subtle">{selectedModeMeta.description}</p>
+					{projects && projects.length > 0 && (
+						<div className="space-y-1.5" data-new-bot-projects="">
+							<div className="text-ui font-medium text-ink">
+								Project access <span className="font-normal text-subtle">(optional)</span>
+							</div>
+							<div className="max-h-32 divide-y divide-line overflow-y-auto rounded-sm border border-line bg-raised">
+								{projects.map((project) => {
+									const checked = selectedProjectIds.includes(project.id);
+									const displayName = project.name?.trim() || project.key;
+									return (
+										<label
+											key={project.id}
+											className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-ui text-ink hover:bg-hover"
+										>
+											<input
+												type="checkbox"
+												checked={checked}
+												onChange={() => toggleProject(project.id)}
+												className="size-3.5 accent-accent"
+												data-new-bot-project={project.id}
+											/>
+											<span className="min-w-0 flex-1 truncate">{displayName}</span>
+											{project.name?.trim() && project.name.trim() !== project.key && (
+												<span className="shrink-0 font-mono text-meta text-subtle">{project.key}</span>
+											)}
+										</label>
+									);
+								})}
+							</div>
+						</div>
+					)}
 
 					{error && (
-						<p role="alert" className={cx("text-talk text-red")} data-new-bot-error="">
+						<p role="alert" className="text-talk text-red" data-new-bot-error="">
 							{error}
 						</p>
 					)}

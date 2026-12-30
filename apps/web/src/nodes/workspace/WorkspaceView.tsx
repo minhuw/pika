@@ -40,7 +40,7 @@ import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContex
 import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
-import type { WorkspaceSummary } from "../../lib/types";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import type { SendOutcome } from "../message-drafts";
 import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
@@ -116,6 +116,10 @@ export interface WorkspaceViewProps {
 	availableNodes?: readonly DraftNodeOption[];
 	onSelectDraftNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
 	workspaces?: readonly WorkspaceSummary[];
+	logicalProjects?: readonly LogicalProject[];
+	activeProjectId?: string | null;
+	agentProjectByKey?: Readonly<Record<string, string | null>>;
+	onOpenProjectManager?: () => void;
 	bots?: readonly BotCatalogEntry[];
 	onCreateWorkspace?: () => void;
 	files?: NodeFiles;
@@ -633,6 +637,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
 		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
 	} = view;
+	const rememberedProjectId = agent ? view.agentProjectByKey?.[`${view.node}:${agent.agentId}`] : undefined;
 	const threadProps = {
 		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
 		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
@@ -646,6 +651,10 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		...(view.availableNodes ? { availableNodes: view.availableNodes } : {}),
 		...(view.onSelectDraftNode ? { onSelectNode: view.onSelectDraftNode } : {}),
 		...(view.workspaces !== undefined ? { workspaces: view.workspaces } : {}),
+		...(view.logicalProjects !== undefined ? { logicalProjects: view.logicalProjects } : {}),
+		...(view.activeProjectId !== undefined ? { activeProjectId: view.activeProjectId } : {}),
+		...(rememberedProjectId !== undefined ? { rememberedProjectId } : {}),
+		...(view.onOpenProjectManager ? { onOpenProjectManager: view.onOpenProjectManager } : {}),
 		...(view.bots !== undefined ? { bots: view.bots } : {}),
 		...(view.onCreateWorkspace ? { onCreateWorkspace: view.onCreateWorkspace } : {}),
 		onSubmitDraft: (params: DraftThreadSubmitParams) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve()),

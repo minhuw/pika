@@ -36,7 +36,9 @@ import {
 import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
-import type { WorkspaceSummary } from "../../lib/types";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
+import { normalizeCanonicalRepoKey, resolveAgentMemoryScope, resolveDefaultProjectContext } from "./projectContext";
+import { ProjectContextSelector } from "./ProjectContextSelector";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
 import type { SurfaceContextChip } from "./surfaceContext";
@@ -123,12 +125,23 @@ export interface ThreadTabShellProps {
 	bots?: readonly BotCatalogEntry[];
 	/** Explicit logical Project ID (`proj_...`) when scoped; never a physical `repo:`/`local:` key. */
 	projectId?: string | null;
+	/** Logical Projects (`GET /api/v1/projects`) for M:N repo↔project context resolution & selector. */
+	logicalProjects?: readonly LogicalProject[];
+	/** Active sidebar logical Project ID (`proj_...`) used when a repo belongs to 2+ logical Projects. */
+	activeProjectId?: string | null;
+	/** Explicit logical Project ID (or `null` for Unscoped) remembered from launch for this Agent. */
+	rememberedProjectId?: string | null | undefined;
+	/** Optional canonical physical repo key for draft mode when known from `ProjectKeys`. */
+	repoKey?: string | null;
+	/** Opens the M:N Project Manager dialog. */
+	onOpenProjectManager?: () => void;
 }
 
 const NOOP_ATTACH = () => {};
 const NOOP_ASYNC = () => Promise.resolve();
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_BOTS: readonly BotCatalogEntry[] = [];
+const EMPTY_LOGICAL_PROJECTS: readonly LogicalProject[] = [];
 
 /** Unified 0-unmount Thread Canvas with single persistent `<ComposerDock>` and GPU FLIP glide across `draft <-> agent`. */
 export function ThreadTabShell(props: ThreadTabShellProps) {
@@ -173,6 +186,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		className,
 		bots: botsProp,
 		projectId,
+		logicalProjects,
+		activeProjectId,
+		rememberedProjectId,
+		repoKey,
+		onOpenProjectManager,
 	} = props;
 	const isDraft = mode === "draft";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
@@ -267,12 +285,54 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		};
 	}, [agent, collabCloudCapable, connected, isDraft, node, nodesClient]);
 
+	const [assignProjectSelection, setAssignProjectSelection] = useState<{ agentId: string; projectId: string | null } | null>(null);
+	const agentRepoKey = useMemo(() => {
+		if (!agent) return null;
+		const rawKey = agent.projectKey?.trim();
+		if (rawKey) {
+			return rawKey.startsWith("repo:") ? (normalizeCanonicalRepoKey(rawKey) ?? rawKey) : rawKey;
+		}
+		if (agent.checkoutId) {
+			const checkout = checkouts.find((c) => c.id === agent.checkoutId);
+			if (checkout?.repository) return normalizeCanonicalRepoKey(checkout.repository);
+		}
+		return null;
+	}, [agent, checkouts]);
+	const explicitAssignProjectId =
+		agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
+	const effectiveExplicitProjectId =
+		explicitAssignProjectId !== undefined ? explicitAssignProjectId : rememberedProjectId;
+	const agentProjectContext = useMemo(
+		() =>
+			resolveDefaultProjectContext({
+				projects: logicalProjects ?? EMPTY_LOGICAL_PROJECTS,
+				repoKey: agentRepoKey,
+				activeSidebarProjectId: activeProjectId ?? null,
+				explicitProjectId: effectiveExplicitProjectId,
+			}),
+		[activeProjectId, agentRepoKey, effectiveExplicitProjectId, logicalProjects],
+	);
+	const effectiveAssignProjectId = projectId !== undefined ? projectId : agentProjectContext.projectId;
+	const agentMemoryScope = useMemo(
+		() =>
+			rememberedProjectId !== undefined
+				? resolveAgentMemoryScope({
+						agent,
+						explicitProjectId: rememberedProjectId,
+						logicalProjects,
+					})
+				: undefined,
+		[agent, logicalProjects, rememberedProjectId],
+	);
+
 	const [collabBusy, setCollabBusy] = useState(false);
 	const collaboration = useMemo(() => {
 		if (isDraft || !agent || (!nodesClient && !api)) return undefined;
 		const actor = deriveAgentActor(agent, botNameOf);
-		const showBar = actor.kind === "bot" || (clientRole === "admin" && connected && Boolean(api) && cloudBots.length > 0);
+		const showHumanAssign = actor.kind === "human" && clientRole === "admin" && connected && Boolean(api) && cloudBots.length > 0;
+		const showBar = actor.kind === "bot" || showHumanAssign;
 		if (!collabNeedsUpgrade && !showBar) return undefined;
+		const showAssignProjectSelector = showHumanAssign && projectId === undefined && agentProjectContext.mode === "multi";
 		const run = async (action: () => Promise<unknown>) => {
 			if (collabBusy) return;
 			setCollabBusy(true);
@@ -291,7 +351,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						api.assignNodeAgentToBot(node, agent.agentId, {
 							botId,
 							...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
-							...(projectId ? { projectId } : {}),
+							...(effectiveAssignProjectId ? { projectId: effectiveAssignProjectId } : {}),
 							...(agent.controller?.controllerGeneration !== undefined && agent.controller.controllerGeneration >= 1
 								? { expectedControllerGeneration: agent.controller.controllerGeneration }
 								: {}),
@@ -305,6 +365,24 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					{...(collabNodeVersion ? { version: collabNodeVersion } : {})}
 					needsUpgrade={collabNeedsUpgrade}
 				/>
+				{showAssignProjectSelector && (
+					<div className="flex flex-wrap items-center gap-2" data-assign-project-context="">
+						<span className="text-meta text-subtle">Project context</span>
+						<ProjectContextSelector
+							projects={logicalProjects ?? EMPTY_LOGICAL_PROJECTS}
+							repoKey={agentRepoKey}
+							activeSidebarProjectId={activeProjectId ?? null}
+							value={explicitAssignProjectId}
+							onChange={(nextProjectId) =>
+								setAssignProjectSelection({ agentId: agent.agentId, projectId: nextProjectId })
+							}
+							{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
+							disabled={collabBusy || !connected}
+							compact={compact}
+							ariaLabel="Project context for Bot assignment"
+						/>
+					</div>
+				)}
 				<BotCollaborationBar
 					key={agent.agentId}
 					actor={actor}
@@ -322,7 +400,10 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			</div>
 		);
 	}, [
+		activeProjectId,
 		agent,
+		agentProjectContext.mode,
+		agentRepoKey,
 		api,
 		botNameOf,
 		clientRole,
@@ -334,11 +415,15 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		compact,
 		connected,
 		ctrl.runState,
+		effectiveAssignProjectId,
+		explicitAssignProjectId,
 		isDraft,
+		logicalProjects,
 		node,
 		nodeCloudControlMode,
 		nodeName,
 		nodesClient,
+		onOpenProjectManager,
 		projectId,
 	]);
 
@@ -502,6 +587,10 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								onSelectNode={props.onSelectNode}
 								workspaces={props.workspaces}
 								onCreateWorkspace={props.onCreateWorkspace}
+								logicalProjects={logicalProjects}
+								repoKey={repoKey}
+								activeProjectId={activeProjectId}
+								onOpenProjectManager={onOpenProjectManager}
 								home={home}
 								controller={draftController}
 								connected={connected}
@@ -576,6 +665,12 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									mutationMeta={ctrl.effectiveMutationMeta}
 									highlightsHudProps={ctrl.hud.highlightsHudProps}
 									connected={connected}
+									{...(agentMemoryScope !== undefined
+										? {
+												resolvedProjectKey: agentMemoryScope.projectKey ?? null,
+												resolvedProjectName: agentMemoryScope.projectName ?? null,
+											}
+										: {})}
 								/>
 							)}
 						</div>

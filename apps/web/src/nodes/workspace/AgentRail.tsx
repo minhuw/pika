@@ -248,6 +248,7 @@ export interface AgentRailProps {
 	onOpenAttentionDocument?: (docId: string) => void;
 	onOpenAttentionBot?: (botId: string) => void;
 	onOpenAttentionConversation?: (convId: string) => void;
+	onOpenProjectManager?: () => void;
 	ops?: RailOps;
 	commands?: MutableRefObject<PageCommands>;
 }
@@ -1872,6 +1873,18 @@ function ProjectGroupView(props: ViewProps) {
 	const hasProjectsAbove = visibleGroups.length + otherCards.length > 0;
 	const projectContent = (
 		<>
+			{props.onOpenProjectManager && (
+				<div className="mb-1 flex justify-end px-1">
+					<button
+						type="button"
+						onClick={props.onOpenProjectManager}
+						data-open-project-manager=""
+						className="inline-flex h-6 items-center gap-1 rounded-xs px-1.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+					>
+						Manage projects
+					</button>
+				</div>
+			)}
 			<RailEmptyNotice filter={filter} empty={!hasProjectsAbove} />
 			{visibleGroups.map((group) =>
 				group.singleNodeProject ? (

@@ -1,5 +1,5 @@
 import { useForm, useSelector } from "@tanstack/react-form";
-import { Check, ChevronDown, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, Undo2, Webhook, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, Webhook, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import * as v from "valibot";
 import { PlainTextarea } from "../../../components/PlainField";
@@ -11,46 +11,51 @@ import { Input } from "../../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
 import { Switch } from "../../../components/ui-shadcn/switch";
 import type {
+	BotAutomationConversationMode,
+	BotAutomationOverlapPolicy,
 	BotWebhookSecretResponse,
+	CloudBotAutomation,
+	CloudBotRecord,
+	CloudBotWebhook,
+	CloudBotWebhookDelivery,
 	CreateBotAutomationRequest,
 	CreateBotWebhookRequest,
+	LogicalProject,
 	UpdateBotAutomationRequest,
 	UpdateBotRequest,
 	UpdateBotWebhookRequest,
 } from "../../../lib/api";
 import { copyText, useCopyFeedback } from "../../../lib/clipboard";
 import {
-	type BotAutomation,
-	type BotPermissionMode,
-	type BotRecord,
 	type BotRunTriggerKind,
 	type BotTriggerKind,
-	type BotWebhookDeliveryRecord,
 	type BotWebhookProvider,
-	type BotWebhookRecord,
 	DEFAULT_BOT_LOOK_AROUND_CONFIG,
-	DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
 	sanitize,
 } from "../../contract";
 import {
+	BOT_CONVERSATION_MODE_LABELS,
+	BOT_CONVERSATION_MODE_OPTIONS,
 	BOT_DELIVERY_STATUS_LABELS,
-	BOT_PERMISSION_LABEL,
-	BOT_PERMISSION_OPTIONS,
+	BOT_OVERLAP_POLICY_LABELS,
+	BOT_OVERLAP_POLICY_OPTIONS,
 	BOT_TRIGGER_LABELS,
 	deliveryStatusBadgeClass,
 	errorText,
 	formatTimeAgo,
+	isBotPaused,
+	resolveProjectName,
 	runStatusDotClass,
 	type WebhookDeliveriesMap,
 } from "./types";
 
-
-type ScheduleTriggerKind = Extract<BotTriggerKind, "cron" | "interval" | "once">;
+type ScheduleTriggerKind = Extract<BotTriggerKind, "cron" | "interval" | "once" | "look_around">;
 
 const SCHEDULE_TRIGGER_KINDS: readonly { value: ScheduleTriggerKind; label: string; placeholder: string }[] = [
 	{ value: "cron", label: "Cron", placeholder: "0 9 * * 1-5" },
 	{ value: "interval", label: "Interval", placeholder: "30m" },
 	{ value: "once", label: "Once", placeholder: "2026-12-31T17:00:00Z" },
+	{ value: "look_around", label: "Look around", placeholder: "4h" },
 ];
 
 const WEBHOOK_PROVIDER_OPTIONS: readonly { value: BotWebhookProvider; label: string }[] = [
@@ -64,8 +69,11 @@ interface ScheduleFormValues {
 	triggerKind: ScheduleTriggerKind;
 	scheduleSpec: string;
 	timezone: string;
-	permissionMode: "" | BotPermissionMode;
+	conversationMode: BotAutomationConversationMode;
+	overlapPolicy: BotAutomationOverlapPolicy;
+	projectId: string;
 	maxTurns: string;
+	missedRunGraceMin: string;
 }
 
 const EMPTY_SCHEDULE_VALUES: ScheduleFormValues = {
@@ -74,29 +82,41 @@ const EMPTY_SCHEDULE_VALUES: ScheduleFormValues = {
 	triggerKind: "cron",
 	scheduleSpec: "0 9 * * 1-5",
 	timezone: "UTC",
-	permissionMode: "",
+	conversationMode: "persistent",
+	overlapPolicy: "skip",
+	projectId: "",
 	maxTurns: "24",
+	missedRunGraceMin: "60",
 };
 
-function scheduleValuesFromAutomation(auto: BotAutomation): ScheduleFormValues {
+function scheduleValuesFromAutomation(auto: CloudBotAutomation): ScheduleFormValues {
+	const triggerKind: ScheduleTriggerKind =
+		auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around"
+			? auto.triggerKind
+			: "cron";
 	return {
 		name: auto.name,
 		prompt: auto.prompt,
-		triggerKind: auto.triggerKind === "interval" || auto.triggerKind === "once" ? auto.triggerKind : "cron",
+		triggerKind,
 		scheduleSpec: auto.scheduleSpec ?? "",
 		timezone: auto.timezone ?? "UTC",
-		permissionMode: auto.permissionMode ?? "",
+		conversationMode: auto.conversationMode === "fresh" ? "fresh" : "persistent",
+		overlapPolicy: auto.overlapPolicy === "queue_one" ? "queue_one" : "skip",
+		projectId: auto.projectId ?? "",
 		maxTurns: String(auto.maxTurns ?? 24),
+		missedRunGraceMin: String(auto.missedRunGraceMin ?? 60),
 	};
 }
 
 const scheduleFormSchema = v.object({
 	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a schedule name.")),
 	prompt: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a prompt for this schedule.")),
-	triggerKind: v.picklist(["cron", "interval", "once"]),
+	triggerKind: v.picklist(["cron", "interval", "once", "look_around"]),
 	scheduleSpec: v.string(),
 	timezone: v.string(),
-	permissionMode: v.picklist(["", "read-only", "propose-only", "full-access"]),
+	conversationMode: v.picklist(["persistent", "fresh"]),
+	overlapPolicy: v.picklist(["skip", "queue_one"]),
+	projectId: v.string(),
 	maxTurns: v.pipe(
 		v.string(),
 		v.trim(),
@@ -106,12 +126,22 @@ const scheduleFormSchema = v.object({
 			return Number.isFinite(parsed) && parsed >= 1 && parsed <= 500;
 		}, "Max turns must be between 1 and 500."),
 	),
+	missedRunGraceMin: v.pipe(
+		v.string(),
+		v.trim(),
+		v.check((val) => {
+			if (!val) return true;
+			const parsed = Number.parseInt(val, 10);
+			return Number.isFinite(parsed) && parsed >= 0 && parsed <= 10_080;
+		}, "Missed run grace must be between 0 and 10,080 minutes."),
+	),
 });
 
 interface WebhookFormValues {
 	name: string;
 	provider: BotWebhookProvider;
 	automationId: string;
+	projectId: string;
 	events: string;
 	actions: string;
 	repos: string;
@@ -121,59 +151,32 @@ const EMPTY_WEBHOOK_VALUES: WebhookFormValues = {
 	name: "",
 	provider: "generic",
 	automationId: "",
+	projectId: "",
 	events: "",
 	actions: "",
 	repos: "",
 };
 
+function webhookValuesFromRecord(hook: CloudBotWebhook): WebhookFormValues {
+	return {
+		name: hook.name,
+		provider: hook.provider === "github" ? "github" : "generic",
+		automationId: hook.automationId ?? "",
+		projectId: hook.projectId ?? "",
+		events: (hook.eventFilter?.events ?? []).join(", "),
+		actions: (hook.eventFilter?.actions ?? []).join(", "),
+		repos: (hook.eventFilter?.repos ?? []).join(", "),
+	};
+}
+
 const webhookFormSchema = v.object({
 	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a webhook name.")),
 	provider: v.picklist(["generic", "github"]),
 	automationId: v.string(),
+	projectId: v.string(),
 	events: v.string(),
 	actions: v.string(),
 	repos: v.string(),
-});
-
-interface LookAroundFormValues {
-	enabled: boolean;
-	schedule: string;
-	targets: string;
-	cap: string;
-}
-
-const lookAroundSchema = v.object({
-	enabled: v.boolean(),
-	schedule: v.pipe(
-		v.string(),
-		v.rawCheck(({ dataset, addIssue }) => {
-			if (!dataset.typed) return;
-			const parsed = parseLookAroundScheduleInput(dataset.value);
-			if ("error" in parsed) addIssue({ message: parsed.error });
-		}),
-	),
-	targets: v.string(),
-	cap: v.pipe(
-		v.string(),
-		v.trim(),
-		v.check((val) => {
-			if (!val) return true;
-			const parsed = Number.parseInt(val, 10);
-			return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100;
-		}, "Daily cap must be between 0 and 100."),
-	),
-});
-
-interface MemoryUpkeepFormValues {
-	enabled: boolean;
-	schedule: string;
-	timezone: string;
-}
-
-const memoryUpkeepSchema = v.object({
-	enabled: v.boolean(),
-	schedule: v.string(),
-	timezone: v.string(),
 });
 
 function parseCommaList(raw: string): string[] {
@@ -243,23 +246,39 @@ export function parseLookAroundScheduleInput(raw: string): { intervalMinutes?: n
 	return { scheduleSpec: normalizedSpec };
 }
 
+function formatFutureOrAgo(ms: number | null | undefined, now: number): string {
+	if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+	if (ms <= now) return formatTimeAgo(ms, now);
+	const diffMin = Math.max(1, Math.round((ms - now) / 60_000));
+	if (diffMin < 60) return `in ${diffMin}m`;
+	const diffHours = Math.round(diffMin / 60);
+	if (diffHours < 48) return `in ${diffHours}h`;
+	const diffDays = Math.round(diffHours / 24);
+	return `in ${diffDays}d`;
+}
+
 export interface BotAutomationsTabProps {
-	bot: BotRecord;
-	automations: readonly BotAutomation[];
-	webhooks: readonly BotWebhookRecord[];
+	bot: CloudBotRecord;
+	automations: readonly CloudBotAutomation[];
+	webhooks: readonly CloudBotWebhook[];
 	deliveriesByWebhook: WebhookDeliveriesMap;
-	hostCanRpc: boolean;
+	projects?: readonly LogicalProject[];
+	/** Retained optional for legacy callers; Cloud schedules & webhooks run without any host node. */
+	hostCanRpc?: boolean;
+	onOpenConversation?: (convId: string) => void;
 	onCreateAutomation: (input: CreateBotAutomationRequest) => Promise<void>;
 	onUpdateAutomation: (autoId: string, input: UpdateBotAutomationRequest) => Promise<void>;
 	onDeleteAutomation: (autoId: string) => Promise<void>;
-	onTriggerRun: (input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => Promise<void>;
+	onTriggerRun?: (input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => Promise<void>;
 	onCreateWebhook: (input: CreateBotWebhookRequest) => Promise<BotWebhookSecretResponse>;
 	onUpdateWebhook: (hookId: string, input: UpdateBotWebhookRequest) => Promise<void>;
 	onDeleteWebhook: (hookId: string) => Promise<void>;
 	onRotateWebhook: (hookId: string) => Promise<BotWebhookSecretResponse>;
-	onLoadDeliveries: (hookId: string) => Promise<readonly BotWebhookDeliveryRecord[]>;
-	onUpdateBot: (input: UpdateBotRequest) => Promise<void>;
-	onUndoMemory: () => Promise<void>;
+	onLoadDeliveries: (hookId: string) => Promise<readonly CloudBotWebhookDelivery[]>;
+	/** Retained optional for legacy caller compatibility. */
+	onUpdateBot?: (input: UpdateBotRequest) => Promise<void>;
+	/** Retained optional for legacy caller compatibility. */
+	onUndoMemory?: () => Promise<void>;
 }
 
 export function BotAutomationsTab({
@@ -267,7 +286,8 @@ export function BotAutomationsTab({
 	automations,
 	webhooks,
 	deliveriesByWebhook,
-	hostCanRpc,
+	projects,
+	onOpenConversation,
 	onCreateAutomation,
 	onUpdateAutomation,
 	onDeleteAutomation,
@@ -277,65 +297,53 @@ export function BotAutomationsTab({
 	onDeleteWebhook,
 	onRotateWebhook,
 	onLoadDeliveries,
-	onUpdateBot,
-	onUndoMemory,
 }: BotAutomationsTabProps) {
 	const now = Date.now();
+	const paused = isBotPaused(bot);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	// Schedule panel open/edit state & active row run indicator
 	const [scheduleSeed, setScheduleSeed] = useState<{ editingId: string | null; values: ScheduleFormValues } | null>(null);
 	const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
 
-	// Webhook panel open & list UI state
-	const [hookFormOpen, setHookFormOpen] = useState(false);
+	// Webhook panel open/edit & list UI state
+	const [hookSeed, setHookSeed] = useState<{ editingId: string | null; values: WebhookFormValues } | null>(null);
 	const [revealedSecret, setRevealedSecret] = useState<{ webhookName: string; secret: string; rotated: boolean } | null>(null);
 	const [expandedDeliveries, setExpandedDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [loadingDeliveries, setLoadingDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
-	const [undoingMemory, setUndoingMemory] = useState(false);
 	const secretCopy = useCopyFeedback();
 
 	const autoNameId = useId();
 	const autoTriggerId = useId();
 	const autoPromptId = useId();
-	const autoPermissionId = useId();
+	const autoConvModeId = useId();
+	const autoOverlapId = useId();
+	const autoProjectIdField = useId();
 	const hookNameId = useId();
 	const hookProviderId = useId();
 	const hookAutomationIdField = useId();
+	const hookProjectIdField = useId();
 
-	const permissionItems = useMemo(
-		() => [
-			{ value: "", label: `Bot default (${BOT_PERMISSION_LABEL[bot.permissionMode]})` },
-			...BOT_PERMISSION_OPTIONS.map((opt) => ({ value: opt.mode, label: opt.label })),
-		],
-		[bot.permissionMode],
-	);
+	const projectItems = useMemo(() => {
+		const seen = new Set<string>();
+		const items: Array<{ value: string; label: string }> = [{ value: "", label: "No project scope" }];
+		for (const p of projects ?? []) {
+			seen.add(p.id);
+			items.push({ value: p.id, label: p.name?.trim() || p.key });
+		}
+		for (const pid of bot.projectIds ?? []) {
+			if (!seen.has(pid)) {
+				seen.add(pid);
+				items.push({ value: pid, label: pid });
+			}
+		}
+		return items;
+	}, [bot.projectIds, projects]);
 
 	const linkedAutomationItems = useMemo(
 		() => [{ value: "", label: "None (direct webhook run)" }, ...automations.map((auto) => ({ value: auto.id, label: auto.name }))],
 		[automations],
-	);
-
-	const lookAroundDefaults = useMemo<LookAroundFormValues>(
-		() => ({
-			enabled: Boolean(bot.lookAround?.enabled ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.enabled),
-			schedule:
-				bot.lookAround?.scheduleSpec?.trim() ||
-				`every ${bot.lookAround?.intervalMinutes ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes}m`,
-			targets: (bot.lookAround?.targets ?? []).join(", "),
-			cap: String(bot.lookAround?.maxProposalsPerDay ?? 3),
-		}),
-		[bot.lookAround],
-	);
-
-	const upkeepDefaults = useMemo<MemoryUpkeepFormValues>(
-		() => ({
-			enabled: Boolean(bot.memoryUpkeep?.enabled ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.enabled),
-			schedule: bot.memoryUpkeep?.scheduleSpec ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec,
-			timezone: bot.memoryUpkeep?.timezone ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.timezone,
-		}),
-		[bot.memoryUpkeep],
 	);
 
 	const scheduleForm = useForm({
@@ -345,19 +353,28 @@ export function BotAutomationsTab({
 			setActionError(null);
 			const parsedTurns = Number.parseInt(value.maxTurns.trim(), 10);
 			const maxTurns = Number.isNaN(parsedTurns) ? 24 : Math.max(1, Math.min(500, parsedTurns));
+			const parsedGrace = Number.parseInt(value.missedRunGraceMin.trim(), 10);
+			const missedRunGraceMin = Number.isNaN(parsedGrace) ? 60 : Math.max(0, Math.min(10_080, parsedGrace));
 			const payload: CreateBotAutomationRequest = {
 				name: value.name.trim(),
 				prompt: value.prompt.trim(),
 				triggerKind: value.triggerKind,
 				scheduleSpec: value.scheduleSpec.trim(),
 				timezone: value.timezone.trim() || "UTC",
-				permissionMode: value.permissionMode || null,
+				projectId: value.projectId || null,
+				conversationMode: value.conversationMode,
+				overlapPolicy: value.overlapPolicy,
 				maxTurns,
+				missedRunGraceMin,
 				enabled: true,
 			};
 			try {
 				if (scheduleSeed?.editingId) {
-					await onUpdateAutomation(scheduleSeed.editingId, payload);
+					const existing = automations.find((a) => a.id === scheduleSeed.editingId);
+					await onUpdateAutomation(scheduleSeed.editingId, {
+						...payload,
+						enabled: existing ? existing.enabled : true,
+					});
 				} else {
 					await onCreateAutomation(payload);
 				}
@@ -370,7 +387,7 @@ export function BotAutomationsTab({
 	});
 
 	const webhookForm = useForm({
-		defaultValues: EMPTY_WEBHOOK_VALUES,
+		defaultValues: hookSeed?.values ?? EMPTY_WEBHOOK_VALUES,
 		validators: { onSubmit: webhookFormSchema },
 		onSubmit: async ({ value }) => {
 			setActionError(null);
@@ -378,87 +395,43 @@ export function BotAutomationsTab({
 				const events = parseCommaList(value.events);
 				const actions = parseCommaList(value.actions);
 				const repos = parseCommaList(value.repos);
-				const res = await onCreateWebhook({
-					name: value.name.trim(),
-					provider: value.provider,
-					automationId: value.automationId || null,
-					eventFilter: {
-						...(events.length > 0 ? { events } : {}),
-						...(actions.length > 0 ? { actions } : {}),
-						...(repos.length > 0 ? { repos } : {}),
-					},
-					enabled: true,
-				});
-				setRevealedSecret({ webhookName: res.webhook.name, secret: res.secret, rotated: false });
+				const eventFilter = {
+					...(events.length > 0 ? { events } : {}),
+					...(actions.length > 0 ? { actions } : {}),
+					...(repos.length > 0 ? { repos } : {}),
+				};
+				if (hookSeed?.editingId) {
+					await onUpdateWebhook(hookSeed.editingId, {
+						name: value.name.trim(),
+						provider: value.provider,
+						automationId: value.automationId || null,
+						projectId: value.projectId || null,
+						eventFilter,
+					});
+				} else {
+					const res = await onCreateWebhook({
+						name: value.name.trim(),
+						provider: value.provider,
+						automationId: value.automationId || null,
+						projectId: value.projectId || null,
+						eventFilter,
+						enabled: true,
+					});
+					setRevealedSecret({ webhookName: res.webhook.name, secret: res.secret, rotated: false });
+				}
 				webhookForm.reset(EMPTY_WEBHOOK_VALUES);
-				setHookFormOpen(false);
+				setHookSeed(null);
 			} catch (failure) {
 				setActionError(errorText(failure));
 			}
 		},
 	});
-
-	const lookAroundForm = useForm({
-		defaultValues: lookAroundDefaults,
-		validators: { onSubmit: lookAroundSchema },
-		onSubmit: async ({ value }) => {
-			const parsedSchedule = parseLookAroundScheduleInput(value.schedule);
-			if ("error" in parsedSchedule) {
-				setActionError(parsedSchedule.error);
-				return;
-			}
-			setActionError(null);
-			try {
-				const parsedCap = Number.parseInt(value.cap, 10);
-				const maxProposalsPerDay = Number.isNaN(parsedCap) ? 3 : Math.max(0, Math.min(100, parsedCap));
-				const targets = parseCommaList(value.targets);
-				await onUpdateBot({
-					lookAround: {
-						enabled: value.enabled,
-						...(parsedSchedule.intervalMinutes !== undefined ? { intervalMinutes: parsedSchedule.intervalMinutes } : {}),
-						...(parsedSchedule.scheduleSpec !== undefined ? { scheduleSpec: parsedSchedule.scheduleSpec } : {}),
-						targets,
-						maxProposalsPerDay,
-						permissionMode: "read-only",
-					},
-				});
-			} catch (failure) {
-				setActionError(errorText(failure));
-			}
-		},
-	});
-
-	const upkeepForm = useForm({
-		defaultValues: upkeepDefaults,
-		validators: { onSubmit: memoryUpkeepSchema },
-		onSubmit: async ({ value }) => {
-			setActionError(null);
-			try {
-				await onUpdateBot({
-					memoryUpkeep: {
-						enabled: value.enabled,
-						scheduleSpec: value.schedule.trim() || DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec,
-						timezone: value.timezone.trim() || "UTC",
-					},
-				});
-			} catch (failure) {
-				setActionError(errorText(failure));
-			}
-		},
-	});
-
-	const botSyncKey = `${bot.id}:${bot.revision}`;
-	useEffect(() => {
-		if (!botSyncKey) return;
-		lookAroundForm.reset(lookAroundDefaults);
-		upkeepForm.reset(upkeepDefaults);
-	}, [botSyncKey, lookAroundDefaults, lookAroundForm, upkeepDefaults, upkeepForm]);
 
 	useEffect(() => {
 		if (!bot.id) return;
 		setScheduleSeed(null);
 		scheduleForm.reset(EMPTY_SCHEDULE_VALUES);
-		setHookFormOpen(false);
+		setHookSeed(null);
 		webhookForm.reset(EMPTY_WEBHOOK_VALUES);
 	}, [bot.id, scheduleForm, webhookForm]);
 
@@ -467,8 +440,6 @@ export function BotAutomationsTab({
 	const canSubmitAuto = useSelector(scheduleForm.store, (s) => s.values.name.trim().length > 0 && s.values.prompt.trim().length > 0);
 	const savingHook = useSelector(webhookForm.store, (s) => s.isSubmitting);
 	const canSubmitHook = useSelector(webhookForm.store, (s) => s.values.name.trim().length > 0);
-	const savingLook = useSelector(lookAroundForm.store, (s) => s.isSubmitting);
-	const savingUpkeep = useSelector(upkeepForm.store, (s) => s.isSubmitting);
 
 	const openCreateAuto = () => {
 		const next = { ...EMPTY_SCHEDULE_VALUES };
@@ -476,7 +447,7 @@ export function BotAutomationsTab({
 		scheduleForm.reset(next);
 	};
 
-	const openEditAuto = (auto: BotAutomation) => {
+	const openEditAuto = (auto: CloudBotAutomation) => {
 		const next = scheduleValuesFromAutomation(auto);
 		setScheduleSeed({ editingId: auto.id, values: next });
 		scheduleForm.reset(next);
@@ -487,20 +458,30 @@ export function BotAutomationsTab({
 		scheduleForm.reset(EMPTY_SCHEDULE_VALUES);
 	};
 
+	const openCreateHook = () => {
+		const next = { ...EMPTY_WEBHOOK_VALUES };
+		setHookSeed({ editingId: null, values: next });
+		webhookForm.reset(next);
+	};
+
+	const openEditHook = (hook: CloudBotWebhook) => {
+		const next = webhookValuesFromRecord(hook);
+		setHookSeed({ editingId: hook.id, values: next });
+		webhookForm.reset(next);
+	};
+
 	const closeHookForm = () => {
-		setHookFormOpen(false);
+		setHookSeed(null);
 		webhookForm.reset(EMPTY_WEBHOOK_VALUES);
 	};
 
-	const handleRunNow = async (auto: BotAutomation) => {
+	const handleRunNow = async (auto: CloudBotAutomation) => {
+		if (!onTriggerRun) return;
 		setActionError(null);
 		setRunningAutoId(auto.id);
 		try {
 			const kind: BotRunTriggerKind =
-				auto.triggerKind === "interval" ||
-				auto.triggerKind === "once" ||
-				auto.triggerKind === "look_around" ||
-				auto.triggerKind === "memory_upkeep"
+				auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around"
 					? auto.triggerKind
 					: "cron";
 			await onTriggerRun({ automationId: auto.id, triggerKind: kind });
@@ -511,7 +492,7 @@ export function BotAutomationsTab({
 		}
 	};
 
-	const handleRotateSecret = async (hook: BotWebhookRecord) => {
+	const handleRotateSecret = async (hook: CloudBotWebhook) => {
 		setActionError(null);
 		try {
 			const res = await onRotateWebhook(hook.id);
@@ -550,7 +531,7 @@ export function BotAutomationsTab({
 		}
 	};
 
-	const handleCopyIngestUrl = async (hook: BotWebhookRecord) => {
+	const handleCopyIngestUrl = async (hook: CloudBotWebhook) => {
 		if (!hook.ingestUrl) return;
 		const fullUrl =
 			hook.ingestUrl.startsWith("/") && typeof window !== "undefined" ? `${window.location.origin}${hook.ingestUrl}` : hook.ingestUrl;
@@ -559,20 +540,9 @@ export function BotAutomationsTab({
 		setTimeout(() => setCopiedUrlId((cur) => (cur === hook.id ? null : cur)), 1600);
 	};
 
-	const handleUndoMemory = async () => {
-		setUndoingMemory(true);
-		setActionError(null);
-		try {
-			await onUndoMemory();
-		} catch (failure) {
-			setActionError(errorText(failure));
-		} finally {
-			setUndoingMemory(false);
-		}
-	};
-
 	const activeTriggerMeta = SCHEDULE_TRIGGER_KINDS.find((item) => item.value === autoTrigger) ?? SCHEDULE_TRIGGER_KINDS[0]!;
 	const editingAutoId = scheduleSeed?.editingId ?? null;
+	const editingHookId = hookSeed?.editingId ?? null;
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-automations-tab="">
@@ -586,7 +556,7 @@ export function BotAutomationsTab({
 					</div>
 				)}
 
-				{/* Section 1: Schedules */}
+				{/* Section 1: Cloud Schedules */}
 				<section aria-label="Schedules" data-bot-schedules-section="">
 					<div className="flex items-center justify-between gap-2 pb-2.5">
 						<div className="flex items-center gap-2">
@@ -705,6 +675,79 @@ export function BotAutomationsTab({
 							</scheduleForm.Field>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+								<scheduleForm.Field name="conversationMode">
+									{(field) => (
+										<FormField label="Conversation mode" htmlFor={autoConvModeId}>
+											<Select
+												items={BOT_CONVERSATION_MODE_OPTIONS}
+												value={field.state.value}
+												onValueChange={(next) => {
+													if (next) field.handleChange(next);
+												}}
+											>
+												<SelectTrigger id={autoConvModeId} size="sm" data-automation-conversation-mode="">
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													{BOT_CONVERSATION_MODE_OPTIONS.map((opt) => (
+														<SelectItem key={opt.value} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</scheduleForm.Field>
+								<scheduleForm.Field name="overlapPolicy">
+									{(field) => (
+										<FormField label="Overlap policy" htmlFor={autoOverlapId}>
+											<Select
+												items={BOT_OVERLAP_POLICY_OPTIONS}
+												value={field.state.value}
+												onValueChange={(next) => {
+													if (next) field.handleChange(next);
+												}}
+											>
+												<SelectTrigger id={autoOverlapId} size="sm" data-automation-overlap-policy="">
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													{BOT_OVERLAP_POLICY_OPTIONS.map((opt) => (
+														<SelectItem key={opt.value} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</scheduleForm.Field>
+								<scheduleForm.Field name="projectId">
+									{(field) => (
+										<FormField label="Project" htmlFor={autoProjectIdField}>
+											<Select
+												items={projectItems}
+												value={field.state.value}
+												onValueChange={(next) => field.handleChange(next ?? "")}
+											>
+												<SelectTrigger id={autoProjectIdField} size="sm" data-automation-project="">
+													<SelectValue className="data-placeholder:text-ink" />
+												</SelectTrigger>
+												<SelectContent>
+													{projectItems.map((opt) => (
+														<SelectItem key={opt.value || "__none__"} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</scheduleForm.Field>
+							</div>
+
+							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
 								<scheduleForm.Field name="timezone">
 									{(field) => (
 										<FormField label="Timezone">
@@ -716,29 +759,6 @@ export function BotAutomationsTab({
 												className="rounded-sm"
 												data-automation-timezone=""
 											/>
-										</FormField>
-									)}
-								</scheduleForm.Field>
-								<scheduleForm.Field name="permissionMode">
-									{(field) => (
-										<FormField label="Permission override" htmlFor={autoPermissionId}>
-											<Select
-												items={permissionItems}
-												value={field.state.value}
-												onValueChange={(next) => field.handleChange((next ?? "") as "" | BotPermissionMode)}
-											>
-												<SelectTrigger id={autoPermissionId} size="sm" data-automation-permission="">
-													<SelectValue className="data-placeholder:text-ink" />
-												</SelectTrigger>
-												<SelectContent>
-													<SelectItem value="">Bot default ({BOT_PERMISSION_LABEL[bot.permissionMode]})</SelectItem>
-													{BOT_PERMISSION_OPTIONS.map((opt) => (
-														<SelectItem key={opt.mode} value={opt.mode}>
-															{opt.label}
-														</SelectItem>
-													))}
-												</SelectContent>
-											</Select>
 										</FormField>
 									)}
 								</scheduleForm.Field>
@@ -757,6 +777,26 @@ export function BotAutomationsTab({
 													aria-invalid={Boolean(err) || undefined}
 													className="rounded-sm tnum"
 													data-automation-max-turns=""
+												/>
+											</FormField>
+										);
+									}}
+								</scheduleForm.Field>
+								<scheduleForm.Field name="missedRunGraceMin">
+									{(field) => {
+										const err = firstFieldError(field.state.meta.errors);
+										return (
+											<FormField label="Missed grace (min)" error={err}>
+												<Input
+													type="number"
+													min={0}
+													max={10080}
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													aria-invalid={Boolean(err) || undefined}
+													className="rounded-sm tnum"
+													data-automation-grace-min=""
 												/>
 											</FormField>
 										);
@@ -781,89 +821,121 @@ export function BotAutomationsTab({
 						</p>
 					) : (
 						<ul className="divide-y divide-line border-t border-line">
-							{automations.map((auto) => (
-								<li key={auto.id} className="py-3" data-automation-row={auto.id}>
-									<div className="flex items-start justify-between gap-3">
-										<div className="min-w-0 flex-1 space-y-1">
-											<div className="flex flex-wrap items-center gap-2">
-												<span className={cx("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
-													{sanitize(auto.name)}
-												</span>
-												<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-													{BOT_TRIGGER_LABELS[auto.triggerKind]}
-												</span>
-												{auto.scheduleSpec && (
-													<code className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
-														{sanitize(auto.scheduleSpec)}
-													</code>
-												)}
-												{auto.timezone && <span className="text-meta text-subtle">{sanitize(auto.timezone)}</span>}
-												{auto.permissionMode && (
+							{automations.map((auto) => {
+								const convMode = auto.conversationMode === "fresh" ? "fresh" : "persistent";
+								const overlap = auto.overlapPolicy === "queue_one" ? "queue_one" : "skip";
+								const projectLabel = resolveProjectName(projects, auto.projectId);
+								return (
+									<li key={auto.id} className="py-3" data-automation-row={auto.id}>
+										<div className="flex items-start justify-between gap-3">
+											<div className="min-w-0 flex-1 space-y-1">
+												<div className="flex flex-wrap items-center gap-2">
+													<span className={cx("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
+														{sanitize(auto.name)}
+													</span>
 													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
-														{BOT_PERMISSION_LABEL[auto.permissionMode]}
+														{BOT_TRIGGER_LABELS[auto.triggerKind] ?? auto.triggerKind}
 													</span>
-												)}
-												{!auto.enabled && <span className="text-meta text-subtle">Paused</span>}
-											</div>
-											<p className="line-clamp-2 text-talk text-muted">{sanitize(auto.prompt)}</p>
-											<div className="flex flex-wrap items-center gap-2 text-meta text-subtle tnum">
-												{auto.lastStatus && (
-													<span className="inline-flex items-center gap-1">
-														<span className={cx("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
-														<span>Last {auto.lastStatus}</span>
+													{auto.scheduleSpec && (
+														<code className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
+															{sanitize(auto.scheduleSpec)}
+														</code>
+													)}
+													{auto.timezone && <span className="text-meta text-subtle">{sanitize(auto.timezone)}</span>}
+													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-automation-mode-badge={auto.id}>
+														{BOT_CONVERSATION_MODE_LABELS[convMode]}
 													</span>
-												)}
-												{auto.lastRunAt && <span>{formatTimeAgo(auto.lastRunAt, now)}</span>}
-												{auto.maxTurns !== undefined && <span>Max {auto.maxTurns} turns</span>}
+													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle" data-automation-overlap-badge={auto.id}>
+														{BOT_OVERLAP_POLICY_LABELS[overlap]}
+													</span>
+													{projectLabel && (
+														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-automation-project-badge={auto.id}>
+															{sanitize(projectLabel)}
+														</span>
+													)}
+													{!auto.enabled && <span className="text-meta text-subtle">Paused</span>}
+												</div>
+												<p className="line-clamp-2 text-talk text-muted">{sanitize(auto.prompt)}</p>
+												<div className="flex flex-wrap items-center gap-2 text-meta text-subtle tnum">
+													{auto.lastStatus && (
+														<span className="inline-flex items-center gap-1">
+															<span className={cx("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
+															<span>Last {auto.lastStatus}</span>
+														</span>
+													)}
+													{auto.nextRunAt && (
+														<span data-automation-next-run={auto.id}>Next {formatFutureOrAgo(auto.nextRunAt, now)}</span>
+													)}
+													{auto.lastRunAt && <span>{formatTimeAgo(auto.lastRunAt, now)}</span>}
+													{auto.maxTurns !== undefined && <span>Max {auto.maxTurns} turns</span>}
+													{auto.missedRunGraceMin !== undefined && <span>Grace {auto.missedRunGraceMin}m</span>}
+													{auto.lastConvId &&
+														(onOpenConversation ? (
+															<button
+																type="button"
+																onClick={() => onOpenConversation(auto.lastConvId!)}
+																className="text-blue hover:underline"
+																data-automation-last-conv={auto.id}
+															>
+																Open last conversation
+															</button>
+														) : (
+															<span className="font-mono text-meta text-subtle" data-automation-last-conv={auto.id}>
+																{sanitize(auto.lastConvId)}
+															</span>
+														))}
+												</div>
 											</div>
-										</div>
 
-										<div className="flex shrink-0 items-center gap-1.5">
-											<Button
-												type="button"
-												variant="ghost"
-												size="sm"
-												disabled={!hostCanRpc || runningAutoId === auto.id}
-												onClick={() => void handleRunNow(auto)}
-												data-automation-run={auto.id}
-												title={hostCanRpc ? "Run now on host machine" : "Host machine offline or lacks bot capability"}
-											>
-												<Play {...uiIcon(14)} />
-												<span>{runningAutoId === auto.id ? "Running…" : "Run now"}</span>
-											</Button>
-											<Switch
-												checked={auto.enabled}
-												aria-label={auto.enabled ? `Pause ${auto.name}` : `Resume ${auto.name}`}
-												onCheckedChange={(checked) => void onUpdateAutomation(auto.id, { enabled: checked })}
-												data-automation-toggle={auto.id}
-											/>
-											<button
-												type="button"
-												aria-label={`Edit ${auto.name}`}
-												onClick={() => openEditAuto(auto)}
-												className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
-												data-automation-edit={auto.id}
-											>
-												<Pencil {...uiIcon(14)} />
-											</button>
-											<button
-												type="button"
-												aria-label={`Delete ${auto.name}`}
-												onClick={() => void onDeleteAutomation(auto.id).catch((failure) => setActionError(errorText(failure)))}
-												className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
-												data-automation-delete={auto.id}
-											>
-												<Trash2 {...uiIcon(14)} />
-											</button>
+											<div className="flex shrink-0 items-center gap-1.5">
+												{onTriggerRun && (
+													<Button
+														type="button"
+														variant="ghost"
+														size="sm"
+														disabled={paused || runningAutoId === auto.id}
+														onClick={() => void handleRunNow(auto)}
+														data-automation-run={auto.id}
+														title={paused ? "Resume bot before running" : "Run now in Cloud"}
+													>
+														<Play {...uiIcon(14)} />
+														<span>{runningAutoId === auto.id ? "Running…" : "Run now"}</span>
+													</Button>
+												)}
+												<Switch
+													checked={auto.enabled}
+													aria-label={auto.enabled ? `Pause ${auto.name}` : `Resume ${auto.name}`}
+													onCheckedChange={(checked) => void onUpdateAutomation(auto.id, { enabled: checked })}
+													data-automation-toggle={auto.id}
+												/>
+												<button
+													type="button"
+													aria-label={`Edit ${auto.name}`}
+													onClick={() => openEditAuto(auto)}
+													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+													data-automation-edit={auto.id}
+												>
+													<Pencil {...uiIcon(14)} />
+												</button>
+												<button
+													type="button"
+													aria-label={`Delete ${auto.name}`}
+													onClick={() => void onDeleteAutomation(auto.id).catch((failure) => setActionError(errorText(failure)))}
+													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
+													data-automation-delete={auto.id}
+												>
+													<Trash2 {...uiIcon(14)} />
+												</button>
+											</div>
 										</div>
-									</div>
-								</li>
-							))}
+									</li>
+								);
+							})}
 						</ul>
 					)}
 				</section>
 
-				{/* Section 2: Signed Webhooks (Phase 2) */}
+				{/* Section 2: Ingest-Filtered Signed Webhooks */}
 				<section aria-label="Signed webhooks" data-bot-webhooks-section="">
 					<div className="flex items-center justify-between gap-2 pb-2.5">
 						<div className="flex items-center gap-2">
@@ -875,11 +947,10 @@ export function BotAutomationsTab({
 							variant="outline"
 							size="sm"
 							onClick={() => {
-								if (hookFormOpen) {
+								if (hookSeed && !hookSeed.editingId) {
 									closeHookForm();
 								} else {
-									webhookForm.reset(EMPTY_WEBHOOK_VALUES);
-									setHookFormOpen(true);
+									openCreateHook();
 								}
 							}}
 							data-add-webhook=""
@@ -936,7 +1007,7 @@ export function BotAutomationsTab({
 						</div>
 					)}
 
-					{hookFormOpen && (
+					{hookSeed && (
 						<form
 							noValidate
 							onSubmit={(event) => {
@@ -947,7 +1018,7 @@ export function BotAutomationsTab({
 							data-webhook-form=""
 						>
 							<div className="flex items-center justify-between">
-								<h3 className="text-ui font-semibold text-ink">New signed webhook</h3>
+								<h3 className="text-ui font-semibold text-ink">{editingHookId ? "Edit signed webhook" : "New signed webhook"}</h3>
 								<button
 									type="button"
 									aria-label="Close webhook form"
@@ -958,7 +1029,7 @@ export function BotAutomationsTab({
 								</button>
 							</div>
 
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
 								<webhookForm.Field name="name">
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
@@ -1002,9 +1073,34 @@ export function BotAutomationsTab({
 										</FormField>
 									)}
 								</webhookForm.Field>
+							</div>
+
+							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+								<webhookForm.Field name="projectId">
+									{(field) => (
+										<FormField label="Project" htmlFor={hookProjectIdField}>
+											<Select
+												items={projectItems}
+												value={field.state.value}
+												onValueChange={(next) => field.handleChange(next ?? "")}
+											>
+												<SelectTrigger id={hookProjectIdField} size="sm" data-webhook-project="">
+													<SelectValue className="data-placeholder:text-ink" />
+												</SelectTrigger>
+												<SelectContent>
+													{projectItems.map((opt) => (
+														<SelectItem key={opt.value || "__none__"} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</webhookForm.Field>
 								<webhookForm.Field name="automationId">
 									{(field) => (
-										<FormField label="Linked automation" htmlFor={hookAutomationIdField}>
+										<FormField label="Linked schedule" htmlFor={hookAutomationIdField}>
 											<Select
 												items={linkedAutomationItems}
 												value={field.state.value}
@@ -1035,7 +1131,7 @@ export function BotAutomationsTab({
 												value={field.state.value}
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
-												placeholder="workflow_run, pull_request"
+												placeholder="workflow_run, push"
 												className="rounded-sm"
 												data-webhook-filter-events=""
 											/>
@@ -1077,7 +1173,7 @@ export function BotAutomationsTab({
 									Cancel
 								</Button>
 								<Button type="submit" size="sm" disabled={savingHook || !canSubmitHook} data-webhook-save="">
-									{savingHook ? "Creating…" : "Create webhook"}
+									{savingHook ? "Saving…" : editingHookId ? "Save webhook" : "Create webhook"}
 								</Button>
 							</div>
 						</form>
@@ -1085,7 +1181,7 @@ export function BotAutomationsTab({
 
 					{webhooks.length === 0 ? (
 						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-webhooks-empty="">
-							No signed webhooks configured. Accepted deliveries buffer up to 7 days when the host machine is offline.
+							No signed webhooks configured. Matching signed deliveries enqueue directly into Cloud outbox with ingest-time event filtering.
 						</p>
 					) : (
 						<ul className="divide-y divide-line border-t border-line">
@@ -1093,6 +1189,15 @@ export function BotAutomationsTab({
 								const expanded = expandedDeliveries.has(hook.id);
 								const deliveries = deliveriesByWebhook.get(hook.id) ?? [];
 								const loadingLog = loadingDeliveries.has(hook.id);
+								const projectLabel = resolveProjectName(projects, hook.projectId);
+								const linkedAuto = hook.automationId ? automations.find((a) => a.id === hook.automationId) : undefined;
+								const filter = hook.eventFilter;
+								const hasFilters = Boolean(
+									filter &&
+										((filter.events?.length ?? 0) > 0 ||
+											(filter.actions?.length ?? 0) > 0 ||
+											(filter.repos?.length ?? 0) > 0),
+								);
 								return (
 									<li key={hook.id} className="py-3" data-webhook-row={hook.id}>
 										<div className="flex items-start justify-between gap-3">
@@ -1103,6 +1208,16 @@ export function BotAutomationsTab({
 													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
 														{hook.provider === "github" ? "GitHub" : "Generic"}
 													</span>
+													{projectLabel && (
+														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted" data-webhook-project-badge={hook.id}>
+															{sanitize(projectLabel)}
+														</span>
+													)}
+													{linkedAuto && (
+														<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-subtle">
+															{sanitize(linkedAuto.name)}
+														</span>
+													)}
 													{hook.secretPreview && (
 														<span className="font-mono text-meta text-subtle" data-webhook-secret-preview={hook.id}>
 															{sanitize(hook.secretPreview)}
@@ -1112,6 +1227,20 @@ export function BotAutomationsTab({
 														<span className="text-meta text-subtle tnum">Last delivery {formatTimeAgo(hook.lastDeliveryAt, now)}</span>
 													)}
 												</div>
+
+												{hasFilters && filter && (
+													<div className="flex flex-wrap items-center gap-1.5 text-meta text-subtle" data-webhook-filters={hook.id}>
+														{filter.events && filter.events.length > 0 && (
+															<span className="rounded-xs bg-soft px-1.5 py-0.5">events: {filter.events.join(", ")}</span>
+														)}
+														{filter.actions && filter.actions.length > 0 && (
+															<span className="rounded-xs bg-soft px-1.5 py-0.5">actions: {filter.actions.join(", ")}</span>
+														)}
+														{filter.repos && filter.repos.length > 0 && (
+															<span className="rounded-xs bg-soft px-1.5 py-0.5">repos: {filter.repos.join(", ")}</span>
+														)}
+													</div>
+												)}
 
 												{hook.ingestUrl && (
 													<div className="flex flex-wrap items-center gap-x-0.5">
@@ -1159,6 +1288,15 @@ export function BotAutomationsTab({
 												/>
 												<button
 													type="button"
+													aria-label={`Edit ${hook.name}`}
+													onClick={() => openEditHook(hook)}
+													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+													data-webhook-edit={hook.id}
+												>
+													<Pencil {...uiIcon(14)} />
+												</button>
+												<button
+													type="button"
 													aria-label={`Delete ${hook.name}`}
 													onClick={() => void onDeleteWebhook(hook.id).catch((failure) => setActionError(errorText(failure)))}
 													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
@@ -1172,9 +1310,10 @@ export function BotAutomationsTab({
 										{expanded && (
 											<div className="mt-2.5 ml-5 border-l border-line pl-3" data-webhook-deliveries={hook.id}>
 												<div className="flex items-center justify-between pb-1.5">
-													<span className="text-meta font-medium text-subtle">Recent deliveries</span>
+													<span className="text-meta font-medium text-subtle">Outbox deliveries</span>
 													<button
 														type="button"
+														aria-busy={loadingLog || undefined}
 														disabled={loadingLog}
 														onClick={() => void refreshDeliveries(hook.id)}
 														className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-meta text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
@@ -1189,26 +1328,70 @@ export function BotAutomationsTab({
 													</p>
 												) : (
 													<ul className="divide-y divide-line">
-														{deliveries.map((del) => (
-															<li key={del.id} className="flex flex-wrap items-center gap-2 py-1.5 text-talk" data-delivery-row={del.id}>
-																<span
-																	className={cx(
-																		"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
-																		deliveryStatusBadgeClass(del.status),
-																	)}
+														{deliveries.map((del) => {
+															const statusLabel = BOT_DELIVERY_STATUS_LABELS[del.status] ?? del.status;
+															const when = del.createdAt ?? del.receivedAt;
+															return (
+																<li
+																	key={del.id}
+																	className="flex flex-wrap items-center gap-2 py-1.5 text-talk"
+																	data-delivery-row={del.id}
+																	data-delivery-status={del.status}
 																>
-																	{BOT_DELIVERY_STATUS_LABELS[del.status]}
-																</span>
-																<span className="font-mono text-meta text-ink">{sanitize(del.eventName || "event")}</span>
-																{del.deliveryId && (
-																	<span className="max-w-[140px] truncate font-mono text-meta text-subtle">
-																		{sanitize(del.deliveryId)}
+																	<span
+																		className={cx(
+																			"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
+																			deliveryStatusBadgeClass(del.status),
+																		)}
+																	>
+																		{statusLabel}
 																	</span>
-																)}
-																<span className="ml-auto text-meta text-subtle tnum">{formatTimeAgo(del.receivedAt, now)}</span>
-																{del.error && <span className="w-full text-meta text-red">{sanitize(del.error)}</span>}
-															</li>
-														))}
+																	{del.eventName && (
+																		<span className="font-mono text-meta text-ink">{sanitize(del.eventName)}</span>
+																	)}
+																	{del.dedupKey && (
+																		<span
+																			className="max-w-[180px] truncate font-mono text-meta text-subtle"
+																			title={del.dedupKey}
+																			data-delivery-dedup-key={del.id}
+																		>
+																			{sanitize(del.dedupKey)}
+																		</span>
+																	)}
+																	{!del.dedupKey && del.deliveryId && (
+																		<span className="max-w-[140px] truncate font-mono text-meta text-subtle">
+																			{sanitize(del.deliveryId)}
+																		</span>
+																	)}
+																	{del.convId &&
+																		(onOpenConversation ? (
+																			<button
+																				type="button"
+																				onClick={() => onOpenConversation(del.convId!)}
+																				className="font-mono text-meta text-blue hover:underline"
+																				data-delivery-conv-id={del.id}
+																			>
+																				{sanitize(del.convId)}
+																			</button>
+																		) : (
+																			<span className="font-mono text-meta text-subtle" data-delivery-conv-id={del.id}>
+																				{sanitize(del.convId)}
+																			</span>
+																		))}
+																	{del.expiresAt !== undefined && (
+																		<span className="text-meta text-subtle tnum" data-delivery-expires-at={del.id}>
+																			{del.expiresAt > now
+																				? `expires ${formatFutureOrAgo(del.expiresAt, now)}`
+																				: `expired ${formatTimeAgo(del.expiresAt, now)}`}
+																		</span>
+																	)}
+																	{when !== undefined && (
+																		<span className="ml-auto text-meta text-subtle tnum">{formatTimeAgo(when, now)}</span>
+																	)}
+																	{del.error && <span className="w-full text-meta text-red">{sanitize(del.error)}</span>}
+																</li>
+															);
+														})}
 													</ul>
 												)}
 											</div>
@@ -1218,219 +1401,6 @@ export function BotAutomationsTab({
 							})}
 						</ul>
 					)}
-				</section>
-
-				{/* Section 3: Built-in proactive jobs */}
-				<section aria-label="Built-in proactive jobs" data-bot-proactive-section="">
-					<h2 className="pb-2.5 text-ui font-semibold text-ink">Built-in proactive jobs</h2>
-					<div className="divide-y divide-line border-t border-line">
-						{/* Look around */}
-						<form
-							noValidate
-							onSubmit={(event) => {
-								event.preventDefault();
-								void lookAroundForm.handleSubmit();
-							}}
-							className="space-y-3 py-3.5"
-							data-proactive-look-around=""
-						>
-							<div className="flex items-start justify-between gap-3">
-								<div className="space-y-0.5">
-									<div className="flex items-center gap-2">
-										<span className="text-ui font-medium text-ink">Look around</span>
-										<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">Strictly read-only</span>
-									</div>
-									<p className="text-talk text-muted">
-										Periodically inspects configured targets and surfaces bounded suggestions in Needs you.
-									</p>
-								</div>
-								<div className="flex shrink-0 items-center gap-2">
-									<Button
-										type="button"
-										variant="ghost"
-										size="sm"
-										disabled={!hostCanRpc}
-										onClick={() => void onTriggerRun({ triggerKind: "look_around" }).catch((f) => setActionError(errorText(f)))}
-										data-run-look-around=""
-									>
-										<Play {...uiIcon(14)} />
-										<span>Run now</span>
-									</Button>
-									<lookAroundForm.Field name="enabled">
-										{(field) => (
-											<Switch
-												checked={field.state.value}
-												aria-label="Enable Look around"
-												onCheckedChange={(checked) => {
-													field.handleChange(checked);
-													void lookAroundForm.handleSubmit();
-												}}
-												data-toggle-look-around=""
-											/>
-										)}
-									</lookAroundForm.Field>
-								</div>
-							</div>
-
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<lookAroundForm.Field name="schedule">
-									{(field) => {
-										const err = firstFieldError(field.state.meta.errors);
-										return (
-											<FormField label="Schedule" error={err}>
-												<Input
-													value={field.state.value}
-													onBlur={field.handleBlur}
-													onChange={(event) => field.handleChange(event.target.value)}
-													placeholder="every 4h, 240m, 1d, or 0 */4 * * *"
-													aria-invalid={Boolean(err) || undefined}
-													className="rounded-sm"
-													data-look-around-schedule=""
-												/>
-											</FormField>
-										);
-									}}
-								</lookAroundForm.Field>
-								<lookAroundForm.Field name="targets">
-									{(field) => (
-										<FormField label="Targets">
-											<Input
-												value={field.state.value}
-												onBlur={field.handleBlur}
-												onChange={(event) => field.handleChange(event.target.value)}
-												placeholder="repo:pika, ~/work/api"
-												className="rounded-sm"
-												data-look-around-targets=""
-											/>
-										</FormField>
-									)}
-								</lookAroundForm.Field>
-								<div className="flex items-start gap-2">
-									<lookAroundForm.Field name="cap">
-										{(field) => {
-											const err = firstFieldError(field.state.meta.errors);
-											return (
-												<FormField label="Daily cap" className="min-w-0 flex-1" error={err}>
-													<Input
-														type="number"
-														min={0}
-														max={100}
-														value={field.state.value}
-														onBlur={field.handleBlur}
-														onChange={(event) => field.handleChange(event.target.value)}
-														aria-invalid={Boolean(err) || undefined}
-														className="rounded-sm tnum"
-														data-look-around-cap=""
-													/>
-												</FormField>
-											);
-										}}
-									</lookAroundForm.Field>
-									<Button type="submit" variant="outline" size="default" disabled={savingLook} className="mt-[21px]">
-										{savingLook ? "Saving…" : "Save"}
-									</Button>
-								</div>
-							</div>
-						</form>
-
-						{/* Memory upkeep */}
-						<form
-							noValidate
-							onSubmit={(event) => {
-								event.preventDefault();
-								void upkeepForm.handleSubmit();
-							}}
-							className="space-y-3 py-3.5"
-							data-proactive-memory-upkeep=""
-						>
-							<div className="flex items-start justify-between gap-3">
-								<div className="space-y-0.5">
-									<div className="flex items-center gap-2">
-										<span className="text-ui font-medium text-ink">Memory upkeep</span>
-										<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">Memory tool only</span>
-									</div>
-									<p className="text-talk text-muted">
-										Nightly <code className="code-chip">MEMORY.md</code> consolidation with all other tools hard-blocked.
-									</p>
-								</div>
-								<div className="flex shrink-0 items-center gap-2">
-									{bot.hasUndo && (
-										<Button
-											type="button"
-											variant="outline"
-											size="sm"
-											disabled={undoingMemory}
-											onClick={() => void handleUndoMemory()}
-											data-bot-memory-undo=""
-										>
-											<Undo2 {...uiIcon(14)} />
-											<span>{undoingMemory ? "Undoing…" : "Undo last memory change"}</span>
-										</Button>
-									)}
-									<Button
-										type="button"
-										variant="ghost"
-										size="sm"
-										disabled={!hostCanRpc}
-										onClick={() => void onTriggerRun({ triggerKind: "memory_upkeep" }).catch((f) => setActionError(errorText(f)))}
-										data-run-memory-upkeep=""
-									>
-										<Play {...uiIcon(14)} />
-										<span>Run now</span>
-									</Button>
-									<upkeepForm.Field name="enabled">
-										{(field) => (
-											<Switch
-												checked={field.state.value}
-												aria-label="Enable Memory upkeep"
-												onCheckedChange={(checked) => {
-													field.handleChange(checked);
-													void upkeepForm.handleSubmit();
-												}}
-												data-toggle-memory-upkeep=""
-											/>
-										)}
-									</upkeepForm.Field>
-								</div>
-							</div>
-
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<upkeepForm.Field name="schedule">
-									{(field) => (
-										<FormField label="Schedule (cron)">
-											<Input
-												value={field.state.value}
-												onBlur={field.handleBlur}
-												onChange={(event) => field.handleChange(event.target.value)}
-												placeholder="0 3 * * *"
-												className="rounded-sm"
-												data-memory-upkeep-schedule=""
-											/>
-										</FormField>
-									)}
-								</upkeepForm.Field>
-								<upkeepForm.Field name="timezone">
-									{(field) => (
-										<FormField label="Timezone">
-											<Input
-												value={field.state.value}
-												onBlur={field.handleBlur}
-												onChange={(event) => field.handleChange(event.target.value)}
-												placeholder="UTC"
-												className="rounded-sm"
-												data-memory-upkeep-timezone=""
-											/>
-										</FormField>
-									)}
-								</upkeepForm.Field>
-								<div className="flex items-end">
-									<Button type="submit" variant="outline" size="default" disabled={savingUpkeep}>
-										{savingUpkeep ? "Saving…" : "Save"}
-									</Button>
-								</div>
-							</div>
-						</form>
-					</div>
 				</section>
 			</div>
 		</div>

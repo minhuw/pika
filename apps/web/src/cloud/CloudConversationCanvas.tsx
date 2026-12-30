@@ -65,7 +65,8 @@ import {
 } from "../lib/cloud";
 import { useComposition } from "../lib/composition";
 import { classifyImageContent } from "../lib/safe-image";
-import type { CloudCapability } from "../lib/types";
+import type { CloudCapability, LogicalProject } from "../lib/types";
+import { ProjectContextSelector } from "../nodes/workspace/ProjectContextSelector";
 import { BAR_BUTTON } from "../nodes/chrome/Chrome";
 import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import { tip } from "../nodes/chrome/Tooltips";
@@ -451,6 +452,8 @@ export function resolveCloudDraftModel(
 
 export interface CloudConversationCanvasProps {
 	ctrl: CloudConversationsController;
+	logicalProjects?: readonly LogicalProject[];
+	onOpenProjectManager?: () => void;
 	onOpenCloudSettings?: () => void;
 	onQuickOpen?: () => void;
 	/** Optional image downscaler override (for deterministic tests). */
@@ -459,12 +462,15 @@ export interface CloudConversationCanvasProps {
 
 export function CloudConversationCanvas({
 	ctrl,
+	logicalProjects,
+	onOpenProjectManager,
 	onOpenCloudSettings,
 	onQuickOpen,
 	downscaleImage = downscaleCloudImage,
 }: CloudConversationCanvasProps) {
 	const topBar = useTopBar();
 	const isDraft = ctrl.draftMode || !ctrl.selectedId;
+	const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
 	const activeConversationId = !isDraft ? ctrl.selectedId : undefined;
 	const activeComposerKey = isDraft ? CLOUD_DRAFT_COMPOSER_KEY : (ctrl.selectedId ?? CLOUD_DRAFT_COMPOSER_KEY);
 	const detail: CloudConversationDetail | undefined = !isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
@@ -981,6 +987,7 @@ export function CloudConversationCanvas({
 					...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
 					...(supportsServiceTier && draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
 					...(draftLanguage ? { language: draftLanguage } : {}),
+					...(draftProjectId ? { projectId: draftProjectId } : {}),
 					tools: draftTools,
 				});
 			} else if (detail && detail.id === ctrl.selectedId) {
@@ -1784,6 +1791,19 @@ export function CloudConversationCanvas({
 											onSelect={handleLanguageChange}
 											compact
 										/>
+
+										{isDraft && logicalProjects && logicalProjects.length > 0 && (
+											<ProjectContextSelector
+												projects={logicalProjects}
+												allowAllWhenUnlinked
+												value={draftProjectId}
+												onChange={setDraftProjectId}
+												{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
+												disabled={isReadOnly}
+												compact
+												ariaLabel="Conversation project scope"
+											/>
+										)}
 									</div>
 
 									{/* Tools + Submit / Abort */}

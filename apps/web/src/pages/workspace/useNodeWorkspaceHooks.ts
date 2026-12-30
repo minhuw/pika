@@ -1,5 +1,4 @@
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { PikaApi } from "../../lib/api";
 import { type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { whenIdle } from "../../lib/onDemand";
 import type { AgentReads } from "../../nodes/agentReads";
@@ -26,8 +25,10 @@ import { placeOfTerminal, placePath, placeWords, type RailNode } from "../../nod
 import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
-import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../../nodes/workspace-projects";
+import { collectKnownReposFromSnapshot, useWorkspaceProjects, type UseWorkspaceProjectsResult } from "../../nodes/workspace/useWorkspaceProjects";
 import { agentAlertUrl, machineWorkspaceUrl } from "./store";
+
+export { collectKnownReposFromSnapshot, useWorkspaceProjects, type UseWorkspaceProjectsResult };
 
 export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
@@ -187,34 +188,6 @@ export function useEditors(
 		[stores],
 	);
 	return { editorFor, peekEditor: stores.peek };
-}
-
-/**
- * Workspace's projects on the server (SPEC.md, "Deck"): each node's checkouts' project keys, asked for in batches as
- * checkouts appear, and the owner's presentation of each project.
- */
-export function useWorkspaceProjects(
-	api: PikaApi,
-	snapshot: NodesSnapshot,
-): { keys: ProjectKeys; keysVersion: number; presentation: WorkspaceProjects; projects: WorkspaceProjectsSnapshot } {
-	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.workspaceProjectKeys(items)).keys), [api]);
-	const presentation = useMemo(
-		() =>
-			new WorkspaceProjects({
-				list: () => api.workspaceProjects(),
-				patch: (key, body) => api.patchWorkspaceProject(key, body),
-				remove: (key) => api.deleteWorkspaceProject(key),
-			}),
-		[api],
-	);
-	useEffect(() => () => keys.dispose(), [keys]);
-	useEffect(() => void presentation.load(), [presentation]);
-	const keysVersion = useSyncExternalStore(keys.subscribe, keys.getVersion);
-	const projects = useSyncExternalStore(presentation.subscribe, presentation.getSnapshot);
-	useEffect(() => {
-		keys.want(snapshot.nodes.flatMap((view) => (view.checkouts ?? []).map((checkout) => keyItemOf(view.info.id, checkout))));
-	}, [keys, snapshot]);
-	return { keys, keysVersion, presentation, projects };
 }
 
 /**

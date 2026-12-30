@@ -102,6 +102,7 @@ export interface CloudCreateAndSendInput {
 	thinking?: AgentThinkingLevel;
 	serviceTier?: ServiceTier;
 	language?: string;
+	projectId?: string | null;
 	tools?: Partial<CloudConversationTools>;
 	contextWindow?: number;
 	maxTokens?: number;
@@ -175,6 +176,7 @@ function computeCreateConfigKey(input: CloudCreateAndSendInput): string {
 		thinking: input.thinking ?? "",
 		serviceTier: input.serviceTier ?? "",
 		language: input.language ?? "",
+		projectId: input.projectId ?? "",
 		contextWindow: input.contextWindow ?? null,
 		maxTokens: input.maxTokens ?? null,
 		api: input.api ?? "",
@@ -1452,6 +1454,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 								...(input.thinking ? { thinking: input.thinking } : {}),
 								...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
 								...(input.language ? { language: input.language } : {}),
+								...(input.projectId ? { projectId: input.projectId } : {}),
 								...(input.tools ? { tools: input.tools } : {}),
 								...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
 								...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),

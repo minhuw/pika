@@ -1,6 +1,6 @@
 import { formatDateTime } from "../../lib/format";
-import { reasonMessage, shortReason } from "../../lib/relay";
 import { cx } from "../ui";
+import { relayReasonMessage, relayShortReason } from "./helpers";
 import type { ChatMessage, PeerState } from "./types";
 
 /** Busy is a pulsing semantic blue dot; idle (online) is semantic green; offline is a subtle hollow ring. */
@@ -74,9 +74,9 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 			return (
 				<span
 					className="inline-flex items-center rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red"
-					title={reasonMessage(message.reason ?? "")}
+					title={relayReasonMessage(message.reason ?? "")}
 				>
-					Not delivered: {shortReason(message.reason)}
+					Not delivered: {relayShortReason(message.reason)}
 				</span>
 			);
 		default:

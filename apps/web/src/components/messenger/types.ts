@@ -1,8 +1,11 @@
 import type {
+	BotPreset,
+	RelayBotTarget,
 	RelayRejection,
 	RelayRoom,
 	RelaySender,
 	RelayStatus,
+	RelaySuppressedBot,
 	RelayTarget,
 } from "../../lib/types";
 
@@ -62,10 +65,18 @@ export interface ChatMessage {
 }
 
 export interface MentionCandidate {
+	kind?: "broadcast" | "agent" | "bot";
 	token: string;
 	label: string;
 	detail: string;
 	representative: boolean;
+	preset?: BotPreset;
+	paused?: boolean;
+}
+
+export interface BotRoutingFeedback {
+	wokenBots: RelayBotTarget[];
+	suppressedBots: RelaySuppressedBot[];
 }
 
 export interface ReplyDraft {

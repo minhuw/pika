@@ -700,16 +700,33 @@ export interface OnlineSession {
 
 export type RelaySender =
 	| { kind: "session"; sessionId: string; handle?: string; device: string; deviceName?: string; name?: string; title?: string; project?: string }
+	| { kind: "bot"; botId: string; slug?: string; name?: string }
 	| { kind: "web" };
 
 export interface RelayTarget {
 	sessionId: string;
+	kind?: "session" | "bot" | "room";
+	botId?: string;
+	slug?: string;
 	handle?: string;
 	device?: string;
 	deviceName?: string;
 	name?: string;
 	title?: string;
 	project?: string;
+}
+
+export interface RelayBotTarget {
+	kind: "bot";
+	botId: string;
+	slug: string;
+	name: string;
+}
+
+export interface RelaySuppressedBot {
+	botId: string;
+	slug: string;
+	reason: "bot_paused" | "bot_disabled" | "max_hops_exceeded" | "rate_limited" | (string & {});
 }
 
 export type RelayStatus = "queued" | "delivered" | "expired" | "rejected";
@@ -750,6 +767,10 @@ export interface RelaySendResult {
 	to: RelayTarget;
 	room?: string;
 	notified?: RelayTarget[];
+	/** Room posts only: Cloud Bots explicitly woken via `@<slug>`. */
+	wokenBots?: RelayBotTarget[];
+	/** Room posts only: Cloud Bots mentioned via `@<slug>` whose wake was suppressed (paused, hops > 3, rate limit). */
+	suppressedBots?: RelaySuppressedBot[];
 	/** Room posts only: mention tokens that matched no member. */
 	unmatched?: string[];
 	/** Room posts only: session id prefixes that matched several members and so woke none; also in `unmatched`. */
@@ -794,6 +815,8 @@ export interface RelayRoom {
 	kind?: RelayRoomKind;
 	/** Set when `kind === "workspace"`. */
 	workspaceId?: string;
+	/** Logical `Project` scope (`proj_...`), decoupled from physical checkout keys (`RFC-016` §5.1). */
+	projectId?: string | null;
 	/** Set when `kind === "project"`. */
 	projectKey?: string;
 	/** Set when an empty `#proj-*` room with history is archive-hidden. */
@@ -1422,4 +1445,42 @@ export interface PutProviderInput {
 
 export interface PutProvidersSettingsRequest {
 	providers: PutProviderInput[];
+}
+
+// RFC-016 Phase B/C — Cloud Bot v2 & M:N Logical Projects (`projects`, `project_repos`, `bot_slugs`).
+
+export type BotPreset = "reader" | "proposer" | "operator";
+export type BotAutomationConversationMode = "persistent" | "fresh";
+export type BotAutomationOverlapPolicy = "skip" | "queue_one";
+export type BotBudgetPeriod = "daily" | "monthly";
+
+export const BOT_SOUL_MD_MAX_BYTES = 8_192;
+export const RESERVED_BOT_SLUGS = ["all", "everyone"] as const;
+
+export interface BotSlugEntry {
+	slug: string;
+	botId: string;
+	status: "active" | "tombstone";
+	slugRev: number;
+	updatedAt: number;
+}
+
+export interface ProjectRepoLink {
+	projectId: string;
+	repoKey: string;
+	isLegacyDefault: boolean;
+	reboundTo: string | null;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface LogicalProject {
+	id: string;
+	key: string;
+	name: string | null;
+	collapsed: boolean;
+	published: boolean;
+	repos: ProjectRepoLink[];
+	createdAt: string;
+	updatedAt: string;
 }

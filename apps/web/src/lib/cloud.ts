@@ -11,7 +11,9 @@ export { CLOUD_NODE_ID };
 // ---------------------------------------------------------------------------------------------------------------
 // Domain types & enum parity (RFC-010 §4.1.1, §4.1.4, §4.3, §4.4)
 
-export type CloudLifecycleState = "initializing" | "active" | "sealed" | "deleting";
+export type CloudLifecycleState = "initializing" | "active" | "sealed" | "released" | "deleting";
+export type CloudOwnerKind = "human" | "bot_persistent" | "bot_automated";
+export type CloudTrustClass = "owner_trusted" | "untrusted_external";
 export type CloudRepairState = "none" | "pending";
 export type CloudDataAccessMode = "unrestricted" | "private_memory" | "external_tools";
 export type CloudConversationStatus = "idle" | "running" | "queued" | "paused" | "interrupted" | "error";
@@ -69,6 +71,11 @@ export interface CloudConversationSummary {
 	createdAt: number;
 	updatedAt: number;
 	lastTurnAt?: number | null;
+	projectId?: string | null;
+	ownerKind?: CloudOwnerKind;
+	botId?: string | null;
+	trustClass?: CloudTrustClass;
+	logicalKey?: string | null;
 }
 
 export interface CloudConversationDetail extends CloudConversationSummary {
@@ -97,6 +104,10 @@ export interface CreateCloudConversationRequest {
 	contextWindow?: number;
 	maxTokens?: number;
 	api?: string;
+	projectId?: string | null;
+	ownerKind?: CloudOwnerKind;
+	botId?: string;
+	logicalKey?: string;
 }
 
 export interface PatchCloudConversationRequest {
@@ -112,6 +123,10 @@ export interface PatchCloudConversationRequest {
 	contextWindow?: number;
 	maxTokens?: number;
 	api?: string;
+	projectId?: string | null;
+	ownerKind?: CloudOwnerKind;
+	botId?: string;
+	logicalKey?: string;
 }
 
 export interface CloudImageAttachment {
@@ -830,6 +845,11 @@ function normalizeConversationSummary(raw: unknown): CloudConversationSummary {
 		createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
 		updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
 		lastTurnAt: typeof rec.lastTurnAt === "number" ? rec.lastTurnAt : null,
+		...(rec.projectId !== undefined ? { projectId: typeof rec.projectId === "string" ? rec.projectId : null } : {}),
+		...(typeof rec.ownerKind === "string" ? { ownerKind: rec.ownerKind as CloudOwnerKind } : {}),
+		...(rec.botId !== undefined ? { botId: typeof rec.botId === "string" ? rec.botId : null } : {}),
+		...(typeof rec.trustClass === "string" ? { trustClass: rec.trustClass as CloudTrustClass } : {}),
+		...(rec.logicalKey !== undefined ? { logicalKey: typeof rec.logicalKey === "string" ? rec.logicalKey : null } : {}),
 	};
 }
 
@@ -1419,6 +1439,10 @@ export class CloudApiClient {
 			...(body.serviceTier ? { serviceTier: body.serviceTier } : {}),
 			...(sanitizedLanguage ? { language: sanitizedLanguage } : {}),
 			...(body.tools ? { tools: { memory: body.tools.memory ?? true, web: body.tools.web ?? false, mcp: body.tools.mcp ?? false } } : {}),
+			...(body.projectId ? { projectId: body.projectId } : {}),
+			...(body.ownerKind ? { ownerKind: body.ownerKind } : {}),
+			...(body.botId ? { botId: body.botId } : {}),
+			...(body.logicalKey ? { logicalKey: body.logicalKey } : {}),
 			...hints,
 		};
 		const raw = await this.sendJson<unknown>("cloud/conversations", "POST", payload, {}, { "Idempotency-Key": key });

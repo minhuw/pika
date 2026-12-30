@@ -4,7 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } from "../../lib/relay";
-import type { OnlineSession, RelayRoom } from "../../lib/types";
+import type { LogicalProject, OnlineSession, RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { cx } from "../ui";
@@ -12,18 +12,21 @@ import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescripti
 import { Button } from "../ui-shadcn/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../ui-shadcn/dialog";
 import { Input } from "../ui-shadcn/input";
-import { formatError, ROOM_NAME_RE, STATE_WORD } from "./helpers";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
+import { formatError, projectDisplayName, ROOM_NAME_RE, STATE_WORD } from "./helpers";
 import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
 
 export function NewRoomDialog({
 	initialName,
 	sessions,
+	projects = [],
 	onCancel,
 	onCreated,
 }: {
 	initialName: string;
 	sessions: readonly OnlineSession[];
+	projects?: readonly LogicalProject[];
 	onCancel: () => void;
 	onCreated: (roomName: string) => void;
 }) {
@@ -32,14 +35,24 @@ export function NewRoomDialog({
 	const { signingOut } = useSigningOut();
 	const roomNameId = useId();
 	const roomTopicId = useId();
+	const roomProjectId = useId();
 	const nameRef = useRef<HTMLInputElement>(null);
 
 	const [roomName, setRoomName] = useState(initialName);
 	const [roomTopic, setRoomTopic] = useState("");
+	const [projectId, setProjectId] = useState("");
 	const [filter, setFilter] = useState("");
 	const [members, setMembers] = useState<ReadonlySet<string>>(() => new Set());
 	const [formError, setFormError] = useState<string | null>(null);
 	const [saving, setSaving] = useState(false);
+
+	const projectItems = useMemo<Record<string, string>>(() => {
+		const map: Record<string, string> = { "": "None (unscoped)" };
+		for (const project of projects) {
+			map[project.id] = projectDisplayName(project);
+		}
+		return map;
+	}, [projects]);
 
 	const recentQuery = useQuery({
 		queryKey: ["sessions", "relay-picker"],
@@ -94,6 +107,7 @@ export function NewRoomDialog({
 			const created = await api.saveRelayRoom({
 				name: cleanName,
 				...(roomTopic.trim() ? { topic: roomTopic.trim() } : {}),
+				...(projectId ? { projectId } : {}),
 				members: [...members],
 			});
 			await Promise.all([
@@ -152,6 +166,37 @@ export function NewRoomDialog({
 							onChange={(e) => setRoomTopic(e.target.value)}
 							placeholder="What are these agents coordinating?"
 						/>
+					</div>
+
+					<div>
+						<label htmlFor={roomProjectId} className="mb-1 block text-meta font-medium text-ink">
+							Logical project (optional)
+						</label>
+						<Select
+							items={projectItems}
+							value={projectId}
+							onValueChange={(next) => setProjectId(next ?? "")}
+						>
+							<SelectTrigger
+								id={roomProjectId}
+								aria-label="Logical project (optional)"
+								data-imessage-room-project-select=""
+								size="sm"
+							>
+								<SelectValue className="data-placeholder:text-ink" />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="">None (unscoped)</SelectItem>
+								{projects.map((project) => (
+									<SelectItem key={project.id} value={project.id}>
+										{projectDisplayName(project)}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+						<p className="mt-1 text-meta leading-[1.45] text-subtle">
+							Multiple rooms can belong to the same Project. Room membership is strictly logical and never auto-pruned.
+						</p>
 					</div>
 
 					<fieldset className="min-w-0">
@@ -333,7 +378,7 @@ export function MessageSessionDialog({
 			<DialogContent initialFocus={filterRef} className="max-w-[460px]" data-imessage-dm-dialog="">
 				<DialogTitle>Message session</DialogTitle>
 				<DialogDescription className="mt-1">
-					Send a direct relay message to an online or CLI session. Active relay threads stay in the sidebar automatically.
+					Send a direct relay message to an online or CLI session. Coordinate Cloud Bots via <code className="code-chip">@slug</code> in a <code className="code-chip">#room</code> instead.
 				</DialogDescription>
 
 				<div className="mt-4 space-y-3">

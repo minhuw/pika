@@ -1,6 +1,7 @@
 import { Hash, MessageSquarePlus, Plus, Search } from "lucide-react";
 import { type MutableRefObject, type ReactNode, useEffect, useRef, useState } from "react";
 import { formatDateTime } from "../../lib/format";
+import type { LogicalProject } from "../../lib/types";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { PageCommands } from "../../nodes/keys";
 import { shortAgo } from "../../nodes/workspace/inbox";
@@ -8,7 +9,7 @@ import { SidebarSearch } from "../../nodes/workspace/SidebarSearch";
 import { SidebarHeader, ThreadDraft } from "../../nodes/workspace/sidebarShared";
 import { uiIcon } from "../icons";
 import { cx } from "../ui";
-import { formatError, isProjectRoomVisible, roomKindOf, STATE_WORD } from "./helpers";
+import { formatError, isProjectRoomVisible, projectDisplayName, roomKindOf, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadItem, ThreadSelection } from "./types";
 
@@ -16,11 +17,13 @@ function ThreadRow({
 	item,
 	selected,
 	now,
+	projectsById,
 	onSelect,
 }: {
 	item: ThreadItem;
 	selected: boolean;
 	now: number;
+	projectsById?: ReadonlyMap<string, LogicalProject>;
 	onSelect: () => void;
 }) {
 	if (item.kind === "room") {
@@ -30,6 +33,13 @@ function ThreadRow({
 		const hasRep = Boolean(item.room.representative && item.room.members.some((m) => m.sessionId === item.room.representative));
 		const hasPreview = Boolean(item.preview);
 		const countMeta = total > 0 ? `${onlineCount}/${total}` : undefined;
+		const logicalProjectId = roomLogicalProjectId(item.room);
+		const logicalProject = logicalProjectId ? projectsById?.get(logicalProjectId) : undefined;
+		const logicalProjectLabel = logicalProjectId
+			? logicalProject
+				? projectDisplayName(logicalProject)
+				: logicalProjectId
+			: null;
 		return (
 			<li>
 				<button
@@ -54,6 +64,15 @@ function ThreadRow({
 						<span className={cx("min-w-0 flex-1 truncate text-ui leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
 							{item.room.name}
 						</span>
+						{logicalProjectId && logicalProjectLabel && (
+							<span
+								data-imessage-room-project-tag={logicalProjectId}
+								title={`Project: ${logicalProjectLabel}`}
+								className="max-w-[10ch] shrink-0 truncate rounded-xs bg-soft px-1.5 text-meta leading-none text-subtle"
+							>
+								{logicalProjectLabel}
+							</span>
+						)}
 						{hasRep && <RepBadge />}
 						<ThreadDraft threadKey={item.key} />
 						{item.room.lastMessage && item.lastAt > 0 ? (
@@ -152,6 +171,7 @@ export interface ChatroomsSidebarProps {
 	roomMatches: readonly RoomThread[];
 	dmMatches: readonly DmThread[];
 	idleOnlineMatches: readonly DmThread[];
+	projectsById?: ReadonlyMap<string, LogicalProject>;
 	resolvedKey: string;
 	now: number;
 	roomsError: unknown;
@@ -173,6 +193,7 @@ export function Sidebar({
 	roomMatches,
 	dmMatches,
 	idleOnlineMatches,
+	projectsById,
 	resolvedKey,
 	now,
 	roomsError,
@@ -221,6 +242,7 @@ export function Sidebar({
 			key={item.key}
 			item={item}
 			now={now}
+			projectsById={projectsById}
 			selected={resolvedKey === item.key}
 			onSelect={() =>
 				onSelectThread(item.kind === "room" ? { kind: "room", room: item.room.name } : { kind: "dm", sessionId: item.sessionId })

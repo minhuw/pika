@@ -209,6 +209,8 @@ export function useAgentWorkspaceActions(params: {
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	openBrowserTab: (node: string, agentId: string) => void;
 	onAssignAgentWorkspace?: (targetNodeId: string, agentId: string, workspaceId: string | null, options?: { retryOnNotFound?: boolean }) => Promise<void>;
+	/** Remembers the owner's M:N logical `projectId` chosen in DraftThreadView for the newly spawned agent. */
+	onRememberAgentProject?: (targetNodeId: string, agentId: string, projectId: string | null) => void;
 }) {
 	const {
 		client,
@@ -229,6 +231,7 @@ export function useAgentWorkspaceActions(params: {
 		newTerminal,
 		openBrowserTab,
 		onAssignAgentWorkspace,
+		onRememberAgentProject,
 	} = params;
 
 	const [companionDraft, setCompanionDraft] = useState(false);
@@ -443,6 +446,9 @@ export function useAgentWorkspaceActions(params: {
 			}
 			if (created.agentId !== spawn.agentId) drafts?.move({ node, conversation: spawn.agentId }, { node, conversation: created.agentId });
 			hooks.onSpawned(spawn, created, targetPlace);
+			if (submitParams.projectId !== undefined && onRememberAgentProject) {
+				onRememberAgentProject(node, created.agentId, submitParams.projectId);
+			}
 			if (submitParams.workspaceId && onAssignAgentWorkspace) {
 				void onAssignAgentWorkspace(node, created.agentId, submitParams.workspaceId, { retryOnNotFound: true });
 			}
@@ -460,7 +466,7 @@ export function useAgentWorkspaceActions(params: {
 			});
 			return taken ? undefined : { notTaken: true, agentId: created.agentId };
 		},
-		[client, drafts, hub, onAssignAgentWorkspace, shell],
+		[client, drafts, hub, onAssignAgentWorkspace, onRememberAgentProject, shell],
 	);
 
 	const submitDraftThread = useCallback(

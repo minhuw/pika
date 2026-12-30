@@ -267,10 +267,23 @@ export function relayTitle(session: { handle?: string; name?: string; title?: st
 }
 
 export function senderLabel(sender: RelaySender): string {
-	return sender.kind === "web" ? "You (web)" : `${sessionLabel(sender)} on ${deviceLabel(sender)}`;
+	if (sender.kind === "web") return "You (web)";
+	if (sender.kind === "bot") {
+		const name = sender.name?.trim();
+		const slug = sender.slug?.trim();
+		if (name && slug) return `${name} (@${slug})`;
+		return name || (slug ? `@${slug}` : sender.botId);
+	}
+	return `${sessionLabel(sender)} on ${deviceLabel(sender)}`;
 }
 
 export function targetLabel(target: RelayTarget): string {
+	if (target.kind === "bot") {
+		const name = target.name?.trim();
+		const slug = target.slug?.trim();
+		if (name && slug) return `${name} (@${slug})`;
+		return name || (slug ? `@${slug}` : target.botId ?? target.sessionId);
+	}
 	if (target.sessionId.startsWith("#")) return target.sessionId;
 	const label = sessionLabel(target);
 	return target.device ? `${label} on ${deviceLabel({ device: target.device, deviceName: target.deviceName })}` : label;

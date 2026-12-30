@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowUp, Reply, X } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, Reply, X } from "lucide-react";
 import { useId, useLayoutEffect } from "react";
 import { formatBytes, relayName, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
@@ -6,7 +6,7 @@ import { uiIcon } from "../icons";
 import { KeycapGroup } from "../Keycap";
 import { PlainTextarea } from "../PlainField";
 import { cx } from "../ui";
-import { memberDevice } from "./helpers";
+import { formatBotRoutingSummary, memberDevice } from "./helpers";
 import { RepBadge } from "./primitives";
 import type { DmThread, ReplyDraft, ThreadSelection } from "./types";
 import type { ComposerController } from "./useComposer";
@@ -28,6 +28,10 @@ export function Composer({
 }) {
 	const composerId = useId();
 	const notifyId = useId();
+	const botRouting = composer.botRoutingFeedback ?? null;
+	const routingSummary = botRouting
+		? formatBotRoutingSummary(botRouting.wokenBots, botRouting.suppressedBots)
+		: null;
 
 	useLayoutEffect(() => {
 		const node = composer.inputRef.current;
@@ -61,6 +65,46 @@ export function Composer({
 					</div>
 				)}
 
+				{botRouting && routingSummary && (routingSummary.wokenText || routingSummary.suppressedText) && (
+					<div
+						role="status"
+						data-imessage-bot-routing=""
+						className={cx(
+							"mb-2 flex items-start gap-2 rounded-sm px-3 py-1.5 text-meta",
+							botRouting.suppressedBots.length > 0 ? "bg-yellow-soft text-ink" : "bg-soft text-ink",
+						)}
+					>
+						<Bot
+							{...uiIcon(14)}
+							className={cx(
+								"mt-0.5 shrink-0",
+								botRouting.suppressedBots.length > 0 ? "text-yellow" : "text-blue",
+							)}
+						/>
+						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5">
+							{routingSummary.wokenText && (
+								<span data-imessage-routing-woken="" className="font-medium text-ink">
+									{routingSummary.wokenText}
+								</span>
+							)}
+							{routingSummary.suppressedText && (
+								<span data-imessage-routing-suppressed="" className="font-medium text-yellow">
+									{routingSummary.suppressedText}
+								</span>
+							)}
+						</div>
+						<button
+							type="button"
+							onClick={() => composer.dismissBotRoutingFeedback?.()}
+							aria-label="Dismiss routing feedback"
+							data-imessage-dismiss-routing=""
+							className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
+						>
+							<X {...uiIcon(14)} />
+						</button>
+					</div>
+				)}
+
 				<div className="relative">
 					{composer.activeMentionMatch && composer.mentionCandidates.length > 0 && (
 						<ul
@@ -71,26 +115,45 @@ export function Composer({
 						>
 							{composer.mentionCandidates.map((candidate, index) => {
 								const active = index === composer.activeMentionIndex;
+								const kind = candidate.kind ?? "agent";
 								return (
-									<li key={`${candidate.token}-${index}`} role="option" aria-selected={active}>
+									<li key={`${kind}-${candidate.token}-${index}`} role="option" aria-selected={active}>
 										<button
 											type="button"
 											onMouseDown={(e) => e.preventDefault()}
 											onClick={() => composer.onInsertMention(candidate)}
 											data-imessage-mention-option={candidate.token}
+											data-imessage-mention-kind={kind}
 											className={cx(
 												"flex h-7 w-full items-center gap-2 rounded-sm px-2.5 text-left text-meta transition-colors duration-[100ms] max-sm:h-11",
 												active ? "bg-menu-hi text-ink" : "text-ink hover:bg-hover",
 											)}
 										>
+											{candidate.kind === "bot" && <Bot {...uiIcon(14)} className="shrink-0 text-muted" />}
 											<span className="mono shrink-0 text-meta font-medium text-ink">@{candidate.token}</span>
 											<span className="truncate text-muted">{candidate.label}</span>
 											{candidate.representative && <RepBadge />}
-											{candidate.detail && (
-												<span className="ml-auto shrink-0 truncate text-meta text-subtle">
-													{candidate.detail}
+											{candidate.kind === "bot" && candidate.paused && (
+												<span
+													data-imessage-mention-paused=""
+													className="inline-flex h-4 shrink-0 items-center rounded-xs bg-yellow-soft px-1.5 text-meta leading-none font-medium text-yellow"
+												>
+													Paused
 												</span>
 											)}
+											{candidate.detail &&
+												(candidate.kind === "bot" ? (
+													<span
+														data-imessage-mention-preset=""
+														className="ml-auto inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none text-muted"
+													>
+														{candidate.detail}
+													</span>
+												) : (
+													<span className="ml-auto shrink-0 truncate text-meta text-subtle">
+														{candidate.detail}
+													</span>
+												))}
 										</button>
 									</li>
 								);
@@ -114,7 +177,7 @@ export function Composer({
 										data-imessage-mention="all"
 										data-imessage-notify-chip="all"
 										aria-pressed={composer.selectedMentions.has("all")}
-										title="Every member of the room"
+										title="Humans & agents only — never wakes Bots"
 										className={cx(
 											"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 											composer.selectedMentions.has("all")

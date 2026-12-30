@@ -1,15 +1,19 @@
-import { ApiError, apiErrorCode } from "../../lib/api";
+import { ApiError, apiErrorCode, type CloudBotRecord } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { openMention } from "../../lib/mentions";
 import { bareModelOf } from "../../lib/model";
-import { plainLine, reasonMessage, relayName, relayTitle, sessionLabel } from "../../lib/relay";
+import { plainLine, reasonMessage, relayName, relayTitle, sessionLabel, shortReason } from "../../lib/relay";
 import type {
+	BotPreset,
+	LogicalProject,
 	OnlineSession,
+	RelayBotTarget,
 	RelayEvent,
 	RelayRoom,
 	RelayRoomMember,
 	RelayRoomMessage,
 	RelaySender,
+	RelaySuppressedBot,
 	RelayTarget,
 	SessionSummary,
 } from "../../lib/types";
@@ -26,15 +30,29 @@ import type {
 export const ROOM_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 /** Room history window fetched from the server; auto-scroll must keep firing once a room stays at this cap. */
 export const MAX_ROOM_MESSAGES = 150;
+/** Server-enforced `#room` Cloud Bot wake ceiling (`RFC-016` §5.1): `hops > 3` posts visibly without waking Bots. */
+export const MAX_BOT_ROOM_HOPS = 3;
 /** From this width a long message opens in a reader beside the conversation; below it, Show all expands in place. */
 export const READER_QUERY = "(min-width: 1280px)";
 /** How close to the bottom the conversation must be for a new message to keep it pinned there. */
 export const STICK_PX = 80;
 const REFUSED_STATUSES = new Set([400, 403, 404, 409, 413, 429]);
 
+export function relayReasonMessage(reason: string): string {
+	if (reason === "bot_dm_not_supported") {
+		return "Direct messages to Cloud Bots are not supported. Coordinate via #room with @<slug> instead.";
+	}
+	return reasonMessage(reason);
+}
+
+export function relayShortReason(reason: string | undefined): string {
+	if (reason === "bot_dm_not_supported") return "bot DM not supported";
+	return shortReason(reason);
+}
+
 export function formatError(cause: unknown): string {
 	if (cause instanceof ApiError && REFUSED_STATUSES.has(cause.status)) {
-		return reasonMessage(apiErrorCode(cause) ?? cause.message);
+		return relayReasonMessage(apiErrorCode(cause) ?? cause.message);
 	}
 	return cause instanceof Error ? cause.message : String(cause);
 }
@@ -44,21 +62,100 @@ export const STATE_WORD: Record<PeerState, string> = { busy: "Busy", idle: "Idle
 export const FIELD =
 	"mt-1 block h-7 w-full rounded-sm border border-line-strong bg-raised px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph";
 
+export function isBotTarget(target: Pick<RelayTarget, "kind" | "botId" | "sessionId">): boolean {
+	return target.kind === "bot" || Boolean(target.botId && !target.sessionId);
+}
+
+export function isBotPaused(bot: Pick<CloudBotRecord, "paused" | "enabled">): boolean {
+	return Boolean(bot.paused || !bot.enabled);
+}
+
+export function botPresetLabel(preset: BotPreset | undefined): string {
+	return preset ?? "reader";
+}
+
+export function suppressedBotReasonLabel(reason: string): string {
+	switch (reason) {
+		case "bot_paused":
+			return "paused";
+		case "bot_disabled":
+			return "disabled";
+		case "max_hops_exceeded":
+			return "hop limit";
+		case "rate_limited":
+			return "rate limited";
+		default:
+			return reason.replace(/_/g, " ");
+	}
+}
+
+export function formatBotRoutingSummary(
+	wokenBots: readonly RelayBotTarget[],
+	suppressedBots: readonly RelaySuppressedBot[],
+): { wokenText: string | null; suppressedText: string | null } {
+	const wokenText =
+		wokenBots.length > 0
+			? `Woke ${wokenBots.map((bot) => `@${bot.slug.replace(/^@/, "")}`).join(", ")}`
+			: null;
+	const suppressedText =
+		suppressedBots.length > 0
+			? `Suppressed ${suppressedBots
+					.map((bot) => `@${bot.slug.replace(/^@/, "")} (${suppressedBotReasonLabel(bot.reason)})`)
+					.join(", ")}`
+			: null;
+	return { wokenText, suppressedText };
+}
+
+/**
+ * Resolves a room's decoupled logical `Project` ID (`projectId`, or a non-physical logical ID stored in
+ * `projectKey`). Strictly ignores physical checkout keys (`repo:...`, `local:...`).
+ */
+export function roomLogicalProjectId(room: Pick<RelayRoom, "projectId" | "projectKey">): string | null {
+	const direct = room.projectId?.trim();
+	if (direct) return direct;
+	const fallback = room.projectKey?.trim();
+	if (fallback && !fallback.includes(":")) return fallback;
+	return null;
+}
+
+export function projectDisplayName(project: Pick<LogicalProject, "id" | "name">): string {
+	return project.name?.trim() || project.id;
+}
+
 export function senderName(sender: RelaySender): string {
-	return sender.kind === "web" ? "You" : relayName(sender);
+	if (sender.kind === "web") return "You";
+	if (sender.kind === "bot") return sender.name || (sender.slug ? `@${sender.slug}` : sender.botId);
+	return relayName(sender);
 }
 
 export function senderWhere(sender: RelaySender): string {
-	if (sender.kind === "web") return "";
+	if (sender.kind === "web" || sender.kind === "bot") return "";
 	return [sender.project, deviceLabel(sender)].filter(Boolean).join(" · ");
+}
+
+export function senderDetailLabel(sender: RelaySender): string {
+	if (sender.kind === "web") return "You (web)";
+	if (sender.kind === "bot") {
+		const slug = sender.slug ? `@${sender.slug}` : sender.botId;
+		return sender.name ? `${sender.name} (${slug})` : slug;
+	}
+	return `${sessionLabel(sender)} on ${deviceLabel(sender)}`;
 }
 
 export function memberDevice(target: { device?: string; deviceName?: string }): string {
 	return target.device ? deviceLabel({ device: target.device, deviceName: target.deviceName }) : "";
 }
 
+export function targetDisplayName(target: RelayTarget): string {
+	if (isBotTarget(target)) {
+		const slug = target.slug ? `@${target.slug}` : target.botId ?? "bot";
+		return target.name ? `${target.name} (${slug})` : slug;
+	}
+	return relayName(target);
+}
+
 export function names(targets: readonly RelayTarget[]): string {
-	return targets.map((target) => relayName(target)).join(", ");
+	return targets.map(targetDisplayName).join(", ");
 }
 
 export function isManagedRoom(room: Pick<RelayRoom, "kind"> | undefined): boolean {
@@ -206,14 +303,22 @@ export function buildThreads({
 	return [...roomThreads.sort(byRecent), ...[...dmMap.values()].sort(byRecent)];
 }
 
-export function filterThreads(threads: readonly ThreadItem[], search: string): ThreadItem[] {
+export function filterThreads(
+	threads: readonly ThreadItem[],
+	search: string,
+	projectsById?: ReadonlyMap<string, LogicalProject>,
+): ThreadItem[] {
 	const q = search.trim().toLowerCase().replace(/^[#@]/, "");
 	if (!q) return [...threads];
 	return threads.filter((item) => {
 		if (item.kind === "room") {
+			const pid = roomLogicalProjectId(item.room);
+			const project = pid ? projectsById?.get(pid) : undefined;
+			const projectName = project ? projectDisplayName(project) : pid;
 			return (
 				item.room.name.toLowerCase().includes(q)
 				|| (item.room.topic?.toLowerCase().includes(q) ?? false)
+				|| (projectName?.toLowerCase().includes(q) ?? false)
 				|| item.room.members.some(
 					(m) =>
 						m.sessionId.toLowerCase().includes(q)
@@ -291,20 +396,52 @@ export function detectActiveMention(
 	return { query: mention.query, atIndex: mention.index };
 }
 
-export function buildMentionCandidates(room: RelayRoom, query: string): MentionCandidate[] {
+export function buildMentionCandidates(
+	room: RelayRoom,
+	query: string,
+	bots: readonly CloudBotRecord[] = [],
+): MentionCandidate[] {
 	const q = query.toLowerCase();
+	const botCandidates: MentionCandidate[] = [...bots]
+		.filter((bot) => Boolean(bot.slug?.trim()))
+		.sort((a, b) => {
+			const pausedDiff = Number(isBotPaused(a)) - Number(isBotPaused(b));
+			if (pausedDiff !== 0) return pausedDiff;
+			return a.slug.localeCompare(b.slug);
+		})
+		.map((bot) => ({
+			kind: "bot",
+			token: bot.slug.trim(),
+			label: bot.name?.trim() || bot.slug.trim(),
+			detail: botPresetLabel(bot.preset),
+			representative: false,
+			preset: bot.preset ?? "reader",
+			paused: isBotPaused(bot),
+		}));
+
 	const all: MentionCandidate[] = [
-		{ token: "all", label: "Everyone", detail: "Wake all room members", representative: false },
+		{
+			kind: "broadcast",
+			token: "all",
+			label: "Everyone in this room (@everyone)",
+			detail: "Humans & agents only — never wakes Bots",
+			representative: false,
+		},
 		...room.members.map((m) => ({
 			token: mentionTokenOf(m),
 			label: sessionLabel(m),
 			detail: memberLocation(m),
 			representative: m.sessionId === room.representative,
 		})),
+		...botCandidates,
 	];
 	if (!q) return all;
-	// Tokens that start with the query come first, so Enter after `@ro` picks Rosa and not the "room" in @all's detail.
-	const rank = (item: MentionCandidate) => (item.token.toLowerCase().startsWith(q) ? 0 : 1);
+	// Tokens that start with the query come first, so Enter after `@ro` picks Rosa over detail matches.
+	const rank = (item: MentionCandidate) => {
+		if (item.token.toLowerCase().startsWith(q)) return 0;
+		if (item.kind === "broadcast" && "everyone".startsWith(q)) return 0;
+		return 1;
+	};
 	return all
 		.filter(
 			(item) =>

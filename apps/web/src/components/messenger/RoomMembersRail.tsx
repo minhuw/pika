@@ -1,8 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { Search, X } from "lucide-react";
+import { Bot, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
-import { useApi } from "../../lib/api";
+import { type CloudBotRecord, useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { relayName, relayTitle, sessionLabel, shortId } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
@@ -11,23 +11,27 @@ import { useSigningOut } from "../Layout";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
-import { formatError, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
+import { botPresetLabel, formatError, isBotPaused, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
 
 export function RoomMembersRail({
 	room,
 	onlineSessions,
+	bots = [],
 	memberBusyId,
 	onToggleMember,
 	onToggleRepresentative,
+	onMentionBot,
 	onClose,
 }: {
 	room: RelayRoom;
 	onlineSessions: readonly OnlineSession[];
+	bots?: readonly CloudBotRecord[];
 	memberBusyId: string | null;
 	onToggleMember: (roomName: string, sessionId: string, isMember: boolean) => Promise<void>;
 	onToggleRepresentative: (roomName: string, sessionId: string, isRepresentative: boolean) => Promise<void>;
+	onMentionBot?: (slug: string) => void;
 	onClose: () => void;
 }) {
 	const api = useApi();
@@ -43,6 +47,16 @@ export function RoomMembersRail({
 		setAddError(null);
 		setMemberError(null);
 	}
+
+	const sortedBots = useMemo(
+		() =>
+			[...bots].sort((a, b) => {
+				const pausedDiff = Number(isBotPaused(a)) - Number(isBotPaused(b));
+				if (pausedDiff !== 0) return pausedDiff;
+				return (a.slug || a.name || a.id).localeCompare(b.slug || b.name || b.id);
+			}),
+		[bots],
+	);
 
 	const managed = isManagedRoom(room);
 	const recentSessionsQuery = useQuery({
@@ -249,6 +263,68 @@ export function RoomMembersRail({
 						</ul>
 					)}
 				</section>
+
+				{sortedBots.length > 0 && (
+					<section aria-label="Cloud Bots" data-imessage-cloud-bots="" className="border-t border-line pt-3">
+						<div className="mb-1 flex items-center justify-between gap-2 px-1">
+							<h3 className="text-meta font-medium text-subtle">Cloud Bots</h3>
+							<span className="tnum text-meta text-subtle">{sortedBots.length}</span>
+						</div>
+						<p className="mb-2 px-1 text-meta leading-[1.45] text-subtle">
+							Mention with <code className="code-chip">@slug</code> to wake. <code className="code-chip">@all</code> never wakes
+							Bots; logical room coordination is separate from physical checkouts.
+						</p>
+						<ul className="space-y-0.5">
+							{sortedBots.map((bot) => {
+								const paused = isBotPaused(bot);
+								const slug = bot.slug?.trim();
+								const botKey = bot.id || bot.botId || slug || bot.name;
+								return (
+									<li
+										key={botKey}
+										data-imessage-cloud-bot={slug || botKey}
+										className="flex items-center gap-2 rounded-sm px-2 py-2 text-ui transition-colors duration-[120ms] hover:bg-hover"
+									>
+										<Bot {...uiIcon(14)} className="shrink-0 text-muted" />
+										<div className="min-w-0 flex-1">
+											<div className="flex min-w-0 items-center gap-1.5">
+												<span className="min-w-0 truncate font-medium text-ink">
+													{bot.name || (slug ? `@${slug}` : botKey)}
+												</span>
+												<span
+													className={cx(
+														"inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium",
+														paused ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
+													)}
+													title={!bot.enabled && !bot.paused ? "Bot is disabled" : undefined}
+												>
+													{paused ? "Paused" : "Active"}
+												</span>
+											</div>
+											<div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-meta text-subtle">
+												{slug && <span className="mono truncate">@{slug}</span>}
+												<span className="inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none text-muted">
+													{botPresetLabel(bot.preset)}
+												</span>
+											</div>
+										</div>
+										{onMentionBot && slug && (
+											<button
+												type="button"
+												onClick={() => onMentionBot(slug)}
+												data-imessage-mention-bot={slug}
+												aria-label={`Mention @${slug}`}
+												className="h-6 shrink-0 rounded-sm px-2 text-meta font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-raised hover:text-ink max-sm:h-11"
+											>
+												@{slug}
+											</button>
+										)}
+									</li>
+								);
+							})}
+						</ul>
+					</section>
+				)}
 
 				{managed ? (
 					<div className="border-t border-line pt-3 text-meta leading-[1.5] text-subtle" data-imessage-managed-room-note="">

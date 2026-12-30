@@ -134,6 +134,7 @@ export function useMessengerController({
 		resolvedKeyRef,
 		activeRoom,
 		activeDm,
+		bots: data.bots,
 		replyTo,
 		onClearReply: () => setReplyTo(null),
 		onReplySent: (sent) => setReplyTo((current) => (current === sent ? null : current)),

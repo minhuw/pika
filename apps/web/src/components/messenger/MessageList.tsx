@@ -4,7 +4,7 @@ import {
 	observeElementOffset as defaultObserveElementOffset,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
-import { ArrowDown, Check, Copy, PanelRight, Reply, Terminal, User } from "lucide-react";
+import { ArrowDown, Bot, Check, Copy, PanelRight, Reply, Terminal, User } from "lucide-react";
 import {
 	type CSSProperties,
 	type ReactNode,
@@ -26,7 +26,7 @@ import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
-import { formatError, names, senderName, senderWhere, STICK_PX } from "./helpers";
+import { formatError, isBotTarget, MAX_BOT_ROOM_HOPS, names, senderName, senderWhere, STICK_PX } from "./helpers";
 import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
 
@@ -112,6 +112,15 @@ function MessageRecord({
 	const bareSender = message.from.kind === "session" && !message.from.handle && !message.from.name && !message.from.title;
 	const bareRecipient = Boolean(message.to && !message.to.handle && !message.to.name && !message.to.title);
 	const readLabel = readerMode ? (selected ? "Close reader" : "Read in full") : expanded ? "Show less" : "Show all";
+	const hopsLimitReached = message.hops > MAX_BOT_ROOM_HOPS;
+	const notifiedSessions = useMemo(
+		() => (message.notified ? message.notified.filter((target) => !isBotTarget(target)) : []),
+		[message.notified],
+	);
+	const notifiedBots = useMemo(
+		() => (message.notified ? message.notified.filter(isBotTarget) : []),
+		[message.notified],
+	);
 
 	const handleCopy = () => {
 		void copy(message.text);
@@ -133,8 +142,17 @@ function MessageRecord({
 		>
 			<div className="mx-auto w-full max-w-[780px]">
 				<div data-imessage-msg-head="" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui leading-5 max-sm:flex-nowrap max-sm:gap-x-1.5">
-					<span className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm bg-soft text-muted">
-						{message.from.kind === "web" ? <User {...uiIcon(14)} /> : <Terminal {...uiIcon(14)} />}
+					<span
+						data-sender-avatar={message.from.kind}
+						className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm bg-soft text-muted"
+					>
+						{message.from.kind === "web" ? (
+							<User {...uiIcon(14)} />
+						) : message.from.kind === "bot" ? (
+							<Bot {...uiIcon(14)} />
+						) : (
+							<Terminal {...uiIcon(14)} />
+						)}
 					</span>
 					<span className="sm:contents max-sm:flex max-sm:min-w-0 max-sm:flex-1 max-sm:items-center max-sm:gap-x-1.5 max-sm:overflow-hidden">
 						{message.from.kind === "session" && canLinkSender ? (
@@ -153,9 +171,32 @@ function MessageRecord({
 							<span
 								className={cx("text-ui font-semibold text-ink max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate", bareSender && "mono")}
 								data-sender=""
-								title={message.from.kind === "session" ? message.from.sessionId : undefined}
+								data-sender-kind={message.from.kind === "bot" ? "bot" : undefined}
+								title={
+									message.from.kind === "session"
+										? message.from.sessionId
+										: message.from.kind === "bot"
+											? message.from.botId
+											: undefined
+								}
 							>
 								{senderName(message.from)}
+							</span>
+						)}
+						{message.from.kind === "bot" && message.from.slug && message.from.name && (
+							<span
+								data-sender-bot-slug=""
+								className="mono inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none font-medium text-muted"
+							>
+								@{message.from.slug}
+							</span>
+						)}
+						{message.from.kind === "bot" && !message.from.name && (
+							<span
+								data-sender-bot-badge=""
+								className="inline-flex h-4 shrink-0 items-center rounded-xs bg-soft px-1.5 text-meta leading-none font-medium text-muted"
+							>
+								Bot
 							</span>
 						)}
 						{senderTitle && (
@@ -208,6 +249,23 @@ function MessageRecord({
 						{message.urgent && (
 							<span className="inline-flex h-4 items-center rounded-xs bg-red-soft px-1.5 text-meta font-medium text-red max-sm:shrink-0">
 								Urgent
+							</span>
+						)}
+						{message.hops > 0 && (
+							<span
+								data-imessage-hops={message.hops}
+								data-hops-limit-reached={hopsLimitReached ? "true" : undefined}
+								title={
+									hopsLimitReached
+										? `Server-computed hop ${message.hops} exceeds MAX_BOT_ROOM_HOPS (${MAX_BOT_ROOM_HOPS}); Cloud Bots are not woken`
+										: `Server-computed relay hop ${message.hops} (${MAX_BOT_ROOM_HOPS} max for Cloud Bot wakes)`
+								}
+								className={cx(
+									"tnum inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium max-sm:shrink-0",
+									hopsLimitReached ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
+								)}
+							>
+								{hopsLimitReached ? `hop ${message.hops} · bot wake limit reached` : `hop ${message.hops}`}
 							</span>
 						)}
 					</span>
@@ -327,12 +385,36 @@ function MessageRecord({
 					{(message.notified || message.status) && (
 						<div className="mt-2 flex flex-wrap items-center gap-2 text-meta text-subtle">
 							{message.status && <DeliveryStatus message={message} />}
-							{message.notified && (
+							{message.notified && notifiedBots.length === 0 && (
 								<span data-notified="">
-									{message.notified.length > 0
-										? `Notified ${names(message.notified)}`
+									{notifiedSessions.length > 0
+										? `Notified ${names(notifiedSessions)}`
 										: "Room history only; no one notified"}
 								</span>
+							)}
+							{message.notified && notifiedBots.length > 0 && (
+								<>
+									{notifiedSessions.length > 0 && <span data-notified="">Notified {names(notifiedSessions)}</span>}
+									<span data-notified-bots="" className="inline-flex flex-wrap items-center gap-1.5">
+										<span>{notifiedSessions.length > 0 ? "· Woke" : "Woke"}</span>
+										{notifiedBots.map((target, idx) => {
+											const slug = target.slug ? `@${target.slug.replace(/^@/, "")}` : undefined;
+											const key = target.botId ?? target.slug ?? String(idx);
+											return (
+												<span
+													key={key}
+													data-notified-bot={target.slug ?? target.botId ?? ""}
+													title={target.name && slug ? `Cloud Bot ${target.name} (${slug})` : `Cloud Bot ${slug ?? target.name ?? ""}`}
+													className="inline-flex items-center gap-1 rounded-xs bg-blue-soft px-1.5 py-0.5 text-meta leading-none font-medium text-blue"
+												>
+													<Bot {...uiIcon(14)} className="shrink-0" />
+													{target.name && <span>{target.name}</span>}
+													{slug && <span className="mono">{slug}</span>}
+												</span>
+											);
+										})}
+									</span>
+								</>
 							)}
 						</div>
 					)}

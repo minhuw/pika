@@ -1,0 +1,527 @@
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import type { CloudBotRecord } from "../src/lib/api";
+import type {
+	LogicalProject,
+	RelayBotTarget,
+	RelayRoom,
+	RelayRoomMember,
+	RelayRoomMessage,
+	RelaySuppressedBot,
+} from "../src/lib/types";
+import { onlineSession } from "./support/fixtures";
+import { firstRender, renderApp } from "./support/render";
+import { createFakeServer } from "./support/server";
+
+afterEach(cleanup);
+
+const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
+const nowIso = () => new Date().toISOString();
+
+function json(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+function makeBot(overrides: Partial<CloudBotRecord> & { id: string; slug: string; name: string }): CloudBotRecord {
+	return {
+		description: "",
+		avatar: "",
+		hostNodeId: null,
+		soulMd: "",
+		memoryMd: "",
+		preset: "reader",
+		enabled: true,
+		paused: false,
+		botEpoch: 1,
+		projectIds: [],
+		tools: {},
+		chatrooms: [],
+		createdAt: Date.now(),
+		updatedAt: Date.now(),
+		...overrides,
+	};
+}
+
+function makeProject(id: string, name: string | null, repos: string[] = []): LogicalProject {
+	const at = nowIso();
+	return {
+		id,
+		key: id,
+		name,
+		collapsed: false,
+		published: false,
+		repos: repos.map((repoKey, index) => ({
+			projectId: id,
+			repoKey,
+			isLegacyDefault: index === 0,
+			reboundTo: null,
+			createdAt: at,
+			updatedAt: at,
+		})),
+		createdAt: at,
+		updatedAt: at,
+	};
+}
+
+function makeMember(sessionId: string, name: string, handle?: string): RelayRoomMember {
+	return {
+		sessionId,
+		...(handle ? { handle } : {}),
+		device: "studio",
+		deviceName: "Studio Mac",
+		name,
+		project: "pika",
+		state: "idle",
+		online: true,
+		joinedAt: nowIso(),
+	};
+}
+
+function createRoutingFetch({
+	rooms,
+	bots = [],
+	projects = [],
+	botsStatus,
+	projectsStatus,
+	onPostMessage,
+	onSaveRoom,
+}: {
+	rooms: { room: RelayRoom; messages: RelayRoomMessage[] }[];
+	bots?: CloudBotRecord[];
+	projects?: LogicalProject[];
+	botsStatus?: number;
+	projectsStatus?: number;
+	onPostMessage?: (body: Record<string, unknown>) => Response | null;
+	onSaveRoom?: (body: Record<string, unknown>) => Response | null;
+}) {
+	const base = createFakeServer({
+		online: [onlineSession("s-lead", { name: "Lead", handle: "Milo", project: "pika" })],
+		handles: { "s-lead": "Milo" },
+		relayRooms: rooms,
+	});
+	const postedRooms: Record<string, unknown>[] = [];
+	const postedMessages: Record<string, unknown>[] = [];
+
+	const fetchImpl: typeof fetch = async (input, init) => {
+		const url = new URL(String(input), "http://localhost");
+		const method = init?.method ?? "GET";
+		if (method === "GET" && url.pathname === "/api/v1/bots") {
+			if (botsStatus) return json({ error: "not_found" }, botsStatus);
+			return json({ bots });
+		}
+		if (method === "GET" && url.pathname === "/api/v1/projects") {
+			if (projectsStatus) return json({ error: "not_found" }, projectsStatus);
+			return json({ projects });
+		}
+		if (method === "POST" && url.pathname === "/api/v1/relay/rooms") {
+			const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+			postedRooms.push(parsed);
+			const custom = onSaveRoom?.(parsed);
+			if (custom) return custom;
+			const name = String(parsed.name ?? "").trim().replace(/^#/, "");
+			const projectId = typeof parsed.projectId === "string" ? parsed.projectId : undefined;
+			const topic = typeof parsed.topic === "string" ? parsed.topic : undefined;
+			const at = nowIso();
+			const created: RelayRoom = {
+				name,
+				kind: "custom",
+				...(topic ? { topic } : {}),
+				...(projectId ? { projectId } : {}),
+				createdAt: at,
+				updatedAt: at,
+				messageCount: 0,
+				members: [],
+			};
+			base.state.relayRooms.unshift({ room: created, messages: [] });
+			return json({ room: created, messages: [] });
+		}
+		if (method === "POST" && url.pathname === "/api/v1/relay/messages") {
+			const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+			postedMessages.push(parsed);
+			const custom = onPostMessage?.(parsed);
+			if (custom) return custom;
+		}
+		return base.fetch(input, init);
+	};
+
+	return { fetch: fetchImpl, postedRooms, postedMessages, base };
+}
+
+describe("Decoupled #room Cloud Bot mention & routing UI", () => {
+	it("shows Cloud Bots (@slug, preset, Paused badge) in @mention autocomplete and labels @all/@everyone as human & agent only", async () => {
+		const at = nowIso();
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "triage",
+						kind: "custom",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: 0,
+						members: [makeMember("s-lead", "Lead", "Milo")],
+					},
+					messages: [],
+				},
+			],
+			bots: [
+				makeBot({ id: "bot_1", slug: "triage", name: "Triage Bot", preset: "proposer", enabled: true, paused: false }),
+				makeBot({ id: "bot_2", slug: "deploy", name: "Deploy Bot", preset: "operator", enabled: true, paused: true }),
+				makeBot({ id: "bot_3", slug: "audit", name: "Audit Bot", preset: "reader", enabled: false, paused: false }),
+			],
+		});
+
+		renderApp("/chatrooms/triage", server.fetch);
+		const input = await waitFor(() => {
+			const el = $<HTMLTextAreaElement>("[data-imessage-input]");
+			expect(el?.placeholder).toContain("#triage");
+			return el!;
+		}, firstRender);
+
+		// Wait until Cloud Bots catalog has loaded, then open `@` autocomplete.
+		await waitFor(() => {
+			fireEvent.change(input, { target: { value: "Check @" } });
+			expect($('[data-imessage-mention-option="triage"]')).toBeTruthy();
+		});
+
+		const listbox = screen.getByRole("listbox", { name: "Mention a room member" });
+		const broadcast = $('[data-imessage-mention-option="all"]', listbox)!;
+		expect(broadcast.textContent).toContain("@all");
+		expect(broadcast.textContent).toContain("@everyone");
+		expect(broadcast.textContent).toContain("Humans & agents only — never wakes Bots");
+
+		const triageOpt = $('[data-imessage-mention-option="triage"]', listbox)!;
+		expect(triageOpt.getAttribute("data-imessage-mention-kind")).toBe("bot");
+		expect(triageOpt.textContent).toContain("@triage");
+		expect(triageOpt.textContent).toContain("Triage Bot");
+		expect(triageOpt.textContent).toContain("proposer");
+		expect($("[data-imessage-mention-paused]", triageOpt)).toBeNull();
+
+		const deployOpt = $('[data-imessage-mention-option="deploy"]', listbox)!;
+		expect(deployOpt.textContent).toContain("@deploy");
+		expect(deployOpt.textContent).toContain("Deploy Bot");
+		expect(deployOpt.textContent).toContain("operator");
+		expect($("[data-imessage-mention-paused]", deployOpt)?.textContent).toBe("Paused");
+
+		const auditOpt = $('[data-imessage-mention-option="audit"]', listbox)!;
+		expect(auditOpt.textContent).toContain("@audit");
+		expect(auditOpt.textContent).toContain("reader");
+		expect($("[data-imessage-mention-paused]", auditOpt)?.textContent).toBe("Paused");
+
+		// Typing `@everyone` matches the broadcast explanation cleanly.
+		fireEvent.change(input, { target: { value: "@everyone" } });
+		const everyoneMatch = $('[data-imessage-mention-option="all"]');
+		expect(everyoneMatch?.textContent).toContain("Humans & agents only — never wakes Bots");
+
+		// Selecting a Cloud Bot inserts `@<slug> `.
+		fireEvent.change(input, { target: { value: "Ask @tri" } });
+		fireEvent.click($('[data-imessage-mention-option="triage"]')!);
+		expect(input.value).toBe("Ask @triage ");
+
+		// Clicking @all in the Notify bar keeps the anti-loop hint visible.
+		const allChip = $('[data-imessage-notify-chip="all"]')!;
+		expect(allChip.title).toContain("Humans & agents only — never wakes Bots");
+		fireEvent.click(allChip);
+		expect($("[data-imessage-mention-hint]")?.textContent).toBe("Humans & agents only — never wakes Bots");
+
+		// RoomMembersRail displays the calm Cloud Bots section decoupled from checkouts.
+		fireEvent.click($("[data-imessage-manage-members]")!);
+		const botsSection = await waitFor(() => {
+			const node = $("[data-imessage-cloud-bots]");
+			expect(node).toBeTruthy();
+			return node!;
+		});
+		expect(botsSection.textContent).toContain("Cloud Bots");
+		expect(botsSection.textContent).toContain("@triage");
+		expect(botsSection.textContent).toContain("Active");
+		expect(botsSection.textContent).toContain("proposer");
+		expect(botsSection.textContent).toContain("@deploy");
+		expect(botsSection.textContent).toContain("Paused");
+		expect(botsSection.textContent).toContain("operator");
+
+		fireEvent.click($('[data-imessage-mention-bot="deploy"]', botsSection)!);
+		expect(input.value).toBe("Ask @triage @deploy ");
+	});
+
+	it("displays dismissible wokenBots & suppressedBots routing feedback and handles 403 bot_dm_not_supported", async () => {
+		const at = nowIso();
+		const wokenBots: RelayBotTarget[] = [{ kind: "bot", botId: "bot_1", slug: "triage", name: "Triage Bot" }];
+		const suppressedBots: RelaySuppressedBot[] = [
+			{ botId: "bot_2", slug: "deploy", reason: "bot_paused" },
+			{ botId: "bot_3", slug: "watcher", reason: "max_hops_exceeded" },
+			{ botId: "bot_4", slug: "alerts", reason: "rate_limited" },
+			{ botId: "bot_5", slug: "legacy", reason: "bot_disabled" },
+		];
+
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "ops",
+						kind: "custom",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: 0,
+						members: [makeMember("s-lead", "Lead", "Milo")],
+					},
+					messages: [],
+				},
+			],
+			onPostMessage: (body) => {
+				if (body.room === "ops") {
+					return json({
+						id: "msg_bot_routing_1",
+						status: "delivered",
+						room: "ops",
+						to: { sessionId: "#ops", name: "#ops" },
+						notified: wokenBots,
+						wokenBots,
+						suppressedBots,
+					});
+				}
+				if (body.to === "actor:bot:bot_1") {
+					return json({ error: "bot_dm_not_supported" }, 403);
+				}
+				return null;
+			},
+		});
+
+		const first = renderApp("/chatrooms/ops", server.fetch);
+		const input = await waitFor(() => {
+			const el = $<HTMLTextAreaElement>("[data-imessage-input]");
+			expect(el).toBeTruthy();
+			return el!;
+		}, firstRender);
+
+		fireEvent.change(input, { target: { value: "@triage @deploy @watcher @alerts @legacy check prod" } });
+		fireEvent.click($("[data-imessage-send]")!);
+
+		const routingBanner = await waitFor(() => {
+			const el = $("[data-imessage-bot-routing]");
+			expect(el).toBeTruthy();
+			return el!;
+		});
+		expect($("[data-imessage-routing-woken]", routingBanner)?.textContent).toBe("Woke @triage");
+		expect($("[data-imessage-routing-suppressed]", routingBanner)?.textContent).toBe(
+			"Suppressed @deploy (paused), @watcher (hop limit), @alerts (rate limited), @legacy (disabled)",
+		);
+		expect($('[data-imessage-feedback="ok"]')?.textContent).toBe("Posted and woke 1 bot");
+
+		// Dismissing the routing banner hides it cleanly.
+		fireEvent.click($("[data-imessage-dismiss-routing]", routingBanner)!);
+		expect($("[data-imessage-bot-routing]")).toBeNull();
+		first.unmount();
+
+		// Direct DM targeting a Bot receives 403 bot_dm_not_supported and instructs #room @<slug> usage.
+		renderApp("/chatrooms?dm=actor:bot:bot_1", server.fetch);
+		const dmInput = await waitFor(() => {
+			const el = $<HTMLTextAreaElement>("[data-imessage-input]");
+			expect(el).toBeTruthy();
+			return el!;
+		});
+		fireEvent.change(dmInput, { target: { value: "Hello directly" } });
+		fireEvent.click($("[data-imessage-send]")!);
+		const err = await waitFor(() => {
+			const el = $('[data-imessage-feedback="error"]');
+			expect(el).toBeTruthy();
+			return el!;
+		});
+		expect(err.textContent).toContain("#room");
+		expect(err.textContent).toContain("@<slug>");
+	});
+
+	it("renders Bot senders, notified Bot targets, and server-computed hops pills (including hops > 3 limit warning)", async () => {
+		const at = nowIso();
+		const messages: RelayRoomMessage[] = [
+			{
+				id: "m-human-0",
+				seq: 1,
+				room: "ops",
+				from: { kind: "web" },
+				text: "@triage @Milo please investigate error spike.",
+				mentions: ["s-lead"],
+				notified: [
+					{ sessionId: "s-lead", kind: "session", handle: "Milo", name: "Lead" },
+					{ sessionId: "", kind: "bot", botId: "bot_1", slug: "triage", name: "Triage Bot" },
+				],
+				urgent: false,
+				hops: 0,
+				at,
+			},
+			{
+				id: "m-bot-2",
+				seq: 2,
+				room: "ops",
+				from: { kind: "bot", botId: "bot_1", slug: "triage", name: "Triage Bot" },
+				text: "Found elevated 502s on edge worker; looping in @deploy.",
+				mentions: [],
+				notified: [{ sessionId: "", kind: "bot", botId: "bot_2", slug: "deploy", name: "Deploy Bot" }],
+				urgent: false,
+				hops: 2,
+				at,
+			},
+			{
+				id: "m-bot-4",
+				seq: 3,
+				room: "ops",
+				from: { kind: "bot", botId: "bot_2", slug: "deploy", name: "Deploy Bot" },
+				text: "Rollback complete; posting final summary (no further bot wakes).",
+				mentions: [],
+				notified: [],
+				urgent: false,
+				hops: 4,
+				at,
+			},
+		];
+
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "ops",
+						kind: "custom",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: messages.length,
+						members: [makeMember("s-lead", "Lead", "Milo")],
+						lastMessage: messages.at(-1),
+					},
+					messages,
+				},
+			],
+		});
+
+		renderApp("/chatrooms/ops", server.fetch);
+
+		const humanBubble = await waitFor(() => {
+			const el = $('[data-imessage-bubble="m-human-0"]');
+			expect(el).toBeTruthy();
+			return el!;
+		}, firstRender);
+		// hops = 0 hides the hop badge; notified splits agent vs distinct Bot target chip.
+		expect($("[data-imessage-hops]", humanBubble)).toBeNull();
+		expect($("[data-notified]", humanBubble)?.textContent).toBe("Notified Milo");
+		const notifiedBotChip = $('[data-notified-bot="triage"]', humanBubble)!;
+		expect(notifiedBotChip).toBeTruthy();
+		expect(notifiedBotChip.textContent).toContain("Triage Bot");
+		expect(notifiedBotChip.textContent).toContain("@triage");
+
+		// Bot sender + hops = 2 (within limit: calm neutral pill, no limit warning).
+		const hop2Bubble = $('[data-imessage-bubble="m-bot-2"]')!;
+		expect($('[data-sender-avatar="bot"]', hop2Bubble)).toBeTruthy();
+		expect($('[data-sender][data-sender-kind="bot"]', hop2Bubble)?.textContent).toBe("Triage Bot");
+		expect($("[data-sender-bot-slug]", hop2Bubble)?.textContent).toBe("@triage");
+		const hop2Pill = $('[data-imessage-hops="2"]', hop2Bubble)!;
+		expect(hop2Pill.textContent).toBe("hop 2");
+		expect(hop2Pill.getAttribute("data-hops-limit-reached")).toBeNull();
+		expect($('[data-notified-bot="deploy"]', hop2Bubble)?.textContent).toContain("@deploy");
+
+		// hops = 4 (> MAX_BOT_ROOM_HOPS = 3): highlighted in calm yellow with bot wake limit message.
+		const hop4Bubble = $('[data-imessage-bubble="m-bot-4"]')!;
+		const hop4Pill = $('[data-imessage-hops="4"]', hop4Bubble)!;
+		expect(hop4Pill.textContent).toBe("hop 4 · bot wake limit reached");
+		expect(hop4Pill.getAttribute("data-hops-limit-reached")).toBe("true");
+		expect(hop4Pill.className).toContain("text-yellow");
+		expect(hop4Pill.className).toContain("bg-yellow-soft");
+	});
+
+	it("creates a #room bound to a logical projectId and displays the resolved Project badge in ThreadHeader", async () => {
+		const at = nowIso();
+		const projects = [
+			makeProject("proj_core", "Core Platform", ["repo:github.com/acme/core"]),
+			makeProject("proj_docs", "Docs Knowledge Base", []),
+		];
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "existing-physical",
+						kind: "custom",
+						projectKey: "repo:github.com/acme/core",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: 0,
+						members: [],
+					},
+					messages: [],
+				},
+			],
+			projects,
+		});
+
+		renderApp("/chatrooms/existing-physical", server.fetch);
+		await waitFor(() => {
+			expect($("[data-imessage-active-title]")?.textContent).toBe("#existing-physical");
+		}, firstRender);
+		// Physical repo keys are strictly NOT shown as logical Project badges.
+		expect($("[data-imessage-room-project]")).toBeNull();
+
+		// Open New Room dialog and bind to logical project `proj_core`.
+		fireEvent.click($("[data-imessage-new-room]")!);
+		const dialog = screen.getByRole("dialog", { name: "New room" });
+		const form = $("[data-imessage-room-form]", dialog)!;
+		expect(form.textContent).toContain("Multiple rooms can belong to the same Project");
+		expect(form.textContent).toContain("never auto-pruned");
+
+		fireEvent.change(within(form).getByLabelText("Room name"), { target: { value: "release-train" } });
+		const projectTrigger = $("[data-imessage-room-project-select]", form)!;
+		expect(projectTrigger.textContent).toContain("None (unscoped)");
+		fireEvent.click(projectTrigger);
+
+		const coreOption = await screen.findByRole("option", { name: "Core Platform" });
+		fireEvent.pointerDown(coreOption);
+		fireEvent.click(coreOption);
+		await waitFor(() => {
+			expect(projectTrigger.textContent).toContain("Core Platform");
+		});
+
+		fireEvent.click(within(form).getByRole("button", { name: "Create room" }));
+
+		await waitFor(() => {
+			expect($("[data-imessage-active-title]")?.textContent).toBe("#release-train");
+		});
+		expect(server.postedRooms.at(-1)).toEqual({
+			name: "release-train",
+			projectId: "proj_core",
+			members: [],
+		});
+
+		// ThreadHeader displays the resolved logical Project badge, and Sidebar tags the room.
+		const headerBadge = $('[data-imessage-room-project="proj_core"]')!;
+		expect(headerBadge).toBeTruthy();
+		expect(headerBadge.textContent).toBe("Core Platform");
+		expect($('[data-imessage-room-project-tag="proj_core"]')?.textContent).toBe("Core Platform");
+	});
+
+	it("gracefully falls back to empty bots/projects on standalone servers returning 404 and displays raw projectId fallback", async () => {
+		const at = nowIso();
+		const server = createRoutingFetch({
+			rooms: [
+				{
+					room: {
+						name: "fallback-room",
+						kind: "custom",
+						projectId: "proj_unlisted",
+						createdAt: at,
+						updatedAt: at,
+						messageCount: 0,
+						members: [],
+					},
+					messages: [],
+				},
+			],
+			botsStatus: 404,
+			projectsStatus: 404,
+		});
+
+		renderApp("/chatrooms/fallback-room", server.fetch);
+		await waitFor(() => {
+			expect($("[data-imessage-active-title]")?.textContent).toBe("#fallback-room");
+		}, firstRender);
+		expect($('[data-imessage-room-project="proj_unlisted"]')?.textContent).toBe("proj_unlisted");
+		expect($('[role="alert"]')).toBeNull();
+	});
+});

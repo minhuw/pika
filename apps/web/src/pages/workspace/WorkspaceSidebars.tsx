@@ -7,7 +7,7 @@ import { BUTTON, Callout, cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
-import type { WorkspaceSummary } from "../../lib/types";
+import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import type { Change } from "../../nodes/changes";
 import { type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/PikaArchiveView";
 import { tip } from "../../nodes/chrome/Tooltips";
@@ -97,6 +97,8 @@ export interface WorkspaceSidebarProps {
 	onOpenAttentionDocument?: (docId: string) => void;
 	onOpenAttentionBot?: (botId: string) => void;
 	onOpenAttentionConversation?: (convId: string) => void;
+	logicalProjects?: readonly LogicalProject[];
+	onOpenProjectManager?: () => void;
 }
 
 /** What the sidebar lists in each place and studio mode; the frame draws the column around it. */
@@ -192,6 +194,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 				<BotsSidebar
 					bots={props.botsCtrl.bots}
 					nodes={props.snapshot.nodes}
+					{...(props.logicalProjects !== undefined ? { projects: props.logicalProjects } : {})}
 					{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
 					loading={props.botsCtrl.loadingList}
 					unreadChats={props.unreadBotChats}
@@ -301,6 +304,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					{...(props.onOpenAttentionDocument ? { onOpenAttentionDocument: thenClose(props.onOpenAttentionDocument) } : {})}
 					{...(props.onOpenAttentionBot ? { onOpenAttentionBot: thenClose(props.onOpenAttentionBot) } : {})}
 					{...(props.onOpenAttentionConversation ? { onOpenAttentionConversation: thenClose(props.onOpenAttentionConversation) } : {})}
+					{...(props.onOpenProjectManager ? { onOpenProjectManager: thenClose(props.onOpenProjectManager) } : {})}
 					ops={props.terminalCtrl.ops}
 					commands={shell.commands}
 				/>

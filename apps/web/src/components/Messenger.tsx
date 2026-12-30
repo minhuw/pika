@@ -45,6 +45,7 @@ export function MessengerSidebarView({
 			roomMatches={data.roomMatches}
 			dmMatches={data.dmMatches}
 			idleOnlineMatches={data.idleOnlineMatches}
+			projectsById={data.projectsById}
 			resolvedKey={data.resolvedKey}
 			now={ctrl.now}
 			roomsError={data.roomsError}
@@ -193,6 +194,7 @@ export function MessengerCanvasView({
 						{resolvedSelection.kind === "room" && activeRoom ? (
 							<RoomHeader
 								room={activeRoom}
+								projectsById={data.projectsById}
 								roomView={ctrl.roomView}
 								onRoomViewChange={(next) => {
 									ctrl.setReaderId(null);
@@ -280,9 +282,11 @@ export function MessengerCanvasView({
 				<RoomMembersRail
 					room={activeRoom}
 					onlineSessions={ctrl.sessions}
+					bots={data.bots}
 					memberBusyId={data.memberBusyId}
 					onToggleMember={data.handleToggleRoomMember}
 					onToggleRepresentative={data.handleToggleRepresentative}
+					onMentionBot={composer.appendMentionToken}
 					onClose={() => ctrl.setManagingMembers(false)}
 				/>
 			) : ctrl.readerMessage ? (
@@ -298,6 +302,7 @@ export function MessengerCanvasView({
 				<NewRoomDialog
 					initialName={ctrl.newRoomPrefill}
 					sessions={ctrl.sessions}
+					projects={data.projects}
 					onCancel={() => ctrl.setNewRoomPrefill(null)}
 					onCreated={(roomName) => {
 						ctrl.setNewRoomPrefill(null);

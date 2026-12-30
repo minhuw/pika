@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError, useApi } from "../../lib/api";
+import { ApiError, type CloudBotRecord, useApi } from "../../lib/api";
 import { isRelayDisabled, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayRoomKey } from "../../lib/relay";
-import type { OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
+import type { LogicalProject, OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
 import { threadPlace, useMessageDrafts } from "../../nodes/message-drafts";
 import { useSigningOut } from "../Layout";
 import {
@@ -50,6 +50,42 @@ export function useMessengerData({
 	});
 	const rooms = roomsQuery.data?.items ?? [];
 
+	const botsQuery = useQuery({
+		queryKey: ["messenger", "bots"],
+		queryFn: async (): Promise<CloudBotRecord[]> => {
+			try {
+				const res = await api.bots();
+				return Array.isArray(res?.bots) ? res.bots : [];
+			} catch {
+				return [];
+			}
+		},
+		enabled: enabled && !signingOut,
+		staleTime: 30_000,
+		retry: false,
+	});
+	const bots = botsQuery.data ?? [];
+
+	const projectsQuery = useQuery({
+		queryKey: ["messenger", "projects"],
+		queryFn: async (): Promise<LogicalProject[]> => {
+			try {
+				const res = await api.projects();
+				return Array.isArray(res?.projects) ? res.projects : [];
+			} catch {
+				return [];
+			}
+		},
+		enabled: enabled && !signingOut,
+		staleTime: 30_000,
+		retry: false,
+	});
+	const projects = projectsQuery.data ?? [];
+	const projectsById = useMemo<ReadonlyMap<string, LogicalProject>>(
+		() => new Map(projects.map((p) => [p.id, p])),
+		[projects],
+	);
+
 	// Resolve deep-linked DM session from recorded sessions if it isn't online or in recent events.
 	const requestedDmId = activeThread?.kind === "dm" ? activeThread.sessionId : null;
 	const knownDmPeer = useMemo(() => {
@@ -95,7 +131,10 @@ export function useMessengerData({
 	);
 	const restingThreads = useMemo(() => [...roomThreads, ...activeDmThreads], [roomThreads, activeDmThreads]);
 
-	const searchMatchedThreads = useMemo(() => filterThreads(threads, search), [threads, search]);
+	const searchMatchedThreads = useMemo(
+		() => filterThreads(threads, search, projectsById),
+		[threads, search, projectsById],
+	);
 	const roomMatches = useMemo(
 		() => searchMatchedThreads.filter((item): item is RoomThread => item.kind === "room"),
 		[searchMatchedThreads],
@@ -248,6 +287,9 @@ export function useMessengerData({
 		roomsQuery,
 		dmSessionQuery,
 		roomDetailQuery,
+		bots,
+		projects,
+		projectsById,
 		threads,
 		restingThreads,
 		searchMatchedThreads,

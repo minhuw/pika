@@ -1,14 +1,13 @@
+import type { BotConversationSummary, CloudBotAutomation, CloudBotWebhook } from "../lib/api";
+import type { BotSlugEntry } from "../lib/types";
 import type { AgentThreadState } from "../nodes/client";
 import type {
 	AgentInfo,
-	BotAutomation,
 	BotNeedRecord,
-	BotRecord,
 	BotRunRecord,
 	BotWebhookDeliveryRecord,
-	BotWebhookRecord,
 } from "../nodes/contract";
-import type { BotDetailData } from "../nodes/workspace/BotsView";
+import type { BotDetailData, BotViewRecord } from "../nodes/workspace/BotsView";
 
 function msAgo(minutesAgo: number): number {
 	return Date.now() - minutesAgo * 60_000;
@@ -68,7 +67,7 @@ const GARDENER_MEMORY = `## Watched specs
 - \`docs/specs/DESIGN_SYSTEM.md\``;
 
 export function buildDesignBotsFixture(home: string): DesignBotsFixture {
-	const releaseBot: BotRecord = {
+	const releaseBot: BotViewRecord = {
 		id: "bot_release_shepherd",
 		slug: "release-shepherd",
 		name: "Release Shepherd",
@@ -80,6 +79,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		soulMd: RELEASE_SHEPHERD_SOUL,
 		memoryMd: RELEASE_SHEPHERD_MEMORY,
 		hasUndo: true,
+		preset: "proposer",
+		paused: false,
+		botEpoch: 2,
+		projectIds: ["proj_pika"],
 		permissionMode: "propose-only",
 		defaultModel: "claude-sonnet-5-5",
 		defaultThinking: "medium",
@@ -108,7 +111,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		webhooksCount: 2,
 	};
 
-	const watchdogBot: BotRecord = {
+	const watchdogBot: BotViewRecord = {
 		id: "bot_infra_watchdog",
 		slug: "infra-watchdog",
 		name: "Infra Watchdog",
@@ -118,6 +121,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		soulMd: WATCHDOG_SOUL,
 		memoryMd: WATCHDOG_MEMORY,
 		hasUndo: false,
+		preset: "reader",
+		paused: false,
+		botEpoch: 1,
+		projectIds: [],
 		permissionMode: "read-only",
 		defaultModel: "gpt-6.2-astra",
 		defaultThinking: "low",
@@ -144,7 +151,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		webhooksCount: 0,
 	};
 
-	const gardenerBot: BotRecord = {
+	const gardenerBot: BotViewRecord = {
 		id: "bot_docs_gardener",
 		slug: "docs-gardener",
 		name: "Docs Gardener",
@@ -154,6 +161,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		soulMd: GARDENER_SOUL,
 		memoryMd: GARDENER_MEMORY,
 		hasUndo: false,
+		preset: "proposer",
+		paused: true,
+		botEpoch: 1,
+		projectIds: [],
 		permissionMode: "propose-only",
 		defaultModel: "claude-sonnet-5-5",
 		defaultThinking: "low",
@@ -170,7 +181,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		webhooksCount: 0,
 	};
 
-	const releaseAutomations: BotAutomation[] = [
+	const releaseAutomations: CloudBotAutomation[] = [
 		{
 			id: "auto_daily_release",
 			botId: releaseBot.id,
@@ -180,10 +191,14 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			triggerKind: "cron",
 			scheduleSpec: "0 9 * * 1-5",
 			timezone: "America/Los_Angeles",
+			conversationMode: "persistent",
+			overlapPolicy: "skip",
+			projectId: "proj_pika",
 			permissionMode: null,
 			cwd: `${home}/Code/pika`,
 			enabled: true,
 			maxTurns: 16,
+			missedRunGraceMin: 60,
 			lastRunAt: msAgo(42),
 			lastStatus: "succeeded",
 			createdAt: msAgo(14_000),
@@ -197,9 +212,12 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			triggerKind: "interval",
 			scheduleSpec: "6h",
 			timezone: "UTC",
+			conversationMode: "fresh",
+			overlapPolicy: "queue_one",
 			permissionMode: "read-only",
 			enabled: false,
 			maxTurns: 8,
+			missedRunGraceMin: 30,
 			lastRunAt: msAgo(910),
 			lastStatus: "succeeded",
 			createdAt: msAgo(8_200),
@@ -207,7 +225,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		},
 	];
 
-	const releaseWebhooks: BotWebhookRecord[] = [
+	const releaseWebhooks: CloudBotWebhook[] = [
 		{
 			id: "wh_gh_release_01",
 			botId: releaseBot.id,
@@ -404,7 +422,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		},
 	];
 
-	const watchdogAutomations: BotAutomation[] = [
+	const watchdogAutomations: CloudBotAutomation[] = [
 		{
 			id: "auto_wd_disk",
 			botId: watchdogBot.id,
@@ -509,12 +527,35 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		],
 	};
 
+	const releaseSlugs: BotSlugEntry[] = [
+		{ slug: "release-shepherd", botId: releaseBot.id, status: "active", slugRev: 2, updatedAt: msAgo(1_920) },
+		{ slug: "release-bot", botId: releaseBot.id, status: "tombstone", slugRev: 1, updatedAt: msAgo(18_400) },
+	];
+
+	const releaseConversations: BotConversationSummary[] = [
+		{
+			id: "cc_rs_live",
+			sessionId: "sess_rs_live",
+			name: "Main branch push verification",
+			status: "running",
+			projectId: "proj_pika",
+			ownerKind: "bot_persistent",
+			botId: releaseBot.id,
+			createdAt: msAgo(20),
+			updatedAt: msAgo(2),
+			lastTurnAt: msAgo(2),
+		},
+	];
+
 	return {
 		details: {
 			[releaseBot.id]: {
 				bot: releaseBot,
+				projectIds: ["proj_pika"],
+				slugs: releaseSlugs,
 				automations: releaseAutomations,
 				webhooks: releaseWebhooks,
+				conversations: releaseConversations,
 				runs: releaseRuns,
 				needs: releaseNeeds,
 			},

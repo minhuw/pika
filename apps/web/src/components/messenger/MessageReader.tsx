@@ -2,11 +2,11 @@ import { Check, Copy, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, plural } from "../../lib/format";
-import { formatBytes, messageShape, reasonMessage, relayName, senderLabel } from "../../lib/relay";
+import { formatBytes, messageShape, relayName } from "../../lib/relay";
 import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
 import { cx } from "../ui";
-import { names, senderName } from "./helpers";
+import { MAX_BOT_ROOM_HOPS, names, relayReasonMessage, senderDetailLabel, senderName } from "./helpers";
 import type { ChatMessage } from "./types";
 
 const ICON = uiIcon(14);
@@ -156,7 +156,7 @@ export function MessageReader({
 					<dt className="w-24 shrink-0 text-subtle">From</dt>
 					<dd className="min-w-0 flex-1 truncate text-ink">
 						{message.from.kind === "session" && message.from.handle && `${message.from.handle} · `}
-						{senderLabel(message.from)}
+						{senderDetailLabel(message.from)}
 					</dd>
 				</div>
 				<div className="flex items-baseline gap-3 px-4 py-2">
@@ -167,7 +167,7 @@ export function MessageReader({
 					<div className="flex items-baseline gap-3 px-4 py-2">
 						<dt className="w-24 shrink-0 text-subtle">Status</dt>
 						<dd className="min-w-0 flex-1 text-ink">
-							{message.status === "rejected" ? reasonMessage(message.reason ?? "") : message.status}
+							{message.status === "rejected" ? relayReasonMessage(message.reason ?? "") : message.status}
 							{message.deliveredAt && message.status === "delivered" && ` (${formatDateTime(message.deliveredAt)})`}
 						</dd>
 					</div>
@@ -200,7 +200,14 @@ export function MessageReader({
 				)}
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-subtle">Hops</dt>
-					<dd className="tnum min-w-0 flex-1 text-ink">{message.hops}</dd>
+					<dd className="tnum min-w-0 flex-1 text-ink">
+						{message.hops}
+						{message.hops > MAX_BOT_ROOM_HOPS && (
+							<span className="ml-2 inline-flex items-center rounded-xs bg-yellow-soft px-1.5 py-0.5 text-meta font-medium text-yellow">
+								bot wake limit reached
+							</span>
+						)}
+					</dd>
 				</div>
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-subtle">Id</dt>
