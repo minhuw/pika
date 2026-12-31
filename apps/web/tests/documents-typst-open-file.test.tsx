@@ -272,7 +272,14 @@ describe("Typst folder in OpenFile", () => {
 		expect(firstImg && "bytes" in firstImg.content ? Array.from(firstImg.content.bytes) : null).toEqual(Array.from(PNG_V1));
 		expect(readBytesCalls.some((req) => req.path === IMG_PATH && req.root === ROOT)).toBe(true);
 
-		// Truncated listing warning surfaces in Problems (never silent).
+		// Truncated listing warning surfaces in Problems (never silent); the list stays closed until its counter opens it.
+		const counter = await waitFor(() => {
+			const button = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
+			if (!button) throw new Error("problem counts missing");
+			return button;
+		});
+		expect(document.querySelector("[data-problems]")).toBeNull();
+		fireEvent.click(counter);
 		await waitFor(() => expect(document.querySelector("[data-problems]")?.textContent).toMatch(/truncat|too many|limit|more files/i));
 
 		// Updating the image on disk invalidates the asset id and reloads the new PNG bytes.
@@ -326,6 +333,14 @@ describe("Typst folder in OpenFile", () => {
 			milliseconds: 3,
 		});
 		await mountTypstFolder({ openPath: SEC_PATH, agents });
+
+		// Problems stay closed until the error count opens them.
+		const counter = await waitFor(() => {
+			const button = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
+			if (!button) throw new Error("problem counts missing");
+			return button;
+		});
+		fireEvent.click(counter);
 
 		// Fix with agent on subfile compile error.
 		const fixButton = await screen.findByRole("button", { name: /Fix with agent/i }, { timeout: 10_000 });
@@ -389,6 +404,15 @@ describe("Typst folder in OpenFile", () => {
 
 	it("surfaces a clear upgrade error in Problems on an older node without fs-read-bytes", async () => {
 		await mountTypstFolder({ canReadBytes: false });
+		const counter = await waitFor(
+			() => {
+				const button = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
+				if (!button) throw new Error("problem counts missing");
+				return button;
+			},
+			{ timeout: 10_000 },
+		);
+		fireEvent.click(counter);
 		await waitFor(
 			() => {
 				const problems = document.querySelector("[data-problems]")?.textContent ?? "";
@@ -397,6 +421,62 @@ describe("Typst folder in OpenFile", () => {
 			},
 			{ timeout: 10_000 },
 		);
+	}, 20_000);
+
+	it("auto-opens Problems on a new fatal failure but lets the user close it while the failure remains", async () => {
+		nextCompileResult = () => {
+			throw new Error("engine crashed");
+		};
+		await mountTypstFolder({ openPath: MAIN_PATH });
+		const failure = await waitFor(
+			() => {
+				const el = document.querySelector<HTMLElement>("[data-problem-failure]");
+				if (!el) throw new Error("failure missing");
+				return el;
+			},
+			{ timeout: 10_000 },
+		);
+		expect(failure.textContent).toContain("engine crashed");
+		const toggle = document.querySelector<HTMLButtonElement>("[data-problem-counts]")!;
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(document.querySelector('[data-typst-status="failed"] [role="status"]')?.textContent).toBe("Preview stopped");
+
+		fireEvent.click(toggle);
+		await waitFor(() => expect(document.querySelector("[data-problem-failure]")).toBeNull());
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(document.querySelector('[data-typst-status="failed"] [role="status"]')?.textContent).toBe("Preview stopped");
+	}, 20_000);
+
+	it("omits the previous compile duration metadata when the engine fails", async () => {
+		const { store } = await mountTypstFolder({ openPath: MAIN_PATH });
+		const trigger = await waitFor(
+			() => {
+				const el = document.querySelector<HTMLButtonElement>('[data-typst-status="ready"]');
+				if (!el) throw new Error("compile status missing");
+				expect(el.querySelector('[role="status"]')?.textContent).toBe("Up to date");
+				return el;
+			},
+			{ timeout: 10_000 },
+		);
+		fireEvent.click(trigger);
+		await waitFor(() => expect(document.querySelector("[data-compile-meta]")).toBeTruthy());
+
+		nextCompileResult = () => {
+			throw new Error("engine crashed");
+		};
+		act(() => {
+			store.editDocument(`file:${MAIN_PATH}`, `${MAIN_TYP}// crash\n`);
+		});
+		await waitFor(
+			() => {
+				const el = document.querySelector<HTMLButtonElement>('[data-typst-status="failed"]');
+				if (!el) throw new Error("failed compile status missing");
+				expect(el.querySelector('[role="status"]')?.textContent).toBe("Preview stopped");
+			},
+			{ timeout: 10_000 },
+		);
+		await waitFor(() => expect(document.querySelector("[data-compile-description]")?.textContent).toContain("engine crashed"));
+		expect(document.querySelector("[data-compile-meta]")).toBeNull();
 	}, 20_000);
 
 	it("compiles Typst in-browser even when opened offline", async () => {
@@ -453,7 +533,7 @@ describe("Typst folder in OpenFile", () => {
 		);
 	}, 20_000);
 
-	it("keeps the toolbar error pill clickable when the first error has no place but a later error does", async () => {
+	it("keeps the problems counter and list working when the first error has no place but a later error does", async () => {
 		const line2Start = SEC_TYP.indexOf("Hello");
 		nextCompileResult = () => ({
 			ok: false,
@@ -470,17 +550,25 @@ describe("Typst folder in OpenFile", () => {
 			milliseconds: 3,
 		});
 		await mountTypstFolder({ openPath: MAIN_PATH });
-		const errorPill = await waitFor(
+		const counter = await waitFor(
 			() => {
-				const btn = document.querySelector<HTMLButtonElement>('button[data-typst-status="ready"]');
+				const btn = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
 				expect(btn).toBeTruthy();
-				expect(btn!.className).toContain("min-w-0");
-				expect(btn!.querySelector('[role="status"]')?.className).toContain("truncate");
+				expect(btn!.querySelector("[data-problem-errors]")?.textContent).toBe("2");
 				return btn!;
 			},
 			{ timeout: 10_000 },
 		);
-		fireEvent.click(errorPill);
+		expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Compile failed");
+		fireEvent.click(counter);
+		const row = await waitFor(() => {
+			const found = [...document.querySelectorAll<HTMLButtonElement>("[data-problems] li button")].find((item) =>
+				item.textContent?.includes("unknown variable: bar"),
+			);
+			if (!found) throw new Error("problem row missing");
+			return found;
+		});
+		fireEvent.click(row);
 		await waitFor(() => expect(document.querySelector("[data-file-path]")?.textContent).toContain("parts/sec.typ"));
 	}, 20_000);
 
@@ -608,7 +696,7 @@ describe("Typst folder in OpenFile", () => {
 		});
 		const { store } = await mountTypstFolder({ openPath: SEC_PATH });
 		await waitFor(() => expect(compiledInputs.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), {
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Up to date"), {
 			timeout: 10_000,
 		});
 
@@ -638,9 +726,15 @@ describe("Typst folder in OpenFile", () => {
 			store.editDocument(`file:${SEC_PATH}`, `${SEC_TYP}#oops\n`);
 		});
 		await waitFor(() => expect(compiledInputs.length).toBeGreaterThan(beforeErr), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+		await waitFor(() => expect(document.querySelector("[data-problem-errors]")?.textContent).toBe("1"), {
 			timeout: 10_000,
 		});
+		await waitFor(
+			() => expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Last good preview"),
+			{
+				timeout: 10_000,
+			},
+		);
 
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const errorSaveItem = await waitFor(() => {
@@ -658,7 +752,7 @@ describe("Typst folder in OpenFile", () => {
 		// 3. Initial compile failure: disabled and reports error
 		cleanup();
 		await mountTypstFolder({ openPath: MAIN_PATH });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+		await waitFor(() => expect(document.querySelector("[data-problem-errors]")?.textContent).toBe("1"), {
 			timeout: 10_000,
 		});
 		fireEvent.click(document.querySelector("[data-file-menu]")!);

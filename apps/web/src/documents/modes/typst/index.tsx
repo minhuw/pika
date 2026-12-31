@@ -8,6 +8,7 @@ import { SourceMenuItems, SourceToolbar } from "../source/Toolbar";
 import { SourceCanvas } from "./Canvas";
 import { TypstController, typstControllerOf, useTypst } from "./controller";
 import { SourceSidebar } from "./Sidebar";
+import { TypstStatusLine } from "./StatusLine";
 
 const TypstSidebar = (props: ModeProps) => <SourceSidebar {...props} controller={useTypst(props.session)} />;
 export const TypstCanvas = (props: ModeProps) => <SourceCanvas {...props} controller={useTypst(props.session)} />;
@@ -33,8 +34,9 @@ const typstMode: DocumentMode = {
 	Sidebar: TypstSidebar,
 	Canvas: TypstCanvas,
 	Toolbar: TypstToolbar,
+	StatusLine: TypstStatusLine,
 	MenuItems: TypstMenuItems,
-	toolbarMinPx: 800,
+	smallToolbar: true,
 	imports: [
 		{
 			id: "typ",

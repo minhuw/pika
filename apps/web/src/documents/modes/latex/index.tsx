@@ -2,90 +2,20 @@
 
 import { latexMain, latexModule } from "@pika/docs-source";
 import { createStore } from "@pika/documents";
-import { Check, ChevronDown, Monitor } from "lucide-react";
 import { useEffect } from "react";
-import { uiIcon } from "../../../components/icons";
-import { Button } from "../../../components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu";
-import { WorkingRing } from "../../../nodes/workspace/status";
 import { isFolderSession } from "../../files/folder";
 import { useStore } from "../../hooks";
-import type { DocumentMachines } from "../../host";
 import type { DocumentMode, ModeProps } from "../../mode";
 import { changedFiles } from "../source/changedFiles";
 import { SavePdfMenuItem } from "../source/SavePdfMenuItem";
 import { SourceMenuItems, SourceToolbar } from "../source/Toolbar";
 import { SourceCanvas } from "../typst/Canvas";
 import { SourceSidebar } from "../typst/Sidebar";
-import { type LatexController, latexControllerOf, rememberLeftOut, useLatex } from "./controller";
+import { latexControllerOf, rememberLeftOut, useLatex } from "./controller";
 import type { LatexStatus } from "./engine/latex";
 import { fillLatexDocument, readLatexFiles, zipSources } from "./files";
-import { describeStatus, isBusy, shortStatus } from "./status";
-
-function MachineBar({
-	controller,
-	machines,
-	isFolder,
-}: {
-	controller: LatexController;
-	machines: DocumentMachines | undefined;
-	isFolder: boolean;
-}) {
-	const status = useStore(controller.status);
-	const state = useStore(controller.state);
-	const { pages, problems, current } = state;
-	const hasPages = pages.length > 0;
-	const hasErrors = problems.some((problem) => problem.severity === "error");
-	const able = machines?.list.filter((machine) => machine.canCompileLatex && (!isFolder || machine.canCompileLatexFolder === true)) ?? [];
-	const chosen = able.find((machine) => machine.id === controller.machineId);
-	const needsUpgrade = isFolder
-		? machines?.list.find((machine) => machine.canCompileLatex && machine.canCompileLatexFolder !== true)
-		: undefined;
-	// When the toolbar already reports compile errors, do not repeat "Out of date" in a second bar.
-	const suppressOutOfDate = hasErrors && status.phase === "idle" && status.stale && !status.unsavedPreview;
-	const text = needsUpgrade
-		? `Update Pika on ${needsUpgrade.name} to compile LaTeX folders.`
-		: suppressOutOfDate
-			? undefined
-			: describeStatus(status, hasPages, chosen !== undefined);
-	const upToDate =
-		!suppressOutOfDate && hasPages && current && !hasErrors && state.phase !== "failed" && !status.stale && chosen !== undefined;
-	const busy = !needsUpgrade && isBusy(status);
-	const showDropdown = !isFolder && chosen !== undefined;
-	if (!busy && !text && !showDropdown) return null;
-	return (
-		<div
-			className="pointer-events-auto flex min-h-7 shrink-0 items-center gap-2 border-b border-line bg-page px-3 text-[12px] text-muted"
-			data-latex-status={needsUpgrade ? "upgrade" : status.phase}
-		>
-			{busy && <WorkingRing size={16} />}
-			<span role="status" className="min-w-0 flex-1 py-1 tnum">
-				{text ?? (upToDate ? "Up to date" : "")}
-			</span>
-			{showDropdown && (
-				<DropdownMenu>
-					<DropdownMenuTrigger
-						render={<Button variant="ghost" size="sm" className="max-w-[60%]" />}
-						aria-label={`Compiles on ${chosen.name}. Choose another machine`}
-						data-latex-machine={chosen.id}
-					>
-						<Monitor {...uiIcon()} className="shrink-0" />
-						<span className="truncate">{chosen.name}</span>
-						<ChevronDown {...uiIcon(14)} className="shrink-0" />
-					</DropdownMenuTrigger>
-					<DropdownMenuContent align="end">
-						{able.map((machine) => (
-							<DropdownMenuItem key={machine.id} onClick={() => controller.choose(machine.id)}>
-								<Check {...uiIcon()} className={machine.id === chosen.id ? "" : "invisible"} />
-								{machine.name}
-							</DropdownMenuItem>
-						))}
-					</DropdownMenuContent>
-				</DropdownMenu>
-			)}
-		</div>
-	);
-}
+import { LatexStatusLine } from "./StatusLine";
+import { isBusy } from "./status";
 
 const LatexSidebar = (props: ModeProps) => <SourceSidebar {...props} controller={useLatex(props.session)} />;
 
@@ -93,20 +23,18 @@ function LatexCanvas(props: ModeProps) {
 	const controller = useLatex(props.session);
 	const { machines } = props.shell;
 	useEffect(() => controller.setMachines(machines), [controller, machines]);
+	const offline = useStore(controller.status).phase === "offline";
 	return (
 		<SourceCanvas
 			{...props}
 			controller={controller}
-			notice={<MachineBar controller={controller} machines={machines} isFolder={isFolderSession(props.session)} />}
+			{...(offline && { emptyPreviewMessage: "No online LaTeX compiler machine is connected. You can still edit and comment." })}
 		/>
 	);
 }
 
 function LatexToolbar({ session }: ModeProps) {
-	const controller = useLatex(session);
-	const hasPages = useStore(controller.state).pages.length > 0;
-	const text = shortStatus(useStore(controller.status), hasPages);
-	return <SourceToolbar controller={controller} {...(text ? { doing: text } : {})} />;
+	return <SourceToolbar controller={useLatex(session)} />;
 }
 
 const IDLE_STATUS = createStore<LatexStatus>({ phase: "idle", stale: false });
@@ -141,8 +69,9 @@ const latexMode: DocumentMode = {
 	Sidebar: LatexSidebar,
 	Canvas: LatexCanvas,
 	Toolbar: LatexToolbar,
+	StatusLine: LatexStatusLine,
 	MenuItems: LatexMenuItems,
-	toolbarMinPx: 800,
+	smallToolbar: true,
 	imports: [
 		{
 			id: "latex",

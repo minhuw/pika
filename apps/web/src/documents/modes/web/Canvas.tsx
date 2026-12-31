@@ -93,7 +93,7 @@ function languageOfWebFile(path: string): SourceLanguage {
 	return "plaintext";
 }
 
-export function WebCanvas({ session, shell }: ModeProps) {
+export function WebCanvas({ session, shell, activePane = true }: ModeProps) {
 	const { doc } = session;
 	const folder = isFolderSession(session) ? session : undefined;
 	const controller = useWeb(session);
@@ -328,7 +328,9 @@ export function WebCanvas({ session, shell }: ModeProps) {
 		},
 		[controller, files, folder, mainPath],
 	);
+	const owner = useRef({}).current;
 	useEffect(() => {
+		if (!activePane) return;
 		const errorProblems = problems.filter((problem) => problem.severity === "error");
 		const errors = errorProblems.length;
 		const warnings = problems.filter((problem) => problem.severity === "warning").length;
@@ -338,13 +340,14 @@ export function WebCanvas({ session, shell }: ModeProps) {
 			: undefined;
 		setDocumentProblems({
 			key: session.id,
+			owner,
 			...(openedPath ? { path: openedPath } : {}),
 			errors,
 			warnings,
 			...(first ? { onJump: () => showProblem(first) } : {}),
 		});
-		return () => clearDocumentProblems(session.id);
-	}, [folder, problems, session.id, showProblem]);
+		return () => clearDocumentProblems(session.id, owner);
+	}, [activePane, folder, owner, problems, session.id, showProblem]);
 	const inSource = useMemo<SourceProblem[]>(() => {
 		if (activeFile) {
 			return state.reports.flatMap(({ place, severity, message }) => {

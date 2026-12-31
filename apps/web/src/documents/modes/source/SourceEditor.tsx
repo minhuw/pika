@@ -57,6 +57,8 @@ interface Props {
 	complete?: () => SourceKeys;
 	/** `byOwner` is false when the selection only moved along with an edit from elsewhere; `found` is true when Find made it. */
 	onSelect(from: number, to: number, byOwner: boolean, found: boolean): void;
+	/** The caret of the active editor, for the status line. Called on selection moves and after a composition ends. */
+	onCaret?(line: number, column: number): void;
 	onMark(kind: SourceMark["kind"], id: string): void;
 	/** The lines moved. With `notes` it does not tell of scrolling: the strip sends a scroll event instead. */
 	onScroll?(): void;
@@ -164,14 +166,19 @@ export function SourceEditor(props: Props) {
 		let found = false;
 		const tellSelection = (byOwner: boolean) => {
 			const selection = editor.getSelection();
-			if (selection)
+			if (selection) {
+				const caret = selection.getPosition();
+				latest.current.onCaret?.(caret.lineNumber, caret.column);
 				latest.current.onSelect(
 					model.getOffsetAt(selection.getStartPosition()),
 					model.getOffsetAt(selection.getEndPosition()),
 					byOwner,
 					found,
 				);
+			}
 		};
+		const start = editor.getPosition();
+		if (start) latest.current.onCaret?.(start.lineNumber, start.column);
 		binding.onOutsideChange((offset) => {
 			if (!undoing) return;
 			const at = model.getPositionAt(offset);

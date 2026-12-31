@@ -17,7 +17,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModeShell } from "../src/documents/mode";
 import { FilesController, type FilesControllerOptions } from "../src/documents/modes/source/controller";
 import { latexLanguage } from "../src/documents/modes/source/latex-language";
-import { SourceToolbar } from "../src/documents/modes/source/Toolbar";
+import { setProblemsOpen } from "../src/documents/modes/source/problemsState";
+import { SourceStatusLine } from "../src/documents/modes/source/StatusLine";
 import { SourceCanvas } from "../src/documents/modes/typst/Canvas";
 import type { EngineResult, TypesetEngine } from "../src/documents/modes/typst/engine/engine";
 import { bitmapResolution, createPageDrawer, imageKey } from "../src/documents/modes/typst/pages";
@@ -262,10 +263,7 @@ describe("the shared components with another mode", () => {
 		const engine = fakeEngine();
 		const { session, controller } = await opened(engine);
 		const release = controller.use();
-		const view = render(
-			<SourceCanvas session={session} shell={shellOf()} controller={controller} notice={<p>Installing 120 of 401 packages</p>} />,
-		);
-		view.getByText("Installing 120 of 401 packages");
+		const view = render(<SourceCanvas session={session} shell={shellOf()} controller={controller} />);
 		const asked = () => engine.pageImage.mock.calls.map(([page, , resolution]) => [page, resolution]);
 		await waitFor(() => expect(asked()).toEqual([[0, 1]]));
 		await waitFor(() => expect(view.container.querySelector("img")).not.toBeNull());
@@ -305,6 +303,7 @@ describe("the shared components with another mode", () => {
 		const release = controller.use();
 		const shell = shellOf();
 		const view = render(<SourceCanvas session={session} shell={shell} controller={controller} />);
+		act(() => setProblemsOpen(session, true));
 		fireEvent.click(await view.findByText("Fix with agent"));
 		expect(shell.askAgent).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -381,8 +380,22 @@ describe("the shared components with another mode", () => {
 		release();
 	});
 	it("name its engine while it loads", async () => {
-		const { controller } = await opened(fakeEngine());
-		expect(render(<SourceToolbar controller={controller} />).getByRole("status").textContent).toBe("Loading LaTeX…");
+		const { session, controller } = await opened(fakeEngine());
+		const view = render(
+			<SourceStatusLine
+				controller={controller}
+				session={session}
+				compile={{
+					dataset: { "data-typst-status": controller.state.get().phase },
+					label: controller.mode.words.loading,
+					tone: "muted",
+					spinning: true,
+					popover: () => null,
+				}}
+				showProblems={false}
+			/>,
+		);
+		expect(view.getByRole("status").textContent).toBe("Loading LaTeX…");
 	});
 });
 

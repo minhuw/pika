@@ -12,8 +12,9 @@ export interface Problem {
 	place?: { path: string; start: number; end: number };
 }
 
-/** The list under the source. It takes no space while everything is fine. */
+/** The list under the source or preview. Closed until the owner opens it, except when the engine fails. */
 export function Problems({
+	id,
 	problems,
 	failure,
 	lineOf,
@@ -21,6 +22,7 @@ export function Problems({
 	onFix,
 	onRetry,
 }: {
+	id?: string | undefined;
 	problems: readonly Problem[];
 	failure?: string | undefined;
 	lineOf: (problem: Problem) => string | undefined;
@@ -31,6 +33,7 @@ export function Problems({
 	if (failure) {
 		return (
 			<div
+				id={id}
 				role="alert"
 				className="flex shrink-0 items-center gap-2 border-t border-line py-2 pr-2 pl-3 text-ui text-red max-sm:flex-wrap"
 				data-problem-failure=""
@@ -47,6 +50,7 @@ export function Problems({
 	const errors = problems.filter((problem) => problem.severity === "error");
 	return (
 		<section
+			id={id}
 			aria-label="Problems"
 			className="flex max-h-[35%] shrink-0 flex-col border-t border-line bg-page max-sm:max-h-[45%]"
 			data-problems=""

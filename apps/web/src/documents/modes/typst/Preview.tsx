@@ -1,9 +1,11 @@
 /** The typeset pages. Each page is an image, so nothing in a document can run or reach the page around it. */
 import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "../../../components/ui";
+import { Button } from "../../../components/ui/button";
 import { errorText, useStore } from "../../hooks";
 import type { ModeShell } from "../../mode";
 import type { SourceController } from "../source/controller";
+import { setProblemsOpen } from "../source/problemsState";
 import type { EnginePage, EngineRect } from "./engine/engine";
 import { bitmapResolution, createPageDrawer, DRAW_WITHIN, imageKey, KEEP_WITHIN, nearest } from "./pages";
 
@@ -133,23 +135,30 @@ export function Preview({
 	shell,
 	places,
 	overlay,
+	emptyPreviewMessage,
 }: {
 	controller: SourceController;
 	shell: ModeShell;
 	places: MarkedPlaces;
 	/** The bars over the top of the pane. It stays mounted, also without a bar. */
 	overlay: RefObject<HTMLDivElement | null>;
+	/** Why an empty preview is empty when the mode knows better than its source. */
+	emptyPreviewMessage?: string;
 }) {
 	const state = useStore(controller.state);
 	const root = useRef<HTMLDivElement>(null);
 	const stack = useRef<HTMLDivElement>(null);
 	const [width, setWidth] = useState(0);
+	const [paneHeight, setPaneHeight] = useState(0);
 	const { notify } = shell;
 	const [onError] = useState(() => (message: string) => notify(`A page could not be drawn: ${message}`, "error"));
 	useEffect(() => {
 		const observer = new ResizeObserver(([entry]) => {
 			// Hidden, the pane has no width; the pages keep their size for when it is shown again.
-			if (entry!.contentRect.width > 0) setWidth(entry!.contentRect.width);
+			if (entry!.contentRect.width > 0) {
+				setWidth(entry!.contentRect.width);
+				setPaneHeight(entry!.contentRect.height ?? 0);
+			}
 		});
 		observer.observe(root.current!);
 		return () => observer.disconnect();
@@ -174,6 +183,49 @@ export function Preview({
 	const scale = state.zoom === "fit" ? Math.max(0.2, Math.min(2.5, (width - 2 * MARGIN) / widest)) : state.zoom * CSS_PIXELS_PER_POINT;
 	const pixelRatio = useSyncExternalStore(watchPixelRatio, () => window.devicePixelRatio);
 	const resolution = controller.mode.bitmapPages ? bitmapResolution(scale, pixelRatio) : undefined;
+	// The zoom menu steps from the real fitted scale, not from 100%.
+	const fittedZoom =
+		state.pages.length > 0 ? Math.round((scale / CSS_PIXELS_PER_POINT) * 10_000) / 10_000 : state.zoom === "fit" ? 1 : state.zoom;
+	useEffect(() => {
+		controller.patchView({ fittedZoom });
+	}, [controller, fittedZoom]);
+
+	// One rAF-throttled scroll listener tracks the page on screen; only a new number reaches the status line.
+	useEffect(() => {
+		const pane = root.current;
+		if (!pane) return;
+		let frame = 0;
+		const schedule = (callback: () => void) =>
+			typeof requestAnimationFrame === "function"
+				? requestAnimationFrame(() => callback())
+				: (setTimeout(callback, 16) as unknown as number);
+		const cancel = (id: number) => (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(id) : clearTimeout(id));
+		const publish = () => {
+			frame = 0;
+			if (pane.clientHeight === 0) return;
+			const nodes = [...pane.querySelectorAll<HTMLElement>("[data-typst-page]")];
+			if (nodes.length === 0) {
+				controller.patchView({ page: 1 });
+				return;
+			}
+			const anchor = pane.scrollTop + Math.min(pane.clientHeight * 0.35, 160);
+			let current = 1;
+			for (const node of nodes) {
+				if (node.offsetTop <= anchor) current = Number(node.dataset.typstPage) || current;
+				else break;
+			}
+			controller.patchView({ page: current });
+		};
+		const onScroll = () => {
+			if (!frame) frame = schedule(publish);
+		};
+		onScroll();
+		pane.addEventListener("scroll", onScroll, { passive: true });
+		return () => {
+			pane.removeEventListener("scroll", onScroll);
+			if (frame) cancel(frame);
+		};
+	}, [controller, paneHeight, scale, state.pages.length, state.view]);
 
 	const scaleNow = useRef(scale);
 	scaleNow.current = scale;
@@ -233,15 +285,27 @@ export function Preview({
 				))}
 			</div>
 			{state.pages.length === 0 && (
-				<p role="status" className="absolute inset-x-0 top-1/3 px-6 text-center text-talk text-muted">
-					{state.phase === "loading"
-						? controller.mode.words.loading
-						: state.phase === "failed"
-							? NOT_AVAILABLE
-							: state.problems.some((problem) => problem.severity === "error")
-								? "The pages appear here once the errors in the source are fixed."
-								: "Nothing to show yet."}
-				</p>
+				<div
+					className="absolute inset-x-0 top-1/3 flex flex-col items-center gap-3 px-6 text-center text-talk text-muted"
+					data-preview-empty=""
+				>
+					<p>
+						{state.phase === "loading"
+							? controller.mode.words.loading
+							: state.phase === "failed"
+								? NOT_AVAILABLE
+								: emptyPreviewMessage !== undefined
+									? emptyPreviewMessage
+									: state.problems.some((problem) => problem.severity === "error")
+										? "The pages appear here once the errors in the source are fixed."
+										: "Nothing to show yet."}
+					</p>
+					{emptyPreviewMessage === undefined && state.problems.some((problem) => problem.severity === "error") && (
+						<Button type="button" size="sm" variant="outline" onClick={() => setProblemsOpen(controller.session, true)} data-show-errors="">
+							Show errors
+						</Button>
+					)}
+				</div>
 			)}
 		</div>
 	);

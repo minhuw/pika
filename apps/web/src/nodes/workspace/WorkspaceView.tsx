@@ -700,7 +700,7 @@ function GroupPanel({
 						}
 					/>
 				) : active ? (
-					<TabBody tab={active} groupId={group.id} view={view} />
+					<TabBody tab={active} groupId={group.id} view={view} focused={focused} />
 				) : (
 					<EmptyCanvas
 						attr="data-group-empty"
@@ -907,7 +907,7 @@ function worktreeOf(checkouts: readonly Checkout[] | undefined, path: string): {
 	return best && { path: best.path, ...(best.branch ? { branch: best.branch } : {}) };
 }
 
-function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; view: WorkspaceViewProps }) {
+function TabBody({ tab, groupId, view, focused }: { tab: WorkspaceTab; groupId: string; view: WorkspaceViewProps; focused: boolean }) {
 	const api = useContext(ApiContext);
 	const { actions, terminals } = view;
 	if (tab.kind === "agent" || tab.kind === "draft") return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
@@ -970,6 +970,8 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 			tab={editorTab}
 			offline={view.editorSnapshot.offline === true}
 			codeOnly={view.editorSnapshot.codeOnly === true}
+			codeShell={view.majorMode === "code"}
+			activePane={focused}
 			onEdit={() => actions.promote(tab.id)}
 			{...opt({
 				onSelectionChange: view.onEditorSelectionChange,

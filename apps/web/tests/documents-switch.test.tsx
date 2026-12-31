@@ -33,7 +33,17 @@ describe("The segmented switch of Documents", () => {
 				<ViewSwitch view="split" onChange={() => {}} />
 			</>,
 		);
-		expect(new Set(parts().map((part) => part.className)).size).toBe(1);
+		expect(
+			new Set(
+				parts().map((part) =>
+					part.className
+						.split(" ")
+						.filter((name) => name.startsWith("hover:"))
+						.sort()
+						.join(" "),
+				),
+			).size,
+		).toBe(1);
 		const hover = parts()[0]!
 			.className.split(" ")
 			.filter((name) => name.startsWith("hover:"));

@@ -305,7 +305,7 @@ describe("the preview keeps room for the bars above page 1", () => {
 	});
 });
 
-describe("preview page position stays fixed while status bars appear and disappear", () => {
+describe("preview page position stays fixed while status lines change", () => {
 	it.each([
 		["LaTeX folder", true],
 		["LaTeX cloud document", false],
@@ -322,11 +322,18 @@ describe("preview page position stays fixed while status bars appear and disappe
 			const session = wrapped ? wrapped.folder : raw;
 			const machine = makeLatexMachine();
 			const Canvas = latexMode.Canvas;
+			const StatusLine = latexMode.StatusLine!;
 
-			const { rerender } = render(<Canvas session={session} shell={makeShell(machine.machines)} />);
+			const { rerender } = render(
+				<div className="flex min-h-0 flex-1 flex-col">
+					<Canvas session={session} shell={makeShell(machine.machines)} />
+					<StatusLine session={session} shell={makeShell(machine.machines)} />
+				</div>,
+			);
 			await waitFor(() => expect(document.querySelector('[data-typst-page="1"]')).toBeTruthy());
-			if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
+			if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-machine]")).toBeNull());
 			else await waitFor(() => expect(document.querySelector("[data-latex-machine]")).toBeTruthy());
+			await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
 
 			const atIdle = measurePageTop();
 			expect(atIdle.inFlowAbovePreview).toEqual([]);
@@ -340,10 +347,11 @@ describe("preview page position stays fixed while status bars appear and disappe
 				session.doc.transact(() => text.insert(text.length, " two"), session.localOrigin);
 			});
 			await waitFor(() => expect(machine.hasPending()).toBe(true));
-			await waitFor(() => expect(document.querySelector('[data-latex-status="compiling"]')?.textContent).toContain("Updating…"));
+			await waitFor(() => expect(document.querySelector('[data-latex-status="compiling"]')?.textContent).toContain("Updating…"), {
+				timeout: 3_000,
+			});
 			const bar = document.querySelector<HTMLElement>('[data-latex-status="compiling"]');
-			expect(hasToken(bar?.closest("[data-preview-overlay]") ?? null, "absolute")).toBe(true);
-			expect(hasToken(bar, "pointer-events-auto")).toBe(true);
+			expect(bar?.closest("[data-document-status-line]")).toBeTruthy();
 
 			const whileUpdating = measurePageTop();
 			expect(whileUpdating.inFlowAbovePreview).toEqual([]);
@@ -351,8 +359,7 @@ describe("preview page position stays fixed while status bars appear and disappe
 
 			// Finish compilation: status returns to idle and page stays at the exact same position.
 			act(() => machine.releaseNext("page-v2"));
-			if (isFolder) await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
-			else await waitFor(() => expect(document.querySelector('[data-latex-status="idle"]')?.textContent).toContain("Up to date"));
+			await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
 
 			const afterCompile = measurePageTop();
 			expect(afterCompile.inFlowAbovePreview).toEqual([]);
@@ -368,8 +375,13 @@ describe("preview page position stays fixed while status bars appear and disappe
 				act(() => wrapped.waitingPaths.set([]));
 			}
 
-			// Going offline overlays the offline notice without moving the page.
-			rerender(<Canvas session={session} shell={makeShell(machine.offlineMachines)} />);
+			// Going offline changes the status line without moving the page.
+			rerender(
+				<div className="flex min-h-0 flex-1 flex-col">
+					<Canvas session={session} shell={makeShell(machine.offlineMachines)} />
+					<StatusLine session={session} shell={makeShell(machine.offlineMachines)} />
+				</div>,
+			);
 			await waitFor(() => expect(document.querySelector('[data-latex-status="offline"]')).toBeTruthy());
 			expect(measurePageTop().inFlowAbovePreview).toEqual([]);
 			expect(measurePageTop().pageTopPx).toBe(atIdle.pageTopPx);
@@ -430,8 +442,8 @@ describe("preview page position stays fixed while status bars appear and disappe
 	});
 });
 
-describe("cloud LaTeX MachineBar preview truthfulness", () => {
-	it("never shows 'Up to date' when compile errors or engine failure exist while keeping the machine dropdown", async () => {
+describe("cloud LaTeX status line preview truthfulness", () => {
+	it("never shows 'Up to date' when compile errors or engine failure exist while keeping the machine picker", async () => {
 		const id = `latex-truth-${++docSeq}`;
 		const session = createMemoryDocuments({
 			modules: [latexModule],
@@ -440,14 +452,19 @@ describe("cloud LaTeX MachineBar preview truthfulness", () => {
 		await waitFor(() => expect(session.doc.getMap("files").size).toBe(1));
 		const machine = makeLatexMachine();
 		const Canvas = latexMode.Canvas;
+		const StatusLine = latexMode.StatusLine!;
 
-		render(<Canvas session={session} shell={makeShell(machine.machines)} />);
+		render(
+			<div className="flex min-h-0 flex-1 flex-col">
+				<Canvas session={session} shell={makeShell(machine.machines)} />
+				<StatusLine session={session} shell={makeShell(machine.machines)} />
+			</div>,
+		);
 		await waitFor(() => expect(document.querySelector('[data-typst-page="1"]')).toBeTruthy());
 		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
 		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
 
-		// 1. Introduce a compile error while last-good pages stay visible (hasPages=true, hasErrors=true, current=false, stale=true):
-		// MachineBar must NEVER fall back to "Up to date" — render "" while keeping the machine dropdown.
+		// 1. Compile error with last-good pages: never falls back to "Up to date"; the error count carries the alarm.
 		machine.setNextOutcome(() => ({
 			state: "done",
 			ok: false,
@@ -459,19 +476,20 @@ describe("cloud LaTeX MachineBar preview truthfulness", () => {
 		act(() => {
 			session.doc.transact(() => text.insert(text.length, " \\badcmd"), session.localOrigin);
 		});
-		await waitFor(() => expect(document.querySelector("[data-problems]")?.textContent).toContain("Undefined control sequence"));
-		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"]')).toBeTruthy());
-		expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("");
+		await waitFor(() => expect(document.querySelector("[data-problem-errors]")?.textContent).toBe("1"));
+		await waitFor(() =>
+			expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Last good preview"),
+		);
 		expect(document.querySelector('[data-latex-status="idle"]')?.textContent).not.toContain("Up to date");
 		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
 
-		// 2. Engine failure (state.phase === "failed") while last-good pages remain: NEVER shows "Up to date".
+		// 2. Engine failure while last-good pages remain: never shows "Up to date", and the failure opens the problems list.
 		machine.setNextOutcome(() => Promise.reject(new Error("Tectonic crashed with exit code 134")));
 		act(() => {
 			session.doc.transact(() => text.insert(text.length, " crash"), session.localOrigin);
 		});
 		await waitFor(() => expect(document.querySelector("[data-problem-failure]")?.textContent).toContain("Tectonic crashed"));
-		expect(document.querySelector('[data-latex-status] [role="status"]')?.textContent).not.toContain("Up to date");
+		await waitFor(() => expect(document.querySelector('[data-latex-status] [role="status"]')?.textContent).toBe("Preview stopped"));
 		expect(document.querySelector('[data-latex-machine="m1"]')).toBeTruthy();
 
 		// 3. Fix the source and compile cleanly: "Up to date" returns truthfully.

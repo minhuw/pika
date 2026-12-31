@@ -457,6 +457,34 @@ describe("version history in the shell", () => {
 		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
 	});
 
+	it("hides the mode toolbar and status line in a history diff, and shows both again in the preview snapshot", async () => {
+		const modes: ModeLoaders = {
+			text: async () => ({
+				default: {
+					...sampleMode,
+					Toolbar: () => <span data-controls="" />,
+					StatusLine: () => <footer data-document-status-line="" data-test-status="" />,
+				},
+			}),
+		};
+		const backend = createMemoryDocuments({ modules: [sampleModule], seed: [{ id: "doc", type: "text", title: "Notes", source: SOURCE }] });
+		renderWithApi(<Harness backend={backend} start="doc" loaders={modes} />, (async () => new Response("{}")) as typeof fetch);
+		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
+		await el("[data-document-status-line]");
+		await el("[data-workspace-bar] [data-controls]");
+		const other = backend.addClient().client.open("doc");
+		await waitFor(() => expect(other.connection.get().state).toBe("live"));
+		await act(async () => void (await other.createVersion("Before")));
+		other.close();
+		await openHistory();
+		expect(q("[data-document-diff]")).toBeTruthy();
+		expect(q("[data-document-status-line]")).toBeNull();
+		expect(q("[data-controls]")).toBeNull();
+		await click("[data-history-view='preview']");
+		await el("[data-test-status]");
+		await el("[data-workspace-bar] [data-controls]");
+	});
+
 	it("restores a version in one click as a new revision, keeping the current one in history", async () => {
 		const backend = mountText();
 		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
@@ -507,12 +535,10 @@ describe("version history in the shell", () => {
 			columns: [{ id: "col_name", name: "Name", type: "text", options: {} }],
 			views: [{ id: "viw_all", name: "All", type: "table", columns: [] }],
 		});
-		tables
-			.table(TABLE)
-			.edit({
-				changeId: "chg_seed",
-				ops: [{ op: "rows.insert", rows: [{ rowId: "row_0", cells: { col_name: "Library" } }], place: "start" }],
-			});
+		tables.table(TABLE).edit({
+			changeId: "chg_seed",
+			ops: [{ op: "rows.insert", rows: [{ rowId: "row_0", cells: { col_name: "Library" } }], place: "start" }],
+		});
 		const loaders: ModeLoaders = { table: async () => ({ default: tableMode }) };
 		renderWithApi(<Harness backend={tables} start={TABLE} loaders={loaders} />, (async () => new Response("{}")) as typeof fetch);
 		await el("[data-row]");

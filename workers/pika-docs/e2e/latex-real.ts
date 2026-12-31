@@ -45,13 +45,27 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import dns from "node:dns";
-import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	accessSync,
+	closeSync,
+	constants,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { constants as zlib, inflateSync } from "node:zlib";
+import { inflateSync, constants as zlib } from "node:zlib";
 import type { AgentOutputView } from "@pika/documents/authority";
 // Types only. The program is the Playwright of apps/desktop, whose types TypeScript cannot follow through a relative path.
 import type * as Playwright from "../../../node_modules/.pnpm/node_modules/playwright-core";
@@ -75,7 +89,12 @@ const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 // ------------------------------------------------------------------ pure helpers
 
 const PACKAGE_URLS = ["https://github.com/tectonic-typesetting/tectonic/releases/download/", "https://data1b.fullyjustified.net/"];
-const PACKAGE_HOSTS = new Set(["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "data1b.fullyjustified.net"]);
+const PACKAGE_HOSTS = new Set([
+	"github.com",
+	"release-assets.githubusercontent.com",
+	"objects.githubusercontent.com",
+	"data1b.fullyjustified.net",
+]);
 export const isPackageUrl = (url: string): boolean => PACKAGE_URLS.some((start) => url.startsWith(start));
 
 /** The text of a PDF with its compressed streams unpacked. */
@@ -94,7 +113,11 @@ export const pdfPages = (bytes: Buffer): number => [...unpackPdf(bytes).matchAll
 
 /** The addresses in `lsof -Fn` output that other machines could reach. */
 export const openToOthers = (lsof: string): string[] =>
-	lsof.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1)).filter((address) => !/^(?:127\.0\.0\.1|\[::1\]):\d+$/.test(address));
+	lsof
+		.split("\n")
+		.filter((line) => line.startsWith("n"))
+		.map((line) => line.slice(1))
+		.filter((address) => !/^(?:127\.0\.0\.1|\[::1\]):\d+$/.test(address));
 
 /** From `ps -axo pid=,ppid=,command=`: the processes below `parent`, and those that name `marker`. */
 export function ownProcesses(ps: string, parent: number, marker: string): number[] {
@@ -136,7 +159,12 @@ const CONFINEMENT = { product: "e2e: CONFINEMENT of the product", none: "e2e: CO
 
 /** The two options of `LatexService` that replace the confinement. Called in one place: by a daemon that got --rehearse. */
 const withoutConfinement = () => ({
-	launch: ({ program, workDir }: { program: string; workDir: string }, args: readonly string[], _limits: unknown, env: Record<string, string> = {}) => ({
+	launch: (
+		{ program, workDir }: { program: string; workDir: string },
+		args: readonly string[],
+		_limits: unknown,
+		env: Record<string, string> = {},
+	) => ({
 		file: program,
 		args: [...args],
 		env: { PATH: "/usr/bin:/bin", HOME: "/var/empty", LANG: "C.UTF-8", TMPDIR: workDir, ...env },
@@ -172,7 +200,9 @@ async function runDaemonHere(root: string, origin: string, rehearse: boolean): P
 	const real = guardNetwork(origin);
 	// By URL, so that this package does not type-check the sources of the node.
 	const { paths } = (await import(pathToFileURL(join(NODE_SOURCE, "paths.ts")).href)) as { paths: () => { home: string } };
-	const { runDaemon } = (await import(pathToFileURL(join(NODE_SOURCE, "run.ts")).href)) as { runDaemon: (paths: { home: string }, options: object) => Promise<object | undefined> };
+	const { runDaemon } = (await import(pathToFileURL(join(NODE_SOURCE, "run.ts")).href)) as {
+		runDaemon: (paths: { home: string }, options: object) => Promise<object | undefined>;
+	};
 	const places = paths();
 	if (places.home !== join(root, "node")) throw new Error(`the node would use ${places.home}`);
 	const latexOptions = {
@@ -269,7 +299,10 @@ let ending = false;
 
 const processes = (): number[] => {
 	if (!root) return [];
-	const { stdout, status, pid } = spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+	const { stdout, status, pid } = spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="], {
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+	});
 	if (status !== 0) throw new Error("ps failed");
 	// `ps` lists itself too.
 	return ownProcesses(stdout, process.pid, root).filter((own) => own !== pid);
@@ -346,13 +379,23 @@ async function end(why?: string): Promise<never> {
 // ------------------------------------------------------------------ the run
 
 function readArguments(): { sample: Buffer; out: string; browserPath: string } {
-	const { values } = parseArgs({ options: { sample: { type: "string" }, out: { type: "string" }, browser: { type: "string" }, rehearse: { type: "boolean", default: false } } });
+	const { values } = parseArgs({
+		options: {
+			sample: { type: "string" },
+			out: { type: "string" },
+			browser: { type: "string" },
+			rehearse: { type: "boolean", default: false },
+		},
+	});
 	rehearsal = values.rehearse;
 	if (rehearsal) say(REHEARSAL);
 	const problems: string[] = [];
-	if (!values.sample || !values.out || !values.browser) throw new Error("Usage: latex-real.ts --sample <acm-sigconf.zip> --out <directory> --browser <chrome-headless-shell> [--rehearse]");
+	if (!values.sample || !values.out || !values.browser)
+		throw new Error("Usage: latex-real.ts --sample <acm-sigconf.zip> --out <directory> --browser <chrome-headless-shell> [--rehearse]");
 	// pnpm runs this in the package; a path on the command line is meant from where the caller is.
-	const [samplePath, out, browserPath] = [values.sample, values.out, values.browser].map((path) => resolve(process.env.INIT_CWD ?? process.cwd(), path)) as [string, string, string];
+	const [samplePath, out, browserPath] = [values.sample, values.out, values.browser].map((path) =>
+		resolve(process.env.INIT_CWD ?? process.cwd(), path),
+	) as [string, string, string];
 	const needs = (path: string, what: string, mode: number = constants.R_OK) => {
 		try {
 			accessSync(path, mode);
@@ -367,7 +410,8 @@ function readArguments(): { sample: Buffer; out: string; browserPath: string } {
 	needs(samplePath, "name the .zip of the ACM sample with --sample");
 	// The daemon would repair this bit itself (`ensureSpawnHelper`), and that is a write into the checkout.
 	const pty = dirname(createRequire(join(NODE_SOURCE, "cli.ts")).resolve("node-pty/package.json"));
-	for (const helper of [join(pty, "build/Release/spawn-helper"), join(pty, "prebuilds/darwin-arm64/spawn-helper")]) if (existsSync(helper)) needs(helper, `chmod +x '${helper}'`, constants.X_OK);
+	for (const helper of [join(pty, "build/Release/spawn-helper"), join(pty, "prebuilds/darwin-arm64/spawn-helper")])
+		if (existsSync(helper)) needs(helper, `chmod +x '${helper}'`, constants.X_OK);
 	if (problems.length > 0) throw new Error(problems.join("\n"));
 	const sample = readFileSync(samplePath);
 	if (sha256(sample) !== SAMPLE_SHA256) throw new Error(`${samplePath} is not the expected sample (SHA-256 ${sha256(sample)})`);
@@ -384,22 +428,35 @@ async function run(): Promise<void> {
 	// Canonical, because the confinement refuses a path with a link in it, and /var is one.
 	const R = (root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), "pika-tex-"))));
 	for (const name of ["home", "tmp", "bin", "node", "downloads", "outside"]) mkdirSync(join(R, name), { mode: 0o700 });
-	if (Buffer.byteLength(join(R, "node/run/daemon.sock")) > 103) throw new Error(`${R} is too long for a socket: set TMPDIR to a shorter directory`);
+	if (Buffer.byteLength(join(R, "node/run/daemon.sock")) > 103)
+		throw new Error(`${R} is too long for a socket: set TMPDIR to a shorter directory`);
 	say(`Temporary directory ${R}\nScreenshots and logs ${shots}`);
 
 	// From here on, this process and all it starts have only this. `Stack` passes on PATH, and creates its directory in TMPDIR.
-	const base = { PATH: `${join(R, "bin")}:/usr/bin:/bin:/usr/sbin:/sbin`, LANG: "en_US.UTF-8", HOME: join(R, "home"), TMPDIR: join(R, "tmp"), CFFIXED_USER_HOME: join(R, "home") };
+	const base = {
+		PATH: `${join(R, "bin")}:/usr/bin:/bin:/usr/sbin:/sbin`,
+		LANG: "en_US.UTF-8",
+		HOME: join(R, "home"),
+		TMPDIR: join(R, "tmp"),
+		CFFIXED_USER_HOME: join(R, "home"),
+	};
 	for (const name of Object.keys(process.env)) delete process.env[name];
 	Object.assign(process.env, base);
 	const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 	// wrangler runs with this `node`. `Stack` gives it no TMPDIR, and its banner asks the npm registry for a newer version.
-	writeFileSync(join(R, "bin/node"), `#!/bin/sh\nexport TMPDIR=${quote(base.TMPDIR)} WRANGLER_HIDE_BANNER=true\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
+	writeFileSync(
+		join(R, "bin/node"),
+		`#!/bin/sh\nexport TMPDIR=${quote(base.TMPDIR)} WRANGLER_HIDE_BANNER=true\nexec ${quote(process.execPath)} "$@"\n`,
+		{ mode: 0o700 },
+	);
 
 	// Loaded only now, so that no library sees the environment of the owner.
 	const { Stack: StackOfWorkers } = await import("./stack.ts");
 	const { ask, send, signIn } = await import("./people.ts");
 	const { chromium } = createRequire(join(REPO, "apps/desktop/package.json"))("playwright") as typeof Playwright;
-	const { unzipSync } = createRequire(join(REPO, "apps/web/package.json"))("fflate") as { unzipSync: (bytes: Uint8Array) => Record<string, Uint8Array> };
+	const { unzipSync } = createRequire(join(REPO, "apps/web/package.json"))("fflate") as {
+		unzipSync: (bytes: Uint8Array) => Record<string, Uint8Array>;
+	};
 
 	// ---------------------------------------------------------------- the server and the browser
 
@@ -476,16 +533,38 @@ async function run(): Promise<void> {
 	const readLog = () => (existsSync(nodeLog) ? readFileSync(nodeLog, "utf8") : "");
 	const packageRequests = () => readLog().split("e2e: PACKAGE REQUEST").length - 1;
 	const configPath = join(R, "node/config.json");
-	writeFileSync(configPath, JSON.stringify({ version: 1, roots: [], desktop: "off", autoUpgrade: { enabled: false }, releaseUrl: NOWHERE, rtcHelperPath: join(R, "bin/no-rtc-helper") }), { mode: 0o600 });
+	writeFileSync(
+		configPath,
+		JSON.stringify({
+			version: 1,
+			roots: [],
+			desktop: "off",
+			autoUpgrade: { enabled: false },
+			releaseUrl: NOWHERE,
+			rtcHelperPath: join(R, "bin/no-rtc-helper"),
+		}),
+		{ mode: 0o600 },
+	);
 	const cli = (args: string[], input = ""): string => {
-		const { status, stdout, stderr } = spawnSync(process.execPath, [join(NODE_SOURCE, "cli.ts"), ...args], { cwd: R, env: nodeEnv, input, encoding: "utf8", timeout: 60_000 });
+		const { status, stdout, stderr } = spawnSync(process.execPath, [join(NODE_SOURCE, "cli.ts"), ...args], {
+			cwd: R,
+			env: nodeEnv,
+			input,
+			encoding: "utf8",
+			timeout: 60_000,
+		});
 		if (status !== 0) throw new Error(`pika-node ${args[0]} ended with ${status}: ${stderr}`);
 		return stdout;
 	};
 	const startDaemon = async () => {
 		const before = readLog().length;
 		const fd = openSync(nodeLog, "a", 0o600);
-		const child = spawn(process.execPath, [SELF, "node-daemon", R, origin, ...(rehearsal ? ["--rehearse"] : [])], { cwd: R, env: nodeEnv, detached: true, stdio: ["ignore", fd, fd] });
+		const child = spawn(process.execPath, [SELF, "node-daemon", R, origin, ...(rehearsal ? ["--rehearse"] : [])], {
+			cwd: R,
+			env: nodeEnv,
+			detached: true,
+			stdio: ["ignore", fd, fd],
+		});
 		closeSync(fd);
 		daemon = child;
 		await until("the node to connect", 60_000, () => {
@@ -493,17 +572,29 @@ async function run(): Promise<void> {
 			return readLog().slice(before).includes("server link: online");
 		});
 		// The daemon says itself what it runs with. Never go on with another confinement than this run is about.
-		const said = readLog().slice(before).split("\n").filter((line) => line.startsWith("e2e: CONFINEMENT"));
-		if (said.join() !== (rehearsal ? CONFINEMENT.none : CONFINEMENT.product)) throw new Error(`the node has the wrong confinement: ${said.join() || "it says nothing"}`);
+		const said = readLog()
+			.slice(before)
+			.split("\n")
+			.filter((line) => line.startsWith("e2e: CONFINEMENT"));
+		if (said.join() !== (rehearsal ? CONFINEMENT.none : CONFINEMENT.product))
+			throw new Error(`the node has the wrong confinement: ${said.join() || "it says nothing"}`);
 	};
 	const openSockets = new Set<string>();
 	const lookForSockets = () => {
 		const pids = processes();
 		// lsof ends with 1 when one of the processes has no socket, so the known port tells whether it worked.
-		const { stdout } = spawnSync("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", pids.join(","), "-Fn"], { encoding: "utf8" });
+		const { stdout } = spawnSync("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", pids.join(","), "-Fn"], {
+			encoding: "utf8",
+		});
 		if (!stdout.split("\n").includes(`n${new URL(origin).host}`)) throw new Error("lsof does not show the port of the server");
 		for (const address of openToOthers(stdout)) openSockets.add(address);
-		say(`     ${pids.length} processes listen on ${stdout.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1)).join(", ")}`);
+		say(
+			`     ${pids.length} processes listen on ${stdout
+				.split("\n")
+				.filter((line) => line.startsWith("n"))
+				.map((line) => line.slice(1))
+				.join(", ")}`,
+		);
 	};
 
 	// ---------------------------------------------------------------- what the checks read and do in the page
@@ -519,11 +610,21 @@ async function run(): Promise<void> {
 				short: top?.textContent ?? "",
 				machine: bar?.dataset.latexStatus ?? "",
 				bar: bar?.querySelector("[role=status]")?.textContent ?? "",
+				pagesLabel: document.querySelector<HTMLElement>("[data-source-pages]")?.textContent?.trim() ?? "",
+				errors: document.querySelector<HTMLElement>("[data-problem-errors]")?.textContent?.trim() ?? "",
+				warnings: document.querySelector<HTMLElement>("[data-problem-warnings]")?.textContent?.trim() ?? "",
 				pages: document.querySelectorAll("[data-typst-page]").length,
 				// Empty for a page that is not drawn, because it is far from the view.
 				images: [...document.querySelectorAll("[data-typst-page]")].map((item) => item.querySelector("img")?.src ?? ""),
 			};
 		});
+	/** Opens the Problems drawer from the status-line counter when it is closed. */
+	const openProblems = async () => {
+		const button = page.locator("[data-problem-counts]");
+		await button.waitFor({ timeout: 90_000 });
+		if ((await button.getAttribute("aria-expanded")) !== "true") await button.click();
+		await page.locator("[data-problems]").waitFor({ timeout: 10_000 });
+	};
 	/** Where the node compiles a document (`LatexService`, `#home`). */
 	const homeOf = (document: string) => join(R, "node/latex", sha256(document).slice(0, 32));
 	const compiledSource = (document: string) => readFileSync(join(homeOf(document), "work/main.tex"), "utf8");
@@ -581,7 +682,9 @@ async function run(): Promise<void> {
 		await until("the search to be empty", 20_000, async () => !/ of \d+$/.test((await count.textContent()) ?? ""));
 		await field.fill(text);
 		let found = "";
-		await until(`"${text}" to be found once`, 20_000, async () => /^(?:\d+|\?) of 1$/.test((found = (await count.textContent()) ?? ""))).catch((error: unknown) => {
+		await until(`"${text}" to be found once`, 20_000, async () =>
+			/^(?:\d+|\?) of 1$/.test((found = (await count.textContent()) ?? "")),
+		).catch((error: unknown) => {
 			throw new Error(`${messageOf(error)}; the search says "${found}"`);
 		});
 		await page.keyboard.press("Enter");
@@ -592,7 +695,8 @@ async function run(): Promise<void> {
 		await page.evaluate(() => new Promise<void>((done) => void setTimeout(done, 0)));
 	};
 	/** Every page that had an image has the same one. */
-	const sameImages = (before: { images: string[] }, now: { images: string[] }) => before.images.every((image, index) => image === "" || now.images[index] === image);
+	const sameImages = (before: { images: string[] }, now: { images: string[] }) =>
+		before.images.every((image, index) => image === "" || now.images[index] === image);
 	const typeAfter = async (text: string, added: string) => {
 		await select(text);
 		await page.keyboard.press("ArrowRight");
@@ -610,7 +714,10 @@ async function run(): Promise<void> {
 	};
 	const exported = async (format: string): Promise<Buffer> => {
 		await page.locator("[data-document-menu]").click();
-		const [download] = await Promise.all([page.waitForEvent("download", { timeout: 90_000 }), page.locator(`[data-export-document="${format}"]`).click()]);
+		const [download] = await Promise.all([
+			page.waitForEvent("download", { timeout: 90_000 }),
+			page.locator(`[data-export-document="${format}"]`).click(),
+		]);
 		const path = join(R, "downloads", randomUUID());
 		await download.saveAs(path);
 		return readFileSync(path);
@@ -666,7 +773,10 @@ async function run(): Promise<void> {
 
 	const AGENT = { sessionId: "e2e-agent", name: "Test agent" };
 	const agent = async <T>(action: string, body: object = {}): Promise<T> => {
-		const answer = await ask<T>(agentNode!, "POST", `/api/node/agent/documents/${encodeURIComponent(paper)}/${action}`, { agent: AGENT, ...body });
+		const answer = await ask<T>(agentNode!, "POST", `/api/node/agent/documents/${encodeURIComponent(paper)}/${action}`, {
+			agent: AGENT,
+			...body,
+		});
 		if (answer.status !== 200) throw new Error(`${action} answered ${answer.status}: ${JSON.stringify(answer.body)}`);
 		return answer.body;
 	};
@@ -688,16 +798,22 @@ async function run(): Promise<void> {
 			let progress = "";
 			const first = await until("the first pages", 600_000, async () => {
 				const now = await status();
-				if (!progress && now.machine === "installing" && /\(\d+ of \d+\)/.test(now.bar)) {
+				if (!progress && now.machine === "installing" && /Setting up LaTeX|Downloading packages/.test(now.bar)) {
 					progress = now.bar;
 					await shot("2-installing");
 				}
-				return (now.pages > 0 || now.phase === "failed" || /error/.test(now.short)) && now;
+				return (now.pages > 0 || now.phase === "failed" || Number(now.errors) > 0) && now;
 			});
 			ok("the progress of the installation is visible", progress !== "", progress);
-			say(`     the first result is there after ${((performance.now() - started) / 1000).toFixed(1)} s: ${first.short}; load average ${loadavg()[0]!.toFixed(1)}`);
+			say(
+				`     the first result is there after ${((performance.now() - started) / 1000).toFixed(1)} s: ${first.short}; load average ${loadavg()[0]!.toFixed(1)}`,
+			);
 			const result = await settled(undefined, 180_000);
-			ok("the sample has 6 pages", result.pages === 6 && result.short === "6 pages", `${result.short}; ${result.bar}`);
+			ok(
+				"the sample has 6 pages",
+				result.pages === 6 && result.short === "Up to date" && result.pagesLabel.includes("/ 6"),
+				`${result.short}; ${result.pagesLabel}; ${result.bar}`,
+			);
 			const [shownId, name] = [await machine.getAttribute("data-latex-machine"), (await machine.textContent()) ?? ""];
 			ok("the machine shown is this node", shownId === nodeId && name.includes(NODE_NAME), name);
 			await page.locator("[data-typst-page='1'] img").waitFor();
@@ -724,25 +840,45 @@ async function run(): Promise<void> {
 		});
 		const first = seconds();
 		const result = await settled((source) => source.includes(SENTENCE));
-		ok("a typed sentence gives new pages", result.short === "6 pages" && compiledSource(paper).includes(SENTENCE) && hasOnlyAdded(SENTENCE), `${first} after the last key, final after ${seconds()}, ${result.short}; load average ${loadavg()[0]!.toFixed(1)}`);
+		ok(
+			"a typed sentence gives new pages",
+			result.short === "Up to date" && result.pages === 6 && compiledSource(paper).includes(SENTENCE) && hasOnlyAdded(SENTENCE),
+			`${first} after the last key, final after ${seconds()}, ${result.short}; ${result.pagesLabel}; load average ${loadavg()[0]!.toFixed(1)}`,
+		);
 	});
 
 	await step("4. An unknown command", async () => {
 		const before = await drawn();
 		await typeAfter(SENTENCE, " \\nosuchthing");
+		await until("the compile error", 90_000, async () => {
+			const now = await status();
+			return now.errors !== "" && now.errors !== "0" && now;
+		});
+		await openProblems();
 		const problems = page.locator("[data-problems]");
 		await problems.getByText("nosuchthing").first().waitFor({ timeout: 90_000 });
 		await settled((source) => source.includes("\\nosuchthing"));
 		const result = await drawn();
-		const line = compiledSource(paper).split("\n").findIndex((text) => text.includes("\\nosuchthing")) + 1;
+		const line =
+			compiledSource(paper)
+				.split("\n")
+				.findIndex((text) => text.includes("\\nosuchthing")) + 1;
 		const said = (await problems.textContent()) ?? "";
 		ok("an unknown command gives an error with file and line", line > 0 && new RegExp(`main\\.tex:${line}(?!\\d)`).test(said), said);
-		ok("the last good pages stay", result.pages === 6 && sameImages(before, result) && result.short.includes("last good preview"), result.short);
+		ok(
+			"the last good pages stay",
+			result.pages === 6 && sameImages(before, result) && result.short === "Last good preview" && result.errors === "1",
+			`${result.short}; ${result.errors}`,
+		);
 		await shot("4-error");
 		await select(" \\nosuchthing");
 		await page.keyboard.press("Backspace");
 		const repaired = await settled((source) => !source.includes("\\nosuchthing"));
-		ok("after the repair there are 6 pages", repaired.short === "6 pages" && hasOnlyAdded(SENTENCE), repaired.short);
+		ok(
+			"after the repair there are 6 pages",
+			repaired.short === "Up to date" && repaired.pages === 6 && hasOnlyAdded(SENTENCE),
+			repaired.short,
+		);
 	});
 
 	await step("5. A comment", async () => {
@@ -757,7 +893,8 @@ async function run(): Promise<void> {
 		ok("a comment marks the selected words", marked === "about Zanzibar", marked);
 		await shot("5-comment");
 		// The comment is open beside the source and not in the panel, which would take the room of the agent.
-		if ((await page.locator("[data-document-panel-toggle='comments']").getAttribute("aria-pressed")) !== "false") throw new Error("the comment opened the panel");
+		if ((await page.locator("[data-document-panel-toggle='comments']").getAttribute("aria-pressed")) !== "false")
+			throw new Error("the comment opened the panel");
 		// Not with Escape: the first one only ends the selection in the editor.
 		await page.locator("[data-thread-mark]").click();
 		await page.locator("[data-document-thread]").waitFor({ state: "hidden" });
@@ -768,11 +905,19 @@ async function run(): Promise<void> {
 		// The page sends its report to the server a moment after it shows the result.
 		const before = await until("a good report before the edit", 30_000, outputIsGood);
 		ok("document_output is current before the agent edits", before.state === "current" && before.report?.ok === true, before.state);
-		await agent("edit", { turnId: "turn-1", requestId: randomUUID(), ops: [{ op: "insert", after: SENTENCE, content: " The agent wrote about Madagascar." }] });
+		await agent("edit", {
+			turnId: "turn-1",
+			requestId: randomUUID(),
+			ops: [{ op: "insert", after: SENTENCE, content: " The agent wrote about Madagascar." }],
+		});
 		const after = await output();
 		ok("document_output is outdated right after the edit", after.state === "outdated", after.state);
 		const compiled = await until("the report about the edit", 90_000, outputIsGood);
-		ok("document_output is current and good after compiling", compiledSource(paper).includes("Madagascar"), `${compiled.report?.engine}, ${compiled.report?.problems.length} problems`);
+		ok(
+			"document_output is current and good after compiling",
+			compiledSource(paper).includes("Madagascar"),
+			`${compiled.report?.engine}, ${compiled.report?.problems.length} problems`,
+		);
 		await settled((source) => source.includes("Madagascar"));
 		await shot("6-agent");
 	});
@@ -795,36 +940,57 @@ async function run(): Promise<void> {
 		await settled();
 	};
 	if (rehearsal) {
-		for (const name of ["the confined engine reads its own directory", "the confined engine cannot read outside it"] as const) reasons.set(name, "a rehearsal has no confinement");
+		for (const name of ["the confined engine reads its own directory", "the confined engine cannot read outside it"] as const)
+			reasons.set(name, "a rehearsal has no confinement");
 		await step("8. A harmless document, in place of one that reads outside its directory", async () => {
 			await page.locator("[data-close-document]").click();
 			await importFile({ name: "harmless.tex", mimeType: "application/x-tex", buffer: Buffer.from(HARMLESS) });
-			await until("the page of the harmless document", 120_000, async () => (await status()).pages > 0 || /error/.test((await status()).short));
+			await until("the page of the harmless document", 120_000, async () => {
+				const now = await status();
+				return now.pages > 0 || now.phase === "failed" || Number(now.errors) > 0;
+			});
 			const result = await settled();
 			const pages = pdfPages(await exported("pdf"));
-			if (result.short !== "1 page" || pages !== 1) throw new Error(`the harmless document gives "${result.short}" and a PDF with ${pages} pages`);
+			if (result.short !== "Up to date" || result.pages !== 1 || pages !== 1)
+				throw new Error(`the harmless document gives "${result.short}" and a PDF with ${pages} pages`);
 			await reopenPaper();
 		});
-	} else await step("8. A document that reads outside its directory", async () => {
-		const [inside, outside] = [`INSIDE${randomBytes(8).toString("hex")}`, `OUTSIDE${randomBytes(8).toString("hex")}`];
-		const marker = join(R, "outside/marker.txt");
-		writeFileSync(marker, `${outside}\n`);
-		await page.locator("[data-close-document]").click();
-		const probe = await importFile({ name: "probe.tex", mimeType: "application/x-tex", buffer: Buffer.from(probeSource(inside, marker)) });
-		await until("the pages of the probe", 120_000, async () => (await status()).pages > 0 || /error/.test((await status()).short));
-		const result = await settled();
-		const work = join(homeOf(probe), "work");
-		const logName = readdirSync(work).find((name) => name.endsWith(".log"));
-		if (!logName) throw new Error("the engine wrote no log");
-		// TeX breaks its log at 79 characters.
-		const log = readFileSync(join(work, logName), "utf8").replaceAll("\n", "");
-		const pdf = await exported("pdf");
-		// Without this one, the next check would pass for a document that reads nothing at all.
-		ok("the confined engine reads its own directory", log.includes(`inside: macro:->\\def \\inside {${inside}}`) && pdfPages(pdf) >= 2, `${result.short}`);
-		const shown = [log, unpackPdf(pdf), (await page.locator("body").textContent()) ?? ""].some((text) => text.includes(outside));
-		ok("the confined engine cannot read outside it", log.includes("outside: refused") && !shown && pdfPages(pdf) === 2, `${pdfPages(pdf)} pages`);
-		await reopenPaper();
-	});
+	} else
+		await step("8. A document that reads outside its directory", async () => {
+			const [inside, outside] = [`INSIDE${randomBytes(8).toString("hex")}`, `OUTSIDE${randomBytes(8).toString("hex")}`];
+			const marker = join(R, "outside/marker.txt");
+			writeFileSync(marker, `${outside}\n`);
+			await page.locator("[data-close-document]").click();
+			const probe = await importFile({
+				name: "probe.tex",
+				mimeType: "application/x-tex",
+				buffer: Buffer.from(probeSource(inside, marker)),
+			});
+			await until("the pages of the probe", 120_000, async () => {
+				const now = await status();
+				return now.pages > 0 || now.phase === "failed" || Number(now.errors) > 0;
+			});
+			const result = await settled();
+			const work = join(homeOf(probe), "work");
+			const logName = readdirSync(work).find((name) => name.endsWith(".log"));
+			if (!logName) throw new Error("the engine wrote no log");
+			// TeX breaks its log at 79 characters.
+			const log = readFileSync(join(work, logName), "utf8").replaceAll("\n", "");
+			const pdf = await exported("pdf");
+			// Without this one, the next check would pass for a document that reads nothing at all.
+			ok(
+				"the confined engine reads its own directory",
+				log.includes(`inside: macro:->\\def \\inside {${inside}}`) && pdfPages(pdf) >= 2,
+				`${result.short}`,
+			);
+			const shown = [log, unpackPdf(pdf), (await page.locator("body").textContent()) ?? ""].some((text) => text.includes(outside));
+			ok(
+				"the confined engine cannot read outside it",
+				log.includes("outside: refused") && !shown && pdfPages(pdf) === 2,
+				`${pdfPages(pdf)} pages`,
+			);
+			await reopenPaper();
+		});
 
 	await step("9. Without the node", async () => {
 		// The PDF is stored a while after compiling. Its header names what it was made from: see `stored.ts` in the web app.
@@ -845,15 +1011,25 @@ async function run(): Promise<void> {
 		// No node has this source, so the page itself has to say that it knows of the edit.
 		await until("the page to notice the edit", 30_000, async () => (await status()).bar !== offline.bar);
 		const edited = await settled();
-		ok("after an edit it is marked out of date", /^Out of date/.test(edited.bar) && edited.pages === 6, edited.bar);
+		ok("after an edit it is marked out of date", edited.bar === "Compiler offline · out of date" && edited.pages === 6, edited.bar);
 		await shot("9-offline");
-		await until("the edit to reach the server", 30_000, async () => (await agent<{ content: string }>("read", { address: "main.tex", maxBytes: 128 * 1024 })).content.includes("Tasmania"));
+		await until("the edit to reach the server", 30_000, async () =>
+			(await agent<{ content: string }>("read", { address: "main.tex", maxBytes: 128 * 1024 })).content.includes("Tasmania"),
+		);
 		await page.reload();
 		await page.locator("[data-typst-page='1'] img").waitFor({ timeout: 60_000 });
 		// The page starts with its copy on the device, which is up to 2 s old and may fit the PDF. The newest edit comes from the server.
-		await until("the reloaded page to know of the offline edit", 30_000, async () => (await status()).bar.startsWith("Out of date"));
+		await until(
+			"the reloaded page to know of the offline edit",
+			30_000,
+			async () => (await status()).bar === "Compiler offline · out of date",
+		);
 		const reloaded = await settled();
-		ok("after a reload the stored PDF shows", reloaded.pages === 6 && reloaded.machine === "offline" && reloaded.bar.startsWith("Out of date"), reloaded.bar);
+		ok(
+			"after a reload the stored PDF shows",
+			reloaded.pages === 6 && reloaded.machine === "offline" && reloaded.bar === "Compiler offline · out of date",
+			reloaded.bar,
+		);
 		await shot("9-reloaded");
 	});
 
@@ -866,19 +1042,32 @@ async function run(): Promise<void> {
 		await startDaemon();
 		await until("a compilation of what was written offline", 120_000, outputIsGood);
 		const back = await settled();
-		ok("with the node back it compiles by itself", back.short === "6 pages" && back.machine === "idle" && compiledSource(paper).includes("Tasmania"), back.short);
+		ok(
+			"with the node back it compiles by itself",
+			back.short === "Up to date" && back.machine === "idle" && back.pages === 6 && compiledSource(paper).includes("Tasmania"),
+			`${back.short}; ${back.pagesLabel}`,
+		);
 		await typeAfter(SENTENCE, " Typed from the cache.");
 		await settled((source) => source.includes("Typed from the cache."));
 		const again = await until("a compilation from the cache", 90_000, outputIsGood);
 		const asked = packageRequests() - requests;
-		ok("with the package host blocked it compiles from the cache", again.report?.ok === true && asked === 0 && compiledSource(paper).includes("Typed from the cache.") && hasOnlyAdded(`${SENTENCE} Typed from the cache. Written offline about Tasmania. The agent wrote about Madagascar.`), `${asked} requests`);
+		ok(
+			"with the package host blocked it compiles from the cache",
+			again.report?.ok === true &&
+				asked === 0 &&
+				compiledSource(paper).includes("Typed from the cache.") &&
+				hasOnlyAdded(`${SENTENCE} Typed from the cache. Written offline about Tasmania. The agent wrote about Madagascar.`),
+			`${asked} requests`,
+		);
 		await shot("10-back");
 	});
 
 	await step("11. Addresses", async () => {
 		ok("the browser asked no other address", elsewhere.size === 0, [...elsewhere].join(" "));
 		// The settings above lead Magpie and releases to NOWHERE, so a try to reach that is expected.
-		const refused = readLog().split("\n").filter((line) => line.startsWith("e2e: REFUSED") && !line.includes(NOWHERE));
+		const refused = readLog()
+			.split("\n")
+			.filter((line) => line.startsWith("e2e: REFUSED") && !line.includes(NOWHERE));
 		ok("the daemon asked no other address", refused.length === 0, [...new Set(refused)].join(" "));
 		lookForSockets();
 		ok("everything listens on loopback only", openSockets.size === 0, [...openSockets].join(" "));
@@ -891,8 +1080,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(SELF)) {
 	if (command === "node-daemon" && directory && origin) {
 		if (option !== undefined && option !== "--rehearse") throw new Error(`unknown option ${option}`);
 		await runDaemonHere(directory, origin, option === "--rehearse");
-	}
-	else {
+	} else {
 		for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(name, () => void end(`stopped by ${name}`));
 		process.on("uncaughtException", (error) => void end(`uncaught: ${error.stack ?? error.message}`));
 		process.on("unhandledRejection", (error) => void end(`unhandled: ${messageOf(error)}`));

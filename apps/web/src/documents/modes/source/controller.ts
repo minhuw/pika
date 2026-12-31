@@ -43,6 +43,8 @@ export interface SourceState {
 	current: boolean;
 	outline: readonly EngineHeading[];
 	milliseconds?: number;
+	/** When the newest result arrived, in milliseconds since the epoch. */
+	compiledAt?: number;
 	/** A place to show: the canvas takes it and clears it. */
 	target?: SourceTarget | undefined;
 	/** In a local folder, when the active file disappears on disk (e.g. branch switch), the view stays on it instead of switching files. */
@@ -89,14 +91,27 @@ export interface SourceMode {
 	Asset?: ComponentType<{ session: DocumentSession; file: SourceFile }>;
 }
 
+/** The live view facts that only the status line reads; kept out of `state` so the caret never redraws the canvas. */
+export interface SourceViewInfo {
+	/** Caret of the active source editor, 1-based. */
+	caret?: { line: number; column: number };
+	/** The page that is on screen, 1-based. */
+	page?: number;
+	/** The real zoom ratio of the preview, also while zoom follows the pane width. */
+	fittedZoom?: number;
+}
+
 export interface SourceController {
 	readonly session: DocumentSession;
 	readonly mode: SourceMode;
 	readonly state: Store<SourceState>;
+	readonly viewInfo: Store<SourceViewInfo>;
 	readonly undo: Y.UndoManager;
 	/** Set while a view uses the controller. */
 	readonly engine: TypesetEngine | undefined;
 	patch(change: Partial<SourceState>): void;
+	/** Publishes caret, page or fitted zoom when it really changed. */
+	patchView(change: Partial<SourceViewInfo>): void;
 	/** Opens a file in the source editor. */
 	open(id: string): void;
 	/** Shows a place in the source, in whichever file it is. */
@@ -164,6 +179,7 @@ export class FilesController implements SourceController {
 	readonly session: DocumentSession;
 	readonly mode: SourceMode;
 	readonly state: Store<SourceState> & { set(value: SourceState): void };
+	readonly viewInfo: Store<SourceViewInfo> & { set(value: SourceViewInfo): void };
 	readonly undo: Y.UndoManager;
 	engine: TypesetEngine | undefined;
 	readonly #options: FilesControllerOptions;
@@ -270,6 +286,7 @@ export class FilesController implements SourceController {
 			outline: [],
 			...this.#layout(),
 		});
+		this.viewInfo = createStore<SourceViewInfo>({});
 		this.undo = folder
 			? folder.undo
 			: new Y.UndoManager([session.doc.getMap("files"), this.#settings], { trackedOrigins: new Set([session.localOrigin]) });
@@ -279,6 +296,26 @@ export class FilesController implements SourceController {
 	patch(change: Partial<SourceState>): void {
 		this.state.set({ ...this.state.get(), ...change });
 		rememberLayout(this.session.id, change);
+	}
+
+	patchView(change: Partial<SourceViewInfo>): void {
+		const now = this.viewInfo.get();
+		const caret = "caret" in change ? change.caret : now.caret;
+		const page = "page" in change ? change.page : now.page;
+		const fittedZoom = "fittedZoom" in change ? change.fittedZoom : now.fittedZoom;
+		if (
+			now.caret?.line === caret?.line &&
+			now.caret?.column === caret?.column &&
+			(now.caret === undefined) === (caret === undefined) &&
+			now.page === page &&
+			now.fittedZoom === fittedZoom
+		)
+			return;
+		this.viewInfo.set({
+			...(caret && { caret }),
+			...(page !== undefined && { page }),
+			...(fittedZoom !== undefined && { fittedZoom }),
+		});
 	}
 
 	#layout(): Partial<SourceState> {
@@ -583,6 +620,7 @@ export class FilesController implements SourceController {
 					current: result.ok && !run.again,
 					problems: merged,
 					milliseconds: result.milliseconds,
+					compiledAt: Date.now(),
 					...(result.ok && { pages: result.pages }),
 				});
 			}

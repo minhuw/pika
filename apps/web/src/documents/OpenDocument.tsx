@@ -1284,7 +1284,7 @@ function DocumentView({
 			setRequested(next);
 		} else goToChange(next);
 	};
-	const { Sidebar, Strip, Canvas, Toolbar, SelectionTools, MenuItems } = mode;
+	const { Sidebar, Strip, Canvas, Toolbar, StatusLine, SelectionTools, MenuItems } = mode;
 	const narrowWindow = useNarrowWindow();
 	const sidebarShown = useWorkspaceShellSelector((state) => state.layout.railOpen);
 
@@ -1403,7 +1403,10 @@ function DocumentView({
 			{proposed ? format.label : "Export as " + format.label}
 		</DropdownMenuItem>
 	);
-	const toolbar = Toolbar && part("the document controls", <Toolbar {...shown} {...(output && { output })} />);
+	// A version diff replaces the canvas and its source: neither the mode controls nor the status line belong to it.
+	const diffOnly = Boolean(preview && isLineDiffType(summary.type) && historyView === "diff");
+	const toolbar = Toolbar && !diffOnly ? part("the document controls", <Toolbar {...shown} {...(output && { output })} />) : undefined;
+	const statusLine = StatusLine && !diffOnly ? part("the document status", <StatusLine {...shown} />) : undefined;
 	const regions = children({
 		...(Sidebar && {
 			sidebar: (
@@ -1673,7 +1676,7 @@ function DocumentView({
 						</div>
 					)}
 					<div
-						className="group/canvas relative flex min-h-0 min-w-0 flex-1 flex-col"
+						className="group/canvas @container relative flex min-h-0 min-w-0 flex-1 flex-col"
 						data-document-canvas-area=""
 						data-note-edge={overlay && separate ? MARK_STRIP_PX : undefined}
 						onKeyDownCapture={(event) => {
@@ -1934,7 +1937,7 @@ function DocumentView({
 								role={notice.tone === "error" ? "alert" : "status"}
 								className={cn(
 									"absolute left-1/2 z-30 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-sm border border-menu-line bg-float py-1.5 pr-1.5 pl-3 text-ui text-ink shadow-float group-has-[[data-problems],[data-problem-failure]]/canvas:top-4 group-has-[[data-problems],[data-problem-failure]]/canvas:bottom-auto",
-									notice.noAgent && selection?.ownActions ? "bottom-10" : "bottom-4",
+									notice.noAgent && selection?.ownActions ? "bottom-10" : statusLine ? "bottom-10" : "bottom-4",
 								)}
 								data-document-notice={notice.tone}
 							>
@@ -1953,6 +1956,7 @@ function DocumentView({
 								/>
 							</div>
 						)}
+						{!presenting && statusLine}
 					</div>
 				</div>
 			</>

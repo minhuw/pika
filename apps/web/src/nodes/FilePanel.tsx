@@ -432,6 +432,10 @@ export interface EditorTabBodyProps {
 	offline?: boolean;
 	/** The node is too old for files that save by themselves. */
 	codeOnly?: boolean;
+	/** Opened inside Code mode, where `CodeStatusBar` owns the bottom line. */
+	codeShell?: boolean;
+	/** Whether this pane is the focused split group; shared status-bar ownership belongs to it. */
+	activePane?: boolean;
 	theme: Theme;
 	/** Optional tab-group ID for split-aware LSP navigation. */
 	sourceGroupId?: string;
@@ -885,6 +889,8 @@ function TabBody(
 				{...(branch ? { branch: branch.startsWith("HEAD ") ? branch.slice(0, 12) : branch } : {})}
 				{...(props.fileAgents ? { agents: props.fileAgents } : {})}
 				{...(ownMachines ? { machines: ownMachines } : {})}
+				{...(props.codeShell ? { codeShell: true } : {})}
+				{...(props.activePane === false ? { activePane: false } : {})}
 				{...(props.appSidebarVisible !== undefined ? { appSidebarVisible: props.appSidebarVisible } : {})}
 				{...(props.onShowDiff ? { onShowDiff: props.onShowDiff } : {})}
 				comparison={editor}

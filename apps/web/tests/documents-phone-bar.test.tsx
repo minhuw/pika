@@ -115,6 +115,17 @@ describe("Phone bar (< 640 px)", () => {
 		expect(q("[data-agent-writes]")).toBeNull();
 		expect(q("[data-document-toolbar-row]")).toBeNull();
 
+		// The status line stays at the bottom with a 44 px touch target, without zoom (which stays in More).
+		const statusLine = await waitFor(() => {
+			const found = q("[data-document-status-line]");
+			if (!found) throw new Error("status line missing");
+			return found;
+		});
+		expect(statusLine.className).toContain("h-11");
+		expect(statusLine.className).toContain("sm:h-6");
+		expect(statusLine.querySelector("[data-compile-trigger]")).not.toBeNull();
+		expect(statusLine.querySelector("[data-zoom-menu-trigger]")).toBeNull();
+
 		// Opening More shows Direct/Review, views, zoom, and export with words
 		fireEvent.click(q("[data-document-menu]")!);
 		await waitFor(() => expect(q("[role='menu']")).not.toBeNull());

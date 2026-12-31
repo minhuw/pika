@@ -37,6 +37,8 @@ export interface DocumentMode {
 	Canvas: ComponentType<ModeProps>;
 	/** Controls such as a view switch or formatting, in the top bar, or in a row below it where the window is narrow. */
 	Toolbar?: ComponentType<ModeProps>;
+	/** The status line at the bottom of the center workspace, under every view. */
+	StatusLine?: ComponentType<ModeProps>;
 	/** The toolbar is small: it leaves the bar only where the title would be cut, not below a fixed width. */
 	smallToolbar?: boolean;
 	/** The narrowest bar that has room for the toolbar, where it is not 900px. */
@@ -81,6 +83,10 @@ export interface ModeProps {
 	output?: { current: DocumentSession; count: number; openProposed(): DocumentSession };
 	session: DocumentSession;
 	shell: ModeShell;
+	/** When set, the status line draws its items into the Code bar's slots instead of a footer of its own. */
+	statusSlots?: { left: HTMLElement; right: HTMLElement };
+	/** The focused split pane owns the shared Code status bar and diagnostics; others stay silent. */
+	activePane?: boolean;
 }
 
 export interface ModeShell {

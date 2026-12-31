@@ -29,7 +29,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 | Controls | 24 inside a card, 28 elsewhere |
 | Bars | 44 |
 
-- The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28.
+- The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28, and 44 on a phone.
 - 12 is for facts about a thing (`text-meta`), 13 for labels and controls (`text-ui`) and chat sentences (`text-talk`), 15 for section and dialog headings (`text-section`, 22 px leading) and reading prose (`text-read`, 26 px leading), 18 for headings (`text-heading`) and tabular KPI numerals (`text-kpi`, `tabular-nums`), and 24 for page titles (`text-title`).
 - Monospace (`--font-mono`) includes CJK fallbacks (`PingFang SC`, `Hiragino Sans GB`, `Noto Sans CJK SC`, `Microsoft YaHei`) so Chinese inside code, logs, and paths never falls back to serif or jagged system faces.
 - Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code is a borderless 4px (`rounded-xs`) soft pill, `1px 5px` with `line-height: 1` so rows never grow.
@@ -93,7 +93,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - One button shows the present mode and opens the others. There is no row of modes.
 - Changing the mode never resets the thread, open files or terminals.
 - `Browser` and `Desktop` have their controls in this bar and no second toolbar.
-- `Code` and tables have a status line at the bottom. The language server shows there in `Code`, else in the tab strip, never in this bar or the sidebar.
+- `Code`, tables and LaTeX/Typst documents have a status line at the bottom. A document's line holds the problem counts, compile state, place and pages, and zoom; its problems list stays closed while typing and opens on a fatal engine failure. The language server shows there in `Code`, else in the tab strip, never in this bar or the sidebar.
 
 ### Docked agent
 
@@ -115,10 +115,10 @@ The scales are closed. A size outside them is a mistake, not a variant.
 The bar of a document gives up, in this order:
 
 1. `Current | Proposed` goes into the menu of `Direct` or `Review`, as soon as a long title keeps less than 320 or "Saved" would be cut.
-2. The controls of the type get a second row of 44. Below 900 this and the first step happen at once, except in a text.
+2. The controls of the type get a second row of 44. Below 900 this and the first step happen at once, except in a text, LaTeX or Typst.
 3. Below 560, who is here and "Saved" go. What needs attention never goes.
 
-Typst, LaTeX and web pages keep one row down to 800. They first leave out who is here, then cut the title.
+Web pages keep one row down to 800. They first leave out who is here, then cut the title. The LaTeX and Typst toolbar is icons only, so it keeps its row until the title would be cut.
 
 ## Where each fact stands
 
@@ -160,7 +160,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 - Slides of a deck and pages of a diagram stand in a strip beside the canvas, under the bar.
 - An amber dot on a picture says that comments or changes wait there.
 - The owner's choice to hide the strip is remembered. Folding for the agent does not change that choice.
-- While the source has an error, the last good pages stay and the bar says so.
+- While the source has an error, the last good pages stay and the status line says `Last good preview`; the error count opens the problems list. An empty preview offers `Show errors`, or says that no compiler machine is online and that editing and comments still work.
 - `Fix with agent` fills the composer and sends nothing.
 
 ## Conversations and the composer

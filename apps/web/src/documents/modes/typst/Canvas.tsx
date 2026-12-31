@@ -2,7 +2,7 @@
 
 import { fileAnchor, lineOf, resolveFileAnchor, type SourceFile } from "@pika/docs-source";
 import { createStore, type DocAnchor } from "@pika/documents";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable } from "../../../components/ui/pressable";
 import { usePhoneViewport } from "../../../lib/phone";
 import { sanitize } from "../../../nodes/contract";
@@ -12,6 +12,7 @@ import { errorText, useStore } from "../../hooks";
 import type { ModeProps } from "../../mode";
 import type { SourceController } from "../source/controller";
 import { Problems } from "../source/Problems";
+import { problemsIdOf, problemsOpenOf, setProblemsOpen, toggleProblemsOpen } from "../source/problemsState";
 import { SourceEditor, type SourceHandle, type SourceMark, type SourceProblem } from "../source/SourceEditor";
 import { Split } from "../source/Split";
 import type { EnginePlace, EngineProblem } from "./engine/engine";
@@ -92,15 +93,18 @@ function placeIn(files: readonly SourceFile[], shownId: string | undefined, anch
 
 interface Props extends ModeProps {
 	controller: SourceController;
-	/** A bar above the preview, for what the engine has to say besides problems. */
-	notice?: ReactNode;
+	/** Shown by an empty preview instead of the generic note, e.g. while no LaTeX compiler is online. */
+	emptyPreviewMessage?: string;
 }
 
-export function SourceCanvas({ session, shell, controller, notice }: Props) {
+export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, activePane = true }: Props) {
 	const { doc } = session;
 	const { words, files: functions, Asset } = controller.mode;
 	const state = useStore(controller.state);
 	const phone = usePhoneViewport();
+	const problemsOpen = useStore(problemsOpenOf(session));
+	const problemsId = problemsIdOf(session);
+	const owner = useRef({}).current;
 	const folderBranch = useStore(isFolderSession(session) ? session.branch : NO_BRANCH);
 	const waitingPaths = useStore(
 		isFolderSession(session) && !session.readOnly && session.compile.waitingPaths ? session.compile.waitingPaths : NO_WAITING,
@@ -143,6 +147,7 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 	}, [mark, pages]);
 
 	useEffect(() => {
+		if (!activePane) return;
 		const errorProblems = state.problems.filter((problem) => problem.severity === "error");
 		const errors = errorProblems.length + (state.phase === "failed" && errorProblems.length === 0 ? 1 : 0);
 		const warnings = state.problems.filter((problem) => problem.severity === "warning").length;
@@ -153,13 +158,26 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 			: undefined;
 		setDocumentProblems({
 			key: session.id,
+			owner,
+			problemsId,
+			problemsOpen,
+			onToggleProblems: () => toggleProblemsOpen(session),
 			...(openedPath ? { path: openedPath } : {}),
 			errors,
 			warnings,
 			...(first ? { onJump: () => controller.show({ ...first, focus: true }) } : {}),
 		});
-		return () => clearDocumentProblems(session.id);
-	}, [controller, session, state.phase, state.problems]);
+		return () => clearDocumentProblems(session.id, owner);
+	}, [activePane, controller, owner, problemsId, problemsOpen, session, state.phase, state.problems]);
+
+	const failure = state.phase === "failed" ? state.failure : undefined;
+	// The list stays closed while typing; only a new transition into fatal engine failure opens it by itself.
+	const wasFatal = useRef(false);
+	useEffect(() => {
+		const fatal = state.phase === "failed" && failure !== undefined;
+		if (fatal && !wasFatal.current) setProblemsOpen(session, true);
+		wasFatal.current = fatal;
+	}, [failure, session, state.phase]);
 
 	const rectOf = useCallback(
 		(anchor: DocAnchor): DOMRect | null => {
@@ -260,11 +278,13 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 		});
 	};
 
-	const problemsInPreview = phone && state.view === "preview";
-	const problemsPane = (
+	const problemsInPreview = state.view === "preview";
+	const showProblems = problemsOpen && (failure !== undefined || state.problems.length > 0);
+	const problemsPane = showProblems ? (
 		<Problems
+			id={problemsId}
 			problems={state.problems}
-			failure={state.phase === "failed" ? state.failure : undefined}
+			failure={failure}
 			lineOf={lineLabel}
 			onShow={(problem) => {
 				if (problem.place) controller.show({ ...problem.place, focus: true });
@@ -273,7 +293,7 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 			onFix={shell.readOnly ? undefined : fix}
 			onRetry={() => void controller.typeset()}
 		/>
-	);
+	) : null;
 
 	return (
 		<Split
@@ -297,6 +317,7 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 								problems={problems}
 								{...(complete && { complete })}
 								onSelect={select}
+								onCaret={(line, column) => controller.patchView({ caret: { line, column } })}
 								onMark={(kind, id) => {
 									// Monaco releases the pointer before the click that closes the previous card.
 									setTimeout(() => (kind === "change" ? shell.activateChange(id) : shell.activateThread(id)));
@@ -319,7 +340,13 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 			}
 			preview={
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-					<Preview controller={controller} shell={shell} places={places} overlay={overlay} />
+					<Preview
+						controller={controller}
+						shell={shell}
+						places={places}
+						overlay={overlay}
+						{...(emptyPreviewMessage !== undefined && { emptyPreviewMessage })}
+					/>
 					<div ref={overlay} className="pointer-events-none absolute inset-x-0 top-0 z-10 flex flex-col" data-preview-overlay="">
 						{waitingPaths.length > 0 && (
 							<div
@@ -331,7 +358,6 @@ export function SourceCanvas({ session, shell, controller, notice }: Props) {
 								<span className="min-w-0 flex-1">{waitingPreviewMessage(waitingPaths)}</span>
 							</div>
 						)}
-						{notice}
 					</div>
 					{problemsInPreview && problemsPane}
 				</div>

@@ -111,12 +111,18 @@ export function subscribeActiveEditorStatus(listener: () => void): () => void {
 	return () => listeners.delete(listener);
 }
 
-/** Compile problems reported by a mounted document editor (LaTeX / Typst) so `CodeStatusBar` shows the same counts. */
+/** Compile problems reported by a document editor (LaTeX / Typst / web) so `CodeStatusBar` shows the same counts. */
 export interface DocumentProblemsStatus {
 	key: string;
 	path?: string;
 	errors: number;
 	warnings: number;
+	/** Which mounted pane owns this report, so another pane's cleanup never clears it. */
+	owner?: object;
+	/** The drawer the status-bar counter toggles, for a document mode that has one. */
+	problemsId?: string;
+	problemsOpen?: boolean;
+	onToggleProblems?: () => void;
 	onJump?: () => void;
 }
 
@@ -132,6 +138,10 @@ export function setDocumentProblems(next: DocumentProblemsStatus | null): void {
 			activeDocProblems.path === next.path &&
 			activeDocProblems.errors === next.errors &&
 			activeDocProblems.warnings === next.warnings &&
+			activeDocProblems.owner === next.owner &&
+			activeDocProblems.problemsId === next.problemsId &&
+			activeDocProblems.problemsOpen === next.problemsOpen &&
+			activeDocProblems.onToggleProblems === next.onToggleProblems &&
 			activeDocProblems.onJump === next.onJump)
 	) {
 		return;
@@ -140,9 +150,11 @@ export function setDocumentProblems(next: DocumentProblemsStatus | null): void {
 	for (const listener of [...docProblemListeners]) listener();
 }
 
-export function clearDocumentProblems(key?: string): void {
+/** With `owner`, only the pane that published the report may clear it. */
+export function clearDocumentProblems(key?: string, owner?: object): void {
 	if (!activeDocProblems) return;
 	if (key !== undefined && activeDocProblems.key !== key) return;
+	if (owner !== undefined && activeDocProblems.owner !== owner) return;
 	activeDocProblems = null;
 	for (const listener of [...docProblemListeners]) listener();
 }
@@ -154,4 +166,58 @@ export function getDocumentProblems(): DocumentProblemsStatus | null {
 export function subscribeDocumentProblems(listener: () => void): () => void {
 	docProblemListeners.add(listener);
 	return () => docProblemListeners.delete(listener);
+}
+
+/**
+ * Slots inside `CodeStatusBar` where an open LaTeX/Typst document draws its status items (compile state, caret,
+ * pages, zoom) so Code mode never shows two stacked status lines. The document editor portals its items here.
+ */
+export interface CodeDocumentSlots {
+	left: HTMLElement | null;
+	right: HTMLElement | null;
+}
+
+let codeDocumentSlots: CodeDocumentSlots = { left: null, right: null };
+const codeDocumentSlotListeners = new Set<() => void>();
+
+export function setCodeDocumentSlots(next: Partial<CodeDocumentSlots>): void {
+	const merged = { ...codeDocumentSlots, ...next };
+	if (merged.left === codeDocumentSlots.left && merged.right === codeDocumentSlots.right) return;
+	codeDocumentSlots = merged;
+	for (const listener of [...codeDocumentSlotListeners]) listener();
+}
+
+export function getCodeDocumentSlots(): CodeDocumentSlots {
+	return codeDocumentSlots;
+}
+
+export function subscribeCodeDocumentSlots(listener: () => void): () => void {
+	codeDocumentSlotListeners.add(listener);
+	return () => codeDocumentSlotListeners.delete(listener);
+}
+
+let codeDocumentOwner: object | null = null;
+const codeDocumentActiveListeners = new Set<() => void>();
+
+/** The focused document pane claims the Code bar's document slots; only that owner may release them. */
+export function claimCodeDocument(owner: object): void {
+	if (codeDocumentOwner === owner) return;
+	codeDocumentOwner = owner;
+	for (const listener of [...codeDocumentActiveListeners]) listener();
+}
+
+export function releaseCodeDocument(owner: object): void {
+	if (codeDocumentOwner !== owner) return;
+	codeDocumentOwner = null;
+	for (const listener of [...codeDocumentActiveListeners]) listener();
+}
+
+/** Whether the focused pane currently puts a document's own items in the Code status bar. */
+export function getCodeDocumentActive(): boolean {
+	return codeDocumentOwner !== null;
+}
+
+export function subscribeCodeDocumentActive(listener: () => void): () => void {
+	codeDocumentActiveListeners.add(listener);
+	return () => codeDocumentActiveListeners.delete(listener);
 }

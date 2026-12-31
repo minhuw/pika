@@ -188,6 +188,15 @@ describe("Phone small fixes (< 640 px)", () => {
 			render(<SourceCanvas session={session} shell={stubShell()} controller={controller} />);
 			expect(controller.state.get().view).toBe("preview");
 
+			// Problems stay closed while typing; the empty preview offers Show errors.
+			expect(q("[data-problems]")).toBeNull();
+			const showErrors = await waitFor(() => {
+				const button = q<HTMLButtonElement>("[data-split='preview'] [data-show-errors]");
+				if (!button) throw new Error("show errors missing in preview pane");
+				return button;
+			});
+			fireEvent.click(showErrors);
+
 			// Wait for compile problem to surface inside the visible preview pane (not the hidden source pane)
 			const previewPane = await waitFor(() => {
 				const split = q("[data-split='preview']");
@@ -366,6 +375,12 @@ describe("Phone small fixes (< 640 px)", () => {
 
 		try {
 			render(<SourceCanvas session={session} shell={{ ...stubShell(), notify }} controller={controller} />);
+			const showErrors = await waitFor(() => {
+				const found = q<HTMLButtonElement>("[data-split='preview'] [data-show-errors]");
+				if (!found) throw new Error("waiting for Show errors");
+				return found;
+			});
+			fireEvent.click(showErrors);
 			const btn = await waitFor(() => {
 				const found = q<HTMLButtonElement>("[data-split='preview'] [data-problems] button");
 				if (!found) throw new Error("waiting for problem button");

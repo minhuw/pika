@@ -5,13 +5,21 @@
  * Zero `monaco-editor` imports; subscribes to lightweight `editor-status` and `lsp-bridge-handle` external stores.
  */
 import { AlertTriangle, CircleX, GitBranch, Lock } from "lucide-react";
-import { useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn, Pressable } from "../../components/ui";
+import { cn, StatusBar, StatusBarGroup, StatusBarItem, StatusBarText } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import { type ClientRole, sanitize } from "../contract";
-import { getActiveEditorStatus, getDocumentProblems, subscribeActiveEditorStatus, subscribeDocumentProblems } from "../editor-status";
+import {
+	getActiveEditorStatus,
+	getCodeDocumentActive,
+	getDocumentProblems,
+	setCodeDocumentSlots,
+	subscribeActiveEditorStatus,
+	subscribeCodeDocumentActive,
+	subscribeDocumentProblems,
+} from "../editor-status";
 import { normalizePosixPath } from "../files";
 import { getLspBridge, subscribeLspBridge } from "../lsp-bridge-handle";
 import { LspStatusPill } from "./LspStatusPill";
@@ -19,10 +27,6 @@ import type { WorkspaceTab } from "./model";
 
 const NOOP_UNSUB = () => () => {};
 const GET_ZERO = () => 0;
-
-const ITEM_BTN =
-	"inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph";
-const ITEM_STATIC = "inline-flex h-5 shrink-0 items-center gap-1 px-1.5 text-meta text-muted";
 
 export interface CodeStatusBarProps {
 	nodeId: string;
@@ -49,8 +53,15 @@ export function CodeStatusBar({
 }: CodeStatusBarProps) {
 	const editorStatus = useSyncExternalStore(subscribeActiveEditorStatus, getActiveEditorStatus);
 	const docProblems = useSyncExternalStore(subscribeDocumentProblems, getDocumentProblems);
+	const codeDocActive = useSyncExternalStore(subscribeCodeDocumentActive, getCodeDocumentActive);
 	const bridge = useSyncExternalStore(subscribeLspBridge, getLspBridge);
 	useSyncExternalStore(bridge?.subscribeStatus ?? NOOP_UNSUB, bridge?.getStatusRevision ?? GET_ZERO);
+	const leftSlot = useRef<HTMLDivElement>(null);
+	const rightSlot = useRef<HTMLDivElement>(null);
+	useLayoutEffect(() => {
+		setCodeDocumentSlots({ left: leftSlot.current, right: rightSlot.current });
+		return () => setCodeDocumentSlots({ left: null, right: null });
+	}, []);
 
 	const lspCapable = nodeHasCapability(nodeView, "lsp");
 	const activeFilePath = activeTab?.kind === "file" ? activeTab.path : undefined;
@@ -64,6 +75,20 @@ export function CodeStatusBar({
 		? { errors: lspCounts.errors + matchedDocProblems.errors, warnings: lspCounts.warnings + matchedDocProblems.warnings }
 		: lspCounts;
 	const showProblems = lspCapable || matchedDocProblems !== null;
+	const canToggleDocProblems = Boolean(matchedDocProblems?.onToggleProblems);
+	const canJumpDocProblems = Boolean(matchedDocProblems?.onJump);
+	const problemTip = canToggleDocProblems
+		? matchedDocProblems?.problemsOpen
+			? "Hide problems"
+			: "Show problems"
+		: "Go to next problem (F8)";
+	const toggleDocProblems = () => {
+		if (matchedDocProblems && (matchedDocProblems.errors > 0 || matchedDocProblems.warnings > 0)) {
+			if (matchedDocProblems.onToggleProblems) return matchedDocProblems.onToggleProblems();
+			if (matchedDocProblems.onJump) return matchedDocProblems.onJump();
+		}
+		bridge?.navigateNodeMarkers(nodeId, 1);
+	};
 
 	const isCodeTab = activeTab?.kind === "file" || activeTab?.kind === "diff" || activeTab?.kind === "lsp-target";
 	const liveStatus =
@@ -77,58 +102,48 @@ export function CodeStatusBar({
 			: null;
 
 	return (
-		<footer
-			aria-label="Editor status"
-			data-code-status-bar=""
-			className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line bg-sidebar px-2 text-meta text-muted select-none"
-		>
-			<div className="flex min-w-0 items-center gap-1 overflow-hidden">
+		<StatusBar aria-label="Editor status" data-code-status-bar="" className="h-11 sm:h-6">
+			<StatusBarGroup>
 				{branch &&
 					(onOpenPlaceMenu ? (
-						<Pressable
+						<StatusBarItem
 							type="button"
 							onClick={(event) => onOpenPlaceMenu(event.currentTarget)}
-							className={cn(ITEM_BTN, "max-w-[180px]")}
+							className="max-w-[180px]"
 							{...tip("Switch worktree / branch")}
 							data-status-branch=""
 						>
 							<GitBranch {...uiIcon(14)} className="shrink-0" />
 							<span className="truncate font-medium">{sanitize(branch)}</span>
-						</Pressable>
+						</StatusBarItem>
 					) : (
-						<span className={cn(ITEM_STATIC, "max-w-[180px]")} data-status-branch="">
+						<StatusBarText className="max-w-[180px]" data-status-branch="">
 							<GitBranch {...uiIcon(14)} className="shrink-0" />
 							<span className="truncate font-medium">{sanitize(branch)}</span>
-						</span>
+						</StatusBarText>
 					))}
 
 				{changedFileCount > 0 && onOpenChanges && (
-					<Pressable
-						type="button"
-						onClick={onOpenChanges}
-						className={ITEM_BTN}
-						{...tip("Show changed files")}
-						data-status-changes={changedFileCount}
-					>
+					<StatusBarItem type="button" onClick={onOpenChanges} {...tip("Show changed files")} data-status-changes={changedFileCount}>
 						<span className="tnum">{changedFileCount} changed</span>
-					</Pressable>
+					</StatusBarItem>
 				)}
 
 				{showProblems && (
-					<Pressable
+					<StatusBarItem
 						type="button"
-						disabled={(!bridge && !matchedDocProblems?.onJump) || (counts.errors === 0 && counts.warnings === 0)}
-						onClick={() => {
-							if (matchedDocProblems && (matchedDocProblems.errors > 0 || matchedDocProblems.warnings > 0) && matchedDocProblems.onJump) {
-								matchedDocProblems.onJump();
-							} else {
-								bridge?.navigateNodeMarkers(nodeId, 1);
-							}
-						}}
+						disabled={(!bridge && !canToggleDocProblems && !canJumpDocProblems) || (counts.errors === 0 && counts.warnings === 0)}
+						onClick={toggleDocProblems}
 						aria-label={`Problems: ${counts.errors} errors, ${counts.warnings} warnings`}
-						{...tip("Go to next problem (F8)")}
+						{...(canToggleDocProblems
+							? {
+									"aria-expanded": matchedDocProblems?.problemsOpen === true,
+									...(matchedDocProblems?.problemsId ? { "aria-controls": matchedDocProblems.problemsId } : {}),
+								}
+							: {})}
+						{...tip(problemTip)}
 						data-status-problems=""
-						className={cn(ITEM_BTN, "gap-1.5 disabled:hover:bg-transparent disabled:hover:text-muted")}
+						className={cn("gap-1.5 disabled:hover:bg-transparent disabled:hover:text-muted")}
 					>
 						<span className={cn("inline-flex items-center gap-0.5 tnum", counts.errors > 0 && "text-red")}>
 							<CircleX {...uiIcon(14)} className="shrink-0" />
@@ -138,7 +153,7 @@ export function CodeStatusBar({
 							<AlertTriangle {...uiIcon(14)} className="shrink-0" />
 							<span data-status-warnings={counts.warnings}>{counts.warnings}</span>
 						</span>
-					</Pressable>
+					</StatusBarItem>
 				)}
 
 				{activeFilePath && (
@@ -154,40 +169,42 @@ export function CodeStatusBar({
 						hideDiagnosticsCount
 					/>
 				)}
-			</div>
 
-			<div className="flex shrink-0 items-center gap-0.5">
-				{liveStatus ? (
-					<>
-						{liveStatus.readOnly && (
-							<span className={ITEM_STATIC} data-status-readonly="">
-								<Lock {...uiIcon(14)} className="shrink-0 text-subtle" />
-								<span>Read-only</span>
-							</span>
-						)}
-						<span className={cn(ITEM_STATIC, "tnum")} data-status-cursor="">
-							Ln {liveStatus.line}, Col {liveStatus.column}
-							{selectionLabel ? ` ${selectionLabel}` : ""}
-						</span>
-						<span className={cn(ITEM_STATIC, "tnum hidden sm:inline-flex")} data-status-indent="">
-							{liveStatus.insertSpaces ? `Spaces: ${liveStatus.tabSize}` : `Tab Size: ${liveStatus.tabSize}`}
-						</span>
-						<span className={cn(ITEM_STATIC, "hidden md:inline-flex")} data-status-encoding="">
-							{liveStatus.encoding}
-						</span>
-						<span className={cn(ITEM_STATIC, "hidden sm:inline-flex")} data-status-eol="">
-							{liveStatus.eol}
-						</span>
-						<span className={cn(ITEM_STATIC, "font-medium text-ink")} data-status-language="">
-							{liveStatus.languageLabel}
-						</span>
-					</>
-				) : activeTab?.kind === "diff" ? (
-					<span className={ITEM_STATIC} data-status-mode="diff">
-						Diff
-					</span>
-				) : null}
-			</div>
-		</footer>
+				<div ref={leftSlot} className="flex min-w-0 items-center gap-1" data-code-document-left="" />
+			</StatusBarGroup>
+
+			<StatusBarGroup className="shrink-0 justify-end gap-0.5">
+				<div ref={rightSlot} className="flex items-center gap-1" data-code-document-right="" />
+				{!codeDocActive &&
+					(liveStatus ? (
+						<>
+							{liveStatus.readOnly && (
+								<StatusBarText data-status-readonly="">
+									<Lock {...uiIcon(14)} className="shrink-0 text-subtle" />
+									<span>Read-only</span>
+								</StatusBarText>
+							)}
+							<StatusBarText className="tnum" data-status-cursor="">
+								Ln {liveStatus.line}, Col {liveStatus.column}
+								{selectionLabel ? ` ${selectionLabel}` : ""}
+							</StatusBarText>
+							<StatusBarText className="tnum hidden sm:inline-flex" data-status-indent="">
+								{liveStatus.insertSpaces ? `Spaces: ${liveStatus.tabSize}` : `Tab Size: ${liveStatus.tabSize}`}
+							</StatusBarText>
+							<StatusBarText className="hidden md:inline-flex" data-status-encoding="">
+								{liveStatus.encoding}
+							</StatusBarText>
+							<StatusBarText className="hidden sm:inline-flex" data-status-eol="">
+								{liveStatus.eol}
+							</StatusBarText>
+							<StatusBarText className="font-medium text-ink" data-status-language="">
+								{liveStatus.languageLabel}
+							</StatusBarText>
+						</>
+					) : activeTab?.kind === "diff" ? (
+						<StatusBarText data-status-mode="diff">Diff</StatusBarText>
+					) : null)}
+			</StatusBarGroup>
+		</StatusBar>
 	);
 }

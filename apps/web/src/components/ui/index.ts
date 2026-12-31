@@ -151,6 +151,14 @@ export {
 	type StatusLabelProps,
 	type StatusTone,
 } from "./status";
+export {
+	STATUS_BAR_ITEM,
+	STATUS_BAR_STATIC,
+	StatusBar,
+	StatusBarGroup,
+	StatusBarItem,
+	StatusBarText,
+} from "./status-bar";
 export { Switch } from "./switch";
 export {
 	Tabs,

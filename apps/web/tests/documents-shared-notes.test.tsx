@@ -68,12 +68,16 @@ async function canvas(state: Partial<SourceState> = {}) {
 	const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
 	const session = { doc, localOrigin: "me" } as unknown as DocumentSession;
 	const undo = new Y.UndoManager(doc.getMap("files"));
+	const viewInfo = createStore<import("../src/documents/modes/source/controller").SourceViewInfo>({});
 	const controller = {
 		session,
 		mode: { words: {}, files: { language: () => "typst" } },
 		state: store,
+		viewInfo,
 		engine: undefined,
 		patch,
+		patchView: (change: Partial<import("../src/documents/modes/source/controller").SourceViewInfo>) =>
+			viewInfo.set({ ...viewInfo.get(), ...change }),
 		undo,
 	} as unknown as SourceController;
 	const bound: ModeHandle[] = [];
@@ -418,6 +422,7 @@ describe("LaTeX / source Split view margin placement in OpenDocument", () => {
 				);
 				const [undo] = useState(() => new Y.UndoManager(session.doc.getMap("files")));
 				const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
+				const viewInfo = createStore<import("../src/documents/modes/source/controller").SourceViewInfo>({});
 				patchView = (view) => patch({ view });
 				const [controller] = useState(
 					() =>
@@ -425,8 +430,11 @@ describe("LaTeX / source Split view margin placement in OpenDocument", () => {
 							session,
 							mode: { words: {}, files: { language: () => "typst" } },
 							state: store,
+							viewInfo,
 							engine: undefined,
 							patch,
+							patchView: (change: Partial<import("../src/documents/modes/source/controller").SourceViewInfo>) =>
+								viewInfo.set({ ...viewInfo.get(), ...change }),
 							undo,
 						}) as unknown as SourceController,
 				);

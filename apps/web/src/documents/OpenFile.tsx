@@ -39,6 +39,7 @@ import {
 	useMemo,
 	useRef,
 	useState,
+	useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -62,6 +63,7 @@ import { sanitize } from "../nodes/contract";
 import { DocumentDiskBar } from "../nodes/DocumentDiskBar";
 import { documentModeOf, type LocalDocumentMode } from "../nodes/document-text";
 import { type EditorStore, type FileTab, isDirty } from "../nodes/editor";
+import { claimCodeDocument, getCodeDocumentSlots, releaseCodeDocument, subscribeCodeDocumentSlots } from "../nodes/editor-status";
 import { baseName, dirName, joinPath } from "../nodes/files";
 import type { FileAgents } from "../nodes/workspace/fileAgents";
 import { StatusGlyph } from "../nodes/workspace/status";
@@ -102,6 +104,10 @@ export interface OpenFileProps {
 	machines?: DocumentMachines;
 	/** Whether the app's own Explorer sidebar is open beside this pane. */
 	appSidebarVisible?: boolean;
+	/** Opened inside Code mode, where `CodeStatusBar` already owns the bottom status line. */
+	codeShell?: boolean;
+	/** The focused split pane owns the shared Code status bar and diagnostics; unfocused panes stay read-only. */
+	activePane?: boolean;
 	/** Monaco with the file on the left and the buffer on the right, for the comparison. */
 	comparison: ReactNode;
 	/** Renders the comparison view for a specific file tab (e.g. a conflicting sibling in a local folder). */
@@ -721,6 +727,8 @@ function FileViewBody({
 	comparison,
 	renderComparison,
 	codeNotice,
+	codeShell = false,
+	activePane = true,
 	onOpenCode,
 	onShown,
 	onShowDiff,
@@ -1049,7 +1057,7 @@ function FileViewBody({
 			{node}
 		</ErrorBoundary>
 	);
-	const { Sidebar, Canvas, Toolbar, SelectionTools, MenuItems } = mode;
+	const { Sidebar, Canvas, Toolbar, StatusLine, SelectionTools, MenuItems } = mode;
 	const shown = local.preview
 		? {
 				session: local.preview,
@@ -1062,8 +1070,9 @@ function FileViewBody({
 					pending: [],
 					activeChange: null,
 				},
+				activePane,
 			}
-		: { session, shell };
+		: { session, shell, activePane };
 	const shownPath = activeFilePath ?? activeFileTab.path;
 	const shownBranch = liveBranch !== undefined ? liveBranch : branch;
 	const relative = root && shownPath.startsWith(`${root}/`) ? shownPath.slice(root.length + 1) : shownPath;
@@ -1126,6 +1135,21 @@ function FileViewBody({
 	]);
 	const toolbar =
 		Toolbar && !comparing && part("the document controls", <Toolbar key={local.preview ? "proposed" : "current"} {...shown} />);
+	const codeSlots = useSyncExternalStore(subscribeCodeDocumentSlots, getCodeDocumentSlots);
+	const codeOwner = useRef({}).current;
+	const statusLineAvailable = Boolean(StatusLine) && !comparing && !activeAbsent;
+	const inlineStatusLine = !codeShell && statusLineAvailable;
+	const portedStatusLine = codeShell && activePane && statusLineAvailable && codeSlots.left !== null && codeSlots.right !== null;
+	useEffect(() => {
+		if (!portedStatusLine) return;
+		claimCodeDocument(codeOwner);
+		return () => releaseCodeDocument(codeOwner);
+	}, [codeOwner, portedStatusLine]);
+	const inlineStatus = StatusLine && inlineStatusLine ? <StatusLine key={local.preview ? "proposed" : "current"} {...shown} /> : null;
+	const portedStatus =
+		StatusLine && portedStatusLine && codeSlots.left && codeSlots.right ? (
+			<StatusLine key={local.preview ? "proposed" : "current"} {...shown} statusSlots={{ left: codeSlots.left, right: codeSlots.right }} />
+		) : null;
 	return (
 		<div ref={containerRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-page" data-open-file={tab.path}>
 			<div
@@ -1338,7 +1362,7 @@ function FileViewBody({
 						</aside>
 					)}
 					<div
-						className="group/canvas relative flex min-h-0 min-w-0 flex-1 flex-col"
+						className="group/canvas @container relative flex min-h-0 min-w-0 flex-1 flex-col"
 						data-document-canvas-area=""
 						onKeyDownCapture={local.onKeyDownCapture}
 					>
@@ -1394,7 +1418,10 @@ function FileViewBody({
 						{notice && (
 							<div
 								role={notice.tone === "error" ? "alert" : "status"}
-								className="absolute bottom-4 left-1/2 z-30 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-sm border border-menu-line bg-float py-1.5 pr-1.5 pl-3 text-ui text-ink shadow-float group-has-[[data-problems],[data-problem-failure]]/canvas:top-4 group-has-[[data-problems],[data-problem-failure]]/canvas:bottom-auto"
+								className={cn(
+									"absolute left-1/2 z-30 flex max-w-[min(480px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-sm border border-menu-line bg-float py-1.5 pr-1.5 pl-3 text-ui text-ink shadow-float group-has-[[data-problems],[data-problem-failure]]/canvas:top-4 group-has-[[data-problems],[data-problem-failure]]/canvas:bottom-auto",
+									inlineStatus ? "bottom-10" : "bottom-4",
+								)}
 								data-document-notice={notice.tone}
 							>
 								<span className={cn("min-w-0 break-words", notice.tone === "error" && "text-red")}>{sanitize(notice.message)}</span>
@@ -1415,6 +1442,7 @@ function FileViewBody({
 								</IconButton>
 							</div>
 						)}
+						{inlineStatus}
 					</div>
 					{local.panel}
 					{listOpen && !local.panel && (
@@ -1434,6 +1462,7 @@ function FileViewBody({
 					)}
 				</div>
 			)}
+			{portedStatus}
 		</div>
 	);
 }

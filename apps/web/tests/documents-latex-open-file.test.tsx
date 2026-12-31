@@ -24,7 +24,13 @@ import * as transfer from "../src/documents/transfer";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { Requests, RequestType, Results } from "../src/nodes/contract";
 import { EditorStore, type FileTab } from "../src/nodes/editor";
-import { clearDocumentProblems, getDocumentProblems, setDocumentProblems } from "../src/nodes/editor-status";
+import {
+	clearActiveEditorStatus,
+	clearDocumentProblems,
+	getDocumentProblems,
+	setActiveEditorStatus,
+	setDocumentProblems,
+} from "../src/nodes/editor-status";
 import { NodeFiles } from "../src/nodes/files";
 import { monaco } from "../src/nodes/monaco/setup";
 import { CodeStatusBar } from "../src/nodes/workspace/CodeStatusBar";
@@ -83,6 +89,8 @@ beforeEach(() => {
 afterEach(() => {
 	cleanup();
 	HTMLElement.prototype.getBoundingClientRect = originalRect;
+	clearActiveEditorStatus();
+	clearDocumentProblems();
 	vi.useRealTimers();
 });
 
@@ -97,6 +105,10 @@ interface FolderHarnessOptions {
 	compileOk?: boolean;
 	compileResponse?: () => { ok: boolean; diagnostics?: LatexDiagnostic[] };
 	appSidebarVisible?: boolean;
+	/** Opened inside Code mode, where CodeStatusBar owns the bottom line. */
+	codeShell?: boolean;
+	/** A second file opened in another split pane of the same workspace. */
+	secondOpenPath?: string;
 }
 
 async function mountLatexFolder(options: FolderHarnessOptions = {}) {
@@ -221,33 +233,77 @@ async function mountLatexFolder(options: FolderHarnessOptions = {}) {
 	await store.setFiles(files);
 	const openPath = options.openPath ?? MAIN_PATH;
 	await store.open(openPath);
+	if (options.secondOpenPath) await store.open(options.secondOpenPath);
 
 	function View({
 		viewRoot = "/repo",
 		viewNodeName = "Mac Studio",
 		viewMachines = machines,
+		focused = "first",
+		hideSecond = false,
 	}: {
 		viewRoot?: string | undefined;
 		viewNodeName?: string;
 		viewMachines?: DocumentMachines | undefined;
+		focused?: "first" | "second" | "code";
+		hideSecond?: boolean;
 	}) {
 		const { tabs, offline } = useSyncExternalStore(store.subscribe, store.getSnapshot);
 		const tab = tabs.find((item) => item.key === `file:${openPath}`) as FileTab;
+		const secondTab = options.secondOpenPath
+			? (tabs.find((item) => item.key === `file:${options.secondOpenPath}`) as FileTab | undefined)
+			: undefined;
+		const codeTab = { id: "file:/repo/script.ts", kind: "file" as const, path: "/repo/script.ts", preview: false, pinned: false };
+		const activeTab =
+			focused === "code"
+				? codeTab
+				: focused === "second" && secondTab
+					? { id: secondTab.key, kind: "file" as const, path: secondTab.path, preview: false, pinned: false }
+					: { id: tab.key, kind: "file" as const, path: tab.path, preview: false, pinned: false };
+		const shared = {
+			store,
+			nodeName: viewNodeName,
+			connected: !offline,
+			...(viewRoot ? { root: viewRoot } : {}),
+			branch: "main",
+			...(viewMachines ? { machines: viewMachines } : {}),
+			comparison: <div data-test-comparison={tab.path} />,
+			onOpenCode: () => {},
+		};
 		return (
-			<OpenFile
-				store={store}
-				tab={tab}
-				nodeName={viewNodeName}
-				connected={!offline}
-				{...(viewRoot ? { root: viewRoot } : {})}
-				branch="main"
-				{...(viewMachines ? { machines: viewMachines } : {})}
-				{...(options.appSidebarVisible !== undefined ? { appSidebarVisible: options.appSidebarVisible } : {})}
-				{...(options.agents ? { agents: options.agents } : {})}
-				comparison={<div data-test-comparison={tab.path} />}
-				renderComparison={(target) => <div data-test-comparison={target.path} />}
-				onOpenCode={() => {}}
-			/>
+			<>
+				{options.codeShell && (
+					<CodeStatusBar
+						nodeId={nodeId}
+						nodeView={
+							{
+								info: { id: nodeId, name: "Mac Studio" },
+								link: { kind: "ready", welcome: { capabilities: ["lsp"] } },
+							} as never
+						}
+						activeTab={activeTab}
+						branch="main"
+					/>
+				)}
+				<OpenFile
+					{...shared}
+					tab={tab}
+					activePane={focused === "first"}
+					{...(options.appSidebarVisible !== undefined ? { appSidebarVisible: options.appSidebarVisible } : {})}
+					{...(options.agents ? { agents: options.agents } : {})}
+					{...(options.codeShell ? { codeShell: true } : {})}
+					renderComparison={(target) => <div data-test-comparison={target.path} />}
+				/>
+				{secondTab && !hideSecond && (
+					<OpenFile
+						{...shared}
+						tab={secondTab}
+						activePane={focused === "second"}
+						{...(options.codeShell ? { codeShell: true } : {})}
+						renderComparison={(target) => <div data-test-comparison={target.path} />}
+					/>
+				)}
+			</>
 		);
 	}
 	const rendered = render(<View />);
@@ -263,8 +319,13 @@ async function mountLatexFolder(options: FolderHarnessOptions = {}) {
 		setBranch(next: string | null) {
 			currentBranch = next;
 		},
-		rerenderView: (props: { viewRoot?: string | undefined; viewNodeName?: string; viewMachines?: DocumentMachines | undefined }) =>
-			rendered.rerender(<View {...props} />),
+		rerenderView: (props: {
+			viewRoot?: string | undefined;
+			viewNodeName?: string;
+			viewMachines?: DocumentMachines | undefined;
+			focused?: "first" | "second" | "code";
+			hideSecond?: boolean;
+		}) => rendered.rerender(<View {...props} />),
 		emitDirChange(dir: string) {
 			const watch = watches.get(dir) ?? "w-1";
 			for (const listener of listeners) listener({ type: "fs.changed", watch, path: dir, kind: "change" } as never);
@@ -273,7 +334,7 @@ async function mountLatexFolder(options: FolderHarnessOptions = {}) {
 }
 
 describe("LaTeX folder in OpenFile", () => {
-	it("renders SourceCanvas, foldable sidebar (>=1180 open, <1180 closed, toggleable), MachineBar without dropdown, compiles via latex.compileFolder with safeId, and surfaces skipped warnings", async () => {
+	it("renders SourceCanvas, foldable sidebar (>=1180 open, <1180 closed, toggleable), status line without machine dropdown, compiles via latex.compileFolder with safeId, and surfaces skipped warnings", async () => {
 		const { compileCalls } = await mountLatexFolder({
 			skipped: [{ path: "figures/huge.png", reason: "It is larger than 20 MB." }],
 		});
@@ -286,7 +347,7 @@ describe("LaTeX folder in OpenFile", () => {
 		expect(document.querySelector('[data-typst-file="sections/intro.tex"]')).toBeTruthy();
 		// Local folder sidebar hides Add/Rename/Delete.
 		expect(document.querySelector("[data-typst-add]")).toBeNull();
-		// MachineBar hides the multi-machine dropdown for local folders.
+		// The status line hides the multi-machine picker for local folders.
 		expect(document.querySelector("[data-latex-machine]")).toBeNull();
 
 		// Compiles via latex.compileFolder with a safeId-valid document id and passes non-text hashes to reader.open.
@@ -298,7 +359,14 @@ describe("LaTeX folder in OpenFile", () => {
 		await waitFor(() => expect(pdfResourcesSeen.length).toBeGreaterThanOrEqual(1));
 		expect(pdfResourcesSeen[0]!.figures).toContain(`figures/plot.png:${sha("png-v1")}`);
 
-		// Skipped warning surfaces in Problems.
+		// Skipped warning surfaces in Problems, which stays closed until the counter opens it.
+		const counter = await waitFor(() => {
+			const button = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
+			if (!button) throw new Error("problem counts missing");
+			return button;
+		});
+		expect(document.querySelector("[data-problems]")).toBeNull();
+		fireEvent.click(counter);
 		await waitFor(() => expect(document.body.textContent).toContain("figures/huge.png was left out: It is larger than 20 MB."));
 
 		// Toggle sidebar closed, verify tooltip & localStorage persistence.
@@ -308,8 +376,8 @@ describe("LaTeX folder in OpenFile", () => {
 		expect(document.querySelector('[data-document-sidebar="latex"]')).toBeNull();
 		expect(localStorage.getItem("pika:folder-sidebar")).toBe("closed");
 
-		// MachineBar hides on local folder when idle and up to date (nothing to report, no dropdown).
-		await waitFor(() => expect(document.querySelector("[data-latex-status]")).toBeNull());
+		// The status line stays truthful when idle and up to date.
+		await waitFor(() => expect(document.querySelector('[data-latex-status="idle"] [role="status"]')?.textContent).toBe("Up to date"));
 
 		// Narrow pane (<1180px) defaults closed when no saved preference.
 		cleanup();
@@ -341,35 +409,163 @@ describe("LaTeX folder in OpenFile", () => {
 		expect(screen.getByRole("button", { name: "Files and outline" }).getAttribute("aria-expanded")).toBe("true");
 	}, 20_000);
 
-	it("suppresses duplicate Out of date when errors exist, makes the toolbar error pill jump to the first error, and clips Monaco above Problems", async () => {
+	it("shows Last good preview when errors exist, opens the problems list from its counter, jumps to the first error, and clips Monaco above Problems", async () => {
 		const { store } = await mountLatexFolder({
 			openPath: MAIN_PATH,
 			compileOk: false,
 			diagnostics: [{ severity: "error", message: "Undefined control sequence \\badcmd", hints: [], file: "sections/intro.tex", line: 2 }],
 		});
 
-		// Toolbar error pill is a clickable button that jumps to sections/intro.tex.
-		const errorPill = await waitFor(
+		// The status line carries the error count and says the preview is the last good one.
+		const errorCount = await waitFor(
 			() => {
-				const btn = document.querySelector<HTMLButtonElement>('button[data-typst-status="ready"]');
-				expect(btn).toBeTruthy();
-				expect(btn!.textContent).toContain("1 error");
-				return btn!;
+				const el = document.querySelector("[data-problem-errors]");
+				expect(el?.textContent).toBe("1");
+				return el!;
 			},
 			{ timeout: 10_000 },
 		);
-		// MachineBar does not show duplicate "Out of date".
-		expect(document.querySelector("[data-latex-status]")).toBeNull();
+		expect(errorCount.closest("[data-problem-counts]")).toBeTruthy();
+		expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Compile failed");
+		// Problems stay closed until opened from the counter.
+		expect(document.querySelector("[data-problems]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-problem-counts]")!);
+
 		// SourceEditor wrapper has min-h-0 and overflow-hidden so Monaco shrinks above Problems.
 		const editorEl = document.querySelector<HTMLElement>("[data-source-editor]");
 		expect(editorEl?.className).toContain("overflow-hidden");
 		expect(editorEl?.parentElement?.className).toContain("overflow-hidden");
 		expect(editorEl?.parentElement?.className).toContain("min-h-0");
 
-		// Clicking the toolbar error pill jumps to sections/intro.tex.
-		fireEvent.click(errorPill);
+		// Opening the first problem jumps to sections/intro.tex.
+		const problem = await waitFor(() => {
+			const row = document.querySelector<HTMLButtonElement>("[data-problems] li button");
+			if (!row) throw new Error("problem row missing");
+			return row;
+		});
+		fireEvent.click(problem);
 		await waitFor(() => expect(document.querySelector("[data-file-path]")?.textContent).toContain("sections/intro.tex"));
 		expect(store.tab(`file:${INTRO_PATH}`)).toBeTruthy();
+	}, 20_000);
+
+	it("explains an offline empty preview without misleading zero problem counts", async () => {
+		await mountLatexFolder({ canCompileLatex: false });
+		await waitFor(() =>
+			expect(document.querySelector('[data-latex-status="offline"] [role="status"]')?.textContent).toBe("Compiler offline"),
+		);
+		const empty = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-preview-empty]");
+			if (!el) throw new Error("empty preview note missing");
+			return el;
+		});
+		expect(empty.textContent).toContain("No online LaTeX compiler machine is connected. You can still edit and comment.");
+		expect(document.querySelector("[data-problem-counts]")).toBeNull();
+		// The offline result reports `milliseconds: 0`; never present it as a compile duration.
+		fireEvent.click(document.querySelector("[data-latex-status]")!);
+		await waitFor(() => expect(document.querySelector("[data-compile-description]")).toBeTruthy());
+		expect(document.querySelector("[data-compile-meta]")).toBeNull();
+		expect(document.querySelector("[data-compile-popover]")?.textContent).not.toContain("Compiled in");
+	}, 20_000);
+
+	it("feeds the Code status bar instead of stacking a second status line in Code mode", async () => {
+		await mountLatexFolder({ codeShell: true, openPath: MAIN_PATH });
+		const status = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-code-status-bar] [data-latex-status]");
+			if (!el) throw new Error("document compile status missing from the Code status bar");
+			return el;
+		});
+		expect(document.querySelectorAll("[data-code-status-bar]")).toHaveLength(1);
+		expect(document.querySelector("[data-document-status-line]")).toBeNull();
+		expect(status.closest("[data-code-status-bar]")).toBeTruthy();
+		// Problems stay in the Code bar's own counter.
+		expect(document.querySelector("[data-code-status-bar] [data-problem-counts]")).toBeNull();
+		expect(document.querySelector("[data-code-status-bar] [data-status-problems]")).toBeTruthy();
+	}, 20_000);
+
+	it("scopes Code status bar portal and diagnostics to the focused split pane and keeps the active owner on unmount", async () => {
+		const { rerenderView } = await mountLatexFolder({
+			codeShell: true,
+			openPath: MAIN_PATH,
+			secondOpenPath: INTRO_PATH,
+		});
+		await waitFor(() => expect(document.querySelectorAll('[data-document-canvas="latex"]')).toHaveLength(2), { timeout: 10_000 });
+		await waitFor(() => expect(document.querySelectorAll("[data-code-status-bar] [data-typst-status]")).toHaveLength(1), {
+			timeout: 10_000,
+		});
+		await waitFor(() => expect(getDocumentProblems()?.path).toContain("main.tex"));
+
+		// Focus a Monaco code pane: no document portal, its live caret is visible, and document diagnostics are silent.
+		act(() =>
+			setActiveEditorStatus({
+				nodeId: "node-local",
+				tabKey: "file:/repo/script.ts",
+				path: "/repo/script.ts",
+				line: 7,
+				column: 3,
+				selectedChars: 0,
+				selectedLines: 0,
+				insertSpaces: true,
+				tabSize: 2,
+				eol: "LF",
+				encoding: "UTF-8",
+				languageId: "typescript",
+				languageLabel: "TypeScript",
+			}),
+		);
+		act(() => rerenderView({ focused: "code" }));
+		await waitFor(() => expect(document.querySelectorAll("[data-code-status-bar] [data-typst-status]")).toHaveLength(0));
+		expect(document.querySelector("[data-code-status-bar] [data-status-cursor]")?.textContent).toContain("Ln 7, Col 3");
+		expect(getDocumentProblems()).toBeNull();
+
+		// Focus the second document: only its portal and diagnostics win.
+		act(() => rerenderView({ focused: "second" }));
+		await waitFor(() => expect(document.querySelectorAll("[data-code-status-bar] [data-typst-status]")).toHaveLength(1), {
+			timeout: 10_000,
+		});
+		expect(document.querySelector("[data-code-status-bar] [data-status-cursor]")).toBeNull();
+		await waitFor(() => expect(getDocumentProblems()?.path).toContain("sections/intro.tex"));
+
+		// Focus the first again, then close the unfocused second split: the active split keeps its bar and diagnostics.
+		act(() => rerenderView({ focused: "first" }));
+		await waitFor(() => expect(getDocumentProblems()?.path).toContain("main.tex"), { timeout: 10_000 });
+		act(() => rerenderView({ focused: "first", hideSecond: true }));
+		await waitFor(() => expect(document.querySelectorAll('[data-document-canvas="latex"]')).toHaveLength(1));
+		expect(document.querySelectorAll("[data-code-status-bar] [data-typst-status]")).toHaveLength(1);
+		expect(getDocumentProblems()?.path).toContain("main.tex");
+		expect(document.querySelector("[data-document-status-line]")).toBeNull();
+	}, 20_000);
+
+	it("toggles the active document Problems drawer from the Code status bar diagnostics count", async () => {
+		await mountLatexFolder({
+			codeShell: true,
+			openPath: MAIN_PATH,
+			compileOk: false,
+			diagnostics: [
+				{ severity: "error", message: "Undefined control sequence \\badcmd", hints: [], file: "sections/intro.tex", line: 2 },
+				{ severity: "warning", message: "Overfull \\hbox", hints: [], file: "main.tex", line: 1 },
+			],
+		});
+		const button = await waitFor(
+			() => {
+				const el = document.querySelector<HTMLButtonElement>("[data-code-status-bar] [data-status-problems]");
+				if (!el) throw new Error("Code diagnostics counter missing");
+				expect(el.querySelector("[data-status-errors]")?.textContent).toBe("1");
+				expect(el.querySelector("[data-status-warnings]")?.textContent).toBe("1");
+				return el;
+			},
+			{ timeout: 10_000 },
+		);
+		expect(button.getAttribute("aria-expanded")).toBe("false");
+		expect(document.querySelector("[data-problems]")).toBeNull();
+
+		fireEvent.click(button);
+		await waitFor(() => expect(document.querySelector("[data-problems]")?.textContent).toContain("\\badcmd"));
+		expect(document.querySelector("[data-problems]")?.textContent).toContain("Overfull \\hbox");
+		expect(button.getAttribute("aria-expanded")).toBe("true");
+
+		fireEvent.click(button);
+		await waitFor(() => expect(document.querySelector("[data-problems]")).toBeNull());
+		expect(button.getAttribute("aria-expanded")).toBe("false");
 	}, 20_000);
 
 	it("shows a plain-English upgrade hint on an older node without latex-folder capability", async () => {
@@ -379,7 +575,9 @@ describe("LaTeX folder in OpenFile", () => {
 		});
 		const bar = document.querySelector("[data-latex-status]");
 		expect(bar?.getAttribute("data-latex-status")).toBe("upgrade");
-		expect(bar?.textContent).toContain("Update Pika on Mac Studio to compile LaTeX folders.");
+		expect(bar?.textContent).toContain("Update Pika on Mac Studio");
+		fireEvent.click(bar!);
+		await waitFor(() => expect(document.body.textContent).toContain("Update Pika on Mac Studio to compile LaTeX folders."));
 		expect(compileCalls).toHaveLength(0);
 	}, 20_000);
 
@@ -396,6 +594,14 @@ describe("LaTeX folder in OpenFile", () => {
 			diagnostics: [{ severity: "error", message: "Undefined control sequence \\badcmd", hints: [], file: "sections/intro.tex", line: 2 }],
 			agents,
 		});
+
+		// Problems stay closed until the error count opens them.
+		const counter = await waitFor(() => {
+			const button = document.querySelector<HTMLButtonElement>("[data-problem-counts]");
+			if (!button) throw new Error("problem counts missing");
+			return button;
+		});
+		fireEvent.click(counter);
 
 		// Fix with agent on subfile error.
 		const fixButton = await screen.findByRole("button", { name: /Fix with agent/i }, { timeout: 10_000 });
@@ -654,7 +860,7 @@ describe("LaTeX folder in OpenFile", () => {
 			compileResponse: () => nextCompile,
 		});
 		await waitFor(() => expect(compileCalls.some((call) => call.main === "main.tex")).toBe(true), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 page"), {
+		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Up to date"), {
 			timeout: 10_000,
 		});
 
@@ -706,9 +912,15 @@ describe("LaTeX folder in OpenFile", () => {
 			rerenderView({});
 		});
 		await waitFor(() => expect(compileCalls.length).toBeGreaterThan(beforeErr), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+		await waitFor(() => expect(document.querySelector("[data-problem-errors]")?.textContent).toBe("1"), {
 			timeout: 10_000,
 		});
+		await waitFor(
+			() => expect(document.querySelector('[data-typst-status="ready"] [role="status"]')?.textContent).toBe("Last good preview"),
+			{
+				timeout: 10_000,
+			},
+		);
 
 		fireEvent.click(document.querySelector("[data-file-menu]")!);
 		const errorSaveItem = await waitFor(() => {
@@ -731,7 +943,7 @@ describe("LaTeX folder in OpenFile", () => {
 			diagnostics: [{ severity: "error", message: "Missing \\begin{document}", file: "main.tex", line: 1, hints: [] }],
 		});
 		await waitFor(() => expect(failCalls.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
-		await waitFor(() => expect(document.querySelector('[data-typst-status="ready"]')?.textContent).toContain("1 error"), {
+		await waitFor(() => expect(document.querySelector("[data-problem-errors]")?.textContent).toBe("1"), {
 			timeout: 10_000,
 		});
 		fireEvent.click(document.querySelector("[data-file-menu]")!);

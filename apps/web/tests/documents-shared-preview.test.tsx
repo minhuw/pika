@@ -59,12 +59,16 @@ function show(state: Partial<SourceState>) {
 	const locate = vi.fn<() => Promise<EngineRect[]>>();
 	const session = { doc } as unknown as DocumentSession;
 	const patch = (change: Partial<SourceState>) => store.set({ ...store.get(), ...change });
+	const viewInfo = createStore<import("../src/documents/modes/source/controller").SourceViewInfo>({});
 	const controller = {
 		session,
 		mode: { words: {}, files: { language: () => "typst" } },
 		state: store,
+		viewInfo,
 		engine: { locate },
 		patch,
+		patchView: (change: Partial<import("../src/documents/modes/source/controller").SourceViewInfo>) =>
+			viewInfo.set({ ...viewInfo.get(), ...change }),
 	} as unknown as SourceController;
 	const shell = {
 		readOnly: false,
