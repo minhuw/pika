@@ -1,5 +1,6 @@
 import type { RootContent } from "mdast";
 import type { Node } from "prosemirror-model";
+import { frontMatterOf } from "../links.ts";
 import { collectRefs, hasDefinitions, NO_REFS, parsePart, type Refs, span } from "../parse.ts";
 import { type Info, newlines, projectBlock } from "./project.ts";
 import { schema } from "./schema.ts";
@@ -26,8 +27,6 @@ export interface Block {
 
 /** A child of the rich document: a block of the source, or an empty paragraph at `at`. */
 export type Slot = { block: Block } | { at: number };
-
-const FRONT_MATTER = /^---[ \t]*\r?\n(?:[\w-]+[ \t]*:[\s\S]*?\r?\n)?---[ \t]*(?=\r?\n|$)/;
 
 /**
  * The rich view of one state of the Markdown source, and the way between positions in the two. Immutable. `update`
@@ -83,12 +82,12 @@ export class RichDocument {
 		let first = blocks.findIndex((block) => block.to >= change.from);
 		if (first === -1) first = blocks.length;
 		first = Math.max(0, first - 1);
-		// Front matter exists only at the start; whether it does is decided there.
-		if (first === 0) {
-			const front = blocks[0]?.info.from === 0 && blocks[0].node.attrs.kind === "front-matter";
-			if (front !== (frontMatter(source) !== undefined)) return RichDocument.parse(source);
-			if (front && change.from <= blocks[0].to) return RichDocument.parse(source);
-			if (front) first = 1;
+		// Front matter exists only at the start, but the line that ends it can be written anywhere.
+		const front = blocks[0]?.info.from === 0 && blocks[0].node.attrs.kind === "front-matter";
+		if (front !== (frontMatter(source) !== undefined)) return RichDocument.parse(source);
+		if (first === 0 && front) {
+			if (change.from <= blocks[0].to) return RichDocument.parse(source);
+			first = 1;
 		}
 		let after = blocks.findIndex((block) => block.from > change.to);
 		if (after === -1) after = blocks.length;
@@ -215,10 +214,10 @@ function lineStart(source: string, offset: number): number {
 }
 
 function frontMatter(source: string): Block | undefined {
-	const match = FRONT_MATTER.exec(source);
-	if (!match) return undefined;
-	const to = match[0].length;
-	const node = schema.nodes.raw_block.create({ source: match[0], kind: "front-matter" });
+	const text = frontMatterOf(source);
+	if (text === "") return undefined;
+	const to = text.length;
+	const node = schema.nodes.raw_block.create({ source: text, kind: "front-matter" });
 	return { from: 0, to, node, parsed: node, info: { from: 0, to }, defines: false };
 }
 

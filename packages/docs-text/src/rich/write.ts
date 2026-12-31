@@ -36,6 +36,7 @@ export interface Written {
 /**
  * Turns an edit of the rich document into a change of the source: the smallest one of a list of candidates that,
  * parsed again, says what the edited document says. Text outside the change is not looked at, let alone rewritten.
+ * Text that reads `[[Title]]` is escaped: only a `wikilink` node is a link.
  */
 export function writeEdit(before: RichDocument, edited: Node): Written | undefined {
 	if (edited === before.doc || edited.eq(before.doc)) return undefined;
@@ -59,11 +60,16 @@ function size({ from, to, insert }: Change): number {
 	return to - from + insert.length;
 }
 
+/** A wikilink is not the same as text that reads like it. */
+function wordsOf(node: Node): string {
+	return node.textBetween(0, node.content.size, "", ({ type, attrs }) => (type.name === "wikilink" ? `\ufffc${attrs.target}` : ""));
+}
+
 function similarity(a: Node, b: Node): number {
 	const start = a.content.findDiffStart(b.content);
 	if (start === null) return Number.POSITIVE_INFINITY;
 	const end = a.content.findDiffEnd(b.content);
-	const text = a.textContent === b.textContent ? 1e9 : 0;
+	const text = wordsOf(a) === wordsOf(b) ? 1e9 : 0;
 	return text + start + (end ? a.content.size - end.a : 0);
 }
 

@@ -191,3 +191,9 @@ it("declares the settings that keep Word out of its compatibility mode", () => {
 		'Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"',
 	);
 });
+
+it("writes a link to a document that is not chosen yet as the text it shows", () => {
+	const { body } = partsOf("# About [[Road map|the plan]]\n\nSee **[[Road map#Next]]** and [it](#about-the-plan).\n\n| [[A\\|b]] |\n| --- |\n");
+	expect(textOf(body)).toBe("About the planSee Road map and it.b");
+	expect(body).toContain('<w:hyperlink w:anchor="heading_1">');
+});

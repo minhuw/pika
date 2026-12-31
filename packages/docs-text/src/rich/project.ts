@@ -2,7 +2,7 @@ import { decodeNamedCharacterReference } from "decode-named-character-reference"
 import type { BlockContent, DefinitionContent, List, ListItem, Nodes, PhrasingContent, RootContent, Table, Text } from "mdast";
 import type { Mark, Node } from "prosemirror-model";
 import { type Refs, span } from "../parse.ts";
-import { schema } from "./schema.ts";
+import { schema, wikilinkNode } from "./schema.ts";
 
 /**
  * Where a rich node lives in the Markdown source, as offsets from the start of its top-level block. `children` runs
@@ -489,6 +489,9 @@ function phrasing(context: Context, children: readonly PhrasingContent[], marks:
 				out.leaf(schema.nodes.math_inline.create({ tex: node.value, display }, null, marks), from, to);
 				break;
 			}
+			case "wikilink":
+				out.leaf(wikilinkNode(source.slice(from, to), marks), from, to);
+				break;
 			case "footnoteReference":
 			case "imageReference":
 				verbatim();

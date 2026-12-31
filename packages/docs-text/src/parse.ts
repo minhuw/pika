@@ -6,32 +6,34 @@ import { cjkFriendlyExtension } from "micromark-extension-cjk-friendly";
 import { gfmStrikethroughCjkFriendly } from "micromark-extension-cjk-friendly-gfm-strikethrough";
 import { gfmAutolinkLiteral } from "micromark-extension-gfm-autolink-literal";
 import { gfmFootnote } from "micromark-extension-gfm-footnote";
-import { gfmTable } from "micromark-extension-gfm-table";
 import { gfmTaskListItem } from "micromark-extension-gfm-task-list-item";
 import { math } from "micromark-extension-math";
 import type { Extension } from "micromark-util-types";
 import { mathTextExtension } from "./math-text.ts";
+import { tableExtension, wikilinkExtension, wikilinkFromMarkdown } from "./wikilink-syntax.ts";
 
 /**
  * The one Markdown dialect of text documents: CommonMark and GFM, `$` math, and emphasis that also closes next to
  * Chinese punctuation (`**注意：**请` is bold). `~x~` stays text, because Chinese ranges are written `5~10`.
+ * `[[Title]]` is a link to another document.
  */
 const syntax: Extension[] = [
 	gfmAutolinkLiteral(),
 	gfmFootnote(),
-	gfmTable(),
+	tableExtension(),
 	gfmTaskListItem(),
 	cjkFriendlyExtension(),
 	gfmStrikethroughCjkFriendly({ singleTilde: false }),
 	{ flow: math().flow },
 	mathTextExtension,
+	wikilinkExtension,
 ];
 
 /** Without tree transforms: those create nodes that have no position in the source. */
 function withoutTransforms(extensions: FromMarkdownExtension[]): FromMarkdownExtension[] {
 	return extensions.map(({ transforms: _transforms, ...rest }) => rest);
 }
-const tree: FromMarkdownExtension[] = withoutTransforms([...(gfmFromMarkdown() as FromMarkdownExtension[]), mathFromMarkdown()]);
+const tree: FromMarkdownExtension[] = withoutTransforms([...(gfmFromMarkdown() as FromMarkdownExtension[]), mathFromMarkdown(), wikilinkFromMarkdown]);
 
 /** Closes whatever a prelude opened, so that the text after it starts at the top level. */
 const PRELUDE_END = "\n\n<!-- -->\n\n";

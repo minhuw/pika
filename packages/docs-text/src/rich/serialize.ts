@@ -293,7 +293,11 @@ function write(nodes: readonly Node[], open: readonly Mark[], place: Place): str
 	while (index < nodes.length) {
 		const rest = nodes[index].marks.filter((mark) => !mark.isInSet(open));
 		if (rest.length === 0) {
-			pieces.push({ text: leaf(nodes[index], place), emphasis: false });
+			const text = leaf(nodes[index], place);
+			const last = pieces[pieces.length - 1]?.text ?? "";
+			// `[[1]](u)` is a web link with brackets in its text.
+			const isTarget = text.startsWith("(") && (place.spelling?.expand(last) ?? last).endsWith("]]");
+			pieces.push({ text: isTarget ? `\\${text}` : text, emphasis: false });
 			index++;
 			continue;
 		}
@@ -397,6 +401,9 @@ function leaf(node: Node, place: Place): string {
 		}
 		case "raw_inline":
 			return node.attrs.source;
+		case "wikilink":
+			// Other programs end the cell at a bare pipe.
+			return place.cell ? node.attrs.raw.replace(/(?<!\\)\|/g, "\\|") : node.attrs.raw;
 		default:
 			throw new Error(`No Markdown form for ${node.type.name}`);
 	}

@@ -1,7 +1,7 @@
 import type { Mark, Node } from "prosemirror-model";
 
 /** Attributes that say how something is written, not what it is. */
-const FORM = new Set(["tight", "marker", "form"]);
+const FORM = new Set(["tight", "marker", "form", "raw"]);
 
 /**
  * Whether two rich documents say the same. They then also have the same positions. Three differences are allowed,

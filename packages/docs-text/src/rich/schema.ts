@@ -1,4 +1,5 @@
-import { type DOMOutputSpec, type MarkSpec, type NodeSpec, Schema } from "prosemirror-model";
+import { type DOMOutputSpec, type Mark, type MarkSpec, type Node, type NodeSpec, Schema } from "prosemirror-model";
+import { parseDocumentHref, parseWikilink } from "../wikilink.ts";
 
 /**
  * The rich view's document. Every node has a Markdown form, so the schema is also the list of what a text document can
@@ -172,7 +173,27 @@ const nodes = {
 		parseDOM: [{ tag: "span[data-raw]", getAttrs: (dom) => ({ source: (dom as HTMLElement).getAttribute("data-raw") }) }],
 		toDOM: (node): DOMOutputSpec => ["span", { "data-raw": node.attrs.source }, node.attrs.source],
 	},
+	/** `[[Target#Heading|Alias]]`: a link to a document that nobody has chosen yet. `raw` is its source; the other attributes are read from it. */
+	wikilink: {
+		attrs: { target: {}, heading: { default: null }, alias: { default: null }, raw: {} },
+		inline: true,
+		group: "inline",
+		atom: true,
+		leafText: (node) => node.attrs.raw,
+		parseDOM: [
+			{
+				tag: "span[data-wikilink]",
+				getAttrs: (dom) => wikilinkAttrs((dom as HTMLElement).getAttribute("data-wikilink") ?? "") ?? false,
+			},
+		],
+		toDOM: (node): DOMOutputSpec => ["span", { "data-wikilink": node.attrs.raw }, node.attrs.raw],
+	},
 } satisfies Record<string, NodeSpec>;
+
+function wikilinkAttrs(raw: string): { target: string; heading: string | null; alias: string | null; raw: string } | null {
+	const link = parseWikilink(raw);
+	return link && { target: link.target, heading: link.heading ?? null, alias: link.alias ?? null, raw };
+}
 
 function cell(tag: "td" | "th", tableRole: string): NodeSpec {
 	return {
@@ -196,7 +217,10 @@ function cell(tag: "td" | "th", tableRole: string): NodeSpec {
 /** Outermost first: the order in which nested marks are written. */
 const marks = {
 	link: {
-		/** `auto`: a bare URL the parser linked; its text is its source. `ref`: the label of a reference link. */
+		/**
+		 * `auto`: a bare URL the parser linked; its text is its source. `ref`: the label of a reference link. A link to a document
+		 * has the `href` `doc:cloud:<id>`, and its element the id in `data-document`.
+		 */
 		attrs: { href: {}, title: { default: null }, auto: { default: false }, ref: { default: null } },
 		inclusive: false,
 		parseDOM: [
@@ -205,7 +229,11 @@ const marks = {
 				getAttrs: (dom) => ({ href: (dom as HTMLElement).getAttribute("href"), title: (dom as HTMLElement).getAttribute("title") }),
 			},
 		],
-		toDOM: (mark): DOMOutputSpec => ["a", { href: mark.attrs.href, title: mark.attrs.title, rel: "noopener noreferrer" }, 0],
+		toDOM: (mark): DOMOutputSpec => {
+			const document = parseDocumentHref(mark.attrs.href);
+			const attrs = { href: mark.attrs.href, title: mark.attrs.title, rel: "noopener noreferrer" };
+			return ["a", document ? { ...attrs, "data-document": document.id } : attrs, 0];
+		},
 	},
 	strong: {
 		parseDOM: [
@@ -232,3 +260,10 @@ const marks = {
 } satisfies Record<string, MarkSpec>;
 
 export const schema = new Schema<keyof typeof nodes, keyof typeof marks>({ nodes, marks });
+
+/** The node of a whole `[[…]]`. */
+export function wikilinkNode(raw: string, marks?: readonly Mark[]): Node {
+	const attrs = wikilinkAttrs(raw);
+	if (!attrs) throw new Error(`Not a wikilink: ${raw.slice(0, 200)}`);
+	return schema.nodes.wikilink.create(attrs, null, marks);
+}

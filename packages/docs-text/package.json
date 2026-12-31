@@ -7,6 +7,7 @@
 	"license": "MIT",
 	"exports": {
 		".": "./src/index.ts",
+		"./links": "./src/links.ts",
 		"./merge": "./src/merge.ts",
 		"./rich": "./src/rich/index.ts",
 		"./docx": "./src/docx.ts"

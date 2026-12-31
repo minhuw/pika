@@ -52,6 +52,8 @@ function leafText({ type, attrs }: RichNode): string {
 		case "raw_inline":
 		case "raw_block":
 			return attrs.source;
+		case "wikilink":
+			return attrs.raw;
 		case "divider":
 			return "";
 		default:

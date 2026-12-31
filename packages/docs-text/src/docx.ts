@@ -74,7 +74,7 @@ function parseUrl(address: string): URL | undefined {
 /** The anchor GitHub gives a heading; repeated ones are numbered by the caller. */
 function slug(heading: Node): string {
 	return heading
-		.textBetween(0, heading.content.size, "", (leaf) => (leaf.type.name === "math_inline" ? leaf.attrs.tex : ""))
+		.textBetween(0, heading.content.size, "", (leaf) => (leaf.type.name === "math_inline" ? leaf.attrs.tex : leaf.type.name === "wikilink" ? plain(leaf) : ""))
 		.trim()
 		.toLowerCase()
 		.replace(/[^\p{L}\p{Nd}\p{M}_ -]/gu, "")
@@ -331,6 +331,7 @@ class Writer {
 		switch (node.type.name) {
 			case "text":
 			case "raw_inline":
+			case "wikilink":
 				return run(plain(node), props);
 			case "hard_break":
 				return "<w:r><w:br/></w:r>";
@@ -365,6 +366,8 @@ function plain(node: Node): string {
 	switch (node.type.name) {
 		case "raw_inline":
 			return node.attrs.source;
+		case "wikilink":
+			return node.attrs.alias ?? node.attrs.target;
 		case "image":
 			return `[${node.attrs.alt || "Image"}: ${node.attrs.src}]`;
 		default:
