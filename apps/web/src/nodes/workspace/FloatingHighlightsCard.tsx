@@ -1,22 +1,8 @@
 /** Floating top-right Session Inspector window for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
-import {
-	ArrowUpRight,
-	ChevronRight,
-	FileDiff,
-	GitBranch,
-	GitFork,
-	Hash,
-	ListChecks,
-	MessageSquare,
-	Plus,
-	RotateCw,
-	Square,
-	Terminal,
-	Wrench,
-	X,
-} from "lucide-react";
+import { ArrowUpRight, ChevronRight, GitBranch, Hash, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { threadSelectionKey } from "../../components/messenger/helpers";
@@ -171,8 +157,14 @@ function worktreeBadgeTone(status: OrchestrationWorktreeStatus): string {
 	}
 }
 
-const HIGHLIGHT_ROW_BTN =
-	"w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover";
+const HIGHLIGHT_ROW_CLS = "h-7 w-full gap-1.5 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
+const HIGHLIGHT_ROW_STACK_BASE = "w-full min-w-0 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
+const HIGHLIGHT_ICON_SLOT = "inline-flex w-3.5 shrink-0 items-center justify-center";
+const HIGHLIGHT_REVEAL =
+	"[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/sec:opacity-100 [@media(hover:hover)]:group-focus-within/sec:opacity-100";
+const HIDE_ON_ROW_HOVER = "[@media(hover:hover)]:group-hover/row:opacity-0 [@media(hover:hover)]:group-focus-within/row:opacity-0";
+const ROW_ACTIONS_CLS =
+	"absolute top-0 right-1 flex h-7 items-center gap-0.5 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within/row:pointer-events-auto [@media(hover:hover)]:group-focus-within/row:opacity-100 [@media(hover:hover)]:group-hover/row:pointer-events-auto [@media(hover:hover)]:group-hover/row:opacity-100";
 
 function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 	for (const k of keys) {
@@ -194,10 +186,23 @@ function DiffStatBadges({ insertions, deletions }: { insertions: number | undefi
 	const del = posNum(deletions);
 	if (!ins && !del) return null;
 	return (
-		<span className="shrink-0 font-sans text-meta font-medium tnum">
+		<span className="shrink-0 font-sans text-meta font-normal tnum">
 			{ins > 0 && <span className="text-green">+{ins}</span>}
 			{ins > 0 && del > 0 ? " " : null}
-			{del > 0 && <span className="text-red">-{del}</span>}
+			{del > 0 && <span className="text-red">−{del}</span>}
+		</span>
+	);
+}
+
+function QuietDiffStat({ insertions, deletions }: { insertions: number | undefined; deletions: number | undefined }) {
+	const ins = posNum(insertions);
+	const del = posNum(deletions);
+	if (!ins && !del) return null;
+	return (
+		<span className="shrink-0 font-sans text-meta text-muted tnum">
+			{ins > 0 ? `+${ins}` : ""}
+			{ins > 0 && del > 0 ? " " : ""}
+			{del > 0 ? `−${del}` : ""}
 		</span>
 	);
 }
@@ -228,28 +233,30 @@ function HighlightsSection(props: {
 	children: ReactNode;
 }) {
 	return (
-		<section className="px-3 py-3" data-highlights-section={props.sectionKey}>
+		<section className="group/sec" data-highlights-section={props.sectionKey}>
 			<Collapsible open={props.open} onOpenChange={props.onOpenChange}>
-				<div className="flex items-center justify-between gap-2">
+				<div className="flex min-h-11 items-center justify-between gap-1 px-2 sm:min-h-0 sm:h-6">
 					<CollapsibleTrigger
 						type="button"
 						data-highlights-toggle={props.sectionKey}
-						className="group/hdr -mx-1 flex min-w-0 flex-1 items-center gap-2 rounded-sm px-1 py-0.5 text-left transition-colors outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
+						className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-sm text-left transition-colors duration-[120ms] outline-none hover:bg-menu-hi focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph sm:h-6"
 					>
-						<span className="inline-flex min-w-0 items-center gap-1.5">
-							<ChevronRight
-								{...uiIcon(14)}
-								className={cn("shrink-0 text-subtle transition-transform duration-[120ms]", props.open && "rotate-90")}
-							/>
-							<h3 className="font-sans text-meta font-medium text-subtle">{props.title}</h3>
-							{props.count !== undefined && (
-								<span className="shrink-0 font-sans text-meta text-subtle tnum">{props.count}</span>
+						<h3 className="min-w-0 truncate font-sans text-meta font-medium text-subtle">{props.title}</h3>
+						{props.count !== undefined && <span className="shrink-0 font-sans text-meta text-subtle tnum">{props.count}</span>}
+						<ChevronRight
+							{...uiIcon(14)}
+							className={cn(
+								"shrink-0 text-subtle transition-transform duration-[120ms]",
+								props.open && "rotate-90",
+								props.open && HIGHLIGHT_REVEAL,
 							)}
-						</span>
+						/>
 					</CollapsibleTrigger>
 					{props.right && <div className="flex shrink-0 items-center gap-1.5">{props.right}</div>}
 				</div>
-				<CollapsiblePanel className="my-0 py-0">{props.children}</CollapsiblePanel>
+				<CollapsiblePanel className="my-0 py-0">
+					<div className="mt-0.5 flex flex-col gap-0.5">{props.children}</div>
+				</CollapsiblePanel>
 			</Collapsible>
 		</section>
 	);
@@ -279,7 +286,7 @@ function StopTaskMiniButton(props: {
 			className="hover:bg-red/10 hover:text-red"
 			size="icon-xs"
 		>
-			{props.stopping ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} fill="currentColor" stroke="none" className="shrink-0 p-0.5" />}
+			{props.stopping ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} className="shrink-0" />}
 		</IconButton>
 	);
 }
@@ -292,21 +299,22 @@ function DescendantSubRows<T extends { label: string; status: string; worktreeBr
 }) {
 	if (props.items.length === 0) return null;
 	return (
-		<ul className="space-y-0.5 pl-4">
+		<ul className="flex flex-col gap-0.5 pl-4">
 			{props.items.map((item) => {
 				const id = props.getKey(item);
 				return (
 					<li key={id} {...{ [props.itemAttrName]: id }}>
 						<Pressable
+							variant="row"
 							type="button"
 							onClick={() => props.onSelect(item)}
 							{...(item.worktreeBranch ? tip(`${item.label} (${item.worktreeBranch})`) : {})}
-							className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-hover"
+							className={HIGHLIGHT_ROW_CLS}
 						>
-							<span className="inline-flex min-w-0 items-center gap-2 font-reading text-meta text-muted hover:text-ink">
-								<span className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
-								<span className="truncate">{item.label}</span>
+							<span className={HIGHLIGHT_ICON_SLOT}>
+								<span className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
 							</span>
+							<span className="min-w-0 flex-1 truncate">{item.label}</span>
 							<span className={cn("shrink-0 font-sans text-meta", statusTextTone(item.status))}>{item.status}</span>
 						</Pressable>
 					</li>
@@ -373,6 +381,10 @@ export function FloatingHighlightsCard({
 	const hudCtx = useHudTelemetry();
 	const narrowViewport = useMediaQuery(NARROW_INSPECTOR_QUERY);
 	const paneAnchorRef = useRef<HTMLSpanElement>(null);
+	const asideRef = useRef<HTMLElement | null>(null);
+	const restoreFocusRef = useRef<HTMLElement | null>(null);
+	const floatingOpenRef = useRef(false);
+	const drilldownRef = useRef<InspectorDrilldownState>(null);
 	const [paneWidth, setPaneWidth] = useState(() => (typeof window === "undefined" ? 1024 : window.innerWidth));
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
 	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({
@@ -429,6 +441,44 @@ export function FloatingHighlightsCard({
 		setDrilldown(null);
 	}, [targetAgentId]);
 
+	const narrow = forceSheet || narrowViewport || paneWidth < (drilldown ? NARROW_INSPECTOR_DRILLDOWN_PANE_PX : NARROW_INSPECTOR_PANE_PX);
+	const floatingOpen = open && !narrow;
+
+	// The floating overview has no visible title bar or close button, so opening it moves focus from the opener
+	// into the aside (Escape then closes the inspector instead of reaching the composer) and closing restores it.
+	useEffect(() => {
+		if (!floatingOpen) return;
+		const aside = asideRef.current;
+		if (!floatingOpenRef.current) {
+			const active = document.activeElement;
+			restoreFocusRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+			aside?.focus({ preventScroll: true });
+		}
+		floatingOpenRef.current = true;
+		return () => {
+			floatingOpenRef.current = false;
+			const restore = restoreFocusRef.current;
+			restoreFocusRef.current = null;
+			const active = document.activeElement;
+			const focusInside =
+				!active || active === document.body || active === document.documentElement || active === aside || Boolean(aside?.contains(active));
+			if (restore?.isConnected && focusInside) restore.focus({ preventScroll: true });
+		};
+	}, [floatingOpen]);
+
+	// Overview rows and drilldown back buttons unmount on transition; keep keyboard focus inside the aside so Escape keeps working.
+	useEffect(() => {
+		if (drilldownRef.current === drilldown) return;
+		drilldownRef.current = drilldown;
+		if (!floatingOpen) return;
+		const aside = asideRef.current;
+		if (!aside) return;
+		const active = document.activeElement;
+		if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
+			aside.focus({ preventScroll: true });
+		}
+	}, [drilldown, floatingOpen]);
+
 	const isStoppingTarget = (target: StopTaskTarget) => {
 		const key = stopTaskTargetKey(target);
 		return Boolean(mutationMeta?.stoppingTasks.has(key)) || localStopping.has(key);
@@ -460,18 +510,26 @@ export function FloatingHighlightsCard({
 	if (!open) return null;
 
 	const setSectionOpen = (key: CollapsibleSectionKey, isOpen: boolean) => setCollapsedSections((cur) => ({ ...cur, [key]: !isOpen }));
+	const cap = <T,>(sec: CollapsibleSectionKey, list: readonly T[], limit = MAX_PREVIEW_ROWS) =>
+		expandedLists[sec] || list.length <= limit + 1 ? list : list.slice(0, limit);
 	const renderSeeAll = (section: CollapsibleSectionKey, total: number, limit = MAX_PREVIEW_ROWS) =>
-		total > limit ? (
-			<Button
-				variant="ghost"
-				size="xs"
+		total > limit + 1 ? (
+			<Pressable
+				variant="row"
 				type="button"
+				aria-expanded={Boolean(expandedLists[section])}
 				onClick={() => setExpandedLists((cur) => ({ ...cur, [section]: !cur[section] }))}
 				data-highlights-see-all={section}
-				className="mt-1 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-ui font-normal text-subtle transition-colors hover:text-ink "
+				className="h-7 w-full gap-1.5 rounded-sm px-2 text-meta text-subtle duration-[120ms] select-none hover:bg-menu-hi hover:text-ink"
 			>
-				{expandedLists[section] ? "Show less" : `See all (${total})`}
-			</Button>
+				<span className={HIGHLIGHT_ICON_SLOT}>
+					<ChevronRight
+						{...uiIcon(14)}
+						className={cn("shrink-0 text-subtle transition-transform duration-[120ms]", expandedLists[section] && "rotate-90")}
+					/>
+				</span>
+				<span>{expandedLists[section] ? "Fewer" : `${total - limit} more`}</span>
+			</Pressable>
 		) : null;
 
 	const resolvedOrchState = stream?.orchestrationState ?? propOrchestrationState;
@@ -524,7 +582,7 @@ export function FloatingHighlightsCard({
 	const hasChatroomsSection = chatroomsList.length > 0 || Boolean(onSelectChatroom);
 	const totalMemoryNotes = memory.totalScopeNotes > 0 ? memory.totalScopeNotes : memory.totalAllNotes;
 	const memoryBadgeCount = memory.recentlyReferred.length > 0 ? memory.recentlyReferred.length : totalMemoryNotes;
-	const hasMemorySection = memoryBadgeCount > 0 || Boolean(onOpenMemory);
+	const hasMemorySection = memoryBadgeCount > 0;
 	const processList = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
 	const filesList = changedFiles ?? [];
 	const hasAnySection =
@@ -537,19 +595,21 @@ export function FloatingHighlightsCard({
 
 	const totalInsertions = filesList.reduce((acc, f) => acc + posNum(f.insertions), 0);
 	const totalDeletions = filesList.reduce((acc, f) => acc + posNum(f.deletions), 0);
-	const cap = <T,>(sec: CollapsibleSectionKey, list: readonly T[], limit = MAX_PREVIEW_ROWS) =>
-		expandedLists[sec] ? list : list.slice(0, limit);
 	const isDrilledDown = drilldown !== null;
 	const now = Date.now();
 
 	const inspectorMode = drilldown ? drilldown.kind : "overview";
-	const narrow =
-		forceSheet || narrowViewport || paneWidth < (drilldown ? NARROW_INSPECTOR_DRILLDOWN_PANE_PX : NARROW_INSPECTOR_PANE_PX);
 	const paneAnchor = <span ref={paneAnchorRef} hidden aria-hidden="true" data-inspector-anchor="" />;
 	const handleInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-		if (event.key === "Escape" && drilldown) {
+		if (event.key !== "Escape") return;
+		if (drilldown) {
 			event.stopPropagation();
 			setDrilldown(null);
+			return;
+		}
+		if (!narrow) {
+			event.stopPropagation();
+			onClose();
 		}
 	};
 	const inspectorContent = (
@@ -557,6 +617,7 @@ export function FloatingHighlightsCard({
 			{drilldown?.kind === "room" ? (
 				<InspectorRoomDrilldown
 					roomName={drilldown.room}
+					sheet={narrow}
 					onBack={() => setDrilldown(null)}
 					onClose={onClose}
 					{...(onSelectChatroom ? { onOpenFullRoom: (room) => onSelectChatroom(room) } : {})}
@@ -564,6 +625,7 @@ export function FloatingHighlightsCard({
 			) : drilldown?.kind === "memory" ? (
 				<InspectorMemoryDrilldown
 					memory={memory}
+					sheet={narrow}
 					{...(drilldown.noteId ? { initialNoteId: drilldown.noteId } : {})}
 					{...(drilldown.scopeKey ? { initialScopeKey: drilldown.scopeKey } : {})}
 					onBack={() => setDrilldown(null)}
@@ -572,23 +634,27 @@ export function FloatingHighlightsCard({
 				/>
 			) : (
 				<>
-					<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-2 pl-4">
-						<h2 className="truncate font-sans text-ui font-semibold text-ink">Inspector</h2>
-						<IconButton
-							label="Close inspector"
-							type="button"
-							onClick={onClose}
-							data-highlights-close=""
-							{...tip("Hide inspector")}
-							className="max-sm:size-11"
-						>
-							<X {...uiIcon(14)} className="shrink-0" />
-						</IconButton>
-					</div>
+					{narrow ? (
+						<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-2 pl-4">
+							<h2 className="truncate font-sans text-ui font-semibold text-ink">Inspector</h2>
+							<IconButton
+								label="Close inspector"
+								type="button"
+								onClick={onClose}
+								data-highlights-close=""
+								{...tip("Hide inspector")}
+								className="max-sm:size-11"
+							>
+								<X {...uiIcon(14)} className="shrink-0" />
+							</IconButton>
+						</div>
+					) : (
+						<h2 className="sr-only">Inspector</h2>
+					)}
 
-					<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
+					<div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-1.5">
 						{!hasAnySection && (
-							<div className="flex flex-col items-start px-4 py-5" data-highlights-empty="">
+							<div className="flex flex-col items-start px-3 py-4" data-highlights-empty="">
 								<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 								<p className="font-sans text-talk font-medium text-muted">Nothing active</p>
 								<p className="mt-1 font-sans text-meta text-subtle">
@@ -596,13 +662,13 @@ export function FloatingHighlightsCard({
 								</p>
 								{onNewTerminal && (
 									<Button
-										variant="outline"
+										variant="secondary"
 										size="xs"
 										type="button"
 										disabled={!connected}
 										onClick={onNewTerminal}
 										data-highlights-new-terminal=""
-										className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-xs border border-line bg-page px-2 font-sans text-meta font-medium text-ink transition-colors duration-[120ms] hover:bg-hover disabled:opacity-45"
+										className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-sm px-2 font-sans text-meta font-medium text-ink"
 									>
 										<Plus {...uiIcon(14)} />
 										<span>New shell</span>
@@ -636,10 +702,10 @@ export function FloatingHighlightsCard({
 								}
 							>
 								{orchFeed.length > 0 ? (
-									<div className="mt-2">
+									<>
 										{summaryBadges.length > 0 && (
 											<div
-												className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-sans text-meta font-medium tnum"
+												className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-2 font-sans text-meta font-medium tnum"
 												data-highlights-orchestration-summary=""
 												data-highlights-swarm-summary=""
 											>
@@ -650,7 +716,7 @@ export function FloatingHighlightsCard({
 												))}
 											</div>
 										)}
-										<ul className="-mx-1.5 space-y-1">
+										<ul className="flex flex-col gap-0.5">
 											{cap("orchestration", orchFeed, MAX_ORCHESTRATION_PREVIEW).map((entry) => {
 												if (entry.kind === "card") {
 													const { card } = entry;
@@ -683,33 +749,34 @@ export function FloatingHighlightsCard({
 														>
 															<div className="flex items-start gap-1">
 																<Pressable
+																	variant="stack"
 																	type="button"
 																	onClick={() => selectDescendant({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
 																	{...tip(tipText)}
-																	className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
+																	className="min-w-0 flex-1 gap-0 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-menu-hi"
 																>
-																	<div className="flex items-start justify-between gap-2">
-																		<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
+																	<div className="flex h-7 items-center gap-1.5">
+																		<span className={HIGHLIGHT_ICON_SLOT}>
 																			<span
 																				className={cn("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])}
 																				aria-hidden="true"
 																			/>
-																			<span
-																				className={cn(
-																					"truncate",
-																					(card.status === "done" || card.status === "dropped") && "text-muted",
-																					card.status === "dropped" && "line-through",
-																				)}
-																			>
-																				{card.title}
-																			</span>
+																		</span>
+																		<span
+																			className={cn(
+																				"min-w-0 flex-1 truncate",
+																				(card.status === "done" || card.status === "dropped") && "text-muted",
+																				card.status === "dropped" && "line-through",
+																			)}
+																		>
+																			{card.title}
 																		</span>
 																		<span className={cn("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
 																			{card.status}
 																		</span>
 																	</div>
 																	{(card.agent || worker || card.note) && (
-																		<div className="mt-0.5 space-y-0.5 pl-3.5">
+																		<div className="space-y-0.5 pb-1 pl-5">
 																			{(card.agent || worker?.activeTool || worker?.worktree) && (
 																				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-meta text-subtle">
 																					{(card.agent || worker?.role) && (
@@ -744,7 +811,7 @@ export function FloatingHighlightsCard({
 																	)}
 																</Pressable>
 																{stopTarget && canStop && (
-																	<div className="pt-1.5 pr-1">
+																	<div className="flex h-7 shrink-0 items-center pr-1">
 																		<StopTaskMiniButton
 																			disabled={!connected}
 																			stopping={stopping}
@@ -779,16 +846,12 @@ export function FloatingHighlightsCard({
 																	variant="row"
 																	type="button"
 																	onClick={() => selectDescendant({ kind: "herder_run", run })}
-																	className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+																	className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_CLS)}
 																>
-																	<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																		<ListChecks {...uiIcon(14)} className="shrink-0 text-muted" />
-																		<span
-																			className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))}
-																			aria-hidden="true"
-																		/>
-																		<span className="truncate">{run.title}</span>
+																	<span className={HIGHLIGHT_ICON_SLOT}>
+																		<span className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
 																	</span>
+																	<span className="min-w-0 flex-1 truncate">{run.title}</span>
 																	<span className={cn("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
 																</Pressable>
 																{run.running && canStop && (
@@ -843,26 +906,26 @@ export function FloatingHighlightsCard({
 														>
 															<div className="flex items-start gap-1">
 																<Pressable
+																	variant="stack"
 																	type="button"
 																	onClick={() => selectDescendant({ kind: "worker", worker })}
 																	style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
-																	className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
+																	className="min-w-0 flex-1 gap-0 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-menu-hi"
 																>
-																	<div className="flex items-center justify-between gap-2">
-																		<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																			<GitFork {...uiIcon(14)} className="shrink-0 text-muted" />
+																	<div className="flex h-7 items-center gap-1.5">
+																		<span className={HIGHLIGHT_ICON_SLOT}>
 																			<span
-																				className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(worker.status))}
+																				className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(worker.status))}
 																				aria-hidden="true"
 																			/>
-																			<span className="truncate">{worker.label}</span>
 																		</span>
+																		<span className="min-w-0 flex-1 truncate">{worker.label}</span>
 																		<span className={cn("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>
 																			{worker.status}
 																		</span>
 																	</div>
 																	{(worker.activeTool || worker.worktree) && (
-																		<div className="mt-0.5 flex items-center justify-between gap-1.5 pl-6 font-sans text-meta text-subtle">
+																		<div className="flex items-center justify-between gap-1.5 pb-1 pl-5 font-sans text-meta text-subtle">
 																			<span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-meta">
 																				{worker.activeTool && (
 																					<>
@@ -878,7 +941,7 @@ export function FloatingHighlightsCard({
 																	)}
 																</Pressable>
 																{showRowStop && (
-																	<div className="pt-1 pr-1">
+																	<div className="flex h-7 shrink-0 items-center pr-1">
 																		<StopTaskMiniButton
 																			disabled={!connected}
 																			stopping={stopping}
@@ -906,16 +969,15 @@ export function FloatingHighlightsCard({
 																variant="row"
 																type="button"
 																onClick={() => selectDescendant({ kind: "council", council })}
-																className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
+																className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_CLS)}
 															>
-																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																	<MessageSquare {...uiIcon(14)} className="shrink-0 text-muted" />
+																<span className={HIGHLIGHT_ICON_SLOT}>
 																	<span
-																		className={cn("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))}
+																		className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(council.status))}
 																		aria-hidden="true"
 																	/>
-																	<span className="truncate">{council.title}</span>
 																</span>
+																<span className="min-w-0 flex-1 truncate">{council.title}</span>
 																<span className={cn("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
 															</Pressable>
 															{council.running && canStop && (
@@ -949,9 +1011,9 @@ export function FloatingHighlightsCard({
 											})}
 										</ul>
 										{renderSeeAll("orchestration", orchFeed.length, MAX_ORCHESTRATION_PREVIEW)}
-									</div>
+									</>
 								) : (
-									<p className="mt-2 font-sans text-talk text-subtle" data-highlights-swarm-empty="">
+									<p className="px-2 py-1 font-sans text-talk text-subtle" data-highlights-swarm-empty="">
 										Swarm mode active — no tasks or workers yet.
 									</p>
 								)}
@@ -975,120 +1037,123 @@ export function FloatingHighlightsCard({
 											data-highlights-new-terminal=""
 											{...tip("New shell in current worktree")}
 											size="icon-xs"
+											className="-mr-1"
 										>
 											<Plus {...uiIcon(14)} />
 										</IconButton>
 									) : undefined
 								}
 							>
-								<div className="mt-2">
-									<ul className="-mx-1.5 space-y-0.5">
-										{cap("terminals", terminalsList).map((item) => {
-											const { terminal, worktreeLabel, active } = item;
-											const running = terminal.exited === undefined;
-											const exitCode = terminal.exited?.code;
-											const exitSignal = terminal.exited?.signal;
-											const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
-											const label = paneLabel(terminal);
-											const shortCwd = homePath(sanitize(terminal.cwd), home);
-											const statusLabel = running ? fmtRelativeTime(terminal.createdAt) : exitSignal ? exitSignal : `exit ${exitCode ?? 0}`;
-											const tipParts = [
-												label,
-												running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
-												shortCwd,
-												worktreeLabel ? `worktree: ${worktreeLabel}` : "",
-											]
-												.filter(Boolean)
-												.join(" — ");
-											return (
-												<li
-													key={terminal.terminalId}
-													data-highlights-terminal-item={terminal.terminalId}
-													data-terminal-state={running ? "running" : "exited"}
-													className={cn("flex items-start gap-1 rounded-sm transition-colors duration-[120ms]", active && "bg-nav-active")}
-												>
-													<Pressable
-														type="button"
-														onClick={() => onSelectTerminal?.(terminal.terminalId)}
-														aria-current={active ? "true" : undefined}
-														data-highlights-terminal={terminal.terminalId}
-														{...tip(tipParts)}
-														className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
-													>
-														<div className="flex items-center justify-between gap-2">
-															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																<span
-																	className={cn(
-																		"size-1.5 shrink-0 rounded-full",
-																		running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
-																	)}
-																	aria-hidden="true"
-																/>
-																<span className={cn("truncate", !running && "text-muted")}>{label}</span>
-															</span>
-															{statusLabel && (
-																<span className={cn("shrink-0 font-sans text-meta tnum", exitFailed ? "text-red" : "text-subtle")}>
-																	{statusLabel}
-																</span>
-															)}
-														</div>
-														<div className="mt-0.5 flex items-center gap-1.5 pl-3.5 text-meta text-subtle">
-															{terminal.role === SETUP_ROLE && (
-																<span className="shrink-0 rounded-xs bg-hover px-1 py-px font-sans text-meta text-muted">setup</span>
-															)}
-															{worktreeLabel && (
-																<span
-																	className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-sans text-meta text-muted"
-																	data-terminal-worktree=""
-																>
-																	<GitBranch {...uiIcon(14)} className="shrink-0" />
-																	<span className="truncate">{worktreeLabel}</span>
-																</span>
-															)}
-															<span className="min-w-0 truncate font-mono text-meta">{shortCwd}</span>
-														</div>
-													</Pressable>
-													{((!running && onRestartTerminal) || onKillTerminal) && (
-														<div className="flex shrink-0 items-center gap-0.5 pt-1 pr-1">
-															{!running && onRestartTerminal && (
-																<IconButton
-																	label={`Restart terminal ${label}`}
-																	type="button"
-																	disabled={!connected}
-																	onClick={() => onRestartTerminal(terminal)}
-																	data-highlights-restart-terminal={terminal.terminalId}
-																	{...tip("Restart terminal")}
-																	size="icon-xs"
-																>
-																	<RotateCw {...uiIcon(14)} />
-																</IconButton>
-															)}
-															{onKillTerminal && (
-																<IconButton
-																	label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
-																	type="button"
-																	disabled={!connected}
-																	onClick={() => onKillTerminal(terminal)}
-																	data-highlights-kill-terminal={terminal.terminalId}
-																	{...tip(running ? "Kill terminal" : "Remove terminal")}
-																	className="hover:bg-red/10 hover:text-red"
-																	size="icon-xs"
-																>
-																	{running ? (
-																		<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />
-																	) : (
-																		<X {...uiIcon(14)} />
-																	)}
-																</IconButton>
-															)}
-														</div>
+								<ul className="flex flex-col gap-0.5">
+									{cap("terminals", terminalsList).map((item) => {
+										const { terminal, worktreeLabel, active, inCurrentWorktree } = item;
+										const running = terminal.exited === undefined;
+										const exitCode = terminal.exited?.code;
+										const exitSignal = terminal.exited?.signal;
+										const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
+										const label = paneLabel(terminal);
+										const shortCwd = homePath(sanitize(terminal.cwd), home);
+										const statusLabel = running ? shortAgo(terminal.createdAt, now) : exitSignal ? exitSignal : `exit ${exitCode ?? 0}`;
+										const actionCount = Number(!running && Boolean(onRestartTerminal)) + Number(Boolean(onKillTerminal));
+										const hasActions = actionCount > 0;
+										const hasDetail = !inCurrentWorktree && Boolean(worktreeLabel);
+										const tipParts = [
+											label,
+											running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
+											terminal.role === SETUP_ROLE ? "setup" : "",
+											shortCwd,
+											worktreeLabel ? `worktree: ${worktreeLabel}` : "",
+										]
+											.filter(Boolean)
+											.join(" — ");
+										return (
+											<li
+												key={terminal.terminalId}
+												data-highlights-terminal-item={terminal.terminalId}
+												data-terminal-state={running ? "running" : "exited"}
+												className={cn("group/row relative rounded-sm transition-colors duration-[120ms]", active && "bg-soft")}
+											>
+												<Pressable
+													variant="stack"
+													type="button"
+													onClick={() => onSelectTerminal?.(terminal.terminalId)}
+													aria-current={active ? "true" : undefined}
+													data-highlights-terminal={terminal.terminalId}
+													{...tip(tipParts)}
+													className={cn(
+														HIGHLIGHT_ROW_STACK_BASE,
+														hasDetail ? "gap-0" : "h-7 gap-1.5",
+														hasActions && (actionCount > 1 ? "[@media(hover:none)]:pr-14" : "[@media(hover:none)]:pr-8"),
 													)}
-												</li>
-											);
-										})}
-									</ul>
-									{renderSeeAll("terminals", terminalsList.length)}
-								</div>
+												>
+													<span className="flex h-7 items-center gap-1.5">
+														<span className={HIGHLIGHT_ICON_SLOT}>
+															<span
+																className={cn(
+																	"size-1.5 shrink-0 rounded-full",
+																	running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
+																)}
+																aria-hidden="true"
+															/>
+														</span>
+														<span className={cn("min-w-0 flex-1 truncate", !running && "text-muted")}>{label}</span>
+														<span className="grid shrink-0 items-center">
+															<span
+																className={cn(
+																	"col-start-1 row-start-1 justify-self-end font-sans text-meta tnum",
+																	exitFailed ? "text-red" : "text-subtle",
+																	hasActions && HIDE_ON_ROW_HOVER,
+																)}
+															>
+																{statusLabel}
+															</span>
+															{hasActions && (
+																<span aria-hidden="true" className={cn("col-start-1 row-start-1", actionCount > 1 ? "w-12" : "w-6")} />
+															)}
+														</span>
+													</span>
+													{!inCurrentWorktree && worktreeLabel && (
+														<span className="truncate pb-1 pl-5 font-sans text-meta text-subtle" data-terminal-worktree="">
+															{worktreeLabel}
+														</span>
+													)}
+												</Pressable>
+												{hasActions && (
+													<div className={ROW_ACTIONS_CLS}>
+														{!running && onRestartTerminal && (
+															<IconButton
+																label={`Restart terminal ${label}`}
+																type="button"
+																disabled={!connected}
+																onClick={() => onRestartTerminal(terminal)}
+																data-highlights-restart-terminal={terminal.terminalId}
+																{...tip("Restart terminal")}
+																size="icon-xs"
+															>
+																<RotateCw {...uiIcon(14)} />
+															</IconButton>
+														)}
+														{onKillTerminal && (
+															<IconButton
+																label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
+																type="button"
+																disabled={!connected}
+																onClick={() => onKillTerminal(terminal)}
+																data-highlights-kill-terminal={terminal.terminalId}
+																{...tip(running ? "Kill terminal" : "Remove terminal")}
+																className="hover:bg-red/10 hover:text-red"
+																size="icon-xs"
+															>
+																{running ? <Square {...uiIcon(14)} className="shrink-0" /> : <X {...uiIcon(14)} />}
+															</IconButton>
+														)}
+													</div>
+												)}
+											</li>
+										);
+									})}
+								</ul>
+								{renderSeeAll("terminals", terminalsList.length)}
 							</HighlightsSection>
 						)}
 
@@ -1100,29 +1165,33 @@ export function FloatingHighlightsCard({
 								open={!collapsedSections.chatrooms}
 								onOpenChange={(o) => setSectionOpen("chatrooms", o)}
 								right={
-									totalChatroomUnread > 0 ? (
-										<span
-											data-chatrooms-header-unread={totalChatroomUnread}
-											className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
-										>
-											{totalChatroomUnread} new
-										</span>
-									) : chatroomsList.length > 0 && onSelectChatroom ? (
-										<IconButton
-											label="Open Chatrooms"
-											type="button"
-											onClick={() => onSelectChatroom("")}
-											data-highlights-chatrooms-open=""
-											{...tip("Open Chatrooms")}
-											size="icon-xs"
-										>
-											<ArrowUpRight {...uiIcon(14)} />
-										</IconButton>
-									) : undefined
+									<>
+										{totalChatroomUnread > 0 && (
+											<span
+												data-chatrooms-header-unread={totalChatroomUnread}
+												className="shrink-0 font-sans text-meta font-medium text-blue tnum"
+											>
+												{totalChatroomUnread} new
+											</span>
+										)}
+										{chatroomsList.length > 0 && onSelectChatroom && (
+											<IconButton
+												label="Open Chatrooms"
+												type="button"
+												onClick={() => onSelectChatroom("")}
+												data-highlights-chatrooms-open=""
+												{...tip("Open Chatrooms")}
+												size="icon-xs"
+												className={cn("-mr-1", HIGHLIGHT_REVEAL)}
+											>
+												<ArrowUpRight {...uiIcon(14)} />
+											</IconButton>
+										)}
+									</>
 								}
 							>
 								{chatroomsList.length === 0 ? (
-									<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-chatrooms-empty="">
+									<div className="flex h-7 items-center justify-between gap-2 px-2" data-highlights-chatrooms-empty="">
 										<span className="truncate font-sans text-meta text-subtle">
 											{inspectorChatrooms.loading ? "Loading…" : "No rooms yet"}
 										</span>
@@ -1133,7 +1202,7 @@ export function FloatingHighlightsCard({
 												type="button"
 												onClick={() => onSelectChatroom("")}
 												data-highlights-chatrooms-open=""
-												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-menu-hi hover:text-ink max-sm:h-11"
 											>
 												<span>Open</span>
 												<ArrowUpRight {...uiIcon(14)} />
@@ -1141,87 +1210,68 @@ export function FloatingHighlightsCard({
 										)}
 									</div>
 								) : (
-									<div className="mt-2 space-y-1">
+									<ul className="flex flex-col gap-0.5">
 										{cap("chatrooms", chatroomsList).map((room) => {
 											const cleanRoom = sanitize(room.room.replace(/^#/, ""));
 											const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
 											const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
-											const rich = room.unread > 0 || Boolean(cleanPreview);
-											const relTime = fmtRelativeTime(room.lastAt);
+											const unread = room.unread > 0;
+											const relTime = typeof room.lastAt === "number" && Number.isFinite(room.lastAt) ? shortAgo(room.lastAt, now) : "";
 											const roomKey = threadSelectionKey({ kind: "room", room: room.room.trim().replace(/^#/, "") });
+											const hasPreview = unread && Boolean(cleanPreview || relTime);
+											const tipText = `#${cleanRoom} — ${room.peerCount} ${room.peerCount === 1 ? "agent" : "agents"}${room.isRep ? ", rep: you" : ""}`;
 											return (
-												<Pressable
-													key={room.room}
-													type="button"
-													onClick={() => {
-														if (api) setDrilldown({ kind: "room", room: room.room });
-														else onSelectChatroom?.(room.room);
-													}}
-													data-highlights-chatroom={room.room}
-													className={cn(
-														"-mx-1.5 w-[calc(100%+12px)] rounded-sm px-2 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11",
-														rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
-													)}
-												>
-													{rich ? (
-														<>
-															<div className="flex items-center justify-between gap-1.5">
-																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-																	<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
-																		{room.unread > 0 && (
-																			<span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />
-																		)}
-																		<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
-																	</span>
-																	<span className="truncate">#{cleanRoom}</span>
-																</span>
-																{room.unread > 0 && (
-																	<span
-																		data-chatroom-unread={room.unread}
-																		className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue tnum"
-																	>
+												<li key={room.room}>
+													<Pressable
+														variant="stack"
+														type="button"
+														onClick={() => {
+															if (api) setDrilldown({ kind: "room", room: room.room });
+															else onSelectChatroom?.(room.room);
+														}}
+														data-highlights-chatroom={room.room}
+														{...tip(tipText)}
+														className={cn(HIGHLIGHT_ROW_STACK_BASE, hasPreview ? "gap-0" : "h-7 gap-1.5")}
+													>
+														<span className="flex h-7 items-center gap-1.5">
+															<span className={HIGHLIGHT_ICON_SLOT}>
+																{unread ? (
+																	<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
+																) : (
+																	<Hash {...uiIcon(14)} className="shrink-0 text-subtle" />
+																)}
+															</span>
+															<span className={cn("min-w-0 flex-1 truncate", unread && "font-medium")}>{cleanRoom}</span>
+															<span className="flex shrink-0 items-center gap-1.5 font-sans text-meta text-subtle tnum">
+																<ThreadDraft threadKey={roomKey} />
+																{unread ? (
+																	<span data-chatroom-unread={room.unread} className="font-medium text-blue">
 																		{room.unread} new
 																	</span>
+																) : relTime ? (
+																	<span>{relTime}</span>
+																) : null}
+															</span>
+														</span>
+														{hasPreview && (
+															<span className="flex items-center gap-1.5 pb-1 pl-5">
+																{cleanPreview && (
+																	<span className="min-w-0 flex-1 truncate font-reading text-meta text-muted" data-chatroom-preview="">
+																		{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
+																		{cleanSender ? ": " : ""}
+																		{cleanPreview}
+																	</span>
 																)}
-															</div>
-															{cleanPreview && (
-																<p className="mt-0.5 truncate pl-4 font-reading text-meta text-muted" data-chatroom-preview="">
-																	{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
-																	{cleanSender ? ": " : ""}
-																	{cleanPreview}
-																</p>
-															)}
-															<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-meta text-subtle tnum">
-																<span>
-																	{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
-																	{room.isRep ? ", rep: you" : ""}
-																</span>
-																<span className="flex shrink-0 gap-2">
-																	<ThreadDraft threadKey={roomKey} />
-																	{relTime && <span>{relTime}</span>}
-																</span>
-															</div>
-														</>
-													) : (
-														<>
-															<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-																<Hash {...uiIcon(14)} className="shrink-0 text-muted" />
-																<span className="truncate">#{cleanRoom}</span>
+																{relTime && <span className="shrink-0 font-sans text-meta text-subtle tnum">{relTime}</span>}
 															</span>
-															<span className="flex shrink-0 gap-2 font-sans text-meta text-subtle tnum">
-																<ThreadDraft threadKey={roomKey} />
-																<span>
-																	{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
-																</span>
-															</span>
-														</>
-													)}
-												</Pressable>
+														)}
+													</Pressable>
+												</li>
 											);
 										})}
-										{renderSeeAll("chatrooms", chatroomsList.length)}
-									</div>
+									</ul>
 								)}
+								{renderSeeAll("chatrooms", chatroomsList.length)}
 							</HighlightsSection>
 						)}
 
@@ -1233,118 +1283,102 @@ export function FloatingHighlightsCard({
 								open={!collapsedSections.memory}
 								onOpenChange={(o) => setSectionOpen("memory", o)}
 								right={
-									memory.hasSessionSave ? (
-										<span
-											data-memory-header-saved=""
-											className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green"
-										>
-											saved
-										</span>
-									) : totalMemoryNotes > 0 ? (
-										<IconButton
-											label="Browse memory"
-											type="button"
-											onClick={() => setDrilldown({ kind: "memory" })}
-											data-highlights-memory-browse=""
-											{...tip("Browse all memory")}
-											size="icon-xs"
-										>
-											<ArrowUpRight {...uiIcon(14)} />
-										</IconButton>
-									) : undefined
+									<IconButton
+										label="Browse memory"
+										type="button"
+										onClick={() => setDrilldown({ kind: "memory" })}
+										data-highlights-memory-browse=""
+										{...tip("Browse all memory")}
+										size="icon-xs"
+										className={cn("-mr-1", HIGHLIGHT_REVEAL)}
+									>
+										<ArrowUpRight {...uiIcon(14)} />
+									</IconButton>
 								}
 							>
 								{memory.recentlyReferred.length === 0 ? (
-									<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-memory-empty="">
+									<div className="flex h-7 items-center justify-between gap-2 px-2" data-highlights-memory-empty="">
 										<span className="truncate font-sans text-meta text-subtle">
-											{memory.loading ? "Loading…" : totalMemoryNotes > 0 ? "None referred recently" : "No notes yet"}
+											{memory.loading ? "Loading…" : "None referred recently"}
 										</span>
-										{totalMemoryNotes > 0 ? (
-											<Button
-												variant="ghost"
-												size="xs"
+										{totalMemoryNotes > 0 && (
+											<Pressable
+												variant="row"
 												type="button"
 												onClick={() => setDrilldown({ kind: "memory" })}
 												data-highlights-memory-all=""
-												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+												className="h-6 w-auto shrink-0 gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted hover:bg-menu-hi hover:text-ink"
 											>
 												<span>Browse ({totalMemoryNotes})</span>
-											</Button>
-										) : onOpenMemory ? (
-											<Button
-												variant="ghost"
-												size="xs"
-												type="button"
-												onClick={() => onOpenMemory()}
-												data-highlights-memory-open=""
-												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
-											>
-												<span>Manage</span>
 												<ArrowUpRight {...uiIcon(14)} />
-											</Button>
-										) : null}
+											</Pressable>
+										)}
 									</div>
 								) : (
-									<div className="mt-2 space-y-1">
-										{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
-											const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
-											const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
-											return (
-												<Pressable
-													key={item.id}
-													type="button"
-													onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
-													data-highlights-memory={item.id}
-													className="-mx-1.5 block w-[calc(100%+12px)] rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11"
-												>
-													<div className="flex items-center justify-between gap-2">
-														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
-															<span
-																aria-hidden="true"
-																className={cn(
-																	"size-1.5 shrink-0 rounded-full",
-																	item.sessionAction === "saved"
-																		? "bg-green-glyph"
-																		: item.sessionAction === "read"
-																			? "bg-blue-glyph"
-																			: "bg-subtle",
-																)}
-															/>
-															<span className="truncate">{item.title}</span>
-														</span>
-														{item.sessionAction ? (
-															<span
-																className={cn(
-																	"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
-																	item.sessionAction === "saved" ? "bg-green-soft text-green" : "bg-blue-soft text-blue",
-																)}
-															>
-																{item.sessionAction}
+									<>
+										<ul className="flex flex-col gap-0.5">
+											{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
+												const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
+												const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
+												const tipText = [
+													scopeTag,
+													item.hook,
+													item.tier === "archival" ? "archival" : "",
+													item.provenance ? `by ${item.provenance}` : "",
+												]
+													.filter(Boolean)
+													.join(" — ");
+												return (
+													<li key={item.id}>
+														<Pressable
+															variant="row"
+															type="button"
+															onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
+															data-highlights-memory={item.id}
+															{...tip(tipText)}
+															className={HIGHLIGHT_ROW_CLS}
+														>
+															<span className={HIGHLIGHT_ICON_SLOT}>
+																<span
+																	aria-hidden="true"
+																	className={cn(
+																		"size-1.5 shrink-0 rounded-full",
+																		item.sessionAction === "saved"
+																			? "bg-green-glyph"
+																			: item.sessionAction === "read"
+																				? "bg-blue-glyph"
+																				: "bg-subtle",
+																	)}
+																/>
 															</span>
-														) : (
-															when && <span className="shrink-0 font-sans text-meta text-subtle tnum">{when}</span>
-														)}
-													</div>
-													<div className="mt-0.5 flex items-center justify-between gap-2 pl-3.5 font-sans text-meta text-subtle">
-														<span className="truncate">{scopeTag}</span>
-														{item.sessionAction && when && <span className="shrink-0 tnum">{when}</span>}
-													</div>
-												</Pressable>
-											);
-										})}
+															<span className="min-w-0 flex-1 truncate">{item.title}</span>
+															{item.sessionAction === "saved" ? (
+																<span className="shrink-0 font-sans text-meta text-green">saved</span>
+															) : item.sessionAction === "read" ? (
+																<span className="shrink-0 font-sans text-meta text-subtle">read</span>
+															) : when ? (
+																<span className="shrink-0 font-sans text-meta text-subtle tnum">{when}</span>
+															) : null}
+														</Pressable>
+													</li>
+												);
+											})}
+										</ul>
 										{totalMemoryNotes > Math.min(MAX_MEMORY_OVERVIEW_ROWS, memory.recentlyReferred.length) && (
-											<Button
-												variant="ghost"
-												size="xs"
+											<Pressable
+												variant="row"
 												type="button"
 												onClick={() => setDrilldown({ kind: "memory" })}
 												data-highlights-memory-all=""
-												className="mt-0.5 inline-flex items-center rounded-sm px-1 py-0.5 font-sans text-meta font-normal text-subtle transition-colors hover:text-ink max-sm:h-11"
+												className="h-7 w-full gap-1.5 rounded-sm px-2 text-meta text-subtle duration-[120ms] select-none hover:bg-menu-hi hover:text-ink"
 											>
-												Browse all ({totalMemoryNotes})
-											</Button>
+												<span className={HIGHLIGHT_ICON_SLOT}>
+													<ArrowUpRight {...uiIcon(14)} className="shrink-0 text-subtle" />
+												</span>
+												<span>Browse all ({totalMemoryNotes})</span>
+											</Pressable>
 										)}
-									</div>
+									</>
 								)}
 							</HighlightsSection>
 						)}
@@ -1357,25 +1391,27 @@ export function FloatingHighlightsCard({
 								open={!collapsedSections.processes}
 								onOpenChange={(o) => setSectionOpen("processes", o)}
 							>
-								<div className="mt-2">
-									<ul className="-mx-1.5 space-y-0.5">
-										{cap("processes", processList).map((proc, index) => {
-											const id = strOf(proc, "id", "name") || `proc-${index}`;
-											const label = strOf(proc, "name", "command", "label") || id;
-											const status = strOf(proc, "status", "state") || "running";
-											return (
-												<li key={id} className="flex items-center justify-between gap-2 rounded-sm px-2 py-1" data-highlights-process={id}>
-													<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-														<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
-														<span className="truncate">{label}</span>
-													</span>
-													<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
-												</li>
-											);
-										})}
-									</ul>
-									{renderSeeAll("processes", processList.length)}
-								</div>
+								<ul className="flex flex-col gap-0.5">
+									{cap("processes", processList).map((proc, index) => {
+										const id = strOf(proc, "id", "name") || `proc-${index}`;
+										const label = strOf(proc, "name", "command", "label") || id;
+										const status = strOf(proc, "status", "state") || "running";
+										return (
+											<li
+												key={id}
+												data-highlights-process={id}
+												className="flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui text-ink hover:bg-menu-hi"
+											>
+												<span className={HIGHLIGHT_ICON_SLOT}>
+													<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
+												</span>
+												<span className="min-w-0 flex-1 truncate">{label}</span>
+												<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
+											</li>
+										);
+									})}
+								</ul>
+								{renderSeeAll("processes", processList.length)}
 							</HighlightsSection>
 						)}
 
@@ -1390,28 +1426,27 @@ export function FloatingHighlightsCard({
 									(totalInsertions > 0 || totalDeletions > 0) && <DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />
 								}
 							>
-								<div className="mt-2">
-									<div className="-mx-1.5 space-y-0.5">
-										{cap("changes", filesList).map((file) => (
+								<ul className="flex flex-col gap-0.5">
+									{cap("changes", filesList).map((file) => (
+										<li key={file.path}>
 											<Pressable
 												variant="row"
-												key={file.path}
 												type="button"
 												onClick={() => onSelectChangedFile?.(file.path)}
 												data-highlights-file={file.path}
 												{...tip(sanitize(file.path))}
-												className={HIGHLIGHT_ROW_BTN}
+												className={HIGHLIGHT_ROW_CLS}
 											>
-												<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-ui text-ink">
-													<FileDiff {...uiIcon(14)} className="shrink-0 text-muted" />
-													<span className="truncate">{basenameOf(file.path)}</span>
+												<span className={HIGHLIGHT_ICON_SLOT}>
+													<FileTypeIcon path={file.path} size={14} />
 												</span>
-												<DiffStatBadges insertions={file.insertions} deletions={file.deletions} />
+												<span className="min-w-0 flex-1 truncate">{basenameOf(file.path)}</span>
+												<QuietDiffStat insertions={file.insertions} deletions={file.deletions} />
 											</Pressable>
-										))}
-									</div>
-									{renderSeeAll("changes", filesList.length)}
-								</div>
+										</li>
+									))}
+								</ul>
+								{renderSeeAll("changes", filesList.length)}
 							</HighlightsSection>
 						)}
 					</div>
@@ -1434,7 +1469,7 @@ export function FloatingHighlightsCard({
 				>
 					<SheetContent
 						side="right"
-						aria-label="Session inspector"
+						aria-label="Inspector"
 						data-floating-highlights=""
 						data-inspector-floating=""
 						data-inspector-mode={inspectorMode}
@@ -1452,13 +1487,15 @@ export function FloatingHighlightsCard({
 		<>
 			{paneAnchor}
 			<aside
-				aria-label="Session inspector"
+				ref={asideRef}
+				tabIndex={-1}
+				aria-label="Inspector"
 				data-floating-highlights=""
 				data-inspector-floating=""
 				data-inspector-mode={inspectorMode}
 				onKeyDown={handleInspectorKeyDown}
 				className={cn(
-					"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden surface-popover rounded-md border border-line bg-float text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
+					"surface-popover pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden text-ui text-ink outline-none select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
 					isDrilledDown ? "w-[min(360px,calc(100%-24px))]" : "w-[288px]",
 					className,
 				)}

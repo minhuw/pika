@@ -1,6 +1,6 @@
 import { QueryClientContext } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUp, Check, Copy, ExternalLink, X } from "lucide-react";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowUp, ArrowUpRight, Check, Copy, ExternalLink, X } from "lucide-react";
+import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { formatError, names, senderName, threadSelectionKey } from "../../components/messenger/helpers";
@@ -23,13 +23,119 @@ import type { InspectorMemoryData, InspectorMemoryItem } from "./inspectorMemory
 const MINI_ROOM_LIMIT = 30;
 const DEFAULT_LIMIT_LINES = 200;
 
+interface DrilldownOpenFull {
+	label: string;
+	shortLabel: string;
+	tipText: string;
+	dataAttrName: string;
+	dataAttrValue: string;
+	onClick: () => void;
+}
+
+function DrilldownHeader({
+	sheet,
+	title,
+	meta,
+	onBack,
+	onClose,
+	openFull,
+}: {
+	sheet: boolean;
+	title: string;
+	meta?: ReactNode;
+	onBack: () => void;
+	onClose: () => void;
+	openFull?: DrilldownOpenFull;
+}) {
+	if (sheet) {
+		return (
+			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line pr-2 pl-2">
+				<div className="flex min-w-0 items-center gap-1.5">
+					<IconButton
+						label="Back to Inspector"
+						type="button"
+						onClick={onBack}
+						data-inspector-back=""
+						{...tip("Back to Inspector")}
+						className="max-sm:size-11"
+					>
+						<ArrowLeft {...uiIcon(14)} />
+					</IconButton>
+					<span className="truncate font-sans text-ui font-semibold text-ink">{title}</span>
+					{meta}
+				</div>
+				<div className="flex shrink-0 items-center gap-0.5">
+					{openFull && (
+						<Button
+							variant="ghost"
+							size="xs"
+							type="button"
+							onClick={openFull.onClick}
+							aria-label={openFull.label}
+							{...{ [openFull.dataAttrName]: openFull.dataAttrValue }}
+							{...tip(openFull.tipText)}
+							className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
+						>
+							<span>{openFull.shortLabel}</span>
+							<ExternalLink {...uiIcon(14)} />
+						</Button>
+					)}
+					<IconButton
+						label="Close inspector"
+						type="button"
+						onClick={onClose}
+						data-highlights-close=""
+						{...tip("Hide inspector")}
+						className="max-sm:size-11"
+					>
+						<X {...uiIcon(14)} />
+					</IconButton>
+				</div>
+			</div>
+		);
+	}
+	return (
+		<div className="flex shrink-0 items-center justify-between gap-1 px-1.5 pt-1.5">
+			<div className="flex h-7 min-w-0 flex-1 items-center gap-1">
+				<IconButton
+					label="Back to Inspector"
+					type="button"
+					onClick={onBack}
+					data-inspector-back=""
+					{...tip("Back to Inspector")}
+					size="icon-xs"
+				>
+					<ArrowLeft {...uiIcon(14)} />
+				</IconButton>
+				<span className="min-w-0 truncate font-sans text-ui font-medium text-ink">{title}</span>
+				{meta}
+			</div>
+			{openFull && (
+				<IconButton
+					label={openFull.label}
+					type="button"
+					onClick={openFull.onClick}
+					size="icon-xs"
+					{...{ [openFull.dataAttrName]: openFull.dataAttrValue }}
+					{...tip(openFull.tipText)}
+					className="-mr-1"
+				>
+					<ArrowUpRight {...uiIcon(14)} />
+				</IconButton>
+			)}
+		</div>
+	);
+}
+
 export function InspectorRoomDrilldown({
 	roomName,
+	sheet = false,
 	onBack,
 	onClose,
 	onOpenFullRoom,
 }: {
 	roomName: string;
+	sheet?: boolean;
 	onBack: () => void;
 	onClose: () => void;
 	onOpenFullRoom?: (room: string) => void;
@@ -135,53 +241,31 @@ export function InspectorRoomDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-room-view={cleanRoom}>
-			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line pr-2 pl-2">
-				<div className="flex min-w-0 items-center gap-1.5">
-					<IconButton
-						label="Back to Inspector"
-						type="button"
-						onClick={onBack}
-						data-inspector-back=""
-						{...tip("Back to Inspector")}
-						className="max-sm:size-11"
-					>
-						<ArrowLeft {...uiIcon(14)} />
-					</IconButton>
-					<span className="truncate font-sans text-ui font-semibold text-ink">#{sanitize(cleanRoom)}</span>
-					{room && (
+			<DrilldownHeader
+				sheet={sheet}
+				title={`#${sanitize(cleanRoom)}`}
+				meta={
+					room ? (
 						<span className="shrink-0 font-sans text-meta text-subtle tnum">
 							{onlineCount}/{room.members.length}
 						</span>
-					)}
-				</div>
-				<div className="flex shrink-0 items-center gap-0.5">
-					{onOpenFullRoom && (
-						<Button
-							variant="ghost"
-							size="xs"
-							type="button"
-							onClick={() => onOpenFullRoom(cleanRoom)}
-							aria-label={`Open #${cleanRoom} full view`}
-							data-inspector-open-full-room={cleanRoom}
-							{...tip("Open full Chatrooms view")}
-							className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
-						>
-							<span>Full</span>
-							<ExternalLink {...uiIcon(14)} />
-						</Button>
-					)}
-					<IconButton
-						label="Close inspector"
-						type="button"
-						onClick={onClose}
-						data-highlights-close=""
-						{...tip("Hide inspector")}
-						className="max-sm:size-11"
-					>
-						<X {...uiIcon(14)} />
-					</IconButton>
-				</div>
-			</div>
+					) : undefined
+				}
+				onBack={onBack}
+				onClose={onClose}
+				{...(onOpenFullRoom
+					? {
+							openFull: {
+								label: `Open #${cleanRoom} full view`,
+								shortLabel: "Full",
+								tipText: "Open full Chatrooms view",
+								dataAttrName: "data-inspector-open-full-room",
+								dataAttrValue: cleanRoom,
+								onClick: () => onOpenFullRoom(cleanRoom),
+							},
+						}
+					: {})}
+			/>
 
 			<div ref={feedRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5 select-text" data-inspector-room-feed="">
 				{loading && messages.length === 0 ? (
@@ -221,7 +305,7 @@ export function InspectorRoomDrilldown({
 
 			{api && (
 				<form
-					className="shrink-0 space-y-1.5 border-t border-line bg-page px-3 py-2"
+					className="shrink-0 space-y-1.5 border-t border-line px-3 py-2"
 					onSubmit={(event) => {
 						event.preventDefault();
 						void handleSend();
@@ -267,7 +351,7 @@ export function InspectorRoomDrilldown({
 							})}
 						</div>
 					)}
-					<div className="flex min-h-7 items-center gap-1.5 rounded-sm border border-line bg-raised px-2 py-1 focus-within:border-blue-glyph">
+					<div className="flex min-h-7 items-center gap-1.5 rounded-sm border border-line bg-soft px-2 py-1 focus-within:border-blue-glyph">
 						<Textarea
 							{...fieldProps}
 							ref={inputRef}
@@ -325,12 +409,12 @@ function MemoryNoteDrillCard({
 	const refTime = note.referredAt > 0 ? shortAgo(note.referredAt, now) : shortAgo(Date.parse(note.updatedAt) || now, now);
 	const scopeTag = note.scopeKind === "room" ? `#${note.scopeLabel}` : note.scopeLabel;
 	return (
-		<div className="rounded-sm bg-soft/75 transition-colors duration-[120ms] hover:bg-soft" data-inspector-memory-card={note.id}>
+		<div className={cn("rounded-sm transition-colors duration-[120ms]", expanded && "bg-soft")} data-inspector-memory-card={note.id}>
 			<Pressable
 				type="button"
 				onClick={onToggle}
 				aria-expanded={expanded}
-				className="flex w-full flex-col gap-1 rounded-sm px-2.5 py-2 text-left max-sm:min-h-11 items-stretch"
+				className="flex w-full flex-col items-stretch gap-1 rounded-sm px-2 py-2 text-left transition-colors duration-[120ms] hover:bg-menu-hi max-sm:min-h-11"
 			>
 				<div className="flex items-start justify-between gap-2">
 					<span className="font-reading text-ui leading-[1.35] font-medium text-ink">{note.title}</span>
@@ -353,7 +437,7 @@ function MemoryNoteDrillCard({
 			</Pressable>
 
 			{expanded && (
-				<div className="border-t border-line/70 px-2.5 pt-2 pb-2.5 select-text">
+				<div className="px-2 pt-1 pb-2 select-text">
 					{note.body ? (
 						<div className="max-h-48 overflow-y-auto font-reading text-meta leading-[1.55] text-ink">
 							<Markdown text={note.body} />
@@ -388,6 +472,7 @@ function scopeTabLabel(scope: MemoryScopeSummary): string {
 
 export function InspectorMemoryDrilldown({
 	memory,
+	sheet = false,
 	initialNoteId,
 	initialScopeKey,
 	onBack,
@@ -395,6 +480,7 @@ export function InspectorMemoryDrilldown({
 	onOpenFullMemory,
 }: {
 	memory: InspectorMemoryData;
+	sheet?: boolean;
 	initialNoteId?: string;
 	initialScopeKey?: string;
 	onBack: () => void;
@@ -443,50 +529,26 @@ export function InspectorMemoryDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-memory-view="">
-			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line pr-2 pl-2">
-				<div className="flex min-w-0 items-center gap-1.5">
-					<IconButton
-						label="Back to Inspector"
-						type="button"
-						onClick={onBack}
-						data-inspector-back=""
-						{...tip("Back to Inspector")}
-						className="max-sm:size-11"
-					>
-						<ArrowLeft {...uiIcon(14)} />
-					</IconButton>
-					<span className="truncate font-sans text-ui font-semibold text-ink">Memory</span>
-				</div>
-				<div className="flex shrink-0 items-center gap-0.5">
-					{onOpenFullMemory && (
-						<Button
-							variant="ghost"
-							size="xs"
-							type="button"
-							onClick={() => onOpenFullMemory(manageScopeKey)}
-							aria-label="Open Memory in Archive"
-							data-inspector-open-full-memory=""
-							{...tip("Open Memory & Dream history")}
-							className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
-						>
-							<span>Manage</span>
-							<ExternalLink {...uiIcon(14)} />
-						</Button>
-					)}
-					<IconButton
-						label="Close inspector"
-						type="button"
-						onClick={onClose}
-						data-highlights-close=""
-						{...tip("Hide inspector")}
-						className="max-sm:size-11"
-					>
-						<X {...uiIcon(14)} />
-					</IconButton>
-				</div>
-			</div>
+			<DrilldownHeader
+				sheet={sheet}
+				title="Memory"
+				onBack={onBack}
+				onClose={onClose}
+				{...(onOpenFullMemory
+					? {
+							openFull: {
+								label: "Open Memory in Archive",
+								shortLabel: "Manage",
+								tipText: "Open Memory & Dream history",
+								dataAttrName: "data-inspector-open-full-memory",
+								dataAttrValue: "",
+								onClick: () => onOpenFullMemory(manageScopeKey),
+							},
+						}
+					: {})}
+			/>
 
-			<Tabs value={activeTab} onValueChange={setActiveTab} className="shrink-0 overflow-x-auto border-b border-line px-3 py-1.5">
+			<Tabs value={activeTab} onValueChange={setActiveTab} className="shrink-0 overflow-x-auto border-b border-line px-1.5 py-1.5">
 				<TabsList variant="pill" aria-label="Memory scopes" className="gap-1">
 					<TabsTab value="__recent__" data-memory-scope-tab="recent" className="h-6 shrink-0 px-2 text-meta max-sm:h-11">
 						<span>Recent</span>
@@ -512,7 +574,7 @@ export function InspectorMemoryDrilldown({
 				</TabsList>
 			</Tabs>
 
-			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-1.5">
 				{rawList.length > 4 && (
 					<Input
 						type="search"

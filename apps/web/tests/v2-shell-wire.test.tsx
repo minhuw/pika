@@ -278,10 +278,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		const cardClasses = card.className.split(/\s+/);
 		for (const cls of [
 			"surface-popover",
-			"rounded-md",
-			"border",
-			"border-line",
-			"bg-float",
+			"pointer-events-auto",
 			"absolute",
 			"top-3",
 			"right-3",
@@ -290,10 +287,16 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			"max-h-[calc(100%-24px)]",
 			"flex-col",
 			"overflow-hidden",
+			"text-ui",
+			"text-ink",
+			"select-none",
 		])
 			expect(cardClasses).toContain(cls);
-		for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
+		for (const cls of ["rounded-md", "border", "border-line", "bg-float", "h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
 			expect(cardClasses).not.toContain(cls);
+		expect(card.querySelector(".divide-y")).toBeNull();
+		expect(card.querySelector("[data-highlights-close]")).toBeNull();
+		expect(card.querySelector("h2")?.className).toContain("sr-only");
 		const canvas = card.parentElement as HTMLElement;
 		expect(canvas.className).toContain("relative");
 		expect(canvas.className).toContain("min-h-0");
@@ -327,6 +330,22 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		await waitForEl("[data-floating-highlights]");
 		fireEvent.keyDown(window, toggleKey);
 		await waitGone("[data-floating-highlights]");
+	});
+
+	it("moves focus into the floating Inspector opened from a running composer, closes on Escape without aborting, and restores focus", async () => {
+		const ctx = await mountWiredWorkspace();
+		const composer = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		composer.focus();
+		expect(document.activeElement).toBe(composer);
+		fireEvent.click(q("[data-toggle-highlights]")!);
+		const card = await waitForEl("[data-floating-highlights]");
+		expect(card.contains(document.activeElement)).toBe(true);
+		expect(document.activeElement).not.toBe(composer);
+
+		fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+		await waitGone("[data-floating-highlights]");
+		expect(document.activeElement).toBe(composer);
+		expect(ctx.rpcCalls.some((m) => m.type === "agent.command" && m.command.type === "abort")).toBe(false);
 	});
 
 	it("reserves draft composer clearance beside the floating Inspector and drops it when closed", async () => {

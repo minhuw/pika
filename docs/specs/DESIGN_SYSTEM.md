@@ -61,7 +61,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - Dark mode pairs a subtle `1px` top specular highlight (`inset 0 1px 0 rgb(255 255 255 / 0.07)`) with restrained shadows on elevated popovers, dialogs, drawers, and floating inspectors, and steps `--color-soft` up inside elevated dark surfaces so nested chips and soft buttons keep clear separation.
 - Primary tabbed and settings scroll containers reserve `scrollbar-gutter: stable` so switching tabs never shifts layout horizontally.
 - Only the composer, what floats and the card in use have a shadow. Their edge is a border, never a ring inside the shadow, or it is double.
-- Glass is only on the floating inspector cards.
+- The floating Inspector uses the plain `.surface-popover` surface with menus and pickers, not glass; `.surface-inspector` is only the LSP reference drawer.
 - No gradients. The one exception is the fade at the upper and lower edge of a transcript: it says that the text goes on.
 - No labels in capitals, and no spinners. Only the ring that is the sign of a state turns, and it stands still under reduced motion.
 - Only an open card of a document has a coloured edge.

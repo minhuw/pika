@@ -665,10 +665,17 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(chatroomsToggle.getAttribute("aria-expanded")).toBe("true");
 
 		const activeRoom = q<HTMLButtonElement>(card, "[data-highlights-chatroom='ws-auth']");
-		expectContains(activeRoom.textContent, ["#ws-auth", "3 agents, rep: you"]);
+		expectContains(activeRoom.textContent, ["ws-auth", "2 new"]);
+		expect(activeRoom.textContent).not.toContain("##");
+		expect(activeRoom.getAttribute("data-tip")).toContain("#ws-auth");
+		expect(activeRoom.getAttribute("data-tip")).toContain("3 agents, rep: you");
 		expect(txt(activeRoom, "[data-chatroom-unread='2']")).toBe("2 new");
 		expect(txt(activeRoom, "[data-chatroom-preview]")).toContain("@node-worker: backoff patch green");
-		expectContains(q(card, "[data-highlights-chatroom='proj-pika']").textContent, ["#proj-pika", "2 peers"]);
+		const readRoom = q(card, "[data-highlights-chatroom='proj-pika']");
+		expectContains(readRoom.textContent, ["proj-pika"]);
+		expect(readRoom.textContent).not.toContain("##");
+		expect(readRoom.getAttribute("data-tip")).toContain("2 agents");
+		expect(q(readRoom, "[data-chatroom-preview]")).toBeNull();
 
 		fireEvent.click(activeRoom);
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
@@ -679,17 +686,23 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const { container } = render(<FloatingHighlightsCard open onClose={noop} changedFiles={manyFiles} />);
 		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
 		expect(q(changesSection, "h3").className).toContain("font-sans");
-		expect(changesSection.textContent).toContain("+75 -27");
+		expect(changesSection.textContent).toContain("+75 −27");
 
 		const initialRows = changesSection.querySelectorAll<HTMLButtonElement>("[data-highlights-file]");
 		expect(initialRows).toHaveLength(4);
-		expect(initialRows[0]?.innerHTML).toContain("font-reading");
+		expect(initialRows[0]?.innerHTML).not.toContain("font-reading");
+		expect(initialRows[0]?.innerHTML).toContain("data-file-icon");
+		expect(initialRows[0]?.textContent).toContain("+10 −2");
+		const perFileStat = initialRows[0]?.querySelector("span:last-child");
+		expect(perFileStat?.className).toContain("text-muted");
+		expect(perFileStat?.className).not.toContain("text-subtle");
+		expect(perFileStat?.className).not.toContain("text-green");
 
 		const seeAllBtn = q<HTMLButtonElement>(changesSection, '[data-highlights-see-all="changes"]');
-		expect(seeAllBtn.textContent).toContain("See all (6)");
+		expect(seeAllBtn.textContent).toContain("2 more");
 		fireEvent.click(seeAllBtn);
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(6);
-		expect(seeAllBtn.textContent).toBe("Show less");
+		expect(seeAllBtn.textContent).toBe("Fewer");
 		fireEvent.click(seeAllBtn);
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(4);
 
@@ -700,14 +713,20 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
 	});
 
+	it("shows all 5 changed files without folding and only folds when at least 2 rows would hide", () => {
+		const fiveFiles = Array.from({ length: 5 }, (_, i) => ({ path: `src/file-${i + 1}.ts`, insertions: 4, deletions: 1 }));
+		const { container } = render(<FloatingHighlightsCard open onClose={noop} changedFiles={fiveFiles} />);
+		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
+		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(5);
+		expect(q(changesSection, '[data-highlights-see-all="changes"]')).toBeNull();
+	});
+
 	it("uses the Sheet for the Inspector in a split workspace with a draft pane", () => {
 		let ws = createWorkspace("g1");
 		ws = addTab(ws, terminalTab("t-left", "term:t-left"), { groupId: "g1" });
 		ws = addTab(ws, draftTab(DEFAULT_HOME, "draft:1"), { groupId: "g1" });
 		ws = splitTab(ws, "draft:1", "g1", "right", "g2");
-		const { container } = render(
-			workspaceViewEl("ag-split", hudAgent("ag-split"), { ws, majorMode: "agent", highlightsOpen: true }),
-		);
+		const { container } = render(workspaceViewEl("ag-split", hudAgent("ag-split"), { ws, majorMode: "agent", highlightsOpen: true }));
 		expect(container.querySelector("[data-group-split]")).not.toBeNull();
 		expect(container.querySelector("[data-thread-composer-slot='draft']")).not.toBeNull();
 		const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');

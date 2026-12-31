@@ -85,6 +85,25 @@ function NarrowInspectorHarness({ onClose }: { onClose: () => void }) {
 	);
 }
 
+function FocusInspectorHarness({ memories, onClose }: { memories: readonly InspectorMemoryItem[]; onClose: () => void }) {
+	const [open, setOpen] = useState(false);
+	return (
+		<div>
+			<button type="button" data-opener="" onClick={() => setOpen(true)}>
+				Open inspector
+			</button>
+			<FloatingHighlightsCard
+				open={open}
+				onClose={() => {
+					onClose();
+					setOpen(false);
+				}}
+				memories={memories}
+			/>
+		</div>
+	);
+}
+
 afterEach(() => {
 	cleanup();
 });
@@ -168,19 +187,13 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			expect(pane.querySelector("[data-floating-highlights]")).toBeNull();
 
 			act(() => {
-				resizeCallback?.(
-					[{ target: pane, contentRect: { width: 760 } } as unknown as ResizeObserverEntry],
-					{} as ResizeObserver,
-				);
+				resizeCallback?.([{ target: pane, contentRect: { width: 760 } } as unknown as ResizeObserverEntry], {} as ResizeObserver);
 			});
 			expect(document.querySelector('[data-slot="sheet-content"]')).toBeNull();
 			expect(pane.querySelector<HTMLElement>("[data-floating-highlights]")?.tagName).toBe("ASIDE");
 
 			act(() => {
-				resizeCallback?.(
-					[{ target: pane, contentRect: { width: 520 } } as unknown as ResizeObserverEntry],
-					{} as ResizeObserver,
-				);
+				resizeCallback?.([{ target: pane, contentRect: { width: 520 } } as unknown as ResizeObserverEntry], {} as ResizeObserver);
 			});
 			expect(document.querySelector('[data-slot="sheet-content"]')).not.toBeNull();
 			expect(pane.querySelector("[data-floating-highlights]")).toBeNull();
@@ -224,17 +237,19 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			"w-[288px]",
 			"max-h-[calc(100%-24px)]",
 			"surface-popover",
-			"rounded-md",
-			"border",
-			"border-line",
-			"bg-float",
+			"pointer-events-auto",
+			"text-ui",
+			"text-ink",
+			"select-none",
 			"flex",
 			"flex-col",
 			"overflow-hidden",
 		])
 			expect(classes).toContain(cls);
-		for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
+		for (const cls of ["rounded-md", "border", "border-line", "bg-float", "h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
 			expect(classes).not.toContain(cls);
+		expect(card.querySelector("h2")?.className).toContain("sr-only");
+		expect(card.querySelector("[data-highlights-close]")).toBeNull();
 		wide.unmount();
 
 		const restore = installMatchMedia((query) => query.includes("max-width: 639px"));
@@ -244,6 +259,12 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			expect(sheet).not.toBeNull();
 			expect(sheet?.hasAttribute("data-floating-highlights")).toBe(true);
 			expect(sheet?.textContent).toContain("Inspector");
+			expect(sheet?.querySelector("[data-highlights-close]")).not.toBeNull();
+			const sheetHeading = sheet?.querySelector("h2");
+			expect(sheetHeading?.textContent).toBe("Inspector");
+			expect(sheetHeading?.className).not.toContain("sr-only");
+			expect(sheetHeading?.parentElement?.className).toContain("h-11");
+			expect(sheetHeading?.parentElement?.className).toContain("border-line");
 			fireEvent.click(sheet!.querySelector<HTMLButtonElement>('[data-highlights-worker="w-1"] button')!);
 			expect(document.querySelector('[data-descendant-stub="worker"]')).not.toBeNull();
 			expect(document.querySelector('[data-slot="sheet-content"]')).toBeNull();
@@ -289,7 +310,7 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 
 		const memToggle = card.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!;
 		expect(memToggle.getAttribute("aria-expanded")).toBe("false");
-		expect(card.querySelector("[data-memory-header-saved]")?.textContent).toBe("saved");
+		expect(card.querySelector("[data-memory-header-saved]")).toBeNull();
 		expect(card.querySelectorAll("[data-highlights-memory]")).toHaveLength(0);
 
 		// Expand Memory section: strictly capped to MAX_MEMORY_OVERVIEW_ROWS (3) recently referred notes.
@@ -298,6 +319,11 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		const overviewRows = [...card.querySelectorAll<HTMLButtonElement>("[data-highlights-memory]")];
 		expect(overviewRows).toHaveLength(MAX_MEMORY_OVERVIEW_ROWS);
 		expect(overviewRows.map((el) => el.getAttribute("data-highlights-memory"))).toEqual(["m-saved", "m-read-1", "m-used-1"]);
+		expect(overviewRows[0]?.textContent).toContain("Saved decision");
+		expect(overviewRows[0]?.textContent).toContain("saved");
+		expect(overviewRows[1]?.textContent).toContain("read");
+		expect(overviewRows[0]?.getAttribute("data-tip")).toContain("pika");
+		expect(overviewRows[0]?.innerHTML).not.toContain("bg-green-soft");
 		expect(card.querySelector("[data-highlights-memory-all]")?.textContent).toContain("Browse all (5)");
 
 		// Clicking a memory row drills down in-place with that note expanded inside the wider floating shell.
@@ -305,7 +331,10 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		expect(card.getAttribute("data-inspector-mode")).toBe("memory");
 		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-24px))]");
 		expect(card.querySelector("[data-inspector-memory-view]")).not.toBeNull();
+		expect(card.querySelector("[data-inspector-back]")).not.toBeNull();
+		expect(card.querySelector("[data-highlights-close]")).toBeNull();
 		const savedCard = card.querySelector<HTMLElement>("[data-inspector-memory-card='m-saved']")!;
+		expect(savedCard.className).toContain("bg-soft");
 		expect(savedCard.querySelector("button")?.getAttribute("aria-expanded")).toBe("true");
 		expect(savedCard.textContent).toContain("Detailed body for m-saved.");
 
@@ -319,6 +348,48 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		fireEvent.keyDown(card, { key: "Escape" });
 		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
 		expect(card.className.split(/\s+/)).toContain("w-[288px]");
+	});
+
+	it("moves focus into the floating aside on open, keeps it across drilldown/back, closes on Escape from real focus, and restores the opener", () => {
+		const onClose = vi.fn();
+		const memories = [makeMemoryItem("m-focus", { title: "Focus note" })];
+		const { container } = render(<FocusInspectorHarness memories={memories} onClose={onClose} />);
+
+		const opener = container.querySelector<HTMLButtonElement>("[data-opener]")!;
+		opener.focus();
+		expect(document.activeElement).toBe(opener);
+		fireEvent.click(opener);
+		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(card).not.toBeNull();
+		expect(document.activeElement).toBe(card);
+
+		fireEvent.click(card.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!);
+		const row = card.querySelector<HTMLButtonElement>("[data-highlights-memory='m-focus']")!;
+		row.focus();
+		fireEvent.click(row);
+		expect(card.getAttribute("data-inspector-mode")).toBe("memory");
+		expect(card.contains(document.activeElement)).toBe(true);
+
+		// Escape from the actually focused element returns to the overview and keeps focus inside the aside.
+		fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
+		expect(card.contains(document.activeElement)).toBe(true);
+
+		// Opening the drilldown again and using Back with real focus keeps focus inside too.
+		const rowAgain = card.querySelector<HTMLButtonElement>("[data-highlights-memory='m-focus']")!;
+		rowAgain.focus();
+		fireEvent.click(rowAgain);
+		const back = card.querySelector<HTMLButtonElement>("[data-inspector-back]")!;
+		back.focus();
+		fireEvent.click(back);
+		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
+		expect(card.contains(document.activeElement)).toBe(true);
+
+		// Escape from the focused aside closes the inspector and restores the opener that is still in the DOM.
+		fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(container.querySelector("[data-floating-highlights]")).toBeNull();
+		expect(document.activeElement).toBe(opener);
 	});
 
 	it("surfaces inline memory_save entries even without server API and drops forgotten ones", () => {
@@ -410,8 +481,11 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			expect(container.querySelector("[data-inspector-room-msg='m1']")?.textContent).toContain("Token rotation patch ready");
 		});
 
-		// Send quick reply in-place.
+		// Send quick reply in-place (quiet bg-soft field on the float, never a bg-page slab).
 		const input = container.querySelector<HTMLInputElement>("[data-inspector-room-input]")!;
+		expect(input.closest("form")?.className).not.toContain("bg-page");
+		expect(input.parentElement?.className).toContain("bg-soft");
+		expect(input.parentElement?.className).not.toContain("bg-raised");
 		fireEvent.change(input, { target: { value: "Looks good, merge it" } });
 		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-inspector-room-send]")!);
 
@@ -556,7 +630,7 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		expect(container.querySelector("[data-highlights-memory-all]")?.textContent).toContain("Browse all (3)");
 	});
 
-	it("discovers server chatrooms via GET /api/v1/relay/rooms when telemetry.chatrooms is empty and keeps Chatrooms + Memory visible even when empty", async () => {
+	it("discovers server chatrooms via GET /api/v1/relay/rooms when telemetry.chatrooms is empty and shows Memory once notes load", async () => {
 		const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (url.endsWith("/api/v1/relay/rooms")) {
@@ -625,10 +699,13 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 			</ApiContext.Provider>,
 		);
 
-		// Both folded collapsible sections are immediately visible with clean expand chevrons (no 0-count bubble).
+		// Chatrooms is folded by default; Memory appears folded once its notes load.
 		const chatToggle = container.querySelector<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]')!;
-		const memToggle = container.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!;
 		expect(chatToggle.getAttribute("aria-expanded")).toBe("false");
+		await waitFor(() => {
+			expect(container.querySelector('[data-highlights-toggle="memory"]')).not.toBeNull();
+		});
+		const memToggle = container.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!;
 		expect(memToggle.getAttribute("aria-expanded")).toBe("false");
 
 		// Expanding Chatrooms surfaces server-fetched room even with zero telemetry.chatrooms.
@@ -648,7 +725,7 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		expect(onSelectChatroom).toHaveBeenCalledWith("");
 	});
 
-	it("keeps empty Chatrooms and Memory folded by default with single-line empty rows and zero duplicate header buttons", () => {
+	it("omits empty Memory while keeping empty Chatrooms folded by default with one clean empty row", () => {
 		const onSelectChatroom = vi.fn();
 		const onOpenMemory = vi.fn();
 		const { container } = render(
@@ -656,24 +733,20 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		);
 
 		const chatToggle = container.querySelector<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]')!;
-		const memToggle = container.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!;
 		expect(chatToggle.getAttribute("aria-expanded")).toBe("false");
-		expect(memToggle.getAttribute("aria-expanded")).toBe("false");
-		// No 0 pill or duplicate Open/Browse buttons in collapsed empty headers.
 		expect(chatToggle.textContent).toBe("Chatrooms");
-		expect(memToggle.textContent).toBe("Memory");
 		expect(container.querySelector("[data-highlights-chatrooms-open]")).toBeNull();
+		expect(container.querySelector('[data-highlights-toggle="memory"]')).toBeNull();
+		expect(container.querySelector('[data-highlights-section="memory"]')).toBeNull();
 		expect(container.querySelector("[data-highlights-memory-browse]")).toBeNull();
+		expect(container.querySelector("[data-highlights-memory-empty]")).toBeNull();
+		expect(container.querySelector("[data-highlights-memory-open]")).toBeNull();
 
-		// Expanding reveals a single clean row with one action button each.
+		// Expanding Chatrooms reveals a single clean row with one action button.
 		fireEvent.click(chatToggle);
 		expect(container.querySelector("[data-highlights-chatrooms-empty]")?.textContent).toContain("No rooms yet");
 		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-highlights-chatrooms-open]")!);
 		expect(onSelectChatroom).toHaveBeenCalledWith("");
-
-		fireEvent.click(memToggle);
-		expect(container.querySelector("[data-highlights-memory-empty]")?.textContent).toContain("No notes yet");
-		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-highlights-memory-open]")!);
-		expect(onOpenMemory).toHaveBeenCalledTimes(1);
+		expect(onOpenMemory).not.toHaveBeenCalled();
 	});
 });

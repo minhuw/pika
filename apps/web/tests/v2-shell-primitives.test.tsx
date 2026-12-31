@@ -295,10 +295,7 @@ function assertCardShell(card: HTMLElement) {
 	for (const cls of [
 		"w-[288px]",
 		"surface-popover",
-		"rounded-md",
-		"border",
-		"border-line",
-		"bg-float",
+		"pointer-events-auto",
 		"absolute",
 		"top-3",
 		"right-3",
@@ -307,16 +304,35 @@ function assertCardShell(card: HTMLElement) {
 		"flex",
 		"flex-col",
 		"overflow-hidden",
+		"text-ui",
+		"text-ink",
+		"select-none",
 	])
 		expect(classes).toContain(cls);
-	for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector", "shadow-inspector", "inset-y-0", "right-0"])
+	for (const cls of [
+		"rounded-md",
+		"border",
+		"border-line",
+		"bg-float",
+		"h-full",
+		"shrink-0",
+		"border-l",
+		"bg-page",
+		"surface-inspector",
+		"shadow-inspector",
+		"inset-y-0",
+		"right-0",
+	])
 		expect(classes).not.toContain(cls);
 	expect(q('[data-highlights-section="overview"]', card)).toBeNull();
 	const heading = card.querySelector("h2");
 	expect(heading?.textContent).toBe("Inspector");
-	expect(heading?.parentElement?.className).toContain("h-11");
-	expect(heading?.parentElement?.className).toContain("border-b");
-	expect(heading?.parentElement?.className).toContain("border-line");
+	expect(heading?.className).toContain("sr-only");
+	expect(heading?.parentElement?.className).not.toContain("h-11");
+	expect(heading?.parentElement?.className).not.toContain("border-line");
+	expect(q("[data-highlights-close]", card)).toBeNull();
+	expect(q(".divide-y", card)).toBeNull();
+	expect(q(".h-11.border-b", card)).toBeNull();
 }
 
 describe("FloatingHighlightsCard", () => {
@@ -346,7 +362,7 @@ describe("FloatingHighlightsCard", () => {
 		const card = q("[data-floating-highlights]", container)!;
 		assertCardShell(card);
 		expect(q("[data-highlights-empty]", card)).not.toBeNull();
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", card)!);
+		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
@@ -400,6 +416,12 @@ describe("FloatingHighlightsCard", () => {
 		expect(changesCount.textContent).toBe("2");
 		expect(changesCount.className).not.toContain("rounded-full");
 		expect(changesCount.className).not.toContain("bg-hover");
+		const changesToggle = q<HTMLButtonElement>('[data-highlights-toggle="changes"]', card)!;
+		expect(changesToggle.className).toContain("h-11");
+		expect(changesToggle.className).toContain("sm:h-6");
+		const changesHeader = changesToggle.parentElement!;
+		for (const cls of ["min-h-11", "sm:min-h-0", "sm:h-6"]) expect(changesHeader.className).toContain(cls);
+		expect(changesHeader.className).not.toContain("max-sm:min-h-11");
 
 		expect(q('[data-highlights-subagent="sub-1"]', card)?.textContent).toContain("verifier");
 		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).toContain("2/4");
@@ -407,16 +429,17 @@ describe("FloatingHighlightsCard", () => {
 
 		const apiFileBtn = q<HTMLButtonElement>('[data-highlights-file="apps/web/src/lib/api.ts"]', card)!;
 		expect(apiFileBtn.textContent).toContain("api.ts");
-		expect(apiFileBtn.textContent).toContain("+24 -6");
+		expect(apiFileBtn.textContent).toContain("+24 −6");
+		expect(apiFileBtn.querySelector('[data-file-icon="typescript"]')).not.toBeNull();
 		fireEvent.click(apiFileBtn);
 		expect(onSelectChangedFile).toHaveBeenCalledWith("apps/web/src/lib/api.ts");
 
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", card)!);
+		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 		expect(card.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 	});
 
-	it("keeps the close button accessible and renders worker summaries and deletions-only diffs", () => {
+	it("closes the floating overview on Escape and renders worker summaries and deletions-only diffs", () => {
 		const onClose = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -441,9 +464,10 @@ describe("FloatingHighlightsCard", () => {
 		expect(q('[data-highlights-section="overview"]', container)).toBeNull();
 		expect(q('[data-highlights-section="orchestration"]', container)?.textContent).toContain("2");
 		const fileText = q('[data-highlights-file="src/removed.ts"]', container)?.textContent;
-		expect(fileText).toContain("-11");
+		expect(fileText).toContain("−11");
 		expect(fileText).not.toContain("+0");
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", container)!);
+		const card = q("[data-floating-highlights]", container)!;
+		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
@@ -495,10 +519,18 @@ describe("FloatingHighlightsCard", () => {
 		expect(section).not.toBeNull();
 		expect(section.textContent).toContain("1/2");
 		expect(q('[data-highlights-terminal="t-live"]', section)?.getAttribute("aria-current")).toBe("true");
-		expect(q('[data-highlights-terminal="t-live"]', section)?.textContent).toContain("Dev Server");
-		expect(q('[data-highlights-terminal="t-live"]', section)?.textContent).toContain("~/Code/pika");
+		const liveRow = q('[data-highlights-terminal="t-live"]', section)!;
+		expect(liveRow.textContent).toContain("Dev Server");
+		expect(liveRow.textContent).toContain("1m");
+		expect(liveRow.textContent).not.toContain("ago");
+		expect(liveRow.getAttribute("data-tip")).toContain("~/Code/pika");
+		expect(q('[data-highlights-terminal="t-live"] [data-terminal-worktree]', section)).toBeNull();
+		const exitedRow = q('[data-highlights-terminal="t-exited"]', section)!;
 		expect(q('[data-highlights-terminal="t-exited"] [data-terminal-worktree]', section)?.textContent).toContain("feat/terms");
-		expect(q('[data-highlights-terminal="t-exited"]', section)?.textContent).toContain("exit 1");
+		expect(exitedRow.textContent).toContain("exit 1");
+		const exitBadge = exitedRow.querySelector("span.tnum");
+		expect(exitBadge?.textContent).toBe("exit 1");
+		expect(exitBadge?.className).toContain("text-red");
 
 		// Running terminal has kill, not restart; exited has both restart and remove.
 		expect(q('[data-highlights-restart-terminal="t-live"]', section)).toBeNull();
@@ -512,6 +544,55 @@ describe("FloatingHighlightsCard", () => {
 		expect(onRestartTerminal).toHaveBeenCalledWith(exitedTerm);
 		fireEvent.click(q<HTMLButtonElement>('[data-highlights-kill-terminal="t-live"]', section)!);
 		expect(onKillTerminal).toHaveBeenCalledWith(runningTerm);
+	});
+
+	it("keeps terminal exit status visible alongside touch action buttons with hover:none right padding", () => {
+		const exitedTerm: TerminalInfo = {
+			terminalId: "t-touch-exit",
+			title: "cargo test",
+			label: "Tests",
+			cwd: "/Users/dev/Code/pika",
+			cols: 80,
+			rows: 24,
+			pid: 4321,
+			createdAt: Date.now() - 120_000,
+			argv: ["zsh"],
+			exited: { code: 1, signal: null },
+		};
+		const runningTerm: TerminalInfo = {
+			terminalId: "t-touch-run",
+			title: "vite",
+			label: "Dev",
+			cwd: "/Users/dev/Code/pika",
+			cols: 80,
+			rows: 24,
+			pid: 4322,
+			createdAt: Date.now() - 120_000,
+			argv: ["zsh"],
+		};
+		const { container } = render(
+			<FloatingHighlightsCard
+				open
+				onClose={vi.fn()}
+				terminals={[{ terminal: exitedTerm }, { terminal: runningTerm }]}
+				onKillTerminal={vi.fn()}
+				onRestartTerminal={vi.fn()}
+			/>,
+		);
+
+		const exitedRow = q<HTMLButtonElement>('[data-highlights-terminal="t-touch-exit"]', container)!;
+		const exitBadge = exitedRow.querySelector("span.tnum")!;
+		expect(exitBadge.textContent).toBe("exit 1");
+		expect(exitBadge.className).toContain("text-red");
+		expect(exitBadge.className).not.toContain("[@media(hover:none)]:hidden");
+		expect(exitedRow.className).toContain("[@media(hover:none)]:pr-14");
+		expect(q('[data-highlights-restart-terminal="t-touch-exit"]', container)).not.toBeNull();
+
+		const runningRow = q<HTMLButtonElement>('[data-highlights-terminal="t-touch-run"]', container)!;
+		const runningStatus = runningRow.querySelector("span.tnum")!;
+		expect(runningStatus.textContent).toBe("2m");
+		expect(runningStatus.className).not.toContain("[@media(hover:none)]:hidden");
+		expect(runningRow.className).toContain("[@media(hover:none)]:pr-8");
 	});
 });
 
