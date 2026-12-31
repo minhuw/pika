@@ -558,6 +558,7 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='mcp']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBeNull();
+		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("Private Memory locked · Web & MCP off");
 		expect(document.querySelector("[data-cloud-attach-image]")).not.toBeNull();
 
 		fireEvent.click(document.querySelector("[data-cloud-archive-repair]")!);
@@ -578,7 +579,20 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		if (!document.querySelector("[data-cloud-tool='memory']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
+		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("External tools active · Memory off");
 		expect(document.querySelector("[data-cloud-attach-image]")).toBeNull();
+
+		const externalLockedIdleCtrl = makeController({
+			capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web"]),
+			activeDetail: makeConversation({
+				dataAccessMode: "external_tools",
+				tools: { memory: false, web: false, mcp: false },
+			}),
+			messages,
+		});
+		rerender(<CloudConversationCanvas ctrl={externalLockedIdleCtrl} />);
+		if (!document.querySelector("[data-cloud-tools-caption]")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("External tools locked · Memory off");
 
 		// 3) Sealed read-only state with Export NDJSON action
 		const sealedCtrl = makeController({
@@ -1988,6 +2002,8 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 			/>,
 		);
 		expect(document.querySelector("[data-cloud-service-tier]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-service-tier]")?.getAttribute("data-tier-value")).toBe("standard");
+		expect(document.querySelector("[data-cloud-service-tier]")?.textContent).toContain("Standard");
 
 		// 2) OpenAI direct (`openai-responses`) -> Service Tier picker visible
 		rerender(
@@ -4349,7 +4365,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 // ---------------------------------------------------------------------------------------------------------------
 
 describe("Wave B3 unified Cloud composer", () => {
-	it("pins Send bottom-right on ComposerSubmitButton, hides tools behind one Tools popover, and keeps project scope on the exterior rail", async () => {
+	it("pins Send bottom-right on ComposerSubmitButton, keeps Service tier and Translate inline, and confines Tools to a calm three-row popover", async () => {
 		const onOpenProjectManager = vi.fn();
 		const ctrl = makeController({ draftMode: true, selectedId: undefined, activeDetail: undefined, activeSummary: undefined });
 		render(
@@ -4376,13 +4392,21 @@ describe("Wave B3 unified Cloud composer", () => {
 		expect(document.querySelector("[data-slot='composer-frame']")).not.toBeNull();
 		expect(document.querySelector("[data-slot='composer-controls']")).not.toBeNull();
 
-		// High-frequency row: attach/model/thinking + one Tools trigger — tool toggles live in the popover.
+		// High-frequency row: attach/model/thinking + inline Service tier + one Tools trigger; Translate stays inline on the right.
+		expect(document.querySelector("[data-cloud-service-tier]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-language-picker] [data-language-picker]")).not.toBeNull();
 		expect(document.querySelector("[data-cloud-tools-trigger]")).not.toBeNull();
 		expect(document.querySelector("[data-cloud-tool='web']")).toBeNull();
 		fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
-		expect(document.querySelector("[data-cloud-tool='web']")).not.toBeNull();
-		expect(document.querySelector("[data-cloud-tool='memory']")).not.toBeNull();
-		expect(document.querySelector("[data-cloud-tool='mcp']")).not.toBeNull();
+		const toolsPopover = document.querySelector("[data-cloud-tools-popover]")!;
+		expect(toolsPopover.querySelectorAll("[data-cloud-tool]")).toHaveLength(3);
+		expect(toolsPopover.querySelector("[data-cloud-tool='web']")).not.toBeNull();
+		expect(toolsPopover.querySelector("[data-cloud-tool='memory']")).not.toBeNull();
+		expect(toolsPopover.querySelector("[data-cloud-tool='mcp']")).not.toBeNull();
+		expect(toolsPopover.querySelector("[data-cloud-service-tier]")).toBeNull();
+		expect(toolsPopover.querySelector("[data-cloud-tier-option]")).toBeNull();
+		expect(toolsPopover.querySelector("[data-language-picker]")).toBeNull();
+		expect(toolsPopover.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("Memory and Web/MCP are mutually exclusive.");
 
 		// Project scope sits on the quiet exterior rail below the composer; Manage lives
 		// inside the selector popover footer — never as bare floating text beside it.
@@ -4395,5 +4419,73 @@ describe("Wave B3 unified Cloud composer", () => {
 		expect(manage.textContent).toBe("Manage projects…");
 		fireEvent.click(manage);
 		expect(onOpenProjectManager).toHaveBeenCalledTimes(1);
+	});
+
+	it("switches service tier and response language through their own inline controls with intact PATCH payloads", async () => {
+		const patchConversation = vi.fn(async () =>
+			makeConversation({ id: "cc_toolbar", serviceTier: "fast", language: "English" }),
+		);
+		const ctrl = makeController({
+			activeDetail: makeConversation({ id: "cc_toolbar", serviceTier: "standard", language: null }),
+			selectedId: "cc_toolbar",
+			activeSummary: makeConversation({ id: "cc_toolbar", serviceTier: "standard", language: null }),
+			patchConversation,
+		});
+		render(<CloudConversationCanvas ctrl={ctrl} />);
+
+		const tierTrigger = document.querySelector<HTMLButtonElement>("[data-cloud-service-tier]")!;
+		expect(tierTrigger.getAttribute("data-tier-value")).toBe("standard");
+		expect(tierTrigger.textContent).toContain("Standard");
+		fireEvent.click(tierTrigger);
+		const standardOption = await waitFor(() => document.querySelector("[data-cloud-tier-option='standard']")!);
+		const fastOption = document.querySelector("[data-cloud-tier-option='fast']")!;
+		expect(standardOption.getAttribute("role")).toBe("menuitemradio");
+		expect(standardOption.getAttribute("aria-checked")).toBe("true");
+		expect(fastOption.getAttribute("role")).toBe("menuitemradio");
+		expect(fastOption.getAttribute("aria-checked")).toBe("false");
+		fireEvent.click(fastOption);
+		await waitFor(() => expect(patchConversation).toHaveBeenCalledWith("cc_toolbar", { serviceTier: "fast" }));
+
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-language-picker] [data-language-picker]")!);
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-language-option='English']")!));
+		await waitFor(() => expect(patchConversation).toHaveBeenCalledWith("cc_toolbar", { language: "English" }));
+		expect(patchConversation).toHaveBeenCalledTimes(2);
+	});
+
+	it("hides the language picker while a cloud turn is running, matching Agent ComposerDock", () => {
+		const runningDetail = makeConversation({ id: "cc_running", status: "running", language: "Português (Brasil)" });
+		const ctrl = makeController({
+			activeDetail: runningDetail,
+			selectedId: "cc_running",
+			activeSummary: runningDetail,
+		});
+		render(<CloudConversationCanvas ctrl={ctrl} />);
+		expect(document.querySelector("[data-cloud-language-picker]")).toBeNull();
+		expect(document.querySelector("[data-cloud-delivery-trigger]")).not.toBeNull();
+	});
+
+	it("forwards draft service tier and response language on createAndSend", async () => {
+		const createAndSend = vi.fn(async () => makeConversation({ id: "cc_created" }));
+		const ctrl = makeController({
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			activeSummary: undefined,
+			createAndSend,
+		});
+		render(<CloudConversationCanvas ctrl={ctrl} />);
+
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-service-tier]")!);
+		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-tier-option='fast']")!));
+		expect(document.querySelector("[data-cloud-service-tier]")?.getAttribute("data-tier-value")).toBe("fast");
+
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-language-picker]")!);
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-language-option='English']")!));
+		expect(document.querySelector("[data-language-picker]")?.getAttribute("data-active-language")).toBe("English");
+
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello cloud" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		await waitFor(() => expect(createAndSend).toHaveBeenCalledTimes(1));
+		expect(createAndSend).toHaveBeenCalledWith(expect.objectContaining({ message: "Hello cloud", serviceTier: "fast", language: "English" }));
 	});
 });

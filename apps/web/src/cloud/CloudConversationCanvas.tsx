@@ -43,8 +43,11 @@ import { ComposerFrame, ComposerSubmitButton } from "../components/ui/composer-f
 import {
 	DropdownMenu,
 	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuHint,
 	DropdownMenuIcon,
 	DropdownMenuItem,
+	DropdownMenuLabel,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
@@ -134,22 +137,21 @@ const CLOUD_TOOL_ITEMS: readonly {
 	{
 		key: "memory",
 		label: "Memory",
-		description: "Recall and save durable facts (locks conversation to Private Memory on first use; disabled when Web or MCP is enabled)",
+		description: "Recall and save durable facts",
 		capability: "memory",
 		Icon: Bookmark,
 	},
 	{
 		key: "web",
 		label: "Web",
-		description: "Search web pages via Magpie (immediately locks conversation to External Tools and disables Private Memory)",
+		description: "Search web pages via Magpie",
 		capability: "web",
 		Icon: Globe,
 	},
 	{
 		key: "mcp",
 		label: "MCP",
-		description:
-			"Use owner-allowlisted remote Cloud MCP servers (immediately locks conversation to External Tools and disables Private Memory)",
+		description: "Use owner-allowlisted remote Cloud MCP servers",
 		Icon: Plug,
 	},
 ];
@@ -1467,7 +1469,7 @@ export function CloudConversationCanvas({
 
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}
 			<div className="shrink-0 px-5 pt-2 pb-4">
-				<div className="mx-auto w-full max-w-chat space-y-2">
+				<div className="@container mx-auto w-full max-w-chat space-y-2">
 					{(ctrl.actionError || imageError) && (
 						<div className="space-y-1.5">
 							<ComposerAlertBanner
@@ -1641,7 +1643,7 @@ export function CloudConversationCanvas({
 												/>
 												<Button
 													type="button"
-													size="sm"
+													size="icon-sm"
 													variant="ghost"
 													disabled={processingImages || images.length >= CLOUD_MAX_IMAGES}
 													onClick={() => fileInputRef.current?.click()}
@@ -1673,17 +1675,17 @@ export function CloudConversationCanvas({
 												const movingUp = e.clientY <= e.currentTarget.getBoundingClientRect().top + 4;
 												scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
 											}}
-											className="relative inline-flex shrink-0 items-center"
+											className="relative inline-flex min-w-0 max-w-[min(150px,100%)] shrink items-center @max-[630px]:max-w-[min(104px,100%)]"
 										>
 											<Pressable
 												type="button"
 												onClick={handleModelTriggerClick}
 												aria-haspopup="dialog"
 												aria-expanded={modelPickerOpen}
-												aria-label="Select cloud model"
+												aria-label={activeCleanModel.title ? `Model: ${activeCleanModel.title}` : "Select cloud model"}
 												data-cloud-model-trigger=""
 												className={cn(
-													"h-7 max-w-[220px] gap-1.5 px-2 text-ui font-medium text-ink hover:bg-hover",
+													"h-7 min-w-0 max-w-[min(150px,100%)] shrink gap-1.5 px-2 text-ui font-medium text-ink hover:bg-hover @max-[630px]:max-w-[min(104px,100%)] @max-[630px]:px-1.5",
 													modelPickerOpen && "bg-hover",
 												)}
 											>
@@ -1715,10 +1717,75 @@ export function CloudConversationCanvas({
 										</div>
 
 										{/* Thinking level (off | minimal | low | medium | high | xhigh | max) */}
-										<ThinkingEffortPicker value={activeThinking} onChange={handleThinkingChange} includeMax />
+										<ThinkingEffortPicker
+											value={activeThinking}
+											onChange={handleThinkingChange}
+											includeMax
+											className={cn(
+												"min-w-0 max-w-full shrink",
+												"@max-[630px]:px-1 @max-[630px]:[&>span.truncate]:hidden",
+												running && "[&>span.truncate]:hidden",
+											)}
+										/>
 
-										{/* One quiet Tools popover: Memory / Web / MCP rows, service tier, and translate.
-										    The trigger shows a subtle count only while a tool is active. */}
+										{/* Service tier: compact inline menu matching the Agent composer (hidden for APIs without tiers). */}
+										{supportsServiceTier && (
+											<DropdownMenu modal={false}>
+												<DropdownMenuTrigger
+													render={
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
+															data-cloud-service-tier=""
+															data-tier-value={activeServiceTier}
+															className={cn(
+																"min-w-0 max-w-full shrink gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5 @max-[630px]:[&>span]:hidden",
+																activeServiceTier === "standard" ? "text-muted" : "font-medium text-ink",
+															)}
+														/>
+													}
+												>
+													<ServiceTierIcon tier={activeServiceTier} size={14} />
+													<span>{TIER_META[activeServiceTier].name}</span>
+													<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+												</DropdownMenuTrigger>
+												<DropdownMenuContent
+													side="top"
+													align="start"
+													sideOffset={6}
+													className="min-w-[180px]"
+													data-cloud-service-tier-menu=""
+												>
+													<DropdownMenuGroup>
+														<DropdownMenuLabel>Service tier</DropdownMenuLabel>
+														{SERVICE_TIERS.map((tier) => {
+															const active = tier === activeServiceTier;
+															return (
+																<DropdownMenuItem
+																	key={tier}
+																	role="menuitemradio"
+																	aria-checked={active}
+																	onClick={() => handleServiceTierChange(tier)}
+																	data-cloud-tier-option={tier}
+																	data-selected={active ? "true" : undefined}
+																>
+																	<DropdownMenuIcon>{active ? <Check {...uiIcon(14)} className="shrink-0" /> : null}</DropdownMenuIcon>
+																	<ServiceTierIcon tier={tier} size={14} />
+																	<span className={cn("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
+																	{TIER_META[tier].tag && (
+																		<DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>
+																	)}
+																</DropdownMenuItem>
+															);
+														})}
+													</DropdownMenuGroup>
+												</DropdownMenuContent>
+											</DropdownMenu>
+										)}
+
+										{/* Ultra-compact Tools popover: only the three tool switches, plus one quiet lock-state caption. */}
 										<Popover modal={false}>
 											<PopoverTrigger
 												render={
@@ -1729,14 +1796,14 @@ export function CloudConversationCanvas({
 														aria-label={activeToolsCount > 0 ? `Tools (${activeToolsCount} active)` : "Tools"}
 														data-cloud-tools-trigger=""
 														className={cn(
-															"gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink",
+															"min-w-0 max-w-full shrink gap-1.5 data-popup-open:bg-hover data-popup-open:text-ink @max-[630px]:px-1.5",
 															activeToolsCount > 0 ? "font-medium text-ink" : "text-muted",
 														)}
 													/>
 												}
 											>
 												<Wrench {...uiIcon(14)} className="shrink-0" />
-												<span>Tools</span>
+												<span className="truncate @max-[630px]:hidden">Tools</span>
 												{activeToolsCount > 0 && (
 													<span
 														data-cloud-tools-count=""
@@ -1751,7 +1818,7 @@ export function CloudConversationCanvas({
 												side="top"
 												align="start"
 												sideOffset={6}
-												className="surface-popover w-[min(320px,calc(100vw-24px))] p-1.5"
+												className="surface-popover w-[250px] max-w-[calc(100vw-24px)] p-1"
 												data-cloud-tools-popover=""
 											>
 												<div className="px-2 pt-1 pb-1 text-meta font-medium text-subtle">Tools</div>
@@ -1762,23 +1829,27 @@ export function CloudConversationCanvas({
 															(item.key === "memory" && dataAccessMode === "external_tools") ||
 															((item.key === "web" || item.key === "mcp") && dataAccessMode === "private_memory");
 														const enabled = !lockedOut && !capabilityMissing && Boolean(activeTools[item.key]);
+														const hint = lockedOut
+															? item.key === "memory"
+																? "Disabled: conversation uses External Tools"
+																: "Disabled: conversation uses Private Memory"
+															: capabilityMissing
+																? `${item.label} is not advertised by this server`
+																: item.description;
 														return (
-															<div key={item.key} className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-menu-hi">
-																<span className="mt-0.5 shrink-0 text-muted">
+															<div
+																key={item.key}
+																data-cloud-tool-row={item.key}
+																data-tip={hint}
+																className="flex items-center gap-2 rounded-sm px-2 py-1.5 hover:bg-menu-hi"
+															>
+																<span className={cn("shrink-0", lockedOut ? "text-subtle opacity-60" : "text-muted")}>
 																	{lockedOut ? <Lock {...uiIcon(14)} /> : <item.Icon {...uiIcon(14)} />}
 																</span>
-																<span className="min-w-0 flex-1">
-																	<span className="block text-ui font-medium text-ink">{item.label}</span>
-																	<span className="block text-meta text-subtle">
-																		{lockedOut
-																			? item.key === "memory"
-																				? "Locked out: conversation uses External Tools (Web/MCP)"
-																				: "Locked out: conversation uses Private Memory"
-																			: capabilityMissing
-																				? `${item.label} is not advertised by this server`
-																				: item.description}
-																	</span>
+																<span className={cn("min-w-0 flex-1 truncate text-ui", lockedOut ? "text-muted" : "text-ink")}>
+																	{item.label}
 																</span>
+																{capabilityMissing && <span className="shrink-0 text-meta text-subtle">Unavailable</span>}
 																<Switch
 																	checked={enabled}
 																	disabled={capabilityMissing || lockedOut || detailLoading}
@@ -1792,54 +1863,38 @@ export function CloudConversationCanvas({
 														);
 													})}
 												</div>
-												{supportsServiceTier && (
-													<>
-														<div className="my-1.5 h-px bg-line" />
-														<div className="px-2 pb-1 text-meta font-medium text-subtle">Service tier</div>
-														<div className="space-y-0.5">
-															{SERVICE_TIERS.map((tier) => (
-																<Pressable
-																	variant="row"
-																	key={tier}
-																	type="button"
-																	onClick={() => handleServiceTierChange(tier)}
-																	aria-pressed={tier === activeServiceTier}
-																	data-cloud-tier-option={tier}
-																	className={cn(
-																		"h-7 gap-2 rounded-sm px-2 text-ui hover:bg-hover",
-																		tier === activeServiceTier ? "bg-soft font-medium text-ink" : "text-muted",
-																	)}
-																>
-																	<span className="inline-flex w-4 shrink-0 items-center justify-center">
-																		{tier === activeServiceTier ? <Check {...uiIcon(14)} /> : <ServiceTierIcon tier={tier} size={14} />}
-																	</span>
-																	<span>{TIER_META[tier].name}</span>
-																</Pressable>
-															))}
-														</div>
-													</>
-												)}
-												<div className="my-1.5 h-px bg-line" />
-												<div className="px-2 pb-1 text-meta font-medium text-subtle">Translate</div>
-												<div className="px-1 pb-1">
-													<ComposerLanguagePicker
-														{...(activeLanguage ? { language: activeLanguage } : {})}
-														onSelect={handleLanguageChange}
-													/>
-												</div>
+												<p
+													className="mt-1 border-t border-line px-2 pt-1.5 pb-1 text-meta text-subtle"
+													data-cloud-tools-caption=""
+													data-cloud-tools-caption-mode={dataAccessMode}
+												>
+													{dataAccessMode === "private_memory"
+														? "Private Memory locked · Web & MCP off"
+														: dataAccessMode === "external_tools"
+															? activeTools.web || activeTools.mcp
+																? "External tools active · Memory off"
+																: "External tools locked · Memory off"
+															: "Memory and Web/MCP are mutually exclusive."}
+												</p>
 											</PopoverContent>
 										</Popover>
-
-										{/* Kept mounted (visually quiet) so the tier remains discoverable/testable without a second row dialect. */}
-										{supportsServiceTier && (
-											<span data-cloud-service-tier="" data-tier-value={activeServiceTier} className="sr-only" aria-hidden="true">
-												{TIER_META[activeServiceTier].name}
-											</span>
-										)}
 									</>
 								}
 								controlsRight={
 									<>
+										{!running && (
+											<span
+												data-cloud-language-picker=""
+												className="inline-flex min-w-0 shrink-0 [&_[data-language-picker]>span]:hidden"
+											>
+												<ComposerLanguagePicker
+													{...(activeLanguage ? { language: activeLanguage } : {})}
+													compact
+													onSelect={handleLanguageChange}
+												/>
+											</span>
+										)}
+
 										{running && detail && (
 											<>
 												<DropdownMenu modal={false}>
