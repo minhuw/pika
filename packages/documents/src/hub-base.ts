@@ -5,7 +5,7 @@
 import type { SharedAuthority, SharedEvent } from "./authority-base.ts";
 import { fromBase64, toBase64 } from "./encoding.ts";
 import { encodeProposal, type ProposalEntry } from "./proposals.ts";
-import type { AgentRef, DocAnchor, JsonValue } from "./types.ts";
+import type { AgentRef, CommentBatch, DocAnchor, JsonValue } from "./types.ts";
 import { DocumentError } from "./types.ts";
 import {
 	type AgentPresence, CLOSE_MALFORMED, type ClientMessage, decodeFrame, encodeFrame, type Frame, FRAME_AWARENESS, FRAME_PROPOSAL, FRAME_UPDATE, type ServerMessage, toWireError, WIRE_VERSION,
@@ -16,6 +16,9 @@ const AGENT_PRESENCE_MS = 60_000;
 export function proposalFrame(id: string, entry?: ProposalEntry) {
 	return encodeFrame({ kind: FRAME_PROPOSAL, n: entry?.edit.revision ?? 0, changeId: id, payload: encodeProposal(entry) });
 }
+
+/** The request that delivers a batch is the server's own business, and large. */
+const publicBatch = ({ frozenPayload: _frozenPayload, ...batch }: CommentBatch): CommentBatch => batch;
 
 export interface HubConnection {
 	send(data: string | Uint8Array): void;
@@ -73,7 +76,8 @@ export abstract class SharedHub<A extends HubAuthority> {
 		return [...this.#connections()].filter((c) => c !== source && c.clientId !== undefined);
 	}
 	protected publishShared(event: SharedEvent): void {
-		const text = JSON.stringify({ t: "event", event } satisfies ServerMessage);
+		const told = event.type === "batch" ? { ...event, batch: publicBatch(event.batch) } : event;
+		const text = JSON.stringify({ t: "event", event: told } satisfies ServerMessage);
 		for (const c of this.others(undefined)) c.send(text);
 	}
 	showAgent(agent: AgentRef, anchor?: DocAnchor): void {
@@ -153,7 +157,7 @@ export abstract class SharedHub<A extends HubAuthority> {
 			summary: authority.summary(),
 			threads: authority.threads(),
 			changes: authority.changes(),
-			batches: authority.batches(),
+			batches: authority.batches().map(publicBatch),
 			agents: [...this.#agents.values()],
 			...(this.features && { features: [...this.features] }),
 		});

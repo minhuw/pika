@@ -86,6 +86,15 @@ export interface AuthorityOptions {
 }
 
 const stored = (value: unknown) => value as JsonValue;
+/** What takes back each place of a change on its own. */
+const PLACES = "change-places:";
+
+type Anchors = ReturnType<typeof anchorsOf>;
+function dropAnchorsOf(anchors: Anchors, changeIds: readonly string[]): void {
+	const gone = new Set(changeIds);
+	// `change:<id>:<n>`, and an id can have a colon itself.
+	for (const key of [...anchors.keys()]) if (key.startsWith("change:") && gone.has(key.slice("change:".length, key.lastIndexOf(":")))) anchors.delete(key);
+}
 
 /** The authority of the types whose content is a Yjs document. */
 export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEvent> {
@@ -140,6 +149,12 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		this.#module = module;
 		this.#snapshotBytes = options.snapshotBytes ?? LIMITS.snapshotBytes;
 		[this.#doc, this.#sizeBound] = this.#load();
+		this.tidyOnce(() => {
+			for (const key of this.storage.blobKeys(PLACES)) {
+				const change = this.storage.getRecord("change", key.slice(PLACES.length)) as unknown as StoredChange | undefined;
+				if (!change?.places && !change?.revertedPlaces) this.storage.deleteBlob(key);
+			}
+		});
 	}
 
 	#load(): [Y.Doc, number] {
@@ -280,7 +295,10 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 			settled.push({ id, revision });
 		}
 		store.settled(settled);
-		if (accept && decision.decided.length) this.forgetSettledChanges();
+		if (accept && decision.decided.length) {
+			const forgotten = this.forgetSettledChanges();
+			if (forgotten.length > 0) this.#bookkeep((anchors) => dropAnchorsOf(anchors, forgotten));
+		}
 		for (const id of choices.keys()) decision.left.push({ id, why: "This proposal was decided or combined with another one." });
 		return decision;
 	}
@@ -451,12 +469,17 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 	}
 
 	#compact(): void {
+		const forgotten = this.forgetSettledChanges();
+		if (forgotten.length > 0) {
+			// Not logged: the caller still needs its own `seq` to be the newest one. It only deletes, so no later entry builds on it.
+			const update = this.#editAnchors((anchors) => dropAnchorsOf(anchors, forgotten));
+			if (update) this.queue.push({ type: "update", bytes: update });
+		}
 		const base = Y.encodeStateAsUpdate(this.#doc);
 		this.storage.putBlob("base", base);
 		this.meta.baseSeq = this.meta.seq;
 		this.#sizeBound = base.byteLength;
 		this.#sinceCompaction = { entries: 0, bytes: 0 };
-		this.forgetSettledChanges();
 		this.#trimHistory();
 	}
 
@@ -673,7 +696,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 			if (entries.length === 1) {
 				const entry = entries[0]!;
 				this.#append(entry.update, author, { changeId });
-				if (directPlaces) this.storage.putBlob(`change-places:${changeId}`, directPlaces.inverseBlob);
+				if (directPlaces) this.storage.putBlob(PLACES + changeId, directPlaces.inverseBlob);
 				return this.recordChange(
 					{ changeId, agent, turnId: input.turnId, ...(directPlaces && { places: directPlaces.places }) },
 					{ ...entry.result, output: combinedOutput || entry.result.output },
@@ -853,7 +876,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 			this.versionBefore(`${actorKey(author)}:${input.turnId}`, this.meta.updatedAt);
 			this.meta.lastAgent = agent;
 			this.#append(update, author, { changeId });
-			if (directPlaces) this.storage.putBlob(`change-places:${changeId}`, directPlaces.inverseBlob);
+			if (directPlaces) this.storage.putBlob(PLACES + changeId, directPlaces.inverseBlob);
 			const answer = this.recordChange(
 				{ changeId, agent, turnId: input.turnId, ...(directPlaces && { places: directPlaces.places }) },
 				result,
@@ -900,8 +923,19 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 	protected override changeSettled(change: StoredChange): void {
 		this.#forgetAnchors(`change:${change.id}`);
 	}
+	/** Its anchors go where `forgetSettledChanges` is called: taking them away is an update of its own. */
+	protected override changeForgotten(id: string): void {
+		this.storage.deleteBlob(PLACES + id);
+	}
+	protected override placesDecided(id: string): void {
+		this.storage.deleteBlob(PLACES + id);
+	}
 	/** Edits the shared anchors without counting as an edit of the document. */
-	#bookkeep(edit: (anchors: ReturnType<typeof anchorsOf>) => void): void {
+	#bookkeep(edit: (anchors: Anchors) => void): void {
+		const update = this.#editAnchors(edit);
+		if (update) this.#append(update, OWNER, { bookkeeping: true });
+	}
+	#editAnchors(edit: (anchors: Anchors) => void): Uint8Array | undefined {
 		// Written to the live document directly: a failed step reads it again from storage.
 		let update: Uint8Array | undefined;
 		const listen = (bytes: Uint8Array) => {
@@ -910,7 +944,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		this.#doc.on("update", listen);
 		this.#doc.transact(() => edit(anchorsOf(this.#doc)));
 		this.#doc.off("update", listen);
-		if (update) this.#append(update, OWNER, { bookkeeping: true });
+		return update;
 	}
 	#forgetAnchors(prefix: string): void {
 		this.#bookkeep((anchors) => {
@@ -924,7 +958,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		// A place that was reverted and came back was written by a later update, so the first one alone no longer tells what to undo.
 		const piecemeal = change.places?.some((p) => p.status !== "pending") || (change.places && change.revertedPlaceSeqs);
 		if (placeKey !== undefined || piecemeal) {
-			const blob = this.storage.getBlob(`change-places:${change.id}`);
+			const blob = this.storage.getBlob(PLACES + change.id);
 			if (!blob || !this.#module.reviewPlaces) {
 				throw new DocumentError("history_expired", "This place can no longer be reverted on its own; restore an earlier version instead");
 			}

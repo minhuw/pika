@@ -518,10 +518,16 @@ export function listPendingBatchDeliveries(storage: DocumentStorage, now: number
 		.sort((a, b) => a.createdAt - b.createdAt || a.batchId.localeCompare(b.batchId));
 }
 
+/** An announced one is never sent again. Its row stays, because it is what a repeated command is compared with. */
+function withoutPayload<T extends { frozenPayload?: string }>({ frozenPayload: _frozenPayload, ...rest }: T): Omit<T, "frozenPayload"> {
+	return rest;
+}
+
 export function markBatchDeliveryAttempt(storage: DocumentStorage, batchId: string, update: Partial<BatchDeliveryRecord>): BatchDeliveryRecord | undefined {
 	const existing = storage.getRecord("batch_delivery", batchId) as unknown as BatchDeliveryRecord | undefined;
 	if (!existing) return undefined;
-	const next = { ...existing, ...update };
+	const merged: BatchDeliveryRecord = { ...existing, ...update };
+	const next: BatchDeliveryRecord = merged.status === "announced" ? withoutPayload(merged) : merged;
 	storage.putRecord("batch_delivery", batchId, next as unknown as JsonValue);
 	return next;
 }
@@ -529,7 +535,8 @@ export function markBatchDeliveryAttempt(storage: DocumentStorage, batchId: stri
 export function markBatchAnnounced(storage: DocumentStorage, batchId: string, announcedAt: number): StoredBatch | undefined {
 	const batch = storage.getRecord("batch", batchId) as unknown as StoredBatch | undefined;
 	if (!batch) return undefined;
-	const next: StoredBatch = batch.delivery === "announced" ? batch : { ...batch, delivery: "announced", announcedAt };
+	const announced: StoredBatch = batch.delivery === "announced" ? batch : { ...batch, delivery: "announced", announcedAt };
+	const next: StoredBatch = withoutPayload(announced);
 	storage.putRecord("batch", batchId, next as unknown as JsonValue);
 	return next;
 }

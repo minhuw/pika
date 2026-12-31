@@ -293,6 +293,10 @@ export class TablePages implements RowPages {
 		Y.applyUpdate(copy, Y.encodeStateAsUpdate(doc));
 		return copy;
 	}
+	/** Rows that have a page, also an empty one. */
+	rowIds(): RowId[] {
+		return this.#storage.recordIds("page");
+	}
 	delete(rowId: RowId): void {
 		const updates = (this.#storage.getRecord("page", rowId) as PageRecord | undefined)?.updates ?? 0;
 		for (let i = 0; i < updates; i++) this.#storage.deleteBlob(`page:${rowId}:${i}`);
@@ -435,6 +439,10 @@ export class TablePages implements RowPages {
 			} else refused.push({ rowId, detail: outcome.detail });
 		}
 		return { undone, refused };
+	}
+	/** Changes that have something to take back. */
+	undoIds(): string[] {
+		return this.#storage.recordIds("page-undo");
 	}
 	/** The change is kept or taken back, or too old for it. */
 	forgetUndo(changeId: string): void {

@@ -40,6 +40,8 @@ const VERSION_INTERVAL_MS = 10 * 60_000;
 /** While somebody types, listeners hear about the new time of the last edit at most this often. */
 const SUMMARY_INTERVAL_MS = 5_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
+/** Raise it when stored documents need another cleanup, see `tidyOnce`. */
+const TIDIED = 1;
 /** Comment commands that carry an outbox entry id and execute at most once (Rule 6). */
 const IDEMPOTENT_COMMENT_COMMANDS = new Set([
 	"thread.create",
@@ -76,6 +78,8 @@ export interface AuthorityMeta {
 	pendingEditChars: number;
 	/** The calendar of the owner, as a browser said it last. */
 	timeZone?: string;
+	/** The last cleanup of what older builds left behind. */
+	tidied?: number;
 }
 export type StoredChange = AgentChange & {
 	seq: number;
@@ -181,6 +185,11 @@ const NO_PROTECTED_VERSIONS: ReadonlySet<string> = new Set();
 function publicVersion({ seq: _seq, ...version }: StoredVersion): DocumentVersion {
 	return version;
 }
+/**
+ * That a comment command was carried out. Without its answer, which has the whole thread and would keep the words of a deleted comment.
+ * Never deleted: one that is sent again much later must not bring a deleted comment back.
+ */
+const receipt = (at: number): JsonValue => ({ result: null, at });
 function withoutEdits(change: StoredChange): StoredChange {
 	const { edits: _edits, ...rest } = change;
 	return rest;
@@ -210,6 +219,7 @@ export function newMeta(
 		lastVersion: { seq: 0, at },
 		pendingChanges: 0,
 		pendingEditChars: 0,
+		tidied: TIDIED,
 	};
 }
 
@@ -228,6 +238,10 @@ export abstract class SharedAuthority<E> {
 	/** A proposal was added, revised, or removed in the present step. */
 	#proposalsChanged = false;
 	#summarySentAt = 0;
+	/** A change may have been settled since `forgetSettledChanges` counted them. */
+	protected settledUncounted = true;
+	/** The change that the present step takes back or brings back. */
+	#inHand: string | undefined;
 
 	constructor(options: SharedAuthorityOptions<E>) {
 		this.storage = options.storage;
@@ -279,6 +293,10 @@ export abstract class SharedAuthority<E> {
 	protected changeAdded(_change: StoredChange): void {}
 	/** Called after the record says so. */
 	protected changeSettled(_change: StoredChange): void {}
+	/** Called after the record is deleted. */
+	protected changeForgotten(_id: string): void {}
+	/** No place of the change waits for a decision any more, and none can be taken back alone. */
+	protected placesDecided(_id: string): void {}
 
 	// ------------------------------------------------------------------ steps
 
@@ -290,6 +308,21 @@ export abstract class SharedAuthority<E> {
 		}
 		meta.pendingEditChars ??= pendingEditChars(this.storedChanges());
 		return meta;
+	}
+
+	/**
+	 * Cleans up once what older builds left in the storage. `clean` is the part of the content. Call it at the end of the constructor of the
+	 * content, which nobody listens to yet: it tells no events.
+	 */
+	protected tidyOnce(clean: () => void): void {
+		if ((this.meta.tidied ?? 0) >= TIDIED) return;
+		this.storage.transaction(() => {
+			const at = this.now();
+			for (const id of this.storage.recordIds("cmd")) this.storage.putRecord("cmd", id, receipt(at));
+			clean();
+			this.storage.putRecord("meta", "meta", stored({ ...this.meta, tidied: TIDIED }));
+		});
+		this.meta.tidied = TIDIED;
 	}
 
 	/**
@@ -312,6 +345,7 @@ export abstract class SharedAuthority<E> {
 			this.queue = [];
 			this.#openThreads = undefined;
 			this.#openProposals = undefined;
+			this.settledUncounted = true;
 			this.meta = this.#loadMeta();
 			this.reloadContent();
 			throw error;
@@ -530,6 +564,7 @@ export abstract class SharedAuthority<E> {
 	}
 
 	#putChange(change: StoredChange): void {
+		if (change.status !== "pending") this.settledUncounted = true;
 		this.storage.putRecord("change", change.id, stored(change));
 		this.queue.push({ type: "change", change: this.#publicChange(change) });
 	}
@@ -544,10 +579,17 @@ export abstract class SharedAuthority<E> {
 	protected expireChange(change: StoredChange): void {
 		this.#putChange({ ...change, revertible: false });
 	}
-	/** Old changes that are settled and past undoing are history the versions tell better. */
-	protected forgetSettledChanges(): void {
-		const settled = this.storedChanges().filter((c) => c.status !== "pending");
-		for (const change of settled.slice(0, Math.max(0, settled.length - LIMITS.settledChanges))) this.storage.deleteRecord("change", change.id);
+	/** Old changes that are settled and past undoing are history the versions tell better. Returns the ids of those that went. */
+	protected forgetSettledChanges(): string[] {
+		if (!this.settledUncounted) return [];
+		const settled = this.storedChanges().filter((c) => c.status !== "pending" && c.id !== this.#inHand);
+		const old = settled.slice(0, Math.max(0, settled.length - LIMITS.settledChanges)).map((c) => c.id);
+		for (const id of old) {
+			this.storage.deleteRecord("change", id);
+			this.changeForgotten(id);
+		}
+		this.settledUncounted = false;
+		return old;
 	}
 
 	#keepOldest(): void {
@@ -586,6 +628,15 @@ export abstract class SharedAuthority<E> {
 		if (!change) throw new DocumentError("not_found", "This change does not exist");
 		return change;
 	}
+	/** The write in it can make the content forget old changes. This one is stored again afterwards, and needs all that belongs to it. */
+	#stepOn<T>(id: string, run: () => T): T {
+		this.#inHand = id;
+		try {
+			return this.step(run);
+		} finally {
+			this.#inHand = undefined;
+		}
+	}
 	#revert(id: string, placeKey?: string): JsonValue {
 		const change = this.#change(id);
 		if (placeKey !== undefined) {
@@ -600,7 +651,7 @@ export abstract class SharedAuthority<E> {
 			const savedEdits = change.edits;
 			const savedAnchors = change.anchors.map((anchor, i) => this.presentAnchor(`change:${change.id}:${i}`, anchor));
 			const write = this.prepareRevert(change, placeKey);
-			return this.step(() => {
+			return this.#stepOn(id, () => {
 				this.versionBefore("owner", this.meta.updatedAt);
 				const out = write();
 				const revertedSeq = out && "revertedSeq" in out ? out.revertedSeq : undefined;
@@ -634,7 +685,7 @@ export abstract class SharedAuthority<E> {
 		const savedAnchors = change.anchors.map((anchor, i) => this.presentAnchor(`change:${change.id}:${i}`, anchor));
 		const savedPlaces = change.places;
 		const write = this.prepareRevert(change);
-		return this.step(() => {
+		return this.#stepOn(id, () => {
 			this.versionBefore("owner", this.meta.updatedAt);
 			const out = write();
 			const kept = out && "kept" in out ? out.kept : out && "rows" in out ? out : undefined;
@@ -652,6 +703,7 @@ export abstract class SharedAuthority<E> {
 				this.storage.putRecord("change", withUndo.id, stored(withUndo));
 				return stored({ ...this.#publicChange(withUndo), ...(kept && { kept }) });
 			}
+			if (savedPlaces) this.placesDecided(change.id);
 			return stored({ ...this.#publicChange(settled), ...(kept && { kept }) });
 		});
 	}
@@ -666,7 +718,7 @@ export abstract class SharedAuthority<E> {
 				throw new DocumentError("history_expired", "This revert can no longer be undone on its own.");
 			}
 			const write = this.prepareUndoRevert(change, placeKey);
-			return this.step(() => {
+			return this.#stepOn(id, () => {
 				this.versionBefore("owner", this.meta.updatedAt);
 				write();
 				const nextPlaces: DirectPlace[] = places.map((p) => (p.key === placeKey ? { ...p, status: "pending" } : p));
@@ -698,7 +750,7 @@ export abstract class SharedAuthority<E> {
 			throw new DocumentError("history_expired", "This revert can no longer be undone on its own.");
 		}
 		const write = this.prepareUndoRevert(change);
-		return this.step(() => {
+		return this.#stepOn(id, () => {
 			this.versionBefore("owner", this.meta.updatedAt);
 			const newSeq = write();
 			const { revertedSeq: _rSeq, revertedEdits, revertedAnchors, revertedPlaces, ...rest } = change;
@@ -980,10 +1032,10 @@ export abstract class SharedAuthority<E> {
 			default:
 				return this.step(() => {
 					if (entryId !== undefined && IDEMPOTENT_COMMENT_COMMANDS.has(command.type)) {
-						const receipt = this.storage.getRecord("cmd", entryId) as { result: JsonValue } | undefined;
-						if (receipt !== undefined) return receipt.result;
+						// Senders need no more than the `ack` of a repeated one.
+						if (this.storage.getRecord("cmd", entryId) !== undefined) return null;
 						const result = stored(this.#executeInStep(command) ?? null);
-						this.storage.putRecord("cmd", entryId, { result });
+						this.storage.putRecord("cmd", entryId, receipt(this.now()));
 						return result;
 					}
 					return stored(this.#executeInStep(command) ?? null);
@@ -1064,12 +1116,14 @@ export abstract class SharedAuthority<E> {
 					} else {
 						const { places: _p, ...withoutPlaces } = change;
 						this.#settle(withoutPlaces, "kept");
+						this.placesDecided(change.id);
 					}
 					return null;
 				}
 				if (change.status === "pending") {
-					const { places: _p, ...withoutPlaces } = change;
+					const { places, ...withoutPlaces } = change;
 					this.#settle(withoutPlaces, "kept");
+					if (places) this.placesDecided(change.id);
 				}
 				return null;
 			}

@@ -2,6 +2,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { DOCUMENT_LIMITS as LIMITS, DocumentError, type DocumentSummary, newId } from "@pika/documents";
 import type { DocumentObject } from "./document-do.ts";
+import { EarliestAlarm } from "./earliest-alarm.ts";
 import type { Env } from "./env.ts";
 import { documentName } from "./names.ts";
 import { type Result, toResult, unwrap } from "./result.ts";
@@ -25,6 +26,8 @@ type Row = {
 type LibraryDocumentCalls = Pick<DocumentObject, "disconnect" | "purge" | "markTrashed" | "markRestored">;
 
 export abstract class LibraryObject extends DurableObject<Env> {
+	readonly #alarm = new EarliestAlarm(this.ctx.storage);
+
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		ctx.storage.sql.exec(`
@@ -302,9 +305,8 @@ export abstract class LibraryObject extends DurableObject<Env> {
 		this.#sql.exec("DELETE FROM documents WHERE id = ?", id);
 	}
 
-	async #wakeAt(at: number): Promise<void> {
-		const next = await this.ctx.storage.getAlarm();
-		if (next === null || next > at) await this.ctx.storage.setAlarm(at);
+	#wakeAt(at: number): Promise<void> {
+		return this.#alarm.wakeAt(at);
 	}
 	override async alarm(): Promise<void> {
 		const now = Date.now();

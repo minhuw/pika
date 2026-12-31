@@ -255,8 +255,56 @@ describe("batch.quickSend exact messages", () => {
 		await until(async () => (await readRecords()).delivery?.status === "announced", "admitted on retry");
 		const afterAdmit = await readRecords();
 		expect(afterAdmit.batch).toMatchObject({ delivery: "announced" });
-		expect(afterAdmit.delivery?.frozenPayload).toBe(frozen);
-		expect(afterAdmit.delivery?.frozenPayload).not.toContain("Renamed title");
+		expect(afterAdmit.batch?.frozenAnnouncement).toContain('document "Plan"');
+		// Nothing is sent again, so the request goes from both. The rows stay.
+		expect(afterAdmit.delivery).toMatchObject({ status: "announced", attempts: 2 });
+		expect(afterAdmit.delivery).not.toHaveProperty("frozenPayload");
+		expect(afterAdmit.batch).not.toHaveProperty("frozenPayload");
+	});
+
+	it("answers a repeated command from the announced batch, and tells no window the frozen request, also of an older build", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const { id } = await create(client, "hello");
+		const session = await open(client, id);
+		const thread = session.createThread(testAnchor(session.doc, "hello"), "to bot");
+		await until(() => session.threads.get().length === 1, "thread");
+		const message = await firstMessage(session);
+		const command = {
+			batchId: "bat_announced_1",
+			to: { sessionId: "session-bot", name: "Cloud Bot", conversationId: "cc_bot1234", botId: "bot_1" },
+			items: [{ threadId: thread.id, messageId: message.id, messageUid: message.messageUid!, revision: message.revision! }],
+		};
+		const send = (body: object) => callAs(uid, "owner", `/documents/${id}/quick-send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+		expect((await send(command)).status).toBe(200);
+		await until(() => session.batches.get().find((batch) => batch.id === "bat_announced_1")?.delivery === "announced", "batch announced");
+		expect(session.batches.get()[0]).not.toHaveProperty("frozenPayload");
+
+		const object = await objectOf(uid, id);
+		const rows = () =>
+			runInDurableObject(object, (_o, state) =>
+				state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind IN ('batch', 'batch_delivery') ORDER BY kind").toArray().map((row) => JSON.parse(row.value) as Record<string, unknown>),
+			);
+		const settled = await rows();
+		expect(settled).toHaveLength(2);
+		expect(JSON.stringify(settled)).not.toContain("frozenPayload");
+		const replay = await send(command);
+		expect([replay.status, await replay.json()]).toMatchObject([200, { id: "bat_announced_1", delivery: "announced" }]);
+		const other = await send({ ...command, note: "Different" });
+		expect([other.status, await other.json()]).toMatchObject([409, { error: "batch_conflict" }]);
+		expect(await rows()).toEqual(settled);
+
+		// Rows of an older build still have it. They load, are not sent again, and stay out of the greeting.
+		await runInDurableObject(object, (_o, state) => {
+			for (const kind of ["batch", "batch_delivery"]) {
+				state.storage.sql.exec("UPDATE records SET value = json_set(value, '$.frozenPayload', 'an old request') WHERE kind = ?", kind);
+			}
+		});
+		await evict(uid, id);
+		const later = await open(ownerOf(uid), id);
+		expect(later.batches.get()).toMatchObject([{ id: "bat_announced_1", delivery: "announced" }]);
+		expect(later.batches.get()[0]).not.toHaveProperty("frozenPayload");
+		expect((await send(command)).status).toBe(200);
 	});
 
 	it("does not lose a pending cloud delivery across eviction/restart and keeps frozen payload", async () => {
@@ -301,7 +349,8 @@ describe("batch.quickSend exact messages", () => {
 		})) === "announced", "delivery after restart");
 		await until(() => session.batches.get().find((batch) => batch.id === "retry_once_restart_1")?.delivery === "announced", "batch announced after restart");
 		const finalRecord = await recordOf(restarted);
-		expect(finalRecord).toMatchObject({ status: "announced", submissionId: "sub_retry_once_restart_1", frozenPayload: frozen });
+		expect(finalRecord).toMatchObject({ status: "announced", submissionId: "sub_retry_once_restart_1", attempts: 2 });
+		expect(finalRecord).not.toHaveProperty("frozenPayload");
 	});
 
 	it("accepts batch.send alias and commits frozen cloud payload atomically", async () => {

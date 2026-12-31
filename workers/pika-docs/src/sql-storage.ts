@@ -47,6 +47,7 @@ export function createSqlStorage(storage: DurableObjectStorage): DocumentStorage
 		deleteRecord: (kind, id) => void sql.exec("DELETE FROM records WHERE kind = ? AND id = ?", kind, id),
 		listRecords: (kind) =>
 			sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = ? ORDER BY n", kind).toArray().map((row) => JSON.parse(row.value) as JsonValue),
+		recordIds: (kind) => sql.exec<{ id: string }>("SELECT id FROM records WHERE kind = ?", kind).toArray().map((row) => row.id),
 		getBlob(key) {
 			const rows = sql.exec<{ bytes: ArrayBuffer }>("SELECT bytes FROM blobs WHERE key = ? ORDER BY part", key).toArray();
 			return rows.length > 0 ? join(rows.map((row) => new Uint8Array(row.bytes))) : undefined;
@@ -56,6 +57,8 @@ export function createSqlStorage(storage: DurableObjectStorage): DocumentStorage
 			for (const [part, chunk] of partsOf(bytes)) sql.exec("INSERT INTO blobs (key, part, bytes) VALUES (?, ?, ?)", key, part, chunk);
 		},
 		deleteBlob: (key) => void sql.exec("DELETE FROM blobs WHERE key = ?", key),
+		blobKeys: (prefix) =>
+			sql.exec<{ key: string }>("SELECT DISTINCT key FROM blobs WHERE key >= ? AND key < ?", prefix, `${prefix}\uffff`).toArray().map((row) => row.key),
 		appendLog({ seq, at, changeId, bytes }) {
 			for (const [part, chunk] of partsOf(bytes)) {
 				sql.exec("INSERT INTO log (seq, part, at, change_id, bytes) VALUES (?, ?, ?, ?, ?)", seq, part, at, changeId ?? null, chunk);

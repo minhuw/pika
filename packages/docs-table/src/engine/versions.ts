@@ -50,8 +50,6 @@ export interface TrimResult {
 	expired: string[];
 	/** Automatic versions that had to go. */
 	droppedVersions: string[];
-	/** Rows with a page that nothing can bring back: their pages can go too. */
-	purgedPages: string[];
 }
 
 const sizeOf = (value: SqlParam) => 24 + (typeof value === "string" ? value.length : 8);
@@ -331,7 +329,7 @@ export class Versions {
 	trim(budget: number): TrimResult {
 		const db = this.#db;
 		let { log, past } = this.bytes();
-		const result: TrimResult = { bytes: log + past, more: false, expired: [], droppedVersions: [], purgedPages: [] };
+		const result: TrimResult = { bytes: log + past, more: false, expired: [], droppedVersions: [] };
 		const last = this.lastSeq();
 		const dropped = new Set(db.all<{ n: number }>("SELECT n FROM tbl_columns WHERE dropped = 1").map(({ n }) => n));
 		let work = 0;
@@ -368,7 +366,7 @@ export class Versions {
 			past = this.bytes().past;
 		}
 		this.#store.setMeta("past_bytes", past);
-		result.purgedPages = this.#purge();
+		this.#purge();
 		result.bytes = log + this.bytes().past;
 		return result;
 	}
@@ -376,11 +374,11 @@ export class Versions {
 		return this.#db.first<{ bytes: number | null }>(`SELECT ${PAST_BYTES} AS bytes FROM tbl_past`)!.bytes ?? 0;
 	}
 	/** Deleted rows and columns that neither an undo nor a version can bring back. */
-	#purge(): string[] {
+	#purge(): void {
 		const db = this.#db;
 		const oldest = db.first<{ seq: number | null }>("SELECT min(seq) AS seq FROM tbl_versions")!.seq;
 		const through = Math.min(this.#floor, oldest ?? Number.MAX_SAFE_INTEGER);
-		const rows = db.all<{ id: number; rid: string; page: number | null }>("SELECT id, rid, page FROM tbl_rows WHERE gone <= ?", through);
+		const rows = db.all<{ id: number }>("SELECT id FROM tbl_rows WHERE gone <= ?", through);
 		for (const part of chunks(rows.map((row) => row.id), 5_000)) {
 			const list = JSON.stringify(part);
 			this.#store.forgetMarks("row", list);
@@ -390,6 +388,5 @@ export class Versions {
 		// Their answers were needed for repeated messages only.
 		db.run("DELETE FROM tbl_changes WHERE expired = 1 AND seq < ? - 10000 AND seq < (SELECT max(seq) FROM tbl_changes)", this.#floor);
 		db.run("DELETE FROM tbl_raised WHERE seq < ?", this.#floor);
-		return rows.flatMap((row) => (row.page === null ? [] : [row.rid]));
 	}
 }

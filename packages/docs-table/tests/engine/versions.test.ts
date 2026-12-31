@@ -317,7 +317,7 @@ describe("versions", () => {
 		edit([{ op: "cells.set", rows: [{ rowId: "row_3n", cells: { col_num: 100 } }] }]);
 		const result = engine.trimHistory(0);
 		expect(result.expired).toContain(deletion);
-		expect(result.purgedPages).toEqual(["row_1n"]);
+		expect(engine.purgedOf(["row_1n", "row_2n", "row_3n"])).toEqual(["row_1n", "row_2n"]);
 		expect(engine.change(deletion)!.revertible).toBe(false);
 		expect(() => engine.reverse({ changeId: "u", author: OWNER, target: deletion })).toThrow("too old");
 	});

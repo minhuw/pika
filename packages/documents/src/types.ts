@@ -167,7 +167,7 @@ export interface CommentBatch {
 	readAt?: number;
 	/** Canonical announcement text frozen at commit time so retries never regenerate a mutable message. */
 	frozenAnnouncement?: string;
-	/** Frozen cloud admission request body committed atomically with the batch (DocumentDO retries send it verbatim). */
+	/** Frozen cloud admission request body committed atomically with the batch (DocumentDO retries send it verbatim). Gone once announced, and never told to clients. */
 	frozenPayload?: string;
 }
 

@@ -17,9 +17,13 @@ export interface DocumentStorage {
 	deleteRecord(kind: string, id: string): void;
 	/** In order of first insertion. */
 	listRecords(kind: string): JsonValue[];
+	/** Without reading the values, which can be large. */
+	recordIds(kind: string): string[];
 	getBlob(key: string): Uint8Array | undefined;
 	putBlob(key: string, bytes: Uint8Array): void;
 	deleteBlob(key: string): void;
+	/** Those that begin with `prefix`. */
+	blobKeys(prefix: string): string[];
 	appendLog(entry: LogEntry): void;
 	/** Entries with `seq > after`, oldest first. */
 	readLog(after: number): Iterable<LogEntry>;
@@ -60,9 +64,11 @@ export function createMemoryStorage(): DocumentStorage {
 		putRecord: (kind, id, value) => void kindOf(kind).set(id, JSON.stringify(value)),
 		deleteRecord: (kind, id) => void kindOf(kind).delete(id),
 		listRecords: (kind) => [...kindOf(kind).values()].map((text) => JSON.parse(text) as JsonValue),
+		recordIds: (kind) => [...kindOf(kind).keys()],
 		getBlob: (key) => blobs.get(key),
 		putBlob: (key, bytes) => void blobs.set(key, bytes.slice()),
 		deleteBlob: (key) => void blobs.delete(key),
+		blobKeys: (prefix) => [...blobs.keys()].filter((key) => key.startsWith(prefix)),
 		appendLog: (entry) => void log.push({ ...entry, bytes: entry.bytes.slice() }),
 		readLog: (after) => log.filter((entry) => entry.seq > after),
 		trimLog(through) {

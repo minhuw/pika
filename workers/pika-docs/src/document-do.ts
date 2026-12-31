@@ -37,6 +37,7 @@ import {
 	type R2AssetObject,
 	UNREFERENCED_ASSET_GRACE_MS,
 } from "./asset-gc.ts";
+import { EarliestAlarm } from "./earliest-alarm.ts";
 import type { Env } from "./env.ts";
 import type { CsvHost, DocumentHost, HostContext } from "./host.ts";
 import { assetPrefix, libraryName } from "./names.ts";
@@ -67,6 +68,9 @@ const MAX_SOCKET_AGE_MS = 15 * 60_000;
 const CLOSE_CHECK_AGAIN = 4408;
 const LIBRARY_DELAY_MS = 1_000;
 const LIBRARY_RETRY_MS = 60_000;
+/** After a failed sweep of the files, doubled each time: most causes stay until somebody edits the document. */
+const ASSET_GC_RETRY_MS = 60_000;
+const ASSET_GC_MAX_RETRY_MS = 24 * 60 * 60_000;
 
 interface Attachment {
 	openedAt: number;
@@ -96,7 +100,11 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	#host: DocumentHost | undefined;
 	readonly #context: HostContext;
 	readonly #connections = new WeakMap<WebSocket, HubConnection>();
+	readonly #alarm = new EarliestAlarm(this.ctx.storage, () => hasTables(this.ctx.storage.sql) && !this.#isTrashed());
 	#libraryTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Counts the changes the library should hear of, to tell whether one came while it was told. */
+	#libraryChanges = 0;
+	#libraryPush: Promise<void> | undefined;
 	#delivering = false;
 	#assetWriteEpoch = 0;
 	readonly #activeUploads = new Map<string, number>();
@@ -325,10 +333,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			})(),
 		);
 	}
-	async #preArmDeliveryAlarm(at: number): Promise<void> {
-		// Pre-arm BEFORE the commit: if the object dies after commit, recovery is already scheduled.
-		const current = await this.ctx.storage.getAlarm();
-		if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+	/** Pre-arm BEFORE the commit: if the object dies after commit, recovery is already scheduled. */
+	#preArmDeliveryAlarm(at: number): Promise<void> {
+		return this.#wakeAt(at);
 	}
 	#scheduleDeliveryWake(): void {
 		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
@@ -514,12 +521,15 @@ export abstract class DocumentObject extends DurableObject<Env> {
 
 	/** Restores a trashed document back to active state and returns its current summary. */
 	markRestored(): Promise<Result<DocumentSummary>> {
-		return toResult(() => {
+		return toResult(async () => {
 			this.#identity();
 			this.#storage().deleteRecord("host", "trashed");
 			const summary = this.#open().authority.summary();
 			this.#scheduleDeliveryWake();
 			this.#ensureAssetGcScheduled();
+			// An alarm that came while the document was in Trash did nothing, and set no other.
+			const sweepAt = this.#storage().getRecord("host", "asset-gc-at");
+			if (typeof sweepAt === "number") await this.#wakeAt(sweepAt);
 			return summary;
 		});
 	}
@@ -566,35 +576,52 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	#libraryIsBehind(): void {
 		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
 		this.#ensureAssetGcScheduled();
-		if (this.#libraryTimer !== null) return;
-		createSqlStorage(this.ctx.storage).putRecord("host", "library-behind", true);
-		this.#libraryTimer = setTimeout(() => {
+		this.#libraryChanges++;
+		this.#pushSoon();
+	}
+	/** Marks the library as behind, and tells it once for all changes of the next second. */
+	#pushSoon(): void {
+		const storage = this.#storage();
+		// Both also while the timer runs: an alarm can have told the library meanwhile, without this change, and is used up then.
+		if (!storage.getRecord("host", "library-behind")) storage.putRecord("host", "library-behind", true);
+		// If this object stops before the timer fires, or the library cannot be reached, the alarm does it.
+		this.ctx.waitUntil(this.#wakeAt(Date.now() + LIBRARY_RETRY_MS));
+		this.#libraryTimer ??= setTimeout(() => {
 			this.#libraryTimer = null;
 			this.ctx.waitUntil(this.#updateLibrary());
 		}, LIBRARY_DELAY_MS);
-		// If this object stops before the timer fires, or the library cannot be reached, the alarm does it.
-		this.ctx.waitUntil(this.#wakeAt(Date.now() + LIBRARY_RETRY_MS));
 	}
-	async #updateLibrary(): Promise<void> {
-		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
-		const storage = createSqlStorage(this.ctx.storage);
-		if (!storage.getRecord("host", "library-behind")) return;
-		storage.deleteRecord("host", "library-behind");
-		const { uid } = this.#requireActive();
+	/** One at a time, so that an older summary never arrives after a newer one. */
+	#updateLibrary(): Promise<void> {
+		this.#libraryPush ??= this.#pushToLibrary().finally(() => {
+			this.#libraryPush = undefined;
+		});
+		return this.#libraryPush;
+	}
+	/** The mark goes only when the library has the newest state. */
+	async #pushToLibrary(): Promise<void> {
+		const isBehind = () => hasTables(this.ctx.storage.sql) && !this.#isTrashed() && Boolean(this.#storage().getRecord("host", "library-behind"));
+		if (!isBehind()) return;
+		let told: number | undefined;
 		try {
-			await this.env.LIBRARY_DO.getByName(await libraryName(uid)).update(this.#open().authority.summary());
+			const library = this.env.LIBRARY_DO.getByName(await libraryName(this.#requireActive().uid));
+			if (!isBehind()) return;
+			told = this.#libraryChanges;
+			await library.update(this.#open().authority.summary());
 		} catch (error) {
-			if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
-				storage.putRecord("host", "library-behind", true);
-				await this.#wakeAt(Date.now() + LIBRARY_RETRY_MS);
-			}
 			console.error(JSON.stringify({ event: "documents.library_update_failed", error: String(error) }));
+			if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+			this.#storage().putRecord("host", "library-behind", true);
+			await this.#wakeAt(Date.now() + LIBRARY_RETRY_MS);
+			return;
 		}
+		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) return;
+		if (this.#libraryChanges === told) this.#storage().deleteRecord("host", "library-behind");
+		else this.#pushSoon();
 	}
 
-	async #wakeAt(at: number): Promise<void> {
-		const next = await this.ctx.storage.getAlarm();
-		if ((next === null || next > at) && hasTables(this.ctx.storage.sql) && !this.#isTrashed()) await this.ctx.storage.setAlarm(at);
+	#wakeAt(at: number): Promise<void> {
+		return this.#alarm.wakeAt(at);
 	}
 	override async alarm(): Promise<void> {
 		if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
@@ -635,7 +662,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			} catch (error) {
 				console.error(JSON.stringify({ event: "documents.asset_gc_failed", error: String(error) }));
 				if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
-					const retryAt = now + LIBRARY_RETRY_MS;
+					const failures = Number(storage.getRecord("host", "asset-gc-failures") ?? 0);
+					const retryAt = now + Math.min(ASSET_GC_MAX_RETRY_MS, ASSET_GC_RETRY_MS * 2 ** failures);
+					storage.putRecord("host", "asset-gc-failures", failures + 1);
 					storage.putRecord("host", "asset-gc-at", retryAt);
 					await this.#wakeAt(retryAt);
 				}
@@ -885,6 +914,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			}
 			this.#requireActive();
 			this.#assetWriteEpoch++;
+			this.#storage().deleteRecord("host", "asset-gc-failures");
 			this.#activeUploads.set(hash, (this.#activeUploads.get(hash) ?? 0) + 1);
 			try {
 				// Read again after the file was stored: another request can have brought the same bytes meanwhile.
@@ -912,6 +942,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 					throw new DocumentError("too_large", `The files of a document are at most ${LIMITS.assetBytesPerDocument} bytes`, { limit: LIMITS.assetBytesPerDocument });
 				}
 				const key = await this.#assetKey(hash);
+				// Before the file is stored: if this object stops right after that, no record tells of it, and only the sweep finds it.
+				await this.#scheduleAssetGc(Date.now() + UNREFERENCED_ASSET_GRACE_MS + 1);
+				this.#requireActive();
 				await this.env.DOCUMENT_ASSETS.put(key, bytes, { httpMetadata: { contentType: mimeType } });
 				if (!hasTables(this.ctx.storage.sql)) {
 					// Deleted while the file was on its way.
@@ -1006,6 +1039,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		return toResult(async () => {
 			const { uid, id } = this.#requireActive();
 			const epochBefore = this.#assetWriteEpoch;
+			const hadActiveUploads = this.#activeUploads.size > 0;
 			const r2Objects = await listDocumentAssetsInR2(this.env.DOCUMENT_ASSETS, await assetPrefix(uid, id));
 			if (!hasTables(this.ctx.storage.sql) || this.#isTrashed()) {
 				return {
@@ -1110,6 +1144,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			if (hasTables(this.ctx.storage.sql) && !this.#isTrashed()) {
 				const storage = this.#storage();
 				storage.putRecord("host", "asset-gc-last", now);
+				storage.deleteRecord("host", "asset-gc-failures");
+				// The list can lack the file of an upload that was on its way at any time of this sweep, and its answer can get lost.
+				if (hadActiveUploads || this.#activeUploads.size > 0 || this.#assetWriteEpoch !== epochBefore) nextEligibleAt ??= now + UNREFERENCED_ASSET_GRACE_MS + 1;
 				if (nextEligibleAt !== undefined) {
 					storage.putRecord("host", "asset-gc-at", nextEligibleAt);
 					await this.#wakeAt(nextEligibleAt);

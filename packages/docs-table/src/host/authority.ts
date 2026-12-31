@@ -168,6 +168,11 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 				});
 			},
 		});
+		this.tidyOnce(() => {
+			this.forgetSettledChanges();
+			for (const id of this.#pages.undoIds()) if (!this.storage.getRecord("change", id)) this.#pages.forgetUndo(id);
+			this.#dropPurgedPages();
+		});
 	}
 
 	protected override canReview() {
@@ -661,6 +666,10 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 		const { touched } = this.#write((engine) => engine.keep(change.id));
 		if (touched) this.queue.push({ type: "table", touched });
 	}
+	/** An accepted proposal is settled from the start, so what takes back its pages is still there. */
+	protected override changeForgotten(id: string): void {
+		this.#pages.forgetUndo(id);
+	}
 	/** Cells and pages that somebody changed since stay as they are. Refused only when nothing at all can be taken back. */
 	protected override prepareRevert(change: StoredChange): () => RevertKept {
 		return () => {
@@ -702,6 +711,10 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 		}
 		this.queue.push(...this.#pages.events());
 	}
+	/** Rows that nothing can bring back take their pages along. */
+	#dropPurgedPages(): void {
+		for (const rowId of this.#engine.purgedOf(this.#pages.rowIds())) this.#pages.delete(rowId);
+	}
 	#versionIds(): string[] {
 		return this.#engine.versions().map((version) => version.id);
 	}
@@ -739,6 +752,8 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 
 	/** Keeps the history within its size. Call it now and then, when nobody waits. True: there is more to do. */
 	maintain(): boolean {
+		// First, because the list grows by count, whatever the size of the history, and every window starts with all of it.
+		if (this.settledUncounted) this.step(() => this.forgetSettledChanges());
 		if (this.#unmeasured < MEASURE_EVERY) return false;
 		const pageBytes = this.#pages.pastBytes;
 		if (pageBytes <= PAGE_HISTORY_BYTES && this.#engine.historyBytes() + pageBytes <= HISTORY_BYTES) {
@@ -758,7 +773,7 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 			}
 			const all = this.#versionIds();
 			const budget = HISTORY_BYTES - Math.min(this.#pages.pastBytes, PAGE_HISTORY_BYTES);
-			const { more, expired, droppedVersions, purgedPages } = this.#write((engine) => engine.trimHistory(budget));
+			const { more, expired, droppedVersions } = this.#write((engine) => engine.trimHistory(budget));
 			this.#forgetPages(droppedVersions, all);
 			dropped.push(...droppedVersions);
 			const gone = new Set(expired);
@@ -768,7 +783,7 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 				this.expireChange(change);
 			}
 			this.forgetSettledChanges();
-			for (const rowId of purgedPages) this.#pages.delete(rowId);
+			this.#dropPurgedPages();
 			if (dropped.length > 0) this.queue.push({ type: "table.versions_gone", ids: dropped });
 			if (!more) this.#unmeasured = 0;
 			return more;

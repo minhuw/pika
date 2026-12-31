@@ -6,6 +6,7 @@ import { testAnchor } from "@pika/documents/testing";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { type AssetSweepResult, type DocumentStorageSummary, UNREFERENCED_ASSET_GRACE_MS } from "../src/asset-gc.ts";
+import { EarliestAlarm } from "../src/earliest-alarm.ts";
 import { DOCUMENT_TRASH_RETENTION_MS, type TrashedDocumentSummary } from "../src/library-do.ts";
 import { assetPrefix, libraryName } from "../src/names.ts";
 import { unwrap } from "../src/result.ts";
@@ -864,6 +865,358 @@ describe("active-document R2 asset mark-and-sweep", () => {
 		expect(decided.left).toEqual([]);
 		await until(() => mainText().includes(asset.id), "proposal applied");
 		expect((await session.assets.get(asset.id)).bytes).toEqual(assetBytes);
+	});
+
+	it("waits twice as long after each failed sweep, at most a day, and starts again after an upload or a sweep that worked", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const { id } = await create(client, "safe");
+		const session = await open(client, id);
+		await session.assets.upload(encode("orphan"), "image/png");
+		await session.createVersion("v1");
+		await session.flush();
+		const object = await objectOf(uid, id);
+		const host = (key: string) =>
+			runInDurableObject(object, (_o, state) => {
+				const [row] = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = ?", key).toArray();
+				return row && (JSON.parse(row.value) as number);
+			});
+		const put = (key: string, value: number) =>
+			runInDurableObject(object, (_o, state) => {
+				state.storage.sql.exec("INSERT INTO records (kind, id, value) VALUES ('host', ?, ?) ON CONFLICT (kind, id) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+			});
+		/** Runs the alarm at `at`, and returns how long after it the next sweep is due. */
+		const alarmAt = (at: number) =>
+			runInDurableObject(object, async (instance) => {
+				const realNow = Date.now;
+				Date.now = () => at;
+				try {
+					await (instance as unknown as { alarm(): Promise<void> }).alarm();
+				} finally {
+					Date.now = realNow;
+				}
+			}).then(async () => ((await host("asset-gc-at")) ?? Number.NaN) - at);
+		const [good] = await runInDurableObject(object, (_o, state) => {
+			const rows = state.storage.sql.exec<{ key: string; bytes: ArrayBuffer }>("SELECT key, bytes FROM blobs WHERE key LIKE 'version:%' LIMIT 1").toArray();
+			state.storage.sql.exec("UPDATE blobs SET bytes = ? WHERE key = ?", new Uint8Array([0xff, 0xff, 0xff, 0xff]).buffer, rows[0]!.key);
+			return rows;
+		});
+
+		let at = Date.now() + UNREFERENCED_ASSET_GRACE_MS + 60_000;
+		await put("asset-gc-at", at);
+		const waits: number[] = [];
+		for (let i = 0; i < 4; i++) {
+			waits.push(await alarmAt(at));
+			// Another alarm in between does not try again.
+			expect(await alarmAt(at + 1)).toBe(waits.at(-1)! - 1);
+			at += waits.at(-1)!;
+		}
+		expect(waits).toEqual([60_000, 120_000, 240_000, 480_000]);
+		await put("asset-gc-failures", 5_000);
+		expect(await alarmAt(at)).toBe(24 * 60 * 60_000);
+
+		// A new file can be what was missing.
+		await (await open(ownerOf(uid), id)).assets.upload(encode("another"), "image/png");
+		expect(await host("asset-gc-failures")).toBeUndefined();
+		at += 24 * 60 * 60_000;
+		await put("asset-gc-at", at);
+		expect(await alarmAt(at)).toBe(60_000);
+
+		await runInDurableObject(object, (_o, state) => {
+			state.storage.sql.exec("UPDATE blobs SET bytes = ? WHERE key = ?", good!.bytes, good!.key);
+		});
+		await alarmAt(at + 60_000);
+		expect([await host("asset-gc-failures"), await host("asset-gc-at"), await assetRecordIds(uid, id)]).toEqual([undefined, undefined, []]);
+	});
+
+	it("finds the first file of a document again when the object stopped right after storing it", async () => {
+		const uid = newTenant();
+		const { id } = await create(ownerOf(uid), "no files yet");
+		const object = await objectOf(uid, id);
+		const before = Date.now();
+		const planned = await runInDurableObject(object, async (instance, state) => {
+			const target = instance as unknown as { env: Record<string, unknown>; putAsset(id: undefined, bytes: Uint8Array, mimeType: string): Promise<unknown> };
+			const { env } = target;
+			let seen: { at: number; alarm: number | null } | undefined;
+			const assets = {
+				put: async (...args: Parameters<R2Bucket["put"]>) => {
+					const { value } = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").one();
+					seen = { at: JSON.parse(value) as number, alarm: await state.storage.getAlarm() };
+					await bindings.DOCUMENT_ASSETS.put(...args);
+					throw new Error("stopped");
+				},
+			};
+			target.env = { ...env, DOCUMENT_ASSETS: assets };
+			try {
+				await expect(target.putAsset(undefined, encode("first"), "image/png")).rejects.toThrow("stopped");
+			} finally {
+				target.env = env;
+			}
+			return seen;
+		});
+		expect(planned!.at).toBeGreaterThan(before + UNREFERENCED_ASSET_GRACE_MS);
+		expect(planned!.alarm).toBeLessThanOrEqual(planned!.at);
+		const prefix = await assetPrefix(uid, id);
+		expect(await assetRecordIds(uid, id)).toEqual([]);
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+
+		await evict(uid, id);
+		await runInDurableObject(await objectOf(uid, id), async (instance) => {
+			const realNow = Date.now;
+			Date.now = () => planned!.at + 60_000;
+			try {
+				await (instance as unknown as { alarm(): Promise<void> }).alarm();
+			} finally {
+				Date.now = realNow;
+			}
+		});
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toEqual([]);
+	});
+
+	it("keeps the plan of a file that is stored while an earlier sweep still deletes others", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const { id } = await create(client, "text");
+		await (await open(client, id)).assets.upload(encode("orphan"), "image/png");
+		const planned = await runInDurableObject(await objectOf(uid, id), async (instance, state) => {
+			const target = instance as unknown as {
+				env: Record<string, unknown>;
+				putAsset(id: undefined, bytes: Uint8Array, mimeType: string): Promise<unknown>;
+				sweepUnreferencedAssets(now: number): Promise<unknown>;
+			};
+			const { env } = target;
+			const real = bindings.DOCUMENT_ASSETS;
+			let stopped: unknown;
+			target.env = {
+				...env,
+				DOCUMENT_ASSETS: {
+					list: (options: R2ListOptions) => real.list(options),
+					put: async (key: string, bytes: Uint8Array) => {
+						await real.put(key, bytes);
+						throw new Error("stopped");
+					},
+					delete: async (keys: string[]) => {
+						stopped = await target.putAsset(undefined, encode("meanwhile"), "image/png").catch((error: unknown) => error);
+						await real.delete(keys);
+					},
+				},
+			};
+			try {
+				await target.sweepUnreferencedAssets(Date.now() + UNREFERENCED_ASSET_GRACE_MS + 60_000);
+			} finally {
+				target.env = env;
+			}
+			expect(String(stopped)).toContain("stopped");
+			return state.storage.sql.exec("SELECT 1 FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").toArray().length;
+		});
+		expect(planned).toBe(1);
+		expect(await assetRecordIds(uid, id)).toEqual([]);
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix: await assetPrefix(uid, id) })).objects).toHaveLength(1);
+	});
+
+	it("plans another sweep when one ends while a file is on its way to R2, whose answer then gets lost", async () => {
+		const uid = newTenant();
+		const { id } = await create(ownerOf(uid), "text");
+		const prefix = await assetPrefix(uid, id);
+		const result = await runInDurableObject(await objectOf(uid, id), async (instance, state) => {
+			const target = instance as unknown as {
+				env: Record<string, unknown>;
+				alarm(): Promise<void>;
+				putAsset(id: undefined, bytes: Uint8Array, mimeType: string): Promise<unknown>;
+			};
+			const planned = () => {
+				const [row] = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").toArray();
+				return row && (JSON.parse(row.value) as number);
+			};
+			const { env } = target;
+			const realNow = Date.now;
+			let sweptAt = 0;
+			target.env = {
+				...env,
+				DOCUMENT_ASSETS: {
+					list: (options: R2ListOptions) => bindings.DOCUMENT_ASSETS.list(options),
+					put: async (key: string, bytes: Uint8Array) => {
+						// The alarm of the plan comes, and is used up, before R2 has the file.
+						sweptAt = planned()! + 1;
+						await state.storage.deleteAlarm();
+						Date.now = () => sweptAt;
+						try {
+							await target.alarm();
+						} finally {
+							Date.now = realNow;
+						}
+						await bindings.DOCUMENT_ASSETS.put(key, bytes);
+						throw new Error("the answer got lost");
+					},
+				},
+			};
+			try {
+				await expect(target.putAsset(undefined, encode("on its way"), "image/png")).rejects.toThrow("the answer got lost");
+			} finally {
+				target.env = env;
+			}
+			return { sweptAt, at: planned(), alarm: await state.storage.getAlarm() };
+		});
+		expect(result.at).toBe(result.sweptAt + UNREFERENCED_ASSET_GRACE_MS + 1);
+		expect(result.alarm).not.toBeNull();
+		expect(result.alarm).toBeLessThanOrEqual(result.at!);
+		expect(await assetRecordIds(uid, id)).toEqual([]);
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+
+		await evict(uid, id);
+		await runInDurableObject(await objectOf(uid, id), async (instance, state) => {
+			const realNow = Date.now;
+			Date.now = () => result.at! + 1;
+			try {
+				await (instance as unknown as { alarm(): Promise<void> }).alarm();
+			} finally {
+				Date.now = realNow;
+			}
+			// Nothing is on its way any more, so nothing is planned.
+			expect(state.storage.sql.exec("SELECT 1 FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").toArray()).toEqual([]);
+		});
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toEqual([]);
+	});
+
+	it("plans another sweep when a file on its way at the start is missing in the list, and its upload failed before the list was read", async () => {
+		const uid = newTenant();
+		const { id } = await create(ownerOf(uid), "text");
+		const prefix = await assetPrefix(uid, id);
+		const result = await runInDurableObject(await objectOf(uid, id), async (instance, state) => {
+			const target = instance as unknown as {
+				env: Record<string, unknown>;
+				alarm(): Promise<void>;
+				putAsset(id: undefined, bytes: Uint8Array, mimeType: string): Promise<unknown>;
+			};
+			const planned = () => {
+				const [row] = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").toArray();
+				return row && (JSON.parse(row.value) as number);
+			};
+			const gate = () => {
+				let open!: () => void;
+				const opened = new Promise<void>((resolve) => (open = resolve));
+				return { open, opened };
+			};
+			const [putStarted, listTaken, uploadFailed] = [gate(), gate(), gate()];
+			const { env } = target;
+			const realNow = Date.now;
+			let listed: number | undefined;
+			target.env = {
+				...env,
+				DOCUMENT_ASSETS: {
+					list: async (options: R2ListOptions) => {
+						const taken = await bindings.DOCUMENT_ASSETS.list(options);
+						listed = taken.objects.length;
+						listTaken.open();
+						await uploadFailed.opened;
+						return taken;
+					},
+					put: async (key: string, bytes: Uint8Array) => {
+						putStarted.open();
+						await listTaken.opened;
+						await bindings.DOCUMENT_ASSETS.put(key, bytes);
+						throw new Error("the answer got lost");
+					},
+				},
+			};
+			try {
+				const upload = target.putAsset(undefined, encode("on its way"), "image/png").then(
+					() => "stored",
+					(error: unknown) => String(error),
+				);
+				await putStarted.opened;
+				// The alarm of the plan comes, and is used up.
+				const sweptAt = planned()! + 1;
+				await state.storage.deleteAlarm();
+				Date.now = () => sweptAt;
+				const alarm = target.alarm();
+				const outcome = await upload;
+				uploadFailed.open();
+				await alarm;
+				return { outcome, listed, sweptAt, at: planned(), alarm: await state.storage.getAlarm() };
+			} finally {
+				Date.now = realNow;
+				target.env = env;
+			}
+		});
+		expect(result).toMatchObject({ outcome: expect.stringContaining("the answer got lost"), listed: 0 });
+		expect(result.at).toBe(result.sweptAt + UNREFERENCED_ASSET_GRACE_MS + 1);
+		expect(result.alarm).not.toBeNull();
+		expect(result.alarm).toBeLessThanOrEqual(result.at!);
+		expect(await assetRecordIds(uid, id)).toEqual([]);
+		expect((await bindings.DOCUMENT_ASSETS.list({ prefix })).objects).toHaveLength(1);
+	});
+
+	it("sets the alarm of the sweep again when a document comes back from Trash, where it was used up", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const { id } = await create(client, "text");
+		const session = await open(client, id);
+		await session.assets.upload(encode("orphan"), "image/png");
+		await session.flush();
+		await client.delete(id);
+		await until(() => session.connection.get().state === "rejected");
+		const object = await objectOf(uid, id);
+		const state = () =>
+			runInDurableObject(object, async (_o, { storage }) => ({
+				at: JSON.parse(storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").one().value) as number,
+				alarm: await storage.getAlarm(),
+			}));
+		await runInDurableObject(object, async (instance, { storage }) => {
+			await storage.deleteAlarm();
+			await (instance as unknown as { alarm(): Promise<void> }).alarm();
+		});
+		expect((await state()).alarm).toBeNull();
+
+		const restored = await call(uid, "owner", `/documents/${id}/restore`, { method: "POST" });
+		expect(restored.status).toBe(200);
+		await restored.text();
+		const { at, alarm } = await state();
+		expect(alarm).toBe(at);
+	});
+
+	it("wakes for a waiting batch before the sweep when a document with both comes back from Trash", async () => {
+		const uid = newTenant();
+		const client = ownerOf(uid);
+		const { id } = await create(client, "text");
+		const session = await open(client, id);
+		await session.assets.upload(encode("orphan"), "image/png");
+		await session.flush();
+		await client.delete(id);
+		await until(() => session.connection.get().state === "rejected");
+		const object = await objectOf(uid, id);
+		const nextAttemptAt = Date.now() + 5_000;
+		const sweepAt = await runInDurableObject(object, async (instance, { storage }) => {
+			const delivery = { batchId: "bat_waits", docId: id, occurrenceId: "occ", to: { ...ada, conversationId: "cc_1" }, createdAt: 1, status: "pending", attempts: 1, nextAttemptAt, frozenPayload: "{}" };
+			storage.sql.exec("INSERT INTO records (kind, id, value) VALUES ('batch_delivery', 'bat_waits', ?)", JSON.stringify(delivery));
+			await storage.deleteAlarm();
+			await (instance as unknown as { alarm(): Promise<void> }).alarm();
+			expect(await storage.getAlarm()).toBeNull();
+			return JSON.parse(storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'host' AND id = 'asset-gc-at'").one().value) as number;
+		});
+		expect(sweepAt).toBeGreaterThan(nextAttemptAt + 60_000);
+
+		const restored = await call(uid, "owner", `/documents/${id}/restore`, { method: "POST" });
+		expect(restored.status).toBe(200);
+		await restored.text();
+		expect(await runInDurableObject(object, (_o, { storage }) => storage.getAlarm())).toBe(nextAttemptAt);
+	});
+
+	it("keeps the earliest of several alarms that are asked for at once, in any order", async () => {
+		const uid = newTenant();
+		const { id } = await create(ownerOf(uid), "text");
+		await runInDurableObject(await objectOf(uid, id), async (_o, { storage }) => {
+			const soon = Date.now() + 60_000;
+			for (const times of [[0, 1, 2], [2, 1, 0], [1, 0, 2]]) {
+				await storage.deleteAlarm();
+				const alarm = new EarliestAlarm(storage);
+				await Promise.all(times.map((n) => alarm.wakeAt(soon + n * 3_600_000)));
+				expect(await storage.getAlarm()).toBe(soon);
+			}
+			await storage.deleteAlarm();
+			await new EarliestAlarm(storage, () => false).wakeAt(soon);
+			expect(await storage.getAlarm()).toBeNull();
+		});
 	});
 
 	it("skips asset GC in DocumentDO.alarm() while a healthy document is in Trash", async () => {

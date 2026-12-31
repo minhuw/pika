@@ -29,7 +29,7 @@ import { type Reversal, reverseChanges } from "./reverse.ts";
 import { applySchemaOp, newSchema, type SchemaOp } from "./schema.ts";
 import { type SeedOptions, seedTable } from "./seed.ts";
 import { type Refusal, Script, SCRIPT_LIMITS, type TransactResult, type TransactTable } from "./script.ts";
-import type { TableSql } from "./sql.ts";
+import { chunks, type TableSql } from "./sql.ts";
 import { STAGED, Store } from "./store.ts";
 import { type TrimResult, type VersionInput, Versions } from "./versions.ts";
 import type { TableOpSnapshot } from "../review.ts";
@@ -482,6 +482,11 @@ export class TableEngine {
 		const row = this.#store.db.first<{ gone: number | null }>("SELECT gone FROM tbl_rows WHERE rid = ?", rowId);
 		return row !== undefined && (row.gone === null || row.gone < STAGED);
 	}
+	/** Those of the ids of which no row is left, not even a deleted one: nothing can bring them back. */
+	purgedOf(rowIds: readonly RowId[]): RowId[] {
+		const gone = "SELECT j.value AS rid FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM tbl_rows WHERE rid = j.value)";
+		return [...chunks(rowIds, 5_000)].flatMap((part) => this.#store.db.all<{ rid: string }>(gone, JSON.stringify(part)).map((row) => row.rid));
+	}
 	/** Somebody wrote on the page of a row. */
 	pageChanged({ rowId, hasPage, author, at = this.#now() }: { rowId: RowId; hasPage: boolean; author: Author; at?: number }): Touched | undefined {
 		const row = this.#store.find([rowId]).get(rowId);
@@ -766,7 +771,7 @@ export class TableEngine {
 	/** Does nothing while an export goes on, which needs the history. One that nobody read for some minutes is ended. */
 	trimHistory(budgetBytes: number): TrimResult {
 		for (const open of this.#exports) if (open.isIdle) open.fail(new DocumentError("unavailable", "The export was not read for too long; start it again"));
-		if (this.#exports.size > 0) return { bytes: this.historyBytes(), more: false, expired: [], droppedVersions: [], purgedPages: [] };
+		if (this.#exports.size > 0) return { bytes: this.historyBytes(), more: false, expired: [], droppedVersions: [] };
 		return this.#transaction(() => this.#versions.trim(budgetBytes));
 	}
 	historyBytes(): number {
