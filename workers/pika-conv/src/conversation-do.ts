@@ -129,6 +129,7 @@ import {
 	type CloudOwnerKind,
 	type CloudServiceTier,
 	type CloudStatus,
+	type CloudStorageCapacity,
 	type CloudThinkingLevel,
 	CONFIG_CACHE_TTL_MS,
 	type CommandBody,
@@ -696,6 +697,26 @@ export class ConversationDO extends DurableObject<Env> {
 		if (this.#maxDbBytesForTest !== null) return this.#maxDbBytesForTest;
 		const raw = Number(this.env.PIKA_CONV_MAX_DB_BYTES);
 		return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_DB_BYTES;
+	}
+
+	/** What the database holds and where admission stops, so clients can warn before the `507`. */
+	#storageCapacity(): CloudStorageCapacity {
+		return {
+			storageBytes: (this.ctx.storage.sql as { databaseSize?: number }).databaseSize ?? 0,
+			storageLimitBytes: this.#maxDbBytes(),
+		};
+	}
+
+	/** Hard DO SQLite admission cutoff (reserving >= 20% headroom below Free 1 GB for seal/maintenance!) */
+	#storageQuotaRefusal(): Response | null {
+		const capacity = this.#storageCapacity();
+		if (capacity.storageBytes < capacity.storageLimitBytes) return null;
+		return errorResponse(
+			507,
+			"storage_quota_exceeded",
+			`Conversation database size (${capacity.storageBytes} B) reached admission cutoff (${capacity.storageLimitBytes} B)`,
+			{ ...capacity },
+		);
 	}
 
 	#ensureDb(): DurableObjectSqliteDatabase {
@@ -6091,15 +6112,8 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 		}
 
-		// Hard DO SQLite admission cutoff
-		const dbSize = (this.ctx.storage.sql as { databaseSize?: number }).databaseSize ?? 0;
-		if (dbSize >= this.#maxDbBytes()) {
-			return errorResponse(
-				507,
-				"storage_quota_exceeded",
-				`Conversation database size (${dbSize} B) reached admission cutoff (${this.#maxDbBytes()} B)`,
-			);
-		}
+		const quotaRefusal = this.#storageQuotaRefusal();
+		if (quotaRefusal) return quotaRefusal;
 
 		// RFC-016 §3.3 Bot budget pre-admission gate (`spent < cap`, no in-flight reservation):
 		// a denied Bot turn never opens the harness or commits an inbox row. Classification
@@ -7016,6 +7030,7 @@ export class ConversationDO extends DurableObject<Env> {
 				: {}),
 			...(availableInputContextTokens !== null ? { availableInputContextTokens } : {}),
 			...(activeContextBytes !== null ? { activeContextBytes, activeContextTokens: activeContextTokens ?? 0 } : {}),
+			...this.#storageCapacity(),
 			lastError,
 			...(meta.sealed === 1
 				? {
@@ -7093,6 +7108,8 @@ export class ConversationDO extends DurableObject<Env> {
 					hasMore: true,
 					nextCursor: 999_999_999_999,
 					order,
+					storageBytes: 999_999_999_999,
+					storageLimitBytes: 999_999_999_999,
 				}),
 			);
 			const accepted: NormalizedWireEntry[] = [];
@@ -7130,6 +7147,8 @@ export class ConversationDO extends DurableObject<Env> {
 				hasMore,
 				nextCursor,
 				order,
+				// Edge forwards only an allowlist of `/status` fields to browsers, but this response untouched.
+				...this.#storageCapacity(),
 			});
 		} finally {
 			release();
@@ -7203,15 +7222,8 @@ export class ConversationDO extends DurableObject<Env> {
 			if (budgetRefusal) return budgetRefusal;
 		}
 
-		// Hard DO SQLite admission cutoff (reserving >= 20% headroom below Free 1 GB for seal/maintenance!)
-		const dbSize = (this.ctx.storage.sql as { databaseSize?: number }).databaseSize ?? 0;
-		if (dbSize >= this.#maxDbBytes()) {
-			return errorResponse(
-				507,
-				"storage_quota_exceeded",
-				`Conversation database size (${dbSize} B) reached admission cutoff (${this.#maxDbBytes()} B)`,
-			);
-		}
+		const quotaRefusal = this.#storageQuotaRefusal();
+		if (quotaRefusal) return quotaRefusal;
 
 		// Invalidate any stale /config cache on a fresh external user message so control-plane updates/outages are observed.
 		this.#invalidateConfigCache();

@@ -78,7 +78,13 @@ export interface CloudConversationSummary {
 	logicalKey?: string | null;
 }
 
-export interface CloudConversationDetail extends CloudConversationSummary {
+/** What a conversation stores and where the server stops taking messages. Older servers do not say. */
+export interface CloudStorageCapacity {
+	storageBytes?: number;
+	storageLimitBytes?: number;
+}
+
+export interface CloudConversationDetail extends CloudConversationSummary, CloudStorageCapacity {
 	usage?: CloudConversationUsage;
 	contextUsage?: {
 		tokens: number;
@@ -118,6 +124,8 @@ export interface PatchCloudConversationRequest {
 	serviceTier?: ServiceTier;
 	language?: string | null;
 	tools?: Partial<CloudConversationTools>;
+	/** Only from `unrestricted` to a lock: the server never takes one back. */
+	dataAccessMode?: CloudDataAccessMode;
 	pinned?: boolean;
 	archived?: boolean;
 	contextWindow?: number;
@@ -151,7 +159,7 @@ export interface CloudMessageEntry {
 	raw?: Record<string, unknown>;
 }
 
-export interface CloudMessagesPage {
+export interface CloudMessagesPage extends CloudStorageCapacity {
 	items: CloudMessageEntry[];
 	nextBeforeEntry?: number | null;
 	nextAfterEntry?: number | null;
@@ -397,6 +405,32 @@ export function isCloudIdempotencyConflict(cause: unknown): boolean {
 	return cause instanceof ApiError && cause.status === 409 && apiErrorCode(cause) === "idempotency_key_conflict";
 }
 
+export const CLOUD_STORAGE_FULL_MESSAGE = "This conversation reached its storage limit. Start a new conversation to continue.";
+
+const CLOUD_STORAGE_FULL_CODES: ReadonlySet<string> = new Set(["storage_quota_exceeded", "storage_full"]);
+
+export function isCloudStorageFullCode(code: string | undefined): boolean {
+	return code !== undefined && CLOUD_STORAGE_FULL_CODES.has(code);
+}
+
+/** The conversation's own database is full (HTTP `507`). */
+export function isCloudStorageFullError(cause: unknown): cause is ApiError {
+	return cause instanceof ApiError && (cause.status === 507 || isCloudStorageFullCode(apiErrorCode(cause)));
+}
+
+/** The owner's own conversation: a bot's has a policy, a budget, and a trust that one of the owner would not have. */
+export function isOwnersCloudConversation(conv: Pick<CloudConversationSummary, "ownerKind" | "botId" | "trustClass">): boolean {
+	return (conv.ownerKind ?? "human") === "human" && !conv.botId && conv.trustClass !== "untrusted_external";
+}
+
+/** The capacity in a server answer, or nothing when it is absent or makes no sense. */
+export function cloudStorageCapacityOf(raw: unknown): CloudStorageCapacity {
+	const { storageBytes, storageLimitBytes } = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+	if (typeof storageBytes !== "number" || typeof storageLimitBytes !== "number") return {};
+	if (!(storageBytes >= 0) || !(storageLimitBytes > 0)) return {};
+	return { storageBytes, storageLimitBytes };
+}
+
 /**
  * Classifies whether a Cloud request failure is outcome-uncertain (network drop, abort/timeout,
  * HTTP 408, or 5xx where the server may have committed before the response arrived) vs a
@@ -404,6 +438,8 @@ export function isCloudIdempotencyConflict(cause: unknown): boolean {
  */
 export function isUncertainCloudError(cause: unknown): boolean {
 	if (!(cause instanceof ApiError)) return true;
+	// Refused before anything was stored.
+	if (apiErrorCode(cause) === "storage_quota_exceeded") return false;
 	return cause.status === 0 || cause.status === 408 || cause.status >= 500;
 }
 
@@ -873,6 +909,7 @@ function normalizeConversationDetail(raw: unknown): CloudConversationDetail {
 		...(usage ? { usage } : {}),
 		...(contextUsage ? { contextUsage } : {}),
 		...(pendingInboxCount !== undefined ? { pendingInboxCount } : {}),
+		...cloudStorageCapacityOf(wrapped),
 	};
 }
 
@@ -1259,6 +1296,17 @@ export class CloudApiClient {
 		if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
 			this.options.onDegradedStatus?.(error);
 		}
+		if (isCloudStorageFullError(error)) {
+			const body = error.body && typeof error.body === "object" ? error.body : {};
+			throw new ApiError(
+				error.status,
+				CLOUD_STORAGE_FULL_MESSAGE,
+				{ ...body, message: CLOUD_STORAGE_FULL_MESSAGE },
+				error.retryAfter,
+				error.reqId,
+				error.code ?? "storage_quota_exceeded",
+			);
+		}
 		throw error;
 	}
 
@@ -1575,6 +1623,7 @@ export class CloudApiClient {
 			nextAfterEntry,
 			hasMoreBefore,
 			hasMoreAfter,
+			...cloudStorageCapacityOf(raw),
 		};
 	}
 

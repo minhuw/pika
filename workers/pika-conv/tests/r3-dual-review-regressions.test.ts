@@ -1634,6 +1634,33 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		expect(((await freshBlocked.json()) as { error?: string }).error).toBe("storage_quota_exceeded");
 	});
 
+	it("reports storageBytes and storageLimitBytes on GET /status, GET /messages, and the 507 storage_quota_exceeded body", async () => {
+		const uid = "alice";
+		const convId = "cc_r3_storage_capacity";
+		await initConv(uid, convId);
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+		const setLimit = (maxDbBytes: number | null) =>
+			runInDurableObject(stub, async (instance) => (instance as ConversationDO)._configureForTest({ maxDbBytes }));
+		type Capacity = { error?: string; storageBytes: number; storageLimitBytes: number };
+		const read = async (path: string, query?: string) =>
+			(await (await signedFetch(uid, convId, "GET", path, query ? { query } : undefined)).json()) as Capacity;
+
+		for (const capacity of [await read("/status"), await read("/messages"), await read("/messages", "afterEntry=0")]) {
+			expect(capacity.storageLimitBytes).toBe(768 * MiB);
+			expect(capacity.storageBytes).toBeGreaterThan(0);
+			expect(capacity.storageBytes).toBeLessThan(768 * MiB);
+		}
+
+		await setLimit(1);
+		const blocked = await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "storage-full-1", content: "One more" } });
+		expect(blocked.status).toBe(507);
+		const body = (await blocked.json()) as Capacity;
+		expect(body).toMatchObject({ error: "storage_quota_exceeded", storageLimitBytes: 1 });
+		expect(body.storageBytes).toBeGreaterThan(1);
+		// A full conversation still opens, and says so.
+		expect(await read("/messages")).toMatchObject({ storageLimitBytes: 1 });
+	});
+
 	// -------------------------------------------------------------------------
 	// 10. Opus P2-20: Dead `repair_pending` column removed cleanly from fresh schema
 	it("omits dead repair_pending column from host_meta schema (Opus P2-20)", async () => {

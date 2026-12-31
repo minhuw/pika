@@ -64,8 +64,11 @@ import {
 	type CloudDataAccessMode,
 	type CloudDeliveryMode,
 	type CloudMessageEntry,
+	CLOUD_STORAGE_FULL_MESSAGE,
 	cloudApiSupportsServiceTier,
 	DEFAULT_CLOUD_TOOLS,
+	isCloudStorageFullCode,
+	isOwnersCloudConversation,
 	normalizeCloudMessageEntry,
 	sanitizeCloudModelMetaHints,
 } from "../lib/cloud";
@@ -115,6 +118,9 @@ import {
 } from "./useCloudConversations";
 
 const CLOUD_DRAFT_COMPOSER_KEY = "__draft__";
+
+/** From this share of its storage on, a conversation says that it is nearly full. */
+const STORAGE_WARNING_RATIO = 0.8;
 
 /** Text and pictures are in the draft (`useDraftField`). */
 interface CloudComposerBucket {
@@ -942,6 +948,43 @@ export function CloudConversationCanvas({
 		void ctrl.patchConversation(detail.id, { tools: { ...activeTools, [key]: nextVal } });
 	};
 
+	const storageRatio =
+		detail?.storageBytes !== undefined && detail.storageLimitBytes !== undefined ? detail.storageBytes / detail.storageLimitBytes : 0;
+	const storageFull = ctrl.storageFull === true || storageRatio >= 1;
+	const showStorageNotice = Boolean(detail) && !isReadOnly && (storageFull || storageRatio >= STORAGE_WARNING_RATIO);
+	const canContinueElsewhere = Boolean(ctrl.continueInNewConversation && detail && isOwnersCloudConversation(detail));
+	const [continuing, setContinuing] = useState(false);
+	const continuingRef = useRef(false);
+
+	const handleContinueElsewhere = async () => {
+		if (!detail || !ctrl.continueInNewConversation || continuingRef.current) return;
+		continuingRef.current = true;
+		setContinuing(true);
+		const source = detail;
+		try {
+			const made = await ctrl
+				.continueInNewConversation(source.id, {
+					...resolveDiscoveredModelHints(source.provider ?? undefined, source.model ?? undefined),
+					...(supportsServiceTier && source.serviceTier ? { serviceTier: source.serviceTier } : {}),
+				})
+				.catch(() => undefined); // The controller shows why.
+			if (!made) return;
+			const { conversation, carryOver } = made;
+			const stillHere = activeComposerKeyRef.current === source.id;
+			if (stillHere) writeDraft();
+			// What was typed here and not sent goes along.
+			const from = drafts.field({ node: CLOUD_NODE_ID, conversation: source.id });
+			const unsent = from.read();
+			const to = drafts.field({ node: CLOUD_NODE_ID, conversation: conversation.id });
+			to.write([carryOver, unsent.text].filter((part) => part.trim()).join("\n\n"), unsent.images);
+			from.write("", []);
+			if (stillHere) ctrl.selectConversation(conversation.id);
+		} finally {
+			continuingRef.current = false;
+			setContinuing(false);
+		}
+	};
+
 	const activeToolsCount = (activeTools.memory ? 1 : 0) + (activeTools.web ? 1 : 0) + (activeTools.mcp ? 1 : 0);
 
 	const canSubmit =
@@ -1469,7 +1512,33 @@ export function CloudConversationCanvas({
 			{(!isReadOnly || Boolean(detail) || Boolean(ctrl.actionError || imageError)) && (
 				<div className="shrink-0 px-5 pt-2 pb-4" data-cloud-composer-dock="">
 				<div className="@container mx-auto w-full max-w-chat space-y-2">
-					{(ctrl.actionError || imageError) && (
+					{showStorageNotice && (
+						<div data-cloud-storage-notice={storageFull ? "full" : "warning"}>
+							<Callout tone={storageFull ? "red" : "yellow"}>
+								<div className="flex flex-wrap items-center justify-between gap-2 text-ui">
+									<span>
+										{storageFull
+											? CLOUD_STORAGE_FULL_MESSAGE
+											: `This conversation is at ${Math.floor(storageRatio * 100)}% of its storage limit.`}
+									</span>
+									{canContinueElsewhere && (
+										<Button
+											type="button"
+											size="sm"
+											variant="outline"
+											disabled={continuing || ctrl.sending}
+											onClick={() => void handleContinueElsewhere()}
+											data-cloud-continue-elsewhere=""
+										>
+											{continuing && <WorkingRing size={14} />}
+											<span>Continue in a new conversation</span>
+										</Button>
+									)}
+								</div>
+							</Callout>
+						</div>
+					)}
+					{(imageError || (ctrl.actionError && !(showStorageNotice && isCloudStorageFullCode(ctrl.actionErrorCode)))) && (
 						<div className="space-y-1.5">
 							<ComposerAlertBanner
 								message={imageError ?? ctrl.actionError ?? ""}

@@ -11,6 +11,7 @@ import {
 	type CloudConversationSummary,
 	type CloudConversationsPage,
 	type CloudConversationTools,
+	type CloudDataAccessMode,
 	type CloudDeliveryMode,
 	type CloudEventSubscription,
 	type CloudExportResult,
@@ -20,6 +21,7 @@ import {
 	type CloudSseEvent,
 	type CloudTransportMode,
 	type CloudVerifiedExportReceipt,
+	cloudStorageCapacityOf,
 	computeCloudExportSha256,
 	extractLiveStreamFromSnapshot,
 	extractLiveToolsFromSnapshot,
@@ -27,6 +29,8 @@ import {
 	generateIdempotencyKey,
 	isCloudConversationDeletedError,
 	isCloudIdempotencyConflict,
+	isCloudStorageFullError,
+	isOwnersCloudConversation,
 	isUncertainCloudError,
 	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
@@ -39,6 +43,7 @@ import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
 import type { MagpieQuotaReport } from "../nodes/contract";
 import { useMessageDrafts } from "../nodes/message-drafts";
+import { buildCloudCarryOver, hasCloudSummary } from "./carryOver";
 import { estimateCloudMessageWireBytes } from "./imageDownscaler";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
@@ -48,6 +53,8 @@ export const CLOUD_QUOTA_KEY = ["cloud", "quota"] as const;
 const CLOUD_MESSAGES_PAGE_LIMIT = 100;
 const MAX_CLOUD_CATCHUP_PAGES = 50;
 const INITIAL_HYDRATE_MAX_RETRIES = 4;
+/** How far back "Continue in a new conversation" looks for the last summary. What follows one is at most 4 MiB of context. */
+const MAX_SUMMARY_LOOKBACK_PAGES = 10;
 
 type HydrateInitialOutcome =
 	| { status: "ok" }
@@ -103,6 +110,15 @@ export interface CloudCreateAndSendInput {
 	contextWindow?: number;
 	maxTokens?: number;
 	api?: string;
+}
+
+/** Facts of the model that only the catalog knows. */
+export type CloudContinueInput = Pick<CloudCreateAndSendInput, "serviceTier" | "contextWindow" | "maxTokens" | "api">;
+
+export interface CloudContinuation {
+	conversation: CloudConversationDetail;
+	/** The old conversation in short, for the first message. */
+	carryOver: string;
 }
 
 export interface CloudSendInput {
@@ -165,7 +181,7 @@ async function computeCloudImageDigest(images?: readonly CloudImageAttachment[])
 	}
 }
 
-function computeCreateConfigKey(input: CloudCreateAndSendInput): string {
+function computeCreateConfigKey(input: Omit<CloudCreateAndSendInput, "message">): string {
 	return JSON.stringify({
 		provider: input.provider ?? "",
 		model: input.model ?? "",
@@ -182,6 +198,10 @@ function computeCreateConfigKey(input: CloudCreateAndSendInput): string {
 			mcp: input.tools?.mcp ?? false,
 		},
 	});
+}
+
+function errorWithCode(message: string, code: string): Error {
+	return Object.assign(new Error(message), { body: { code } });
 }
 
 function errorMessage(error: unknown): string {
@@ -276,6 +296,8 @@ export interface CloudConversationsController {
 	exporting: boolean;
 	actionError: string | null;
 	actionErrorCode: string | undefined;
+	/** The server refused something for the selected conversation because its storage is full. */
+	storageFull?: boolean;
 	exportNotice: CloudExportNotice | null;
 	verifiedExports: Readonly<Record<string, CloudVerifiedExportReceipt>>;
 	pendingInboxBytes: number;
@@ -286,6 +308,8 @@ export interface CloudConversationsController {
 	startNewDraft: () => void;
 	createAndSend: (input: CloudCreateAndSendInput) => Promise<CloudConversationDetail>;
 	sendMessage: (input: CloudSendInput) => Promise<void>;
+	/** Makes an empty conversation with the settings and the privacy lock of this one. Opens and sends nothing. */
+	continueInNewConversation?: (id: string, input: CloudContinueInput) => Promise<CloudContinuation>;
 	patchConversation: (
 		id: string,
 		patch: Parameters<CloudApiClient["patchConversation"]>[1],
@@ -389,6 +413,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const [exporting, setExporting] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [actionErrorCode, setActionErrorCode] = useState<string | undefined>(undefined);
+	const [storageFullIds, setStorageFullIds] = useState<ReadonlySet<string>>(new Set());
 	const [exportNotice, setExportNotice] = useState<CloudExportNotice | null>(null);
 	const [verifiedExports, setVerifiedExports] = useState<Readonly<Record<string, CloudVerifiedExportReceipt>>>({});
 	const [pendingInboxBytes, setPendingInboxBytes] = useState(0);
@@ -408,6 +433,18 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	verifiedExportsRef.current = verifiedExports;
 	const pendingSubmissionRef = useRef<PendingCloudSubmission | null>(null);
 	const pendingInboxBytesByIdRef = useRef<Record<string, number>>({});
+	/** A continuation that failed half way: the next try takes the same conversation. */
+	const pendingContinuationRef = useRef<{ configKey: string; idempotencyKey: string } | null>(null);
+	/** The first privacy lock seen on each conversation. The server never takes one back, so an answer without it is wrong. */
+	const seenLocksRef = useRef(new Map<string, CloudDataAccessMode>());
+	const latchSeenLock = useCallback((conv: Pick<CloudConversationSummary, "id" | "dataAccessMode">) => {
+		if (conv.dataAccessMode !== "unrestricted" && !seenLocksRef.current.has(conv.id)) {
+			seenLocksRef.current.set(conv.id, conv.dataAccessMode);
+		}
+	}, []);
+	useEffect(() => {
+		if (activeDetail) latchSeenLock(activeDetail);
+	}, [activeDetail, latchSeenLock]);
 
 	// Separate contiguous-confirmed vs latest-observed cursors (Astra P2-01 + Opus P2-4):
 	// `contiguousConfirmedEntryIdRef` advances ONLY when continuous coverage up to that ID is verified,
@@ -467,6 +504,40 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			apiErrorCode(cause) ?? (typeof body?.code === "string" ? body.code : typeof body?.error === "string" ? body.error : undefined);
 		setActionErrorCode(code);
 	}, []);
+
+	const markStorageFull = useCallback((id: string, full: boolean) => {
+		setStorageFullIds((prev) => {
+			if (prev.has(id) === full) return prev;
+			const next = new Set(prev);
+			if (full) next.add(id);
+			else next.delete(id);
+			return next;
+		});
+	}, []);
+
+	/**
+	 * Something failed for conversation `id`, perhaps long after another one was opened: only `id` shows it.
+	 * `startedIn` is what was open when it began. A sidebar row can act on a conversation that is not open, and its
+	 * failure is said there, under the name of the conversation and without a code that would be taken for the open one's.
+	 */
+	const reportFailure = useCallback(
+		(id: string, cause: unknown, startedIn: string | null = id) => {
+			if (isCloudStorageFullError(cause)) {
+				markStorageFull(id, true);
+				const capacity = cloudStorageCapacityOf(cause.body);
+				setActiveDetail((prev) => (prev?.id === id ? { ...prev, ...capacity } : prev));
+			}
+			const open = selectedIdRef.current ?? null;
+			if (open === id) {
+				setErrorFromCause(cause);
+			} else if (startedIn !== id && open === startedIn) {
+				const conv = conversationsRef.current.find((item) => item.id === id);
+				setActionError(`${conv ? cloudConversationTitle(conv) : id}: ${errorMessage(cause)}`);
+				setActionErrorCode(undefined);
+			}
+		},
+		[markStorageFull, setErrorFromCause],
+	);
 
 	const upsertListSummary = useCallback(
 		(updated: CloudConversationSummary) => {
@@ -532,6 +603,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const handleConversationDeleted = useCallback(
 		(id: string) => {
 			delete pendingInboxBytesByIdRef.current[id];
+			markStorageFull(id, false);
 			if (pendingSubmissionRef.current?.targetConversationId === id || pendingSubmissionRef.current?.createdConversationId === id) {
 				pendingSubmissionRef.current = null;
 			}
@@ -574,7 +646,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				onNavigateCloudRef.current?.(undefined);
 			}
 		},
-		[removeFromList],
+		[markStorageFull, removeFromList],
 	);
 
 	const observeEntryId = useCallback((entryId: number | undefined) => {
@@ -601,10 +673,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			bufferedLiveEntriesRef.current = [];
 			catchUpRerunRef.current = { requested: false };
 			try {
-				const [detail, page] = await Promise.all([
+				const [loaded, page] = await Promise.all([
 					cloudApi.getConversation(id),
 					cloudApi.listMessages(id, { limit: CLOUD_MESSAGES_PAGE_LIMIT }),
 				]);
+				const detail: CloudConversationDetail = { ...loaded, ...cloudStorageCapacityOf(page) };
 				if (selectedIdRef.current !== id) return { status: "cancelled" };
 				setActiveDetail(detail);
 				detailRef.current = detail;
@@ -676,7 +749,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							const detailSettled = await detailSettledPromise;
 							if (selectedIdRef.current !== id) return;
 							if (!detailSettled.ok) throw detailSettled.error;
-							const detail = detailSettled.value;
+							const detail: CloudConversationDetail = { ...detailSettled.value, ...cloudStorageCapacityOf(page) };
 							const buffered = bufferedLiveEntriesRef.current.splice(0);
 							const combined = buffered.length > 0 ? [...page.items, ...buffered] : page.items;
 							setActiveDetail(detail);
@@ -701,6 +774,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 						let cursor = startCursor;
 						const collected: CloudMessageEntry[] = [];
+						let capacity = cloudStorageCapacityOf(detailRef.current);
 						let reachedEnd = false;
 						let loopError: unknown;
 						try {
@@ -711,6 +785,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 								});
 								if (selectedIdRef.current !== id) return;
 								if (page.items.length > 0) collected.push(...page.items);
+								capacity = { ...capacity, ...cloudStorageCapacityOf(page) };
 								const pageMaxId = highestEntryId(page.items);
 								observeEntryId(pageMaxId);
 								const nextCursor =
@@ -778,7 +853,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						}
 
 						if (detailSettled.ok) {
-							const detail = detailSettled.value;
+							const detail: CloudConversationDetail = { ...detailSettled.value, ...capacity };
 							setActiveDetail(detail);
 							detailRef.current = detail;
 							syncPendingInboxBytesForDetail(detail);
@@ -789,11 +864,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							}
 						}
 						if (loopError) {
-							setErrorFromCause(loopError);
+							reportFailure(id, loopError);
 							return;
 						}
 						if (!detailSettled.ok) {
-							setErrorFromCause(detailSettled.error);
+							reportFailure(id, detailSettled.error);
 							return;
 						}
 					} catch (cause) {
@@ -801,7 +876,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							if (isCloudConversationDeletedError(cause)) {
 								handleConversationDeleted(id);
 							} else {
-								setErrorFromCause(cause);
+								reportFailure(id, cause);
 							}
 						}
 						return;
@@ -817,7 +892,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			catchUpInFlightRef.current = run;
 			return run;
 		},
-		[cloudApi, handleConversationDeleted, observeEntryId, setErrorFromCause, syncPendingInboxBytesForDetail, upsertListSummary],
+		[cloudApi, handleConversationDeleted, observeEntryId, reportFailure, syncPendingInboxBytesForDetail, upsertListSummary],
 	);
 
 	const handleSseEvent = useCallback(
@@ -1169,7 +1244,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						return;
 					}
 					setLoadingDetail(false);
-					setErrorFromCause(outcome.cause);
+					reportFailure(selectedId, outcome.cause);
 					return;
 				}
 
@@ -1230,8 +1305,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		hydrateIncremental,
 		hydrateInitial,
 		loadRetryNonce,
+		reportFailure,
 		selectedId,
-		setErrorFromCause,
 		sseSupported,
 	]);
 
@@ -1543,6 +1618,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					if (!isCloudIdempotencyConflict(sendCause)) throw sendCause;
 				}
 				pendingSubmissionRef.current = null;
+				markStorageFull(id, false);
 
 				if (res?.queued) {
 					const est = estimateCloudMessageWireBytes(normalizedText, input.images ?? [], true);
@@ -1576,15 +1652,87 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				}
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
-				} else if (selectedIdRef.current === id) {
-					setErrorFromCause(cause);
+				} else {
+					reportFailure(id, cause);
 				}
 				throw cause;
 			} finally {
 				setSending(false);
 			}
 		},
-		[cloudApi, handleConversationDeleted, setErrorFromCause, upsertListSummary],
+		[cloudApi, handleConversationDeleted, markStorageFull, reportFailure, upsertListSummary],
+	);
+
+	const continueInNewConversation = useCallback(
+		async (id: string, input: CloudContinueInput): Promise<CloudContinuation> => {
+			assertTargetMatchesActive(id);
+			const cached = detailRef.current!;
+			setActionError(null);
+			setActionErrorCode(undefined);
+			try {
+				let entries: readonly CloudMessageEntry[] = messagesRef.current;
+				let more = hasMoreBefore;
+				for (let i = 0; more && entries[0] && !hasCloudSummary(entries) && i < MAX_SUMMARY_LOOKBACK_PAGES; i++) {
+					const page = await cloudApi.listMessages(id, { beforeEntry: entries[0].id, limit: CLOUD_MESSAGES_PAGE_LIMIT });
+					entries = mergeCloudMessages(page.items, entries);
+					more = Boolean(page.hasMoreBefore) && page.items.length > 0;
+				}
+
+				// A run locks the conversation before it reads anything private, and no event tells us. Asked after the text is
+				// fixed, the server knows every lock that the text needs.
+				const source = await cloudApi.getConversation(id);
+				if (source.id !== id) throw new Error("The server did not describe this conversation, so nothing was carried over.");
+				if (!isOwnersCloudConversation(source)) throw new Error("A bot's conversation cannot continue as one of yours.");
+				latchSeenLock(cached);
+				latchSeenLock(source);
+				const mode: CloudDataAccessMode = source.dataAccessMode;
+				if ((seenLocksRef.current.get(id) ?? "unrestricted") !== mode) {
+					throw new Error("The privacy lock of this conversation is not clear, so nothing was carried over.");
+				}
+				setActiveDetail((prev) => (prev?.id === id ? { ...prev, dataAccessMode: mode } : prev));
+
+				// Never more than the old one had: what a lock forbids stays off.
+				const sameModel = source.provider === cached.provider && source.model === cached.model;
+				const config = {
+					...(sameModel ? input : {}),
+					...(source.provider ? { provider: source.provider } : {}),
+					...(source.model ? { model: source.model } : {}),
+					...(source.thinking ? { thinking: source.thinking } : {}),
+					...(source.language ? { language: source.language } : {}),
+					...(source.projectId ? { projectId: source.projectId } : {}),
+					tools: {
+						memory: source.tools.memory && mode !== "external_tools",
+						web: source.tools.web && mode !== "private_memory",
+						mcp: source.tools.mcp && mode !== "private_memory",
+					},
+				};
+				const configKey = `${id}:${computeCreateConfigKey(config)}`;
+				if (pendingContinuationRef.current?.configKey !== configKey) {
+					pendingContinuationRef.current = { configKey, idempotencyKey: generateIdempotencyKey() };
+				}
+				let conversation: CloudConversationDetail;
+				try {
+					conversation = await cloudApi.createConversation(config, { idempotencyKey: pendingContinuationRef.current.idempotencyKey });
+				} catch (cause) {
+					if (!isUncertainCloudError(cause)) pendingContinuationRef.current = null;
+					throw cause;
+				}
+				// A new conversation is only locked when Web or MCP is on. What is carried over needs the old lock before it goes in.
+				if (mode !== "unrestricted" && conversation.dataAccessMode !== mode) {
+					conversation = await cloudApi.patchConversation(conversation.id, { dataAccessMode: mode });
+					if (conversation.dataAccessMode !== mode) {
+						throw new Error("The new conversation could not keep the privacy lock of this one, so nothing was carried over.");
+					}
+				}
+				pendingContinuationRef.current = null;
+				upsertListSummary(conversation);
+				return { conversation, carryOver: buildCloudCarryOver(source.name, entries) };
+			} catch (cause) {
+				reportFailure(id, cause);
+				throw cause;
+			}
+		},
+		[assertTargetMatchesActive, cloudApi, hasMoreBefore, latchSeenLock, reportFailure, upsertListSummary],
 	);
 
 	const patchConversation = useCallback(
@@ -1594,6 +1742,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			options?: CloudActionOptions,
 		): Promise<CloudConversationDetail> => {
 			assertTargetMatchesActive(id, options);
+			const startedIn = selectedIdRef.current ?? null;
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
@@ -1621,17 +1770,18 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
 				} else {
-					setErrorFromCause(cause);
+					reportFailure(id, cause, startedIn);
 				}
 				throw cause;
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, onNavigateCloud, setErrorFromCause, upsertListSummary],
+		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, onNavigateCloud, reportFailure, upsertListSummary],
 	);
 
 	const sendCommand = useCallback(
 		async (id: string, command: CloudCommandRequest, options?: CloudActionOptions): Promise<void> => {
 			assertTargetMatchesActive(id, options);
+			const startedIn = selectedIdRef.current ?? null;
 			setActionError(null);
 			setActionErrorCode(undefined);
 			if (command.type === "compact") setCompacting(true);
@@ -1651,21 +1801,22 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					await hydrateIncremental(id);
 				}
 			} catch (cause) {
-				if (command.type === "compact") setCompacting(false);
+				if (command.type === "compact" && selectedIdRef.current === id) setCompacting(false);
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
 				} else {
-					setErrorFromCause(cause);
+					reportFailure(id, cause, startedIn);
 				}
 				throw cause;
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, hydrateIncremental, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, hydrateIncremental, reportFailure],
 	);
 
 	const repairArchive = useCallback(
 		async (id: string, options?: CloudActionOptions): Promise<void> => {
 			assertTargetMatchesActive(id, options);
+			const startedIn = selectedIdRef.current ?? null;
 			setRepairing(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1688,19 +1839,20 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
 				} else {
-					setErrorFromCause(cause);
+					reportFailure(id, cause, startedIn);
 				}
 				throw cause;
 			} finally {
 				setRepairing(false);
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, queryClient, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, queryClient, reportFailure],
 	);
 
 	const sealConversation = useCallback(
 		async (id: string, options?: CloudActionOptions): Promise<void> => {
 			assertTargetMatchesActive(id, options);
+			const startedIn = selectedIdRef.current ?? null;
 			setSealing(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1733,19 +1885,20 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
 				} else {
-					setErrorFromCause(cause);
+					reportFailure(id, cause, startedIn);
 				}
 				throw cause;
 			} finally {
 				setSealing(false);
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, setErrorFromCause, upsertListSummary],
+		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, reportFailure, upsertListSummary],
 	);
 
 	const exportConversation = useCallback(
 		async (id: string, options?: CloudActionOptions): Promise<CloudExportResult> => {
 			assertTargetMatchesActive(id, options);
+			const startedIn = selectedIdRef.current ?? null;
 			setExporting(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1811,22 +1964,22 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						verified: false,
 						verificationError: verification.reason,
 					});
-					setActionError(verification.reason);
-					setActionErrorCode(result.incomplete ? "export_incomplete" : "export_verification_failed");
+					const code = result.incomplete ? "export_incomplete" : "export_verification_failed";
+					reportFailure(id, errorWithCode(verification.reason, code), startedIn);
 				}
 				return result;
 			} catch (cause) {
 				if (isCloudConversationDeletedError(cause)) {
 					handleConversationDeleted(id);
 				} else {
-					setErrorFromCause(cause);
+					reportFailure(id, cause, startedIn);
 				}
 				throw cause;
 			} finally {
 				setExporting(false);
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, handleConversationDeleted, reportFailure],
 	);
 
 	const hasVerifiedExport = useCallback(
@@ -1842,6 +1995,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
 			options?: CloudActionOptions,
 		): Promise<void> => {
+			const startedIn = selectedIdRef.current ?? null;
 			setActionError(null);
 			setActionErrorCode(undefined);
 
@@ -1850,16 +2004,16 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			if (requiresVerifiedReceipt) {
 				if (conv.lifecycleState !== "sealed") {
 					const msg = "Seal, export, and verify this conversation's NDJSON checksum before deleting in drain mode.";
-					setActionError(msg);
-					setActionErrorCode("export_verification_required");
-					throw new Error(msg);
+					const refusal = errorWithCode(msg, "export_verification_required");
+					reportFailure(conv.id, refusal, startedIn);
+					throw refusal;
 				}
 				const receipt = verifiedExportsRef.current[conv.id];
 				if (!matchesVerifiedCloudExport(receipt, conv)) {
 					const msg = "Export and verify this sealed conversation's NDJSON checksum before deleting.";
-					setActionError(msg);
-					setActionErrorCode("export_verification_required");
-					throw new Error(msg);
+					const refusal = errorWithCode(msg, "export_verification_required");
+					reportFailure(conv.id, refusal, startedIn);
+					throw refusal;
 				}
 				deleteOptions = {
 					expectedSealedEntryId: receipt.sealedEntryId,
@@ -1872,6 +2026,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			try {
 				await cloudApi.deleteConversation(conv.id, deleteOptions);
 				delete pendingInboxBytesByIdRef.current[conv.id];
+				markStorageFull(conv.id, false);
 				if (pendingSubmissionRef.current?.targetConversationId === conv.id) {
 					pendingSubmissionRef.current = null;
 				}
@@ -1896,11 +2051,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					onNavigateCloud?.(undefined);
 				}
 			} catch (cause) {
-				setErrorFromCause(cause);
+				reportFailure(conv.id, cause, startedIn);
 				throw cause;
 			}
 		},
-		[assertTargetMatchesActive, cloudApi, drainMode, onNavigateCloud, removeFromList, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, drainMode, markStorageFull, onNavigateCloud, removeFromList, reportFailure],
 	);
 
 	const { hasNextPage, isFetchingNextPage, fetchNextPage } = listQuery;
@@ -1923,12 +2078,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			if (isCloudConversationDeletedError(cause)) {
 				handleConversationDeleted(id);
 			} else {
-				setErrorFromCause(cause);
+				reportFailure(id, cause);
 			}
 		} finally {
 			setLoadingMore(false);
 		}
-	}, [cloudApi, handleConversationDeleted, loadingMore, setErrorFromCause]);
+	}, [cloudApi, handleConversationDeleted, loadingMore, reportFailure]);
 
 	const retryLoadActive = useCallback(() => {
 		if (!selectedIdRef.current || draftModeRef.current) return;
@@ -2011,6 +2166,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		exporting,
 		actionError,
 		actionErrorCode,
+		storageFull: selectedId !== undefined && storageFullIds.has(selectedId),
 		exportNotice,
 		verifiedExports,
 		pendingInboxBytes,
@@ -2019,6 +2175,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		startNewDraft,
 		createAndSend,
 		sendMessage,
+		continueInNewConversation,
 		patchConversation,
 		sendCommand,
 		repairArchive,

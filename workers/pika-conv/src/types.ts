@@ -123,6 +123,13 @@ export interface Env {
 export type CloudDataAccessMode = "unrestricted" | "private_memory" | "external_tools";
 export type CloudStatus = "idle" | "running" | "queued" | "paused" | "interrupted" | "error";
 export type CloudArchiveState = "ok" | "pending" | "paused" | "desynced";
+
+/** On `/status`, `GET /messages`, and the `507 storage_quota_exceeded` body. */
+export interface CloudStorageCapacity {
+	storageBytes: number;
+	storageLimitBytes: number;
+}
+
 export type CloudThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type CloudServiceTier = "standard" | "fast" | "flex";
 
