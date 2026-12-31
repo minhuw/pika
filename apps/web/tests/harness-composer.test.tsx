@@ -296,10 +296,10 @@ describe("ModeStatusPill", () => {
 		expect(q("[data-mode-status-bar]")).toBeNull();
 	});
 
-	it("renders a clickable Swarm status chip without middle dots and supports inline Swarm disable", () => {
+	it("renders a clickable Board done/total chip without middle dots and supports inline Swarm disable", () => {
 		const onToggleSwarm = vi.fn();
-		const onOpenSwarmBoard = vi.fn();
-		const { rerender } = render(<ModeStatusPill sessionModes={[]} onToggleSwarm={onToggleSwarm} onOpenSwarmBoard={onOpenSwarmBoard} />);
+		const onOpenBoard = vi.fn();
+		const { rerender } = render(<ModeStatusPill sessionModes={[]} onToggleSwarm={onToggleSwarm} onOpenBoard={onOpenBoard} />);
 
 		expect(q("[data-swarm-chip]")).toBeNull();
 		expect(q("[data-mode-pill]")).toBeNull();
@@ -308,7 +308,7 @@ describe("ModeStatusPill", () => {
 			<ModeStatusPill
 				sessionModes={["swarm"]}
 				onToggleSwarm={onToggleSwarm}
-				onOpenSwarmBoard={onOpenSwarmBoard}
+				onOpenBoard={onOpenBoard}
 				orchestrationState={{
 					version: 1,
 					sessionId: "sess-1",
@@ -331,13 +331,14 @@ describe("ModeStatusPill", () => {
 			/>,
 		);
 
-		const swarmChip = q<HTMLButtonElement>("[data-swarm-chip]")!;
-		expect(swarmChip.dataset.swarmBlocked).toBe("1");
-		expect(swarmChip.textContent).toContain("Swarm");
-		expect(swarmChip.textContent).toContain("1 blocked");
-		expect(swarmChip.textContent).not.toContain("·");
-		fireEvent.click(swarmChip);
-		expect(onOpenSwarmBoard).toHaveBeenCalledTimes(1);
+		const boardChip = q<HTMLButtonElement>("[data-board-chip]")!;
+		expect(boardChip.dataset.swarmBlocked).toBe("1");
+		expect(boardChip.dataset.boardDone).toBe("0");
+		expect(boardChip.dataset.boardTotal).toBe("3");
+		expect(boardChip.textContent).toContain("Board 0/3");
+		expect(boardChip.textContent).not.toContain("·");
+		fireEvent.click(boardChip);
+		expect(onOpenBoard).toHaveBeenCalledTimes(1);
 
 		const swarmOffBtn = q<HTMLButtonElement>("[data-mode-option='swarm']")!;
 		expect(swarmOffBtn).not.toBeNull();

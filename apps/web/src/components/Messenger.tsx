@@ -14,7 +14,6 @@ import { Sidebar } from "./messenger/Sidebar";
 import { DmHeader, RoomHeader } from "./messenger/ThreadHeader";
 import type { ThreadSelection } from "./messenger/types";
 import { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
-import { RoomBoard } from "./RoomBoard";
 import { cn, Sheet, SheetContent } from "./ui";
 import { Button } from "./ui/button";
 
@@ -184,11 +183,6 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							<RoomHeader
 								room={activeRoom}
 								projectsById={data.projectsById}
-								roomView={ctrl.roomView}
-								onRoomViewChange={(next) => {
-									ctrl.setReaderId(null);
-									ctrl.setRoomView(next);
-								}}
 								managingMembers={ctrl.managingMembers}
 								onToggleMembers={() => {
 									ctrl.setReaderId(null);
@@ -207,54 +201,48 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							/>
 						) : null}
 
-						{resolvedSelection.kind === "room" && ctrl.roomView === "board" ? (
-							<RoomBoard room={resolvedSelection.room} now={ctrl.now} />
-						) : (
-							<>
-								<MessageList
-									streamRef={ctrl.streamRef}
-									messages={messages}
-									messagesById={messagesById}
-									canLinkSession={data.canLinkSession}
-									now={ctrl.now}
-									readerMode={ctrl.readerMode}
-									readerMessageId={ctrl.readerMessage?.id}
-									highlightedId={ctrl.highlightedId}
-									expanded={ctrl.expanded}
-									scrolledUp={ctrl.scrolledUp}
-									roomLoadError={data.roomLoadError}
-									retryingRoom={data.roomDetailQuery.isFetching}
-									onRetryRoom={() => void data.roomDetailQuery.refetch()}
-									dmLoadError={data.dmLoadError}
-									retryingDm={data.dmSessionQuery.isFetching}
-									onRetryDm={() => void data.dmSessionQuery.refetch()}
-									emptyConversation={emptyConversation}
-									onAtBottomChange={(atBottom) => {
-										ctrl.stickToBottom.current = atBottom;
-										ctrl.setScrolledUp(!atBottom);
-									}}
-									onJumpLatest={() => {
-										ctrl.stickToBottom.current = true;
-										ctrl.setScrolledUp(false);
-										ctrl.streamRef.current?.scrollTo({ top: ctrl.streamRef.current.scrollHeight, behavior: "smooth" });
-									}}
-									onRead={ctrl.onRead}
-									onInspect={ctrl.onInspect}
-									onReply={ctrl.onReply}
-									onJumpToMessage={ctrl.jumpToMessage}
-								/>
+						<MessageList
+							streamRef={ctrl.streamRef}
+							messages={messages}
+							messagesById={messagesById}
+							canLinkSession={data.canLinkSession}
+							now={ctrl.now}
+							readerMode={ctrl.readerMode}
+							readerMessageId={ctrl.readerMessage?.id}
+							highlightedId={ctrl.highlightedId}
+							expanded={ctrl.expanded}
+							scrolledUp={ctrl.scrolledUp}
+							roomLoadError={data.roomLoadError}
+							retryingRoom={data.roomDetailQuery.isFetching}
+							onRetryRoom={() => void data.roomDetailQuery.refetch()}
+							dmLoadError={data.dmLoadError}
+							retryingDm={data.dmSessionQuery.isFetching}
+							onRetryDm={() => void data.dmSessionQuery.refetch()}
+							emptyConversation={emptyConversation}
+							onAtBottomChange={(atBottom) => {
+								ctrl.stickToBottom.current = atBottom;
+								ctrl.setScrolledUp(!atBottom);
+							}}
+							onJumpLatest={() => {
+								ctrl.stickToBottom.current = true;
+								ctrl.setScrolledUp(false);
+								ctrl.streamRef.current?.scrollTo({ top: ctrl.streamRef.current.scrollHeight, behavior: "smooth" });
+							}}
+							onRead={ctrl.onRead}
+							onInspect={ctrl.onInspect}
+							onReply={ctrl.onReply}
+							onJumpToMessage={ctrl.jumpToMessage}
+						/>
 
-								<Composer
-									key={data.resolvedKey}
-									selection={resolvedSelection}
-									activeRoom={activeRoom}
-									activeDm={activeDm}
-									replyTo={ctrl.replyTo}
-									onClearReply={() => ctrl.setReplyTo(null)}
-									composer={composer}
-								/>
-							</>
-						)}
+						<Composer
+							key={data.resolvedKey}
+							selection={resolvedSelection}
+							activeRoom={activeRoom}
+							activeDm={activeDm}
+							replyTo={ctrl.replyTo}
+							onClearReply={() => ctrl.setReplyTo(null)}
+							composer={composer}
+						/>
 					</>
 				)}
 			</div>

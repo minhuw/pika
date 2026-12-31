@@ -41,6 +41,7 @@ describe("recent step privacy and descriptors", () => {
 		expect(recentToolDescriptor("web_search", { query: "private question" })).toEqual({ kind: "web" });
 		expect(recentToolDescriptor("agent_browser", { url: "https://private.example/x?token=1" })).toEqual({ kind: "web" });
 		expect(recentToolDescriptor("Agent", { prompt: "secret prompt" })).toEqual({ kind: "agent" });
+		expect(recentToolDescriptor("worker", { action: "spawn", prompt: "secret prompt" })).toEqual({ kind: "agent" });
 		expect(recentToolDescriptor("document_edit", { path: "/repo/doc.md", text: "secret" })).toEqual({ kind: "tool", what: "document_edit" });
 	});
 

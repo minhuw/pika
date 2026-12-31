@@ -1,7 +1,8 @@
 /**
  * swarm/board.ts — Shared Swarm Kanban board (`board` tool) directly integrated with WorkerRuntime.
  *
- * - Coordinator: `list | add | update | drop | prune`; `drop` stops the linked worker directly via `WorkerRuntime.stop`.
+ * - Top-level Agent (solo or Swarm/Foreman coordinator): `list | add | update | drop | prune` on its own session board;
+ *   automatic worker-card creation runs only while Swarm/Foreman is active; `drop` stops the linked worker via `WorkerRuntime.stop`.
  * - Child worker: restricted `board` tool registered via `syncNamedChildSessionHook("swarm-board", ...)` ONLY when
  *   parent Swarm mode or board is active; allows `list`, `add` (todo only), and `update` (own card, doing/blocked + note).
  * - Persists `customType: "swarm-board"` for hibernated replay and publishes canonical board snapshots through
@@ -443,13 +444,11 @@ function childAction({ boardId, workerId, link }: ChildRole, params: BoardParams
 				}
 				if (targetId && !card) {
 					const target = cards.find((c) => c.id === targetId);
-					if (target?.workerId && target.workerId !== workerId) {
+					if (!target) throw new Error(`No card ${targetId} on the swarm board.`);
+					if (target.workerId && target.workerId !== workerId) {
 						throw new Error(`Card ${targetId} belongs to another worker (${target.workerId}).`);
 					}
-					if (target) {
-						target.workerId = workerId;
-						card = target;
-					}
+					throw new Error(`Card ${targetId} is not assigned to worker ${workerId}; only the coordinator can assign cards.`);
 				}
 				if (card?.status === "dropped") {
 					throw new Error(`The coordinator dropped your card ${card.id}; stop and report back.`);
@@ -504,22 +503,17 @@ const coordinatorBoardParameters = Type.Object({
 	includeSettled: includeSettledParam,
 });
 
-const coordinatorBoardTool = (kernel: OrchestrationKernel, isOn: (ctx: ExtensionContext) => boolean) => ({
+const coordinatorBoardTool = (kernel: OrchestrationKernel) => ({
 	name: TOOL,
-	label: "Swarm Board",
+	label: "Board",
 	description:
-		"Swarm Kanban board shared with workers; workers launched in Swarm or Foreman mode get cards linked directly by workerId. list shows open cards and settled summary; add creates a card (defaults to todo); update edits title/status/note/workerId; drop cancels a card and stops any linked worker; prune removes settled cards.",
+		"Session Kanban board available to every top-level Agent (solo or Swarm/Foreman coordinator); in Swarm or Foreman mode, workers get cards linked directly by workerId. list shows open cards and settled summary; add creates a card (defaults to todo); update edits title/status/note/workerId; drop cancels a card and stops any linked worker; prune removes settled cards.",
 	parameters: coordinatorBoardParameters,
 	prepareArguments: (raw: unknown) => omitBlankOptionals(coordinatorBoardParameters, raw, { keepKeys: ["note"] }),
 	execute: async (_id: string, params: BoardParams, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) => {
 		const role = childRole(ctx);
 		if (role) return childAction(role, params);
-		if (isCoordinator(ctx)) {
-			if (!isOn(ctx)) {
-				throw new Error("Swarm/Foreman mode is off in this session, so the board is closed. Turn it on with /swarm or /foreman.");
-			}
-			return coordinatorAction(kernel, ctx.sessionManager.getSessionId(), params);
-		}
+		if (isCoordinator(ctx)) return coordinatorAction(kernel, ctx.sessionManager.getSessionId(), params);
 		throw new Error("This session has no swarm board.");
 	},
 });
@@ -609,7 +603,7 @@ export function registerSwarmBoard(
 		return false;
 	});
 
-	pi.registerTool(coordinatorBoardTool(kernel, isOn));
+	pi.registerTool(coordinatorBoardTool(kernel));
 
 	let current: ExtensionContext | undefined;
 	let sessionId: string | undefined;

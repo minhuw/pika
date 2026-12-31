@@ -15,7 +15,6 @@ import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { Pressable } from "../ui/pressable";
 import { Input } from "../ui/input";
-import { SegmentedControl } from "../ui/segmented-control";
 import { formatError, isManagedRoom, projectDisplayName, roomLogicalProjectId, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
@@ -102,8 +101,6 @@ export function useTopicEditor({
 export function RoomHeader({
 	room,
 	projectsById,
-	roomView,
-	onRoomViewChange,
 	managingMembers,
 	onToggleMembers,
 	onAskDelete,
@@ -113,8 +110,6 @@ export function RoomHeader({
 }: {
 	room: RelayRoom;
 	projectsById?: ReadonlyMap<string, LogicalProject>;
-	roomView: "messages" | "board";
-	onRoomViewChange: (next: "messages" | "board") => void;
 	managingMembers: boolean;
 	onToggleMembers: () => void;
 	onAskDelete: () => void;
@@ -240,18 +235,6 @@ export function RoomHeader({
 							</span>
 						)}
 					</div>
-
-					<SegmentedControl
-						label="Room view"
-						value={roomView}
-						onChange={onRoomViewChange}
-						options={[
-							["messages", "Messages"],
-							["board", "Board"],
-						]}
-						size="sm"
-						className="text-meta max-sm:h-11 [&_[data-slot=toggle-group-item]]:max-sm:h-full"
-					/>
 
 					<Button
 						type="button"

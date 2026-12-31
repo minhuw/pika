@@ -454,7 +454,7 @@ export function recentToolDescriptor(toolName: unknown, args: unknown): RecentTo
 		return what ? { kind: "run", what } : { kind: "run" };
 	}
 	if (lower === "web_search" || lower === "web_fetch" || lower === "agent_browser" || lower.includes("web_search") || lower.includes("web_fetch") || lower.includes("browser")) return { kind: "web" };
-	if (lower === "agent" || lower.includes("subagent") || lower === "spawn_agent") return { kind: "agent" };
+	if (lower === "agent" || lower === "worker" || lower.includes("subagent") || lower === "spawn_agent") return { kind: "agent" };
 	const what = cleanText(name, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS);
 	return what ? { kind: "tool", what } : { kind: "tool" };
 }

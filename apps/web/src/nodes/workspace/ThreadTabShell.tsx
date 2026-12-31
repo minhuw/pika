@@ -26,6 +26,7 @@ import { useOptionalWorkspaceRuntime } from "../runtime";
 import type { AgentBotAssignmentProps } from "./AgentBotMenu";
 import { BotCollaborationBar, NeedsUpgradeBanner } from "./AgentCollaboration";
 import { type AgentStreamSource, AgentStreamTargetProvider, useAgentStreamSource, useAgentThread } from "./AgentStreamContext";
+import { AgentBoardView } from "./AgentBoardView";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
 import {
 	ComposerAlertBanner,
@@ -210,6 +211,10 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const liveThread = useAgentThread(resolvedStreamSource, isDraft ? undefined : node, isDraft ? undefined : agent?.agentId, thread);
 	const composerRef = useRef<ComposerDockHandle>(null);
+	const shellRef = useRef<HTMLDivElement>(null);
+	const savedBoardScrollRef = useRef<number | null>(null);
+	const openerFocusRef = useRef<HTMLElement | null>(null);
+	const [boardOpen, setBoardOpen] = useState(false);
 	const keepsDrafts = useMessageDrafts() !== null;
 	// Of the project it was begun in: another target, or a list of checkouts that comes late, must not take the text away.
 	const [project] = useState(() => projectPlace(node, checkouts, props.activeWorktreePath));
@@ -224,6 +229,50 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		storeOwnedOptimistic,
 		composerRef,
 	});
+
+	const openBoard = useCallback(() => {
+		if (boardOpen) return;
+		if (savedBoardScrollRef.current === null) {
+			const scrollEl = shellRef.current?.querySelector<HTMLElement>("[data-agent-stream]");
+			savedBoardScrollRef.current = scrollEl ? scrollEl.scrollTop : 0;
+		}
+		const active = typeof document !== "undefined" ? document.activeElement : null;
+		openerFocusRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+		ctrl.setInspectedDescendant(null);
+		setBoardOpen(true);
+	}, [boardOpen, ctrl.setInspectedDescendant]);
+	const closeBoard = useCallback(() => setBoardOpen(false), []);
+	useEffect(() => {
+		savedBoardScrollRef.current = null;
+		openerFocusRef.current = null;
+		setBoardOpen(false);
+	}, [agent?.agentId]);
+	useLayoutEffect(() => {
+		if (boardOpen) return;
+		const saved = savedBoardScrollRef.current;
+		const opener = openerFocusRef.current;
+		if (saved === null && opener === null) return;
+		savedBoardScrollRef.current = null;
+		openerFocusRef.current = null;
+		if (saved !== null) {
+			const scrollEl = shellRef.current?.querySelector<HTMLElement>("[data-agent-stream]");
+			if (scrollEl) scrollEl.scrollTop = saved;
+		}
+		const target = opener ?? shellRef.current?.querySelector<HTMLElement>("[data-board-chip]") ?? null;
+		if (target?.isConnected) target.focus({ preventScroll: true });
+	}, [boardOpen]);
+	useEffect(() => {
+		if (!boardOpen) return;
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopPropagation();
+			ctrl.setInspectedDescendant(null);
+			setBoardOpen(false);
+		};
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => window.removeEventListener("keydown", onKeyDown, true);
+	}, [boardOpen, ctrl.setInspectedDescendant]);
 
 	const runtime = useOptionalWorkspaceRuntime();
 	const nodesClient = runtime?.client ?? null;
@@ -540,6 +589,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		<AgentStreamTargetProvider value={streamTarget}>
 			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
 				<div
+					ref={shellRef}
 					className={cn("relative flex min-h-0 min-w-0 flex-1 bg-page text-ink", className)}
 					data-thread-shell={isDraft ? "draft" : "agent"}
 					data-thread-mount-key={mountKey}
@@ -559,33 +609,44 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						{!isDraft &&
 							(agent ? (
 								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-									<AgentThreadTranscriptBody
-										{...props}
-										agent={agent}
-										thread={liveThread}
-										onAttach={onAttach}
-										onDetach={onDetach}
-										onCommand={onCommand}
-										onRespond={onRespond}
-										onStop={onStop}
-										highlightsOpen={ctrl.effectiveHighlightsOpen && !ctrl.inspectedDescendant}
-										onCloseHighlights={ctrl.handleCloseHighlights}
-										telemetry={ctrl.hud.resolvedTelemetry}
-										mutationMeta={ctrl.effectiveMutationMeta}
-										visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
-										scrollPinTrigger={ctrl.scrollPinTrigger}
-										mountKey={mountKey}
-										compact={compact}
-										hideHeader={hideHeader}
-										renderInspector={false}
-										onCommandError={ctrl.setCommandError}
-										bots={cloudBots}
-										{...(assignment ? { assignment } : {})}
-										{...(onSelectPeer ? { onSelectPeer } : {})}
-									/>
+									<div
+										data-agent-transcript-surface=""
+										data-board-hidden={boardOpen && !compact ? "" : undefined}
+										className={cn(
+											"flex min-h-0 min-w-0 flex-1 flex-col",
+											boardOpen && !compact && "invisible pointer-events-none",
+										)}
+										aria-hidden={boardOpen && !compact ? true : undefined}
+										inert={boardOpen && !compact ? true : undefined}
+									>
+										<AgentThreadTranscriptBody
+											{...props}
+											agent={agent}
+											thread={liveThread}
+											onAttach={onAttach}
+											onDetach={onDetach}
+											onCommand={onCommand}
+											onRespond={onRespond}
+											onStop={onStop}
+											highlightsOpen={ctrl.effectiveHighlightsOpen && !boardOpen && !ctrl.inspectedDescendant}
+											onCloseHighlights={ctrl.handleCloseHighlights}
+											telemetry={ctrl.hud.resolvedTelemetry}
+											mutationMeta={ctrl.effectiveMutationMeta}
+											visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
+											scrollPinTrigger={ctrl.scrollPinTrigger}
+											mountKey={mountKey}
+											compact={compact}
+											hideHeader={hideHeader}
+											renderInspector={false}
+											onCommandError={ctrl.setCommandError}
+											bots={cloudBots}
+											{...(assignment ? { assignment } : {})}
+											{...(onSelectPeer ? { onSelectPeer } : {})}
+										/>
+									</div>
 									{!compact && !ctrl.inspectedDescendant && (
 										<AgentHighlightsCard
-											open={ctrl.effectiveHighlightsOpen}
+											open={ctrl.effectiveHighlightsOpen && !boardOpen}
 											onClose={ctrl.handleCloseHighlights}
 											agent={agent}
 											thread={liveThread}
@@ -612,6 +673,23 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 													}
 												: {})}
 										/>
+									)}
+									{boardOpen && !compact && (
+										<div
+											className="absolute inset-0 z-10 flex min-h-0 min-w-0 flex-col bg-page"
+											data-agent-board-overlay=""
+										>
+											<AgentBoardView
+												agent={agent}
+												thread={liveThread}
+												home={home}
+												swarmActive={ctrl.swarmActive}
+												connected={connected}
+												onBack={closeBoard}
+												onClearSettled={ctrl.handleClearSwarmSettled}
+												onSelectDescendant={ctrl.setInspectedDescendant}
+											/>
+										</div>
 									)}
 								</div>
 							) : (
@@ -684,7 +762,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
 									{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
 									{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
-									{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
+									{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, onOpenBoard: openBoard, compact }))}
 									{...(sandboxPill ? { sandboxPill } : {})}
 									{...(!isDraft && agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
 									{...(surfaceChips ? { surfaceChips } : {})}

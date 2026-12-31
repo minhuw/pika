@@ -41,7 +41,7 @@ export interface ModeStatusPillProps {
 	botPermissionMode?: BotPermissionMode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
-	onOpenSwarmBoard?: () => void;
+	onOpenBoard?: () => void;
 	streamTarget?: AgentStreamTarget;
 	disabled?: boolean;
 	className?: string;
@@ -52,7 +52,7 @@ export function ModeStatusPill({
 	botPermissionMode,
 	onToggleSwarm,
 	orchestrationState: propOrchestrationState,
-	onOpenSwarmBoard,
+	onOpenBoard,
 	streamTarget,
 	disabled = false,
 	className,
@@ -78,7 +78,11 @@ export function ModeStatusPill({
 
 	const isSwarm = orchView.swarmActive;
 	const summary = orchView.summary;
-	const showSwarmChip = isSwarm || summary.totalCards > 0 || summary.conflictWorkers > 0;
+	const totalCards = orchView.cards.length;
+	const doneCards = orchView.cards.filter((card) => card.status === "done").length;
+	const showBoardChip = totalCards > 0;
+	const showSwarmChip = !showBoardChip && (isSwarm || summary.conflictWorkers > 0);
+	const showChip = showBoardChip || showSwarmChip;
 	const otherModes = useMemo(() => normalizedModes.filter((m) => m !== "interactive" && m !== "swarm"), [normalizedModes]);
 
 	const hasSwarmAlert = summary.blockedCards > 0 || summary.conflictWorkers > 0;
@@ -99,19 +103,23 @@ export function ModeStatusPill({
 									? `${summary.totalCards} settled`
 									: undefined;
 
-	const swarmTooltip = useMemo(() => {
+	const chipTooltip = useMemo(() => {
 		const parts: string[] = [];
 		if (summary.blockedCards > 0) parts.push(`${summary.blockedCards} blocked`);
 		if (summary.conflictWorkers > 0) parts.push(`${summary.conflictWorkers} conflict`);
 		if (summary.doingCards > 0) parts.push(`${summary.doingCards} doing`);
 		if (summary.todoCards > 0) parts.push(`${summary.todoCards} todo`);
 		if (summary.settledCards > 0) parts.push(`${summary.settledCards} settled`);
-		const base = isSwarm ? RUNTIME_MODE_INFO.swarm!.description : "Swarm orchestration snapshot from this session.";
+		const base = showBoardChip
+			? `Session Kanban board (${doneCards}/${totalCards} done)`
+			: isSwarm
+				? RUNTIME_MODE_INFO.swarm!.description
+				: "Swarm orchestration snapshot from this session.";
 		const details = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-		return onOpenSwarmBoard ? `${base}${details} — click to open inspector` : `${base}${details}`;
-	}, [isSwarm, onOpenSwarmBoard, summary]);
+		return onOpenBoard ? `${base}${details} — click to open board` : `${base}${details}`;
+	}, [doneCards, isSwarm, onOpenBoard, showBoardChip, summary, totalCards]);
 
-	if (!botPermissionMode && !showSwarmChip && otherModes.length === 0) return null;
+	if (!botPermissionMode && !showChip && otherModes.length === 0) return null;
 
 	const botPermissionMeta = botPermissionMode ? BOT_PERMISSION_INFO[botPermissionMode] : undefined;
 
@@ -122,6 +130,20 @@ export function ModeStatusPill({
 			{swarmBadgeText && <span className={cn("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
 		</>
 	);
+	const boardChipBody = (
+		<>
+			<Layers {...uiIcon(14)} className="shrink-0 opacity-80" />
+			<span>Board</span>{" "}
+			<span className={cn("tabular-nums", hasSwarmAlert ? "font-semibold" : "text-subtle")}>
+				{doneCards}/{totalCards}
+			</span>
+		</>
+	);
+	const chipTone = hasSwarmAlert
+		? "bg-yellow-soft text-yellow hover:opacity-85"
+		: summary.doingCards > 0
+			? "bg-soft text-ink hover:bg-hover"
+			: "bg-soft text-muted hover:bg-hover hover:text-ink";
 
 	return (
 		<div className={cn("inline-flex items-center gap-1", className)} data-mode-bar="">
@@ -141,44 +163,58 @@ export function ModeStatusPill({
 				</span>
 			)}
 
-			{showSwarmChip && (
+			{showChip && (
 				<div className="inline-flex items-center gap-0.5">
-					{onOpenSwarmBoard ? (
+					{onOpenBoard ? (
 						<Pressable
 							type="button"
-							onClick={onOpenSwarmBoard}
-							aria-label={swarmBadgeText ? `Swarm: ${swarmBadgeText}` : "Swarm"}
-							data-runtime-mode="swarm"
+							onClick={onOpenBoard}
+							aria-label={
+								showBoardChip
+									? `Board ${doneCards}/${totalCards}`
+									: swarmBadgeText
+										? `Swarm: ${swarmBadgeText}`
+										: "Swarm"
+							}
+							data-runtime-mode={isSwarm ? "swarm" : undefined}
 							data-swarm-chip=""
+							data-board-chip={showBoardChip ? "" : undefined}
+							data-board-done={showBoardChip ? doneCards : undefined}
+							data-board-total={showBoardChip ? totalCards : undefined}
 							data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
-							data-tip={swarmTooltip}
+							data-tip={chipTooltip}
 							className={cn(
 								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
-								hasSwarmAlert
-									? "bg-yellow-soft text-yellow hover:opacity-85"
-									: summary.doingCards > 0
-										? "bg-soft text-ink hover:bg-hover"
-										: "bg-soft text-muted hover:bg-hover hover:text-ink",
+								chipTone,
 							)}
 						>
-							{swarmChipBody}
+							{showBoardChip ? boardChipBody : swarmChipBody}
 						</Pressable>
 					) : (
 						<span
 							role="status"
-							aria-label={swarmBadgeText ? `Swarm: ${swarmBadgeText}` : `Swarm: ${RUNTIME_MODE_INFO.swarm!.description}`}
-							data-runtime-mode="swarm"
+							aria-label={
+								showBoardChip
+									? `Board ${doneCards}/${totalCards}`
+									: swarmBadgeText
+										? `Swarm: ${swarmBadgeText}`
+										: `Swarm: ${RUNTIME_MODE_INFO.swarm!.description}`
+							}
+							data-runtime-mode={isSwarm ? "swarm" : undefined}
 							data-swarm-chip=""
+							data-board-chip={showBoardChip ? "" : undefined}
+							data-board-done={showBoardChip ? doneCards : undefined}
+							data-board-total={showBoardChip ? totalCards : undefined}
 							data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
-							data-tip={swarmTooltip}
+							data-tip={chipTooltip}
 							className={cn(
 								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium select-none",
 								hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-soft text-muted",
 							)}
 						>
-							{swarmChipBody}
+							{showBoardChip ? boardChipBody : swarmChipBody}
 						</span>
 					)}
 					{isSwarm && onToggleSwarm && (

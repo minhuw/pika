@@ -428,7 +428,7 @@ export interface ComposerDockProps {
 	sandboxPill?: ReactNode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
-	onOpenSwarmBoard?: () => void;
+	onOpenBoard?: () => void;
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
 	compacting?: boolean;
@@ -507,7 +507,7 @@ export const ComposerDock = memo(function ComposerDock({
 	sandboxPill,
 	onToggleSwarm,
 	orchestrationState,
-	onOpenSwarmBoard,
+	onOpenBoard,
 	contextUsage,
 	onCompact,
 	compacting = false,
@@ -1559,7 +1559,7 @@ export const ComposerDock = memo(function ComposerDock({
 								botPermissionMode={botPermissionMode}
 								onToggleSwarm={onToggleSwarm}
 								orchestrationState={orchestrationState}
-								onOpenSwarmBoard={onOpenSwarmBoard}
+								onOpenBoard={onOpenBoard}
 								disabled={disabled}
 							/>
 						)}

@@ -622,8 +622,11 @@ describe("chatroom handles", () => {
 		const rows = [...messenger.querySelectorAll("[data-imessage-room-members] li")];
 		expect(rows.map((row) => row.querySelector("a")?.textContent)).toEqual([`Milo ${TITLE}`, "Nora Frontend"]);
 
-		fireEvent.click(within(messenger.querySelector<HTMLElement>("[data-imessage-header]")!).getByRole("button", { name: "Board" }));
-		expect((await screen.findByRole("region", { name: "Board of Milo" })).querySelector("h3")?.textContent).toBe(`Milo ${TITLE}`);
+		const header = messenger.querySelector<HTMLElement>("[data-imessage-header]")!;
+		expect(within(header).queryByRole("group", { name: "Room view" })).toBeNull();
+		expect(within(header).queryByRole("button", { name: "Board" })).toBeNull();
+		expect(messenger.querySelector("[data-room-board]")).toBeNull();
+		expect(messenger.querySelector("[data-imessage-input]")).toBeTruthy();
 	});
 
 	it("names sessions by handle in direct messages and the new room dialog, and finds them by it", async () => {

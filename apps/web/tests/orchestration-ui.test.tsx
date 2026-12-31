@@ -479,7 +479,7 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 		expect(q("[data-highlights-swarm-empty]", container)?.textContent).toContain("Swarm mode active — no tasks or workers yet.");
 	});
 
-	it("renders Swarm chip with conflict/blocked counters (zero middle dots) and dispatches typed set_swarm toggle", () => {
+	it("renders Board done/total chip with conflict/blocked counters (zero middle dots) and dispatches typed set_swarm toggle", () => {
 		const onToggleSwarm = vi.fn();
 		const onOpenHighlights = vi.fn();
 		const { container, rerender } = render(
@@ -487,15 +487,17 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 				sessionModes={["swarm"]}
 				orchestrationState={sampleSnapshot()}
 				onToggleSwarm={onToggleSwarm}
-				onOpenSwarmBoard={onOpenHighlights}
+				onOpenBoard={onOpenHighlights}
 			/>,
 		);
 
 		expect(q("[data-mode-pill]", container)).toBeNull();
-		const chip = q<HTMLButtonElement>("[data-swarm-chip]", container)!;
+		const chip = q<HTMLButtonElement>("[data-board-chip]", container)!;
 		expect(chip.dataset.swarmBlocked).toBe("1");
 		expect(chip.dataset.swarmConflict).toBe("1");
-		expect(chip.textContent).toContain("1 blocked");
+		expect(chip.dataset.boardDone).toBe("1");
+		expect(chip.dataset.boardTotal).toBe("4");
+		expect(chip.textContent).toContain("Board 1/4");
 		expect(chip.getAttribute("data-tip")).toContain("1 conflict");
 		expect(chip.textContent).not.toContain("·");
 
@@ -507,7 +509,7 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 					board: { version: 1, sessionId: "sess-orch-1", updatedAt: 1, cards: [] },
 				})}
 				onToggleSwarm={onToggleSwarm}
-				onOpenSwarmBoard={onOpenHighlights}
+				onOpenBoard={onOpenHighlights}
 			/>,
 		);
 		expect(q<HTMLButtonElement>("[data-swarm-chip]", container)?.textContent).toContain("1 conflict");

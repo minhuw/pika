@@ -56,7 +56,6 @@ export function useMessengerController({
 	// Dialogs & room management
 	const [newRoomPrefill, setNewRoomPrefill] = useState<string | null>(null);
 	const [newDmOpen, setNewDmOpen] = useState(false);
-	const [roomView, setRoomView] = useState<"messages" | "board">("messages");
 	const [managingMembers, setManagingMembers] = useState(false);
 	const [confirmingDelete, setConfirmingDelete] = useState(false);
 
@@ -100,7 +99,6 @@ export function useMessengerController({
 	if (stateKey !== resolvedKey) {
 		setStateKey(resolvedKey);
 		setManagingMembers(false);
-		setRoomView("messages");
 		setConfirmingDelete(false);
 		setReaderId(null);
 		setReplyTo(null);
@@ -124,7 +122,7 @@ export function useMessengerController({
 			node.scrollTop = node.scrollHeight;
 			setScrolledUp(false);
 		}
-	}, [resolvedKey, roomView, messages.length, lastMessageKey]);
+	}, [resolvedKey, messages.length, lastMessageKey]);
 
 	const topicEditor = useTopicEditor({ resolvedKey, resolvedKeyRef });
 
@@ -203,8 +201,6 @@ export function useMessengerController({
 		setNewRoomPrefill,
 		newDmOpen,
 		setNewDmOpen,
-		roomView,
-		setRoomView,
 		managingMembers,
 		setManagingMembers,
 		confirmingDelete,

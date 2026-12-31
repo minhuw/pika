@@ -388,7 +388,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-tab-strip]")).toBeNull();
 	});
 
-	it("surfaces live Swarm Board alerts in the top strip, opens the floating Inspector from the Composer Swarm chip, sorts cards by priority, and dispatches typed board_clear RPC", async () => {
+	it("surfaces live Board alerts in the top strip, opens the per-agent Board from the Composer Board chip, jumps to a worker, and dispatches typed board_clear RPC", async () => {
 		const ctx = await mountWiredWorkspace();
 		await act(async () => {
 			await ctx.fake.send({ type: "agent.status", agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["swarm"] }) } as NodeMessage);
@@ -431,23 +431,33 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		});
 
 		await waitForEl("[data-highlights-activity-dot][data-highlights-alert='true']");
-		const swarmChip = await waitFor(() => {
-			const el = q<HTMLButtonElement>("[data-swarm-chip]");
-			if (!el || !el.textContent?.includes("1 blocked")) throw new Error("Swarm blocked chip not ready");
+		const boardChip = await waitFor(() => {
+			const el = q<HTMLButtonElement>("[data-board-chip]");
+			if (!el || !el.textContent?.includes("Board 1/4")) throw new Error("Board chip not ready");
 			return el;
 		});
-		expect(swarmChip.dataset.swarmBlocked).toBe("1");
-		expect(swarmChip.textContent).not.toContain("·");
+		expect(boardChip.dataset.swarmBlocked).toBe("1");
+		expect(boardChip.dataset.boardDone).toBe("1");
+		expect(boardChip.dataset.boardTotal).toBe("4");
+		expect(boardChip.textContent).not.toContain("·");
 
-		fireEvent.click(swarmChip);
-		const swarmSection = await waitForEl("[data-floating-highlights] [data-highlights-section='orchestration']");
-		expect(
-			Array.from(swarmSection.querySelectorAll<HTMLElement>("[data-highlights-swarm-card]")).map((el) => el.dataset.highlightsSwarmCard),
-		).toEqual(["c-blocked", "c-doing", "c-todo", "c-done"]);
-		expect(q("[data-highlights-swarm-summary]", swarmSection)?.textContent).toContain("1 blocked");
-		expect(q("[data-swarm-card-note]", swarmSection)?.textContent).toContain("Waiting on API contract");
+		fireEvent.click(boardChip);
+		const board = await waitForEl("[data-agent-board]");
+		expect(q("[data-board-breadcrumb]")?.textContent).toContain("Refactor Shell");
+		expect(q("[data-board-breadcrumb]")?.textContent).toContain("Board");
+		expect(Array.from(board.querySelectorAll<HTMLElement>("[data-board-card]")).map((el) => el.dataset.boardCard)).toEqual(
+			expect.arrayContaining(["c-done", "c-todo", "c-doing", "c-blocked"]),
+		);
+		expect(q('[data-board-card="c-blocked"] [data-board-card-note]')?.textContent).toContain("Waiting on API contract");
 
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-clear-swarm]", swarmSection)!);
+		// Clicking a card's worker chip opens that worker/card detail without leaving the board.
+		fireEvent.click(q<HTMLButtonElement>('[data-board-card="c-blocked"] [data-board-worker-chip]')!);
+		const descendant = await waitForEl("[data-descendant-inspector]");
+		expect(descendant.getAttribute("data-descendant-kind")).toBe("swarm_card");
+		fireEvent.click(q("[data-orchestration-close]", descendant)!);
+		await waitGone("[data-descendant-inspector]");
+
+		fireEvent.click(q<HTMLButtonElement>("[data-board-clear]")!);
 		await waitFor(() =>
 			expect(
 				ctx.rpcCalls.some(
@@ -457,17 +467,9 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			).toBe(true),
 		);
 
-		// Opening a descendant hides the floating overview so the two inspector surfaces never collide.
-		const blockedCard = q('[data-highlights-swarm-card="c-blocked"]')!;
-		fireEvent.click(within(blockedCard).getByRole("button", { name: /Blocked decision/ }));
-		const descendant = await waitForEl("[data-descendant-inspector]");
-		expect(descendant.getAttribute("data-descendant-kind")).toBe("swarm_card");
-		expect(q("[data-floating-highlights]")).toBeNull();
-		expect(q(".inspector-safe-stream")).toBeNull();
-		fireEvent.click(q("[data-orchestration-close]", descendant)!);
-		await waitGone("[data-descendant-inspector]");
-		await waitForEl("[data-floating-highlights] [data-highlights-section='orchestration']");
-		expect(q(".inspector-safe-stream")).not.toBeNull();
+		fireEvent.click(q("[data-board-back]")!);
+		await waitGone("[data-agent-board]");
+		await waitForEl("[data-agent-stream]");
 	});
 
 	it("lists only current-project terminals in the floating Inspector, switches to a terminal while keeping Inspector available, and removes exited or confirms killing live terminals", async () => {
