@@ -291,13 +291,20 @@ describe("PikaArchiveView", () => {
 
 function assertCardShell(card: HTMLElement) {
 	expect(card).not.toBeNull();
-	for (const cls of ["w-[256px]", "surface-inspector", "absolute"]) expect(card.className).toContain(cls);
-	expect(card.className).not.toContain("h-full");
+	for (const cls of ["w-[288px]", "shrink-0", "h-full", "flex", "flex-col", "border-l", "border-line", "bg-page"])
+		expect(card.className).toContain(cls);
+	for (const cls of ["surface-inspector", "rounded-xl", "rounded-md", "shadow-inspector", "top-3", "absolute", "inset-y-0", "right-0"])
+		expect(card.className).not.toContain(cls);
 	expect(q('[data-highlights-section="overview"]', card)).toBeNull();
+	const heading = card.querySelector("h2");
+	expect(heading?.textContent).toBe("Inspector");
+	expect(heading?.parentElement?.className).toContain("h-11");
+	expect(heading?.parentElement?.className).toContain("border-b");
+	expect(heading?.parentElement?.className).toContain("border-line");
 }
 
 describe("FloatingHighlightsCard", () => {
-	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
+	it("returns null when closed and renders a serene docked empty state when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
 		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} />);
 		expect(q("[data-floating-highlights]", container)).toBeNull();
@@ -327,7 +334,7 @@ describe("FloatingHighlightsCard", () => {
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders only non-empty operational sections inside the compact floating card with quiet headings, no Overview duplication, and clickable changed files", () => {
+	it("renders only non-empty operational sections inside the compact docked rail with quiet headings, no Overview duplication, and clickable changed files", () => {
 		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -373,6 +380,10 @@ describe("FloatingHighlightsCard", () => {
 		const headings = [...card.querySelectorAll("h3")];
 		expect(headings.map((h) => h.textContent)).toEqual(["Orchestration", "Processes", "Changes"]);
 		for (const h of headings) expect(h.className).not.toContain("uppercase");
+		const changesCount = q('[data-highlights-toggle="changes"] .tnum', card)!;
+		expect(changesCount.textContent).toBe("2");
+		expect(changesCount.className).not.toContain("rounded-full");
+		expect(changesCount.className).not.toContain("bg-hover");
 
 		expect(q('[data-highlights-subagent="sub-1"]', card)?.textContent).toContain("verifier");
 		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).toContain("2/4");

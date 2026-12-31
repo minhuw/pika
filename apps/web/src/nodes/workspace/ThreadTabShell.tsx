@@ -628,36 +628,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 										onCommandError={ctrl.setCommandError}
 										bots={cloudBots}
 									/>
-									{!compact && (
-										<AgentHighlightsCard
-											open={ctrl.effectiveHighlightsOpen}
-											onClose={ctrl.handleCloseHighlights}
-											agent={agent}
-											thread={liveThread}
-											swarmActive={ctrl.swarmActive}
-											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-											home={home}
-											projectTerminals={projectTerminals}
-											onSelectTerminal={onSelectTerminal}
-											onNewProjectTerminal={onNewProjectTerminal}
-											onKillTerminal={onKillTerminal}
-											onRestartTerminal={onRestartTerminal}
-											changedFileItems={changedFileItems}
-											onSelectChangedFile={onSelectChangedFile}
-											onSelectDescendant={ctrl.setInspectedDescendant}
-											onStopTask={onStopTask}
-											onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-											mutationMeta={ctrl.effectiveMutationMeta}
-											highlightsHudProps={ctrl.hud.highlightsHudProps}
-											connected={connected}
-											{...(agentMemoryScope !== undefined
-												? {
-														resolvedProjectKey: agentMemoryScope.projectKey ?? null,
-														resolvedProjectName: agentMemoryScope.projectName ?? null,
-													}
-												: {})}
-										/>
-									)}
 								</div>
 							) : (
 								<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
@@ -750,6 +720,36 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						)}
 					</div>
 
+					{!compact && !isDraft && agent && !ctrl.inspectedDescendant && (
+						<AgentHighlightsCard
+							open={ctrl.effectiveHighlightsOpen}
+							onClose={ctrl.handleCloseHighlights}
+							agent={agent}
+							thread={liveThread}
+							swarmActive={ctrl.swarmActive}
+							onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+							home={home}
+							projectTerminals={projectTerminals}
+							onSelectTerminal={onSelectTerminal}
+							onNewProjectTerminal={onNewProjectTerminal}
+							onKillTerminal={onKillTerminal}
+							onRestartTerminal={onRestartTerminal}
+							changedFileItems={changedFileItems}
+							onSelectChangedFile={onSelectChangedFile}
+							onSelectDescendant={ctrl.setInspectedDescendant}
+							onStopTask={onStopTask}
+							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+							mutationMeta={ctrl.effectiveMutationMeta}
+							highlightsHudProps={ctrl.hud.highlightsHudProps}
+							connected={connected}
+							{...(agentMemoryScope !== undefined
+								? {
+										resolvedProjectKey: agentMemoryScope.projectKey ?? null,
+										resolvedProjectName: agentMemoryScope.projectName ?? null,
+									}
+								: {})}
+						/>
+					)}
 					{!isDraft && agent && (
 						<>
 							<AgentDescendantOverlay

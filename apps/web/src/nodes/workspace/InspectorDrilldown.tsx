@@ -135,7 +135,7 @@ export function InspectorRoomDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-room-view={cleanRoom}>
-			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
+			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line pr-2 pl-2">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<IconButton
 						label="Back to Inspector"
@@ -144,7 +144,6 @@ export function InspectorRoomDrilldown({
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
 						className="max-sm:size-11"
-						size="icon-xs"
 					>
 						<ArrowLeft {...uiIcon(14)} />
 					</IconButton>
@@ -178,7 +177,6 @@ export function InspectorRoomDrilldown({
 						data-highlights-close=""
 						{...tip("Hide inspector")}
 						className="max-sm:size-11"
-						size="icon-xs"
 					>
 						<X {...uiIcon(14)} />
 					</IconButton>
@@ -223,7 +221,7 @@ export function InspectorRoomDrilldown({
 
 			{api && (
 				<form
-					className="shrink-0 space-y-1.5 border-t border-line bg-page px-2.5 py-2"
+					className="shrink-0 space-y-1.5 border-t border-line bg-page px-3 py-2"
 					onSubmit={(event) => {
 						event.preventDefault();
 						void handleSend();
@@ -445,7 +443,7 @@ export function InspectorMemoryDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-memory-view="">
-			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
+			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line pr-2 pl-2">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<IconButton
 						label="Back to Inspector"
@@ -454,7 +452,6 @@ export function InspectorMemoryDrilldown({
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
 						className="max-sm:size-11"
-						size="icon-xs"
 					>
 						<ArrowLeft {...uiIcon(14)} />
 					</IconButton>
@@ -483,14 +480,13 @@ export function InspectorMemoryDrilldown({
 						data-highlights-close=""
 						{...tip("Hide inspector")}
 						className="max-sm:size-11"
-						size="icon-xs"
 					>
 						<X {...uiIcon(14)} />
 					</IconButton>
 				</div>
 			</div>
 
-			<Tabs value={activeTab} onValueChange={setActiveTab} className="shrink-0 overflow-x-auto border-b border-line px-2.5 py-1.5">
+			<Tabs value={activeTab} onValueChange={setActiveTab} className="shrink-0 overflow-x-auto border-b border-line px-3 py-1.5">
 				<TabsList variant="pill" aria-label="Memory scopes" className="gap-1">
 					<TabsTab value="__recent__" data-memory-scope-tab="recent" className="h-6 shrink-0 px-2 text-meta max-sm:h-11">
 						<span>Recent</span>

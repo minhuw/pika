@@ -500,6 +500,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
 	const [inspectedDescendant, setInspectedDescendant] = useState<OrchestrationSelection | null>(null);
+	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const previousHighlightsOpenRef = useRef(effectiveHighlightsOpen);
 	const [optimisticLanguage, setOptimisticLanguage] = useState<{
 		agentId: string;
 		baselineCount: number;
@@ -528,6 +530,13 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			}
 		}
 	}, [agentId, composerRef, resetDraftOnSwitch, setLocalOptimisticPrompts]);
+
+	// The overview rail and a descendant detail share one right slot: toggling highlights closes any open descendant.
+	useEffect(() => {
+		if (previousHighlightsOpenRef.current === effectiveHighlightsOpen) return;
+		previousHighlightsOpenRef.current = effectiveHighlightsOpen;
+		setInspectedDescendant(null);
+	}, [effectiveHighlightsOpen]);
 
 	const { filePaths: resolvedAgentFilePaths, loading: agentFilesLoading } = useWorkspaceFilePaths({
 		files,
@@ -695,9 +704,17 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			await onCommand(agentId, { type: "orchestration", action: "worker_steer", workerId, message });
 		},
 		submitAgentPrompt,
-		effectiveHighlightsOpen: highlightsOpen ?? localHighlightsOpen,
-		handleOpenHighlights: onOpenHighlights ?? (() => setLocalHighlightsOpen(true)),
-		handleCloseHighlights: onCloseHighlights ?? (() => setLocalHighlightsOpen(false)),
+		effectiveHighlightsOpen,
+		handleOpenHighlights: () => {
+			setInspectedDescendant(null);
+			if (onOpenHighlights) onOpenHighlights();
+			else setLocalHighlightsOpen(true);
+		},
+		handleCloseHighlights: () => {
+			setInspectedDescendant(null);
+			if (onCloseHighlights) onCloseHighlights();
+			else setLocalHighlightsOpen(false);
+		},
 		swarmActive: thread?.orchestrationState
 			? thread.orchestrationState.swarmActive
 			: Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),

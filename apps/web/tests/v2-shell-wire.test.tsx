@@ -272,7 +272,16 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expectNone(["[data-file-panel]", "[data-floating-highlights]"]);
 
 		fireEvent.click(q("[data-toggle-highlights]")!);
-		await waitForEl("[data-floating-highlights]");
+		const openRail = await waitForEl("[data-floating-highlights]");
+		const threadShell = q("[data-thread-shell='agent']")!;
+		const mainColumn = openRail.previousElementSibling as HTMLElement;
+		expect(openRail.parentElement).toBe(threadShell);
+		expect(mainColumn.contains(openRail)).toBe(false);
+		expect(mainColumn.className).toContain("min-h-0");
+		expect(mainColumn.className).toContain("flex-1");
+		expect(mainColumn.querySelector("[data-agent-stream]")).not.toBeNull();
+		expect(mainColumn.querySelector("[data-thread-composer-slot='agent']")).not.toBeNull();
+		expect(q(".inspector-safe-stream")).toBeNull();
 		fireEvent.click(q("[data-toggle-highlights]")!);
 		await waitGone("[data-floating-highlights]");
 

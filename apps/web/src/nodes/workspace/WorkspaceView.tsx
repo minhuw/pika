@@ -417,7 +417,6 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 
 	const draggedTab = dragging ? ws.tabs[dragging] : undefined;
 	const hasActiveAgentTab = Object.values(ws.groups).some((group) => activeTab(ws, group.id)?.kind === "agent");
-	const hasVisibleTabStrip = Object.values(ws.groups).some((group) => !isTabStripHidden(ws, group, props.majorMode));
 	const showWorkspaceInspector = props.majorMode === "agent" && Boolean(props.highlightsOpen) && !hasActiveAgentTab;
 	const content = (
 		<TerminalSlotsContext.Provider value={props.slots}>
@@ -452,7 +451,6 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 								onSelectChangedFile: props.onSelectChangedFile,
 							})}
 							connected={Boolean(props.agentConnected ?? true)}
-							{...(hasVisibleTabStrip ? { className: "top-12 max-h-[calc(100%-60px)]" } : {})}
 						/>
 					)}
 					{target && (

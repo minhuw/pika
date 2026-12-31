@@ -1,9 +1,12 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiContext, PikaApi } from "../src/lib/api";
 import type { AgentAttachEntry } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { extractSessionMemoryRefs, type InspectorMemoryItem, MAX_MEMORY_OVERVIEW_ROWS } from "../src/nodes/workspace/inspectorMemory";
+import type { OrchestrationSelection } from "../src/nodes/workspace/orchestration";
+import { installMatchMedia } from "./support/media";
 
 const noop = () => {};
 const jsonResponse = (body: unknown, status = 200) =>
@@ -51,6 +54,28 @@ function makeMemoryItem(id: string, overrides: Partial<InspectorMemoryItem> = {}
 	};
 }
 
+function NarrowInspectorHarness({ onClose }: { onClose: () => void }) {
+	const [descendant, setDescendant] = useState<OrchestrationSelection | null>(null);
+	if (descendant) return <div data-descendant-stub={descendant.kind} />;
+	return (
+		<FloatingHighlightsCard
+			open
+			onClose={onClose}
+			onSelectDescendant={setDescendant}
+			orchestrationState={{
+				version: 1,
+				sessionId: "s-1",
+				updatedAt: 1,
+				swarmActive: true,
+				board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+				workers: [{ id: "w-1", kind: "agent", role: "verifier", status: "running" }],
+				herderRuns: [],
+				councils: [],
+			}}
+		/>
+	);
+}
+
 afterEach(() => {
 	cleanup();
 });
@@ -96,6 +121,35 @@ describe("extractSessionMemoryRefs", () => {
 });
 
 describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
+	it("renders a flush docked right rail on wide screens and a Sheet fallback on narrow viewports", () => {
+		const onClose = vi.fn();
+		const wide = render(<FloatingHighlightsCard open onClose={onClose} />);
+		const rail = wide.container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(rail.tagName).toBe("ASIDE");
+		expect(rail.className).toContain("border-l border-line");
+		expect(rail.className).toContain("shrink-0");
+		expect(rail.className).toContain("h-full");
+		expect(rail.className).not.toContain("absolute");
+		expect(rail.className).not.toContain("surface-inspector");
+		wide.unmount();
+
+		const restore = installMatchMedia((query) => query.includes("max-width: 639px"));
+		try {
+			const narrow = render(<NarrowInspectorHarness onClose={onClose} />);
+			const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
+			expect(sheet).not.toBeNull();
+			expect(sheet?.hasAttribute("data-floating-highlights")).toBe(true);
+			expect(sheet?.textContent).toContain("Inspector");
+			fireEvent.click(sheet!.querySelector<HTMLButtonElement>('[data-highlights-worker="w-1"] button')!);
+			expect(document.querySelector('[data-descendant-stub="worker"]')).not.toBeNull();
+			expect(document.querySelector('[data-slot="sheet-content"]')).toBeNull();
+			expect(onClose).not.toHaveBeenCalled();
+			narrow.unmount();
+		} finally {
+			restore();
+		}
+	});
+
 	it("folds Memory by default, caps recently referred overview rows to 3, and drills down in-place with scope tabs and Manage link", () => {
 		const onOpenMemory = vi.fn();
 		const memories: InspectorMemoryItem[] = [

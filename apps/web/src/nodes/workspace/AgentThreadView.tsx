@@ -2844,6 +2844,12 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread: liveThread, telemetry, chatrooms, onSelectChatroom });
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const previousHighlightsOpenRef = useRef(effectiveHighlightsOpen);
+	useEffect(() => {
+		if (previousHighlightsOpenRef.current === effectiveHighlightsOpen) return;
+		previousHighlightsOpenRef.current = effectiveHighlightsOpen;
+		setInspectedDescendant(null);
+	}, [effectiveHighlightsOpen]);
 	const swarmActive = liveThread?.orchestrationState
 		? liveThread.orchestrationState.swarmActive
 		: Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
@@ -3006,10 +3012,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								? "px-5 pt-5"
 								: compact
 									? "px-2.5 pt-6"
-									: cn(
-											"pt-6 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]",
-											effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5",
-										),
+									: "px-5 pt-6",
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
@@ -3085,7 +3088,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					/>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
-				{renderInspector && !compact && !isConversation && (
+				{renderInspector && !compact && !isConversation && !inspectedDescendant && (
 					<AgentHighlightsCard
 						open={effectiveHighlightsOpen}
 						onClose={handleCloseHighlights}
@@ -3345,30 +3348,6 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 										renderInspector={false}
 										onCommandError={ctrl.setCommandError}
 									/>
-									{!compact && !isConversation && (
-										<AgentHighlightsCard
-											open={ctrl.effectiveHighlightsOpen}
-											onClose={ctrl.handleCloseHighlights}
-											agent={agent}
-											thread={liveThread}
-											swarmActive={ctrl.swarmActive}
-											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-											home={home}
-											projectTerminals={projectTerminals}
-											onSelectTerminal={onSelectTerminal}
-											onNewProjectTerminal={onNewProjectTerminal}
-											onKillTerminal={onKillTerminal}
-											onRestartTerminal={onRestartTerminal}
-											changedFileItems={changedFileItems}
-											onSelectChangedFile={onSelectChangedFile}
-											onSelectDescendant={ctrl.setInspectedDescendant}
-											onStopTask={onStopTask}
-											onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-											mutationMeta={ctrl.effectiveMutationMeta}
-											highlightsHudProps={ctrl.hud.highlightsHudProps}
-											connected={connected}
-										/>
-									)}
 								</>
 							) : (
 								<div
@@ -3439,6 +3418,30 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						</div>
 					</div>
 
+					{!compact && !isConversation && agent && !ctrl.inspectedDescendant && (
+						<AgentHighlightsCard
+							open={ctrl.effectiveHighlightsOpen}
+							onClose={ctrl.handleCloseHighlights}
+							agent={agent}
+							thread={liveThread}
+							swarmActive={ctrl.swarmActive}
+							onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+							home={home}
+							projectTerminals={projectTerminals}
+							onSelectTerminal={onSelectTerminal}
+							onNewProjectTerminal={onNewProjectTerminal}
+							onKillTerminal={onKillTerminal}
+							onRestartTerminal={onRestartTerminal}
+							changedFileItems={changedFileItems}
+							onSelectChangedFile={onSelectChangedFile}
+							onSelectDescendant={ctrl.setInspectedDescendant}
+							onStopTask={onStopTask}
+							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+							mutationMeta={ctrl.effectiveMutationMeta}
+							highlightsHudProps={ctrl.hud.highlightsHudProps}
+							connected={connected}
+						/>
+					)}
 					{!isConversation && agent && (
 						<AgentDescendantOverlay
 							selection={ctrl.inspectedDescendant}

@@ -1,4 +1,4 @@
-/** Floating right Session Inspector card for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
+/** Flush right-docked Session Inspector rail for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
 import {
 	ArrowUpRight,
@@ -16,13 +16,14 @@ import {
 	Wrench,
 	X,
 } from "lucide-react";
-import { type ReactNode, useContext, useEffect, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useContext, useEffect, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { threadSelectionKey } from "../../components/messenger/helpers";
-import { Button, cn, IconButton, Pressable } from "../../components/ui";
+import { Button, cn, IconButton, Pressable, Sheet, SheetContent } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { ApiContext } from "../../lib/api";
+import { useMediaQuery } from "../../lib/hooks";
 import { tip } from "../chrome/Tooltips";
 import { homePath, paneLabel } from "../client/normalize";
 import {
@@ -60,6 +61,7 @@ import type { WorkspaceSwarmCardStatus } from "./swarm-board";
 
 const MAX_PREVIEW_ROWS = 4;
 const MAX_ORCHESTRATION_PREVIEW = 8;
+const NARROW_INSPECTOR_QUERY = "(max-width: 639px)";
 type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "memory" | "processes" | "changes";
 type InspectorDrilldownState = null | { kind: "room"; room: string } | { kind: "memory"; noteId?: string; scopeKey?: string };
 
@@ -222,7 +224,7 @@ function HighlightsSection(props: {
 	children: ReactNode;
 }) {
 	return (
-		<section className="px-3.5 py-3" data-highlights-section={props.sectionKey}>
+		<section className="px-3 py-3" data-highlights-section={props.sectionKey}>
 			<Collapsible open={props.open} onOpenChange={props.onOpenChange}>
 				<div className="flex items-center justify-between gap-2">
 					<CollapsibleTrigger
@@ -237,9 +239,7 @@ function HighlightsSection(props: {
 							/>
 							<h3 className="font-sans text-meta font-medium text-subtle">{props.title}</h3>
 							{props.count !== undefined && (
-								<span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-hover px-1.5 font-sans text-meta font-medium text-subtle tnum">
-									{props.count}
-								</span>
+								<span className="shrink-0 font-sans text-meta text-subtle tnum">{props.count}</span>
 							)}
 						</span>
 					</CollapsibleTrigger>
@@ -366,6 +366,7 @@ export function FloatingHighlightsCard({
 }: FloatingHighlightsCardProps) {
 	const api = useContext(ApiContext);
 	const hudCtx = useHudTelemetry();
+	const narrow = useMediaQuery(NARROW_INSPECTOR_QUERY);
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
 	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({
 		chatrooms: true,
@@ -417,6 +418,9 @@ export function FloatingHighlightsCard({
 		});
 
 	const canStop = Boolean(onStopTask || onOrchestrationCommand);
+
+	/** Selecting a descendant swaps the single right slot to the detail view; parents unmount this overview rail and any mobile Sheet. */
+	const selectDescendant = (selection: OrchestrationSelection) => onSelectDescendant?.(selection);
 
 	const handleStopTaskClick = (target: StopTaskTarget) => {
 		if (!canStop) return;
@@ -512,26 +516,15 @@ export function FloatingHighlightsCard({
 	const isDrilledDown = drilldown !== null;
 	const now = Date.now();
 
-	return (
-		<aside
-			aria-label="Session inspector"
-			data-floating-highlights=""
-			data-inspector-floating=""
-			data-inspector-mode={drilldown ? drilldown.kind : "overview"}
-			onKeyDown={(event) => {
-				if (event.key === "Escape" && drilldown) {
-					event.stopPropagation();
-					setDrilldown(null);
-				}
-			}}
-			className={cn(
-				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden surface-inspector text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none max-sm:fixed max-sm:inset-0 max-sm:z-40 max-sm:h-dvh max-sm:max-h-none max-sm:w-full max-sm:rounded-none max-sm:border-0 max-sm:bg-page",
-				isDrilledDown
-					? "h-[min(560px,calc(100%-24px))] w-[368px] xl:w-[392px]"
-					: "w-[256px] xl:w-[272px] 2xl:w-[288px] min-[1920px]:w-[312px]",
-				className,
-			)}
-		>
+	const inspectorMode = drilldown ? drilldown.kind : "overview";
+	const handleInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+		if (event.key === "Escape" && drilldown) {
+			event.stopPropagation();
+			setDrilldown(null);
+		}
+	};
+	const inspectorContent = (
+		<>
 			{drilldown?.kind === "room" ? (
 				<InspectorRoomDrilldown
 					roomName={drilldown.room}
@@ -550,8 +543,8 @@ export function FloatingHighlightsCard({
 				/>
 			) : (
 				<>
-					<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
-						<span className="font-sans text-meta font-medium text-muted">Inspector</span>
+					<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-2 pl-4">
+						<h2 className="truncate font-sans text-ui font-semibold text-ink">Inspector</h2>
 						<IconButton
 							label="Close inspector"
 							type="button"
@@ -559,7 +552,6 @@ export function FloatingHighlightsCard({
 							data-highlights-close=""
 							{...tip("Hide inspector")}
 							className="max-sm:size-11"
-							size="icon-xs"
 						>
 							<X {...uiIcon(14)} className="shrink-0" />
 						</IconButton>
@@ -567,7 +559,7 @@ export function FloatingHighlightsCard({
 
 					<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
 						{!hasAnySection && (
-							<div className="flex flex-col items-start px-3.5 py-5" data-highlights-empty="">
+							<div className="flex flex-col items-start px-4 py-5" data-highlights-empty="">
 								<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 								<p className="font-sans text-talk font-medium text-muted">Nothing active</p>
 								<p className="mt-1 font-sans text-meta text-subtle">
@@ -663,7 +655,7 @@ export function FloatingHighlightsCard({
 															<div className="flex items-start gap-1">
 																<Pressable
 																	type="button"
-																	onClick={() => onSelectDescendant?.({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
+																	onClick={() => selectDescendant({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
 																	{...tip(tipText)}
 																	className="min-w-0 flex-1 rounded-sm px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
 																>
@@ -757,7 +749,7 @@ export function FloatingHighlightsCard({
 																<Pressable
 																	variant="row"
 																	type="button"
-																	onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
+																	onClick={() => selectDescendant({ kind: "herder_run", run })}
 																	className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
 																>
 																	<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
@@ -794,7 +786,7 @@ export function FloatingHighlightsCard({
 																getKey={(s) => s.stepId}
 																itemAttrName="data-highlights-herder-step"
 																onSelect={(step) =>
-																	onSelectDescendant?.({
+																	selectDescendant({
 																		kind: "herder_step",
 																		run,
 																		step,
@@ -823,7 +815,7 @@ export function FloatingHighlightsCard({
 															<div className="flex items-start gap-1">
 																<Pressable
 																	type="button"
-																	onClick={() => onSelectDescendant?.({ kind: "worker", worker })}
+																	onClick={() => selectDescendant({ kind: "worker", worker })}
 																	style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
 																	className="min-w-0 flex-1 rounded-sm px-2 py-1 text-left transition-colors duration-[120ms] hover:bg-hover  flex flex-col items-stretch"
 																>
@@ -884,7 +876,7 @@ export function FloatingHighlightsCard({
 															<Pressable
 																variant="row"
 																type="button"
-																onClick={() => onSelectDescendant?.({ kind: "council", council })}
+																onClick={() => selectDescendant({ kind: "council", council })}
 																className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_BTN)}
 															>
 																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-ui text-ink">
@@ -915,7 +907,7 @@ export function FloatingHighlightsCard({
 															getKey={(a) => a.advisorId}
 															itemAttrName="data-highlights-council-advisor"
 															onSelect={(advisor) =>
-																onSelectDescendant?.({
+																selectDescendant({
 																	kind: "council_advisor",
 																	council,
 																	advisor,
@@ -1396,6 +1388,48 @@ export function FloatingHighlightsCard({
 					</div>
 				</>
 			)}
+		</>
+	);
+
+	if (narrow) {
+		return (
+			<Sheet
+				open
+				onOpenChange={(next) => {
+					if (next) return;
+					if (drilldown) setDrilldown(null);
+					else onClose();
+				}}
+			>
+				<SheetContent
+					side="right"
+					aria-label="Session inspector"
+					data-floating-highlights=""
+					data-inspector-floating=""
+					data-inspector-mode={inspectorMode}
+					onKeyDown={handleInspectorKeyDown}
+					className="inset-0 h-full w-full max-w-full border-0 p-0 shadow-none"
+				>
+					{inspectorContent}
+				</SheetContent>
+			</Sheet>
+		);
+	}
+
+	return (
+		<aside
+			aria-label="Session inspector"
+			data-floating-highlights=""
+			data-inspector-floating=""
+			data-inspector-mode={inspectorMode}
+			onKeyDown={handleInspectorKeyDown}
+			className={cn(
+				"flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-l border-line bg-page text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
+				isDrilledDown ? "w-[368px] xl:w-[392px]" : "w-[288px]",
+				className,
+			)}
+		>
+			{inspectorContent}
 		</aside>
 	);
 }

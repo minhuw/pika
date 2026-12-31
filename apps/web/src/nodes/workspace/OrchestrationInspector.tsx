@@ -595,7 +595,7 @@ export function OrchestrationInspector({
 			data-orchestration-kind={selection.kind}
 			data-descendant-kind={selection.kind}
 			data-descendant-readonly={canSteer ? "false" : "true"}
-			className="flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-line bg-page text-ink shadow-float"
+			className="flex h-full w-[min(420px,50%)] min-w-0 max-w-full shrink-0 flex-col overflow-hidden border-l border-line bg-page text-ink shadow-float"
 		>
 			<header className="flex shrink-0 items-start justify-between gap-2 border-b border-line px-4 py-3">
 				<div className="min-w-0 space-y-1">

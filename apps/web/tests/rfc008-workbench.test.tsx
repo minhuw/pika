@@ -672,7 +672,7 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 			stopCalls.push({ agentId, target });
 			return { stopped: true, scope: target.kind };
 		});
-		const { container } = render(
+		const renderView = (highlightsOpen: boolean) => (
 			<AgentThreadView
 				node="mac"
 				nodeName="mac"
@@ -680,21 +680,28 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 				agent={apiAgent("root-1", { runState: "running" })}
 				thread={thread}
 				connected
-				highlightsOpen
+				highlightsOpen={highlightsOpen}
 				onAttach={noop}
 				onDetach={noop}
 				onCommand={asyncNoop}
 				onRespond={asyncNoop}
 				onStop={asyncNoop}
 				onStopTask={onStopTask}
-			/>,
+			/>
 		);
+		const { container, rerender } = render(renderView(true));
 
 		const expectInspector = (kind: string) => {
 			const el = q("[data-descendant-inspector]", container)!;
 			expect(el.getAttribute("data-descendant-kind")).toBe(kind);
 			expect(q("textarea", el)).toBeNull();
+			expect(q("[data-floating-highlights]", container)).toBeNull();
 			return el;
+		};
+		const closeDescendant = (inspector: Element) => {
+			fireEvent.click(q("[data-orchestration-close]", inspector)!);
+			expect(q("[data-descendant-inspector]", container)).toBeNull();
+			expect(q("[data-floating-highlights]", container)).not.toBeNull();
 		};
 
 		const grandchildRow = q("[data-highlights-subagent='sub-grandchild']", container)!;
@@ -705,6 +712,7 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		expect(q("[data-subtree-cancel-label]", subInspector)?.textContent).toContain("nested child");
 		fireEvent.click(q("[data-stop-task='worker']", subInspector)!);
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "worker", workerId: "sub-grandchild" } }));
+		closeDescendant(subInspector);
 
 		const stepRow = q("[data-highlights-herder-step='step-2']", container)!;
 		expect(q("[data-stop-task]", stepRow)).toBeNull();
@@ -713,6 +721,7 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		expect(stepInspector.getAttribute("data-descendant-readonly")).toBe("true");
 		expect(q("[data-stop-task]", stepInspector)).toBeNull();
 		expect(q("[data-herder-step-readonly-note]", stepInspector)).not.toBeNull();
+		closeDescendant(stepInspector);
 
 		fireEvent.click(within(q("[data-highlights-herder='run-42']", container)!).getByRole("button", { name: /^Migrate OAuth/ }));
 		const runInspector = expectInspector("herder_run");
@@ -720,15 +729,29 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 			fireEvent.click(q(`[data-stop-task='${kind}']`, runInspector)!);
 			await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind, runId: "run-42" } }));
 		}
+		closeDescendant(runInspector);
 
 		const advisorRow = q("[data-highlights-council-advisor='adv-1']", container)!;
 		expect(q("[data-stop-task]", advisorRow)).toBeNull();
 		fireEvent.click(within(advisorRow).getByRole("button"));
-		expect(q("[data-stop-task]", expectInspector("council_advisor"))).toBeNull();
+		const advisorInspector = expectInspector("council_advisor");
+		expect(q("[data-stop-task]", advisorInspector)).toBeNull();
+		expect(FORBIDDEN_SLOP_RE.test(screen.getByRole("region", { name: /Read-only inspector/ }).textContent ?? "")).toBe(false);
+		closeDescendant(advisorInspector);
 
 		fireEvent.click(q("[data-highlights-stop-council='council-7']", container)!);
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "council", councilId: "council-7" } }));
-		expect(FORBIDDEN_SLOP_RE.test(screen.getByRole("region", { name: /Read-only inspector/ }).textContent ?? "")).toBe(false);
+
+		// Toggling the overview while a descendant is open closes the descendant and reopens the overview cleanly.
+		fireEvent.click(within(q("[data-highlights-council-advisor='adv-1']", container)!).getByRole("button"));
+		expect(q("[data-descendant-inspector]", container)).not.toBeNull();
+		expect(q("[data-floating-highlights]", container)).toBeNull();
+		rerender(renderView(false));
+		expect(q("[data-floating-highlights]", container)).toBeNull();
+		await waitFor(() => expect(q("[data-descendant-inspector]", container)).toBeNull());
+		rerender(renderView(true));
+		expect(q("[data-floating-highlights]", container)).not.toBeNull();
+		expect(q("[data-descendant-inspector]", container)).toBeNull();
 	});
 });
 

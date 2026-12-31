@@ -611,6 +611,8 @@ describe("Interactive OrchestrationInspector (Worktree, Steer, Stop & Read-only 
 		);
 
 		const drawer = q("[data-orchestration-inspector]", container)!;
+		expect(drawer.className).toContain("w-[min(420px,50%)]");
+		expect(drawer.className).toContain("max-w-full");
 		expect(drawer.getAttribute("data-descendant-readonly")).toBe("false");
 		expect(q("[data-orchestration-card-note]", drawer)?.textContent).toContain("Merge conflict in src/auth/jwt.ts");
 		expect(q("[data-orchestration-linked-worker='w-conflict']", drawer)?.textContent).toContain("auth-fix");

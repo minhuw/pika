@@ -714,34 +714,6 @@
 		scrollbar-gutter: stable;
 	}
 
-	/*
-	 * Reserve right clearance beside the adaptive Inspector card only when the transcript viewport
-	 * isn't already wide enough to keep the centered prose column clear (laptop -> desktop -> 4K).
-	 */
-	.inspector-safe-stream {
-		padding-right: 1.25rem;
-	}
-	@media (min-width: 1024px) {
-		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1288px - 100cqi), 288px);
-		}
-	}
-	@media (min-width: 1280px) {
-		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1420px - 100cqi), 304px);
-		}
-	}
-	@media (min-width: 1536px) {
-		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1532px - 100cqi), 320px);
-		}
-	}
-	@media (min-width: 1920px) {
-		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1660px - 100cqi), 344px);
-		}
-	}
-
 	.mono {
 		font-family: var(--font-mono);
 		font-size: 12px;
