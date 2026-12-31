@@ -1308,6 +1308,7 @@ export function ClientSettingsView({
 }: ClientSettingsViewProps) {
 	useCoversThreads();
 	const desktop = useDesktop();
+	const runtime = useOptionalWorkspaceRuntime();
 	const me = useMe();
 	const hasDesktopBridge = Boolean(desktop.bridge);
 	const showSessionsSection = hasDesktopBridge || me.data?.authMode === "password";
@@ -1622,7 +1623,11 @@ export function ClientSettingsView({
 											/>
 										) : activeSection === "appearance" ? (
 											<div className="space-y-8" data-client-settings-panel="appearance">
-												<AppearanceSection onFeedback={showFeedback} hideHeading />
+												<AppearanceSection
+													onFeedback={showFeedback}
+													hideHeading
+													workspace={workspace ?? (runtime ? { client: runtime.client } : undefined)}
+												/>
 											</div>
 										) : activeSection === "shortcuts" ? (
 											<div data-client-settings-panel="shortcuts">

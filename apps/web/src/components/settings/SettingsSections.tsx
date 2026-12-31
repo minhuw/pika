@@ -7,6 +7,7 @@ import { formatCount, plural } from "../../lib/format";
 import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../../lib/theme";
 import type { AdoptLocalCandidate } from "../../lib/types";
 import type { NodesClient, NodeView } from "../../nodes/client";
+import { AvatarPackSettingsSection } from "../../nodes/settings/AvatarPackSettingsSection";
 import type { HarnessModelProvider } from "../../nodes/workspace/modelPreferences";
 import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon } from "../icons";
@@ -311,7 +312,14 @@ function AdoptLocalProjectsSection({
 	);
 }
 
-export function AppearanceSection({ hideHeading = false }: { onFeedback?: (message: string) => void; hideHeading?: boolean } = {}) {
+export function AppearanceSection({
+	hideHeading = false,
+	workspace,
+}: {
+	onFeedback?: (message: string) => void;
+	hideHeading?: boolean;
+	workspace?: SettingsWorkspaceContext;
+} = {}) {
 	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
 
 	useEffect(() => subscribeThemePreference(() => setPref(readThemePreference())), []);
@@ -364,6 +372,7 @@ export function AppearanceSection({ hideHeading = false }: { onFeedback?: (messa
 					);
 				})}
 			</RadioGroup>
+			<AvatarPackSettingsSection workspace={workspace} className="mt-8" />
 		</section>
 	);
 }
