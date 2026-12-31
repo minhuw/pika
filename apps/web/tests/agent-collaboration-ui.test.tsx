@@ -10,6 +10,7 @@ import { NodesClient, type NodeView } from "../src/nodes/client";
 import type { AgentControllerInfo, AgentInfo, BotRecord, ClientMessage } from "../src/nodes/contract";
 import { NodesClientFactory, useWorkspaceRuntime, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
 import { NodeSocket, type WebSocketLike } from "../src/nodes/socket";
+import { AgentOwnerMenu } from "../src/nodes/workspace/AgentBotMenu";
 import {
 	ActorBadge,
 	BotCollaborationBar,
@@ -28,11 +29,13 @@ import {
 	deriveAgentActor,
 	deriveBotPauseView,
 	hasCloudCapability,
+	isActiveTurnStatus,
 	isBotControlledAgent,
 	mapCollaborationError,
 	needsCloudUpgrade,
 	ownerHintAction,
 	resolveCloudAgentCapability,
+	resolveTurnRunState,
 	takeOverAction,
 } from "../src/nodes/workspace/cloudCollaboration";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
@@ -60,6 +63,21 @@ afterEach(() => {
 });
 
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
+
+const ownerAssignment = (over: Partial<NonNullable<Parameters<typeof AgentOwnerMenu>[0]["assignment"]>> = {}) => ({
+	node: "n1",
+	agent: makeAgent({
+		agentId: "ag-1",
+		sessionId: "sess-1",
+		controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 1 },
+	}),
+	runState: "idle" as const,
+	connected: true,
+	isOwner: true,
+	cloudCapable: true,
+	bots: [makeCloudBot()],
+	...over,
+});
 
 const HUMAN = { kind: "human" as const };
 const BOT_ACTOR = { kind: "bot" as const, botId: "bot-1", label: "Release Shepherd", generation: 3, execFloor: "full" as const };
@@ -691,7 +709,7 @@ describe("NodeCloudControlPanel", () => {
 	});
 });
 
-describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assign & errors", () => {
+describe("BotCollaborationBar — Owner Hint & Take over (no inline assign chips)", () => {
 	it("shows Owner Hint cue + Take over on Bot-controlled agent", () => {
 		const onTakeOver = vi.fn(async () => {});
 		render(<BotCollaborationBar actor={BOT_ACTOR} runState="idle" connected isOwner cloudCapable onTakeOver={onTakeOver} />);
@@ -701,6 +719,35 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 		expect(onTakeOver).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["running", "waiting_input"] as const)(
+		"disables Take over when the thread cache holds stale idle but the live roster is %s",
+		(rosterRunState) => {
+			const onTakeOver = vi.fn(async () => {});
+			render(
+				<BotCollaborationBar
+					actor={BOT_ACTOR}
+					runState="idle"
+					rosterRunState={rosterRunState}
+					connected
+					isOwner
+					cloudCapable
+					onTakeOver={onTakeOver}
+				/>,
+			);
+			const takeOver = q<HTMLButtonElement>("[data-take-over-action]")!;
+			expect(takeOver.disabled).toBe(true);
+			expect(takeOver.getAttribute("title")).toBe("Stop the active turn before changing assignment.");
+			fireEvent.click(takeOver);
+			expect(onTakeOver).not.toHaveBeenCalled();
+		},
+	);
+
+	it("renders nothing for human-controlled agents (assign lives in the owner menu)", () => {
+		const { container } = render(<BotCollaborationBar actor={HUMAN} runState="idle" connected isOwner cloudCapable />);
+		expect(container.firstChild).toBeNull();
+		expect(q("[data-assign-bot]")).toBeNull();
+	});
+
 	it("ComposerOwnerHintCue renders only for Bot actors", () => {
 		const { rerender } = render(<ComposerOwnerHintCue actor={BOT_ACTOR} />);
 		expect(screen.getByText(/Owner Hint — Release Shepherd stays in control/)).toBeTruthy();
@@ -708,34 +755,33 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 		expect(q("[data-owner-hint-cue]")).toBeNull();
 	});
 
-	it("shows propose-only / reader / node-ceiling scratch warnings, disables paused bots, and confirms assign", async () => {
-		const onAssign = vi.fn(async () => {});
+	it("shows propose-only / reader / node-ceiling scratch warnings, disables paused bots, and confirms assign in the owner pill dropdown", async () => {
+		const assignBodies: Array<Record<string, unknown>> = [];
+		const assignRoot = vi.fn(async () => ({}));
+		const api = {
+			assignNodeAgentToBot: vi.fn(async (_node: string, _agentId: string, body: Record<string, unknown>) => {
+				assignBodies.push(body);
+				return await assignRoot();
+			}),
+		} as unknown as PikaApi;
 		const proposer = makeCloudBot({ id: "b-prop", name: "PR Proposer", preset: "proposer", enabled: true, paused: false });
 		const reader = makeCloudBot({ id: "b-read", name: "Code Reader", preset: "reader", enabled: true, paused: false });
 		const operator = makeCloudBot({ id: "b-op", name: "Deploy Operator", preset: "operator", enabled: true, paused: false });
 		const pausedBot = makeCloudBot({ id: "b-paused", name: "Nightly Bot", preset: "operator", enabled: true, paused: true });
 
-		const { rerender } = render(
-			<BotCollaborationBar
-				actor={HUMAN}
-				runState="idle"
-				connected
-				isOwner
-				cloudCapable
-				assignBots={[proposer, reader, operator, pausedBot]}
-				onAssign={onAssign}
-			/>,
-		);
+		const props = ownerAssignment({ bots: [proposer, reader, operator, pausedBot], api });
+		const { rerender } = render(<AgentOwnerMenu actor={HUMAN} explicit assignment={props} />);
+		fireEvent.click(q("[data-agent-owner-menu]")!);
 
-		const pausedBtn = q<HTMLButtonElement>("[data-assign-bot='b-paused']")!;
-		expect(pausedBtn.disabled).toBe(true);
-		expect(pausedBtn.title).toBe("Nightly Bot is paused");
+		const pausedBtn = q("[data-assign-bot='b-paused']")!;
+		expect(pausedBtn.getAttribute("aria-disabled")).toBe("true");
+		expect(pausedBtn.getAttribute("title")).toBe("Nightly Bot is paused");
 		expect(q("[data-assign-paused-reason]")?.textContent).toContain("Nightly Bot is paused");
 
 		// Proposer shows propose-only scratch warning before confirm.
 		fireEvent.click(q("[data-assign-bot='b-prop']")!);
 		expect(q("[data-assign-warning]")?.textContent).toContain("isolated worktrees and scratch");
-		expect(onAssign).not.toHaveBeenCalled();
+		expect(assignRoot).not.toHaveBeenCalled();
 
 		// Reader shows read-only / scratch restriction warning.
 		fireEvent.click(q("[data-assign-bot='b-read']")!);
@@ -746,22 +792,35 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 		expect(q("[data-assign-warning]")).toBeNull();
 
 		// Operator on propose-only node ceiling DOES show propose-only scratch warning!
-		rerender(
-			<BotCollaborationBar
-				actor={HUMAN}
-				runState="idle"
-				connected
-				isOwner
-				cloudCapable
-				nodeCloudControlMode="propose-only"
-				assignBots={[proposer, reader, operator, pausedBot]}
-				onAssign={onAssign}
-			/>,
-		);
+		rerender(<AgentOwnerMenu actor={HUMAN} explicit assignment={{ ...props, nodeCloudControlMode: "propose-only" }} />);
 		expect(q("[data-assign-warning]")?.textContent).toContain("Node Cloud control is propose-only");
 
 		fireEvent.click(q("[data-assign-confirm-action]")!);
-		await waitFor(() => expect(onAssign).toHaveBeenCalledWith("b-op"));
+		await waitFor(() => expect(assignRoot).toHaveBeenCalledTimes(1));
+		expect(assignBodies[0]).toEqual({ botId: "b-op", sessionId: "sess-1", expectedControllerGeneration: 1 });
+	});
+
+	it.each(["running", "waiting_input"] as const)("disables Bot assign items with a calm tooltip/hint while a turn is %s", (runState) => {
+		const api = { assignNodeAgentToBot: vi.fn() } as unknown as PikaApi;
+		render(<AgentOwnerMenu actor={HUMAN} explicit assignment={ownerAssignment({ runState, api })} />);
+		fireEvent.click(q("[data-agent-owner-menu]")!);
+		const item = q("[data-assign-bot='bot-1']")!;
+		expect(item.getAttribute("aria-disabled")).toBe("true");
+		expect(item.getAttribute("title")).toBe("Stop the active turn before assigning.");
+		expect(q("[data-assign-reason]")?.textContent).toBe("Stop the active turn before assigning.");
+	});
+
+	it("offers Unassign Bot for a Bot-controlled agent through the owner pill dropdown", async () => {
+		const onTakeOver = vi.fn(async () => ({}));
+		const botAgent = makeAgent({
+			agentId: "ag-bot",
+			sessionId: "sess-bot",
+			controller: { actor: "actor:bot:bot-1", actorKind: "bot", botId: "bot-1", controllerGeneration: 2, execFloor: "full" },
+		});
+		render(<AgentOwnerMenu actor={BOT_ACTOR} explicit assignment={ownerAssignment({ agent: botAgent, onTakeOver })} />);
+		fireEvent.click(q("[data-agent-owner-menu]")!);
+		fireEvent.click(q("[data-unassign-bot]")!);
+		await waitFor(() => expect(onTakeOver).toHaveBeenCalledTimes(1));
 	});
 
 	it.each([
@@ -775,23 +834,23 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 		["controller_active_takeover_required", /Take over/i],
 		["node_unavailable", /currently offline/i],
 		["model_unavailable", /No configured model/i],
-	])("maps real error code %s cleanly in BotCollaborationBar & mapCollaborationError", async (code, matcher) => {
+	])("maps real error code %s cleanly in the owner assign menu & mapCollaborationError", async (code, matcher) => {
 		expect(mapCollaborationError(code).message).toMatch(matcher);
 
 		const apiErr = new ApiError(409, "raw server failure", { error: code }, undefined, undefined, code);
+		const api = {
+			assignNodeAgentToBot: vi.fn(async () => {
+				throw apiErr;
+			}),
+		} as unknown as PikaApi;
 		render(
-			<BotCollaborationBar
+			<AgentOwnerMenu
 				actor={HUMAN}
-				runState="idle"
-				connected
-				isOwner
-				cloudCapable
-				assignBots={[makeCloudBot({ id: "b-1", name: "Ops Bot", preset: "operator" })]}
-				onAssign={async () => {
-					throw apiErr;
-				}}
+				explicit
+				assignment={ownerAssignment({ bots: [makeCloudBot({ id: "b-1", name: "Ops Bot", preset: "operator" })], api })}
 			/>,
 		);
+		fireEvent.click(q("[data-agent-owner-menu]")!);
 		fireEvent.click(q("[data-assign-bot='b-1']")!);
 		fireEvent.click(q("[data-assign-confirm-action]")!);
 		const alert = await screen.findByRole("alert");
@@ -802,9 +861,34 @@ describe("BotCollaborationBar — Owner Hint, Take over, Cloud Bot catalog Assig
 		const base = { actor: HUMAN, runState: "idle" as const, connected: true, isOwner: true, cloudCapable: true };
 		expect(assignAction(base).enabled).toBe(true);
 		expect(assignAction({ ...base, runState: "running" }).enabled).toBe(false);
+		expect(assignAction({ ...base, runState: "waiting_input" })).toEqual({
+			enabled: false,
+			reason: "Stop the active turn before assigning.",
+		});
 		expect(assignAction({ ...base, isOwner: false }).enabled).toBe(false);
 		expect(assignAction({ ...base, cloudCapable: false }).enabled).toBe(false);
 		expect(takeOverAction({ ...base, actor: BOT_ACTOR }).enabled).toBe(true);
+		expect(takeOverAction({ ...base, actor: BOT_ACTOR, runState: "running" })).toEqual({
+			enabled: false,
+			reason: "Stop the active turn before changing assignment.",
+		});
+		expect(takeOverAction({ ...base, actor: BOT_ACTOR, runState: "waiting_input" })).toEqual({
+			enabled: false,
+			reason: "Stop the active turn before changing assignment.",
+		});
+		// Stale detached idle thread cache + live roster active must still disable Assign and Unassign.
+		expect(isActiveTurnStatus("waiting_input")).toBe(true);
+		expect(resolveTurnRunState("idle", "running")).toBe("running");
+		expect(resolveTurnRunState("idle", "waiting_input")).toBe("waiting_input");
+		expect(resolveTurnRunState("hibernated", "idle")).toBe("hibernated");
+		expect(assignAction({ ...base, runState: "idle", rosterRunState: "running" })).toEqual({
+			enabled: false,
+			reason: "Stop the active turn before assigning.",
+		});
+		expect(takeOverAction({ ...base, actor: BOT_ACTOR, runState: "idle", rosterRunState: "waiting_input" })).toEqual({
+			enabled: false,
+			reason: "Stop the active turn before changing assignment.",
+		});
 		expect(ownerHintAction({ ...base, actor: BOT_ACTOR }).enabled).toBe(true);
 		expect(assignBotWarning({ preset: "operator" }, { scratchRestricted: true })).toContain("Scratch-restricted");
 		expect(assignBotWarning({ permissionMode: "propose-only" })).toContain("isolated worktrees and scratch");
@@ -911,7 +995,14 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			await waitFor(() => expect(createdClient?.channel("n1")).toBeDefined());
 			await settle();
 
-			// Wait for Cloud Bot catalog button to load from GET /api/v1/bots.
+			// Wait for Cloud Bot catalog to load from GET /api/v1/bots, then open the top-bar owner pill menu.
+			const ownerTrigger = await waitFor(() => {
+				const el = q("[data-agent-owner-menu]");
+				if (!el) throw new Error("waiting for owner menu");
+				return el;
+			});
+			await settle(10);
+			fireEvent.click(ownerTrigger);
 			const botBtn = await waitFor(() => {
 				const el = q("[data-assign-bot='cloud-bot-1']");
 				if (!el) throw new Error("waiting for cloud bot");
@@ -1017,7 +1108,8 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 				</ApiContext.Provider>
 			);
 
-			// 1. With bots=[] passed, api.bots() is NEVER called; streaming rerenders for same agentId fire node.cloud_control_status ONCE.
+			// 1. With bots=[] passed, api.bots() is NEVER called and node.cloud_control_status is NOT eager: the
+			//    owner menu fetches it only when opened, so streaming rerenders fire zero RPCs.
 			const baseAgent = makeAgent({
 				agentId: "ag-turn",
 				sessionId: "sess-turn",
@@ -1026,7 +1118,8 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			});
 			const { rerender, unmount } = render(renderShell(factory1, baseAgent, []));
 			await waitFor(() => expect(client1.channel("n1")).toBeDefined());
-			await waitFor(() => expect(cloudControlReads).toBe(1));
+			await act(() => settle(20));
+			expect(cloudControlReads).toBe(0);
 			expect(botsRequests).toBe(0);
 
 			for (let step = 1; step <= 10; step++) {
@@ -1044,12 +1137,13 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 				);
 			}
 			await act(() => settle(25));
-			expect(cloudControlReads).toBe(1);
+			expect(cloudControlReads).toBe(0);
 			expect(botsRequests).toBe(0);
 
-			// Switching to a different agent session triggers exactly one fresh read.
+			// Switching to a different agent session still fires zero eager reads until the menu opens.
 			rerender(renderShell(factory1, makeAgent({ agentId: "ag-other", sessionId: "sess-other" }), []));
-			await waitFor(() => expect(cloudControlReads).toBe(2));
+			await act(() => settle(20));
+			expect(cloudControlReads).toBe(0);
 			unmount();
 
 			// 2. When botsProp is omitted on standalone (404 bots_cloud_required), api.bots() is called at most ONCE
@@ -1167,10 +1261,11 @@ describe("ThreadTabShell Cloud Assign + E2E Take over live integration", () => {
 			expect(q("[data-needs-upgrade-banner]")).toBeNull();
 			expect(q("[data-agent-collaboration]")).toBeNull();
 
-			// 3. Compact docked Human session with Cloud bots suppresses the upgrade banner while keeping Assign bar.
+			// 3. Compact docked Human session with Cloud bots suppresses the upgrade banner; assign lives in the owner pill menu.
 			rerender(renderShell(humanAgent, true, [makeCloudBot({ id: "cloud-bot-1", name: "Cloud Shepherd" })]));
 			expect(q("[data-needs-upgrade-banner]")).toBeNull();
-			expect(q("[data-bot-collaboration-bar='human']")).not.toBeNull();
+			expect(q("[data-bot-collaboration-bar='human']")).toBeNull();
+			expect(q("[data-agent-owner-menu]")).not.toBeNull();
 
 			// 4. Compact Bot-controlled session still shows the upgrade banner alongside BotCollaborationBar.
 			rerender(renderShell(botAgent, true, [makeCloudBot({ id: "cloud-bot-1", name: "Cloud Shepherd" })]));

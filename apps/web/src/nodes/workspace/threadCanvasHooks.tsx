@@ -34,7 +34,7 @@ import type { NodeFiles } from "../files";
 import { type AgentMutationMeta, EMPTY_AGENT_MUTATION_META } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import type { ComposerDockHandle, ComposerDockProps, ComposerSent, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
-import { isBotControlledAgent } from "./cloudCollaboration";
+import { isBotControlledAgent, resolveTurnRunState } from "./cloudCollaboration";
 import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
@@ -594,7 +594,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		[activeOptimisticLanguage, agentId, entries.length, languageState, onCommand],
 	);
 
-	const runState: AgentRunState = thread?.runState ?? agent?.runState ?? "idle";
+	const runState: AgentRunState = resolveTurnRunState(thread?.runState, agent?.runState);
 	const running = active && isAgentRunningState(runState);
 	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
 	const hud = useResolvedAgentHud({ active, agent, thread, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom });
@@ -777,11 +777,7 @@ export function SlashAutocompleteOptions({
 						onMouseDown={(e) => e.preventDefault()}
 						onMouseEnter={() => onHover(index)}
 						onClick={() => onPick(index)}
-						className={cn(
-							"min-h-7 cursor-default gap-2 px-2 py-1 text-meta text-ink select-none",
-							optionRadius,
-							active && "bg-menu-hi",
-						)}
+						className={cn("min-h-7 cursor-default gap-2 px-2 py-1 text-meta text-ink select-none", optionRadius, active && "bg-menu-hi")}
 					>
 						<span className="shrink-0 font-mono text-meta font-medium text-ink">/{sanitize(cmd.name)}</span>
 						{cmd.description && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(cmd.description)}</span>}

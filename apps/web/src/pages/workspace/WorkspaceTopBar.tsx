@@ -1,8 +1,10 @@
-import { type ReactNode, useMemo } from "react";
+import { type ReactNode, useContext, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { Button, cn } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu";
+import { ApiContext } from "../../lib/api";
+import type { LogicalProject } from "../../lib/types";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import type { SwitcherEntry } from "../../nodes/chrome/ModeArcSwitcher";
@@ -20,9 +22,9 @@ import {
 } from "../../nodes/client";
 import { type AgentInfo, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot } from "../../nodes/editor";
-import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
+import { type AgentBotAssignmentProps, AgentOwnerMenu } from "../../nodes/workspace/AgentBotMenu";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
-import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability } from "../../nodes/workspace/cloudCollaboration";
 import type { FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
@@ -126,6 +128,8 @@ export interface WorkspaceTopBarProps {
 	openDesktopTab: (node: string) => void;
 	newTerminal: (node: string, place: string) => void;
 	bots?: readonly BotCatalogEntry[];
+	logicalProjects?: readonly LogicalProject[];
+	agentProjectByKey?: Readonly<Record<string, string | null>>;
 }
 
 export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
@@ -167,8 +171,11 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		openDesktopTab,
 		newTerminal,
 		bots,
+		logicalProjects,
+		agentProjectByKey,
 	} = props;
 
+	const api = useContext(ApiContext);
 	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 
 	const { agentActions, openDraftThread } = agentCtrl;
@@ -209,11 +216,47 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 															? ready.info.name
 															: "Agents";
 
+	const ownerAssignment = useMemo<AgentBotAssignmentProps | undefined>(() => {
+		if (!ready || !activeAgentInfo || !api) return undefined;
+		const isOwner = client?.clientRole(ready.info.id) === "admin";
+		const connected = Boolean(client?.channel(ready.info.id));
+		const actor = deriveAgentActor(activeAgentInfo, botNameOf);
+		const assignmentBots = bots ?? [];
+		if (!isOwner || !connected) return undefined;
+		if (actor.kind === "bot" ? !client : assignmentBots.length === 0) return undefined;
+		const remembered = agentProjectByKey?.[`${ready.info.id}:${activeAgentInfo.agentId}`];
+		return {
+			node: ready.info.id,
+			agent: activeAgentInfo,
+			runState: activeAgentRunState ?? activeAgentInfo.runState,
+			rosterRunState: activeAgentInfo.runState,
+			connected,
+			isOwner,
+			cloudCapable: hasCloudCapability(ready),
+			bots: assignmentBots,
+			...(client ? { nodeClient: client } : {}),
+			...(activeAgentInfo.controller?.scratchRestricted !== undefined
+				? { scratchRestricted: activeAgentInfo.controller.scratchRestricted }
+				: {}),
+			...(logicalProjects !== undefined ? { logicalProjects } : {}),
+			...(remembered !== undefined ? { rememberedProjectId: remembered } : {}),
+			checkouts: ready.checkouts ?? [],
+			...(client ? { onTakeOver: () => client.agentTakeOver(ready.info.id, activeAgentInfo.agentId, activeAgentInfo.sessionId) } : {}),
+			onError: (message: string) => shell.reportActionError(new Error(message)),
+			api,
+		};
+	}, [activeAgentInfo, activeAgentRunState, agentProjectByKey, api, bots, botNameOf, client, logicalProjects, ready, shell]);
+
 	const stripStatusBadge =
 		domain === "agents" && !isMachineOverview ? (
 			activeAgentInfo ? (
 				<div className="flex shrink-0 items-center gap-1.5">
-					<ActorBadge actor={deriveAgentActor(activeAgentInfo, botNameOf)} explicit className="shrink-0" />
+					<AgentOwnerMenu
+						actor={deriveAgentActor(activeAgentInfo, botNameOf)}
+						explicit
+						className="shrink-0"
+						{...(ownerAssignment ? { assignment: ownerAssignment } : {})}
+					/>
 					{activeAgentRunState && <AgentStatusBadge agent={activeAgentInfo} runState={activeAgentRunState} />}
 				</div>
 			) : onScreenInfo ? (

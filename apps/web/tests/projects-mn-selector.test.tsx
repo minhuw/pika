@@ -816,6 +816,21 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			await waitFor(() => expect(createdClient?.channel("n1")).toBeDefined());
 			await settle();
 
+			const openOwnerMenuForAssign = async () => {
+				if (!q("[data-agent-owner-content]")) fireEvent.click(q("[data-agent-owner-menu]")!);
+				await waitFor(() => expect(q("[data-assign-bot='bot-1']")).not.toBeNull());
+			};
+			const chooseProject = async (optionId: string) => {
+				fireEvent.click(q("[data-assign-project-context]")!);
+				const option = await waitFor(() => {
+					const el = q(`[data-project-context-option='${optionId}']`, portalRoot);
+					if (!el) throw new Error(`waiting for ${optionId}`);
+					return el;
+				});
+				fireEvent.click(option);
+			};
+
+			await openOwnerMenuForAssign();
 			expect(q("[data-assign-project-context]")).toBeNull();
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
@@ -835,21 +850,15 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 2 },
 			});
 			rerender(renderShell(sharedAgent, [projSingle, projA, projB]));
+			await openOwnerMenuForAssign();
 
-			const contextContainer = q("[data-assign-project-context]")!;
-			expect(contextContainer).not.toBeNull();
-			const trigger = q("[data-project-context-select]", contextContainer)!;
-			expect(trigger.textContent).toContain("Platform Core");
+			const contextTrigger = q("[data-assign-project-context]")!;
+			expect(contextTrigger).not.toBeNull();
+			expect(contextTrigger.textContent).toContain("Platform Core");
 
 			// Owner selects Customer Portal (proj_b) and assigns.
-			fireEvent.click(trigger);
-			const optB = await waitFor(() => {
-				const el = q("[data-project-context-option='proj_b']", portalRoot);
-				if (!el) throw new Error("waiting for proj_b");
-				return el;
-			});
-			pickSelectOption(optB);
-			await waitFor(() => expect(trigger.textContent).toContain("Customer Portal"));
+			await chooseProject("proj_b");
+			await waitFor(() => expect(q("[data-assign-project-context]")?.textContent).toContain("Customer Portal"));
 
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
@@ -862,14 +871,8 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 			});
 
 			// Owner switches to Unscoped (null) -> omits projectId from Assign payload.
-			fireEvent.click(trigger);
-			const optUnscoped = await waitFor(() => {
-				const el = q(`[data-project-context-option='${UNSCOPED_PROJECT_VALUE}']`, portalRoot);
-				if (!el) throw new Error("waiting for unscoped");
-				return el;
-			});
-			pickSelectOption(optUnscoped);
-			await waitFor(() => expect(trigger.textContent).toContain("Unscoped"));
+			await chooseProject(UNSCOPED_PROJECT_VALUE);
+			await waitFor(() => expect(q("[data-assign-project-context]")?.textContent).toContain("Unscoped"));
 
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
@@ -905,6 +908,7 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 3 },
 			});
 			rerender(renderShell(agRememberedB, [projSingle, projA, projB], "proj_b"));
+			await openOwnerMenuForAssign();
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
 			await waitFor(() => expect(assignBodies).toHaveLength(4));
@@ -922,6 +926,7 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 4 },
 			});
 			rerender(renderShell(agRememberedNull, [projSingle, projA, projB], null));
+			await openOwnerMenuForAssign();
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
 			await waitFor(() => expect(assignBodies).toHaveLength(5));
@@ -963,7 +968,8 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 5 },
 			});
 			rerender(renderShell(agAuthoritativeB, [projSingle, projA, projB]));
-			expect(q("[data-project-context-select]", q("[data-assign-project-context]")!)?.textContent).toContain("Customer Portal");
+			await openOwnerMenuForAssign();
+			await waitFor(() => expect(q("[data-assign-project-context]")?.textContent).toContain("Customer Portal"));
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
 			await waitFor(() => expect(assignBodies).toHaveLength(6));
@@ -982,7 +988,8 @@ describe("DraftThreadView & ThreadTabShell M:N projectId wiring", () => {
 				controller: { actor: "actor:human:owner", actorKind: "human", controllerGeneration: 6 },
 			});
 			rerender(renderShell(agAuthoritativeNull, [projSingle, projA, projB]));
-			expect(q("[data-project-context-select]", q("[data-assign-project-context]")!)?.textContent).toContain("Unscoped");
+			await openOwnerMenuForAssign();
+			await waitFor(() => expect(q("[data-assign-project-context]")?.textContent).toContain("Unscoped"));
 			fireEvent.click(q("[data-assign-bot='bot-1']")!);
 			fireEvent.click(q("[data-assign-confirm-action]")!);
 			await waitFor(() => expect(assignBodies).toHaveLength(7));

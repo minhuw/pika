@@ -293,9 +293,24 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 		const commands: AgentCommand[] = [];
 		const openBrowser = vi.fn();
 		const openShell = vi.fn();
+		const onSelectPeer = vi.fn();
 		const ws = addTab(addTab(createWorkspace("g1"), fileTab("/home/me/repo/README.md")), agentTab("ag-wire-1"));
 		const agent = makeAgent({ runState: "running" });
-		const thread = makeThread({ runState: "running" });
+		const relayEntry: AgentAttachEntry = {
+			type: "custom_message",
+			id: "e-relay-nav",
+			customType: "relay-message",
+			display: true,
+			timestamp: "2026-12-07T10:00:00.000Z",
+			content: "[relay] nav",
+			details: {
+				id: "m-nav",
+				from: { kind: "session", sessionId: "sess-peer-x", handle: "pika-dev", device: "mini" },
+				text: "Open chat",
+			},
+		};
+		// Reconnect stale-idle thread cache with a fresh live running roster status.
+		const thread = makeThread({ runState: "idle", entries: [relayEntry] });
 		const slots: TerminalSlots = { attach: () => {}, resizeEnd: () => {}, command: () => false, offersFit: () => false };
 		const wsActions: WorkspaceActions = {
 			activate: vi.fn(),
@@ -339,6 +354,7 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 				agentThreads={new Map([[agent.agentId, thread]])}
 				agentConnected
 				agentActions={agentActions}
+				onSelectPeer={onSelectPeer}
 				editors={new EditorStore()}
 				editorSnapshot={{ tabs: [] }}
 				editorKeys={[]}
@@ -384,6 +400,8 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 
 		fireEvent.click(q("[data-agent-compact]", menu)!);
 		await waitFor(() => expect(commands).toContainEqual({ type: "compact" }));
+		fireEvent.click(q("[data-collaboration-peer-link='@pika-dev']")!);
+		expect(onSelectPeer).toHaveBeenCalledWith(expect.objectContaining({ handle: "pika-dev", sessionId: "sess-peer-x" }));
 
 		page.rerender(renderView(activate(ws, "file:/home/me/repo/README.md")));
 		expect(q("[data-agent-actions]", strip)).toBeNull();

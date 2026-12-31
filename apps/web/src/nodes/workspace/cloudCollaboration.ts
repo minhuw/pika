@@ -272,6 +272,8 @@ export function deriveBotPauseView(pauseStatus: BotPauseDrainStatus | null | und
 export interface CollaborationActionContext {
 	actor: AgentActor;
 	runState: AgentRunState;
+	/** Live roster run state when the thread cache may hold a stale detached status. */
+	rosterRunState?: AgentRunState;
 	connected: boolean;
 	/** Owner = workspace admin role (daemon & PikaDO enforce; UI mirrors for affordance). */
 	isOwner: boolean;
@@ -287,9 +289,28 @@ export interface CollaborationAction {
 	warning?: string;
 }
 
-/** Run states with an active turn. Mirrors the daemon refusing `agent.assign` while busy. */
-export function isTurnActive(runState: AgentRunState): boolean {
-	return runState === "running" || runState === "waiting_approval" || runState === "queued";
+/** Run states with an active (or live suspended waiting_input) turn. Mirrors the daemon refusing `agent.assign` while busy. */
+export function isActiveTurnStatus(runState: AgentRunState | undefined): boolean {
+	return runState === "running" || runState === "waiting_approval" || runState === "waiting_input" || runState === "queued";
+}
+
+/** True when the thread status OR the live roster status reports an active turn. */
+export function isTurnActive(runState: AgentRunState, rosterRunState?: AgentRunState): boolean {
+	return isActiveTurnStatus(runState) || isActiveTurnStatus(rosterRunState);
+}
+
+/**
+ * Resolves the run state for a transcript/owner action: an active thread or roster status always wins
+ * over a stale detached `idle` from the reconnect thread cache.
+ */
+export function resolveTurnRunState(
+	threadRunState: AgentRunState | undefined,
+	rosterRunState: AgentRunState | undefined,
+	fallback: AgentRunState = "idle",
+): AgentRunState {
+	if (isActiveTurnStatus(threadRunState)) return threadRunState!;
+	if (isActiveTurnStatus(rosterRunState)) return rosterRunState!;
+	return threadRunState ?? rosterRunState ?? fallback;
 }
 
 /** True when a Cloud Bot catalog entry is paused or disabled and must not be assigned. */
@@ -305,7 +326,7 @@ export function assignAction(ctx: CollaborationActionContext): CollaborationActi
 	if (!ctx.isOwner) return { enabled: false, reason: "Only the workspace owner can assign an agent to a Bot." };
 	if (!ctx.connected) return { enabled: false, reason: "Connect to this node to assign." };
 	if (!ctx.cloudCapable) return { enabled: false, reason: "Cloud Bot control needs pika-node 0.11.0 on this node." };
-	if (isTurnActive(ctx.runState)) return { enabled: false, reason: "Stop the active turn before assigning." };
+	if (isTurnActive(ctx.runState, ctx.rosterRunState)) return { enabled: false, reason: "Stop the active turn before assigning." };
 	return { enabled: true };
 }
 
@@ -314,6 +335,7 @@ export function takeOverAction(ctx: CollaborationActionContext): CollaborationAc
 	if (ctx.actor.kind !== "bot") return { enabled: false, reason: "Only a Bot-controlled agent can be taken over." };
 	if (!ctx.isOwner) return { enabled: false, reason: "Only the workspace owner can take over an agent." };
 	if (!ctx.connected) return { enabled: false, reason: "Connect to this node to take over." };
+	if (isTurnActive(ctx.runState, ctx.rosterRunState)) return { enabled: false, reason: "Stop the active turn before changing assignment." };
 	return { enabled: true };
 }
 

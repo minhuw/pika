@@ -28,6 +28,15 @@ import {
 	type SessionEntryRecord,
 	sanitize,
 } from "../contract";
+import {
+	type CollaborationEvent,
+	collaborationDedupeKey,
+	collaborationFromEntry,
+	collaborationFromFailedRelayTool,
+	collectRelayExpiredIds,
+	reconcileCollaborationDelivery,
+	withCollaborationExpiry,
+} from "./collaboration";
 import { type PaneMark, StatusGlyph } from "./status";
 
 export type WorklogStepKind = "thinking" | "tool";
@@ -73,6 +82,8 @@ export interface WorklogBlock {
 	toolDurationMs?: number;
 	diffAdded?: number;
 	diffRemoved?: number;
+	/** Outbound collaboration sends recorded while this worklog ran. */
+	collaboration?: CollaborationEvent[];
 }
 
 export interface AssistantProseItem {
@@ -105,7 +116,13 @@ export interface ApprovalResolutionItem {
 	resolvedAt: number;
 }
 
-export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem;
+export interface CollaborationItem {
+	kind: "collaboration";
+	id: string;
+	event: CollaborationEvent;
+}
+
+export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem | CollaborationItem;
 
 const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> = new Set([
 	"select",
@@ -570,7 +587,7 @@ function resolveWorklogStats(block: WorklogBlock) {
 	return summarizeWorklogSteps(block.steps);
 }
 
-function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): WorklogBlock {
+function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[]; collaboration?: CollaborationEvent[] }): WorklogBlock {
 	let errorCount = 0;
 	let hasPending = false;
 	for (const step of draft.steps) {
@@ -596,7 +613,29 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 		...(stats.toolDurationMs !== undefined ? { toolDurationMs: stats.toolDurationMs } : {}),
 		diffAdded: stats.diffAdded,
 		diffRemoved: stats.diffRemoved,
+		...(draft.collaboration && draft.collaboration.length > 0 ? { collaboration: draft.collaboration } : {}),
 	};
+}
+
+function refreshFinalizedWorklog(block: WorklogBlock): void {
+	let errorCount = 0;
+	let hasPending = false;
+	for (const step of block.steps) {
+		if (step.status === "error") errorCount += 1;
+		else if (step.status === "running") hasPending = true;
+	}
+	const stats = summarizeWorklogSteps(block.steps);
+	block.errorCount = errorCount;
+	block.hasPending = hasPending;
+	block.thinkingCount = stats.thinkingCount;
+	block.toolCount = stats.toolCount;
+	block.mcpCount = stats.mcpCount;
+	if (stats.thinkingDurationMs !== undefined) block.thinkingDurationMs = stats.thinkingDurationMs;
+	else delete block.thinkingDurationMs;
+	if (stats.toolDurationMs !== undefined) block.toolDurationMs = stats.toolDurationMs;
+	else delete block.toolDurationMs;
+	block.diffAdded = stats.diffAdded;
+	block.diffRemoved = stats.diffRemoved;
 }
 
 interface OpenWorklogDraft {
@@ -604,11 +643,13 @@ interface OpenWorklogDraft {
 	entryIds: string[];
 	pendingByCallId: Map<string, WorklogStep>;
 	pendingByToolName: Map<string, WorklogStep[]>;
+	collaboration?: CollaborationEvent[];
 }
 
 type ParsedTranscriptEntry =
 	| { kind: "passthrough"; item: PassthroughEntryItem }
 	| { kind: "approval"; item: ApprovalResolutionItem }
+	| { kind: "collaboration"; event: CollaborationEvent }
 	| {
 			kind: "assistant";
 			entryId: string;
@@ -639,6 +680,7 @@ interface IncrementalGroupCache {
 	entries: readonly AgentAttachEntry[];
 	settledEntryCount: number;
 	settledItems: readonly TranscriptGroupItem[];
+	settledCollaborationIds: ReadonlySet<string>;
 }
 
 const incrementalGroupPrefixCache = new WeakMap<AgentAttachEntry, IncrementalGroupCache>();
@@ -656,6 +698,12 @@ function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
 	const rec = entry as SessionEntryRecord;
 	if (rec.type === "compaction") {
 		parsed = { kind: "passthrough", item: { kind: "entry", id: rec.id, entry: rec } };
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	const collaboration = collaborationFromEntry(entry);
+	if (collaboration) {
+		parsed = { kind: "collaboration", event: collaboration };
 		parsedEntryCache.set(entry, parsed);
 		return parsed;
 	}
@@ -827,10 +875,12 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 	const exactHit = groupedArrayCache.get(entries);
 	if (exactHit) return exactHit;
 
+	const expiredIds = collectRelayExpiredIds(entries);
 	const firstEntry = entries[0]!;
 	const prefixHit = incrementalGroupPrefixCache.get(firstEntry);
 	let startIndex = 0;
 	let items: TranscriptGroupItem[] = [];
+	let seenCollaborationIds = new Set<string>();
 	if (prefixHit && prefixHit.settledEntryCount > 0 && entries.length >= prefixHit.settledEntryCount) {
 		let matchesPrefix = true;
 		for (let i = 0; i < prefixHit.settledEntryCount; i++) {
@@ -841,6 +891,7 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		}
 		if (matchesPrefix) {
 			items = prefixHit.settledItems.slice();
+			seenCollaborationIds = new Set(prefixHit.settledCollaborationIds);
 			startIndex = prefixHit.settledEntryCount;
 		}
 	}
@@ -849,6 +900,14 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 	const deferredAfterWorklog: ApprovalResolutionItem[] = [];
 	let settledEntryCount = startIndex;
 	let settledItemCount = items.length;
+	let settledCollaborationIds: ReadonlySet<string> = new Set(seenCollaborationIds);
+	let clonedCollaborationSize = seenCollaborationIds.size;
+	const crossPendingByCallId = new Map<string, { step: WorklogStep; block: WorklogBlock }>();
+	interface OutboundBinding {
+		current: CollaborationEvent;
+		set: (next: CollaborationEvent) => void;
+	}
+	const outboundBindings = new Map<string, OutboundBinding>();
 
 	const ensureWorklog = (): OpenWorklogDraft =>
 		(openWorklog ??= { steps: [], entryIds: [], pendingByCallId: new Map(), pendingByToolName: new Map() });
@@ -856,8 +915,40 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 	const recordEntryId = (wl: OpenWorklogDraft, id: string) => {
 		if (wl.entryIds[wl.entryIds.length - 1] !== id) wl.entryIds.push(id);
 	};
+	const bindOutboundEvent = (event: CollaborationEvent, replace: (next: CollaborationEvent, previous: CollaborationEvent) => void) => {
+		const binding: OutboundBinding = {
+			current: event,
+			set: (next) => {
+				const previous = binding.current;
+				if (next === previous) return;
+				binding.current = next;
+				replace(next, previous);
+			},
+		};
+		outboundBindings.set(event.messageId ?? event.id, binding);
+	};
+	const reconcileOutboundResult = (details: unknown) => {
+		const root = asRecord(details);
+		if (!root) return;
+		const sent = asRecord(root.sent) ?? root;
+		const id = typeof sent.id === "string" ? sent.id : undefined;
+		if (!id) return;
+		const binding = outboundBindings.get(id);
+		if (binding) binding.set(reconcileCollaborationDelivery(binding.current, details));
+	};
 	const flushWorklog = () => {
-		if (openWorklog && openWorklog.steps.length > 0) items.push(finalizeWorklog(openWorklog));
+		if (openWorklog && openWorklog.steps.length > 0) {
+			const draft = openWorklog;
+			const block = finalizeWorklog(draft);
+			items.push(block);
+			// Pending tool calls survive intervening items (e.g. inbound relay receipts) so their later
+			// result still resolves this step and any failed outbound collaboration strip.
+			for (const step of draft.steps) {
+				if (step.kind === "tool" && step.toolCallId && step.resultEntryId === undefined) {
+					crossPendingByCallId.set(step.toolCallId, { step, block });
+				}
+			}
+		}
 		openWorklog = null;
 		if (deferredAfterWorklog.length > 0) items.push(...deferredAfterWorklog.splice(0));
 	};
@@ -865,6 +956,29 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		flushWorklog();
 		items.push(item);
 	};
+	const recordCollaboration = (event: CollaborationEvent): boolean => {
+		const key = collaborationDedupeKey(event);
+		if (seenCollaborationIds.has(key)) return false;
+		seenCollaborationIds.add(key);
+		return true;
+	};
+	const applyExpiredToItems = (targetItems: readonly TranscriptGroupItem[], ids: ReadonlySet<string>): TranscriptGroupItem[] =>
+		targetItems.map((item) => {
+			if (item.kind === "collaboration" && item.event.direction === "outbound") {
+				const event = withCollaborationExpiry(item.event, ids);
+				return event === item.event ? item : { ...item, event };
+			}
+			if (item.kind === "worklog" && item.collaboration) {
+				let changed = false;
+				const collaboration = item.collaboration.map((event) => {
+					const next = withCollaborationExpiry(event, ids);
+					if (next !== event) changed = true;
+					return next;
+				});
+				return changed ? { ...item, collaboration } : item;
+			}
+			return item;
+		});
 
 	for (let i = startIndex; i < entries.length; i++) {
 		const parsed = parseTranscriptEntry(entries[i]!);
@@ -872,6 +986,30 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 			case "passthrough":
 				pushPassthrough(parsed.item);
 				break;
+			case "collaboration": {
+				const event = parsed.event;
+				if (!recordCollaboration(event)) break;
+				if (event.direction === "outbound" && hasOpenSteps()) {
+					const wl = ensureWorklog();
+					recordEntryId(wl, event.entryId);
+					const arr = (wl.collaboration ??= []);
+					arr.push(event);
+					bindOutboundEvent(event, (next, previous) => {
+						const index = arr.indexOf(previous);
+						if (index >= 0) arr[index] = next;
+					});
+				} else {
+					flushWorklog();
+					const collabItem: CollaborationItem = { kind: "collaboration", id: `collaboration:${event.id}`, event };
+					items.push(collabItem);
+					if (event.direction === "outbound") {
+						bindOutboundEvent(event, (next) => {
+							collabItem.event = next;
+						});
+					}
+				}
+				break;
+			}
 			case "approval":
 				if (hasOpenSteps()) deferredAfterWorklog.push(parsed.item);
 				else items.push(parsed.item);
@@ -898,9 +1036,16 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 				break;
 			}
 			case "toolResult": {
-				const wl = ensureWorklog();
-				recordEntryId(wl, parsed.entryId);
-				const matched = matchPendingToolStep(wl, parsed.toolCallId, parsed.toolNameLower);
+				let matched = openWorklog ? matchPendingToolStep(openWorklog, parsed.toolCallId, parsed.toolNameLower) : undefined;
+				let owningBlock: WorklogBlock | undefined;
+				if (!matched && parsed.toolCallId) {
+					const cross = crossPendingByCallId.get(parsed.toolCallId);
+					if (cross && cross.step.resultEntryId === undefined) {
+						matched = cross.step;
+						owningBlock = cross.block;
+						crossPendingByCallId.delete(parsed.toolCallId);
+					}
+				}
 				if (matched) {
 					matched.resultEntryId = parsed.entryId;
 					matched.status = parsed.isError ? "error" : "done";
@@ -914,8 +1059,31 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 						finishedAt: parsed.resultTime,
 					});
 					if (dur !== undefined) matched.durationMs = dur;
+					if (owningBlock) {
+						if (owningBlock.entryIds[owningBlock.entryIds.length - 1] !== parsed.entryId) owningBlock.entryIds.push(parsed.entryId);
+						owningBlock.lastEntryId = parsed.entryId;
+						refreshFinalizedWorklog(owningBlock);
+					} else if (openWorklog) {
+						recordEntryId(openWorklog, parsed.entryId);
+					}
+					reconcileOutboundResult(parsed.resultDetails);
+					if (parsed.isError) {
+						const failed = collaborationFromFailedRelayTool(matched.toolName, matched.argsObject, parsed.entryId, matched.toolCallId);
+						if (failed && recordCollaboration(failed)) {
+							if (owningBlock) {
+								(owningBlock.collaboration ??= []).push(failed);
+							} else {
+								const wl = ensureWorklog();
+								recordEntryId(wl, parsed.entryId);
+								(wl.collaboration ??= []).push(failed);
+							}
+						}
+					}
 				} else {
+					const wl = ensureWorklog();
+					recordEntryId(wl, parsed.entryId);
 					wl.steps.push(parsed.fallbackStepTemplate);
+					reconcileOutboundResult(parsed.resultDetails);
 				}
 				break;
 			}
@@ -923,22 +1091,31 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 				if (!openWorklog) items.push(parsed.item);
 				break;
 		}
-		if (openWorklog === null && deferredAfterWorklog.length === 0) {
+		if (openWorklog === null && deferredAfterWorklog.length === 0 && crossPendingByCallId.size === 0) {
 			settledEntryCount = i + 1;
 			settledItemCount = items.length;
+			if (seenCollaborationIds.size !== clonedCollaborationSize) {
+				settledCollaborationIds = new Set(seenCollaborationIds);
+				clonedCollaborationSize = seenCollaborationIds.size;
+			}
 		}
 	}
 
 	flushWorklog();
-	groupedArrayCache.set(entries, items);
+	const baseItems = items;
+	// Cache the UNEXPIRED prefix BEFORE relay-notice expiry overlays so removing a notice never
+	// leaves stale `Expired` copies behind in the shared prefix cache.
 	if (settledEntryCount > 0) {
 		incrementalGroupPrefixCache.set(firstEntry, {
 			entries,
 			settledEntryCount,
-			settledItems: items.slice(0, settledItemCount),
+			settledItems: baseItems.slice(0, settledItemCount),
+			settledCollaborationIds,
 		});
 	}
-	return items;
+	const resultItems = expiredIds.size > 0 ? applyExpiredToItems(baseItems, expiredIds) : baseItems;
+	groupedArrayCache.set(entries, resultItems);
+	return resultItems;
 }
 
 export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[]): boolean {

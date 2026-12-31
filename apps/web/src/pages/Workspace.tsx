@@ -59,6 +59,8 @@ import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from 
 import { railAgents, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentStreamProvider } from "../nodes/workspace/AgentStreamContext";
 import { DEFAULT_COMPANION_WIDTH } from "../nodes/workspace/CompanionAgentPane";
+import { resolveTurnRunState } from "../nodes/workspace/cloudCollaboration";
+import type { CollaborationPeer } from "../nodes/workspace/collaboration";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents, FileAgentTarget } from "../nodes/workspace/fileAgents";
 import { fileChip } from "../nodes/workspace/fileReview";
@@ -581,7 +583,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 
 	const boundAgentInfo = ready && resolvedBoundAgentId ? ready.agents?.find((item) => item.agentId === resolvedBoundAgentId) : undefined;
 	const boundAgentThread = ready && resolvedBoundAgentId ? ready.agentThreads?.get(resolvedBoundAgentId) : undefined;
-	const boundAgentRunning = isAgentRunning(boundAgentInfo ? (boundAgentThread?.runState ?? boundAgentInfo.runState) : undefined);
+	const boundAgentRunning = isAgentRunning(
+		boundAgentInfo ? resolveTurnRunState(boundAgentThread?.runState, boundAgentInfo.runState) : undefined,
+	);
 
 	const codeDrawerTerminal = useMemo(() => {
 		if (!ready) return undefined;
@@ -843,6 +847,57 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		openCodeSidebar,
 		toggleCommandPalette: () => toggleCommandPalette(setCommandPaletteOpen),
 	});
+	const selectManagedAgentByPeer = useCallback(
+		(peer: CollaborationPeer, targetName?: string): boolean => {
+			for (const view of snapshot.nodes) {
+				const match = view.agents?.find((agent) =>
+					peer.sessionId
+						? agent.sessionId === peer.sessionId || agent.rootSessionId === peer.sessionId
+						: Boolean(targetName) && (agent.name === targetName || sanitize(agent.name) === targetName),
+				);
+				if (!match) continue;
+				const key = agentInboxKey(view.info.id, match.agentId);
+				if (domain !== "agents") {
+					shell.setDomain("agents");
+					shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
+				} else if (layout.majorMode !== "agent") {
+					cmd.selectMajorMode("agent");
+				}
+				void cmd.goKey(key, agentMap.get(key)?.place);
+				return true;
+			}
+			return false;
+		},
+		[agentMap, cmd, domain, layout.majorMode, shell, snapshot.nodes],
+	);
+
+	const handleSelectPeer = useCallback(
+		(peer: CollaborationPeer) => {
+			if (selectManagedAgentByPeer(peer)) return;
+			if (peer.kind === "bot") {
+				const botId =
+					peer.botId ?? botsCtrl.bots.find((bot) => (peer.slug && bot.slug === peer.slug) || (peer.name && bot.name === peer.name))?.id;
+				if (botId) {
+					shell.setDomain("bots");
+					shell.setLayout({ domain: "bots", railOpen: true });
+					botsCtrl.openBot(botId);
+					return;
+				}
+			}
+			if (peer.sessionId) {
+				shell.setDomain("chatrooms");
+				shell.setLayout({ domain: "chatrooms", railOpen: true });
+				navigate(`/workspace/chatrooms?dm=${encodeURIComponent(peer.sessionId)}`);
+				return;
+			}
+			const named = peer.handle?.replace(/^@/, "").trim() || peer.name?.trim();
+			if (named && selectManagedAgentByPeer(peer, named)) return;
+			shell.setDomain("chatrooms");
+			shell.setLayout({ domain: "chatrooms", railOpen: true });
+			navigate("/workspace/chatrooms");
+		},
+		[botsCtrl, navigate, selectManagedAgentByPeer, shell],
+	);
 
 	const onSelectChangedFile = useCallback(
 		(filePath: string) => {
@@ -1389,7 +1444,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		: undefined;
 
 	const activeWorkspaceTab = workspace ? activeTab(workspace) : undefined;
-	const activeAgentRunState = activeAgentInfo ? (activeAgentThread?.runState ?? activeAgentInfo.runState) : undefined;
+	const activeAgentRunState = activeAgentInfo ? resolveTurnRunState(activeAgentThread?.runState, activeAgentInfo.runState) : undefined;
 	const activeAgentRunning = isAgentRunning(activeAgentRunState);
 	const canAgent = Boolean(ready && client?.capabilities(ready.info.id).has("agent"));
 	const canRtc = Boolean(ready && client?.capabilities(ready.info.id).has("rtc"));
@@ -1566,6 +1621,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 												agentCtrl={agentCtrl}
 												surfaces={surfaces}
 												bots={botsCtrl.bots}
+												onSelectPeer={handleSelectPeer}
 												logicalProjects={logicalProjects}
 												agentProjectByKey={agentProjectByKey}
 												onOpenProjectManager={() => setProjectManagerOpen(true)}
@@ -1729,6 +1785,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									openDesktopTab={openDesktopTab}
 									newTerminal={newTerminal}
 									bots={botsCtrl.bots}
+									logicalProjects={logicalProjects}
+									agentProjectByKey={agentProjectByKey}
 								/>
 							)
 						}
@@ -1798,6 +1856,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							{...(codeBranch ? { codeBranch } : {})}
 							codeChangedCount={codeChangedCount}
 							onSelectChatroom={cmd.handleSelectChatroom}
+							onSelectPeer={handleSelectPeer}
 							onOpenMemory={cmd.handleOpenMemory}
 							onConnectProvider={handleConnectProvider}
 							onRefreshChanges={() => void changes?.refresh()}

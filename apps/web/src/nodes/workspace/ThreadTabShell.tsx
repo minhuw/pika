@@ -18,11 +18,12 @@ import type {
 	StopTaskTarget,
 	TerminalInfo,
 } from "../contract";
-import { isAgentSandboxState, type NodeCloudControlMode } from "../contract";
+import { isAgentSandboxState } from "../contract";
 import type { NodeFiles } from "../files";
 import { projectPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { useOptionalWorkspaceRuntime } from "../runtime";
+import type { AgentBotAssignmentProps } from "./AgentBotMenu";
 import { BotCollaborationBar, NeedsUpgradeBanner } from "./AgentCollaboration";
 import { type AgentStreamSource, AgentStreamTargetProvider, useAgentStreamSource, useAgentThread } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
@@ -36,6 +37,7 @@ import {
 	type HarnessSlashCommand,
 } from "./ComposerDock";
 import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability, needsCloudUpgrade } from "./cloudCollaboration";
+import type { CollaborationPeer } from "./collaboration";
 import {
 	DraftFolderPickerModal,
 	type DraftNodeOption,
@@ -47,14 +49,7 @@ import {
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import { type HarnessModelProvider, isThinkingLevel } from "./modelPreferences";
-import { ProjectContextSelector } from "./ProjectContextSelector";
-import {
-	computeLocalProjectKey,
-	normalizeCanonicalRepoKey,
-	resolveAgentMemoryScope,
-	resolveCheckoutRepoKey,
-	resolveDefaultProjectContext,
-} from "./projectContext";
+import { resolveAgentMemoryScope } from "./projectContext";
 import { type SandboxStatusData, SandboxStatusPill } from "./SandboxStatusPill";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
@@ -128,6 +123,8 @@ export interface ThreadTabShellProps {
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
+	/** Navigates to a collaborating peer session/agent/room when clicking an inbound or outbound strip link. */
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 	streamSource?: AgentStreamSource | null;
 	availableCommands?: readonly HarnessSlashCommand[];
 	learnedCommands?: readonly HarnessSlashCommand[];
@@ -156,7 +153,6 @@ const NOOP_ATTACH = () => {};
 const NOOP_ASYNC = () => Promise.resolve();
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_BOTS: readonly BotCatalogEntry[] = [];
-const EMPTY_LOGICAL_PROJECTS: readonly LogicalProject[] = [];
 /** Per-API-client latch once `GET /api/v1/bots` returns 404 / `bots_cloud_required` on standalone servers. */
 const botsCloudUnavailableApis = new WeakSet<PikaApi>();
 
@@ -196,6 +192,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		onDismissSurfaceChip,
 		onConsumeSurfaceChips,
 		onSelectSurfaceChip,
+		onSelectPeer,
 		streamSource,
 		storeOwnedOptimistic = false,
 		compact = false,
@@ -316,57 +313,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const cloudBots = botsProp ?? loadedCloudBots ?? EMPTY_BOTS;
 	const botNameOf = useMemo(() => createBotNameLookup(cloudBots), [cloudBots]);
 
-	const [nodeCloudControlMode, setNodeCloudControlMode] = useState<NodeCloudControlMode | undefined>(undefined);
-	useEffect(() => {
-		if (isDraft || !agentId || !nodesClient || !connected || !collabCloudCapable) {
-			setNodeCloudControlMode(undefined);
-			return;
-		}
-		let cancelled = false;
-		void nodesClient
-			.nodeCloudControlStatus(node)
-			.then((res) => {
-				if (!cancelled) setNodeCloudControlMode(res?.mode);
-			})
-			.catch(() => {
-				if (!cancelled) setNodeCloudControlMode(undefined);
-			});
-		return () => {
-			cancelled = true;
-		};
-	}, [agentId, collabCloudCapable, connected, isDraft, node, nodesClient]);
-
-	const [assignProjectSelection, setAssignProjectSelection] = useState<{ agentId: string; projectId: string | null } | null>(null);
-	const agentRepoKey = useMemo(() => {
-		if (!agent) return null;
-		const rawKey = agent.projectKey?.trim();
-		if (rawKey) {
-			return rawKey.startsWith("repo:") ? (normalizeCanonicalRepoKey(rawKey) ?? rawKey) : rawKey;
-		}
-		if (agent.checkoutId) {
-			const checkout = checkouts.find((c) => c.id === agent.checkoutId);
-			const resolved = resolveCheckoutRepoKey(checkout, undefined, node);
-			if (resolved) return resolved;
-		}
-		if (agent.cwd) {
-			return computeLocalProjectKey(node, agent.cwd);
-		}
-		return null;
-	}, [agent, checkouts, node]);
-	const explicitAssignProjectId = agent && assignProjectSelection?.agentId === agent.agentId ? assignProjectSelection.projectId : undefined;
 	const boundAgentProjectId = agent?.projectId !== undefined ? agent.projectId : rememberedProjectId;
-	const effectiveExplicitProjectId = explicitAssignProjectId !== undefined ? explicitAssignProjectId : boundAgentProjectId;
-	const agentProjectContext = useMemo(
-		() =>
-			resolveDefaultProjectContext({
-				projects: logicalProjects ?? EMPTY_LOGICAL_PROJECTS,
-				repoKey: agentRepoKey,
-				activeSidebarProjectId: activeProjectId ?? null,
-				explicitProjectId: effectiveExplicitProjectId,
-			}),
-		[activeProjectId, agentRepoKey, effectiveExplicitProjectId, logicalProjects],
-	);
-	const effectiveAssignProjectId = projectId !== undefined ? projectId : agentProjectContext.projectId;
 	const agentMemoryScope = useMemo(
 		() =>
 			boundAgentProjectId !== undefined
@@ -383,11 +330,9 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const collaboration = useMemo(() => {
 		if (isDraft || !agent || (!nodesClient && !api)) return undefined;
 		const actor = deriveAgentActor(agent, botNameOf);
-		const showHumanAssign = actor.kind === "human" && clientRole === "admin" && connected && Boolean(api) && cloudBots.length > 0;
-		const showBar = actor.kind === "bot" || showHumanAssign;
+		const showBar = actor.kind === "bot";
 		const showUpgradeBanner = collabNeedsUpgrade && !(compact && actor.kind === "human");
 		if (!showUpgradeBanner && !showBar) return undefined;
-		const showAssignProjectSelector = showHumanAssign && projectId === undefined && agentProjectContext.mode === "multi";
 		const run = async (action: () => Promise<unknown>) => {
 			if (collabBusy) return;
 			setCollabBusy(true);
@@ -398,19 +343,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			}
 		};
 		const onTakeOver = nodesClient ? () => run(() => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId)) : undefined;
-		const onAssign = api
-			? (botId: string) =>
-					run(() =>
-						api.assignNodeAgentToBot(node, agent.agentId, {
-							botId,
-							...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
-							...(effectiveAssignProjectId ? { projectId: effectiveAssignProjectId } : {}),
-							...(agent.controller?.controllerGeneration !== undefined && agent.controller.controllerGeneration >= 1
-								? { expectedControllerGeneration: agent.controller.controllerGeneration }
-								: {}),
-						}),
-					)
-			: undefined;
 		return (
 			<div className={cn("mx-auto mb-2 w-full space-y-1.5", !compact && "max-w-chat")} data-agent-collaboration="">
 				<NeedsUpgradeBanner
@@ -418,47 +350,26 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					{...(collabNodeVersion ? { version: collabNodeVersion } : {})}
 					needsUpgrade={showUpgradeBanner}
 				/>
-				{showAssignProjectSelector && (
-					<div className="flex flex-wrap items-center gap-2" data-assign-project-context="">
-						<span className="text-meta text-subtle">Project context</span>
-						<ProjectContextSelector
-							projects={logicalProjects ?? EMPTY_LOGICAL_PROJECTS}
-							repoKey={agentRepoKey}
-							activeSidebarProjectId={activeProjectId ?? null}
-							value={effectiveExplicitProjectId}
-							onChange={(nextProjectId) => setAssignProjectSelection({ agentId: agent.agentId, projectId: nextProjectId })}
-							{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
-							disabled={collabBusy || !connected}
-							compact={compact}
-							ariaLabel="Project context for Bot assignment"
-						/>
-					</div>
+				{showBar && (
+					<BotCollaborationBar
+						key={agent.agentId}
+						actor={actor}
+						runState={ctrl.runState}
+						rosterRunState={agent.runState}
+						connected={connected}
+						isOwner={clientRole === "admin"}
+						cloudCapable={collabCloudCapable}
+						busy={collabBusy}
+						{...(onTakeOver ? { onTakeOver } : {})}
+					/>
 				)}
-				<BotCollaborationBar
-					key={agent.agentId}
-					actor={actor}
-					runState={ctrl.runState}
-					connected={connected}
-					isOwner={clientRole === "admin"}
-					cloudCapable={collabCloudCapable}
-					assignBots={cloudBots}
-					{...(nodeCloudControlMode ? { nodeCloudControlMode } : {})}
-					{...(agent.controller?.scratchRestricted !== undefined ? { scratchRestricted: agent.controller.scratchRestricted } : {})}
-					busy={collabBusy}
-					{...(onTakeOver ? { onTakeOver } : {})}
-					{...(onAssign ? { onAssign } : {})}
-				/>
 			</div>
 		);
 	}, [
-		activeProjectId,
 		agent,
-		agentProjectContext.mode,
-		agentRepoKey,
 		api,
 		botNameOf,
 		clientRole,
-		cloudBots,
 		collabBusy,
 		collabCloudCapable,
 		collabNeedsUpgrade,
@@ -466,16 +377,57 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		compact,
 		connected,
 		ctrl.runState,
-		effectiveAssignProjectId,
-		effectiveExplicitProjectId,
+		isDraft,
+		node,
+		nodeName,
+		nodesClient,
+	]);
+
+	const assignment = useMemo<AgentBotAssignmentProps | undefined>(() => {
+		if (isDraft || !agent || !api) return undefined;
+		const actor = deriveAgentActor(agent, botNameOf);
+		const isOwner = clientRole === "admin";
+		const humanReady = actor.kind === "human" && isOwner && connected && cloudBots.length > 0;
+		const botReady = actor.kind === "bot" && isOwner && Boolean(nodesClient);
+		if (!humanReady && !botReady) return undefined;
+		return {
+			node,
+			agent,
+			runState: ctrl.runState,
+			rosterRunState: agent.runState,
+			connected,
+			isOwner,
+			cloudCapable: collabCloudCapable,
+			bots: cloudBots,
+			...(nodesClient ? { nodeClient: nodesClient } : {}),
+			...(agent.controller?.scratchRestricted !== undefined ? { scratchRestricted: agent.controller.scratchRestricted } : {}),
+			...(projectId !== undefined ? { projectId } : {}),
+			...(logicalProjects !== undefined ? { logicalProjects } : {}),
+			...(activeProjectId !== undefined ? { activeProjectId } : {}),
+			...(rememberedProjectId !== undefined ? { rememberedProjectId } : {}),
+			checkouts,
+			...(nodesClient ? { onTakeOver: () => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId) } : {}),
+			onError: (message: string) => ctrl.setCommandError(message),
+			api,
+		};
+	}, [
+		activeProjectId,
+		agent,
+		api,
+		botNameOf,
+		checkouts,
+		clientRole,
+		cloudBots,
+		collabCloudCapable,
+		connected,
+		ctrl.runState,
+		ctrl.setCommandError,
 		isDraft,
 		logicalProjects,
 		node,
-		nodeCloudControlMode,
-		nodeName,
 		nodesClient,
-		onOpenProjectManager,
 		projectId,
+		rememberedProjectId,
 	]);
 
 	const [rollbackNudge, setRollbackNudge] = useState(false);
@@ -627,6 +579,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 										renderInspector={false}
 										onCommandError={ctrl.setCommandError}
 										bots={cloudBots}
+										{...(assignment ? { assignment } : {})}
+										{...(onSelectPeer ? { onSelectPeer } : {})}
 									/>
 								</div>
 							) : (

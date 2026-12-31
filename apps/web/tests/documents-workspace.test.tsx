@@ -203,6 +203,131 @@ describe("Documents in the workspace", () => {
 		}
 	});
 
+	it("keeps Bot assignment and the project context selector in the docked Documents Agent header owner menu", async () => {
+		const repoKey = "repo:https://github.com/acme/repo";
+		const at = "2026-12-30T00:00:00Z";
+		const link = (projectId: string, isLegacyDefault: boolean) => ({
+			projectId,
+			repoKey,
+			isLegacyDefault,
+			reboundTo: null,
+			createdAt: at,
+			updatedAt: at,
+		});
+		const projects = [
+			{
+				id: "proj_a",
+				key: repoKey,
+				name: "Platform Core",
+				collapsed: false,
+				published: false,
+				repos: [link("proj_a", true), link("proj_b", false)],
+				createdAt: at,
+				updatedAt: at,
+			},
+			{
+				id: "proj_b",
+				key: repoKey,
+				name: "Customer Portal",
+				collapsed: false,
+				published: false,
+				repos: [link("proj_b", false)],
+				createdAt: at,
+				updatedAt: at,
+			},
+		];
+		const assignBodies: unknown[] = [];
+		const { view, client } = await mountWorkspacePage({
+			capabilities: ["terminal", "files", "agent", "cloud_agent_v1"],
+			agents: [makeAgent("atlas", { projectKey: repoKey })],
+			initialPath: "/workspace/documents/doc_1",
+			routePattern: "/workspace/documents/:documentId",
+			fetchOverride: (url, init) => {
+				if (url.includes("/assign")) {
+					assignBodies.push(typeof init?.body === "string" ? JSON.parse(init.body) : undefined);
+					return jsonResponse({ agentId: "atlas", botId: "bot-1", conversationId: "cc-1" });
+				}
+				if (url.includes("/api/health")) {
+					return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents", "cloud_bots"] });
+				}
+				if (url.includes("/api/v1/documents")) return jsonResponse(SUMMARY);
+				if (url.includes("/api/v1/bots")) {
+					return jsonResponse({
+						bots: [{ id: "bot-1", name: "Release Shepherd", slug: "release-shepherd", preset: "operator", enabled: true, paused: false }],
+					});
+				}
+				if (url.includes("/api/v1/projects")) return jsonResponse({ projects });
+				return undefined;
+			},
+		});
+		try {
+			await el("[data-toggle-companion]", firstRender);
+			if (!q("[data-companion-agent]")) fireEvent.click(q("[data-toggle-companion]")!);
+			const trigger = await el("[data-companion-agent] [data-agent-owner-menu]", firstRender);
+			fireEvent.click(trigger);
+			const botItem = await el("[data-assign-bot='bot-1']", firstRender);
+			expect(botItem).toBeTruthy();
+			const projectTrigger = await el("[data-assign-project-context]", firstRender);
+			expect(projectTrigger.textContent).toContain("Platform Core");
+			fireEvent.click(projectTrigger);
+			const option = await el("[data-project-context-option='proj_b']", firstRender);
+			fireEvent.click(option);
+			fireEvent.click(q("[data-assign-bot='bot-1']")!);
+			fireEvent.click(q("[data-assign-confirm-action]")!);
+			await waitFor(() => expect(assignBodies).toHaveLength(1));
+			expect(assignBodies[0]).toEqual({
+				botId: "bot-1",
+				sessionId: "sess-atlas",
+				projectId: "proj_b",
+			});
+		} finally {
+			view.unmount();
+			client.dispose();
+			await act(() => settle(10));
+		}
+	});
+
+	it("navigates from a docked Documents Agent collaboration peer link to the peer conversation", async () => {
+		const relayEntry = {
+			type: "custom_message",
+			id: "e-relay-nav",
+			customType: "relay-message",
+			display: true,
+			timestamp: "2026-12-07T10:00:00.000Z",
+			content: "[relay] nav",
+			details: {
+				id: "m-nav",
+				from: { kind: "session", sessionId: "sess-peer-dm", handle: "pika-dev", device: "mini" },
+				text: "Open this conversation",
+			},
+		};
+		const { view, client } = await mountWorkspacePage({
+			capabilities: ["terminal", "files", "agent"],
+			agents: [makeAgent("atlas")],
+			attachEntries: [relayEntry],
+			initialPath: "/workspace/documents/doc_1",
+			routePattern: "/workspace/documents/:documentId",
+			fetchOverride: (url) => {
+				if (url.includes("/api/health")) {
+					return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents"] });
+				}
+				if (url.includes("/api/v1/documents")) return jsonResponse(SUMMARY);
+				return undefined;
+			},
+		});
+		try {
+			await el("[data-toggle-companion]", firstRender);
+			if (!q("[data-companion-agent]")) fireEvent.click(q("[data-toggle-companion]")!);
+			const link = await el("[data-companion-agent] [data-collaboration-peer-link='@pika-dev']", firstRender);
+			fireEvent.click(link);
+			await waitFor(() => expect(path()).toBe("/workspace/chatrooms?dm=sess-peer-dm"));
+		} finally {
+			view.unmount();
+			client.dispose();
+			await act(() => settle(10));
+		}
+	});
+
 	it("returns to the open document through the rail", async () => {
 		openApp("/workspace/documents/doc_1", ["nodes", "documents"]);
 		await el("[data-close-document]", firstRender);

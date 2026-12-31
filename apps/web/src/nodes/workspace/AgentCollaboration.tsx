@@ -3,7 +3,7 @@
  * - `ActorBadge` (authoritative `AgentInfo.controller` pill for rail & thread header)
  * - `NeedsUpgradeBanner` (tri-state Cloud `cloud_agent_v1 === "unsupported"` banner)
  * - `ComposerOwnerHintCue` (subtle Owner Hint line while a Bot controls the Agent)
- * - `BotCollaborationBar` (Owner Hint cue + E2E `agent.take_over` + Cloud `PikaDO` `agent.assign`)
+ * - `BotCollaborationBar` (Owner Hint cue + E2E `agent.take_over`; Bot assignment lives in the owner pill / `⋯` menu)
  * - `PauseStatusLine` (authoritative `BotPauseDrainStatus` for current `botEpoch`)
  */
 import { Bot, User } from "lucide-react";
@@ -12,16 +12,12 @@ import { uiIcon } from "../../components/icons";
 import { cn } from "../../components/ui";
 import { Button } from "../../components/ui/button";
 import type { BotPauseDrainStatus } from "../../lib/types";
-import type { AgentRunState, NodeCloudControlMode } from "../contract";
+import type { AgentRunState } from "../contract";
 import {
 	type AgentActor,
-	assignAction,
-	assignBotWarning,
-	type BotCatalogEntry,
 	collaborationErrorCode,
 	deriveBotPauseView,
 	formatActorDescription,
-	isBotPausedForAssign,
 	mapCollaborationError,
 	ownerHintAction,
 	takeOverAction,
@@ -124,17 +120,12 @@ export function ComposerOwnerHintCue({ actor, className }: { actor: AgentActor; 
 export interface BotCollaborationBarProps {
 	actor: AgentActor;
 	runState: AgentRunState;
+	/** Live roster run state, guarding against a stale detached idle thread cache. */
+	rosterRunState?: AgentRunState;
 	connected: boolean;
 	isOwner: boolean;
 	cloudCapable: boolean;
-	/** Cloud Bot catalog items (`GET /api/v1/bots`); only consulted for human actors. */
-	assignBots?: readonly BotCatalogEntry[];
-	/** Effective Cloud control ceiling reported by the node, when known. */
-	nodeCloudControlMode?: NodeCloudControlMode;
-	/** Scratch restriction flag from active session/controller state. */
-	scratchRestricted?: boolean;
 	onTakeOver?: () => void | Promise<void>;
-	onAssign?: (botId: string) => void | Promise<void>;
 	/** In-flight collaboration action (disables buttons while running). */
 	busy?: boolean;
 	/** Last action failure (already mapped to user-facing copy). */
@@ -142,27 +133,20 @@ export interface BotCollaborationBarProps {
 }
 
 /**
- * 3-action Human↔Bot collaboration bar:
- * - Bot-controlled: Owner Hint cue + `Take over` (`agent.take_over` over E2E).
- * - Human-controlled (owner, connected): `Assign` from the Cloud Bot catalog
- *   (`POST /api/v1/nodes/:id/agents/:agentId/assign`) with inline disabled reasons
- *   for paused bots and propose-only/scratch confirmation warnings.
+ * Bot-controlled collaboration bar: Owner Hint cue + `Take over` (`agent.take_over` over E2E).
+ * Human owners assign and unassign a Bot from the top-bar owner pill / `⋯` menu.
  */
 export function BotCollaborationBar({
 	actor,
 	runState,
+	rosterRunState,
 	connected,
 	isOwner,
 	cloudCapable,
-	assignBots = [],
-	nodeCloudControlMode,
-	scratchRestricted,
 	onTakeOver,
-	onAssign,
 	busy = false,
 	error,
 }: BotCollaborationBarProps) {
-	const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const shownError = error ?? actionError;
 
@@ -183,118 +167,34 @@ export function BotCollaborationBar({
 		}
 	};
 
-	if (actor.kind === "bot") {
-		const hint = ownerHintAction({ actor, runState, connected, isOwner, cloudCapable });
-		const takeOver = takeOverAction({ actor, runState, connected, isOwner, cloudCapable });
-		return (
-			<div className="space-y-1.5" data-bot-collaboration-bar="bot">
-				<div className="flex flex-wrap items-center gap-2">
-					<p role="note" data-owner-hint-line="" className={cn("min-w-0 text-meta text-subtle", !hint.enabled && "text-muted")}>
-						Controlled by {actor.label}. Typing sends an Owner Hint — {actor.label} stays in control.
-					</p>
-					{onTakeOver && (
-						<Button
-							type="button"
-							variant="outline"
-							size="sm"
-							className="h-7 shrink-0"
-							disabled={!takeOver.enabled || busy}
-							{...(takeOver.enabled ? {} : { title: takeOver.reason })}
-							onClick={() => void runAction(onTakeOver)}
-							data-take-over-action=""
-						>
-							Take over
-						</Button>
-					)}
-				</div>
-				{!takeOver.enabled && takeOver.reason && (
-					<p className="text-meta text-subtle" data-take-over-reason="">
-						{takeOver.reason}
-					</p>
-				)}
-				{shownError && (
-					<p role="alert" className="text-meta text-red" data-collaboration-error="">
-						{shownError}
-					</p>
-				)}
-			</div>
-		);
-	}
-
-	if (!isOwner || !connected || !onAssign) return null;
-	if (assignBots.length === 0 && !shownError) return null;
-
-	const assign = assignAction({ actor, runState, connected, isOwner, cloudCapable });
-	const selectedBot = assignBots.find((bot) => bot.id === selectedBotId && !isBotPausedForAssign(bot));
-	const pausedBots = assignBots.filter((bot) => isBotPausedForAssign(bot));
-	const warning = selectedBot
-		? assignBotWarning(selectedBot, {
-				...(nodeCloudControlMode ? { nodeCloudControlMode } : {}),
-				...(scratchRestricted !== undefined ? { scratchRestricted } : {}),
-			})
-		: undefined;
-
+	if (actor.kind !== "bot") return null;
+	const hint = ownerHintAction({ actor, runState, connected, isOwner, cloudCapable });
+	const takeOver = takeOverAction({ actor, runState, rosterRunState, connected, isOwner, cloudCapable });
 	return (
-		<div className="space-y-1.5" data-bot-collaboration-bar="human">
+		<div className="space-y-1.5" data-bot-collaboration-bar="bot">
 			<div className="flex flex-wrap items-center gap-2">
-				<span className="text-meta text-subtle">Assign this agent to a Bot</span>
-				{assignBots.map((bot) => {
-					const botPaused = isBotPausedForAssign(bot);
-					const disabledReason = botPaused ? `${bot.name} is paused` : assign.enabled ? undefined : assign.reason;
-					return (
-						<Button
-							key={bot.id}
-							type="button"
-							variant={selectedBot?.id === bot.id ? "default" : "outline"}
-							size="sm"
-							className="h-7"
-							disabled={!assign.enabled || busy || botPaused}
-							{...(disabledReason ? { title: disabledReason } : {})}
-							onClick={() => setSelectedBotId(bot.id)}
-							data-assign-bot={bot.id}
-							aria-pressed={selectedBot?.id === bot.id}
-						>
-							{bot.name}
-						</Button>
-					);
-				})}
-			</div>
-			{!assign.enabled && assign.reason && (
-				<p className="text-meta text-subtle" data-assign-reason="">
-					{assign.reason}
+				<p role="note" data-owner-hint-line="" className={cn("min-w-0 text-meta text-subtle", !hint.enabled && "text-muted")}>
+					Controlled by {actor.label}. Typing sends an Owner Hint — {actor.label} stays in control.
 				</p>
-			)}
-			{assign.enabled && pausedBots.length > 0 && (
-				<p className="text-meta text-subtle" data-assign-paused-reason="">
-					{pausedBots.map((bot) => `${bot.name} is paused`).join(" · ")}
-				</p>
-			)}
-			{selectedBot && (
-				<div className="flex flex-wrap items-center gap-2" data-assign-confirm="">
-					{warning && (
-						<p role="note" className="w-full text-meta text-yellow" data-assign-warning="">
-							{warning}
-						</p>
-					)}
+				{onTakeOver && (
 					<Button
 						type="button"
+						variant="outline"
 						size="sm"
-						className="h-7"
-						disabled={busy}
-						onClick={() =>
-							void runAction(async () => {
-								await onAssign(selectedBot.id);
-								setSelectedBotId(null);
-							})
-						}
-						data-assign-confirm-action=""
+						className="h-7 shrink-0"
+						disabled={!takeOver.enabled || busy}
+						{...(takeOver.enabled ? {} : { title: takeOver.reason })}
+						onClick={() => void runAction(onTakeOver)}
+						data-take-over-action=""
 					>
-						Confirm assign to {selectedBot.name}
+						Take over
 					</Button>
-					<Button type="button" variant="ghost" size="sm" className="h-7" onClick={() => setSelectedBotId(null)} data-assign-cancel="">
-						Cancel
-					</Button>
-				</div>
+				)}
+			</div>
+			{!takeOver.enabled && takeOver.reason && (
+				<p className="text-meta text-subtle" data-take-over-reason="">
+					{takeOver.reason}
+				</p>
 			)}
 			{shownError && (
 				<p role="alert" className="text-meta text-red" data-collaboration-error="">

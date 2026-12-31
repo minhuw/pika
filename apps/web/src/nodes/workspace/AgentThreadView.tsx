@@ -33,9 +33,8 @@ import {
 } from "../../components/ui/dropdown-menu";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { parseEpochMs } from "../../lib/epoch";
-import { formatCount, formatDateTime } from "../../lib/format";
+import { formatDateTime } from "../../lib/format";
 import { classifyImageContent } from "../../lib/safe-image";
-import { splitSpanParts } from "../../trace/format";
 import { useReadAtEnd } from "../agentReads";
 import { NodeRequestError } from "../channel";
 import {
@@ -79,7 +78,7 @@ import { useMessageDrafts } from "../message-drafts";
 import { useShownThread } from "../onScreen";
 import { type AgentMutationMeta, EMPTY_AGENT_MUTATION_META, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { useOptionalWorkspaceRuntime } from "../runtime";
-import { ActorBadge } from "./AgentCollaboration";
+import { AgentBotAssignmentItems, type AgentBotAssignmentProps, AgentOwnerMenu } from "./AgentBotMenu";
 import {
 	type AgentStreamSource,
 	AgentStreamTargetProvider,
@@ -89,6 +88,7 @@ import {
 	useOptionalTargetAgentStream,
 } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
+import { CollaborationStrip } from "./CollaborationStrip";
 import {
 	ComposerAlertBanner,
 	ComposerDock,
@@ -98,6 +98,7 @@ import {
 	type HarnessSlashCommand,
 } from "./ComposerDock";
 import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "./cloudCollaboration";
+import type { CollaborationPeer } from "./collaboration";
 import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedWorklog } from "./DockedWorklog";
 import {
 	FloatingHighlightsCard,
@@ -233,6 +234,10 @@ export interface AgentThreadViewProps {
 	mountKey?: string;
 	storeOwnedOptimistic?: boolean;
 	bots?: readonly BotCatalogEntry[];
+	/** Owner pill / `⋯` menu Bot assignment controller (top-bar owner menu). */
+	assignment?: AgentBotAssignmentProps;
+	/** Navigate to a collaborating peer session/agent when the host supports it. */
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 }
 
 export function loadFilePathsCached(files: NodeFiles, root: string, home?: string): Promise<string[]> {
@@ -907,16 +912,6 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 	onFork,
 	onNavigateTree,
 }: AssistantMessageSurfaceProps) {
-	const metaParts: string[] = [];
-	if (runSummary) {
-		if (runSummary.durationMs > 0) {
-			const parts = splitSpanParts(runSummary.durationMs);
-			metaParts.push(parts.unit ? `${parts.value} ${parts.unit}` : parts.value);
-		}
-		if (runSummary.toolCount > 0) metaParts.push(`${formatCount(runSummary.toolCount)} ${runSummary.toolCount === 1 ? "tool" : "tools"}`);
-		if (runSummary.errorCount > 0) metaParts.push(`${runSummary.errorCount} err`);
-	}
-
 	return (
 		<div
 			className={cn("group/entry space-y-1.5 font-reading text-ink", compact ? "relative text-talk" : "text-read")}
@@ -950,11 +945,6 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 			)}
 			{compact ? (
 				<div className={cn(DOCKED_ACTIONS, streaming && "hidden")} data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
-					{!streaming && runSummary && (
-						<span className="text-meta text-subtle tnum" data-run-checkpoint={entryId ?? surfaceId}>
-							{[`Run #${runSummary.runIndex}`, ...metaParts].join(" · ")}
-						</span>
-					)}
 					{!streaming && entryId && onFork && onNavigateTree && (
 						<EntryActionBar
 							entryId={entryId}
@@ -966,58 +956,37 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 					)}
 				</div>
 			) : (
-				<>
-					{!streaming && runSummary && <div className="mt-2" aria-hidden="true" />}
-					<div
-						className="relative mt-1 flex h-[16px] items-center justify-between gap-2"
-						data-assistant-footer-slot={streaming ? "streaming" : "settled"}
-					>
-						<span
-							aria-hidden={!streaming}
-							className={cn(
-								"inline-flex h-[16px] items-center gap-1.5 text-meta leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
-								streaming ? "opacity-100" : "pointer-events-none opacity-0",
-							)}
-						>
-							{streaming && (
-								<>
-									<StatusGlyph mark="working" size={14} />
-									<span>Streaming…</span>
-								</>
-							)}
-						</span>
-						{!streaming && (
-							<div className="absolute inset-0 flex items-center justify-between gap-2">
-								{runSummary ? (
-									<div
-										className="flex min-w-0 items-center gap-1.5 font-sans text-meta leading-none text-subtle tnum"
-										data-run-checkpoint={entryId ?? surfaceId}
-									>
-										<span>Run #{runSummary.runIndex}</span>
-										{metaParts.length > 0 && (
-											<>
-												<span className="text-subtle">·</span>
-												<span className={cn(runSummary.errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
-											</>
-										)}
-									</div>
-								) : (
-									<span />
-								)}
-								{entryId && onFork && onNavigateTree && (
-									<EntryActionBar
-										entryId={entryId}
-										copyTextValue={text || undefined}
-										connected={connected}
-										onFork={onFork}
-										onNavigateTree={onNavigateTree}
-										className="h-[16px]"
-									/>
-								)}
-							</div>
+				<div
+					className="relative mt-1 flex h-[16px] items-center justify-between gap-2"
+					data-assistant-footer-slot={streaming ? "streaming" : "settled"}
+				>
+					<span
+						aria-hidden={!streaming}
+						className={cn(
+							"inline-flex h-[16px] items-center gap-1.5 text-meta leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
+							streaming ? "opacity-100" : "pointer-events-none opacity-0",
 						)}
-					</div>
-				</>
+					>
+						{streaming && (
+							<>
+								<StatusGlyph mark="working" size={14} />
+								<span>Streaming…</span>
+							</>
+						)}
+					</span>
+					{!streaming && entryId && onFork && onNavigateTree && (
+						<div className="absolute inset-0 flex items-center justify-end gap-2">
+							<EntryActionBar
+								entryId={entryId}
+								copyTextValue={text || undefined}
+								connected={connected}
+								onFork={onFork}
+								onNavigateTree={onNavigateTree}
+								className="h-[16px]"
+							/>
+						</div>
+					)}
+				</div>
 			)}
 		</div>
 	);
@@ -1377,7 +1346,11 @@ function useTranscriptViewportMode(element: HTMLElement | null): TranscriptViewp
 
 function estimateTranscriptItemHeight(item: TranscriptGroupItem | undefined, compact: boolean): number {
 	if (!item) return 72;
-	if (item.kind === "worklog") return compact ? 28 + 24 * Math.min(item.toolCount ?? 1, 4) : 34;
+	if (item.kind === "worklog") return (compact ? 28 + 24 * Math.min(item.toolCount ?? 1, 4) : 34) + (item.collaboration?.length ?? 0) * 76;
+	if (item.kind === "collaboration") {
+		const lines = Math.min(3, Math.max(1, Math.ceil(item.event.text.length / 72)));
+		return 30 + lines * 20 + (item.event.text.length > 220 || item.event.text.split("\n").length > 3 ? 20 : 0);
+	}
 	if (item.kind === "approval_resolution") return 76;
 	if (item.kind === "assistant") {
 		const lines = Math.min(20, Math.max(2, Math.ceil(item.text.length / 78)));
@@ -1418,6 +1391,8 @@ export interface AgentLiveStreamRegionProps {
 	spawnPhase?: SpawnPhase;
 	lastRollback?: AgentMutationMeta["lastRollback"];
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
+	onSelectChatroom?: (room: string) => void;
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 }
 
 const spawnStatusLabel = (phase: SpawnPhase, surface: "agent" | "conversation") =>
@@ -1531,6 +1506,8 @@ interface SharedTranscriptRenderParams {
 	agentName: string;
 	/** The last turn of the agent is still going on. */
 	running: boolean;
+	onSelectChatroom?: (room: string) => void;
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 	loadedEntries?: Readonly<Record<string, string>>;
 	loadingEntries: ReadonlySet<string>;
 	runTimelineMeta: RunTimelineMeta;
@@ -1577,6 +1554,27 @@ function renderHistoricalItemNodes(item: TranscriptGroupItem, index: number, p: 
 		if (trailingReceipt) {
 			out.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} compact={p.compact} />);
 		}
+		for (const event of item.collaboration ?? []) {
+			out.push(
+				<CollaborationStrip
+					key={event.id}
+					event={event}
+					compact={p.compact}
+					{...(p.onSelectChatroom ? { onSelectChatroom: p.onSelectChatroom } : {})}
+					{...(p.onSelectPeer ? { onSelectPeer: p.onSelectPeer } : {})}
+				/>,
+			);
+		}
+	} else if (item.kind === "collaboration") {
+		out.push(
+			<CollaborationStrip
+				key={item.id}
+				event={item.event}
+				compact={p.compact}
+				{...(p.onSelectChatroom ? { onSelectChatroom: p.onSelectChatroom } : {})}
+				{...(p.onSelectPeer ? { onSelectPeer: p.onSelectPeer } : {})}
+			/>,
+		);
 	} else if (item.kind === "assistant") {
 		const summary = p.surface === "agent" ? p.runTimelineMeta.assistantSummary.get(index) : undefined;
 		out.push(
@@ -1795,6 +1793,8 @@ const LiveTailRegion = memo(function LiveTailRegion({
 	spawnPhase,
 	lastRollback,
 	onRespond,
+	onSelectChatroom,
+	onSelectPeer,
 	expandedWorklogKeys,
 	expandedLiveThinkingKeys,
 	onToggleWorklogExpanded,
@@ -1939,7 +1939,28 @@ const LiveTailRegion = memo(function LiveTailRegion({
 			if (trailingReceipt && !worklogIsLive && !(isTrailing && liveStreamingMessages.length > 0)) {
 				added.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} compact={compact} />);
 			}
+			for (const event of item.collaboration ?? []) {
+				added.push(
+					<CollaborationStrip
+						key={event.id}
+						event={event}
+						compact={compact}
+						{...(onSelectChatroom ? { onSelectChatroom } : {})}
+						{...(onSelectPeer ? { onSelectPeer } : {})}
+					/>,
+				);
+			}
 			pushAgent(item.id, added, head);
+		} else if (item.kind === "collaboration") {
+			nodes.push(
+				<CollaborationStrip
+					key={item.id}
+					event={item.event}
+					compact={compact}
+					{...(onSelectChatroom ? { onSelectChatroom } : {})}
+					{...(onSelectPeer ? { onSelectPeer } : {})}
+				/>,
+			);
 		} else if (item.kind === "assistant") {
 			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
 			const summary = surface === "agent" ? runTimelineMeta.assistantSummary.get(index) : undefined;
@@ -2148,6 +2169,8 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	spawnPhase,
 	lastRollback,
 	onRespond,
+	onSelectChatroom,
+	onSelectPeer,
 }: AgentLiveStreamRegionProps) {
 	const [expandedWorklogKeys, setExpandedWorklogKeys] = useState<ReadonlySet<string>>(() => new Set());
 	const [expandedLiveThinkingKeys, setExpandedLiveThinkingKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -2183,6 +2206,8 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 			} else if (item.kind === "approval_resolution") {
 				indexById.set(item.entryId, i);
 				seenIds.add(item.requestId);
+			} else if (item.kind === "collaboration") {
+				indexById.set(item.event.entryId, i);
 			} else {
 				indexById.set(item.entry.id, i);
 			}
@@ -2307,6 +2332,8 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				{...(onReadEntry ? { onReadEntry } : {})}
 				onFork={onFork}
 				onNavigateTree={onNavigateTree}
+				{...(onSelectChatroom ? { onSelectChatroom } : {})}
+				{...(onSelectPeer ? { onSelectPeer } : {})}
 				lastRollback={lastRollback}
 				{...(onRespond ? { onRespond } : {})}
 			/>
@@ -2343,6 +2370,8 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				{...(spawnPhase ? { spawnPhase } : {})}
 				lastRollback={lastRollback}
 				{...(onRespond ? { onRespond } : {})}
+				{...(onSelectChatroom ? { onSelectChatroom } : {})}
+				{...(onSelectPeer ? { onSelectPeer } : {})}
 				expandedWorklogKeys={expandedWorklogKeys}
 				expandedLiveThinkingKeys={expandedLiveThinkingKeys}
 				onToggleWorklogExpanded={handleToggleWorklogExpanded}
@@ -2410,6 +2439,8 @@ export interface AgentOverflowMenuProps {
 	onOpenDesktop?: () => void;
 	onError?: (error: unknown) => void;
 	triggerClassName?: string;
+	/** Optional Bot assignment entries when no owner pill menu is mounted beside this button. */
+	assignment?: AgentBotAssignmentProps;
 }
 
 export function AgentOverflowMenu({
@@ -2427,6 +2458,7 @@ export function AgentOverflowMenu({
 	onOpenDesktop,
 	onError,
 	triggerClassName,
+	assignment,
 }: AgentOverflowMenuProps) {
 	const reportError = (failure: unknown) => onError?.(failure);
 	const surfaceActions = [
@@ -2451,6 +2483,12 @@ export function AgentOverflowMenu({
 				}
 			/>
 			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[200px]" data-agent-overflow-content="">
+				{assignment && (
+					<>
+						<AgentBotAssignmentItems {...assignment} />
+						<DropdownMenuSeparator />
+					</>
+				)}
 				{surfaceActions.length > 0 && (
 					<>
 						{surfaceActions.map((act) => (
@@ -2572,6 +2610,8 @@ export interface AgentThreadTranscriptBodyProps
 		| "compact"
 		| "hideHeader"
 		| "bots"
+		| "assignment"
+		| "onSelectPeer"
 	> {
 	agent: AgentInfo;
 	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
@@ -2749,6 +2789,8 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	renderInspector = true,
 	onCommandError,
 	bots,
+	assignment,
+	onSelectPeer,
 }: AgentThreadTranscriptBodyProps) {
 	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
 	const isConversation = surface === "conversation";
@@ -2876,7 +2918,12 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						<span className="truncate font-semibold text-ink" data-agent-title="">
 							{agentLabel(agent, home)}
 						</span>
-						<ActorBadge actor={deriveAgentActor(agent, botNameOf)} explicit className="shrink-0" />
+						<AgentOwnerMenu
+							actor={deriveAgentActor(agent, botNameOf)}
+							explicit
+							className="shrink-0"
+							{...(assignment ? { assignment } : {})}
+						/>
 						<span className={cn("shrink-0 text-meta font-medium", statusMeta.ink)}>{statusMeta.label}</span>
 						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-tip={agent.cwd}>
 							{homePath(agent.cwd, home)}
@@ -3072,6 +3119,8 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								{...(liveThread?.spawnPhase ? { spawnPhase: liveThread.spawnPhase } : {})}
 								lastRollback={effectiveMutationMeta.lastRollback}
 								onRespond={handleRespondApproval}
+								{...(onSelectChatroom ? { onSelectChatroom } : {})}
+								{...(onSelectPeer ? { onSelectPeer } : {})}
 							/>
 
 							{notices.map((n) => (

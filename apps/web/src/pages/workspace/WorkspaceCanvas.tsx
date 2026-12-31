@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useContext, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
@@ -7,6 +7,7 @@ import { Icon } from "../../components/icons";
 import { Button, Callout, IconButton, Pressable } from "../../components/ui";
 import { PortalContainer } from "../../components/ui/portal";
 import type { DocumentMachines } from "../../documents/host";
+import { ApiContext } from "../../lib/api";
 import { usePhoneViewport } from "../../lib/phone";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
@@ -22,11 +23,12 @@ import { DesktopTab } from "../../nodes/panes/DesktopTab";
 import type { Renderer } from "../../nodes/renderer";
 import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
-import { ActorBadge } from "../../nodes/workspace/AgentCollaboration";
+import { type AgentBotAssignmentProps, AgentOwnerMenu } from "../../nodes/workspace/AgentBotMenu";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
-import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "../../nodes/workspace/cloudCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability } from "../../nodes/workspace/cloudCollaboration";
+import type { CollaborationPeer } from "../../nodes/workspace/collaboration";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents } from "../../nodes/workspace/fileAgents";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
@@ -185,6 +187,7 @@ export interface WorkspaceMainCanvasProps {
 	codeBranch?: string;
 	codeChangedCount?: number;
 	onSelectChatroom: (room: string) => void;
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 	onOpenMemory?: (scopeKey?: string) => void;
 	onConnectProvider: (nodeId: string, providerId?: string) => void;
 	onRefreshChanges: () => void;
@@ -236,6 +239,7 @@ export type CompanionDockProps = Pick<
 	| "onOpenProjectManager"
 	| "onSelectSurfaceChip"
 	| "onSelectChatroom"
+	| "onSelectPeer"
 	| "onConnectProvider"
 	| "resolvedBoundAgentId"
 	| "boundAgentInfo"
@@ -275,6 +279,7 @@ export function CompanionDock({
 	onOpenProjectManager,
 	onSelectSurfaceChip,
 	onSelectChatroom,
+	onSelectPeer,
 	onConnectProvider,
 	resolvedBoundAgentId,
 	boundAgentInfo,
@@ -293,8 +298,39 @@ export function CompanionDock({
 	const shell = useWorkspaceShell();
 	const layout = useWorkspaceShellSelector((state) => state.layout);
 	const botNameOf = useMemo(() => createBotNameLookup(bots), [bots]);
+	const api = useContext(ApiContext);
 	const { agentActions } = agentCtrl;
 	const offline = !!sessionChoice && ready.link.kind !== "ready" && !!boundAgentInfo;
+	const ownerAssignment = useMemo<AgentBotAssignmentProps | undefined>(() => {
+		if (!boundAgentInfo || !api) return undefined;
+		const actor = deriveAgentActor(boundAgentInfo, botNameOf);
+		const connected = !offline && Boolean(client?.channel(ready.info.id));
+		const isOwner = client?.clientRole(ready.info.id) === "admin";
+		const assignmentBots = bots ?? [];
+		if (!isOwner || !connected) return undefined;
+		if (actor.kind === "bot" ? !client : assignmentBots.length === 0) return undefined;
+		const remembered = agentProjectByKey?.[`${ready.info.id}:${boundAgentInfo.agentId}`];
+		return {
+			node: ready.info.id,
+			agent: boundAgentInfo,
+			runState: boundAgentThread?.runState ?? boundAgentInfo.runState,
+			rosterRunState: boundAgentInfo.runState,
+			connected,
+			isOwner,
+			cloudCapable: hasCloudCapability(ready),
+			bots: assignmentBots,
+			...(client ? { nodeClient: client } : {}),
+			...(boundAgentInfo.controller?.scratchRestricted !== undefined
+				? { scratchRestricted: boundAgentInfo.controller.scratchRestricted }
+				: {}),
+			...(logicalProjects !== undefined ? { logicalProjects } : {}),
+			...(remembered !== undefined ? { rememberedProjectId: remembered } : {}),
+			checkouts: ready.checkouts ?? [],
+			...(client ? { onTakeOver: () => client.agentTakeOver(ready.info.id, boundAgentInfo.agentId, boundAgentInfo.sessionId) } : {}),
+			onError: (message: string) => shell.reportActionError(new Error(message)),
+			api,
+		};
+	}, [agentProjectByKey, api, boundAgentInfo, boundAgentThread, botNameOf, bots, client, logicalProjects, offline, ready, shell]);
 	const companionMode: "draft" | "agent" = !agentCtrl.companionDraft && boundAgentInfo && (agentActions || offline) ? "agent" : "draft";
 	const companionDraftSurfaceKey = agentCtrl.companionDraftKeyByNode[ready.info.id] ?? `companion-draft:${ready.info.id}`;
 	const companionSurfaceKey =
@@ -340,7 +376,12 @@ export function CompanionDock({
 			headerActions={
 				<>
 					{companionMode === "agent" && boundAgentInfo && (
-						<ActorBadge actor={deriveAgentActor(boundAgentInfo, botNameOf)} explicit className="shrink-0" />
+						<AgentOwnerMenu
+							actor={deriveAgentActor(boundAgentInfo, botNameOf)}
+							explicit
+							className="shrink-0"
+							{...(ownerAssignment ? { assignment: ownerAssignment } : {})}
+						/>
 					)}
 					<IconButton
 						type="button"
@@ -464,6 +505,7 @@ export function CompanionDock({
 						}
 					: {})}
 				onSelectChatroom={onSelectChatroom}
+				{...(onSelectPeer ? { onSelectPeer } : {})}
 				{...(bots ? { bots } : {})}
 				compact
 				hideHeader
@@ -858,6 +900,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									onRestartTerminal={(terminal) => terminalCtrl.restartInspectorTerminal(ready.info.id, terminal)}
 									onSelectChangedFile={onSelectChangedFile}
 									onSelectChatroom={onSelectChatroom}
+									{...(props.onSelectPeer ? { onSelectPeer: props.onSelectPeer } : {})}
 									{...(onOpenMemory ? { onOpenMemory } : {})}
 									{...(() => {
 										const memScope = resolveAgentMemoryScope({

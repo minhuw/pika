@@ -65,10 +65,12 @@ import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { type TerminalCommand, type TerminalSlots, TerminalSlotsContext } from "../panes/slot-contract";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { resolveSlashCommands } from "../slash-commands";
+import type { AgentBotAssignmentProps } from "./AgentBotMenu";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessSlashCommand } from "./ComposerDock";
-import type { BotCatalogEntry } from "./cloudCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability, resolveTurnRunState } from "./cloudCollaboration";
+import type { CollaborationPeer } from "./collaboration";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { DraftNodeOption, DraftThreadSubmitParams, OpenSpawnDialogContext } from "./DraftThreadView";
 import { type Box, type DropZone, dropZone, TAB_STRIP_HEIGHT, zonePreview } from "./drop-zone";
@@ -174,6 +176,7 @@ export interface WorkspaceViewProps {
 	onSelectChangedFile?: (path: string) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
+	onSelectPeer?: (peer: CollaborationPeer) => void;
 	onOpenMemory?: (scopeKey?: string) => void;
 	projectKey?: string;
 	projectName?: string;
@@ -867,6 +870,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			serviceTier,
 			chatrooms,
 			onSelectChatroom: view.onSelectChatroom,
+			onSelectPeer: view.onSelectPeer,
 			mutationMeta,
 			onLoadMore: aa?.loadMore,
 			onReadEntry: aa?.readEntry,
@@ -1156,14 +1160,42 @@ function AgentStripButton({
 }
 
 function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }) {
+	const api = useContext(ApiContext);
 	const thread = view.agentThreads?.get(tab.agentId);
 	if (isSpawningPhase(thread?.spawnPhase)) return null;
 	const agent = view.agents?.get(tab.agentId);
 	if (!agent) return null;
-	const runState = thread?.runState ?? agent.runState;
+	const runState = resolveTurnRunState(thread?.runState, agent.runState);
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const connected = Boolean(view.agentConnected);
 	const aa = view.agentActions;
+	const botNameOf = createBotNameLookup(view.bots);
+	const actor = deriveAgentActor(agent, botNameOf);
+	const isOwner = view.clientRole === "admin";
+	const assignmentBots = view.bots ?? [];
+	const assignment: AgentBotAssignmentProps | undefined =
+		api && isOwner && connected && (actor.kind === "bot" ? Boolean(view.client) : assignmentBots.length > 0)
+			? {
+					node: view.node,
+					agent,
+					runState,
+					rosterRunState: agent.runState,
+					connected,
+					isOwner,
+					cloudCapable: hasCloudCapability(view.nodeView),
+					bots: assignmentBots,
+					...(view.client ? { nodeClient: view.client } : {}),
+					...(agent.controller?.scratchRestricted !== undefined ? { scratchRestricted: agent.controller.scratchRestricted } : {}),
+					...(view.logicalProjects !== undefined ? { logicalProjects: view.logicalProjects } : {}),
+					...(view.activeProjectId !== undefined ? { activeProjectId: view.activeProjectId } : {}),
+					...(view.agentProjectByKey?.[`${view.node}:${agent.agentId}`] !== undefined
+						? { rememberedProjectId: view.agentProjectByKey[`${view.node}:${agent.agentId}`] }
+						: {}),
+					checkouts: view.checkouts ?? [],
+					...(view.client ? { onTakeOver: () => view.client?.agentTakeOver(view.node, agent.agentId, agent.sessionId) } : {}),
+					api,
+				}
+			: undefined;
 	return (
 		<div className="flex shrink-0 items-stretch" role="group" aria-label="Agent actions" data-agent-actions={tab.id}>
 			{aa?.openBrowser && (
@@ -1193,6 +1225,7 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 				compacting={Boolean(thread?.compacting || view.agentMutationMeta?.get(tab.agentId)?.compactingSince)}
 				onCommand={(id, cmd) => aa?.command(id, cmd) ?? Promise.resolve()}
 				onStop={(id, signal) => aa?.stop(id, signal) ?? Promise.resolve()}
+				{...(assignment ? { assignment } : {})}
 				{...opt({ onArchive: aa?.archive, onDelete: aa?.deleteSession, onError: aa?.onError })}
 			/>
 			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
