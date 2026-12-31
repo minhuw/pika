@@ -50,7 +50,7 @@ const TABLES = [
 	"tbl_log (n INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL, col INTEGER, row INTEGER, before, after, at0 INTEGER, by0 INTEGER)",
 	// `col` 0: the row itself. `owner`: 1 while the cell has a later value of the owner that is another one than `after`. `hidden`: a change that wrote the cell later, or this one, was kept.
 	"tbl_marks (row INTEGER NOT NULL, col INTEGER NOT NULL, seq INTEGER NOT NULL, after, owner INTEGER, hidden INTEGER, PRIMARY KEY (row, col, seq)) WITHOUT ROWID",
-	"tbl_versions (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT, authors TEXT NOT NULL, bytes INTEGER NOT NULL)",
+	"tbl_versions (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT, summary TEXT, authors TEXT NOT NULL, bytes INTEGER NOT NULL)",
 	// What cells were at the version `span`, as far as the change after it is no longer in the log.
 	"tbl_past (span INTEGER NOT NULL, row INTEGER NOT NULL, col INTEGER NOT NULL, before, PRIMARY KEY (span, row, col)) WITHOUT ROWID",
 	// Rows of a change that is not made yet, see `Stage`: ids from `first` to `last`, and `rows` as the log will have them.
@@ -59,7 +59,7 @@ const TABLES = [
 	"tbl_export_past (export INTEGER NOT NULL, row INTEGER NOT NULL, col INTEGER NOT NULL, before, PRIMARY KEY (export, row, col)) WITHOUT ROWID",
 ];
 /** Columns that tables from earlier builds do not have. */
-const ADDED = [["tbl_columns", "born INTEGER"], ["tbl_changes", "cells INTEGER"], ["tbl_marks", "owner INTEGER"], ["tbl_marks", "hidden INTEGER"]] as const;
+const ADDED = [["tbl_columns", "born INTEGER"], ["tbl_changes", "cells INTEGER"], ["tbl_marks", "owner INTEGER"], ["tbl_marks", "hidden INTEGER"], ["tbl_versions", "summary TEXT"]] as const;
 const INDEXES = [
 	"tbl_rows_ord ON tbl_rows (ord, gone)",
 	"tbl_log_seq ON tbl_log (seq)",

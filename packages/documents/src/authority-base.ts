@@ -32,6 +32,9 @@ import {
 	type ThreadMessage,
 } from "./types.ts";
 import { announcementText } from "./remote.ts";
+import { cleanVersionSummary, selectVersionsToDrop } from "./version-retention.ts";
+
+export * from "./version-retention.ts";
 
 const VERSION_INTERVAL_MS = 10 * 60_000;
 /** While somebody types, listeners hear about the new time of the last edit at most this often. */
@@ -64,6 +67,8 @@ export interface AuthorityMeta {
 	/** Who edited since the last version, and who edited last ("owner" or a turn). */
 	pendingAuthors: Author[];
 	lastActor?: string;
+	/** The newest recorded change, so a version made right after it can carry its summary. */
+	lastChange?: { seq: number; summary: string };
 	/** The newest version, kept here because every edit needs it. */
 	lastVersion: { seq: number; at: number };
 	pendingChanges: number;
@@ -90,6 +95,7 @@ export interface NewVersion {
 	id: string;
 	kind: DocumentVersion["kind"];
 	name?: string;
+	summary?: string;
 	createdAt: number;
 	/** Who edited since the version before. */
 	authors: Author[];
@@ -171,6 +177,7 @@ export interface AgentCommentsView {
 export type StoredVersion = DocumentVersion & { seq?: number };
 
 const stored = (value: unknown) => value as JsonValue;
+const NO_PROTECTED_VERSIONS: ReadonlySet<string> = new Set();
 function publicVersion({ seq: _seq, ...version }: StoredVersion): DocumentVersion {
 	return version;
 }
@@ -250,6 +257,14 @@ export abstract class SharedAuthority<E> {
 	protected abstract recordVersion(version: NewVersion): StoredVersion;
 	protected abstract renameVersion(version: StoredVersion, name: string | null): DocumentVersion;
 	protected abstract dropVersions(ids: string[]): void;
+	/** Version ids that the revert log or undo chain still needs; never thinned or evicted. */
+	protected protectedVersionIds(): ReadonlySet<string> {
+		return NO_PROTECTED_VERSIONS;
+	}
+	/** Bytes of automatic snapshots kept before the oldest unprotected ones go. Undefined: only age thins them. */
+	protected retentionByteBudget(): number | undefined {
+		return undefined;
+	}
 
 	/** Where the anchor `key` (`thread:<id>`, `change:<id>:<n>`) is now, for content that moves its anchors. */
 	protected presentAnchor(_key: string, anchor: DocAnchor): DocAnchor {
@@ -447,13 +462,14 @@ export abstract class SharedAuthority<E> {
 		return fallen;
 	}
 	listVersions(cursor?: string, limit = 50): { items: DocumentVersion[]; next?: string; fallen?: FallenText[] } {
+		const page = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : 50;
 		const all = this.versions().toReversed();
 		const start = cursor ? all.findIndex((v) => v.id === cursor) + 1 : 0;
 		if (cursor && start === 0) throw new DocumentError("invalid_request", "This place in the history no longer exists; read it from the start");
-		const items = all.slice(start, start + limit).map((version) => publicVersion(version));
+		const items = all.slice(start, start + page).map((version) => publicVersion(version));
 		const last = items.at(-1);
 		const fallen = !cursor ? this.fallen() : [];
-		return { items, ...(last && start + limit < all.length && { next: last.id }), ...(fallen.length > 0 && { fallen }) };
+		return { items, ...(last && start + page < all.length && { next: last.id }), ...(fallen.length > 0 && { fallen }) };
 	}
 
 	// ------------------------------------------------------------------ changes of agents
@@ -488,6 +504,7 @@ export abstract class SharedAuthority<E> {
 			seq,
 			output: result.output.slice(0, MAX_OUTPUT_CHARS),
 		};
+		this.meta.lastChange = { seq, summary: cleanVersionSummary(change.summary) ?? "" };
 		this.changeAdded(change);
 		this.#putChange(change);
 		if (by.accepted) {
@@ -571,7 +588,7 @@ export abstract class SharedAuthority<E> {
 			const savedAnchors = change.anchors.map((anchor, i) => this.presentAnchor(`change:${change.id}:${i}`, anchor));
 			const write = this.prepareRevert(change, placeKey);
 			return this.step(() => {
-				this.versionBefore("owner");
+				this.versionBefore("owner", this.meta.updatedAt);
 				const out = write();
 				const revertedSeq = out && "revertedSeq" in out ? out.revertedSeq : undefined;
 				const nextPlaces: DirectPlace[] = places.map((p) => (p.key === placeKey ? { ...p, status: "reverted" } : p));
@@ -605,7 +622,7 @@ export abstract class SharedAuthority<E> {
 		const savedPlaces = change.places;
 		const write = this.prepareRevert(change);
 		return this.step(() => {
-			this.versionBefore("owner");
+			this.versionBefore("owner", this.meta.updatedAt);
 			const out = write();
 			const kept = out && "kept" in out ? out.kept : out && "rows" in out ? out : undefined;
 			const revertedSeq = out && "revertedSeq" in out ? out.revertedSeq : undefined;
@@ -637,7 +654,7 @@ export abstract class SharedAuthority<E> {
 			}
 			const write = this.prepareUndoRevert(change, placeKey);
 			return this.step(() => {
-				this.versionBefore("owner");
+				this.versionBefore("owner", this.meta.updatedAt);
 				write();
 				const nextPlaces: DirectPlace[] = places.map((p) => (p.key === placeKey ? { ...p, status: "pending" } : p));
 				const { [placeKey]: _gone, ...restSeqs } = change.revertedPlaceSeqs ?? {};
@@ -669,7 +686,7 @@ export abstract class SharedAuthority<E> {
 		}
 		const write = this.prepareUndoRevert(change);
 		return this.step(() => {
-			this.versionBefore("owner");
+			this.versionBefore("owner", this.meta.updatedAt);
 			const newSeq = write();
 			const { revertedSeq: _rSeq, revertedEdits, revertedAnchors, revertedPlaces, ...rest } = change;
 			const restored: StoredChange = {
@@ -704,7 +721,7 @@ export abstract class SharedAuthority<E> {
 	/** Records an automatic version of the changes made so far, when anything changed since the last version. */
 	protected versionNow(actor?: string): void {
 		if (actor !== undefined) this.meta.lastActor = actor;
-		if (this.#changedSinceVersion()) this.#putVersion("auto");
+		if (this.#changedSinceVersion()) this.#putVersion("auto", { at: this.meta.updatedAt });
 	}
 
 	#requireNameLeft(versions: StoredVersion[]): void {
@@ -712,34 +729,70 @@ export abstract class SharedAuthority<E> {
 			throw new DocumentError("too_large", `A document has at most ${LIMITS.namedVersions} named versions; remove a name first`);
 		}
 	}
-	#putVersion(kind: DocumentVersion["kind"], options: { id?: string; name?: string; at?: number } = {}): DocumentVersion {
+	/** Drops the automatic versions that retention and the byte budget let go. */
+	#enforceRetention(versions: readonly StoredVersion[] = this.versions(), extraProtected: readonly string[] = []): void {
+		if (versions.length === 0) return;
+		const protectedIds = new Set(this.protectedVersionIds());
+		for (const id of extraProtected) protectedIds.add(id);
+		const byteBudget = this.retentionByteBudget();
+		const drop = selectVersionsToDrop(versions, {
+			now: this.now(),
+			protectedIds,
+			...(byteBudget !== undefined && { byteBudget }),
+		});
+		if (drop.length > 0) this.dropVersions(drop);
+	}
+	#putVersion(kind: DocumentVersion["kind"], options: { id?: string; name?: string; at?: number; protectedVersionIds?: readonly string[] } = {}): DocumentVersion {
 		const all = this.versions();
 		if (options.name) this.#requireNameLeft(all);
 		const now = this.now();
-		const createdAt = options.at !== undefined && options.at <= now ? options.at : now;
+		const floor = all.at(-1)?.createdAt ?? 0;
+		const at = options.at;
+		const validAt = typeof at === "number" && Number.isFinite(at) && at > 0 && at <= now;
+		const createdAt = validAt ? Math.max(at, floor) : Math.max(now, floor);
+		const summary = kind === "restore" ? undefined : this.#versionSummary();
 		const version = this.recordVersion({
 			id: options.id ?? `ver_${this.meta.seq}_${createdAt.toString(36)}`,
 			createdAt,
 			authors: this.meta.pendingAuthors.length > 0 ? this.meta.pendingAuthors : [OWNER],
 			...(options.name && { name: options.name }),
+			...(summary !== undefined && { summary }),
 			kind,
 		});
 		this.meta.pendingAuthors = [];
 		this.meta.lastVersion = { seq: this.meta.seq, at: now };
-		const unnamed = [...all, version].filter((v) => !v.name);
-		if (unnamed.length > LIMITS.autoVersions) this.dropVersions(unnamed.slice(0, unnamed.length - LIMITS.autoVersions).map((v) => v.id));
+		this.#enforceRetention([...all, version], options.protectedVersionIds);
 		return publicVersion(version);
+	}
+
+	/** The summary of the newest agent change since the version before, if there is one. */
+	#versionSummary(): string | undefined {
+		const since = this.meta.lastVersion.seq;
+		const last = this.meta.lastChange;
+		if (last !== undefined) return last.seq > since && last.seq <= this.meta.seq ? cleanVersionSummary(last.summary) : undefined;
+		// Documents from before this cache: read their changes once.
+		let summary: string | undefined;
+		let seq = since;
+		for (const change of this.storedChanges()) {
+			if (change.seq > seq && change.seq <= this.meta.seq) {
+				seq = change.seq;
+				summary = change.summary;
+			}
+		}
+		return cleanVersionSummary(summary);
 	}
 
 	#restore(versionId: string, newVersionId: string): DocumentVersion {
 		const done = this.versions().find((v) => v.id === newVersionId);
 		if (done) return done;
+		if (!this.versions().some((version) => version.id === versionId)) throw new DocumentError("not_found", "This version does not exist any more");
 		const write = this.prepareRestore(versionId);
+		const pinned = [versionId];
 		return this.step(() => {
-			if (this.#changedSinceVersion()) this.#putVersion("auto");
+			if (this.#changedSinceVersion()) this.#putVersion("auto", { at: this.meta.updatedAt, protectedVersionIds: pinned });
 			write();
 			this.meta.lastActor = "owner";
-			return this.#putVersion("restore", { id: newVersionId });
+			return this.#putVersion("restore", { id: newVersionId, protectedVersionIds: pinned });
 		});
 	}
 
@@ -1015,9 +1068,11 @@ export abstract class SharedAuthority<E> {
 				const all = this.versions();
 				const version = all.find((v) => v.id === command.versionId);
 				if (!version) throw new DocumentError("not_found", "This version does not exist any more");
-				const name = command.name === null ? null : requireTitle(command.name);
+				const name = command.name === null || command.name === "" ? null : requireTitle(command.name);
 				if (name !== null && !version.name) this.#requireNameLeft(all);
-				return this.renameVersion(version, name);
+				const renamed = this.renameVersion(version, name);
+				if (name === null) this.#enforceRetention();
+				return renamed;
 			}
 			default: {
 				const unknown: { type: string } = command;

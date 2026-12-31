@@ -152,7 +152,7 @@ export interface DocumentSession {
 	undoRevertChange?(changeId: string, placeKey?: string): Promise<RevertResult>;
 
 	/** Newest first. */
-	listVersions(cursor?: string): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>;
+	listVersions(cursor?: string, limit?: number): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>;
 	createVersion(name: string): Promise<DocumentVersion>;
 	nameVersion(versionId: string, name: string | null): Promise<DocumentVersion>;
 	/** A read-only session on the old content, for the mode's normal canvas. Close it after use. */

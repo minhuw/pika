@@ -712,15 +712,25 @@ export class TableEngine {
 	deleteVersion(id: string): void {
 		this.#transaction(() => this.#versions.delete(id));
 	}
+	/** The newest version before each change that can still be taken back. */
+	protectedVersionIds(): Set<string> {
+		return this.#versions.protectedIds();
+	}
 	/** Whether anything changed since the version. */
 	changedSince(versionId: string): boolean {
 		return this.#versions.lastSeq() > this.#versions.seqOf(versionId);
 	}
+	/** The log position of a version; refuses when it does not exist. */
+	versionSeq(versionId: string): number {
+		return this.#versions.seqOf(versionId);
+	}
 	/** Writes only what differs, as one change that can be taken back. */
-	restoreVersion(input: ChangeInput & { versionId: string }): Commit<{ rows: number }> {
+	restoreVersion(input: ChangeInput & { versionId: string; seq?: number }): Commit<{ rows: number }> {
+		// Read the target's position before anything can thin it; a repeated change id changes nothing.
+		const seq = input.seq ?? (this.#row(input.changeId) ? undefined : this.#versions.seqOf(input.versionId));
 		return this.#commit(input, "restore", (change) => {
 			// Its own entry in the list of changes comes after everything the version lacks.
-			this.#versions.goTo(change, this.#versions.seqOf(input.versionId), false);
+			this.#versions.goTo(change, seq ?? this.#versions.seqOf(input.versionId), false);
 			return { rows: change.touched.rows.size };
 		});
 	}

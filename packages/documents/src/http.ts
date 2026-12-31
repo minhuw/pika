@@ -118,7 +118,7 @@ export function createHttpRemote(options: HttpRemoteOptions): DocumentsRemote {
 				close: () => socket.close(1000),
 			};
 		},
-		listVersions: (id, cursor) => read<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>("GET", `${of(id)}/versions${query({ cursor })}`),
+		listVersions: (id, cursor, limit) => read<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>("GET", `${of(id)}/versions${query({ cursor, limit })}`),
 		async versionState(id, versionId) {
 			return new Uint8Array(await (await request("GET", `${of(id)}/versions/${seg(versionId)}/state`)).arrayBuffer());
 		},

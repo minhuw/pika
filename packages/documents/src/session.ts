@@ -1651,8 +1651,8 @@ export class LiveSession implements DocumentSession {
 
 	// ------------------------------------------------------------------ versions
 
-	listVersions(cursor?: string): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }> {
-		return this.#options.remote.listVersions(this.id, cursor);
+	listVersions(cursor?: string, limit?: number): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }> {
+		return this.#options.remote.listVersions(this.id, cursor, limit);
 	}
 	async createVersion(name: string): Promise<DocumentVersion> {
 		return (await this.#call({ type: "version.create", versionId: newId("ver"), name })) as unknown as DocumentVersion;

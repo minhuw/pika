@@ -836,10 +836,10 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		}
 		return result.batch;
 	}
-	listVersions(cursor?: string): Promise<Result<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>> {
+	listVersions(cursor?: string, limit?: number): Promise<Result<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>> {
 		return toResult(() => {
 			this.#requireActive();
-			return this.#open().authority.listVersions(cursor);
+			return this.#open().authority.listVersions(cursor, limit);
 		});
 	}
 	versionState(id: string): Promise<Result<Uint8Array>> {

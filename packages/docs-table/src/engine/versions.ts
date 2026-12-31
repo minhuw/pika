@@ -5,7 +5,7 @@
  * When the log is trimmed, exactly these first values move to `tbl_past`, and nothing else of the trimmed changes stays.
  */
 import type { Author, DocumentVersion } from "@pika/documents";
-import { DocumentError } from "@pika/documents";
+import { cleanVersionSummary, DocumentError, droppableVersions } from "@pika/documents";
 import type { Change } from "./change.ts";
 import { afterOf, type Block } from "./log.ts";
 import type { LogRow } from "./reverse.ts";
@@ -28,6 +28,7 @@ export interface VersionInput {
 	id: string;
 	kind: DocumentVersion["kind"];
 	name?: string;
+	summary?: string;
 	at: number;
 }
 interface VersionRow {
@@ -36,6 +37,7 @@ interface VersionRow {
 	at: number;
 	kind: DocumentVersion["kind"];
 	name: string | null;
+	summary: string | null;
 	authors: string;
 	bytes: number;
 }
@@ -147,7 +149,7 @@ export class Versions {
 		return this.#store.meta<number>("floor") ?? 0;
 	}
 
-	record({ id, kind, name, at }: VersionInput): DocumentVersion {
+	record({ id, kind, name, summary, at }: VersionInput): DocumentVersion {
 		const known = this.#db.first<VersionRow>("SELECT * FROM tbl_versions WHERE id = ?", id);
 		if (known) return this.#public(known);
 		const seq = this.lastSeq();
@@ -162,18 +164,39 @@ export class Versions {
 					? (JSON.parse(prev.authors) as Author[])
 					: [];
 		const { bytes } = this.#db.first<{ bytes: number | null }>("SELECT sum(bytes) AS bytes FROM tbl_changes WHERE seq > ? AND seq <= ?", last, seq)!;
-		this.#db.run("INSERT INTO tbl_versions (id, seq, at, kind, name, authors, bytes) VALUES (?, ?, ?, ?, ?, ?, ?)", id, seq, at, kind, name ?? null, JSON.stringify(authors), bytes ?? 0);
+		const clean = cleanVersionSummary(summary);
+		this.#db.run("INSERT INTO tbl_versions (id, seq, at, kind, name, summary, authors, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, seq, at, kind, name ?? null, clean ?? null, JSON.stringify(authors), bytes ?? 0);
 		return this.#public(this.#row(id));
 	}
 	newest(): string | undefined {
 		return this.#db.first<{ id: string }>("SELECT id FROM tbl_versions ORDER BY seq DESC, rowid DESC LIMIT 1")?.id;
 	}
+	/** The newest version before each change that can still be taken back. */
+	protectedIds(): Set<string> {
+		const ids = new Set<string>();
+		const versions = this.#db.all<{ id: string; seq: number }>("SELECT id, seq FROM tbl_versions ORDER BY seq, rowid");
+		for (const { seq } of this.#db.all<{ seq: number }>("SELECT seq FROM tbl_changes WHERE expired IS NULL AND reversed IS NULL")) {
+			let lo = 0;
+			let hi = versions.length - 1;
+			let found: { id: string; seq: number } | undefined;
+			while (lo <= hi) {
+				const mid = (lo + hi) >> 1;
+				const version = versions[mid]!;
+				if (version.seq < seq) {
+					found = version;
+					lo = mid + 1;
+				} else hi = mid - 1;
+			}
+			if (found) ids.add(found.id);
+		}
+		return ids;
+	}
 	/** The oldest first. `bytes` is the size of the changes since the version before. */
 	list(): DocumentVersion[] {
 		return this.#db.all<VersionRow>("SELECT * FROM tbl_versions ORDER BY seq, rowid").map((row) => this.#public(row));
 	}
-	#public({ id, at, authors, name, kind, bytes }: VersionRow): DocumentVersion {
-		return { id, createdAt: at, authors: JSON.parse(authors) as Author[], ...(name !== null && { name }), kind, bytes };
+	#public({ id, at, authors, name, summary, kind, bytes }: VersionRow): DocumentVersion {
+		return { id, createdAt: at, authors: JSON.parse(authors) as Author[], ...(name !== null && { name }), ...(summary !== null && summary !== "" && { summary }), kind, bytes };
 	}
 	rename(id: string, name: string | null): void {
 		this.#row(id);
@@ -303,7 +326,7 @@ export class Versions {
 	}
 	/**
 	 * Takes the oldest changes out of the log until log and versions fit the budget. The newest change always stays. If all that is not
-	 * enough, the oldest automatic versions go; named ones never do, so `bytes` can still be above the budget.
+	 * enough, the oldest unprotected automatic versions go; named ones and those a revert needs never do, so `bytes` can still be above the budget.
 	 */
 	trim(budget: number): TrimResult {
 		const db = this.#db;
@@ -335,7 +358,8 @@ export class Versions {
 				result.expired.push(oldest.id);
 				continue;
 			}
-			const version = db.first<{ id: string }>("SELECT id FROM tbl_versions WHERE kind = 'auto' ORDER BY seq LIMIT 1");
+			// Named versions, versions that a revert still needs, and the newest one never go.
+			const version = droppableVersions(this.list(), this.protectedIds())[0];
 			if (!version || past === 0) break;
 			// `delete` leaves the size alone when another version is at the same place.
 			this.#store.setMeta("past_bytes", past);

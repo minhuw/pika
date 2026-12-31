@@ -270,6 +270,8 @@ export interface DocumentVersion {
 	name?: string;
 	kind: "auto" | "named" | "restore";
 	bytes: number;
+	/** What changed before this version, when the preceding edit or agent turn said so. One line, at most 140 characters. */
+	summary?: string;
 }
 
 export interface AssetRef {
@@ -335,9 +337,13 @@ export const DOCUMENT_LIMITS = {
 	assetBytesPerDocument: 200 * 1024 * 1024,
 	/** Largest answer to one agent read. */
 	agentReadBytes: 128 * 1024,
-	/** Automatic versions kept; named versions are not counted. */
-	autoVersions: 200,
+	/** Named versions kept; naming a version is bounded, automatic ones are thinned by age. */
 	namedVersions: 200,
+	/** Automatic versions younger than this are all kept; older ones keep the newest of each hour, then each day. */
+	versionRecentMs: 48 * 60 * 60 * 1000,
+	versionHourlyMs: 30 * 24 * 60 * 60 * 1000,
+	/** Total stored bytes of automatic version snapshots before the oldest unprotected ones go. */
+	snapshotBytes: 256 * 1024 * 1024,
 	/** Stored updates kept so that changes can be reverted one by one. */
 	revertLogBytes: 24 * 1024 * 1024,
 	socketsPerDocument: 32,

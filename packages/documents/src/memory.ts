@@ -248,9 +248,9 @@ export function createMemoryDocuments(options: {
 					close: () => end(1000, "closed"),
 				};
 			},
-			async listVersions(id, cursor) {
+			async listVersions(id, cursor, limit) {
 				await enter("listVersions");
-				return find(id).authority.listVersions(cursor);
+				return find(id).authority.listVersions(cursor, limit);
 			},
 			async versionState(id, versionId) {
 				await enter("versionState");

@@ -178,6 +178,14 @@ function parseBoolQuery(raw: string | null, name: string): boolean {
 	throw new DocumentError("invalid_request", `\`${name}\` must be a boolean`);
 }
 
+/** Versions in one page of history: 50 when `limit` is absent or not a whole number, clamped to 1..200. */
+function versionLimit(raw: string | null): number {
+	if (raw === null || raw.trim() === "") return 50;
+	const value = Number(raw);
+	if (!Number.isFinite(value) || !Number.isInteger(value)) return 50;
+	return Math.min(Math.max(value, 1), 200);
+}
+
 async function route(call: Call): Promise<Response> {
 	const { request, env, served, uid, scope, identity, url, path } = call;
 	const { method } = request;
@@ -385,7 +393,10 @@ async function route(call: Call): Promise<Response> {
 			return json(batch);
 		}
 		case "GET versions": {
-			if (item === undefined) return json(unwrap(await document.listVersions(url.searchParams.get("cursor") ?? undefined)));
+			if (item === undefined) {
+				const cursor = url.searchParams.get("cursor") ?? undefined;
+				return json(unwrap(await document.listVersions(cursor, versionLimit(url.searchParams.get("limit")))));
+			}
 			if (detail !== "state") break;
 			return binary(unwrap(await document.versionState(item)), "application/octet-stream");
 		}

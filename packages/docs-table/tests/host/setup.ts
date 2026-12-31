@@ -65,6 +65,8 @@ export async function opened(table: TableSession, input: TableQueryInput = ALL, 
 
 export interface Setup {
 	tables: MemoryTables;
+	/** The SQLite database behind the table, for tests that inspect its rows. */
+	db: MemoryDatabase;
 	/** The rows of the server, in their order. */
 	rows(): string[];
 	open(client?: Pick<MemoryTables, "client">): Promise<{ session: DocumentSession; table: TableSession }>;
@@ -73,7 +75,8 @@ export interface Setup {
 /** A table with `count` rows named n0, n1, …; the odd ones are done. */
 export async function setup(count = 20): Promise<Setup> {
 	const { textModule } = await loadText();
-	const tables = await createMemoryTables({ text: textModule, openDatabase, tables: [{ id: ID, title: "Table", schema: schema() }] });
+	const db = openDatabase();
+	const tables = await createMemoryTables({ text: textModule, openDatabase: () => db, tables: [{ id: ID, title: "Table", schema: schema() }] });
 	const table = tables.table(ID);
 	if (count > 0) {
 		const rows = Array.from({ length: count }, (_, i) => ({ rowId: rowId(i), cells: { [NAME]: `n${i}`, [COUNT]: i / 100, [STATUS]: i % 2 ? "opt_b" : "opt_a" } }));
@@ -82,6 +85,7 @@ export async function setup(count = 20): Promise<Setup> {
 	const sessions: DocumentSession[] = [];
 	return {
 		tables,
+		db,
 		rows: () => table.reads.query({ limit: 500 }).rows.map((row) => row.id),
 		async open(client = tables) {
 			const session = client.client.open(ID);

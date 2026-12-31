@@ -17,6 +17,7 @@ import { acceptedPlaces, packPlaces, unpackPlaces } from "./proposal-places.ts";
 import { type ProposalAnswer, ProposalStore } from "./proposal-store.ts";
 import type { ProposalEvent } from "./proposals.ts";
 import { restoreContent } from "./restore.ts";
+import { cleanVersionSummary } from "./version-retention.ts";
 import { revertChange } from "./revert.ts";
 import type { DocumentStorage } from "./storage.ts";
 import { anchorsOf } from "./text.ts";
@@ -80,6 +81,8 @@ export interface AuthorityOptions {
 	module: DocumentTypeModule;
 	now: () => number;
 	emit: (event: AuthorityEvent) => void;
+	/** Total stored bytes of automatic version snapshots before the oldest unprotected ones go. */
+	snapshotBytes?: number;
 }
 
 const stored = (value: unknown) => value as JsonValue;
@@ -87,6 +90,7 @@ const stored = (value: unknown) => value as JsonValue;
 /** The authority of the types whose content is a Yjs document. */
 export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEvent> {
 	readonly #module: DocumentTypeModule;
+	readonly #snapshotBytes: number;
 	#doc: Y.Doc;
 	/** Upper bound of the encoded size: the last exact size plus all updates since. */
 	#sizeBound: number;
@@ -134,6 +138,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		const { storage, module, now, emit } = options;
 		super({ storage, schemaVersion: module.schemaVersion, now, emit });
 		this.#module = module;
+		this.#snapshotBytes = options.snapshotBytes ?? LIMITS.snapshotBytes;
 		[this.#doc, this.#sizeBound] = this.#load();
 	}
 
@@ -234,7 +239,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 								if (!update) return { valid: [], conflicts };
 								this.#requireRoom(update);
 								const changeId = idOf(valid.length);
-								this.versionBefore(actorKey(author) + ":" + turnId);
+								this.versionBefore(actorKey(author) + ":" + turnId, this.meta.updatedAt);
 								this.meta.lastAgent = author.agent;
 								this.#append(update, author, { changeId });
 								this.recordChange(
@@ -262,7 +267,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 					decision.left.push({ id, why: e.message });
 					continue;
 				}
-				this.versionBefore(actorKey(author) + ":" + turnId);
+				this.versionBefore(actorKey(author) + ":" + turnId, this.meta.updatedAt);
 				this.meta.lastAgent = author.agent;
 				this.#append(patch.update, author, { changeId: id });
 				this.recordChange({ changeId: id, agent: author.agent, turnId, accepted: true }, { summary, anchors, output: "" });
@@ -318,7 +323,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 			for (const struct of decoded.structs) {
 				if (struct instanceof Y.Item && !before.has(struct.id.client)) before.set(struct.id.client, Y.getState(this.#doc.store, struct.id.client));
 			}
-			this.versionBefore("owner");
+			this.versionBefore("owner", this.meta.updatedAt);
 			const seq = this.#append(bytes, OWNER, { source });
 			this.#recordFallen(decoded, before, seq);
 			if (this.#hasUnintegrated(decoded)) this.#pendingOwnerUpdates.push(decoded);
@@ -452,16 +457,55 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		this.#trimHistory();
 	}
 
-	/** Keeps the log back to the version before the oldest change that can still be reverted, within its size limit. */
+	/** The newest version before `seq`, or undefined when there is none. `versions` is oldest first, by seq. */
+	#newestBefore(versions: readonly YjsVersion[], seq: number): YjsVersion | undefined {
+		let lo = 0;
+		let hi = versions.length - 1;
+		let found: YjsVersion | undefined;
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1;
+			const version = versions[mid]!;
+			if (version.seq < seq) {
+				found = version;
+				lo = mid + 1;
+			} else hi = mid - 1;
+		}
+		return found;
+	}
+
+	/**
+	 * Keeps the log back to the oldest version that a revert or an undo of a revert still needs, within its size limit.
+	 * Undo chains (`revertedSeq`, `revertedPlaceSeqs`) are never trimmed away.
+	 */
 	#trimHistory(): void {
 		const versions = this.versions();
-		const pending = this.storedChanges().filter((c) => c.revertible).sort((a, b) => a.seq - b.seq);
+		const changes = this.storedChanges();
+		const pending = changes.filter((change) => change.revertible).sort((a, b) => a.seq - b.seq);
+		const undoChains = changes.filter((change) => change.revertedSeq !== undefined || change.revertedPlaceSeqs !== undefined);
+		const floor = (): number | undefined => {
+			let oldest: number | undefined;
+			const consider = (seq: number) => {
+				const base = this.#newestBefore(versions, seq);
+				if (base && (oldest === undefined || base.seq < oldest)) oldest = base.seq;
+			};
+			for (const change of pending) consider(change.seq);
+			for (const change of undoChains) {
+				if (change.revertedSeq !== undefined) consider(change.revertedSeq);
+				if (change.revertedPlaceSeqs) for (const seq of Object.values(change.revertedPlaceSeqs)) consider(seq);
+			}
+			return oldest;
+		};
 		for (;;) {
 			const oldest = pending[0];
-			const base = oldest && versions.filter((v) => v.seq < oldest.seq).reduce((max, v) => Math.max(max, v.seq), -1);
-			if (oldest && base !== undefined && base >= 0) this.storage.trimLog(Math.min(base, this.meta.baseSeq));
-			else if (!oldest) this.storage.trimLog(this.meta.baseSeq);
-			if (!oldest || (base !== undefined && base >= 0 && this.storage.logStats().bytes <= LIMITS.revertLogBytes)) return;
+			if (oldest && !this.#newestBefore(versions, oldest.seq)) {
+				pending.shift();
+				this.expireChange(oldest);
+				continue;
+			}
+			const through = floor();
+			if (through !== undefined) this.storage.trimLog(Math.min(through, this.meta.baseSeq));
+			else this.storage.trimLog(this.meta.baseSeq);
+			if (!oldest || this.storage.logStats().bytes <= LIMITS.revertLogBytes) return;
 			pending.shift();
 			this.expireChange(oldest);
 		}
@@ -622,7 +666,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		const author: Author & { kind: "agent" } = { kind: "agent", agent };
 		const combinedOutput = outputs.join("\n");
 		return this.step(() => {
-			this.versionBefore(`${actorKey(author)}:${input.turnId}`);
+			this.versionBefore(`${actorKey(author)}:${input.turnId}`, this.meta.updatedAt);
 			this.meta.lastAgent = agent;
 			if (entries.length === 1) {
 				const entry = entries[0]!;
@@ -807,7 +851,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		return this.step(() => {
 			this.scriptReplies({ agent, changeId, replies });
 			if (!update) return { output, ...observation() };
-			this.versionBefore(`${actorKey(author)}:${input.turnId}`);
+			this.versionBefore(`${actorKey(author)}:${input.turnId}`, this.meta.updatedAt);
 			this.meta.lastAgent = agent;
 			this.#append(update, author, { changeId });
 			if (directPlaces) this.storage.putBlob(`change-places:${changeId}`, directPlaces.inverseBlob);
@@ -965,9 +1009,10 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 	protected override versions(): YjsVersion[] {
 		return this.storage.listRecords("version") as unknown as YjsVersion[];
 	}
-	protected override recordVersion({ id, createdAt, authors, name, kind }: NewVersion): YjsVersion {
+	protected override recordVersion({ id, createdAt, authors, name, summary, kind }: NewVersion): YjsVersion {
 		const bytes = Y.encodeStateAsUpdate(this.#doc);
-		const version: YjsVersion = { id, createdAt, authors, ...(name && { name }), kind, bytes: bytes.byteLength, seq: this.meta.seq };
+		const clean = cleanVersionSummary(summary);
+		const version: YjsVersion = { id, createdAt, authors, ...(name && { name }), ...(clean && { summary: clean }), kind, bytes: bytes.byteLength, seq: this.meta.seq };
 		this.storage.putBlob(`version:${id}`, bytes);
 		this.storage.putRecord("version", id, stored(version));
 		return version;
@@ -984,6 +1029,24 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 			this.storage.deleteBlob(`version:${id}`);
 		}
 		this.#trimHistory();
+	}
+	protected override retentionByteBudget(): number {
+		return this.#snapshotBytes;
+	}
+	/** The newest version before each change that can still be reverted, and before each revert that can still be undone. */
+	protected override protectedVersionIds(): ReadonlySet<string> {
+		const versions = this.versions();
+		const ids = new Set<string>();
+		const protect = (seq: number): void => {
+			const base = this.#newestBefore(versions, seq);
+			if (base) ids.add(base.id);
+		};
+		for (const change of this.storedChanges()) {
+			if (change.revertible) protect(change.seq);
+			if (change.revertedSeq !== undefined) protect(change.revertedSeq);
+			if (change.revertedPlaceSeqs) for (const seq of Object.values(change.revertedPlaceSeqs)) protect(seq);
+		}
+		return ids;
 	}
 
 	destroy(): void {

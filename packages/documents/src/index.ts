@@ -7,4 +7,5 @@ export * from "./remote.ts";
 export * from "./store.ts";
 export * from "./text.ts";
 export * from "./types.ts";
+export * from "./version-retention.ts";
 export * from "./wire.ts";

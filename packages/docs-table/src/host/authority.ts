@@ -13,7 +13,9 @@ import {
 	DOCUMENT_LIMITS,
 	type DocAnchor,
 	type DocumentCommand,
+	cleanVersionSummary,
 	DocumentError,
+	droppableVersions,
 	type DocumentTypeModule,
 	type DocumentVersion,
 	type JsonValue,
@@ -231,7 +233,7 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 							const valid = parts.filter((p) => !conflicts.has(p.key));
 							if (valid.length) {
 								const changeId = idOf(valid.length);
-								this.versionBefore(actorKey(author) + ":" + turnId);
+								this.versionBefore(actorKey(author) + ":" + turnId, this.meta.updatedAt);
 								const { touched } = this.#write((engine) => engine.acceptReview({ changeId, author, turnId }, operations(valid)));
 								this.#changed(touched, author);
 								this.meta.lastAgent = author.agent;
@@ -383,7 +385,7 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 	}
 	/** Records a version before the change, if one is due. In a step of its own: a refused change must not take the engine back with it. */
 	#turnOf(actor: string): void {
-		this.step(() => this.versionBefore(actor));
+		this.step(() => this.versionBefore(actor, this.meta.updatedAt));
 	}
 	#changed(touched: Touched | undefined, author: Author, source?: unknown): void {
 		if (!touched) return;
@@ -680,8 +682,11 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 	/** Only what differs is written, as new edits. What was before is in the version that is recorded right before this. */
 	protected override prepareRestore(versionId: string): () => void {
 		if (!this.versions().some((version) => version.id === versionId)) throw new DocumentError("not_found", "This version does not exist any more");
+		// Read the target now, before the pre-restore snapshot can thin history; it stays pinned during the step.
+		const seq = this.#engine.versionSeq(versionId);
+		this.#engine.openVersion(versionId);
 		return () => {
-			const { touched } = this.#write((engine) => engine.restoreVersion({ changeId: newId("res"), author: OWNER, versionId }));
+			const { touched } = this.#write((engine) => engine.restoreVersion({ changeId: newId("res"), author: OWNER, versionId, seq }));
 			this.#changed(touched, OWNER);
 			// After the rows, so that those that came back get their pages.
 			this.#pagesWritten(this.#pages.restore(versionId, (rowId) => this.#rowExists(rowId)));
@@ -709,8 +714,12 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 	protected override versions(): StoredVersion[] {
 		return this.#engine.versions().map(withAuthors);
 	}
-	protected override recordVersion({ id, kind, name, createdAt }: NewVersion): StoredVersion {
-		return withAuthors(this.#engine.recordVersion({ id, kind, at: createdAt, ...(name !== undefined && { name }) }));
+	protected override recordVersion({ id, kind, name, summary, createdAt }: NewVersion): StoredVersion {
+		const clean = cleanVersionSummary(summary);
+		return withAuthors(this.#engine.recordVersion({ id, kind, at: createdAt, ...(name !== undefined && { name }), ...(clean !== undefined && { summary: clean }) }));
+	}
+	protected override protectedVersionIds(): ReadonlySet<string> {
+		return this.#engine.protectedVersionIds();
 	}
 	protected override renameVersion({ name: _name, ...version }: StoredVersion, name: string | null): DocumentVersion {
 		this.#engine.renameVersion(version.id, name);
@@ -734,11 +743,11 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 			return false;
 		}
 		return this.step(() => {
-			// Named versions never go, and the newest one is what the next is compared with.
-			const old = this.#engine.versions().slice(0, -1).filter((version) => version.kind === "auto").map((version) => version.id);
+			// Named versions, versions that a revert still needs, and the newest one never go.
 			const dropped: string[] = [];
-			while (this.#pages.pastBytes > PAGE_HISTORY_BYTES && old.length > 0) {
-				const id = old.shift()!;
+			while (this.#pages.pastBytes > PAGE_HISTORY_BYTES) {
+				const id = droppableVersions(this.#engine.versions(), this.protectedVersionIds())[0]?.id;
+				if (id === undefined) break;
 				const all = this.#versionIds();
 				this.#write((engine) => engine.deleteVersion(id));
 				this.#forgetPages([id], all);

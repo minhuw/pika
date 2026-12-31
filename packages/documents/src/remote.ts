@@ -24,7 +24,7 @@ export interface DocumentsRemote {
 	rename(id: string, title: string, options?: { expectedTitle?: string }): Promise<DocumentSummary>;
 	delete(id: string): Promise<void>;
 	connect(id: string, handlers: LiveHandlers): LiveConnection;
-	listVersions(id: string, cursor?: string): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>;
+	listVersions(id: string, cursor?: string, limit?: number): Promise<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>;
 	versionState(id: string, versionId: string): Promise<Uint8Array>;
 	uploadAsset(id: string, bytes: Uint8Array, mimeType: string): Promise<AssetRef>;
 	getAsset(id: string, assetId: string): Promise<{ bytes: Uint8Array; mimeType: string }>;
