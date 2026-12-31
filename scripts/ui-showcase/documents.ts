@@ -1,5 +1,5 @@
 /**
- * Seeded cloud documents for the Real-App 10-View UI Showcase harness.
+ * Seeded cloud documents for the Real-App 11-View Pika Lookbook harness.
  *
  * Uses `@pika/documents/memory` (the real document authority and client engine) to create:
  * - a rich-text release spec in Review mode with open proposals plus comment threads;

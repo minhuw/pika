@@ -1,5 +1,5 @@
 /**
- * Rich, realistic bilingual fixture data for the Real-App 10-View UI Showcase.
+ * Rich, realistic bilingual fixture data for the Real-App 11-View Pika Lookbook (Pika LB).
  * Everything here is served ONLY by the local showcase harness; none of it ships in production bundles.
  */
 import type { AttentionItem, Checkout, NodeDiagnosticsResult, NodeWorkerDiagnostic, TerminalInfo } from "../../apps/web/src/nodes/contract";
@@ -214,7 +214,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 						"const scrollOnly = \"min-h-0 flex-1 overflow-y-auto scroll-stable\";",
 						"```",
 						"",
-						"Next I'll verify the dark theme pairings and capture the 10-view harness.",
+						"Next I'll verify the dark theme pairings and capture the 11-view Pika Lookbook.",
 					].join("\n"),
 				},
 			],
@@ -257,10 +257,58 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			content: [
 				{
 					type: "text",
-					text: "已补上右侧 Changes 面板，并核对暗色主题的 18 组前景/背景对比度（最低 4.79:1）。`pnpm run typecheck` 全部通过，变更文件如下：\n\n- `apps/web/src/nodes/workspace/WorkspaceCanvas.tsx`：停靠 inspector 与 changed-files 列表\n- `apps/web/src/nodes/workspace/AgentRail.tsx`：合并滚动区域，固定底部 Fleet／Settings\n- `apps/web/src/styles.css`：单层描边 + 弹层阴影 token\n\n接下来跑一遍 10 视图的定妆照并检查布局。",
+					text: "已补上右侧 Changes 面板，并核对暗色主题的 18 组前景/背景对比度（最低 4.79:1）。`pnpm run typecheck` 全部通过，变更文件如下：\n\n- `apps/web/src/nodes/workspace/WorkspaceCanvas.tsx`：停靠 inspector 与 changed-files 列表\n- `apps/web/src/nodes/workspace/AgentRail.tsx`：合并滚动区域，固定底部 Fleet／Settings\n- `apps/web/src/styles.css`：单层描边 + 弹层阴影 token\n\n接下来跑一遍 11 视图的定妆照并检查布局。",
 				},
 			],
 		}),
+		{
+			id: "c1",
+			parentId: "t13",
+			type: "custom_message",
+			customType: "relay-message",
+			display: true,
+			timestamp: iso(12 * MIN),
+			content:
+				"[relay] @pika-dev in #pika-012-release: Owner is holding v0.12.0-rc2 until desktop QA signs off. Please confirm the sidebar, collaboration strips and 11-view capture are ready, then post the diff stat here.\n\nReply with relay_room or relay_send.",
+			details: {
+				id: "relay-in-7102",
+				room: "pika-012-release",
+				from: {
+					kind: "bot",
+					botId: "bot_pika_dev",
+					slug: "pika-dev",
+					name: "Pika Dev",
+					device: "macbook",
+					deviceName: "MacBook Pro M4 Max",
+					project: "pika",
+				},
+				mentions: ["atlas"],
+				text:
+					"Owner is holding v0.12.0-rc2 until desktop QA signs off. Please confirm the sidebar, collaboration strips and 11-view capture are ready, then post the diff stat in this room.",
+				sentAt: iso(12 * MIN),
+				urgent: false,
+				hops: 1,
+			},
+		} as unknown as AgentAttachEntry,
+		{
+			id: "c2",
+			parentId: "c1",
+			type: "custom",
+			customType: "relay-sent",
+			timestamp: iso(11 * MIN),
+			data: {
+				id: "relay-out-7103",
+				room: "pika-012-release",
+				text:
+					"Sidebar, docked Inspector and collaboration strips are green — the 11-view capture is running now. I will post the worktree +N -M diff stat and any dark-theme issues back here as soon as it finishes.",
+				status: "delivered",
+				at: iso(11 * MIN),
+				mentions: ["pika-dev"],
+				notified: [{ kind: "bot", botId: "bot_pika_dev", slug: "pika-dev", name: "Pika Dev" }],
+				wokenBots: [{ kind: "bot", botId: "bot_pika_dev", slug: "pika-dev", name: "Pika Dev" }],
+				hops: 1,
+			},
+		} as unknown as AgentAttachEntry,
 	];
 
 	const macAgents: AgentInfo[] = [
@@ -1337,7 +1385,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 	const releaseMessages: RelayRoomMessage[] = [
 		msg("rm-1", 1, "pika-012-release", { kind: "session", sessionId: "s-minhu", handle: "minhu", device: "macbook", name: "minhu", project: "pika" }, "Morning all — 0.12.0-rc1 is cut and the design-system gates are green. Let's track the remaining release blockers here.", 3 * HOUR + 12 * MIN, { mentions: ["pika-dev", "ci-watcher"], notified: [{ sessionId: "s-pika-dev" }, { sessionId: "s-ci-bot" }] }),
 		msg("rm-2", 2, "pika-012-release", botSender("bot_pika_dev", "pika-dev", "Pika Dev"), "Release readiness sweep finished on `main`:\n\n- Rust workspace tests: 412 passed\n- worker wasm check + clippy: green\n- design-system gate: 2 passed\n- `@pika/web` build: 4.8 MB gzip\n\nStaged one proposal in `bot/pika-dev/webhook-skew-fix` — waiting for your review.", 2 * HOUR + 40 * MIN),
-		msg("rm-3", 3, "pika-012-release", { kind: "session", sessionId: "s-claude-ui", handle: "atlas", device: "macbook", name: "atlas", project: "pika" }, "I pushed the sidebar compaction to `minhuw/v012-ui-10views-harness`. The changed-files inspector is docked now and the 10-view harness is ready to capture.", 1 * HOUR + 18 * MIN),
+		msg("rm-3", 3, "pika-012-release", { kind: "session", sessionId: "s-claude-ui", handle: "atlas", device: "macbook", name: "atlas", project: "pika" }, "I pushed the sidebar compaction to `minhuw/v012-ui-10views-harness`. The changed-files inspector is docked now and the 11-view Pika Lookbook is ready to capture.", 1 * HOUR + 18 * MIN),
 		msg("rm-4", 4, "pika-012-release", botSender("bot_ci_watcher", "ci-watcher", "CI Watcher"), "Heads-up: `mini-ci-03` has been offline for 6 hours, so nightly packet summaries will queue until it reconnects. Everything else is green.", 48 * MIN),
 		msg("rm-5", 5, "pika-012-release", { kind: "web" }, "Thanks. @pika-dev please re-run the worker clippy gate after the latest commit, and keep rc2 on hold until the desktop QA pass finishes. 等桌面端 QA 通过后再打 rc2。", 14 * MIN, { mentions: ["pika-dev"], notified: [{ kind: "bot", botId: "bot_pika_dev", slug: "pika-dev", name: "Pika Dev" }], urgent: true }),
 		msg("rm-6", 6, "pika-012-release", botSender("bot_pika_dev", "pika-dev", "Pika Dev"), "On it — rerunning `pnpm run worker:clippy` and will report back in this room once it completes. Keeping the v0.12.0-rc2 tag on hold.", 12 * MIN),
@@ -1382,10 +1430,10 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		),
 		roomDef(
 			"design-review",
-			"Warm Paper light/dark tokens, 10-view portraits, and dense-state review",
-			[{ ...roomPeople.minhu, sessionId: "s-minhu-design", title: "10-view 定妆照 review" }, { ...roomPeople.claude, sessionId: "s-claude-design", handle: "milo", name: "milo", title: "Design-system gate" }],
+			"Warm Paper light/dark tokens, 11-view lookbook portraits, and dense-state review",
+			[{ ...roomPeople.minhu, sessionId: "s-minhu-design", title: "11-view 定妆照 review" }, { ...roomPeople.claude, sessionId: "s-claude-design", handle: "milo", name: "milo", title: "Design-system gate" }],
 			[
-				msg("dr-1", 1, "design-review", { kind: "session", sessionId: "s-minhu-design", handle: "minhu", device: "macbook", name: "minhu", project: "pika" }, "The 20 portraits (10 views × Light Warm Paper / Dark) land in `pika-10-views-v012/`. Let's flag anything sparse before you comment.", 5 * HOUR),
+				msg("dr-1", 1, "design-review", { kind: "session", sessionId: "s-minhu-design", handle: "minhu", device: "macbook", name: "minhu", project: "pika" }, "The 22 portraits (11 views × Light Warm Paper / Dark) land in `pika-11-views-v012/`. Let's flag anything sparse before you comment.", 5 * HOUR),
 				msg("dr-2", 2, "design-review", { kind: "session", sessionId: "s-claude-design", handle: "milo", device: "macbook", name: "milo", project: "pika" }, "Checked 1920×1080 @2×: no clipped popovers, no stuck skeletons, and the SaveBar stays non-occluding.", 4 * HOUR + 20 * MIN),
 			],
 		),

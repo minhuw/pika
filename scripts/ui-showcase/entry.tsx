@@ -1,5 +1,5 @@
 /**
- * Dev-only entry for the Real-App 10-View UI Showcase harness.
+ * Dev-only entry for the Real-App 11-View Pika Lookbook harness.
  *
  * Mounts the exact production `@pika/web` `<App />` (same router, providers, and screens) without the
  * dev-only Agentation overlay, after seeding the browser's node key-store pins from the harness server

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Real-App 10-View UI Showcase harness.
+ * Real-App 11-View Pika Lookbook (Pika LB) harness.
  *
  * Boots the real `@pika/web` app (Vite dev server + the exact production `<App />`) against an in-memory fixture
  * backend (HTTP + node WebSocket protocol), drives it in headless Chrome at 1920×1080 @ 2x (3840×2160 Retina),
- * and writes the 10 canonical views in Light Warm Paper and Dark themes.
+ * and writes the 11 canonical Pika Lookbook views in Light Warm Paper and Dark themes.
  *
  * Usage:
  *   pnpm run ui:showcase -- --out <dir> [--only 01,03] [--theme light|dark|both] [--keep-png] [--verbose]
@@ -62,6 +62,19 @@ async function click(page, selector, timeout = 20_000) {
 	await locator.click();
 }
 
+async function boxInsideViewport(page, selector, label) {
+	const box = await page.locator(selector).first().boundingBox();
+	if (!box) throw new Error(`${label}: nothing rendered for ${selector}`);
+	if (box.x < -1 || box.y < -1 || box.x + box.width > VIEWPORT.width + 1 || box.y + box.height > VIEWPORT.height + 1) {
+		throw new Error(`${label}: ${selector} is outside the viewport (${JSON.stringify(box)})`);
+	}
+	return box;
+}
+
+function boxesOverlap(a, b) {
+	return !(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y);
+}
+
 async function openAgentWorkspace(page, webUrl) {
 	await page.goto(`${webUrl}/workspace/macbook/agent:ag-ui`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 	await ready(page, "[data-workspace]", 60_000);
@@ -69,31 +82,60 @@ async function openAgentWorkspace(page, webUrl) {
 	await page.waitForTimeout(900);
 }
 
-/** The 10 canonical views. Each navigates the real app, opens real controls, asserts populated DOM, then is captured. */
+/** The 11 canonical Pika Lookbook views. Each navigates the real app, opens real controls, asserts populated DOM, then is captured. */
 const VIEWS = [
 	{
 		id: "01-agent-workspace",
-		title: "Local Agent Workspace — rich multi-turn conversation, full sidebar, Session Inspector",
+		title:
+			"Local Agent Workspace — single-axis Projects sidebar with Needs bell + Quiet fold, Zoes worktree +N -M chip, Inbound/Outbound collaboration strips, and flush docked Inspector",
 		async run({ page, webUrl }) {
 			await openAgentWorkspace(page, webUrl);
 			await ready(page, "[data-agent-assistant]", 45_000);
 			await ready(page, "[data-composer-frame]", 45_000);
-			// Open the real right-hand Session Inspector (Terminals, Chatrooms, Memory, Changes).
+			// Hydrate every changed file's real diff tab through Changes so the Zoes two-line row shows a clickable +N -M chip.
+			const chip = page.locator("[data-agent-row='agent:ag-ui'] [data-agent-diff-stat]").first();
+			await chip.waitFor({ state: "visible", timeout: 20_000 });
+			await chip.click();
+			await ready(page, "[data-changes]", 20_000);
+			await page.locator("[data-changes] [data-change]").first().waitFor({ state: "visible", timeout: 20_000 });
+			const changes = page.locator("[data-changes] [data-change]");
+			const changeCount = await changes.count();
+			for (let i = 0; i < changeCount; i += 1) {
+				await changes.nth(i).click();
+				await page.waitForTimeout(350);
+			}
+			// Return to Agent mode with the hydrated worktree diff stats.
+			await click(page, "[data-mode-switcher-trigger]");
+			await ready(page, "[data-mode-arc-overlay]", 10_000);
+			await click(page, '[data-major-mode="agent"]');
+			await ready(page, "[data-agent-assistant]", 20_000);
+			await ready(page, "[data-composer-frame]", 20_000);
+			await page.waitForFunction(
+				() => {
+					const stat = document.querySelector("[data-agent-row='agent:ag-ui'] [data-agent-diff-stat]");
+					return Boolean(stat && stat.getAttribute("data-diff-kind") === "lines" && /[+-]\d+/.test(stat.textContent ?? ""));
+				},
+				null,
+				{ timeout: 20_000 },
+			);
+			// Open the real flush right-docked Session Inspector (Terminals, Chatrooms, Memory, Changes).
 			await click(page, "[data-toggle-highlights]");
 			await ready(page, "[data-floating-highlights]", 15_000);
-			await page.waitForSelector("[data-highlights-section='changes']", { timeout: 15_000 }).catch(() => {});
-			await page.waitForTimeout(1500);
-			// Show the changes section and the rich tool-call transcript together.
+			await ready(page, "[data-highlights-section='changes']", 15_000);
+			// Keep the new Inbound & Outbound CollaborationStrips visible in the main transcript viewport.
+			await ready(page, "[data-collaboration-strip='inbound']", 10_000);
+			await ready(page, "[data-collaboration-strip='outbound']", 10_000);
 			await page.evaluate(() => {
-				const section = document.querySelector("[data-highlights-section='changes']");
-				section?.scrollIntoView({ block: "nearest" });
+				document.querySelector("[data-collaboration-strip='inbound']")?.scrollIntoView({ block: "center" });
 			});
-			await page.waitForTimeout(400);
+			await page.waitForTimeout(700);
+			await boxInsideViewport(page, "[data-collaboration-strip='inbound']", "01-agent-workspace");
+			await boxInsideViewport(page, "[data-collaboration-strip='outbound']", "01-agent-workspace");
 		},
 	},
 	{
 		id: "02-new-thread",
-		title: "New Thread empty state with the open target / worktree popover",
+		title: "New Agent creator with the focused Folder / Repo picker opened side=\"top\" above the composer",
 		async run({ page, webUrl }) {
 			await page.goto(`${webUrl}/workspace/macbook`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
@@ -105,11 +147,16 @@ const VIEWS = [
 			await click(page, "[data-draft-target-trigger]");
 			await ready(page, "[data-draft-target-popover]", 10_000);
 			await page.waitForTimeout(600);
+			const popover = await page.locator("[data-draft-target-popover]").boundingBox();
+			const textarea = await page.locator("[data-draft-thread] [data-composer-textarea]").boundingBox();
+			if (popover && textarea && boxesOverlap(popover, textarea)) {
+				throw new Error(`02-new-thread: Folder picker overlaps the composer textarea (${JSON.stringify({ popover, textarea })})`);
+			}
 		},
 	},
 	{
 		id: "03-cloud-conversation",
-		title: "Cloud Conversation — bilingual rich transcript + ComposerFrame with Tools popover",
+		title: "Cloud Conversation — bilingual rich transcript + single-row composer bar (Fast ▾ + 文A) with compact 3-row Tools popover",
 		async run({ page, webUrl }) {
 			await page.goto(`${webUrl}/workspace/cloud/cc_rollout`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
@@ -122,26 +169,37 @@ const VIEWS = [
 			});
 			await click(page, "[data-cloud-tools-trigger]");
 			await ready(page, "[data-cloud-tools-popover]", 10_000);
+			await ready(page, "[data-cloud-tools-caption]", 5_000);
+			await ready(page, "[data-cloud-service-tier]", 8_000);
+			await ready(page, "[data-cloud-language-picker]", 8_000);
 			await page.waitForTimeout(600);
 		},
 	},
 	{
 		id: "04-documents-latex-history",
-		title: "Documents — LaTeX paper with Version History diff and Restore this version",
+		title: "Documents — full-width LaTeX History diff (source toolbar/status hidden) with the compact History dropdown Popover open",
 		async run({ page, webUrl }) {
 			await page.goto(`${webUrl}/workspace/documents/doc_icml_latex`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
 			await ready(page, "[data-document-canvas-area]", 60_000);
 			await ready(page, "[data-document-sidebar='latex']", 30_000);
 			await page.waitForTimeout(1300);
-			await click(page, "[data-document-menu]");
-			await click(page, "[data-document-panel-toggle='history']");
-			await ready(page, "[data-document-history]", 15_000);
-			await page.waitForTimeout(500);
+			// Open the new compact Clock dropdown Popover and pick the saved camera-ready version.
+			await click(page, "[data-history-trigger]");
+			await ready(page, "[data-history-popover]", 10_000);
+			await ready(page, "[data-document-history]", 10_000);
+			await page.waitForSelector("[data-show-version]", { timeout: 10_000 });
 			await click(page, "[data-show-version]");
 			await ready(page, "[data-history-diff]", 15_000);
 			await page.waitForSelector("[data-diff-row]", { timeout: 10_000 });
 			await ready(page, "[data-restore-this-version]", 10_000);
+			await page.waitForTimeout(500);
+			// Re-open the History dropdown Popover over the full-width diff.
+			await click(page, "[data-history-trigger]");
+			await ready(page, "[data-history-popover]", 10_000);
+			await ready(page, "[data-document-history]", 10_000);
+			const text = await page.locator("body").innerText();
+			if (text.includes("Compiler offline")) throw new Error("04-documents-latex-history: false Compiler offline state showed during History diff");
 			await page.waitForTimeout(700);
 		},
 	},
@@ -189,9 +247,13 @@ const VIEWS = [
 	},
 	{
 		id: "08-attention-cmdk",
-		title: "Needs you Attention inbox with expanded approval and the global ⌘K Command Palette",
+		title: "Needs you Attention inbox opened from the sidebar bell toggle with expanded approval and centered ⌘K Command Palette",
 		async run({ page, webUrl }) {
 			await openAgentWorkspace(page, webUrl);
+			// The sidebar bell toggles Needs you open; expand the approval card beside the centered ⌘K palette.
+			await click(page, "[data-needs-toggle]");
+			await ready(page, "[data-pinned-needs-you]", 15_000);
+			await page.waitForTimeout(400);
 			if (await page.locator("[data-needs-more]").count()) {
 				await click(page, "[data-needs-more]");
 				await page.waitForTimeout(400);
@@ -242,6 +304,33 @@ const VIEWS = [
 				.locator("[data-imessage-input]")
 				.fill("@pika-dev 太好了 — once worker clippy is green, cut v0.12.0-rc2 and post the changelog here.");
 			await page.waitForTimeout(500);
+		},
+	},
+	{
+		id: "11-documents-latex-editor",
+		title: "Documents — LaTeX Split editor with multi-file tree, rendered preview pages, icon-only Code / Columns2 / File top bar and unified 24px status line",
+		async run({ page, webUrl }) {
+			await page.goto(`${webUrl}/workspace/documents/doc_icml_latex`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await ready(page, "[data-workspace]", 60_000);
+			await ready(page, "[data-document-canvas-area]", 60_000);
+			await ready(page, "[data-document-sidebar='latex']", 30_000);
+			// Select sections/method.tex in the multi-file tree so the status line shows its filename, caret and live counts.
+			await page.locator('[data-typst-file="sections/method.tex"] button').first().click();
+			await ready(page, "[data-split='split']", 20_000);
+			await ready(page, "[data-source-toolbar]", 15_000);
+			await ready(page, "[data-document-status-line]", 15_000);
+			await ready(page, '[data-latex-status="idle"]', 30_000);
+			await ready(page, "[data-problem-warnings='1']", 10_000);
+			await ready(page, "[data-problem-errors='0']", 10_000);
+			await ready(page, '[data-source-pages][data-page-count="4"]', 10_000);
+			await ready(page, "[data-zoom-menu-trigger]", 10_000);
+			await ready(page, "[data-source-caret]", 10_000);
+			await page.waitForSelector("[data-typst-page='1'] img", { timeout: 20_000 });
+			const status = await page.locator("[data-document-status-line]").innerText();
+			if (!status.includes("Up to date") || !status.includes("Fit width") || !status.includes("method.tex")) {
+				throw new Error(`11-documents-latex-editor: unexpected status line: ${JSON.stringify(status)}`);
+			}
+			await page.waitForTimeout(1200);
 		},
 	},
 ];

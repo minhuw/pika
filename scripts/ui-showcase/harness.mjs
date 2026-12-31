@@ -1,5 +1,5 @@
 /**
- * Shared boot helpers for the Real-App 10-View UI Showcase harness.
+ * Shared boot helpers for the Real-App 11-View Pika Lookbook harness.
  *
  * Starts Vite for the exact `@pika/web` sources, hosts the showcase HTML entry that mounts the production
  * `<App />`, serves the in-memory fixture backend (HTTP + node WebSocket protocol), and launches headless

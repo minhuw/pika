@@ -1,5 +1,5 @@
 /**
- * Local fixture backend for the Real-App 10-View UI Showcase harness.
+ * Local fixture backend for the Real-App 11-View Pika Lookbook harness.
  *
  * Serves the same HTTP API and node WebSocket protocol that `@pika/web` talks to in production, backed by an
  * in-memory fake server + real protocol-speaking `FakeNode` instances. Loaded only by `capture.mjs`; never bundled
@@ -10,6 +10,7 @@ import { FakeNode } from "../../apps/web/tests/support/fakeNode";
 import { wireFakeNodeRpc } from "../../apps/web/tests/support/workspace";
 import { toBase64Url } from "../../apps/web/src/nodes/contract";
 import { buildShowcaseData, type ShowcaseData, type ShowcaseNodeSpec } from "./fixtures";
+import { buildLatexPreviewPdf } from "./latex-preview";
 
 interface PinSeed {
 	node: string;
@@ -77,6 +78,146 @@ const CATALOG = [
 
 const FEATURES = ["inline_timing_v1", "model_catalog", "bots", "cloud_bots", "cloud_conversations", "documents", "nodes", "relay"];
 
+/** Realistic HEAD / index / working-tree contents for the active agent's worktree changes (clicking Changes hydrates real diff hunks). */
+const SHOWCASE_FILES: Record<string, { head: string; index: string; working: string }> = {
+	"apps/web/src/nodes/workspace/AgentRail.tsx": {
+		head: `export function AgentRail(props: AgentRailProps) {
+  return (
+    <aside>
+      <SidebarHeader heading="Agents" />
+      <GroupByMenu />
+      <NeedsSection collapsed />
+      <ProjectList />
+      <QuietSection />
+    </aside>
+  );
+}
+`,
+		index: `export function AgentRail(props: AgentRailProps) {
+  return (
+    <aside>
+      <SidebarHeader heading="Agents" />
+      <GroupByMenu />
+      <NeedsSection collapsed />
+      <ProjectList />
+      <QuietSection />
+    </aside>
+  );
+}
+`,
+		working: `export function AgentRail(props: AgentRailProps) {
+  return (
+    <aside>
+      <SidebarHeader heading="Agents" quiet />
+      <SidebarSearch placeholder="Filter agents, projects, machines…" />
+      <GroupByMenu />
+      <SidebarToolbar>
+        <NeedsBellToggle open={needsOpen} onClick={toggleNeeds} />
+        <ManageProjectsButton />
+        <NewAgentButton />
+      </SidebarToolbar>
+      {needsOpen && <PinnedNeedsYou {...viewProps} />}
+      <ProjectList />
+      <QuietSection />
+    </aside>
+  );
+}
+`,
+	},
+	"apps/web/src/nodes/workspace/WorkspaceCanvas.tsx": {
+		head: `<div className="relative flex min-h-0 flex-1">
+  <WorkspaceView highlightsOpen={false} />
+  {floating && <FloatingHighlightsCard className="absolute top-4 right-4 w-[320px]" />}
+</div>
+`,
+		index: `<div className="relative flex min-h-0 flex-1">
+  <WorkspaceView highlightsOpen={false} />
+  {floating && <FloatingHighlightsCard className="absolute top-4 right-4 w-[320px]" />}
+</div>
+`,
+		working: `<div className="flex min-h-0 flex-1">
+  <WorkspaceView highlightsOpen={highlightsOpen} />
+  {highlightsOpen && <FloatingHighlightsCard className="h-full shrink-0" />}
+</div>
+`,
+	},
+	"apps/web/src/styles.css": {
+		head: `:root {
+  --shadow-composer: 0 0 0 1px rgb(0 0 0 / 0.1);
+  --shadow-popover: 0 2px 6px rgb(0 0 0 / 0.08);
+  --surface-inspector: 288px;
+}
+`,
+		index: `:root {
+  --shadow-composer: 0 0 0 1px rgb(0 0 0 / 0.1);
+  --shadow-popover: 0 2px 6px rgb(0 0 0 / 0.08);
+  --surface-inspector: 288px;
+}
+`,
+		working: `:root {
+  --shadow-composer: 0 4px 16px -4px rgb(28 27 25 / 0.06);
+  --shadow-popover: 0 8px 28px -8px rgb(28 27 25 / 0.14);
+  --surface-inspector: 288px;
+  --surface-status: 24px;
+  --collaboration-edge: 2px;
+}
+`,
+	},
+	"apps/web/src/nodes/workspace/ComposerDock.tsx": {
+		head: `<div className="flex flex-wrap items-center gap-1.5 border-t border-line px-2 py-1.5">
+  <ServiceTierMenu />
+  <ThinkingEffortPicker />
+  <LanguagePicker />
+  <ToolsMenu />
+</div>
+`,
+		index: `<div className="flex h-8 items-center gap-1 border-t border-line px-2">
+  <ServiceTierMenu />
+  <ThinkingEffortPicker className="shrink" />
+  <LanguagePicker compact />
+  <ToolsMenu />
+</div>
+`,
+		working: `<div className="flex h-8 items-center gap-1 border-t border-line px-2">
+  <ServiceTierMenu />
+  <ThinkingEffortPicker className="shrink" />
+  <LanguagePicker compact />
+  <ToolsMenu />
+</div>
+`,
+	},
+	"scripts/ui-showcase/capture.mjs": {
+		head: "",
+		index: "",
+		working: `#!/usr/bin/env node
+/** Real-App 11-View Pika Lookbook harness. */
+const VIEWS = [
+  "01-agent-workspace",
+  "02-new-thread",
+  "03-cloud-conversation",
+  "04-documents-latex-history",
+  "05-documents-text-suggest",
+  "06-bots-workspace",
+  "07-fleet-machine",
+  "08-attention-cmdk",
+  "09-settings-workspace",
+  "10-rooms-collab",
+  "11-documents-latex-editor",
+];
+for (const view of VIEWS) {
+  await capture(view, { width: 1920, height: 1080, scale: 2 });
+}
+`,
+	},
+};
+
+function showcaseFileOf(path: string): { head: string; index: string; working: string } | undefined {
+	for (const [relative, file] of Object.entries(SHOWCASE_FILES)) {
+		if (path === relative || path.endsWith(`/${relative}`)) return file;
+	}
+	return undefined;
+}
+
 export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 	const data: ShowcaseData = buildShowcaseData();
 	const hiddenByParent = new Map<string, ShowcaseNodeSpec>();
@@ -126,7 +267,20 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 			home: spec.home,
 			version: "0.12.0",
 			role: spec.role,
-			capabilities: ["terminal", "files", "agent", "safe-write", "file-review", "review-folder", "fs-read-bytes", "web-page-read", "cloud_agent_v1", "node-gc"],
+			capabilities: [
+				"terminal",
+				"files",
+				"agent",
+				"safe-write",
+				"file-review",
+				"review-folder",
+				"fs-read-bytes",
+				"web-page-read",
+				"cloud_agent_v1",
+				"node-gc",
+				"documents",
+				...(spec.id === "macbook" ? ["latex"] : []),
+			],
 		});
 
 		const conn: NodeConnection = { spec, fake, attachedOnce: new Set() };
@@ -145,6 +299,15 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 			pinnedAt: Date.now(),
 		});
 	}
+
+	let latexOutput: Promise<{ bytes: Uint8Array; hash: string }> | undefined;
+	const getLatexOutput = () =>
+		(latexOutput ??= (async () => {
+			const bytes = buildLatexPreviewPdf();
+			const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)));
+			const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return { bytes, hash };
+		})());
 
 	const sockets = new Set<{ send: (data: string) => void; close: () => void }>();
 
@@ -200,7 +363,7 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 								messageId: `stream-${agentId}`,
 								contentIndex: 0,
 								kind: "thinking_delta",
-								delta: "Checking the final diff and contrast tokens before capturing all 20 portraits…",
+								delta: "Checking the final diff and contrast tokens before capturing all 22 portraits…",
 							},
 						} as never);
 					}, 500);
@@ -375,9 +538,63 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 				reply({ results: ids.map((candidateId) => ({ candidateId, status: "removed", reclaimedBytes: 1_000_000 })) });
 				return true;
 			}
-			case "fs.read":
-				reply({ encoding: "utf8", data: "", stat: { size: 0, mtimeMs: Date.now(), ctimeMs: Date.now(), mode: 0o644, isDir: false, isFile: true } });
+			case "fs.read": {
+				const filePath = String((message as { path?: unknown }).path ?? "");
+				const file = showcaseFileOf(filePath);
+				const data = file?.working ?? "";
+				reply({ encoding: "utf8", data, stat: { size: data.length, mtimeMs: Date.now(), ctimeMs: Date.now(), mode: 0o644, isDir: false, isFile: true } });
 				return true;
+			}
+			case "fs.gitShow": {
+				const params = message as { path?: unknown; ref?: unknown };
+				const file = showcaseFileOf(String(params.path ?? ""));
+				if (!file) {
+					void node.send({ type: "reply", id, error: { code: "not_found", message: "not found" } } as never);
+					return true;
+				}
+				const data = params.ref === "HEAD" ? file.head : file.index;
+				reply({ encoding: "utf8", data });
+				return true;
+			}
+			case "latex.status":
+				reply({ state: "ready", engine: "Tectonic 0.15.0 (pinned)" });
+				return true;
+			case "latex.put": {
+				const size = Number((message as { size?: unknown }).size ?? 0);
+				reply({ received: Number.isFinite(size) ? size : 0 });
+				return true;
+			}
+			case "latex.compile": {
+				void getLatexOutput().then(({ bytes, hash }) => {
+					reply({
+						state: "done",
+						ok: true,
+						milliseconds: 1_840,
+						diagnostics: [
+							{
+								severity: "warning",
+								message: "Overfull \\hbox (1.6pt too wide) in paragraph at lines 2--2",
+								hints: ["Wrap the long method sentence or adjust \\emergencystretch."],
+								file: "sections/method.tex",
+								line: 2,
+							},
+						],
+						log:
+							"This is Tectonic 0.15.0\nwarning: overfull \\hbox in sections/method.tex at line 2\nOutput written on icml-2026-pika-gc.pdf (4 pages, 43128 bytes).",
+						pdf: { hash, size: bytes.length },
+					});
+				});
+				return true;
+			}
+			case "latex.read": {
+				const params = message as { offset?: unknown };
+				void getLatexOutput().then(({ bytes }) => {
+					const offset = Math.max(0, Number.isFinite(Number(params.offset)) ? Number(params.offset) : 0);
+					const chunk = bytes.subarray(offset, offset + 384 * 1024);
+					reply({ data: toBase64Url(chunk), eof: offset + chunk.length >= bytes.length });
+				});
+				return true;
+			}
 			case "fs.search":
 				reply({ matches: [], truncated: false });
 				return true;
