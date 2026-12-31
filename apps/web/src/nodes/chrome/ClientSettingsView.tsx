@@ -108,7 +108,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 		id: "response-language",
 		section: "general",
 		title: "Response language",
-		description: "Default reply language for new Agent, Conversation, and Bot threads",
+		description: "Default reply language for new Agents, Conversations, and Bots",
 		keywords: "language locale response reply chinese english japanese korean 简体中文 繁體中文 中文 语言",
 	},
 	{
@@ -129,7 +129,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 		id: "default-model",
 		section: "models",
 		title: "Default model & favorites",
-		description: "Preselected model and starred quick-picks for new threads",
+		description: "Preselected model and starred quick-picks for new agents and conversations",
 		keywords: "model default favorites star claude gemini gpt",
 	},
 	{
@@ -258,7 +258,7 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
 	models: {
 		title: "Models & Providers",
-		subtitle: "New thread defaults and unified tenant-level model providers synced across Cloud and paired nodes.",
+		subtitle: "New agent and conversation defaults and unified tenant-level model providers synced across Cloud and paired nodes.",
 	},
 	nodes: { title: "Nodes", subtitle: "Machines paired to your account, permissions, authorized clients, and node tools." },
 	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, project deletion, and adopting local repositories." },

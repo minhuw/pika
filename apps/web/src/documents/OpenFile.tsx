@@ -1536,7 +1536,7 @@ function SaveState({
 /** Who gets the remark. Agents of other nodes are listed, so that nobody looks for them, but have no such file. */
 function AgentChoice({ agents, targetId, onChoose }: { agents: FileAgents; targetId?: string; onChoose: (id: string) => void }) {
 	const target = agents.targets.find((each) => each.id === targetId);
-	const name = target ? sanitize(target.label) : "New thread";
+	const name = target ? sanitize(target.label) : "New agent";
 	return (
 		<DropdownMenu>
 			<DropdownMenuTrigger

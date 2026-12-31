@@ -394,7 +394,7 @@ export function Sidebar({
 
 	if (embeddedInShell) {
 		return (
-			<div aria-label="Thread directory" data-chatrooms-sidebar="" className="flex min-h-0 flex-1 flex-col select-none">
+			<div aria-label="Conversation directory" data-chatrooms-sidebar="" className="flex min-h-0 flex-1 flex-col select-none">
 				{content}
 			</div>
 		);
@@ -402,7 +402,7 @@ export function Sidebar({
 
 	return (
 		<aside
-			aria-label="Thread directory"
+			aria-label="Conversation directory"
 			data-chatrooms-sidebar=""
 			className={cn(
 				"flex min-h-0 w-full flex-col border-line bg-sidebar select-none md:w-[272px] md:shrink-0 md:border-r",

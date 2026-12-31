@@ -1052,7 +1052,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 						{
 							id: "action:new-thread",
 							group: GROUP_ACTIONS,
-							title: "New thread",
+							title: "New agent",
 							subtitle: "Agent",
 							hint: "Agent",
 							run: newThread,

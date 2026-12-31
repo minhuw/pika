@@ -1852,7 +1852,7 @@ const LiveTailRegion = memo(function LiveTailRegion({
 				nodes.push(
 					<div key="__attaching__" className="flex items-center justify-center gap-2 py-8 text-meta text-subtle" data-agent-attaching="">
 						<WorkingRing size={14} />
-						<span>Loading thread…</span>
+						<span>{surface === "conversation" ? "Loading conversation…" : "Loading agent…"}</span>
 					</div>,
 				);
 			}
@@ -2474,8 +2474,8 @@ export function AgentOverflowMenu({
 				render={
 					<IconButton
 						type="button"
-						label="Thread actions"
-						tooltip="Thread actions"
+						label="Agent actions"
+						tooltip="Agent actions"
 						data-agent-overflow-menu=""
 						className={triggerClassName}
 					>

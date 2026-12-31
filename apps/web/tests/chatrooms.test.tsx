@@ -510,7 +510,7 @@ describe("chatrooms page", () => {
 		fireEvent.submit(idInput.closest("form")!);
 		await expectMemberCount(2, messenger);
 
-		const rail = screen.getByLabelText("Thread directory");
+		const rail = screen.getByLabelText("Conversation directory");
 		expect(rail.classList.contains("max-md:hidden")).toBe(true);
 		click("[data-imessage-back]", messenger);
 		expect(rail.classList.contains("max-md:hidden")).toBe(false);

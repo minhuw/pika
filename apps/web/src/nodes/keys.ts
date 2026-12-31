@@ -96,7 +96,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "commandPalette", label: "Command palette", group: "General", mac: ["Cmd+K"], other: ["Ctrl+K"], terminal: true, text: true },
 	{
 		id: "quickOpen",
-		label: "Quick search (threads, conversations, files)",
+		label: "Quick search (agents, conversations, files)",
 		group: "General",
 		mac: ["Cmd+P"],
 		other: ["Ctrl+Shift+P"],
@@ -313,7 +313,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 		terminal: true,
 		text: true,
 	},
-	{ id: "agent.new", label: "New agent thread", group: "Agents", mac: ["Cmd+Ctrl+N"], other: ["Ctrl+Shift+O"], terminal: true, text: true },
+	{ id: "agent.new", label: "New agent", group: "Agents", mac: ["Cmd+Ctrl+N"], other: ["Ctrl+Shift+O"], terminal: true, text: true },
 	{
 		id: "terminal.new",
 		label: "New terminal in this worktree",

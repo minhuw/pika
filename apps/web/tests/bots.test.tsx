@@ -580,7 +580,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 
 		fireEvent.click(q("[data-add-automation]")!);
 		expect(q("[data-automation-trigger]")?.textContent).toContain("Cron");
-		expect(q("[data-automation-conversation-mode]")?.textContent).toContain("Persistent thread");
+		expect(q("[data-automation-conversation-mode]")?.textContent).toContain("Persistent conversation");
 		expect(q("[data-automation-overlap-policy]")?.textContent).toContain("Skip if busy");
 		await pickSelect(q("[data-automation-conversation-mode]")!, "Fresh conversation");
 		await pickSelect(q("[data-automation-overlap-policy]")!, "Queue one");

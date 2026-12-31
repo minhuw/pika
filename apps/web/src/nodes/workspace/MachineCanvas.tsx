@@ -387,7 +387,7 @@ export function MachineCanvas({
 							{online && canAgent && onNewThread && (
 								<Button type="button" variant="default" size="sm" onClick={() => onNewThread(nodeId)} data-machine-new-thread-btn="">
 									<Plus {...uiIcon(14)} />
-									<span>New thread</span>
+									<span>New agent</span>
 								</Button>
 							)}
 							{online && onNewTerminal && (
@@ -616,7 +616,7 @@ export function MachineCanvas({
 								</span>
 								{online && canAgent && onNewThread && (
 									<Pressable onClick={() => onNewThread(nodeId)} className="shrink-0 text-ui font-medium text-accent hover:underline">
-										Start a thread →
+										Start an agent →
 									</Pressable>
 								)}
 							</div>

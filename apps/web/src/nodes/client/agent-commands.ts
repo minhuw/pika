@@ -159,7 +159,7 @@ export async function executeCommandAgent(
 		}
 		return enqueuePendingSpawnCommand(entry, agentId, pendingSpawn, command, options, ctx.nextPromptId, ctx.emit);
 	}
-	if (entry.cancelledSpawns.has(agentId)) throw new Error("Thread is no longer active.");
+	if (entry.cancelledSpawns.has(agentId)) throw new Error("Agent is no longer active.");
 
 	if (entry.bootstrapPendingAgents.has(agentId) && !options?.bypassBootstrapQueue) {
 		if (command.type === "abort") {

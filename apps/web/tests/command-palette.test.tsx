@@ -81,7 +81,7 @@ function renderPalette(items: CommandPaletteItem[]) {
 function makeItems(onRun: (id: string) => void): CommandPaletteItem[] {
 	const item = (partial: Omit<CommandPaletteItem, "run">): CommandPaletteItem => ({ ...partial, run: () => onRun(partial.id) });
 	return [
-		item({ id: "action:new-thread", group: GROUP_ACTIONS, title: "New thread", hint: "Agent" }),
+		item({ id: "action:new-thread", group: GROUP_ACTIONS, title: "New agent", hint: "Agent" }),
 		item({
 			id: "agent:alpha",
 			group: GROUP_AGENTS,
@@ -124,7 +124,7 @@ describe("CommandPaletteItems filtering", () => {
 		const items: CommandPaletteItem[] = [
 			{ id: "sub", group: GROUP_AGENTS, title: "Weekly digest", subtitle: "alpha-notes", run: () => {} },
 			{ id: "pre", group: GROUP_AGENTS, title: "Alpha Research", run: () => {} },
-			{ id: "act", group: GROUP_ACTIONS, title: "New thread", run: () => {} },
+			{ id: "act", group: GROUP_ACTIONS, title: "New agent", run: () => {} },
 		];
 		const groups = filterCommandPaletteItems(items, "alpha");
 		expect(groups.map((g) => g.group)).toEqual([GROUP_AGENTS]);

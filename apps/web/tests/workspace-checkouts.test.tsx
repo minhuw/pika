@@ -362,7 +362,7 @@ describe("Deck on checkouts", () => {
 		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-idle", archived: true }]));
 		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
 		expect(q("[data-agent-row='agent:ag-idle']")).toBeNull();
-		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 thread");
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 agent");
 
 		fireEvent.click(q("[data-undo]")!);
 		await waitRec("checkout.unhide", 1);
@@ -412,7 +412,7 @@ describe("Deck on checkouts", () => {
 		});
 		expect(hidden).toEqual([]);
 		expect(archivedCalls).toEqual([]);
-		expect(dialog.textContent).toContain("1 thread is currently running or waiting for approval");
+		expect(dialog.textContent).toContain("1 agent is currently running or waiting for approval");
 
 		fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
 		await waitFor(() => expect(q("[data-dialog='remove-project']")).toBeNull());
@@ -428,7 +428,7 @@ describe("Deck on checkouts", () => {
 		await waitFor(() => expect(hidden).toEqual([repo.id]));
 		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-run", archived: true }]));
 		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
-		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 thread");
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 agent");
 	});
 
 	it("lets a checkout-less canonical project be removed from Workspace by archiving its threads, with Undo", async () => {
@@ -460,7 +460,7 @@ describe("Deck on checkouts", () => {
 		openMenu(q("[data-project-heading]")!, "data-canonical-project-menu", "remove");
 		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-orphan", archived: true }]));
 		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
-		expect(q("[data-undo-notice]")!.textContent).toContain("Removed tokenzhang.com from Workspace and archived 1 thread");
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed tokenzhang.com from Workspace and archived 1 agent");
 
 		fireEvent.click(q("[data-undo]")!);
 		await waitFor(() =>

@@ -67,7 +67,7 @@ export function CompanionAgentPane({
 	onWidthChange,
 	minWidth = MIN_COMPANION_WIDTH,
 	maxWidth = MAX_COMPANION_WIDTH,
-	fallbackTitle = "New thread",
+	fallbackTitle = "New agent",
 	headerActions,
 	className,
 	children,
@@ -212,7 +212,7 @@ export function CompanionAgentPane({
 									<DropdownMenuIcon>
 										<Plus {...uiIcon()} className="shrink-0" />
 									</DropdownMenuIcon>
-									<span>New thread</span>
+									<span>New agent</span>
 								</DropdownMenuItem>
 							</>
 						)}
@@ -225,9 +225,9 @@ export function CompanionAgentPane({
 							type="button"
 							onClick={onNewSession}
 							data-companion-new=""
-							{...tip("New thread")}
+							{...tip("New agent")}
 							className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph"
-							label="New thread"
+							label="New agent"
 						>
 							<Plus {...uiIcon()} className="shrink-0" />
 						</IconButton>

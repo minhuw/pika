@@ -382,7 +382,7 @@ describe("WorkspaceView zero-toolbar agent tab strip", () => {
 		const overflowBtn = q<HTMLButtonElement>("[data-agent-overflow-menu]", agentStripActions!)!;
 		expect(browserBtn.getAttribute("aria-label")).toBe("Open BrowserTab");
 		expect(shellBtn.getAttribute("aria-label")).toBe("Open auxiliary ShellTab");
-		expect(overflowBtn.getAttribute("aria-label")).toBe("Thread actions");
+		expect(overflowBtn.getAttribute("aria-label")).toBe("Agent actions");
 		expect(q("[data-group-new-terminal='g1']", strip)).not.toBeNull();
 
 		fireEvent.click(browserBtn);

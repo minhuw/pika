@@ -1497,12 +1497,12 @@ function RailEmptyNotice({ filter, empty, showNoThreads = false }: { filter: str
 	if (filter)
 		return (
 			<p className="px-2 py-2 text-talk text-subtle" role="status" data-no-matches="">
-				No threads match “{filter}”
+				No agents match “{filter}”
 			</p>
 		);
 	return showNoThreads ? (
 		<p className="px-2 py-2 text-talk text-subtle" data-empty-threads="">
-			No threads yet
+			No agents yet
 		</p>
 	) : null;
 }
@@ -2297,7 +2297,7 @@ function MachineGroupView(props: ViewProps) {
 									)}
 									{canCreateThread && (
 										<NewThreadButton
-											label={`New thread on ${view.info.name}`}
+											label={`New agent on ${view.info.name}`}
 											rowKey={row}
 											onClick={() => ops.newRpcAgent!(nodeId, OTHER)}
 											attrs={{ "data-machine-new-thread": nodeId }}
@@ -2987,7 +2987,7 @@ function CanonicalProjectBlock(
 							viewProps={props}
 							agents={flatAgents}
 							parent={row}
-							ariaLabel={`Threads in ${group.displayName}`}
+							ariaLabel={`Agents in ${group.displayName}`}
 							className="space-y-0.5"
 							showNodeBadge={showNodeBadge}
 						/>
@@ -3130,7 +3130,7 @@ function ProjectBlock(
 					<>
 						{canStartThread && primaryWorktree && (
 							<NewThreadButton
-								label={`New thread in ${headingLabel}`}
+								label={`New agent in ${headingLabel}`}
 								rowKey={row}
 								onClick={() => ops.newRpcAgent!(node, primaryWorktree.place)}
 								attrs={{ "data-project-new-thread": project.id }}
@@ -3153,7 +3153,7 @@ function ProjectBlock(
 								viewProps={props}
 								agents={singleWorktreeAgents}
 								parent={row}
-								ariaLabel={`Threads in ${headingLabel}`}
+								ariaLabel={`Agents in ${headingLabel}`}
 								className="space-y-0.5"
 							/>
 						)}
@@ -3290,7 +3290,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					<span className={cn("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>
 						{canStartThread && (
 							<NewThreadButton
-								label={`New thread in ${worktree.label}`}
+								label={`New agent in ${worktree.label}`}
 								rowKey={row}
 								onClick={() => ops.newRpcAgent!(node, worktree.place)}
 								attrs={{ "data-worktree-new-thread": worktree.path }}
@@ -3310,7 +3310,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					agents={list}
 					parent={row}
 					indent="worktree"
-					ariaLabel={`Threads in ${worktree.label}`}
+					ariaLabel={`Agents in ${worktree.label}`}
 					className="space-y-0.5"
 					showNodeBadge={props.showNodeBadge}
 				/>
@@ -3337,7 +3337,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 			sectionClassName="ws-tree-group"
 			icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle opacity-75" />}
 			titleClassName="min-w-0 flex-1 truncate text-ui font-medium text-muted"
-			tipText={nodeLabel ? `Threads outside listed repositories · ${nodeLabel}` : "Threads outside listed repositories"}
+			tipText={nodeLabel ? `Agents outside listed repositories · ${nodeLabel}` : "Agents outside listed repositories"}
 			onToggle={() => fold(foldKey)}
 			onMenu={ops ? (at) => onOtherMenu(node, at) : undefined}
 			sectionAttrs={{ "data-worktree-card": OTHER }}
@@ -3348,7 +3348,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 					<>
 						{canStartThread && (
 							<NewThreadButton
-								label="New thread in Home"
+								label="New agent in Home"
 								rowKey={row}
 								onClick={() => ops.newRpcAgent!(node, OTHER)}
 								attrs={{ "data-other-new-thread": "" }}
@@ -3361,7 +3361,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 		>
 			{list.length > 0 && (
 				<div className={TREE_BRANCH_LIST}>
-					<AgentRowList viewProps={props} agents={list} parent={row} ariaLabel="Threads in Other" className="space-y-0.5" />
+					<AgentRowList viewProps={props} agents={list} parent={row} ariaLabel="Agents in Other" className="space-y-0.5" />
 				</div>
 			)}
 		</GroupCard>

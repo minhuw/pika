@@ -166,7 +166,7 @@ export const BOT_PERMISSION_LABEL: Readonly<Record<BotPermissionMode, string>> =
 };
 
 export const BOT_CONVERSATION_MODE_OPTIONS: readonly { value: BotAutomationConversationMode; label: string; description: string }[] = [
-	{ value: "persistent", label: "Persistent thread", description: "Reuses one persistent Cloud conversation across runs." },
+	{ value: "persistent", label: "Persistent conversation", description: "Reuses one persistent Cloud conversation across runs." },
 	{ value: "fresh", label: "Fresh conversation", description: "Starts a brand-new Cloud conversation on every trigger." },
 ] as const;
 

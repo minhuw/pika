@@ -815,7 +815,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								/>
 							) : (
 								<WorkspaceEmpty title="No agent session bound">
-									Start a thread in the companion panel to attach a live browser viewport.
+									Start an agent in the companion panel to attach a live browser viewport.
 								</WorkspaceEmpty>
 							)
 						) : surfaces.activeDesktopNodeId && layout.majorMode === "desktop" ? (

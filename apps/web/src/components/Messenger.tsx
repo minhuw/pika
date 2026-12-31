@@ -114,7 +114,7 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							{!embeddedInShell && (
 								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
 									<ArrowLeft {...uiIcon(14)} />
-									Threads
+									Conversations
 								</Button>
 							)}
 							<MessagesSquare {...uiIcon(16)} className="text-subtle" />
@@ -137,7 +137,7 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							{!embeddedInShell && (
 								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
 									<ArrowLeft {...uiIcon(14)} />
-									Threads
+									Conversations
 								</Button>
 							)}
 							<AlertCircle {...uiIcon(16)} className="text-red" />

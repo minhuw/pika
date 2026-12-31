@@ -1328,7 +1328,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					autoFocus={!compact}
 					error={controller.error}
 					onDismissError={() => controller.setError(undefined)}
-					placeholder={submitting ? "Starting thread…" : compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…"}
+					placeholder={submitting ? "Starting agent…" : compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…"}
 					onSubmit={handleSubmit}
 					modelPreferences={controller.prefs}
 					onModelPreferencesChange={controller.setPrefs}

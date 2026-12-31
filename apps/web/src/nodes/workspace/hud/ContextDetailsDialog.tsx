@@ -1065,7 +1065,7 @@ export function ContextDetailsDialog({
 	};
 
 	const sourceBadge = usedLocalFallback
-		? { label: "Local", cls: "bg-soft text-muted", title: "Reconstructed from loaded thread entries" }
+		? { label: "Local", cls: "bg-soft text-muted", title: "Reconstructed from loaded agent entries" }
 		: activeData?.source === "live"
 			? { label: "Live", cls: "bg-green-soft text-green", title: "Read directly from active agent runtime" }
 			: activeData?.source === "snapshot"
@@ -1435,7 +1435,7 @@ export function ContextDetailsDialog({
 										<div className="text-ui font-medium text-ink">No tool definitions</div>
 										<div className="max-w-[380px] text-meta text-subtle">
 											{usedLocalFallback
-												? "No tool definitions were found in loaded thread entries."
+												? "No tool definitions were found in loaded agent entries."
 												: activeData?.source === "snapshot"
 													? "No tool definitions were recorded in the latest snapshot for this hibernated session."
 													: "No tools are active in this session's current context."}

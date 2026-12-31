@@ -145,7 +145,7 @@ export function RoomHeader({
 						className="gap-1 text-meta font-medium max-sm:h-11 md:hidden"
 					>
 						<ArrowLeft {...uiIcon(14)} />
-						Threads
+						Conversations
 					</Button>
 				)}
 
@@ -336,7 +336,7 @@ export function DmHeader({ dm, onBack, embeddedInShell = false }: { dm: DmThread
 					className="gap-1 text-meta font-medium max-sm:h-11 md:hidden"
 				>
 					<ArrowLeft {...uiIcon(14)} />
-					Threads
+					Conversations
 				</Button>
 			)}
 

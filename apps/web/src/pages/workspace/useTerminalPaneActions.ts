@@ -614,7 +614,7 @@ export function useTerminalPaneActions(params: {
 				const count = archivedAgents.length;
 				const message =
 					count > 0
-						? `Removed ${target.label} from Workspace and archived ${count === 1 ? "1 thread" : `${count} threads`}`
+						? `Removed ${target.label} from Workspace and archived ${count === 1 ? "1 agent" : `${count} agents`}`
 						: `Removed ${target.label} from Workspace`;
 				shell.setNotice({
 					id: Date.now(),

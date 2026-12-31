@@ -186,7 +186,7 @@ export function QuickOpen({
 	const availableScopes = useMemo<readonly { id: QuickOpenScope; label: string }[]>(() => {
 		const tabs: { id: QuickOpenScope; label: string }[] = [
 			{ id: "all", label: "All" },
-			{ id: "threads", label: "Threads" },
+			{ id: "threads", label: "Agents" },
 			{ id: "conversations", label: "Conversations" },
 		];
 		if (hasChatrooms) tabs.push({ id: "chatrooms", label: "Chatrooms" });
@@ -301,21 +301,21 @@ export function QuickOpen({
 
 	const placeholder = hasFiles
 		? hasChatrooms
-			? "Search threads, conversations, chatrooms, and files…"
-			: "Search threads, conversations, and files…"
+			? "Search agents, conversations, chatrooms, and files…"
+			: "Search agents, conversations, and files…"
 		: hasChatrooms
-			? "Search threads, conversations, and chatrooms…"
-			: "Search threads and conversations…";
+			? "Search agents, conversations, and chatrooms…"
+			: "Search agents and conversations…";
 
 	const emptyMessage = (() => {
 		if (rows.length > 0) return null;
 		if (listing.status === "loading" && effectiveScope === "files") return null;
 		if (hasQuery) return `No matches for “${deferredQuery.trim()}”.`;
-		if (effectiveScope === "threads") return "No threads yet.";
+		if (effectiveScope === "threads") return "No agents yet.";
 		if (effectiveScope === "conversations") return "No conversations yet.";
 		if (effectiveScope === "chatrooms") return "No chatrooms yet.";
 		if (effectiveScope === "files") return listing.status === "ready" ? "No files here." : "No connected worktree.";
-		return "No threads, conversations, or files yet.";
+		return "No agents, conversations, or files yet.";
 	})();
 
 	const groupedRows = useMemo(() => {
@@ -337,7 +337,7 @@ export function QuickOpen({
 	}, [rows, showSectionHeaders]);
 
 	const sectionLabels: Record<"thread" | "conversation" | "chatroom" | "file", string> = {
-		thread: "Threads",
+		thread: "Agents",
 		conversation: "Conversations",
 		chatroom: "Chatrooms",
 		file: root ? `Files · ${homePath(sanitize(root), home)}` : "Files",
@@ -490,7 +490,7 @@ export function QuickOpen({
 							ref={input}
 							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
 							placeholder={placeholder}
-							aria-label="Search threads, conversations, and files"
+							aria-label="Search agents, conversations, and files"
 							onChange={(event) => {
 								const native = event.nativeEvent as Event & { inputType?: string };
 								if (!native.isTrusted && native.inputType === undefined) {

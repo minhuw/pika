@@ -975,7 +975,7 @@ export function settlePendingSpawnState(
 	const removedThread = deleteThread(entry, agentId);
 	streamStore.deleteAgent(node, agentId);
 	if (record && record.queuedCommands.length > 0) {
-		const err = new Error(cancel ? "Thread cancelled before start." : "Failed to start thread.");
+		const err = new Error(cancel ? "Agent cancelled before start." : "Failed to start agent.");
 		for (const item of record.queuedCommands.splice(0)) item.reject(err);
 	}
 	if (cancel || record || removedThread) {

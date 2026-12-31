@@ -189,7 +189,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 								: activeAgentInfo
 									? agentLabel(activeAgentInfo, home)
 									: activeWorkspaceTab?.kind === "draft"
-										? "New thread"
+										? "New agent"
 										: activeWorkspaceTab?.kind === "file" ||
 												activeWorkspaceTab?.kind === "diff" ||
 												activeWorkspaceTab?.kind === "lsp-target"
@@ -449,7 +449,7 @@ export function WorkspaceOverflowMenu({
 			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[180px]" data-workspace-overflow-content="">
 				{onNewThread && (
 					<DropdownMenuItem onClick={onNewThread} data-overflow-new-thread="">
-						New Thread
+						New agent
 					</DropdownMenuItem>
 				)}
 				<DropdownMenuItem onClick={onNewShell} data-new-terminal="">

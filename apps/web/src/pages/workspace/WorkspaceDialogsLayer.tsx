@@ -571,8 +571,8 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 				(() => {
 					const activeCount = removingProject.agents.filter(({ agent }) => isAgentActiveForRemoval(agent)).length;
 					const totalCount = removingProject.agents.length;
-					const activeText = activeCount === 1 ? "1 thread is" : `${activeCount} threads are`;
-					const archiveText = totalCount === 1 ? "this thread" : `all ${totalCount} threads`;
+					const activeText = activeCount === 1 ? "1 agent is" : `${activeCount} agents are`;
+					const archiveText = totalCount === 1 ? "this agent" : `all ${totalCount} agents`;
 					const pronoun = totalCount === 1 ? "it" : "them";
 					return (
 						<ConfirmDialog

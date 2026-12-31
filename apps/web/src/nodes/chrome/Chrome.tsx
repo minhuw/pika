@@ -214,8 +214,8 @@ export function WorkspaceTopStrip({
 						{...tip(
 							onQuickOpen
 								? quickKeys
-									? `Search threads, conversations & files… (${quickKeys})`
-									: "Search threads, conversations & files…"
+									? `Search agents, conversations & files… (${quickKeys})`
+									: "Search agents, conversations & files…"
 								: "Search unavailable until connected",
 						)}
 						data-quick-open-bar=""

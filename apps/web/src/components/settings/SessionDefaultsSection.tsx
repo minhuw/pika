@@ -140,7 +140,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				New session defaults
 			</h2>
 			<p className="mt-0.5 text-meta text-muted">
-				Preselected model, reasoning effort, and service tier when starting a new Agent or Conversation thread.
+				Preselected model, reasoning effort, and service tier when starting a new Agent or Conversation.
 			</p>
 
 			<div className="mt-3 border-t border-line">
@@ -272,7 +272,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
 					<div className="min-w-0 flex-1">
 						<div className="text-ui font-medium text-ink">Thinking effort</div>
-						<div className="text-meta text-muted">Adjustable per thread in the bottom composer.</div>
+						<div className="text-meta text-muted">Adjustable per agent or conversation in the bottom composer.</div>
 					</div>
 					<ToggleGroup
 						size="sm"

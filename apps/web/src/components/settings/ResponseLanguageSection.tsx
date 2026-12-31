@@ -94,13 +94,13 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 							<div className="text-meta text-muted">
 								{activeLanguage ? (
 									<>
-										Pinned at the start of new threads without breaking prompt cache. Switch per thread with{" "}
+										Pinned at the start of new agents and conversations without breaking prompt cache. Switch per agent or conversation with{" "}
 										<code className="code-chip">/language</code>.
 									</>
 								) : (
 									<>
 										Follows your prompt language (or the node&apos;s <code className="code-chip">language.json</code> if set). Switch per
-										thread with <code className="code-chip">/language</code>.
+										agent or conversation with <code className="code-chip">/language</code>.
 									</>
 								)}
 							</div>

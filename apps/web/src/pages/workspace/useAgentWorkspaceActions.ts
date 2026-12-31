@@ -448,7 +448,7 @@ export function useAgentWorkspaceActions(params: {
 			const cancelled = isCancelled() || client.isSpawnCancelled(node, created.agentId);
 			cancelledSpawnsRef.current.delete(spawn.agentId);
 			if (cancelled) {
-				client.releaseSpawnQueue(node, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
+				client.releaseSpawnQueue(node, created.agentId, { rejectError: new Error("Agent cancelled before start.") });
 				targetWs.knowAgent(created.agentId);
 				closeAgentTabInWorkspace(targetWs, created.agentId);
 				hooks.onCancelledAfterSpawn?.(spawn);
