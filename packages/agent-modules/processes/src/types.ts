@@ -71,6 +71,7 @@ export type ProcessEvent =
 
 export interface WaitOptions { until: WaitUntil; pattern?: string; timeoutSeconds?: number }
 export interface LogRead { lines: string[]; nextCursor: number; truncated: boolean; more: boolean }
+export interface LogTailRead { text: string; truncated: boolean; nextCursor: number; totalBytes: number }
 export interface LogQuery { cursor?: number; tail?: number; filter?: string; maxBytes?: number }
 export interface StopResult { process: ProcessInfo; outcome: "terminated" | "killed" | "already" | "stuck" }
 
@@ -81,15 +82,18 @@ export interface ProcessManager {
 	list(): ProcessInfo[];
 	get(idOrName: string): ProcessInfo;
 	logs(idOrName: string, query?: LogQuery): Promise<LogRead>;
+	/** Reads only the bounded byte tail of the process log (zero-symlink, UTF-8 safe). */
+	tailLog(idOrName: string, maxBytes: number): Promise<LogTailRead>;
 	stop(idOrName: string, graceMs?: number): Promise<StopResult>;
 	/**
 	 * Restart after `prepare` authorizes the replacement launch, and the
 	 * freshly resolved `launchGate` for THIS call. Both run BEFORE the running
 	 * process is stopped, so a refused authorization (or a gate whose owner
 	 * no longer matches the process's) leaves the live service untouched.
-	 * Restarts never reuse the gate captured at the original start.
+	 * Restarts never reuse the gate captured at the original start. Pass `null` when
+	 * the owning session's current live policy is explicitly unsandboxed (no gate).
 	 */
-	restart(idOrName: string, prepare?: () => Promise<void> | void, launchGate?: LaunchGate): Promise<ProcessInfo>;
+	restart(idOrName: string, prepare?: () => Promise<void> | void, launchGate?: LaunchGate | null): Promise<ProcessInfo>;
 	wait(idOrName: string, options: WaitOptions): string;
 	cancelWait(waitId: string): boolean;
 	detach(idOrName: string): ProcessInfo;

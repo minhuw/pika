@@ -45,8 +45,36 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 			sandboxAdapter,
 			sandboxRequired,
 		);
+	// Child sessions keep their own sandbox authority pairing: register their session object and
+	// gate resolver so controlling a child-owned process preserves that child's live policy.
+	const childGateHook = host
+		? {
+				name: "processes",
+				extensionFactory: (childPi: ExtensionAPI) => {
+					const childGateForSession = async (sessionObject: object): Promise<LaunchGate | undefined> =>
+						resolveLaunchGateForSession(
+							childPi.events as unknown as Parameters<typeof resolveLaunchGateForSession>[0],
+							sessionObject,
+							sandboxAdapter,
+							sandboxRequired,
+						);
+					childPi.on("session_start", (_event, childCtx) => {
+						const sid = childCtx.sessionManager?.getSessionId?.();
+						if (!sid) return;
+						state.sessionObjects.set(sid, (childCtx as unknown as { sessionManager?: object }).sessionManager ?? childCtx);
+						state.gateResolvers.set(sid, childGateForSession);
+					});
+					childPi.on("session_shutdown", (_event, childCtx) => {
+						const sid = childCtx.sessionManager?.getSessionId?.();
+						if (!sid) return;
+						state.sessionObjects.delete(sid);
+						state.gateResolvers.delete(sid);
+					});
+				},
+			}
+		: undefined;
 	registerTools(pi, getManager, state, gateForSession);
-	registerPsCommand(pi, getManager, state);
+	registerPsCommand(pi, getManager, state, gateForSession);
 	// Every session but the root is a child (see SharedState.root).
 	registerBash(pi, getManager, () => state.root !== instance, undefined, gateForSession);
 	registerBashGuard(pi);
@@ -57,15 +85,26 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 			state.root = instance;
 			state.handoff = false;
 		}
+		if (state.root === instance && host) host.childSessionHooks.sync("processes", childGateHook, true);
 		close?.();
-		const notifier = createNotifier(pi, ctx, ctx.sessionManager.getSessionId(), state);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const sessionObject = (ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx;
+		if (state.root === instance) {
+			if (state.rootSessionId && state.rootSessionId !== sessionId) {
+				state.sessionObjects.delete(state.rootSessionId);
+				state.gateResolvers.delete(state.rootSessionId);
+			}
+			state.rootSessionId = sessionId;
+		}
+		state.sessionObjects.set(sessionId, sessionObject);
+		state.gateResolvers.set(sessionId, gateForSession);
+		const notifier = createNotifier(pi, ctx, sessionId, state);
 		const unsub = state.manager!.subscribe((ev) => (ev.type === "changed" ? announceChange(pi.events) : notifier.handle(ev)));
 		const stopFooter = serveFooter(pi.events, () => state.manager);
 		// Single activeDescendants registration: live managed processes (services,
 		// tasks, promoted foreground bash) count once toward idle hibernation.
 		const disposeDescendants = host?.activeDescendants.register("processes", () => (state.manager ? state.manager.list().filter((p) => p.status === "starting" || p.status === "running" || p.status === "ready" || p.status === "stopping").length : 0));
 		announceChange(pi.events);
-		const sessionObject = (ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx;
 		const unbindSandbox = bindSandboxExecutor(
 			pi.events as unknown as Parameters<typeof bindSandboxExecutor>[0],
 			sessionObject,
@@ -77,9 +116,11 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 	pi.on("session_shutdown", async (event, ctx) => {
 		close?.();
 		close = undefined;
+		const sessionId = ctx.sessionManager.getSessionId();
+		state.sessionObjects.delete(sessionId);
+		state.gateResolvers.delete(sessionId);
 		if (state.root !== instance) {
 			if (event.reason === "quit" && state.manager) {
-				const sessionId = ctx.sessionManager.getSessionId();
 				for (const [waitId, owner] of state.waits) {
 					if (owner !== sessionId) continue;
 					state.waits.delete(waitId);
@@ -89,9 +130,13 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 			return;
 		}
 		if (event.reason !== "quit") { state.handoff = true; return; }
+		if (host) host.childSessionHooks.sync("processes", childGateHook, false);
 		const manager = state.manager!;
 		state.manager = undefined;
 		state.root = undefined;
+		state.rootSessionId = undefined;
+		state.sessionObjects.clear();
+		state.gateResolvers.clear();
 		state.waits.clear();
 		await manager.shutdown();
 	});

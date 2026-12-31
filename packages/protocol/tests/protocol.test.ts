@@ -7,7 +7,7 @@ import {
 	finishClientHandshake, finishNodeHandshake, fromBase64Url, GC_KINDS, GC_LIMITS, GC_REASONS, GC_RUN_STATUSES, GC_STATES, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
 	isAgentContextUsage, isAgentControllerInfo, isAgentExecFloor, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
-	isAgentPrewarmResult, isAgentRecentStep, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
+	isAgentPrewarmResult, isAgentProcessControlResult, isAgentProcessInfo, isAgentRecentStep, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isAttentionClosedEntry, isAttentionItem,
 	isAttentionItemKind, isAttentionItemPriority, isAttentionItemSource, isAttentionItemState,
 	isAttentionListResponse, isAttentionResolveRequest, isBrowserInspectBox, isBrowserInspectResult,
@@ -15,6 +15,7 @@ import {
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
 	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, MAGPIE_IMAGES_CAPABILITY, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, NODE_GC_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
+	PROCESS_CONTROL_ACTIONS, PROCESS_CONTROL_CAPABILITY, PROCESS_CONTROL_DEFAULT_TAIL_BYTES, PROCESS_CONTROL_MAX_TAIL_BYTES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
 	parseClientToServer, parseLspMethodResult, parseLspReply, parseNodeMessage, parseNodeToServer, parseSocketHello,
@@ -465,7 +466,7 @@ describe("checkouts", () => {
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
 			"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1", "node-gc",
+			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1", "node-gc", "process-control",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -974,6 +975,53 @@ describe("checkouts", () => {
 		], [
 			{ data: b64(4), offset: -1, totalBytes: 4, eof: true },
 			{ data: b64(4), offset: 0, totalBytes: 4 },
+		]);
+	});
+
+	it("validates capability-gated agent.process requests and results", () => {
+		expect(PROCESS_CONTROL_CAPABILITY).toBe("process-control");
+		expect(CAPABILITIES).toContain(PROCESS_CONTROL_CAPABILITY);
+		expect(PROCESS_CONTROL_ACTIONS).toEqual(["stop", "restart", "logs"]);
+		expect(PROCESS_CONTROL_DEFAULT_TAIL_BYTES).toBe(16_384);
+		expect(PROCESS_CONTROL_MAX_TAIL_BYTES).toBe(65_536);
+		expectParsed(parseClientMessage, [
+			{ type: "agent.process", id: "pr1", agentId: "a1", processId: "p_ab12", action: "stop" },
+			{ type: "agent.process", id: "pr2", agentId: "a1", processId: "p_ab12", action: "restart" },
+			{ type: "agent.process", id: "pr3", agentId: "a1", processId: "p_ab12", action: "logs" },
+			{ type: "agent.process", id: "pr4", agentId: "a1", processId: "p_ab12", action: "logs", tailBytes: 16_384 },
+			{ type: "agent.process", id: "pr5", agentId: "a1", processId: "p_ab12", action: "logs", tailBytes: 65_536 },
+		], [
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "p_ab12", action: "kill" },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "p_ab12" },
+			{ type: "agent.process", id: "pr6", agentId: "bad id", processId: "p_ab12", action: "stop" },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "", action: "stop" },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "bad\nid", action: "stop" },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "x".repeat(129), action: "stop" },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "p_ab12", action: "logs", tailBytes: 0 },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "p_ab12", action: "logs", tailBytes: 65_537 },
+			{ type: "agent.process", id: "pr6", agentId: "a1", processId: "p_ab12", action: "logs", tailBytes: 1.5 },
+		]);
+		const processInfo = {
+			id: "p_ab12", name: "dev", command: "npm run dev", cwd: "/tmp/project", owner: "sess_1",
+			status: "ready", kind: "service", urls: ["http://127.0.0.1:5173"], startedAt: now, restarts: 0, pid: 4242,
+		};
+		expectPred(isAgentProcessInfo, [
+			processInfo,
+			{ ...processInfo, status: "exited", exitCode: 1, signal: null, endedAt: now },
+		], [
+			{ ...processInfo, id: "" },
+			{ ...processInfo, kind: "other" },
+			{ ...processInfo, startedAt: -1 },
+			{ ...processInfo, urls: Array.from({ length: 5 }, () => "http://127.0.0.1:5173") },
+		]);
+		expectPred(isAgentProcessControlResult, [
+			{ ok: true, process: processInfo },
+			{ ok: true, process: processInfo, logs: "tail\n", truncated: true, nextCursor: 12 },
+		], [
+			{ ok: false, process: processInfo },
+			{ ok: true, logs: "x".repeat(PROCESS_CONTROL_MAX_TAIL_BYTES + 1) },
+			{ ok: true, process: { ...processInfo, id: "" } },
+			{ ok: true, truncated: "yes" },
 		]);
 	});
 

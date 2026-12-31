@@ -7,11 +7,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { groupAlive, pidAlive, signalGroup, spawnWatchdog, terminateGroup } from "./core/group.ts";
 import { LogFile, openPrivateAppend } from "./core/logfile.ts";
 import { httpUp, pollUntil, tcpOpen } from "./core/probes.ts";
-import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/text.ts";
+import { compilePattern, findLocalUrls, LineSplitter, redactCommandSecrets, urlPort } from "./core/text.ts";
 import { assertTimerLimit } from "./core/timeout.ts";
 import { isLiveStatus } from "./types.ts";
 import type { GroupHold, PreparedLaunch, ShellLaunch } from "../../sandbox-contract.ts";
-import type { LogQuery, LogRead, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, StopResult, WaitOptions } from "./types.ts";
+import type { LogQuery, LogRead, LogTailRead, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, StopResult, WaitOptions } from "./types.ts";
 
 const DEFAULTS = { maxLive: 16, maxExited: 32, maxLogBytes: 32 * 1024 * 1024, retentionMs: 7 * 86_400_000, errorCooldownMs: 30_000, graceMs: 3000, readySec: 120, waitSec: 600 };
 const TIMINGS = { startSettleMs: 150, closeGraceMs: 2000, leftoverPauseMs: 100, leftoverPollMs: 20, leftoverGraceMs: 1000 };
@@ -190,20 +190,25 @@ function createManagerCore(options: ManagerOptions) {
 		return prepared;
 	}
 
-	function launch(record: ProcessRecord, kind: "start" | "restart" = "start", carried?: PreparedLaunch | null): Promise<void> {
+	function launch(record: ProcessRecord, kind: "start" | "restart" = "start", carried?: PreparedLaunch | null, gateResolved = false): Promise<void> {
 		return trackInFlight(async () => {
 			assertNotShuttingDown();
 			const { options: start, plan } = record;
 			const shellLaunch = shellLaunchFor(start);
 			let prepared = carried;
 			if (prepared === undefined) {
-				const gate = gateFor(start);
-				if (gate) prepared = await prepareChecked(gate, { kind, command: start.command, cwd: start.cwd }, shellLaunch);
-				else if (options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to spawn an unsandboxed process.");
+				if (!gateResolved) {
+					const gate = gateFor(start);
+					if (gate) prepared = await prepareChecked(gate, { kind, command: start.command, cwd: start.cwd }, shellLaunch);
+					else if (options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to spawn an unsandboxed process.");
+				} else if (options.sandboxRequired) {
+					throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to spawn an unsandboxed process.");
+				}
 			}
 			if (prepared === null) throw new Error("Launch gate returned no prepared launch; refusing to spawn.");
 			const launchSpec = prepared ? checkedPreparedLaunch(prepared, shellLaunch.env) : shellLaunch;
 			if (prepared) record.info.sandboxKey = prepared.key;
+			else delete record.info.sandboxKey;
 			let hold: GroupHold | undefined;
 			let holdFinished = false;
 			const finishHold = async (outcome: "not-started" | "gone" | "unknown"): Promise<void> => {
@@ -232,20 +237,20 @@ function createManagerCore(options: ManagerOptions) {
 			const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 			try {
 				await new Promise<void>((resolve, reject) => {
-					const onError = (error: Error) => reject(new Error(`Failed to start "${start.command}" in ${start.cwd}: ${error.message}`));
+					const onError = (error: Error) => reject(new Error(`Failed to start "${redactCommandSecrets(start.command)}" in ${start.cwd}: ${error.message}`));
 					child.once("error", onError);
 					child.once("spawn", () => { child.off("error", onError); resolve(); });
 				});
 			} catch (error) { await finishHold("not-started"); releaseSpawn(); throw error; }
 			const pid = child.pid;
-			if (pid === undefined) { await finishHold("not-started"); releaseSpawn(); throw new Error(`Spawned "${start.command}" without a pid.`); }
+			if (pid === undefined) { await finishHold("not-started"); releaseSpawn(); throw new Error(`Spawned "${redactCommandSecrets(start.command)}" without a pid.`); }
 			if (hold) {
 				try { await hold.started(pid); }
 				catch (error) {
 					try { if ((await terminateGroup(pid, DEFAULTS.graceMs)) !== "stuck") await exited; } catch {}
 					await finishHold(groupAlive(pid) ? "unknown" : "gone");
 					releaseSpawn(pid);
-					throw new Error(`Failed to record the sandbox launch hold for "${start.command}" in ${start.cwd}: ${(error as Error).message}`);
+					throw new Error(`Failed to record the sandbox launch hold for "${redactCommandSecrets(start.command)}" in ${start.cwd}: ${(error as Error).message}`);
 				}
 			}
 			if (shuttingDown) {
@@ -442,16 +447,17 @@ function createManagerCore(options: ManagerOptions) {
 		return run.stopping;
 	}
 
-	async function restartRecord(record: ProcessRecord, prepare?: () => Promise<void> | void, freshGate?: import("../../sandbox-contract.ts").LaunchGate): Promise<ProcessInfo> {
+	async function restartRecord(record: ProcessRecord, prepare?: () => Promise<void> | void, freshGate?: import("../../sandbox-contract.ts").LaunchGate | null): Promise<ProcessInfo> {
 		assertNotShuttingDown();
 		// Authorization first: a refused replacement must never kill the live service.
 		if (prepare) await prepare();
 		assertNotShuttingDown();
-		// THIS call's freshly resolved gate only; the gate captured at the
-		// original start may be stale after a sandbox switch toggle. Prepared
-		// (and strictly validated) before the stop; commit() revalidates under
-		// lock immediately before spawning.
-		const gate = freshGate ?? options.launchGate;
+		// THIS call's freshly resolved live gate only; the gate captured at the
+		// original start may be stale after a sandbox switch toggle (ON→OFF must
+		// not reuse the old gate). `null` explicitly means the current policy is
+		// unsandboxed. Prepared (and strictly validated) before the stop; commit()
+		// revalidates under lock immediately before spawning.
+		const gate = freshGate === null ? undefined : (freshGate ?? options.launchGate);
 		let preparedRestart: PreparedLaunch | undefined;
 		if (gate) preparedRestart = await prepareChecked(gate, { kind: "restart", command: record.options.command, cwd: record.options.cwd }, shellLaunchFor(record.options));
 		else if (options.sandboxRequired) throw new Error("Sandbox confinement is required but no launch gate is configured; refusing to restart unsandboxed.");
@@ -474,7 +480,7 @@ function createManagerCore(options: ManagerOptions) {
 				record.log.append(Buffer.from(`${record.lastByte === undefined || record.lastByte === 10 ? "" : "\n"}--- restart ${record.info.restarts} ---\n`));
 				record.lastByte = 10;
 				record.info.logBytes = record.log.bytes;
-				try { await launch(record, "restart", preparedRestart); }
+				try { await launch(record, "restart", preparedRestart, true); }
 				catch (error) { await closeLogQuietly(record); throw error; }
 				return snapshot(record);
 			});
@@ -505,7 +511,7 @@ function createManagerCore(options: ManagerOptions) {
 				);
 				if (twin) {
 					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd || twin.options.owner !== start.owner || (twin.info.sandboxKey ?? "") !== (preparedKey ?? start.sandboxKey ?? "")) {
-						throw new Error(`Process "${twin.info.name}" is already running "${twin.options.command}" in ${twin.options.cwd}; stop it or pick another name.`);
+						throw new Error(`Process "${twin.info.name}" is already running "${redactCommandSecrets(twin.options.command)}" in ${twin.options.cwd}; stop it or pick another name.`);
 					}
 					return { process: snapshot(twin), reused: true };
 				}
@@ -542,6 +548,10 @@ function createManagerCore(options: ManagerOptions) {
 			const record = find(idOrName);
 			await record.log.flush();
 			return record.log.read(query, !isLiveStatus(record.info.status));
+		},
+		async tailLog(idOrName: string, maxBytes: number): Promise<LogTailRead> {
+			const record = find(idOrName);
+			return record.log.tail(maxBytes);
 		},
 		stop: (idOrName, graceMs = DEFAULTS.graceMs) => stop(find(idOrName), graceMs),
 		async restart(idOrName, prepare, launchGate) { assertNotShuttingDown(); return restartRecord(find(idOrName), prepare, launchGate); },

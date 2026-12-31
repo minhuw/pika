@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { cleanLine } from "./core/text.ts";
 import { exitDescription, isLive, processTable } from "./format.ts";
 import { sharedState, withUserStop, type SharedState } from "./state.ts";
-import type { ProcessInfo, ProcessManager } from "./types.ts";
+import type { LaunchGate, ProcessInfo, ProcessManager } from "./types.ts";
 
 export const LOG_LINES = 100;
 export const CLEAR = "Clear finished";
@@ -17,6 +17,7 @@ export function registerPsCommand(
 	pi: ExtensionAPI,
 	manager: () => ProcessManager,
 	state: SharedState = sharedState(),
+	gateForSession?: (sessionObject: object) => Promise<LaunchGate | undefined>,
 ): void {
 	pi.registerCommand("ps", {
 		description: "Managed processes: logs, restart, stop, clear finished",
@@ -38,7 +39,8 @@ export function registerPsCommand(
 				const lines = (await manager().logs(proc.id, { tail: LOG_LINES })).lines.map(cleanLine);
 				ctx.ui.notify(`${proc.name} · ${proc.logPath}\n${lines.join("\n") || "(no output)"}`, "info");
 			} else if (action === ACTIONS.restart) {
-				const restarted = await withUserStop(proc.id, () => manager().restart(proc.id), state);
+				const gate = gateForSession ? ((await gateForSession((ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx)) ?? null) : undefined;
+				const restarted = await withUserStop(proc.id, () => manager().restart(proc.id, undefined, gate), state);
 				ctx.ui.notify(`Restarted ${restarted.name} (pid ${restarted.pid ?? "-"}).`, "info");
 			} else if (action === ACTIONS.stop && (await ctx.ui.confirm("Stop process", `Stop ${proc.name} (${proc.command})?`))) {
 				const result = await withUserStop(proc.id, () => manager().stop(proc.id), state);

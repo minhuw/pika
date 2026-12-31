@@ -166,6 +166,9 @@ export type ErrorCode = typeof ERROR_CODES[number];
  *
  * `magpie-images`: the node has a configured Magpie gateway connection and answers `images.listModels`, `images.generate`,
  * `images.read`, and `images.release` without exposing its credentials.
+ *
+ * `process-control`: the node answers `agent.process` (`stop`, `restart`, and a bounded, redacted `logs` tail) for a
+ * managed process owned by the target agent's current session or one of its active child sessions.
  */
 export const DOCUMENTS_CAPABILITY = "documents";
 export const MESSAGE_ID_CAPABILITY = "message-id";
@@ -175,10 +178,12 @@ export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
 /** Offered besides `CAPABILITIES` while a Magpie gateway connection is configured on this node. */
 export const MAGPIE_IMAGES_CAPABILITY = "magpie-images";
+/** Offered by nodes that answer capability-gated `agent.process` (`stop` / `restart` / bounded `logs`). */
+export const PROCESS_CONTROL_CAPABILITY = "process-control";
 /** Advertised ONLY in owner E2E `welcome.capabilities` (never over `/api/node/ws` or Cloud control). */
 export const NODE_GC_CAPABILITY = "node-gc";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY, NODE_GC_CAPABILITY,
+	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY, NODE_GC_CAPABILITY, PROCESS_CONTROL_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -2014,6 +2019,36 @@ const agentUiResponseSchema = s.union(
 export type AgentUIResponse = Infer<typeof agentUiResponseSchema>;
 export interface AgentCommandResponse { command: string; data?: Record<string, unknown> }
 
+/** Actions accepted by capability-gated `agent.process`. */
+export const PROCESS_CONTROL_ACTIONS = ["stop", "restart", "logs"] as const;
+export type ProcessControlAction = typeof PROCESS_CONTROL_ACTIONS[number];
+export const PROCESS_CONTROL_DEFAULT_TAIL_BYTES = 16_384;
+export const PROCESS_CONTROL_MAX_TAIL_BYTES = 65_536;
+
+const processControlActionSchema = s.lit(...PROCESS_CONTROL_ACTIONS);
+
+/** Bounded, host-path-free projection of a managed process returned by `agent.process`. */
+const agentProcessInfoSchema = s.obj({
+	id: text(128), name: text(128), command: text(2_048), cwd: text(1_024), owner: text(128),
+	status: text(24), kind: s.lit("service", "task"), urls: s.arr(text(1_024), 4),
+	startedAt: time, restarts: int(0),
+	pid: s.opt(int(0)),
+	readyAt: s.opt(time), endedAt: s.opt(time), exitCode: s.opt(exitCode), signal: s.opt(exitSignal),
+	logBytes: s.opt(int(0)),
+});
+export type AgentProcessInfo = Infer<typeof agentProcessInfoSchema>;
+export const isAgentProcessInfo = s.guard(agentProcessInfoSchema);
+
+const agentProcessControlResultSchema = s.obj({
+	ok: s.lit(true),
+	process: s.opt(agentProcessInfoSchema),
+	logs: s.opt(str(PROCESS_CONTROL_MAX_TAIL_BYTES)),
+	truncated: s.opt(s.bool),
+	nextCursor: s.opt(int(0)),
+});
+export type AgentProcessControlResult = Infer<typeof agentProcessControlResultSchema>;
+export const isAgentProcessControlResult = s.guard(agentProcessControlResultSchema);
+
 const agentEventVariants = {
 	message_update: s.obj(
 		{ agentId: id, messageId: safeId, contentIndex: int(0), kind: label(64), delta: str(LIMITS.maxAgentEventBytes), toolName: s.opt(label(128)) },
@@ -2732,6 +2767,12 @@ const requestSchemas = {
 	"agent.context_details": s.obj({ agentId: id, category: s.opt(agentContextCategorySchema) }),
 	"agent.detach": byAgentId,
 	"agent.command": s.obj({ agentId: id, command: agentCommandSchema }),
+	"agent.process": s.obj({
+		agentId: id,
+		processId: label(128),
+		action: processControlActionSchema,
+		tailBytes: s.opt(int(1, PROCESS_CONTROL_MAX_TAIL_BYTES)),
+	}),
 	"agent.respond": s.obj({ agentId: id, requestId, response: agentUiResponseSchema }),
 	"agent.archive": s.obj({ agentId: id, archived: s.bool, pinned: s.opt(s.bool) }),
 	"agent.dismiss_interruption": byAgentId,
@@ -3078,6 +3119,7 @@ export interface Results {
 	"agent.context_details": AgentContextDetailsResult;
 	"agent.detach": Empty;
 	"agent.command": { response: AgentCommandResponse; agent?: AgentInfo };
+	"agent.process": AgentProcessControlResult;
 	"agent.respond": { agent: AgentInfo };
 	"agent.archive": { agent: AgentInfo };
 	"agent.dismiss_interruption": { agent: AgentInfo };

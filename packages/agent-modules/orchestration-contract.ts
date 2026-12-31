@@ -77,6 +77,26 @@ export function isOrchestrationWorkerActive(status: OrchestrationWorkerStatus): 
 	return ACTIVE_WORKER_STATUS_SET.has(status);
 }
 
+/** Active child/worker session ids present in an orchestration snapshot (visible workers/steps/advisors only). */
+export function activeOrchestrationChildSessionIds(snapshot: OrchestrationStateSnapshot | undefined): string[] {
+	if (!snapshot) return [];
+	const ids = new Set<string>();
+	for (const worker of snapshot.workers ?? []) {
+		if (worker.sessionId && isOrchestrationWorkerActive(worker.status) && worker.finishedAt === undefined) ids.add(worker.sessionId);
+	}
+	for (const run of snapshot.herderRuns ?? []) {
+		for (const step of run.steps ?? []) {
+			if (step.sessionId && (step.running || step.status === "running")) ids.add(step.sessionId);
+		}
+	}
+	for (const council of snapshot.councils ?? []) {
+		for (const advisor of council.advisors ?? []) {
+			if (advisor.sessionId && (advisor.running || advisor.status === "running")) ids.add(advisor.sessionId);
+		}
+	}
+	return [...ids];
+}
+
 /** Constructs an empty v1 orchestration snapshot for `sessionId`. */
 export function createEmptyOrchestrationSnapshot(
 	sessionId: string,

@@ -424,6 +424,7 @@ export class WorkerRuntime {
 	private readonly records = new Map<string, WorkerRecord>();
 	private readonly recordsBySession = new Map<string, Set<string>>();
 	private readonly hiddenArenaRecords = new Map<string, WorkerRecord>();
+	private readonly liveSessionListeners = new Set<(ownerSessionId: string) => void>();
 	private readonly settledOrder = new Set<string>();
 	private readonly retainedSessions = new Map<string, RetainedSessionEntry>();
 	private readonly depthSemaphores = new Map<number, DepthSemaphoreSlot>();
@@ -688,6 +689,41 @@ export class WorkerRuntime {
 		}
 	}
 
+	subscribeLiveSessions(listener: (ownerSessionId: string) => void): () => void {
+		this.liveSessionListeners.add(listener);
+		return () => {
+			this.liveSessionListeners.delete(listener);
+		};
+	}
+
+	private notifyLiveSessions(ownerSessionId: string): void {
+		for (const listener of [...this.liveSessionListeners]) {
+			try {
+				listener(ownerSessionId);
+			} catch {
+				// Live-session listeners must never break worker lifecycle transitions.
+			}
+		}
+	}
+
+	/** Live child session ids (visible workers + hidden Arena candidates) for `ownerSessionId`. */
+	liveChildSessionIds(ownerSessionId: string): string[] {
+		const ids = new Set<string>();
+		const add = (rec: WorkerRecord | undefined) => {
+			if (!rec || !isOrchestrationWorkerActive(rec.worker.status) || rec.worker.finishedAt !== undefined) return;
+			const sid = rec.worker.sessionId;
+			if (typeof sid === "string" && sid.length > 0) ids.add(sid);
+		};
+		const workerIds = this.recordsBySession.get(ownerSessionId);
+		if (workerIds) {
+			for (const id of workerIds) add(this.records.get(id));
+		}
+		for (const rec of this.hiddenArenaRecords.values()) {
+			if (rec.ownerSessionId === ownerSessionId) add(rec);
+		}
+		return [...ids];
+	}
+
 	getWorker(workerId: string): OrchestrationWorker | undefined {
 		const rec = this.records.get(workerId);
 		return rec ? cloneWorker(rec.worker) : undefined;
@@ -833,7 +869,7 @@ export class WorkerRuntime {
 	resume(workerId: string, prompt: string, options: ResumeWorkerOptions = {}): WorkerHandle {
 		const record = this.records.get(workerId);
 		if (!record) throw new Error(`Unknown worker "${workerId}".`);
-		if (isOrchestrationWorkerActive(record.worker.status)) {
+		if (isOrchestrationWorkerActive(record.worker.status) && record.worker.finishedAt === undefined) {
 			throw new Error(`Worker "${workerId}" is currently ${record.worker.status}; use steer instead of resume.`);
 		}
 		if (isCouncilRoleName(record.roleDefinition.name) && options.model !== undefined && options.model !== record.roleDefinition.model) {
@@ -857,6 +893,7 @@ export class WorkerRuntime {
 		record.worker.activeTool = undefined;
 		record.worker.updatedAt = now;
 		if (options.model) record.worker.model = options.model;
+		this.notifyLiveSessions(record.ownerSessionId);
 
 		const request: WorkerSpawnRequest = {
 			ownerSessionId: record.ownerSessionId,
@@ -977,6 +1014,7 @@ export class WorkerRuntime {
 		if (!root) return [];
 		const targetIds = this.collectSubtree(workerId);
 		const stopped: string[] = [];
+		const touchedOwners = new Set<string>();
 		for (const id of targetIds) {
 			const rec = this.records.get(id);
 			if (!rec) continue;
@@ -993,6 +1031,7 @@ export class WorkerRuntime {
 				if (rec.liveSession && typeof rec.liveSession.abort === "function") {
 					void Promise.resolve(rec.liveSession.abort()).catch(() => {});
 				}
+				touchedOwners.add(rec.ownerSessionId);
 				this.emit({
 					type: "updated",
 					ownerSessionId: rec.ownerSessionId,
@@ -1001,6 +1040,7 @@ export class WorkerRuntime {
 				});
 			}
 		}
+		for (const owner of touchedOwners) this.notifyLiveSessions(owner);
 		return stopped;
 	}
 
@@ -1036,6 +1076,7 @@ export class WorkerRuntime {
 			channel.outbox.dispose();
 			this.channels.delete(ownerSessionId);
 		}
+		this.notifyLiveSessions(ownerSessionId);
 		await Promise.allSettled(disposals);
 	}
 
@@ -1045,6 +1086,7 @@ export class WorkerRuntime {
 		const rec = this.records.get(workerId);
 		const sess = retained ?? rec?.liveSession;
 		if (rec) rec.liveSession = undefined;
+		if (rec) this.notifyLiveSessions(rec.ownerSessionId);
 		if (!sess) return;
 		await shutdownSession(sess);
 	}
@@ -1165,6 +1207,7 @@ export class WorkerRuntime {
 						}
 					}
 					record.worker.updatedAt = Date.now();
+					this.notifyLiveSessions(record.ownerSessionId);
 					emitVisible({
 						type: "updated",
 						ownerSessionId: record.ownerSessionId,
@@ -1346,6 +1389,7 @@ export class WorkerRuntime {
 			if (record.abortController === abortController) record.abortController = undefined;
 			if (record.executionId === executionId) record.activePromise = undefined;
 			if (isArena) this.hiddenArenaRecords.delete(record.worker.id);
+			this.notifyLiveSessions(record.ownerSessionId);
 		}
 	}
 

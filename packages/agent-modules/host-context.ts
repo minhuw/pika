@@ -542,6 +542,10 @@ export interface OrchestrationHostBridge {
 	dispatchCommand(sessionId: string, command: OrchestrationControlCommand): Promise<OrchestrationCommandResult>;
 	stopTarget(sessionId: string, target: OrchestrationStopTarget): Promise<OrchestrationStopResult>;
 	countActive(sessionId?: string): number;
+	/** Live child session ids (visible workers + hidden Foreman Arena candidates) owned by `sessionId`. */
+	liveChildSessionIds?(sessionId: string): string[];
+	/** Subscribes to live child session id changes for an owner session. */
+	subscribeLiveChildSessionIds?(listener: (ownerSessionId: string) => void): () => void;
 }
 
 // ---------------------------------------------------------------------------

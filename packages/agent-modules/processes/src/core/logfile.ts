@@ -8,6 +8,70 @@ const DEFAULT_MAX_BYTES = 32 * 1024;
 const TAIL_BLOCK = 64 * 1024;
 const MAX_TAIL_SCAN = 8 * 1024 * 1024;
 const WRITE_BATCH_BYTES = 64 * 1024;
+const MAX_TAIL_READ_BYTES = 65_536;
+const LOG_TAIL_LOOKBEHIND_BYTES = 4_096;
+
+export interface LogTailRead {
+	text: string;
+	truncated: boolean;
+	nextCursor: number;
+	totalBytes: number;
+}
+
+interface TailSegment {
+	path: string;
+	globalStart: number;
+	globalEnd: number;
+}
+
+async function openRegularLogHandle(filePath: string): Promise<fs.promises.FileHandle> {
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+			throw new Error("Log file is a symbolic link; refusing to read it.");
+		}
+		throw error;
+	}
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new Error("Log file is not a regular file; refusing to read it.");
+		return handle;
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
+async function readRegularLogRange(filePath: string, offset: number, length: number): Promise<Buffer> {
+	if (length <= 0) return Buffer.alloc(0);
+	const handle = await openRegularLogHandle(filePath);
+	try {
+		const buffer = Buffer.alloc(length);
+		let readOffset = 0;
+		while (readOffset < length) {
+			const { bytesRead } = await handle.read(buffer, readOffset, length - readOffset, offset + readOffset);
+			if (bytesRead <= 0) throw new Error(`Short read from ${filePath}: ${readOffset} of ${length} bytes at ${offset}.`);
+			readOffset += bytesRead;
+		}
+		return buffer;
+	} finally {
+		await handle.close().catch(() => {});
+	}
+}
+
+/** Reads a bounded window across retained rotated + current log segments with O_NOFOLLOW + fstat checks. */
+async function readTailWindow(segments: readonly TailSegment[], windowStart: number, windowEnd: number): Promise<Buffer> {
+	const parts: Buffer[] = [];
+	for (const segment of segments) {
+		const from = Math.max(windowStart, segment.globalStart);
+		const to = Math.min(windowEnd, segment.globalEnd);
+		if (from >= to) continue;
+		parts.push(await readRegularLogRange(segment.path, from - segment.globalStart, to - from));
+	}
+	return parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+}
 
 const trimNl = (buf: Buffer) => (buf.at(-1) === 10 ? buf.subarray(0, -1) : buf);
 
@@ -117,6 +181,34 @@ export class LogFile {
 			if (this.removed || this.diskEnd >= target || this.pending.length === 0) break;
 			this.startDrain();
 		}
+	}
+
+	/**
+	 * Reads a bounded tail window (clampedTailBytes + 4096 lookbehind) across retained rotated + current
+	 * log segments, decoding on a UTF-8 boundary and reporting monotonic total-offset cursor/truncation.
+	 */
+	async tail(maxBytes: number, lookbehindBytes = LOG_TAIL_LOOKBEHIND_BYTES): Promise<LogTailRead> {
+		await this.flush();
+		const limit = Math.max(1, Math.min(MAX_TAIL_READ_BYTES, Math.floor(Number.isFinite(maxBytes) ? maxBytes : MAX_TAIL_READ_BYTES)));
+		const lookbehind = Math.max(0, Math.floor(Number.isFinite(lookbehindBytes) ? lookbehindBytes : 0));
+		const retainedStart = this.retainedStart;
+		const totalEnd = this.currentStart + this.diskSize;
+		const totalBytes = Math.max(0, totalEnd - retainedStart);
+		const windowSize = Math.min(totalBytes, limit + lookbehind);
+		const windowStart = totalEnd - windowSize;
+		const segments: TailSegment[] = [];
+		if (this.previousStart !== undefined && this.previousStart < this.currentStart && windowStart < this.currentStart) {
+			segments.push({ path: `${this.path}.1`, globalStart: this.previousStart, globalEnd: this.currentStart });
+		}
+		if (this.currentStart < totalEnd && windowStart < totalEnd) {
+			segments.push({ path: this.path, globalStart: this.currentStart, globalEnd: totalEnd });
+		}
+		const buffer = windowSize > 0 ? await readTailWindow(segments, windowStart, totalEnd) : Buffer.alloc(0);
+		let slice = buffer;
+		let skip = 0;
+		while (skip < slice.length && (slice[skip]! & 0xc0) === 0x80) skip++;
+		if (skip > 0) slice = slice.subarray(skip);
+		return { text: slice.toString("utf8"), truncated: windowStart > retainedStart, nextCursor: totalEnd, totalBytes };
 	}
 
 	async close(): Promise<void> {
@@ -470,7 +562,7 @@ function readSlice(filePath: string, position: number, length: number, fds?: Rea
 	let fd = fds && slot ? fds[slot] : undefined;
 	const ownFd = fd === undefined;
 	if (ownFd) {
-		fd = fs.openSync(filePath, "r");
+		fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
 		if (fds && slot) fds[slot] = fd;
 	}
 	try {

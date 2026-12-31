@@ -61,6 +61,14 @@ import {
 	resolveRuntimeManifest,
 } from "@pika/agent-modules/manifest";
 import {
+	controlProcess,
+	ProcessControlError,
+	type SharedState as ProcessesSharedState,
+} from "@pika/agent-modules/processes";
+import { activeOrchestrationChildSessionIds } from "@pika/agent-modules/orchestration-contract";
+import type { LaunchGate } from "@pika/agent-modules/sandbox-contract";
+import {
+	isAgentProcessInfo,
 	isServiceTier,
 	LIMITS,
 	sanitize,
@@ -73,6 +81,7 @@ import {
 	type AgentImage,
 	type AgentInitialPrompt,
 	type AgentKind,
+	type AgentProcessControlResult,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
 	type AgentTelemetrySnapshot,
@@ -86,6 +95,7 @@ import {
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	type PendingAgentUIRequest,
+	type ProcessControlAction,
 	type ServiceTier,
 	type StopTaskTarget,
 } from "@pika/protocol/protocol";
@@ -198,6 +208,7 @@ export type ParentToWorkerMessage =
 			command: AgentCommand;
 			cloudTurn?: { dataOnly?: boolean; resetMaxTurns?: boolean; botEpoch?: number };
 	  }
+	| { type: "process.control"; reqId: string; processId: string; action: ProcessControlAction; tailBytes?: number }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
 	| { type: "review.reply"; callId: string; reason?: string }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
@@ -242,6 +253,7 @@ interface WorkerSnapshotFields {
 	availableCommands?: AgentSlashCommand[];
 	activeDescendants?: number;
 	subagents?: number;
+	liveChildSessionIds?: string[];
 	sandbox?: WorkerSandboxSnapshot;
 	rssBytes?: number;
 	heapUsedBytes?: number;
@@ -260,6 +272,7 @@ export type WorkerToParentMessage =
 	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
 	| ({ type: "status"; runState: string; sessionId?: string; turnEnd?: TurnEnd } & WorkerSnapshotFields)
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
+	| { type: "process.control_reply"; reqId: string; ok: boolean; data?: AgentProcessControlResult; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "review.call"; callId: string; request: ReviewCall }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
@@ -1135,6 +1148,52 @@ export function computeSubagents(host: AgentHostContext, sessionId: string | und
 	} catch {
 		return 0;
 	}
+}
+
+/** All live child session ids (visible workers + hidden Arena candidates) owned by `sessionId`. */
+export function liveChildSessionIdsFor(host: AgentHostContext, sessionId: string | undefined): string[] {
+	if (!sessionId) return [];
+	const bridge = host.orchestrationBridge;
+	if (typeof bridge?.liveChildSessionIds === "function") {
+		try {
+			const raw = bridge.liveChildSessionIds(sessionId);
+			if (Array.isArray(raw)) {
+				const ids = new Set<string>();
+				for (const sid of raw) {
+					if (typeof sid === "string" && sid.length > 0 && sid.length <= 128 && !CONTROL_CHARS_RE.test(sid)) ids.add(sid);
+				}
+				return [...ids];
+			}
+		} catch {
+			// Fall back to the visible orchestration snapshot below.
+		}
+	}
+	try {
+		return activeOrchestrationChildSessionIds(bridge?.getSnapshot(sessionId));
+	} catch {
+		return [];
+	}
+}
+
+/** Live-only process ownership set: current root session + currently live child sessions. */
+export function computeProcessOwners(host: AgentHostContext, rootSessionId: string | undefined): Set<string> | undefined {
+	if (!rootSessionId) return undefined;
+	const owners = new Set<string>([rootSessionId]);
+	for (const sid of liveChildSessionIdsFor(host, rootSessionId)) owners.add(sid);
+	return owners;
+}
+
+/** Sanitizes any `agent.process` error: redacts CLI/env secrets and replaces host log paths. */
+export function sanitizeProcessControlError(message: string, logPaths: ReadonlySet<string> = new Set()): string {
+	let out = redactSecrets(redactProcessCommandSecrets(message));
+	for (const logPath of logPaths) {
+		if (!logPath) continue;
+		out = out.split(`${logPath}.1`).join("[log]").split(logPath).join("[log]");
+	}
+	out = out.replace(/[^\s"'`]*[\\/]processes[\\/][^\s"'`]*\.log(?:\.1)?/g, "[log]");
+	const cleaned = sanitize(out).replace(/\s+/g, " ").trim();
+	if (!cleaned) return "Process control failed.";
+	return cleaned.length <= 1_024 ? cleaned : `${cleaned.slice(0, 1_023)}…`;
 }
 
 function toOrchestrationStopTarget(target: StopTaskTarget): { targetId: string; orchTarget: OrchestrationStopTarget } {
@@ -2096,8 +2155,6 @@ async function runWorkerMain(): Promise<void> {
 	let coalescer: DeltaCoalescer | undefined;
 	let processesBridge: ProcessesStateBridge | undefined;
 	let lastReportedLiveProcesses = 0;
-	let processOwnersRoot: string | undefined;
-	const processChildOwners = new Set<string>();
 	let telemetryTracker: AgentTelemetryTracker | undefined;
 	let telemetryBroadcaster: TelemetryBroadcaster | undefined;
 	let pendingInitialTelemetry: AgentTelemetrySnapshot | undefined;
@@ -2172,6 +2229,7 @@ async function runWorkerMain(): Promise<void> {
 	let unsubActiveDescendants: (() => void) | undefined;
 	let subscribedOrchestrationBridge: OrchestrationHostBridge | undefined;
 	let unsubOrchestration: (() => void) | undefined;
+	let unsubLiveChildSessions: (() => void) | undefined;
 	let subscribedSandboxBridge: SandboxHostBridge | undefined;
 	let unsubSandbox: (() => void) | undefined;
 	let emittedOrchestrationSeq = 0;
@@ -2188,47 +2246,9 @@ async function runWorkerMain(): Promise<void> {
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(host, runtime?.session.sessionId);
 
-	/** Active root session plus its child worker/herder/council session owners; reset on `/new` rotation. */
-	const currentProcessOwners = (): Set<string> | undefined => {
-		const rootSessionId = runtime?.session.sessionId;
-		if (!rootSessionId) return undefined;
-		if (rootSessionId !== processOwnersRoot) {
-			processOwnersRoot = rootSessionId;
-			processChildOwners.clear();
-		}
-		const owners = new Set<string>([rootSessionId]);
-		for (const sid of processChildOwners) owners.add(sid);
-		try {
-			const snapshot = host.orchestrationBridge?.getSnapshot(rootSessionId);
-			if (snapshot) {
-				for (const worker of snapshot.workers) {
-					if (worker.sessionId) {
-						owners.add(worker.sessionId);
-						processChildOwners.add(worker.sessionId);
-					}
-				}
-				for (const run of snapshot.herderRuns) {
-					for (const step of run.steps) {
-						if (step.sessionId) {
-							owners.add(step.sessionId);
-							processChildOwners.add(step.sessionId);
-						}
-					}
-				}
-				for (const council of snapshot.councils) {
-					for (const advisor of council.advisors) {
-						if (advisor.sessionId) {
-							owners.add(advisor.sessionId);
-							processChildOwners.add(advisor.sessionId);
-						}
-					}
-				}
-			}
-		} catch {
-			// Orchestration bridge unavailable; only the root owner is known.
-		}
-		return owners;
-	};
+	/** Live-only process owners: current root session plus currently live child sessions. */
+	const currentProcessOwners = (): Set<string> | undefined =>
+		computeProcessOwners(host, runtime?.session.sessionId);
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -2268,6 +2288,7 @@ async function runWorkerMain(): Promise<void> {
 		lastReportedActiveDescendants = activeDescendants;
 		const subagents = computeSubagents(host, sessionId);
 		lastReportedSubagents = subagents;
+		const liveChildSessionIds = liveChildSessionIdsFor(host, sessionId);
 		const sandbox = sandboxSnapshotFor(session);
 		const mem = process.memoryUsage();
 		return {
@@ -2282,6 +2303,7 @@ async function runWorkerMain(): Promise<void> {
 			sessionModes: host.sessionModes.read(session?.sessionId),
 			activeDescendants,
 			subagents,
+			liveChildSessionIds,
 			...(sandbox ? { sandbox } : {}),
 			rssBytes: mem.rss,
 			heapUsedBytes: mem.heapUsed,
@@ -2337,14 +2359,24 @@ async function runWorkerMain(): Promise<void> {
 		resetIdleTimer();
 	};
 
+	const onLiveChildSessionsChanged = (ownerSessionId: string) => {
+		if (!isReady || !runtime || ownerSessionId !== runtime.session.sessionId) return;
+		processesBridge?.refresh(true);
+		emitStatus(effectiveRunState(runtime.session), runtime.session);
+		resetIdleTimer();
+	};
+
 	const ensureOrchestrationSubscription = () => {
 		const bridge = host.orchestrationBridge;
 		if (bridge === subscribedOrchestrationBridge) return;
 		unsubOrchestration?.();
 		unsubOrchestration = undefined;
+		unsubLiveChildSessions?.();
+		unsubLiveChildSessions = undefined;
 		subscribedOrchestrationBridge = bridge;
 		if (bridge) {
 			unsubOrchestration = bridge.subscribe(onOrchestrationChanged);
+			unsubLiveChildSessions = bridge.subscribeLiveChildSessionIds?.(onLiveChildSessionsChanged);
 		}
 	};
 
@@ -2386,6 +2418,8 @@ async function runWorkerMain(): Promise<void> {
 		unsubSessionModes = undefined;
 		unsubOrchestration?.();
 		unsubOrchestration = undefined;
+		unsubLiveChildSessions?.();
+		unsubLiveChildSessions = undefined;
 		subscribedOrchestrationBridge = undefined;
 		unsubSandbox?.();
 		unsubSandbox = undefined;
@@ -3743,6 +3777,83 @@ async function runWorkerMain(): Promise<void> {
 		}
 	};
 
+	const resolveProcessLaunchGate = async (ownerSessionId: string): Promise<LaunchGate | undefined> => {
+		const state = host.getState<ProcessesSharedState>("processes.state");
+		const resolver = state?.gateResolvers.get(ownerSessionId);
+		const sessionObject = state?.sessionObjects.get(ownerSessionId);
+		if (resolver && sessionObject) return await resolver(sessionObject);
+		// Never substitute the root session's authority for a child-owned process.
+		throw new ProcessControlError(
+			"forbidden",
+			"Launch policy for the owning session is unavailable; refusing to restart.",
+		);
+	};
+
+	const handleProcessControl = async (msg: {
+		reqId: string;
+		processId: string;
+		action: ProcessControlAction;
+		tailBytes?: number;
+	}): Promise<void> => {
+		const reply = (payload: { ok: true; data: AgentProcessControlResult } | { ok: false; code: string; message: string }) => {
+			sendToParent({ type: "process.control_reply", reqId: msg.reqId, ...payload });
+		};
+		try {
+			const state = host.getState<ProcessesSharedState>("processes.state");
+			const manager = state?.manager;
+			if (!state || !manager) {
+				reply({ ok: false, code: "not_found", message: "The process manager is not running." });
+				return;
+			}
+			const owners = currentProcessOwners();
+			if (!owners) {
+				reply({ ok: false, code: "not_found", message: "The session is not initialized." });
+				return;
+			}
+			const outcome = await controlProcess({
+				manager,
+				state,
+				action: msg.action,
+				processId: msg.processId,
+				allowedOwners: owners,
+				...(msg.tailBytes !== undefined ? { tailBytes: msg.tailBytes } : {}),
+				resolveLaunchGate: resolveProcessLaunchGate,
+				redactLogs: (text) => sanitize(redactSecrets(redactProcessCommandSecrets(text))),
+			});
+			processesBridge?.refresh(true);
+			const projected = projectProcessesForWire([outcome.process], owners)[0];
+			if (!projected || !isAgentProcessInfo(projected)) {
+				reply({ ok: false, code: "io", message: "Process state could not be projected for the wire." });
+				return;
+			}
+			reply({
+				ok: true,
+				data: {
+					ok: true,
+					process: projected,
+					...(outcome.logs !== undefined ? { logs: outcome.logs } : {}),
+					...(outcome.truncated !== undefined ? { truncated: outcome.truncated } : {}),
+					...(outcome.nextCursor !== undefined ? { nextCursor: outcome.nextCursor } : {}),
+				},
+			});
+		} catch (error) {
+			const logPaths = new Set<string>();
+			try {
+				const state = host.getState<ProcessesSharedState>("processes.state");
+				for (const proc of state?.manager?.list() ?? []) {
+					if (typeof proc.logPath === "string" && proc.logPath) logPaths.add(proc.logPath);
+				}
+			} catch {
+				// Best-effort log-path collection for sanitization.
+			}
+			reply({
+				ok: false,
+				code: error instanceof ProcessControlError ? error.code : "io",
+				message: sanitizeProcessControlError(error instanceof Error ? error.message : String(error), logPaths),
+			});
+		}
+	};
+
 	process.on("message", (msg: ParentToWorkerMessage) => {
 		if (!msg || typeof msg !== "object") return;
 		switch (msg.type) {
@@ -3760,6 +3871,10 @@ async function runWorkerMain(): Promise<void> {
 			case "command":
 				promoteIdleTimer();
 				void executeCommand(msg.reqId, msg.command, msg.cloudTurn);
+				return;
+			case "process.control":
+				promoteIdleTimer();
+				void handleProcessControl(msg);
 				return;
 			case "agent.http_reply": {
 				const pending = pendingAgentHttp.get(msg.callId);

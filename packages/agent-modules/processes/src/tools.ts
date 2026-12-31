@@ -195,8 +195,9 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 		description: "Stop a managed process and start it again with the same command, cwd, and options.",
 		async execute(_id, params, _sig, _upd, ctx) {
 			// Resolve THIS session's current gate on every restart: the sandbox
-			// switch may have toggled since the process was started.
-			const gate = gateForSession ? await gateForSession((ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx) : undefined;
+			// switch may have toggled since the process was started. `null` explicitly
+			// marks a resolved unsandboxed policy so stale start gates are not reused.
+			const gate = gateForSession ? ((await gateForSession((ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx)) ?? null) : undefined;
 			const process = reported(await manager().restart(manager().get(params.name).id, undefined, gate));
 			return { content: text(`Restarted ${process.name}.\n${describe(process)}\n${NOTIFIED}`), details: { process } };
 		},

@@ -1171,6 +1171,8 @@ export class Daemon {
 				return {};
 			case "agent.command":
 				return await this.agents.command(request.agentId, request.command);
+			case "agent.process":
+				return await this.agents.processControl(request.agentId, request.processId, request.action, request.tailBytes);
 			case "agent.respond":
 				return { agent: this.agents.respond(request.agentId, request.requestId, request.response) };
 			case "agent.archive":

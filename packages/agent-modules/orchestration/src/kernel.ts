@@ -517,6 +517,8 @@ export class OrchestrationKernel {
 			dispatchCommand: (sessionId, command) => this.dispatchCommand(sessionId, command),
 			stopTarget: (sessionId, target) => this.stopTarget(sessionId, target),
 			countActive: (sessionId) => this.countActive(sessionId),
+			liveChildSessionIds: (sessionId) => this.runtime.liveChildSessionIds(sessionId),
+			subscribeLiveChildSessionIds: (listener) => this.runtime.subscribeLiveSessions(listener),
 		};
 
 		this.registerHostIntegrations();

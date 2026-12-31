@@ -2,6 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAgentHostContext } from "../../host-context.ts";
+import { activeOrchestrationChildSessionIds } from "../../orchestration-contract.ts";
+import { OrchestrationKernel } from "../src/kernel.ts";
 import { loadRoles, resolveRole, setRoleModelOverride } from "../src/roles.ts";
 import { WorkerRuntime } from "../src/runtime.ts";
 import type { ExecuteSessionContext } from "../src/types.ts";
@@ -387,5 +390,150 @@ describe("WorkerRuntime", () => {
 		await rtDisk.disposeSession("s-disk");
 		await rtMem.disposeSession("s-mem");
 		await rtConc.disposeSession("s-conc");
+	});
+
+	it("tracks all live child session ids including hidden Arena candidates and clears on finish, crash, and hibernation", async () => {
+		const dir = makeTempDir("orch-live-");
+		const host = createAgentHostContext();
+		const gates = new Map<string, () => void>();
+		const runtime = new WorkerRuntime({
+			host,
+			acquireArenaWorktree: async (_cwd, workerId, baseSha) => ({
+				vcs: {} as never,
+				path: dir,
+				workPath: dir,
+				branch: `pika/arena/${workerId}`,
+				baseSha,
+				workerId,
+			}),
+			finalizeArenaWorktree: async () => ({ hasChanges: false }),
+			executor: async (ctx) => {
+				ctx.onSession({ id: `live-${ctx.workerId}`, session: { abort: async () => {}, dispose: () => {} } as any });
+				if (ctx.request.prompt === "CRASH") {
+					await new Promise<void>((resolve) => gates.set(ctx.workerId, resolve));
+					throw new Error("boom");
+				}
+				if (ctx.request.prompt === "HOLD") {
+					await new Promise<void>((resolve) => {
+						gates.set(ctx.workerId, resolve);
+						ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return { text: "", aborted: ctx.signal.aborted, usage: { input: 0, output: 0 }, sessionId: `live-${ctx.workerId}` };
+				}
+				return { text: "ok", usage: { input: 0, output: 0 }, sessionId: `live-${ctx.workerId}` };
+			},
+		});
+		const kernel = new OrchestrationKernel(runtime, host);
+		const changes: string[] = [];
+		const unsub = kernel.bridge.subscribeLiveChildSessionIds?.((owner) => changes.push(owner));
+		const until = async (cond: () => boolean, ms = 2_000) => {
+			for (const deadline = Date.now() + ms; !cond(); await new Promise((r) => setTimeout(r, 10))) {
+				if (Date.now() > deadline) throw new Error("timed out waiting for live child session");
+			}
+		};
+
+		const arena = runtime.spawn({
+			ownerSessionId: "live-root",
+			kind: "swarm",
+			role: "worker",
+			prompt: "HOLD",
+			cwd: dir,
+			agentDir: dir,
+			foremanArena: { baseSha: "a".repeat(40), matchId: "match-1" },
+		});
+		const arenaSid = `live-${arena.workerId}`;
+		await until(() => runtime.liveChildSessionIds("live-root").includes(arenaSid));
+		expect(runtime.liveChildSessionIds("live-root")).toEqual([arenaSid]);
+		expect(kernel.bridge.liveChildSessionIds?.("live-root")).toEqual([arenaSid]);
+		// Arena candidates stay hidden from visible worker lists/snapshots.
+		expect(runtime.listWorkers("live-root")).toEqual([]);
+		expect(kernel.bridge.getSnapshot("live-root")?.workers ?? []).toEqual([]);
+		gates.get(arena.workerId)?.();
+		await arena.promise;
+		expect(runtime.liveChildSessionIds("live-root")).toEqual([]);
+		expect(changes).toContain("live-root");
+
+		const crashing = runtime.spawn({
+			ownerSessionId: "live-root",
+			kind: "swarm",
+			role: "worker",
+			prompt: "CRASH",
+			cwd: dir,
+			agentDir: dir,
+		});
+		await until(() => runtime.liveChildSessionIds("live-root").includes(`live-${crashing.workerId}`));
+		gates.get(crashing.workerId)?.();
+		await crashing.promise;
+		expect(runtime.liveChildSessionIds("live-root")).toEqual([]);
+
+		const hibernated = runtime.spawn({
+			ownerSessionId: "live-root",
+			kind: "swarm",
+			role: "worker",
+			prompt: "HOLD",
+			cwd: dir,
+			agentDir: dir,
+			foremanArena: { baseSha: "a".repeat(40), matchId: "match-2" },
+		});
+		await until(() => runtime.liveChildSessionIds("live-root").includes(`live-${hibernated.workerId}`));
+		await runtime.disposeSession("live-root");
+		expect(runtime.liveChildSessionIds("live-root")).toEqual([]);
+		await hibernated.promise;
+		unsub?.();
+	});
+
+	it("excludes settled blocked workers from live child sessions and allows resuming them", async () => {
+		const dir = makeTempDir("orch-blocked-");
+		const host = createAgentHostContext();
+		let releaseSecond!: () => void;
+		let runs = 0;
+		const runtime = new WorkerRuntime({
+			host,
+			executor: async (ctx) => {
+				ctx.onSession({ id: `blocked-child-${ctx.workerId}`, session: { abort: async () => {}, dispose: () => {} } as any });
+				runs++;
+				if (runs === 1) {
+					return { text: "### Status\nBLOCKED\nwaiting", usage: { input: 0, output: 0 }, sessionId: `blocked-child-${ctx.workerId}` };
+				}
+				await new Promise<void>((resolve) => {
+					releaseSecond = resolve;
+				});
+				return { text: "done", usage: { input: 0, output: 0 }, sessionId: `blocked-child-${ctx.workerId}` };
+			},
+		});
+		const handle = runtime.spawn({
+			ownerSessionId: "owner",
+			kind: "swarm",
+			role: "worker",
+			prompt: "block",
+			cwd: dir,
+			agentDir: dir,
+		});
+		const first = await handle.promise;
+		expect(first.status).toBe("blocked");
+		const worker = runtime.getWorker(handle.workerId)!;
+		expect(worker.status).toBe("blocked");
+		expect(typeof worker.finishedAt).toBe("number");
+		expect(runtime.liveChildSessionIds("owner")).toEqual([]);
+		expect(
+			activeOrchestrationChildSessionIds({
+				version: 1,
+				sessionId: "owner",
+				updatedAt: Date.now(),
+				swarmActive: false,
+				board: { version: 1, cards: [] },
+				workers: [worker],
+				herderRuns: [],
+				councils: [],
+			}),
+		).toEqual([]);
+
+		const resumed = runtime.resume(handle.workerId, "continue");
+		expect(resumed.workerId).toBe(handle.workerId);
+		expect(runtime.liveChildSessionIds("owner")).toEqual([`blocked-child-${handle.workerId}`]);
+		releaseSecond();
+		const second = await resumed.promise;
+		expect(second.status).toBe("done");
+		expect(runtime.liveChildSessionIds("owner")).toEqual([]);
 	});
 });

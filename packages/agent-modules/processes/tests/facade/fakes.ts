@@ -61,6 +61,8 @@ export class FakeManager implements ProcessManager {
 	readonly listeners = new Set<(event: ProcessEvent) => void>();
 	readonly starts: StartOptions[] = [];
 	readonly reads: { idOrName: string; query?: LogQuery }[] = [];
+	readonly tailRequests: { idOrName: string; maxBytes: number }[] = [];
+	tailText?: string;
 	readonly waits: { idOrName: string; options: WaitOptions }[] = [];
 	readonly cancelled: string[] = [];
 	processes: ProcessInfo[] = [];
@@ -81,13 +83,20 @@ export class FakeManager implements ProcessManager {
 		this.reads.push({ idOrName, query });
 		return { lines: ["one", "two"], nextCursor: 8, truncated: false, more: true };
 	}
+	async tailLog(idOrName: string, maxBytes: number) {
+		this.get(idOrName);
+		this.tailRequests.push({ idOrName, maxBytes });
+		const text = this.tailText ?? "one\ntwo";
+		const totalBytes = Buffer.byteLength(text, "utf8");
+		return { text, truncated: totalBytes > maxBytes, nextCursor: totalBytes, totalBytes };
+	}
 	async stop(q: string) {
 		const p = this.get(q);
 		const stopped = { ...p, status: "stopped" as const, signal: "SIGTERM", endedAt: p.startedAt + 5_000 };
 		this.emit({ type: "exit", process: stopped, requested: true, tail: [] });
 		return { process: stopped, outcome: "terminated" as const };
 	}
-	async restart(q: string, prepare?: () => Promise<void> | void, _launchGate?: LaunchGate) { if (prepare) await prepare(); const { process } = await this.stop(q); return { ...process, status: "starting" as const, restarts: process.restarts + 1 }; }
+	async restart(q: string, prepare?: () => Promise<void> | void, _launchGate?: LaunchGate | null) { if (prepare) await prepare(); const { process } = await this.stop(q); return { ...process, status: "starting" as const, restarts: process.restarts + 1 }; }
 	wait(idOrName: string, options: WaitOptions) { this.waits.push({ idOrName, options }); return `w_${++this.nextWait}`; }
 	detach(q: string) { const p = this.get(q); p.attached = false; return p; }
 	discard(q: string) { const t = this.get(q); this.processes = this.processes.filter((p) => p !== t); }

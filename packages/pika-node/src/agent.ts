@@ -26,6 +26,7 @@ import type {
 	DaemonAgentHttpResponse,
 	DaemonIngestIpcBridge,
 } from "@pika/agent-modules/host-context";
+import { activeOrchestrationChildSessionIds } from "@pika/agent-modules/orchestration-contract";
 import {
 	isProjectId,
 	isServiceTier,
@@ -47,6 +48,7 @@ import {
 	type AgentInitialPrompt,
 	type AgentKind,
 	type AgentPrewarmStatus,
+	type AgentProcessControlResult,
 	type AgentRunState,
 	type AgentSignal,
 	type AgentSlashCommand,
@@ -60,6 +62,7 @@ import {
 	type OrchestrationBoardCard,
 	type OrchestrationStateSnapshot,
 	type PendingAgentUIRequest,
+	type ProcessControlAction,
 	type Requests,
 	type Results,
 	type ServiceTier,
@@ -311,6 +314,12 @@ export function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 		...(info.interruptedByRestart ? { interruptedByRestart: info.interruptedByRestart } : {}),
 		...(info.controller ? { controller: info.controller } : {}),
 	};
+}
+
+/** Active child/worker session ids reported by a live worker's latest orchestration snapshot. */
+function collectActiveChildSessionIds(snapshot: unknown): Set<string> {
+	if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return new Set();
+	return new Set(activeOrchestrationChildSessionIds(snapshot as OrchestrationStateSnapshot));
 }
 
 function agentListPriority(session: ManagedSession): number {
@@ -663,6 +672,10 @@ interface ManagedSession {
 	/** Latest live snapshots cached for late-attach replay; cleared on worker exit/hibernation/rotation/disposal. */
 	latestProcessesState?: CachedSnapshotEvent;
 	latestOrchestrationState?: CachedSnapshotEvent;
+	/** Child/worker session ids currently active inside this session's live worker (from orchestration_state). */
+	activeChildSessionIds?: Set<string>;
+	/** Live child session ids pushed by the worker (includes hidden Arena candidates; cleared on exit/hibernation). */
+	liveChildSessionIds?: Set<string>;
 	exited?: { code: number | null; signal: string | null };
 	/**
 	 * A restart cut the agent off, and the owner has not acted on it yet: only what they write (`command`) or dismiss
@@ -3069,6 +3082,7 @@ export class AgentManager {
 			availableCommands?: AgentSlashCommand[];
 			activeDescendants?: number;
 			subagents?: number;
+			liveChildSessionIds?: string[];
 			sandbox?: WorkerSandboxSnapshot;
 			rssBytes?: number;
 			heapUsedBytes?: number;
@@ -3094,6 +3108,13 @@ export class AgentManager {
 		}
 		if (typeof msg.subagents === "number" && Number.isFinite(msg.subagents)) {
 			worker.subagents = Math.max(0, Math.floor(msg.subagents));
+		}
+		if (Array.isArray(msg.liveChildSessionIds)) {
+			const ids = new Set<string>();
+			for (const sid of msg.liveChildSessionIds) {
+				if (typeof sid === "string" && sid.length > 0 && sid.length <= 128) ids.add(sid);
+			}
+			session.liveChildSessionIds = ids;
 		}
 		if (typeof msg.rssBytes === "number" && Number.isFinite(msg.rssBytes) && msg.rssBytes > 0) {
 			worker.rssBytes = msg.rssBytes;
@@ -3604,6 +3625,20 @@ export class AgentManager {
 				this.#broadcastStatus(session);
 				return;
 			}
+			case "process.control_reply": {
+				const pending = this.#takePendingRequest<AgentProcessControlResult>(worker, msg.reqId);
+				if (!pending) return;
+				if (!msg.ok) {
+					pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "process control failed"));
+					return;
+				}
+				if (!msg.data) {
+					pending.reject(new NodeError("io", "process control returned no result"));
+					return;
+				}
+				pending.resolve(msg.data);
+				return;
+			}
 			case "command_reply": {
 				const pending = this.#takePendingRequest<AgentCommandResponse>(worker, msg.reqId);
 				if (!pending) return;
@@ -3945,6 +3980,8 @@ export class AgentManager {
 	#clearCachedSnapshots(session: ManagedSession): void {
 		session.latestProcessesState = undefined;
 		session.latestOrchestrationState = undefined;
+		session.activeChildSessionIds = undefined;
+		session.liveChildSessionIds = undefined;
 	}
 
 	#cacheSnapshotEvent(session: ManagedSession, event: AgentEventPayload, seq?: number): void {
@@ -3961,6 +3998,7 @@ export class AgentManager {
 			if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return;
 			if (typeof snapshot.sessionId === "string" && snapshot.sessionId !== session.record.sessionId) return;
 			session.latestOrchestrationState = cached;
+			session.activeChildSessionIds = collectActiveChildSessionIds(snapshot);
 		}
 	}
 
@@ -5456,6 +5494,37 @@ export class AgentManager {
 		return this.#commandReply(session, response);
 	}
 
+	/** Capability-gated direct process control (`agent.process`) for the agent's live worker. */
+	async processControl(
+		agentId: string,
+		processId: string,
+		action: ProcessControlAction,
+		tailBytes?: number,
+	): Promise<AgentProcessControlResult> {
+		const session = this.#requireAgent(agentId);
+		const botControlled = session.cloud?.controllerActor?.startsWith("actor:bot:") === true;
+		if (botControlled && action !== "logs") {
+			throw new NodeError(
+				"controller_active_takeover_required",
+				`Bot-controlled agent refuses process ${action} until the owner explicitly takes over`,
+			);
+		}
+		const liveWorker = isWorkerActive(session.worker) ? session.worker : undefined;
+		if (!liveWorker) throw new NodeError("not_found", `Unknown process "${processId}" for agent ${agentId}`);
+		return await this.#sendWorkerRequest<AgentProcessControlResult>(
+			liveWorker,
+			"proc",
+			(reqId) => ({
+				type: "process.control",
+				reqId,
+				processId,
+				action,
+				...(tailBytes !== undefined ? { tailBytes } : {}),
+			}),
+			{ command: `process.${action}`, timeoutError: `process ${action} timed out` },
+		);
+	}
+
 	respond(agentId: string, requestId: string, response: AgentUIResponse): AgentInfo {
 		const session = this.#requireAgent(agentId);
 		if (!session.pendingRequests.has(requestId)) {
@@ -5521,6 +5590,20 @@ export class AgentManager {
 	 * file), then unarchives and hydrates the worker.
 	 */
 	async resume(sessionId: string): Promise<AgentInfo> {
+		for (const parent of this.#sessions.values()) {
+			if (!isWorkerActive(parent.worker)) continue;
+			if (parent.record.sessionId === sessionId) continue;
+			const active = new Set<string>(parent.liveChildSessionIds ?? []);
+			for (const sid of parent.activeChildSessionIds ??
+				collectActiveChildSessionIds(
+					(parent.latestOrchestrationState?.event as { snapshot?: unknown } | undefined)?.snapshot,
+				)) {
+				active.add(sid);
+			}
+			if (active.has(sessionId)) {
+				throw new NodeError("busy", "Cannot resume a subagent session while it is still running inside its parent agent.");
+			}
+		}
 		const indexed = this.#sessionIndex.get(sessionId);
 		let session = this.#resolveSessionBySid(sessionId);
 		if (session?.cloud?.controllerActor?.startsWith("actor:bot:") || (indexed?.agentId && this.#sessions.get(indexed.agentId)?.cloud?.controllerActor?.startsWith("actor:bot:"))) {

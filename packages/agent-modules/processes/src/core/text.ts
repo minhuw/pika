@@ -79,6 +79,18 @@ export class LineSplitter {
 export const formatDisplayLine = (line: string): string =>
 	cleanLine(line.split("\r").findLast(Boolean) ?? "").slice(0, MAX_LINE_CHARS);
 
+const SECRET_FLAG_EQ_RE = /(--(?:password|passwd|token|secret|api-key|apikey|auth-token)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+const SECRET_FLAG_SPACE_RE = /(--(?:password|passwd|token|secret|api-key|apikey|auth-token)\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+const SECRET_ENV_RE = /\b([A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+
+/** Redacts common CLI secret flags and secret env assignments before an error message is shown. */
+export function redactCommandSecrets(command: string): string {
+	return command
+		.replace(SECRET_FLAG_EQ_RE, "$1[REDACTED]")
+		.replace(SECRET_FLAG_SPACE_RE, "$1[REDACTED]")
+		.replace(SECRET_ENV_RE, "$1[REDACTED]");
+}
+
 export function displayLines(raw: Buffer): string[] {
 	const text = raw.toString("utf8");
 	return text ? text.split("\n").map(formatDisplayLine) : [];

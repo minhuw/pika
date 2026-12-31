@@ -13,7 +13,8 @@
 		"./shared/quiet-git": "./shared/quiet-git.ts",
 		"./shared/path-policy": "./shared/path-policy.ts",
 		"./sandbox-contract": "./sandbox-contract.ts",
-		"./sandbox-backend": "./sandbox-backend.ts"
+		"./sandbox-backend": "./sandbox-backend.ts",
+		"./processes": "./processes/index.ts"
 	},
 	"scripts": {
 		"test": "vitest run magpie-provider goal/tests molt language spokesman pika scratch agent-browser agents-md fff exec-floor processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",

@@ -377,6 +377,59 @@ function handlePrompt(text, reqId) {
 		reply({ leafId });
 		return;
 	}
+	if (text.startsWith("EMIT_ACTIVE_CHILD ")) {
+		const rest = text.slice("EMIT_ACTIVE_CHILD ".length).trim();
+		const [childSid, status = "running"] = rest.split(/\s+/);
+		const childFile = join(init.sessionDir, `${childSid}.jsonl`);
+		if (!existsSync(childFile)) {
+			writeFileSync(
+				childFile,
+				`${JSON.stringify({ type: "session", version: 3, id: childSid, timestamp: new Date().toISOString(), cwd: init.cwd })}\n`,
+				"utf8",
+			);
+		}
+		const now = Date.now();
+		const active = status !== "done" && status !== "failed" && status !== "stopped";
+		send({
+			type: "event",
+			event: {
+				type: "orchestration_state",
+				agentId: init.agentId,
+				snapshot: {
+					version: 1,
+					sessionId: currentSessionId,
+					updatedAt: now,
+					swarmActive: true,
+					board: { version: 1, sessionId: currentSessionId, updatedAt: now, cards: [] },
+					workers: [{ id: "w_child", kind: "swarm", role: "worker", status, sessionId: childSid }],
+					herderRuns: [],
+					councils: [],
+				},
+			},
+			leafId,
+		});
+		send({ type: "status", runState: "idle", leafId, activeDescendants: active ? 1 : 0 });
+		reply({ leafId, childSessionId: childSid, status });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("SET_LIVE_CHILDREN ")) {
+		const rest = text.slice("SET_LIVE_CHILDREN ".length).trim();
+		const [childSid, state = "running"] = rest.split(/\s+/);
+		const childFile = join(init.sessionDir, `${childSid}.jsonl`);
+		if (!existsSync(childFile)) {
+			writeFileSync(
+				childFile,
+				`${JSON.stringify({ type: "session", version: 3, id: childSid, timestamp: new Date().toISOString(), cwd: init.cwd })}\n`,
+				"utf8",
+			);
+		}
+		const liveChildSessionIds = state === "running" ? [childSid] : [];
+		send({ type: "status", runState: "idle", leafId, liveChildSessionIds });
+		reply({ leafId, liveChildSessionIds });
+		armIdleHibernate();
+		return;
+	}
 	if (text.startsWith("ROTATE_SESSION")) {
 		const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
 		const next = rotateSession(custom);
@@ -491,6 +544,33 @@ process.on("message", (msg) => {
 
 	if (msg.type === "relay.frame") {
 		handlePrompt(String(msg.frame.text), undefined);
+		return;
+	}
+
+	if (msg.type === "process.control") {
+		const processInfo = {
+			id: msg.processId,
+			name: "mock-proc",
+			command: "mock",
+			cwd: init?.cwd ?? "/tmp",
+			owner: currentSessionId,
+			status: "running",
+			kind: "task",
+			urls: [],
+			startedAt: Date.now(),
+			restarts: 0,
+			pid: 43210,
+		};
+		send({
+			type: "process.control_reply",
+			reqId: msg.reqId,
+			ok: true,
+			data: {
+				ok: true,
+				process: processInfo,
+				...(msg.action === "logs" ? { logs: "mock logs", truncated: false } : {}),
+			},
+		});
 		return;
 	}
 
