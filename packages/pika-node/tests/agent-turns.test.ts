@@ -131,7 +131,7 @@ describe("a finished turn", () => {
 		await until(async () => (await one(env, id)).completedTurn === 1, 3_000, "one turn");
 		expect((await one(env, id)).failedTurn).toBeUndefined();
 		await prompt(c, id, "TURN error 401 invalid api key SECRETWORD");
-		const failed = { turn: 2, reason: "The model provider refused the request: the key is not valid." };
+		const failed = { turn: 2, reason: "The model provider refused the request: the key is not valid.", kind: "auth" };
 		await until(async () => (await one(env, id)).completedTurn === 2, 3_000, "the failed turn");
 		expect((await one(env, id)).failedTurn).toEqual(failed);
 		// It stays with a later turn, over a restart and beside an interruption: only the app knows whether it was read.
@@ -153,7 +153,7 @@ describe("a finished turn", () => {
 		const idle = () => until(async () => (await one(env, id)).runState === "idle", 15_000, "idle");
 		await prompt(c, id, "__FAUX_ERROR__ 401 invalid api key");
 		await until(async () => (await one(env, id)).completedTurn === 1, 15_000, "the failed turn");
-		expect((await one(env, id)).failedTurn).toEqual({ turn: 1, reason: "The model provider refused the request: the key is not valid." });
+		expect((await one(env, id)).failedTurn).toEqual({ turn: 1, reason: "The model provider refused the request: the key is not valid.", kind: "auth" });
 		await prompt(c, id, "__FAUX_SLEEP__ 20000");
 		await until(async () => (await one(env, id)).runState === "running", 5_000, "running");
 		await c.request("agent.command", { agentId: id, command: { type: "abort" } });
@@ -161,7 +161,7 @@ describe("a finished turn", () => {
 		expect((await one(env, id)).completedTurn).toBe(1);
 		await prompt(c, id, "hello");
 		await until(async () => (await one(env, id)).completedTurn === 2, 15_000, "the good turn");
-		expect((await one(env, id)).failedTurn).toEqual({ turn: 1, reason: "The model provider refused the request: the key is not valid." });
+		expect((await one(env, id)).failedTurn).toEqual({ turn: 1, reason: "The model provider refused the request: the key is not valid.", kind: "auth" });
 	}, 60_000);
 });
 

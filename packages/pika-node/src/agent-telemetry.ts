@@ -16,11 +16,14 @@ import {
 	type AgentContextSystemSection,
 	type AgentContextToolDefinition,
 	type AgentContextUsage,
+	type AgentRecentStep,
 	type AgentTelemetrySnapshot,
 	type AgentToolHotspot,
 	type AgentTurnTelemetry,
 	type ServiceTier,
 } from "@pika/protocol/protocol";
+import { classifyFailure } from "./agent-summary.ts";
+import { redactSecrets } from "./diagnostics.ts";
 
 export const MAX_SPARKLINE_SAMPLES = 12;
 export const MAX_TELEMETRY_TURNS = 16;
@@ -38,6 +41,11 @@ const BUFFERED_FLUSH_TPS_THRESHOLD = 1_500;
 const MAX_TOOL_SUMMARY_CHARS = 120;
 const MAX_TURN_DETAIL_CHARS = 240;
 const IMAGE_TOKEN_ESTIMATE = 1_000;
+export const MAX_RECENT_STEPS = 4;
+export const MAX_RECENT_BYTES = 450;
+export const MAX_RECENT_MODELS = 5;
+const MAX_RECENT_MODEL_STORE = 8;
+const MAX_RECENT_WHAT_CHARS = 40;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Service Tier support (retained while upstream `@earendil-works/pi-coding-agent` lacks native `setServiceTier`)
@@ -112,7 +120,7 @@ interface RawUsageLike {
 	input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number; totalTokens?: number;
 	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
 }
-interface AssistantMessageLike { role?: string; content?: unknown; usage?: RawUsageLike; durationMs?: number }
+interface AssistantMessageLike { role?: string; content?: unknown; usage?: RawUsageLike; durationMs?: number; model?: unknown; stopReason?: unknown }
 
 const nonNegInt = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
 const nonNegFloat = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
@@ -202,6 +210,264 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
 		if (raw && raw !== "{}") return cleanText(raw, MAX_TOOL_SUMMARY_CHARS);
 	} catch { /* ignore */ }
 	return "";
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Privacy-safe recent-step descriptors (Hover Card / live phase rings)
+
+const CREDENTIAL_FILE_RE = /(?:secret|key|token|credential|password|passwd|auth\.json|id_rsa|id_ed25519|\.pem$|\.p12$)/i;
+const WRAPPER_TOKENS = new Set(["sudo", "timeout", "env", "nohup", "command", "exec", "nice", "ionice", "stdbuf"]);
+const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "csh", "tcsh", "cmd", "cmd.exe", "pwsh", "powershell", "powershell.exe"]);
+const SCRIPT_RUNNERS = new Set(["node", "nodejs", "bun", "deno", "python", "python2", "python3", "ruby", "perl", "php", "lua", "luajit", "tsx", "ts-node"]);
+const KNOWN_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+	cargo: new Set(["test", "build", "check", "clippy", "fmt", "run", "bench", "doc", "add", "remove", "update", "install", "new", "init", "clean", "publish", "tree", "metadata"]),
+	pnpm: new Set(["test", "lint", "build", "typecheck", "dev", "start", "install", "add", "remove", "run", "exec", "fmt", "format", "check", "why", "list", "outdated", "update"]),
+	npm: new Set(["test", "run", "start", "install", "ci", "build", "lint", "exec", "init", "publish", "ls", "outdated", "update", "audit"]),
+	yarn: new Set(["test", "lint", "build", "dev", "start", "install", "add", "remove", "run", "exec", "why", "list", "outdated", "update"]),
+	bun: new Set(["test", "run", "install", "add", "remove", "build", "x", "pm", "lint", "fmt", "typecheck"]),
+	git: new Set(["status", "diff", "log", "show", "branch", "checkout", "switch", "add", "commit", "push", "pull", "fetch", "merge", "rebase", "reset", "restore", "stash", "worktree", "rev-parse", "remote", "tag", "clone", "init", "config", "apply", "cherry-pick", "bisect", "blame", "reflog", "submodule", "describe", "ls-files", "show-ref", "symbolic-ref"]),
+	docker: new Set(["build", "run", "ps", "logs", "compose", "pull", "push", "exec", "images", "rm", "stop", "start", "restart", "inspect", "network", "volume", "system", "cp", "tag", "login"]),
+	go: new Set(["test", "build", "run", "vet", "fmt", "mod", "get", "install", "generate", "list"]),
+};
+
+/** Last path component, only when it is a plain, non-dot, non-credential file name. */
+export function safeRecentBasename(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = sanitize(raw).replace(/\s+/g, " ").trim();
+	if (!cleaned) return undefined;
+	const segments = cleaned.split(/[\\/]/).filter(Boolean);
+	if (segments.length === 0 || segments.some((segment) => segment.startsWith("."))) return undefined;
+	const base = segments.pop() ?? "";
+	if (!base || base.length > 160) return undefined;
+	if (CREDENTIAL_FILE_RE.test(base)) return undefined;
+	return cleanText(base, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined;
+}
+
+function shellTokens(segment: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: string | undefined;
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i]!;
+		if (quote) {
+			current += ch;
+			if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+				current += segment[++i]!;
+				continue;
+			}
+			if (ch === quote) quote = undefined;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < segment.length) {
+			current += ch + segment[++i]!;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (current) { tokens.push(current); current = ""; }
+		} else current += ch;
+	}
+	if (current) tokens.push(current);
+	return tokens;
+}
+
+function unquoteToken(token: string): string {
+	if (token.length < 2) return token;
+	const first = token[0];
+	const last = token[token.length - 1];
+	if ((first === '"' && last === '"') || (first === "'" && last === "'")) return token.slice(1, -1);
+	return token;
+}
+
+function stripCommandPrefixes(input: readonly string[]): string[] {
+	let i = 0;
+	for (;;) {
+		while (i < input.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(input[i]!)) i++;
+		if (i >= input.length) return [];
+		const token = input[i]!;
+		const base = token.split(/[\\/]/).filter(Boolean).pop() ?? "";
+		if (base === "cd") return [];
+		if (!WRAPPER_TOKENS.has(base)) break;
+		i++;
+		if (base === "timeout") {
+			while (i < input.length && input[i]!.startsWith("-")) i++;
+			if (i < input.length && /^\d+(?:\.\d+)?[smhd]?$/.test(input[i]!)) i++;
+		} else if (base === "sudo" || base === "env") {
+			while (i < input.length && input[i]!.startsWith("-")) {
+				const flag = input[i]!;
+				i++;
+				if ((flag === "-u" || flag === "-g" || flag === "--user" || flag === "--group") && i < input.length) i++;
+			}
+		} else {
+			while (i < input.length && input[i]!.startsWith("-")) i++;
+		}
+	}
+	return input.slice(i);
+}
+
+/** Splits on `&&`, `||`, `;`, and `|` only outside single/double quotes. */
+function splitCommandSegments(command: string): string[] {
+	const segments: string[] = [];
+	let current = "";
+	let quote: string | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		if (quote) {
+			current += ch;
+			if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+				current += command[++i]!;
+				continue;
+			}
+			if (ch === quote) quote = undefined;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i]!;
+			continue;
+		}
+		const two = command.slice(i, i + 2);
+		if (two === "&&" || two === "||") {
+			segments.push(current);
+			current = "";
+			i++;
+			continue;
+		}
+		if (ch === ";" || ch === "|") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	if (current) segments.push(current);
+	return segments;
+}
+
+const SCRIPT_EXTENSION_RE = /\.(?:py|js|mjs|cjs|ts|mts|sh|bash|zsh|rb|pl|ps1)$/i;
+
+/** One opaque-input rule for interpreters/shells: inline-code flags, stdin, `--`, or short-flag clusters. */
+function isOpaqueInterpreterFlag(program: string, token: string): boolean {
+	const lowerProgram = program.toLowerCase();
+	if (lowerProgram === "cmd" || lowerProgram === "cmd.exe") return /^\/[cks]$/i.test(token);
+	if (token === "-" || token.startsWith("--")) return true;
+	if (!token.startsWith("-")) return false;
+	if (/^-(?:c|e|m|p|r|s)/i.test(token)) return true;
+	const shortFlags = /^-([A-Za-z]{1,4})/.exec(token)?.[1]?.toLowerCase();
+	return Boolean(shortFlags && /[ces]/.test(shortFlags));
+}
+
+interface InterpreterOutcome {
+	opaque: boolean;
+	positional: boolean;
+	script?: string;
+}
+
+function interpreterOutcome(program: string, tokens: readonly string[]): InterpreterOutcome {
+	for (let j = 1; j < tokens.length; j++) {
+		const token = tokens[j]!;
+		if (isOpaqueInterpreterFlag(program, token)) return { opaque: true, positional: false };
+		if (token.startsWith("-")) continue;
+		const script = unquoteToken(token);
+		if (!script || /\s|[;&|<>$`]/.test(script) || !SCRIPT_EXTENSION_RE.test(script)) {
+			return { opaque: false, positional: true };
+		}
+		return { opaque: false, positional: true, script: safeRecentBasename(script) };
+	}
+	return { opaque: false, positional: false };
+}
+
+function safeProgramLabel(program: string): string | undefined {
+	return cleanText(program, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined;
+}
+
+/** Redacts secrets first, then extracts only a safe program + allowlisted subcommand or script basename. */
+export function safeRecentCommand(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const redacted = sanitize(redactSecrets(raw)).replace(/\s+/g, " ").trim();
+	if (!redacted) return undefined;
+	for (const segment of splitCommandSegments(redacted)) {
+		const tokens = stripCommandPrefixes(shellTokens(segment));
+		if (tokens.length === 0) continue;
+		const programToken = tokens[0]!;
+		if (programToken.includes("[REDACTED]")) continue;
+		const program = programToken.split(/[\\/]/).filter(Boolean).pop() ?? "";
+		if (!/^[A-Za-z0-9._+-]{1,40}$/.test(program) || program.startsWith(".") || program.includes("[REDACTED]")) continue;
+		const lower = program.toLowerCase();
+		if (SHELL_RUNNERS.has(lower) || SCRIPT_RUNNERS.has(lower)) {
+			const isShell = SHELL_RUNNERS.has(lower);
+			const outcome = interpreterOutcome(program, tokens);
+			if (outcome.script) return outcome.script;
+			if (outcome.opaque || !outcome.positional) {
+				const label = safeProgramLabel(isShell ? "shell" : program);
+				if (label) return label;
+			}
+			continue;
+		}
+		const allow = KNOWN_SUBCOMMANDS[lower];
+		if (allow) {
+			const sub = tokens.slice(1).find((t) => !t.startsWith("-"));
+			if (sub && allow.has(sub)) return cleanText(`${program} ${sub}`, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS);
+			return cleanText(program, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined;
+		}
+		return cleanText(program, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined;
+	}
+	return undefined;
+}
+
+export interface RecentToolDescriptor { kind: string; what?: string }
+
+function recordArg(args: unknown): Record<string, unknown> | undefined {
+	return args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
+}
+
+/** Maps a tool call to a privacy-safe recent-step descriptor (never args, paths, patterns or URLs). */
+export function recentToolDescriptor(toolName: unknown, args: unknown): RecentToolDescriptor {
+	const name = typeof toolName === "string" ? sanitize(toolName).trim() : "";
+	const lower = name.toLowerCase();
+	const rec = recordArg(args);
+	const pickString = (keys: readonly string[]): string | undefined => {
+		for (const key of keys) {
+			const value = rec?.[key];
+			if (typeof value === "string" && value.trim()) return value;
+		}
+		return undefined;
+	};
+	const withBasename = (kind: string): RecentToolDescriptor => {
+		const what = safeRecentBasename(pickString(["path", "file_path", "filePath", "target", "file"]));
+		return what ? { kind, what } : { kind };
+	};
+	if (lower === "edit" || lower === "write" || lower === "multi_edit" || lower === "apply_patch") return withBasename("edit");
+	if (lower === "read") return withBasename("read");
+	if (lower === "ls" || lower === "grep" || lower === "find" || lower === "ffgrep" || lower === "fffind") return { kind: "read" };
+	if (lower === "bash" || lower === "powershell" || lower === "process_start") {
+		const command = typeof args === "string" ? args : pickString(["command", "cmd", "script"]);
+		const what = safeRecentCommand(command);
+		return what ? { kind: "run", what } : { kind: "run" };
+	}
+	if (lower === "web_search" || lower === "web_fetch" || lower === "agent_browser" || lower.includes("web_search") || lower.includes("web_fetch") || lower.includes("browser")) return { kind: "web" };
+	if (lower === "agent" || lower.includes("subagent") || lower === "spawn_agent") return { kind: "agent" };
+	const what = cleanText(name, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS);
+	return what ? { kind: "tool", what } : { kind: "tool" };
+}
+
+function hasAssistantText(content: unknown): boolean {
+	if (typeof content === "string") return content.trim().length > 0;
+	if (!Array.isArray(content)) return false;
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const block = part as { type?: unknown; text?: unknown };
+		if (block.type === "text" && typeof block.text === "string" && block.text.trim().length > 0) return true;
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -408,15 +674,27 @@ interface ActiveTurnState {
 	thinkingTokens?: number; outputTokens?: number; tokensPerSec?: number; costUsd?: number; usageFinalized: boolean;
 }
 
+interface RecentStepState {
+	kind: string;
+	what?: string;
+	at: number;
+	live?: boolean;
+	n?: number;
+	bad?: boolean;
+	callIds?: string[];
+}
+
 export interface TelemetryContextInfo { contextUsage?: AgentContextUsage; contextWindow?: number; composition?: SessionContextComposition }
 export interface TelemetryTrackerOptions {
 	now?: () => number; sparklineIntervalMs?: number;
 	modelCostProvider?: () => ModelCostLike | undefined; contextProvider?: () => TelemetryContextInfo;
+	modelProvider?: () => string | undefined;
 }
 export interface TelemetryEventInput {
 	type: string; message?: unknown; messages?: readonly unknown[];
 	assistantMessageEvent?: { type?: string; delta?: string; contentIndex?: number; content?: string; message?: unknown; error?: unknown; partial?: unknown };
 	toolCallId?: string; toolName?: string; args?: unknown; isError?: boolean; durationMs?: number;
+	errorMessage?: string; finalError?: string; success?: boolean; aborted?: boolean; attempt?: number; maxAttempts?: number; delayMs?: number; willRetry?: boolean; reason?: string;
 }
 export interface TelemetryEventOutcome { durationMs?: number; isBarrier: boolean; changed: boolean }
 
@@ -432,6 +710,9 @@ function freshState() {
 		toolTotalCalls: 0, toolErrorCount: 0, toolTotalDurationMs: 0,
 		byTool: new Map<string, { name: string; calls: number; errors: number; totalMs: number }>(),
 		hotspots: [] as AgentToolHotspot[],
+		recent: [] as RecentStepState[],
+		compactions: 0,
+		models: [] as string[],
 	};
 }
 
@@ -440,6 +721,7 @@ export class AgentTelemetryTracker {
 	#sparklineIntervalMs: number;
 	#modelCostProvider: () => ModelCostLike | undefined;
 	#contextProvider: () => TelemetryContextInfo;
+	#modelProvider: () => string | undefined;
 	#s = freshState();
 
 	constructor(options: TelemetryTrackerOptions = {}) {
@@ -447,6 +729,7 @@ export class AgentTelemetryTracker {
 		this.#sparklineIntervalMs = options.sparklineIntervalMs ?? DEFAULT_SPARKLINE_INTERVAL_MS;
 		this.#modelCostProvider = options.modelCostProvider ?? (() => undefined);
 		this.#contextProvider = options.contextProvider ?? (() => ({}));
+		this.#modelProvider = options.modelProvider ?? (() => undefined);
 	}
 
 	reset(): void { this.#s = freshState(); }
@@ -480,6 +763,32 @@ export class AgentTelemetryTracker {
 			}
 			s.hotspots = snap.toolStats.hotspots.slice(0, MAX_TOOL_HOTSPOTS).map((h) => ({ ...h }));
 		}
+		if (typeof snap.compactions === "number" && Number.isSafeInteger(snap.compactions) && snap.compactions >= 0) {
+			s.compactions = snap.compactions;
+		}
+		if (Array.isArray(snap.models)) {
+			for (const raw of snap.models) {
+				if (typeof raw !== "string") continue;
+				const id = cleanText(raw, 160, 160);
+				if (!id || s.models.includes(id)) continue;
+				s.models.push(id);
+				if (s.models.length >= MAX_RECENT_MODEL_STORE) break;
+			}
+		}
+		if (Array.isArray(snap.recent)) {
+			for (const raw of snap.recent) {
+				if (!raw || typeof raw !== "object") continue;
+				const r = raw as Record<string, unknown>;
+				const kind = typeof r.kind === "string" ? cleanText(r.kind, 24, 24) : "";
+				if (!kind) continue;
+				const at = typeof r.at === "number" && Number.isFinite(r.at) && r.at >= 0 ? Math.round(r.at) : 0;
+				const what = typeof r.what === "string" ? cleanText(r.what, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) : "";
+				const n = typeof r.n === "number" && Number.isSafeInteger(r.n) && r.n >= 1 ? r.n : undefined;
+				const bad = r.bad === true ? true : undefined;
+				s.recent.push({ kind, ...(what ? { what } : {}), at, ...(n !== undefined && n > 1 ? { n } : {}), ...(bad ? { bad } : {}) });
+				while (s.recent.length > MAX_RECENT_STEPS) s.recent.shift();
+			}
+		}
 	}
 
 	onEvent(event: TelemetryEventInput): TelemetryEventOutcome {
@@ -493,7 +802,10 @@ export class AgentTelemetryTracker {
 				return { isBarrier: true, changed: true };
 			case "message_start": {
 				const msg = event.message as AssistantMessageLike | undefined;
-				if (msg?.role === "assistant" && !s.currentTurn) { this.#startTurn(now); return { isBarrier: false, changed: true }; }
+				if (msg?.role === "assistant") {
+					this.#recordModel(msg.model);
+					if (!s.currentTurn) { this.#startTurn(now); return { isBarrier: false, changed: true }; }
+				}
 				return { isBarrier: false, changed: false };
 			}
 			case "message_update":
@@ -510,6 +822,7 @@ export class AgentTelemetryTracker {
 				turn.toolCount++;
 				turn.toolNames.push(toolName);
 				s.activeTools.set(callId, { callId, name: toolName, startedAt: now, summary: summarizeToolArgs(toolName, event.args) });
+				this.#startRecentTool(callId, toolName, event.args, now);
 				return { isBarrier: true, changed: true };
 			}
 			case "tool_execution_end": {
@@ -531,18 +844,29 @@ export class AgentTelemetryTracker {
 					} else turn.toolMs += durationMs;
 				}
 				this.#recordTool(callId, toolName, active?.summary ?? "", durationMs, event.isError === true);
+				this.#finishRecentTool(callId, toolName, now, event.isError === true);
 				return { durationMs, isBarrier: true, changed: true };
 			}
 			case "message_end": {
 				const msg = event.message as AssistantMessageLike | undefined;
 				if (msg?.role !== "assistant") return { isBarrier: false, changed: false };
+				this.#recordModel(msg.model);
+				const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
+				let recentChanged = false;
+				if (stopReason === "error" || stopReason === "aborted") {
+					recentChanged = this.#clearLiveRecent(now);
+				} else if (stopReason === "stop" && hasAssistantText(msg.content)) {
+					this.#startEventStep("reply", undefined, now, true);
+					this.#completeEventStep("reply", now, false, false);
+					recentChanged = true;
+				}
 				if (s.currentTurn) {
 					this.#closeGen(s.currentTurn, now);
 					if (!s.currentTurn.usageFinalized) this.#applyTurnUsage(s.currentTurn, msg, now);
 					return { isBarrier: true, changed: true };
 				}
 				const applied = Boolean(this.#accumulateUsage(msg, 0));
-				return { isBarrier: applied, changed: applied };
+				return { isBarrier: applied || recentChanged, changed: applied || recentChanged };
 			}
 			case "turn_end": {
 				const msg = event.message as AssistantMessageLike | undefined;
@@ -551,11 +875,16 @@ export class AgentTelemetryTracker {
 					this.#finalizeTurn(now);
 					return { isBarrier: true, changed: true };
 				}
-				return { isBarrier: true, changed: Boolean(msg?.role === "assistant" && this.#accumulateUsage(msg, 0)) };
+				const cleared = this.#clearLiveRecent(now);
+				const applied = Boolean(msg?.role === "assistant" && this.#accumulateUsage(msg, 0));
+				return { isBarrier: true, changed: applied || cleared };
 			}
 			case "agent_end":
 			case "agent_settled": {
-				if (!s.currentTurn) return { isBarrier: true, changed: false };
+				if (!s.currentTurn) {
+					const cleared = this.#clearLiveRecent(now);
+					return { isBarrier: true, changed: cleared };
+				}
 				if (!s.currentTurn.usageFinalized && Array.isArray(event.messages)) {
 					for (let i = event.messages.length - 1; i >= 0; i--) {
 						const c = event.messages[i] as AssistantMessageLike | undefined;
@@ -565,7 +894,22 @@ export class AgentTelemetryTracker {
 				this.#finalizeTurn(now);
 				return { isBarrier: true, changed: true };
 			}
-			case "compaction_end":
+			case "compaction_start":
+				this.#startEventStep("compact", undefined, now, true);
+				return { isBarrier: true, changed: true };
+			case "compaction_end": {
+				const failed = Boolean(event.errorMessage) || event.aborted === true;
+				this.#completeEventStep("compact", now, Boolean(event.errorMessage), true);
+				if (!failed) s.compactions += 1;
+				return { isBarrier: true, changed: true };
+			}
+			case "auto_retry_start": {
+				const kind = classifyFailure(typeof event.errorMessage === "string" ? event.errorMessage : undefined).kind;
+				this.#startEventStep("retry", kind ?? "error", now, true);
+				return { isBarrier: true, changed: true };
+			}
+			case "auto_retry_end":
+				this.#completeEventStep("retry", now, event.success === false, false);
 				return { isBarrier: true, changed: true };
 			default:
 				return { isBarrier: false, changed: false };
@@ -575,6 +919,7 @@ export class AgentTelemetryTracker {
 	snapshot(): AgentTelemetrySnapshot | undefined {
 		const now = this.#now();
 		const s = this.#s;
+		this.#recordModel(this.#modelProvider());
 		const snap: AgentTelemetrySnapshot = {};
 		if (s.tokensPerSec !== undefined) snap.tokensPerSec = roundTps(s.tokensPerSec);
 		if (s.sparkline.length > 0) snap.sparkline = s.sparkline.slice(-MAX_SPARKLINE_SAMPLES);
@@ -600,6 +945,11 @@ export class AgentTelemetryTracker {
 		const turns = [...s.completedTurns];
 		if (s.currentTurn) turns.push(this.#materializeTurn(s.currentTurn, now, true));
 		if (turns.length > 0) snap.turns = turns.slice(-MAX_TELEMETRY_TURNS);
+
+		const recent = this.#recentSnapshot();
+		if (recent) snap.recent = recent;
+		if (s.compactions > 0) snap.compactions = s.compactions;
+		if (s.models.length > 0) snap.models = s.models.slice(0, MAX_RECENT_MODELS);
 
 		if (s.toolTotalCalls > 0) {
 			snap.toolStats = {
@@ -659,6 +1009,7 @@ export class AgentTelemetryTracker {
 			this.#closeGen(turn, now);
 			const finalMsg = (ame?.message ?? ame?.error) as AssistantMessageLike | undefined;
 			if (finalMsg && !turn.usageFinalized) this.#applyTurnUsage(turn, finalMsg, now);
+			if (kind === "error") this.#clearLiveRecent(now);
 			return true;
 		}
 		return false;
@@ -769,8 +1120,9 @@ export class AgentTelemetryTracker {
 
 	#finalizeTurn(now: number): void {
 		const s = this.#s, turn = s.currentTurn;
-		if (!turn) return;
+		if (!turn) { this.#clearLiveRecent(now); return; }
 		this.#closeGen(turn, now);
+		this.#clearLiveRecent(now);
 		if (turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined) {
 			turn.toolMs += Math.max(Math.max(0, Math.round(now - turn.toolIntervalStartedAt)), turn.toolIntervalMaxDurationMs);
 			turn.activeToolCount = 0; turn.toolIntervalStartedAt = undefined; turn.toolIntervalMaxDurationMs = 0;
@@ -800,6 +1152,160 @@ export class AgentTelemetryTracker {
 			...(outputTokens !== undefined ? { outputTokens } : {}),
 			...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
 		});
+	}
+
+	#recordModel(raw: unknown): void {
+		if (typeof raw !== "string") return;
+		const id = cleanText(raw, 160, 160);
+		if (!id) return;
+		const s = this.#s;
+		if (s.models[0] === id) return;
+		const existing = s.models.indexOf(id);
+		if (existing >= 0) s.models.splice(existing, 1);
+		s.models.unshift(id);
+		if (s.models.length > MAX_RECENT_MODEL_STORE) s.models.length = MAX_RECENT_MODEL_STORE;
+	}
+
+	#startRecentTool(callId: string, toolName: string, args: unknown, now: number): void {
+		const s = this.#s;
+		const descriptor = recentToolDescriptor(toolName, args);
+		const kind = cleanText(descriptor.kind, 24, 24) || "tool";
+		const what = descriptor.what ? cleanText(descriptor.what, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined : undefined;
+		const last = s.recent.at(-1);
+		const mergeable = last !== undefined && (
+			(kind === "read" && last.kind === "read") ||
+			(last.kind === kind && last.what === what)
+		);
+		if (mergeable) {
+			last.callIds ??= [];
+			last.callIds.push(callId);
+			last.live = true;
+			last.at = now;
+			last.n = (last.n ?? 1) + 1;
+			if (kind === "read" && what) last.what = what;
+			return;
+		}
+		s.recent.push({ kind, ...(what ? { what } : {}), at: now, live: true, callIds: [callId] });
+		this.#trimRecentInternal();
+	}
+
+	#finishRecentTool(callId: string, toolName: string, now: number, isError: boolean): void {
+		const s = this.#s;
+		for (let i = s.recent.length - 1; i >= 0; i--) {
+			const step = s.recent[i]!;
+			if (!step.callIds?.includes(callId)) continue;
+			step.callIds = step.callIds.filter((id) => id !== callId);
+			if (step.callIds.length === 0) {
+				delete step.callIds;
+				step.live = undefined;
+				step.at = now;
+			}
+			if (isError) step.bad = true;
+			return;
+		}
+		const descriptor = recentToolDescriptor(toolName, undefined);
+		this.#appendCompletedStep(descriptor.kind, descriptor.what, now, isError);
+	}
+
+	#appendCompletedStep(kind: string, what: string | undefined, now: number, bad: boolean): void {
+		const s = this.#s;
+		const cleanKind = cleanText(kind, 24, 24) || "tool";
+		const cleanWhat = what ? cleanText(what, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined : undefined;
+		const last = s.recent.at(-1);
+		if (last && ((cleanKind === "read" && last.kind === "read") || (last.kind === cleanKind && last.what === cleanWhat))) {
+			last.at = now;
+			last.n = (last.n ?? 1) + 1;
+			if (cleanKind === "read" && cleanWhat) last.what = cleanWhat;
+			if (bad) last.bad = true;
+			return;
+		}
+		s.recent.push({ kind: cleanKind, ...(cleanWhat ? { what: cleanWhat } : {}), at: now, ...(bad ? { bad: true } : {}) });
+		this.#trimRecentInternal();
+	}
+
+	#startEventStep(kind: string, what: string | undefined, now: number, live: boolean): void {
+		const s = this.#s;
+		const cleanWhat = what ? cleanText(what, MAX_RECENT_WHAT_CHARS, MAX_RECENT_WHAT_CHARS) || undefined : undefined;
+		const last = s.recent.at(-1);
+		if (last && last.kind === kind && last.what === cleanWhat) {
+			last.at = now;
+			last.n = (last.n ?? 1) + 1;
+			if (live) last.live = true;
+			return;
+		}
+		s.recent.push({ kind, ...(cleanWhat ? { what: cleanWhat } : {}), at: now, ...(live ? { live: true } : {}) });
+		this.#trimRecentInternal();
+	}
+
+	#completeEventStep(kind: string, now: number, bad: boolean, createIfMissing: boolean): void {
+		const s = this.#s;
+		let found = false;
+		for (let i = s.recent.length - 1; i >= 0; i--) {
+			const step = s.recent[i]!;
+			if (step.kind !== kind) continue;
+			found = true;
+			if (step.live) {
+				step.live = undefined;
+				step.at = now;
+			}
+			if (bad) step.bad = true;
+			if (!step.callIds) break;
+		}
+		if (!found && createIfMissing) {
+			s.recent.push({ kind, at: now, ...(bad ? { bad: true } : {}) });
+			this.#trimRecentInternal();
+		}
+	}
+
+	#trimRecentInternal(): void {
+		const limit = MAX_RECENT_STEPS * 2;
+		const recent = this.#s.recent;
+		while (recent.length > limit) {
+			const oldestCompleted = recent.findIndex((step) => !step.live);
+			if (oldestCompleted < 0) break;
+			recent.splice(oldestCompleted, 1);
+		}
+	}
+
+	#clearLiveRecent(now: number): boolean {
+		let changed = false;
+		for (const step of this.#s.recent) {
+			if (!step.live) continue;
+			step.live = undefined;
+			step.at = now;
+			delete step.callIds;
+			changed = true;
+		}
+		return changed;
+	}
+
+	#recentSnapshot(): AgentRecentStep[] | undefined {
+		const s = this.#s;
+		const liveKept = s.recent.filter((step) => step.live).slice(-MAX_RECENT_STEPS);
+		const remaining = MAX_RECENT_STEPS - liveKept.length;
+		const completedKept = remaining > 0 ? s.recent.filter((step) => !step.live).slice(-remaining) : [];
+		const keep = new Set<RecentStepState>([...liveKept, ...completedKept]);
+		const steps: AgentRecentStep[] = s.recent.filter((step) => keep.has(step)).map((step) => {
+			const out: AgentRecentStep = { kind: step.kind, at: Math.max(0, Math.round(step.at)) };
+			if (step.what) out.what = step.what;
+			if (step.live) out.live = true;
+			if (step.n !== undefined && step.n > 1) out.n = step.n;
+			if (step.bad) out.bad = true;
+			return out;
+		});
+		const fits = (arr: AgentRecentStep[]): boolean => utf8Length(JSON.stringify({ recent: arr })) <= MAX_RECENT_BYTES;
+		while (steps.length > 1 && !fits(steps)) {
+			const oldestCompleted = steps.findIndex((step) => !step.live);
+			if (oldestCompleted >= 0) steps.splice(oldestCompleted, 1);
+			else break;
+		}
+		for (const step of steps) {
+			if (fits(steps)) break;
+			if (step.what !== undefined) delete step.what;
+		}
+		while (steps.length > 1 && !fits(steps)) steps.shift();
+		if (steps.length === 0) return undefined;
+		return fits(steps) ? steps : undefined;
 	}
 
 	#buildContextBreakdown(inflightThink: number, inflightOut: number): AgentContextBreakdown | undefined {

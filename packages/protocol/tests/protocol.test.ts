@@ -7,13 +7,13 @@ import {
 	finishClientHandshake, finishNodeHandshake, fromBase64Url, GC_KINDS, GC_LIMITS, GC_REASONS, GC_RUN_STATUSES, GC_STATES, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
 	isAgentContextUsage, isAgentControllerInfo, isAgentExecFloor, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
-	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
+	isAgentPrewarmResult, isAgentRecentStep, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isAttentionClosedEntry, isAttentionItem,
 	isAttentionItemKind, isAttentionItemPriority, isAttentionItemSource, isAttentionItemState,
 	isAttentionListResponse, isAttentionResolveRequest, isBrowserInspectBox, isBrowserInspectResult,
-	isCheckout, isCloneUrl, isConversationTools, isGcKind, isGcReason, isGcRunStatus, isGcState, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
+	isCheckout, isCloneUrl, isConversationTools, isGcKind, isGcReason, isGcRunStatus, isGcState, isImagesGenerateResult, isImagesListModelsResult, isImagesReadResult, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, NODE_GC_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
+	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, MAGPIE_IMAGES_CAPABILITY, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, NODE_GC_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
@@ -873,8 +873,108 @@ describe("checkouts", () => {
 	});
 
 	it("takes an agent with and without the count of its turns and the one that failed", () => {
-		for (const extra of [{}, { completedTurn: 2 }, { completedTurn: 2, failedTurn: { turn: 2 } }, { completedTurn: 3, failedTurn: { turn: 2, reason: "Why." } }]) expect(isAgentInfo(makeAgent(extra))).toBe(true);
-		for (const failedTurn of [{ turn: 0 }, { reason: "Why." }, { turn: 1, reason: "two\nlines" }]) expect(isAgentInfo({ ...makeAgent(), failedTurn })).toBe(false);
+		for (const extra of [
+			{},
+			{ completedTurn: 2 },
+			{ completedTurn: 2, failedTurn: { turn: 2 } },
+			{ completedTurn: 3, failedTurn: { turn: 2, reason: "Why." } },
+			{ completedTurn: 3, failedTurn: { turn: 2, reason: "Why.", kind: "quota" } },
+			{ completedTurn: 3, failedTurn: { turn: 2, kind: "network" } },
+		]) expect(isAgentInfo(makeAgent(extra))).toBe(true);
+		for (const failedTurn of [
+			{ turn: 0 },
+			{ reason: "Why." },
+			{ turn: 1, reason: "two\nlines" },
+			{ turn: 1, kind: "x".repeat(25) },
+			{ turn: 1, kind: "bad\nkind" },
+		]) expect(isAgentInfo({ ...makeAgent(), failedTurn })).toBe(false);
+	});
+
+	it("validates AgentInfo subagents/face and telemetry recent/compactions/models", () => {
+		const base = makeAgent();
+		expectPred(isAgentInfo, [
+			{ ...base, subagents: 0 },
+			{ ...base, subagents: 3, face: 0 },
+			{ ...base, face: 24 },
+			{ ...base, telemetry: { recent: [], compactions: 0, models: [] } },
+			{
+				...base,
+				telemetry: {
+					recent: [
+						{ kind: "edit", what: "AgentRail.tsx", at: now, live: true, n: 2, bad: true },
+						{ kind: "run", at: now },
+					],
+					compactions: 2,
+					models: ["claude-opus-5", "gpt-6"],
+				},
+			},
+		], [
+			{ ...base, subagents: -1 },
+			{ ...base, subagents: 1.5 },
+			{ ...base, face: -1 },
+			{ ...base, face: 25 },
+			{ ...base, face: 1.5 },
+			{ ...base, telemetry: { compactions: -1 } },
+			{ ...base, telemetry: { recent: [{ kind: "", at: now }] } },
+			{ ...base, telemetry: { recent: [{ kind: "edit", at: -1 }] } },
+			{ ...base, telemetry: { recent: [{ kind: "edit", at: now, n: 0 }] } },
+			{ ...base, telemetry: { recent: Array.from({ length: 9 }, () => ({ kind: "read", at: now })) } },
+			{ ...base, telemetry: { models: [""] } },
+		]);
+		expectPred(isAgentRecentStep, [
+			{ kind: "reply", at: now },
+			{ kind: "tool", what: "document_edit", at: now, n: 1 },
+		], [
+			{ kind: "x".repeat(25), at: now },
+			{ kind: "read", what: "x".repeat(65), at: now },
+			{ kind: "read", at: now, live: "yes" },
+			{ kind: "read", at: now, bad: 1 },
+		]);
+		expect(MAGPIE_IMAGES_CAPABILITY).toBe("magpie-images");
+	});
+
+	it("validates capability-gated images.* requests and results", () => {
+		expectParsed(parseClientMessage, [
+			{ type: "images.listModels", id: "im1" },
+			{ type: "images.generate", id: "im2", jobId: "job-1", prompt: "draw a cat" },
+			{ type: "images.generate", id: "im3", jobId: "job-2", model: "grok/grok-imagine-image", prompt: "draw a dog", size: "1024x1024" },
+			{ type: "images.read", id: "im4", jobId: "job-1", offset: 0 },
+			{ type: "images.read", id: "im5", jobId: "job-1", offset: 1024, length: 262_144 },
+			{ type: "images.release", id: "im6", jobId: "job-1" },
+		], [
+			{ type: "images.listModels" },
+			{ type: "images.generate", id: "im2", jobId: "job-1", prompt: "   " },
+			{ type: "images.generate", id: "im2", jobId: "bad id", prompt: "draw" },
+			{ type: "images.generate", id: "im2", jobId: "job-1", prompt: "draw", model: "../escape" },
+			{ type: "images.read", id: "im4", jobId: "job-1", offset: -1 },
+			{ type: "images.read", id: "im4", jobId: "job-1", offset: 0, length: 0 },
+			{ type: "images.read", id: "im4", jobId: "job-1", offset: 0, length: 262_145 },
+			{ type: "images.release", id: "im6" },
+		]);
+		expectPred(isImagesListModelsResult, [
+			{ models: [] },
+			{ models: [{ id: "grok/grok-imagine-image", name: "Grok Imagine", ownedBy: "xai", label: "Fast" }] },
+		], [
+			{ models: [{ id: "" }] },
+			{ models: [{ id: "x".repeat(161) }] },
+			{ models: "none" },
+		]);
+		expectPred(isImagesGenerateResult, [
+			{ jobId: "job-1", status: "done", totalBytes: 1024, mimeType: "image/png", model: "grok/grok-imagine-image" },
+			{ jobId: "job-1", status: "error", error: "failed" },
+		], [
+			{ jobId: "job-1", status: "" },
+			{ jobId: "bad id", status: "done" },
+			{ jobId: "job-1", status: "done", totalBytes: -1 },
+			{ jobId: "job-1", status: "error", error: "two\nlines" },
+		]);
+		expectPred(isImagesReadResult, [
+			{ data: "", offset: 0, totalBytes: 0, eof: true },
+			{ data: b64(4), offset: 0, totalBytes: 4, eof: true },
+		], [
+			{ data: b64(4), offset: -1, totalBytes: 4, eof: true },
+			{ data: b64(4), offset: 0, totalBytes: 4 },
+		]);
 	});
 
 	it("validates agent.models, AgentInfo contextUsage/sessionModes, and agent.attach availableCommands", () => {

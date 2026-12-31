@@ -75,7 +75,7 @@ import {
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
-import { turnFailureReason } from "./agent-summary.ts";
+import { turnFailure } from "./agent-summary.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { bindWorktreeAllocation, detachAllocationsForDeletedSessions } from "./allocations.ts";
 import type { DirectoryRemovalLease } from "./directory-lease.ts";
@@ -133,8 +133,31 @@ function sliceUtf16Safe(text: string, maxChars: number): string {
 	return text.slice(0, cut);
 }
 
-function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
+export function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 	if (utf8Length(JSON.stringify(info)) <= maxBytes) return info;
+
+	const telemetry = info.telemetry;
+	if (telemetry) {
+		const light: AgentTelemetrySnapshot = {
+			...(telemetry.recent ? { recent: telemetry.recent } : {}),
+			...(telemetry.contextBreakdown ? { contextBreakdown: telemetry.contextBreakdown } : {}),
+			...(telemetry.usage ? { usage: telemetry.usage } : {}),
+			...(telemetry.compactions !== undefined ? { compactions: telemetry.compactions } : {}),
+			...(telemetry.models ? { models: telemetry.models } : {}),
+		};
+		if (Object.keys(light).length > 0) {
+			const trimmed: AgentInfo = { ...info, telemetry: light };
+			if (utf8Length(JSON.stringify(trimmed)) <= maxBytes) return trimmed;
+		}
+		if (telemetry.contextBreakdown) {
+			const withoutBreakdown: AgentTelemetrySnapshot = { ...light };
+			delete withoutBreakdown.contextBreakdown;
+			if (Object.keys(withoutBreakdown).length > 0) {
+				const trimmed: AgentInfo = { ...info, telemetry: withoutBreakdown };
+				if (utf8Length(JSON.stringify(trimmed)) <= maxBytes) return trimmed;
+			}
+		}
+	}
 
 	const { telemetry: _telemetry, ...withoutTelemetry } = info;
 	let candidate: AgentInfo = withoutTelemetry;
@@ -183,6 +206,8 @@ function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 		...(info.failedTurn ? { failedTurn: info.failedTurn } : {}),
 		pendingRequests: [],
 		...(info.kind ? { kind: info.kind } : {}),
+		...(info.face !== undefined ? { face: info.face } : {}),
+		...(info.subagents !== undefined ? { subagents: info.subagents } : {}),
 		...(info.projectId !== undefined ? { projectId: info.projectId } : {}),
 		...(info.interruptedByRestart ? { interruptedByRestart: info.interruptedByRestart } : {}),
 		...(info.controller ? { controller: info.controller } : {}),
@@ -299,6 +324,7 @@ export interface CatalogAgentRecord {
 	name?: string;
 	archived: boolean;
 	pinned: boolean;
+	face?: number;
 	generation: number;
 	leafId: string | null;
 	provider?: string;
@@ -357,6 +383,7 @@ interface LiveWorker {
 	activeOneShotProcesses: number;
 	activeServiceProcesses: number;
 	activeDescendants: number;
+	subagents: number;
 	stderrChunks: string[];
 	stderrBytes: number;
 	relayHandleIds: Set<string>;
@@ -458,8 +485,40 @@ function stripTransientChatrooms(telemetry: AgentTelemetrySnapshot | undefined):
 	return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+/** Terminal/persisted telemetry never claims a step is still running. */
+function stripLiveRecent(telemetry: AgentTelemetrySnapshot | undefined): AgentTelemetrySnapshot | undefined {
+	if (!telemetry?.recent?.some((step) => step.live === true)) return telemetry;
+	return {
+		...telemetry,
+		recent: telemetry.recent.map(({ live: _live, ...step }) => step),
+	};
+}
+
+const MAX_TELEMETRY_MODELS = 5;
+
+/** Keeps `telemetry.models` ordered distinct with the active model first (up to 5 entries). */
+function withActiveTelemetryModel(
+	telemetry: AgentTelemetrySnapshot | undefined,
+	model: string | undefined,
+	createIfMissing = false,
+): AgentTelemetrySnapshot | undefined {
+	const id = typeof model === "string" ? model.trim().slice(0, 160) : "";
+	if (!id) return telemetry;
+	if (!telemetry && !createIfMissing) return telemetry;
+	const existing = telemetry?.models ?? [];
+	const next = [id, ...existing.filter((entry) => entry !== id)].slice(0, MAX_TELEMETRY_MODELS);
+	if (
+		telemetry?.models &&
+		telemetry.models.length === next.length &&
+		telemetry.models.every((entry, index) => entry === next[index])
+	) {
+		return telemetry;
+	}
+	return { ...(telemetry ?? {}), models: next };
+}
+
 function serializeTelemetrySummary(session: ManagedSession): string | null {
-	const telemetry = stripTransientChatrooms(session.telemetry);
+	const telemetry = stripTransientChatrooms(stripLiveRecent(session.telemetry));
 	const contextUsage = session.contextUsage;
 	if (!telemetry && !contextUsage) return null;
 	const summary: PersistedTelemetrySummary = {
@@ -477,7 +536,7 @@ function parseTelemetrySummary(raw: string | null | undefined): PersistedTelemet
 		const rec = parsed as Record<string, unknown>;
 		const telemetry =
 			rec.telemetry && typeof rec.telemetry === "object" && !Array.isArray(rec.telemetry)
-				? stripTransientChatrooms(rec.telemetry as AgentTelemetrySnapshot)
+				? stripTransientChatrooms(stripLiveRecent(rec.telemetry as AgentTelemetrySnapshot))
 				: undefined;
 		const contextUsage =
 			rec.contextUsage && typeof rec.contextUsage === "object" && !Array.isArray(rec.contextUsage)
@@ -750,6 +809,29 @@ export class AgentManager {
 		return this.#options.maxCatalogAgents ?? LIMITS.maxCatalogAgents;
 	}
 
+	#faceProjectScope(record: Pick<CatalogAgentRecord, "projectId" | "projectKey" | "realCwd">): string {
+		if (typeof record.projectId === "string" && record.projectId.length > 0) return `p:${record.projectId}`;
+		if (record.projectKey) return `k:${record.projectKey}`;
+		return `c:${record.realCwd}`;
+	}
+
+	/** Least-used avatar face slot (`0..24`) among top-level agents of the same project. */
+	#assignFace(record: CatalogAgentRecord): number | undefined {
+		if (normalizeAgentKind(record.kind) !== "agent") return undefined;
+		const scope = this.#faceProjectScope(record);
+		const counts = new Array<number>(25).fill(0);
+		for (const session of this.#sessions.values()) {
+			const existing = session.record;
+			if (normalizeAgentKind(existing.kind) !== "agent") continue;
+			if (existing.face === undefined) continue;
+			if (this.#faceProjectScope(existing) !== scope) continue;
+			counts[existing.face] = (counts[existing.face] ?? 0) + 1;
+		}
+		let best = 0;
+		for (let slot = 1; slot < 25; slot++) if ((counts[slot] ?? 0) < (counts[best] ?? 0)) best = slot;
+		return best;
+	}
+
 	#makeSession(record: CatalogAgentRecord, placed: Placement | undefined): ManagedSession {
 		return {
 			record,
@@ -963,8 +1045,8 @@ export class AgentManager {
 				archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
 				context_window, session_file, workspace_id, project_id, project_id_explicit, project_key, project_name, project_root,
 				conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
-				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, sandbox_enabled, sandbox_pending_override, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, sandbox_enabled, sandbox_pending_override, face, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(agent_id) DO UPDATE SET
 				session_id = excluded.session_id,
 				root_session_id = excluded.root_session_id,
@@ -1001,6 +1083,7 @@ export class AgentManager {
 				completed_turn = excluded.completed_turn,
 				sandbox_enabled = excluded.sandbox_enabled,
 				sandbox_pending_override = excluded.sandbox_pending_override,
+				face = excluded.face,
 				created_at = excluded.created_at,
 				updated_at = excluded.updated_at
 		`);
@@ -1275,6 +1358,7 @@ export class AgentManager {
 			completed_turn: number;
 			sandbox_enabled?: number | null;
 			sandbox_pending_override?: number | null;
+			face?: number | null;
 			created_at: number;
 			updated_at: number;
 		}
@@ -1321,6 +1405,7 @@ export class AgentManager {
 				...(resolvedName ? { name: resolvedName } : {}),
 				archived: row.archived === 1,
 				pinned: row.pinned === 1,
+				...(typeof row.face === "number" && Number.isInteger(row.face) && row.face >= 0 && row.face <= 24 ? { face: row.face } : {}),
 				generation: typeof row.generation === "number" ? row.generation : 1,
 				leafId: row.leaf_id ?? null,
 				completedTurn: row.completed_turn,
@@ -1461,6 +1546,7 @@ export class AgentManager {
 			r.completedTurn ?? 0,
 			kind === "agent" ? (session.sandboxEnabled === undefined ? null : session.sandboxEnabled ? 1 : 0) : null,
 			kind === "agent" ? (session.sandboxPendingOverride === null || session.sandboxPendingOverride === undefined ? null : session.sandboxPendingOverride ? 1 : 0) : null,
+			kind === "agent" && r.face !== undefined ? r.face : null,
 			r.createdAt,
 			r.updatedAt,
 		);
@@ -1648,6 +1734,9 @@ export class AgentManager {
 		this.#setIndexEntry(targetSessionId, r.agentId, kind, nextSessionFile);
 		this.#bySessionId.set(targetSessionId, session);
 		if (rotated) {
+			// Telemetry belongs to the active sessionId: never carry it across a session switch/rotation.
+			session.telemetry = undefined;
+			session.contextUsage = undefined;
 			this.#markLineageEdge(prevSessionId, targetSessionId, nextSessionFile);
 			if (r.rootSessionId && r.rootSessionId !== prevSessionId) {
 				this.#markLineageEdge(r.rootSessionId, targetSessionId, nextSessionFile);
@@ -1864,6 +1953,7 @@ export class AgentManager {
 			leafId: r.leafId,
 			completedTurn: r.completedTurn ?? 0,
 			...(r.failedTurn ? { failedTurn: r.failedTurn } : {}),
+			...(r.face !== undefined ? { face: r.face } : {}),
 			pendingRequests: [...session.pendingRequests.values()],
 			...(session.worker ? { pid: session.worker.pid } : {}),
 			createdAt: r.createdAt,
@@ -1888,6 +1978,7 @@ export class AgentManager {
 			...(r.projectName ? { projectName: r.projectName } : {}),
 			...(r.projectRoot ? { projectRoot: r.projectRoot } : {}),
 			activeDescendants,
+			...(session.worker ? { subagents: Math.max(0, Math.floor(session.worker.subagents)) } : {}),
 			...(() => { const s = this.#sandboxStateFor(session); return s ? { sandbox: s } : {}; })(),
 			...(session.cloud
 				? {
@@ -2482,6 +2573,7 @@ export class AgentManager {
 			activeOneShotProcesses: 0,
 			activeServiceProcesses: 0,
 			activeDescendants: 0,
+			subagents: 0,
 			stderrChunks: [],
 			stderrBytes: 0,
 			relayHandleIds: new Set(),
@@ -2535,7 +2627,10 @@ export class AgentManager {
 			clearTimeout(readyTimer);
 			worker.releaseDirectoryLease?.();
 			worker.releaseDirectoryLease = undefined;
-			if (session.worker === worker) session.worker = undefined;
+			if (session.worker === worker) {
+				session.worker = undefined;
+				session.telemetry = stripLiveRecent(session.telemetry);
+			}
 			worker.rejectReady(new NodeError("io", `agent-host spawn error: ${error.message}`));
 		});
 
@@ -2869,6 +2964,7 @@ export class AgentManager {
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
 			activeDescendants?: number;
+			subagents?: number;
 			sandbox?: WorkerSandboxSnapshot;
 			rssBytes?: number;
 			heapUsedBytes?: number;
@@ -2886,10 +2982,14 @@ export class AgentManager {
 			}
 		}
 		if (msg.telemetry !== undefined) session.telemetry = msg.telemetry;
+		if (msg.model) session.telemetry = withActiveTelemetryModel(session.telemetry, msg.model);
 		if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
 		if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
 		if (typeof msg.activeDescendants === "number" && Number.isFinite(msg.activeDescendants)) {
 			worker.activeDescendants = Math.max(0, Math.floor(msg.activeDescendants));
+		}
+		if (typeof msg.subagents === "number" && Number.isFinite(msg.subagents)) {
+			worker.subagents = Math.max(0, Math.floor(msg.subagents));
 		}
 		if (typeof msg.rssBytes === "number" && Number.isFinite(msg.rssBytes) && msg.rssBytes > 0) {
 			worker.rssBytes = msg.rssBytes;
@@ -2912,6 +3012,7 @@ export class AgentManager {
 			worker?: LiveWorker;
 		},
 	): void {
+		session.telemetry = stripLiveRecent(session.telemetry);
 		session.pendingRequests.clear();
 		if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
 		session.exited = { code: opts.code, signal: opts.signal };
@@ -2941,8 +3042,12 @@ export class AgentManager {
 		const turn = (session.record.completedTurn ?? 0) + 1;
 		session.record.completedTurn = turn;
 		if (end?.stopReason !== "error") return;
-		const reason = turnFailureReason(end.errorMessage);
-		session.record.failedTurn = { turn, ...(reason ? { reason } : {}) };
+		const failure = turnFailure(end.errorMessage);
+		session.record.failedTurn = {
+			turn,
+			...(failure.reason ? { reason: failure.reason } : {}),
+			...(failure.kind ? { kind: failure.kind } : {}),
+		};
 	}
 
 	/** The turns of an agent that has a row but is not loaded, because newer ones fill the catalog. */
@@ -3409,7 +3514,10 @@ export class AgentManager {
 					if (!nextSid && nextFile) this.#recordSessionLink(session, session.record.sessionId, nextFile);
 					if (typeof msg.data.leafId === "string" || msg.data.leafId === null) session.record.leafId = msg.data.leafId;
 					if (typeof msg.data.provider === "string") session.record.provider = msg.data.provider;
-					if (typeof msg.data.model === "string") session.record.model = msg.data.model;
+					if (typeof msg.data.model === "string") {
+						session.record.model = msg.data.model;
+						session.telemetry = withActiveTelemetryModel(session.telemetry, msg.data.model);
+					}
 					if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
 					if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
 					if (
@@ -3630,6 +3738,7 @@ export class AgentManager {
 
 		if (session.worker !== worker) return;
 		session.worker = undefined;
+		session.telemetry = stripLiveRecent(session.telemetry);
 		session.sandboxStatus = undefined;
 		this.#options.review?.release(session.record.agentId);
 		// Prune dead detached service PIDs so exited PIDs cannot accumulate or collide on OS PID reuse.
@@ -3924,6 +4033,10 @@ export class AgentManager {
 			updatedAt: now,
 			runState: deferHydration && params.initialPrompt ? "running" : "hibernated",
 		};
+		if (record.face === undefined) {
+			const face = this.#assignFace(record);
+			if (face !== undefined) record.face = face;
+		}
 		const session = this.#makeSession(record, setup.placed);
 		const normalizedLanguage = normalizeAgentLanguage(params.language);
 		if (normalizedLanguage) session.initialLanguage = normalizedLanguage;
@@ -4301,6 +4414,7 @@ export class AgentManager {
 			session.worker.evicting = true;
 			await stopWorkerGracefully(session.worker, this.#options.log, 3_000);
 			session.worker = undefined;
+			session.telemetry = stripLiveRecent(session.telemetry);
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
 			this.#persistSessionNow(session);
@@ -5040,6 +5154,7 @@ export class AgentManager {
 			if (command.type === "set_model") {
 				session.record.provider = command.provider;
 				session.record.model = command.modelId;
+				session.telemetry = withActiveTelemetryModel(session.telemetry, command.modelId, true);
 				const nextWindow = this.#options.lookupModelInfo?.(command.provider, command.modelId)?.contextWindow;
 				if (nextWindow && nextWindow > 0) {
 					session.record.contextWindow = nextWindow;
@@ -5309,6 +5424,8 @@ export class AgentManager {
 					updatedAt: now,
 					runState: "hibernated",
 				};
+				const face = this.#assignFace(record);
+				if (face !== undefined) record.face = face;
 				session = this.#makeSession(record, kind === "agent" ? this.#options.place(realCwd) : undefined);
 				this.#sessions.set(agentId, session);
 				this.#recordSessionLink(session, sessionId, sessionFile);

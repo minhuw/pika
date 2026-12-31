@@ -3,6 +3,8 @@ import {
 	type AgentAttachEntry,
 	type AgentContextUsage,
 	type AgentInfo,
+	type AgentRecentStep,
+	type AgentTelemetrySnapshot,
 	type AgentKind,
 	type AgentModelProviderCatalog,
 	type AgentRunState,
@@ -13,6 +15,7 @@ import {
 	type Checkout,
 	type DiffReviewPayload,
 	type FindingsPickerItem,
+	type FailedTurn,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	isAgentKind,
@@ -67,7 +70,17 @@ export function agentStructuralEqual(a: AgentInfo, b: AgentInfo): boolean {
 		if (TELEMETRY_ONLY_AGENT_KEYS.has(key)) continue;
 		if (!Object.hasOwn(recA, key) && recB[key] !== undefined) return false;
 	}
-	return true;
+	return agentLiveTelemetryEqual(a.telemetry, b.telemetry);
+}
+
+/** Live-relevant telemetry fields: recent steps (live step & count), compactions and model history. */
+export function agentLiveTelemetryEqual(a: AgentTelemetrySnapshot | undefined, b: AgentTelemetrySnapshot | undefined): boolean {
+	if (a === b) return true;
+	return (
+		deepValueEqual(a?.recent, b?.recent) &&
+		a?.compactions === b?.compactions &&
+		deepValueEqual(a?.models, b?.models)
+	);
 }
 
 export function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): AgentThreadState {
@@ -623,6 +636,76 @@ export function withAgentSessionName(agent: AgentInfo, nextName: string | undefi
 	return rest;
 }
 
+function cleanRecentStep(raw: unknown): AgentRecentStep | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const kind = optTrimmed(rec.kind);
+	if (!kind || kind.length > 24) return undefined;
+	const at = nonNegFinite(rec.at);
+	if (at === undefined) return undefined;
+	const what = optTrimmed(rec.what);
+	const n = typeof rec.n === "number" && Number.isSafeInteger(rec.n) && rec.n >= 1 ? rec.n : undefined;
+	return {
+		kind,
+		...(what && what.length <= 64 ? { what } : {}),
+		at: Math.floor(at),
+		...(rec.live === true ? { live: true } : {}),
+		...(n !== undefined ? { n } : {}),
+		...(rec.bad === true ? { bad: true } : {}),
+	};
+}
+
+function cleanTelemetry(raw: unknown): AgentTelemetrySnapshot | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const out = { ...(rec as AgentTelemetrySnapshot) };
+	if (Array.isArray(rec.recent)) {
+		const recent = rec.recent
+			.map(cleanRecentStep)
+			.filter((step): step is AgentRecentStep => step !== undefined)
+			.slice(0, 8);
+		if (recent.length > 0) out.recent = recent;
+		else delete out.recent;
+	} else {
+		delete out.recent;
+	}
+	if (typeof rec.compactions === "number" && Number.isFinite(rec.compactions) && rec.compactions >= 0) {
+		out.compactions = Math.floor(rec.compactions);
+	} else {
+		delete out.compactions;
+	}
+	if (Array.isArray(rec.models)) {
+		const seen = new Set<string>();
+		const models: string[] = [];
+		for (const item of rec.models) {
+			const id = optTrimmed(item);
+			if (!id || id.length > 160 || seen.has(id)) continue;
+			seen.add(id);
+			models.push(id);
+			if (models.length >= 8) break;
+		}
+		if (models.length > 0) out.models = models;
+		else delete out.models;
+	} else {
+		delete out.models;
+	}
+	return out;
+}
+
+function cleanFailedTurn(raw: unknown): FailedTurn | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const turn = typeof rec.turn === "number" && Number.isSafeInteger(rec.turn) && rec.turn >= 1 ? rec.turn : undefined;
+	if (turn === undefined) return undefined;
+	const reason = optSanitized(rec.reason);
+	const kind = optTrimmed(rec.kind);
+	return {
+		turn,
+		...(reason ? { reason: reason.slice(0, 256) } : {}),
+		...(kind && kind.length <= 24 ? { kind } : {}),
+	};
+}
+
 /** Untrusted metadata from a managed `AgentSession` or `Conversation`, cleaned for display. */
 export function cleanAgent(info: AgentInfo): AgentInfo {
 	const {
@@ -644,6 +727,10 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		projectRoot,
 		conversationTools,
 		activeDescendants,
+		subagents,
+		face,
+		telemetry,
+		failedTurn,
 		interruptedByRestart,
 		...rest
 	} = info;
@@ -655,6 +742,10 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 	const cleanKind: AgentKind | undefined = isAgentKind(kind) ? kind : undefined;
 	const isConv = cleanKind === "conversation";
 	const cleanActiveDescendants = nonNegFinite(activeDescendants);
+	const cleanSubagents = nonNegFinite(subagents);
+	const cleanFace = typeof face === "number" && Number.isSafeInteger(face) && face >= 0 && face <= 24 ? face : undefined;
+	const cleanTelemetryValue = cleanTelemetry(telemetry);
+	const cleanFailedTurnValue = cleanFailedTurn(failedTurn);
 	const optStrings: Partial<AgentInfo> = {};
 	for (const [k, v] of [
 		["provider", provider],
@@ -696,6 +787,10 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(cleanKind ? { kind: cleanKind } : {}),
 		...(isConv && isConversationTools(conversationTools) ? { conversationTools: { ...conversationTools } } : {}),
 		...(cleanActiveDescendants !== undefined ? { activeDescendants: Math.floor(cleanActiveDescendants) } : {}),
+		...(cleanSubagents !== undefined ? { subagents: Math.floor(cleanSubagents) } : {}),
+		...(cleanFace !== undefined ? { face: cleanFace } : {}),
+		...(cleanTelemetryValue ? { telemetry: cleanTelemetryValue } : {}),
+		...(cleanFailedTurnValue ? { failedTurn: cleanFailedTurnValue } : {}),
 		...(interruptedByRestart
 			? {
 					interruptedByRestart: {

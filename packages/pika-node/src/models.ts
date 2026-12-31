@@ -23,10 +23,15 @@ import {
 } from "@pika/agent-modules/magpie-provider";
 import {
 	sanitize,
+	toBase64Url,
 	type AgentModelCost,
 	type AgentModelOption,
 	type AgentModelProviderCatalog,
 	type AgentThinkingLevel,
+	type ImagesGenerateResult,
+	type ImagesListModelsResult,
+	type ImagesReadResult,
+	type MagpieImageModel,
 	type MagpieQuotaCard,
 	type MagpieQuotaGroup,
 	type MagpieQuotaResult,
@@ -37,12 +42,21 @@ import {
 	type ModelProviderStatus,
 	type NodeEvent,
 } from "@pika/protocol/protocol";
+import { redactSecrets } from "./diagnostics.ts";
 import { NodeError } from "./errors.ts";
 import { deleteSyncState, readSyncState, writeSyncState } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 
 const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
 export const DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS = 10_000;
+export const DEFAULT_MAGPIE_IMAGE_TIMEOUT_MS = 120_000;
+export const MAGPIE_IMAGE_JOB_TTL_MS = 5 * 60_000;
+export const MAX_MAGPIE_IMAGE_CHUNK_BYTES = 256 * 1024;
+export const MAX_MAGPIE_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_MAGPIE_IMAGE_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_MAGPIE_IMAGE_JOBS = 16;
+const MAX_RELEASED_IMAGE_JOBS = 4096;
+const DEFAULT_MAGPIE_IMAGE_MODEL = "grok/grok-imagine-image";
 
 function normalizeMagpieBaseUrl(raw: string | null | undefined): string | undefined {
 	const trimmed = raw?.trim();
@@ -253,10 +267,15 @@ export interface ModelsManagerOptions {
 	paths: Paths;
 	promptTimeoutMs?: number;
 	quotaTimeoutMs?: number;
+	imageTimeoutMs?: number;
+	imageJobTtlMs?: number;
+	imageMaxTotalBytes?: number;
 	/** Optional environment override for deterministic tests. */
 	env?: NodeJS.ProcessEnv;
 	/** Optional runtime override for deterministic tests. */
 	runtimeFactory?: () => Promise<ModelsRuntimeLike>;
+	/** Optional fetch override for deterministic image RPC tests. */
+	fetchFn?: typeof fetch;
 	log?: (line: string) => void;
 }
 
@@ -472,23 +491,106 @@ function toWireQuotaReport(
 	return { report: { fetchedAt, groups } };
 }
 
+interface MagpieImageJob {
+	jobId: string;
+	createdAt: number;
+	expiresAt: number;
+	status: "running" | "done" | "error";
+	model?: string;
+	mimeType?: string;
+	totalBytes?: number;
+	bytes?: Buffer;
+	error?: string;
+	cancelled: boolean;
+	cancelReason?: string;
+	promise?: Promise<ImagesGenerateResult>;
+	controller?: AbortController;
+	timer?: NodeJS.Timeout;
+}
+
+function cleanGatewayMetadata(raw: unknown, maxLen: number, secret?: string): string {
+	if (typeof raw !== "string") return "";
+	if (secret && secret.length >= 4 && raw.includes(secret)) return "";
+	return cleanQuotaLine(redactSecrets(raw), maxLen);
+}
+
+function sanitizeImageErrorMessage(message: unknown, secret?: string): string {
+	const text = message instanceof Error ? message.message : typeof message === "string" ? message : "";
+	const cleaned = cleanQuotaLine(redactSecrets(text), 512);
+	if (!cleaned) return "Magpie image request failed.";
+	if (secret && secret.length >= 4 && (text.includes(secret) || cleaned.includes(secret))) return "Magpie image request failed.";
+	return cleaned;
+}
+
+function imageUpstreamError(status: number, bodyText: string, secret?: string): string {
+	if (secret && secret.length >= 4 && bodyText.includes(secret)) return `Magpie returned HTTP ${status}.`;
+	const safeBody = cleanQuotaLine(redactSecrets(bodyText), 200);
+	return safeBody ? `Magpie returned HTTP ${status}: ${safeBody}` : `Magpie returned HTTP ${status}.`;
+}
+
+function detectImageMimeType(bytes: Buffer): string | undefined {
+	if (
+		bytes.length >= 8 &&
+		bytes[0] === 0x89 &&
+		bytes[1] === 0x50 &&
+		bytes[2] === 0x4e &&
+		bytes[3] === 0x47 &&
+		bytes[4] === 0x0d &&
+		bytes[5] === 0x0a &&
+		bytes[6] === 0x1a &&
+		bytes[7] === 0x0a
+	) return "image/png";
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+	if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+	if (bytes.length >= 6) {
+		const head = bytes.subarray(0, 6).toString("ascii");
+		if (head === "GIF87a" || head === "GIF89a") return "image/gif";
+	}
+	return undefined;
+}
+
+function decodeImagePayload(raw: string): { bytes: Buffer; mimeType: string } | undefined {
+	const cleaned = raw.trim().replace(/^data:[^,]+,/, "").replace(/\s+/g, "");
+	if (!cleaned || cleaned.length > Math.ceil((MAX_MAGPIE_IMAGE_BYTES * 4) / 3) + 64) return undefined;
+	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 === 1) return undefined;
+	const bytes = Buffer.from(cleaned, "base64");
+	if (bytes.length === 0) return undefined;
+	const mimeType = detectImageMimeType(bytes);
+	if (!mimeType) return undefined;
+	return { bytes, mimeType };
+}
+
 export class ModelsManager {
 	#options: ModelsManagerOptions;
 	#promptTimeoutMs: number;
 	#quotaTimeoutMs: number;
+	#imageTimeoutMs: number;
+	#imageJobTtlMs: number;
+	#imageMaxTotalBytes: number;
+	#imageShuttingDown = false;
 	#env: NodeJS.ProcessEnv;
+	#fetch: typeof fetch;
 	#runtimePromise: Promise<ModelsRuntimeLike> | undefined;
 	#magpieRefreshPromise: Promise<{ modelCount: number; error?: string }> | undefined;
 	#lastMagpieRefreshAt = 0;
 	#activeLogins = new Map<string, ActiveLogin>();
 	#activeQuotaControllers = new Set<AbortController>();
+	#activeImageControllers = new Set<AbortController>();
+	#imageJobs = new Map<string, MagpieImageJob>();
+	#releasedImageJobs = new Map<string, number>();
+	#releasedImageJobTimers = new Map<string, NodeJS.Timeout>();
+	#imageQueue: Promise<unknown> = Promise.resolve();
 	#modelInfoCache = new Map<string, CachedModelMetadata>();
 
 	constructor(options: ModelsManagerOptions) {
 		this.#options = options;
 		this.#promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
 		this.#quotaTimeoutMs = options.quotaTimeoutMs ?? DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS;
+		this.#imageTimeoutMs = options.imageTimeoutMs ?? DEFAULT_MAGPIE_IMAGE_TIMEOUT_MS;
+		this.#imageJobTtlMs = Math.max(1, options.imageJobTtlMs ?? MAGPIE_IMAGE_JOB_TTL_MS);
+		this.#imageMaxTotalBytes = Math.max(0, options.imageMaxTotalBytes ?? MAX_MAGPIE_IMAGE_TOTAL_BYTES);
 		this.#env = options.env ?? process.env;
+		this.#fetch = options.fetchFn ?? ((input, init) => fetch(input, init));
 	}
 
 	async #runtime(): Promise<ModelsRuntimeLike> {
@@ -1485,6 +1587,373 @@ export class ModelsManager {
 		}
 	}
 
+	/** True when this node has an explicit Magpie gateway connection (for `magpie-images` capability). */
+	magpieImagesAvailable(): boolean {
+		try {
+			this.#resolveMagpieConnection(undefined);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async #resolveMagpieImageConnection(): Promise<MagpieConnection> {
+		const existingRuntime = this.#runtimePromise ? await this.#runtimePromise.catch(() => undefined) : undefined;
+		return this.#resolveMagpieConnection(existingRuntime);
+	}
+
+	#discardImageJob(job: MagpieImageJob, reason: string): void {
+		job.cancelled = true;
+		job.cancelReason = reason;
+		if (job.timer) {
+			clearTimeout(job.timer);
+			job.timer = undefined;
+		}
+		job.controller?.abort(new Error(reason));
+		job.bytes = undefined;
+		if (this.#imageJobs.get(job.jobId) === job) this.#imageJobs.delete(job.jobId);
+	}
+
+	#clearReleasedImageJobTimer(jobId: string): void {
+		const timer = this.#releasedImageJobTimers.get(jobId);
+		if (!timer) return;
+		clearTimeout(timer);
+		this.#releasedImageJobTimers.delete(jobId);
+	}
+
+	#pruneReleasedImageJobs(now: number): void {
+		for (const [jobId, expiresAt] of [...this.#releasedImageJobs]) {
+			if (expiresAt > now) continue;
+			this.#clearReleasedImageJobTimer(jobId);
+			this.#releasedImageJobs.delete(jobId);
+		}
+	}
+
+	#recordReleasedImageJob(jobId: string, expiresAt: number): void {
+		const now = Date.now();
+		this.#pruneReleasedImageJobs(now);
+		this.#clearReleasedImageJobTimer(jobId);
+		this.#releasedImageJobs.delete(jobId);
+		this.#releasedImageJobs.set(jobId, expiresAt);
+		const timer = setTimeout(() => {
+			this.#releasedImageJobTimers.delete(jobId);
+			if (this.#releasedImageJobs.get(jobId) === expiresAt) this.#releasedImageJobs.delete(jobId);
+		}, Math.max(0, expiresAt - now));
+		timer.unref();
+		this.#releasedImageJobTimers.set(jobId, timer);
+		while (this.#releasedImageJobs.size > MAX_RELEASED_IMAGE_JOBS) {
+			const oldest = this.#releasedImageJobs.keys().next().value;
+			if (oldest === undefined) break;
+			this.#releasedImageJobs.delete(oldest);
+			this.#clearReleasedImageJobTimer(oldest);
+		}
+	}
+
+	#releasedImageJobError(jobId: string): NodeError | undefined {
+		const now = Date.now();
+		this.#pruneReleasedImageJobs(now);
+		const expiresAt = this.#releasedImageJobs.get(jobId);
+		if (expiresAt === undefined || expiresAt <= now) return undefined;
+		return new NodeError("conflict", "Image job already released; use a new jobId to generate again");
+	}
+
+	#pruneExpiredImageJobs(now: number): void {
+		for (const job of [...this.#imageJobs.values()]) {
+			if (job.expiresAt > now) continue;
+			this.#discardImageJob(job, "Magpie image job expired.");
+		}
+	}
+
+	#scheduleImageJobExpiry(job: MagpieImageJob): void {
+		if (job.timer) {
+			clearTimeout(job.timer);
+			job.timer = undefined;
+		}
+		if (this.#imageJobs.get(job.jobId) !== job) return;
+		const delay = Math.max(0, job.expiresAt - Date.now());
+		job.timer = setTimeout(() => {
+			job.timer = undefined;
+			if (this.#imageJobs.get(job.jobId) !== job) return;
+			this.#discardImageJob(job, "Magpie image job expired.");
+		}, delay);
+		job.timer.unref();
+	}
+
+	#imageTotalBytes(): number {
+		let total = 0;
+		for (const job of this.#imageJobs.values()) total += job.bytes?.length ?? 0;
+		return total;
+	}
+
+	/** Bounded image-job accounting for diagnostics/tests. */
+	imageJobStats(): { jobs: number; bufferedBytes: number } {
+		return { jobs: this.#imageJobs.size, bufferedBytes: this.#imageTotalBytes() };
+	}
+
+	#imageJobResult(job: MagpieImageJob): ImagesGenerateResult {
+		if (job.status === "done") {
+			return {
+				jobId: job.jobId,
+				status: "done",
+				...(job.totalBytes !== undefined ? { totalBytes: job.totalBytes } : {}),
+				...(job.mimeType ? { mimeType: job.mimeType } : {}),
+				...(job.model ? { model: job.model } : {}),
+			};
+		}
+		if (job.status === "error") {
+			return {
+				jobId: job.jobId,
+				status: "error",
+				...(job.model ? { model: job.model } : {}),
+				...(job.error ? { error: job.error } : {}),
+			};
+		}
+		return { jobId: job.jobId, status: "running", ...(job.model ? { model: job.model } : {}) };
+	}
+
+	/** `images.listModels`: lists image models from Magpie; credentials stay on the node. */
+	async imagesListModels(): Promise<ImagesListModelsResult> {
+		const connection = await this.#resolveMagpieImageConnection();
+		const controller = new AbortController();
+		this.#activeImageControllers.add(controller);
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort(new Error("Magpie image model listing timed out."));
+		}, this.#imageTimeoutMs);
+		timer.unref();
+		try {
+			const res = await this.#fetch(`${connection.origin}/v1/models?kind=image`, {
+				method: "GET",
+				headers: { Authorization: `Bearer ${connection.apiKey}`, Accept: "application/json" },
+				signal: controller.signal,
+			});
+			if (!res.ok) {
+				const bodyText = await res.text().catch(() => "");
+				throw new NodeError("io", imageUpstreamError(res.status, bodyText, connection.apiKey));
+			}
+			const body = (await res.json().catch(() => undefined)) as unknown;
+			const data = body && typeof body === "object" ? (body as { data?: unknown }).data : undefined;
+			const models: MagpieImageModel[] = [];
+			if (Array.isArray(data)) {
+				for (const item of data) {
+					if (!item || typeof item !== "object") continue;
+					const rec = item as Record<string, unknown>;
+					const rawId = typeof rec.id === "string" ? rec.id : "";
+					if (!rawId || /[\x00-\x1f\x7f-\x9f]/.test(rawId)) continue;
+					const id = cleanGatewayMetadata(rawId, 160, connection.apiKey);
+					if (!id) continue;
+					const rawName =
+						typeof rec.name === "string" ? rec.name : typeof rec.display_name === "string" ? rec.display_name : "";
+					const rawOwnedBy =
+						typeof rec.owned_by === "string" ? rec.owned_by : typeof rec.ownedBy === "string" ? rec.ownedBy : "";
+					const rawLabel = typeof rec.label === "string" ? rec.label : "";
+					const name = cleanGatewayMetadata(rawName, 160, connection.apiKey);
+					const ownedBy = cleanGatewayMetadata(rawOwnedBy, 160, connection.apiKey);
+					const label = cleanGatewayMetadata(rawLabel, 160, connection.apiKey);
+					models.push({
+						id,
+						...(name ? { name } : {}),
+						...(ownedBy ? { ownedBy } : {}),
+						...(label ? { label } : {}),
+					});
+					if (models.length >= 512) break;
+				}
+			}
+			return { models };
+		} catch (error) {
+			if (error instanceof NodeError) throw error;
+			if (timedOut) throw new NodeError("io", "Magpie image model listing timed out.");
+			if (controller.signal.aborted) throw new NodeError("io", "Magpie image model listing cancelled.");
+			throw new NodeError("io", sanitizeImageErrorMessage(error, connection.apiKey));
+		} finally {
+			clearTimeout(timer);
+			this.#activeImageControllers.delete(controller);
+		}
+	}
+
+	/**
+	 * `images.generate`: idempotent by `jobId` (existing jobs always replay before capacity checks, never
+	 * auto-retries a billable call on reconnect), serialized to one in-flight generation per node, and keeps
+	 * decoded bytes in memory only for a bounded TTL with a strict total byte ceiling.
+	 */
+	async imagesGenerate(params: { jobId: string; model?: string; prompt: string; size?: string }): Promise<ImagesGenerateResult> {
+		if (!params.jobId || typeof params.jobId !== "string") throw new NodeError("invalid", "jobId is required");
+		if (!params.prompt || typeof params.prompt !== "string" || !params.prompt.trim()) {
+			throw new NodeError("invalid", "prompt is required");
+		}
+		if (this.#imageShuttingDown) throw new NodeError("busy", "node is shutting down");
+		const now = Date.now();
+		this.#pruneExpiredImageJobs(now);
+		const existing = this.#imageJobs.get(params.jobId);
+		if (existing) {
+			if (existing.promise) return await existing.promise;
+			return this.#imageJobResult(existing);
+		}
+		const released = this.#releasedImageJobError(params.jobId);
+		if (released) throw released;
+		const connection = await this.#resolveMagpieImageConnection();
+		if (this.#imageShuttingDown) throw new NodeError("busy", "node is shutting down");
+		const afterAwait = Date.now();
+		this.#pruneExpiredImageJobs(afterAwait);
+		const existingAfter = this.#imageJobs.get(params.jobId);
+		if (existingAfter) {
+			if (existingAfter.promise) return await existingAfter.promise;
+			return this.#imageJobResult(existingAfter);
+		}
+		const releasedAfter = this.#releasedImageJobError(params.jobId);
+		if (releasedAfter) throw releasedAfter;
+		if (this.#imageJobs.size >= MAX_MAGPIE_IMAGE_JOBS) {
+			throw new NodeError("busy", "too many active Magpie image jobs; release a finished job or wait for expiry");
+		}
+		const job: MagpieImageJob = {
+			jobId: params.jobId,
+			createdAt: afterAwait,
+			expiresAt: afterAwait + this.#imageJobTtlMs,
+			status: "running",
+			cancelled: false,
+			...(params.model ? { model: cleanGatewayMetadata(params.model, 256, connection.apiKey) || undefined } : {}),
+		};
+		this.#imageJobs.set(params.jobId, job);
+		this.#scheduleImageJobExpiry(job);
+		const finishError = (message: string): ImagesGenerateResult => {
+			job.status = "error";
+			job.error = message;
+			delete job.promise;
+			if (this.#imageJobs.get(job.jobId) === job) {
+				job.expiresAt = Date.now() + this.#imageJobTtlMs;
+				this.#scheduleImageJobExpiry(job);
+			}
+			return this.#imageJobResult(job);
+		};
+		const run = async (): Promise<ImagesGenerateResult> => {
+			if (job.cancelled || job.expiresAt <= Date.now() || this.#imageShuttingDown) {
+				return finishError(job.cancelReason ?? "Magpie image generation cancelled.");
+			}
+			const controller = new AbortController();
+			job.controller = controller;
+			this.#activeImageControllers.add(controller);
+			let timedOut = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				controller.abort(new Error("Magpie image generation timed out."));
+			}, this.#imageTimeoutMs);
+			timer.unref();
+			try {
+				const model = params.model?.trim() || DEFAULT_MAGPIE_IMAGE_MODEL;
+				const payload: Record<string, unknown> = { model, prompt: params.prompt, n: 1, response_format: "b64_json" };
+				if (params.size) payload.size = params.size;
+				if (job.cancelled || job.expiresAt <= Date.now() || this.#imageShuttingDown) {
+					return finishError(job.cancelReason ?? "Magpie image generation cancelled.");
+				}
+				const res = await this.#fetch(`${connection.origin}/v1/images/generations`, {
+					method: "POST",
+					headers: {
+						Authorization: `Bearer ${connection.apiKey}`,
+						"Content-Type": "application/json",
+						Accept: "application/json",
+					},
+					body: JSON.stringify(payload),
+					signal: controller.signal,
+				});
+				if (job.cancelled || job.expiresAt <= Date.now() || this.#imageShuttingDown) {
+					return finishError(job.cancelReason ?? "Magpie image generation cancelled.");
+				}
+				if (!res.ok) {
+					const bodyText = await res.text().catch(() => "");
+					throw new Error(imageUpstreamError(res.status, bodyText, connection.apiKey));
+				}
+				const body = (await res.json().catch(() => undefined)) as unknown;
+				if (job.cancelled || this.#imageShuttingDown) {
+					return finishError(job.cancelReason ?? "Magpie image generation cancelled.");
+				}
+				const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+				const data = Array.isArray(rec.data) ? rec.data : [];
+				const first = data[0] && typeof data[0] === "object" ? (data[0] as Record<string, unknown>) : undefined;
+				const b64 = typeof first?.b64_json === "string" ? first.b64_json : undefined;
+				if (!b64) throw new Error("Magpie returned no image data.");
+				const decoded = decodeImagePayload(b64);
+				if (!decoded) throw new Error("Magpie returned invalid image data.");
+				if (decoded.bytes.length > MAX_MAGPIE_IMAGE_BYTES) throw new Error("Magpie returned an image that is too large.");
+				const declaredMime = cleanGatewayMetadata(first?.mime_type, 128, connection.apiKey).toLowerCase();
+				const normalizedDeclaredMime = declaredMime === "image/jpg" ? "image/jpeg" : declaredMime;
+				if (normalizedDeclaredMime && normalizedDeclaredMime !== decoded.mimeType) {
+					throw new Error("Magpie returned an image whose media type does not match its data.");
+				}
+				if (this.#imageTotalBytes() + decoded.bytes.length > this.#imageMaxTotalBytes) {
+					throw new Error("Magpie image result exceeds the node buffer limit.");
+				}
+				const responseModel = cleanGatewayMetadata(rec.model, 256, connection.apiKey);
+				const fallbackModel = cleanGatewayMetadata(model, 256, connection.apiKey);
+				job.status = "done";
+				job.bytes = decoded.bytes;
+				job.totalBytes = decoded.bytes.length;
+				job.mimeType = decoded.mimeType;
+				if (responseModel || fallbackModel) job.model = responseModel || fallbackModel;
+				else delete job.model;
+				if (this.#imageJobs.get(job.jobId) === job) {
+					job.expiresAt = Date.now() + this.#imageJobTtlMs;
+					this.#scheduleImageJobExpiry(job);
+				}
+				delete job.promise;
+				return this.#imageJobResult(job);
+			} catch (error) {
+				const message = timedOut
+					? "Magpie image generation timed out."
+					: controller.signal.aborted || job.cancelled || this.#imageShuttingDown
+						? (job.cancelReason ?? "Magpie image generation cancelled.")
+						: sanitizeImageErrorMessage(error, connection.apiKey);
+				return finishError(message);
+			} finally {
+				clearTimeout(timer);
+				this.#activeImageControllers.delete(controller);
+				job.controller = undefined;
+			}
+		};
+		const previous = this.#imageQueue.catch(() => undefined);
+		const promise = previous.then(run, run);
+		job.promise = promise;
+		this.#imageQueue = promise.then(
+			() => undefined,
+			() => undefined,
+		);
+		return await promise;
+	}
+
+	/** `images.read`: ranged base64url read capped to 256 KiB raw bytes and the peer producer budget. */
+	imagesRead(params: { jobId: string; offset: number; length?: number }, maxJsonBytes?: number): ImagesReadResult {
+		const now = Date.now();
+		this.#pruneExpiredImageJobs(now);
+		const job = this.#imageJobs.get(params.jobId);
+		if (!job) throw new NodeError("not_found", "image job not found");
+		if (job.status === "running") throw new NodeError("busy", "image is still being generated");
+		if (job.status === "error") throw new NodeError("io", job.error ?? "Magpie image generation failed");
+		if (!job.bytes) throw new NodeError("not_found", "image result is no longer available");
+		const totalBytes = job.bytes.length;
+		const offset = Math.max(0, Math.floor(params.offset));
+		if (offset >= totalBytes) {
+			job.bytes = undefined;
+			return { data: "", offset, totalBytes, eof: true };
+		}
+		const budget = maxJsonBytes ?? 700 * 1024;
+		const budgetRawCap = Math.max(1, Math.floor((Math.max(0, budget - 1_024) * 3) / 4));
+		const requested = typeof params.length === "number" && Number.isFinite(params.length) ? Math.floor(params.length) : MAX_MAGPIE_IMAGE_CHUNK_BYTES;
+		const maxChunk = Math.max(1, Math.min(requested, MAX_MAGPIE_IMAGE_CHUNK_BYTES, budgetRawCap));
+		const length = Math.min(maxChunk, totalBytes - offset);
+		const data = toBase64Url(job.bytes.subarray(offset, offset + length));
+		const eof = offset + length >= totalBytes;
+		if (eof) job.bytes = undefined;
+		return { data, offset, totalBytes, eof };
+	}
+
+	/** `images.release`: frees the job slot and drops any temporary bytes immediately (cancels queued/running jobs). */
+	imagesRelease(jobId: string): void {
+		const job = this.#imageJobs.get(jobId);
+		if (!job) return;
+		this.#recordReleasedImageJob(jobId, Math.max(job.expiresAt, Date.now() + this.#imageJobTtlMs));
+		this.#discardImageJob(job, "Magpie image job released.");
+	}
+
 	cancelPeer(peer: ModelsPeer): void {
 		for (const active of this.#activeLogins.values()) {
 			if (active.peer === peer) {
@@ -1502,6 +1971,16 @@ export class ModelsManager {
 			controller.abort(new Error("daemon shutting down"));
 		}
 		this.#activeQuotaControllers.clear();
+		this.#imageShuttingDown = true;
+		for (const job of [...this.#imageJobs.values()]) this.#discardImageJob(job, "daemon shutting down");
+		for (const controller of this.#activeImageControllers) {
+			controller.abort(new Error("daemon shutting down"));
+		}
+		this.#activeImageControllers.clear();
+		this.#imageJobs.clear();
+		for (const timer of this.#releasedImageJobTimers.values()) clearTimeout(timer);
+		this.#releasedImageJobTimers.clear();
+		this.#releasedImageJobs.clear();
 		if (this.#runtimePromise) {
 			const runtime = await this.#runtimePromise.catch(() => undefined);
 			await runtime?.settleCredentialWrites?.();

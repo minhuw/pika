@@ -283,6 +283,7 @@ export function upsertAgentState(
 				entry.activeAgentAttachments.has(effectiveAgent.agentId) ||
 				entry.agentThreads.has(effectiveAgent.agentId) ||
 				ctx.streamStore.hasSubscribers(node, effectiveAgent.agentId) ||
+				ctx.streamStore.hasTelemetrySubscribers(node, effectiveAgent.agentId) ||
 				ctx.streamStore.hasBucket(node, effectiveAgent.agentId)
 			) {
 				ctx.streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage);
@@ -373,6 +374,7 @@ export function upsertAgentState(
 		entry.activeAgentAttachments.has(effectiveAgent.agentId) ||
 		entry.agentThreads.has(effectiveAgent.agentId) ||
 		ctx.streamStore.hasSubscribers(node, effectiveAgent.agentId) ||
+		ctx.streamStore.hasTelemetrySubscribers(node, effectiveAgent.agentId) ||
 		ctx.streamStore.hasBucket(node, effectiveAgent.agentId);
 	const notifyTelemetry = shouldPushTelemetry
 		? ctx.streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage, { sync: true })

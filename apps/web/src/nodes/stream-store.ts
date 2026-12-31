@@ -98,6 +98,8 @@ interface AgentStreamBucket {
 	bashById: Map<string, BashAcc>;
 	telemetry?: AgentTelemetrySnapshot;
 	contextUsage?: AgentContextUsage;
+	telemetryLiveKey?: string;
+	telemetryDirty: boolean;
 	orchestrationState?: OrchestrationStateSnapshot;
 	processes: Record<string, unknown>[];
 	hasProcesses: boolean;
@@ -155,6 +157,9 @@ export function deepValueEqual(a: unknown, b: unknown): boolean {
 	return true;
 }
 
+const telemetryLiveKeyOf = (telemetry: AgentTelemetrySnapshot | undefined): string | undefined =>
+	telemetry === undefined ? undefined : JSON.stringify([telemetry.recent, telemetry.compactions, telemetry.models]);
+
 const createBucket = (): AgentStreamBucket => ({
 	messageOrder: [],
 	messageById: new Map(),
@@ -163,6 +168,7 @@ const createBucket = (): AgentStreamBucket => ({
 	processes: [],
 	hasProcesses: false,
 	handoffKeys: new Map(),
+	telemetryDirty: false,
 	messagesDirty: false,
 	bashDirty: false,
 	metaDirty: false,
@@ -212,6 +218,7 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 export class AgentStreamStore {
 	#buckets = new Map<string, AgentStreamBucket>();
 	#listeners = new Map<string, Set<() => void>>();
+	#telemetryListeners = new Map<string, Set<() => void>>();
 	#dirtyKeys = new Set<string>();
 	#rafId: number | null = null;
 	#timerId: ReturnType<typeof setTimeout> | null = null;
@@ -228,6 +235,19 @@ export class AgentStreamStore {
 			if (current?.size === 0) this.#listeners.delete(key);
 		};
 	};
+
+	/** Subscribes only to live-relevant telemetry changes (recent steps, compactions, models). */
+	subscribeTelemetry(node: string, agentId: string, listener: () => void): () => void {
+		const key = streamKey(node, agentId);
+		let set = this.#telemetryListeners.get(key);
+		if (!set) this.#telemetryListeners.set(key, (set = new Set()));
+		set.add(listener);
+		return () => {
+			const current = this.#telemetryListeners.get(key);
+			current?.delete(listener);
+			if (current?.size === 0) this.#telemetryListeners.delete(key);
+		};
+	}
 
 	getSnapshot = (node: string, agentId: string): AgentStreamSnapshot =>
 		this.#buckets.get(streamKey(node, agentId))?.snapshot ?? EMPTY_AGENT_STREAM_SNAPSHOT;
@@ -313,6 +333,11 @@ export class AgentStreamStore {
 			if (deepValueEqual(bucket.telemetry, telemetry) && deepValueEqual(bucket.contextUsage, contextUsage)) return false;
 			bucket.telemetry = telemetry;
 			bucket.contextUsage = contextUsage;
+			const liveKey = telemetryLiveKeyOf(telemetry);
+			if (liveKey !== bucket.telemetryLiveKey) {
+				bucket.telemetryLiveKey = liveKey;
+				bucket.telemetryDirty = true;
+			}
 			return true;
 		});
 	}
@@ -379,7 +404,10 @@ export class AgentStreamStore {
 		}
 		if (!hadPendingFlush && !bucket.messagesDirty && !bucket.bashDirty && !bucket.metaDirty) return null;
 		rebuildSnapshot(bucket);
-		return () => this.#notify(key);
+		return () => {
+			this.#notifyTelemetryIfDirty(key, bucket);
+			this.#notify(key);
+		};
 	}
 
 	peekStreamingMessages(node: string, agentId: string): StreamingMessageState[] {
@@ -410,6 +438,11 @@ export class AgentStreamStore {
 		return Boolean(set && set.size > 0);
 	}
 
+	hasTelemetrySubscribers(node: string, agentId: string): boolean {
+		const set = this.#telemetryListeners.get(streamKey(node, agentId));
+		return Boolean(set && set.size > 0);
+	}
+
 	hasBucket(node: string, agentId: string): boolean {
 		return this.#buckets.has(streamKey(node, agentId));
 	}
@@ -433,7 +466,10 @@ export class AgentStreamStore {
 		const key = streamKey(node, agentId);
 		this.#dirtyKeys.delete(key);
 		this.#cancelScheduledIfClean();
-		if (this.#buckets.delete(key)) this.#notify(key);
+		if (this.#buckets.delete(key)) {
+			this.#notify(key);
+			this.#notifyTelemetry(key);
+		}
 	}
 
 	clearNode(node: string): void {
@@ -447,7 +483,10 @@ export class AgentStreamStore {
 			}
 		}
 		this.#cancelScheduledIfClean();
-		for (const key of removed) this.#notify(key);
+		for (const key of removed) {
+			this.#notify(key);
+			this.#notifyTelemetry(key);
+		}
 	}
 
 	dispose(): void {
@@ -456,6 +495,7 @@ export class AgentStreamStore {
 		this.#dirtyKeys.clear();
 		this.#buckets.clear();
 		this.#listeners.clear();
+		this.#telemetryListeners.clear();
 	}
 
 	#bucket(key: string): AgentStreamBucket {
@@ -487,7 +527,10 @@ export class AgentStreamStore {
 		this.#dirtyKeys.delete(key);
 		this.#cancelScheduledIfClean();
 		rebuildSnapshot(bucket);
-		return () => this.#notify(key);
+		return () => {
+			this.#notifyTelemetryIfDirty(key, bucket);
+			this.#notify(key);
+		};
 	}
 
 	#setHandoffKey(bucket: AgentStreamBucket, entryId: string, liveKey: string): void {
@@ -541,9 +584,22 @@ export class AgentStreamStore {
 			const bucket = this.#buckets.get(key);
 			if (bucket && (bucket.messagesDirty || bucket.bashDirty || bucket.metaDirty)) {
 				rebuildSnapshot(bucket);
+				this.#notifyTelemetryIfDirty(key, bucket);
 				this.#notify(key);
 			}
 		}
+	}
+
+	#notifyTelemetryIfDirty(key: string, bucket: AgentStreamBucket): void {
+		if (!bucket.telemetryDirty) return;
+		bucket.telemetryDirty = false;
+		this.#notifyTelemetry(key);
+	}
+
+	#notifyTelemetry(key: string): void {
+		const listeners = this.#telemetryListeners.get(key);
+		if (!listeners || listeners.size === 0) return;
+		for (const listener of [...listeners]) listener();
 	}
 
 	#notify(key: string): void {

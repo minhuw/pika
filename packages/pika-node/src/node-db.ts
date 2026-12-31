@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	name TEXT,
 	archived INTEGER NOT NULL DEFAULT 0,
 	pinned INTEGER NOT NULL DEFAULT 0,
+	face INTEGER,
 	generation INTEGER NOT NULL DEFAULT 0,
 	leaf_id TEXT,
 	provider TEXT,
@@ -327,6 +328,15 @@ function ensureActivityColumn(db: DatabaseSync): void {
 	});
 }
 
+/** Additive v1 column for the per-project avatar face slot (`0..24`; older sessions omit it). */
+function ensureFaceColumn(db: DatabaseSync): void {
+	const missing = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'face'").get() === undefined;
+	if (!missing()) return;
+	runInTransaction(db, () => {
+		if (missing()) db.exec("ALTER TABLE sessions ADD COLUMN face INTEGER");
+	});
+}
+
 /** Additive v1 column for per-agent idempotent messageId cache (last 64 IDs + answers). */
 function ensureSandboxColumns(db: DatabaseSync): void {
 	const hasEnabled = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'sandbox_enabled'").get() !== undefined;
@@ -426,6 +436,7 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		}
 		ensureAdditiveV1Objects(db);
 		ensureActivityColumn(db);
+		ensureFaceColumn(db);
 		ensureMessageIdsColumn(db);
 		ensureSandboxColumns(db);
 		ensureProjectIdColumns(db);

@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
+	MAGPIE_IMAGES_CAPABILITY,
 	LATEX_CAPABILITY,
 	NODE_GC_CAPABILITY,
 	LATEX_FOLDER_CAPABILITY,
@@ -700,7 +701,9 @@ export class Daemon {
 			// (and for the peer-less internal welcome) instead of trusting the handler gate alone.
 			capabilities: projectCapabilities(CAPABILITIES, { enableLsp: this.#lspEnabled }).filter(
 				(cap) => cap !== NODE_GC_CAPABILITY || isAuthenticatedOwnerE2ePeer(peer),
-			).concat(this.latex ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : []),
+			)
+				.concat(this.models.magpieImagesAvailable() ? [MAGPIE_IMAGES_CAPABILITY] : [])
+				.concat(this.latex ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : []),
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
 				maxSnapshotBytes: LIMITS.maxSnapshotBytes,
@@ -1215,6 +1218,15 @@ export class Daemon {
 				return {};
 			case "magpie.quota":
 				return await this.models.magpieQuota(request);
+			case "images.listModels":
+				return await this.models.imagesListModels();
+			case "images.generate":
+				return await this.models.imagesGenerate(request);
+			case "images.read":
+				return this.models.imagesRead(request, this.effectiveProducerBudget(peer));
+			case "images.release":
+				this.models.imagesRelease(request.jobId);
+				return {};
 
 			// Node operational RPCs (RFC-004 §3.1.3 & RFC-006 §3.3)
 			case "node.diagnostics":

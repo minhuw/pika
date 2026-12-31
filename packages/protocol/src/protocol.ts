@@ -141,7 +141,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
  * (`browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`, `safe-write`, `dismiss-interruption`,
- * `file-review`, `fs-read-bytes`, `review-folder`) capability flags.
+ * `file-review`, `fs-read-bytes`, `review-folder`, `magpie-images`) capability flags.
  *
  * `safe-write`: `fs.write` keeps a symbolic link, and of two writes from the same content it accepts one. A client saves
  * a file by itself, without a key press of the owner, only where this is offered.
@@ -163,6 +163,9 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `cloud_agent_v1`: the node supports RFC-015 Cloud-to-Node core `Agent` control (`node.cloud_control_status`, `node.cloud_control_set`, `agent.take_over`, and `AgentInfo.controller`).
  *
  * `node-gc`: the node supports owner-only E2E Node GC (`node.gc_scan` and `node.gc_run`). Advertised ONLY in owner E2E `welcome.capabilities`.
+ *
+ * `magpie-images`: the node has a configured Magpie gateway connection and answers `images.listModels`, `images.generate`,
+ * `images.read`, and `images.release` without exposing its credentials.
  */
 export const DOCUMENTS_CAPABILITY = "documents";
 export const MESSAGE_ID_CAPABILITY = "message-id";
@@ -170,6 +173,8 @@ export const FS_READ_BYTES_CAPABILITY = "fs-read-bytes";
 export const REVIEW_FOLDER_CAPABILITY = "review-folder";
 export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
+/** Offered besides `CAPABILITIES` while a Magpie gateway connection is configured on this node. */
+export const MAGPIE_IMAGES_CAPABILITY = "magpie-images";
 /** Advertised ONLY in owner E2E `welcome.capabilities` (never over `/api/node/ws` or Cloud control). */
 export const NODE_GC_CAPABILITY = "node-gc";
 export const CAPABILITIES = [
@@ -1528,11 +1533,25 @@ const agentToolStatsSchema = s.obj({
 });
 export type AgentToolStats = Infer<typeof agentToolStatsSchema>;
 
+const agentRecentStepSchema = s.obj({
+	kind: label(24),
+	what: s.opt(label(64)),
+	at: time,
+	live: s.opt(s.bool),
+	n: s.opt(int(1)),
+	bad: s.opt(s.bool),
+});
+export type AgentRecentStep = Infer<typeof agentRecentStepSchema>;
+export const isAgentRecentStep = s.guard(agentRecentStepSchema);
+
 const agentTelemetrySnapshotSchema = s.obj({
 	tokensPerSec: s.opt(nonNegNum), sparkline: s.opt(s.arr(nonNegNum, 64)), ttftMs: s.opt(nonNegNum),
 	usage: s.opt(agentUsageTelemetrySchema), contextBreakdown: s.opt(agentContextBreakdownSchema),
 	turns: s.opt(s.arr(agentTurnTelemetrySchema, 64)), toolStats: s.opt(agentToolStatsSchema),
 	chatrooms: s.opt(s.arr(agentChatroomSummarySchema, 64)),
+	recent: s.opt(s.arr(agentRecentStepSchema, 8)),
+	compactions: s.opt(int(0)),
+	models: s.opt(s.arr(label(160), 8)),
 });
 export type AgentTelemetrySnapshot = Infer<typeof agentTelemetrySnapshotSchema>;
 export const isAgentTelemetrySnapshot = s.guard(agentTelemetrySnapshotSchema);
@@ -1629,6 +1648,39 @@ const magpieQuotaResultSchema = s.obj(
 export type MagpieQuotaResult = Infer<typeof magpieQuotaResultSchema>;
 export const isMagpieQuotaResult = s.guard(magpieQuotaResultSchema);
 
+const magpieImageModelSchema = s.obj({
+	id: label(160),
+	name: s.opt(label(160)),
+	ownedBy: s.opt(label(160)),
+	label: s.opt(label(160)),
+});
+export type MagpieImageModel = Infer<typeof magpieImageModelSchema>;
+export const isMagpieImageModel = s.guard(magpieImageModelSchema);
+
+const imagesListModelsResultSchema = s.obj({ models: s.arr(magpieImageModelSchema, 512) });
+export type ImagesListModelsResult = Infer<typeof imagesListModelsResultSchema>;
+export const isImagesListModelsResult = s.guard(imagesListModelsResultSchema);
+
+const imagesGenerateResultSchema = s.obj({
+	jobId: id,
+	status: label(24),
+	totalBytes: s.opt(int(0)),
+	mimeType: s.opt(label(128)),
+	model: s.opt(label(256)),
+	error: s.opt(singleLineStr(512)),
+});
+export type ImagesGenerateResult = Infer<typeof imagesGenerateResultSchema>;
+export const isImagesGenerateResult = s.guard(imagesGenerateResultSchema);
+
+const imagesReadResultSchema = s.obj({
+	data: str(512 * KiB),
+	offset: int(0),
+	totalBytes: int(0),
+	eof: s.bool,
+});
+export type ImagesReadResult = Infer<typeof imagesReadResultSchema>;
+export const isImagesReadResult = s.guard(imagesReadResultSchema);
+
 /**
  * A restart of the node cut the agent off while it worked or waited for the owner (`runState: "interrupted"`). `at` is
  * its last sign of life, `doing` one line for the owner. `restart` is the same for all `agents` that one restart cut
@@ -1643,7 +1695,7 @@ export type InterruptedByRestart = Infer<typeof interruptedByRestartSchema>;
  * The last finished turn (`completedTurn`) that ended with an error, and why in a fixed sentence when that is known. It
  * stays when later turns succeed: a client shows the failure until the owner has read that far.
  */
-const failedTurnSchema = s.obj({ turn: int(1), reason: s.opt(label(256)) });
+const failedTurnSchema = s.obj({ turn: int(1), reason: s.opt(label(256)), kind: s.opt(label(24)) });
 export type FailedTurn = Infer<typeof failedTurnSchema>;
 
 const sandboxBackendSchema = s.lit("seatbelt", "bubblewrap", "unsupported");
@@ -1846,7 +1898,8 @@ const agentInfoSchema = s.obj(
 		sessionModes: s.opt(s.arr(label(64), 64)), kind: s.opt(agentKindSchema), workspaceId: s.opt(safeId),
 		projectId: s.opt(s.nullable(projectIdSchema)),
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
-		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
+		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)), subagents: s.opt(int(0)),
+		face: s.opt(int(0, 24)),
 		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema), sandbox: s.opt(agentSandboxStateSchema),
 		controller: s.opt(agentControllerInfoSchema),
 	},
@@ -2701,6 +2754,15 @@ const requestSchemas = {
 	"models.logout": s.obj({ providerId: agentIdent }),
 	"models.sync_magpie": s.obj({ providerId: s.opt(agentIdent), apiKey: nonBlankString(16 * KiB), baseUrl: s.opt(httpUrl), env: s.opt(env) }),
 	"magpie.quota": s.obj({ selectedModelId: s.opt(agentModelId), refreshCatalog: s.opt(s.bool) }),
+	"images.listModels": s.empty,
+	"images.generate": s.obj({
+		jobId: id,
+		model: s.opt(agentModelId),
+		prompt: nonBlankString(16 * KiB),
+		size: s.opt(label(32)),
+	}),
+	"images.read": s.obj({ jobId: id, offset: int(0), length: s.opt(int(1, 256 * KiB)) }),
+	"images.release": s.obj({ jobId: id }),
 	"node.upgrade": s.obj({ version: s.opt(agentIdent), force: s.opt(s.bool), drainTimeoutSec: s.opt(int(0, 3_600)) }),
 	"node.upgrade_status": s.obj({ checkNow: s.opt(s.bool) }),
 	"node.upgrade_config": s.obj({ autoUpgrade: s.opt(s.bool), checkIntervalMinutes: s.opt(int(15, 10_080)) }),
@@ -3032,6 +3094,10 @@ export interface Results {
 	"models.logout": Empty;
 	"models.sync_magpie": { providerId: string; synced: boolean; modelCount?: number; effectiveBaseUrl?: string; error?: string };
 	"magpie.quota": MagpieQuotaResult;
+	"images.listModels": ImagesListModelsResult;
+	"images.generate": ImagesGenerateResult;
+	"images.read": ImagesReadResult;
+	"images.release": Empty;
 	"node.upgrade": NodeUpgradeResult;
 	"node.upgrade_status": NodeUpgradeStatusResult;
 	"node.upgrade_config": NodeUpgradeStatusResult;

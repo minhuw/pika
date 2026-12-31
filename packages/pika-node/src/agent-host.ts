@@ -240,6 +240,7 @@ interface WorkerSnapshotFields {
 	sessionModes?: string[];
 	availableCommands?: AgentSlashCommand[];
 	activeDescendants?: number;
+	subagents?: number;
 	sandbox?: WorkerSandboxSnapshot;
 	rssBytes?: number;
 	heapUsedBytes?: number;
@@ -1125,6 +1126,16 @@ export function computeTotalActiveDescendants(
 	return Math.max(registryCount, bridgeCount) + blockingModes;
 }
 
+/** Active subagent count from the orchestration bridge only (excludes processes and goal mode). */
+export function computeSubagents(host: AgentHostContext, sessionId: string | undefined): number {
+	try {
+		const raw = host.orchestrationBridge?.countActive(sessionId);
+		return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+	} catch {
+		return 0;
+	}
+}
+
 function toOrchestrationStopTarget(target: StopTaskTarget): { targetId: string; orchTarget: OrchestrationStopTarget } {
 	switch (target.kind) {
 		case "worker":
@@ -1891,6 +1902,7 @@ async function runWorkerMain(): Promise<void> {
 	let unsubSandbox: (() => void) | undefined;
 	let emittedOrchestrationSeq = 0;
 	let lastReportedActiveDescendants = 0;
+	let lastReportedSubagents = 0;
 	let flushSessionEntries: () => void = () => {};
 	let seedSessionEntries: () => void = () => {};
 	let ensureProjectTrust: (session: AgentSession) => Promise<void> = async () => {};
@@ -1935,8 +1947,11 @@ async function runWorkerMain(): Promise<void> {
 	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
 		const telemetry = telemetryTracker?.snapshot();
-		const activeDescendants = computeTotalActiveDescendants(host, session?.sessionId ?? runtime?.session.sessionId);
+		const sessionId = session?.sessionId ?? runtime?.session.sessionId;
+		const activeDescendants = computeTotalActiveDescendants(host, sessionId);
 		lastReportedActiveDescendants = activeDescendants;
+		const subagents = computeSubagents(host, sessionId);
+		lastReportedSubagents = subagents;
 		const sandbox = sandboxSnapshotFor(session);
 		const mem = process.memoryUsage();
 		return {
@@ -1950,6 +1965,7 @@ async function runWorkerMain(): Promise<void> {
 			...(telemetry ? { telemetry } : {}),
 			sessionModes: host.sessionModes.read(session?.sessionId),
 			activeDescendants,
+			subagents,
 			...(sandbox ? { sandbox } : {}),
 			rssBytes: mem.rss,
 			heapUsedBytes: mem.heapUsed,
@@ -1996,7 +2012,10 @@ async function runWorkerMain(): Promise<void> {
 	const onOrchestrationChanged = (snapshot: OrchestrationStateSnapshot) => {
 		if (!isReady || !runtime || snapshot.sessionId !== runtime.session.sessionId) return;
 		emitOrchestrationSnapshot(snapshot);
-		if (computeActiveDescendants() !== lastReportedActiveDescendants) {
+		const sessionId = runtime.session.sessionId;
+		const nextActiveDescendants = computeTotalActiveDescendants(host, sessionId);
+		const nextSubagents = computeSubagents(host, sessionId);
+		if (nextActiveDescendants !== lastReportedActiveDescendants || nextSubagents !== lastReportedSubagents) {
 			emitStatus(effectiveRunState(runtime.session), runtime.session);
 		}
 		resetIdleTimer();
@@ -2227,6 +2246,7 @@ async function runWorkerMain(): Promise<void> {
 		pendingInitialTelemetry = init.initialTelemetry;
 		telemetryTracker = new AgentTelemetryTracker({
 			modelCostProvider: () => runtime?.session.model?.cost as ModelCostLike | undefined,
+			modelProvider: () => runtime?.session.model?.id,
 			contextProvider: () => {
 				const session = runtime?.session;
 				const composition = estimateSessionContextComposition(session);

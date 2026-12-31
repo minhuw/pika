@@ -104,6 +104,7 @@ import {
 	type AgentSignal,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
+	type AgentTelemetrySnapshot,
 	type AgentTakeOverResult,
 	type AgentUIResponse,
 	type AttentionUpdated,
@@ -401,6 +402,17 @@ export class NodesClient {
 		this.#streamStore.subscribe(node, agentId, listener);
 
 	getAgentStreamSnapshot = (node: string, agentId: string): AgentStreamSnapshot => this.#streamStore.getSnapshot(node, agentId);
+
+	/** Latest projected telemetry for any agent (attached or not), read locally without RPC. */
+	getAgentTelemetry = (node: string, agentId: string): AgentTelemetrySnapshot | undefined => {
+		const projected = this.#entries.get(node)?.agents.find((agent) => agent.agentId === agentId);
+		if (projected) return projected.telemetry;
+		return this.#streamStore.getSnapshot(node, agentId).telemetry;
+	};
+
+	/** Subscribes to live-relevant telemetry changes (recent steps, compactions, models) without RPC. */
+	subscribeAgentTelemetry = (node: string, agentId: string, listener: () => void): (() => void) =>
+		this.#streamStore.subscribeTelemetry(node, agentId, listener);
 
 	subscribeAgentThread = (node: string, agentId: string, listener: () => void): (() => void) => {
 		const key = `${node}\0${agentId}`;
@@ -796,6 +808,7 @@ export class NodesClient {
 				entry.activeAgentAttachments.has(agent.agentId) ||
 				entry.agentThreads.has(agent.agentId) ||
 				this.#streamStore.hasSubscribers(node, agent.agentId) ||
+				this.#streamStore.hasTelemetrySubscribers(node, agent.agentId) ||
 				this.#streamStore.hasBucket(node, agent.agentId)
 			) {
 				streamNotifiers.push(this.#streamStore.setTelemetry(node, agent.agentId, agent.telemetry, agent.contextUsage, { sync: true }));

@@ -197,11 +197,32 @@ it("skips child sessions", async () => {
 	expect(linked.complete).not.toHaveBeenCalled();
 });
 
+it("strips filler prefixes and clamps titles to the sidebar budget without splitting code points", () => {
+	expect(sanitizeTitle("Help me fix the sidebar")).toBe("fix the sidebar");
+	expect(sanitizeTitle("Please refactor the inbox")).toBe("refactor the inbox");
+	expect(sanitizeTitle("Can you update the tests")).toBe("update the tests");
+	expect(sanitizeTitle("Task: Rename the parser")).toBe("Rename the parser");
+	expect(sanitizeTitle("请帮我修复侧栏")).toBe("修复侧栏");
+	expect(sanitizeTitle("任务：重构侧栏")).toBe("重构侧栏");
+	expect(sanitizeTitle("请求处理重试逻辑")).toBe("请求处理重试逻辑");
+	expect(sanitizeTitle("Fix flaky retry test in extensions/goal")).toBe("Fix flaky retry test in");
+	const longZh = sanitizeTitle("重构工作区侧栏与代理行标题布局并修复截断问题测试");
+	expect([...longZh].length).toBeLessThanOrEqual(17);
+	expect(longZh).toBe("重构工作区侧栏与代理行标题布局并修");
+	expect(sanitizeTitle("x".repeat(33) + "🚀")).toBe("x".repeat(33));
+	const rockets = sanitizeTitle("🚀".repeat(20));
+	expect([...rockets]).toHaveLength(17);
+	expect(rockets).toBe("🚀".repeat(17));
+});
+
 it("sanitizes the title", async () => {
 	expect(sanitizeTitle('\n  "Fix flaky goal retry test."\nThis title says…')).toBe("Fix flaky goal retry test");
 	expect(sanitizeTitle("**Title:** `pika` relay reconnect")).toBe("pika relay reconnect");
 	expect(sanitizeTitle("# 修复 goal 重试测试。")).toBe("修复 goal 重试测试");
-	expect(sanitizeTitle("x".repeat(200))).toHaveLength(80);
+	expect(sanitizeTitle("x".repeat(200))).toHaveLength(34);
+	expect(SYSTEM_PROMPT).toContain("34 Latin characters");
+	expect(SYSTEM_PROMPT).toContain("17 Chinese/Japanese/Korean characters");
+	expect(REFRESH_SYSTEM_PROMPT).toContain("34 Latin characters");
 
 	const h = harness({ complete: async () => reply(' \n"" \n') });
 	await h.emit("agent_settled", { aborted: false });
@@ -289,7 +310,7 @@ it("does not refresh before the context grew by a quarter of the window", async 
 });
 
 it("refreshes once the context grew by a quarter of the window, from the first prompt, name, and recent messages", async () => {
-	const h = refreshing(["Goal retry timer and backoff rework"]);
+	const h = refreshing(["Goal retry timer and backoff"]);
 	await settle(h, 1_000);
 	h.entries.push(message("user", "Now rework the backoff in extensions/goal/retry.ts") as never);
 	h.entries.push(message("assistant", "Reworked the backoff to use jittered delays.", "stop") as never);
@@ -303,8 +324,8 @@ it("refreshes once the context grew by a quarter of the window, from the first p
 	expect(input).toContain("[user] Now rework the backoff");
 	expect(input).toContain("[assistant] Reworked the backoff to use jittered delays.");
 	expect(input).not.toContain("earlier-work-summary");
-	expect(h.name()).toBe("Goal retry timer and backoff rework");
-	expect(h.autoEntries().at(-1)).toEqual({ name: "Goal retry timer and backoff rework", tokens: 51_000 });
+	expect(h.name()).toBe("Goal retry timer and backoff");
+	expect(h.autoEntries().at(-1)).toEqual({ name: "Goal retry timer and backoff", tokens: 51_000 });
 });
 
 it("keeps the newest recent messages within about 8000 characters", async () => {
