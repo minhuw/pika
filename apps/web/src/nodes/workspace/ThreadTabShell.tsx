@@ -552,6 +552,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					<div
 						className={cn(
 							"relative flex min-h-0 min-w-0 flex-1 flex-col",
+							isDraft && "@container",
 							isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"),
 						)}
 					>
@@ -567,7 +568,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 										onCommand={onCommand}
 										onRespond={onRespond}
 										onStop={onStop}
-										highlightsOpen={ctrl.effectiveHighlightsOpen}
+										highlightsOpen={ctrl.effectiveHighlightsOpen && !ctrl.inspectedDescendant}
 										onCloseHighlights={ctrl.handleCloseHighlights}
 										telemetry={ctrl.hud.resolvedTelemetry}
 										mutationMeta={ctrl.effectiveMutationMeta}
@@ -582,6 +583,36 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 										{...(assignment ? { assignment } : {})}
 										{...(onSelectPeer ? { onSelectPeer } : {})}
 									/>
+									{!compact && !ctrl.inspectedDescendant && (
+										<AgentHighlightsCard
+											open={ctrl.effectiveHighlightsOpen}
+											onClose={ctrl.handleCloseHighlights}
+											agent={agent}
+											thread={liveThread}
+											swarmActive={ctrl.swarmActive}
+											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+											home={home}
+											projectTerminals={projectTerminals}
+											onSelectTerminal={onSelectTerminal}
+											onNewProjectTerminal={onNewProjectTerminal}
+											onKillTerminal={onKillTerminal}
+											onRestartTerminal={onRestartTerminal}
+											changedFileItems={changedFileItems}
+											onSelectChangedFile={onSelectChangedFile}
+											onSelectDescendant={ctrl.setInspectedDescendant}
+											onStopTask={onStopTask}
+											onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+											mutationMeta={ctrl.effectiveMutationMeta}
+											highlightsHudProps={ctrl.hud.highlightsHudProps}
+											connected={connected}
+											{...(agentMemoryScope !== undefined
+												? {
+														resolvedProjectKey: agentMemoryScope.projectKey ?? null,
+														resolvedProjectName: agentMemoryScope.projectName ?? null,
+													}
+												: {})}
+										/>
+									)}
 								</div>
 							) : (
 								<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
@@ -594,7 +625,16 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								ref={composerSlotRef}
 								className={cn(
 									"shrink-0 bg-page",
-									isDraft ? (compact ? "px-3 py-3" : "px-5 py-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
+									isDraft
+										? compact
+											? "px-3 py-3"
+											: cn(
+													"py-8 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none sm:transition-[padding-right]",
+													ctrl.effectiveHighlightsOpen ? "inspector-safe-draft" : "pr-5",
+												)
+										: compact
+											? "px-3 pt-2 pb-3"
+											: "px-5 pt-1 pb-5",
 									isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
 								)}
 								data-thread-composer-slot={isDraft ? "draft" : "agent"}
@@ -674,36 +714,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						)}
 					</div>
 
-					{!compact && !isDraft && agent && !ctrl.inspectedDescendant && (
-						<AgentHighlightsCard
-							open={ctrl.effectiveHighlightsOpen}
-							onClose={ctrl.handleCloseHighlights}
-							agent={agent}
-							thread={liveThread}
-							swarmActive={ctrl.swarmActive}
-							onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-							home={home}
-							projectTerminals={projectTerminals}
-							onSelectTerminal={onSelectTerminal}
-							onNewProjectTerminal={onNewProjectTerminal}
-							onKillTerminal={onKillTerminal}
-							onRestartTerminal={onRestartTerminal}
-							changedFileItems={changedFileItems}
-							onSelectChangedFile={onSelectChangedFile}
-							onSelectDescendant={ctrl.setInspectedDescendant}
-							onStopTask={onStopTask}
-							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-							mutationMeta={ctrl.effectiveMutationMeta}
-							highlightsHudProps={ctrl.hud.highlightsHudProps}
-							connected={connected}
-							{...(agentMemoryScope !== undefined
-								? {
-										resolvedProjectKey: agentMemoryScope.projectKey ?? null,
-										resolvedProjectName: agentMemoryScope.projectName ?? null,
-									}
-								: {})}
-						/>
-					)}
 					{!isDraft && agent && (
 						<>
 							<AgentDescendantOverlay

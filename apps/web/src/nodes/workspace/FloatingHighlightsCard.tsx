@@ -1,4 +1,4 @@
-/** Flush right-docked Session Inspector rail for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
+/** Floating top-right Session Inspector window for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
 import {
 	ArrowUpRight,
@@ -16,7 +16,7 @@ import {
 	Wrench,
 	X,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useContext, useEffect, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { threadSelectionKey } from "../../components/messenger/helpers";
@@ -62,6 +62,8 @@ import type { WorkspaceSwarmCardStatus } from "./swarm-board";
 const MAX_PREVIEW_ROWS = 4;
 const MAX_ORCHESTRATION_PREVIEW = 8;
 const NARROW_INSPECTOR_QUERY = "(max-width: 639px)";
+const NARROW_INSPECTOR_PANE_PX = 640;
+const NARROW_INSPECTOR_DRILLDOWN_PANE_PX = 680;
 type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "memory" | "processes" | "changes";
 type InspectorDrilldownState = null | { kind: "room"; room: string } | { kind: "memory"; noteId?: string; scopeKey?: string };
 
@@ -110,6 +112,8 @@ export interface FloatingHighlightsCardProps {
 	mutationMeta?: AgentMutationMeta;
 	streamTarget?: AgentStreamTarget | null;
 	connected?: boolean;
+	/** Split workspaces mount the card on the outer workspace, so always use the Sheet there instead of measuring one pane. */
+	forceSheet?: boolean;
 	className?: string;
 }
 
@@ -362,11 +366,14 @@ export function FloatingHighlightsCard({
 	mutationMeta,
 	streamTarget,
 	connected = true,
+	forceSheet = false,
 	className,
 }: FloatingHighlightsCardProps) {
 	const api = useContext(ApiContext);
 	const hudCtx = useHudTelemetry();
-	const narrow = useMediaQuery(NARROW_INSPECTOR_QUERY);
+	const narrowViewport = useMediaQuery(NARROW_INSPECTOR_QUERY);
+	const paneAnchorRef = useRef<HTMLSpanElement>(null);
+	const [paneWidth, setPaneWidth] = useState(() => (typeof window === "undefined" ? 1024 : window.innerWidth));
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
 	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({
 		chatrooms: true,
@@ -398,6 +405,25 @@ export function FloatingHighlightsCard({
 		if (!open) setDrilldown(null);
 	}, [open]);
 
+	// The floating card yields to the Sheet when its pane is too narrow for the card plus readable prose.
+	useLayoutEffect(() => {
+		if (!open) return;
+		const pane = paneAnchorRef.current?.parentElement;
+		if (!pane) return;
+		const measure = (width: number) => {
+			if (width > 0) setPaneWidth(width);
+		};
+		measure(pane.getBoundingClientRect().width);
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver((entries) => {
+			const entry = entries[0];
+			const width = entry && entry.contentRect.width > 0 ? entry.contentRect.width : pane.getBoundingClientRect().width;
+			measure(width);
+		});
+		observer.observe(pane);
+		return () => observer.disconnect();
+	}, [open]);
+
 	const targetAgentId = streamTarget?.agentId;
 	useEffect(() => {
 		setDrilldown(null);
@@ -419,7 +445,7 @@ export function FloatingHighlightsCard({
 
 	const canStop = Boolean(onStopTask || onOrchestrationCommand);
 
-	/** Selecting a descendant swaps the single right slot to the detail view; parents unmount this overview rail and any mobile Sheet. */
+	/** Selecting a descendant swaps the single right slot to the detail view; parents unmount this overview window and any mobile Sheet. */
 	const selectDescendant = (selection: OrchestrationSelection) => onSelectDescendant?.(selection);
 
 	const handleStopTaskClick = (target: StopTaskTarget) => {
@@ -517,6 +543,9 @@ export function FloatingHighlightsCard({
 	const now = Date.now();
 
 	const inspectorMode = drilldown ? drilldown.kind : "overview";
+	const narrow =
+		forceSheet || narrowViewport || paneWidth < (drilldown ? NARROW_INSPECTOR_DRILLDOWN_PANE_PX : NARROW_INSPECTOR_PANE_PX);
+	const paneAnchor = <span ref={paneAnchorRef} hidden aria-hidden="true" data-inspector-anchor="" />;
 	const handleInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
 		if (event.key === "Escape" && drilldown) {
 			event.stopPropagation();
@@ -1393,43 +1422,49 @@ export function FloatingHighlightsCard({
 
 	if (narrow) {
 		return (
-			<Sheet
-				open
-				onOpenChange={(next) => {
-					if (next) return;
-					if (drilldown) setDrilldown(null);
-					else onClose();
-				}}
-			>
-				<SheetContent
-					side="right"
-					aria-label="Session inspector"
-					data-floating-highlights=""
-					data-inspector-floating=""
-					data-inspector-mode={inspectorMode}
-					onKeyDown={handleInspectorKeyDown}
-					className="inset-0 h-full w-full max-w-full border-0 p-0 shadow-none"
+			<>
+				{paneAnchor}
+				<Sheet
+					open
+					onOpenChange={(next) => {
+						if (next) return;
+						if (drilldown) setDrilldown(null);
+						else onClose();
+					}}
 				>
-					{inspectorContent}
-				</SheetContent>
-			</Sheet>
+					<SheetContent
+						side="right"
+						aria-label="Session inspector"
+						data-floating-highlights=""
+						data-inspector-floating=""
+						data-inspector-mode={inspectorMode}
+						onKeyDown={handleInspectorKeyDown}
+						className="inset-0 h-full w-full max-w-full border-0 p-0 shadow-none"
+					>
+						{inspectorContent}
+					</SheetContent>
+				</Sheet>
+			</>
 		);
 	}
 
 	return (
-		<aside
-			aria-label="Session inspector"
-			data-floating-highlights=""
-			data-inspector-floating=""
-			data-inspector-mode={inspectorMode}
-			onKeyDown={handleInspectorKeyDown}
-			className={cn(
-				"flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-l border-line bg-page text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
-				isDrilledDown ? "w-[368px] xl:w-[392px]" : "w-[288px]",
-				className,
-			)}
-		>
-			{inspectorContent}
-		</aside>
+		<>
+			{paneAnchor}
+			<aside
+				aria-label="Session inspector"
+				data-floating-highlights=""
+				data-inspector-floating=""
+				data-inspector-mode={inspectorMode}
+				onKeyDown={handleInspectorKeyDown}
+				className={cn(
+					"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden surface-popover rounded-md border border-line bg-float text-meta text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
+					isDrilledDown ? "w-[min(360px,calc(100%-24px))]" : "w-[288px]",
+					className,
+				)}
+			>
+				{inspectorContent}
+			</aside>
+		</>
 	);
 }

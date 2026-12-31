@@ -420,6 +420,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 
 	const draggedTab = dragging ? ws.tabs[dragging] : undefined;
 	const hasActiveAgentTab = Object.values(ws.groups).some((group) => activeTab(ws, group.id)?.kind === "agent");
+	const hasVisibleTabStrip = Object.values(ws.groups).some((group) => !isTabStripHidden(ws, group, props.majorMode));
 	const showWorkspaceInspector = props.majorMode === "agent" && Boolean(props.highlightsOpen) && !hasActiveAgentTab;
 	const content = (
 		<TerminalSlotsContext.Provider value={props.slots}>
@@ -454,6 +455,8 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 								onSelectChangedFile: props.onSelectChangedFile,
 							})}
 							connected={Boolean(props.agentConnected ?? true)}
+							forceSheet={groupCount > 1}
+							{...(hasVisibleTabStrip ? { className: "top-12 max-h-[calc(100%-60px)]" } : {})}
 						/>
 					)}
 					{target && (
@@ -822,6 +825,8 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		learnedCommands,
 	} = view;
 	const rememberedProjectId = agent ? view.agentProjectByKey?.[`${view.node}:${agent.agentId}`] : undefined;
+	const hasActiveAgentTab = Object.values(view.ws.groups).some((group) => activeTab(view.ws, group.id)?.kind === "agent");
+	const floatingInspectorOpen = view.majorMode === "agent" && Boolean(view.highlightsOpen) && !hasActiveAgentTab;
 	const threadProps = {
 		node,
 		nodeName,
@@ -831,7 +836,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		onOpenSpawnDialog,
 		changedFileItems,
 		onSelectChangedFile,
-		highlightsOpen,
+		highlightsOpen: isDraft ? floatingInspectorOpen : highlightsOpen,
 		onOpenHighlights,
 		onCloseHighlights,
 		onConnectProvider,

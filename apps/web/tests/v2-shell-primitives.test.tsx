@@ -291,10 +291,26 @@ describe("PikaArchiveView", () => {
 
 function assertCardShell(card: HTMLElement) {
 	expect(card).not.toBeNull();
-	for (const cls of ["w-[288px]", "shrink-0", "h-full", "flex", "flex-col", "border-l", "border-line", "bg-page"])
-		expect(card.className).toContain(cls);
-	for (const cls of ["surface-inspector", "rounded-xl", "rounded-md", "shadow-inspector", "top-3", "absolute", "inset-y-0", "right-0"])
-		expect(card.className).not.toContain(cls);
+	const classes = card.className.split(/\s+/);
+	for (const cls of [
+		"w-[288px]",
+		"surface-popover",
+		"rounded-md",
+		"border",
+		"border-line",
+		"bg-float",
+		"absolute",
+		"top-3",
+		"right-3",
+		"z-20",
+		"max-h-[calc(100%-24px)]",
+		"flex",
+		"flex-col",
+		"overflow-hidden",
+	])
+		expect(classes).toContain(cls);
+	for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector", "shadow-inspector", "inset-y-0", "right-0"])
+		expect(classes).not.toContain(cls);
 	expect(q('[data-highlights-section="overview"]', card)).toBeNull();
 	const heading = card.querySelector("h2");
 	expect(heading?.textContent).toBe("Inspector");
@@ -304,7 +320,7 @@ function assertCardShell(card: HTMLElement) {
 }
 
 describe("FloatingHighlightsCard", () => {
-	it("returns null when closed and renders a serene docked empty state when explicitly opened with nothing active", () => {
+	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
 		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} />);
 		expect(q("[data-floating-highlights]", container)).toBeNull();
@@ -334,7 +350,7 @@ describe("FloatingHighlightsCard", () => {
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders only non-empty operational sections inside the compact docked rail with quiet headings, no Overview duplication, and clickable changed files", () => {
+	it("renders only non-empty operational sections inside the compact floating window with quiet headings, no Overview duplication, and clickable changed files", () => {
 		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard

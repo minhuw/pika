@@ -18,7 +18,7 @@ import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { cleanModelLabel, ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
-import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
+import { addTab, agentTab, createWorkspace, draftTab, splitTab, terminalTab } from "../src/nodes/workspace/model";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { type AgentThreadActions, type WorkspaceActions, WorkspaceView } from "../src/nodes/workspace/WorkspaceView";
@@ -698,6 +698,23 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		fireEvent.click(toggleBtn);
 		expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
+	});
+
+	it("uses the Sheet for the Inspector in a split workspace with a draft pane", () => {
+		let ws = createWorkspace("g1");
+		ws = addTab(ws, terminalTab("t-left", "term:t-left"), { groupId: "g1" });
+		ws = addTab(ws, draftTab(DEFAULT_HOME, "draft:1"), { groupId: "g1" });
+		ws = splitTab(ws, "draft:1", "g1", "right", "g2");
+		const { container } = render(
+			workspaceViewEl("ag-split", hudAgent("ag-split"), { ws, majorMode: "agent", highlightsOpen: true }),
+		);
+		expect(container.querySelector("[data-group-split]")).not.toBeNull();
+		expect(container.querySelector("[data-thread-composer-slot='draft']")).not.toBeNull();
+		const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
+		expect(sheet).not.toBeNull();
+		expect(sheet?.hasAttribute("data-floating-highlights")).toBe(true);
+		expect(sheet?.textContent).toContain("Inspector");
+		expect(container.querySelector("aside[data-floating-highlights]")).toBeNull();
 	});
 
 	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {

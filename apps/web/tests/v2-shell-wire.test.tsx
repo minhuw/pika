@@ -273,18 +273,42 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expectNone(["[data-file-panel]", "[data-floating-highlights]"]);
 
 		fireEvent.click(q("[data-toggle-highlights]")!);
-		const openRail = await waitForEl("[data-floating-highlights]");
+		const card = await waitForEl("[data-floating-highlights]");
+		expect(card.tagName).toBe("ASIDE");
+		const cardClasses = card.className.split(/\s+/);
+		for (const cls of [
+			"surface-popover",
+			"rounded-md",
+			"border",
+			"border-line",
+			"bg-float",
+			"absolute",
+			"top-3",
+			"right-3",
+			"z-20",
+			"w-[288px]",
+			"max-h-[calc(100%-24px)]",
+			"flex-col",
+			"overflow-hidden",
+		])
+			expect(cardClasses).toContain(cls);
+		for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
+			expect(cardClasses).not.toContain(cls);
+		const canvas = card.parentElement as HTMLElement;
+		expect(canvas.className).toContain("relative");
+		expect(canvas.className).toContain("min-h-0");
+		expect(canvas.className).toContain("flex-1");
+		expect(canvas.querySelector("[data-agent-stream]")).not.toBeNull();
+		expect(canvas.querySelector("[data-thread-composer-slot='agent']")).toBeNull();
+		const mainColumn = canvas.parentElement as HTMLElement;
+		expect(mainColumn.className).toContain("flex-col");
+		expect(q("[data-thread-composer-slot='agent']")?.parentElement).toBe(mainColumn);
 		const threadShell = q("[data-thread-shell='agent']")!;
-		const mainColumn = openRail.previousElementSibling as HTMLElement;
-		expect(openRail.parentElement).toBe(threadShell);
-		expect(mainColumn.contains(openRail)).toBe(false);
-		expect(mainColumn.className).toContain("min-h-0");
-		expect(mainColumn.className).toContain("flex-1");
-		expect(mainColumn.querySelector("[data-agent-stream]")).not.toBeNull();
-		expect(mainColumn.querySelector("[data-thread-composer-slot='agent']")).not.toBeNull();
-		expect(q(".inspector-safe-stream")).toBeNull();
+		expect(Array.from(threadShell.children)).not.toContain(card);
+		expect(q(".inspector-safe-stream")).not.toBeNull();
 		fireEvent.click(q("[data-toggle-highlights]")!);
 		await waitGone("[data-floating-highlights]");
+		expect(q(".inspector-safe-stream")).toBeNull();
 
 		fireEvent.click(q("[data-mode-switcher-trigger]")!);
 		fireEvent.click(q("[data-major-mode='code']", await waitForEl("[data-mode-arc-overlay]"))!);
@@ -303,6 +327,32 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		await waitForEl("[data-floating-highlights]");
 		fireEvent.keyDown(window, toggleKey);
 		await waitGone("[data-floating-highlights]");
+	});
+
+	it("reserves draft composer clearance beside the floating Inspector and drops it when closed", async () => {
+		await mountWiredWorkspace();
+		fireEvent.click(q("[data-new-rpc-agent]")!);
+		await waitForEl("[data-draft-thread]");
+		expect(q("[data-thread-composer-slot='draft']")).not.toBeNull();
+
+		fireEvent.click(q("[data-toggle-highlights]")!);
+		const card = await waitForEl("[data-floating-highlights]");
+		expect(card.parentElement?.hasAttribute("data-workspace")).toBe(true);
+		expect(card.parentElement?.className).toContain("relative");
+		expect(card.parentElement?.contains(q("[data-draft-thread]"))).toBe(true);
+		const slot = q("[data-thread-composer-slot='draft']")!;
+		const slotClasses = slot.className.split(/\s+/);
+		expect(slotClasses).toContain("inspector-safe-draft");
+		expect(slotClasses).toContain("pl-5");
+		expect(slotClasses).not.toContain("pr-5");
+		expect(slot.parentElement?.className).toContain("@container");
+		expect(q(".inspector-safe-stream")).toBeNull();
+
+		fireEvent.click(q("[data-toggle-highlights]")!);
+		await waitGone("[data-floating-highlights]");
+		const closedClasses = q("[data-thread-composer-slot='draft']")!.className.split(/\s+/);
+		expect(closedClasses).not.toContain("inspector-safe-draft");
+		expect(closedClasses).toContain("pr-5");
 	});
 
 	it("opens a changed file's diff and switches to code-mode when clicked inside FloatingHighlightsCard", async () => {
@@ -387,6 +437,18 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 				),
 			).toBe(true),
 		);
+
+		// Opening a descendant hides the floating overview so the two inspector surfaces never collide.
+		const blockedCard = q('[data-highlights-swarm-card="c-blocked"]')!;
+		fireEvent.click(within(blockedCard).getByRole("button", { name: /Blocked decision/ }));
+		const descendant = await waitForEl("[data-descendant-inspector]");
+		expect(descendant.getAttribute("data-descendant-kind")).toBe("swarm_card");
+		expect(q("[data-floating-highlights]")).toBeNull();
+		expect(q(".inspector-safe-stream")).toBeNull();
+		fireEvent.click(q("[data-orchestration-close]", descendant)!);
+		await waitGone("[data-descendant-inspector]");
+		await waitForEl("[data-floating-highlights] [data-highlights-section='orchestration']");
+		expect(q(".inspector-safe-stream")).not.toBeNull();
 	});
 
 	it("lists only current-project terminals in the floating Inspector, switches to a terminal while keeping Inspector available, and removes exited or confirms killing live terminals", async () => {

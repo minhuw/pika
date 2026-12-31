@@ -3059,7 +3059,10 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								? "px-5 pt-5"
 								: compact
 									? "px-2.5 pt-6"
-									: "px-5 pt-6",
+									: cn(
+											"pt-6 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none sm:transition-[padding-right]",
+											effectiveHighlightsOpen && !inspectedDescendant ? "inspector-safe-stream" : "pr-5",
+										),
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
@@ -3385,7 +3388,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 										thread={liveThread}
 										home={home}
 										surface={surface}
-										highlightsOpen={ctrl.effectiveHighlightsOpen}
+										highlightsOpen={ctrl.effectiveHighlightsOpen && !ctrl.inspectedDescendant}
 										onCloseHighlights={ctrl.handleCloseHighlights}
 										telemetry={ctrl.hud.resolvedTelemetry}
 										mutationMeta={ctrl.effectiveMutationMeta}
@@ -3397,6 +3400,30 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 										renderInspector={false}
 										onCommandError={ctrl.setCommandError}
 									/>
+									{!compact && !isConversation && !ctrl.inspectedDescendant && (
+										<AgentHighlightsCard
+											open={ctrl.effectiveHighlightsOpen}
+											onClose={ctrl.handleCloseHighlights}
+											agent={agent}
+											thread={liveThread}
+											swarmActive={ctrl.swarmActive}
+											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+											home={home}
+											projectTerminals={projectTerminals}
+											onSelectTerminal={onSelectTerminal}
+											onNewProjectTerminal={onNewProjectTerminal}
+											onKillTerminal={onKillTerminal}
+											onRestartTerminal={onRestartTerminal}
+											changedFileItems={changedFileItems}
+											onSelectChangedFile={onSelectChangedFile}
+											onSelectDescendant={ctrl.setInspectedDescendant}
+											onStopTask={onStopTask}
+											onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+											mutationMeta={ctrl.effectiveMutationMeta}
+											highlightsHudProps={ctrl.hud.highlightsHudProps}
+											connected={connected}
+										/>
+									)}
 								</>
 							) : (
 								<div
@@ -3467,30 +3494,6 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						</div>
 					</div>
 
-					{!compact && !isConversation && agent && !ctrl.inspectedDescendant && (
-						<AgentHighlightsCard
-							open={ctrl.effectiveHighlightsOpen}
-							onClose={ctrl.handleCloseHighlights}
-							agent={agent}
-							thread={liveThread}
-							swarmActive={ctrl.swarmActive}
-							onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-							home={home}
-							projectTerminals={projectTerminals}
-							onSelectTerminal={onSelectTerminal}
-							onNewProjectTerminal={onNewProjectTerminal}
-							onKillTerminal={onKillTerminal}
-							onRestartTerminal={onRestartTerminal}
-							changedFileItems={changedFileItems}
-							onSelectChangedFile={onSelectChangedFile}
-							onSelectDescendant={ctrl.setInspectedDescendant}
-							onStopTask={onStopTask}
-							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-							mutationMeta={ctrl.effectiveMutationMeta}
-							highlightsHudProps={ctrl.hud.highlightsHudProps}
-							connected={connected}
-						/>
-					)}
 					{!isConversation && agent && (
 						<AgentDescendantOverlay
 							selection={ctrl.inspectedDescendant}

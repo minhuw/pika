@@ -714,6 +714,34 @@
 		scrollbar-gutter: stable;
 	}
 
+	/*
+	 * Reserve right clearance beside the floating Inspector window whenever it floats above the transcript or
+	 * draft composer. Clearance follows the pane's container width and the card's mode width (288 px overview,
+	 * 360 px drilldown) from 640 px up, keeping a readable prose minimum on narrow panes.
+	 */
+	.inspector-safe-stream,
+	.inspector-safe-draft {
+		--inspector-card-width: 288px;
+		padding-right: 1.25rem;
+	}
+	@container (min-width: 640px) {
+		:has(> [data-floating-highlights]) .inspector-safe-stream,
+		:has(> [data-floating-highlights]) .inspector-safe-draft {
+			padding-right: max(
+				20px,
+				min(
+					calc(756px + 2 * var(--inspector-card-width) - 100cqi),
+					calc(var(--inspector-card-width) + 28px),
+					calc(100cqi - 240px)
+				)
+			);
+		}
+	}
+	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) .inspector-safe-stream,
+	:has(> [data-floating-highlights]:not([data-inspector-mode="overview"])) .inspector-safe-draft {
+		--inspector-card-width: 360px;
+	}
+
 	.mono {
 		font-family: var(--font-mono);
 		font-size: 12px;

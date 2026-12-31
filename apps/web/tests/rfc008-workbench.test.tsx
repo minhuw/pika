@@ -693,18 +693,21 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 			/>
 		);
 		const { container, rerender } = render(renderView(true));
+		expect(q(".inspector-safe-stream", container)).not.toBeNull();
 
 		const expectInspector = (kind: string) => {
 			const el = q("[data-descendant-inspector]", container)!;
 			expect(el.getAttribute("data-descendant-kind")).toBe(kind);
 			expect(q("textarea", el)).toBeNull();
 			expect(q("[data-floating-highlights]", container)).toBeNull();
+			expect(q(".inspector-safe-stream", container)).toBeNull();
 			return el;
 		};
 		const closeDescendant = (inspector: Element) => {
 			fireEvent.click(q("[data-orchestration-close]", inspector)!);
 			expect(q("[data-descendant-inspector]", container)).toBeNull();
 			expect(q("[data-floating-highlights]", container)).not.toBeNull();
+			expect(q(".inspector-safe-stream", container)).not.toBeNull();
 		};
 
 		const grandchildRow = q("[data-highlights-subagent='sub-grandchild']", container)!;
@@ -749,12 +752,15 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		fireEvent.click(within(q("[data-highlights-council-advisor='adv-1']", container)!).getByRole("button"));
 		expect(q("[data-descendant-inspector]", container)).not.toBeNull();
 		expect(q("[data-floating-highlights]", container)).toBeNull();
+		expect(q(".inspector-safe-stream", container)).toBeNull();
 		rerender(renderView(false));
 		expect(q("[data-floating-highlights]", container)).toBeNull();
+		expect(q(".inspector-safe-stream", container)).toBeNull();
 		await waitFor(() => expect(q("[data-descendant-inspector]", container)).toBeNull());
 		rerender(renderView(true));
 		expect(q("[data-floating-highlights]", container)).not.toBeNull();
 		expect(q("[data-descendant-inspector]", container)).toBeNull();
+		expect(q(".inspector-safe-stream", container)).not.toBeNull();
 	});
 });
 

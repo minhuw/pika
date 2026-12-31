@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiContext, PikaApi } from "../src/lib/api";
@@ -52,6 +53,14 @@ function makeMemoryItem(id: string, overrides: Partial<InspectorMemoryItem> = {}
 		referredAt: Date.parse("2026-12-24T09:10:00Z"),
 		...overrides,
 	};
+}
+
+function makePane(width: number): HTMLDivElement {
+	const pane = document.createElement("div");
+	pane.getBoundingClientRect = () =>
+		({ x: 0, y: 0, top: 0, left: 0, right: width, bottom: 800, width, height: 800, toJSON: () => ({}) }) as DOMRect;
+	document.body.appendChild(pane);
+	return pane;
 }
 
 function NarrowInspectorHarness({ onClose }: { onClose: () => void }) {
@@ -121,16 +130,111 @@ describe("extractSessionMemoryRefs", () => {
 });
 
 describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
-	it("renders a flush docked right rail on wide screens and a Sheet fallback on narrow viewports", () => {
+	it("ties Inspector clearance to the floating card and pane container instead of a >=1024px viewport gate", () => {
+		const css = readFileSync("src/styles.css", "utf8");
+		expect(css).toContain("@container (min-width: 640px)");
+		expect(css).toContain(":has(> [data-floating-highlights]) .inspector-safe-stream");
+		expect(css).toContain(":has(> [data-floating-highlights]) .inspector-safe-draft");
+		expect(css).toContain("100cqi");
+		expect(css).toContain("calc(100cqi - 240px)");
+		expect(css).toContain("--inspector-card-width: 288px;");
+		expect(css).toContain("--inspector-card-width: 360px;");
+		expect(css).toContain(':has(> [data-floating-highlights]:not([data-inspector-mode="overview"]))');
+		expect(css).not.toMatch(/@media \(min-width: 1024px\)\s*\{[^}]*\.inspector-safe-stream/);
+	});
+
+	it("falls back to the Sheet when its parent pane narrows below 640px inside a wider viewport", () => {
+		const onClose = vi.fn();
+		let resizeCallback: ResizeObserverCallback | undefined;
+		vi.stubGlobal("innerWidth", 768);
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(callback: ResizeObserverCallback) {
+					resizeCallback = callback;
+				}
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
+		const pane = makePane(520);
+		try {
+			const { unmount } = render(<FloatingHighlightsCard open onClose={onClose} />, { container: pane });
+			const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
+			expect(sheet).not.toBeNull();
+			expect(sheet?.hasAttribute("data-floating-highlights")).toBe(true);
+			expect(sheet?.textContent).toContain("Inspector");
+			expect(pane.querySelector("[data-floating-highlights]")).toBeNull();
+
+			act(() => {
+				resizeCallback?.(
+					[{ target: pane, contentRect: { width: 760 } } as unknown as ResizeObserverEntry],
+					{} as ResizeObserver,
+				);
+			});
+			expect(document.querySelector('[data-slot="sheet-content"]')).toBeNull();
+			expect(pane.querySelector<HTMLElement>("[data-floating-highlights]")?.tagName).toBe("ASIDE");
+
+			act(() => {
+				resizeCallback?.(
+					[{ target: pane, contentRect: { width: 520 } } as unknown as ResizeObserverEntry],
+					{} as ResizeObserver,
+				);
+			});
+			expect(document.querySelector('[data-slot="sheet-content"]')).not.toBeNull();
+			expect(pane.querySelector("[data-floating-highlights]")).toBeNull();
+			unmount();
+		} finally {
+			pane.remove();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("switches to the Sheet when a drilldown opens in a 680px pane even though the overview still floats", () => {
+		const pane = makePane(660);
+		try {
+			const { unmount } = render(<FloatingHighlightsCard open onClose={noop} memories={[makeMemoryItem("m-1")]} />, {
+				container: pane,
+			});
+			expect(pane.querySelector("aside[data-floating-highlights]")).not.toBeNull();
+			fireEvent.click(pane.querySelector<HTMLButtonElement>('[data-highlights-toggle="memory"]')!);
+			fireEvent.click(pane.querySelector<HTMLButtonElement>('[data-highlights-memory="m-1"]')!);
+			const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
+			expect(sheet).not.toBeNull();
+			expect(sheet?.getAttribute("data-inspector-mode")).toBe("memory");
+			expect(pane.querySelector("[data-floating-highlights]")).toBeNull();
+			unmount();
+		} finally {
+			pane.remove();
+		}
+	});
+
+	it("renders a floating top-right Inspector window on wide screens and a Sheet fallback on narrow viewports", () => {
 		const onClose = vi.fn();
 		const wide = render(<FloatingHighlightsCard open onClose={onClose} />);
-		const rail = wide.container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		expect(rail.tagName).toBe("ASIDE");
-		expect(rail.className).toContain("border-l border-line");
-		expect(rail.className).toContain("shrink-0");
-		expect(rail.className).toContain("h-full");
-		expect(rail.className).not.toContain("absolute");
-		expect(rail.className).not.toContain("surface-inspector");
+		const card = wide.container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(card.tagName).toBe("ASIDE");
+		const classes = card.className.split(/\s+/);
+		for (const cls of [
+			"absolute",
+			"top-3",
+			"right-3",
+			"z-20",
+			"w-[288px]",
+			"max-h-[calc(100%-24px)]",
+			"surface-popover",
+			"rounded-md",
+			"border",
+			"border-line",
+			"bg-float",
+			"flex",
+			"flex-col",
+			"overflow-hidden",
+		])
+			expect(classes).toContain(cls);
+		for (const cls of ["h-full", "shrink-0", "border-l", "bg-page", "surface-inspector"])
+			expect(classes).not.toContain(cls);
 		wide.unmount();
 
 		const restore = installMatchMedia((query) => query.includes("max-width: 639px"));
@@ -196,9 +300,10 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		expect(overviewRows.map((el) => el.getAttribute("data-highlights-memory"))).toEqual(["m-saved", "m-read-1", "m-used-1"]);
 		expect(card.querySelector("[data-highlights-memory-all]")?.textContent).toContain("Browse all (5)");
 
-		// Clicking a memory row drills down in-place with that note expanded.
+		// Clicking a memory row drills down in-place with that note expanded inside the wider floating shell.
 		fireEvent.click(overviewRows[0]!);
 		expect(card.getAttribute("data-inspector-mode")).toBe("memory");
+		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-24px))]");
 		expect(card.querySelector("[data-inspector-memory-view]")).not.toBeNull();
 		const savedCard = card.querySelector<HTMLElement>("[data-inspector-memory-card='m-saved']")!;
 		expect(savedCard.querySelector("button")?.getAttribute("aria-expanded")).toBe("true");
@@ -210,9 +315,10 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		fireEvent.click(card.querySelector<HTMLButtonElement>("[data-inspector-open-full-memory]")!);
 		expect(onOpenMemory).toHaveBeenCalledWith("project:pika");
 
-		// Escape returns cleanly to overview.
+		// Escape returns cleanly to the overview width.
 		fireEvent.keyDown(card, { key: "Escape" });
 		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
+		expect(card.className.split(/\s+/)).toContain("w-[288px]");
 	});
 
 	it("surfaces inline memory_save entries even without server API and drops forgotten ones", () => {
