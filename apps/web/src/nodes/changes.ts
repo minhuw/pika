@@ -7,6 +7,15 @@ import { joinPath, type NodeFiles } from "./files";
  * that shows it, and kept current by polling while someone looks.
  */
 
+/** Changed-file and line totals shown on an agent row for its worktree. */
+export interface AgentDiffStat {
+	/** Line totals when every changed file has a ready diff available; absent when only the file count is known. */
+	added?: number;
+	removed?: number;
+	/** Changed file count from `git.status`. */
+	files?: number;
+}
+
 /** What a diff tab compares: the index with `HEAD`, the working file with the index, or a new file with nothing. */
 export type DiffMode = "staged" | "worktree" | "untracked";
 

@@ -577,7 +577,7 @@ describe("the rail's operations", () => {
 	});
 
 	it("nests project, worktree cards (main first, branch as meta), and agents; a card opens its place", () => {
-		const { container } = mountRail({ nodes: [node("mac", [ag("a"), ag("w", { runState: "idle", cwd: `${DEFAULT_REPO}-fix` })])] });
+		const { container } = mountRail({ nodes: [node("mac", [ag("a"), ag("w", { runState: "running", cwd: `${DEFAULT_REPO}-fix` })])] });
 		const project = q(container, "[data-project]");
 		expect(q(project, "[data-project-name]").textContent).toBe("repo");
 		expect(q(project, "[data-project-heading]").getAttribute("data-tip")).toContain("repo");
@@ -597,7 +597,7 @@ describe("the rail's operations", () => {
 	});
 
 	it("gives the project heading, worktree cards, and Other their menus; F2 renames, Delete removes", () => {
-		const { container, run } = mountRail({ nodes: [node("mac", [ag("a"), ag("x", { runState: "idle", cwd: "/srv" })])] });
+		const { container, run } = mountRail({ nodes: [node("mac", [ag("a"), ag("x", { runState: "running", cwd: "/srv" })])] });
 		const heading = q(container, "[data-project-heading]");
 		clickItem(
 			expectMenu(
@@ -858,7 +858,15 @@ describe("the rail's operations", () => {
 		fireEvent.click(q(container, "[data-rail-add]"));
 		const menu = q(document, "[data-add-menu]");
 		expect(menu.textContent).not.toContain("Group by");
-		expect(items(menu)).toEqual(["new-rpc-agent", "create-workspace", "add-checkout", "new-worktree", "new-terminal", "add-node"]);
+		expect(items(menu)).toEqual([
+			"new-rpc-agent",
+			"create-workspace",
+			"add-checkout",
+			"new-worktree",
+			"new-terminal",
+			"add-node",
+			"collapse-all",
+		]);
 		clickItem(menu, /New Worktree/);
 		expect(calls.newWorktree).toEqual([["mac", REPO.id]]);
 		unmount();
@@ -875,11 +883,11 @@ describe("the rail's operations", () => {
 			onAddNode,
 		});
 		expect(q<HTMLButtonElement>(offlineView.container, "[data-new-rpc-agent]").disabled).toBe(true);
-		expect(q(offlineView.container, "[data-new-rpc-agent]").textContent).toContain("Offline");
+		expect(q(offlineView.container, "[data-new-rpc-agent]").getAttribute("data-new-agent-offline")).toBe("true");
 		fireEvent.click(q(offlineView.container, "[data-rail-add]"));
 		const offlineMenu = q(document, "[data-add-menu]");
 		expect(offlineMenu.textContent).not.toContain("Group by");
-		expect(items(offlineMenu)).toEqual(["new-rpc-agent", "create-workspace", "add-checkout", "add-node"]);
+		expect(items(offlineMenu)).toEqual(["new-rpc-agent", "create-workspace", "add-checkout", "add-node", "collapse-all"]);
 		expect(q(offlineMenu, "[data-menu-item='new-rpc-agent']").getAttribute("aria-disabled")).toBe("true");
 		clickItem(offlineMenu, /New Workspace/);
 		expect(onCreateWorkspace).toHaveBeenCalledTimes(1);
@@ -890,7 +898,7 @@ describe("the rail's operations", () => {
 		expect(empty.container.querySelector("[data-node]")).toBeNull();
 		fireEvent.click(q(empty.container, "[data-rail-add]"));
 		const plain = q(document, "[data-add-menu]");
-		expect(items(plain)).toEqual(["new-rpc-agent", "add-checkout", "new-terminal"]);
+		expect(items(plain)).toEqual(["new-rpc-agent", "add-checkout", "new-terminal", "collapse-all"]);
 		clickItem(plain, /Add Existing Repository/);
 		expect(calls.addCheckout).toEqual([["mac"]]);
 		fireEvent.click(q(empty.container, "[data-empty-add-checkout]"));

@@ -144,8 +144,8 @@ describe("Phone sidebar closes whenever a sidebar action leads somewhere", () =>
 			</WorkspaceShellProvider>,
 		);
 
-		const newAgent = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("New Agent"));
-		expect(newAgent).toBeDefined();
+		const newAgent = document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]");
+		expect(newAgent).not.toBeNull();
 		fireEvent.click(newAgent!);
 
 		expect(props.agentCtrl.openDraftThread).toHaveBeenCalledTimes(1);

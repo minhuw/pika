@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** The read positions of finished turns beside the notice of a restart: alerts, rows, and the talk with the server. */
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AgentRead, ApiError, type PikaApi } from "../src/lib/api";
@@ -189,6 +189,8 @@ describe("the row", () => {
 
 	it("of an interrupted agent with an unread turn stays in Needs you with the red sign, bold, and says both", () => {
 		mount([cut(), cut({}, "a2")], [["a1", "finished"]]);
+		const bell = document.querySelector<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		if (bell.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
 		const pinned = document.querySelector<HTMLElement>("[data-pinned-needs-you]")!;
 		expect(pinned.querySelectorAll("[data-pinned-needs-row]")).toHaveLength(2);
 		expect([mark("a1"), bold("a1"), mark("a2"), bold("a2")]).toEqual(["error", true, "error", false]);

@@ -324,6 +324,8 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		mountDesktop(bridge, PAIRED, "/workspace", fetchImpl, {
 			factory: (opts) => new NodesClient({ ...opts, store: new MemoryKeyStore(), socket: { create: noopWs } }),
 		});
+		await waitEl("[data-rail-needs-filter]", firstRender);
+		if (view !== "recents") fireEvent.click(q("[data-needs-toggle]")!);
 		await waitEl("[data-needs-more]", firstRender);
 		const row = `[data-pinned-attention-row='${target}']`;
 		expect(q(row)).toBeNull();

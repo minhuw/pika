@@ -33,6 +33,9 @@ const mount = (agents: AgentInfo[], props: Partial<Parameters<typeof RailHarness
 		<RailHarness nodes={[makeNodeView("mac", agents)]} railNodeOf={() => RAIL} {...props} {...next} />
 	);
 	const view = render(element({}));
+	const stored = JSON.parse(localStorage.getItem(RAIL_KEY) ?? "{}") as { view?: string };
+	const bell = q<HTMLButtonElement>("[data-rail-needs-filter]", view.container);
+	if (stored.view !== "recents" && bell?.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
 	return { ...view, update: (next: Partial<Parameters<typeof RailHarness>[0]>) => view.rerender(element(next)) };
 };
 
@@ -146,6 +149,8 @@ describe("The rows of what needs you", () => {
 
 	it("reaches the hidden ones with the shortcut, one after the other, and shows each", async () => {
 		const { view } = await mountWorkspacePage({ nodeId: "mac", agents: waitingSet(7), initialPath: "/workspace/mac" });
+		const bell = q<HTMLButtonElement>("[data-rail-needs-filter]", view.container);
+		if (bell?.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
 		await waitFor(() => expect(rows().length).toBe(5));
 		const seen: string[] = [];
 		for (let i = 0; i < 7; i++) {
@@ -180,7 +185,11 @@ describe("The time of a row", () => {
 		expect(row.parentElement!.querySelectorAll("[data-row-actions] button").length).toBe(2);
 		expect(classes.some((name) => name === "hidden" || name.endsWith(":hidden"))).toBe(false);
 		expect(slot("idle").closest("[aria-hidden]")).toBeNull();
-		expect(q("[data-agent-row='agent:idle']")!.textContent).toBe("idle3h");
+		expect([
+			q("[data-agent-row='agent:idle'] [data-agent-label]")!.textContent,
+			slot("idle").textContent,
+			q("[data-agent-row='agent:idle'] [data-agent-project-tag]")?.textContent,
+		]).toEqual(["idle", "3h", "repo"]);
 	});
 
 	it("is grey on a row that needs the owner, in the group and in the tree: only the dot and the number are amber", () => {

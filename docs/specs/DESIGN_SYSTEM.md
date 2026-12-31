@@ -78,9 +78,13 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - The columns of a table are names that lead to the column, without switches. Hidden ones are one row that opens the panel for them.
 - In a text, an amber number marks a heading under which a change waits.
 - A view without a list leaves the middle empty, without a heading.
-- `Needs you` stands on top of the agents in every grouping, five rows at most, the longest wait first.
+- The group-by switcher, `Needs you` bell, Manage projects, New Agent and `⋯` actions share one line at the top.
+- `Needs you` opens from that bell, collapsed by default, five rows at most, the longest wait first; with nothing waiting it says `Nothing needs you`.
 - It is the one place of the sidebar with a ground of colour: light amber, and only while something waits.
-- A row of an agent is one line: state, name, time, and in a wide sidebar the machine or project. The tooltip has the rest.
+- Projects and Machines, Recents, Workspaces and Directories are one axis at a time: Projects lists only projects and their agents, Machines only machines and their agents.
+- A project stands beside a borderless single-letter tile and its branch or count.
+- A row of an agent has two lines: state, name and time, then the model and a Changes chip (added and removed lines, else the changed file count). The tooltip has the rest.
+- Idle threads fold into a collapsed `Quiet (N)` section at the bottom; active threads stay under their project or machine.
 - An agent that stops working keeps its section for a moment, because it may only retry.
 - While the pointer is over the list, rows keep their places. An agent opened from `Done` stays there until another is opened.
 - `Fleet` shows one fact, the most urgent one.

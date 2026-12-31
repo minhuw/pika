@@ -76,7 +76,16 @@ import {
 	type WorkspaceTab,
 } from "../nodes/workspace/model";
 import { ProjectManagerDialog } from "../nodes/workspace/ProjectManagerDialog";
-import { placeKey, placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
+import {
+	placeKey,
+	placeOfTerminal,
+	placePath,
+	placeWords,
+	projectTerminalsFor,
+	type RailNode,
+	railNode,
+	splitPlace,
+} from "../nodes/workspace/places";
 import { loadAgentProjectBindings, saveAgentProjectBinding } from "../nodes/workspace/projectContext";
 import { SlotRegistry } from "../nodes/workspace/slots";
 import { agentMark, markLabel } from "../nodes/workspace/status";
@@ -145,6 +154,8 @@ const loadDocumentsClient = late(() => import("../documents/client"));
 const DocumentsWorkspace = latePart(() => documents().then((module) => module.DocumentsWorkspace));
 
 export { enrolCommand, hasDirtyEditorTab, NodesClientFactory, PaneHeading };
+
+const normalizeWorktreePath = (path: string): string => path.replace(/\\/g, "/").replace(/\/+$/, "");
 
 export function WorkspacePage() {
 	return (
@@ -620,7 +631,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		[rail],
 	);
 
-	const { changes, changesView, changedFiles, allChanges, changedFileItems } = usePlaceChanges({
+	const { changes, changesView, changedFiles, allChanges, changedFileItems, worktreeDiffStat, worktreeTop } = usePlaceChanges({
 		readyFiles,
 		editors,
 		root,
@@ -940,6 +951,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		entry === "documents" ? cmd.handleSelectDomain("documents") : cmd.selectMajorMode(entry);
 	const [loadedDocuments, setLoadedDocuments] = useState<{ api: typeof api; client: DocumentsClient }>();
 	const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+	const [needsOpenSignal, setNeedsOpenSignal] = useState(0);
+	const [needsOpenSignalHandled, setNeedsOpenSignalHandled] = useState(0);
 	const { signingOut: paletteSigningOut } = useSigningOut();
 	const paletteRoomsQuery = useQuery({
 		queryKey: RELAY_ROOMS_KEY,
@@ -1034,6 +1047,7 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 					shell.closeClientSettings();
 					shell.setDomain("agents");
 					shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
+					setNeedsOpenSignal((value) => value + 1);
 					const first = inbox.layout.needs[0];
 					if (first) void cmd.goKey(first, agentMap.get(first)?.place);
 				},
@@ -1600,6 +1614,23 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									agentMap={agentMap}
 									inbox={inbox}
 									selectedKey={selectedKey}
+									diffStatForAgent={(agent) => {
+										const worktreePath = splitPlace(agent.place)?.worktreePath;
+										if (!worktreeDiffStat || !worktreeTop || !worktreePath || ready?.info.id !== agent.node.info.id) return undefined;
+										return normalizeWorktreePath(worktreePath) === normalizeWorktreePath(worktreeTop) ? worktreeDiffStat : undefined;
+									}}
+									onOpenAgentChanges={(agent) => {
+										cmd.goKey(agent.key, agent.place);
+										const node = agent.node.info.id;
+										const worktreePath = splitPlace(agent.place)?.worktreePath ?? sanitize(agent.agent.worktreePath ?? agent.agent.cwd);
+										setPicked(worktreePath ? { key: `${node}\n${agent.place}`, root: worktreePath } : undefined);
+										saveSessionMajorMode(`${node}:${agent.agent.agentId}`, "code");
+										shell.setDomain("agents");
+										shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "changes" });
+									}}
+									needsOpenSignal={needsOpenSignal}
+									needsOpenHandledSignal={needsOpenSignalHandled}
+									onNeedsOpenSignalHandled={setNeedsOpenSignalHandled}
 									canAgent={canAgent}
 									agentCtrl={agentCtrl}
 									surfaces={surfaces}

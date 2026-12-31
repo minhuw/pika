@@ -3,7 +3,7 @@ import { type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { whenIdle } from "../../lib/onDemand";
 import type { AgentReads } from "../../nodes/agentReads";
 import { countedTitle, type PaneAlert, PaneAlerts, paneCounts } from "../../nodes/alerts";
-import { type Change, ChangesStore } from "../../nodes/changes";
+import { type AgentDiffStat, type Change, ChangesSnapshot, ChangesStore, changeMode } from "../../nodes/changes";
 import { type ClientSettingsSection, isClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
 import { extractLocalNodeIdentity, type LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
 import { preloadOverlays } from "../../nodes/chrome/OnDemand";
@@ -22,6 +22,7 @@ import type { DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSideba
 import { agentInboxKey, type UnreadTurn } from "../../nodes/workspace/inbox";
 import { activeTab, type Workspace } from "../../nodes/workspace/model";
 import { placeOfTerminal, placePath, placeWords, type RailNode } from "../../nodes/workspace/places";
+import { computeDiffHunks } from "../../nodes/workspace/reviewComments";
 import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
@@ -468,6 +469,69 @@ export function useLocalNodeStatus(desktopBridge: PikaDesktopBridge | undefined)
 	return { lingerWarning, localNodeIdentity };
 }
 
+/** Line totals per changed path when every required diff is open, else only the changed-file count from git.status. */
+export interface DerivedDiffStats {
+	worktree?: AgentDiffStat;
+	byPath: ReadonlyMap<string, { insertions: number; deletions: number }>;
+}
+
+export function deriveDiffStats(changesView: ChangesSnapshot, tabs: EditorSnapshot["tabs"]): DerivedDiffStats {
+	const byPath = new Map<string, { insertions: number; deletions: number }>();
+	if (changesView.status !== "ready" || changesView.count <= 0) return { byPath };
+	const readyDiffs = tabs.filter(
+		(tab): tab is Extract<EditorSnapshot["tabs"][number], { kind: "diff" }> =>
+			tab.kind === "diff" && tab.status === "ready" && !tab.blocked,
+	);
+	const pending = new Map<string, { insertions: number; deletions: number; complete: boolean }>();
+	const seenModes = new Set<string>();
+	let added = 0;
+	let removed = 0;
+	let requiredModes = 0;
+	let complete = true;
+	for (const group of ["conflicts", "unstaged", "staged", "untracked"] as const) {
+		for (const change of changesView.groups[group]) {
+			let entry = pending.get(change.path);
+			if (!entry) {
+				entry = { insertions: 0, deletions: 0, complete: true };
+				pending.set(change.path, entry);
+			}
+			const mode = changeMode(change);
+			const key = `${change.path}\0${mode ?? "conflict"}`;
+			if (seenModes.has(key)) continue;
+			seenModes.add(key);
+			if (!mode) {
+				entry.complete = false;
+				complete = false;
+				continue;
+			}
+			requiredModes += 1;
+			const tab = readyDiffs.find((candidate) => candidate.path === change.path && candidate.mode === mode);
+			if (!tab) {
+				entry.complete = false;
+				complete = false;
+				continue;
+			}
+			let insertions = 0;
+			let deletions = 0;
+			for (const hunk of computeDiffHunks(tab.original, tab.modified)) {
+				insertions += hunk.newCount;
+				deletions += hunk.oldCount;
+			}
+			entry.insertions += insertions;
+			entry.deletions += deletions;
+			added += insertions;
+			removed += deletions;
+		}
+	}
+	for (const [path, entry] of pending) {
+		if (entry.complete && (entry.insertions > 0 || entry.deletions > 0)) {
+			byPath.set(path, { insertions: entry.insertions, deletions: entry.deletions });
+		}
+	}
+	if (complete && requiredModes > 0) return { worktree: { added, removed, files: changesView.count }, byPath };
+	return { worktree: { files: changesView.count }, byPath };
+}
+
 /** Tracks git changes for the active place root and derives flattened change lists for inspector & sidebars. */
 export function usePlaceChanges({
 	readyFiles,
@@ -558,11 +622,26 @@ export function usePlaceChanges({
 		}
 		return out;
 	}, [changesView]);
+	const derivedDiff = useMemo(() => deriveDiffStats(changesView, editorSnapshot.tabs), [changesView, editorSnapshot.tabs]);
 	const changedFileItems = useMemo(
-		() => (allChanges.length > 0 ? allChanges.map((change) => ({ path: change.path })) : undefined),
-		[allChanges],
+		() =>
+			allChanges.length > 0
+				? allChanges.map((change) => {
+						const line = derivedDiff.byPath.get(change.path);
+						return line ? { path: change.path, insertions: line.insertions, deletions: line.deletions } : { path: change.path };
+					})
+				: undefined,
+		[allChanges, derivedDiff],
 	);
-	return { changes, changesView, changedFiles, allChanges, changedFileItems };
+	return {
+		changes,
+		changesView,
+		changedFiles,
+		allChanges,
+		changedFileItems,
+		worktreeDiffStat: derivedDiff.worktree,
+		worktreeTop: changesView.status === "ready" ? changesView.top : undefined,
+	};
 }
 
 /** Builds ordered companion agent options for the Code / Browser / Desktop companion pane switcher. */

@@ -143,6 +143,7 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 				}),
 				apiAgent("ag-local-b", {
 					name: "Client B task",
+					runState: "running",
 					cwd: "/home/me/client-b/api",
 					projectKey: "local:mac:hash-b",
 					projectName: "api",
@@ -182,6 +183,8 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 		);
 
 		expect(q("[data-agent-row='agent:conv-1']", container)).toBeNull();
+		const bell = q("[data-rail-needs-filter]", container) as HTMLButtonElement;
+		if (bell.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
 		const pinned = q("[data-pinned-needs-you]", container)!;
 		expect(pinned).not.toBeNull();
 		expect(q("[data-pinned-needs-row='agent:ag-mac']", pinned)).not.toBeNull();
@@ -812,6 +815,7 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 		const repo = gitCheckout("c", "/home/me/api", { source: "configured", repository: "https://github.com/acme/api" });
 		const initialAgent = apiAgent("ag-1", {
 			name: "API Worker",
+			runState: "running",
 			checkoutId: repo.id,
 			worktreePath: "/home/me/api",
 			projectKey: "repo:https://github.com/acme/api",

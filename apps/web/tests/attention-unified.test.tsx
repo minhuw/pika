@@ -841,6 +841,8 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		const { container } = render(
 			<UnifiedRailHarness waitingAgents={localAgents} attentionItems={cloudItems} onResolveAttention={onResolve} />,
 		);
+		const bell = container.querySelector<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		if (bell.getAttribute("aria-pressed") === "false") fireEvent.click(bell);
 
 		const group = container.querySelector("[data-pinned-needs-you]")!;
 		expect(group).not.toBeNull();
@@ -889,7 +891,7 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		);
 		expect(container.querySelector('[data-rail-dot="attention"]')).not.toBeNull();
 		expect(container.querySelector("[data-rail-attention-count]")?.textContent).toBe("2");
-		expect(container.querySelector("[data-fleet-state]")?.textContent).toBe("3 need you");
+		expect(container.querySelector("[data-fleet-state]")?.textContent).toBe("need you");
 	});
 });
 

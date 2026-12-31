@@ -4,7 +4,7 @@ import {
 	ChevronRight,
 	Ellipsis,
 	Folder,
-	FolderGit2,
+	FolderCog,
 	FolderPlus,
 	Layers,
 	MessageSquare,
@@ -30,8 +30,7 @@ import {
 	useSyncExternalStore,
 } from "react";
 import { Icon, uiIcon } from "../../components/icons";
-import { ShortcutKeys } from "../../components/Keycap";
-import { Button, cn, IconButton, Pressable } from "../../components/ui";
+import { Button, cn, Collapsible, CollapsiblePanel, CollapsibleTrigger, IconButton, Pressable } from "../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -40,14 +39,16 @@ import {
 	DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
 import { copyText } from "../../lib/clipboard";
+import { bareModelOf } from "../../lib/model";
 import { storageKey } from "../../lib/storage";
 import type { WorkspaceSummary } from "../../lib/types";
+import type { AgentDiffStat } from "../changes";
 import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, type MenuAnchor, type MenuEntry, menuAtPointer, menuBelow, useMenu } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, type NodeView } from "../client";
 import { type AgentInfo, type AttentionItem, type AttentionResolveRequest, type Checkout, sanitize, type TerminalInfo } from "../contract";
-import { actionShortcut, type PageCommands } from "../keys";
+import type { ActionId, PageCommands } from "../keys";
 import { countOpenAttention, isOpenAttentionItem } from "../useAttention";
 import { ActorBadge } from "./AgentCollaboration";
 import { AttentionSidebarRow, attentionMatchesFilter } from "./AttentionFeed";
@@ -144,17 +145,44 @@ const ROW_TAG_ROOM = "hidden max-w-[76px] truncate @min-[280px]/sidebar:inline-b
 /** What waits for the owner is the one part of the sidebar with a ground of colour. `ws-needs` keeps its greys readable. */
 const NEEDS_GROUND = "ws-needs rounded-sm bg-yellow-soft";
 const HOVER_HIDE = "group-has-[:focus-visible]:hidden group-hover:hidden";
-/**
- * The end of a session's row: its time, as wide as it is, and the name has the rest. While the row is hovered or has
- * keyboard focus its two buttons lie over the time and the end of the name, on the ground of the row (`workspace.css`), so
- * nothing changes its width; the time only turns transparent, so screen readers keep it.
- */
-const ROW_ACTIONS = "absolute inset-y-0.5 right-0.5 rounded-xs pr-1 pl-1";
 /** `.ws-row` and folded sections clip what they paint, so the focus ring of a row lies inside it. */
 const RING_INSIDE =
 	"focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
-const QUICK_NAV_BTN =
-	"group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium transition-colors duration-[120ms] ws-nav-row";
+const PROJECT_TILE =
+	"inline-flex size-5 shrink-0 items-center justify-center rounded-xs bg-page text-meta font-semibold text-muted transition-colors group-hover:text-ink";
+const ROW_ACTIONS_TOP = "absolute top-0.5 right-1 rounded-xs";
+
+/** Model display name for a compact rail row: bare id, title-cased, with any reasoning-effort suffix left out. */
+export function agentModelLabel(model: string | undefined): string | undefined {
+	const bare = bareModelOf(model);
+	if (!bare) return undefined;
+	const cleaned = bare
+		.replace(/(?:[:@\s]|[-_])(?:off|minimal|low|medium|high|xhigh|max)$/i, "")
+		.replace(/\s*\((?:off|minimal|low|medium|high|xhigh|max)\)$/i, "")
+		.trim();
+	if (!cleaned) return undefined;
+	const tokens = cleaned.split(/[-_\s]+/).filter(Boolean);
+	const merged: string[] = [];
+	for (const token of tokens) {
+		const prev = merged.at(-1);
+		if (/^\d+$/.test(token) && prev !== undefined && /^\d+(\.\d+)*$/.test(prev)) merged[merged.length - 1] = `${prev}.${token}`;
+		else merged.push(token);
+	}
+	return merged
+		.map((token) => {
+			const lower = token.toLowerCase();
+			if (lower === "gpt" || lower === "glm" || lower === "ai") return lower.toUpperCase();
+			return lower.charAt(0).toUpperCase() + lower.slice(1);
+		})
+		.join(" ");
+}
+
+export function projectTileLetter(label: string): string {
+	const first = [...label.trim()][0] ?? "?";
+	return first.toUpperCase();
+}
+
+export type { AgentDiffStat };
 
 function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
 	const out: Record<string, unknown> = {};
@@ -171,6 +199,7 @@ export interface RailAgent {
 	unread?: UnreadTurn;
 	place: string;
 	where?: string;
+	diffStat?: AgentDiffStat;
 }
 
 export interface Inbox {
@@ -346,6 +375,12 @@ export interface AgentRailProps {
 	onOpenAttentionBot?: (botId: string) => void;
 	onOpenAttentionConversation?: (convId: string) => void;
 	onOpenProjectManager?: () => void;
+	onOpenChanges?: (node: string, place: string) => void;
+	onOpenAgentChanges?: (agent: RailAgent) => void;
+	diffStatOf?: (agent: RailAgent) => AgentDiffStat | undefined;
+	needsOpenSignal?: number;
+	needsOpenHandledSignal?: number;
+	onNeedsOpenSignalHandled?: (signal: number) => void;
 	ops?: RailOps;
 	commands?: MutableRefObject<PageCommands>;
 }
@@ -414,7 +449,8 @@ type Renaming = string | undefined;
 export function AgentRail(props: AgentRailProps) {
 	const [prefs, setPrefs] = useRailPrefs();
 	const [renaming, setRenaming] = useState<Renaming>();
-	const [onlyNeeds, setOnlyNeeds] = useState(false);
+	const [needsOpen, setNeedsOpen] = useState(false);
+	const [quietOpen, setQuietOpen] = useState(false);
 	const list = useRef<HTMLDivElement>(null);
 	useEffect(() => (list.current ? installRailTree(list.current) : undefined), []);
 	const rowMenu = useMenu();
@@ -844,7 +880,7 @@ export function AgentRail(props: AgentRailProps) {
 		return { expandAll, collapseAll, hasFoldedGroups, canCollapseAll: nodes.length > 0 || agents.size > 0 };
 	};
 
-	const onCreateMenu = (button: HTMLElement) => {
+	const onRailMenu = (button: HTMLElement) => {
 		const node = props.currentNode;
 		const info = node && props.currentPlace && props.currentPlace !== OTHER ? railNodeOf(node)?.places.get(props.currentPlace) : undefined;
 		const place = info
@@ -857,7 +893,7 @@ export function AgentRail(props: AgentRailProps) {
 		const connectedNodes = ops
 			? nodes.filter((v) => connected(v.info.id)).map((v) => ({ id: v.info.id, name: v.info.name, canAgent: can(v.info.id, "agent") }))
 			: [];
-		const items = railCreateMenu(
+		const createItems = railCreateMenu(
 			{
 				nodes: connectedNodes,
 				offline: ops ? nodes.filter((v) => v.pin && !connected(v.info.id)).map((v) => v.info.name) : [],
@@ -877,13 +913,16 @@ export function AgentRail(props: AgentRailProps) {
 				}),
 			},
 		);
-		openMenu(menuBelow(button), items, "Create", { "data-add-menu": "" });
-	};
-
-	const onOptionsMenu = (button: HTMLElement) => {
 		const { expandAll, collapseAll, hasFoldedGroups, canCollapseAll } = foldControls();
-		const items = railOptionsMenu({ hasFoldedGroups, canCollapseAll }, { expandAll, collapseAll, ...opt({ manageNodes: onManageNodes }) });
-		openMenu(menuBelow(button), items, "Sidebar", { "data-rail-options-menu": "" });
+		const optionItems = railOptionsMenu(
+			{ hasFoldedGroups, canCollapseAll },
+			{ expandAll, collapseAll, ...opt({ manageNodes: onManageNodes }) },
+		);
+		const items = [...createItems, ...(createItems.length > 0 && optionItems.length > 0 ? ["separator" as const] : []), ...optionItems];
+		openMenu(menuBelow(button), items, "Sidebar actions", {
+			"data-add-menu": "",
+			"data-rail-options-menu": "",
+		});
 	};
 
 	const checkoutNodes = nodes.filter((view) => connected(view.info.id));
@@ -1004,20 +1043,73 @@ export function AgentRail(props: AgentRailProps) {
 	const botNameOf = useMemo(() => createBotNameLookup(props.bots), [props.bots]);
 	const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
 	const { attentionLink, attentionItems } = props;
+	const openAttentionCount = useMemo(() => countOpenAttention(attentionItems ?? []), [attentionItems]);
+	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length + openAttentionCount;
+	const recentsNeeds = prefs.view === "recents" && needsCount > 0;
+	const scrollRailTop = useCallback(() => {
+		if (list.current) list.current.scrollTop = 0;
+	}, []);
+	useEffect(() => {
+		if (prefs.view !== "recents" && needsOpen) scrollRailTop();
+	}, [needsOpen, prefs.view, scrollRailTop]);
 	useLayoutEffect(() => {
 		if (!attentionLink || !attentionItems?.some((item) => item.itemId === attentionLink.itemId && isOpenAttentionItem(item))) return;
 		setFilter("");
 		setFilterOpen(false);
+		setNeedsOpen(true);
 		if (prefs.view === "recents" && prefs.collapsed.includes("needs")) {
 			setPrefs({ collapsed: prefs.collapsed.filter((section) => section !== "needs") });
 		}
+		scrollRailTop();
 		setExpandedAttentionId(attentionLink.itemId);
-	}, [attentionLink, attentionItems, prefs.view, prefs.collapsed, setFilter, setFilterOpen, setPrefs]);
+	}, [attentionLink, attentionItems, prefs.view, prefs.collapsed, setFilter, setFilterOpen, setPrefs, scrollRailTop]);
 	const trimmedFilter = filter.trim();
+	const lastSelected = useRef<string | undefined>(props.selected);
+	useEffect(() => {
+		if (props.selected === lastSelected.current) return;
+		lastSelected.current = props.selected;
+		const placement = props.selected ? inbox.placements.get(props.selected) : undefined;
+		if (placement?.section === "needs" || placement?.section === "failed") setNeedsOpen(true);
+	}, [props.selected, inbox.placements]);
+	const lastNeedsSignal = useRef(props.needsOpenHandledSignal ?? 0);
+	useEffect(() => {
+		const signal = props.needsOpenSignal ?? 0;
+		const handled = props.needsOpenHandledSignal ?? 0;
+		if (signal <= handled || signal <= lastNeedsSignal.current) return;
+		lastNeedsSignal.current = signal;
+		props.onNeedsOpenSignalHandled?.(signal);
+		setFilter("");
+		setFilterOpen(false);
+		if (prefs.view === "recents" && needsCount > 0) {
+			if (prefs.collapsed.includes("needs")) setPrefs({ collapsed: prefs.collapsed.filter((section) => section !== "needs") });
+		} else setNeedsOpen(true);
+		scrollRailTop();
+	}, [
+		props.needsOpenSignal,
+		props.needsOpenHandledSignal,
+		props.onNeedsOpenSignalHandled,
+		prefs.view,
+		prefs.collapsed,
+		needsCount,
+		setFilter,
+		setFilterOpen,
+		setPrefs,
+		scrollRailTop,
+	]);
+	useEffect(() => {
+		if (trimmedFilter) setQuietOpen(true);
+	}, [trimmedFilter]);
 	const visibleAttentionItems = useMemo(
 		() =>
 			(attentionItems ?? []).filter((item) => isOpenAttentionItem(item) && (!trimmedFilter || attentionMatchesFilter(item, trimmedFilter))),
 		[attentionItems, trimmedFilter],
+	);
+	const quietAgents = useMemo(
+		() =>
+			allAgents
+				.filter((agent) => inbox.placements.get(agent.key)?.section === "quiet" && (!trimmedFilter || agentMatches(agent, trimmedFilter)))
+				.sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0)),
+		[allAgents, inbox, trimmedFilter, order],
 	);
 	const viewProps: ViewProps = {
 		...props,
@@ -1069,14 +1161,30 @@ export function AgentRail(props: AgentRailProps) {
 		renaming,
 		setRenaming,
 		filter: trimmedFilter,
-		onlyNeeds,
 	};
-	const newThreadShortcut = actionShortcut("agent.new");
-	const openAttentionCount = useMemo(() => countOpenAttention(attentionItems ?? []), [attentionItems]);
-	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length + openAttentionCount;
+	const needsShown = recentsNeeds ? !prefs.collapsed.includes("needs") : needsOpen;
+	const toggleNeeds = () => {
+		if (recentsNeeds) {
+			const next = toggled(prefs.collapsed, "needs");
+			setPrefs({ collapsed: next });
+			if (!next.includes("needs")) scrollRailTop();
+		} else {
+			const next = !needsOpen;
+			setNeedsOpen(next);
+			if (next) scrollRailTop();
+		}
+	};
 	const newAgentEnabled = Boolean(onNewThread && canNewThread !== false);
-	const showNewAgentRow = Boolean(onNewThread || canNewThread !== undefined);
-	const hasOptionsItems = Boolean(onManageNodes || nodes.length > 0 || agents.size > 0);
+	const hasOptionsItems = Boolean(
+		onManageNodes ||
+			onNewThread ||
+			canNewThread !== undefined ||
+			onAddNode ||
+			onCreateWorkspace ||
+			ops ||
+			nodes.length > 0 ||
+			agents.size > 0,
+	);
 
 	return (
 		<>
@@ -1094,29 +1202,6 @@ export function AgentRail(props: AgentRailProps) {
 				inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
 			/>
 
-			{showNewAgentRow && (
-				<div className="shrink-0 space-y-0.5 px-2 pb-2">
-					<Pressable
-						type="button"
-						disabled={!newAgentEnabled}
-						onClick={newAgentEnabled ? onNewThread : undefined}
-						{...tip(newAgentEnabled ? "New Agent" : "Connect a machine to start an agent", newAgentEnabled ? "agent.new" : undefined)}
-						data-new-rpc-agent=""
-						className={cn(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
-					>
-						<SquarePen {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
-						<span className="min-w-0 flex-1 truncate">New Agent</span>
-						{!newAgentEnabled ? (
-							<span className="shrink-0 text-meta text-subtle">Offline</span>
-						) : newThreadShortcut ? (
-							<span className="text-subtle font-normal">
-								<ShortcutKeys chord={newThreadShortcut} tone="plain" size="xs" />
-							</span>
-						) : null}
-					</Pressable>
-				</div>
-			)}
-
 			<div className="flex shrink-0 items-center gap-1 px-2 pb-1.5" data-group-by-bar="">
 				<DropdownMenu modal={false}>
 					<DropdownMenuTrigger
@@ -1125,7 +1210,7 @@ export function AgentRail(props: AgentRailProps) {
 						data-group-by-trigger=""
 						data-group-by-current={prefs.view}
 						{...tip(`Group agents by ${groupByLabel(prefs.view)}`)}
-						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-2 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-1.5 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
 						<span className="truncate">{SECTION_HEADING_LABELS[prefs.view]}</span>
 						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
@@ -1140,51 +1225,57 @@ export function AgentRail(props: AgentRailProps) {
 					</DropdownMenuContent>
 				</DropdownMenu>
 
-				<div className="ml-auto flex shrink-0 items-center">
+				<div className="ml-auto flex shrink-0 items-center gap-0.5">
 					<ToolbarButton
-						label={onlyNeeds ? "Show all agents" : "Filter needs attention"}
-						tipText={
-							onlyNeeds
-								? "Showing agents needing attention (click to show all)"
-								: needsCount > 0
-									? `Needs attention (${needsCount})`
-									: "Filter agents needing attention"
-						}
-						onClick={() => setOnlyNeeds((prev) => !prev)}
+						label={needsShown ? "Hide Needs you" : needsCount > 0 ? `Needs you (${needsCount})` : "Needs you"}
+						tipText={needsShown ? "Hide Needs you" : needsCount > 0 ? `Needs you (${needsCount})` : "Needs you"}
+						onClick={toggleNeeds}
 						className="relative"
-						attrs={{ "aria-pressed": onlyNeeds, "data-active": onlyNeeds ? "true" : undefined, "data-rail-needs-filter": "" }}
+						attrs={{
+							"aria-pressed": needsShown,
+							"data-active": needsShown ? "true" : undefined,
+							"data-rail-needs-filter": "",
+							"data-needs-toggle": "",
+						}}
 					>
 						<Bell {...uiIcon(14)} className="shrink-0" />
 						{needsCount > 0 && (
 							<span className="pointer-events-none absolute top-1 right-1 size-[6px] rounded-full bg-yellow-glyph" aria-hidden="true" />
 						)}
 					</ToolbarButton>
+					{props.onOpenProjectManager && (
+						<ToolbarButton
+							label="Manage projects"
+							tipText="Manage projects"
+							onClick={() => props.onOpenProjectManager?.()}
+							attrs={{ "data-open-project-manager": "" }}
+						>
+							<FolderCog {...uiIcon(14)} className="shrink-0" />
+						</ToolbarButton>
+					)}
 					<ToolbarButton
-						label="Create…"
-						tipText="New Agent, Workspace, Repository, or Machine"
-						onClick={(e) => (rowMenu.openFor === "Create" ? rowMenu.close() : onCreateMenu(e.currentTarget))}
-						attrs={{
-							"aria-haspopup": "menu",
-							"aria-expanded": rowMenu.openFor === "Create",
-							"data-rail-add": "",
-							"data-rail-quick-add": "",
-						}}
+						label="New Agent"
+						tipText={newAgentEnabled ? "New Agent" : "Connect a machine to start an agent"}
+						tipAction={newAgentEnabled ? "agent.new" : undefined}
+						disabled={!newAgentEnabled}
+						onClick={() => onNewThread?.()}
+						attrs={{ "data-new-rpc-agent": "", "data-new-agent-offline": newAgentEnabled ? undefined : "true" }}
 					>
-						<Plus {...uiIcon(14)} className="shrink-0" />
+						<SquarePen {...uiIcon(14)} className="shrink-0" />
 					</ToolbarButton>
 					{hasOptionsItems && (
 						<IconButton
-							label="Sidebar options"
+							label="Sidebar actions"
 							variant="ghost"
-							size="icon-sm"
+							size="icon-xs"
 							type="button"
-							className="flex size-7 shrink-0 items-center justify-center rounded-sm"
 							aria-haspopup="menu"
 							aria-expanded={rowMenu.openFor === "Sidebar"}
 							data-rail-view={prefs.view}
 							data-rail-menu=""
-							{...tip("Sidebar options")}
-							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
+							data-rail-add=""
+							{...tip("Create or manage sidebar")}
+							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onRailMenu(e.currentTarget))}
 						>
 							<Ellipsis {...uiIcon(14)} className="shrink-0" />
 						</IconButton>
@@ -1204,7 +1295,7 @@ export function AgentRail(props: AgentRailProps) {
 					onSidebarBackgroundMenu(menuAtPointer(event));
 				}}
 			>
-				{prefs.view !== "recents" && <PinnedNeedsYou {...viewProps} />}
+				{needsOpen && (recentsNeeds ? null : needsCount > 0 ? <PinnedNeedsYou {...viewProps} /> : <NeedsYouEmpty />)}
 				{prefs.view === "workspace" ? (
 					<WorkspaceGroupView {...viewProps} />
 				) : prefs.view === "machine" ? (
@@ -1215,6 +1306,9 @@ export function AgentRail(props: AgentRailProps) {
 					<StatusView {...viewProps} />
 				) : (
 					<ProjectGroupView {...viewProps} />
+				)}
+				{prefs.view !== "recents" && quietAgents.length > 0 && (
+					<QuietSection viewProps={viewProps} agents={quietAgents} open={quietOpen} onOpenChange={setQuietOpen} />
 				)}
 			</div>
 			{rowMenu.menu}
@@ -1253,15 +1347,17 @@ type ViewProps = AgentRailProps & {
 	renaming: Renaming;
 	setRenaming: (row: Renaming) => void;
 	filter: string;
-	onlyNeeds: boolean;
 };
 
-const isFoldOpen = (props: ViewProps, key: string) => Boolean(props.filter || props.onlyNeeds) || !props.prefs.folded.includes(key);
-const filterAgents = (props: ViewProps) => props.allAgents.filter((agent) => shownByFilter(props, agent));
+const isFoldOpen = (props: ViewProps, key: string) => Boolean(props.filter) || !props.prefs.folded.includes(key);
+const isActiveAgent = (props: ViewProps, agent: RailAgent | undefined): boolean =>
+	Boolean(agent) && props.inbox.placements.get(agent!.key)?.section !== "quiet";
+const filterAgents = (props: ViewProps) => props.allAgents.filter((agent) => isActiveAgent(props, agent) && shownByFilter(props, agent));
 
 function ToolbarButton({
 	label,
 	tipText,
+	tipAction,
 	disabled,
 	onClick,
 	className,
@@ -1270,6 +1366,7 @@ function ToolbarButton({
 }: {
 	label: string;
 	tipText: string;
+	tipAction?: ActionId | undefined;
 	disabled?: boolean | undefined;
 	onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 	className?: string | undefined;
@@ -1280,10 +1377,10 @@ function ToolbarButton({
 		<IconButton
 			label={label}
 			variant="ghost"
-			size="icon-sm"
+			size="icon-xs"
 			disabled={disabled}
 			onClick={onClick}
-			{...tip(tipText)}
+			{...tip(tipText, tipAction)}
 			className={className}
 			{...attrs}
 		>
@@ -1389,17 +1486,7 @@ function GroupCard({
 	);
 }
 
-function RailEmptyNotice({
-	filter,
-	onlyNeeds = false,
-	empty,
-	showNoThreads = false,
-}: {
-	filter: string;
-	onlyNeeds?: boolean;
-	empty: boolean;
-	showNoThreads?: boolean;
-}) {
+function RailEmptyNotice({ filter, empty, showNoThreads = false }: { filter: string; empty: boolean; showNoThreads?: boolean }) {
 	if (!empty) return null;
 	if (filter)
 		return (
@@ -1407,17 +1494,58 @@ function RailEmptyNotice({
 				No threads match “{filter}”
 			</p>
 		);
-	if (onlyNeeds)
-		return (
-			<p className="px-2 py-2 text-talk text-subtle" role="status" data-no-needs-matches="">
-				No agents need attention
-			</p>
-		);
 	return showNoThreads ? (
 		<p className="px-2 py-2 text-talk text-subtle" data-empty-threads="">
 			No threads yet
 		</p>
 	) : null;
+}
+
+function NeedsYouEmpty() {
+	return (
+		<p className="px-2 py-2 text-talk text-subtle" role="status" data-no-needs-you="" data-needs-empty="">
+			Nothing needs you
+		</p>
+	);
+}
+
+function QuietSection({
+	viewProps,
+	agents,
+	open,
+	onOpenChange,
+}: {
+	viewProps: ViewProps;
+	agents: readonly RailAgent[];
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
+}) {
+	const multiNode = viewProps.nodes.length > 1;
+	return (
+		<Collapsible open={open} onOpenChange={onOpenChange} className="ws-card" data-quiet-section="">
+			<CollapsibleTrigger
+				type="button"
+				data-sidebar-row="section:quiet"
+				data-section-toggle="quiet"
+				data-quiet-toggle=""
+				className={SECTION_TOGGLE}
+			>
+				<Chevron open={open} />
+				<span className="min-w-0 flex-1 truncate text-muted">Quiet ({agents.length})</span>
+			</CollapsibleTrigger>
+			<CollapsiblePanel keepMounted className="pb-1">
+				<AgentRowList
+					viewProps={viewProps}
+					agents={agents}
+					parent="section:quiet"
+					ariaLabel="Quiet agents"
+					className="space-y-0.5"
+					showNodeBadge={multiNode}
+					secondaryTagOf={compactProjectTag}
+				/>
+			</CollapsiblePanel>
+		</Collapsible>
+	);
 }
 
 function AgentRowList({
@@ -1539,16 +1667,8 @@ function RunningCountPill({ count }: { count: number }) {
 	);
 }
 
-function matchesNeedsFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
-	if (!agent) return false;
-	if (!props.onlyNeeds) return true;
-	const section = props.inbox.placements.get(agent.key)?.section;
-	return section === "needs" || section === "failed";
-}
-
 function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
-	if (!matchesNeedsFilter(props, agent)) return false;
-	return !props.filter || agentMatches(agent!, props.filter);
+	return Boolean(agent) && (!props.filter || agentMatches(agent!, props.filter));
 }
 
 const SECTION_TOGGLE =
@@ -1727,7 +1847,7 @@ function StatusView(props: ViewProps) {
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={matching === 0} showNoThreads />
+			<RailEmptyNotice filter={filter} empty={matching === 0} showNoThreads />
 			{SECTIONS.map((section) => {
 				const sectionAgents = inbox.layout[section]
 					.map((key) => props.agents.get(key))
@@ -1830,7 +1950,9 @@ function sessionTip(
 
 function PinnedNeedsYou(props: ViewProps) {
 	const { inbox, agents, selected, onAgent, onRowMenu, nodes, visibleAttentionItems } = props;
-	const needs = inbox.layout.needs.map((key) => agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
+	const needs = [...inbox.layout.needs, ...inbox.layout.failed]
+		.map((key) => agents.get(key))
+		.filter((a): a is RailAgent => shownByFilter(props, a));
 	const unified = useMemo(() => mergeUnifiedNeeds(needs, visibleAttentionItems, inbox), [needs, visibleAttentionItems, inbox]);
 	const { shown, more } = useNeedsFold(unified, props.activeNeedKey);
 	if (unified.length === 0) return null;
@@ -1901,28 +2023,20 @@ function WorkspaceGroupView(props: ViewProps) {
 		[matchingAgents, workspaces, order, agentWorkspaceOverrides],
 	);
 	const lower = filter.toLowerCase();
-	const visibleGroups = props.onlyNeeds
-		? groups.filter((g) => g.agents.length > 0)
-		: filter
-			? groups.filter(
-					(g) =>
-						g.agents.length > 0 || g.workspace.name.toLowerCase().includes(lower) || g.workspace.roomName.toLowerCase().includes(lower),
-				)
-			: groups;
+	const visibleGroups = filter
+		? groups.filter(
+				(g) => g.agents.length > 0 || g.workspace.name.toLowerCase().includes(lower) || g.workspace.roomName.toLowerCase().includes(lower),
+			)
+		: groups;
 	const multiNode = nodes.length > 1;
 	const ungroupedOpen = isFoldOpen(props, "ws:ungrouped");
 	const secondaryTagOf = !multiNode ? compactProjectTag : undefined;
-	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice
-				filter={filter}
-				onlyNeeds={props.onlyNeeds}
-				empty={visibleGroups.length === 0 && ungrouped.length === 0 && !hasPinnedAttention}
-			/>
-			{!filter && !props.onlyNeeds && workspaces.length === 0 && (
+			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0 && ungrouped.length === 0} />
+			{!filter && workspaces.length === 0 && (
 				<div className="rounded-sm border border-line p-3 text-meta text-subtle" data-no-workspaces="">
 					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
@@ -2086,16 +2200,13 @@ function MachineGroupView(props: ViewProps) {
 	const { nodes, order, inbox, fold, filter, currentNode, onNode, onNodeMenu, ops, railNodeOf } = props;
 	const matchingAgents = filterAgents(props);
 	const groups = useMemo(() => groupAgentsByMachine(nodes, matchingAgents, order), [nodes, matchingAgents, order]);
-	const visibleGroups = props.onlyNeeds
-		? groups.filter((g) => g.agents.length > 0)
-		: filter
-			? groups.filter((g) => g.agents.length > 0 || g.node.info.name.toLowerCase().includes(filter.toLowerCase()))
-			: groups;
-	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
+	const visibleGroups = filter
+		? groups.filter((g) => g.agents.length > 0 || g.node.info.name.toLowerCase().includes(filter.toLowerCase()))
+		: groups;
 
 	return (
 		<>
-			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={visibleGroups.length === 0 && !hasPinnedAttention} />
+			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0} />
 			{visibleGroups.map(({ node: view, agents: list }) => {
 				const nodeId = view.info.id;
 				const state = nodeLinkState(view);
@@ -2150,7 +2261,7 @@ function MachineGroupView(props: ViewProps) {
 							onNode(nodeId);
 						}}
 						onMenu={ops ? (at) => onNodeMenu(nodeId, at, true, foldKey) : undefined}
-						sectionClassName={cn("ws-tree-group", !online && "opacity-75")}
+						sectionClassName="ws-tree-group"
 						sectionAttrs={{ "data-machine-group": nodeId, "data-node-projects": nodeId, "data-node-state": state }}
 						buttonClassName={online && canCreateThread ? "group-has-[:focus-visible]:pr-[76px] group-hover:pr-[76px]" : undefined}
 						buttonAttrs={{ "aria-current": nodeId === currentNode ? "page" : undefined, "data-node": nodeId, "data-node-state": state }}
@@ -2223,12 +2334,11 @@ function DirectoryGroupView(props: ViewProps) {
 	const matchingAgents = filterAgents(props);
 	const groups = useMemo(() => groupAgentsByDirectory(matchingAgents, homeOf, order), [matchingAgents, homeOf, order]);
 	const multiNode = nodes.length > 1;
-	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 
 	return (
 		<>
 			<NodeStrip {...props} />
-			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={groups.length === 0 && !hasPinnedAttention} showNoThreads />
+			<RailEmptyNotice filter={filter} empty={groups.length === 0} showNoThreads />
 			{groups.map((group) => {
 				const row = `dir:${group.key}`;
 				const open = isFoldOpen(props, row);
@@ -2425,6 +2535,7 @@ function ProjectGroupView(props: ViewProps) {
 	const byPlaceByNode = useMemo(() => {
 		const map = new Map<string, Map<string, RailAgent[]>>();
 		for (const agent of [...allAgents].sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0))) {
+			if (!isActiveAgent(props, agent)) continue;
 			const nodeId = agent.node.info.id;
 			let byPlace = map.get(nodeId);
 			if (!byPlace) map.set(nodeId, (byPlace = new Map()));
@@ -2433,7 +2544,7 @@ function ProjectGroupView(props: ViewProps) {
 			else byPlace.set(agent.place, [agent]);
 		}
 		return map;
-	}, [allAgents, order]);
+	}, [allAgents, order, props]);
 
 	const groups = useMemo(
 		() => groupAgentsByProject(nodes, allAgents, railNodeOf, order, opt({ nodeId: currentNode, place: currentPlace })),
@@ -2455,16 +2566,9 @@ function ProjectGroupView(props: ViewProps) {
 			Boolean(g.singleNodeProject && projectMatches(g.singleNodeProject.project, filter)) ||
 			Boolean(g.railProjects?.some(({ project }) => projectMatches(project, filter)));
 
-		if (props.onlyNeeds) {
-			return groups.filter((g) => {
-				const candidates = g.singleNodeProject ? [...g.agents, ...singleNodeAgentsOf(g)] : g.agents;
-				if (!filter) return candidates.some((agent) => matchesNeedsFilter(props, agent));
-				if (matchesProjectText(g)) return candidates.some((agent) => matchesNeedsFilter(props, agent));
-				return candidates.some((agent) => shownByFilter(props, agent));
-			});
-		}
 		if (filter) {
-			return groups.filter((g) => matchesProjectText(g) || g.agents.some((agent) => shownByFilter(props, agent)));
+			const candidates = (g: ProjectGroupItem): RailAgent[] => (g.singleNodeProject ? [...g.agents, ...singleNodeAgentsOf(g)] : g.agents);
+			return groups.filter((g) => matchesProjectText(g) || candidates(g).some((agent) => shownByFilter(props, agent)));
 		}
 		return groups;
 	}, [byPlaceByNode, groups, filter, lowerFilter, props]);
@@ -2528,24 +2632,9 @@ function ProjectGroupView(props: ViewProps) {
 
 	const soleNode = nodes.length === 1 ? nodes[0] : undefined;
 	const hasProjectsAbove = visibleGroups.length + otherCards.length > 0;
-	const hasPinnedAttention = props.onlyNeeds && props.visibleAttentionItems.length > 0;
 	const projectContent = (
 		<>
-			{props.onOpenProjectManager && (
-				<div className="mb-1 flex justify-end px-1">
-					<Button
-						variant="ghost"
-						size="xs"
-						type="button"
-						onClick={props.onOpenProjectManager}
-						data-open-project-manager=""
-						className="inline-flex h-6 items-center gap-1 rounded-xs px-1.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-					>
-						Manage projects
-					</Button>
-				</div>
-			)}
-			<RailEmptyNotice filter={filter} onlyNeeds={props.onlyNeeds} empty={!hasProjectsAbove && !hasPinnedAttention} />
+			<RailEmptyNotice filter={filter} empty={!hasProjectsAbove} />
 			{visibleGroups.map((group) =>
 				group.singleNodeProject ? (
 					renderProjectBlock(group.singleNodeProject.nodeId, group.singleNodeProject.project, {
@@ -2569,12 +2658,11 @@ function ProjectGroupView(props: ViewProps) {
 				const nodeId = view.info.id;
 				const rail = railNodeOf(nodeId);
 				const ready = view.link.kind === "ready";
-				const rest =
-					filter || props.onlyNeeds
-						? []
-						: (rail?.projects ?? []).filter(
-								(p) => !shownSingleNodeIds.has(`${nodeId}\n${p.id}`) && !(p.repository && shownNodeRepos.has(`${nodeId}\n${p.repository}`)),
-							);
+				const rest = filter
+					? []
+					: (rail?.projects ?? []).filter(
+							(p) => !shownSingleNodeIds.has(`${nodeId}\n${p.id}`) && !(p.repository && shownNodeRepos.has(`${nodeId}\n${p.repository}`)),
+						);
 				const nodeMeta = (
 					<>
 						{ready && !rail && (
@@ -2582,40 +2670,33 @@ function ProjectGroupView(props: ViewProps) {
 								Listing repositories…
 							</p>
 						)}
-						{ready &&
-							rail &&
-							rail.projects.length === 0 &&
-							!nodesWithAgents.has(nodeId) &&
-							!hasProjectsAbove &&
-							!filter &&
-							!props.onlyNeeds &&
-							ops && (
-								<div className="px-2 py-2 text-meta text-subtle" data-no-projects={nodeId}>
-									<div className="space-y-1.5">
-										<p>{soleNode ? "No repositories yet." : `No repositories on ${view.info.name} yet.`}</p>
-										<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+						{ready && rail && rail.projects.length === 0 && !nodesWithAgents.has(nodeId) && !hasProjectsAbove && !filter && ops && (
+							<div className="px-2 py-2 text-meta text-subtle" data-no-projects={nodeId}>
+								<div className="space-y-1.5">
+									<p>{soleNode ? "No repositories yet." : `No repositories on ${view.info.name} yet.`}</p>
+									<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+										<Pressable
+											type="button"
+											className="font-medium text-accent hover:underline"
+											onClick={() => ops.addCheckout(nodeId)}
+											data-empty-add-checkout=""
+										>
+											Add Repository…
+										</Pressable>
+										{ops.cloneCheckout && (
 											<Pressable
 												type="button"
-												className="font-medium text-accent hover:underline"
-												onClick={() => ops.addCheckout(nodeId)}
-												data-empty-add-checkout=""
+												className="text-muted hover:text-ink hover:underline"
+												onClick={() => ops.cloneCheckout!(nodeId)}
+												data-empty-clone-checkout=""
 											>
-												Add Repository…
+												Clone or create…
 											</Pressable>
-											{ops.cloneCheckout && (
-												<Pressable
-													type="button"
-													className="text-muted hover:text-ink hover:underline"
-													onClick={() => ops.cloneCheckout!(nodeId)}
-													data-empty-clone-checkout=""
-												>
-													Clone or create…
-												</Pressable>
-											)}
-										</div>
+										)}
 									</div>
 								</div>
-							)}
+							</div>
+						)}
 						{rest.length > 0 && (
 							<div className="space-y-2">
 								<Pressable
@@ -2646,16 +2727,18 @@ function ProjectGroupView(props: ViewProps) {
 		</>
 	);
 
+	return soleNode ? <NodeSection node={soleNode}>{projectContent}</NodeSection> : <>{projectContent}</>;
+}
+
+function ProjectTile({ label }: { label: string }) {
 	return (
-		<>
-			<NodeStrip {...props} />
-			{soleNode ? <NodeSection node={soleNode}>{projectContent}</NodeSection> : projectContent}
-		</>
+		<span className={PROJECT_TILE} aria-hidden="true" data-project-tile="">
+			{projectTileLetter(label)}
+		</span>
 	);
 }
 
 type ProjectCardProps = Omit<GroupCardProps, "icon" | "title" | "titleAttrs" | "buttonAttrs" | "headerExtra" | "restRight"> & {
-	isGitRepo: boolean;
 	qualifier?: string | undefined;
 	metaBadge?: ReactNode;
 	list: readonly RailAgent[];
@@ -2663,30 +2746,14 @@ type ProjectCardProps = Omit<GroupCardProps, "icon" | "title" | "titleAttrs" | "
 	hideRight?: boolean | undefined;
 };
 
-function ProjectCard({
-	isGitRepo,
-	qualifier,
-	metaBadge,
-	list,
-	inbox,
-	hideRight,
-	hoverActions,
-	sectionClassName,
-	...card
-}: ProjectCardProps) {
+function ProjectCard({ qualifier, metaBadge, list, inbox, hideRight, hoverActions, sectionClassName, ...card }: ProjectCardProps) {
 	return (
 		<GroupCard
 			{...card}
 			title={card.label}
 			titleAttrs={{ "data-project-name": "" }}
 			sectionClassName={cn("ws-tree-group", sectionClassName)}
-			icon={
-				isGitRepo ? (
-					<FolderGit2 {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
-				) : (
-					<Folder {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
-				)
-			}
+			icon={<ProjectTile label={card.label} />}
 			buttonAttrs={{ "data-project-heading": "" }}
 			headerExtra={
 				<>
@@ -2698,7 +2765,7 @@ function ProjectCard({
 					<FoldedSummary list={list} inbox={inbox} open={card.open} />
 				</>
 			}
-			restRight={!hideRight && card.open ? metaBadge : undefined}
+			restRight={!hideRight ? metaBadge : undefined}
 			hoverActions={!hideRight ? hoverActions : undefined}
 		/>
 	);
@@ -2721,7 +2788,7 @@ function CanonicalProjectBlock(
 		(group.displayName.toLowerCase().includes(lowerFilter) ||
 			group.projectKey.toLowerCase().includes(lowerFilter) ||
 			Boolean(group.repository?.toLowerCase().includes(lowerFilter)));
-	const list = group.agents.filter((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)));
+	const list = group.agents.filter((a) => isActiveAgent(props, a) && (!filter || projectHit || agentMatches(a, filter)));
 	const matchingWorktreeCards =
 		filter && group.railProjects
 			? group.railProjects.flatMap(({ nodeId, project }) =>
@@ -2789,7 +2856,6 @@ function CanonicalProjectBlock(
 			label={group.displayName}
 			open={open}
 			row={row}
-			isGitRepo={group.projectKey.startsWith("repo:") || Boolean(group.repository)}
 			qualifier={group.qualifier}
 			metaBadge={canonicalMetaBadge}
 			list={list}
@@ -2903,10 +2969,8 @@ function ProjectBlock(
 	} = props;
 	const row = projectRow(node, project);
 	const headingLabel = displayName ?? project.name;
-	const open = Boolean(filter || props.onlyNeeds) || !isCollapsed(node, project);
-	const list = project.checkouts
-		.flatMap(({ worktrees }) => worktrees.flatMap((wt) => byPlace.get(wt.place) ?? []))
-		.filter((a) => matchesNeedsFilter(props, a));
+	const open = Boolean(filter) || !isCollapsed(node, project);
+	const list = project.checkouts.flatMap(({ worktrees }) => worktrees.flatMap((wt) => byPlace.get(wt.place) ?? []));
 	const onlyEntry = !project.showPaths && project.checkouts.length === 1 ? project.checkouts[0] : undefined;
 	const only = onlyEntry?.checkout;
 	const singleWorktree = onlyEntry && onlyEntry.worktrees.length === 1 ? onlyEntry.worktrees[0] : undefined;
@@ -2919,9 +2983,7 @@ function ProjectBlock(
 	const shortPath = only ? homePath(sanitize(only.path), home) : undefined;
 	const projectHit = Boolean(filter) && (projectMatches(project, filter) || headingLabel.toLowerCase().includes(filter.toLowerCase()));
 	const singleWorktreeAgents = singleWorktree
-		? (byPlace.get(singleWorktree.place) ?? []).filter(
-				(a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)),
-			)
+		? (byPlace.get(singleWorktree.place) ?? []).filter((a) => !filter || projectHit || agentMatches(a, filter))
 		: [];
 	const nodeLabel = showNodeBadge ? nodes.find((v) => v.info.id === node)?.info.name : undefined;
 
@@ -2949,7 +3011,6 @@ function ProjectBlock(
 			open={open}
 			row={row}
 			parent={parent}
-			isGitRepo={project.checkouts.some(({ checkout }) => checkout.kind === "git")}
 			qualifier={qualifier}
 			metaBadge={projectMetaBadge}
 			list={list}
@@ -3027,31 +3088,7 @@ function ProjectBlock(
 }
 
 function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: readonly RailWorktree[]; showPath: boolean }) {
-	const {
-		node,
-		home,
-		checkout,
-		worktrees,
-		showPath,
-		ops,
-		renaming,
-		setRenaming,
-		commitRename,
-		onCheckoutMenu,
-		onPlace,
-		parent,
-		byPlace,
-		filter,
-		projectHit,
-	} = props;
-	if (
-		props.onlyNeeds &&
-		!worktrees.some((wt) =>
-			(byPlace.get(wt.place) ?? []).some((a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter))),
-		)
-	) {
-		return null;
-	}
+	const { node, home, checkout, worktrees, showPath, ops, renaming, setRenaming, commitRename, onCheckoutMenu, onPlace, parent } = props;
 	const row = checkoutRow(node, checkout);
 	const path = homePath(sanitize(checkout.path), home);
 	const main = worktrees.find((wt) => wt.isMain) ?? worktrees[0];
@@ -3108,10 +3145,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWorktree }) {
 	const { node, home, checkout, worktree, byPlace, active, filter, projectHit, ops, onPlace, onWorktreeMenu, parent } = props;
 	const row = placeRow(node, worktree.place);
-	const list = (byPlace.get(worktree.place) ?? []).filter(
-		(a) => matchesNeedsFilter(props, a) && (!filter || projectHit || agentMatches(a, filter)),
-	);
-	if (props.onlyNeeds && list.length === 0) return null;
+	const list = (byPlace.get(worktree.place) ?? []).filter((a) => !filter || projectHit || agentMatches(a, filter));
 	if (
 		filter &&
 		!projectHit &&
@@ -3291,6 +3325,9 @@ function AgentRow({
 	homeOf,
 	botNameOf,
 	onAgent,
+	onOpenChanges,
+	onOpenAgentChanges,
+	diffStatOf,
 	canClosePane,
 	onClosePane,
 	onKill,
@@ -3326,58 +3363,126 @@ function AgentRow({
 	const showKillAction = !closable && !exited;
 	const scheduleThis = state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent.agentId) : undefined;
 	const cancelThis = onCancelPrefetch;
+	const modelLabel = agentModelLabel(target.model);
+	const diffStat = diffStatOf?.(agent) ?? agent.diffStat;
+	const hasDiffLines = typeof diffStat?.added === "number" && typeof diffStat?.removed === "number";
+	const diffFiles = typeof diffStat?.files === "number" && diffStat.files > 0 ? diffStat.files : undefined;
+	const diffLabel = hasDiffLines
+		? `+${diffStat!.added} -${diffStat!.removed}`
+		: diffFiles !== undefined
+			? `${diffFiles} ${diffFiles === 1 ? "file" : "files"}`
+			: undefined;
+	const hasLeftMeta = Boolean(modelLabel || showNodeBadge || secondaryTag);
+	const hasMeta = hasLeftMeta || Boolean(diffLabel);
+	const quietGlyph = mark === "idle" || mark === "exited";
 
 	return (
-		<li className="ws-row group relative" data-terminal={rowId} data-pane-state={mark} data-section={placement.section}>
+		<li
+			className="ws-row group relative flex flex-col rounded-sm"
+			data-terminal={rowId}
+			data-pane-state={mark}
+			data-section={placement.section}
+			data-agent-row={rowId}
+			data-active={current ? "true" : undefined}
+			{...(state !== "online" ? { "data-row-node-state": state } : {})}
+			{...tip(tooltipText)}
+			onClick={() => onAgent(key)}
+			onMouseEnter={scheduleThis}
+			onMouseLeave={cancelThis}
+			{...menuEvents((at) => onRowMenu(key, at))}
+		>
 			<Pressable
 				type="button"
+				variant="row"
 				aria-current={current ? "true" : undefined}
 				data-active={current ? "true" : undefined}
-				className={cn(
-					"flex h-7 w-full items-center gap-1.5 rounded-sm text-left ws-nav-row",
-					RING_INSIDE,
-					ROW_INDENT_CLASS[indent],
-					state !== "online" && "*:opacity-60",
-				)}
-				{...tip(tooltipText)}
-				onClick={() => onAgent(key)}
-				onMouseEnter={scheduleThis}
-				onMouseLeave={cancelThis}
+				className={cn("ws-nav-row rounded-sm text-left", RING_INSIDE, ROW_INDENT_CLASS[indent], hasMeta ? "pt-1 pb-0.5" : "py-1")}
 				onFocus={scheduleThis}
 				onBlur={cancelThis}
-				{...menuEvents((at) => onRowMenu(key, at))}
 				data-sidebar-row={key}
 				data-sidebar-parent={parent}
-				data-agent-row={rowId}
-				{...(state !== "online" ? { "data-row-node-state": state } : {})}
 			>
-				<ThreadGlyph mark={mark} unread={unread} />
-				<span
-					className={cn(
-						"min-w-0 flex-1 truncate text-ui",
-						current || strong ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
-					)}
-					data-agent-label=""
-				>
-					{label}
-				</span>
-				{showNodeBadge && (
-					<span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>
-						{node.info.name}
+				<span className="flex min-w-0 items-center gap-1.5">
+					<span className="inline-flex size-3 shrink-0 items-center justify-center">
+						{quietGlyph ? (
+							<span className="block size-[5px] rounded-full bg-subtle/50" aria-hidden="true" data-quiet-dot="" />
+						) : (
+							<ThreadGlyph mark={mark} unread={unread} />
+						)}
 					</span>
-				)}
-				{!showNodeBadge && secondaryTag && (
-					<span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">
-						{secondaryTag}
+					<span
+						className={cn(
+							"min-w-0 flex-1 truncate text-ui",
+							current || strong ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
+						)}
+						data-agent-label=""
+					>
+						{label}
 					</span>
-				)}
-				<ActorBadge actor={actor} className="max-w-[96px] shrink-0" />
-				<RowDraft node={node.info.id} conversation={target.agentId} />
-				<span className={ROW_END} data-status-slot="">
-					<StatusSlot placement={placement} now={inbox.now} />
+					<ActorBadge actor={actor} className="max-w-[96px] shrink-0" />
+					<RowDraft node={node.info.id} conversation={target.agentId} />
+					<span className={ROW_END} data-status-slot="">
+						<StatusSlot placement={placement} now={inbox.now} />
+					</span>
 				</span>
 			</Pressable>
-			<span className={cn(ROW_ACTIONS, HOVER_ACTIONS_CLASS)} data-row-actions="">
+			{hasMeta && (
+				<div
+					className={cn(
+						"flex min-w-0 items-center gap-2 pb-1 ws-nav-row",
+						ROW_INDENT_CLASS[indent],
+						hasLeftMeta ? "justify-between" : "justify-end",
+					)}
+					data-active={current ? "true" : undefined}
+					data-agent-row-meta=""
+				>
+					{hasLeftMeta && (
+						<span className="flex min-w-0 flex-1 items-center gap-1.5 pl-[18px]">
+							{showNodeBadge && (
+								<span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>
+									{node.info.name}
+								</span>
+							)}
+							{!showNodeBadge && secondaryTag && (
+								<span className={cn(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">
+									{secondaryTag}
+								</span>
+							)}
+							{modelLabel && (
+								<span className="min-w-0 flex-1 truncate text-meta text-subtle" data-agent-model="">
+									{modelLabel}
+								</span>
+							)}
+						</span>
+					)}
+					{diffLabel && (
+						<Pressable
+							type="button"
+							onClick={(event) => {
+								event.stopPropagation();
+								if (onOpenAgentChanges) onOpenAgentChanges(agent);
+								else onOpenChanges?.(node.info.id, agent.place);
+							}}
+							aria-label={`Open changes for ${label}: ${diffLabel}`}
+							data-agent-diff-stat=""
+							data-diff-kind={hasDiffLines ? "lines" : "files"}
+							className="inline-flex shrink-0 items-center gap-1 rounded-xs px-1 text-meta tnum text-subtle transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+						>
+							{hasDiffLines ? (
+								<>
+									<span className="text-green">+{diffStat!.added}</span>
+									<span className="text-red">-{diffStat!.removed}</span>
+								</>
+							) : (
+								<span>
+									{diffFiles} {diffFiles === 1 ? "file" : "files"}
+								</span>
+							)}
+						</Pressable>
+					)}
+				</div>
+			)}
+			<span className={cn(ROW_ACTIONS_TOP, HOVER_ACTIONS_CLASS)} data-row-actions="">
 				<RailActionButton
 					label={`Actions for ${label}`}
 					onClick={(btn) => onRowMenu(key, menuBelow(btn))}

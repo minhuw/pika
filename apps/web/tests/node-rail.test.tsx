@@ -62,14 +62,14 @@ describe("the agent rail", () => {
 		const { q, unmount } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])]);
 		expect([q("[data-rail-header] [data-sidebar-heading]")?.textContent, q("[data-toggle-rail]")]).toEqual(["Agents", null]);
 		const newThread = q<HTMLButtonElement>("[data-new-rpc-agent]")!;
-		expect(newThread.textContent).toContain("New Agent");
+		expect(newThread.getAttribute("aria-label")).toBe("New Agent");
 		fireEvent.click(newThread);
 		expect([calls.newThread, q("[data-agent-filter]"), q("[data-node]")]).toEqual([1, null, null]);
 
 		const project = q("[data-project]")!;
 		expect([q("[data-worktree-card]", project), rowAttrs(project)]).toEqual([null, ["agent:a", "agent:b"]]);
 		const rowA = q("[data-agent-row='agent:a']", project)!;
-		expect([rowA.className.split(" ").includes("h-7"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
+		expect([rowA.className.split(" ").includes("flex-col"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
 		for (const part of ["main · repo", "mac"]) expect(rowA.getAttribute("data-tip")).toContain(part);
 
 		const heading = q("[data-project-heading]", project)!;
@@ -89,7 +89,7 @@ describe("the agent rail", () => {
 			[
 				node("mac", [
 					agent("a", { runState: "running" }),
-					agent("b", { runState: "idle", cwd: "/home/me/repo-feat", worktreePath: "/home/me/repo-feat" }),
+					agent("b", { runState: "running", cwd: "/home/me/repo-feat", worktreePath: "/home/me/repo-feat" }),
 				]),
 			],
 			{ railNode: multiRail },
@@ -209,22 +209,22 @@ describe("the agent rail", () => {
 			false,
 		]);
 	});
-	it("dims a disconnected node's agents and shows actionable node status when the sole node is offline", () => {
+	it("dims a disconnected node's agents without listing machines in Projects, and shows node status in Recents", () => {
 		const { container, q } = mount([node("node01", [agent("w", { runState: "running" })], false)]);
 		const row = q("[data-agent-row='agent:w']")!;
 		expect([
-			q("[data-node='node01']")!.getAttribute("data-node-state"),
+			q("[data-node='node01']"),
 			row.className.includes("opacity-60"),
 			row.getAttribute("data-row-node-state"),
 			row.getAttribute("data-tip")?.includes("Offline"),
-		]).toEqual(["offline", true, "offline", true]);
+		]).toEqual([null, false, "offline", true]);
 		switchView(container, "recents");
 		expect(q("[data-node-strip] [data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
 	});
 	it("moves focus between rows with the arrow keys and folds sections with left and right", () => {
 		const { container, q } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])]);
 		switchView(container, "recents");
-		q("[data-agent-row='agent:a']")!.focus();
+		q("[data-agent-row='agent:a'] [data-sidebar-row]")!.focus();
 		const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
 		press("ArrowDown");
 		expect(document.activeElement?.getAttribute("data-section-toggle")).toBe("working");
@@ -233,7 +233,7 @@ describe("the agent rail", () => {
 		press("ArrowRight");
 		expect(sectionKeys(container, "working")).toEqual(["agent:b"]);
 		press("ArrowRight");
-		expect(document.activeElement?.getAttribute("data-agent-row")).toBe("agent:b");
+		expect(document.activeElement?.closest("[data-agent-row]")?.getAttribute("data-agent-row")).toBe("agent:b");
 		press("Home");
 		expect(document.activeElement?.getAttribute("data-section-toggle")).toBe("needs");
 	});
@@ -282,99 +282,52 @@ describe("the agent rail", () => {
 		expect(gpuHeading.getAttribute("data-tip")?.includes("seen ")).toBe(true);
 	});
 
-	it("Projects attention filter bell hides idle sessions, shows an empty state when nothing needs attention, and keeps items needing attention visible", () => {
-		// 1. Zero attention items -> clicking the bell hides ALL idle/running sessions & project cards and renders empty state.
-		const idleOnly = mount([node("mac", [agent("idle-1", { runState: "idle" }), agent("run-1", { runState: "running" })])]);
-		expect(rowAttrs(idleOnly.container)).toEqual(["agent:run-1", "agent:idle-1"]);
-		const bell1 = idleOnly.q<HTMLButtonElement>("[data-rail-needs-filter]")!;
-		expect(bell1.getAttribute("aria-pressed")).toBe("false");
-		fireEvent.click(bell1);
-
-		expect(bell1.getAttribute("aria-pressed")).toBe("true");
-		expect(bell1.getAttribute("aria-label")).toBe("Show all agents");
-		expect(rowAttrs(idleOnly.container)).toEqual([]);
-		expect(idleOnly.container.querySelectorAll("[data-project]")).toHaveLength(0);
-		expect(idleOnly.q("[data-no-needs-matches]")?.textContent).toContain("No agents need attention");
-
-		// Toggling bell off restores all sessions.
-		fireEvent.click(bell1);
-		expect(bell1.getAttribute("aria-pressed")).toBe("false");
-		expect(rowAttrs(idleOnly.container)).toEqual(["agent:run-1", "agent:idle-1"]);
-		expect(idleOnly.q("[data-no-needs-matches]")).toBeNull();
-		idleOnly.unmount();
-
-		// 2. Mixed projects (single-worktree, idle-only project, multi-worktree, and cross-node canonical project):
-		//    bell hides idle sessions and idle-only projects while keeping waiting & failed sessions visible.
-		const repoA = gitCheckout("a", `${DEFAULT_HOME}/alpha`, { repository: "https://github.com/me/alpha" });
-		const repoB = gitCheckout("b", `${DEFAULT_HOME}/beta`, { repository: "https://github.com/me/beta" });
-		const repoMulti = gitCheckout("c", `${DEFAULT_HOME}/gamma`, {
-			repository: "https://github.com/me/gamma",
-			linked: [worktree(`${DEFAULT_HOME}/gamma-feat`, "feat/y")],
-		});
-		const repoShared = gitCheckout("d", `${DEFAULT_HOME}/shared`, { repository: "https://github.com/me/shared" });
-		const macRail = rail("mac", [repoA, repoB, repoMulti, repoShared]);
-		const linuxRail = rail("linux", [repoShared]);
-
-		const mixedNodes = [
+	it("keeps Needs you collapsed until the header bell opens it, showing waiting and failed threads there", () => {
+		const { q } = mount([
 			node("mac", [
-				baseAgent("a-wait", {
-					checkoutId: repoA.id,
-					worktreePath: repoA.path,
-					cwd: repoA.path,
-					runState: "waiting_approval",
-					createdAt: 1,
-				}),
-				baseAgent("a-idle", { checkoutId: repoA.id, worktreePath: repoA.path, cwd: repoA.path, runState: "idle", createdAt: 2 }),
-				baseAgent("b-idle", { checkoutId: repoB.id, worktreePath: repoB.path, cwd: repoB.path, runState: "idle", createdAt: 3 }),
-				baseAgent("g-idle", {
-					checkoutId: repoMulti.id,
-					worktreePath: repoMulti.path,
-					cwd: repoMulti.path,
-					runState: "idle",
-					createdAt: 4,
-				}),
-				baseAgent("g-fail", {
-					checkoutId: repoMulti.id,
-					worktreePath: `${DEFAULT_HOME}/gamma-feat`,
-					cwd: `${DEFAULT_HOME}/gamma-feat`,
-					runState: "hibernated",
-					exited: { code: 1, signal: null },
-					createdAt: 5,
-				}),
-				baseAgent("s-mac-idle", {
-					checkoutId: repoShared.id,
-					worktreePath: repoShared.path,
-					cwd: repoShared.path,
-					runState: "idle",
-					createdAt: 6,
-				}),
+				agent("wait", { runState: "waiting_approval" }),
+				agent("fail", { runState: "hibernated", exited: { code: 1, signal: null } }),
+				agent("run", { runState: "running" }),
 			]),
-			node("linux", [
-				baseAgent("s-linux-wait", {
-					checkoutId: repoShared.id,
-					worktreePath: repoShared.path,
-					cwd: repoShared.path,
-					runState: "waiting_approval",
-					createdAt: 7,
-				}),
-			]),
-		];
+		]);
+		expect(q("[data-pinned-needs-you]")).toBeNull();
+		const bell = q<HTMLButtonElement>("[data-rail-needs-filter]")!;
+		expect([bell.getAttribute("aria-pressed"), bell.getAttribute("aria-label")]).toEqual(["false", "Needs you (2)"]);
+		fireEvent.click(bell);
+		expect(bell.getAttribute("aria-pressed")).toBe("true");
+		expect(bell.getAttribute("aria-label")).toBe("Hide Needs you");
+		const group = q("[data-pinned-needs-you]")!;
+		expect(group).not.toBeNull();
+		expect([...group.querySelectorAll("[data-pinned-needs-row]")].map((row) => row.getAttribute("data-pinned-needs-row"))).toEqual(
+			expect.arrayContaining(["agent:wait", "agent:fail"]),
+		);
+		// The project tree still lists active threads while the drawer is open.
+		expect(rowAttrs(document)).toEqual(expect.arrayContaining(["agent:wait", "agent:fail", "agent:run"]));
+		fireEvent.click(bell);
+		expect(q("[data-pinned-needs-you]")).toBeNull();
+	});
 
-		const mixed = render(<RailHarness nodes={mixedNodes} railNodeOf={(id) => (id === "mac" ? macRail : linuxRail)} home={DEFAULT_HOME} />);
-		const bell2 = mixed.container.querySelector<HTMLButtonElement>("[data-rail-needs-filter]")!;
-		fireEvent.click(bell2);
+	it("shows only projects in Project view and only machines in Machine view (single-axis, no inline machine list)", () => {
+		const { container, q } = mount([node("mac", [agent("a", { runState: "running" })], true), node("linux", [], false)]);
+		expect(q("[data-project]")).not.toBeNull();
+		expect([q("[data-node-strip]"), q("[data-node]")]).toEqual([null, null]);
+		switchView(container, "machine");
+		expect(q("[data-machine-group='mac']")).not.toBeNull();
+		expect([q("[data-project]"), q("[data-node-strip]")]).toEqual([null, null]);
+	});
 
-		expect(mixed.container.querySelector("[data-no-needs-matches]")).toBeNull();
-		const visibleRows = rowAttrs(mixed.container);
-		expect(visibleRows).toEqual(expect.arrayContaining(["agent:a-wait", "agent:g-fail", "agent:s-linux-wait"]));
-		for (const hidden of ["agent:a-idle", "agent:b-idle", "agent:g-idle", "agent:s-mac-idle"]) {
-			expect(visibleRows).not.toContain(hidden);
-		}
-		// Idle-only project beta and idle worktree main of gamma are hidden.
-		const projectNames = [...mixed.container.querySelectorAll("[data-project-name]")].map((el) => el.textContent);
-		expect(projectNames).not.toContain("beta");
-		expect(mixed.container.querySelector(`[data-worktree-card='${repoMulti.path}']`)).toBeNull();
-		expect(mixed.container.querySelector(`[data-worktree-card='${DEFAULT_HOME}/gamma-feat']`)).not.toBeNull();
+	it("keeps active threads under their project and folds idle quiet threads into the bottom Quiet (N) section", () => {
+		const { q } = mount([node("mac", [agent("live", { runState: "waiting_approval" }), agent("idle", { runState: "idle" })])]);
+		const project = q("[data-project]")!;
+		expect(rowAttrs(project)).toEqual(["agent:live"]);
+		const quiet = q("[data-quiet-section]")!;
+		expect(quiet.textContent).toContain("Quiet (1)");
+		const trigger = q("[data-quiet-toggle]", quiet)!;
+		expect([trigger.getAttribute("aria-expanded"), q("[data-agent-row='agent:idle']", quiet) !== null]).toEqual(["false", true]);
+		expect(q("[data-agent-row='agent:idle']", quiet)!.closest("[hidden]")).not.toBeNull();
+		fireEvent.click(trigger);
+		expect(trigger.getAttribute("aria-expanded")).toBe("true");
+		expect(q("[data-agent-row='agent:idle']", quiet)!.closest("[hidden]")).toBeNull();
 	});
 });
 

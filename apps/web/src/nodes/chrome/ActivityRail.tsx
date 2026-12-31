@@ -126,22 +126,23 @@ export function ActivityRail({
 				? `${nodes} ${nodes === 1 ? "node" : "nodes"} online`
 				: `${online} of ${nodes} nodes online`;
 
+	const needsWords = totalNeeds === 1 ? "needs you" : "need you";
 	const fleetSummary = [
 		statusText,
 		connected && nodes > 0 ? nodesText : undefined,
 		onlineSessions > 0 ? `${onlineSessions} active` : working > 0 ? `${working} working` : undefined,
-		totalNeeds > 0 ? needYou(totalNeeds) : undefined,
+		totalNeeds > 0 ? needsWords : undefined,
 		failed > 0 ? `${failed} failed` : undefined,
 	]
 		.filter(Boolean)
 		.join(" · ");
 
-	// The row has room for one fact, the one that decides the colour; the tooltip has all of them.
+	// The row has room for one fact, the one that decides the colour; the count has its one home on the rail's Needs you bell.
 	const fleetState =
 		healthTone === "failed"
 			? `${failed} failed`
 			: healthTone === "needs"
-				? needYou(totalNeeds)
+				? needsWords
 				: connected && nodes > 0
 					? `${online === nodes ? online : `${online} of ${nodes}`} online`
 					: statusText;

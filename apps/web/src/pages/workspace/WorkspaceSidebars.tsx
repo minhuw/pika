@@ -12,7 +12,7 @@ import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import type { Change } from "../../nodes/changes";
+import type { AgentDiffStat, Change } from "../../nodes/changes";
 import { type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/PikaArchiveView";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
@@ -66,6 +66,11 @@ export interface WorkspaceSidebarProps {
 	agentMap: ReadonlyMap<string, RailAgent>;
 	inbox: ReturnType<typeof useInbox>;
 	selectedKey: string | undefined;
+	diffStatForAgent?: (agent: RailAgent) => AgentDiffStat | undefined;
+	onOpenAgentChanges?: (agent: RailAgent) => void;
+	needsOpenSignal?: number;
+	needsOpenHandledSignal?: number;
+	onNeedsOpenSignalHandled?: (signal: number) => void;
 	canAgent: boolean;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -281,6 +286,16 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					onAssignAgentWorkspace={(targetNodeId, agentId, wid) =>
 						void props.serverWorkspaces.handleAssignAgentWorkspace(targetNodeId, agentId, wid)
 					}
+					onOpenChanges={(targetNode, targetPlace) => {
+						closePhoneSidebar();
+						props.onSelectPlace(targetNode, targetPlace);
+						shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "changes" });
+					}}
+					{...(props.onOpenAgentChanges ? { onOpenAgentChanges: thenClose(props.onOpenAgentChanges) } : {})}
+					{...(props.diffStatForAgent ? { diffStatOf: props.diffStatForAgent } : {})}
+					{...(props.needsOpenSignal !== undefined ? { needsOpenSignal: props.needsOpenSignal } : {})}
+					{...(props.needsOpenHandledSignal !== undefined ? { needsOpenHandledSignal: props.needsOpenHandledSignal } : {})}
+					{...(props.onNeedsOpenSignalHandled ? { onNeedsOpenSignalHandled: props.onNeedsOpenSignalHandled } : {})}
 					onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
 					{...(props.attentionItems ? { attentionItems: props.attentionItems } : {})}
 					attentionLink={props.attentionLink}

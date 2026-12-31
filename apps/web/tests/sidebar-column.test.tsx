@@ -194,10 +194,10 @@ describe("The states of the fixed rows", () => {
 		expect(fleet()).toEqual(["connected", "0 of 2 online"]);
 		expect(q("[data-health-dot]")!.className).toContain("bg-muted");
 		rerender(rail({ online: 1, needs: 1, working: 3 }));
-		expect(fleet()).toEqual(["needs", "1 needs you"]);
+		expect(fleet()).toEqual(["needs", "needs you"]);
 		rerender(rail({ needs: 2, failed: 1 }));
 		expect(fleet()).toEqual(["failed", "1 failed"]);
-		expect(q("[data-fleet-trigger]")!.getAttribute("aria-label")).toBe("Active fleet: Connected · 2 nodes online · 2 need you · 1 failed");
+		expect(q("[data-fleet-trigger]")!.getAttribute("aria-label")).toBe("Active fleet: Connected · 2 nodes online · need you · 1 failed");
 		for (const [socket, words] of [
 			["closed", "Reconnecting…"],
 			["loading", "Connecting…"],

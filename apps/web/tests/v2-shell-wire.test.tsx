@@ -155,7 +155,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		fireEvent.click(within(await waitForEl("[data-add-node-modal]")).getByRole("button", { name: "Cancel" }));
 		await waitGone("[data-add-node-modal]");
 
-		expect(q<HTMLButtonElement>("[data-new-rpc-agent]", agentRail)?.textContent).toContain("New Agent");
+		expect(q<HTMLButtonElement>("[data-new-rpc-agent]", agentRail)?.getAttribute("aria-label")).toBe("New Agent");
+		expect(q("[data-open-project-manager]", groupBar)).not.toBeNull();
 
 		// Left sidebar stays clean at rest (zero persistent search pill); top bar owns the single Quick Search trigger
 		expect(q("[data-rail-filter-toggle]", agentRail)).toBeNull();
@@ -171,11 +172,11 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("project");
 		expect(q("[data-project-name]", agentRail)?.textContent).toBe("repo");
 		const threadRow = q("[data-agent-row='agent:ag-v2']", agentRail)!;
-		expect(threadRow.className.split(" ")).toContain("h-7");
+		expect(threadRow.className.split(" ")).toContain("flex-col");
 		expect(threadRow.textContent).toContain("Refactor Shell");
 		expect(threadRow.textContent).not.toContain("main · repo");
 		expect(threadRow.getAttribute("data-tip")).toContain("main · repo");
-		for (const banned of ["Nothing needs you", "Needs you", "Quiet"]) expect(agentRail.textContent).not.toContain(banned);
+		for (const banned of ["Nothing needs you", "Needs you"]) expect(agentRail.textContent).not.toContain(banned);
 
 		fireEvent.click(q("[data-group-by-trigger]", agentRail)!);
 		const groupMenu = await waitForEl("[data-group-by-menu]");

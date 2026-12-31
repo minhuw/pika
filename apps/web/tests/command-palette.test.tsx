@@ -465,6 +465,34 @@ describe("CommandPalette in the workspace", () => {
 			await waitFor(() => expect(paletteOpen()).toBe(false));
 			await waitFor(() => expect(q("[data-agent-list]")).not.toBeNull());
 			await waitFor(() => expect(q("[data-agent-thread='t']")).not.toBeNull());
+			await waitFor(() => expect(q("[data-pinned-needs-you]")).not.toBeNull());
+			expect(q("[data-pinned-needs-row='agent:t']")).not.toBeNull();
+
+			// Closing the drawer on the already-selected waiter still reopens it from Cmd+K.
+			fireEvent.click(q("[data-rail-needs-filter]")!);
+			await waitFor(() => expect(q("[data-pinned-needs-you]")).toBeNull());
+			dispatchPaletteKey("k");
+			await waitFor(() => expect(paletteOpen()).toBe(true));
+			fireEvent.change(input(), { target: { value: "Open Needs you" } });
+			await waitFor(() => expect(itemIds()).toContain("action:open-needs"));
+			fireEvent.keyDown(input(), { key: "Enter" });
+			await waitFor(() => expect(paletteOpen()).toBe(false));
+			await waitFor(() => expect(q("[data-pinned-needs-you]")).not.toBeNull());
+			expect(q("[data-pinned-needs-row='agent:t']")).not.toBeNull();
+
+			// Remounting the rail after dismissing the drawer does not replay the consumed signal.
+			fireEvent.click(q("[data-rail-needs-filter]")!);
+			await waitFor(() => expect(q("[data-pinned-needs-you]")).toBeNull());
+			fireEvent.keyDown(
+				document,
+				IS_MAC
+					? { key: "\\", code: "Backslash", metaKey: true, shiftKey: true }
+					: { key: "B", code: "KeyB", ctrlKey: true, shiftKey: true, altKey: true },
+			);
+			await waitFor(() => expect(q("[data-agent-list]")).toBeNull());
+			fireEvent.click(q("[data-toggle-rail]")!);
+			await waitFor(() => expect(q("[data-agent-list]")).not.toBeNull());
+			expect(q("[data-pinned-needs-you]")).toBeNull();
 		} finally {
 			page.view.unmount();
 			page.client.dispose();
