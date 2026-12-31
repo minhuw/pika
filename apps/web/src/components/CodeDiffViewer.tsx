@@ -1,5 +1,16 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Component, type ComponentProps, type CSSProperties, type ErrorInfo, type ReactNode, Suspense, useMemo, useState } from "react";
+import {
+	Component,
+	type ComponentProps,
+	type CSSProperties,
+	type ErrorInfo,
+	type ReactNode,
+	Suspense,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { type DiffLine, diffLines, summarizeDiffLines, unifiedDiff, unifiedDiffFromLines } from "../lib/diff";
 import { latePart } from "../lib/onDemand";
 import { useAppliedTheme } from "../lib/theme";
@@ -13,6 +24,8 @@ const LazyPierreDiffSurface = latePart<ComponentProps<typeof PierreDiffSurface> 
 	{ failure: ({ plain }) => plain },
 );
 
+/** Diffs narrower than this (e.g. the 320 px docked Companion card) default to wrapped lines and hide Split. */
+export const DIFF_NARROW_WIDTH = 480;
 const PROSE_WRAP_EXTENSIONS = new Set(["md", "mdx", "markdown", "txt", "rst", "adoc"]);
 const SKIPPED_LINES_RE = /^⋯ (\d+) unchanged line/;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
@@ -26,6 +39,18 @@ function shouldDefaultWrap(path: string | undefined): boolean {
 	const dot = clean.lastIndexOf(".");
 	if (dot < 0 || dot === clean.length - 1) return false;
 	return PROSE_WRAP_EXTENSIONS.has(clean.slice(dot + 1));
+}
+
+/** Splits a path into a concise filename and a muted parent directory that keeps the nearest two segments. */
+function splitDisplayPath(path: string): { fileName: string; parentDir: string } {
+	const clean = path.replace(/\\/g, "/");
+	const slash = clean.lastIndexOf("/");
+	if (slash < 0) return { fileName: clean || "change", parentDir: "" };
+	const fileName = clean.slice(slash + 1) || clean;
+	const rawDir = clean.slice(0, slash);
+	const segments = rawDir.split("/").filter(Boolean);
+	const parentDir = segments.length <= 2 ? rawDir : `…/${segments.slice(-2).join("/")}`;
+	return { fileName, parentDir };
 }
 
 /**
@@ -339,8 +364,33 @@ export function CodeDiffViewer({
 	className,
 }: CodeDiffViewerProps) {
 	const theme = useAppliedTheme();
+	const rootRef = useRef<HTMLDivElement | null>(null);
+	const [narrow, setNarrow] = useState(false);
 	const [diffStyle, setDiffStyle] = useState<"unified" | "split">(defaultDiffStyle);
-	const [wrap, setWrap] = useState<boolean>(() => defaultWrap ?? shouldDefaultWrap(path));
+	const [wrapOverride, setWrapOverride] = useState<boolean | undefined>(undefined);
+
+	useLayoutEffect(() => {
+		const element = rootRef.current;
+		if (!element) return;
+		const update = (width: number) => {
+			if (width <= 0) return;
+			const next = width < DIFF_NARROW_WIDTH;
+			setNarrow((current) => (current === next ? current : next));
+		};
+		update(element.getBoundingClientRect().width);
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver((entries) => {
+			const entry = entries[0];
+			const width = entry && entry.contentRect.width > 0 ? entry.contentRect.width : element.getBoundingClientRect().width;
+			update(width);
+		});
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, []);
+
+	const wrap = wrapOverride ?? defaultWrap ?? (narrow || shouldDefaultWrap(path));
+	const effectiveDiffStyle = narrow ? "unified" : diffStyle;
+	const { fileName, parentDir } = splitDisplayPath(path);
 
 	const computed = useMemo<{ stats: { added: number; removed: number }; unifiedLines?: readonly DiffLine[] }>(() => {
 		if (providedStats) {
@@ -383,30 +433,49 @@ export function CodeDiffViewer({
 
 	return (
 		<div
+			ref={rootRef}
 			className={cn("overflow-hidden bg-page", !seamless && "rounded-sm border border-line", className)}
 			style={hostThemeVars}
 			data-diff=""
-			data-diff-style={diffStyle}
+			data-diff-style={effectiveDiffStyle}
 			data-diff-wrap={wrap ? "true" : "false"}
+			data-diff-narrow={narrow ? "true" : "false"}
 		>
 			<div
 				className={cn(
-					"flex min-h-7 flex-wrap items-center justify-between gap-2 border-b text-meta",
+					"flex min-h-7 items-center justify-between gap-2 border-b text-meta",
+					narrow ? "flex-nowrap" : "flex-wrap",
 					seamless ? "border-line bg-sidebar/35 px-3.5 py-1.5" : "border-line/80 bg-sidebar/75 px-2.5 py-1",
 				)}
 			>
-				<div className="flex min-w-0 items-center gap-1.5">
+				<div className="flex min-w-0 flex-1 items-center gap-1.5">
 					{!compactHeader && (
 						<>
 							<FileTypeIcon path={path || "file.txt"} size={14} />
-							<span className="min-w-0 truncate font-mono text-meta font-medium text-ink" title={path}>
-								{path || "change"}
-							</span>
+							{narrow ? (
+								<span className="min-w-0 flex-1 truncate font-mono text-meta" title={path} data-diff-path="">
+									<span className="font-medium text-ink" data-diff-file-name="">
+										{fileName}
+									</span>
+									{parentDir && (
+										<span className="ml-1.5 font-normal text-subtle" data-diff-file-dir="">
+											{parentDir}
+										</span>
+									)}
+								</span>
+							) : (
+								<span className="min-w-0 truncate font-mono text-meta font-medium text-ink" title={path} data-diff-path="">
+									{path || "change"}
+								</span>
+							)}
 						</>
 					)}
 					{badges}
 					{(stats.added > 0 || stats.removed > 0) && (
-						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum" data-diff-stats="">
+						<span
+							className={cn("inline-flex shrink-0 items-center font-mono text-meta tnum", narrow ? "gap-1" : "gap-1.5")}
+							data-diff-stats=""
+						>
 							{stats.added > 0 && <span className="text-green">+{stats.added}</span>}
 							{stats.removed > 0 && <span className="text-red">−{stats.removed}</span>}
 						</span>
@@ -415,26 +484,28 @@ export function CodeDiffViewer({
 
 				{hasChanges && (
 					<div className="ml-auto flex shrink-0 items-center gap-1">
-						<div className="inline-flex items-center gap-0.5 rounded-xs bg-sidebar p-0.5" role="group" aria-label="Diff layout">
-							<Pressable
-								onClick={() => setDiffStyle("unified")}
-								aria-pressed={diffStyle === "unified"}
-								data-diff-toggle="unified"
-								className={cn(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
-							>
-								Unified
-							</Pressable>
-							<Pressable
-								onClick={() => setDiffStyle("split")}
-								aria-pressed={diffStyle === "split"}
-								data-diff-toggle="split"
-								className={cn(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
-							>
-								Split
-							</Pressable>
-						</div>
+						{!narrow && (
+							<div className="inline-flex items-center gap-0.5 rounded-xs bg-sidebar p-0.5" role="group" aria-label="Diff layout">
+								<Pressable
+									onClick={() => setDiffStyle("unified")}
+									aria-pressed={effectiveDiffStyle === "unified"}
+									data-diff-toggle="unified"
+									className={cn(TOGGLE_BTN_BASE, effectiveDiffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
+								>
+									Unified
+								</Pressable>
+								<Pressable
+									onClick={() => setDiffStyle("split")}
+									aria-pressed={effectiveDiffStyle === "split"}
+									data-diff-toggle="split"
+									className={cn(TOGGLE_BTN_BASE, effectiveDiffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
+								>
+									Split
+								</Pressable>
+							</div>
+						)}
 						<Pressable
-							onClick={() => setWrap((prev) => !prev)}
+							onClick={() => setWrapOverride(!wrap)}
 							aria-pressed={wrap}
 							data-diff-toggle="wrap"
 							className={cn(TOGGLE_BTN_BASE, wrap ? "bg-soft text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
@@ -460,7 +531,7 @@ export function CodeDiffViewer({
 								after={after}
 								patch={patch}
 								isNewFile={isNewFile}
-								diffStyle={diffStyle}
+								diffStyle={effectiveDiffStyle}
 								wrap={wrap}
 								theme={theme}
 								maxHeight={maxHeight}

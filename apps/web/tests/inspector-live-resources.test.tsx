@@ -571,7 +571,7 @@ describe("Inspector live resources: Processes", () => {
 		fireEvent.click(q("[data-highlights-process='proc-web']", container)!);
 		const aside = q("[data-floating-highlights]", container)!;
 		expect(aside.getAttribute("data-inspector-mode")).toBe("process");
-		expect(aside.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-24px))]");
+		expect(aside.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-48px))]");
 		const view = q("[data-inspector-process-view='proc-web']", aside)!;
 		expect(view).not.toBeNull();
 		await waitFor(() => expect(calls.some((c) => c.action === "logs" && c.processId === "proc-web")).toBe(true));
@@ -741,7 +741,7 @@ describe("Inspector live resources: Terminals, Changes, Chatrooms, Memory, and q
 		expect(row.textContent).toContain("+36 −10");
 		fireEvent.click(row);
 		expect(card.getAttribute("data-inspector-mode")).toBe("changes");
-		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-24px))]");
+		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-48px))]");
 		const view = q("[data-inspector-changes-view]", card)!;
 		expect(q("[data-inspector-changes-stat]", view)?.textContent).toContain("+36 −10");
 		expect(view.querySelectorAll("[data-highlights-file]")).toHaveLength(3);

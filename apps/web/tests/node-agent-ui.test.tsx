@@ -290,7 +290,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 
 		const diffCard = document.querySelector<HTMLElement>("[data-agent-approval='req-diff']")!;
 		expect(diffCard.textContent).toContain("src/auth.ts");
-		fireEvent.click(diffCard.querySelector("[data-diff-approve]")!);
+		fireEvent.click(diffCard.querySelector("[data-diff-apply]")!);
 
 		const findingsCard = document.querySelector<HTMLElement>("[data-agent-approval='req-findings']")!;
 		fireEvent.click(findingsCard.querySelector("[data-finding-checkbox='f1']")!);
@@ -301,7 +301,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 
 		await waitFor(() => expect(responses).toHaveLength(3));
 		expect(responses).toEqual([
-			{ agentId: "ag-1", requestId: "req-diff", response: expect.objectContaining({ choice: "approve" }) },
+			{ agentId: "ag-1", requestId: "req-diff", response: expect.objectContaining({ choice: "apply" }) },
 			{ agentId: "ag-1", requestId: "req-findings", response: expect.objectContaining({ selected: ["f2"] }) },
 			{ agentId: "ag-1", requestId: "req-herder", response: expect.objectContaining({ choice: "approve" }) },
 		]);

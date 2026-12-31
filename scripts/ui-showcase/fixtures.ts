@@ -354,9 +354,9 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 				usage: { input: 40_000, output: 46_000, thinking: 0, cacheRead: 2_760_000, cacheWrite: 0, totalTokens: 2_846_000 },
 			},
 		}),
-		agent("ag-review", "审查 RFC-017 ingest 所有权边界", {
+		agent("ag-review", "审阅 ICML 2026 论文与 0.12.0 发布说明", {
 			sessionId: "sess-ag-review",
-			runState: "waiting_approval",
+			runState: "idle",
 			cwd: pikaMain,
 			checkoutId: pikaCheckout.id,
 			worktreePath: pikaMain,
@@ -372,27 +372,13 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			contextUsage: { tokens: 88_400, contextWindow: 200_000, percent: 44 },
 			telemetry: {
 				recent: [
-					{ kind: "edit", what: "ingest.rs", at: now - 190_000, n: 3 },
-					{ kind: "run", what: "cargo test", at: now - 210_000 },
+					{ kind: "read", what: "Pika 0.12.0 Release Spec", at: now - 190_000, n: 2 },
+					{ kind: "reply", at: now - 210_000 },
 				],
 				compactions: 0,
 				models: ["claude-opus-5-5"],
 				usage: { input: 22_000, output: 8_400, thinking: 0, cacheRead: 96_000, cacheWrite: 0, totalTokens: 126_400 },
 			},
-			pendingRequests: [
-				{
-					id: "req-diff-ingest",
-					method: "diff_review",
-					title: "Apply edit to crates/pika-core/src/ingest.rs",
-					createdAt: now - 3 * MIN,
-					payload: {
-						path: "crates/pika-core/src/ingest.rs",
-						before: "fn commit_batch(&mut self, batch: &Batch) -> Result<()> {\n    self.write_objects(batch)?;\n    self.append_manifest(batch)\n}",
-						after: "fn commit_batch(&mut self, batch: &Batch) -> Result<()> {\n    self.write_objects(batch)?;\n    self.append_manifest(batch)?;\n    self.advance_head(batch.seq)\n}",
-						tool: "edit",
-					},
-				},
-			],
 		}),
 		agent("ag-translate", "翻译 v0.12.0 发布说明并同步 change log", {
 			sessionId: "sess-ag-translate",
@@ -758,22 +744,30 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			entries: [
 				entry("rv1", null, iso(40 * MIN), {
 					role: "user",
-					content: [{ type: "text", text: "Review the ingest ownership boundary in RFC-017 and flag anything that breaks crash safety." }],
+					content: [{ type: "text", text: "Review the open document's structure and check the pending suggestions before I accept them." }],
 				}),
 				entry("rv2", "rv1", iso(35 * MIN), {
 					role: "assistant",
 					content: [
-						{ type: "thinking", thinking: "Reading the prepare/commit pair and the GC intent sweep." },
-						{ type: "toolCall", id: "rv-tc-1", name: "read", arguments: { path: "crates/pika-core/src/ingest.rs" } },
+						{ type: "thinking", thinking: "Comparing the outline with the margin suggestions." },
+						{ type: "toolCall", id: "rv-tc-1", name: "document_list", arguments: {} },
 					],
 				}),
-				toolResult("rv3", "rv2", iso(34.9 * MIN), "rv-tc-1", "read", "fn prepare_batch(...) -> Result<PreparedBatch>", { durationMs: 16 }),
+				toolResult(
+					"rv3",
+					"rv2",
+					iso(34.9 * MIN),
+					"rv-tc-1",
+					"document_list",
+					"doc_icml_latex · latex · \"ICML 2026 — Pika GC\"\ndoc_release_spec · text · \"Pika 0.12.0 Release Spec — 资源回收与界面设计\"",
+					{ durationMs: 16 },
+				),
 				entry("rv4", "rv3", iso(34 * MIN), {
 					role: "assistant",
 					content: [
 						{
 							type: "text",
-							text: "The boundary is sound, but `commit_batch` currently advances the manifest without advancing the head sequence. I prepared a small patch in `crates/pika-core/src/ingest.rs` for your review.",
+							text: "The structure holds: the headings and cross-references stay intact, and the pending suggestions only tighten wording in place. Accept them and the draft is ready to share.",
 						},
 					],
 				}),
@@ -1780,7 +1774,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			deviceName: "MacBook Pro M4 Max",
 			host: "minhu-macbook.local",
 			name: "atlas",
-			title: "审查 RFC-017 ingest 所有权边界",
+			title: "审阅 ICML 2026 论文与 0.12.0 发布说明",
 			cwd: pikaMain,
 			project: "pika",
 			model: "claude-opus-5-5",

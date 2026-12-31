@@ -1965,8 +1965,8 @@ export function FloatingHighlightsCard({
 				onKeyDown={handleInspectorKeyDown}
 				onPointerDown={() => hideSubagentHover(0)}
 				className={cn(
-					"surface-popover pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden text-ui text-ink outline-none select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
-					isDrilledDown ? "w-[min(360px,calc(100%-24px))]" : "w-[288px]",
+					"surface-popover pointer-events-auto absolute top-6 right-6 z-20 flex max-h-[calc(100%-48px)] flex-col overflow-hidden text-ui text-ink outline-none select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
+					isDrilledDown ? "w-[min(360px,calc(100%-48px))]" : "w-[288px]",
 					className,
 				)}
 			>

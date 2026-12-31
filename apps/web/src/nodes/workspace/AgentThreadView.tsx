@@ -4,7 +4,7 @@ import {
 	elementScroll,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
-import { ArrowDown, Ellipsis, GitBranch, GitFork, Image as ImageIcon } from "lucide-react";
+import { ArrowDown, Ellipsis, GitBranch, GitFork, Image as ImageIcon, X } from "lucide-react";
 import {
 	type ChangeEvent,
 	type FormEvent,
@@ -520,56 +520,32 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 								aria-label="Diff review note"
 								data-diff-review-note=""
 							/>
-							<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex items-center justify-between gap-2" data-diff-actions="">
 								<Button
 									type="button"
 									variant="ghost"
 									size="sm"
 									disabled={busy}
-									onClick={() => void submit({ cancelled: true })}
-									data-approval-cancel=""
-									className={cn("text-subtle hover:text-ink", APPROVAL_BTN_PRESS)}
+									onClick={() => void submit({ choice: "reject", ...notePayload })}
+									data-diff-reject=""
+									className={cn("text-red hover:bg-red-soft", APPROVAL_BTN_PRESS)}
 								>
-									Cancel
+									Reject
 								</Button>
-								<div className="flex flex-wrap items-center gap-1.5">
-									<Button
-										type="button"
-										variant="ghost"
-										size="sm"
-										disabled={busy}
-										onClick={() => void submit({ choice: "reject", ...notePayload })}
-										data-diff-reject=""
-										className={cn("text-red hover:bg-red-soft", APPROVAL_BTN_PRESS)}
-									>
-										Reject
-									</Button>
-									<Button
-										type="button"
-										variant="secondary"
-										size="sm"
-										disabled={busy}
-										onClick={() => void submit({ choice: "approve", ...notePayload })}
-										data-diff-approve=""
-										className={APPROVAL_BTN_PRESS}
-									>
-										Approve
-									</Button>
-									<Button
-										type="button"
-										variant="default"
-										size="sm"
-										disabled={busy}
-										onClick={() => void submit({ choice: "apply", ...notePayload })}
-										data-diff-apply=""
-										className={cn("gap-2 pl-3 pr-2", APPROVAL_BTN_PRESS)}
-									>
-										<span>Apply</span>
-										<span className="hidden sm:inline-flex" data-diff-apply-keys="">
-											<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
-										</span>
-									</Button>
-								</div>
+								<Button
+									type="button"
+									variant="default"
+									size="sm"
+									disabled={busy}
+									onClick={() => void submit({ choice: "apply", ...notePayload })}
+									data-diff-apply=""
+									className={cn("gap-2 pl-3 pr-2", APPROVAL_BTN_PRESS)}
+								>
+									<span>Apply</span>
+									<span className="hidden sm:inline-flex" data-diff-apply-keys="">
+										<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
+									</span>
+								</Button>
 							</div>
 						</div>
 					</div>
@@ -737,6 +713,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 				!isResolved && rollbackNudge && displayError && "pika-rollback-nudge",
 			)}
 			data-agent-approval={requestId}
+			data-request-id={requestId}
 			data-agent-id={agentId}
 			data-approval-method={method}
 			data-approval-phase={resolved ? resolved.phase : "pending"}
@@ -786,19 +763,39 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 						) : (
 							<div className="flex flex-col">
 								<div className="flex min-h-7 items-center justify-between gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
-									<div className="flex min-w-0 items-center gap-2">
+									<div className="flex min-w-0 flex-1 items-center gap-2">
 										<span className="size-1.5 shrink-0 rounded-full bg-yellow-glyph" aria-hidden="true" />
-										<h3 className="truncate text-ui font-semibold text-ink">{effectiveRequest.title || "Agent request"}</h3>
-										<span
-											className={cn(
-												"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
-												isSafetyApproval ? "bg-yellow/15 text-yellow" : "bg-code text-muted",
-											)}
+										<h3
+											className="min-w-0 flex-1 truncate text-ui font-semibold text-ink"
+											title={effectiveRequest.title || "Agent request"}
 										>
-											{approvalHeaderLabel(effectiveRequest)}
-										</span>
+											{effectiveRequest.title || "Agent request"}
+										</h3>
+										{effectiveRequest.method !== "diff_review" && (
+											<span
+												className={cn(
+													"shrink-0 rounded-xs px-1.5 py-px font-sans text-meta font-medium",
+													isSafetyApproval ? "bg-yellow/15 text-yellow" : "bg-code text-muted",
+												)}
+											>
+												{approvalHeaderLabel(effectiveRequest)}
+											</span>
+										)}
 									</div>
-									<span className="shrink-0 font-mono text-meta text-subtle">{effectiveRequest.id}</span>
+									{effectiveRequest.method === "diff_review" && (
+										<IconButton
+											type="button"
+											size="icon-xs"
+											label="Cancel request"
+											title="Cancel request"
+											disabled={busy}
+											onClick={() => void submit({ cancelled: true })}
+											data-approval-cancel=""
+											className={cn("shrink-0 text-subtle hover:text-ink", APPROVAL_BTN_PRESS)}
+										>
+											<X {...uiIcon(14)} />
+										</IconButton>
+									)}
 								</div>
 								{effectiveRequest.method === "diff_review" ? (
 									renderBody(effectiveRequest)

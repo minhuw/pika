@@ -67,7 +67,7 @@ const tick = (ms: number) =>
 afterEach(() => vi.useRealTimers());
 
 describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked Decision #2)", () => {
-	it("morphs Approve into a persistent 32px settled row, shows >350ms syncing hairline, and stays permanently after ACK at its chronological anchorEntryId", async () => {
+	it("morphs Apply into a persistent 32px settled row, shows >350ms syncing hairline, and stays permanently after ACK at its chronological anchorEntryId", async () => {
 		vi.useFakeTimers();
 		const diffReq = makeDiffRequest("req-diff-1", {
 			payload: { path: "src/status.tsx", tool: "edit", before: "old", after: "new", diff: "@@ -1 +1 @@\n-old\n+new" },
@@ -93,13 +93,13 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		expect(cardBefore.getAttribute("data-approval-phase")).toBe("pending");
 
 		fireEvent.change(cardBefore.querySelector<HTMLInputElement>("[data-diff-review-note]")!, { target: { value: "Looks clean" } });
-		fireEvent.click(cardBefore.querySelector("[data-diff-approve]")!);
-		expect(onRespond).toHaveBeenCalledWith("ag-1", "req-diff-1", { choice: "approve", note: "Looks clean" });
+		fireEvent.click(cardBefore.querySelector("[data-diff-apply]")!);
+		expect(onRespond).toHaveBeenCalledWith("ag-1", "req-diff-1", { choice: "apply", note: "Looks clean" });
 
 		const inFlightRecord = buildResolvedApprovalRecord({
 			requestId: diffReq.id,
 			request: diffReq,
-			response: { choice: "approve", note: "Looks clean" },
+			response: { choice: "apply", note: "Looks clean" },
 			anchorEntryId: "a-1",
 		});
 		rerender(
@@ -117,7 +117,7 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		const settledRow = cardInFlight.querySelector<HTMLElement>("[data-approval-settled-row]")!;
 		expect(settledRow).not.toBeNull();
 		expect(settledRow.getAttribute("data-approval-tone")).toBe("positive");
-		for (const text of ["Approved", "Apply edit to status.tsx", "Looks clean"]) expect(settledRow.textContent).toContain(text);
+		for (const text of ["Applied", "Apply edit to status.tsx", "Looks clean"]) expect(settledRow.textContent).toContain(text);
 		expect(cardInFlight.querySelector("[data-approval-syncing-hairline]")).toBeNull();
 
 		tick(360);
@@ -142,7 +142,7 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		expect(cardSettled).toBe(cardBefore);
 		expect(cardSettled.getAttribute("data-approval-phase")).toBe("settled");
 		expect(cardSettled.querySelector("[data-approval-syncing-hairline]")).toBeNull();
-		expect(cardSettled.querySelector("[data-approval-settled-row]")?.textContent).toContain("Approved");
+		expect(cardSettled.querySelector("[data-approval-settled-row]")?.textContent).toContain("Applied");
 
 		const nodes = Array.from(document.querySelector("[data-agent-stream]")!.querySelectorAll("[data-entry-id], [data-agent-approval]")).map(
 			(el) => el.getAttribute("data-entry-id") ?? el.getAttribute("data-agent-approval"),
@@ -173,12 +173,12 @@ describe("Phase 2B UI Wiring: Persistent 32px ApprovalCard settled row (Locked D
 		);
 		const card = document.querySelector<HTMLElement>("[data-agent-approval='req-rb-1']")!;
 		fireEvent.change(card.querySelector<HTMLInputElement>("[data-diff-review-note]")!, { target: { value: "Keep strict null check" } });
-		fireEvent.click(card.querySelector("[data-diff-approve]")!);
+		fireEvent.click(card.querySelector("[data-diff-apply]")!);
 
 		const inFlight = buildResolvedApprovalRecord({
 			requestId: diffReq.id,
 			request: diffReq,
-			response: { choice: "approve", note: "Keep strict null check" },
+			response: { choice: "apply", note: "Keep strict null check" },
 			anchorEntryId: "u-1",
 		});
 		rerender(

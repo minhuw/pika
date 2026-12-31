@@ -231,11 +231,11 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 		const classes = card.className.split(/\s+/);
 		for (const cls of [
 			"absolute",
-			"top-3",
-			"right-3",
+			"top-6",
+			"right-6",
 			"z-20",
 			"w-[288px]",
-			"max-h-[calc(100%-24px)]",
+			"max-h-[calc(100%-48px)]",
 			"surface-popover",
 			"pointer-events-auto",
 			"text-ui",
@@ -316,7 +316,7 @@ describe("FloatingHighlightsCard Memory & in-place drill-downs", () => {
 
 		fireEvent.click(memoryRow);
 		expect(card.getAttribute("data-inspector-mode")).toBe("memory");
-		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-24px))]");
+		expect(card.className.split(/\s+/)).toContain("w-[min(360px,calc(100%-48px))]");
 		expect(card.querySelector("[data-inspector-memory-view]")).not.toBeNull();
 		expect(card.querySelector("[data-inspector-back]")).not.toBeNull();
 		expect(card.querySelector("[data-highlights-close]")).toBeNull();
