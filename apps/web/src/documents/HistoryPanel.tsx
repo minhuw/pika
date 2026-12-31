@@ -1,6 +1,6 @@
 /** Saved versions of a document, newest first: look at one, name it, or restore it. */
 import type { DocumentSession, DocumentVersion, FallenText } from "@pika/documents";
-import { Pencil, Plus } from "lucide-react";
+import { Check, Pencil, Plus } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
 import { cn } from "../components/ui";
@@ -12,7 +12,7 @@ import { tip } from "../nodes/chrome/Tooltips";
 import { sanitize } from "../nodes/contract";
 import { errorText } from "./hooks";
 import { FoldedText } from "./OnlyHere";
-import { PanelEmpty, useAuthorName } from "./parts";
+import { useAuthorName } from "./parts";
 import { sessionHolderOf } from "./sessionHolder";
 import { TitleField } from "./TitleField";
 
@@ -95,10 +95,14 @@ export function HistoryPanel({
 	};
 
 	return (
-		<div className="min-h-0 flex-1 overflow-y-auto pb-3" data-document-history="">
-			{children}
+		<div className="flex min-h-0 flex-1 flex-col" data-document-history="">
+			{children && (
+				<div className="max-h-32 shrink-0 overflow-y-auto border-b border-line empty:hidden" data-history-recent="">
+					{children}
+				</div>
+			)}
 			{fallen.length > 0 && (
-				<section className="border-b border-line px-3 py-2" data-history-fallen="">
+				<section className="max-h-32 shrink-0 overflow-y-auto border-b border-line px-3 py-2" data-history-fallen="">
 					<h3 className="mb-1 text-meta font-medium text-subtle">Words from deleted places</h3>
 					<ul className="flex flex-col gap-2">
 						{fallen.map((item) => (
@@ -108,9 +112,9 @@ export function HistoryPanel({
 				</section>
 			)}
 			{!readOnly && (
-				<div className="p-2">
+				<div className="shrink-0 border-b border-line p-1.5">
 					{naming === "new" ? (
-						<div className="flex items-center">
+						<div className="flex min-w-0 items-center px-0.5 py-0.5">
 							<TitleField
 								{...ofName}
 								of="version:new"
@@ -120,7 +124,14 @@ export function HistoryPanel({
 							/>
 						</div>
 					) : (
-						<Button type="button" size="sm" variant="ghost" onClick={() => setNaming("new")} data-name-current-version="">
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							className="w-full justify-start px-1.5"
+							onClick={() => setNaming("new")}
+							data-name-current-version=""
+						>
 							<Plus {...uiIcon()} />
 							Name the current version
 						</Button>
@@ -128,78 +139,92 @@ export function HistoryPanel({
 				</div>
 			)}
 			{error !== undefined && (
-				<div role="alert" className="px-3 py-2 text-meta text-red">
+				<div role="alert" className="shrink-0 border-b border-line px-3 py-2 text-meta text-red">
 					The history could not be loaded: {error}
 					<Button type="button" size="sm" variant="ghost" className="ml-1" onClick={() => void load()}>
 						Try again
 					</Button>
 				</div>
 			)}
-			{versions === undefined && error === undefined && <PanelEmpty>Loading…</PanelEmpty>}
-			{versions?.length === 0 && <PanelEmpty>No versions yet. They are saved while the document is edited.</PanelEmpty>}
-			<ul className="flex flex-col gap-px px-2">
-				{versions?.map((version, i) => (
-					<li key={version.id} className="group/version relative flex items-center" data-document-version={version.id}>
-						{naming === version.id ? (
-							<span className="my-2 flex min-w-0 flex-1">
-								<TitleField
-									{...ofName}
-									of={`version:${version.id}`}
-									what={`Name of the version of ${formatDateTime(version.createdAt)}`}
-									initial={version.name ?? ""}
-									clears
-									save={(name) => session.nameVersion(version.id, name).then(load)}
-								/>
-							</span>
-						) : (
-							<>
-								<Pressable
-									type="button"
-									aria-current={version.id === shownId ? "true" : undefined}
-									onClick={() => onShow(version.id === shownId ? null : version)}
-									className={cn(
-										"min-w-0 flex-1 shrink flex-col items-stretch gap-0 rounded-sm py-1 pr-8 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
-										version.id === shownId ? "bg-active" : "hover:bg-hover",
-									)}
-									data-show-version=""
-								>
-									<span className={cn("block truncate text-ui text-ink tnum", version.name && "font-medium")}>{versionTitle(version)}</span>
-									<span className="block truncate text-meta text-subtle tnum" {...tip(version.authors.map(nameOf).join(", "))}>
-										{[
-											version.name ? formatDateTime(version.createdAt) : undefined,
-											// A restore records what was there, and then what it brought back.
-											version.kind === "restore" ? "Restored" : versions[i - 1]?.kind === "restore" ? "Before a restore" : undefined,
-											version.authors.map(nameOf).join(", "),
-										]
-											.filter(Boolean)
-											.join(" · ")}
-									</span>
-								</Pressable>
-								{!readOnly && (
-									<IconButton
+			<div className="min-h-0 flex-1 overflow-y-auto">
+				{versions === undefined && error === undefined && (
+					<p className="px-3 py-4 text-center text-meta text-muted" role="status">
+						Loading…
+					</p>
+				)}
+				{versions?.length === 0 && (
+					<p className="px-3 py-4 text-center text-meta text-muted">No versions yet. They are saved while the document is edited.</p>
+				)}
+				<ul className="flex flex-col gap-px p-1.5">
+					{versions?.map((version, i) => (
+						<li key={version.id} className="group/version relative flex items-center" data-document-version={version.id}>
+							{naming === version.id ? (
+								<span className="my-1 flex min-w-0 flex-1">
+									<TitleField
+										{...ofName}
+										of={`version:${version.id}`}
+										what={`Name of the version of ${formatDateTime(version.createdAt)}`}
+										initial={version.name ?? ""}
+										clears
+										save={(name) => session.nameVersion(version.id, name).then(load)}
+									/>
+								</span>
+							) : (
+								<>
+									<Pressable
 										type="button"
-										size="icon-xs"
-										label={`Name version of ${formatDateTime(version.createdAt)}`}
-										{...tip("Name version")}
-										onClick={() => setNaming(version.id)}
-										className="absolute right-1 rounded-xs opacity-0 group-hover/version:opacity-100 focus-visible:opacity-100"
-										data-name-version=""
+										variant="stack"
+										aria-current={version.id === shownId ? "true" : undefined}
+										onClick={() => onShow(version.id === shownId ? null : version)}
+										className={cn(
+											"min-w-0 flex-1 shrink gap-0 rounded-sm py-1 pr-8 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
+											version.id === shownId ? "bg-active" : "hover:bg-hover",
+										)}
+										data-show-version=""
 									>
-										<Pencil {...uiIcon()} />
-									</IconButton>
-								)}
-							</>
-						)}
-					</li>
-				))}
-			</ul>
-			{next && (
-				<div className="p-2 text-center">
-					<Button type="button" size="sm" variant="ghost" disabled={loadingMore} onClick={() => void more()}>
-						{loadingMore ? "Loading…" : "Show older versions"}
-					</Button>
-				</div>
-			)}
+										<span className="flex min-w-0 items-center gap-1.5">
+											{version.id === shownId && <Check {...uiIcon(14)} className="shrink-0 text-ink" data-version-shown="" />}
+											<span className={cn("min-w-0 truncate text-ui text-ink tnum", version.name && "font-medium")}>
+												{versionTitle(version)}
+											</span>
+										</span>
+										<span className="block truncate text-meta text-subtle tnum" {...tip(version.authors.map(nameOf).join(", "))}>
+											{[
+												version.name ? formatDateTime(version.createdAt) : undefined,
+												// A restore records what was there, and then what it brought back.
+												version.kind === "restore" ? "Restored" : versions[i - 1]?.kind === "restore" ? "Before a restore" : undefined,
+												version.authors.map(nameOf).join(", "),
+											]
+												.filter(Boolean)
+												.join(" · ")}
+										</span>
+									</Pressable>
+									{!readOnly && (
+										<IconButton
+											type="button"
+											size="icon-xs"
+											label={`Name version of ${formatDateTime(version.createdAt)}`}
+											{...tip("Name version")}
+											onClick={() => setNaming(version.id)}
+											className="absolute right-1 rounded-xs [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/version:opacity-100 [@media(hover:hover)]:group-focus-within/version:opacity-100"
+											data-name-version=""
+										>
+											<Pencil {...uiIcon()} />
+										</IconButton>
+									)}
+								</>
+							)}
+						</li>
+					))}
+				</ul>
+				{next && (
+					<div className="p-1.5 text-center">
+						<Button type="button" size="sm" variant="ghost" disabled={loadingMore} onClick={() => void more()}>
+							{loadingMore ? "Loading…" : "Show older versions"}
+						</Button>
+					</div>
+				)}
+			</div>
 		</div>
 	);
 }

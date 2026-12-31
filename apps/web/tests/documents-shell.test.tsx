@@ -1043,6 +1043,7 @@ describe("Agent changes and history", () => {
 		await waitFor(() => expect(q("[data-version-preview]")).toBeNull());
 		const { items } = await backend.client.open("doc").listVersions();
 		expect(items.some((item) => item.kind === "restore")).toBe(true);
+		await toggleHistory();
 		// The words lead to what the restore replaced, not to what it brought back.
 		const row = await waitFor(() => {
 			const found = [...document.querySelectorAll("[data-document-version]")].find((item) =>
@@ -1605,7 +1606,10 @@ describe("Versions", () => {
 			await act(async () => gates.get(id)!());
 			gates.delete(id);
 		};
-		const show = (id: string) => click(`[data-document-version='${id}'] [data-show-version]`);
+		const show = async (id: string) => {
+			if (!q("[data-document-history]")) await toggleHistory();
+			await click(`[data-document-version='${id}'] [data-show-version]`);
+		};
 		return { a, b, arrive, show, opened, closed };
 	}
 	const shown = () => q("[data-version-preview]")?.getAttribute("data-version-preview");
@@ -2576,8 +2580,7 @@ describe("A mode with a strip beside its canvas", () => {
 		expect(q("[data-document-strip]")).toBeNull();
 	});
 
-	it("counts the strip when the docked agent has to give way", async () => {
-		// 1130 - 340 for the agent - 288 for the panel leave 502; with 128 for the strip it is too little.
+	it("keeps the docked agent and strip in place while History opens", async () => {
 		const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
 			const dock = q("[data-document-dock='shown']") ? 340 : 0;
 			return new DOMRect(
@@ -2591,13 +2594,15 @@ describe("A mode with a strip beside its canvas", () => {
 		mount("doc");
 		await field();
 		await toggleHistory();
+		await el("[data-history-panel]");
 		expect(dock()).toBe("shown");
 		cleanup();
 		mount("doc", { modes });
 		await field();
-		expect(dock()).toBe("shown");
 		await toggleHistory();
-		expect(dock()).toBe("hidden");
+		await el("[data-history-panel]");
+		expect(dock()).toBe("shown");
+		expect(q("[data-sample-strip]")).not.toBeNull();
 		rects.mockRestore();
 	});
 });
@@ -2649,7 +2654,7 @@ describe("A strip beside the docked agent", () => {
 		expect(strip()).toBe("shown");
 	});
 
-	it("unfolds while the agent gives way to a side panel", async () => {
+	it("does not unfold or close the agent while History opens", async () => {
 		vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
 			const dock = q("[data-document-dock='shown']") ? 340 : 0;
 			return new DOMRect(
@@ -2662,9 +2667,9 @@ describe("A strip beside the docked agent", () => {
 		await open();
 		await waitFor(() => expect(strip()).toBe("folded"));
 		await toggleHistory();
-		expect(strip()).toBe("shown");
-		await toggleHistory();
+		await el("[data-history-panel]");
 		expect(strip()).toBe("folded");
+		await toggleHistory();
 		// What the owner unfolded stays so, as the agent was not closed.
 		await button();
 		await toggleHistory();
@@ -2765,29 +2770,20 @@ describe("Room for the canvas", () => {
 	const dock = () => q("[data-document-dock]")!.getAttribute("data-document-dock");
 	const toggle = () => q("[data-toggle-companion]")!;
 
-	it("puts the docked agent away while a panel leaves the canvas too narrow, without storing that", async () => {
+	it("keeps the docked agent while History opens at a narrow width, without mounting a side panel", async () => {
 		widths(() => 664);
-		const { keysRef, asked } = mount("doc");
+		const { asked } = mount("doc");
 		await field();
 		const docked = q("[data-docked]");
 		expect(dock()).toBe("shown");
 		await toggleHistory();
-		expect(dock()).toBe("hidden");
-		expect(q("[data-docked]")).toBe(docked);
-		expect(toggle().getAttribute("aria-pressed")).toBe("false");
-		await toggleHistory();
-		expect(dock()).toBe("shown");
-
-		// Whoever asks for the agent gets it instead of the panel.
-		await toggleHistory();
-		await click("[data-toggle-companion]");
-		expect([dock(), q("[data-document-panel]")]).toEqual(["shown", null]);
+		await el("[data-history-panel]");
+		expect([dock(), q("[data-document-panel]"), q("[data-docked]")]).toEqual(["shown", null, docked]);
 		await toggleHistory();
 		await select("first line");
 		await click("[data-ask-selection]");
 		expect([dock(), q("[data-document-panel]"), asked.length]).toEqual(["shown", null, 1]);
-		expect(keysRef.current.showAgent!()).toBe(false);
-		expect(JSON.stringify({ ...localStorage })).not.toContain('companionOpen\\":false');
+		expect(JSON.stringify({ ...localStorage })).not.toContain('companionOpen\":false');
 	});
 
 	it("has the agent beside the bar and not under it, with one button for it", async () => {
@@ -2804,7 +2800,7 @@ describe("Room for the canvas", () => {
 		expect(toggle().dataset.tip).toContain("Hide companion agent");
 	});
 
-	it("puts it away earlier for a view that needs more room", async () => {
+	it("keeps the docked agent shown with History open for a view that asks for more room", async () => {
 		widths(() => 1_300);
 		const { Canvas } = sampleMode;
 		let show: (canvasMinPx: number | undefined) => void = () => {};
@@ -2823,7 +2819,7 @@ describe("Room for the canvas", () => {
 		await toggleHistory();
 		expect(dock()).toBe("shown");
 		await act(async () => show(720));
-		expect(dock()).toBe("hidden");
+		expect(dock()).toBe("shown");
 		await act(async () => show(undefined));
 		expect(dock()).toBe("shown");
 	});
@@ -2883,7 +2879,7 @@ describe("Room for the canvas", () => {
 		await agentEdit(backend, "second line", "middle line");
 		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("1"));
 		expect(q("[data-workspace-bar] [data-controls]")).toBe(toolbar);
-		expect(q("[data-document-panel]")).not.toBeNull();
+		expect(q("[data-history-panel]")).not.toBeNull();
 		expect(dock()).toBe("shown");
 	});
 
@@ -2994,11 +2990,11 @@ describe("Room for the canvas", () => {
 		await enableReview();
 		await toggleHistory();
 		expect(dock()).toBe("shown");
-		expect(q("[data-document-panel]")).not.toBeNull();
+		expect(q("[data-history-panel]")).not.toBeNull();
 		expect(q("[data-document-margin]")).toBeNull();
 		await agentEdit(backend, "first line stays", "first line moved");
 		await el("[data-document-margin][data-overlay] [data-change-mark]");
-		expect(q("[data-document-panel]")).not.toBeNull();
+		expect(q("[data-history-panel]")).not.toBeNull();
 		expect(dock()).toBe("shown");
 	});
 });

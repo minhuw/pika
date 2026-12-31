@@ -551,4 +551,77 @@ describe("version history in the shell", () => {
 		expect(q("[data-history-diff]")).not.toBeNull();
 		expect(body(backend)).toContain("middle line");
 	});
+
+	it("opens History from the top-bar button as a popover and closes it with Escape and outside presses", async () => {
+		mountText();
+		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
+		const trigger = await el<HTMLButtonElement>("[data-history-trigger]");
+		await act(async () => void fireEvent.click(trigger));
+		const panel = await el("[data-history-panel]");
+		const popover = await el("[data-history-popover]");
+		expect(popover.className).toContain("surface-popover");
+		expect(popover.className).toContain("w-[min(320px,calc(100vw-24px))]");
+		expect(popover.className).toContain("max-h-[min(440px,var(--available-height,440px))]");
+		expect(panel.className).toContain("min-h-0");
+		expect(panel.className).toContain("flex-1");
+		expect(panel.className).toContain("overflow-y-auto");
+		expect(q("[data-document-panel]")).toBeNull();
+		expect(q("[data-recent-decisions]")).toBeNull();
+		await act(async () => void fireEvent.keyDown(panel, { key: "Escape" }));
+		await waitFor(() => expect(q("[data-history-panel]")).toBeNull());
+		await act(async () => void fireEvent.click(trigger));
+		await el("[data-history-panel]");
+		await act(async () => {
+			fireEvent.pointerDown(document.body);
+			fireEvent.mouseDown(document.body);
+			fireEvent.click(document.body);
+		});
+		await waitFor(() => expect(q("[data-history-panel]")).toBeNull());
+	});
+
+	it("closes the popover on version choice, checks the active snapshot, renames without selecting, and switches from the version picker", async () => {
+		const backend = mountText();
+		await waitFor(async () => expect((await field()).value).toBe(SOURCE));
+		const other = backend.addClient().client.open("doc");
+		await waitFor(() => expect(other.connection.get().state).toBe("live"));
+		await act(async () => void (await other.createVersion("One")));
+		await act(async () => void (await other.createVersion("Two")));
+		other.close();
+		await act(async () => void fireEvent.click(await el("[data-history-trigger]")));
+		const rows = await waitFor(() => {
+			const found = [...document.querySelectorAll<HTMLElement>("[data-document-version]")];
+			if (found.length < 2) throw new Error("versions not listed");
+			return found;
+		});
+		const idOf = (name: string) => rows.find((row) => row.textContent?.includes(name))!.getAttribute("data-document-version")!;
+		const [one, two] = [idOf("One"), idOf("Two")];
+		// The rename pencil stays visible on touch devices and quiet on hover-capable ones.
+		const pencil = q(`[data-document-version='${one}'] [data-name-version]`)!;
+		expect(pencil.className).toContain("[@media(hover:hover)]:opacity-0");
+		expect(pencil.className).toContain("[@media(hover:hover)]:group-hover/version:opacity-100");
+		expect(pencil.className).toContain("[@media(hover:hover)]:group-focus-within/version:opacity-100");
+		// Renaming a version keeps the popover open and selects no snapshot.
+		await act(async () => void fireEvent.click(q(`[data-document-version='${one}'] [data-name-version]`)!));
+		await el("[data-inline-rename]");
+		expect(q("[data-version-preview]")).toBeNull();
+		expect(q("[data-history-panel]")).not.toBeNull();
+		await act(async () => void fireEvent.keyDown(q("[data-inline-rename]")!, { key: "Escape" }));
+		await waitFor(() => expect(q("[data-inline-rename]")).toBeNull());
+		expect(q("[data-history-panel]")).not.toBeNull();
+		// Choosing a version shows its diff and closes the popover.
+		await act(async () => void fireEvent.click(q(`[data-document-version='${one}'] [data-show-version]`)!));
+		const banner = await el("[data-version-preview]");
+		expect(banner.className).toContain("flex-wrap");
+		expect(banner.className).toContain("min-h-11");
+		await waitFor(() => expect(q("[data-history-panel]")).toBeNull());
+		// Reopening from the version banner checks the shown snapshot and switches versions in one click.
+		await act(async () => void fireEvent.click(await el("[data-version-picker]")));
+		await el("[data-history-panel]");
+		const active = await el(`[data-document-version='${one}']`);
+		expect(active.querySelector("[data-show-version]")!.getAttribute("aria-current")).toBe("true");
+		expect(active.querySelector("[data-version-shown]")).not.toBeNull();
+		await act(async () => void fireEvent.click(q(`[data-document-version='${two}'] [data-show-version]`)!));
+		await waitFor(() => expect(q("[data-version-preview]")?.getAttribute("data-version-preview")).toBe(two));
+		await waitFor(() => expect(q("[data-history-panel]")).toBeNull());
+	});
 });

@@ -734,7 +734,7 @@ describe("Focus after a command", () => {
 		URL.revokeObjectURL ??= () => {};
 		const doc = await open();
 		await doc.caret("words");
-		for (const label of ["Export as Markdown (.md)", "History", "Close history"]) {
+		for (const label of ["Export as Markdown (.md)", "History"]) {
 			await click("[data-document-menu]");
 			const row = await item(label);
 			await act(async () => {
@@ -745,6 +745,9 @@ describe("Focus after a command", () => {
 			});
 			await inText(doc);
 		}
+		await act(async () => void fireEvent.keyDown(doc.view().dom, { key: "Escape" }));
+		await waitFor(() => expect(q("[data-history-panel]")).toBeNull());
+		await inText(doc);
 	});
 	it("is in the history when that is opened with the keyboard", async () => {
 		const doc = await open();
@@ -753,7 +756,7 @@ describe("Focus after a command", () => {
 		const row = await item("History");
 		await act(async () => void fireEvent.click(row, { detail: 0 }));
 		await waitFor(() => expect(q("[role='menu']")).toBeNull());
-		await waitFor(() => expect(document.activeElement).toBe(q("[data-document-panel='history']")));
+		await waitFor(() => expect(document.activeElement).toBe(q("[data-history-panel]")));
 	});
 
 	describe("stays in what was focused before the menu had gone", () => {

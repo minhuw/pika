@@ -9,7 +9,7 @@ import type {
 	RevertKept,
 } from "@pika/documents";
 import { rangeIdsOfAnchor } from "@pika/documents/table";
-import { Check, ChevronLeft, Download, History, MessageSquare, MoreHorizontal, X } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, Clock, Download, History, MessageSquare, MoreHorizontal, X } from "lucide-react";
 import {
 	type MutableRefObject,
 	type ReactNode,
@@ -25,7 +25,7 @@ import {
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
 import { LateFailure } from "../components/LateFailure";
-import { Callout, ConfirmDialog, cn, IconButton, Pressable, useToast } from "../components/ui";
+import { Callout, ConfirmDialog, cn, IconButton, Popover, PopoverContent, PopoverTrigger, Pressable, useToast } from "../components/ui";
 import { Button } from "../components/ui/button";
 import {
 	DropdownMenu,
@@ -76,7 +76,7 @@ import { dropCellDraft, useCellDrafts } from "./modes/table/cells";
 import { useComposing } from "./modes/table/composing";
 import { Notes, type NotesProps, useWide } from "./Notes";
 import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } from "./OnlyHere";
-import { AuthorNamesContext, authorName, SIDE_PANEL_PX, SidePanel, useFocusLost } from "./parts";
+import { AuthorNamesContext, authorName, useFocusLost } from "./parts";
 import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions } from "./ReviewControls";
 import { type ModeLoaders, typeInfo } from "./registry";
 import { focusAfterChoice, returnFocusTo } from "./returnFocus";
@@ -118,7 +118,6 @@ interface OpenDocumentProps {
 /** Messages of the server come with and without a full stop. */
 const sentence = (text: string): string => (/[.!?。！？]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
-type Panel = "history";
 interface Notice {
 	message: string;
 	tone: "info" | "error";
@@ -163,8 +162,6 @@ function NoticeButtons({ notice, last, dismiss, onLost }: { notice: Notice; last
 }
 
 const NOTICE_MS = 6_000;
-/** Below this width a side panel lies over the canvas: `@max-[640px]` in `SidePanel`. */
-const PANEL_OVER_CANVAS_PX = 640;
 /**
  * With less than this beside a side panel, the docked agent gives way, unless the view names its own (`canvasMinPx`). The
  * default widths fit a 1440px window. Where notes stand beside the text no panel is open at rest, so this holds for the
@@ -279,38 +276,6 @@ function useCompactMargin(root: RefObject<HTMLElement | null>, minimum: number) 
 		return () => observer.disconnect();
 	}, [root, minimum]);
 	return tight;
-}
-
-/** Whether the canvas would be too narrow between the open side panel and the docked agent, whose width can be dragged. */
-function useDockGivesWay(
-	rootRef: RefObject<HTMLElement | null>,
-	stripRef: RefObject<HTMLElement | null>,
-	foldedWidth: number | undefined,
-	sidePx: number,
-	canvasMinPx: number,
-): boolean {
-	const [tight, setTight] = useState(false);
-	const givesWay = sidePx > 0 && tight;
-	const dockWidth = useRef(0);
-	useLayoutEffect(() => {
-		const root = rootRef.current;
-		const row = root?.closest("[data-workspace-subview]");
-		const strip = stripRef.current;
-		if (!root || !row || !sidePx) return setTight(false);
-		const measure = () => {
-			const whole = row.getBoundingClientRect().width;
-			if (!givesWay) dockWidth.current = whole - root.getBoundingClientRect().width;
-			const stripWidth = strip ? (foldedWidth ?? strip.getBoundingClientRect().width) : 0;
-			setTight(dockWidth.current > 0 && whole - dockWidth.current - sidePx - stripWidth < canvasMinPx);
-		};
-		measure();
-		const observer = new ResizeObserver(measure);
-		observer.observe(row);
-		observer.observe(root);
-		if (strip) observer.observe(strip);
-		return () => observer.disconnect();
-	}, [canvasMinPx, givesWay, sidePx, rootRef, stripRef, foldedWidth]);
-	return givesWay;
 }
 
 /** A control of the bar that says a number. */
@@ -478,7 +443,10 @@ function DocumentView({
 	const lostDrafts = isGone ? textDrafts.filter(({ unkept }) => unkept) : [];
 	const hasUnpersistedUpdates = useStorePart(session.connection, (now) => now.unsavedUpdates > 0 && !now.persistedLocally);
 	const losesText = hasUnpersistedUpdates || lostDrafts.length > 0;
-	const [panel, setPanel] = useState<Panel | null>(null);
+	const [historyOpen, setHistoryOpen] = useState(false);
+	const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
+	const historyPanelRef = useRef<HTMLDivElement>(null);
+	const menuButton = useRef<HTMLButtonElement>(null);
 	// Only the opening snapshot and explicit actions choose the column.
 	// Direct-mode pending changes never open the right margin; only open threads and Review proposals do.
 	// A later remote change (even on reconnect) can add a mark, never width.
@@ -579,6 +547,18 @@ function DocumentView({
 	const notifyQuiet = useCallback((message: string, undo?: () => void) => {
 		const next: Notice = { message, tone: "info", ...(undo && { undo, focusUndo: false }) };
 		setNotice((now) => (now?.tone === "error" ? now : next));
+	}, []);
+	const openHistory = useCallback(() => {
+		setHistoryAnchor(menuButton.current);
+		setHistoryOpen(true);
+	}, []);
+	const closeHistory = useCallback(() => {
+		setHistoryOpen(false);
+		setHistoryAnchor(null);
+	}, []);
+	const onHistoryOpenChange = useCallback((next: boolean) => {
+		setHistoryOpen(next);
+		if (!next) setHistoryAnchor(null);
 	}, []);
 	useEffect(() => {
 		// An error stays until it is dismissed.
@@ -882,16 +862,6 @@ function DocumentView({
 		observer.observe(area);
 		return () => observer.disconnect();
 	}, [overlay, liveView?.noteArea, margin]);
-	// Only an explicit panel can displace the dock. The margin adapts to
-	// what remains, independently of the arrival or removal of a card.
-	const sidePx = panel ? SIDE_PANEL_PX : 0;
-	const dockGivesWay = useDockGivesWay(rootRef, stripRef, foldedWidth, sidePx, liveView?.canvasMinPx ?? CANVAS_MIN_PX);
-	const showDock = (): boolean => {
-		if (!dockGivesWay) return false;
-		if (commentsShown && marginWidth) setNotesHidden(true);
-		togglePanel(null);
-		return true;
-	};
 	const noAgent = () => setNotice({ message: "No agent is online.", tone: "info", noAgent: true });
 	useEffect(() => {
 		if (hasDock) setNotice((now) => (now?.noAgent ? null : now));
@@ -900,7 +870,6 @@ function DocumentView({
 		// A chip pinned without a composer would silently turn up in another
 		// conversation later. Leave the selection and the canvas as they are.
 		if (!hasDock) return noAgent();
-		showDock();
 		agents.ask(chip, prompt);
 	};
 	const questions = useProposalQuestion(agents, chipFor, ask, notify, noAgent);
@@ -931,7 +900,7 @@ function DocumentView({
 		return true;
 	};
 	useEffect(() => {
-		keysRef.current = { comment: startComment, askAgent: askAboutSelection, showAgent: showDock };
+		keysRef.current = { comment: startComment, askAgent: askAboutSelection, showAgent: () => false };
 	});
 	useEffect(
 		() => () => {
@@ -961,7 +930,7 @@ function DocumentView({
 				}
 				setActiveChange(id);
 			},
-			showHistory: () => setPanel("history"),
+			showHistory: () => openHistory(),
 			bind: (handle: ModeHandle) => {
 				handles.current.push(handle);
 				setLiveView(handle);
@@ -976,7 +945,7 @@ function DocumentView({
 			layoutChanged: () => setLayoutRevision((n) => n + 1),
 			setPresenting,
 		}),
-		[notify],
+		[notify, openHistory],
 	);
 
 	const { groups, busy, decide, setShow } = proposals;
@@ -1132,7 +1101,6 @@ function DocumentView({
 			setPreview({ version, session: old });
 			setHistoryView(isLineDiffType(summary.type) ? "diff" : "preview");
 			setConfirmRestore(false);
-			if (rootRef.current && rootRef.current.clientWidth < PANEL_OVER_CANVAS_PX) setPanel(null);
 		} catch (error) {
 			if (mine !== previewRequest.current) return;
 			setWanted(preview?.version.id);
@@ -1152,16 +1120,6 @@ function DocumentView({
 			setRestoring(false);
 			setConfirmRestore(false);
 		}
-	};
-
-	const togglePanel = (next: Panel | null) => {
-		if (panel === "history") closePreview();
-		setPanel((current) => (current === next ? null : next));
-	};
-	const closePanel = () => {
-		if (panel === "history") closePreview();
-		setPanel(null);
-		liveHandle()?.focus();
 	};
 
 	const proposalCount = preview
@@ -1319,7 +1277,7 @@ function DocumentView({
 		const start = at >= 0 ? at + step : ((previous?.id === activeChange ? previous?.index : 0) ?? 0) + (step < 0 ? -1 : 0);
 		const next = stops[(start + stops.length) % stops.length];
 		if (!next) return;
-		if (panel) setPanel(null);
+		if (historyOpen) closeHistory();
 		if ((comparing && !comparingPlaces) || next.awaitingLayout) {
 			closePreview();
 			proposals.setShow(false);
@@ -1385,7 +1343,6 @@ function DocumentView({
 		if (skipped === undefined) return;
 		return notify("Read-only preview." + (skipped ? " " + skipped + " left out due to conflicting edits." : ""), "info");
 	}, [skipped, notify]);
-	const menuButton = useRef<HTMLButtonElement>(null);
 	const menuTo = useRef<"button" | "canvas" | "panel">("button");
 	const toCanvas = () => {
 		menuTo.current = "canvas";
@@ -1409,15 +1366,16 @@ function DocumentView({
 		return returnFocusTo(() => {
 			if (to === "canvas") liveHandle()?.focus();
 			else
-				(to === "panel" ? rootRef.current?.querySelector<HTMLElement>("[data-document-panel]") : menuButton.current)?.focus({
+				(to === "panel" ? historyPanelRef.current : menuButton.current)?.focus({
 					preventScroll: true,
 				});
 		})();
 	};
 	/** With the pointer one goes on writing beside the history; with the keyboard one goes into it. */
 	const chooseHistory = (event: { detail: number }) => {
-		togglePanel("history");
-		if (panel === "history" || event.detail > 0) toCanvas();
+		if (historyOpen) closeHistory();
+		else openHistory();
+		if (historyOpen || event.detail > 0) toCanvas();
 		else menuTo.current = "panel";
 	};
 	const part = (label: string, node: ReactNode) => (
@@ -1447,7 +1405,6 @@ function DocumentView({
 	);
 	const toolbar = Toolbar && part("the document controls", <Toolbar {...shown} {...(output && { output })} />);
 	const regions = children({
-		...(dockGivesWay ? { showDock } : {}),
 		...(Sidebar && {
 			sidebar: (
 				<>
@@ -1560,6 +1517,24 @@ function DocumentView({
 						BAR_LINE
 					))}
 				{!phone && !narrowBar && toolbar}
+				{!phone && (
+					<PopoverTrigger
+						render={
+							<IconButton
+								type="button"
+								label="History"
+								size="icon-sm"
+								variant="ghost"
+								{...tip("History")}
+								className="data-popup-open:bg-active data-popup-open:text-ink"
+								data-history-trigger=""
+							/>
+						}
+						onClick={() => setHistoryAnchor(null)}
+					>
+						<Clock {...uiIcon()} />
+					</PopoverTrigger>
+				)}
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						ref={menuButton}
@@ -1567,7 +1542,7 @@ function DocumentView({
 						{...tip("More")}
 						data-document-menu=""
 						render={
-							<Button type="button" variant="ghost" size="icon-sm" className={cn("max-sm:size-11", panel === "history" && PRESSED)} />
+							<Button type="button" variant="ghost" size="icon-sm" className="max-sm:size-11" />
 						}
 					>
 						<MoreHorizontal {...uiIcon()} />
@@ -1625,7 +1600,7 @@ function DocumentView({
 							<DropdownMenuIcon>
 								<History {...uiIcon()} />
 							</DropdownMenuIcon>
-							{panel === "history" ? "Close history" : "History"}
+							{historyOpen ? "Close history" : "History"}
 						</DropdownMenuItem>
 						{mode.exports && mode.exports.length > 0 && <DropdownMenuSeparator />}
 						{proposalCount > 0 && (
@@ -1648,6 +1623,38 @@ function DocumentView({
 						)}
 					</DropdownMenuContent>
 				</DropdownMenu>
+				<PopoverContent
+					anchor={historyAnchor ?? undefined}
+					side="bottom"
+					align="end"
+					sideOffset={6}
+					initialFocus={(openType) => (openType === "keyboard" ? historyPanelRef.current : false)}
+					finalFocus={returnFocusTo(() => liveHandle()?.focus())}
+					className="surface-popover flex max-h-[min(440px,var(--available-height,440px))] w-[min(320px,calc(100vw-24px))] flex-col p-0"
+					data-history-popover=""
+				>
+					<div
+						ref={historyPanelRef}
+						tabIndex={-1}
+						aria-label="History"
+						className="min-h-0 flex-1 overflow-y-auto outline-none"
+						data-history-panel=""
+					>
+						<HistoryPanel
+							session={session}
+							revision={historyRevision + changes.reduce((sum, c) => sum + (c.fallen?.length ?? 0), 0)}
+							shownId={wanted}
+							readOnly={rejected}
+							onShow={(version) => {
+								closeHistory();
+								void showVersion(version);
+							}}
+							notify={notify}
+						>
+							<RecentDecisions review={proposals} changes={changes} disabled={rejected || comparing} />
+						</HistoryPanel>
+					</div>
+				</PopoverContent>
 			</>
 		),
 		canvas: (
@@ -1660,7 +1667,7 @@ function DocumentView({
 				<div ref={rootRef} className="@container relative flex min-h-0 min-w-0 flex-1 max-sm:flex-col">
 					{Strip && (
 						<div ref={stripRef} className="flex max-w-2/5 shrink-0 max-sm:contents" data-document-strip={summary.type}>
-							<StripBeside value={{ agentOpen, fold: !!foldedWidth && !dockGivesWay, setUnfolded }}>
+							<StripBeside value={{ agentOpen, fold: !!foldedWidth, setUnfolded }}>
 								{!presenting && part("the strip beside the canvas", <Strip {...shown} />)}
 							</StripBeside>
 						</div>
@@ -1710,12 +1717,26 @@ function DocumentView({
 						)}
 						{preview && (
 							<div
-								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-soft px-4"
+								className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-soft px-4 py-1.5"
 								data-version-preview={preview.version.id}
 							>
-								<span className="min-w-0 flex-1 truncate text-ui text-muted">
-									Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
-								</span>
+								<PopoverTrigger
+									render={
+										<Button
+											type="button"
+											size="sm"
+											variant="ghost"
+											className="min-w-0 flex-1 justify-start gap-1 px-1.5 text-muted"
+											data-version-picker=""
+										/>
+									}
+									onClick={() => setHistoryAnchor(null)}
+								>
+									<span className="min-w-0 truncate">
+										Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
+									</span>
+									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+								</PopoverTrigger>
 								{isLineDiffType(summary.type) && (
 									<SegmentedControl
 										label="Version view"
@@ -1933,20 +1954,6 @@ function DocumentView({
 							</div>
 						)}
 					</div>
-					{panel && (
-						<SidePanel label="History" name={panel} onClose={closePanel}>
-							<HistoryPanel
-								session={session}
-								revision={historyRevision + changes.reduce((sum, c) => sum + (c.fallen?.length ?? 0), 0)}
-								shownId={wanted}
-								readOnly={rejected}
-								onShow={(version) => void showVersion(version)}
-								notify={notify}
-							>
-								<RecentDecisions review={proposals} changes={changes} disabled={rejected || comparing} />
-							</HistoryPanel>
-						</SidePanel>
-					)}
 				</div>
 			</>
 		),
@@ -1954,7 +1961,11 @@ function DocumentView({
 	return (
 		<AuthorNamesContext.Provider value={agents.targets}>
 			<DocumentLinksContext.Provider value={links}>
-				<UnpostedContext.Provider value={drafts}>{regions}</UnpostedContext.Provider>
+				<UnpostedContext.Provider value={drafts}>
+					<Popover open={historyOpen} onOpenChange={onHistoryOpenChange} modal={false}>
+						{regions}
+					</Popover>
+				</UnpostedContext.Provider>
 			</DocumentLinksContext.Provider>
 		</AuthorNamesContext.Provider>
 	);
