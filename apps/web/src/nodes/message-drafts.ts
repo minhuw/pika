@@ -124,6 +124,21 @@ function isMessageEntry(entry: Entry): entry is Entry<MessageEntryData> {
 	return entry.kind === "message";
 }
 
+/** Once all of the holder is on the device, which can take until there is room again. False when it ended before. */
+function isStored(holder: Holder): Promise<boolean> {
+	return new Promise((resolve) => {
+		const stops: (() => void)[] = [];
+		const check = () => {
+			const ended = holder.ended.get() !== undefined;
+			if (!ended && !holder.persisted.get()) return;
+			for (const stop of stops) stop();
+			resolve(!ended);
+		};
+		stops.push(holder.persisted.subscribe(check), holder.ended.subscribe(check));
+		check();
+	});
+}
+
 export interface AnswerToQuestion {
 	readonly selected: readonly string[];
 	readonly otherActive: boolean;
@@ -328,6 +343,8 @@ export class MessageDrafts {
 	readonly #listeners = new Set<() => void>();
 	readonly answers: AnswerDrafts;
 	#listRefreshing = false;
+	/** Addresses that `takeOver` is emptying. */
+	readonly #takingOver = new Set<string>();
 
 	constructor(scopeOrOutbox: string | Outbox) {
 		if (scopeOrOutbox instanceof Outbox) {
@@ -1008,6 +1025,45 @@ export class MessageDrafts {
 				.catch(() => {});
 		}
 		this.forget(from);
+	}
+
+	/**
+	 * What was written at `from` joins what `to` has; messages on their way stay where they are. An entry
+	 * leaves `from` only once `to` has stored it, so that it is never in neither. It keeps its id: a message that may have
+	 * reached the server already is still the same one when it is sent again.
+	 */
+	async takeOver(from: DraftPlace, to: DraftPlace): Promise<void> {
+		const fromAddr = placeAddress(from);
+		const toAddr = placeAddress(to);
+		if (fromAddr === toAddr || this.#takingOver.has(fromAddr)) return;
+		this.#takingOver.add(fromAddr);
+		try {
+			const source = this.#slot(fromAddr).holder;
+			const targetSlot = this.#slot(toAddr);
+			const target = targetSlot.holder;
+			await Promise.all([source.ready, target.ready]);
+			for (const item of this.#shownEntries(source)) {
+				// A returned entry belongs to every window: only the one that claims it may move it.
+				if (item.state === "returned") {
+					const { id, kind, words, data, at, reason } = item;
+					const prior = { words, data, at, ...(reason !== undefined ? { reason } : {}) };
+					if (!(await source.claimReturned(id, { state: "open", kind, words, data, prior }))) continue;
+				}
+				const own = source.get(item.id);
+				if (own?.state !== "open") continue;
+				// It is there already when the page closed between the two steps.
+				if (!target.get(own.id)) {
+					targetSlot.writtenLocally = true;
+					const moved = { id: own.id, kind: own.kind, words: own.words, data: own.data, reason: "moved" };
+					await target.write({ put: [{ ...moved, state: "returned" }] }).catch(() => {});
+				}
+				if (!(await isStored(target))) return;
+				if (source.get(own.id) === own) await source.letGo([own.id], { because: "cancelled" }).catch(() => {});
+			}
+		} finally {
+			this.#takingOver.delete(fromAddr);
+			this.#tell();
+		}
 	}
 
 	/** The agent, room, or conversation is deleted: remove all entries for its address. */

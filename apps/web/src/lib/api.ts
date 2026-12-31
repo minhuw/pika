@@ -356,6 +356,7 @@ export interface BotConversationSummary {
 	sessionId?: string;
 	name?: string | null;
 	lifecycleState?: string;
+	archived?: boolean;
 	status?: string;
 	projectId?: string | null;
 	ownerKind?: string;

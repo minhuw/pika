@@ -30,6 +30,10 @@ export interface NodesLayout {
 	majorMode: MajorMode;
 	/** Active top-level Activity Rail domain. */
 	domain: StoredDomain;
+	/** Whether Bot Home stands beside the chat, as the owner chose. Folding it for want of room is not a choice. */
+	botHomeOpen: boolean;
+	/** Bots whose work the owner unfolded in the sidebar. */
+	expandedBots: string[];
 }
 
 export const LAYOUT_KEY = "pika.nodes.layout";
@@ -46,6 +50,8 @@ export const LAYOUT_DEFAULTS: NodesLayout = {
 	companionOpen: true,
 	majorMode: "agent",
 	domain: "agents",
+	botHomeOpen: true,
+	expandedBots: [],
 };
 
 /** Least and most width of each pane, in CSS pixels. */
@@ -89,7 +95,7 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		const value = stored[pane];
 		return typeof value === "number" && Number.isFinite(value) ? clampWidth(pane, value) : LAYOUT_DEFAULTS[pane];
 	};
-	const flag = (name: "railOpen" | "filesOpen" | "hidden" | "diffInline" | "highlightsOpen" | "companionOpen") => {
+	const flag = (name: "railOpen" | "filesOpen" | "hidden" | "diffInline" | "highlightsOpen" | "companionOpen" | "botHomeOpen") => {
 		const value = stored[name];
 		return typeof value === "boolean" ? value : LAYOUT_DEFAULTS[name];
 	};
@@ -97,6 +103,9 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		stored.sidebar === "changes" || stored.sidebar === "files" || stored.sidebar === "search" ? stored.sidebar : LAYOUT_DEFAULTS.sidebar;
 	const majorMode = isMajorMode(stored.majorMode) ? stored.majorMode : LAYOUT_DEFAULTS.majorMode;
 	const domain = isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
+	const expandedBots = Array.isArray(stored.expandedBots)
+		? [...new Set(stored.expandedBots.filter((id): id is string => typeof id === "string" && id !== ""))]
+		: [];
 	return {
 		rail: stored.rail === FORMER_DEFAULT_RAIL && stored.railDragged !== true ? null : width("rail"),
 		railOpen: flag("railOpen"),
@@ -109,6 +118,8 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		companionOpen: flag("companionOpen"),
 		majorMode,
 		domain,
+		botHomeOpen: flag("botHomeOpen"),
+		expandedBots,
 	};
 }
 

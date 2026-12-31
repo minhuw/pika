@@ -68,7 +68,6 @@ function makeSidebarProps(overrides: Record<string, unknown> = {}) {
 		onOpenWorkspaceChatroom: vi.fn(),
 		onSelectDesktopNode: vi.fn(),
 		desktopSidebarNodes: [],
-		unreadBotChats: 0,
 		cloudCtrl: {
 			enabled: true,
 			drainMode: false,

@@ -143,6 +143,8 @@ export {
 } from "./sheet";
 export { Skeleton, SkeletonLines } from "./skeleton";
 export {
+	AttentionCount,
+	type AttentionCountProps,
 	MetaLine,
 	type MetaLineProps,
 	StatusDot,

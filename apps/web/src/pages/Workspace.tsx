@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { flushSync } from "react-dom";
 import { Navigate, useHref, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useShallow } from "zustand/react/shallow";
+import { useBotConversations } from "../cloud/useBotConversations";
 import { cloudConversationTitle, useCloudConversations } from "../cloud/useCloudConversations";
 import { LateFailure } from "../components/LateFailure";
 import { useSigningOut, useSignOut } from "../components/Layout";
@@ -12,8 +13,10 @@ import { isProjectRoomVisible } from "../components/messenger/helpers";
 import { Callout } from "../components/ui";
 import type { DocumentKeys } from "../documents/host";
 import { useApi } from "../lib/api";
+import { CloudApiClient } from "../lib/cloud";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { late } from "../lib/late";
+import { askBeforeLeaving } from "../lib/leaveGuard";
 import { latePart, useLate } from "../lib/onDemand";
 import {
 	cloudCapabilitiesOf,
@@ -337,6 +340,13 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			}
 		},
 	});
+	const botsCloudClient = useMemo(() => new CloudApiClient(api), [api]);
+	const botConversations = useBotConversations({
+		client: botsCloudClient,
+		enabled: cloudEnabled && cloudBotsAvailable === true && domain === "bots",
+	});
+	// Until there is a client the feed is empty without having been asked, and must not pass for `nothing waits`.
+	const botAttention = client ? attentionCtrl : undefined;
 	const botsCtrl = useBotsWorkspace({
 		api,
 		client,
@@ -344,9 +354,11 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		domain,
 		...(cloudBotsAvailable !== undefined ? { cloudBotsAvailable } : {}),
 		...(cloudCtrl.models?.providers ? { cloudProviders: cloudCtrl.models.providers } : {}),
+		...(botAttention ? { attention: botAttention } : {}),
+		liveConversations: botConversations,
 	});
 	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
-	// `?bot=` opens a bot's overview (an alert's click, a link in a room). It is taken out again, so the next one counts.
+	// `?bot=` opens a bot's chat (an alert's click, a link in a room). It is taken out again, so the next one counts.
 	const linkedBot = searchParams.get("bot");
 	const { openBot } = botsCtrl;
 	useEffect(() => {
@@ -799,9 +811,11 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 		showAgent: agentCtrl.showAgent,
 		keepArchived: terminalCtrl.keepArchived,
 	});
-	usePaneAlerts(snapshot, navigate, inbox.layout.working.length, reads.store, reads.unread);
-	useBotAlerts(snapshot, client, navigate);
-	useAttentionAlerts(attentionCtrl.openItems, navigate);
+	// The click on a notification can come while the settings of a Bot hold something unsaved.
+	const openAlert = useCallback((url: string) => askBeforeLeaving(() => navigate(url)), [navigate]);
+	usePaneAlerts(snapshot, openAlert, inbox.layout.working.length, reads.store, reads.unread);
+	useBotAlerts(snapshot, client, openAlert);
+	useAttentionAlerts(attentionCtrl.openItems, openAlert);
 
 	const cmd = useWorkspaceCommands({
 		shell,
@@ -1685,7 +1699,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 									terminalCtrl={terminalCtrl}
 									serverWorkspaces={serverWorkspaces}
 									botsCtrl={botsCtrl}
-									unreadBotChats={reads.botChats}
+									{...(botAttention ? { attention: botAttention } : {})}
+									onOpenBotAgent={(node, agentId) => cmd.selectMajorMode("agent", { node, agentId })}
 									cloudCtrl={cloudCtrl}
 									chatroomsCtrl={chatroomsCtrl}
 									onSelectPikaSection={cmd.handleSelectPikaSection}
@@ -1734,6 +1749,15 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 										botsCtrl.openBot(botId);
 									}}
 									onOpenAttentionConversation={(convId) => {
+										const botId =
+											attentionCtrl.items.find((item) => item.convId === convId && item.botId)?.botId ??
+											botsCtrl.conversations.find((conv) => conv.id === convId)?.botId;
+										if (botId) {
+											shell.setDomain("bots");
+											shell.setLayout({ domain: "bots", railOpen: true });
+											botsCtrl.openBotConversation(botId, convId);
+											return;
+										}
 										cloudCtrl.selectConversation(convId);
 										if (domain !== "conversations") cmd.handleSelectDomain("conversations");
 									}}
@@ -1868,6 +1892,8 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							selectMajorMode={cmd.selectMajorMode}
 							agentCtrl={agentCtrl}
 							botsCtrl={botsCtrl}
+							{...(botAttention ? { attention: botAttention } : {})}
+							{...(documentsEnabled ? { onOpenDocument: (docId: string) => navigate(documentWorkspaceUrl(docId)) } : {})}
 							cloudCtrl={cloudCtrl}
 							chatroomsCtrl={chatroomsCtrl}
 							surfaces={surfaces}

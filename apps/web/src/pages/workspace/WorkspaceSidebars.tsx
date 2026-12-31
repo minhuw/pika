@@ -31,9 +31,9 @@ import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../.
 import { AgentRail, type AgentRailProps, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
 import { BotsSidebar } from "../../nodes/workspace/BotsView";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
+import type { BotAttentionFeed } from "../../nodes/workspace/bots/botActivity";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
-import type { UnreadTurn } from "../../nodes/workspace/inbox";
 import { activeTab, type FileTab as FileTabSpec, type Workspace } from "../../nodes/workspace/model";
 import type { RailNode } from "../../nodes/workspace/places";
 import { SearchPanel } from "../../nodes/workspace/SearchPanel";
@@ -77,7 +77,8 @@ export interface WorkspaceSidebarProps {
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
-	unreadBotChats: ReadonlyMap<string, UnreadTurn>;
+	/** Opens an agent that a Bot controls, in Agents. */
+	onOpenBotAgent: (nodeId: string, agentId: string) => void;
 	cloudCtrl: CloudConversationsController;
 	chatroomsCtrl: ChatroomsWorkspaceController;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
@@ -97,6 +98,8 @@ export interface WorkspaceSidebarProps {
 	onKillAgentOrTerminal: (key: string, confirm: boolean) => void;
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
 	attentionItems?: readonly AttentionItem[];
+	/** The live feed itself, for the counts of the Bots. */
+	attention?: BotAttentionFeed;
 	attentionLink?: AgentRailProps["attentionLink"];
 	onResolveAttention?: (itemId: string, req: AttentionResolveRequest) => unknown;
 	onAckAttention?: (attentionSeq: number) => unknown;
@@ -201,8 +204,19 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					loading={props.botsCtrl.loadingList}
 					cloudUnavailable={Boolean(props.botsCtrl.cloudUnavailable)}
 					{...(props.botsCtrl.cloudUnavailableMessage ? { cloudUnavailableMessage: props.botsCtrl.cloudUnavailableMessage } : {})}
-					unreadChats={props.unreadBotChats}
+					{...(props.attention ? { attention: props.attention } : {})}
+					conversations={props.botsCtrl.conversations}
+					homeConversationIds={props.botsCtrl.homeConversationIds}
+					{...(props.botsCtrl.selectedConversationId ? { selectedConversationId: props.botsCtrl.selectedConversationId } : {})}
+					draftIntent={props.botsCtrl.draftIntent}
+					expandedBots={layout.expandedBots}
+					onExpandedBotsChange={(expandedBots) => shell.setLayout({ expandedBots })}
+					telemetrySource={telemetrySource}
 					onSelectBot={thenClose(props.botsCtrl.setSelectedBotId)}
+					onOpenHomeChat={thenClose(props.botsCtrl.openHomeChat)}
+					onSelectConversation={thenClose(props.botsCtrl.selectConversation)}
+					onOpenAgent={thenClose(props.onOpenBotAgent)}
+					onOpenSwitcher={thenClose(props.botsCtrl.openSwitcher)}
 					onCreateBot={thenClose(props.botsCtrl.handleCreateBot)}
 					commands={shell.commands}
 				/>

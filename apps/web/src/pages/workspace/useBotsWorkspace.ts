@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BotConversationsFeed } from "../../cloud/useBotConversations";
 import type {
 	BotConversationSummary,
 	BotPauseActionResult,
@@ -14,12 +15,20 @@ import type {
 	UpdateBotRequest,
 	UpdateBotWebhookRequest,
 } from "../../lib/api";
-import { CloudApiClient, type CloudConversationDetail, type CloudImageAttachment, generateCloudRequestId } from "../../lib/cloud";
+import {
+	CloudApiClient,
+	type CloudConversationDetail,
+	type CloudConversationSummary,
+	type CloudImageAttachment,
+	generateCloudRequestId,
+} from "../../lib/cloud";
 import { CLOUD_BOTS_UNAVAILABLE_MESSAGE, formatBotsError, isBotsCloudRequired } from "../../lib/relay";
 import type { NodesClient, NodesSnapshot } from "../../nodes/client";
-import type { BotNeedRecord, BotNeedResolutionStatus, BotRunRecord, BotRunTriggerKind } from "../../nodes/contract";
-import type { BotChatSpawnInput, BotDetailData, BotViewRecord, BotWorkspaceTab } from "../../nodes/workspace/BotsView";
+import type { AttentionResolveAction, AttentionResolveRequest, BotNeedRecord, BotRunRecord } from "../../nodes/contract";
+import type { UseAttentionResult } from "../../nodes/useAttention";
+import type { BotChatSpawnInput, BotDetailData, BotViewRecord } from "../../nodes/workspace/BotsView";
 import { resolveBotChatModelSelection } from "../../nodes/workspace/bots/BotChatTab";
+import { type BotSettingsTarget, canRunByHand, resolveHomeConversation, selectBotNeeds } from "../../nodes/workspace/bots/botActivity";
 import { normalizeBotRecord } from "../../nodes/workspace/bots/types";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import { type HarnessModelProvider, isThinkingLevel } from "../../nodes/workspace/modelPreferences";
@@ -99,21 +108,35 @@ export function mergeBotNeeds(primary: readonly BotNeedRecord[], incoming: reado
 	return [...map.values()].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id)).slice(0, cap);
 }
 
-function toConversationSummary(conv: CloudConversationDetail, botId: string): BotConversationSummary {
-	return {
-		id: conv.id,
-		sessionId: conv.sessionId,
-		name: conv.name,
-		lifecycleState: conv.lifecycleState,
-		status: conv.status,
-		projectId: conv.projectId ?? null,
-		ownerKind: conv.ownerKind ?? "bot_persistent",
-		botId: conv.botId ?? botId,
-		createdAt: conv.createdAt,
-		updatedAt: conv.updatedAt,
-		lastTurnAt: conv.lastTurnAt ?? null,
-		lastError: conv.lastError ?? null,
-	};
+/**
+ * What the detail of one Bot and the live list know together. The live list has only active conversations, the detail also
+ * the finished ones; of one that is in both, the newer copy counts, and the live one when they are equally old.
+ */
+export function mergeBotConversations(
+	detail: readonly BotConversationSummary[],
+	live: readonly BotConversationSummary[],
+): BotConversationSummary[] {
+	const byId = new Map(detail.map((conv) => [conv.id, conv]));
+	for (const conv of live) {
+		const known = byId.get(conv.id);
+		if (!known) byId.set(conv.id, conv);
+		else byId.set(conv.id, (conv.updatedAt ?? 0) >= (known.updatedAt ?? 0) ? { ...known, ...conv } : { ...conv, ...known });
+	}
+	return [...byId.values()];
+}
+
+/** What the canvas shows of one Bot. Which chat is home follows from the conversations alone, so it is not kept here. */
+type BotSelection = { kind: "home" } | { kind: "conversation"; convId: string } | { kind: "new" };
+
+const HOME: BotSelection = { kind: "home" };
+
+/** The words of the owner go where the action keeps them. */
+function resolveRequest(action: AttentionResolveAction, text: string | undefined): AttentionResolveRequest {
+	const words = text?.trim();
+	if (!words) return { action };
+	if (action === "deny") return { action, reason: words };
+	if (action === "answer") return { action, answer: words, resolution: words };
+	return { action, resolution: words };
 }
 
 function toCloudImages(images: BotChatSpawnInput["images"]): CloudImageAttachment[] {
@@ -140,20 +163,35 @@ export interface UseBotsWorkspaceParams {
 	 * When `undefined` (legacy callers/tests), attempts fetch and latches unavailable on 404 `bots_cloud_required`.
 	 */
 	cloudBotsAvailable?: boolean;
+	/** The live feed of what waits for the owner. Without it the counts of the server stand. */
+	attention?: Pick<UseAttentionResult, "items" | "loading" | "error" | "unsupported" | "refresh" | "resolve">;
+	/** The live list of active Bot conversations. Without it only the detail of a Bot tells its conversations. */
+	liveConversations?: BotConversationsFeed;
 }
 
 /**
  * Coordinates server-authoritative Cloud Bot v2 HTTP state (`/api/v1/bots/*`) and direct
  * `ConversationDO` chat execution (`/api/v1/cloud/conversations*`).
  */
-export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloudProviders, cloudBotsAvailable }: UseBotsWorkspaceParams) {
+export function useBotsWorkspace({
+	api,
+	client: _client,
+	snapshot,
+	domain,
+	cloudProviders,
+	cloudBotsAvailable,
+	attention,
+	liveConversations,
+}: UseBotsWorkspaceParams) {
 	const cloudClient = useMemo(() => new CloudApiClient(api), [api]);
 
 	const [bots, setBots] = useState<BotViewRecord[]>([]);
 	const [selectedBotId, setSelectedBotId] = useState<string | undefined>(undefined);
-	const [selectedConversationId, setSelectedConversationId] = useState<string | undefined>(undefined);
-	const [activeTab, setActiveTab] = useState<BotWorkspaceTab>("overview");
-	const [detail, setDetail] = useState<BotDetailData | null>(null);
+	/** The one owner of what each Bot shows. Only `choose` adds to it. */
+	const [selections, setSelections] = useState<Readonly<Record<string, BotSelection>>>({});
+	const [settings, setSettings] = useState<{ botId: string; target: BotSettingsTarget } | null>(null);
+	const [switcherOpen, setSwitcherOpen] = useState(false);
+	const [details, setDetails] = useState<Readonly<Record<string, BotDetailData>>>({});
 	const [deliveriesByWebhook, setDeliveriesByWebhook] = useState<Map<string, CloudBotWebhookDelivery[]>>(() => new Map());
 	const [loadingList, setLoadingList] = useState(false);
 	const [loadingDetail, setLoadingDetail] = useState(false);
@@ -176,8 +214,8 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		setLatchedUnavailableApi(api);
 		setBots([]);
 		setSelectedBotId(undefined);
-		setSelectedConversationId(undefined);
-		setDetail(null);
+		setSelections({});
+		setDetails({});
 		setError(null);
 		linkedRef.current = undefined;
 	}, [api]);
@@ -188,17 +226,35 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	cloudProvidersRef.current = cloudProviders ?? [];
 	const selectedBotIdRef = useRef<string | undefined>(selectedBotId);
 	selectedBotIdRef.current = selectedBotId;
-	const detailRef = useRef<BotDetailData | null>(detail);
-	detailRef.current = detail;
-	const detailSeqRef = useRef(0);
+	const detailsRef = useRef(details);
+	detailsRef.current = details;
+	const attentionRef = useRef(attention);
+	attentionRef.current = attention;
+	const liveRef = useRef(liveConversations);
+	liveRef.current = liveConversations;
+	/** The newest request for each Bot's detail; an older answer is dropped. */
+	const detailSeqRef = useRef(new Map<string, number>());
+	/** Counts the choices of the owner in each Bot, so that an answer that comes late can tell that one was made meanwhile. */
+	const choicesRef = useRef(new Map<string, number>());
 	/** The bot that a link asked for, until the server's list tells whether it still exists. */
 	const linkedRef = useRef<string | undefined>(undefined);
+
+	const patchDetail = useCallback(
+		(botId: string, change: (prev: BotDetailData) => BotDetailData) =>
+			setDetails((prev) => (prev[botId] ? { ...prev, [botId]: change(prev[botId]) } : prev)),
+		[],
+	);
+
+	const choose = useCallback((botId: string, selection: BotSelection) => {
+		choicesRef.current.set(botId, (choicesRef.current.get(botId) ?? 0) + 1);
+		setSelections((prev) => ({ ...prev, [botId]: selection }));
+	}, []);
 
 	const refreshBots = useCallback(async () => {
 		if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
 			setBots([]);
 			setSelectedBotId(undefined);
-			setDetail(null);
+			setDetails({});
 			setLoadingList(false);
 			return;
 		}
@@ -209,9 +265,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setBots(nextBots);
 			const linked = linkedRef.current;
 			if (linked !== undefined && !nextBots.some((b) => b.id === linked)) {
-				detailSeqRef.current++;
 				setSelectedBotId(undefined);
-				setDetail(null);
 				setError("This bot was deleted.");
 				return;
 			}
@@ -233,42 +287,91 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		}
 	}, [api, cloudBotsAvailable, markCloudUnavailable]);
 
-	const selectBot = useCallback((botId: string | undefined) => {
-		linkedRef.current = undefined;
-		setError(null);
-		setSelectedConversationId(undefined);
-		setSelectedBotId(botId);
-	}, []);
+	/** A Bot opens with what it showed last. Pressed again, it goes to its home chat. */
+	const selectBot = useCallback(
+		(botId: string | undefined) => {
+			linkedRef.current = undefined;
+			setError(null);
+			setSettings(null);
+			setSwitcherOpen(false);
+			if (botId && botId === selectedBotIdRef.current) choose(botId, HOME);
+			setSelectedBotId(botId);
+		},
+		[choose],
+	);
 
-	/** Opens a bot's overview for a link or an alert, after asking whether the bot still exists. */
-	const openBot = useCallback(
-		(botId: string) => {
+	const showLinked = useCallback(
+		(botId: string, selection: BotSelection) => {
 			linkedRef.current = botId;
 			setError(null);
-			setSelectedConversationId(undefined);
-			setActiveTab("overview");
+			setSettings(null);
+			choose(botId, selection);
 			setSelectedBotId((cur) => (cur === botId ? cur : undefined));
 			void refreshBots();
 		},
-		[refreshBots],
+		[choose, refreshBots],
 	);
 
-	const openBotConversation = useCallback((convId: string) => {
-		setSelectedConversationId(convId);
-		setActiveTab("chat");
+	/** Opens a bot's chat for a link or an alert, after asking whether the bot still exists. */
+	const openBot = useCallback((botId: string) => showLinked(botId, HOME), [showLinked]);
+
+	/** The same for one conversation of the bot. */
+	const openBotConversation = useCallback(
+		(botId: string, convId: string) => showLinked(botId, { kind: "conversation", convId }),
+		[showLinked],
+	);
+
+	/** Shows a conversation of the Bot in the sidebar or the canvas; without one, a new draft. */
+	const selectConversation = useCallback(
+		(botId: string, convId: string | undefined) => {
+			choose(botId, convId ? { kind: "conversation", convId } : { kind: "new" });
+			if (selectedBotIdRef.current !== botId) {
+				linkedRef.current = undefined;
+				setSettings(null);
+				setSelectedBotId(botId);
+			}
+		},
+		[choose],
+	);
+
+	const openHomeChat = useCallback(
+		(botId: string) => {
+			choose(botId, HOME);
+			if (selectedBotIdRef.current !== botId) {
+				linkedRef.current = undefined;
+				setSettings(null);
+				setSelectedBotId(botId);
+			}
+		},
+		[choose],
+	);
+
+	/** Opens the list of all conversations of a Bot, in its bar. */
+	const openSwitcher = useCallback((botId: string) => {
+		if (selectedBotIdRef.current !== botId) {
+			linkedRef.current = undefined;
+			setSettings(null);
+			setSelectedBotId(botId);
+		}
+		setSwitcherOpen(true);
+	}, []);
+
+	const setSettingsTarget = useCallback((target: BotSettingsTarget | null) => {
+		const botId = selectedBotIdRef.current;
+		setSettings(target && botId ? { botId, target } : null);
 	}, []);
 
 	const refreshBotDetail = useCallback(
 		async (botId: string) => {
-			if (!botId || cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
-				setDetail(null);
-				return;
-			}
-			const seq = ++detailSeqRef.current;
-			setLoadingDetail(true);
+			if (!botId || cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) return;
+			const seq = (detailSeqRef.current.get(botId) ?? 0) + 1;
+			detailSeqRef.current.set(botId, seq);
+			const current = () => detailSeqRef.current.get(botId) === seq;
+			const shown = () => selectedBotIdRef.current === botId;
+			if (shown()) setLoadingDetail(true);
 			try {
 				const res = await api.bot(botId);
-				if (detailSeqRef.current !== seq) return;
+				if (!current()) return;
 				const projectIds = Array.isArray(res.projectIds) ? res.projectIds : (res.bot.projectIds ?? []);
 				const normalizedBot = normalizeBotRecord({ ...res.bot, projectIds });
 				const rawConversations = Array.isArray(res.conversations) ? res.conversations : [];
@@ -280,37 +383,41 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				const automations = Array.isArray(res.automations) ? res.automations : [];
 				const webhooks = Array.isArray(res.webhooks) ? res.webhooks : [];
 				const needs = Array.isArray(res.needs) ? res.needs : [];
-				setDetail({
-					bot: normalizedBot,
-					projectIds,
-					slugs: Array.isArray(res.slugs) ? res.slugs : [],
-					automations,
-					webhooks,
-					conversations: rawConversations,
-					runs: legacyRuns,
-					needs,
-					...(res.pauseStatus !== undefined ? { pauseStatus: res.pauseStatus } : {}),
-				});
+				setDetails((prev) => ({
+					...prev,
+					[botId]: {
+						bot: normalizedBot,
+						projectIds,
+						slugs: Array.isArray(res.slugs) ? res.slugs : [],
+						automations,
+						webhooks,
+						conversations: rawConversations,
+						runs: legacyRuns,
+						needs,
+						...(res.pauseStatus !== undefined ? { pauseStatus: res.pauseStatus } : {}),
+					},
+				}));
 				setBots((prev) => {
 					const idx = prev.findIndex((item) => item.id === normalizedBot.id);
-					const openNeedsCount = needs.filter((n) => n.status === "open").length;
+					// `needs` has at most 100 rows of any state, so only the server's own count of the open ones counts.
+					const openNeedsCount = normalizedBot.openNeedsCount ?? prev[idx]?.openNeedsCount;
 					const enriched: BotViewRecord = {
 						...normalizedBot,
-						openNeedsCount,
+						...(openNeedsCount !== undefined ? { openNeedsCount } : {}),
 						automationsCount: automations.length,
 						webhooksCount: webhooks.length,
 					};
-					return idx < 0 ? [enriched, ...prev] : prev.map((item, i) => (i === idx ? enriched : item));
+					return idx < 0 ? [...prev, enriched] : prev.map((item, i) => (i === idx ? enriched : item));
 				});
 			} catch (failure) {
-				if (detailSeqRef.current !== seq) return;
+				if (!current()) return;
 				if (isBotsCloudRequired(failure)) {
 					markCloudUnavailable();
-				} else {
+				} else if (shown()) {
 					setError(formatBotsError(failure, errorMessage));
 				}
 			} finally {
-				if (detailSeqRef.current === seq) setLoadingDetail(false);
+				if (current() && shown()) setLoadingDetail(false);
 			}
 		},
 		[api, cloudBotsAvailable, markCloudUnavailable],
@@ -321,7 +428,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		if (cloudBotsAvailable === false || latchedUnavailableApiRef.current === api) {
 			setBots([]);
 			setSelectedBotId(undefined);
-			setDetail(null);
+			setDetails({});
 			setError(null);
 			return;
 		}
@@ -340,15 +447,12 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	}, [api, cloudBotsAvailable, domain, refreshBotDetail, refreshBots]);
 
 	useEffect(() => {
-		if (!selectedBotId) {
-			setDetail(null);
-			setSelectedConversationId(undefined);
-			return;
-		}
 		setDeliveriesByWebhook(new Map());
-		setSelectedConversationId(undefined);
-		void refreshBotDetail(selectedBotId);
+		setLoadingDetail(false);
+		if (selectedBotId) void refreshBotDetail(selectedBotId);
 	}, [refreshBotDetail, selectedBotId]);
+
+	const detail = selectedBotId ? details[selectedBotId] : undefined;
 
 	// Keep legacy live run/need overlay support when fixtures/nodes provide botRuns/botNeeds.
 	const effectiveDetail = useMemo<BotDetailData | null>(() => {
@@ -364,7 +468,52 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		};
 	}, [detail, snapshot.nodes]);
 
-	const totalBotNeeds = useMemo(() => bots.reduce((sum, bot) => sum + (bot.openNeedsCount ?? 0), 0), [bots]);
+	const conversations = useMemo(
+		() =>
+			mergeBotConversations(
+				Object.entries(details).flatMap(([botId, entry]) =>
+					(entry.conversations ?? []).map((conv) => (conv.botId ? conv : { ...conv, botId })),
+				),
+				liveConversations?.conversations ?? [],
+			),
+		[details, liveConversations?.conversations],
+	);
+	const botConversations = useMemo(() => conversations.filter((conv) => conv.botId === selectedBotId), [conversations, selectedBotId]);
+
+	// A conversation that a detail still calls active and the complete live list no longer has was finished, archived or
+	// deleted. Only the server knows which, so that Bot is asked again, once for each such change.
+	const askedAgainRef = useRef(new Map<string, string>());
+	useEffect(() => {
+		if (!liveConversations?.complete) return;
+		const live = new Set(liveConversations.conversations.map((conv) => conv.id));
+		for (const [botId, entry] of Object.entries(details)) {
+			const gone = (entry.conversations ?? [])
+				.filter((conv) => conv.lifecycleState === "active" && !conv.archived && !live.has(conv.id))
+				.map((conv) => conv.id)
+				.sort()
+				.join(",");
+			if (askedAgainRef.current.get(botId) === gone) continue;
+			askedAgainRef.current.set(botId, gone);
+			if (gone) void refreshBotDetail(botId);
+		}
+	}, [details, liveConversations, refreshBotDetail]);
+
+	/** The chat behind `Chat` of each Bot. A Bot without one starts it with the first message. */
+	const homeConversationIds = useMemo(() => {
+		const ids = new Map<string, string>();
+		for (const bot of bots) {
+			const id = resolveHomeConversation(bot.id, conversations)?.id;
+			if (id) ids.set(bot.id, id);
+		}
+		return ids;
+	}, [bots, conversations]);
+
+	const selection = (selectedBotId && selections[selectedBotId]) || HOME;
+	const homeConversationId = selectedBotId ? homeConversationIds.get(selectedBotId) : undefined;
+	const selectedConversationId =
+		selection.kind === "conversation" ? selection.convId : selection.kind === "home" && detail ? homeConversationId : undefined;
+
+	const totalBotNeeds = useMemo(() => bots.reduce((sum, bot) => sum + selectBotNeeds(attention, bot).count, 0), [attention, bots]);
 
 	// --- Mutations -------------------------------------------------------------------------------------------
 
@@ -376,11 +525,11 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			try {
 				const created = normalizeBotRecord(await api.createBot(input));
-				setBots((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
+				setBots((prev) => [...prev.filter((b) => b.id !== created.id), created]);
 				linkedRef.current = undefined;
-				setSelectedConversationId(undefined);
+				setSettings(null);
+				choose(created.id, HOME);
 				setSelectedBotId(created.id);
-				setActiveTab("overview");
 				await refreshBotDetail(created.id);
 			} catch (failure) {
 				if (isBotsCloudRequired(failure)) {
@@ -390,7 +539,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				throw failure;
 			}
 		},
-		[api, cloudBotsAvailable, markCloudUnavailable, refreshBotDetail],
+		[api, choose, cloudBotsAvailable, markCloudUnavailable, refreshBotDetail],
 	);
 
 	const handleUpdateBot = useCallback(
@@ -398,12 +547,12 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const updated = normalizeBotRecord(await api.updateBot(botId, input));
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, ...updated } : b)));
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, bot: { ...prev.bot, ...updated } } : prev));
+			patchDetail(botId, (prev) => ({ ...prev, bot: { ...prev.bot, ...updated } }));
 			if (input.slug !== undefined) {
 				await refreshBotDetail(botId);
 			}
 		},
-		[api, refreshBotDetail],
+		[api, refreshBotDetail, patchDetail],
 	);
 
 	const handleDeleteBot = useCallback(
@@ -414,11 +563,11 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				const remaining = prev.filter((b) => b.id !== botId);
 				if (selectedBotIdRef.current === botId) {
 					setSelectedBotId(remaining[0]?.id);
-					setSelectedConversationId(undefined);
 				}
 				return remaining;
 			});
-			setDetail((prev) => (prev?.bot.id === botId ? null : prev));
+			setDetails(({ [botId]: _gone, ...rest }) => rest);
+			setSelections(({ [botId]: _gone, ...rest }) => rest);
 		},
 		[api],
 	);
@@ -428,14 +577,10 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const res = await api.pauseBot(botId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, paused: true, botEpoch: res.botEpoch } : b)));
-			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, bot: { ...prev.bot, paused: true, botEpoch: res.botEpoch }, pauseStatus: res.drainStatus }
-					: prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, bot: { ...prev.bot, paused: true, botEpoch: res.botEpoch }, pauseStatus: res.drainStatus }));
 			return res;
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleResumeBot = useCallback(
@@ -443,26 +588,24 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const res = await api.resumeBot(botId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, paused: false, botEpoch: res.botEpoch } : b)));
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, bot: { ...prev.bot, paused: false, botEpoch: res.botEpoch }, pauseStatus: null } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, bot: { ...prev.bot, paused: false, botEpoch: res.botEpoch }, pauseStatus: null }));
 			return res;
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleRefreshPauseStatus = useCallback(
 		async (botId: string): Promise<BotPauseDrainStatus> => {
 			const status = await api.botPauseStatus(botId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, paused: status.paused, botEpoch: status.botEpoch } : b)));
-			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, bot: { ...prev.bot, paused: status.paused, botEpoch: status.botEpoch }, pauseStatus: status }
-					: prev,
-			);
+			patchDetail(botId, (prev) => ({
+				...prev,
+				bot: { ...prev.bot, paused: status.paused, botEpoch: status.botEpoch },
+				pauseStatus: status,
+			}));
 			return status;
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleGrantProject = useCallback(
@@ -470,11 +613,9 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const res = await api.grantBotProject(botId, projectId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, projectIds: res.projectIds } : b)));
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleRevokeProject = useCallback(
@@ -482,11 +623,9 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			setError(null);
 			const res = await api.revokeBotProject(botId, projectId);
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, projectIds: res.projectIds } : b)));
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, projectIds: res.projectIds, bot: { ...prev.bot, projectIds: res.projectIds } }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleUndoMemory = useCallback(
@@ -495,68 +634,62 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			const res = await api.undoBotMemory(botId);
 			const patch = res.bot ? normalizeBotRecord(res.bot) : { memoryMd: res.memoryMd, hasUndo: res.hasUndo };
 			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, ...patch } : b)));
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, bot: { ...prev.bot, ...patch } } : prev));
+			patchDetail(botId, (prev) => ({ ...prev, bot: { ...prev.bot, ...patch } }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleCreateAutomation = useCallback(
 		async (botId: string, input: CreateBotAutomationRequest) => {
 			setError(null);
 			const created = await api.createBotAutomation(botId, input);
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, automations: [...prev.automations, created] } : prev));
+			patchDetail(botId, (prev) => ({ ...prev, automations: [...prev.automations, created] }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleUpdateAutomation = useCallback(
 		async (botId: string, autoId: string, input: UpdateBotAutomationRequest) => {
 			setError(null);
 			const updated = await api.updateBotAutomation(botId, autoId, input);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, automations: prev.automations.map((a) => (a.id === autoId ? updated : a)) } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, automations: prev.automations.map((a) => (a.id === autoId ? updated : a)) }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleDeleteAutomation = useCallback(
 		async (botId: string, autoId: string) => {
 			setError(null);
 			await api.deleteBotAutomation(botId, autoId);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, automations: prev.automations.filter((a) => a.id !== autoId) } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, automations: prev.automations.filter((a) => a.id !== autoId) }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleCreateWebhook = useCallback(
 		async (botId: string, input: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> => {
 			setError(null);
 			const res = await api.createBotWebhook(botId, input);
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, webhooks: [...prev.webhooks, res.webhook] } : prev));
+			patchDetail(botId, (prev) => ({ ...prev, webhooks: [...prev.webhooks, res.webhook] }));
 			return res;
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleUpdateWebhook = useCallback(
 		async (botId: string, hookId: string, input: UpdateBotWebhookRequest) => {
 			setError(null);
 			const updated = await api.updateBotWebhook(botId, hookId, input);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, webhooks: prev.webhooks.map((w) => (w.id === hookId ? updated : w)) } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, webhooks: prev.webhooks.map((w) => (w.id === hookId ? updated : w)) }));
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleDeleteWebhook = useCallback(
 		async (botId: string, hookId: string) => {
 			setError(null);
 			await api.deleteBotWebhook(botId, hookId);
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, webhooks: prev.webhooks.filter((w) => w.id !== hookId) } : prev));
+			patchDetail(botId, (prev) => ({ ...prev, webhooks: prev.webhooks.filter((w) => w.id !== hookId) }));
 			setDeliveriesByWebhook((prev) => {
 				if (!prev.has(hookId)) return prev;
 				const next = new Map(prev);
@@ -564,19 +697,17 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				return next;
 			});
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleRotateWebhook = useCallback(
 		async (botId: string, hookId: string): Promise<BotWebhookSecretResponse> => {
 			setError(null);
 			const res = await api.rotateBotWebhook(botId, hookId);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, webhooks: prev.webhooks.map((w) => (w.id === hookId ? res.webhook : w)) } : prev,
-			);
+			patchDetail(botId, (prev) => ({ ...prev, webhooks: prev.webhooks.map((w) => (w.id === hookId ? res.webhook : w)) }));
 			return res;
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	const handleLoadDeliveries = useCallback(
@@ -593,63 +724,69 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 	);
 
 	const handleResolveNeed = useCallback(
-		async (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => {
+		async (botId: string, itemId: string, action: AttentionResolveAction, text?: string) => {
 			setError(null);
-			const existingNeed = detailRef.current?.bot.id === botId ? detailRef.current.needs.find((n) => n.id === needId) : undefined;
-			const existingKind = String((existingNeed as { kind?: string } | undefined)?.kind ?? "");
-			const trimmedNote = resolution?.trim() || undefined;
-			const action =
-				status === "dismissed"
-					? existingKind === "host_approval"
-						? "deny"
-						: "dismiss"
-					: existingKind === "host_approval" || existingKind === "bot_memory_proposal"
-						? "approve"
-						: existingKind === "bot_question"
-							? "answer"
-							: "resolve";
-			const res = await api.resolveAttention(needId, {
-				action,
-				...(action === "deny" && trimmedNote ? { reason: trimmedNote } : {}),
-				...(action === "answer" && trimmedNote ? { answer: trimmedNote, resolution: trimmedNote } : {}),
-				...(action !== "deny" && action !== "answer" && trimmedNote ? { resolution: trimmedNote } : {}),
-			});
+			const request = resolveRequest(action, text);
+			const feed = attentionRef.current;
+			const known = detailsRef.current[botId]?.needs.find((need) => need.id === itemId);
+			const res = feed ? await feed.resolve(itemId, request) : await api.resolveAttention(itemId, request);
 			const item = res?.item;
-			const nextStatus: BotNeedRecord["status"] =
-				item?.state === "open" ? "open" : item?.state === "dismissed" || item?.state === "denied" ? "dismissed" : status;
-			const resolved: BotNeedRecord = {
-				...(existingNeed ?? {
-					id: item?.id ?? needId,
-					botId,
-					kind: (item?.kind ?? existingKind ?? "proposal") as BotNeedRecord["kind"],
-					title: item?.title ?? "",
-					body: item?.body ?? "",
-					status: nextStatus,
-					createdAt: item?.createdAt ?? Date.now(),
-				}),
-				status: nextStatus,
-				resolution: item?.resolution ?? trimmedNote ?? existingNeed?.resolution ?? null,
+			const state =
+				item?.state ?? (action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved");
+			if (state === "open") return;
+			// A row of today's server has `state` beside `status`, and both have to say the same.
+			const closed = {
+				state,
+				status: state === "dismissed" || state === "denied" ? ("dismissed" as const) : ("resolved" as const),
+				resolution: item?.resolution ?? request.resolution ?? request.reason ?? known?.resolution ?? null,
 				resolvedAt: item?.resolvedAt ?? Date.now(),
 			};
-			setDetail((prev) => {
-				if (!prev || prev.bot.id !== botId) return prev;
-				const exists = prev.needs.some((n) => n.id === needId);
-				const nextNeeds = exists ? prev.needs.map((n) => (n.id === needId ? resolved : n)) : mergeBotNeeds(prev.needs, [resolved], 200);
-				const openCount = nextNeeds.filter((n) => n.status === "open").length;
-				setBots((list) => list.map((b) => (b.id === botId ? { ...b, openNeedsCount: openCount } : b)));
-				return { ...prev, needs: nextNeeds };
-			});
+			patchDetail(botId, (prev) => ({
+				...prev,
+				needs: prev.needs.map((need) => (need.id === itemId ? { ...need, ...closed } : need)),
+			}));
+			// One item less, whatever part of them this page holds. The next answer of the server brings its own count.
+			setBots((list) =>
+				list.map((bot) => (bot.id === botId ? { ...bot, openNeedsCount: Math.max(0, (bot.openNeedsCount ?? 0) - 1) } : bot)),
+			);
 		},
-		[api],
+		[api, patchDetail],
 	);
 
 	// --- Cloud Bot v2 direct ConversationDO execution --------------------------------------------------------
 
+	/** A conversation that this page created, at once in every list of the Bot. */
+	const handleConversationCreated = useCallback(
+		(botId: string, conv: CloudConversationSummary) => {
+			const created: CloudConversationSummary = { ...conv, botId: conv.botId ?? botId, ownerKind: conv.ownerKind ?? "bot_persistent" };
+			patchDetail(botId, (prev) => ({
+				...prev,
+				conversations: [created, ...(prev.conversations ?? []).filter((item) => item.id !== created.id)],
+			}));
+			liveRef.current?.add(created);
+		},
+		[patchDetail],
+	);
+
+	/** What an open chat learned of its conversation from its own stream. */
+	const handleConversationUpdated = useCallback(
+		(botId: string, conv: BotConversationSummary) => {
+			patchDetail(botId, (prev) => {
+				const known = prev.conversations ?? [];
+				// The chat may have found a home chat on the server that no list has yet.
+				if (!known.some((item) => item.id === conv.id)) return { ...prev, conversations: [conv, ...known] };
+				return { ...prev, conversations: known.map((item) => (item.id === conv.id ? { ...item, ...conv } : item)) };
+			});
+			liveRef.current?.update(conv);
+		},
+		[patchDetail],
+	);
+
 	const handleStartBotConversation = useCallback(
 		async (botId: string, input: BotChatSpawnInput): Promise<CloudConversationDetail> => {
 			setError(null);
-			const targetBot =
-				(detailRef.current?.bot.id === botId ? detailRef.current.bot : undefined) ?? botsRef.current.find((b) => b.id === botId);
+			const choice = choicesRef.current.get(botId);
+			const targetBot = detailsRef.current[botId]?.bot ?? botsRef.current.find((b) => b.id === botId);
 			const fallbackModel =
 				!input.provider && !input.model ? resolveBotChatModelSelection(targetBot?.defaultModel, cloudProvidersRef.current, undefined) : {};
 			const resolvedProvider = input.provider ?? fallbackModel.provider;
@@ -666,13 +803,9 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 				...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
 				...(input.language ? { language: input.language } : {}),
 			});
-			const summary = toConversationSummary(created, botId);
-			setDetail((prev) => {
-				if (!prev || prev.bot.id !== botId) return prev;
-				const nextConvs = [summary, ...(prev.conversations ?? []).filter((c) => c.id !== created.id)];
-				return { ...prev, conversations: nextConvs };
-			});
-			setSelectedConversationId(created.id);
+			handleConversationCreated(botId, created);
+			// Whoever went elsewhere in this Bot meanwhile stays there.
+			if (choicesRef.current.get(botId) === choice) choose(botId, { kind: "conversation", convId: created.id });
 			if (input.message.trim()) {
 				const images = toCloudImages(input.images);
 				await cloudClient.sendMessage(created.id, {
@@ -684,7 +817,7 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 			}
 			return created;
 		},
-		[cloudClient],
+		[choose, cloudClient, handleConversationCreated],
 	);
 
 	const handleSpawnBotChat = useCallback(
@@ -694,52 +827,34 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		[handleStartBotConversation],
 	);
 
-	const handleTriggerRun = useCallback(
-		async (
-			botId: string,
-			input: {
-				automationId?: string;
-				triggerKind?: BotRunTriggerKind;
-				prompt?: string;
-				webhookAgain?: { needId: string; deliveryId: string };
-			},
-		) => {
+	/**
+	 * Runs a schedule now, in a conversation of its own beside the home chat. The server has no route that runs an
+	 * automation, so this is a chat of the owner with its prompt, under the rules of a chat. A `look_around` is refused.
+	 */
+	const handleRunAutomation = useCallback(
+		async (botId: string, automationId: string) => {
 			setError(null);
-			const current = detailRef.current;
-			const targetBot = (current && current.bot.id === botId ? current.bot : undefined) ?? botsRef.current.find((b) => b.id === botId);
-			const auto =
-				current && current.bot.id === botId && input.automationId
-					? current.automations.find((a) => a.id === input.automationId)
-					: undefined;
-			const modelDefaults = resolveBotChatModelSelection(targetBot?.defaultModel, cloudProvidersRef.current, undefined);
-			const defaultThinking = isThinkingLevel(targetBot?.defaultThinking) ? targetBot.defaultThinking : undefined;
-			const prompt = input.prompt?.trim() || auto?.prompt?.trim() || `Run ${auto?.name || input.triggerKind || "scheduled task"}`;
+			const current = detailsRef.current[botId];
+			const auto = current?.automations.find((item) => item.id === automationId);
+			if (!auto) throw new Error("This automation no longer exists.");
+			if (auto.triggerKind === "look_around") {
+				throw new Error("A look around runs only on its schedule. Started by hand, it would not stay read-only.");
+			}
+			if (!canRunByHand(auto)) throw new Error("This automation cannot be run by hand.");
+			const prompt = auto.prompt.trim();
+			if (!prompt) throw new Error("This automation has no prompt to run.");
 			await handleStartBotConversation(botId, {
 				message: prompt,
-				...(auto?.name ? { name: auto.name } : {}),
-				...(auto?.projectId ? { projectId: auto.projectId } : {}),
-				...(modelDefaults.provider ? { provider: modelDefaults.provider } : {}),
-				...(modelDefaults.modelId ? { model: modelDefaults.modelId } : {}),
-				...(defaultThinking ? { thinking: defaultThinking } : {}),
+				name: auto.name,
+				...(auto.projectId ? { projectId: auto.projectId } : {}),
 			});
-			setActiveTab("chat");
 		},
 		[handleStartBotConversation],
 	);
 
-	const handleStopRun = useCallback(
-		async (botId: string, convId: string) => {
-			setError(null);
-			await cloudClient.sendCommand(convId, { type: "abort" });
-			setDetail((prev) => {
-				if (!prev || prev.bot.id !== botId) return prev;
-				return {
-					...prev,
-					conversations: (prev.conversations ?? []).map((c) => (c.id === convId ? { ...c, status: "interrupted" } : c)),
-				};
-			});
-		},
-		[cloudClient],
+	const handleTriggerRun = useCallback(
+		(botId: string, input: { automationId?: string }) => handleRunAutomation(botId, input.automationId ?? ""),
+		[handleRunAutomation],
 	);
 
 	return {
@@ -748,16 +863,25 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		selectedBotId,
 		setSelectedBotId: selectBot,
 		selectedConversationId,
-		setSelectedConversationId,
+		/** What an empty chat becomes with its first message: the home chat, or one more. */
+		draftIntent: selection.kind === "new" ? ("new" as const) : ("home" as const),
+		selectConversation,
+		openHomeChat,
 		openBot,
 		openBotConversation,
-		activeTab,
-		setActiveTab,
+		homeConversationIds,
+		conversations,
+		botConversations,
+		switcherOpen,
+		setSwitcherOpen,
+		openSwitcher,
+		settingsTarget: settings && settings.botId === selectedBotId ? settings.target : null,
+		setSettingsTarget,
 		detail: effectiveDetail,
 		deliveriesByWebhook,
 		totalBotNeeds,
 		loadingList,
-		loadingDetail,
+		loadingDetail: loadingDetail || Boolean(selectedBotId && !detail && !error),
 		cloudUnavailable,
 		cloudUnavailableMessage,
 		error,
@@ -786,8 +910,10 @@ export function useBotsWorkspace({ api, client: _client, snapshot, domain, cloud
 		handleLoadDeliveries,
 		handleResolveNeed,
 		handleStartBotConversation,
+		handleConversationCreated,
+		handleConversationUpdated,
 		handleTriggerRun,
-		handleStopRun,
+		handleRunAutomation,
 		handleSpawnBotChat,
 	};
 }

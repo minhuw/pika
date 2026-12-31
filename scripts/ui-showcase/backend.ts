@@ -10,6 +10,8 @@ import { FakeNode } from "../../apps/web/tests/support/fakeNode";
 import { wireFakeNodeRpc } from "../../apps/web/tests/support/workspace";
 import { toBase64Url } from "../../apps/web/src/nodes/contract";
 import { SEED_MODEL_CATALOG } from "../../apps/web/src/nodes/workspace/hud/modelCatalogClient";
+import { needRecordOf } from "../../apps/web/src/dev/designBotsFixtures";
+import type { CloudConversationDetail, CloudConversationTools } from "../../apps/web/src/lib/cloud";
 import { buildShowcaseData, type ShowcaseData, type ShowcaseNodeSpec } from "./fixtures";
 import { buildLatexPreviewPdf } from "./latex-preview";
 
@@ -212,6 +214,11 @@ for (const view of VIEWS) {
 	},
 };
 
+/** `capture.mjs` sets it on the page of View 06. Only that page sees the machine with the agents of a Bot. */
+const BOTS_VIEW_COOKIE = "pika-showcase-view=bots";
+const isBotsView = (request: Request): boolean =>
+	(request.headers.get("cookie") ?? "").split(";").some((part) => part.trim() === BOTS_VIEW_COOKIE);
+
 function showcaseFileOf(path: string): { head: string; index: string; working: string } | undefined {
 	for (const [relative, file] of Object.entries(SHOWCASE_FILES)) {
 		if (path === relative || path.endsWith(`/${relative}`)) return file;
@@ -252,6 +259,9 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 
 	const connections = new Map<string, NodeConnection>();
 	const pins: PinSeed[] = [];
+	const botsViewNodes = new Set(data.nodes.filter((spec) => spec.botsViewOnly).map((spec) => spec.id));
+	/** Every page asks for the pins before it opens its socket, and the socket's own request does not reach this file. */
+	let botsViewLoaded = false;
 
 	for (const spec of data.nodes) {
 		const fake = await FakeNode.create(spec.id);
@@ -678,6 +688,16 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 	// --- Dynamic HTTP routes ---------------------------------------------------------------------------
 	const attentionState = new Map(data.attention.map((item) => [item.itemId, { ...item }]));
 	let attentionSeq = Math.max(...data.attention.map((item) => item.attentionSeq));
+	const conversationByIdempotencyKey = new Map<string, string>();
+	/** The feed, `GET /bots` and `GET /bots/:id` all count these rows, so they cannot disagree. */
+	const attentionOf = (botId: string) => [...attentionState.values()].filter((item) => item.botId === botId);
+	const botView = (detail: ShowcaseData["bots"][number]) => ({
+		...detail.bot,
+		projectIds: detail.projectIds ?? [],
+		openNeedsCount: attentionOf(detail.bot.id).filter((item) => item.state === "open").length,
+		automationsCount: detail.automations.length,
+		webhooksCount: detail.webhooks.length,
+	});
 	const providerState = data.settingsProviders as {
 		vaultConfigured: boolean;
 		revision: number;
@@ -715,7 +735,15 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 
 		if (parts[0] === "attention") {
 			if (parts.length === 1 && method === "GET") {
-				const items = [...attentionState.values()];
+				const query = url.searchParams;
+				const since = Number(query.get("sinceSeq") ?? 0);
+				const items = [...attentionState.values()].filter(
+					(item) =>
+						item.attentionSeq > since &&
+						(!query.has("state") || item.state === query.get("state")) &&
+						(!query.has("botId") || item.botId === query.get("botId")) &&
+						(!query.has("kind") || item.kind === query.get("kind")),
+				);
 				return json({ attentionSeq, items, closed: [], hasMore: false });
 			}
 			if (parts.length === 3 && parts[2] === "resolve" && method === "POST") {
@@ -724,9 +752,11 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 				const req = await body();
 				const action = String(req.action ?? "resolve");
 				attentionSeq += 1;
-				item.state = action === "dismiss" ? "dismissed" : "resolved";
+				item.state = action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "completed" : "resolved";
+				item.status = item.state;
 				item.attentionSeq = attentionSeq;
 				item.updatedAt = Date.now();
+				item.resolvedAt = item.updatedAt;
 				return json({ ok: true, attentionSeq, item, alreadyResolved: false });
 			}
 			if (parts.length === 2 && parts[1] === "ack" && method === "POST") {
@@ -734,6 +764,11 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 				const ackedSeq = Number(req.attentionSeq ?? attentionSeq);
 				return json({ ok: true, ackedSeq });
 			}
+		}
+
+		if (parts[0] === "nodes" && parts.length === 1 && method === "GET" && !isBotsView(request)) {
+			const all = (await (await fakeServer.fetch(url.href)).json()) as { items: { id: string }[] };
+			return json({ items: all.items.filter((item) => !botsViewNodes.has(item.id)) });
 		}
 
 		if (parts[0] === "workspace" && parts[1] === "projects" && parts.length === 2 && method === "GET") {
@@ -764,38 +799,51 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 
 		if (parts[0] === "bots") {
 			if (parts.length === 1 && method === "GET") {
-				return json({
-					bots: data.bots.map((detail) => ({
-						...detail.bot,
-						projectIds: detail.projectIds ?? detail.bot.projectIds ?? [],
-						openNeedsCount: detail.needs.filter((need) => need.status === "open").length,
-						automationsCount: detail.automations.length,
-						webhooksCount: detail.webhooks.length,
-					})),
-				});
+				return json({ bots: data.bots.map(botView) });
 			}
 			const detail = data.bots.find((item) => item.bot.id === parts[1]);
 			if (detail) {
 				if (parts.length === 2 && method === "GET") {
+					// Like the server: every run of a Bot is a conversation, so both names hold the same rows.
+					const conversations = data.cloud.conversations.filter((item) => item.botId === detail.bot.id);
 					return json({
-						bot: { ...detail.bot, projectIds: detail.projectIds ?? detail.bot.projectIds ?? [] },
-						projectIds: detail.projectIds ?? detail.bot.projectIds ?? [],
+						bot: botView(detail),
+						projectIds: detail.projectIds ?? [],
 						slugs: detail.slugs ?? [],
 						automations: detail.automations,
 						webhooks: detail.webhooks,
-						conversations: detail.conversations ?? [],
-						runs: detail.runs,
-						needs: detail.needs,
-						...(detail.pauseStatus !== undefined ? { pauseStatus: detail.pauseStatus } : {}),
+						conversations,
+						runs: conversations,
+						needs: attentionOf(detail.bot.id).map(needRecordOf),
+						pauseStatus: detail.pauseStatus ?? null,
 					});
 				}
-				if (parts.length === 3 && parts[2] === "runs" && method === "GET") return json({ runs: detail.runs });
-				if (parts.length === 3 && parts[2] === "needs" && method === "GET") return json({ needs: detail.needs });
+				if (parts.length === 3 && parts[2] === "runs" && method === "GET") {
+					return json({ runs: data.cloud.conversations.filter((item) => item.botId === detail.bot.id) });
+				}
+				if (parts.length === 3 && parts[2] === "needs" && method === "GET") {
+					return json({ needs: attentionOf(detail.bot.id).map(needRecordOf) });
+				}
 				if (parts.length === 3 && parts[2] === "pause-status" && method === "GET") {
-					return json({ paused: Boolean(detail.bot.paused), botEpoch: detail.bot.botEpoch ?? 1, inFlight: 0, pendingTriggerCount: 0 });
+					if (detail.pauseStatus) return json(detail.pauseStatus);
+					return json({
+						status: "running",
+						botId: detail.bot.id,
+						paused: false,
+						botEpoch: detail.bot.botEpoch ?? 1,
+						pauseCommitted: false,
+						cascadeDrained: false,
+						cloudDrained: true,
+						pendingCloudAborts: [],
+						connectedControlNodesAcked: true,
+						pendingConnectedNodes: [],
+						ackedNodeIds: [],
+						knownNodeIds: [],
+						offlineNodes: [],
+					});
 				}
 				if (parts.length === 5 && parts[2] === "webhooks" && parts[4] === "deliveries" && method === "GET") {
-					return json({ deliveries: [] });
+					return json({ deliveries: data.botDeliveries[parts[3]!] ?? [] });
 				}
 			}
 			return json({ error: "not_found" }, 404);
@@ -828,14 +876,62 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 			}
 			if (parts[1] === "conversations") {
 				if (parts.length === 2 && method === "GET") {
-					return json({ items: data.cloud.conversations, nextCursor: null });
+					const query = url.searchParams;
+					const bots = query.get("owner") === "bot";
+					const archived = query.get("archived");
+					const items = data.cloud.conversations
+						.filter(
+							(item) =>
+								(item.lifecycleState === "active" || item.lifecycleState === "sealed") &&
+								(item.ownerKind ?? "human").startsWith("bot_") === bots &&
+								(archived === null || item.archived === (archived === "true")),
+						)
+						.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+					return json({ items, nextCursor: null });
+				}
+				if (parts.length === 2 && method === "POST") {
+					const { tools, name, ...config } = (await body()) as Partial<Omit<CloudConversationDetail, "tools">> & {
+						tools?: Partial<CloudConversationTools>;
+					};
+					const key = request.headers.get("idempotency-key") ?? "";
+					const known = data.cloud.conversations.find((item) => item.id === conversationByIdempotencyKey.get(key));
+					if (known) return json(known);
+					const now = Date.now();
+					const id = `cc_new_${data.cloud.conversations.length + 1}`;
+					const created: CloudConversationDetail = {
+						dataAccessMode: "unrestricted",
+						provider: "magpie",
+						model: "claude-sonnet-5-5",
+						ownerKind: "human",
+						trustClass: "owner_trusted",
+						...config,
+						id,
+						lifecycleState: "active",
+						name: name ?? null,
+						nameSource: name ? "owner" : "auto",
+						tools: { memory: true, web: false, mcp: false, ...tools },
+						sessionId: `sess_${id}`,
+						pinned: false,
+						archived: false,
+						status: "idle",
+						lastError: null,
+						archiveState: "ok",
+						createdAt: now,
+						updatedAt: now,
+						lastTurnAt: null,
+					};
+					data.cloud.conversations.push(created);
+					if (key) conversationByIdempotencyKey.set(key, id);
+					return json(created, 201);
 				}
 				const conv = data.cloud.conversations.find((item) => item.id === parts[2]);
 				if (conv) {
 					if (parts.length === 3 && method === "GET") return json(conv);
 					if (parts.length === 3 && method === "PATCH") {
-						const patch = await body();
-						Object.assign(conv, patch);
+						const { tools, ...patch } = (await body()) as Partial<Omit<CloudConversationDetail, "tools">> & {
+							tools?: Partial<CloudConversationTools>;
+						};
+						Object.assign(conv, patch, { tools: { ...conv.tools, ...tools }, updatedAt: Date.now() });
 						return json(conv);
 					}
 					if (parts.length === 4 && parts[3] === "messages" && method === "GET") {
@@ -959,7 +1055,10 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 
 	const fetchImpl = async (request: Request): Promise<Response> => {
 		const url = new URL(request.url);
-		if (url.pathname === "/__showcase/pins") return json(pins);
+		if (url.pathname === "/__showcase/pins") {
+			botsViewLoaded = isBotsView(request);
+			return json(pins.filter((pin) => botsViewLoaded || !botsViewNodes.has(pin.node)));
+		}
 		const custom = await handleApi(request, url);
 		if (custom) return custom;
 		const method = request.method.toUpperCase();
@@ -996,16 +1095,18 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 		});
 		send({
 			type: "nodes",
-			items: data.nodes.map((spec) => ({
-				id: spec.id,
-				name: spec.name,
-				host: spec.host,
-				online: spec.online,
-				version: "0.12.0",
-				publicKey: pins.find((pin) => pin.node === spec.id)?.publicKey,
-				connectedAt: spec.online ? Date.now() - 3 * 3_600_000 : undefined,
-				documentAccess: true,
-			})),
+			items: data.nodes
+				.filter((spec) => botsViewLoaded || !spec.botsViewOnly)
+				.map((spec) => ({
+					id: spec.id,
+					name: spec.name,
+					host: spec.host,
+					online: spec.online,
+					version: "0.12.0",
+					publicKey: pins.find((pin) => pin.node === spec.id)?.publicKey,
+					connectedAt: spec.online ? Date.now() - 3 * 3_600_000 : undefined,
+					documentAccess: true,
+				})),
 		});
 
 		socket.onMessage((raw) => {

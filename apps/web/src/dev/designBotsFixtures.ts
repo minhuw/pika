@@ -1,591 +1,851 @@
-import type { BotConversationSummary, CloudBotAutomation, CloudBotWebhook } from "../lib/api";
-import type { BotSlugEntry } from "../lib/types";
+import type { BotConversationSummary, CloudBotAutomation } from "../lib/api";
+import type { CloudConversationDetail, CloudMessageEntry } from "../lib/cloud";
+import type { BotPauseDrainStatus } from "../lib/types";
 import type { AgentThreadState } from "../nodes/client";
-import type { AgentInfo, BotNeedRecord, BotRunRecord, BotWebhookDeliveryRecord } from "../nodes/contract";
+import type { AgentInfo, AttentionItem, BotNeedRecord, BotWebhookDeliveryRecord } from "../nodes/contract";
 import type { BotDetailData, BotViewRecord } from "../nodes/workspace/BotsView";
 
-function msAgo(minutesAgo: number): number {
-	return Date.now() - minutesAgo * 60_000;
-}
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
-function msAhead(minutesAhead: number): number {
-	return Date.now() + minutesAhead * 60_000;
-}
+const PIKA_DEV = "bot_pika_dev";
+const CI_WATCHER = "bot_ci_watcher";
+const RELEASE_TRAIN = "bot_release_train";
+const PAPER_REVIEWER = "bot_paper_reviewer";
+const ONCALL_TRIAGE = "bot_oncall_triage";
+
+const HOME_CHAT = "cc_dev_home";
+const PIN_BIOME_CHAT = "cc_dev_pin_biome";
+const MAIN_PUSH_HOOK = "wh_gh_main_push";
+const MODEL = "claude-sonnet-5-5";
+/** Below the server that shows it, so it is a link into the app. */
+const RELEASE_NOTES_URL = "/workspace/documents/doc_release_spec";
 
 export interface DesignBotsFixture {
+	/** By Bot id, in the server's order (oldest first). */
 	details: Record<string, BotDetailData>;
 	deliveriesByWebhook: Record<string, BotWebhookDeliveryRecord[]>;
+	/** The agents that Pika Dev's home chat waits for. */
 	botAgents: readonly AgentInfo[];
 	botThreads: ReadonlyMap<string, AgentThreadState>;
+	/** The open items of all Bots, as the live feed sends them. Each Bot's needs and count come from here. */
+	attention: readonly AttentionItem[];
+	conversations: readonly CloudConversationDetail[];
+	messages: Readonly<Record<string, CloudMessageEntry[]>>;
 }
 
-const RELEASE_SHEPHERD_SOUL = `# Release Shepherd
+const PIKA_DEV_SOUL = `# Pika Dev
 
-You are the release readiness bot for the Pika monorepo.
+You look after the Pika monorepo.
 
 ## Responsibilities
-- Watch pushes to \`main\`, release tags, and nightly build health.
-- Keep verification crisp: run \`pnpm run lint\`, \`pnpm run typecheck\`, \`pnpm run test:gates\`, and Rust clippy before suggesting a tag.
-- Never push directly or merge branches — prepare isolated proposal worktrees and surface a concise **Needs you** item when human sign-off is needed.
+- Watch pushes to main, release tags, and nightly build health.
+- Run lint, typecheck, the design gates, and Rust clippy before you suggest a tag.
+- Never push or merge. Prepare fixes in isolated worktrees and ask when a person has to decide.
 
 ## Voice
-Short, factual, and scannable. Put exact failing commands, commit hashes, and diffs first.`;
+Short and factual. Failing commands, commit hashes, and diffs first.`;
 
-const RELEASE_SHEPHERD_MEMORY = `## Verified project conventions
-- \`packages/agent-modules/pika/index.ts\` must stay strictly last in \`manifest.ts\`.
-- \`workers/pika-edge\` targets \`wasm32-unknown-unknown\`; always verify \`pnpm run worker:check\` before cutting a tag.
-- Webhooks from GitHub Actions arrive with \`X-Hub-Signature-256\`; clock skew > 300s is rejected by the edge verifier.
+const CI_WATCHER_SOUL = `# CI Watcher
 
-## Recent release notes
-- 2026-12-06: \`v0.4.1\` shipped cleanly after fixing SQLite WAL checkpoint contention under burst webhook ingestion.
-- 2026-12-08: Observed intermittent 2s delay on macOS Keychain lookup after host sleep; retry once before marking run failed.`;
+Check node heartbeats, disk headroom, and backup freshness. Never change files or restart processes. Report the host, the number, and the command that shows it.`;
 
-const WATCHDOG_SOUL = `# Infra Watchdog
+const RELEASE_TRAIN_SOUL = `# Release Train
 
-You perform read-only checks on node heartbeats, disk headroom, and SQLite backup freshness across the fleet.
+Cut release candidates, draft the notes, and check the tag gates. Hold a tag while anything on the checklist is open.`;
 
-## Guardrails
-- Strictly \`read-only\`. Never mutate files, restart processes, or run write commands.
-- Escalate concrete anomalies to **Needs you** with exact host, metric, and reproduction command.`;
+const PAPER_REVIEWER_SOUL = `# Paper Reviewer
 
-const WATCHDOG_MEMORY = `## Fleet baseline
-- \`mac-studio\`: primary build host, 2 TB NVMe, ~42% free.
-- \`gpu-dev-01\`: remote Linux CUDA node (\`10.0.14.8\`), sleeps after 4h idle when no jobs run.`;
+Review LaTeX edits, check citations and table numbers against the results, and propose tighter wording. Do not edit the text directly.`;
 
-const GARDENER_SOUL = `# Docs Gardener
+const ONCALL_TRIAGE_SOUL = `# Oncall Triage
 
-Keep specs under \`docs/specs/\` aligned with CLI flags and wire protocol types. Propose small doc PRs when drift appears.`;
+Read production alerts, find the deploy that caused them, and hand over with a command that reproduces the failure.`;
 
-const GARDENER_MEMORY = `## Watched specs
-- \`docs/specs/NODE.md\`
-- \`docs/specs/BOTS.md\`
-- \`docs/specs/DESIGN_SYSTEM.md\``;
+/** The next time this clock shows `hour`, so that a schedule always reads `9 AM` and never a weekday. */
+function nextAtHour(now: number, hour: number): number {
+	const next = new Date(now);
+	next.setHours(hour, 0, 0, 0);
+	if (next.getTime() <= now) next.setDate(next.getDate() + 1);
+	return next.getTime();
+}
 
-export function buildDesignBotsFixture(home: string): DesignBotsFixture {
-	const releaseBot: BotViewRecord = {
-		id: "bot_release_shepherd",
-		slug: "release-shepherd",
-		name: "Release Shepherd",
-		description: "Verifies main branch health, triages CI webhooks, and stages release proposals.",
-		hostNodeId: "mac-studio",
-		hostGeneration: 3,
-		previousHostNodeId: "gpu-dev",
-		hostMovedAt: msAgo(1_920),
-		soulMd: RELEASE_SHEPHERD_SOUL,
-		memoryMd: RELEASE_SHEPHERD_MEMORY,
-		hasUndo: true,
+function botRecord(
+	now: number,
+	overrides: Pick<BotViewRecord, "id" | "slug" | "name" | "description" | "soulMd"> & Partial<BotViewRecord> & { ageDays: number },
+): BotViewRecord {
+	const { ageDays, ...rest } = overrides;
+	return {
+		botId: rest.id,
 		preset: "proposer",
-		paused: false,
-		botEpoch: 2,
-		projectIds: ["proj_pika"],
 		permissionMode: "propose-only",
-		defaultModel: "claude-sonnet-5-5",
-		defaultThinking: "medium",
-		defaultCwd: `${home}/Code/pika`,
-		chatrooms: ["ops-release", "pika-core"],
-		lookAround: {
-			enabled: true,
-			scheduleSpec: "0 */4 * * *",
-			timezone: "America/Los_Angeles",
-			targets: ["crates/pika-server", "apps/web/src/nodes"],
-			maxProposalsPerDay: 4,
-			lastRunAt: msAgo(185),
-		},
-		memoryUpkeep: {
-			enabled: true,
-			scheduleSpec: "0 3 * * *",
-			timezone: "UTC",
-			lastRunAt: msAgo(840),
-		},
 		enabled: true,
-		revision: 12,
-		createdAt: msAgo(18_400),
-		updatedAt: msAgo(14),
-		openNeedsCount: 2,
-		automationsCount: 2,
-		webhooksCount: 2,
-	};
-
-	const watchdogBot: BotViewRecord = {
-		id: "bot_infra_watchdog",
-		slug: "infra-watchdog",
-		name: "Infra Watchdog",
-		description: "Read-only fleet health, disk headroom, and backup auditor.",
-		hostNodeId: "gpu-dev",
-		hostGeneration: 1,
-		soulMd: WATCHDOG_SOUL,
-		memoryMd: WATCHDOG_MEMORY,
-		hasUndo: false,
-		preset: "reader",
 		paused: false,
 		botEpoch: 1,
-		projectIds: [],
-		permissionMode: "read-only",
-		defaultModel: "gpt-6.2-astra",
-		defaultThinking: "low",
-		defaultCwd: `${home}/Code/infra`,
-		chatrooms: ["ops-alerts"],
-		lookAround: {
-			enabled: false,
-			scheduleSpec: "0 */6 * * *",
-			timezone: "UTC",
-			targets: [],
-			maxProposalsPerDay: 2,
-		},
-		memoryUpkeep: {
-			enabled: true,
-			scheduleSpec: "0 4 * * *",
-			timezone: "UTC",
-		},
+		hostGeneration: 1,
+		revision: 1,
+		defaultModel: MODEL,
+		defaultThinking: "high",
+		budgetPeriod: "monthly",
+		blockUnpricedModels: false,
+		createdAt: now - ageDays * DAY,
+		updatedAt: now - 2 * DAY,
+		...rest,
+	};
+}
+
+/** A Bot's conversation as the server sends it. `ago` is the time since its last turn. */
+function conversation(
+	now: number,
+	overrides: Partial<CloudConversationDetail> & { id: string; botId: string; name: string; ago: number },
+): CloudConversationDetail {
+	const { ago, ...rest } = overrides;
+	return {
+		lifecycleState: "active",
+		dataAccessMode: "unrestricted",
+		nameSource: "auto",
+		provider: "magpie",
+		model: MODEL,
+		thinking: "high",
+		serviceTier: "standard",
+		language: null,
+		tools: { memory: true, web: true, mcp: true, browser: false },
+		sessionId: `sess_${rest.id}`,
+		pinned: false,
+		archived: false,
+		status: "idle",
+		lastError: null,
+		archiveState: "ok",
+		createdAt: now - ago - 3 * MINUTE,
+		updatedAt: now - ago,
+		lastTurnAt: now - ago,
+		projectId: null,
+		ownerKind: "bot_persistent",
+		trustClass: "owner_trusted",
+		logicalKey: null,
+		...rest,
+	};
+}
+
+function automation(
+	now: number,
+	overrides: Pick<CloudBotAutomation, "id" | "botId" | "name" | "prompt" | "triggerKind" | "scheduleSpec"> & Partial<CloudBotAutomation>,
+): CloudBotAutomation {
+	return {
+		timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+		projectId: null,
+		conversationMode: "fresh",
+		overlapPolicy: "skip",
+		maxTurns: 12,
 		enabled: true,
-		revision: 4,
-		createdAt: msAgo(12_000),
-		updatedAt: msAgo(260),
-		openNeedsCount: 1,
-		automationsCount: 1,
-		webhooksCount: 0,
+		revoked: false,
+		missedRunGraceMin: 60,
+		scheduleRev: 1,
+		nextRunAt: null,
+		lastConvId: null,
+		lastStatus: null,
+		createdAt: now - 20 * DAY,
+		updatedAt: now - 2 * DAY,
+		...overrides,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// The home chat of Pika Dev
+// ---------------------------------------------------------------------------
+
+interface ToolStep {
+	/** Seconds after the owner's message at which the call starts, and at which its result is there. */
+	from: number;
+	to: number;
+	name: string;
+	args: Record<string, unknown>;
+	result: string;
+	thinking?: string;
+}
+
+/**
+ * One turn: the owner's message, a call and a result for each step, the answer. The first call starts with the message
+ * and the answer comes with the last result, so the work took exactly until the last `to`.
+ */
+function turn(firstId: number, startedAt: number, message: string, steps: readonly ToolStep[], answer: string): CloudMessageEntry[] {
+	const entries: CloudMessageEntry[] = [];
+	const push = (at: number, body: Record<string, unknown>) => {
+		const timestamp = startedAt + at * SECOND;
+		entries.push({ id: firstId + entries.length, type: "message", timestamp, message: { ...body, timestamp } });
+	};
+	push(0, { role: "user", content: message });
+	for (const step of steps) {
+		const callId = `call_${firstId + entries.length}`;
+		push(step.from, {
+			role: "assistant",
+			model: MODEL,
+			content: [
+				...(step.thinking ? [{ type: "thinking", thinking: step.thinking }] : []),
+				{ type: "toolCall", id: callId, name: step.name, arguments: step.args },
+			],
+		});
+		push(step.to, {
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: step.name,
+			isError: false,
+			content: [{ type: "text", text: step.result }],
+		});
+	}
+	push(steps.at(-1)?.to ?? 4, { role: "assistant", model: MODEL, content: [{ type: "text", text: answer }] });
+	return entries;
+}
+
+const github = (toolName: string, args: Record<string, unknown>) => ({ serverId: "github", toolName, arguments: args });
+
+function homeMessages(now: number): CloudMessageEntry[] {
+	const ready = turn(
+		1,
+		now - 3 * HOUR,
+		"Is rc2 ready for desktop QA?",
+		[],
+		[
+			"Yes. Lint, typecheck and the design gates pass on `9a00a5a`.",
+			"`rc2` built cleanly on both machines, and desktop QA has the link. I will watch main until they answer, and tell you here if it breaks.",
+		].join("\n\n"),
+	);
+	const open = turn(
+		ready.length + 1,
+		now - 24 * MINUTE,
+		"What is still open for 0.12?",
+		[
+			{
+				from: 0,
+				to: 7,
+				thinking: "The 0.12 checklist, the state of main, and what desktop QA said. I start with main.",
+				name: "cloud_mcp_call",
+				args: github("list_workflow_runs", { repo: "pika-labs/pika", branch: "main", per_page: 5 }),
+				result: "main · 3 of 5 runs failed\nworker-tests: replay_rejects_payload_older_than_300s",
+			},
+			{
+				from: 8,
+				to: 15,
+				name: "cloud_mcp_call",
+				args: github("list_issues", { repo: "pika-labs/pika", milestone: "0.12", state: "open" }),
+				result: "#418 Stale cursor in split view\n#421 Slow first paint on Windows",
+			},
+			{
+				from: 16,
+				to: 21,
+				name: "room_read",
+				args: { room: "pika-012-release", limit: 20 },
+				result: "minhu: keep rc2 on hold until the desktop QA pass finishes.",
+			},
+			{
+				from: 23,
+				to: 31,
+				thinking: "QA has not answered. The release notes should already name both open issues.",
+				name: "document_read",
+				args: { documentId: "doc_release_spec" },
+				result: "Pika 0.12.0 Release Spec\nKnown issues: (empty)",
+			},
+			{
+				from: 33,
+				to: 41,
+				name: "recall_search",
+				args: { query: "desktop QA sign-off rc2" },
+				result: "No sign-off found for v0.12.0-rc2.",
+			},
+		],
+		[
+			"Three things, in this order:",
+			[
+				"1. **Main is red.** The replay test in `workers/pika-edge` has failed since this morning.",
+				"2. **Desktop QA** has not signed off on `rc2` yet.",
+				"3. **Release notes** do not list the known issues yet: the stale cursor in split view and the slow first paint on Windows.",
+			].join("\n"),
+		].join("\n\n"),
+	);
+	const fix = turn(
+		ready.length + open.length + 1,
+		now - 2 * MINUTE - 20 * SECOND - 85 * SECOND,
+		"Fix main first, and don’t touch the release branch.\n发布说明里的已知问题也补上，先给我看再发。",
+		[
+			{
+				from: 0,
+				to: 8,
+				thinking: "Main first. The log of the failing job shows which assertion broke.",
+				name: "cloud_mcp_call",
+				args: github("get_job_logs", { repo: "pika-labs/pika", job: "worker-tests", failed_only: true }),
+				result: "assertion failed: verify(payload, now - 300_000).is_ok()\n  left: Err(Expired { age_ms: 301_004 })",
+			},
+			{
+				from: 9,
+				to: 16,
+				name: "cloud_mcp_call",
+				args: github("get_file_contents", { repo: "pika-labs/pika", path: "workers/pika-edge/tests/webhook_replay.rs" }),
+				result: "let signed_at = clock.now_ms() - REPLAY_WINDOW_MS;",
+			},
+			{
+				from: 17,
+				to: 24,
+				thinking: "The payload is signed exactly at the edge of the window. Did the clock change with the wrangler bump?",
+				name: "recall_search",
+				args: { query: "wrangler 4.61 test clock" },
+				result: "wrangler 4.61: tests run with the real clock instead of a frozen one.",
+			},
+			{
+				from: 26,
+				to: 33,
+				name: "document_read",
+				args: { documentId: "doc_release_spec" },
+				result: "Pika 0.12.0 Release Spec\nKnown issues: (empty)",
+			},
+			{
+				from: 35,
+				to: 46,
+				thinking: "主人要先看再发，所以只提交提案，不改正文。",
+				name: "document_edit",
+				args: { documentId: "doc_release_spec", mode: "propose", summary: "补充已知问题：分屏时光标不同步，Windows 首次绘制较慢" },
+				result: "proposed · 1 proposal",
+			},
+			{
+				from: 48,
+				to: 52,
+				name: "node_list",
+				args: {},
+				result: "mac-studio · online · agents supported",
+			},
+			{
+				from: 54,
+				to: 65,
+				name: "agent_spawn",
+				args: { nodeId: "mac-studio", title: "Widen the replay window", worktree: "replay-window" },
+				result: "started ag-replay-window",
+			},
+			{
+				from: 66,
+				to: 77,
+				name: "agent_spawn",
+				args: { nodeId: "mac-studio", title: "核对限流测试与重放窗口", worktree: "limiter-check" },
+				result: "started ag-limiter-check",
+			},
+			{
+				from: 79,
+				to: 85,
+				name: "agent_status",
+				args: { agentIds: ["ag-replay-window", "ag-limiter-check"] },
+				result: "2 running",
+			},
+		],
+		[
+			"The bump itself is fine. `wrangler 4.61` runs the test with a real clock, and the test signs its payload exactly 300 s in the past. On a slow runner it lands one second late.",
+			"I started two agents on `mac-studio`, each in its own worktree. One widens the window, the other checks that the limiter tests do not depend on it.",
+			`已知问题写成了提案，放在 [v0.12 发布说明](${RELEASE_NOTES_URL}) 里等你看，正文没有改动。测试跑完后我会带着结果回到这里。`,
+		].join("\n\n"),
+	);
+	return [...ready, ...open, ...fix];
+}
+
+// ---------------------------------------------------------------------------
+// Conversations, needs, agents
+// ---------------------------------------------------------------------------
+
+function pikaDevConversations(now: number): CloudConversationDetail[] {
+	const own = (overrides: Omit<Parameters<typeof conversation>[1], "botId">) => conversation(now, { botId: PIKA_DEV, ...overrides });
+	/** A run that no one keeps: the server releases it when it has finished. */
+	const run = { ownerKind: "bot_automated", lifecycleState: "released" } as const;
+	const push = { ...run, name: "GitHub main push", projectId: "proj_pika", trustClass: "untrusted_external" } as const;
+	return [
+		own({
+			id: HOME_CHAT,
+			name: "Main is red after wrangler 4.61",
+			logicalKey: `direct:${PIKA_DEV}`,
+			createdAt: now - 6 * DAY,
+			ago: 2 * MINUTE + 20 * SECOND,
+			contextUsage: { tokens: 180_000, contextWindow: 1_000_000, percent: 18 },
+			usage: { input: 96_000, output: 14_200, cacheRead: 1_240_000, cacheWrite: 88_000, totalTokens: 1_438_200, costUsd: 1.14 },
+		}),
+		own({
+			...push,
+			id: "cc_dev_push_live",
+			lifecycleState: "active",
+			logicalKey: "hook:whr_9a00a5a",
+			status: "running",
+			createdAt: now - 40 * SECOND,
+			ago: 5 * SECOND,
+		}),
+		// Twelve earlier ones.
+		own({ id: PIN_BIOME_CHAT, name: "Pin Biome in the catalog", projectId: "proj_pika", ago: 21 * MINUTE }),
+		own({
+			id: "cc_dev_sweep",
+			name: "Weekday release sweep",
+			projectId: "proj_pika",
+			logicalKey: "auto:auto_release_sweep",
+			createdAt: now - 18 * DAY,
+			ago: 3 * HOUR,
+		}),
+		own({
+			...run,
+			id: "cc_dev_look_1",
+			name: "Look around",
+			status: "error",
+			lastError: "It took longer than the limit of 12 turns.",
+			ago: 5 * HOUR,
+		}),
+		own({ ...push, id: "cc_dev_push_1", logicalKey: "hook:whr_902e5b8", ago: 6 * HOUR }),
+		own({ id: "cc_dev_room", name: "#design-review", logicalKey: "room:design-review:owner_trusted", ago: 8 * HOUR }),
+		own({ id: "cc_dev_doc", name: "Pika 0.12.0 Release Spec", logicalKey: "doc:doc_release_spec", ago: 10 * HOUR }),
+		own({ ...push, id: "cc_dev_push_2", logicalKey: "hook:whr_a782d61", ago: 11 * HOUR }),
+		own({ id: "cc_dev_windows", name: "Trace the slow first paint on Windows", projectId: "proj_pika", ago: 26 * HOUR }),
+		own({ ...run, id: "cc_dev_digest", name: "Staging health digest", ago: 27 * HOUR }),
+		own({ ...run, id: "cc_dev_look_2", name: "Look around", ago: 29 * HOUR }),
+		own({ id: "cc_dev_sidebar", name: "修复侧栏长标题截断", projectId: "proj_pika", ago: 31 * HOUR }),
+		own({ id: "cc_dev_wrangler", name: "Compare the test clocks of wrangler 4.60 and 4.61", ago: 52 * HOUR }),
+	];
+}
+
+function otherConversations(now: number): CloudConversationDetail[] {
+	return [
+		conversation(now, {
+			id: "cc_ci_probe",
+			botId: CI_WATCHER,
+			name: "Disk and snapshot probe",
+			logicalKey: "auto:auto_ci_probe",
+			model: "gpt-6.2-astra",
+			status: "running",
+			createdAt: now - 11 * DAY,
+			ago: 30 * SECOND,
+		}),
+		conversation(now, {
+			id: "cc_train_notes",
+			botId: RELEASE_TRAIN,
+			name: "Checklist for v0.12.0-rc2",
+			projectId: "proj_pika",
+			ago: 3 * HOUR + 4 * MINUTE,
+		}),
+		conversation(now, {
+			id: "cc_paper_sweep",
+			botId: PAPER_REVIEWER,
+			name: "Weekday rebuttal build sweep",
+			projectId: "proj_paper",
+			logicalKey: "auto:auto_rebuttal_sweep",
+			createdAt: now - 9 * DAY,
+			ago: HOUR + 4 * MINUTE,
+		}),
+		conversation(now, {
+			id: "cc_oncall_deploy",
+			botId: ONCALL_TRIAGE,
+			name: "Deploy pipeline failures",
+			projectId: "proj_infra",
+			ago: 2 * DAY,
+		}),
+	];
+}
+
+function openAttention(now: number): AttentionItem[] {
+	const item = (
+		seq: number,
+		ago: number,
+		rest: Omit<AttentionItem, "id" | "source" | "state" | "status" | "priority" | "attentionSeq" | "projRev" | "createdAt" | "updatedAt"> &
+			Partial<Pick<AttentionItem, "source" | "priority">>,
+	): AttentionItem => ({
+		id: rest.itemId,
+		source: "pika",
+		state: "open",
+		status: "open",
+		priority: "normal",
+		attentionSeq: seq,
+		projRev: 1,
+		createdAt: now - ago,
+		updatedAt: now - ago,
+		...rest,
+	});
+	return [
+		item(9, 3 * HOUR, {
+			itemId: "att-dev-digest-failed",
+			kind: "bot_failure",
+			priority: "high",
+			botId: PIKA_DEV,
+			title: "Scheduled bot run failed",
+			body: "The staging health digest could not start before its grace period ended, so this run was cancelled.",
+			targetSummary: "auto_staging_digest",
+			metadata: {
+				sourceKind: "schedule",
+				automationId: "auto_staging_digest",
+				scheduleRev: 1,
+				utcSlotMs: now - 3 * HOUR,
+				terminalState: "cancelled",
+			},
+		}),
+		item(10, 31 * MINUTE, {
+			itemId: "att-paper-table3",
+			kind: "bot_need",
+			botId: PAPER_REVIEWER,
+			convId: "cc_paper_sweep",
+			title: "Update Table 3 to the seed-3 ablation numbers",
+			body: "results/ablation-seed3.csv is newer than the table. Table 3 still shows the seed-2 mean (71.4) instead of 73.1.",
+			metadata: { needKind: "proposal", workerBranch: "bot/paper-reviewer/table-3" },
+		}),
+		item(11, 19 * MINUTE, {
+			itemId: "att-dev-pull-request",
+			kind: "host_approval",
+			source: "conv",
+			priority: "high",
+			botId: PIKA_DEV,
+			convId: PIN_BIOME_CHAT,
+			toolName: "cloud_mcp_call",
+			title: "Open a pull request",
+			body: "Pins Biome 2.4 in the catalog. 48 of 48 tests pass.",
+			targetSummary: "Call remote MCP github/create_pull_request",
+			frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId: "github", remoteToolName: "create_pull_request" },
+			metadata: { branch: "bot/pika-dev/pin-biome", workerBranch: "bot/pika-dev/pin-biome" },
+		}),
+		item(12, 9 * MINUTE, {
+			itemId: "att-bot-question",
+			kind: "bot_question",
+			priority: "high",
+			botId: CI_WATCHER,
+			convId: "cc_ci_probe",
+			title: "Rotate SQLite snapshots weekly instead of nightly?",
+			body: "Snapshot directory grew to 18.4 GB on /var/lib/pika/backups overnight. Weekly rotation keeps three days of headroom.",
+		}),
+		item(13, 2 * MINUTE + 40 * SECOND, {
+			itemId: "att-dev-release-notes",
+			kind: "doc_proposal",
+			source: "docs",
+			botId: PIKA_DEV,
+			convId: HOME_CHAT,
+			docId: "doc_release_spec",
+			title: "v0.12 发布说明：补充已知问题",
+			body: "补充两条已知问题：分屏时光标不同步，Windows 首次绘制较慢。",
+		}),
+	];
+}
+
+/** `GET /bots/:id` sends attention rows under `needs`. The protocol type still names only the kinds of Bots v1. */
+export function needRecordOf(item: AttentionItem): BotNeedRecord {
+	return { ...item, status: item.state } as unknown as BotNeedRecord;
+}
+
+function controlledAgents(home: string, now: number): AgentInfo[] {
+	const working = (agentId: string, name: string, worktree: string, rest: Partial<AgentInfo>): AgentInfo => ({
+		agentId,
+		sessionId: `sess-${agentId}`,
+		rootSessionId: `sess-${agentId}`,
+		name,
+		cwd: `${home}/Code/pika-worktrees/${worktree}`,
+		worktreePath: `${home}/Code/pika-worktrees/${worktree}`,
+		projectName: "pika",
+		projectKey: "repo:github.com/pika-labs/pika",
+		runState: "running",
+		archived: false,
+		pinned: false,
+		generation: 1,
+		leafId: null,
+		pendingRequests: [],
+		thinking: "high",
+		createdAt: now - 4 * MINUTE,
+		updatedAt: now - 4 * MINUTE,
+		controller: {
+			actor: `actor:bot:${PIKA_DEV}`,
+			actorKind: "bot",
+			botId: PIKA_DEV,
+			conversationId: HOME_CHAT,
+			controllerGeneration: 1,
+			botEpoch: 1,
+			execFloor: "propose-only",
+		},
+		...rest,
+	});
+	return [
+		working("ag-replay-window", "Widen the replay window", "replay-window", {
+			provider: "anthropic",
+			model: MODEL,
+			face: 7,
+			pid: 61_204,
+			contextUsage: { tokens: 38_000, contextWindow: 1_000_000, percent: 4 },
+			telemetry: {
+				recent: [
+					{ kind: "edit", what: "webhook_replay.rs", at: now - 6 * SECOND, live: true },
+					{ kind: "read", what: "webhook.rs", at: now - 50 * SECOND, n: 3 },
+				],
+				compactions: 0,
+				models: [MODEL],
+			},
+		}),
+		working("ag-limiter-check", "核对限流测试与重放窗口", "limiter-check", {
+			provider: "openai",
+			model: "gpt-6.2-astra",
+			face: 10,
+			pid: 61_219,
+			contextUsage: { tokens: 29_000, contextWindow: 1_050_000, percent: 3 },
+			telemetry: {
+				recent: [
+					{ kind: "run", what: "cargo test limiter", at: now - 9 * SECOND, live: true },
+					{ kind: "read", what: "limiter.rs", at: now - 70 * SECOND, n: 2 },
+				],
+				compactions: 0,
+				models: ["gpt-6.2-astra"],
+			},
+		}),
+	];
+}
+
+// ---------------------------------------------------------------------------
+// The fixture
+// ---------------------------------------------------------------------------
+
+/**
+ * Five Cloud Bots (v2) as the server describes them: `runs` of v1 are empty because every run is a conversation, and a
+ * failure names its schedule in `metadata.automationId`.
+ */
+export function buildDesignBotsFixture(home: string, now = Date.now()): DesignBotsFixture {
+	const attention = openAttention(now);
+	const conversations = [...pikaDevConversations(now), ...otherConversations(now)];
+
+	const detail = (
+		bot: BotViewRecord,
+		rest: Partial<Pick<BotDetailData, "automations" | "webhooks" | "pauseStatus">> = {},
+	): BotDetailData => {
+		const automations = rest.automations ?? [];
+		const webhooks = rest.webhooks ?? [];
+		const needs = attention.filter((item) => item.botId === bot.id).map(needRecordOf);
+		const own: BotConversationSummary[] = conversations.filter((conv) => conv.botId === bot.id);
+		return {
+			bot: { ...bot, openNeedsCount: needs.length, automationsCount: automations.length, webhooksCount: webhooks.length },
+			projectIds: bot.projectIds ?? [],
+			slugs: [{ slug: bot.slug, botId: bot.id, status: "active", slugRev: 1, updatedAt: bot.createdAt }],
+			automations,
+			webhooks,
+			conversations: own,
+			runs: [],
+			needs,
+			...(rest.pauseStatus ? { pauseStatus: rest.pauseStatus } : {}),
+		};
 	};
 
-	const gardenerBot: BotViewRecord = {
-		id: "bot_docs_gardener",
-		slug: "docs-gardener",
-		name: "Docs Gardener",
-		description: "Checks protocol and spec drift across docs/specs/.",
-		hostNodeId: "mac-studio",
-		hostGeneration: 1,
-		soulMd: GARDENER_SOUL,
-		memoryMd: GARDENER_MEMORY,
-		hasUndo: false,
-		preset: "proposer",
+	const pikaDev = detail(
+		botRecord(now, {
+			id: PIKA_DEV,
+			slug: "pika-dev",
+			name: "Pika Dev",
+			description: "Watches main, triages CI webhooks, and stages small fixes as proposals.",
+			soulMd: PIKA_DEV_SOUL,
+			projectIds: ["proj_pika"],
+			ageDays: 30,
+		}),
+		{
+			automations: [
+				automation(now, {
+					id: "auto_release_sweep",
+					botId: PIKA_DEV,
+					name: "Weekday release sweep",
+					prompt: "Run lint, typecheck, the design gates and the worker check on main. Propose a fix when it is small and obvious.",
+					triggerKind: "cron",
+					scheduleSpec: "0 9 * * 1-5",
+					projectId: "proj_pika",
+					conversationMode: "persistent",
+					nextRunAt: nextAtHour(now, 9),
+					lastConvId: "cc_dev_sweep",
+					lastStatus: "succeeded",
+					createdAt: now - 18 * DAY,
+				}),
+				automation(now, {
+					id: "auto_look_around",
+					botId: PIKA_DEV,
+					name: "Look around",
+					prompt: "Look for drift between the specs and the code, and propose at most one change.",
+					triggerKind: "look_around",
+					scheduleSpec: "0 13 * * *",
+					nextRunAt: nextAtHour(now, 13),
+					lastConvId: "cc_dev_look_1",
+					lastStatus: "failed",
+					createdAt: now - 16 * DAY,
+				}),
+				automation(now, {
+					id: "auto_staging_digest",
+					botId: PIKA_DEV,
+					name: "Staging health digest",
+					prompt: "Read the worker error rates and the reconnect latency of staging. Write a short digest when p95 is over 400 ms.",
+					triggerKind: "cron",
+					scheduleSpec: "0 18 * * *",
+					nextRunAt: nextAtHour(now, 18),
+					lastConvId: "cc_dev_digest",
+					lastStatus: "failed",
+					createdAt: now - 12 * DAY,
+				}),
+			],
+			webhooks: [
+				{
+					id: MAIN_PUSH_HOOK,
+					botId: PIKA_DEV,
+					automationId: null,
+					name: "GitHub main push",
+					provider: "github",
+					secretPreview: "whsec_••••9f2a",
+					ingestUrl: `https://pika.example.com/api/public/webhooks/${MAIN_PUSH_HOOK}`,
+					eventFilter: { events: ["push"], repos: ["pika-labs/pika"] },
+					projectId: "proj_pika",
+					enabled: true,
+					createdAt: now - 10 * DAY,
+					updatedAt: now - 10 * DAY,
+					lastDeliveryAt: now - 40 * SECOND,
+				},
+			],
+		},
+	);
+
+	const ciWatcher = detail(
+		botRecord(now, {
+			id: CI_WATCHER,
+			slug: "ci-watcher",
+			name: "CI Watcher",
+			description: "Read-only fleet health, disk headroom, and backup auditor.",
+			soulMd: CI_WATCHER_SOUL,
+			preset: "reader",
+			permissionMode: "read-only",
+			defaultModel: "gpt-6.2-astra",
+			defaultThinking: "low",
+			projectIds: ["proj_infra"],
+			ageDays: 24,
+		}),
+		{
+			automations: [
+				automation(now, {
+					id: "auto_ci_probe",
+					botId: CI_WATCHER,
+					name: "Disk and snapshot probe",
+					prompt: "Check free disk space and the size of the snapshot directory on every machine.",
+					triggerKind: "interval",
+					scheduleSpec: "4h",
+					conversationMode: "persistent",
+					maxTurns: 6,
+					nextRunAt: now + 4 * HOUR,
+					lastConvId: "cc_ci_probe",
+					lastStatus: "running",
+				}),
+			],
+		},
+	);
+
+	const releaseTrain = detail(
+		botRecord(now, {
+			id: RELEASE_TRAIN,
+			slug: "release-train",
+			name: "Release Train",
+			description: "Cuts release candidates, drafts release notes, and verifies tag gates.",
+			soulMd: RELEASE_TRAIN_SOUL,
+			projectIds: ["proj_pika"],
+			ageDays: 18,
+		}),
+	);
+
+	const paperReviewer = detail(
+		botRecord(now, {
+			id: PAPER_REVIEWER,
+			slug: "paper-reviewer",
+			name: "Paper Reviewer",
+			description: "Reviews ICML LaTeX edits, checks citation coverage, and proposes tightening edits in the rebuttal draft.",
+			soulMd: PAPER_REVIEWER_SOUL,
+			projectIds: ["proj_paper"],
+			ageDays: 12,
+		}),
+		{
+			automations: [
+				automation(now, {
+					id: "auto_rebuttal_sweep",
+					botId: PAPER_REVIEWER,
+					name: "Weekday rebuttal build sweep",
+					prompt: "Compile the ICML rebuttal, check the table numbers, and report stale figures.",
+					triggerKind: "cron",
+					scheduleSpec: "0 8 * * 1-5",
+					projectId: "proj_paper",
+					conversationMode: "persistent",
+					maxTurns: 10,
+					nextRunAt: nextAtHour(now, 8),
+					lastConvId: "cc_paper_sweep",
+					lastStatus: "succeeded",
+					createdAt: now - 9 * DAY,
+				}),
+			],
+		},
+	);
+
+	const pausedStatus: BotPauseDrainStatus = {
+		status: "cascade_drained",
+		botId: ONCALL_TRIAGE,
 		paused: true,
-		botEpoch: 1,
-		projectIds: [],
-		permissionMode: "propose-only",
-		defaultModel: "claude-sonnet-5-5",
-		defaultThinking: "low",
-		defaultCwd: `${home}/Code/pika`,
-		chatrooms: [],
-		lookAround: { enabled: false },
-		memoryUpkeep: { enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC" },
-		enabled: false,
-		revision: 2,
-		createdAt: msAgo(9_600),
-		updatedAt: msAgo(3_200),
-		openNeedsCount: 0,
-		automationsCount: 0,
-		webhooksCount: 0,
+		botEpoch: 2,
+		pauseCommitted: true,
+		cascadeDrained: true,
+		cloudDrained: true,
+		pendingCloudAborts: [],
+		connectedControlNodesAcked: true,
+		pendingConnectedNodes: [],
+		ackedNodeIds: [],
+		knownNodeIds: [],
+		offlineNodes: [],
 	};
-
-	const releaseAutomations: CloudBotAutomation[] = [
+	const oncallTriage = detail(
+		botRecord(now, {
+			id: ONCALL_TRIAGE,
+			slug: "oncall-triage",
+			name: "Oncall Triage",
+			description: "Triages production alerts, links the failing deploy, and hands over with a concrete repro.",
+			soulMd: ONCALL_TRIAGE_SOUL,
+			paused: true,
+			botEpoch: 2,
+			projectIds: ["proj_infra"],
+			ageDays: 6,
+		}),
 		{
-			id: "auto_daily_release",
-			botId: releaseBot.id,
-			name: "Weekday release readiness sweep",
-			prompt:
-				"Run lint, typecheck, design-system gate, and worker wasm check on main. Summarize any regressions and open a proposal if a minimal fix is obvious.",
-			triggerKind: "cron",
-			scheduleSpec: "0 9 * * 1-5",
-			timezone: "America/Los_Angeles",
-			conversationMode: "persistent",
-			overlapPolicy: "skip",
-			projectId: "proj_pika",
-			permissionMode: null,
-			cwd: `${home}/Code/pika`,
-			enabled: true,
-			maxTurns: 16,
-			missedRunGraceMin: 60,
-			lastRunAt: msAgo(42),
-			lastStatus: "succeeded",
-			createdAt: msAgo(14_000),
-			updatedAt: msAgo(42),
-		},
-		{
-			id: "auto_staging_digest",
-			botId: releaseBot.id,
-			name: "Staging telemetry health digest",
-			prompt:
-				"Inspect Cloudflare Worker error rates and recent DO reconnect latency; post a concise digest to #ops-release if p95 exceeds 400ms.",
-			triggerKind: "interval",
-			scheduleSpec: "6h",
-			timezone: "UTC",
-			conversationMode: "fresh",
-			overlapPolicy: "queue_one",
-			permissionMode: "read-only",
-			enabled: false,
-			maxTurns: 8,
-			missedRunGraceMin: 30,
-			lastRunAt: msAgo(910),
-			lastStatus: "succeeded",
-			createdAt: msAgo(8_200),
-			updatedAt: msAgo(300),
-		},
-	];
-
-	const releaseWebhooks: CloudBotWebhook[] = [
-		{
-			id: "wh_gh_release_01",
-			botId: releaseBot.id,
-			automationId: "auto_daily_release",
-			name: "GitHub main push & tags",
-			provider: "github",
-			secretPreview: "whsec_••••9f2a",
-			ingestUrl: "https://pika.example.com/api/public/webhooks/wh_gh_release_01",
-			eventFilter: { events: ["push", "release"], repos: ["pika-labs/pika"] },
-			enabled: true,
-			createdAt: msAgo(10_500),
-			updatedAt: msAgo(30),
-			lastDeliveryAt: msAgo(2),
-		},
-		{
-			id: "wh_pd_alert_02",
-			botId: releaseBot.id,
-			name: "Deploy pipeline failure hook",
-			provider: "generic",
-			secretPreview: "whsec_••••41c8",
-			ingestUrl: "https://pika.example.com/api/public/webhooks/wh_pd_alert_02",
-			enabled: true,
-			createdAt: msAgo(4_200),
-			updatedAt: msAgo(4_200),
-			lastDeliveryAt: msAgo(310),
-		},
-	];
-
-	const releaseRuns: BotRunRecord[] = [
-		{
-			id: "run_rs_live",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			triggerKind: "webhook",
-			triggerRef: "wh_gh_release_01 · push refs/heads/main",
-			permissionMode: "propose-only",
-			status: "running",
-			sessionId: "sess_rs_live",
-			summary: "Verifying push 9a00a5a across apps/web and workers/pika-edge…",
-			startedAt: msAgo(2),
-			finishedAt: null,
-		},
-		{
-			id: "run_rs_cron",
-			botId: releaseBot.id,
-			automationId: "auto_daily_release",
-			hostNodeId: "mac-studio",
-			triggerKind: "cron",
-			triggerRef: "Weekday release readiness sweep",
-			permissionMode: "propose-only",
-			status: "succeeded",
-			sessionId: "sess_rs_cron",
-			workerBranch: "bot/release-shepherd/webhook-skew-fix",
-			summary: "All 3 Rust crates + @pika/web gates green. Staged branch bot/release-shepherd/webhook-skew-fix for review.",
-			startedAt: msAgo(46),
-			finishedAt: msAgo(42),
-		},
-		{
-			id: "run_rs_look",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			triggerKind: "look_around",
-			permissionMode: "read-only",
-			status: "failed",
-			error: "Read-only scan timed out after 30s while indexing untracked build artifacts in target/debug.",
-			startedAt: msAgo(186),
-			finishedAt: msAgo(185),
-		},
-		{
-			id: "run_rs_upkeep",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			triggerKind: "memory_upkeep",
-			permissionMode: "read-only",
-			status: "succeeded",
-			summary: "Consolidated 7 recent run notes into 2 durable MEMORY.md facts (backup saved for Undo).",
-			startedAt: msAgo(842),
-			finishedAt: msAgo(840),
-		},
-	];
-
-	const releaseNeeds: BotNeedRecord[] = [
-		{
-			id: "need_rs_failed_many",
-			botId: releaseBot.id,
-			runId: "run_rs_failed",
-			hostNodeId: "mac-studio",
-			kind: "suggestion",
-			title: `${releaseAutomations[0]!.name} failed 3 times`,
-			body: "The model provider refused the request: the key is not valid.",
-			metadata: {
-				failure: {
-					kind: "failed",
-					task: releaseAutomations[0]!.id,
-					triggerKind: "cron",
-					automationId: releaseAutomations[0]!.id,
-					count: 3,
-					lastAt: msAgo(12),
+			webhooks: [
+				{
+					id: "wh_deploy_failure",
+					botId: ONCALL_TRIAGE,
+					automationId: null,
+					name: "Deploy pipeline failures",
+					provider: "generic",
+					secretPreview: "whsec_••••7b03",
+					ingestUrl: "https://pika.example.com/api/public/webhooks/wh_deploy_failure",
+					projectId: "proj_infra",
+					enabled: true,
+					createdAt: now - 4 * DAY,
+					updatedAt: now - 2 * DAY,
+					lastDeliveryAt: now - 2 * DAY,
 				},
-			},
-			status: "open",
-			createdAt: msAgo(2_900),
+			],
+			pauseStatus: pausedStatus,
 		},
-		{
-			id: "need_rs_webhook",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			kind: "suggestion",
-			title: "GitHub webhook failed 2 times",
-			body: "The machine or Pika stopped while the bot was working.",
-			metadata: {
-				failure: {
-					kind: "failed",
-					task: "webhook:wh_gh_release_01",
-					triggerKind: "webhook",
-					count: 2,
-					lastAt: msAgo(31),
-					deliveries: [
-						{ id: "whd_release_02", expiresAt: msAgo(31 - 7 * 1_440) },
-						{ id: "whd_release_01", expiresAt: msAgo(34 - 7 * 1_440) },
-					],
-				},
-			},
-			status: "open",
-			createdAt: msAgo(34),
-		},
-		{
-			id: "need_rs_failed_once",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			kind: "suggestion",
-			title: "Look around failed",
-			body: "It took longer than the limit of 12 turns.",
-			metadata: { failure: { kind: "failed", task: "__look_around__", triggerKind: "look_around", count: 1, lastAt: msAgo(95) } },
-			status: "open",
-			createdAt: msAgo(95),
-		},
-		{
-			id: "need_rs_missed",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			kind: "suggestion",
-			title: `${releaseAutomations[0]!.name} missed 2 runs`,
-			body: "The machine was off, or Pika did not run on it.",
-			metadata: {
-				failure: {
-					kind: "missed",
-					task: releaseAutomations[0]!.id,
-					triggerKind: "cron",
-					automationId: releaseAutomations[0]!.id,
-					count: 2,
-					lastAt: msAgo(1_460),
-				},
-			},
-			status: "open",
-			createdAt: msAgo(1_400),
-		},
-		{
-			id: "need_rs_proposal_1",
-			botId: releaseBot.id,
-			runId: "run_rs_cron",
-			hostNodeId: "mac-studio",
-			kind: "proposal",
-			title: "Stage patch for webhook replay skew on slow edge workers",
-			body: "Isolated worktree verified with worker tests (48/48 passed). Widens replay drift log detail without loosening the 5-minute HMAC window.",
-			metadata: {
-				workerBranch: "bot/release-shepherd/webhook-skew-fix",
-				url: "https://github.com/pika-labs/pika/pull/412",
-			},
-			status: "open",
-			createdAt: msAgo(41),
-		},
-		{
-			id: "need_rs_approval_2",
-			botId: releaseBot.id,
-			runId: "run_rs_cron",
-			hostNodeId: "mac-studio",
-			kind: "approval",
-			title: "Ready to cut v0.4.2 release tag once Bots web slice lands",
-			body: "14 commits since v0.4.1. Rust workspace tests, worker clippy, and design-system gates are all green on mac-studio.",
-			status: "open",
-			createdAt: msAgo(18),
-		},
-		{
-			id: "need_rs_resolved_3",
-			botId: releaseBot.id,
-			hostNodeId: "mac-studio",
-			kind: "suggestion",
-			title: "Pin Biome 2.0 minor version in workspace catalog",
-			body: "Prevents lockfile churn between macOS and Linux CI runners.",
-			status: "resolved",
-			resolution: "Merged in commit 4c92d1b",
-			createdAt: msAgo(1_500),
-			resolvedAt: msAgo(1_240),
-		},
-	];
+	);
 
-	const watchdogNeeds: BotNeedRecord[] = [
-		{
-			id: "need_wd_question_1",
-			botId: watchdogBot.id,
-			hostNodeId: "gpu-dev",
-			kind: "question",
-			title: "Should gpu-dev-01 rotate SQLite snapshots weekly instead of daily?",
-			body: "Snapshot directory reached 18.4 GB on /var/lib/pika/backups before the host went to sleep.",
-			status: "open",
-			createdAt: msAgo(275),
-		},
-	];
-
-	const watchdogAutomations: CloudBotAutomation[] = [
-		{
-			id: "auto_wd_disk",
-			botId: watchdogBot.id,
-			name: "Disk & WAL checkpoint probe",
-			prompt: "Check free disk space and SQLite WAL file size across local Pika data dirs.",
-			triggerKind: "interval",
-			scheduleSpec: "4h",
-			timezone: "UTC",
-			permissionMode: "read-only",
-			enabled: true,
-			maxTurns: 6,
-			lastRunAt: msAgo(280),
-			lastStatus: "succeeded",
-			createdAt: msAgo(11_000),
-			updatedAt: msAgo(280),
-		},
-	];
-
-	const deliveriesByWebhook: Record<string, BotWebhookDeliveryRecord[]> = {
-		wh_gh_release_01: [
-			{
-				id: "deliv_1",
-				webhookId: "wh_gh_release_01",
-				botId: releaseBot.id,
-				targetNodeId: "mac-studio",
-				provider: "github",
-				eventName: "push",
-				deliveryId: "7a1d-90ef-01",
-				status: "dispatched",
-				receivedAt: msAgo(2),
-				expiresAt: msAhead(1_438),
-				dispatchedAt: msAgo(2),
-			},
-			{
-				id: "deliv_2",
-				webhookId: "wh_gh_release_01",
-				botId: releaseBot.id,
-				targetNodeId: "mac-studio",
-				provider: "github",
-				eventName: "push",
-				deliveryId: "6b90-12aa-44",
-				status: "acked",
-				receivedAt: msAgo(95),
-				expiresAt: msAhead(1_345),
-				dispatchedAt: msAgo(95),
-				ackedAt: msAgo(94),
-			},
-			{
-				id: "deliv_3",
-				webhookId: "wh_gh_release_01",
-				botId: releaseBot.id,
-				targetNodeId: "mac-studio",
-				provider: "github",
-				eventName: "release",
-				deliveryId: "4c10-88be-09",
-				status: "buffered",
-				receivedAt: msAgo(210),
-				expiresAt: msAhead(1_230),
-			},
-			{
-				id: "deliv_4",
-				webhookId: "wh_gh_release_01",
-				botId: releaseBot.id,
-				targetNodeId: "mac-studio",
-				provider: "github",
-				eventName: "push",
-				deliveryId: "1f08-bad0-00",
-				status: "rejected",
-				error: "Invalid X-Hub-Signature-256 HMAC digest",
-				receivedAt: msAgo(520),
-				expiresAt: msAhead(920),
-			},
-		],
-		wh_pd_alert_02: [
-			{
-				id: "deliv_pd_1",
-				webhookId: "wh_pd_alert_02",
-				botId: releaseBot.id,
-				targetNodeId: "mac-studio",
-				provider: "generic",
-				eventName: "deploy.failed",
-				deliveryId: "pd-9921",
-				status: "acked",
-				receivedAt: msAgo(310),
-				expiresAt: msAhead(1_130),
-				dispatchedAt: msAgo(310),
-				ackedAt: msAgo(309),
-			},
-			{
-				id: "deliv_pd_2",
-				webhookId: "wh_pd_alert_02",
-				botId: releaseBot.id,
-				targetNodeId: "gpu-dev",
-				provider: "generic",
-				eventName: "deploy.failed",
-				deliveryId: "pd-8810",
-				status: "expired",
-				error: "Host node remained offline past 24h TTL",
-				receivedAt: msAgo(1_980),
-				expiresAt: msAgo(540),
-			},
-		],
-	};
-
-	const releaseSlugs: BotSlugEntry[] = [
-		{ slug: "release-shepherd", botId: releaseBot.id, status: "active", slugRev: 2, updatedAt: msAgo(1_920) },
-		{ slug: "release-bot", botId: releaseBot.id, status: "tombstone", slugRev: 1, updatedAt: msAgo(18_400) },
-	];
-
-	const releaseConversations: BotConversationSummary[] = [
-		{
-			id: "cc_rs_live",
-			sessionId: "sess_rs_live",
-			name: "Main branch push verification",
-			status: "running",
-			projectId: "proj_pika",
-			ownerKind: "bot_persistent",
-			botId: releaseBot.id,
-			createdAt: msAgo(20),
-			updatedAt: msAgo(2),
-			lastTurnAt: msAgo(2),
-		},
-	];
+	const delivery = (id: string, ago: number, status: BotWebhookDeliveryRecord["status"]): BotWebhookDeliveryRecord => ({
+		id,
+		webhookId: MAIN_PUSH_HOOK,
+		botId: PIKA_DEV,
+		provider: "github",
+		eventName: "push",
+		deliveryId: id,
+		status,
+		receivedAt: now - ago,
+		expiresAt: now - ago + DAY,
+		dispatchedAt: now - ago,
+		...(status === "acked" ? { ackedAt: now - ago + 2 * MINUTE } : {}),
+	});
 
 	return {
-		details: {
-			[releaseBot.id]: {
-				bot: releaseBot,
-				projectIds: ["proj_pika"],
-				slugs: releaseSlugs,
-				automations: releaseAutomations,
-				webhooks: releaseWebhooks,
-				conversations: releaseConversations,
-				runs: releaseRuns,
-				needs: releaseNeeds,
-			},
-			[watchdogBot.id]: {
-				bot: watchdogBot,
-				automations: watchdogAutomations,
-				webhooks: [],
-				runs: [],
-				needs: watchdogNeeds,
-			},
-			[gardenerBot.id]: {
-				bot: gardenerBot,
-				automations: [],
-				webhooks: [],
-				runs: [],
-				needs: [],
-			},
+		details: Object.fromEntries([pikaDev, ciWatcher, releaseTrain, paperReviewer, oncallTriage].map((entry) => [entry.bot.id, entry])),
+		deliveriesByWebhook: {
+			[MAIN_PUSH_HOOK]: [
+				delivery("whr_9a00a5a", 40 * SECOND, "dispatched"),
+				delivery("whr_902e5b8", 6 * HOUR, "acked"),
+				delivery("whr_a782d61", 11 * HOUR, "acked"),
+			],
+			wh_deploy_failure: [],
 		},
-		deliveriesByWebhook,
-		botAgents: [],
+		botAgents: controlledAgents(home, now),
 		botThreads: new Map(),
+		attention,
+		conversations,
+		messages: { [HOME_CHAT]: homeMessages(now) },
 	};
 }

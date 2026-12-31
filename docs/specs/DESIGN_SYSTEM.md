@@ -50,7 +50,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 - Amber also marks that the owner controls a browser or a desktop: the agent is paused there until the owner gives it back, so something does wait.
 - Colour never stands alone. Every state also has its own shape or word.
-- The current row has a neutral fill, a chosen picture, theme or colour a ring in ink. A blue ring is the focus.
+- The current row has only a neutral fill, no bar at its edge. A chosen picture, theme or colour has a ring in ink. A blue ring is the focus.
 - A web link in prose is ink with an underline. Only links into the app are blue.
 - All agents have the same circle, so the name stands beside it or in the label of the control.
 - Text has a contrast of at least 4.5 on every ground it stands on, in both themes.
@@ -84,13 +84,27 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - Projects and Machines, Recents, Workspaces and Directories are one axis at a time: Projects lists only projects and their agents, Machines only machines and their agents.
 - A project stands beside a borderless single-letter tile, its overlapping 24 px agent faces (up to 4 by sidebar width: 1 below 208, 2 to 239, 3 to 279, 4 from 280; never a +1 badge), and its actions to the left of the faces on hover. Clicking a face opens that agent without folding the project. Branch and machine facts live in the tooltip.
 - An agent face is the same circle everywhere: by default it carries the model maker's official mark (or the first letter of an unknown model, and a spark when no model is set); the Appearance setting can switch every face to the warm-paper animal, retro desk-bot, or scientists sprite pack, or a locally generated custom pack. The ring around the face is the one state sign; colour never stands alone.
-- A live agent row is one compact line with no permanent second line: a 24 px agent face (14 GPU-only state rings: approve, ask, cutoff, failed, quota, network, done, retry, delegate, stalled, edit, run, think, queued; only transform and opacity animate, and expanded project-header faces hold still while rows animate), the 13 px title (up to two lines; bot-controlled rows prepend a quiet inline 14 px bot icon), and a compact age (`now`/`3m`/`2h`, `Draft` when a draft exists, hidden below 208 px) that swaps for one 24 px `⋯` menu on hover or keyboard focus. Model, branch, diff chip, and tags stay out of the row; `Open Changes` lives in the `⋯` menu. Hovering a row does zero RPCs.
+- A Bot has the same circle, but never the mark of a model: while agents show model marks, Bots show the desk-bot sprites, otherwise they follow the owner's pack. Bots get their pictures in order of creation, so two of them never look alike.
+- Bot rows have two lines, because a Bot is the head of its work. Agent rows have one: a live agent row is one compact line with no permanent second line: a 24 px agent face (14 GPU-only state rings: approve, ask, cutoff, failed, quota, network, done, retry, delegate, stalled, edit, run, think, queued; only transform and opacity animate, and expanded project-header faces hold still while rows animate), the 13 px title (up to two lines; bot-controlled rows prepend a quiet inline 14 px bot icon), and a compact age (`now`/`3m`/`2h`, `Draft` when a draft exists, hidden below 208 px) that swaps for one 24 px `⋯` menu on hover or keyboard focus. Model, branch, diff chip, and tags stay out of the row; `Open Changes` lives in the `⋯` menu. Hovering a row does zero RPCs.
 - Idle threads fold into a collapsed `Quiet (N)` section at the bottom as one-line 28 px rows; active threads stay under their project or machine. An idle agent with active subagents counts as working, is not flagged stale, and keeps its unread title bold.
 - A project header face opens the same passive K2 hover card (`surface-popover`, 300–316 px wide) as a row: 32 px face, title and semantic state line, optional callout, up to four recently-doing steps, and a strictly two-row footer (18 px official model logo + name + prior-model pill + host; 18 px context ring with compaction count + window ratio + compact input/output tokens and cache-hit badge). The card takes no pointer events or focus, opens cold at 320 ms, switches at 70 ms, closes at 120 ms, never flips left over the sidebar, and reads telemetry locally without RPCs.
 - An agent that stops working keeps its section for a moment, because it may only retry.
 - While the pointer is over the list, rows keep their places. An agent opened from `Done` stays there until another is opened.
 - `Fleet` shows one fact, the most urgent one.
 - While the sidebar is hidden, its button has an amber dot if something waits.
+
+### Bots
+
+- A click on a Bot opens its chat. There are no tabs and no overview page.
+- The Bot row is 44 high: a 32 px face, the name, and below it `N working`, else `Paused` in amber, else the last activity. At its right stands the amber count of what waits, and nothing when nothing waits.
+- The ring says what the Bot does, the count what waits for the owner. Working agents give the `delegate` ring with one to three dots, a running conversation alone gives `think`. At rest the face has a thin neutral outline, which is no state ring. An idle Bot keeps its full colour, only a paused one is dimmed.
+- Below the row, 28 px each: `Chat`, up to four pieces of running work with `N more`, and `N earlier`, which opens the list of chats. Only the open Bot shows them, and those that the owner unfolded.
+- Bots keep their order and never move by activity.
+- `Waiting for N agents` above the composer counts only the agents of this chat.
+- Bot Home is the pane at the right, 312 wide: who the Bot is, `Needs you`, `In progress`, `Recent`, `Projects`, `Automations`. An empty group is left out, except the last two, which keep their `+`.
+- In `Needs you` one row is open at a time, and none by itself. Only a request that runs something offers `Approve`.
+- Settings and automations open in a `Drawer`, from the row, gear or `+` that concerns them.
+- While Bot Home is closed, its button has an amber dot if something waits.
 
 ### Bar
 
@@ -127,6 +141,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 - There the cards of a document become marks at the edge. They also do in a wider window where the canvas would get too small beside the docked agent, and in a text whose view is under 816.
 - There the bar of a document loses the way back while the sidebar is shown, except when edits would be lost.
 - When the owner opens `History` and the canvas would keep less than 460, the docked agent gives way until it closes. Slides and diagrams need 560, Typst source beside its pages 720.
+- Bot Home is docked from 1032 of canvas: 680 for the chat, 20 at each side of it, and 312. Below that it is a `Sheet` from the right, closed at first. Whether the owner closed the docked one is remembered; folding it for want of room is not a choice.
 - Canvas under 640, with its strip: `History` lies over it.
 
 The bar of a document gives up, in this order:
@@ -147,6 +162,7 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 | Use of the context | Standalone: ring in the composer controls opens the details popover (speed, tools, tokens, cost, context + Compact). Docked: ring in the controls compacts directly | A strip above the prompt, inspector |
 | Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |
 | Subagents, councils, rooms, processes | Inspector | Sidebar |
+| Running work of a Bot | Three places, each with its own question: the sidebar (where to go), `In progress` in Bot Home (what this Bot has open), the line above the composer (why this chat is silent) | Bar, beyond `Working` |
 | Open comments and proposals | Cards; their numbers in the bar | `History`, a panel |
 
 ## Documents
@@ -215,7 +231,7 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 
 ## How to check
 
-- Build from `apps/web/src/components/ui/` (one canonical Base UI + CVA + Tailwind 4 library: `Button`/`IconButton`, `Input`/`Textarea`/`Field`, `SegmentedControl`/`Switch`, `StatusDot`/`StatusLabel`/`MetaLine`/`Badge`, `PaneHeader`, `Section`/`RowList`/`Row`/`Disclosure`, `ActionRow`, single root `Toast`/`SaveBar`, `ComposerFrame`, `Dialog`/`ConfirmDialog`/`Drawer`, `Callout`/`EmptyState`/`ErrorState`/`Properties`/`Page`/`Skeleton`). Do not write a menu, a popover, a select, a toast, or the frame of a dialog by hand, and add no second library for them.
+- Build from `apps/web/src/components/ui/` (one canonical Base UI + CVA + Tailwind 4 library: `Button`/`IconButton`, `Input`/`Textarea`/`Field`, `SegmentedControl`/`Switch`, `StatusDot`/`StatusLabel`/`AttentionCount`/`MetaLine`/`Badge`, `PaneHeader`, `Section`/`RowList`/`Row`/`Disclosure`, `ActionRow`, single root `Toast`/`SaveBar`, `ComposerFrame`, `Dialog`/`ConfirmDialog`/`Drawer`, `Callout`/`EmptyState`/`ErrorState`/`Properties`/`Page`/`Skeleton`). Do not write a menu, a popover, a select, a toast, or the frame of a dialog by hand, and add no second library for them.
 - Look at it in `/__design` of the dev server, and at documents in `/__documents/text`, with the real styles.
 - Use untidy content: long names, Chinese text, an empty list, many agents, a failure.
 - Take screenshots in light and dark, at 1440, 1280 and a narrower width, with the docked agent open and closed.

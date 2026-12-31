@@ -1,5 +1,5 @@
 /**
- * Canonical status and metadata primitives (`StatusDot`, `StatusLabel`, `MetaLine`).
+ * Canonical status and metadata primitives (`StatusDot`, `StatusLabel`, `AttentionCount`, `MetaLine`).
  * Follows `DESIGN_SYSTEM.md`: amber waits/needs attention, blue runs, green is online/done, red failed;
  * colour never stands alone — pair `StatusDot` with words (`StatusLabel`) or an explicit accessible label.
  */
@@ -72,6 +72,29 @@ export function StatusLabel({ tone = "neutral", pulse = false, hollow = false, i
 		>
 			{icon ?? <StatusDot tone={tone} pulse={pulse} hollow={hollow} />}
 			<span>{children}</span>
+		</span>
+	);
+}
+
+export interface AttentionCountProps extends Omit<ComponentPropsWithoutRef<"span">, "children"> {
+	count: number;
+	/** Says the number in words where the control around it does not. */
+	label?: string;
+	dotAttrs?: Record<string, string>;
+}
+
+/** How many things wait for the owner: an amber dot and the number. Nothing when nothing waits. */
+export function AttentionCount({ count, label, dotAttrs, className, ...props }: AttentionCountProps) {
+	if (count <= 0) return null;
+	return (
+		<span
+			data-slot="attention-count"
+			{...(label ? { role: "img", "aria-label": label } : {})}
+			className={cn("inline-flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum", className)}
+			{...props}
+		>
+			<StatusDot tone="yellow" size="sm" {...dotAttrs} />
+			{count}
 		</span>
 	);
 }

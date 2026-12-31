@@ -8,6 +8,7 @@ import {
 	parseFileLinkHref,
 	parseInlineFileRef,
 } from "../src/components/FileTypeIcon";
+import { ApiContext, PikaApi } from "../src/lib/api";
 import { Markdown, MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../src/components/Markdown";
 import { StreamingMarkdown } from "../src/components/StreamingMarkdown";
 
@@ -251,5 +252,28 @@ describe("Markdown & StreamingMarkdown file links and inline code chips", () => 
 		const nonFileChips = [...container.querySelectorAll("code.code-chip:not(.code-chip-file)")].map((c) => c.textContent);
 		expect(nonFileChips).toContain("PRAGMA user_version = 1;");
 		expect(nonFileChips).toContain("/analytics");
+	});
+});
+
+describe("links of prose", () => {
+	it("marks a link into this Pika, and no other one", () => {
+		const show = (base: string, href: string, origin = "") => {
+			const view = render(
+				<ApiContext.Provider value={new PikaApi(base, fetch, false, origin)}>
+					<Markdown text={`[there](${href})`} />
+				</ApiContext.Provider>,
+			);
+			const marked = view.container.querySelector("a")!.hasAttribute("data-app-link");
+			view.unmount();
+			return marked;
+		};
+		expect(show("/", "/workspace/documents/d1")).toBe(true);
+		expect(show("/", `${window.location.origin}/workspace/documents/d1`)).toBe(true);
+		expect(show("/", "https://example.com/workspace/documents/d1")).toBe(false);
+		// The desktop app shows a server of another origin.
+		expect(show("/", "https://pika.example.com/workspace/documents/d1", "https://pika.example.com")).toBe(true);
+		// Another tenant of the same server is not this Pika.
+		expect(show("/u/7", `${window.location.origin}/u/7/s/t1`)).toBe(true);
+		expect(show("/u/7", `${window.location.origin}/u/70/s/t1`)).toBe(false);
 	});
 });

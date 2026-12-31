@@ -230,14 +230,100 @@ const VIEWS = [
 	},
 	{
 		id: "06-bots-workspace",
-		title: "Bots Workspace — populated bot sidebar and working @pika-dev bot",
+		title:
+			"Bots Workspace — five Bots with what each does and what waits, Pika Dev's home chat waiting for two agents, and Bot Home with needs, running work, projects and automations",
 		async run({ page, webUrl }) {
+			const id = "06-bots-workspace";
+			const textOf = async (selector) => (await page.locator(selector).allInnerTexts()).join(" ").replace(/\s+/g, " ");
+			const expectWords = (where, text, words) => {
+				for (const word of words) {
+					if (!text.includes(word)) throw new Error(`${id}: ${where} is missing ${JSON.stringify(word)}: ${JSON.stringify(text.slice(0, 1_200))}`);
+				}
+			};
+			// Only this page sees mac-studio and its two agents (`BOTS_VIEW_COOKIE` in backend.ts).
+			await page.context().addCookies([{ name: "pika-showcase-view", value: "bots", url: webUrl }]);
 			await openAgentWorkspace(page, webUrl);
 			await click(page, "[data-rail-domain='bots']");
 			await ready(page, "[data-bots-sidebar]", 20_000);
 			await ready(page, "[data-bots-canvas]", 20_000);
-			await page.waitForSelector("[data-bot-row]", { timeout: 20_000 });
-			await page.waitForTimeout(1700);
+			await ready(page, "[data-bot-row='bot_oncall_triage']", 20_000);
+			const order = await page.locator("[data-bot-row]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-bot-row")));
+			const expected = ["bot_pika_dev", "bot_ci_watcher", "bot_release_train", "bot_paper_reviewer", "bot_oncall_triage"];
+			if (order.join() !== expected.join()) throw new Error(`${id}: Bots are not in the server's order: ${order.join(", ")}`);
+
+			// A bot_need only records a decision. Pika Dev has none, so look at the one of Paper Reviewer first.
+			await click(page, "[data-bot-row='bot_paper_reviewer']");
+			await click(page, "[data-bot-need-toggle='att-paper-table3']");
+			await ready(page, "[data-bot-need-body='att-paper-table3']", 10_000);
+			const report = await textOf("[data-bot-need-row='att-paper-table3'][data-bot-need-kind='bot_need']");
+			expectWords("the bot_need row", report, ["Update Table 3", "Resolve", "Dismiss"]);
+			if (report.includes("Approve")) throw new Error(`${id}: a bot_need offers Approve, but nothing would run: ${JSON.stringify(report)}`);
+
+			await click(page, "[data-bot-row='bot_pika_dev']");
+			await ready(page, "[data-bot-home='bot_pika_dev']", 20_000);
+			await ready(page, "[data-bot-chat-transcript]", 20_000);
+			await ready(page, "[data-bot-worked]", 20_000);
+			await ready(page, "[data-bot-waiting-agents]", 20_000);
+			for (const need of ["att-dev-digest-failed", "att-dev-pull-request", "att-dev-release-notes"]) {
+				await ready(page, `[data-bot-home='bot_pika_dev'] [data-bot-need-row='${need}']`, 15_000);
+			}
+			await click(page, "[data-bot-need-toggle='att-dev-pull-request']");
+			await ready(page, "[data-bot-need-body='att-dev-pull-request']", 10_000);
+
+			expectWords("the sidebar", await textOf("[data-bots-sidebar]"), [
+				"Pika Dev",
+				"3 working",
+				"Widen the replay",
+				"核对限流测试与重放窗口",
+				"GitHub main push",
+				"12 earlier",
+				"CI Watcher",
+				"1 working",
+				"Release Train",
+				"3h ago",
+				"Paper Reviewer",
+				"1h ago",
+				"Oncall Triage",
+				"Paused",
+			]);
+			expectWords("the canvas", await textOf("[data-bots-canvas]"), [
+				"Pika Dev",
+				"Main is red after wrangler 4.61",
+				"Worked 41s · 5 tools",
+				"Worked 1m 25s · 9 tools",
+				"已知问题写成了提案",
+				"Waiting for 2 agents",
+			]);
+			expectWords("Bot Home", await textOf("[data-bot-home='bot_pika_dev']"), [
+				"Needs you",
+				"Staging health digest failed",
+				"Open a pull request",
+				"bot/pika-dev/pin-biome",
+				"Approve",
+				"Deny",
+				"v0.12 发布说明：补充已知问题",
+				"In progress",
+				"Recent",
+				"Pin Biome in the catalog",
+				"Look around",
+				"Projects",
+				"pika",
+				"Automations",
+				"9 AM",
+				"1 PM",
+				"6 PM",
+				"On push",
+			]);
+			const wrong = await page
+				.locator("[data-bot-need-kind='bot_need']")
+				.filter({ hasText: "Approve" })
+				.count();
+			if (wrong > 0) throw new Error(`${id}: ${wrong} bot_need rows offer Approve`);
+			await boxInsideViewport(page, "[data-bot-waiting-agents]", id);
+			// The safe action of a closed row shows under the pointer.
+			await page.locator("[data-bot-need-row='att-dev-digest-failed']").hover();
+			await ready(page, "[data-bot-need-quick='att-dev-digest-failed']", 5_000);
+			await page.waitForTimeout(1_000);
 		},
 	},
 	{

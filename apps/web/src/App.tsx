@@ -21,6 +21,7 @@ import {
 	syncDesktopMeta,
 	useDesktop as useDesktopState,
 } from "./lib/desktop";
+import { askBeforeLeaving } from "./lib/leaveGuard";
 import { latePart } from "./lib/onDemand";
 import { hasWorkspaceFeature, useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
@@ -146,7 +147,10 @@ function WorkspaceModeHealth({ onNodes }: { onNodes: (enabled: boolean) => void 
 	return null;
 }
 
-function WorkspaceModeBridge({ children }: { children: ReactNode }) {
+/** A dialog in front holds the switch. The settings of a Bot do not: they ask themselves when something would be lost. */
+const HOLDS_SWITCH = "[aria-modal='true']:not([data-bot-settings-drawer])";
+
+export function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 	const location = useLocation();
 	const navigate = useNavigate();
 	const desktop = useDesktopState();
@@ -221,12 +225,12 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing) return;
 			if (!canSwitchRef.current) return;
-			if (document.querySelector("[aria-modal='true']")) return;
+			if (document.querySelector(HOLDS_SWITCH)) return;
 			if (event.metaKey === event.ctrlKey || !event.shiftKey || event.altKey) return;
 			if (event.key.toLowerCase() !== "d" && event.code !== "KeyD") return;
 			event.preventDefault();
 			event.stopPropagation();
-			toggleRef.current();
+			askBeforeLeaving(() => toggleRef.current());
 		};
 		window.addEventListener("keydown", onKeyDown, true);
 		return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -242,11 +246,11 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 				window.dispatchEvent(new CustomEvent("pika:open-settings", { detail: { section } }));
 				return;
 			}
-			navigate(route);
+			askBeforeLeaving(() => navigate(route));
 		});
 		const offToggle = bridge.onToggleWorkspace(() => {
-			if (!canSwitchRef.current || document.querySelector("[aria-modal='true']")) return;
-			toggleRef.current();
+			if (!canSwitchRef.current || document.querySelector(HOLDS_SWITCH)) return;
+			askBeforeLeaving(() => toggleRef.current());
 		});
 		return () => {
 			offNav();

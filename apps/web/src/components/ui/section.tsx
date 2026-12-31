@@ -2,7 +2,9 @@
  * Canonical section, row-list, row, and disclosure primitives (`Section`, `RowList`, `Row`, `Disclosure`).
  *
  * Key invariants (`DESIGN_SYSTEM.md`):
- * - `Section` titles use the 15 px section heading role (`text-section font-semibold`).
+ * - `Section` titles use the 15 px section heading role (`text-section font-semibold`). In a narrow pane
+ *   `density="compact"` has a quiet 12 px title in a 28 px head, over `Row`s of the same density.
+ * - `Row layout="form"` stacks by its own width, not by the window: it is the nearest `@container` of its controls.
  * - `RowList` owns dividers (`divide-y divide-line`) so individual `Row`s NEVER draw trailing bottom borders
  *   or produce twin hairlines.
  * - `Disclosure` is built on Base UI `Collapsible` (`CollapsibleTrigger` + animated `CollapsiblePanel`),
@@ -20,11 +22,50 @@ export interface SectionProps extends Omit<ComponentPropsWithoutRef<"section">, 
 	actions?: ReactNode;
 	/** Draw a top hairline divider before stacked sections. */
 	divider?: boolean;
+	density?: "default" | "compact";
+	/** Stands beside the title: a number, or an `AttentionCount`. */
+	count?: ReactNode;
 	children?: ReactNode;
 }
 
-export function Section({ title, description, actions, divider = false, className, children, ...props }: SectionProps) {
+export function Section({
+	title,
+	description,
+	actions,
+	divider = false,
+	density = "default",
+	count,
+	className,
+	children,
+	...props
+}: SectionProps) {
 	const headingId = useId();
+	const countNode = count !== undefined && count !== null && <span className="shrink-0 text-meta text-subtle tnum">{count}</span>;
+	if (density === "compact") {
+		return (
+			<section
+				data-slot="section"
+				data-density="compact"
+				aria-labelledby={title ? headingId : undefined}
+				className={cn(divider && "border-t border-line pt-3", className)}
+				{...props}
+			>
+				{(title || actions) && (
+					<div className="flex h-7 items-center gap-1.5">
+						{title && (
+							<h2 id={headingId} className="min-w-0 truncate text-meta font-medium text-subtle">
+								{title}
+							</h2>
+						)}
+						{countNode}
+						{actions && <div className="ml-auto flex shrink-0 items-center gap-1">{actions}</div>}
+					</div>
+				)}
+				{description && <p className="mb-1 text-meta text-muted">{description}</p>}
+				{children}
+			</section>
+		);
+	}
 	return (
 		<section
 			data-slot="section"
@@ -36,9 +77,12 @@ export function Section({ title, description, actions, divider = false, classNam
 				<div className="mb-3 flex items-start justify-between gap-4">
 					<div className="min-w-0 flex-1">
 						{title && (
-							<h2 id={headingId} className="text-section font-semibold text-ink">
-								{title}
-							</h2>
+							<div className="flex items-center gap-2">
+								<h2 id={headingId} className="text-section font-semibold text-ink">
+									{title}
+								</h2>
+								{countNode}
+							</div>
 						)}
 						{description && <p className="mt-0.5 text-meta text-muted">{description}</p>}
 					</div>
@@ -77,6 +121,8 @@ export function RowList({ as = "div", topBorder = false, className, children, ..
 
 export interface RowProps extends Omit<ComponentPropsWithoutRef<"div">, "title"> {
 	layout?: "split" | "form";
+	/** `compact`: one line of 28 px (44 on a phone) with a 24 px `leading` slot; the title is cut, `children` stand below. */
+	density?: "default" | "compact";
 	title: ReactNode;
 	description?: ReactNode;
 	leading?: ReactNode;
@@ -89,6 +135,7 @@ export interface RowProps extends Omit<ComponentPropsWithoutRef<"div">, "title">
 
 export function Row({
 	layout = "split",
+	density = "default",
 	title,
 	description,
 	leading,
@@ -101,18 +148,47 @@ export function Row({
 }: RowProps) {
 	if (layout === "form") {
 		return (
-			<div data-slot="row" className={cn("grid grid-cols-[180px_1fr] items-start gap-4 py-3 max-sm:grid-cols-1", className)} {...props}>
-				<div className="min-w-0 pt-1">
-					{htmlFor ? (
-						<label htmlFor={htmlFor} className="block text-ui font-medium text-ink">
-							{title}
-						</label>
-					) : (
-						<div className="text-ui font-medium text-ink">{title}</div>
-					)}
-					{description && <div className="mt-0.5 text-meta text-muted">{description}</div>}
+			<div data-slot="row" className={cn("@container py-3", className)} {...props}>
+				<div className="grid grid-cols-[180px_1fr] items-start gap-4 @max-[559px]:grid-cols-1">
+					<div className="min-w-0 pt-1">
+						{htmlFor ? (
+							<label htmlFor={htmlFor} className="block text-ui font-medium text-ink">
+								{title}
+							</label>
+						) : (
+							<div className="text-ui font-medium text-ink">{title}</div>
+						)}
+						{description && <div className="mt-0.5 text-meta text-muted">{description}</div>}
+					</div>
+					<div className="min-w-0">{right ?? children}</div>
 				</div>
-				<div className="min-w-0">{right ?? children}</div>
+			</div>
+		);
+	}
+
+	if (density === "compact") {
+		const line = (
+			<>
+				{leading && <span className="grid size-6 shrink-0 place-items-center">{leading}</span>}
+				<span className="min-w-0 flex-1 truncate text-ui text-ink">
+					{title}
+					{description && <span className="ml-1.5 text-meta text-muted">{description}</span>}
+				</span>
+				{right && <span className="flex shrink-0 items-center gap-1 text-meta text-subtle tnum">{right}</span>}
+			</>
+		);
+		const lineClass = "flex h-7 min-w-0 items-center gap-2 max-sm:h-11";
+		if (children) {
+			return (
+				<div data-slot="row" data-density="compact" className={className} {...props}>
+					<div className={lineClass}>{line}</div>
+					{children}
+				</div>
+			);
+		}
+		return (
+			<div data-slot="row" data-density="compact" className={cn(lineClass, className)} {...props}>
+				{line}
 			</div>
 		);
 	}

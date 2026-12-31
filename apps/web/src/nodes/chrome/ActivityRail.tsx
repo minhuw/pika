@@ -7,7 +7,7 @@
 import { Activity, Archive, Bot, FileText, type LucideIcon, MessageSquare, Settings, Sparkles } from "lucide-react";
 import type { ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn, Pressable, type PressableProps, StatusDot } from "../../components/ui";
+import { AttentionCount, cn, Pressable, type PressableProps, StatusDot } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { ShellDomain } from "../workspace/majorMode";
 import { connectionLabel, resolveFleetHealthTone } from "./FleetView";
@@ -135,16 +135,12 @@ export function ActivityRail({
 					{...place("agents")}
 					{...(attentionCount > 0 ? { "aria-label": `Agents (${needYou(attentionCount)})`, ...tip(needYou(attentionCount)) } : {})}
 				>
-					{attentionCount > 0 && (
-						<span
-							className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum"
-							aria-hidden="true"
-							data-rail-attention-count=""
-						>
-							<span className={cn(DOT, "bg-yellow-glyph")} data-rail-dot="attention" />
-							{attentionCount}
-						</span>
-					)}
+					<AttentionCount
+						count={attentionCount}
+						aria-hidden="true"
+						data-rail-attention-count=""
+						dotAttrs={{ "data-rail-dot": "attention" }}
+					/>
 				</RailRow>
 				{showConversations && <RailRow icon={MessageSquare} label="Conversations" {...place("conversations")} />}
 				<RailRow
@@ -154,21 +150,17 @@ export function ActivityRail({
 					aria-label={botCount ? `Bots (${botSummary})` : "Bots"}
 					{...tip(botCount ? botSummary : undefined)}
 				>
-					{botCount > 0 && (
+					{botNeeds > 0 ? (
+						<AttentionCount count={botCount} aria-hidden="true" dotAttrs={{ "data-rail-dot": "bots" }} />
+					) : botCount > 0 ? (
 						<span
-							className={cn(
-								"flex shrink-0 items-center gap-1.5 text-meta font-medium tnum",
-								botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle",
-							)}
+							className={cn("flex shrink-0 items-center gap-1.5 text-meta font-medium tnum", botsFailed ? "text-red" : "text-subtle")}
 							aria-hidden="true"
 						>
-							<span
-								className={cn(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")}
-								data-rail-dot="bots"
-							/>
+							<span className={cn(DOT, botsFailed ? "bg-red-glyph" : "bg-green-glyph")} data-rail-dot="bots" />
 							{botsFailed ? `${botFailed} failed` : botCount}
 						</span>
-					)}
+					) : null}
 				</RailRow>
 				{showDocuments && <RailRow icon={FileText} label="Documents" {...place("documents")} />}
 				<RailRow icon={Archive} label="Pika Archive" {...place("pika")} />

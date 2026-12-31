@@ -4,6 +4,7 @@
  */
 import type {
 	AttentionItem,
+	BotWebhookDeliveryRecord,
 	Checkout,
 	NodeDiagnosticsResult,
 	NodeWorkerDiagnostic,
@@ -76,6 +77,8 @@ export interface ShowcaseNodeSpec {
 	agents: AgentInfo[];
 	diagnostics: NodeDiagnosticsResult;
 	threads: Record<string, ShowcaseAgentThread>;
+	/** Only a page of the Bots view sees this machine, so that its agents stay out of the other views. */
+	botsViewOnly?: boolean;
 }
 
 export interface ShowcaseData {
@@ -86,6 +89,7 @@ export interface ShowcaseData {
 	workspaces: WorkspaceSummary[];
 	attention: AttentionItem[];
 	bots: BotDetailData<BotViewRecord>[];
+	botDeliveries: Record<string, BotWebhookDeliveryRecord[]>;
 	relayRooms: { room: RelayRoom; messages: RelayRoomMessage[] }[];
 	relayEvents: RelayEvent[];
 	online: OnlineSession[];
@@ -1070,6 +1074,36 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		},
 	];
 
+	// --- Bots (Cloud Bots v2) ---------------------------------------------------------------------------
+	const botsFixture = buildDesignBotsFixture("/Users/minhu", now);
+	const studioPika = "/Users/minhu/Code/pika";
+	const studioCheckout = checkout("9", "pika", studioPika, "main", {
+		worktrees: botsFixture.botAgents.map((item) => ({
+			path: item.cwd,
+			branch: `bot/pika-dev/${item.cwd.split("/").at(-1)}`,
+			head: "9a00a5a",
+			isMain: false,
+			prunable: false,
+			locked: false,
+			detached: false,
+		})),
+	});
+	const studioAgents = botsFixture.botAgents.map((item) => ({ ...item, checkoutId: studioCheckout.id }));
+	nodes.push({
+		id: "mac-studio",
+		name: "mac-studio",
+		host: "mac-studio.local",
+		online: true,
+		home: "/Users/minhu",
+		role: "admin",
+		checkouts: [studioCheckout],
+		terminals: [],
+		agents: studioAgents,
+		diagnostics: { ...macDiagnostics, workers: workersFor(studioAgents, now), cpuModel: "Apple M2 Ultra", cpuCount: 24 },
+		threads: {},
+		botsViewOnly: true,
+	});
+
 	// --- Workspace projects / logical projects -------------------------------------------------========
 	const workspaceKeys = (item: WorkspaceKeyItem): string | null =>
 		item.repository ? `repo:${item.repository}` : item.project ? `local:${item.project}@node:${item.node}` : null;
@@ -1165,234 +1199,8 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			createdAt: now - 2 * MIN,
 			updatedAt: now - 2 * MIN,
 		},
-		{
-			id: "att-bot-question",
-			itemId: "att-bot-question",
-			kind: "bot_question",
-			source: "pika",
-			state: "open",
-			priority: "high",
-			attentionSeq: 13,
-			projRev: 1,
-			botId: "bot_ci_watcher",
-			nodeId: "macbook",
-			title: "Rotate SQLite snapshots weekly instead of nightly?",
-			body: "Snapshot directory grew to 18.4 GB on /var/lib/pika/backups overnight. Weekly rotation keeps three days of headroom.",
-			createdAt: now - 9 * MIN,
-			updatedAt: now - 9 * MIN,
-		},
-		{
-			id: "att-bot-need",
-			itemId: "att-bot-need",
-			kind: "bot_need",
-			source: "pika",
-			state: "open",
-			priority: "normal",
-			attentionSeq: 12,
-			projRev: 1,
-			botId: "bot_pika_dev",
-			nodeId: "macbook",
-			title: "Release train is ready to cut v0.12.0-rc2",
-			body: "14 commits since v0.12.0-rc1. Rust workspace tests, worker clippy, and design-system gates are all green.",
-			createdAt: now - 24 * MIN,
-			updatedAt: now - 24 * MIN,
-		},
-		{
-			id: "att-doc-proposal",
-			itemId: "att-doc-proposal",
-			kind: "doc_proposal",
-			source: "docs",
-			state: "open",
-			priority: "normal",
-			attentionSeq: 11,
-			projRev: 3,
-			docId: "doc_release_spec",
-			botId: "bot_paper_reviewer",
-			title: "3 suggestions on Pika 0.12.0 Release Spec",
-			body: "Tightened the GC sweep wording, added the class-A migration note, and flagged two stale benchmark numbers.",
-			createdAt: now - 31 * MIN,
-			updatedAt: now - 31 * MIN,
-		},
-		{
-			id: "att-memory",
-			itemId: "att-memory",
-			kind: "bot_memory_proposal",
-			source: "pika",
-			state: "open",
-			priority: "normal",
-			attentionSeq: 10,
-			projRev: 1,
-			botId: "bot_paper_reviewer",
-			title: "Keep the ICML rebuttal deadline in America/Los_Angeles",
-			body: "Reviewer 2 asked for an ablation table; the rebuttal window closes 2026-01-21 23:59 PT.",
-			metadata: {
-				title: "Keep the ICML rebuttal deadline in America/Los_Angeles",
-				hook: "Before scheduling any reminder for the paper-icml workspace",
-				category: "project",
-				body: "Reviewer 2 asked for an ablation table; the rebuttal window closes 2026-01-21 23:59 PT. Store the timezone explicitly so cron sweeps do not drift.",
-			},
-			createdAt: now - 43 * MIN,
-			updatedAt: now - 43 * MIN,
-		},
-		{
-			id: "att-bot-failure",
-			itemId: "att-bot-failure",
-			kind: "bot_failure",
-			source: "pika",
-			state: "open",
-			priority: "high",
-			attentionSeq: 9,
-			projRev: 1,
-			botId: "bot_oncall_triage",
-			nodeId: "linux-build-01",
-			title: "Deploy pipeline failure hook failed twice",
-			body: "The model provider refused the request: the key is not valid.",
-			createdAt: now - 58 * MIN,
-			updatedAt: now - 58 * MIN,
-		},
+		...botsFixture.attention,
 	];
-
-	// --- Bots (Cloud Bots v2) ---------------------------------------------------------------------------
-	const baseBots = buildDesignBotsFixture("/Users/minhu");
-	const botDetails = baseBots.details as Record<string, BotDetailData<BotViewRecord>>;
-	const adopted = Object.values(botDetails);
-	const [releaseDetail, ciDetail, releaseTrainDetail] = adopted;
-	// Rename and enrich the three fixture bots into the canonical showcase roster.
-	releaseDetail.bot = { ...releaseDetail.bot, id: "bot_pika_dev", name: "Pika Dev", slug: "pika-dev", description: "Verifies main branch health, triages CI webhooks, and stages focused fixes as isolated proposals." };
-	for (const auto of releaseDetail.automations as Array<{ botId: string }>) auto.botId = "bot_pika_dev";
-	for (const hook of releaseDetail.webhooks as Array<{ botId: string }>) hook.botId = "bot_pika_dev";
-	for (const run of releaseDetail.runs as Array<{ botId: string }>) run.botId = "bot_pika_dev";
-	for (const need of releaseDetail.needs as Array<{ botId: string }>) need.botId = "bot_pika_dev";
-	for (const conv of releaseDetail.conversations ?? []) conv.botId = "bot_pika_dev";
-	releaseDetail.bot.hostNodeId = "macbook";
-
-	ciDetail.bot = { ...ciDetail.bot, id: "bot_ci_watcher", name: "CI Watcher", slug: "ci-watcher", description: "Read-only fleet health, disk headroom, and backup auditor.", hostNodeId: "linux-build-01" };
-	releaseTrainDetail.bot = { ...releaseTrainDetail.bot, id: "bot_release_train", name: "Release Train", slug: "release-train", paused: false, enabled: true, description: "Cuts release candidates, drafts release notes, and verifies tag gates.", hostNodeId: "macbook" };
-
-	const paperDetail: BotDetailData<BotViewRecord> = {
-		bot: {
-			...releaseDetail.bot,
-			id: "bot_paper_reviewer",
-			name: "Paper Reviewer",
-			slug: "paper-reviewer",
-			description: "Reviews ICML LaTeX edits, checks citation coverage, and proposes tightening edits in the rebuttal draft.",
-			hostNodeId: "studio-gpu-02",
-			chatrooms: ["latex-pipeline"],
-			openNeedsCount: 1,
-			automationsCount: 1,
-			webhooksCount: 0,
-		},
-		projectIds: ["proj_paper"],
-		slugs: [{ slug: "paper-reviewer", botId: "bot_paper_reviewer", status: "active", slugRev: 1, updatedAt: now - 3 * HOUR }],
-		automations: [
-			{
-				id: "auto_rebuttal_sweep",
-				botId: "bot_paper_reviewer",
-				name: "Weekday rebuttal build sweep",
-				prompt: "Recompile ICML rebuttal PDF, check the table numbers, and report stale figures.",
-				triggerKind: "cron",
-				scheduleSpec: "0 8 * * 1-5",
-				timezone: "America/Los_Angeles",
-				enabled: true,
-				maxTurns: 10,
-				missedRunGraceMin: 60,
-				lastRunAt: now - 5 * HOUR,
-				lastStatus: "succeeded",
-				createdAt: now - 48 * HOUR,
-				updatedAt: now - 5 * HOUR,
-			} as unknown as BotDetailData<BotViewRecord>["automations"][number],
-		],
-		webhooks: [],
-		runs: [
-			{
-				id: "run_paper_review_01",
-				botId: "bot_paper_reviewer",
-				hostNodeId: "studio-gpu-02",
-				triggerKind: "cron",
-				triggerRef: "Weekday rebuttal build sweep",
-				permissionMode: "propose-only",
-				status: "succeeded",
-				sessionId: "sess_paper_review_01",
-				summary: "Rebuilt PDF; Table 3 still references seed-2 numbers while results/ablation-seed3.csv is newer.",
-				startedAt: now - 5 * HOUR,
-				finishedAt: now - 5 * HOUR + 42_000,
-			} as unknown as BotDetailData<BotViewRecord>["runs"][number],
-		],
-		needs: [
-			{
-				id: "need_paper_table3",
-				botId: "bot_paper_reviewer",
-				hostNodeId: "studio-gpu-02",
-				kind: "proposal",
-				title: "Update Table 3 to the seed-3 ablation numbers",
-				body: "results/ablation-seed3.csv finished at 14:05. Table 3 still shows the seed-2 mean (71.4) instead of 73.1.",
-				status: "open",
-				createdAt: now - 31 * MIN,
-			} as unknown as BotDetailData<BotViewRecord>["needs"][number],
-		],
-	};
-
-	const oncallDetail: BotDetailData<BotViewRecord> = {
-		bot: {
-			...releaseDetail.bot,
-			id: "bot_oncall_triage",
-			name: "Oncall Triage",
-			slug: "oncall-triage",
-			description: "Triages production alerts, links the failing deploy, and escalates to Needs you with a concrete repro.",
-			hostNodeId: "linux-build-01",
-			chatrooms: ["infra-alerts"],
-			openNeedsCount: 1,
-			automationsCount: 1,
-			webhooksCount: 1,
-		},
-		projectIds: ["proj_infra"],
-		slugs: [{ slug: "oncall-triage", botId: "bot_oncall_triage", status: "active", slugRev: 1, updatedAt: now - 8 * HOUR }],
-		automations: [
-			{
-				id: "auto_infra_alert",
-				botId: "bot_oncall_triage",
-				name: "Deploy failure triage",
-				prompt: "Summarize the failed deploy, identify the first bad commit, and post findings to #infra-alerts.",
-				triggerKind: "webhook",
-				enabled: true,
-				maxTurns: 12,
-				lastRunAt: now - 58 * MIN,
-				lastStatus: "failed",
-				createdAt: now - 96 * HOUR,
-				updatedAt: now - 58 * MIN,
-			} as unknown as BotDetailData<BotViewRecord>["automations"][number],
-		],
-		webhooks: [
-			{
-				id: "wh_deploy_failure",
-				botId: "bot_oncall_triage",
-				automationId: "auto_infra_alert",
-				name: "Deploy pipeline failures",
-				provider: "generic",
-				secretPreview: "whsec_••••7b03",
-				ingestUrl: "https://pika.example.com/api/public/webhooks/wh_deploy_failure",
-				enabled: true,
-				createdAt: now - 96 * HOUR,
-				updatedAt: now - 2 * HOUR,
-				lastDeliveryAt: now - 58 * MIN,
-			} as unknown as BotDetailData<BotViewRecord>["webhooks"][number],
-		],
-		runs: [],
-		needs: [
-			{
-				id: "need_deploy_fail",
-				botId: "bot_oncall_triage",
-				hostNodeId: "linux-build-01",
-				kind: "suggestion",
-				title: "Deploy pipeline failure hook failed twice",
-				body: "The model provider refused the request: the key is not valid.",
-				status: "open",
-				createdAt: now - 58 * MIN,
-			} as unknown as BotDetailData<BotViewRecord>["needs"][number],
-		],
-	};
-
-	const bots: BotDetailData<BotViewRecord>[] = [releaseDetail, ciDetail, releaseTrainDetail, paperDetail, oncallDetail];
 
 	// --- Cloud Conversations ---------------------------------------------------------------------------
 	const cloudConvoId = "cc_rollout";
@@ -1466,9 +1274,11 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			updatedAt: now - 50 * MIN,
 			lastTurnAt: now - 50 * MIN,
 		},
+		...botsFixture.conversations,
 	];
 
 	const cloudMessages: Record<string, CloudMessageEntry[]> = {
+		...botsFixture.messages,
 		[cloudConvoId]: [
 			{
 				id: 1,
@@ -1902,7 +1712,8 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		logicalProjects,
 		workspaces,
 		attention,
-		bots,
+		bots: Object.values(botsFixture.details),
+		botDeliveries: botsFixture.deliveriesByWebhook,
 		relayRooms,
 		relayEvents,
 		online,

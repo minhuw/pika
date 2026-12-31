@@ -8,8 +8,7 @@ import { AgentReads, useAgentReads } from "../src/nodes/agentReads";
 import { type PaneAlert, PaneAlerts } from "../src/nodes/alerts";
 import { ActivityRail } from "../src/nodes/chrome/ActivityRail";
 import type { NodesSnapshot } from "../src/nodes/client";
-import type { AgentInfo, BotRecord } from "../src/nodes/contract";
-import { BotsSidebar } from "../src/nodes/workspace/BotsView";
+import type { AgentInfo } from "../src/nodes/contract";
 import { agentInboxKey, agentRawSection } from "../src/nodes/workspace/inbox";
 import { usePaneAlerts } from "../src/pages/workspace/useNodeWorkspaceHooks";
 import { gitCheckout, rail } from "./support/checkouts";
@@ -243,31 +242,6 @@ describe("which turns are unread", () => {
 });
 
 describe("a bot whose chats have unread turns", () => {
-	const bot = (id: string, over: Partial<BotRecord> = {}) =>
-		({
-			id,
-			slug: id,
-			name: `Bot ${id}`,
-			description: "",
-			hostNodeId: "n1",
-			hostGeneration: 1,
-			soulMd: "",
-			memoryMd: "",
-			hasUndo: false,
-			permissionMode: "read-only",
-			defaultModel: null,
-			enabled: true,
-			openNeedsCount: 0,
-			createdAt: 1,
-			updatedAt: 1,
-			...over,
-		}) as unknown as BotRecord;
-	const sidebar = (bots: BotRecord[], chats: ComponentProps<typeof BotsSidebar>["unreadChats"]) =>
-		render(<BotsSidebar bots={bots} nodes={[view()]} unreadChats={chats} onSelectBot={() => {}} onCreateBot={async () => {}} />);
-	const mark = (id: string) => {
-		const el = document.querySelector<HTMLElement>(`[data-bot-row='${id}'] [data-bot-unread]`);
-		return el && [el.textContent, el.querySelector("[data-bot-unread-dot]")!.className.match(/bg-(\w+)/)![1]];
-	};
 	const bots = (props: Partial<ComponentProps<typeof ActivityRail>>) => {
 		cleanup();
 		render(<ActivityRail domain="agents" onSelectDomain={() => {}} socket="open" online={1} nodes={1} {...props} />);
@@ -275,20 +249,6 @@ describe("a bot whose chats have unread turns", () => {
 		const dot = row.querySelector("[data-rail-dot='bots']");
 		return [row.getAttribute("aria-label"), row.dataset.tip, dot?.parentElement?.textContent, dot?.className.match(/bg-(\w+)/)?.[1]];
 	};
-
-	it("says in its row that it failed or is unread, beside what needs the owner", () => {
-		sidebar(
-			[bot("x", { openNeedsCount: 3 }), bot("y"), bot("q")],
-			new Map([
-				["x", "failed"],
-				["y", "finished"],
-			]),
-		);
-		expect(mark("x")).toEqual(["1 failed", "red"]);
-		expect(document.querySelector("[data-bot-needs-badge='x']")!.textContent).toBe("3");
-		expect(mark("y")).toEqual(["1 unread", "green"]);
-		expect(mark("q")).toBeNull();
-	});
 
 	it("is told beside Bots in the sidebar: amber first, then red with the word, then green", () => {
 		expect(bots({ botUnread: 2 })).toEqual(["Bots (2 unread)", "2 unread", "2", "green"]);

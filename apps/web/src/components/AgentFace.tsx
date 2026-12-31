@@ -274,6 +274,42 @@ function useLiveTelemetry(
 	return live ?? agent.telemetry;
 }
 
+export interface FaceDiscProps {
+	dim: 24 | 32 | 42;
+	ring?: AgentRing | undefined;
+	/** Dots of the `delegate` ring, 1 to 3. */
+	subagents?: number | undefined;
+	style?: CSSProperties | undefined;
+	className?: string | undefined;
+	/** The picture, and what stands around it when there is no ring. */
+	children: ReactNode;
+	[data: `data-${string}`]: string | undefined;
+}
+
+/** The circle that agents and Bots share: the cut in its ground, the picture and the ring. */
+export function FaceDisc({ dim, ring, subagents, style, className, children, ...data }: FaceDiscProps) {
+	return (
+		<span
+			className={cn("agent-face", className)}
+			data-size={dim}
+			data-ring={ring ?? "rest"}
+			{...data}
+			style={style}
+			aria-hidden="true"
+			onAnimationStart={syncPhase}
+		>
+			<span className="agent-face-cut" />
+			{children}
+			{ring ? <AgentRingGlyph ring={ring} {...(subagents !== undefined ? { subagents } : {})} /> : null}
+		</span>
+	);
+}
+
+/** One tile of an avatar pack inside the circle. */
+export function FaceSprite({ packId, sheet, slot }: { packId: string; sheet: string; slot: number }) {
+	return <span className="agent-face-art" style={avatarSpriteStyle(sheet, slot)} data-avatar-pack={packId} data-avatar-slot={slot} />;
+}
+
 const defaultPlacement = (agent: AgentInfo): Placement => ({
 	section: agentRawSection(agent),
 	since: agent.createdAt ?? Date.now(),
@@ -328,14 +364,7 @@ export function AgentFace({
 	const slot = avatarSlot(agent.face, agent.agentId);
 	let art: ReactNode;
 	if (packSheet) {
-		art = (
-			<span
-				className="agent-face-art"
-				style={avatarSpriteStyle(packSheet, slot)}
-				data-avatar-pack={activeId}
-				data-avatar-slot={slot}
-			/>
-		);
+		art = <FaceSprite packId={activeId} sheet={packSheet} slot={slot} />;
 	} else {
 		const bare = bareModelOf(agent.model);
 		const maker = bare ? modelMaker(bare) : undefined;
@@ -358,20 +387,17 @@ export function AgentFace({
 	}
 
 	return (
-		<span
-			className={cn("agent-face", className)}
+		<FaceDisc
+			dim={resolvedDim}
+			ring={ring}
+			subagents={agent.subagents}
+			style={vars}
+			className={className}
 			data-agent-face=""
-			data-size={resolvedDim}
-			data-ring={ring ?? "rest"}
 			{...(offline ? { "data-offline": "" } : {})}
 			{...(fresh ? { "data-fresh": "" } : {})}
-			style={vars}
-			aria-hidden="true"
-			onAnimationStart={syncPhase}
 		>
-			<span className="agent-face-cut" />
 			{art}
-			{ring ? <AgentRingGlyph ring={ring} subagents={agent.subagents} /> : null}
-		</span>
+		</FaceDisc>
 	);
 }

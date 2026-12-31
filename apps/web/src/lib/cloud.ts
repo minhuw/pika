@@ -1453,6 +1453,8 @@ export class CloudApiClient {
 		archived?: boolean;
 		includeArchived?: boolean;
 		includeSealed?: boolean;
+		/** Whose conversations; an older server ignores it and sends all. */
+		owner?: "human" | "bot";
 	}): Promise<CloudConversationsPage> {
 		if (params?.archived !== undefined && params?.includeArchived !== undefined) {
 			throw new Error("archived and includeArchived cannot be used together.");
@@ -1464,6 +1466,7 @@ export class CloudApiClient {
 			...(params?.archived !== undefined ? { archived: params.archived } : {}),
 			...(params?.includeArchived !== undefined ? { includeArchived: params.includeArchived } : {}),
 			...(params?.includeSealed !== undefined ? { includeSealed: params.includeSealed } : {}),
+			...(params?.owner !== undefined ? { owner: params.owner } : {}),
 		});
 		return {
 			items: Array.isArray(raw?.items) ? raw.items.map(normalizeConversationSummary) : [],

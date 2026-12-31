@@ -40,6 +40,7 @@ import { BOT_SOUL_MD_MAX_BYTES } from "../../../lib/types";
 import { type FieldEntryData, isFieldEntryData, wholeWords } from "../../../lib/useField";
 import { type AgentThinkingLevel, utf8Length } from "../../contract";
 import { PauseStatusLine } from "../AgentCollaboration";
+import type { BotSettingsGuard } from "./BotAutomationsTab";
 import {
 	BOT_BUDGET_PERIOD_OPTIONS,
 	BOT_PRESET_OPTIONS,
@@ -413,6 +414,10 @@ export interface BotIdentityTabProps {
 	onUndoMemory?: () => Promise<void>;
 	onDeleteBot: () => Promise<void>;
 	onSelectChatroom?: (roomName: string) => void;
+	/** Scrolls to this section when the tab opens. */
+	openSection?: "projects";
+	/** Reports unsaved settings, so that the caller can ask before it closes. SOUL.md is not one of them: its outbox keeps the text. */
+	onGuardChange?: (guard: BotSettingsGuard) => void;
 }
 
 export function BotIdentityTab({
@@ -430,6 +435,8 @@ export function BotIdentityTab({
 	onGrantProject,
 	onRevokeProject,
 	onDeleteBot,
+	openSection,
+	onGuardChange,
 }: BotIdentityTabProps) {
 	const api = useContext(ApiContext);
 	const resolvedScope =
@@ -613,6 +620,15 @@ export function BotIdentityTab({
 
 	const savingSettings = useSelector(settingsForm.store, (s) => s.isSubmitting);
 	const settingsDirty = useSelector(settingsForm.store, (s) => isBotSettingsDirty(s.values, settingsDefaults));
+	useEffect(() => {
+		onGuardChange?.({ dirty: settingsDirty, secret: false });
+	}, [settingsDirty, onGuardChange]);
+
+	const columnRef = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		if (openSection !== "projects") return;
+		columnRef.current?.querySelector("[data-bot-projects-section]")?.scrollIntoView?.({ block: "start" });
+	}, [openSection]);
 	const selectedPreset = useSelector(settingsForm.store, (s) => s.values.preset);
 	const slugFieldVal = useSelector(settingsForm.store, (s) => s.values.slug);
 	const liveSlugError = slugFieldVal.trim() !== bot.slug ? validateBotSlug(slugFieldVal) : null;
@@ -761,7 +777,7 @@ export function BotIdentityTab({
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-identity-tab="">
-			<div className="mx-auto max-w-[820px] space-y-7">
+			<div ref={columnRef} className="@container/bot-form mx-auto max-w-[820px] space-y-7">
 				{feedback && (
 					<DismissibleNotice tone={feedback.tone === "error" ? "red" : "green"} text={feedback.text} onDismiss={() => setFeedback(null)} />
 				)}
@@ -823,7 +839,6 @@ export function BotIdentityTab({
 				{/* Pause / Resume & authoritative PauseStatusLine */}
 				<Section
 					title="Execution fence"
-					description="Pausing increments the bot epoch, aborts active Cloud conversations, and fences connected nodes immediately."
 					actions={
 						<>
 							<StatusLabel tone={effectivePaused ? "yellow" : "green"} data-bot-pause-badge="">
@@ -879,6 +894,10 @@ export function BotIdentityTab({
 					divider
 					data-bot-pause-section=""
 				>
+					{/* Below the head, not in it: beside the buttons it would get a few words per line in the drawer. */}
+					<p className="-mt-2 text-meta text-muted">
+						Pausing increments the bot epoch, aborts active Cloud conversations, and fences connected nodes immediately.
+					</p>
 					<PauseStatusLine
 						pauseStatus={effectivePauseStatus}
 						{...(effectiveBotEpoch !== undefined ? { currentBotEpoch: effectiveBotEpoch } : {})}
@@ -994,7 +1013,7 @@ export function BotIdentityTab({
 
 							<Row layout="form" title="Name & handle">
 								<div className="space-y-2">
-									<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+									<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-2">
 										<settingsForm.Field name="name">
 											{(field) => {
 												const err = firstFieldError(field.state.meta.errors);
@@ -1104,7 +1123,7 @@ export function BotIdentityTab({
 							</Row>
 
 							<Row layout="form" title="Default model & effort">
-								<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+								<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-2">
 									<settingsForm.Field name="defaultModel">
 										{(field) => (
 											<Field label="Model" htmlFor={modelId}>
@@ -1147,7 +1166,7 @@ export function BotIdentityTab({
 
 							<Row layout="form" title="Budget limits" data-bot-budget-section="">
 								<div className="space-y-3">
-									<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+									<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-3">
 										<settingsForm.Field name="budgetUsd">
 											{(field) => {
 												const err = firstFieldError(field.state.meta.errors);

@@ -1,6 +1,7 @@
 import { createContext, memo, type ReactNode, useContext } from "react";
 import ReactMarkdown, { type Components, defaultUrlTransform, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { ApiContext } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { findMentions } from "../lib/mentions";
 import { classifyImageSrc } from "../lib/safe-image";
@@ -119,6 +120,28 @@ function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; childr
 			<LinkAncestryContext.Provider value="file">
 				<span className="file-ref-label">{children || parsed.basename}</span>
 			</LinkAncestryContext.Provider>
+		</a>
+	);
+}
+
+/** Whether a link leads into this Pika: the same server, below its base path. */
+function isAppLink(href: string | undefined, server: { origin: string; base: string } | null): boolean {
+	if (!href || !server) return false;
+	try {
+		const url = new URL(href, window.location.href);
+		const base = server.base === "/" ? "/" : `${server.base}/`;
+		return url.origin === new URL(server.origin || window.location.origin).origin && url.pathname.startsWith(base);
+	} catch {
+		return false;
+	}
+}
+
+/** A link of the web is ink, one into the app is blue. */
+function MarkdownWebLink({ href, children }: { href: string | undefined; children: ReactNode }) {
+	const api = useContext(ApiContext);
+	return (
+		<a href={href} target="_blank" rel="noreferrer noopener" {...(isAppLink(href, api) ? { "data-app-link": "" } : {})}>
+			<LinkAncestryContext.Provider value="external">{children}</LinkAncestryContext.Provider>
 		</a>
 	);
 }
@@ -254,11 +277,7 @@ function createMarkdownComponents(streaming: boolean): Components {
 			}
 			const fileLink = parseFileLinkHref(href);
 			if (fileLink) return <MarkdownFileLink parsed={fileLink}>{children}</MarkdownFileLink>;
-			return (
-				<a href={href} target="_blank" rel="noreferrer noopener">
-					<LinkAncestryContext.Provider value="external">{children}</LinkAncestryContext.Provider>
-				</a>
-			);
+			return <MarkdownWebLink href={href}>{children}</MarkdownWebLink>;
 		},
 		table: ({ children }) =>
 			streaming ? (

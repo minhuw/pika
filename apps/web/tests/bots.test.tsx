@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type CloudBotAutomation, type CloudBotRecord, type CloudBotWebhook, PikaApi } from "../src/lib/api";
 import type { AgentThreadState, NodeView } from "../src/nodes/client";
@@ -214,8 +215,6 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		bots: [bot],
 		detail,
 		nodes: [makeNode("n1", "mac-studio"), makeNode("n2", "gpu-dev-01", { online: false })],
-		activeTab: "overview",
-		onSelectTab: vi.fn(),
 		deliveriesByWebhook: new Map([
 			[
 				"wh_1",
@@ -233,7 +232,7 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		onUpdateAutomation: vi.fn(async () => {}),
 		onDeleteAutomation: vi.fn(async () => {}),
 		onTriggerRun: vi.fn(async () => {}),
-		onStopRun: vi.fn(async () => {}),
+		onRunAutomation: vi.fn(async () => {}),
 		onCreateWebhook: vi.fn(async (_botId, input) => ({
 			webhook: sampleWebhook({ id: "wh_new", name: input.name, provider: input.provider ?? "generic" }),
 			secret: "whsec_once_secret_1234",
@@ -353,7 +352,7 @@ describe("AgentRail agent filtering", () => {
 });
 
 describe("the link to a bot (`?bot=`)", () => {
-	it("opens that bot's overview, also when it is not the first one, and leaves the address clean", async () => {
+	it("opens that bot's chat, also when it is not the first one, and leaves the address clean", async () => {
 		localStorage.clear();
 		const first = sampleBot({ id: "bot_first", name: "First Bot" });
 		const linked = sampleBot({ id: "bot_linked", name: "Linked Bot" });
@@ -370,13 +369,14 @@ describe("the link to a bot (`?bot=`)", () => {
 			},
 		});
 		await waitFor(() => expect(q("[data-bot-title]")?.textContent).toBe("Linked Bot"), { timeout: 5_000 });
-		expect(q("[data-bot-run-row='run_f']")?.textContent).toContain("401 invalid key");
+		expect(await waitForEl("[data-bot-chat-draft='home']")).not.toBeNull();
+		expect(q("[data-bot-home='bot_linked'] [data-bot-run-row='run_f'] [title]")?.title).toContain("401 invalid key");
 		expect(screen.getByTestId("loc").textContent).toBe("/workspace");
 	});
 });
 
 describe("BotsSidebar & NewBotDialog", () => {
-	it("renders Cloud Bot rows with @slug, IAM preset, status, and Needs you count, and creates a bot with 0 nodes", async () => {
+	it("renders Cloud Bot rows with name, status, and Needs you count, finds them by slug and preset, and creates a bot with 0 nodes", async () => {
 		const onSelectBot = vi.fn();
 		const onCreateBot = vi.fn(async () => {});
 		const bots = [
@@ -384,22 +384,30 @@ describe("BotsSidebar & NewBotDialog", () => {
 			sampleBot({ id: "b2", name: "Docs Gardener", slug: "docs-gardener", preset: "reader", paused: true, openNeedsCount: 0 }),
 		];
 
-		render(<BotsSidebar bots={bots} nodes={[]} selectedBotId="b1" onSelectBot={onSelectBot} onCreateBot={onCreateBot} />);
+		const commands: ComponentProps<typeof BotsSidebar>["commands"] = { current: {} };
+		render(
+			<BotsSidebar bots={bots} nodes={[]} selectedBotId="b1" onSelectBot={onSelectBot} onCreateBot={onCreateBot} commands={commands} />,
+		);
 
 		const row1 = q("[data-bot-row='b1']")!;
-		expect(row1.dataset.active).toBe("true");
+		expect(row1.dataset.botSelected).toBe("");
+		// The open place is the chat below the Bot, not the Bot itself.
+		expect(q("[data-bot-children='b1'] [data-bot-child='chat']")?.getAttribute("aria-current")).toBe("true");
 		expect(row1.textContent).toContain("Release Shepherd");
-		expect(row1.textContent).toContain("@release-shepherd");
-		expect(row1.textContent).toContain("Proposer");
-		expect(q("[data-bot-status-dot]", row1)?.getAttribute("data-bot-status-dot")).toBe("active");
-		expect(q("[data-bot-status-dot]", row1)?.getAttribute("aria-label")).toBe("Active");
+		expect(row1.textContent).not.toContain("Paused");
 		expect(q("[data-bot-needs-badge]", row1)?.textContent).toBe("2");
 
 		const row2 = q("[data-bot-row='b2']")!;
-		expect(row2.textContent).toContain("Paused");
-		expect(row2.textContent).toContain("Reader");
-		expect(q("[data-bot-status-dot]", row2)?.getAttribute("data-bot-status-dot")).toBe("paused");
-		fireEvent.click(row2);
+		expect(q("[data-bot-line]", row2)?.textContent).toBe("Paused");
+		expect(q("[data-bot-needs-badge]", row2)).toBeNull();
+		act(() => void commands.current["rail.filter"]!());
+		const search = await waitForEl<HTMLInputElement>("[data-bots-search]");
+		for (const words of ["docs-gardener", "reader"]) {
+			fireEvent.change(search, { target: { value: words } });
+			expect([...document.querySelectorAll<HTMLElement>("[data-bot-row]")].map((row) => row.dataset.botRow)).toEqual(["b2"]);
+		}
+		fireEvent.change(search, { target: { value: "" } });
+		fireEvent.click(q("[data-bot-row='b2']")!);
 		expect(onSelectBot).toHaveBeenCalledWith("b2");
 
 		fireEvent.click(q("[data-new-bot]")!);
@@ -424,151 +432,104 @@ describe("BotsSidebar & NewBotDialog", () => {
 	});
 });
 
-describe("BotsCanvas 4-tab workspace", () => {
-	it("renders Cloud Bot top strip with @slug, Active status, IAM preset pill, and needs count (no host machine badge)", () => {
+describe("BotsCanvas: chat, Bot Home and the settings drawer", () => {
+	it("names the Bot in one bar, and says its handle, preset and needs count once, in Bot Home (no host machine badge)", () => {
 		const props = makeBotCanvasProps();
 		render(<BotsCanvas {...props} />);
 
-		expect(q("[data-bots-top-strip]")?.className).toContain("h-11");
-		expect(q("[data-bot-tab-needs-count]")?.textContent).toBe("1");
-		expect(q("[data-bot-slug-badge]")?.textContent).toBe("@release-shepherd");
-		expect(q("[data-bot-status-badge]")?.textContent).toContain("Active");
-		expect(q("[data-bot-preset-badge='proposer']")?.textContent).toContain("Proposer");
+		const strip = q("[data-bots-top-strip]")!;
+		expect(strip.className).toContain("h-11");
+		expect(q("[data-bot-title]", strip)?.textContent).toBe("Release Shepherd");
+		expect(strip.textContent).not.toContain("@release-shepherd");
+		// An idle Bot has no state to tell.
+		expect(q("[data-bot-state-label]")).toBeNull();
+		const head = q("[data-bot-home-head]")!;
+		expect(head.textContent).toContain("@release-shepherd");
+		expect(head.textContent).toContain("Proposer");
+		expect(within(q("[data-bot-home-needs]")!).getByRole("img", { name: "1 waiting for you" }).textContent).toBe("1");
 		expect(q("[data-bot-host-badge]")).toBeNull();
 		expect(q("[data-bot-host-switcher]")).toBeNull();
 	});
 
-	it("renders Overview tab with Needs you resolution and Recent runs Stop action", async () => {
-		const props = makeBotCanvasProps({ activeTab: "overview" });
+	it("resolves and dismisses what waits in Bot Home, and lists the finished runs with their reason", async () => {
+		const props = makeBotCanvasProps();
 		render(<BotsCanvas {...props} />);
 
 		const needRow = q("[data-bot-need-row='need_1']")!;
+		const open = () => {
+			fireEvent.click(q("[data-bot-need-toggle='need_1']")!);
+			return waitForEl("[data-bot-need-body='need_1']");
+		};
+		const body = await open();
 		expect(needRow.textContent).toContain("Stage patch for webhook clock skew");
-		expect(needRow.textContent).toContain("bot/release-shepherd/skew-fix");
-		expect(needRow.querySelector("a")?.getAttribute("href")).toBe("https://github.com/pika-labs/pika/pull/412");
+		expect(body.textContent).toContain("bot/release-shepherd/skew-fix");
+		expect(body.querySelector("a")?.getAttribute("href")).toBe("https://github.com/pika-labs/pika/pull/412");
 
-		fireEvent.click(q("[data-bot-need-resolve='need_1']")!);
-		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_1", "resolved", undefined));
+		fireEvent.click(within(body).getByRole("button", { name: "Resolve" }));
+		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_1", "resolve", undefined));
+		await waitFor(() => expect(q("[data-bot-need-body='need_1']")).toBeNull());
 
-		fireEvent.click(q("[data-bot-need-dismiss='need_1']")!);
-		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_1", "dismissed", undefined));
+		fireEvent.click(within(await open()).getByRole("button", { name: "Dismiss" }));
+		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_1", "dismiss", undefined));
 
-		expect(q("[data-bot-run-row='run_1']")?.textContent).toContain("Checking workspace clippy");
-		expect(q("[data-bot-run-row='run_2']")?.textContent).toContain("Timed out");
-		fireEvent.click(q("[data-bot-run-stop='run_1']")!);
-		await waitFor(() => expect(props.onStopRun).toHaveBeenCalledWith("bot_1", "run_1"));
+		const recent = q("[data-bot-home-recent]")!;
+		expect(q("[data-bot-run-row='run_2']", recent)?.textContent).toContain("Failed");
+		expect(q("[data-bot-run-row='run_2'] [title]", recent)?.title).toContain("Timed out");
+		// What still runs has not ended.
+		expect(q("[data-bot-run-row='run_1']")).toBeNull();
 	});
 
-	it("shows a failed or missed task with its reason, its newest time, Run again, and Dismiss", async () => {
-		const failure = {
-			kind: "failed",
-			task: "auto_1",
-			triggerKind: "cron",
-			automationId: "auto_1",
-			count: 3,
-			lastAt: Date.now() - 5 * 60_000,
-		};
+	it("shows a failed schedule with its reason, Run again, and Dismiss, and no Run again where nothing can run", async () => {
 		const failed = sampleNeed({
 			id: "need_f",
-			kind: "suggestion",
-			title: "Morning CI sweep failed 3 times",
+			kind: "bot_failure" as BotNeedRecord["kind"],
+			title: "Automation auto_1 failed",
 			body: "The model provider refused the request: the key is not valid.",
-			metadata: { failure },
-			createdAt: Date.now() - 3 * 86_400_000,
+			metadata: { automationId: "auto_1", sourceKind: "automation" },
+			createdAt: Date.now() - 5 * 60_000,
 		});
-		const missed = sampleNeed({
-			...failed,
-			id: "need_m",
-			title: "Look around missed a run",
-			metadata: { failure: { ...failure, kind: "missed", task: "__look_around__", triggerKind: "look_around", automationId: undefined } },
-		});
-		const gone = sampleNeed({ ...failed, id: "need_gone", metadata: { failure: { ...failure, task: "auto_x", automationId: "auto_x" } } });
+		const gone = sampleNeed({ ...failed, id: "need_gone", title: "Old sweep failed", metadata: { automationId: "auto_x" } });
 		const hook = sampleNeed({
 			...failed,
 			id: "need_h",
 			title: "PR triage failed",
-			metadata: { failure: { ...failure, task: "webhook:auto_1", triggerKind: "webhook" } },
+			metadata: { sourceKind: "webhook", automationId: "auto_1" },
 		});
-		const broken = sampleNeed({ ...failed, id: "need_old", metadata: { failure: { kind: "later" } } });
 		const props = makeBotCanvasProps();
-		props.detail = { ...props.detail!, runs: [], needs: [failed, missed, gone, hook, broken] };
+		props.detail = { ...props.detail!, runs: [], needs: [failed, gone, hook] };
 		render(<BotsCanvas {...props} />);
+		const show = (id: string) => {
+			fireEvent.click(q(`[data-bot-need-toggle='${id}']`)!);
+			return waitForEl(`[data-bot-need-body='${id}']`);
+		};
+		const actions = (body: HTMLElement) =>
+			within(body)
+				.getAllByRole("button")
+				.map((button) => button.textContent);
+
 		const row = q("[data-bot-need-row='need_f']")!;
-		expect(row.textContent).toContain(
-			"FailedMorning CI sweep failed 3 times5mThe model provider refused the request: the key is not valid.",
-		);
-		expect(row.querySelector("[data-bot-need-resolve]")).toBeNull();
-		fireEvent.click(q("[data-bot-need-run-again='need_f']")!);
-		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1", triggerKind: "cron" }));
-		fireEvent.click(q("[data-bot-need-run-again='need_m']")!);
-		await waitFor(() => expect(props.onTriggerRun).toHaveBeenLastCalledWith("bot_1", { triggerKind: "look_around" }));
-		fireEvent.click(q("[data-bot-need-dismiss='need_f']")!);
-		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_f", "dismissed", undefined));
-		expect(q("[data-bot-need-run-again='need_gone']")).toBeNull();
-		expect(q("[data-bot-need-dismiss='need_gone']")).not.toBeNull();
-		expect(q("[data-bot-need-row='need_h']")!.textContent).toContain("FailedPR triage failed");
-		expect(q("[data-bot-need-run-again='need_h']")).toBeNull();
-		expect(q("[data-bot-need-dismiss='need_h']")).not.toBeNull();
-		expect(q("[data-bot-need-row='need_old']")!.textContent).toContain("Suggestion");
-		expect(q("[data-bot-need-resolve='need_old']")).not.toBeNull();
+		expect(row.textContent).toContain("Morning CI sweep failed");
+		expect(q("[data-bot-need-age]", row)?.textContent).toBe("5m");
+		const body = await show("need_f");
+		expect(body.textContent).toContain("The model provider refused the request: the key is not valid.");
+		expect(actions(body)).toEqual(["Run again", "Dismiss"]);
+		expect(actions(await show("need_gone"))).toEqual(["Dismiss"]);
+		expect(actions(await show("need_h"))).toEqual(["Dismiss"]);
+
+		fireEvent.click(within(await show("need_f")).getByRole("button", { name: "Run again" }));
+		await waitFor(() => expect(props.onRunAutomation).toHaveBeenCalledWith("bot_1", "auto_1"));
+		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_f", "resolve", undefined));
+		await waitFor(() => expect(q("[data-bot-need-body='need_f']")).toBeNull());
+		fireEvent.click(within(await show("need_gone")).getByRole("button", { name: "Dismiss" }));
+		await waitFor(() => expect(props.onResolveNeed).toHaveBeenCalledWith("bot_1", "need_gone", "dismiss", undefined));
 	});
 
-	it("runs the newest lost event of a webhook again when unexpired and enabled", async () => {
-		const lost = {
-			kind: "failed",
-			task: "webhook:auto_1",
-			triggerKind: "webhook",
-			automationId: "auto_1",
-			count: 3,
-			lastAt: Date.now() - 60_000,
-			deliveries: [
-				{ id: "whd_2", expiresAt: Date.now() + 60_000 },
-				{ id: "whd_1", expiresAt: Date.now() + 30_000 },
-			],
-		};
-		const entry = (failure: Record<string, unknown> = {}) =>
-			sampleNeed({ id: "need_h", kind: "suggestion", title: "PR triage failed 3 times", metadata: { failure: { ...lost, ...failure } } });
-		const show = (
-			over: { need?: ReturnType<typeof entry>; bot?: Partial<CloudBotRecord>; auto?: Partial<CloudBotAutomation>; run?: BotRunRecord } = {},
-		) => {
-			cleanup();
-			const props = makeBotCanvasProps({ nodes: [] });
-			const bot = sampleBot(over.bot);
-			props.bots = [bot];
-			props.detail = {
-				...props.detail!,
-				bot,
-				automations: [sampleAutomation(over.auto)],
-				runs: over.run ? [over.run] : [],
-				needs: [over.need ?? entry()],
-			};
-			render(<BotsCanvas {...props} />);
-			expect(q("[data-bot-need-dismiss='need_h']")).not.toBeNull();
-			return { props, button: q("[data-bot-need-run-again='need_h']") as HTMLButtonElement | null };
-		};
-		const { props, button } = show();
-		fireEvent.click(button!);
-		await waitFor(() =>
-			expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { webhookAgain: { needId: "need_h", deliveryId: "whd_2" } }),
-		);
-
-		const running = sampleRun({ id: "run_again", status: "running", triggerKind: "webhook", automationId: "auto_1" });
-		expect(show({ need: entry({ againRunId: "run_again" }), run: running }).button!.textContent).toBe("Running…");
-		expect(show({ run: running }).button!.disabled).toBe(false);
-		expect(show({ bot: { enabled: false } }).button).toBeNull();
-		expect(show({ bot: { paused: true } }).button).toBeNull();
-		expect(show({ auto: { enabled: false } }).button).toBeNull();
-		expect(show({ auto: { id: "auto_2" } }).button).toBeNull();
-		expect(show({ need: entry({ deliveries: [] }) }).button).toBeNull();
-		expect(show({ need: entry({ deliveries: [{ id: "whd_1", expiresAt: Date.now() - 1 }] }) }).button).toBeNull();
-	});
-
-	it("renders Automations tab: Cloud Schedules CRUD & Signed Webhooks with one-time secret reveal & deliveries log", async () => {
-		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
+	it("renders automations in the drawer: Cloud Schedules CRUD & Signed Webhooks with one-time secret reveal & deliveries log", async () => {
+		const props = makeBotCanvasProps({ settingsTarget: { panel: "automations" }, nodes: [] });
 		render(<BotsCanvas {...props} />);
 
 		fireEvent.click(q("[data-automation-run='auto_1']")!);
-		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1", triggerKind: "cron" }));
+		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1" }));
 
 		// Overflow menu keeps secondary/destructive actions out of the row controls
 		await chooseRowMenuAction("[data-automation-row='auto_1']", "Actions for Morning CI sweep", "Pause");
@@ -634,8 +595,8 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_secret_9999"));
 	});
 
-	it("renders Identity tab: SOUL.md editor, IAM preset settings save, and Delete confirmation", async () => {
-		const props = makeBotCanvasProps({ activeTab: "identity" });
+	it("renders identity in the drawer: SOUL.md editor, IAM preset settings save, and Delete confirmation", async () => {
+		const props = makeBotCanvasProps({ settingsTarget: { panel: "identity" } });
 		render(<BotsCanvas {...props} />);
 
 		fireEvent.change(q<HTMLTextAreaElement>("[data-bot-soul-editor]")!, { target: { value: "# Updated Soul\nBe concise." } });
@@ -658,7 +619,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 	});
 
 	it("clears a revealed webhook signing secret when switching to another bot", async () => {
-		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
+		const props = makeBotCanvasProps({ settingsTarget: { panel: "automations" }, nodes: [] });
 		const secondBot = sampleBot({ id: "bot_2", slug: "second-bot", name: "Second Bot" });
 		const { rerender } = render(<BotsCanvas {...props} />);
 
@@ -679,7 +640,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 	});
 
 	it("requires target-specific confirmation naming the schedule or webhook before deleting or rotating secrets", async () => {
-		const props = makeBotCanvasProps({ activeTab: "automations", nodes: [] });
+		const props = makeBotCanvasProps({ settingsTarget: { panel: "automations" }, nodes: [] });
 		render(<BotsCanvas {...props} />);
 
 		// Schedule deletion
@@ -724,11 +685,11 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(q("[data-webhook-secret-value]")?.textContent).toBe("whsec_rotated_secret_9999"));
 	});
 
-	it("renders Chat tab draft spawn with 0 nodes and shows paused notice when paused", async () => {
+	it("spawns from a chat draft with 0 nodes, and says that a Bot is paused with the way back", async () => {
 		// Draft chat spawn works cleanly with 0 nodes connected
-		const draftProps = makeBotCanvasProps({ activeTab: "chat", nodes: [] });
+		const draftProps = makeBotCanvasProps({ nodes: [] });
 		const draftView = render(<BotsCanvas {...draftProps} />);
-		expect(q("[data-bot-chat-preset='proposer']")).not.toBeNull();
+		expect(q("[data-bot-chat-draft='home']")).not.toBeNull();
 		expect(q("[data-mode-pill]")).toBeNull();
 		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Summarize nightly status" } });
 		fireEvent.click(q("[data-composer-send]")!);
@@ -741,21 +702,19 @@ describe("BotsCanvas 4-tab workspace", () => {
 		);
 		draftView.unmount();
 
-		// Paused bot banner
+		// Paused bot
 		const pausedBot = sampleBot({ paused: true });
 		const pausedProps = makeBotCanvasProps({
-			activeTab: "chat",
 			bots: [pausedBot],
 			detail: { bot: pausedBot, automations: [], webhooks: [], runs: [], needs: [] },
 			nodes: [],
+			onResumeBot: vi.fn(async () => {}),
 		});
 		render(<BotsCanvas {...pausedProps} />);
-		const pausedBanner = q("[data-bot-chat-paused]")!;
-		expect(pausedBanner.textContent).toContain("is paused");
-		const resumeIdentity = pausedBanner.querySelector<HTMLButtonElement>("[data-bot-chat-resume-identity]")!;
-		expect(resumeIdentity.textContent).toBe("Resume in Identity");
-		fireEvent.click(resumeIdentity);
-		expect(pausedProps.onSelectTab).toHaveBeenCalledWith("identity");
+		expect(q("[data-bot-state-label]")?.textContent).toBe("Paused");
+		expect(q<HTMLTextAreaElement>("[data-composer-textarea]")?.placeholder).toBe("Release Shepherd is paused");
+		fireEvent.click(q("[data-bots-top-strip] [data-bot-resume]")!);
+		await waitFor(() => expect(pausedProps.onResumeBot).toHaveBeenCalledWith("bot_1"));
 	});
 
 	it("prevents stale open live needs from overwriting server-resolved needs", () => {
@@ -807,7 +766,6 @@ describe("BotsCanvas 4-tab workspace", () => {
 		const botB = sampleBot({ id: "bot_b", name: "Bot B", defaultModel: "openai/gpt-5", defaultThinking: "low" });
 		const onSpawnBotChat = vi.fn().mockResolvedValue(undefined);
 		const baseProps = makeBotCanvasProps({
-			activeTab: "chat",
 			bots: [botA, botB],
 			detail: { bot: botA, automations: [], webhooks: [], runs: [], needs: [] },
 			providersByNode: new Map([["n1", providers]]),
@@ -837,14 +795,14 @@ describe("BotsCanvas 4-tab workspace", () => {
 		unmount();
 	});
 
-	it("normalizes Look around interval schedules and rejects reserved slugs in Identity tab", async () => {
+	it("normalizes Look around interval schedules and rejects reserved slugs in the settings", async () => {
 		expect(parseLookAroundScheduleInput("every 4h")).toEqual({ intervalMinutes: 240, scheduleSpec: "4h" });
 		expect(parseLookAroundScheduleInput("every 1d")).toEqual({ intervalMinutes: 1440, scheduleSpec: "1d" });
 		expect(parseLookAroundScheduleInput("every 240m")).toEqual({ intervalMinutes: 240 });
 		expect(parseLookAroundScheduleInput("0 */4 * * *")).toEqual({ scheduleSpec: "0 */4 * * *" });
 		expect("error" in parseLookAroundScheduleInput("not-a-schedule")).toBe(true);
 
-		const idProps = makeBotCanvasProps({ activeTab: "identity" });
+		const idProps = makeBotCanvasProps({ settingsTarget: { panel: "identity" } });
 		render(<BotsCanvas {...idProps} />);
 		const modelInput = q<HTMLInputElement>("[data-bot-settings-model]")!;
 		const slugInput = q<HTMLInputElement>("[data-bot-settings-slug]")!;

@@ -108,6 +108,21 @@
 	opacity: 0.6;
 }
 
+/*
+ * Bots (`BotFace`): at rest a thin neutral circle, or the paper of the picture has no edge on the light sidebar. It is an
+ * outline, not one more state ring. Only a paused Bot is dimmed.
+ */
+.agent-face[data-bot-face] .agent-face-art {
+	opacity: 1;
+}
+.agent-face[data-bot-face][data-bot-state="paused"] .agent-face-art {
+	opacity: 0.5;
+}
+.bot-face-outline {
+	color: color-mix(in srgb, var(--color-subtle) 50%, transparent);
+	stroke-width: 1;
+}
+
 @keyframes ring-knock {
 	0%,
 	9%,

@@ -1523,6 +1523,13 @@
 	.prose-pika a:hover {
 		text-decoration-color: var(--color-ink);
 	}
+	.prose-pika a[data-app-link] {
+		color: var(--color-blue);
+		text-decoration: none;
+	}
+	.prose-pika a[data-app-link]:hover {
+		text-decoration: underline;
+	}
 	.prose-pika blockquote {
 		border-left: 2px solid var(--color-line-strong);
 		padding-left: 0.9em;

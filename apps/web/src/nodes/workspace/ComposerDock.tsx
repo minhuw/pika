@@ -448,6 +448,8 @@ export interface ComposerDockProps {
 	disabled?: boolean;
 	/** Keep text editable while the document's dock is disconnected. Send stays disabled. */
 	offlineDraft?: boolean;
+	/** Keep text editable while sending is blocked for another reason, which the caller shows. */
+	draftWhileDisabled?: boolean;
 	placeholder?: string;
 	autoFocus?: boolean;
 	error?: string;
@@ -526,6 +528,7 @@ export const ComposerDock = memo(function ComposerDock({
 	sending = false,
 	disabled = false,
 	offlineDraft = false,
+	draftWhileDisabled = false,
 	placeholder,
 	autoFocus = false,
 	error,
@@ -1813,7 +1816,7 @@ export const ComposerDock = memo(function ComposerDock({
 						ref={setTextareaElement}
 						value={draft}
 						rows={1}
-						disabled={disabled && !offlineDraft}
+						disabled={disabled && !offlineDraft && !draftWhileDisabled}
 						placeholder={computedPlaceholder}
 						aria-label={isConversation ? "Conversation message" : "Prompt composer"}
 						aria-autocomplete="list"

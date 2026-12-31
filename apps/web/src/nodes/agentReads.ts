@@ -264,8 +264,7 @@ export function useAgentReads(
 	const unread = useSyncExternalStore(store.subscribe, store.getSnapshot);
 	useEffect(store.start, [store]);
 	useEffect(() => store.observe(snapshot), [store, snapshot]);
-	const botChats = new Map<string, UnreadTurn>();
-	return { store, unread, botUnread: 0, botFailed: 0, botChats };
+	return { store, unread, botUnread: 0, botFailed: 0 };
 }
 
 /** Only a displayed transcript can acknowledge its own rendered turn. A

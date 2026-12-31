@@ -1,6 +1,6 @@
 import { useForm, useSelector } from "@tanstack/react-form";
 import { Check, ChevronDown, ChevronRight, Copy, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
 import { uiIcon } from "../../../components/icons";
 import { ActionRow } from "../../../components/ui/action-row";
@@ -30,13 +30,8 @@ import type {
 	UpdateBotWebhookRequest,
 } from "../../../lib/api";
 import { copyText, useCopyFeedback } from "../../../lib/clipboard";
-import {
-	type BotRunTriggerKind,
-	type BotTriggerKind,
-	type BotWebhookProvider,
-	DEFAULT_BOT_LOOK_AROUND_CONFIG,
-	sanitize,
-} from "../../contract";
+import { type BotTriggerKind, type BotWebhookProvider, DEFAULT_BOT_LOOK_AROUND_CONFIG, sanitize } from "../../contract";
+import { canRunByHand } from "./botActivity";
 import {
 	BOT_CONVERSATION_MODE_LABELS,
 	BOT_CONVERSATION_MODE_OPTIONS,
@@ -301,6 +296,24 @@ function automationStatus(auto: CloudBotAutomation): { tone: StatusTone; label: 
 	return { tone: "green", label: "Active" };
 }
 
+/** What would be lost if the surface around a tab closed now. */
+export interface BotSettingsGuard {
+	dirty: boolean;
+	/** A signing secret that the server shows only once is on screen or on its way. */
+	secret: boolean;
+}
+
+/** The entry with which the tab opens: one schedule, one webhook, or the empty form of a new schedule. */
+export interface BotAutomationsEntry {
+	automationId?: string;
+	webhookId?: string;
+	create?: boolean;
+}
+
+function valuesDiffer<T extends object>(values: T, seed: T | undefined): boolean {
+	return seed !== undefined && (Object.keys(seed) as (keyof T)[]).some((key) => values[key] !== seed[key]);
+}
+
 export interface BotAutomationsTabProps {
 	bot: CloudBotRecord;
 	automations: readonly CloudBotAutomation[];
@@ -313,7 +326,8 @@ export interface BotAutomationsTabProps {
 	onCreateAutomation: (input: CreateBotAutomationRequest) => Promise<void>;
 	onUpdateAutomation: (autoId: string, input: UpdateBotAutomationRequest) => Promise<void>;
 	onDeleteAutomation: (autoId: string) => Promise<void>;
-	onTriggerRun?: (input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => Promise<void>;
+	/** Runs a schedule now. A `look_around` is never offered, because a run by hand would not stay read-only. */
+	onTriggerRun?: (input: { automationId: string }) => Promise<void>;
 	onCreateWebhook: (input: CreateBotWebhookRequest) => Promise<BotWebhookSecretResponse>;
 	onUpdateWebhook: (hookId: string, input: UpdateBotWebhookRequest) => Promise<void>;
 	onDeleteWebhook: (hookId: string) => Promise<void>;
@@ -323,6 +337,10 @@ export interface BotAutomationsTabProps {
 	onUpdateBot?: (input: UpdateBotRequest) => Promise<void>;
 	/** Retained optional for legacy caller compatibility. */
 	onUndoMemory?: () => Promise<void>;
+	/** Opens the form of this entry once, as soon as the entry is there. */
+	openEntry?: BotAutomationsEntry;
+	/** Reports unsaved edits and a visible one-time secret, so that the caller can ask before it closes. */
+	onGuardChange?: (guard: BotSettingsGuard) => void;
 }
 
 export function BotAutomationsTab({
@@ -341,6 +359,8 @@ export function BotAutomationsTab({
 	onDeleteWebhook,
 	onRotateWebhook,
 	onLoadDeliveries,
+	openEntry,
+	onGuardChange,
 }: BotAutomationsTabProps) {
 	const now = Date.now();
 	const paused = isBotPaused(bot);
@@ -359,6 +379,7 @@ export function BotAutomationsTab({
 	const [pendingDeleteAuto, setPendingDeleteAuto] = useState<CloudBotAutomation | null>(null);
 	const [pendingDeleteHook, setPendingDeleteHook] = useState<CloudBotWebhook | null>(null);
 	const [pendingRotateHook, setPendingRotateHook] = useState<CloudBotWebhook | null>(null);
+	const [rotatingSecret, setRotatingSecret] = useState(false);
 	const secretCopy = useCopyFeedback();
 
 	const autoNameId = useId();
@@ -487,6 +508,14 @@ export function BotAutomationsTab({
 	const canSubmitAuto = useSelector(scheduleForm.store, (s) => s.values.name.trim().length > 0 && s.values.prompt.trim().length > 0);
 	const savingHook = useSelector(webhookForm.store, (s) => s.isSubmitting);
 	const canSubmitHook = useSelector(webhookForm.store, (s) => s.values.name.trim().length > 0);
+	const autoDirty = useSelector(scheduleForm.store, (s) => valuesDiffer(s.values, scheduleSeed?.values));
+	const hookDirty = useSelector(webhookForm.store, (s) => valuesDiffer(s.values, hookSeed?.values));
+
+	const dirty = autoDirty || hookDirty;
+	const secretAtRisk = revealedSecret !== null || rotatingSecret;
+	useEffect(() => {
+		onGuardChange?.({ dirty, secret: secretAtRisk });
+	}, [dirty, secretAtRisk, onGuardChange]);
 
 	const openCreateAuto = () => {
 		const next = { ...EMPTY_SCHEDULE_VALUES };
@@ -522,14 +551,49 @@ export function BotAutomationsTab({
 		webhookForm.reset(EMPTY_WEBHOOK_VALUES);
 	};
 
+	// The entry may arrive after the tab has opened, so it is awaited, and then opened only once.
+	const openedEntry = useRef<string | null>(null);
+	const hookFormRef = useRef<HTMLFormElement>(null);
+	const scrollToHook = useRef(false);
+	const entryAutomationId = openEntry?.automationId;
+	const entryWebhookId = openEntry?.webhookId;
+	const entryCreate = Boolean(openEntry?.create);
+	useEffect(() => {
+		const key = JSON.stringify([bot.id, entryAutomationId, entryWebhookId, entryCreate]);
+		if (openedEntry.current === key) return;
+		if (entryAutomationId) {
+			const auto = automations.find((item) => item.id === entryAutomationId);
+			if (!auto) return;
+			const next = scheduleValuesFromAutomation(auto);
+			setScheduleSeed({ editingId: auto.id, values: next });
+			scheduleForm.reset(next);
+		} else if (entryWebhookId) {
+			const hook = webhooks.find((item) => item.id === entryWebhookId);
+			if (!hook) return;
+			const next = webhookValuesFromRecord(hook);
+			scrollToHook.current = true;
+			setHookSeed({ editingId: hook.id, values: next });
+			webhookForm.reset(next);
+		} else if (entryCreate) {
+			const next = { ...EMPTY_SCHEDULE_VALUES };
+			setScheduleSeed({ editingId: null, values: next });
+			scheduleForm.reset(next);
+		}
+		openedEntry.current = key;
+	}, [automations, bot.id, entryAutomationId, entryCreate, entryWebhookId, scheduleForm, webhookForm, webhooks]);
+
+	useEffect(() => {
+		if (!hookSeed || !scrollToHook.current) return;
+		scrollToHook.current = false;
+		hookFormRef.current?.scrollIntoView?.({ block: "start" });
+	}, [hookSeed]);
+
 	const handleRunNow = async (auto: CloudBotAutomation) => {
-		if (!onTriggerRun) return;
+		if (!onTriggerRun || !canRunByHand(auto)) return;
 		setActionError(null);
 		setRunningAutoId(auto.id);
 		try {
-			const kind: BotRunTriggerKind =
-				auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around" ? auto.triggerKind : "cron";
-			await onTriggerRun({ automationId: auto.id, triggerKind: kind });
+			await onTriggerRun({ automationId: auto.id });
 		} catch (failure) {
 			setActionError(errorText(failure));
 		} finally {
@@ -539,11 +603,14 @@ export function BotAutomationsTab({
 
 	const handleRotateSecret = async (hook: CloudBotWebhook) => {
 		setActionError(null);
+		setRotatingSecret(true);
 		try {
 			const res = await onRotateWebhook(hook.id);
 			setRevealedSecret({ webhookName: hook.name, secret: res.secret, rotated: true });
 		} catch (failure) {
 			setActionError(errorText(failure));
+		} finally {
+			setRotatingSecret(false);
 		}
 	};
 
@@ -591,7 +658,7 @@ export function BotAutomationsTab({
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-6 py-5" data-bot-automations-tab="">
-			<div className="mx-auto max-w-[820px] space-y-7">
+			<div className="@container/bot-form mx-auto max-w-[820px] space-y-7">
 				{actionError && <DismissibleNotice tone="red" text={actionError} onDismiss={() => setActionError(null)} />}
 
 				{/* Section 1: Cloud Schedules */}
@@ -622,7 +689,7 @@ export function BotAutomationsTab({
 								</IconButton>
 							</div>
 
-							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-2">
 								<scheduleForm.Field name="name">
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
@@ -706,7 +773,7 @@ export function BotAutomationsTab({
 								}}
 							</scheduleForm.Field>
 
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-3">
 								<scheduleForm.Field name="conversationMode">
 									{(field) => (
 										<Field label="Conversation mode" htmlFor={autoConvModeId}>
@@ -775,7 +842,7 @@ export function BotAutomationsTab({
 								</scheduleForm.Field>
 							</div>
 
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-3">
 								<scheduleForm.Field name="timezone">
 									{(field) => (
 										<Field label="Timezone">
@@ -903,18 +970,20 @@ export function BotAutomationsTab({
 											description={<span className="line-clamp-2">{sanitize(auto.prompt)}</span>}
 											action={
 												onTriggerRun ? (
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														disabled={paused || runningAutoId === auto.id}
-														onClick={() => void handleRunNow(auto)}
-														data-automation-run={auto.id}
-														title={paused ? "Resume bot before running" : "Run now in Cloud"}
-													>
-														<Play {...uiIcon(14)} />
-														<span>{runningAutoId === auto.id ? "Running…" : "Run"}</span>
-													</Button>
+													canRunByHand(auto) && (
+														<Button
+															type="button"
+															variant="ghost"
+															size="sm"
+															disabled={paused || runningAutoId === auto.id}
+															onClick={() => void handleRunNow(auto)}
+															data-automation-run={auto.id}
+															title={paused ? "Resume bot before running" : "Run now in Cloud"}
+														>
+															<Play {...uiIcon(14)} />
+															<span>{runningAutoId === auto.id ? "Running…" : "Run"}</span>
+														</Button>
+													)
 												) : !auto.enabled ? undefined : (
 													<Switch
 														checked={auto.enabled}
@@ -1016,6 +1085,7 @@ export function BotAutomationsTab({
 
 					{hookSeed && (
 						<form
+							ref={hookFormRef}
 							noValidate
 							onSubmit={(event) => {
 								event.preventDefault();
@@ -1031,7 +1101,7 @@ export function BotAutomationsTab({
 								</IconButton>
 							</div>
 
-							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-2">
 								<webhookForm.Field name="name">
 									{(field) => {
 										const err = firstFieldError(field.state.meta.errors);
@@ -1077,7 +1147,7 @@ export function BotAutomationsTab({
 								</webhookForm.Field>
 							</div>
 
-							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-2">
 								<webhookForm.Field name="projectId">
 									{(field) => (
 										<Field label="Project" htmlFor={hookProjectIdField}>
@@ -1121,7 +1191,7 @@ export function BotAutomationsTab({
 								</webhookForm.Field>
 							</div>
 
-							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
+							<div className="grid grid-cols-1 gap-2.5 @[560px]/bot-form:grid-cols-3">
 								<webhookForm.Field name="events">
 									{(field) => (
 										<Field label="Events filter">

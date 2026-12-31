@@ -1,9 +1,9 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiContext, PikaApi } from "../src/lib/api";
-import { type BotRecord, type BotRunRecord, botRunSummary } from "../src/nodes/contract";
-import { BotOverviewTab } from "../src/nodes/workspace/bots/BotOverviewTab";
+import { ApiContext, type CloudBotRecord, PikaApi } from "../src/lib/api";
+import type { BotRunRecord } from "../src/nodes/contract";
+import { BotHomePane } from "../src/nodes/workspace/bots/BotHomePane";
 import { loadRecordedSessions } from "../src/nodes/workspace/bots/recordedSessions";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -25,7 +25,7 @@ const run = (id: string, over: Partial<BotRunRecord> = {}): BotRunRecord => ({
 	finishedAt: old + 1_000,
 	...over,
 });
-const bot: BotRecord = {
+const bot: CloudBotRecord = {
 	id: "b1",
 	slug: "b",
 	name: "B",
@@ -54,12 +54,27 @@ const show = (api: PikaApi, runs: BotRunRecord[]) =>
 	render(
 		<ApiContext.Provider value={api}>
 			<MemoryRouter basename="/u/7" initialEntries={["/u/7/workspace"]}>
-				<BotOverviewTab bot={bot} nodes={[]} runs={runs} needs={[]} hostCanRpc onResolveNeed={async () => {}} />
+				<BotHomePane
+					bot={bot}
+					slotIndex={0}
+					activity={{ conversations: [], agents: [], workingCount: 0, workingAgentCount: 0, face: "idle" }}
+					needs={{ items: [], count: 0, complete: true, loading: false, error: null }}
+					resolvedNeeds={[]}
+					conversations={[]}
+					runs={runs}
+					automations={[]}
+					webhooks={[]}
+					projectIds={[]}
+					onOpenConversation={() => {}}
+					onOpenAgent={() => {}}
+					onResolveNeed={async () => {}}
+					onOpenSettings={() => {}}
+				/>
 			</MemoryRouter>
 		</ApiContext.Provider>,
 	);
 const row = (id: string) => document.querySelector(`[data-bot-run-row='${id}']`)!;
-const links = (id: string) => [...row(id).querySelectorAll("a")].map((a) => `${a.textContent} ${a.getAttribute("href")}`);
+const links = (id: string) => [...row(id).querySelectorAll("a")].map((a) => a.getAttribute("href"));
 
 beforeEach(() => vi.useRealTimers());
 afterEach(() => {
@@ -67,26 +82,19 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-describe("Open session in the bot's overview", () => {
+describe("the session of a run in Recent of Bot Home", () => {
 	it("leads to the session under the tenant's address, and is missing where the server has none", async () => {
 		const { state, api } = sessionsServer(["other", "sess_a", "sess_cut"]);
-		show(api, [run("a"), run("deleted"), run("none", { sessionId: null }), run("cut", { summary: botRunSummary("word ".repeat(9_000)) })]);
-		await waitFor(() => expect(links("a")).toEqual(["Open session /u/7/s/sess_a"]));
+		show(api, [run("a"), run("deleted"), run("none", { sessionId: null }), run("cut")]);
+		// The three newest stand there at once, the fourth behind the row below them.
+		fireEvent.click(document.querySelector("[data-bot-home-more]")!);
+		await waitFor(() => expect(links("a")).toEqual(["/u/7/s/sess_a"]));
+		expect(row("a").textContent).toContain("Cron");
 		expect([links("deleted"), links("none")]).toEqual([[], []]);
-		expect(row("cut").textContent).toContain("Cut here, the answer is longer. Open session");
-		expect(links("cut")).toEqual(["Open session /u/7/s/sess_cut", "Open session /u/7/s/sess_cut"]);
-		expect(row("a").textContent).not.toContain("Cut here");
+		expect(links("cut")).toEqual(["/u/7/s/sess_cut"]);
 		// One request for all rows, for the time of the runs and their machine.
 		expect(state.calls).toHaveLength(1);
 		expect(Object.fromEntries(state.calls[0]!.searchParams)).toEqual({ from: new Date(old).toISOString(), device: "n1", limit: "200" });
-	});
-
-	it("says that an answer is cut also without a session, and for the summary of an older node", async () => {
-		const { state, api } = sessionsServer([]);
-		show(api, [run("cut", { summary: "x".repeat(16 * 1024) })]);
-		await waitFor(() => expect(state.calls).toHaveLength(1));
-		expect(row("cut").querySelector("[data-bot-run-cut]")!.textContent!.trim()).toBe("Cut here, the answer is longer.");
-		expect(links("cut")).toEqual([]);
 	});
 
 	it("shows the link once a new run's session arrives, takes it away when it was deleted, and does not ask for ever", async () => {

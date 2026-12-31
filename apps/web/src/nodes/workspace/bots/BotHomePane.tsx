@@ -1,0 +1,737 @@
+/**
+ * Bot Home: who the Bot is, what waits for the owner, what it works on and what it may use, beside its chat. It has no
+ * tabs, because a tab would hide `Needs you`. What cannot be done in one line opens in `BotSettingsDrawer`.
+ */
+import {
+	Ban,
+	CalendarClock,
+	CircleCheck,
+	CirclePause,
+	CircleStop,
+	CircleX,
+	Copy,
+	Ellipsis,
+	Eye,
+	type LucideIcon,
+	MessageSquare,
+	Pause,
+	Play,
+	Plus,
+	Settings,
+	Trash2,
+	Webhook,
+} from "lucide-react";
+import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
+import { Link } from "react-router";
+import { AgentFace, FaceDisc } from "../../../components/AgentFace";
+import { uiIcon } from "../../../components/icons";
+import { Button, IconButton } from "../../../components/ui/button";
+import { ConfirmDialog } from "../../../components/ui/confirm-dialog";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../../components/ui/dropdown-menu";
+import { Pressable } from "../../../components/ui/pressable";
+import { Disclosure, Row, Section } from "../../../components/ui/section";
+import { AttentionCount, StatusLabel } from "../../../components/ui/status";
+import { useToast } from "../../../components/ui/toast";
+import { cn } from "../../../components/ui/utils";
+import type {
+	BotConversationSummary,
+	BotPauseDrainStatus,
+	CloudBotAutomation,
+	CloudBotRecord,
+	CloudBotWebhook,
+	LogicalProject,
+} from "../../../lib/api";
+import { copyText } from "../../../lib/clipboard";
+import { useNow } from "../../../lib/hooks";
+import { agentLabel, type NodeView } from "../../client";
+import { type AttentionResolveAction, type BotRunRecord, sanitize } from "../../contract";
+import { PauseStatusLine } from "../AgentCollaboration";
+import { BotFace } from "./BotFace";
+import { BotNeedList } from "./BotNeedRow";
+import {
+	automationTimeLabel,
+	type BotActivity,
+	type BotNeedItem,
+	type BotNeedsView,
+	type BotSettingsTarget,
+	conversationGroup,
+	conversationTitle,
+	isWorkingConversation,
+	needTitle,
+	resolveHomeConversation,
+	webhookTimeLabel,
+} from "./botActivity";
+import { useRecordedSessions } from "./recordedSessions";
+import { BOT_PRESET_LABEL, BOT_TRIGGER_LABELS, errorText, formatTimeAgo, isBotPaused, resolveBotPreset, resolveProjectName } from "./types";
+
+const RECENT_SHOWN = 3;
+const CLOCK_MS = 30_000;
+
+export interface BotHomePaneProps {
+	bot: CloudBotRecord;
+	slotIndex: number;
+	activity: BotActivity;
+	needs: BotNeedsView;
+	resolvedNeeds: readonly BotNeedItem[];
+	onRetryNeeds?: () => unknown;
+	conversations: readonly BotConversationSummary[];
+	runs: readonly BotRunRecord[];
+	automations: readonly CloudBotAutomation[];
+	webhooks: readonly CloudBotWebhook[];
+	projects?: readonly LogicalProject[];
+	projectIds: readonly string[];
+	pauseStatus?: BotPauseDrainStatus | null;
+	nodes?: readonly NodeView[];
+	onOpenConversation: (id: string) => void;
+	onOpenAgent: (nodeId: string, agentId: string) => void;
+	onOpenDocument?: (docId: string) => void;
+	onResolveNeed: (itemId: string, action: AttentionResolveAction, text?: string) => Promise<void>;
+	onRunAutomation?: (automationId: string) => Promise<void>;
+	onOpenSettings: (target: BotSettingsTarget) => void;
+	/** A promise that fails is shown under the head. */
+	onPause?: () => unknown;
+	onResume?: () => unknown;
+	onDelete?: () => unknown;
+}
+
+// `flex`, not the `inline-flex` of `Pressable`: a face would set the baseline of the line and add 4 px to its row.
+const ROW = "flex h-7 gap-2 rounded-sm px-2 text-ui text-ink hover:bg-hover max-sm:h-11";
+
+function RowContent({ leading, title, end, quiet = false }: { leading: ReactNode; title: string; end?: string; quiet?: boolean }) {
+	return (
+		<>
+			<span className="grid size-6 shrink-0 place-items-center text-muted">{leading}</span>
+			<span className={cn("min-w-0 flex-1 truncate", quiet && "text-muted")}>{title}</span>
+			{end && <span className="shrink-0 text-meta text-subtle tnum">{end}</span>}
+		</>
+	);
+}
+
+type HomeRowProps = { leading: ReactNode; title: string; end?: string; quiet?: boolean; onClick: () => void } & {
+	[data: `data-${string}`]: string | undefined;
+};
+
+function HomeRow({ leading, title, end, quiet, onClick, ...data }: HomeRowProps) {
+	return (
+		<Pressable variant="row" className={ROW} title={title} onClick={onClick} data-home-row="" {...data}>
+			<RowContent leading={leading} title={title} {...(end ? { end } : {})} {...(quiet ? { quiet } : {})} />
+		</Pressable>
+	);
+}
+
+interface FinishedState {
+	icon: LucideIcon;
+	tone: string;
+	label: string;
+}
+
+const DONE: FinishedState = { icon: CircleCheck, tone: "text-green-glyph", label: "Done" };
+const FAILED: FinishedState = { icon: CircleX, tone: "text-red-glyph", label: "Failed" };
+const STOPPED: FinishedState = { icon: CircleStop, tone: "text-subtle", label: "Stopped" };
+const PAUSED: FinishedState = { icon: CirclePause, tone: "text-subtle", label: "Paused" };
+
+function conversationState(conv: BotConversationSummary): FinishedState {
+	switch (conv.status) {
+		case "error":
+			return FAILED;
+		case "interrupted":
+			return STOPPED;
+		case "paused":
+			return PAUSED;
+		default:
+			return DONE;
+	}
+}
+
+const runState = (run: BotRunRecord): FinishedState => (run.status === "failed" ? FAILED : run.status === "stopped" ? STOPPED : DONE);
+
+function StateIcon({ state }: { state: FinishedState }) {
+	const Icon = state.icon;
+	return (
+		<>
+			<Icon {...uiIcon(14)} className={state.tone} aria-hidden="true" />
+			<span className="sr-only">{state.label}</span>
+		</>
+	);
+}
+
+/** `runs` holds the runs of Bot v1 and, from the server of today, the conversations a second time. */
+function isLegacyRun(item: BotRunRecord | BotConversationSummary): item is BotRunRecord {
+	return "triggerKind" in item && typeof item.triggerKind === "string" && "startedAt" in item && typeof item.startedAt === "number";
+}
+
+function originIcon(conv: BotConversationSummary): LucideIcon {
+	if (conv.logicalKey?.startsWith("hook:")) return Webhook;
+	return conversationGroup(conv) === "automations" ? CalendarClock : MessageSquare;
+}
+
+const automationIcon = (auto: CloudBotAutomation): LucideIcon => (auto.triggerKind === "look_around" ? Eye : CalendarClock);
+
+const conversationAt = (conv: BotConversationSummary): number => conv.lastTurnAt ?? conv.updatedAt ?? conv.createdAt ?? 0;
+
+type RecentEntry = { id: string; at: number } & ({ conv: BotConversationSummary } | { run: BotRunRecord });
+
+function recentEntries(
+	bot: CloudBotRecord,
+	conversations: readonly BotConversationSummary[],
+	runs: readonly BotRunRecord[],
+	activity: BotActivity,
+): { entries: RecentEntry[]; legacyRuns: BotRunRecord[] } {
+	const items: readonly (BotRunRecord | BotConversationSummary)[] = runs;
+	const all = new Map<string, BotConversationSummary>();
+	for (const item of items) if (!isLegacyRun(item)) all.set(item.id, item);
+	for (const conv of conversations) all.set(conv.id, conv);
+	const legacyRuns = items.filter(isLegacyRun).filter((run) => !all.has(run.id) && run.status !== "running" && run.status !== "queued");
+	// The home chat has its row in the sidebar and never finishes, so it is not one of the things that ended.
+	const elsewhere = new Set([...activity.conversations.map((conv) => conv.id), resolveHomeConversation(bot.id, conversations)?.id]);
+	const entries: RecentEntry[] = [
+		...[...all.values()]
+			.filter((conv) => (!conv.botId || conv.botId === bot.id) && !conv.archived && !isWorkingConversation(conv) && !elsewhere.has(conv.id))
+			.map((conv) => ({ id: conv.id, at: conversationAt(conv), conv })),
+		...legacyRuns.map((run) => ({ id: run.id, at: run.finishedAt ?? run.startedAt, run })),
+	];
+	return { entries: entries.sort((a, b) => b.at - a.at), legacyRuns };
+}
+
+/** Arrows go from row to row without opening one. */
+function moveBetweenRows(event: KeyboardEvent<HTMLElement>) {
+	if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+	if (!(event.target instanceof HTMLElement) || !event.target.matches("[data-home-row]")) return;
+	const rows = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-home-row]")];
+	const next = rows[rows.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1)];
+	event.preventDefault();
+	next?.focus();
+}
+
+export function BotHomePane({
+	bot,
+	slotIndex,
+	activity,
+	needs,
+	resolvedNeeds,
+	onRetryNeeds,
+	conversations,
+	runs,
+	automations,
+	webhooks,
+	projects,
+	projectIds,
+	pauseStatus,
+	nodes = [],
+	onOpenConversation,
+	onOpenAgent,
+	onOpenDocument,
+	onResolveNeed,
+	onRunAutomation,
+	onOpenSettings,
+	onPause,
+	onResume,
+	onDelete,
+}: BotHomePaneProps) {
+	const now = useNow(true, CLOCK_MS);
+	const paneRef = useRef<HTMLDivElement>(null);
+	const [allRecentOf, setAllRecentOf] = useState<string | null>(null);
+	const showAllRecent = allRecentOf === bot.id;
+	const { entries: recent, legacyRuns } = recentEntries(bot, conversations, runs, activity);
+	const recorded = useRecordedSessions(legacyRuns);
+	const inProgress = activity.agents.length + activity.conversations.length;
+	const shownRecent = showAllRecent ? recent : recent.slice(0, RECENT_SHOWN);
+
+	return (
+		<div
+			ref={paneRef}
+			tabIndex={-1}
+			onKeyDown={moveBetweenRows}
+			className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 outline-none"
+			data-bot-home={bot.id}
+			data-face-ground="page"
+		>
+			<HomeHead
+				key={bot.id}
+				bot={bot}
+				slotIndex={slotIndex}
+				activity={activity}
+				pauseStatus={pauseStatus}
+				nodes={nodes}
+				onOpenSettings={onOpenSettings}
+				onPause={onPause}
+				onResume={onResume}
+				onDelete={onDelete}
+			/>
+
+			<NeedsGroup
+				needs={needs}
+				resolvedNeeds={resolvedNeeds}
+				automations={automations}
+				canRun={!isBotPaused(bot)}
+				now={now}
+				onRetry={onRetryNeeds}
+				onResolveNeed={onResolveNeed}
+				onRunAutomation={onRunAutomation}
+				onOpenConversation={onOpenConversation}
+				onOpenDocument={onOpenDocument}
+				onAllDecided={() => paneRef.current?.focus()}
+			/>
+
+			{inProgress > 0 && (
+				<Section density="compact" title="In progress" count={inProgress} data-bot-home-progress="">
+					<div className="-mx-2">
+						{activity.agents.map((entry) => (
+							<HomeRow
+								key={entry.key}
+								leading={<AgentFace agent={entry.agent} node={entry.nodeId} dim={24} offline={!entry.online} />}
+								title={agentLabel(entry.agent)}
+								end={formatTimeAgo(entry.at, now)}
+								onClick={() => onOpenAgent(entry.nodeId, entry.agent.agentId)}
+								data-bot-home-agent={entry.agent.agentId}
+							/>
+						))}
+						{activity.conversations.map((conv) => {
+							const Icon = originIcon(conv);
+							return (
+								<HomeRow
+									key={conv.id}
+									leading={
+										<FaceDisc dim={24} ring="think">
+											<span className="agent-face-art">
+												<Icon {...uiIcon(14)} />
+											</span>
+										</FaceDisc>
+									}
+									title={sanitize(conversationTitle(conv))}
+									end={formatTimeAgo(conversationAt(conv) || undefined, now)}
+									onClick={() => onOpenConversation(conv.id)}
+									data-bot-home-conversation={conv.id}
+								/>
+							);
+						})}
+					</div>
+				</Section>
+			)}
+
+			{recent.length > 0 && (
+				<Section density="compact" title="Recent" data-bot-home-recent="">
+					<div className="-mx-2">
+						{shownRecent.map((entry) =>
+							"conv" in entry ? (
+								<HomeRow
+									key={entry.id}
+									leading={<StateIcon state={conversationState(entry.conv)} />}
+									title={sanitize(conversationTitle(entry.conv))}
+									end={formatTimeAgo(entry.at || undefined, now)}
+									quiet
+									onClick={() => onOpenConversation(entry.id)}
+									data-bot-home-conversation={entry.id}
+								/>
+							) : (
+								<LegacyRunRow
+									key={entry.id}
+									run={entry.run}
+									automations={automations}
+									age={formatTimeAgo(entry.at, now)}
+									recorded={recorded}
+								/>
+							),
+						)}
+						{recent.length > RECENT_SHOWN && (
+							<Pressable
+								variant="row"
+								className={cn(ROW, "pl-10 text-meta text-subtle")}
+								aria-expanded={showAllRecent}
+								onClick={() => setAllRecentOf(showAllRecent ? null : bot.id)}
+								data-home-row=""
+								data-bot-home-more=""
+							>
+								{showAllRecent ? "Fewer" : `${recent.length - RECENT_SHOWN} more`}
+							</Pressable>
+						)}
+					</div>
+				</Section>
+			)}
+
+			<Section
+				density="compact"
+				title="Projects"
+				actions={
+					<IconButton
+						type="button"
+						label="Add project"
+						size="icon-xs"
+						onClick={() => onOpenSettings({ panel: "identity", section: "projects" })}
+						data-bot-home-add-project=""
+					>
+						<Plus {...uiIcon(14)} />
+					</IconButton>
+				}
+				data-bot-home-projects=""
+			>
+				<div className="-mx-2">
+					{projectIds.map((projectId) => {
+						const name = sanitize(resolveProjectName(projects, projectId));
+						return (
+							<HomeRow
+								key={projectId}
+								leading={
+									<span
+										className="grid size-5 place-items-center rounded-xs bg-soft-hover text-meta leading-none font-semibold text-ink"
+										aria-hidden="true"
+									>
+										{[...name][0]?.toUpperCase()}
+									</span>
+								}
+								title={name}
+								onClick={() => onOpenSettings({ panel: "identity", section: "projects" })}
+								data-bot-home-project={projectId}
+							/>
+						);
+					})}
+				</div>
+			</Section>
+
+			<Section
+				density="compact"
+				title="Automations"
+				actions={
+					<IconButton
+						type="button"
+						label="Add automation"
+						size="icon-xs"
+						onClick={() => onOpenSettings({ panel: "automations", create: true })}
+						data-bot-home-add-automation=""
+					>
+						<Plus {...uiIcon(14)} />
+					</IconButton>
+				}
+				data-bot-home-automations=""
+			>
+				<div className="-mx-2">
+					{automations.map((auto) => {
+						const Icon = automationIcon(auto);
+						return (
+							<HomeRow
+								key={auto.id}
+								leading={<Icon {...uiIcon(14)} aria-hidden="true" />}
+								title={sanitize(auto.name)}
+								end={automationTimeLabel(auto, now)}
+								onClick={() => onOpenSettings({ panel: "automations", automationId: auto.id })}
+								data-bot-home-automation={auto.id}
+							/>
+						);
+					})}
+					{webhooks.map((hook) => (
+						<HomeRow
+							key={hook.id}
+							leading={<Webhook {...uiIcon(14)} aria-hidden="true" />}
+							title={sanitize(hook.name)}
+							end={webhookTimeLabel(hook)}
+							onClick={() => onOpenSettings({ panel: "automations", webhookId: hook.id })}
+							data-bot-home-webhook={hook.id}
+						/>
+					))}
+				</div>
+			</Section>
+		</div>
+	);
+}
+
+function HomeHead({
+	bot,
+	slotIndex,
+	activity,
+	pauseStatus,
+	nodes,
+	onOpenSettings,
+	onPause,
+	onResume,
+	onDelete,
+}: Pick<BotHomePaneProps, "bot" | "slotIndex" | "activity" | "onOpenSettings"> & {
+	pauseStatus: BotPauseDrainStatus | null | undefined;
+	nodes: readonly NodeView[];
+	onPause: (() => unknown) | undefined;
+	onResume: (() => unknown) | undefined;
+	onDelete: (() => unknown) | undefined;
+}) {
+	const toast = useToast();
+	const [error, setError] = useState<string | null>(null);
+	const [switching, setSwitching] = useState(false);
+	const [confirmDelete, setConfirmDelete] = useState(false);
+	const [deleting, setDeleting] = useState(false);
+	const name = sanitize(bot.name);
+	const handle = `@${bot.slug}`;
+	const toggle = bot.paused ? onResume : bot.enabled ? onPause : undefined;
+
+	const switchPause = async (action: () => unknown) => {
+		setError(null);
+		setSwitching(true);
+		try {
+			await action();
+		} catch (failure) {
+			setError(errorText(failure));
+		} finally {
+			setSwitching(false);
+		}
+	};
+
+	const copyHandle = async () => {
+		toast.show((await copyText(handle)) ? `Copied ${handle}` : `Could not copy ${handle}`);
+	};
+
+	const deleteBot = async () => {
+		if (!onDelete) return;
+		setError(null);
+		setDeleting(true);
+		try {
+			await onDelete();
+		} catch (failure) {
+			setError(errorText(failure));
+		} finally {
+			setDeleting(false);
+			setConfirmDelete(false);
+		}
+	};
+
+	return (
+		<header data-bot-home-head="">
+			<div className="flex items-center">
+				<BotFace
+					botId={bot.id}
+					name={bot.name}
+					slotIndex={slotIndex}
+					state={activity.face}
+					workingAgentCount={activity.workingAgentCount}
+					dim={42}
+				/>
+				<div className="ml-3 min-w-0 flex-1">
+					<h2 className="truncate text-section font-semibold text-ink" title={name}>
+						{name}
+					</h2>
+					<p className="flex min-w-0 items-center gap-1.5 text-meta text-muted">
+						<span className="min-w-0 truncate font-mono" title={handle}>
+							{handle}
+						</span>
+						<span aria-hidden="true" className="text-subtle">
+							·
+						</span>
+						<span className="shrink-0">{BOT_PRESET_LABEL[resolveBotPreset(bot)]}</span>
+					</p>
+				</div>
+				<IconButton
+					type="button"
+					label="Bot settings"
+					tooltip
+					className="max-sm:size-11"
+					onClick={() => onOpenSettings({ panel: "identity" })}
+					data-bot-home-settings=""
+				>
+					<Settings {...uiIcon()} />
+				</IconButton>
+				<DropdownMenu>
+					<DropdownMenuTrigger
+						render={
+							<IconButton type="button" label={`Actions for ${name}`} className="max-sm:size-11" data-bot-home-menu="">
+								<Ellipsis {...uiIcon()} />
+							</IconButton>
+						}
+					/>
+					<DropdownMenuContent align="end">
+						{toggle && (
+							<DropdownMenuItem disabled={switching} onClick={() => void switchPause(toggle)} data-bot-home-pause="">
+								<DropdownMenuIcon>{bot.paused ? <Play {...uiIcon(14)} /> : <Pause {...uiIcon(14)} />}</DropdownMenuIcon>
+								{bot.paused ? "Resume" : "Pause"}
+							</DropdownMenuItem>
+						)}
+						<DropdownMenuItem onClick={() => void copyHandle()} data-bot-home-copy="">
+							<DropdownMenuIcon>
+								<Copy {...uiIcon(14)} />
+							</DropdownMenuIcon>
+							Copy {handle}
+						</DropdownMenuItem>
+						{onDelete && (
+							<>
+								<DropdownMenuSeparator />
+								<DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)} data-bot-home-delete="">
+									<DropdownMenuIcon>
+										<Trash2 {...uiIcon(14)} />
+									</DropdownMenuIcon>
+									Delete bot
+								</DropdownMenuItem>
+							</>
+						)}
+					</DropdownMenuContent>
+				</DropdownMenu>
+			</div>
+			{bot.description && <p className="mt-2.5 text-meta text-muted [overflow-wrap:anywhere]">{sanitize(bot.description)}</p>}
+			{!bot.enabled && (
+				<div className="mt-1 flex items-center justify-between gap-2" data-bot-home-disabled="">
+					<StatusLabel tone="neutral" icon={<Ban {...uiIcon(14)} aria-hidden="true" />}>
+						Disabled
+					</StatusLabel>
+					<Button type="button" variant="ghost" size="xs" onClick={() => onOpenSettings({ panel: "identity" })}>
+						Open settings
+					</Button>
+				</div>
+			)}
+			{pauseStatus?.status === "pause_committed" && (
+				<PauseStatusLine
+					pauseStatus={pauseStatus}
+					{...(typeof bot.botEpoch === "number" ? { currentBotEpoch: bot.botEpoch } : {})}
+					nodes={nodes.map((node) => ({ id: node.info.id, name: node.info.name }))}
+				/>
+			)}
+			{error && (
+				<p role="alert" className="mt-1 text-meta text-red [overflow-wrap:anywhere]" data-bot-home-error="">
+					{error}
+				</p>
+			)}
+			{confirmDelete && (
+				<ConfirmDialog
+					title={`Delete ${name}?`}
+					confirmLabel={deleting ? "Deleting…" : "Delete bot"}
+					locked={deleting}
+					label="confirm-delete-bot"
+					onCancel={() => setConfirmDelete(false)}
+					onConfirm={() => void deleteBot()}
+				>
+					This deletes the bot with its schedules, signed webhooks, delivery logs and everything that waits for you here. This cannot be
+					undone.
+				</ConfirmDialog>
+			)}
+		</header>
+	);
+}
+
+function NeedsGroup({
+	needs,
+	resolvedNeeds,
+	automations,
+	canRun,
+	now,
+	onRetry,
+	onResolveNeed,
+	onRunAutomation,
+	onOpenConversation,
+	onOpenDocument,
+	onAllDecided,
+}: Pick<BotHomePaneProps, "needs" | "resolvedNeeds" | "automations" | "onResolveNeed" | "onOpenConversation"> & {
+	canRun: boolean;
+	now: number;
+	onRetry: (() => unknown) | undefined;
+	onRunAutomation: ((automationId: string) => Promise<void>) | undefined;
+	onOpenDocument: ((docId: string) => void) | undefined;
+	onAllDecided: () => void;
+}) {
+	const missing = !needs.complete && needs.count > needs.items.length;
+	// A list that could not be read is not an empty one, so an error keeps the group also at zero.
+	const waits = needs.count > 0 || needs.items.length > 0 || needs.error !== null;
+	if (!waits && resolvedNeeds.length === 0) return null;
+
+	const retry = onRetry && (
+		<Button type="button" variant="ghost" size="xs" onClick={() => void onRetry()} data-bot-needs-retry="">
+			Retry
+		</Button>
+	);
+	return (
+		<Section
+			density="compact"
+			{...(waits ? { title: "Needs you", count: <AttentionCount count={needs.count} label={`${needs.count} waiting for you`} /> } : {})}
+			data-bot-home-needs=""
+		>
+			{waits && (
+				<div className="-mx-2">
+					<BotNeedList
+						items={needs.items}
+						automations={automations}
+						canRun={canRun}
+						now={now}
+						onResolveNeed={onResolveNeed}
+						onRunAutomation={onRunAutomation}
+						onOpenConversation={onOpenConversation}
+						onOpenDocument={onOpenDocument}
+						onAllDecided={onAllDecided}
+					/>
+				</div>
+			)}
+			{waits && needs.error !== null ? (
+				<div className="flex items-start justify-between gap-2 text-meta text-muted" data-bot-needs-status="error">
+					<span className="min-w-0 py-1 [overflow-wrap:anywhere]">Could not load what waits: {sanitize(needs.error)}</span>
+					{retry}
+				</div>
+			) : waits && needs.loading ? (
+				<p role="status" className="py-1 text-meta text-subtle" data-bot-needs-status="loading">
+					Loading what waits…
+				</p>
+			) : missing ? (
+				<div className="flex items-start justify-between gap-2 text-meta text-muted" data-bot-needs-status="incomplete">
+					<span className="py-1 tnum">
+						{needs.items.length} of {needs.count} shown
+					</span>
+					{retry}
+				</div>
+			) : null}
+			{resolvedNeeds.length > 0 && (
+				<Disclosure label="View resolved" labelClassName="h-7 text-meta text-subtle max-sm:h-11" panelClassName="pl-0">
+					<ul data-bot-needs-resolved="">
+						{resolvedNeeds.map((need) => (
+							<li key={need.itemId}>
+								<Row
+									density="compact"
+									title={<span className="text-muted">{sanitize(needTitle(need, automations))}</span>}
+									description={need.state.charAt(0).toUpperCase() + need.state.slice(1)}
+									right={formatTimeAgo(need.resolvedAt ?? need.createdAt, now)}
+								/>
+								{need.resolution && <p className="pb-1 text-meta text-subtle [overflow-wrap:anywhere]">{sanitize(need.resolution)}</p>}
+							</li>
+						))}
+					</ul>
+				</Disclosure>
+			)}
+		</Section>
+	);
+}
+
+function LegacyRunRow({
+	run,
+	automations,
+	age,
+	recorded,
+}: {
+	run: BotRunRecord;
+	automations: readonly CloudBotAutomation[];
+	age: string;
+	recorded: ReadonlySet<string>;
+}) {
+	const automation = run.automationId ? automations.find((auto) => auto.id === run.automationId) : undefined;
+	const title = sanitize(automation?.name ?? BOT_TRIGGER_LABELS[run.triggerKind] ?? run.triggerKind);
+	const hint = run.error ? `${title}: ${sanitize(run.error)}` : title;
+	const content = <RowContent leading={<StateIcon state={runState(run)} />} title={title} end={age} quiet />;
+	const sessionId = run.sessionId && recorded.has(run.sessionId) ? run.sessionId : undefined;
+	return (
+		<div data-bot-run-row={run.id} data-bot-run-status={run.status}>
+			{sessionId ? (
+				<Link
+					to={`/s/${encodeURIComponent(sessionId)}`}
+					title={hint}
+					className={cn(
+						"flex min-w-0 items-center outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+						ROW,
+					)}
+					data-home-row=""
+					data-bot-run-session={sessionId}
+				>
+					{content}
+				</Link>
+			) : (
+				<div className={cn("flex min-w-0 items-center", ROW, "hover:bg-transparent")} title={hint}>
+					{content}
+				</div>
+			)}
+		</div>
+	);
+}

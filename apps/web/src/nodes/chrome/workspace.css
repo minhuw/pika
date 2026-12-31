@@ -154,20 +154,10 @@
 		--color-subtle: var(--color-muted);
 	}
 
-	/* The current entry of what a view lists: the soft fill of a place, and a short bar at its left. */
+	/* The current entry of what a view lists has the soft fill of a place, and nothing else. */
 	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"]) {
-		position: relative;
 		background: var(--color-nav-active);
 		color: var(--color-ink);
-	}
-	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"])::before {
-		content: "";
-		position: absolute;
-		inset-block: 6px;
-		left: 0;
-		width: 2px;
-		border-radius: 9999px;
-		background: var(--color-ink);
 	}
 
 	[data-workspace] .ws-transition {

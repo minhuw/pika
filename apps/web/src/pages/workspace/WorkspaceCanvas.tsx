@@ -11,6 +11,7 @@ import { ApiContext } from "../../lib/api";
 import { usePhoneViewport } from "../../lib/phone";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
+import type { LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "../../nodes/chrome/SidebarColumn";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
@@ -25,11 +26,11 @@ import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { type AgentBotAssignmentProps, AgentOwnerMenu } from "../../nodes/workspace/AgentBotMenu";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
+import type { BotAttentionFeed } from "../../nodes/workspace/bots/botActivity";
 import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability } from "../../nodes/workspace/cloudCollaboration";
 import type { CollaborationPeer } from "../../nodes/workspace/collaboration";
-import type { LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
 import type {
 	FloatingHighlightsChangedFile,
 	FloatingHighlightsDiffStat,
@@ -212,6 +213,10 @@ export interface WorkspaceMainCanvasProps {
 	selectMajorMode: (mode: MajorMode, target?: SelectMajorModeTarget) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
+	/** The live feed of what waits for the owner, for Bot Home. */
+	attention?: BotAttentionFeed;
+	/** Opens a document in Documents; missing where the server has none. */
+	onOpenDocument?: (docId: string) => void;
 	cloudCtrl: CloudConversationsController;
 	chatroomsCtrl: ChatroomsWorkspaceController;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -573,8 +578,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		boundAgentInfo,
 		boundAgentRunning,
 		codeDrawerTerminal,
+		selectMajorMode,
 		agentCtrl,
 		botsCtrl,
+		attention,
+		onOpenDocument,
 		cloudCtrl,
 		chatroomsCtrl,
 		surfaces,
@@ -643,15 +651,27 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					cloudClient={botsCtrl.cloudClient}
 					cloudProviders={cloudCtrl.models?.providers ?? EMPTY_MODEL_PROVIDERS}
 					sseSupported={cloudCtrl.capabilities.has("sse")}
+					{...(attention ? { attention } : {})}
+					conversations={botsCtrl.botConversations}
+					homeConversationId={botsCtrl.selectedBotId && botsCtrl.homeConversationIds.get(botsCtrl.selectedBotId)}
 					selectedConversationId={botsCtrl.selectedConversationId}
-					onSelectConversation={botsCtrl.setSelectedConversationId}
+					draftIntent={botsCtrl.draftIntent}
+					onSelectConversation={botsCtrl.selectConversation}
+					onConversationCreated={botsCtrl.handleConversationCreated}
+					onConversationUpdated={botsCtrl.handleConversationUpdated}
+					switcherOpen={botsCtrl.switcherOpen}
+					onSwitcherOpenChange={botsCtrl.setSwitcherOpen}
+					botHomeOpen={layout.botHomeOpen}
+					onBotHomeOpenChange={(botHomeOpen) => shell.setLayout({ botHomeOpen })}
+					settingsTarget={botsCtrl.settingsTarget}
+					onSettingsTargetChange={botsCtrl.setSettingsTarget}
+					onOpenAgent={(node, agentId) => selectMajorMode("agent", { node, agentId })}
+					{...(onOpenDocument ? { onOpenDocument } : {})}
 					loading={botsCtrl.loadingList || botsCtrl.loadingDetail}
 					error={botsCtrl.error}
 					onDismissError={botsCtrl.clearError}
 					cloudUnavailable={botsCtrl.cloudUnavailable}
 					cloudUnavailableMessage={botsCtrl.cloudUnavailableMessage}
-					activeTab={botsCtrl.activeTab}
-					onSelectTab={botsCtrl.setActiveTab}
 					deliveriesByWebhook={botsCtrl.deliveriesByWebhook}
 					providersByNode={modelCatalogs}
 					clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
@@ -673,7 +693,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onUpdateAutomation={botsCtrl.handleUpdateAutomation}
 					onDeleteAutomation={botsCtrl.handleDeleteAutomation}
 					onTriggerRun={botsCtrl.handleTriggerRun}
-					onStopRun={botsCtrl.handleStopRun}
+					onRunAutomation={botsCtrl.handleRunAutomation}
 					onCreateWebhook={botsCtrl.handleCreateWebhook}
 					onUpdateWebhook={botsCtrl.handleUpdateWebhook}
 					onDeleteWebhook={botsCtrl.handleDeleteWebhook}

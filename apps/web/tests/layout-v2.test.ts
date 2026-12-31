@@ -64,6 +64,8 @@ describe("Workspace v2 layout persistence", () => {
 			companionOpen: true,
 			majorMode: "agent",
 			domain: "agents",
+			botHomeOpen: true,
+			expandedBots: [],
 		});
 		expect(LAYOUT_BOUNDS).toEqual({ rail: [184, 500], files: [200, 720] });
 	});
@@ -78,7 +80,15 @@ describe("Workspace v2 layout persistence", () => {
 			sidebar: "changes" as const,
 			diffInline: true,
 		};
-		expect(loadStored(partial)).toEqual({ ...partial, highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents" });
+		expect(loadStored(partial)).toEqual({
+			...partial,
+			highlightsOpen: false,
+			companionOpen: true,
+			majorMode: "agent",
+			domain: "agents",
+			botHomeOpen: true,
+			expandedBots: [],
+		});
 	});
 
 	it("saves and reloads a full NodesLayout", () => {

@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
 import { Button, cn, Pressable } from "../components/ui";
-import type {
-	BotWebhookSecretResponse,
-	CreateBotAutomationRequest,
-	CreateBotRequest,
-	CreateBotWebhookRequest,
-	UpdateBotAutomationRequest,
-	UpdateBotRequest,
-	UpdateBotWebhookRequest,
+import {
+	type BotWebhookSecretResponse,
+	type CreateBotAutomationRequest,
+	type CreateBotRequest,
+	type CreateBotWebhookRequest,
+	type LogicalProject,
+	PikaApi,
+	type UpdateBotAutomationRequest,
+	type UpdateBotRequest,
+	type UpdateBotWebhookRequest,
 } from "../lib/api";
+import { CloudApiClient } from "../lib/cloud";
 import { applyThemePreference, type Theme } from "../lib/theme";
 import { ActivityRail, needYou } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
@@ -21,8 +24,8 @@ import type {
 	AgentInfo,
 	AgentStopTaskResult,
 	AgentThinkingLevel,
+	AttentionResolveAction,
 	BotAutomation,
-	BotNeedResolutionStatus,
 	BotRecord,
 	BotRunRecord,
 	BotRunTriggerKind,
@@ -37,7 +40,8 @@ import type {
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
-import { type BotDetailData, BotsCanvas, BotsSidebar, type BotWorkspaceTab } from "../nodes/workspace/BotsView";
+import { type BotDetailData, BotsCanvas, BotsSidebar } from "../nodes/workspace/BotsView";
+import { type BotAttentionFeed, resolveHomeConversation, selectBotNeeds } from "../nodes/workspace/bots/botActivity";
 import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
@@ -88,15 +92,20 @@ const STUDIO_DOMAINS: readonly { id: ShellDomain; label: string }[] = [
 	{ id: "fleet", label: "Fleet" },
 ];
 
-const BOT_TABS: readonly { id: BotWorkspaceTab; label: string }[] = [
-	{ id: "chat", label: "Chat" },
-	{ id: "overview", label: "Overview" },
-	{ id: "automations", label: "Automations" },
-	{ id: "identity", label: "Identity" },
-];
-
 const BASE_TIME = 1_796_649_300_000;
 const STUDIO_HOME = "/Users/minhuw";
+const BOT_PROJECTS: readonly LogicalProject[] = [
+	{
+		id: "proj_pika",
+		key: "pika",
+		name: "pika",
+		collapsed: false,
+		published: false,
+		repos: [],
+		createdAt: "2026-01-01T00:00:00Z",
+		updatedAt: "2026-01-01T00:00:00Z",
+	},
+];
 const noop = () => {};
 const asyncNoop = async () => {};
 
@@ -869,7 +878,6 @@ export function DesignPlayground() {
 			theme: (params.get("theme") === "dark" ? "dark" : "light") as Theme,
 			state: parseOption(params.get("state"), STATES, "idle"),
 			domain: parseOption(params.get("domain"), STUDIO_DOMAINS, "agents"),
-			botTab: parseOption(params.get("botTab"), BOT_TABS, "overview"),
 			botId: params.get("bot") ?? undefined,
 			showControls: params.get("controls") !== "0",
 			manyAgents: params.get("rail") === "many",
@@ -881,12 +889,16 @@ export function DesignPlayground() {
 	const [theme, setTheme] = useState<Theme>(initialParams.theme);
 	const [studioState, setStudioState] = useState<StudioState>(initialParams.state);
 	const [domain, setDomain] = useState<ShellDomain>(initialParams.domain);
-	const [botTab, setBotTab] = useState<BotWorkspaceTab>(initialParams.botTab);
 	const initialBotsFixture = useMemo(() => buildDesignBotsFixture(STUDIO_HOME), []);
 	const [botDetails, setBotDetails] = useState<Record<string, BotDetailData>>(() => initialBotsFixture.details);
 	const [selectedBotId, setSelectedBotId] = useState<string | undefined>(() =>
-		initialParams.botId && initialBotsFixture.details[initialParams.botId] ? initialParams.botId : "bot_release_shepherd",
+		initialParams.botId && initialBotsFixture.details[initialParams.botId]
+			? initialParams.botId
+			: Object.keys(initialBotsFixture.details)[0],
 	);
+	/** By Bot: the open conversation, or `new` for a new draft. A Bot without an entry shows its home chat. */
+	const [botChats, setBotChats] = useState<Readonly<Record<string, { convId?: string }>>>({});
+	const [botSwitcherOpen, setBotSwitcherOpen] = useState(false);
 	const [botDeliveries, setBotDeliveries] = useState<Map<string, BotWebhookDeliveryRecord[]>>(
 		() => new Map(Object.entries(initialBotsFixture.deliveriesByWebhook)),
 	);
@@ -919,10 +931,8 @@ export function DesignPlayground() {
 		url.searchParams.set("state", studioState);
 		if (domain !== "agents") url.searchParams.set("domain", domain);
 		else url.searchParams.delete("domain");
-		if (domain === "bots") url.searchParams.set("botTab", botTab);
-		else url.searchParams.delete("botTab");
 		window.history.replaceState(null, "", `${url.pathname}?${url.searchParams.toString()}`);
-	}, [botTab, domain, preset, studioState, theme]);
+	}, [domain, preset, studioState, theme]);
 
 	const scenario = useMemo(() => buildScenario(preset), [preset]);
 	const forceUnmatched = studioState === "model-unmatched" && preset !== "messy";
@@ -985,7 +995,7 @@ export function DesignPlayground() {
 	useEffect(() => {
 		setHighlightsOpen(studioState === "inspector");
 		setReadyState(null);
-		const markReady = () => setReadyState(`${domain}:${botTab}:${preset}:${theme}:${studioState}`);
+		const markReady = () => setReadyState(`${domain}:${preset}:${theme}:${studioState}`);
 
 		if (domain !== "agents" || studioState === "idle" || studioState === "inspector") {
 			const raf = requestAnimationFrame(markReady);
@@ -1030,7 +1040,7 @@ export function DesignPlayground() {
 			cancelAnimationFrame(raf);
 			if (timer !== null) clearTimeout(timer);
 		};
-	}, [botTab, domain, preset, studioState, theme]);
+	}, [domain, preset, studioState, theme]);
 
 	const place = useMemo(() => placeKey(scenario.checkout.id, scenario.checkout.path), [scenario.checkout.id, scenario.checkout.path]);
 	const builtRailNode = useMemo(
@@ -1087,11 +1097,45 @@ export function DesignPlayground() {
 		() =>
 			Object.values(botDetails).map((entry) => ({
 				...entry.bot,
-				openNeedsCount: entry.needs.filter((n) => n.status === "open").length,
+				openNeedsCount: entry.bot.openNeedsCount ?? entry.needs.filter((n) => n.status === "open").length,
 			})),
 		[botDetails],
 	);
-	const totalDemoBotNeeds = useMemo(() => botsList.reduce((sum, item) => sum + (item.openNeedsCount ?? 0), 0), [botsList]);
+	const [botAttentionItems, setBotAttentionItems] = useState(initialBotsFixture.attention);
+	const botAttention = useMemo<BotAttentionFeed>(
+		() => ({ items: botAttentionItems, loading: false, error: null, unsupported: false, refresh: noop }),
+		[botAttentionItems],
+	);
+	const totalDemoBotNeeds = useMemo(
+		() => botsList.reduce((sum, item) => sum + selectBotNeeds(botAttention, item).count, 0),
+		[botAttention, botsList],
+	);
+	const botConversations = useMemo(() => Object.values(botDetails).flatMap((entry) => entry.conversations ?? []), [botDetails]);
+	const botHomeId = selectedBotId ? resolveHomeConversation(selectedBotId, botConversations)?.id : undefined;
+	const botChat = selectedBotId ? botChats[selectedBotId] : undefined;
+	const botConversationId = botChat ? botChat.convId : botHomeId;
+	const botDraftIntent = botChat ? ("new" as const) : ("home" as const);
+	/** Answers what an open Bot chat reads, from the fixture. */
+	const botCloudClient = useMemo(
+		() =>
+			new CloudApiClient(
+				new PikaApi("", async (input) => {
+					const [, id, messages] = /\/cloud\/conversations\/([^/?]+)(\/messages)?/.exec(String(input)) ?? [];
+					const conv = initialBotsFixture.conversations.find((item) => item.id === id);
+					if (!conv) return Response.json({ error: "not_found" }, { status: 404 });
+					return Response.json(messages ? { items: initialBotsFixture.messages[conv.id] ?? [], hasMoreBefore: false } : conv);
+				}),
+			),
+		[initialBotsFixture],
+	);
+	const showBotChat = useCallback((botId: string, convId?: string) => {
+		setSelectedBotId(botId);
+		setBotChats((prev) => ({ ...prev, [botId]: convId ? { convId } : {} }));
+	}, []);
+	const showBotHomeChat = useCallback((botId: string) => {
+		setSelectedBotId(botId);
+		setBotChats(({ [botId]: _left, ...rest }) => rest);
+	}, []);
 	const [cloudItems, setCloudItems] = useState(() => [...DESIGN_CLOUD_CONVERSATIONS]);
 	const [selectedCloudId, setSelectedCloudId] = useState<string | undefined>(() => DESIGN_CLOUD_CONVERSATIONS[0]?.id);
 	const [cloudDraft, setCloudDraft] = useState(false);
@@ -1261,20 +1305,6 @@ export function DesignPlayground() {
 		[],
 	);
 
-	const handleDemoStopRun = useCallback(async (botId: string, runId: string) => {
-		setBotDetails((prev) => {
-			const cur = prev[botId];
-			if (!cur) return prev;
-			return {
-				...prev,
-				[botId]: {
-					...cur,
-					runs: cur.runs.map((r) => (r.id === runId ? { ...r, status: "stopped", finishedAt: Date.now() } : r)),
-				},
-			};
-		});
-	}, []);
-
 	const handleDemoCreateWebhook = useCallback(async (botId: string, input: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> => {
 		const now = Date.now();
 		const id = `wh_${now}`;
@@ -1362,18 +1392,12 @@ export function DesignPlayground() {
 		[botDeliveries],
 	);
 
-	const handleDemoResolveNeed = useCallback(async (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => {
-		setBotDetails((prev) => {
-			const cur = prev[botId];
-			if (!cur) return prev;
-			return {
-				...prev,
-				[botId]: {
-					...cur,
-					needs: cur.needs.map((n) => (n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: Date.now() } : n)),
-				},
-			};
-		});
+	const handleDemoResolveNeed = useCallback(async (_botId: string, itemId: string, action: AttentionResolveAction, text?: string) => {
+		const now = Date.now();
+		const state = action === "dismiss" ? "dismissed" : action === "deny" ? "denied" : action === "approve" ? "approved" : "resolved";
+		setBotAttentionItems((prev) =>
+			prev.map((item) => (item.itemId === itemId ? { ...item, state, status: state, resolution: text ?? null, resolvedAt: now } : item)),
+		);
 	}, []);
 
 	const many = useMemo(
@@ -1538,7 +1562,7 @@ export function DesignPlayground() {
 		setStudioState(next);
 	};
 
-	const isReady = readyState === `${domain}:${botTab}:${preset}:${theme}:${studioState}`;
+	const isReady = readyState === `${domain}:${preset}:${theme}:${studioState}`;
 
 	return (
 		<div
@@ -1609,8 +1633,19 @@ export function DesignPlayground() {
 							<BotsSidebar
 								bots={botsList}
 								nodes={nodeViews}
+								attention={botAttention}
+								conversations={botConversations}
 								{...(selectedBotId ? { selectedBotId } : {})}
+								{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
+								draftIntent={botDraftIntent}
 								onSelectBot={setSelectedBotId}
+								onOpenHomeChat={showBotHomeChat}
+								onSelectConversation={showBotChat}
+								onOpenAgent={() => setDomain("agents")}
+								onOpenSwitcher={(botId) => {
+									setSelectedBotId(botId);
+									setBotSwitcherOpen(true);
+								}}
 								onCreateBot={handleDemoCreateBot}
 							/>
 						) : (
@@ -1658,8 +1693,16 @@ export function DesignPlayground() {
 								bots={botsList}
 								detail={activeBotDetail}
 								nodes={nodeViews}
-								activeTab={botTab}
-								onSelectTab={setBotTab}
+								projects={BOT_PROJECTS}
+								cloudClient={botCloudClient}
+								attention={botAttention}
+								{...(botConversationId ? { selectedConversationId: botConversationId } : {})}
+								draftIntent={botDraftIntent}
+								onSelectConversation={showBotChat}
+								switcherOpen={botSwitcherOpen}
+								onSwitcherOpenChange={setBotSwitcherOpen}
+								onOpenAgent={() => setDomain("agents")}
+								onOpenDocument={noop}
 								deliveriesByWebhook={botDeliveries}
 								providersByNode={botProvidersByNode}
 								clientRoleOf={() => "admin"}
@@ -1672,7 +1715,7 @@ export function DesignPlayground() {
 								onUpdateAutomation={handleDemoUpdateAutomation}
 								onDeleteAutomation={handleDemoDeleteAutomation}
 								onTriggerRun={handleDemoTriggerRun}
-								onStopRun={handleDemoStopRun}
+								onRunAutomation={(botId, automationId) => handleDemoTriggerRun(botId, { automationId })}
 								onCreateWebhook={handleDemoCreateWebhook}
 								onUpdateWebhook={handleDemoUpdateWebhook}
 								onDeleteWebhook={handleDemoDeleteWebhook}

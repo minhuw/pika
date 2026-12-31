@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	ApiContext,
@@ -141,8 +142,6 @@ function makeCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanvasPr
 		detail,
 		nodes: [],
 		projects: SAMPLE_PROJECTS,
-		activeTab: "overview",
-		onSelectTab: vi.fn(),
 		deliveriesByWebhook: new Map(),
 		onCreateBot: vi.fn(async () => {}),
 		onUpdateBot: vi.fn(async () => {}),
@@ -187,6 +186,22 @@ function makeCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanvasPr
 		onResolveNeed: vi.fn(async () => {}),
 		...overrides,
 	};
+}
+
+/** The canvas with an owner of its selection, as in the workspace. */
+function OwnedCanvas(props: BotsCanvasProps) {
+	const [selected, setSelected] = useState<string>();
+	const [conversations, setConversations] = useState<BotConversationSummary[]>([]);
+	return (
+		<BotsCanvas
+			{...props}
+			draftIntent="new"
+			conversations={conversations}
+			{...(selected ? { selectedConversationId: selected } : {})}
+			onSelectConversation={(_botId, convId) => setSelected(convId)}
+			onConversationCreated={(_botId, conv) => setConversations((cur) => [conv, ...cur])}
+		/>
+	);
 }
 
 describe("Cloud Bot v2 — Creation with 0 nodes, reserved slugs, 8 KiB SOUL.md, and IAM presets", () => {
@@ -264,13 +279,13 @@ describe("Cloud Bot v2 — Creation with 0 nodes, reserved slugs, 8 KiB SOUL.md,
 		expect(onCreate).not.toHaveBeenCalled();
 	});
 
-	it("renders all 3 IAM presets (Reader, Proposer, Operator) and shows Cloud status in BotsSidebar", async () => {
+	it("names all 3 IAM presets (Reader, Proposer, Operator) in Bot Home and shows Cloud status in BotsSidebar", async () => {
 		const bots = [
 			makeCloudBot({ id: "b1", name: "Reader Bot", slug: "reader-bot", preset: "reader", paused: false }),
 			makeCloudBot({ id: "b2", name: "Proposer Bot", slug: "proposer-bot", preset: "proposer", paused: true }),
 			makeCloudBot({ id: "b3", name: "Operator Bot", slug: "operator-bot", preset: "operator", paused: false }),
 		];
-		render(
+		const sidebar = render(
 			<BotsSidebar
 				bots={bots}
 				nodes={[]}
@@ -280,19 +295,24 @@ describe("Cloud Bot v2 — Creation with 0 nodes, reserved slugs, 8 KiB SOUL.md,
 				onCreateBot={async () => {}}
 			/>,
 		);
+		expect(q("[data-bot-row='b1']")?.textContent).toContain("Reader Bot");
+		expect(q("[data-bot-row='b1']")?.textContent).not.toContain("Paused");
+		expect(q("[data-bot-row='b2'] [data-bot-line]")?.textContent).toBe("Paused");
+		expect(q("[data-bot-row='b3']")?.textContent).not.toContain("Paused");
+		sidebar.unmount();
 
-		expect(q("[data-bot-row='b1']")?.textContent).toContain("@reader-bot");
-		expect(q("[data-bot-row='b1']")?.textContent).toContain("Reader");
-		expect(q("[data-bot-row='b1'] [data-bot-status-dot]")?.getAttribute("data-bot-status-dot")).toBe("active");
-		expect(q("[data-bot-row='b2']")?.textContent).toContain("Paused");
-		expect(q("[data-bot-row='b2'] [data-bot-status-dot]")?.getAttribute("data-bot-status-dot")).toBe("paused");
-		expect(q("[data-bot-row='b3']")?.textContent).toContain("Operator");
+		for (const [index, words] of ["@reader-bot·Reader", "@proposer-bot·Proposer", "@operator-bot·Operator"].entries()) {
+			const base = makeCanvasProps();
+			const view = render(<BotsCanvas {...base} bots={bots} detail={{ ...base.detail!, bot: bots[index]! }} />);
+			expect(q("[data-bot-home-head]")?.textContent).toContain(words);
+			view.unmount();
+		}
 	});
 });
 
 describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume & PauseStatusLine", () => {
 	it("edits SOUL.md, IAM preset, slug (rendering active + tombstone bot_slugs), and budget caps", async () => {
-		const props = makeCanvasProps({ activeTab: "identity" });
+		const props = makeCanvasProps({ settingsTarget: { panel: "identity" } });
 		render(<BotsCanvas {...props} />);
 
 		// Confirms the memory_notes lesson is gone and there is no legacy MEMORY.md editor/undo
@@ -352,7 +372,7 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 			throw new Error(`Unexpected request: ${method} ${url}`);
 		});
 
-		const props = makeCanvasProps({ activeTab: "identity" });
+		const props = makeCanvasProps({ settingsTarget: { panel: "identity" }, cloudProviders: [] });
 		render(
 			<ApiContext.Provider value={api}>
 				<BotsCanvas {...props} />
@@ -434,7 +454,8 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 		});
 
 		const props = makeCanvasProps({
-			activeTab: "identity",
+			settingsTarget: { panel: "identity" },
+			cloudProviders: [],
 			nodes: [
 				{
 					info: { id: "node_1", name: "Studio Mac", online: true },
@@ -456,22 +477,27 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 		);
 
 		// Pause bot
-		fireEvent.click(q("[data-bot-pause]")!);
-		const committedEl = await waitForEl("[data-pause-status='pause_committed']");
+		const drawer = await waitForEl("[data-bot-settings-drawer='identity']");
+		fireEvent.click(q("[data-bot-pause]", drawer)!);
+		const committedEl = await waitForEl("[data-pause-status='pause_committed']", drawer);
 		expect(committedEl.textContent).toContain("1 Cloud conversation");
 		expect(committedEl.textContent).toContain("Studio Mac");
-		expect(q("[data-pause-offline-nodes]")?.textContent).toContain("Travel Mac");
-		expect(q("[data-bot-status-badge]")?.textContent).toContain("Paused");
+		expect(q("[data-pause-offline-nodes]", drawer)?.textContent).toContain("Travel Mac");
+		expect(q("[data-bot-state-label]")?.textContent).toBe("Paused");
+		// Bot Home shows the drain as well, while it lasts.
+		expect(q("[data-bot-home] [data-pause-status='pause_committed']")).not.toBeNull();
 
 		// Refresh pause-status -> cascade_drained
-		fireEvent.click(q("[data-bot-pause-refresh]")!);
-		const drainedEl = await waitForEl("[data-pause-status='cascade_drained']");
+		fireEvent.click(q("[data-bot-pause-refresh]", drawer)!);
+		const drainedEl = await waitForEl("[data-pause-status='cascade_drained']", drawer);
 		expect(drainedEl.textContent).toContain("Cloud conversations and connected nodes drained");
+		expect(q("[data-bot-home] [data-pause-status]")).toBeNull();
 
 		// Resume bot
-		fireEvent.click(q("[data-bot-resume]")!);
+		fireEvent.click(q("[data-bot-resume]", drawer)!);
 		await waitFor(() => expect(q("[data-pause-status]")).toBeNull());
-		expect(q("[data-bot-status-badge]")?.textContent).toContain("Active");
+		expect(q("[data-bot-pause-badge]", drawer)?.textContent).toContain("Active");
+		expect(q("[data-bot-state-label]")).toBeNull();
 		expect(calls).toEqual([
 			"POST /api/v1/bots/bot_cloud_1/pause",
 			"GET /api/v1/bots/bot_cloud_1/pause-status",
@@ -501,10 +527,10 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 			createdAt: NOW_MS,
 			updatedAt: NOW_MS,
 		};
-		const onSelectTab = vi.fn();
+		const onSelectConversation = vi.fn();
 		const props = makeCanvasProps({
-			activeTab: "automations",
-			onSelectTab,
+			settingsTarget: { panel: "automations" },
+			onSelectConversation,
 			detail: {
 				...makeCanvasProps().detail!,
 				automations: [existingAuto],
@@ -520,7 +546,7 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 		expect(row.textContent).toContain("Pika Monorepo");
 		expect(q("[data-automation-next-run='auto_existing']", row)).not.toBeNull();
 		fireEvent.click(q("[data-automation-last-conv='auto_existing']", row)!);
-		expect(onSelectTab).toHaveBeenCalledWith("chat");
+		expect(onSelectConversation).toHaveBeenCalledWith("bot_cloud_1", "cc_last_auto");
 
 		// Create new schedule with fresh + queue_one + projectId + maxTurns
 		fireEvent.click(q("[data-add-automation]")!);
@@ -637,7 +663,7 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 		];
 
 		const props = makeCanvasProps({
-			activeTab: "automations",
+			settingsTarget: { panel: "automations" },
 			detail: { ...makeCanvasProps().detail!, webhooks: [hook] },
 			deliveriesByWebhook: new Map([["whk_1", deliveries]]),
 		});
@@ -712,8 +738,8 @@ describe("Cloud Bot v2 — Schedules, Ingest-Filtered Webhooks, and Outbox Deliv
 	});
 });
 
-describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on ConversationDO", () => {
-	it("shows Cloud Bot status summary & recent Cloud conversations in Overview and opens them in Chat", async () => {
+describe("Cloud Bot v2 — Bot Home & Live Cloud Bot Direct Chat on ConversationDO", () => {
+	it("shows who the Bot is, its projects & recent Cloud conversations in Bot Home and opens them in the chat", async () => {
 		const conv: BotConversationSummary = {
 			id: "cc_bot_hist_1",
 			name: "Release readiness audit",
@@ -725,29 +751,24 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			updatedAt: NOW_MS,
 			lastTurnAt: NOW_MS,
 		};
-		const onSelectTab = vi.fn();
+		const onSelectConversation = vi.fn();
 		const props = makeCanvasProps({
-			activeTab: "overview",
-			onSelectTab,
+			onSelectConversation,
 			detail: { ...makeCanvasProps().detail!, conversations: [conv] },
 		});
 		render(<BotsCanvas {...props} />);
 
-		// Identity stands once in the PaneHeader, not repeated in the Overview body.
-		expect(q("[data-bot-overview-status]")).toBeNull();
-		expect(q("[data-bot-overview-preset]")).toBeNull();
 		expect(q("[data-bot-title]")?.textContent).toBe("Release Bot");
-		expect(q("[data-bot-slug-badge]")?.textContent).toBe("@release-bot");
-		expect(q("[data-bot-status-badge]")?.textContent).toContain("Active");
-		expect(q("[data-bot-preset-badge='proposer']")?.textContent).toContain("Proposer");
-		expect(q("[data-bot-overview-epoch]")?.textContent).toContain("Epoch 3");
-		expect(q("[data-bot-overview-projects-count]")?.textContent).toContain("1 project");
+		const head = q("[data-bot-home-head]")!;
+		expect(head.textContent).toContain("@release-bot");
+		expect(head.textContent).toContain("Proposer");
+		expect(head.textContent).toContain("Handles CI triage and release checks in Cloud");
+		expect(q("[data-bot-home-projects] [data-bot-home-project='proj_pika']")?.textContent).toContain("Pika Monorepo");
 
-		const convRow = q("[data-bot-conv-row='cc_bot_hist_1']")!;
+		const convRow = q("[data-bot-home-recent] [data-bot-home-conversation='cc_bot_hist_1']")!;
 		expect(convRow.textContent).toContain("Release readiness audit");
-		expect(convRow.textContent).toContain("Pika Monorepo");
-		fireEvent.click(q("[data-bot-conv-open='cc_bot_hist_1']")!);
-		expect(onSelectTab).toHaveBeenCalledWith("chat");
+		fireEvent.click(convRow);
+		expect(onSelectConversation).toHaveBeenCalledWith("bot_cloud_1", "cc_bot_hist_1");
 	});
 
 	it("creates a bot_persistent ConversationDO, sends a message, renders transcript, and aborts active turns cleanly", async () => {
@@ -820,10 +841,10 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			throw new Error(`Unexpected request: ${method} ${url}`);
 		});
 
-		const props = makeCanvasProps({ activeTab: "chat", nodes: [] });
+		const props = makeCanvasProps({ nodes: [] });
 		render(
 			<ApiContext.Provider value={api}>
-				<BotsCanvas {...props} />
+				<OwnedCanvas {...props} />
 			</ApiContext.Provider>,
 		);
 
@@ -851,7 +872,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		});
 
 		// Stop active turn cleanly via commands { type: "abort" }
-		const stopBtn = await waitForEl("[data-bot-chat-stop]");
+		const stopBtn = await waitForEl("[data-composer-stop]");
 		fireEvent.click(stopBtn);
 		await waitFor(() =>
 			expect(
@@ -864,7 +885,8 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		// Switch back to New chat draft and back to existing conversation cleanly
 		fireEvent.click(q("[data-bot-new-chat]")!);
 		await waitFor(() => expect(q("[data-bot-chat-draft]")).not.toBeNull());
-		fireEvent.click(q("[data-bot-conv-item='cc_direct_1']")!);
+		fireEvent.click(q("[data-bot-switcher]")!);
+		fireEvent.click(await waitForEl("[data-bot-switcher-item='cc_direct_1']"));
 		await waitFor(() => expect(q("[data-bot-chat-active='cc_direct_1']")).not.toBeNull());
 	});
 
@@ -911,9 +933,6 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			if (method === "POST" && url.endsWith("/api/v1/cloud/conversations/cc_hook_1/messages")) {
 				return jsonResponse({ accepted: true, requestId: "req_1", status: "running" });
 			}
-			if (method === "POST" && url.endsWith("/api/v1/cloud/conversations/cc_hook_1/commands")) {
-				return jsonResponse({ ok: true, status: "interrupted" });
-			}
 			throw new Error(`Unexpected request: ${method} ${url}`);
 		});
 
@@ -927,12 +946,8 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		});
 		expect(result.current.selectedConversationId).toBe("cc_hook_1");
 
-		await act(async () => {
-			await result.current.handleStopRun("bot_cloud_1", "cc_hook_1");
-		});
 		expect(requests).toContain("POST /api/v1/cloud/conversations");
 		expect(requests).toContain("POST /api/v1/cloud/conversations/cc_hook_1/messages");
-		expect(requests).toContain("POST /api/v1/cloud/conversations/cc_hook_1/commands");
 		unmount();
 
 		// Static regression check: zero "coming soon" strings in useBotsWorkspace.ts or BotChatTab.tsx
@@ -944,7 +959,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		expect(chatTabSrc.toLowerCase()).not.toContain("coming soon");
 	});
 
-	it("renders v2 BotAttentionView items in BotOverviewTab and resolves strictly via POST /api/v1/attention/:id/resolve", async () => {
+	it("renders v2 attention items in Bot Home and resolves strictly via POST /api/v1/attention/:id/resolve", async () => {
 		const bot = makeCloudBot();
 		const v2Needs = [
 			{
@@ -981,9 +996,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 
 		const onResolveNeed = vi.fn(async () => {});
 		const onSelectConversation = vi.fn();
-		const onSelectTab = vi.fn();
 		const props = makeCanvasProps({
-			activeTab: "overview",
 			detail: {
 				bot,
 				projectIds: ["proj_pika"],
@@ -996,28 +1009,34 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			},
 			onResolveNeed,
 			onSelectConversation,
-			onSelectTab,
 		});
 		render(<BotsCanvas {...props} />);
 
-		expect(q("[data-bot-need-badge='att_appr_1']")?.textContent).toBe("Approval");
-		expect(q("[data-bot-need-resolve='att_appr_1']")?.textContent).toContain("Approve");
-		expect(q("[data-bot-need-dismiss='att_appr_1']")?.textContent).toContain("Deny");
-		expect(q("[data-bot-need-badge='att_q_1']")?.textContent).toBe("Question");
-		expect(q("[data-bot-need-badge='att_mem_1']")?.textContent).toBe("Memory");
-		expect(q("[data-bot-need-resolve='att_mem_1']")?.textContent).toContain("Accept memory");
+		const show = async (id: string) => {
+			fireEvent.click(q(`[data-bot-need-toggle='${id}']`)!);
+			return within(await waitForEl(`[data-bot-need-body='${id}']`));
+		};
+		expect(q("[data-bot-need-toggle='att_appr_1'] .sr-only")?.textContent).toBe("Approval");
+		expect(q("[data-bot-need-toggle='att_q_1'] .sr-only")?.textContent).toBe("Question");
+		expect(q("[data-bot-need-toggle='att_mem_1'] .sr-only")?.textContent).toBe("Memory");
+		expect((await show("att_mem_1")).getByRole("button", { name: "Accept" })).toBeTruthy();
 
-		// Open conversation link jumps straight into chat tab with that conversation selected
-		fireEvent.click(q("[data-bot-need-open-conv='att_appr_1']")!);
-		expect(onSelectConversation).toHaveBeenCalledWith("cc_appr_1");
-		expect(onSelectTab).toHaveBeenCalledWith("chat");
+		// Open run jumps straight into the chat with that conversation selected
+		const approval = await show("att_appr_1");
+		expect(approval.getByRole("button", { name: "Approve" })).toBeTruthy();
+		expect(approval.getByRole("button", { name: "Deny" })).toBeTruthy();
+		expect(q("[data-bot-need-body='att_appr_1']")?.textContent).toContain("git push origin fix/ci");
+		fireEvent.click(approval.getByRole("button", { name: "Open run" }));
+		expect(onSelectConversation).toHaveBeenCalledWith(bot.id, "cc_appr_1");
 
-		// Inline answer on bot_question enables Send answer and passes the answer text
-		const answerInput = q<HTMLInputElement>("[data-bot-need-note='att_q_1']")!;
-		expect(q<HTMLButtonElement>("[data-bot-need-resolve='att_q_1']")!.disabled).toBe(true);
-		fireEvent.change(answerInput, { target: { value: "Yes, tag v0.11.0-rc1" } });
-		fireEvent.click(q("[data-bot-need-resolve='att_q_1']")!);
-		await waitFor(() => expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "resolved", "Yes, tag v0.11.0-rc1"));
+		// The answer on bot_question enables Send answer and passes the answer text
+		const question = await show("att_q_1");
+		const sendAnswer = question.getByRole<HTMLButtonElement>("button", { name: "Send answer" });
+		expect(sendAnswer.disabled).toBe(true);
+		fireEvent.change(q("[data-bot-need-draft='att_q_1']")!, { target: { value: "Yes, tag v0.11.0-rc1" } });
+		expect(sendAnswer.disabled).toBe(false);
+		fireEvent.click(sendAnswer);
+		await waitFor(() => expect(onResolveNeed).toHaveBeenCalledWith(bot.id, "att_q_1", "answer", "Yes, tag v0.11.0-rc1"));
 
 		// Hook-level verification: useBotsWorkspace calls POST /api/v1/attention/:id/resolve (NEVER /bots/:id/needs/:id/resolve)
 		const resolvedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -1069,9 +1088,9 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		await waitFor(() => expect(result.current.detail?.needs).toHaveLength(3));
 
 		await act(async () => {
-			await result.current.handleResolveNeed(bot.id, "att_appr_1", "resolved");
-			await result.current.handleResolveNeed(bot.id, "att_q_1", "resolved", "Yes, tag v0.11.0-rc1");
-			await result.current.handleResolveNeed(bot.id, "att_mem_1", "resolved");
+			await result.current.handleResolveNeed(bot.id, "att_appr_1", "approve");
+			await result.current.handleResolveNeed(bot.id, "att_q_1", "answer", "Yes, tag v0.11.0-rc1");
+			await result.current.handleResolveNeed(bot.id, "att_mem_1", "approve");
 		});
 		expect(resolvedCalls).toEqual([
 			{ url: "/api/v1/attention/att_appr_1/resolve", body: { action: "approve" } },
@@ -1174,7 +1193,7 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 		await waitFor(() => expect(result.current.detail?.automations).toHaveLength(1));
 
 		await act(async () => {
-			await result.current.handleTriggerRun(bot.id, { automationId: "auto_1", triggerKind: "cron" });
+			await result.current.handleTriggerRun(bot.id, { automationId: "auto_1" });
 		});
 		expect(createBodies[0]).toMatchObject({
 			ownerKind: "bot_persistent",
@@ -1185,7 +1204,6 @@ describe("Cloud Bot v2 — Overview & Live Cloud Bot Direct Chat on Conversation
 			thinking: "high",
 		});
 		expect(result.current.selectedConversationId).toBe("cc_run_now_1");
-		expect(result.current.activeTab).toBe("chat");
 		unmount();
 	});
 
