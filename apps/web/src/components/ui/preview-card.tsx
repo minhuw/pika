@@ -29,19 +29,27 @@ function PreviewCardContent({
 	side = "bottom",
 	sideOffset = 6,
 	collisionPadding = 8,
+	collisionAvoidance,
+	passive = false,
 	keepMounted,
 	className,
 	...props
 }: PreviewCardPrimitive.Popup.Props &
-	Pick<PreviewCardPrimitive.Positioner.Props, "anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding"> & {
+	Pick<
+		PreviewCardPrimitive.Positioner.Props,
+		"anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionPadding" | "collisionAvoidance"
+	> & {
 		keepMounted?: boolean;
+		/** A glanceable card that never takes the pointer or focus. */
+		passive?: boolean;
 	}) {
 	const container = usePortalContainer();
 	return (
 		<PreviewCardPrimitive.Portal container={container} keepMounted={keepMounted}>
 			<PreviewCardPrimitive.Positioner
 				data-slot="preview-card-positioner"
-				className="isolate z-50 outline-none"
+				data-passive={passive ? "" : undefined}
+				className={cn("isolate z-50 outline-none", passive && "pointer-events-none")}
 				positionMethod="fixed"
 				anchor={anchor}
 				align={align}
@@ -49,13 +57,18 @@ function PreviewCardContent({
 				side={side}
 				sideOffset={sideOffset}
 				collisionPadding={collisionPadding}
+				{...(collisionAvoidance ? { collisionAvoidance } : {})}
 			>
 				<PreviewCardPrimitive.Popup
 					data-slot="preview-card-content"
+					data-passive={passive ? "" : undefined}
 					className={
-						typeof className === "function" ? (state) => cn(PREVIEW_CARD_POPUP, className(state)) : cn(PREVIEW_CARD_POPUP, className)
+						typeof className === "function"
+							? (state) => cn(PREVIEW_CARD_POPUP, passive && "pointer-events-none", className(state))
+							: cn(PREVIEW_CARD_POPUP, passive && "pointer-events-none", className)
 					}
 					{...props}
+					{...(passive ? { tabIndex: undefined } : {})}
 				/>
 			</PreviewCardPrimitive.Positioner>
 		</PreviewCardPrimitive.Portal>

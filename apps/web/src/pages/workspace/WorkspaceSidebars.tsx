@@ -1,5 +1,5 @@
 import { Files, GitBranch, Search } from "lucide-react";
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router";
 import { useShallow } from "zustand/react/shallow";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
@@ -122,6 +122,17 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 			return result;
 		};
 
+	const telemetrySource = useMemo(
+		() =>
+			props.client
+				? {
+						get: (node: string, agentId: string) => props.client!.getAgentTelemetry(node, agentId),
+						subscribe: (node: string, agentId: string, listener: () => void) =>
+							props.client!.subscribeAgentTelemetry(node, agentId, listener),
+					}
+				: undefined,
+		[props.client],
+	);
 	const hasNode = Boolean(props.nodeId);
 	const isCodeSidebar = domain === "agents" && hasNode && (layout.majorMode === "code" || layout.majorMode === "writing");
 	const isBrowserSidebar = domain === "agents" && hasNode && layout.majorMode === "browser";
@@ -296,7 +307,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					{...(props.needsOpenSignal !== undefined ? { needsOpenSignal: props.needsOpenSignal } : {})}
 					{...(props.needsOpenHandledSignal !== undefined ? { needsOpenHandledSignal: props.needsOpenHandledSignal } : {})}
 					{...(props.onNeedsOpenSignalHandled ? { onNeedsOpenSignalHandled: props.onNeedsOpenSignalHandled } : {})}
-					onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
+					telemetrySource={telemetrySource}
 					{...(props.attentionItems ? { attentionItems: props.attentionItems } : {})}
 					attentionLink={props.attentionLink}
 					{...(props.onResolveAttention ? { onResolveAttention: props.onResolveAttention } : {})}

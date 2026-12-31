@@ -115,6 +115,9 @@ import {
 	type ClientRole,
 	type CloudConvStatus,
 	type Identity,
+	type ImagesGenerateResult,
+	type ImagesListModelsResult,
+	type ImagesReadResult,
 	LIMITS,
 	type MagpieQuotaReport,
 	type ModelAuthType,
@@ -1556,6 +1559,27 @@ export class NodesClient {
 			throw error;
 		}
 	}
+	/** Lists Magpie image models from a capability-gated node (`magpie-images`). */
+	async listImageModels(node: string): Promise<ImagesListModelsResult> {
+		if (!this.hasCapability(node, "magpie-images")) return { models: [] };
+		return this.#ask(node, "images.listModels", {});
+	}
+
+	/** Starts (or replays, by `jobId`) one Magpie image generation on a capability-gated node. */
+	async generateImage(node: string, params: Requests["images.generate"]): Promise<ImagesGenerateResult> {
+		return this.#ask(node, "images.generate", params);
+	}
+
+	/** Reads one ranged chunk of a generated image as base64. */
+	async readImageChunk(node: string, params: Requests["images.read"]): Promise<ImagesReadResult> {
+		return this.#ask(node, "images.read", params);
+	}
+
+	/** Releases a generated image job and its temporary bytes on the node. */
+	async releaseImage(node: string, jobId: string): Promise<void> {
+		await this.#ask(node, "images.release", { jobId });
+	}
+
 	upgradeNode(node: string, params: Requests["node.upgrade"] = {}): Promise<NodeUpgradeResult> {
 		return this.#ask(node, "node.upgrade", params);
 	}

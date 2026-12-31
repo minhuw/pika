@@ -26,27 +26,11 @@
  * SOFTWARE.
  */
 import { type ReactNode, useId } from "react";
-import { bareModel } from "../lib/model";
+import { isModelLogoMaker, modelMaker as canonicalModelMaker, modelMakerOwner, type ModelMaker } from "../lib/modelMaker";
+import { ModelLogo } from "./model-icons/registry";
 import { cn } from "./ui";
 
-export type ModelMaker = "openai" | "claude" | "gemini" | "grok" | "deepseek" | "kimi" | "zai";
-
-/**
- * Which maker's model an id names, by its bare name (`bareModel`): pika reports bare names, and a routed id such as
- * `codex/gpt-6-luna` or `grok-4.7@500k` counts as its model. A family's name counts anywhere in the name, and OpenAI's
- * and Kimi's model names (`gpt-…`, `o3-…`, `k3.1-pro`) only at its start.
- */
-export function modelMaker(model: string): ModelMaker | undefined {
-	const name = bareModel(model).toLowerCase();
-	if (name.includes("claude")) return "claude";
-	if (name.includes("gemini")) return "gemini";
-	if (name.includes("grok")) return "grok";
-	if (name.includes("deepseek")) return "deepseek";
-	if (name.includes("kimi") || name.includes("moonshot") || /^k\d+(\.\d+)?(-|$)/.test(name)) return "kimi";
-	if (/(^|[-_/.])(glm|chatglm)([-_.\d]|$)/.test(name) || /(^|[-_/.])zai([-_.\d]|$)/.test(name)) return "zai";
-	if (/^(gpt|chatgpt|codex)|^o\d+(-|$)/.test(name)) return "openai";
-	return undefined;
-}
+export { type ModelMaker, modelMaker } from "../lib/modelMaker";
 
 const GEMINI =
 	"M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z";
@@ -56,7 +40,9 @@ const GEMINI =
  * as a `--color-model-*` token, or ink for makers whose marks are black and white. `mono` draws the mark in the
  * current colour alone, for bullets.
  */
-const MAKERS: Record<ModelMaker, { maker: string; text: string; mark: (id: string, mono: boolean) => ReactNode }> = {
+type MakerEntry = { maker: string; text: string; mark: (id: string, mono: boolean) => ReactNode };
+
+const MAKERS: Partial<Record<ModelMaker, MakerEntry>> = {
 	openai: {
 		maker: "OpenAI",
 		text: "text-ink/80",
@@ -157,10 +143,30 @@ const MAKERS: Record<ModelMaker, { maker: string; text: string; mark: (id: strin
 	},
 };
 
+const MAKER_TEXT_CLASS: Partial<Record<ModelMaker, string>> = {
+	claude: "text-model-claude",
+	gemini: "text-model-gemini",
+	deepseek: "text-model-deepseek",
+	openai: "text-ink/80",
+	grok: "text-ink/80",
+	kimi: "text-ink/80",
+	zai: "text-ink/80",
+	qwen: "text-model-qwen",
+	minimax: "text-model-minimax",
+	mistral: "text-model-mistral",
+};
+
+/** Whether a model has a mark `ModelMark` can draw (the core Lobe marks or the official 25-maker registry). */
+export function hasModelMark(model: string): boolean {
+	const known = canonicalModelMaker(model);
+	return Boolean(known && (MAKERS[known] || isModelLogoMaker(known)));
+}
+
 /** The class that sets a model's name in its maker's colour, or undefined for a model pika doesn't know. */
 export function modelTextClass(model: string): string | undefined {
-	const known = modelMaker(model);
-	return known ? MAKERS[known].text : undefined;
+	const known = canonicalModelMaker(model);
+	if (!known) return undefined;
+	return MAKER_TEXT_CLASS[known] ?? (isModelLogoMaker(known) ? "text-ink/80" : undefined);
 }
 
 /**
@@ -171,15 +177,24 @@ export function modelTextClass(model: string): string | undefined {
 export function ModelName({ model, keepName = false, className }: { model: string; keepName?: boolean; className?: string }) {
 	// Gradient ids must be unique on the page and plain enough for `url(#…)`.
 	const id = `model-${useId().replace(/[^\w-]/g, "")}`;
-	const known = modelMaker(model);
-	if (!known) return <span className={cn("min-w-0 shrink truncate", className)}>{model}</span>;
-	const { maker, text, mark } = MAKERS[known];
+	const known = canonicalModelMaker(model);
+	const entry = known ? MAKERS[known] : undefined;
+	const logo = known && isModelLogoMaker(known) ? known : undefined;
+	if (!known || (!entry && !logo)) return <span className={cn("min-w-0 shrink truncate", className)}>{model}</span>;
+	const maker = entry?.maker ?? modelMakerOwner(known);
+	const text = MAKER_TEXT_CLASS[known] ?? entry?.text ?? "text-ink/80";
 	return (
 		<span className={cn("flex min-w-0 shrink items-center gap-1", text, className)} title={`${model}, by ${maker}`}>
 			<span className={cn("min-w-0 truncate", !keepName && "max-sm:sr-only")}>{model}</span>
-			<svg viewBox="0 0 24 24" width="12" height="12" className="shrink-0" aria-hidden="true" data-model-mark={known}>
-				{mark(id, false)}
-			</svg>
+			{entry ? (
+				<svg viewBox="0 0 24 24" width="12" height="12" className="shrink-0" aria-hidden="true" data-model-mark={known}>
+					{entry.mark(id, false)}
+				</svg>
+			) : (
+				<span className="inline-flex shrink-0 items-center" data-model-mark={known}>
+					<ModelLogo maker={logo!} dim={12} />
+				</span>
+			)}
 		</span>
 	);
 }
@@ -190,11 +205,20 @@ export function ModelName({ model, keepName = false, className }: { model: strin
  */
 export function ModelMark({ model, size, mono = false, className }: { model: string; size: number; mono?: boolean; className?: string }) {
 	const id = `mark-${useId().replace(/[^\w-]/g, "")}`;
-	const known = modelMaker(model);
+	const known = canonicalModelMaker(model);
 	if (!known) return null;
+	const entry = MAKERS[known];
+	if (entry) {
+		return (
+			<svg viewBox="0 0 24 24" width={size} height={size} className={className} aria-hidden="true" data-model-mark={known}>
+				{entry.mark(id, mono)}
+			</svg>
+		);
+	}
+	if (!isModelLogoMaker(known)) return null;
 	return (
-		<svg viewBox="0 0 24 24" width={size} height={size} className={className} aria-hidden="true" data-model-mark={known}>
-			{MAKERS[known].mark(id, mono)}
-		</svg>
+		<span className={cn("inline-flex shrink-0 items-center", mono && "text-ink", className)} data-model-mark={known}>
+			<ModelLogo maker={known} dim={size} />
+		</span>
 	);
 }

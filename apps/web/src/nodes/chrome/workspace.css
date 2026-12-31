@@ -183,5 +183,5 @@
 /* A long rail draws only the rows on screen. */
 .ws-row {
 	content-visibility: auto;
-	contain-intrinsic-size: auto 40px;
+	contain-intrinsic-size: auto 44px;
 }

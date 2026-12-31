@@ -83,7 +83,10 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 		};
 		const over = (event: PointerEvent) => {
 			if (event.pointerType === "touch" || event.buttons !== 0) return;
-			const element = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-tip]") : null;
+			const target = event.target instanceof Element ? event.target : null;
+			// The K2 hover card owns everything inside an agent row or header face: never stack a tooltip bubble on it.
+			if (target?.closest("[data-agent-card]")) return hide();
+			const element = target ? target.closest<HTMLElement>("[data-tip]") : null;
 			if (element === current) return;
 			const warm = showing || Date.now() < warmUntil;
 			if (!element) return hide();

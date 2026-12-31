@@ -8,7 +8,6 @@ import { Button, Checkbox, cn, EmptyState, ErrorState, Page, PageTitle, Pressabl
 import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { useApi } from "../lib/api";
 import { formatCost, formatCount, plural, totalTokens } from "../lib/format";
-import { bareModel } from "../lib/model";
 import type { Tokens, UsageDay, UsageGroup, UsagePeriod, UsageReport, UsageRequestMetrics, UsageStatistics } from "../lib/types";
 
 const RANGES = [
@@ -155,8 +154,8 @@ const MAKER_VARIANTS: ((colour: string) => string)[] = [
 ];
 /** Models of makers without a colour step through ink. */
 const INK_VARIANTS = SHADES.map((percent) => (c: string) => tint(c, percent));
-/** Makers pika colours in the chart without a mark of their own, by name as `modelMaker` reads it. */
-type Family = ModelMaker | "qwen" | "minimax" | "mistral" | "zai";
+/** The chart's colour families, named by the canonical bare-model maker matcher. */
+type Family = ModelMaker;
 /**
  * The colour each maker lends its models' layers: the colours of their names and marks, OpenAI's green, Kimi's blue,
  * and for the rest, Artificial Analysis's creator colours.
@@ -174,16 +173,9 @@ const MAKER_COLOURS: Partial<Record<Family, string>> = {
 	zai: "var(--color-model-zai)",
 };
 
-/** A model's colour family: its maker as `modelMaker` knows it, else a maker the chart alone colours. */
+/** A model's colour family: its maker from the one canonical bare-model matcher. */
 export function modelFamily(model: string): Family | undefined {
-	const known = modelMaker(model);
-	if (known) return known;
-	const name = bareModel(model).toLowerCase();
-	if (/qwen|qwq/.test(name)) return "qwen";
-	if (/minimax|^abab/.test(name)) return "minimax";
-	if (/mistral|mixtral|pixtral|(code|dev|magi|mini)stral/.test(name)) return "mistral";
-	if (/^(chat)?glm|zhipu/.test(name)) return "zai";
-	return undefined;
+	return modelMaker(model);
 }
 
 /**

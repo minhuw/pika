@@ -194,9 +194,9 @@ describe("the row", () => {
 		const pinned = document.querySelector<HTMLElement>("[data-pinned-needs-you]")!;
 		expect(pinned.querySelectorAll("[data-pinned-needs-row]")).toHaveLength(2);
 		expect([mark("a1"), bold("a1"), mark("a2"), bold("a2")]).toEqual(["error", true, "error", false]);
-		expect(row("a1").dataset.tip).toContain("Interrupted by a restart · Running bash\nFinished a turn you have not read\n");
-		expect(pinned.querySelector<HTMLElement>("[data-pinned-needs-row]")!.dataset.tip).toContain("Finished a turn you have not read");
-		expect(row("a2").dataset.tip).not.toContain("Finished");
+		expect(row("a1").querySelector("[data-agent-face]")?.getAttribute("data-ring")).toBe("cutoff");
+		expect(row("a1").getAttribute("data-agent-card")).toBe("n1\nagent:a1");
+		expect(row("a1").dataset.tip).toBeUndefined();
 	});
 
 	it("of a failed turn stands in Failed while it is unread, also after a later good turn", () => {
@@ -208,8 +208,9 @@ describe("the row", () => {
 				["a2", "finished"],
 			],
 		);
-		expect(["a1", "a2", "a3"].map(mark)).toEqual(["error", "done", "none"]);
-		expect(row("a1").dataset.tip).toContain(`A turn failed. ${REASON}`);
+		expect(["a1", "a2", "a3"].map(mark)).toEqual(["error", "done", "idle"]);
+		expect(row("a1").querySelector("[data-agent-face]")?.getAttribute("data-ring")).toBe("failed");
+		expect(row("a1").dataset.tip).toBeUndefined();
 		expect([bold("a1"), bold("a2"), bold("a3")]).toEqual([true, true, false]);
 	});
 

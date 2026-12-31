@@ -1,4 +1,4 @@
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
 import { useMemo } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { AttentionItem, AgentInfo } from "../src/nodes/contract";
@@ -126,7 +126,7 @@ describe("the redesigned agent rail", () => {
 		expect(onNewThread).toHaveBeenCalledTimes(1);
 	});
 
-	it("lays a row out left-aligned in two lines with a non-overlapping, non-nested Changes chip", () => {
+	it("lays a compact C1 row out as one Pressable with a 24px face, title, and a single ⋯ menu carrying Open Changes", () => {
 		const onAgent = vi.fn();
 		const onOpenChanges = vi.fn();
 		const { container } = render(
@@ -148,32 +148,33 @@ describe("the redesigned agent rail", () => {
 		);
 		const row = container.querySelector<HTMLElement>("[data-agent-row='agent:code']")!;
 		expect(row).not.toBeNull();
-		expect(row.className.split(" ")).toEqual(expect.arrayContaining(["flex", "flex-col"]));
+		expect(row.className).not.toContain("flex-col");
 		const rowButton = row.querySelector<HTMLElement>("[data-sidebar-row]")!;
-		expect(rowButton.className.split(" ")).toEqual(expect.arrayContaining(["w-full", "min-w-0", "items-center"]));
-		expect(rowButton.className.split(" ")).not.toContain("flex-col");
-		const meta = row.querySelector<HTMLElement>("[data-agent-row-meta]")!;
-		expect(meta.className.split(" ")).toEqual(expect.arrayContaining(["flex", "min-w-0", "items-center", "justify-between", "gap-2"]));
-		expect(meta.className).not.toContain("pr-[68px]");
-		expect(row.querySelector("[data-agent-model]")?.textContent).toBe("Claude Sonnet 5.5");
-		expect(row.textContent).not.toContain("High");
-		const stat = row.querySelector<HTMLElement>("[data-agent-diff-stat]")!;
-		expect(stat.textContent).toBe("+12345-6789");
-		expect([stat.querySelector(".text-green")?.textContent, stat.querySelector(".text-red")?.textContent]).toEqual(["+12345", "-6789"]);
-		expect(stat.className.split(" ")).toContain("shrink-0");
-		expect(stat.className).not.toContain("absolute");
-		expect(stat.closest("[data-agent-row-meta]")).toBe(meta);
-		expect(stat.closest("[data-sidebar-row]")).toBeNull();
+		expect(rowButton.className.split(" ")).toEqual(expect.arrayContaining(["ws-nav-row", "items-center", "gap-2", "px-2", "py-1"]));
+		const face = row.querySelector<HTMLElement>("[data-agent-face]")!;
+		expect([face.getAttribute("data-size"), face.className.includes("agent-face")]).toEqual(["24", true]);
+		const title = row.querySelector<HTMLElement>("[data-agent-label]")!;
+		expect(title.className.split(" ")).toEqual(expect.arrayContaining(["text-ui", "line-clamp-2", "leading-[18px]", "[overflow-wrap:anywhere]"]));
+		expect(row.querySelector("[data-agent-row-meta]")).toBeNull();
+		expect(row.querySelector("[data-agent-model]")).toBeNull();
+		expect(row.querySelector("[data-agent-diff-stat]")).toBeNull();
+		expect(row.querySelector("[data-agent-project-tag]")).toBeNull();
 		expect(row.querySelector("button button")).toBeNull();
 		expect(document.querySelector("button button")).toBeNull();
-		fireEvent.click(stat);
+		expect(row.querySelectorAll("[data-row-actions] button").length).toBe(1);
+		const menuButton = row.querySelector<HTMLButtonElement>("[data-row-actions] button")!;
+		expect(menuButton.className).toContain("size-6");
+		fireEvent.click(menuButton);
+		const menu = document.querySelector("[data-agent-menu]") as HTMLElement;
+		expect(menu).not.toBeNull();
+		fireEvent.click(within(menu).getByRole("menuitem", { name: "Open Changes" }));
 		expect(onOpenChanges).toHaveBeenCalledWith("mac", PLACE);
 		expect(onAgent).not.toHaveBeenCalled();
 		fireEvent.click(row);
 		expect(onAgent).toHaveBeenCalledWith("mac\nagent:code");
 	});
 
-	it("falls back to a clickable N files Changes chip when only git.status file count is known", () => {
+	it("offers Open Changes for a worktree with only a git.status file count", () => {
 		const onOpenChanges = vi.fn();
 		const { container, rerender } = render(
 			<TestRail
@@ -189,9 +190,11 @@ describe("the redesigned agent rail", () => {
 				onOpenChanges={onOpenChanges}
 			/>,
 		);
-		const stat = container.querySelector<HTMLElement>("[data-agent-row='agent:files'] [data-agent-diff-stat]")!;
-		expect([stat.textContent, stat.getAttribute("data-diff-kind")]).toEqual(["3 files", "files"]);
-		fireEvent.click(stat);
+		const row = container.querySelector<HTMLElement>("[data-agent-row='agent:files']")!;
+		expect(row.querySelector("[data-agent-diff-stat]")).toBeNull();
+		fireEvent.click(row.querySelector("[data-row-actions] button")!);
+		const menu = document.querySelector("[data-agent-menu]") as HTMLElement;
+		fireEvent.click(within(menu).getByRole("menuitem", { name: "Open Changes" }));
 		expect(onOpenChanges).toHaveBeenCalledWith("mac", PLACE);
 
 		rerender(
@@ -208,10 +211,12 @@ describe("the redesigned agent rail", () => {
 				onOpenChanges={onOpenChanges}
 			/>,
 		);
-		expect(container.querySelector("[data-agent-diff-stat]")?.textContent).toBe("1 file");
+		expect(container.querySelector("[data-agent-diff-stat]")).toBeNull();
+		fireEvent.click(container.querySelector("[data-agent-row='agent:files'] [data-row-actions] button")!);
+		expect(document.querySelector("[data-menu-item='open-changes']")).not.toBeNull();
 	});
 
-	it("shows the model name without reasoning effort and a clickable diff summary that opens Changes", () => {
+	it("leaves the model off the compact row and opens Changes from the ⋯ menu", () => {
 		const onAgent = vi.fn();
 		const onOpenChanges = vi.fn();
 		const { container } = render(
@@ -231,10 +236,10 @@ describe("the redesigned agent rail", () => {
 			/>,
 		);
 		const row = container.querySelector<HTMLElement>("[data-agent-row='agent:code']")!;
-		expect(row.querySelector("[data-agent-model]")?.textContent).toBe("Claude Sonnet 5.5");
-		const stat = row.querySelector<HTMLElement>("[data-agent-diff-stat]")!;
-		expect(stat.textContent).toBe("+48-17");
-		fireEvent.click(stat);
+		expect(row.textContent).not.toContain("Claude Sonnet 5.5");
+		expect(row.textContent).not.toContain("High");
+		fireEvent.click(row.querySelector("[data-row-actions] button")!);
+		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: "Open Changes" }));
 		expect(onOpenChanges).toHaveBeenCalledWith("mac", PLACE);
 		expect(onAgent).not.toHaveBeenCalled();
 		fireEvent.click(row);
@@ -489,8 +494,31 @@ describe("deriveDiffStats", () => {
 	});
 });
 
+const openRowMenu = (rowId: string) => {
+	const button = document.querySelector<HTMLButtonElement>(`[data-agent-row='${rowId}'] [data-row-actions] button`);
+	if (!button) return false;
+	fireEvent.click(button);
+	return document.querySelector("[data-agent-menu]") !== null;
+};
+
+const expectOpenChanges = async (rowId: string, present: boolean) => {
+	await waitFor(() => {
+		const row = document.querySelector(`[data-agent-row='${rowId}']`);
+		if (!row) throw new Error(`no row ${rowId}`);
+		expect(row.hasAttribute("data-agent-has-changes")).toBe(present);
+	});
+};
+
+const openChangesMenuFor = async (rowId: string) => {
+	await waitFor(() => expect(document.querySelector(`[data-agent-row='${rowId}'][data-agent-has-changes]`)).not.toBeNull());
+	if (!openRowMenu(rowId)) throw new Error(`no menu for ${rowId}`);
+	const item = document.querySelector("[data-menu-item='open-changes']");
+	if (!item) throw new Error(`open-changes not ready for ${rowId}`);
+	fireEvent.click(item);
+};
+
 describe("workspace wired Changes chip", () => {
-	it("derives the active worktree's git.status file count and jumps to Changes on click", async () => {
+	it("derives the active worktree's git.status file count and jumps to Changes from the ⋯ menu", async () => {
 		const repo = gitCheckout("a", `${DEFAULT_HOME}/repo`);
 		const here = makeAgent("here", {
 			name: "Worktree agent",
@@ -521,10 +549,8 @@ describe("workspace wired Changes chip", () => {
 			},
 		});
 		try {
-			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:here'] [data-agent-diff-stat]")).not.toBeNull());
-			const stat = document.querySelector<HTMLElement>("[data-agent-row='agent:here'] [data-agent-diff-stat]")!;
-			expect([stat.textContent, stat.getAttribute("data-diff-kind")]).toEqual(["2 files", "files"]);
-			fireEvent.click(stat);
+			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:here']")).not.toBeNull());
+			await openChangesMenuFor("agent:here");
 			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
 			await waitFor(() => expect(document.querySelector("[data-changes]")).not.toBeNull());
 			expect(document.querySelector("[data-activity='changes']")?.getAttribute("data-active")).toBe("true");
@@ -575,27 +601,27 @@ describe("workspace wired Changes chip", () => {
 			},
 		});
 		try {
-			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:main'] [data-agent-diff-stat]")).not.toBeNull());
-			expect(document.querySelector("[data-agent-row='agent:main'] [data-agent-diff-stat]")?.textContent).toBe("2 files");
-			expect(document.querySelector("[data-agent-row='agent:feat'] [data-agent-diff-stat]")).toBeNull();
+			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:main']")).not.toBeNull());
+			await expectOpenChanges("agent:main", true);
+			await expectOpenChanges("agent:feat", false);
 
-			// Open Changes then point the file root at the other worktree while agent main stays active.
-			fireEvent.click(document.querySelector("[data-agent-row='agent:main'] [data-agent-diff-stat]")!);
+			// Open Changes from main's ⋯ menu, then point the file root at the other worktree while agent main stays active.
+			await openChangesMenuFor("agent:main");
 			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
 			fireEvent.click(document.querySelector("[data-activity='files']")!);
 			fireEvent.click(document.querySelector("[data-file-root]")!);
 			fireEvent.click(document.querySelector(`[data-root-menu] [data-menu-item='root:${featPath}']`)!);
 			await waitFor(() => expect(statusRoots.some((root) => root === featPath)).toBe(true));
 
-			// Back in Agents: only the feature worktree's agent wears its stats, never main.
+			// Back in Agents: only the feature worktree's agent offers its stats, never main.
 			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
 			fireEvent.click(document.querySelector("[data-major-mode='agent']")!);
-			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:feat'] [data-agent-diff-stat]")).not.toBeNull());
-			expect(document.querySelector("[data-agent-row='agent:feat'] [data-agent-diff-stat]")?.textContent).toBe("1 file");
-			expect(document.querySelector("[data-agent-row='agent:main'] [data-agent-diff-stat]")).toBeNull();
+			await waitFor(() => expect(document.querySelector("[data-agent-row='agent:feat']")).not.toBeNull());
+			await expectOpenChanges("agent:feat", true);
+			await expectOpenChanges("agent:main", false);
 
-			// Its chip selects that agent and opens Changes at its exact worktree.
-			fireEvent.click(document.querySelector("[data-agent-row='agent:feat'] [data-agent-diff-stat]")!);
+			// Open Changes selects that agent and opens Changes at its exact worktree.
+			await openChangesMenuFor("agent:feat");
 			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
 			await waitFor(() =>
 				expect(document.querySelector("[data-location-path]")?.getAttribute("data-location-path")).toBe("/workspace/n1/agent:feat"),
@@ -608,4 +634,5 @@ describe("workspace wired Changes chip", () => {
 			page.client.dispose();
 		}
 	});
+
 });

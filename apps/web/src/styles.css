@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 /* Workspace chrome overrides, scoped under [data-workspace]. */
 @import "./nodes/chrome/workspace.css";
+@import "./components/agent-face.css";
 @source "./";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));

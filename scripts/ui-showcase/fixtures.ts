@@ -330,6 +330,19 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			generation: 3,
 			contextUsage: { tokens: 54_800, contextWindow: 1_000_000, percent: 5 },
 			activeDescendants: 1,
+			subagents: 2,
+			face: 2,
+			telemetry: {
+				recent: [
+					{ kind: "edit", what: "AgentRail.tsx", at: now - 8_000, live: true },
+					{ kind: "run", what: "pnpm lint", at: now - 24_000 },
+					{ kind: "read", what: "inbox.ts", at: now - 60_000, n: 9 },
+					{ kind: "agent", at: now - 180_000, n: 2 },
+				],
+				compactions: 2,
+				models: ["claude-sonnet-5-5", "gpt-6.2-astra"],
+				usage: { input: 40_000, output: 46_000, thinking: 0, cacheRead: 2_760_000, cacheWrite: 0, totalTokens: 2_846_000 },
+			},
 		}),
 		agent("ag-review", "审查 RFC-017 ingest 所有权边界", {
 			sessionId: "sess-ag-review",
@@ -345,6 +358,17 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			createdAt: now - 42 * MIN,
 			updatedAt: now - 3 * MIN,
 			generation: 1,
+			face: 5,
+			contextUsage: { tokens: 88_400, contextWindow: 200_000, percent: 44 },
+			telemetry: {
+				recent: [
+					{ kind: "edit", what: "ingest.rs", at: now - 190_000, n: 3 },
+					{ kind: "run", what: "cargo test", at: now - 210_000 },
+				],
+				compactions: 0,
+				models: ["claude-opus-5-5"],
+				usage: { input: 22_000, output: 8_400, thinking: 0, cacheRead: 96_000, cacheWrite: 0, totalTokens: 126_400 },
+			},
 			pendingRequests: [
 				{
 					id: "req-diff-ingest",
@@ -374,6 +398,14 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			createdAt: now - 3 * HOUR,
 			updatedAt: now - 52 * MIN,
 			completedTurn: 2,
+			face: 8,
+			contextUsage: { tokens: 142_000, contextWindow: 200_000, percent: 71 },
+			telemetry: {
+				recent: [{ kind: "reply", at: now - 52 * MIN }],
+				compactions: 1,
+				models: ["gpt-6.2-astra", "claude-sonnet-5-5"],
+				usage: { input: 18_000, output: 12_000, thinking: 0, cacheRead: 64_000, cacheWrite: 0, totalTokens: 94_000 },
+			},
 		}),
 		agent("ag-latex", "修复 LaTeX 编译缓存导致的 stale PDF", {
 			sessionId: "sess-ag-latex",
@@ -388,6 +420,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			thinking: "medium",
 			createdAt: now - 5 * HOUR,
 			updatedAt: now - 2.4 * HOUR,
+			face: 12,
 		}),
 		agent("ag-rebuttal", "整理 ICML rebuttal 实验表格", {
 			sessionId: "sess-ag-rebuttal",
@@ -402,12 +435,23 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			thinking: "high",
 			createdAt: now - 4 * HOUR,
 			updatedAt: now - 18 * MIN,
+			face: 14,
+			contextUsage: { tokens: 118_000, contextWindow: 200_000, percent: 59 },
+			telemetry: {
+				recent: [
+					{ kind: "edit", what: "rebuttal.tex", at: now - 19 * MIN, n: 3 },
+					{ kind: "run", what: "latexmk", at: now - 21 * MIN },
+				],
+				compactions: 0,
+				models: ["claude-sonnet-5-5"],
+				usage: { input: 34_000, output: 15_000, thinking: 0, cacheRead: 210_000, cacheWrite: 0, totalTokens: 259_000 },
+			},
 			pendingRequests: [
 				{
 					id: "req-confirm-rebuttal",
-					method: "confirm",
-					title: "Run full TeX Live rebuild for the rebuttal PDF?",
-					message: "The latexmk cache is stale after updating Table 3. Rebuilding takes about 42 seconds on this machine.",
+					method: "input",
+					title: "Which figure should replace Table 3 in the rebuttal?",
+					placeholder: "Figure or path…",
 					createdAt: now - 18 * MIN,
 				},
 			],
@@ -428,6 +472,16 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			pid: 51904,
 			generation: 2,
 			contextUsage: { tokens: 31_200, contextWindow: 1_050_000, percent: 3 },
+			face: 18,
+			telemetry: {
+				recent: [
+					{ kind: "run", what: "cargo clippy", at: now - 12_000, live: true },
+					{ kind: "edit", what: "Cargo.toml", at: now - 120_000 },
+				],
+				compactions: 1,
+				models: ["gpt-6.2-astra"],
+				usage: { input: 12_000, output: 3_400, thinking: 0, cacheRead: 48_000, cacheWrite: 0, totalTokens: 63_400 },
+			},
 		}),
 		agent("ag-wifi", "Investigate relay reconnect loop on flaky Wi-Fi", {
 			sessionId: "sess-ag-wifi",
@@ -442,6 +496,79 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			thinking: "low",
 			createdAt: now - 26 * HOUR,
 			updatedAt: now - 19 * HOUR,
+			face: 21,
+		}),
+		agent("ag-delegate", "Decompose RFC-017 ownership checks across workers", {
+			sessionId: "sess-ag-delegate",
+			runState: "running",
+			cwd: pikaMain,
+			checkoutId: pikaCheckout.id,
+			worktreePath: pikaMain,
+			projectName: "pika",
+			projectKey: "repo:github.com/pika-labs/pika",
+			provider: "google",
+			model: "gemini-3.5-pro",
+			thinking: "high",
+			createdAt: now - 22 * MIN,
+			updatedAt: now - 25_000,
+			face: 4,
+			subagents: 3,
+			contextUsage: { tokens: 96_000, contextWindow: 1_000_000, percent: 10 },
+			telemetry: {
+				recent: [
+					{ kind: "agent", at: now - 30_000, n: 3 },
+					{ kind: "reply", at: now - 3 * MIN },
+				],
+				compactions: 0,
+				models: ["gemini-3.5-pro", "claude-sonnet-5-5"],
+				usage: { input: 26_000, output: 9_200, thinking: 0, cacheRead: 150_000, cacheWrite: 0, totalTokens: 185_200 },
+			},
+		}),
+		agent("ag-retry", "Retry flaky relay deploy health check", {
+			sessionId: "sess-ag-retry",
+			runState: "running",
+			cwd: infraPath,
+			checkoutId: infraCheckout.id,
+			worktreePath: infraPath,
+			projectName: "infra-edge",
+			projectKey: "repo:github.com/pika-labs/infra-edge",
+			provider: "anthropic",
+			model: "claude-sonnet-5-5",
+			thinking: "medium",
+			createdAt: now - 14 * MIN,
+			updatedAt: now - 8_000,
+			face: 9,
+			contextUsage: { tokens: 64_000, contextWindow: 200_000, percent: 32 },
+			telemetry: {
+				recent: [
+					{ kind: "retry", at: now - 8_000, live: true, n: 2 },
+					{ kind: "run", what: "pnpm deploy", at: now - 2 * MIN, bad: true },
+				],
+				compactions: 0,
+				models: ["claude-sonnet-5-5"],
+				usage: { input: 17_000, output: 4_800, thinking: 0, cacheRead: 72_000, cacheWrite: 0, totalTokens: 93_800 },
+			},
+		}),
+		agent("ag-quota", "Rebuild bibtex cache after provider quota", {
+			sessionId: "sess-ag-quota",
+			runState: "hibernated",
+			exited: { code: 1, signal: null },
+			cwd: paperPath,
+			checkoutId: paperCheckout.id,
+			worktreePath: paperPath,
+			projectName: "paper-icml",
+			projectKey: "repo:github.com/pika-labs/paper-icml",
+			provider: "google",
+			model: "gemini-3.5-pro",
+			createdAt: now - 52 * MIN,
+			updatedAt: now - 42 * MIN,
+			face: 16,
+			failedTurn: { turn: 2, reason: "The model provider refused the request: its limit is used up for now.", kind: "quota" },
+			telemetry: {
+				recent: [{ kind: "run", what: "bibtex", at: now - 42 * MIN, bad: true }],
+				compactions: 0,
+				models: ["gemini-3.5-pro"],
+			},
 		}),
 	];
 
@@ -521,6 +648,16 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			updatedAt: now - 16_000,
 			pid: 21877,
 			contextUsage: { tokens: 21_400, contextWindow: 1_050_000, percent: 2 },
+			face: 11,
+			telemetry: {
+				recent: [
+					{ kind: "run", what: "cargo test", at: now - 16_000, live: true },
+					{ kind: "read", what: "lib.rs", at: now - 70_000, n: 4 },
+				],
+				compactions: 1,
+				models: ["gpt-6.2-astra", "gemini-3.5-pro"],
+				usage: { input: 8_000, output: 2_100, thinking: 0, cacheRead: 32_000, cacheWrite: 0, totalTokens: 42_100 },
+			},
 		}),
 		agent("ag-perf", "Benchmark 1-year corpus latency", {
 			sessionId: "sess-ag-perf",
@@ -534,6 +671,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			model: "gpt-6.2-astra",
 			createdAt: now - 4 * HOUR,
 			updatedAt: now - 70 * MIN,
+			face: 23,
 		}),
 	];
 	const linuxThreads: Record<string, ShowcaseAgentThread> = {
@@ -575,6 +713,13 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			updatedAt: now - 21_000,
 			pid: 9042,
 			contextUsage: { tokens: 41_200, contextWindow: 1_000_000, percent: 4 },
+			face: 6,
+			telemetry: {
+				recent: [{ kind: "run", what: "python train.py", at: now - 21_000, live: true }],
+				compactions: 0,
+				models: ["claude-sonnet-5-5"],
+				usage: { input: 14_000, output: 3_900, thinking: 0, cacheRead: 40_000, cacheWrite: 0, totalTokens: 57_900 },
+			},
 		}),
 	];
 	const gpuThreads: Record<string, ShowcaseAgentThread> = {
@@ -602,6 +747,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 			projectKey: "repo:github.com/pika-labs/infra-edge",
 			createdAt: now - 40 * HOUR,
 			updatedAt: now - 16 * HOUR,
+			face: 19,
 		}),
 	];
 

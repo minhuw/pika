@@ -340,7 +340,7 @@ describe("Statistics", () => {
 			fill(series, "claude-sonnet-5-5"),
 			mix("model-openai", 66, "page"),
 			[mix("model-openai", 66, "page"), "var(--color-model-openai)"],
-			["qwen", "mistral", "zai", "minimax", undefined],
+			["qwen", "mistral", "zai", "minimax", "meta"],
 			["var(--color-ink)", "color-mix(in srgb, var(--color-ink) 72%, var(--color-page))"],
 			OTHER,
 			"1 other project",

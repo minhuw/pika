@@ -5,7 +5,7 @@ import { bareModel } from "../lib/model";
 import type { ArenaRanking } from "../lib/types";
 import { inferMaker, MakerLogo } from "../nodes/workspace/hud/modelIcons";
 import { Icon } from "./icons";
-import { ModelMark, modelMaker, modelTextClass } from "./ModelName";
+import { hasModelMark, ModelMark, modelTextClass } from "./ModelName";
 import { Button, cn, Pressable } from "./ui";
 
 const PREVIEW_ROWS = 5;
@@ -30,7 +30,7 @@ export function arenaModelTextClass(modelId: string): string | undefined {
  * (`qwen`, `mistral`, `minimax`), rendering nothing for unknown models.
  */
 export function ArenaModelMark({ modelId, size = 14, className }: { modelId: string; size?: number; className?: string }) {
-	if (modelMaker(modelId)) {
+	if (hasModelMark(modelId)) {
 		return <ModelMark model={modelId} size={size} className={className} />;
 	}
 	const inferred = inferMaker(undefined, bareModel(modelId));

@@ -277,8 +277,8 @@ describe("Phase 2B UI Wiring: baselineLastEntryId prompt dedup & hydration anti-
 	});
 });
 
-describe("Phase 2B UI Wiring: Hover prefetch 120ms debounce & cancellation", () => {
-	it("debounces onPrefetchAgent by 120ms and cancels cleanly on mouseleave in AgentRail and ConversationsSidebar", () => {
+describe("Phase 2B UI Wiring: Agent rail hover does zero prefetch RPCs", () => {
+	it("never calls onPrefetchAgent when hovering or focusing an AgentRail row", () => {
 		vi.useFakeTimers();
 		const onPrefetchRail = vi.fn();
 		const codingAgent = makeAgent({ agentId: "ag-code-1", name: "Auth refactor" });
@@ -323,9 +323,9 @@ describe("Phase 2B UI Wiring: Hover prefetch 120ms debounce & cancellation", () 
 		expect(onPrefetchRail).not.toHaveBeenCalled();
 
 		fireEvent.mouseEnter(agentRow);
-		tick(125);
-		expect(onPrefetchRail).toHaveBeenCalledTimes(1);
-		expect(onPrefetchRail).toHaveBeenCalledWith("n1", "ag-code-1");
+		fireEvent.focus(agentRow);
+		tick(500);
+		expect(onPrefetchRail).not.toHaveBeenCalled();
 		railView.unmount();
 	});
 });

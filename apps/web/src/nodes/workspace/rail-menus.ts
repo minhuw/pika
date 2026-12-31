@@ -81,10 +81,12 @@ export interface AgentMenuState extends NodeConn {
 	archived?: boolean;
 	workspaceId?: string | null;
 	workspaces?: readonly WorkspaceSummary[];
+	hasChanges?: boolean;
 }
 
 export interface AgentMenuActions {
 	focus: () => void;
+	openChanges?: () => void;
 	copyCwd: () => void;
 	copySessionId: () => void;
 	closePane: () => void;
@@ -124,6 +126,7 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 	return groups(
 		[
 			item("focus", "Focus", run.focus, { icon: "sparkle" }),
+			state.hasChanges && run.openChanges && item("open-changes", "Open Changes", run.openChanges, { icon: "file" }),
 			on && run.openBrowser && item("open-browser", "Open BrowserTab", run.openBrowser, { icon: "folder" }),
 			workspaceSubmenu.length > 0 && item("move-workspace", "Move to Workspace", () => {}, { icon: "folder", submenu: workspaceSubmenu }),
 		],

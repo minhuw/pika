@@ -194,8 +194,8 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 		expect(q("[data-node-strip]", container)).toBeNull();
 		expect(q("[data-project-name]", repoGroup)?.textContent).toBe("acme/api");
 		expect(rowIds(repoGroup)).toEqual(["agent:ag-linux", "agent:ag-mac"]);
-		expect(q("[data-agent-node-badge='mac']", repoGroup)).not.toBeNull();
-		expect(q("[data-agent-node-badge='linux']", repoGroup)).not.toBeNull();
+		expect(q("[data-agent-node-badge]", repoGroup)).toBeNull();
+		expect(q("[data-project-faces]", repoGroup)?.querySelectorAll("[data-project-face]").length).toBe(2);
 		expect(q("[data-project-key='local:mac:hash-a'] [data-project-name]", container)?.textContent).toBe("client-a/api");
 		expect(q("[data-project-key='local:mac:hash-a'] [data-agent-node-badge]", container)).toBeNull();
 		expect(q("[data-project-key='local:mac:hash-b'] [data-project-name]", container)?.textContent).toBe("client-b/api");

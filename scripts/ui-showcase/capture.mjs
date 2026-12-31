@@ -87,15 +87,18 @@ const VIEWS = [
 	{
 		id: "01-agent-workspace",
 		title:
-			"Local Agent Workspace — single-axis Projects sidebar with Needs bell + Quiet fold, Zoes worktree +N -M chip, Inbound/Outbound collaboration strips, and flush docked Inspector",
+			"Local Agent Workspace — compact C1/C2 Projects sidebar with overlapping project-header faces, 14 state rings, Needs bell + Quiet fold, Inbound/Outbound collaboration strips, and flush docked Inspector",
 		async run({ page, webUrl }) {
 			await openAgentWorkspace(page, webUrl);
 			await ready(page, "[data-agent-assistant]", 45_000);
 			await ready(page, "[data-composer-frame]", 45_000);
-			// Hydrate every changed file's real diff tab through Changes so the Zoes two-line row shows a clickable +N -M chip.
-			const chip = page.locator("[data-agent-row='agent:ag-ui'] [data-agent-diff-stat]").first();
-			await chip.waitFor({ state: "visible", timeout: 20_000 });
-			await chip.click();
+			// Hydrate every changed file's real diff tab through Changes (opened from the compact row's ⋯ menu).
+			await page.locator("[data-agent-row='agent:ag-ui'][data-agent-has-changes]").waitFor({ state: "visible", timeout: 20_000 });
+			await page.locator("[data-agent-row='agent:ag-ui']").hover();
+			await page.waitForTimeout(180);
+			await click(page, "[data-agent-row='agent:ag-ui'] [data-row-actions] button");
+			await ready(page, "[data-menu-item='open-changes']", 10_000);
+			await click(page, "[data-menu-item='open-changes']");
 			await ready(page, "[data-changes]", 20_000);
 			await page.locator("[data-changes] [data-change]").first().waitFor({ state: "visible", timeout: 20_000 });
 			const changes = page.locator("[data-changes] [data-change]");
@@ -110,14 +113,7 @@ const VIEWS = [
 			await click(page, '[data-major-mode="agent"]');
 			await ready(page, "[data-agent-assistant]", 20_000);
 			await ready(page, "[data-composer-frame]", 20_000);
-			await page.waitForFunction(
-				() => {
-					const stat = document.querySelector("[data-agent-row='agent:ag-ui'] [data-agent-diff-stat]");
-					return Boolean(stat && stat.getAttribute("data-diff-kind") === "lines" && /[+-]\d+/.test(stat.textContent ?? ""));
-				},
-				null,
-				{ timeout: 20_000 },
-			);
+			await page.waitForSelector("[data-agent-row='agent:ag-ui'][data-agent-has-changes]", { state: "visible", timeout: 20_000 });
 			// Open the real flush right-docked Session Inspector (Terminals, Chatrooms, Memory, Changes).
 			await click(page, "[data-toggle-highlights]");
 			await ready(page, "[data-floating-highlights]", 15_000);

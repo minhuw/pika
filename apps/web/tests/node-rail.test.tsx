@@ -69,18 +69,20 @@ describe("the agent rail", () => {
 		const project = q("[data-project]")!;
 		expect([q("[data-worktree-card]", project), rowAttrs(project)]).toEqual([null, ["agent:a", "agent:b"]]);
 		const rowA = q("[data-agent-row='agent:a']", project)!;
-		expect([rowA.className.split(" ").includes("flex-col"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
-		for (const part of ["main · repo", "mac"]) expect(rowA.getAttribute("data-tip")).toContain(part);
+		expect([rowA.className.split(" ").includes("flex-col"), rowA.textContent?.includes("main · repo")]).toEqual([false, false]);
+		expect(rowA.querySelector("[data-agent-face]")).not.toBeNull();
+		expect(rowA.dataset.tip).toBeUndefined();
 
 		const heading = q("[data-project-heading]", project)!;
+		const projectFaces = q("[data-project-faces]", project)!;
+		expect([projectFaces.getAttribute("data-faces"), projectFaces.querySelectorAll("[data-project-face]").length]).toEqual(["still", 2]);
 		fireEvent.click(heading);
 		expect([
 			heading.getAttribute("aria-expanded"),
 			rowAttrs(project).length,
-			q("[data-pane-mark='waiting']", heading) !== null,
-			heading.textContent?.includes("2"),
+			q("[data-project-faces]", project)?.getAttribute("data-faces"),
 			loadRailPrefs().folded,
-		]).toEqual(["false", 0, true, true, [`mac\nrepo:${REPO.repository}`]]);
+		]).toEqual(["false", 0, null, [`mac\nrepo:${REPO.repository}`]]);
 		unmount();
 		localStorage.clear();
 
@@ -140,14 +142,16 @@ describe("the agent rail", () => {
 		expect([
 			q("[data-agent-row='shell-1']"),
 			q("[data-agent-row='agent:arch']"),
-			q("[data-terminal='agent:fin'] [aria-label='Unread']") !== null,
+			q("[data-agent-row='agent:fin']")?.getAttribute("data-section"),
 			q("[data-node-strip]"),
-			q("[data-agent-row='agent:ask'] [data-agent-node-badge='mac']") !== null,
-		]).toEqual([null, null, true, null, true]);
+			q("[data-agent-row='agent:ask'] [data-agent-node-badge='mac']"),
+		]).toEqual([null, null, "done", null, null]);
+		expect(q("[data-agent-row='agent:fin'] [data-agent-label]")?.className).toContain("font-medium");
 		const ask = q("[data-agent-row='agent:ask']")!;
 		expect(ask.textContent).not.toContain("main · repo");
-		for (const part of ["Import session?", "main · repo", "mac"]) expect(ask.getAttribute("data-tip")).toContain(part);
-		expect(q("[data-agent-row='agent:crash']")!.getAttribute("data-tip")).toContain("Exited with code 1");
+		expect(ask.getAttribute("data-tip")).toBeNull();
+		expect(ask.querySelector("[data-agent-face]")?.getAttribute("data-ring")).toBe("approve");
+		expect(q("[data-agent-row='agent:crash']")!.querySelector("[data-agent-face]")?.getAttribute("data-ring")).toBe("failed");
 	});
 	it("hides empty Needs you completely and hides the node strip when only 1 online node is connected", () => {
 		const { container, q } = mount([node("mac", [agent("busy", { runState: "running" })])]);
@@ -184,7 +188,7 @@ describe("the agent rail", () => {
 		act(() => vi.advanceTimersByTime(2_100));
 		expect([sectionKeys(container, "working"), sectionKeys(container, "done")]).toEqual([[], ["agent:a"]]);
 	});
-	it("opens an agent on click, and offers hover menu, close pane, and kill without moving the row", () => {
+	it("opens an agent on click and offers one ⋯ menu with close and stop, without moving the row", () => {
 		const { q } = mount([
 			node("mac", [
 				agent("busy", { runState: "running" }),
@@ -194,15 +198,14 @@ describe("the agent rail", () => {
 		]);
 		fireEvent.click(q("[data-agent-row='agent:busy']")!);
 		const busy = q("[data-terminal='agent:busy']")!;
-		fireEvent.click(within(busy).getByRole("button", { name: "Close busy's pane" }));
+		expect(within(busy).queryByRole("button", { name: /Close/ })).toBeNull();
+		expect(within(busy).queryByRole("button", { name: /Kill/ })).toBeNull();
+		fireEvent.click(within(busy).getByRole("button", { name: "Actions for busy" }));
+		const menu = document.querySelector("[data-agent-menu]") as HTMLElement;
+		fireEvent.click(within(menu).getByRole("menuitem", { name: /Close Pane/ }));
 		fireEvent.click(within(busy).getByRole("button", { name: "Actions for busy" }));
 		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Kill/ }));
-		fireEvent.click(within(q("[data-terminal='agent:run2']")!).getByRole("button", { name: "Kill run2" }));
-		expect([calls.agent, calls.close, calls.kill]).toEqual([
-			["mac\nagent:busy"],
-			["mac\nagent:busy"],
-			["mac\nagent:busy", "mac\nagent:run2"],
-		]);
+		expect([calls.agent, calls.close, calls.kill]).toEqual([["mac\nagent:busy"], ["mac\nagent:busy"], ["mac\nagent:busy"]]);
 		const gone = q("[data-terminal='agent:gone']")!;
 		expect([within(gone).queryByRole("button", { name: /Close/ }), q("[data-status-slot]", gone)!.textContent === "Exited"]).toEqual([
 			null,
@@ -216,7 +219,7 @@ describe("the agent rail", () => {
 			q("[data-node='node01']"),
 			row.className.includes("opacity-60"),
 			row.getAttribute("data-row-node-state"),
-			row.getAttribute("data-tip")?.includes("Offline"),
+			row.querySelector("[data-agent-face]")?.hasAttribute("data-offline"),
 		]).toEqual([null, false, "offline", true]);
 		switchView(container, "recents");
 		expect(q("[data-node-strip] [data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
@@ -256,8 +259,9 @@ describe("the agent rail", () => {
 
 		const featRail = rail("mac", [gitCheckout("a", DEFAULT_REPO, { worktrees: [worktree(DEFAULT_REPO, "feat/tree", { isMain: true })] })]);
 		const feat = mount([node("mac", [agent("a", { runState: "idle" })])], { railNode: featRail });
-		expect(feat.q("[data-project] [data-project-branch]")?.textContent).toBe("feat/tree");
-		expect(feat.q("[data-agent-row='agent:a'] [data-pane-mark]")).toBeNull();
+		expect(feat.q("[data-project-heading]")?.getAttribute("data-tip")).toContain("feat/tree");
+		expect(feat.q("[data-project-branch]")).toBeNull();
+		expect(feat.q("[data-agent-row='agent:a'] [data-pane-mark]")?.getAttribute("data-pane-mark")).toBe("idle");
 		feat.unmount();
 
 		const { container, q } = mount([onlineNode, offlineNode]);

@@ -3,32 +3,18 @@ import { UI_ICON_STROKE } from "../../../components/icons";
 import { cn } from "../../../components/ui";
 import type { ServiceTier } from "./types";
 
-export type CatalogMaker = "claude" | "gemini" | "openai" | "deepseek" | "grok" | "zai" | "kimi" | "qwen" | "mistral" | "minimax" | "other";
+import { isModelLogoMaker, isModelMaker, modelMaker, modelMakerOwner, type ModelMaker } from "../../../lib/modelMaker";
+import { ModelLogo } from "../../../components/model-icons/registry";
 
-const MAKER_RULES: readonly [CatalogMaker, RegExp][] = [
-	["claude", /claude|anthropic/],
-	["gemini", /gemini|google/],
-	["openai", /gpt|openai|codex|\bo[134]\b/],
-	["deepseek", /deepseek/],
-	["grok", /grok|xai/],
-	["zai", /glm|zai|z\.ai|zhipu/],
-	["kimi", /kimi|moonshot/],
-	["qwen", /qwen|alibaba|dashscope/],
-	["mistral", /mistral|codestral|pixtral|devstral/],
-	["minimax", /minimax/],
-];
+export type CatalogMaker = ModelMaker | "other";
 
-export function inferMaker(providerId?: string, modelId?: string): CatalogMaker {
-	const raw = `${providerId ?? ""} ${modelId ?? ""}`.toLowerCase();
-	const bare = (modelId ?? "")
-		.trim()
-		.toLowerCase()
-		.replace(/^~+/, "")
-		.replace(/^[^/]+\//, "");
-	for (const [maker, pattern] of MAKER_RULES) {
-		if (pattern.test(raw) || (maker === "kimi" && /^k\d+(\.\d+)?(-|$)/.test(bare))) return maker;
-	}
-	return "other";
+/**
+ * The canonical bare-model maker matcher (`lib/modelMaker`). Provider/gateway prefixes are never inspected: a routed
+ * id such as `codex/muse-ember-1.1` is Muse, and `google-vertex/llama-4-maverick` is Meta.
+ */
+export function inferMaker(_providerId?: string, modelId?: string): CatalogMaker {
+	const maker = modelId ? modelMaker(modelId) : undefined;
+	return maker ?? "other";
 }
 
 const MAKER_COMPANIES: Readonly<Record<string, string>> = {
@@ -44,108 +30,25 @@ const MAKER_COMPANIES: Readonly<Record<string, string>> = {
 	minimax: "MiniMax",
 };
 
-export const makerCompanyName = (maker: string | undefined): string | undefined => (maker ? MAKER_COMPANIES[maker] : undefined);
-export const makerColorVar = (maker: string | undefined): string =>
-	maker && maker in MAKER_COMPANIES ? `var(--color-chart-${maker}, var(--color-model-${maker}))` : "var(--color-ink)";
-
-interface LogoPath {
-	d: string;
-	fill: string;
-	fillRule?: "evenodd";
-	opacity?: string;
-}
-
-const MAKER_PATHS: Readonly<Record<string, readonly LogoPath[]>> = {
-	claude: [
-		{
-			fill: "#D97757",
-			d: "M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z",
-		},
-	],
-	gemini: [
-		{
-			fill: "#3186FF",
-			d: "M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z",
-		},
-	],
-	openai: [
-		{
-			fill: "currentColor",
-			fillRule: "evenodd",
-			d: "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z",
-		},
-	],
-	deepseek: [
-		{
-			fill: "#4D6BFE",
-			d: "M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588z",
-		},
-	],
-	grok: [
-		{
-			fill: "currentColor",
-			fillRule: "evenodd",
-			d: "M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815",
-		},
-	],
-	zai: [
-		{
-			fill: "currentColor",
-			fillRule: "evenodd",
-			d: "M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z",
-		},
-	],
-	kimi: [
-		{ fill: "#1783FF", d: "M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z" },
-		{
-			fill: "currentColor",
-			d: "M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z",
-		},
-	],
-	qwen: [
-		{ fill: "#7C5CFF", d: "M12 2.2 19.6 6.6v8.8L12 19.8 4.4 15.4V6.6L12 2.2Zm0 3.1L7.1 8.1v5.8L12 16.7l4.9-2.8V8.1L12 5.3Z" },
-		{ fill: "#7C5CFF", opacity: "0.65", d: "M12 8.2 15.3 10.1v3.8L12 15.8l-3.3-1.9v-3.8L12 8.2Z" },
-	],
+export const makerCompanyName = (maker: string | undefined): string | undefined => {
+	if (!maker || maker === "other") return undefined;
+	if (maker in MAKER_COMPANIES) return MAKER_COMPANIES[maker];
+	return isModelMaker(maker) ? modelMakerOwner(maker) : undefined;
 };
 
-const MISTRAL_RECTS: readonly [number, number, number, string][] = [
-	[2, 3, 4, "#FFD800"],
-	[18, 3, 4, "#FFD800"],
-	[2, 6.6, 8, "#FFAF00"],
-	[14, 6.6, 8, "#FFAF00"],
-	[2, 10.2, 20, "#FF8205"],
-	[2, 13.8, 4, "#FA500F"],
-	[10, 13.8, 4, "#FA500F"],
-	[18, 13.8, 4, "#FA500F"],
-	[2, 17.4, 8, "#E10500"],
-	[14, 17.4, 8, "#E10500"],
-];
-const MINIMAX_RECTS: readonly [number, number, number, string][] = [
-	[2.5, 8.5, 7, "#F24B78"],
-	[7.4, 4.5, 15, "#F24B78"],
-	[12.3, 6.8, 10.4, "#FF7350"],
-	[17.2, 3.5, 17, "#FF7350"],
-];
+export const makerColorVar = (maker: string | undefined): string => {
+	if (!maker || maker === "other") return "var(--color-ink)";
+	if (maker in MAKER_COMPANIES) return `var(--color-chart-${maker}, var(--color-model-${maker}))`;
+	if (maker === "qwen" || maker === "minimax" || maker === "mistral") return `var(--color-model-${maker})`;
+	return "var(--color-ink)";
+};
 
 export function MakerLogo({ maker, size = 14, className }: { maker: string; size?: number; className?: string }) {
-	const paths = MAKER_PATHS[maker];
-	if (paths) {
+	if (isModelLogoMaker(maker)) {
 		return (
-			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cn("shrink-0", className)} data-hud-maker={maker}>
-				{paths.map((p, i) => (
-					<path key={i} fill={p.fill} fillRule={p.fillRule} opacity={p.opacity} d={p.d} />
-				))}
-			</svg>
-		);
-	}
-	if (maker === "mistral" || maker === "minimax") {
-		const isMistral = maker === "mistral";
-		return (
-			<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cn("shrink-0", className)} data-hud-maker={maker}>
-				{isMistral
-					? MISTRAL_RECTS.map(([x, y, w, fill], i) => <rect key={i} x={x} y={y} width={w} height="3.6" fill={fill} />)
-					: MINIMAX_RECTS.map(([x, y, h, fill], i) => <rect key={i} x={x} y={y} width="2.8" height={h} rx="1.4" fill={fill} />)}
-			</svg>
+			<span className={cn("inline-flex shrink-0 items-center justify-center", className)} data-hud-maker={maker}>
+				<ModelLogo maker={maker} dim={size} />
+			</span>
 		);
 	}
 	return (
@@ -176,7 +79,21 @@ const COMPANY_TO_MAKER: Readonly<Record<string, CatalogMaker>> = {
 	Alibaba: "qwen",
 	Mistral: "mistral",
 	MiniMax: "minimax",
+	Anthropic: "claude",
+	Google: "gemini",
+	xAI: "grok",
+	"Google Cloud": "vertexai",
+	Amazon: "bedrock",
+	Meta: "meta",
+	Perplexity: "perplexity",
+	Cohere: "cohere",
+	"Fireworks AI": "fireworks",
 };
+interface LogoPath {
+	d: string;
+	fill: string;
+}
+
 const COMPANY_PATHS: Readonly<Record<string, readonly LogoPath[]>> = {
 	Anthropic: [
 		{

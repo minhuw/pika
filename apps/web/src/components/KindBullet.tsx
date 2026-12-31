@@ -1,6 +1,6 @@
 import { FAMILY_CLASSES, FAMILY_GLYPHS, FAMILY_LABELS, type Family } from "../lib/turnKinds";
 import { Glyph, type GlyphName } from "./glyphs";
-import { ModelMark, modelMaker } from "./ModelName";
+import { hasModelMark, ModelMark } from "./ModelName";
 import { cn } from "./ui";
 
 /**
@@ -22,7 +22,7 @@ export function KindBullet({
 	size?: number;
 	className?: string;
 }) {
-	const mark = model !== undefined && modelMaker(model) !== undefined;
+	const mark = model !== undefined && hasModelMark(model);
 	if (mark && !error) {
 		return (
 			<span

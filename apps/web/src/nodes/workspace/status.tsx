@@ -62,11 +62,24 @@ export const markLabel = (mark: PaneMark): string => MARK_LABELS[mark];
 /** Keyframe name shared with `.ws-working-ring` in `workspace.css` for phase-locked rotation. */
 export const WORKING_RING_ANIMATION = "ws-working-turn";
 
-/** Starts every working ring at the same phase, so every rail row, tab, and thread turns as one. */
-function syncPhase(event: AnimationEvent<SVGSVGElement>): void {
-	if (event.animationName !== WORKING_RING_ANIMATION || typeof event.currentTarget.getAnimations !== "function") return;
-	for (const animation of event.currentTarget.getAnimations()) {
-		if ("animationName" in animation && animation.animationName === WORKING_RING_ANIMATION) animation.startTime = 0;
+/** Every endless animation shares one phase origin: the working ring and the endless agent-face state rings. */
+export const ENDLESS_ANIMATIONS: ReadonlySet<string> = new Set([
+	WORKING_RING_ANIMATION,
+	"ring-doze",
+	"ring-windup",
+	"ring-turn",
+	"ring-type",
+	"ring-tick",
+	"ring-swing",
+]);
+
+/** Starts every endless ring at the same phase, so every rail row, tab, thread and agent face turns as one. */
+export function syncPhase(event: AnimationEvent<Element>): void {
+	if (!ENDLESS_ANIMATIONS.has(event.animationName)) return;
+	const target = event.target;
+	if (!(target instanceof Element) || typeof target.getAnimations !== "function") return;
+	for (const animation of target.getAnimations()) {
+		if ("animationName" in animation && animation.animationName === event.animationName) animation.startTime = 0;
 	}
 }
 

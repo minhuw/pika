@@ -172,10 +172,12 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("project");
 		expect(q("[data-project-name]", agentRail)?.textContent).toBe("repo");
 		const threadRow = q("[data-agent-row='agent:ag-v2']", agentRail)!;
-		expect(threadRow.className.split(" ")).toContain("flex-col");
+		expect(threadRow.className.split(" ")).not.toContain("flex-col");
 		expect(threadRow.textContent).toContain("Refactor Shell");
 		expect(threadRow.textContent).not.toContain("main · repo");
-		expect(threadRow.getAttribute("data-tip")).toContain("main · repo");
+		expect(threadRow.getAttribute("data-tip")).toBeNull();
+		expect(threadRow.querySelector("[data-agent-face]")).not.toBeNull();
+		expect(threadRow.querySelector("[data-agent-row-meta]")).toBeNull();
 		for (const banned of ["Nothing needs you", "Needs you"]) expect(agentRail.textContent).not.toContain(banned);
 
 		fireEvent.click(q("[data-group-by-trigger]", agentRail)!);

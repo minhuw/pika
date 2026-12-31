@@ -9,6 +9,7 @@ import { createFakeServer } from "../../apps/web/tests/support/server";
 import { FakeNode } from "../../apps/web/tests/support/fakeNode";
 import { wireFakeNodeRpc } from "../../apps/web/tests/support/workspace";
 import { toBase64Url } from "../../apps/web/src/nodes/contract";
+import { SEED_MODEL_CATALOG } from "../../apps/web/src/nodes/workspace/hud/modelCatalogClient";
 import { buildShowcaseData, type ShowcaseData, type ShowcaseNodeSpec } from "./fixtures";
 import { buildLatexPreviewPdf } from "./latex-preview";
 
@@ -887,6 +888,9 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 		}
 		if (parts[0] === "models" && parts[1] === "catalog") {
 			return json({ providers: CATALOG });
+		}
+		if (parts.length === 1 && parts[0] === "model-catalog" && method === "GET") {
+			return json(SEED_MODEL_CATALOG);
 		}
 		if (parts[0] === "settings" && parts[1] === "cloud-mcp") {
 			return json({ servers: [] });

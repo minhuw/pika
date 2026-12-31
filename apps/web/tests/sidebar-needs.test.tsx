@@ -172,24 +172,23 @@ describe("The rows of what needs you", () => {
 describe("The time of a row", () => {
 	const slot = (id: string) => q(`[data-agent-row='agent:${id}'] [data-status-slot]`)!;
 
-	it("takes only its own width, and the buttons lie over the end of the row, so that the name keeps its width", () => {
+	it("keeps one 24px age slot that hides below 208px, with one ⋯ button over the end of the row", () => {
 		mount([agent("idle", { updatedAt: Date.now() - 3 * HOUR })]);
 		const classes = slot("idle").className.split(" ");
 		expect(classes).toEqual(expect.arrayContaining(["shrink-0", "group-hover:opacity-0", "group-has-[:focus-visible]:opacity-0"]));
+		expect(classes).toEqual(expect.arrayContaining(["hidden", "@min-[208px]/sidebar:inline-block"]));
 		expect(slot("idle").className).not.toMatch(/\b(min-)?w-/);
-		expect(q("[data-agent-row='agent:idle']")!.parentElement!.querySelector("[data-row-actions]")!.classList.contains("absolute")).toBe(
-			true,
-		);
 		const row = q("[data-agent-row='agent:idle']")!;
+		expect(row.querySelector("[data-row-actions]")!.classList.contains("absolute")).toBe(true);
 		expect(row.className).not.toMatch(/group-hover:|group-has-/);
-		expect(row.parentElement!.querySelectorAll("[data-row-actions] button").length).toBe(2);
-		expect(classes.some((name) => name === "hidden" || name.endsWith(":hidden"))).toBe(false);
+		expect(row.querySelectorAll("[data-row-actions] button").length).toBe(1);
+		expect(row.querySelector("[data-row-actions] button")!.className).toContain("size-6");
 		expect(slot("idle").closest("[aria-hidden]")).toBeNull();
 		expect([
 			q("[data-agent-row='agent:idle'] [data-agent-label]")!.textContent,
 			slot("idle").textContent,
 			q("[data-agent-row='agent:idle'] [data-agent-project-tag]")?.textContent,
-		]).toEqual(["idle", "3h", "repo"]);
+		]).toEqual(["idle", "3h", undefined]);
 	});
 
 	it("is grey on a row that needs the owner, in the group and in the tree: only the dot and the number are amber", () => {
@@ -199,19 +198,13 @@ describe("The time of a row", () => {
 		expect([pinned.textContent, pinned.className.includes("text-yellow")]).toEqual(["2h", false]);
 	});
 
-	it("leaves the full name to the tooltip", () => {
+	it("shows the full name in the row and replaces the old tooltip with the shared hover card", () => {
 		const name = "Investigate why the relay reconnects every 30 seconds on flaky hotel Wi-Fi";
 		mount([waiting("ask", 2, { name })]);
-		expect(q("[data-agent-row='agent:ask']")!.dataset.tip).toContain(name);
-		expect(q("[data-pinned-needs-row='agent:ask']")!.dataset.tip).toContain(name);
-	});
-
-	it("says name, branch, and path on lines of their own, the path once, beside the sidebar", () => {
-		mount([waiting("ask", 2)]);
 		for (const row of [q("[data-agent-row='agent:ask']")!, q("[data-pinned-needs-row='agent:ask']")!]) {
-			const lines = row.dataset.tip!.split("\n");
-			expect([lines[0], new Set(lines).size, lines.filter((line) => line.includes("/")).length]).toEqual(["ask", lines.length, 1]);
-			expect(row.closest("[data-tip-side='right']")).not.toBeNull();
+			expect(row.dataset.tip).toBeUndefined();
+			expect(row.getAttribute("data-agent-card")).toBe("mac\nagent:ask");
+			expect(row.textContent).toContain(name);
 		}
 	});
 });

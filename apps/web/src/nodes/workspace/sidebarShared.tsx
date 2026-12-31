@@ -67,33 +67,6 @@ export function useSidebarSearch(commands?: MutableRefObject<PageCommands>) {
 	return { query, setQuery, open, setOpen, inputRef, openSearch };
 }
 
-/** Shared 120ms hover/focus debounced thread prefetch hook (`AgentRail`, `ConversationsSidebar`). */
-export function useDebouncedAgentPrefetch(onPrefetchAgent?: (nodeId: string, agentId: string) => void) {
-	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-	const cancel = useCallback(() => {
-		if (timerRef.current !== null) {
-			clearTimeout(timerRef.current);
-			timerRef.current = null;
-		}
-	}, []);
-
-	const schedule = useCallback(
-		(nodeId: string, agentId: string, enabled = true) => {
-			cancel();
-			if (!onPrefetchAgent || !enabled) return;
-			timerRef.current = setTimeout(() => {
-				timerRef.current = null;
-				onPrefetchAgent(nodeId, agentId);
-			}, 120);
-		},
-		[cancel, onPrefetchAgent],
-	);
-
-	useEffect(() => cancel, [cancel]);
-	return { schedule, cancel };
-}
-
 /**
  * What the list below shows, with the actions on the whole list. A list that carries the name of its place does not
  * repeat it for the eye (`quiet`); without actions the row then takes no height.

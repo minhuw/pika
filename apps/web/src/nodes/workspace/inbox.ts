@@ -36,7 +36,7 @@ export function agentRawSection(agent: AgentInfo, unread?: UnreadTurn): Section 
 	) {
 		return "failed";
 	}
-	if (agent.runState === "running" || agent.runState === "queued") return "working";
+	if (agent.runState === "running" || agent.runState === "queued" || (agent.subagents ?? 0) > 0) return "working";
 	if (unread === "failed") return "failed";
 	return unread ? "done" : "quiet";
 }
@@ -80,7 +80,7 @@ function entrySignature(entry: InboxEntry): string {
 		const reqs = agent.pendingRequests;
 		const reqIds = reqs.length === 0 ? "" : reqs.length === 1 ? reqs[0]!.id : reqs.map((r) => r.id).join(",");
 		const exited = agent.exited ? `${agent.exited.code ?? ""}:${agent.exited.signal ?? ""}` : "";
-		return `${agent.runState}|${exited}|${agent.leafId ?? ""}|${agent.generation}|${reqIds}|${entry.unread ?? ""}`;
+		return `${agent.runState}|${exited}|${agent.leafId ?? ""}|${agent.generation}|${reqIds}|${entry.unread ?? ""}|${agent.subagents ?? 0}`;
 	}
 	if (!entry.terminal) return "empty";
 	return entry.terminal.exited ? `${entry.terminal.exited.code ?? ""}:${entry.terminal.exited.signal ?? ""}` : "";
@@ -148,8 +148,15 @@ export class InboxTracker {
 			}
 			const waitingSince = section === "needs" ? entryWaitingSince(entry) : undefined;
 			const since = waitingSince !== undefined ? Math.min(now, waitingSince) : !prev ? first : prev.section === section ? prev.since : now;
+			const hasSubagents = isAgentEntry(entry) && (entry.agent.subagents ?? 0) > 0;
 			this.#tracked.set(key, { section, since, changedAt, signature: sig, deadline: section === "working" ? deadline : null });
-			placements.set(key, { section, since, changedAt, held, stale: section === "working" && !held && now - changedAt >= STALE_MS });
+			placements.set(key, {
+				section,
+				since,
+				changedAt,
+				held,
+				stale: section === "working" && !held && !hasSubagents && now - changedAt >= STALE_MS,
+			});
 		}
 		for (const key of this.#tracked.keys()) if (!present.has(key)) this.#tracked.delete(key);
 		return { placements, nextAt };
@@ -256,7 +263,10 @@ export const clockInterval = (layout: InboxLayout): number => (layout.working.le
 export function needKind(target: TerminalInfo | AgentInfo): "permission" | "question" | "auth" {
 	if ("agentId" in target) {
 		const method = target.pendingRequests[0]?.method;
-		return method === "confirm" || method === "diff_review" || method === "herder_review" ? "permission" : "question";
+		if (method === "confirm" || method === "diff_review" || method === "herder_review") return "permission";
+		// A waiting_approval agent may have its pending request compacted away; it is still waiting for permission.
+		if (target.pendingRequests.length === 0 && target.runState === "waiting_approval") return "permission";
+		return "question";
 	}
 	return "question";
 }
