@@ -299,6 +299,84 @@ function handlePrompt(text, reqId) {
 		reply({ leafId });
 		return;
 	}
+	if (text.startsWith("EMIT_CACHED_SNAPSHOTS")) {
+		const now = Date.now();
+		send({
+			type: "event",
+			event: {
+				type: "processes_state",
+				agentId: init.agentId,
+				processes: [
+					{
+						id: "p_snap",
+						name: "dev",
+						command: "npm run dev",
+						cwd: init.cwd,
+						owner: currentSessionId,
+						status: "ready",
+						kind: "service",
+						urls: ["http://127.0.0.1:5173"],
+						startedAt: now,
+						readyAt: now,
+						restarts: 0,
+					},
+				],
+			},
+			leafId,
+		});
+		send({
+			type: "event",
+			event: {
+				type: "orchestration_state",
+				agentId: init.agentId,
+				snapshot: {
+					version: 1,
+					sessionId: currentSessionId,
+					updatedAt: now,
+					swarmActive: true,
+					board: { version: 1, sessionId: currentSessionId, updatedAt: now, cards: [] },
+					workers: [{ id: "w_snap", kind: "swarm", role: "worker", status: "running" }],
+					herderRuns: [],
+					councils: [],
+				},
+			},
+			leafId,
+		});
+		send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("EMIT_LARGE_ORCHESTRATION_SNAPSHOT")) {
+		const now = Date.now();
+		send({
+			type: "event",
+			event: {
+				type: "orchestration_state",
+				agentId: init.agentId,
+				snapshot: {
+					version: 1,
+					sessionId: currentSessionId,
+					updatedAt: now,
+					swarmActive: true,
+					board: { version: 1, sessionId: currentSessionId, updatedAt: now, cards: [] },
+					workers: Array.from({ length: 12 }, (_, index) => ({
+						id: `w_big_${index}`,
+						kind: "swarm",
+						role: "worker",
+						status: "running",
+						output: "x".repeat(60 * 1024),
+					})),
+					herderRuns: [],
+					councils: [],
+				},
+			},
+			leafId,
+		});
+		send({ type: "status", runState: "idle", leafId, activeDescendants: 1 });
+		reply({ leafId });
+		return;
+	}
 	if (text.startsWith("ROTATE_SESSION")) {
 		const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
 		const next = rotateSession(custom);

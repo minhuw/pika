@@ -58,6 +58,7 @@ import {
 	type NodeEvent,
 	type NodeWorkerDiagnostic,
 	type OrchestrationBoardCard,
+	type OrchestrationStateSnapshot,
 	type PendingAgentUIRequest,
 	type Requests,
 	type Results,
@@ -131,6 +132,104 @@ function sliceUtf16Safe(text: string, maxChars: number): string {
 	const last = text.charCodeAt(cut - 1);
 	if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
 	return text.slice(0, cut);
+}
+
+interface CachedSnapshotEvent {
+	event: AgentEventPayload;
+	/** Original broadcast sequence number, when this event was broadcast to at least one peer. */
+	seq?: number;
+}
+
+/**
+ * Compacts an oversized but schema-valid `OrchestrationStateSnapshot` to fit the agent event frame budget
+ * by trimming/deleting optional heavy text first, then trailing optional collection entries as a last resort.
+ */
+function compactOrchestrationSnapshotForFrame(
+	snapshot: unknown,
+	fits: (snapshot: OrchestrationStateSnapshot) => boolean,
+): OrchestrationStateSnapshot | undefined {
+	if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+	let candidate: Record<string, unknown>;
+	try {
+		candidate = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+	const asSnapshot = () => candidate as unknown as OrchestrationStateSnapshot;
+	if (fits(asSnapshot())) return asSnapshot();
+	const workers = Array.isArray(candidate.workers) ? (candidate.workers as Array<Record<string, unknown>>) : [];
+	const board =
+		candidate.board && typeof candidate.board === "object" && !Array.isArray(candidate.board)
+			? (candidate.board as Record<string, unknown>)
+			: undefined;
+	const cards = board && Array.isArray(board.cards) ? (board.cards as Array<Record<string, unknown>>) : [];
+	const runs = Array.isArray(candidate.herderRuns) ? (candidate.herderRuns as Array<Record<string, unknown>>) : [];
+	const councils = Array.isArray(candidate.councils) ? (candidate.councils as Array<Record<string, unknown>>) : [];
+	const steps: Array<Record<string, unknown>> = [];
+	const stepArrays: Array<Array<unknown>> = [];
+	for (const run of runs) {
+		if (Array.isArray(run.steps)) {
+			const runSteps = run.steps as Array<Record<string, unknown>>;
+			steps.push(...runSteps);
+			stepArrays.push(runSteps);
+		}
+	}
+	const advisors: Array<Record<string, unknown>> = [];
+	const advisorArrays: Array<Array<unknown>> = [];
+	for (const council of councils) {
+		if (Array.isArray(council.advisors)) {
+			const councilAdvisors = council.advisors as Array<Record<string, unknown>>;
+			advisors.push(...councilAdvisors);
+			advisorArrays.push(councilAdvisors);
+		}
+	}
+	const clamp = (obj: Record<string, unknown> | undefined, key: string, max: number) => {
+		if (!obj) return;
+		const value = obj[key];
+		if (typeof value === "string" && value.length > max) obj[key] = `${value.slice(0, max)}…`;
+	};
+	for (const worker of workers) {
+		clamp(worker, "output", 1024);
+		clamp(worker, "error", 512);
+		clamp(worker, "description", 512);
+		if (worker.worktree && typeof worker.worktree === "object" && !Array.isArray(worker.worktree)) {
+			clamp(worker.worktree as Record<string, unknown>, "diffStat", 512);
+		}
+	}
+	for (const card of cards) clamp(card, "note", 512);
+	for (const run of runs) {
+		clamp(run, "goal", 512);
+		clamp(run, "planSummary", 512);
+	}
+	for (const step of steps) clamp(step, "summary", 256);
+	for (const advisor of advisors) clamp(advisor, "summary", 256);
+	if (fits(asSnapshot())) return asSnapshot();
+	for (const worker of workers) {
+		delete worker.output;
+		delete worker.error;
+		delete worker.description;
+		if (worker.worktree && typeof worker.worktree === "object" && !Array.isArray(worker.worktree)) {
+			delete (worker.worktree as Record<string, unknown>).diffStat;
+		}
+	}
+	for (const card of cards) delete card.note;
+	for (const run of runs) {
+		delete run.goal;
+		delete run.planSummary;
+	}
+	for (const step of steps) delete step.summary;
+	for (const advisor of advisors) delete advisor.summary;
+	if (fits(asSnapshot())) return asSnapshot();
+	const arrays: Array<Array<unknown>> = [workers, cards, runs, councils, ...stepArrays, ...advisorArrays];
+	while (!fits(asSnapshot())) {
+		let longest: Array<unknown> | undefined;
+		for (const array of arrays) {
+			if (array.length > 0 && (!longest || array.length > longest.length)) longest = array;
+		}
+		if (!longest) return undefined;
+		longest.pop();
+	}
+	return asSnapshot();
 }
 
 export function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
@@ -561,6 +660,9 @@ interface ManagedSession {
 	pendingRequests: Map<string, PendingAgentUIRequest>;
 	attachments: Set<AgentPeer>;
 	eventSeq: number;
+	/** Latest live snapshots cached for late-attach replay; cleared on worker exit/hibernation/rotation/disposal. */
+	latestProcessesState?: CachedSnapshotEvent;
+	latestOrchestrationState?: CachedSnapshotEvent;
 	exited?: { code: number | null; signal: string | null };
 	/**
 	 * A restart cut the agent off, and the owner has not acted on it yet: only what they write (`command`) or dismiss
@@ -1737,6 +1839,7 @@ export class AgentManager {
 			// Telemetry belongs to the active sessionId: never carry it across a session switch/rotation.
 			session.telemetry = undefined;
 			session.contextUsage = undefined;
+			this.#clearCachedSnapshots(session);
 			this.#markLineageEdge(prevSessionId, targetSessionId, nextSessionFile);
 			if (r.rootSessionId && r.rootSessionId !== prevSessionId) {
 				this.#markLineageEdge(r.rootSessionId, targetSessionId, nextSessionFile);
@@ -2586,6 +2689,7 @@ export class AgentManager {
 		};
 
 		session.worker = worker;
+		this.#clearCachedSnapshots(session);
 		session.exited = undefined;
 		session.record.generation += 1;
 		if (!prewarmedOnly) {
@@ -3012,6 +3116,7 @@ export class AgentManager {
 			worker?: LiveWorker;
 		},
 	): void {
+		this.#clearCachedSnapshots(session);
 		session.telemetry = stripLiveRecent(session.telemetry);
 		session.pendingRequests.clear();
 		if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
@@ -3708,6 +3813,30 @@ export class AgentManager {
 		}
 	}
 
+	/**
+	 * Deterministically releases daemon-tracked service PIDs after a worker exits.
+	 * Each managed service is its own detached process group (pgid === pid); crash teardown SIGKILLs the
+	 * group immediately instead of retaining a PID that could outlive the watchdog sweep and later collide.
+	 */
+	#releaseServicePids(session: ManagedSession, signal: NodeJS.Signals): void {
+		if (session.servicePids.size === 0) return;
+		const pids = [...session.servicePids];
+		session.servicePids.clear();
+		for (const pid of pids) {
+			if (!Number.isSafeInteger(pid) || pid <= 1) continue;
+			try {
+				process.kill(-pid, signal);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code === "ESRCH") continue;
+				try {
+					process.kill(pid, signal);
+				} catch {
+					/* already gone */
+				}
+			}
+		}
+	}
+
 	#onWorkerExit(session: ManagedSession, worker: LiveWorker, code: number | null, signal: NodeJS.Signals | null): void {
 		this.#failCloudTurn(session, `agent host exited (code=${code}, signal=${signal})`);
 		for (const handleId of worker.relayHandleIds) {
@@ -3737,20 +3866,17 @@ export class AgentManager {
 		worker.releaseDirectoryLease = undefined;
 
 		if (session.worker !== worker) return;
+		this.#clearCachedSnapshots(session);
 		session.worker = undefined;
 		session.telemetry = stripLiveRecent(session.telemetry);
 		session.sandboxStatus = undefined;
 		this.#options.review?.release(session.record.agentId);
-		// Prune dead detached service PIDs so exited PIDs cannot accumulate or collide on OS PID reuse.
-		for (const pid of [...session.servicePids]) {
-			try {
-				process.kill(pid, 0);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException)?.code === "ESRCH") {
-					session.servicePids.delete(pid);
-				}
-			}
-		}
+		const cleanExit =
+			worker.deleting ||
+			worker.hibernating ||
+			worker.prewarmedOnly ||
+			(worker.evicting && code === 0 && signal === null);
+		this.#releaseServicePids(session, cleanExit ? "SIGTERM" : "SIGKILL");
 
 		if (worker.deleting || worker.hostExitEmitted) {
 			this.#drainHydrationQueue();
@@ -3816,25 +3942,38 @@ export class AgentManager {
 		this.#markSessionInterrupted(session, { code: 1, signal: null, lostRun: true, extensionError: message });
 	}
 
-	#deliverEvent(session: ManagedSession, event: AgentEventPayload): void {
-		let hasOpenPeer = false;
-		for (const peer of session.attachments) {
-			if (!peer.closed) {
-				hasOpenPeer = true;
-				break;
-			}
-		}
-		if (!hasOpenPeer) return;
+	#clearCachedSnapshots(session: ManagedSession): void {
+		session.latestProcessesState = undefined;
+		session.latestOrchestrationState = undefined;
+	}
 
-		const nextSeq = session.eventSeq + 1;
+	#cacheSnapshotEvent(session: ManagedSession, event: AgentEventPayload, seq?: number): void {
+		if (typeof event.agentId === "string" && event.agentId !== session.record.agentId) return;
+		const cached: CachedSnapshotEvent = { event, ...(seq !== undefined ? { seq } : {}) };
+		if (event.type === "processes_state") {
+			if (Array.isArray((event as { processes?: unknown }).processes)) {
+				session.latestProcessesState = cached;
+			}
+			return;
+		}
+		if (event.type === "orchestration_state") {
+			const snapshot = (event as { snapshot?: { sessionId?: unknown } }).snapshot;
+			if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return;
+			if (typeof snapshot.sessionId === "string" && snapshot.sessionId !== session.record.sessionId) return;
+			session.latestOrchestrationState = cached;
+		}
+	}
+
+	#buildEventFrame(session: ManagedSession, event: AgentEventPayload, seq: number | undefined): NodeEvent | undefined {
 		let safeEvent = event;
-		let frame: NodeEvent = {
+		const makeFrame = (ev: AgentEventPayload): NodeEvent => ({
 			type: "agent.event",
 			agentId: session.record.agentId,
 			generation: session.record.generation,
-			seq: nextSeq,
-			event: safeEvent,
-		};
+			...(seq !== undefined ? { seq } : {}),
+			event: ev,
+		});
+		let frame: NodeEvent = makeFrame(safeEvent);
 		// Fast-path small streaming deltas so the 60 Hz token path avoids double JSON.stringify.
 		const safeRecord = safeEvent as Record<string, unknown>;
 		const isGuaranteedSmallDelta =
@@ -3925,17 +4064,33 @@ export class AgentManager {
 					...(typeof rawMsg?.role === "string" ? { message: { role: rawMsg.role } } : {}),
 					...(typeof safeEvent.aborted === "boolean" ? { aborted: safeEvent.aborted } : {}),
 				};
+			} else if (safeEvent.type === "orchestration_state" && safeEvent.snapshot && typeof safeEvent.snapshot === "object") {
+				const compacted = compactOrchestrationSnapshotForFrame(safeEvent.snapshot, (snapshot) =>
+					Buffer.byteLength(
+						JSON.stringify(makeFrame({ type: "orchestration_state", agentId: session.record.agentId, snapshot })),
+						"utf8",
+					) <= MAX_AGENT_EVENT_WIRE_BYTES,
+				);
+				if (compacted) {
+					safeEvent = { type: "orchestration_state", agentId: session.record.agentId, snapshot: compacted };
+				}
+			} else if (safeEvent.type === "processes_state" && Array.isArray(safeEvent.processes)) {
+				const rows = [...safeEvent.processes];
+				while (
+					rows.length > 0 &&
+					Buffer.byteLength(
+						JSON.stringify(makeFrame({ type: "processes_state", agentId: session.record.agentId, processes: rows })),
+						"utf8",
+					) > MAX_AGENT_EVENT_WIRE_BYTES
+				) {
+					rows.pop();
+				}
+				safeEvent = { type: "processes_state", agentId: session.record.agentId, processes: rows };
 			}
-			frame = {
-				type: "agent.event",
-				agentId: session.record.agentId,
-				generation: session.record.generation,
-				seq: nextSeq,
-				event: safeEvent,
-			};
+			frame = makeFrame(safeEvent);
 			wireBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
 			if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
-				// Emit a compact resync/truncation marker carrying `nextSeq` so sequence numbers stay contiguous
+				// Emit a compact resync/truncation marker carrying `seq` so sequence numbers stay contiguous
 				// without silently dropping frames and creating sequence gaps on attached peers.
 				safeEvent = {
 					type: "event_truncated",
@@ -3945,24 +4100,48 @@ export class AgentManager {
 					resync: true,
 					...(session.record.leafId ? { leafId: session.record.leafId } : {}),
 				};
-				frame = {
-					type: "agent.event",
-					agentId: session.record.agentId,
-					generation: session.record.generation,
-					seq: nextSeq,
-					event: safeEvent,
-				};
+				frame = makeFrame(safeEvent);
 				wireBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
 				this.#options.log(
 					`truncated oversized agent.event (${originalType}, ${originalBytes} bytes > ${MAX_AGENT_EVENT_WIRE_BYTES}) for ${session.record.agentId} to protect shared E2E channel`,
 				);
 				if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
-					return;
+					return undefined;
 				}
 			}
 		}
-		session.eventSeq = nextSeq;
+		return frame;
+	}
+
+	#deliverEvent(session: ManagedSession, event: AgentEventPayload): void {
+		let hasOpenPeer = false;
 		for (const peer of session.attachments) {
+			if (!peer.closed) {
+				hasOpenPeer = true;
+				break;
+			}
+		}
+		if (!hasOpenPeer) {
+			this.#cacheSnapshotEvent(session, event);
+			return;
+		}
+		const nextSeq = session.eventSeq + 1;
+		const frame = this.#buildEventFrame(session, event, nextSeq);
+		if (!frame) return;
+		session.eventSeq = nextSeq;
+		this.#cacheSnapshotEvent(session, event, nextSeq);
+		for (const peer of session.attachments) {
+			if (!peer.closed) peer.send(frame);
+		}
+	}
+
+	#replayCachedSnapshots(session: ManagedSession, peer: AgentPeer): void {
+		const cached = [session.latestOrchestrationState, session.latestProcessesState]
+			.filter((entry): entry is CachedSnapshotEvent => Boolean(entry))
+			.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+		for (const entry of cached) {
+			const frame = this.#buildEventFrame(session, entry.event, entry.seq);
+			if (!frame) continue;
 			if (!peer.closed) peer.send(frame);
 		}
 	}
@@ -4414,6 +4593,7 @@ export class AgentManager {
 			session.worker.evicting = true;
 			await stopWorkerGracefully(session.worker, this.#options.log, 3_000);
 			session.worker = undefined;
+			this.#clearCachedSnapshots(session);
 			session.telemetry = stripLiveRecent(session.telemetry);
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
@@ -4852,7 +5032,9 @@ export class AgentManager {
 
 		// Commit peer attachment strictly AFTER reply assembly & budget verification so an oversized
 		// or failed attach never leaves a ghost attachment behind.
+		const alreadyAttached = session.attachments.has(peer);
 		session.attachments.add(peer);
+		if (!alreadyAttached) this.#replayCachedSnapshots(session, peer);
 		return reply;
 	}
 
@@ -5441,6 +5623,7 @@ export class AgentManager {
 						throw new NodeError("busy", `agent ${session.record.agentId} has active descendants and cannot switch sessions`);
 					}
 				}
+				if (switchingSession || !session.worker) this.#clearCachedSnapshots(session);
 				this.#recordSessionLink(session, sessionId, sessionFile);
 				if (switchingSession || !session.record.name) {
 					this.#applySessionName(session, resumedName ?? null);
@@ -5905,8 +6088,13 @@ export class AgentManager {
 	activeProcessesCount(): number {
 		let total = 0;
 		for (const s of this.#sessions.values()) {
-			if (s.worker) total += s.worker.activeOneShotProcesses + s.worker.activeServiceProcesses;
-			total += s.servicePids.size;
+			if (s.worker) {
+				total += Math.max(0, s.worker.activeOneShotProcesses) + Math.max(0, s.worker.activeServiceProcesses);
+				// Host stats may not have answered `stats.query` yet; daemon-observed live service PIDs cover that gap without double counting.
+				if (s.worker.activeServiceProcesses <= 0) total += s.servicePids.size;
+			} else {
+				total += s.servicePids.size;
+			}
 		}
 		return total;
 	}
@@ -5964,6 +6152,7 @@ export class AgentManager {
 
 	async shutdown(): Promise<void> {
 		this.#disposed = true;
+		for (const session of this.#sessions.values()) this.#clearCachedSnapshots(session);
 		// First, and on the disk at once: the workers get 3 s to go, and an upgrade may kill the daemon before that.
 		const now = Date.now();
 		const cutOff: ManagedSession[] = [];

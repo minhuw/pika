@@ -109,6 +109,7 @@ import {
 	type TelemetryEventInput,
 } from "./agent-telemetry.ts";
 import { reviewGuard } from "./review-guard.ts";
+import { redactSecrets } from "./diagnostics.ts";
 import type { CloudAgentSessionBinding } from "./cloud-agent.ts";
 import type { ReviewCall } from "./local-review.ts";
 import type { NodeMemoryConfig, NodeRelayConfig } from "./store.ts";
@@ -1272,6 +1273,275 @@ function clampEventString(value: unknown, maxChars = MAX_EVENT_STRING_CHARS): st
 	return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…`;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Live `processes_state` bridge (host EventBus `processes:changed` / `processes:request:list`)
+
+const PROCESSES_CHANGED_CHANNEL = "processes:changed";
+const PROCESSES_REQUEST_LIST_CHANNEL = "processes:request:list";
+const PROCESSES_STATE_MAX_ROWS = 64;
+const PROCESSES_STATE_MAX_BYTES = 512 * 1024;
+const PROCESS_WIRE_STATUSES = new Set(["starting", "running", "ready", "stopping", "exited", "stopped"]);
+const PROCESS_WIRE_LIVE_STATUSES = new Set(["starting", "running", "ready", "stopping"]);
+
+export interface ProcessesEventBusLike {
+	on(channel: string, handler: (data: unknown) => void): () => void;
+	emit(channel: string, data: unknown): void;
+}
+
+export interface ProcessesBridgeSnapshot {
+	processes: Array<Record<string, unknown>>;
+	servicePids: Set<number>;
+	activeOneShotProcesses: number;
+	activeServiceProcesses: number;
+	liveCount: number;
+}
+
+export interface ProcessesStateBridgeOptions {
+	eventBus: ProcessesEventBusLike;
+	/** Raw `ProcessInfo[]` source (e.g. the processes module's host-scoped manager), preserving raw statuses. */
+	getRawProcesses?: () => unknown;
+	/** Active session owners (root + child sessions) whose rows may be published. */
+	getAllowedOwners?: () => ReadonlySet<string> | undefined;
+	onSnapshot?: (snapshot: ProcessesBridgeSnapshot, changed: boolean) => void;
+}
+
+const PROCESS_SECRET_FLAG_EQ_RE =
+	/(--(?:password|passwd|token|secret|api-key|apikey|auth-token)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+const PROCESS_SECRET_FLAG_SPACE_RE =
+	/(--(?:password|passwd|token|secret|api-key|apikey|auth-token)\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+const PROCESS_SECRET_ENV_RE =
+	/\b([A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi;
+
+/** Redacts common CLI secret flags and secret env assignments before generic secret rules run. */
+export function redactProcessCommandSecrets(command: string): string {
+	return command
+		.replace(PROCESS_SECRET_FLAG_EQ_RE, "$1[REDACTED]")
+		.replace(PROCESS_SECRET_FLAG_SPACE_RE, "$1[REDACTED]")
+		.replace(PROCESS_SECRET_ENV_RE, "$1[REDACTED]");
+}
+
+function cleanProcessWireString(value: unknown, maxChars: number, redactCommand = false): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const prepared = redactCommand ? redactProcessCommandSecrets(value) : value;
+	const cleaned = sanitize(redactSecrets(prepared)).trim();
+	if (!cleaned) return undefined;
+	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export function normalizeProcessWireStatus(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	if (PROCESS_WIRE_STATUSES.has(value)) return value;
+	// Footer-protocol fallback vocabulary when only the mapped reply is available.
+	if (value === "terminating") return "stopping";
+	if (value === "killed") return "stopped";
+	return undefined;
+}
+
+function normalizeProcessWireRow(
+	raw: unknown,
+	allowedOwners?: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const row = raw as Record<string, unknown>;
+	if (row.attached === true) return undefined;
+	if (allowedOwners && !allowedOwners.has(String(row.owner ?? ""))) return undefined;
+	const id = cleanProcessWireString(row.id, 128);
+	const name = cleanProcessWireString(row.name, 128);
+	const command = cleanProcessWireString(row.command, 2048, true);
+	const cwd = cleanProcessWireString(row.cwd, 1024);
+	const owner = cleanProcessWireString(row.owner, 128);
+	const status = normalizeProcessWireStatus(row.status);
+	if (!id || !name || !command || !cwd || !owner || !status) return undefined;
+	const kind = row.kind === "task" ? "task" : "service";
+	const urls: string[] = [];
+	if (Array.isArray(row.urls)) {
+		for (const rawUrl of row.urls) {
+			if (urls.length >= 4) break;
+			const url = cleanProcessWireString(rawUrl, 1024);
+			if (url && /^https?:\/\//i.test(url)) urls.push(url);
+		}
+	}
+	const startedAt =
+		typeof row.startedAt === "number" && Number.isFinite(row.startedAt) && row.startedAt >= 0
+			? Math.floor(row.startedAt)
+			: Date.now();
+	const entry: Record<string, unknown> = { id, name, command, cwd, owner, status, kind, urls, startedAt };
+	if (typeof row.pid === "number" && Number.isFinite(row.pid) && row.pid > 0) entry.pid = Math.floor(row.pid);
+	if (typeof row.readyAt === "number" && Number.isFinite(row.readyAt) && row.readyAt >= 0) entry.readyAt = Math.floor(row.readyAt);
+	if (typeof row.endedAt === "number" && Number.isFinite(row.endedAt) && row.endedAt >= 0) entry.endedAt = Math.floor(row.endedAt);
+	if (row.exitCode === null || (typeof row.exitCode === "number" && Number.isFinite(row.exitCode))) {
+		entry.exitCode = row.exitCode === null ? null : Math.floor(row.exitCode as number);
+	}
+	if (row.signal === null) {
+		entry.signal = null;
+	} else if (typeof row.signal === "string") {
+		const signal = cleanProcessWireString(row.signal, 32);
+		if (signal) entry.signal = signal;
+	}
+	entry.restarts =
+		typeof row.restarts === "number" && Number.isFinite(row.restarts) && row.restarts >= 0 ? Math.floor(row.restarts) : 0;
+	if (typeof row.logBytes === "number" && Number.isFinite(row.logBytes) && row.logBytes >= 0) {
+		entry.logBytes = Math.floor(row.logBytes);
+	}
+	return entry;
+}
+
+/** Projects raw process rows into the bounded, secret-redacted wire shape for `processes_state`. */
+export function projectProcessesForWire(
+	rawRows: unknown,
+	allowedOwners?: ReadonlySet<string>,
+): Array<Record<string, unknown>> {
+	if (!Array.isArray(rawRows)) return [];
+	const out: Array<Record<string, unknown>> = [];
+	for (const raw of rawRows) {
+		if (out.length >= PROCESSES_STATE_MAX_ROWS) break;
+		const entry = normalizeProcessWireRow(raw, allowedOwners);
+		if (entry) out.push(entry);
+	}
+	while (out.length > 1 && Buffer.byteLength(JSON.stringify(out), "utf8") > PROCESSES_STATE_MAX_BYTES) out.pop();
+	return out;
+}
+
+/** Computes live process stats from ALL filtered rows (before the display row cap). */
+export function summarizeProcessesForWire(
+	rawRows: unknown,
+	allowedOwners?: ReadonlySet<string>,
+): { servicePids: Set<number>; activeOneShotProcesses: number; activeServiceProcesses: number; liveCount: number } {
+	const servicePids = new Set<number>();
+	let activeOneShotProcesses = 0;
+	let activeServiceProcesses = 0;
+	let liveCount = 0;
+	if (!Array.isArray(rawRows)) {
+		return { servicePids, activeOneShotProcesses, activeServiceProcesses, liveCount };
+	}
+	for (const raw of rawRows) {
+		const entry = normalizeProcessWireRow(raw, allowedOwners);
+		if (!entry) continue;
+		if (!PROCESS_WIRE_LIVE_STATUSES.has(String(entry.status))) continue;
+		liveCount++;
+		if (typeof entry.pid === "number") servicePids.add(entry.pid);
+		if (entry.kind === "service") activeServiceProcesses++;
+		else activeOneShotProcesses++;
+	}
+	return { servicePids, activeOneShotProcesses, activeServiceProcesses, liveCount };
+}
+
+/**
+ * Bridges the in-process processes module EventBus protocol to bounded wire snapshots and live PID/count stats.
+ * Prefers raw `ProcessInfo[]` rows from the shared host manager (preserving raw statuses) and falls back to
+ * `processes:request:list` replies when no manager is reachable.
+ */
+export class ProcessesStateBridge {
+	#eventBus: ProcessesEventBusLike;
+	#getRawProcesses?: () => unknown;
+	#getAllowedOwners?: () => ReadonlySet<string> | undefined;
+	#onSnapshot?: (snapshot: ProcessesBridgeSnapshot, changed: boolean) => void;
+	#unsub: (() => void) | undefined;
+	#servicePids = new Set<number>();
+	#activeOneShotProcesses = 0;
+	#activeServiceProcesses = 0;
+	#lastKey: string | undefined;
+
+	constructor(options: ProcessesStateBridgeOptions) {
+		this.#eventBus = options.eventBus;
+		this.#getRawProcesses = options.getRawProcesses;
+		this.#getAllowedOwners = options.getAllowedOwners;
+		this.#onSnapshot = options.onSnapshot;
+	}
+
+	get servicePids(): ReadonlySet<number> {
+		return this.#servicePids;
+	}
+
+	get activeOneShotProcesses(): number {
+		return this.#activeOneShotProcesses;
+	}
+
+	get activeServiceProcesses(): number {
+		return this.#activeServiceProcesses;
+	}
+
+	start(): void {
+		if (this.#unsub) return;
+		this.#unsub = this.#eventBus.on(PROCESSES_CHANGED_CHANNEL, () => {
+			try {
+				this.refresh(true);
+			} catch {
+				// Extension event bus listeners must never throw into process changes.
+			}
+		});
+	}
+
+	dispose(): void {
+		this.#unsub?.();
+		this.#unsub = undefined;
+	}
+
+	#readRawProcesses(): unknown {
+		let replied: unknown;
+		try {
+			this.#eventBus.emit(PROCESSES_REQUEST_LIST_CHANNEL, {
+				reply: (rows: unknown) => {
+					if (replied === undefined) replied = rows;
+				},
+			});
+		} catch {
+			// A listener may reject malformed requests; fall through to the raw manager or empty list.
+		}
+		if (this.#getRawProcesses) {
+			try {
+				const raw = this.#getRawProcesses();
+				if (Array.isArray(raw)) return raw;
+			} catch {
+				// Manager unavailable (shutting down); use the reply fallback.
+			}
+		}
+		return Array.isArray(replied) ? replied : [];
+	}
+
+	refresh(emit = true, force = false): ProcessesBridgeSnapshot {
+		const allowedOwners = this.#getAllowedOwners?.();
+		const rawRows = this.#readRawProcesses();
+		const processes = projectProcessesForWire(rawRows, allowedOwners);
+		const stats = summarizeProcessesForWire(rawRows, allowedOwners);
+		this.#servicePids = new Set(stats.servicePids);
+		this.#activeOneShotProcesses = stats.activeOneShotProcesses;
+		this.#activeServiceProcesses = stats.activeServiceProcesses;
+		const snapshot: ProcessesBridgeSnapshot = {
+			processes,
+			servicePids: new Set(stats.servicePids),
+			activeOneShotProcesses: stats.activeOneShotProcesses,
+			activeServiceProcesses: stats.activeServiceProcesses,
+			liveCount: stats.liveCount,
+		};
+		const key = JSON.stringify(processes);
+		const changed = this.#lastKey !== key;
+		if (emit && (changed || force)) {
+			this.#lastKey = key;
+			this.#onSnapshot?.(snapshot, changed);
+		}
+		return snapshot;
+	}
+
+	clear(emit = true): ProcessesBridgeSnapshot {
+		const snapshot: ProcessesBridgeSnapshot = {
+			processes: [],
+			servicePids: new Set<number>(),
+			activeOneShotProcesses: 0,
+			activeServiceProcesses: 0,
+			liveCount: 0,
+		};
+		this.#servicePids = new Set<number>();
+		this.#activeOneShotProcesses = 0;
+		this.#activeServiceProcesses = 0;
+		if (emit && this.#lastKey !== "[]") {
+			this.#lastKey = "[]";
+			this.#onSnapshot?.(snapshot, true);
+		}
+		return snapshot;
+	}
+}
+
 /** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (allowlist-only, delta-only). */
 export function projectSessionEvent(
 	agentId: string,
@@ -1824,6 +2094,10 @@ async function runWorkerMain(): Promise<void> {
 	let runtime: AgentSessionRuntime | undefined;
 	let host: AgentHostContext = createAgentHostContext();
 	let coalescer: DeltaCoalescer | undefined;
+	let processesBridge: ProcessesStateBridge | undefined;
+	let lastReportedLiveProcesses = 0;
+	let processOwnersRoot: string | undefined;
+	const processChildOwners = new Set<string>();
 	let telemetryTracker: AgentTelemetryTracker | undefined;
 	let telemetryBroadcaster: TelemetryBroadcaster | undefined;
 	let pendingInitialTelemetry: AgentTelemetrySnapshot | undefined;
@@ -1913,6 +2187,48 @@ async function runWorkerMain(): Promise<void> {
 
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(host, runtime?.session.sessionId);
+
+	/** Active root session plus its child worker/herder/council session owners; reset on `/new` rotation. */
+	const currentProcessOwners = (): Set<string> | undefined => {
+		const rootSessionId = runtime?.session.sessionId;
+		if (!rootSessionId) return undefined;
+		if (rootSessionId !== processOwnersRoot) {
+			processOwnersRoot = rootSessionId;
+			processChildOwners.clear();
+		}
+		const owners = new Set<string>([rootSessionId]);
+		for (const sid of processChildOwners) owners.add(sid);
+		try {
+			const snapshot = host.orchestrationBridge?.getSnapshot(rootSessionId);
+			if (snapshot) {
+				for (const worker of snapshot.workers) {
+					if (worker.sessionId) {
+						owners.add(worker.sessionId);
+						processChildOwners.add(worker.sessionId);
+					}
+				}
+				for (const run of snapshot.herderRuns) {
+					for (const step of run.steps) {
+						if (step.sessionId) {
+							owners.add(step.sessionId);
+							processChildOwners.add(step.sessionId);
+						}
+					}
+				}
+				for (const council of snapshot.councils) {
+					for (const advisor of council.advisors) {
+						if (advisor.sessionId) {
+							owners.add(advisor.sessionId);
+							processChildOwners.add(advisor.sessionId);
+						}
+					}
+				}
+			}
+		} catch {
+			// Orchestration bridge unavailable; only the root owner is known.
+		}
+		return owners;
+	};
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -2093,6 +2409,10 @@ async function runWorkerMain(): Promise<void> {
 			pendingIngestStatus.delete(callId);
 		}
 		telemetryBroadcaster?.cancel();
+		processesBridge?.clear(true);
+		processesBridge?.dispose();
+		processesBridge = undefined;
+		lastReportedLiveProcesses = 0;
 		flushSessionEntries();
 		coalescer?.flush();
 		sendToParent({ type: "hibernating" });
@@ -2206,6 +2526,12 @@ async function runWorkerMain(): Promise<void> {
 			},
 			notify(message: string, type?: "info" | "warning" | "error") {
 				emitEvent({ type: "notify", agentId, message, level: type ?? "info" });
+				try {
+					// `/ps` clear/stop/restart notifies without a manager `changed` event; resync on every notification.
+					processesBridge?.refresh(true);
+				} catch {
+					// Process state refresh must never break notifications.
+				}
 			},
 			setStatus: noop,
 			setWorkingMessage: noop,
@@ -2497,6 +2823,27 @@ async function runWorkerMain(): Promise<void> {
 
 		// 6. Per-session EventBus (`pika` uploader listens on `herder:run` directly)
 		const eventBus = createEventBus();
+		processesBridge?.dispose();
+		processesBridge = new ProcessesStateBridge({
+			eventBus,
+			getRawProcesses: () => {
+				const state = host.getState<{ manager?: { list?: () => unknown } }>("processes.state");
+				const manager = state?.manager;
+				if (!manager || typeof manager.list !== "function") return undefined;
+				return manager.list();
+			},
+			getAllowedOwners: currentProcessOwners,
+			onSnapshot: (snapshot) => {
+				coalescer?.push({ type: "processes_state", agentId, processes: snapshot.processes });
+				const liveChanged = snapshot.liveCount !== lastReportedLiveProcesses;
+				lastReportedLiveProcesses = snapshot.liveCount;
+				if (!hibernating && isReady && runtime && liveChanged) {
+					emitStatus(effectiveRunState(runtime.session), runtime.session);
+				}
+				resetIdleTimer();
+			},
+		});
+		processesBridge.start();
 
 		// 7. SDK ModelRuntime, ProjectTrustStore, DefaultResourceLoader (explicit built-ins + manifest modules)
 		const authPath = join(init.agentDir, "auth.json");
@@ -2975,6 +3322,8 @@ async function runWorkerMain(): Promise<void> {
 					availableCommands: collectAvailableCommands(session),
 				});
 				pushCurrentOrchestrationSnapshot(session.sessionId);
+				// Force a fresh snapshot after a session rotation so the daemon never replays the prior session's cache.
+				processesBridge?.refresh(true, true);
 			}
 		};
 
@@ -2982,6 +3331,7 @@ async function runWorkerMain(): Promise<void> {
 		unsubActiveDescendants = host.activeDescendants.subscribe(onActiveDescendantsChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
+		if (!init.skipAgentModules) processesBridge?.refresh(true);
 
 		const existingSessionName = extractSessionName(runtime.session);
 		if (init.name && !existingSessionName) {
@@ -3504,6 +3854,7 @@ async function runWorkerMain(): Promise<void> {
 			}
 			case "stats.query": {
 				const mem = process.memoryUsage();
+				const processes = processesBridge?.refresh(false);
 				sendToParent({
 					type: "stats.reply",
 					reqId: msg.reqId,
@@ -3511,8 +3862,8 @@ async function runWorkerMain(): Promise<void> {
 					heapUsedBytes: mem.heapUsed,
 					rawSdkDeltas: coalescer?.rawSdkDeltas ?? 0,
 					coalescedWsFrames: coalescer?.coalescedWsFrames ?? 0,
-					activeOneShotProcesses: 0,
-					activeServiceProcesses: 0,
+					activeOneShotProcesses: processes?.activeOneShotProcesses ?? 0,
+					activeServiceProcesses: processes?.activeServiceProcesses ?? 0,
 					activeDescendants: computeActiveDescendants(),
 				});
 				return;
