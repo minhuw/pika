@@ -341,3 +341,48 @@ it.each([
 	expect(table.schema.get()!.columns.find(({ id }) => id === "col_note")!.type).toBe(type);
 	expect(read().map(({ state }) => state)).toEqual(["outdated", "outdated"]);
 });
+
+it("counts the open proposals through folding, partial decisions, withdrawal, undo, and restoring a version", async () => {
+	const { session, server, by, decide } = await start();
+	const script = (changeId: string, edits: ReturnType<typeof edit>[], dryRun = false) =>
+		server.runScript({ ...by, changeId, dryRun }, (t) => {
+			t.editRows(edits);
+			return { output: "ok" };
+		});
+	const refs = () => [...server.proposalEntries()].filter((e) => e.edit.status === "open").map(({ edit: { id, revision } }) => ({ id, revision }));
+	/** On the server, and as an open window hears it. */
+	const expectCount = async (count: number) => {
+		await pass(1000);
+		expect(refs()).toHaveLength(count);
+		expect([server.summary().openProposals, session.summary.get()?.openProposals]).toEqual([count, count]);
+	};
+	await expectCount(0);
+	server.execute({ type: "version.create", versionId: "ver_named", name: "Before" });
+	script("chg_one", [edit(1)]);
+	script("chg_two", [edit(2), edit(3)]);
+	await expectCount(2);
+	script("chg_dry", [edit(4)], true);
+	await expectCount(2);
+	// One script over places of both cards leaves one card.
+	script("chg_both", [edit(1, "new1", "a"), edit(2, "new2", "b")]);
+	await expectCount(1);
+	script("chg_other", [edit(5)]);
+	await expectCount(2);
+	// The first card stays with the rest of its places.
+	const [first, second] = refs();
+	const [{ patch } = { patch: undefined }] = [...server.proposalEntries()];
+	const [place] = unpackPlaces(patch!);
+	expect(decide({ ...first!, places: [place!.key] }).decided).toHaveLength(1);
+	await expectCount(2);
+	expect(decide(refs()[0]!).left).toHaveLength(0);
+	await expectCount(1);
+	decide(second!, false);
+	await expectCount(0);
+	server.execute({ type: "proposal.reopen", item: { id: second!.id, revision: second!.revision + 1 } });
+	await expectCount(1);
+	server.execute({ type: "version.restore", versionId: "ver_named", newVersionId: "ver_back" });
+	await expectCount(1);
+	// Proposing the live value again withdraws the card.
+	script("chg_back", [edit(5, "new5", "n5")]);
+	await expectCount(0);
+});

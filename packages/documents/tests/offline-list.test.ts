@@ -144,6 +144,22 @@ describe("the local list", () => {
 		await local.saveSummary("doc_old", { id: "doc_old", type: "text", title: "T", createdAt: 1, updatedAt: 1, openThreads: 0 });
 		expect(await local.list()).toEqual([{ id: "doc_old", waiting: 1, edits: 1 }]);
 	});
+
+	it("opens a copy an older build saved without the number of open proposals, and has it once the server answers", async () => {
+		const docs = setup("doc_a");
+		const local = createMemoryLocalStore();
+		const { openProposals, ...summary } = docs.authority("doc_a").summary();
+		expect(openProposals).toBe(0);
+		await local.saveSnapshot("doc_a", { state: docs.authority("doc_a").encodeState(), summary, threads: [] });
+		expect((await local.list())[0]?.summary).toEqual(summary);
+		const here = docs.addClient({ local });
+		here.setOnline(false);
+		const session = show(here, "doc_a");
+		await until(() => session.summary.get());
+		expect(session.summary.get()).toEqual(summary);
+		here.setOnline(true);
+		await until(() => session.summary.get()?.openProposals === 0);
+	});
 });
 
 describe("sending without a view", () => {

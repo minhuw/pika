@@ -177,7 +177,10 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 		return bytes;
 	}
 	get #proposals() {
-		return new ProposalStore(this.storage, (event) => this.queue.push(event));
+		return new ProposalStore(this.storage, (event) => {
+			this.queue.push(event);
+			this.proposalsChanged();
+		});
 	}
 	proposalEntries() {
 		return this.#proposals.initial();
@@ -537,7 +540,6 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 				return this.step(() => {
 					const answer = draft.stage({ ...input, agent }, this.now());
 					this.meta.lastAgent = agent;
-					this.queue.push({ type: "summary", summary: this.summary() });
 					return answer;
 				});
 			} finally {
@@ -775,10 +777,7 @@ export class DocumentAuthority extends SharedAuthority<UpdateEvent | ProposalEve
 					this.scriptReplies({ ...input, ...(result.replies && { replies: result.replies }) });
 					const proposal = changed ? draft.stageCanvas(input, this.now(), result) : undefined;
 					if (input.dryRun) throw preview;
-					if (proposal) {
-						this.meta.lastAgent = input.agent;
-						this.queue.push({ type: "summary", summary: this.summary() });
-					}
+					if (proposal) this.meta.lastAgent = input.agent;
 					return { ...(proposal ?? { output: result.output }), ...(result.advance && { seen: this.revision }) };
 				});
 			} catch (error) {

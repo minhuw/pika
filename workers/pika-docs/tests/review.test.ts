@@ -1,5 +1,7 @@
-import type { ProposalRef } from "@pika/documents";
+import { runInDurableObject } from "cloudflare:test";
+import type { DocumentCommand, DocumentsClient, ProposalRef } from "@pika/documents";
 import { expect, it } from "vitest";
+import { libraryName } from "../src/names.ts";
 import { verifyDocsToEdgeHeaders } from "../src/outbound.ts";
 import { ada, agent, bindings, bob, body, call, create, evict, newTenant, open, ownerOf, type, until } from "./people.ts";
 
@@ -198,4 +200,84 @@ it("projects best-effort signed doc_proposal attention items on open, accept (re
 	);
 	const dismissedProj2 = (await getProjections()).find((p) => p.body.itemId === expectedItemId2 && p.body.state === "dismissed")!;
 	expect(dismissedProj2.body.projRev).toBeGreaterThan(prop2.revision);
+});
+
+const listed = async (client: DocumentsClient, id: string) => (await client.list()).items.find((item) => item.id === id);
+/** On the document at once, and in the catalog when the document has told it. */
+async function expectCount(client: DocumentsClient, id: string, count: number): Promise<void> {
+	expect((await client.get(id)).openProposals).toBe(count);
+	await until(async () => (await listed(client, id))?.openProposals === count, `${count} open proposals in the list`);
+}
+const command = async (uid: string, id: string, body: DocumentCommand) => {
+	const response = await call(uid, "owner", `/documents/${id}/commands`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+	expect(response.status).toBe(200);
+	await response.text();
+};
+
+it("tells the exact number of open proposals with the document and in the list", async () => {
+	const uid = newTenant();
+	const client = ownerOf(uid);
+	const created = await create(client, "one two three");
+	const { id } = created;
+	expect(created.openProposals).toBe(0);
+	await expectCount(client, id, 0);
+	await command(uid, id, { type: "version.create", versionId: "ver_named", name: "Before" });
+	await command(uid, id, { type: "agent.writes", mode: "review" });
+	let calls = 0;
+	const propose = async (who: typeof ada, ...pairs: [expected: string, content: string][]) => {
+		const ops = pairs.map(([expected, content]) => ({ op: "replace", expected, content }));
+		const { status, body } = await agent<{ proposals: ProposalRef[] }>(uid, who, `/documents/${id}/edit`, { requestId: `count-${++calls}`, turnId: "t", ops });
+		expect(status).toBe(200);
+		return body.proposals;
+	};
+	await propose(ada, ["one", "1"], ["three", "3"]);
+	await expectCount(client, id, 2);
+	const [merged] = await propose(ada, ["1 two 3", "all"]);
+	await expectCount(client, id, 1);
+	const [other] = await propose(bob, ["two", "II"]);
+	await expectCount(client, id, 2);
+	await evict(uid, id);
+	await expectCount(client, id, 2);
+	await command(uid, id, { type: "proposal.accept", items: [merged!] });
+	await expectCount(client, id, 1);
+	await command(uid, id, { type: "version.restore", versionId: "ver_named", newVersionId: "ver_back" });
+	await expectCount(client, id, 1);
+	await command(uid, id, { type: "proposal.reject", items: [other!] });
+	await expectCount(client, id, 0);
+});
+
+it("counts the proposals for a table as well", async () => {
+	const uid = newTenant();
+	const client = ownerOf(uid);
+	const { id } = await client.create({ type: "table", title: "Tasks", idempotencyKey: "table" });
+	await expectCount(client, id, 0);
+	await command(uid, id, { type: "agent.writes", mode: "review" });
+	const insert = async (name: string) => {
+		const script = `doc.insert({ Name: ${JSON.stringify(name)} })`;
+		const { body } = await agent<{ status: string; proposals: ProposalRef[] }>(uid, ada, `/documents/${id}/script`, { requestId: `insert-${name}`, turnId: "t", script });
+		expect(body).toMatchObject({ status: "proposed" });
+		return body.proposals;
+	};
+	const [first, second] = [await insert("one"), await insert("two")];
+	await expectCount(client, id, 2);
+	await command(uid, id, { type: "proposal.accept", items: first });
+	await expectCount(client, id, 1);
+	await command(uid, id, { type: "proposal.reject", items: second });
+	await expectCount(client, id, 0);
+});
+
+it("lists a summary stored before the count existed, and adds the count with the next change", async () => {
+	const uid = newTenant();
+	const client = ownerOf(uid);
+	const { id } = await create(client, "one");
+	const library = bindings.LIBRARY_DO.getByName(await libraryName(uid));
+	await runInDurableObject(library, (_o, state) => {
+		state.storage.sql.exec("UPDATE documents SET summary = json_remove(summary, '$.openProposals') WHERE id = ?", id);
+	});
+	const old = await listed(client, id);
+	expect(old).toMatchObject({ id, title: "Plan", openThreads: 0 });
+	expect(old).not.toHaveProperty("openProposals");
+	expect((await client.get(id)).openProposals).toBe(0);
+	await client.rename(id, "Renamed");
+	await expectCount(client, id, 0);
 });

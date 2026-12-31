@@ -103,6 +103,8 @@ export interface DocumentSummary {
 	/** The last agent that edited or replied: the default receiver of a batch of comments. */
 	lastAgent?: AgentRef;
 	openThreads: number;
+	/** Edits of agents that wait for the owner's decision. Older servers, and summaries stored before this field, do not have it. */
+	openProposals?: number;
 }
 
 /**

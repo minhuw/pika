@@ -194,3 +194,70 @@ it("keeps Review private between nodes and cloud conversations that happen to us
 	expect(read(cloud)).not.toContain("private draft");
 	expect(read({ ...ada, nodeId: "other" })).not.toContain("private draft");
 });
+it("counts exactly the open proposals in the summary, and tells every new count", () => {
+	const { authority, events, storage, mode, edit, decide, owner, live, reload } = setup();
+	const told = () => events.findLast((e) => e.type === "summary")?.summary.openProposals;
+	const expectCount = (count: number) => {
+		expect(authority.summary().openProposals).toBe(count);
+		expect(told()).toBe(count);
+		expect(reload().summary().openProposals).toBe(count);
+		expect(storage.listRecords("proposal-open")).toHaveLength(count);
+	};
+	expect(authority.summary().openProposals).toBe(0);
+	mode("review");
+	edit([replace("one", "1"), replace("three", "3")]);
+	expectCount(2);
+	// An edit over both places folds the two cards into one.
+	const [merged] = edit([replace("1 two 3", "all")]).proposals;
+	expectCount(1);
+	const [revised] = edit([replace("all", "everything")]).proposals;
+	expect(revised).toEqual({ id: merged!.id, revision: merged!.revision + 1 });
+	expectCount(1);
+	const [other] = edit([replace("two", "II")], bob).proposals;
+	expectCount(2);
+	// A refused edit or decision changes nothing.
+	expect(() => edit([replace("missing", "x")])).toThrow();
+	expect(decide([merged!]).left).toHaveLength(1);
+	expectCount(2);
+	decide([other!], "proposal.reject");
+	expectCount(1);
+	authority.execute({ type: "proposal.reopen", item: { id: other!.id, revision: other!.revision + 1 } });
+	expectCount(2);
+	decide([revised!]);
+	expect(live()).toBe("everything");
+	expectCount(1);
+	decide([{ id: other!.id, revision: other!.revision + 2 }], "proposal.reject");
+	expectCount(0);
+	owner(0, 0, "x");
+	expectCount(0);
+});
+it("keeps the count of open proposals when an older version is restored", () => {
+	const { authority, events, mode, edit, decide, live } = setup();
+	authority.execute({ type: "version.create", versionId: "ver_named", name: "Before" });
+	mode("review");
+	const [first, second] = edit([replace("one", "1"), replace("three", "3")]).proposals;
+	decide([first!]);
+	expect(live()).toBe("1 two three");
+	authority.execute({ type: "version.restore", versionId: "ver_named", newVersionId: "ver_back" });
+	expect(live()).toBe("one two three");
+	// Restoring writes content only. The card stays, also when it no longer applies.
+	expect([...authority.proposalEntries()].filter(({ edit }) => edit.status === "open").map(({ edit }) => edit.id)).toEqual([second!.id]);
+	expect(authority.summary().openProposals).toBe(1);
+	expect(events.findLast((e) => e.type === "summary")?.summary.openProposals).toBe(1);
+	decide([second!], "proposal.reject");
+	expect(authority.summary().openProposals).toBe(0);
+});
+it("counts again after a step that failed", () => {
+	const { authority, storage, mode, edit } = setup();
+	mode("review");
+	edit([replace("one", "1")]);
+	const put = storage.putRecord;
+	// The last write of the step fails, after the proposal was added and counted.
+	storage.putRecord = (kind, id, value) => {
+		if (kind === "meta") throw new Error("disk");
+		put(kind, id, value);
+	};
+	expect(() => edit([replace("three", "3")])).toThrow("disk");
+	storage.putRecord = put;
+	expect(authority.summary().openProposals).toBe(1);
+});

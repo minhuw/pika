@@ -174,7 +174,10 @@ export class TableAuthority extends SharedAuthority<TableEvent> {
 		return true;
 	}
 	get #proposals() {
-		return new ProposalStore(this.storage, (event) => this.queue.push(event));
+		return new ProposalStore(this.storage, (event) => {
+			this.queue.push(event);
+			this.proposalsChanged();
+		});
 	}
 	proposalEntries() {
 		return this.#proposals.initial();

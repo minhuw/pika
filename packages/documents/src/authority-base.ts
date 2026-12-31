@@ -224,6 +224,9 @@ export abstract class SharedAuthority<E> {
 	readonly #emit: (event: SharedEvent | E) => void;
 	readonly #schemaVersion: number;
 	#openThreads: number | undefined;
+	#openProposals: number | undefined;
+	/** A proposal was added, revised, or removed in the present step. */
+	#proposalsChanged = false;
 	#summarySentAt = 0;
 
 	constructor(options: SharedAuthorityOptions<E>) {
@@ -295,16 +298,20 @@ export abstract class SharedAuthority<E> {
 	 */
 	protected step<T>(run: () => T): T {
 		this.queue = [];
+		this.#proposalsChanged = false;
 		let result: T;
 		try {
 			result = this.storage.transaction(() => {
 				const value = run();
+				// Last, because an edit that accepts a proposal tells its summary before the proposal is gone.
+				if (this.#proposalsChanged) this.#tellSummary();
 				this.storage.putRecord("meta", "meta", stored(this.meta));
 				return value;
 			});
 		} catch (error) {
 			this.queue = [];
 			this.#openThreads = undefined;
+			this.#openProposals = undefined;
 			this.meta = this.#loadMeta();
 			this.reloadContent();
 			throw error;
@@ -325,6 +332,11 @@ export abstract class SharedAuthority<E> {
 			this.#summarySentAt = at;
 			this.#tellSummary();
 		}
+	}
+	/** Call it for every event of the `ProposalStore`: the step then ends with a summary that has the new count. */
+	protected proposalsChanged(): void {
+		this.#openProposals = undefined;
+		this.#proposalsChanged = true;
 	}
 	#tellSummary(): void {
 		this.queue.push({ type: "summary", summary: this.summary() });
@@ -361,6 +373,7 @@ export abstract class SharedAuthority<E> {
 			...(lastEditor && { lastEditor }),
 			...(lastAgent && { lastAgent }),
 			openThreads: (this.#openThreads ??= this.#threads().filter((t) => t.status === "open").length),
+			openProposals: (this.#openProposals ??= this.storage.listRecords("proposal-open").length),
 		};
 	}
 	#threads(): Thread[] {
