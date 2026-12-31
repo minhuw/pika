@@ -1977,3 +1977,67 @@ async fn agent_spawn_inherits_conversation_model_and_snapshot_rev_before_payload
     assert_eq!(direct_norm.len(), 1);
     assert_eq!(direct_norm[0]["id"], "gpt-5.2");
 }
+
+#[tokio::test]
+async fn owner_assign_never_picks_an_archived_home_chat() {
+    let mut h = setup_harness();
+    let (node_id, tok) = h.create_node("node-assign", true, None).await;
+    connect_v1_node(&mut h, &tok, 1).await;
+    let bot_id = create_bot(&mut h, "Assign Bot", "proposer", vec![]).await;
+    let key = format!("direct:{bot_id}");
+    let home_req = CloudConvCreateRpcReq {
+        uid: "default".to_owned(),
+        owner_kind: Some(CloudOwnerKind::BotPersistent),
+        bot_id: Some(bot_id.clone()),
+        trust_class: Some(CloudTrustClass::OwnerTrusted),
+        logical_key: Some(key.clone()),
+        ..Default::default()
+    };
+    let assigned_conv = |h: &WorkerHarness| -> String {
+        let prep = prepare_cloud_agent_dispatch(
+            &h.meta,
+            &h.ws,
+            &h.clock,
+            &h.id_gen,
+            &serde_json::from_value(json!({
+                "op": "agent.assign",
+                "nodeId": node_id,
+                "botId": bot_id,
+                "triggerKind": "owner_chat",
+                "trustClass": "owner_trusted",
+                "params": { "agentId": "a_1", "sessionId": "sess_1", "botId": bot_id },
+                "ownerHttp": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let frame: Value = serde_json::from_str(&prep.frame_json).unwrap();
+        frame["authority"]["controller"]["conversationId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let old_home = create_and_activate_conv(&h, home_req.clone());
+    assert_eq!(assigned_conv(&h), old_home);
+
+    h.meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                &old_home,
+                &catalog::PatchCloudConversation {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                h.clock.now_ms(),
+            )
+        })
+        .unwrap();
+    // No live Home Chat: the bare key, never the archived conversation.
+    assert_eq!(assigned_conv(&h), key);
+
+    let new_home = create_and_activate_conv(&h, home_req);
+    assert_ne!(new_home, old_home);
+    assert_eq!(assigned_conv(&h), new_home);
+}

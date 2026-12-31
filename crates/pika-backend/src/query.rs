@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use pika_core::catalog::{CloudListOrder, MAX_CLOUD_LIST_LIMIT};
+use pika_core::catalog::{CloudListOrder, CloudListOwner, MAX_CLOUD_LIST_LIMIT};
 use pika_core::policy::TriggerKind;
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
@@ -429,6 +429,8 @@ pub fn parse_relay_rooms_include_archived(qp: &QueryParams) -> Result<bool, ApiE
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudConversationsListQuery {
     pub order: CloudListOrder,
+    pub owner: CloudListOwner,
+    pub bot_id: Option<String>,
     pub limit: usize,
     pub archived: Option<bool>,
     pub include_sealed: bool,
@@ -444,6 +446,29 @@ pub fn parse_cloud_conversations_list_query(
         Some(_) => {
             return Err(ApiError::bad_request(
                 "order must be \"updated\" or \"id\"",
+            ));
+        }
+    };
+    let bot_id = match qp.get("botId").map(str::trim) {
+        None => None,
+        Some(id) if !id.is_empty() && id.len() <= 160 && !id.chars().any(char::is_control) => {
+            Some(id.to_owned())
+        }
+        Some(_) => return Err(ApiError::bad_request("botId is invalid")),
+    };
+    let owner = match (qp.get("owner"), &bot_id) {
+        (None, None) => CloudListOwner::Human,
+        (None | Some("bot"), _) => CloudListOwner::Bot,
+        (Some("all"), _) => CloudListOwner::All,
+        (Some("human"), None) => CloudListOwner::Human,
+        (Some("human"), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "botId cannot be used with owner=human",
+            ));
+        }
+        (Some(_), _) => {
+            return Err(ApiError::bad_request(
+                "owner must be \"human\", \"bot\", or \"all\"",
             ));
         }
     };
@@ -479,6 +504,8 @@ pub fn parse_cloud_conversations_list_query(
         .map(str::to_owned);
     Ok(CloudConversationsListQuery {
         order,
+        owner,
+        bot_id,
         limit,
         archived,
         include_sealed,

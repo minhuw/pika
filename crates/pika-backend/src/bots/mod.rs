@@ -778,6 +778,7 @@ pub struct BotAttentionView {
 
 impl From<&AttentionItemRow> for BotAttentionView {
     fn from(row: &AttentionItemRow) -> Self {
+        let row = crate::handlers::attention_routes::without_search_query(row);
         Self {
             id: row.item_id.clone(),
             item_id: row.item_id.clone(),

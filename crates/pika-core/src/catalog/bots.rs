@@ -1045,6 +1045,29 @@ pub fn get_bot_automation(
     )
 }
 
+/// The schedule that a Bot conversation runs for: a persistent one carries `auto:<id>`, a fresh one
+/// has no key and is found by its claim. `None` for any other conversation and for a deleted schedule.
+pub fn get_automation_of_conversation(
+    r: &dyn MetaRead,
+    conv: &super::CloudConversationRow,
+) -> Result<Option<BotAutomationV2Row>> {
+    let Some(bot_id) = conv.bot_id.as_deref() else {
+        return Ok(None);
+    };
+    let auto_id = match conv.logical_key.as_deref() {
+        Some(key) => key.strip_prefix("auto:").map(str::to_owned),
+        None => r.query_scalar::<String>(
+            "SELECT automation_id FROM bot_schedule_claims \
+             WHERE bot_id = ?1 AND conv_id = ?2 ORDER BY utc_slot_ms DESC LIMIT 1",
+            sql_params!(bot_id, &conv.id),
+        )?,
+    };
+    match auto_id {
+        Some(id) => get_bot_automation(r, bot_id, &id),
+        None => Ok(None),
+    }
+}
+
 pub fn list_bot_automations(
     r: &dyn MetaRead,
     bot_id: &str,

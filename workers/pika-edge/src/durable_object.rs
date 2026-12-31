@@ -1032,14 +1032,17 @@ pub fn settle_schedule_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
             let conv_opt = (!claim.conv_id.is_empty()
                 && !claim.conv_id.starts_with("uninitialized:"))
             .then_some(claim.conv_id.as_str());
-            let title = "Scheduled bot run failed";
-            let body = format!(
-                "Automation {} slot {} could not be admitted and was cancelled.",
-                claim.automation_id, claim.utc_slot_ms
-            );
+            let name =
+                pika_core::catalog::get_bot_automation(tx, &claim.bot_id, &claim.automation_id)?
+                    .map(|auto| auto.name)
+                    .filter(|name| !name.trim().is_empty());
+            let label = name.as_deref().unwrap_or("Scheduled run");
+            let title = format!("{label} failed");
+            let body = "The scheduled run could not start and was cancelled.";
             let meta_json = serde_json::json!({
                 "sourceKind": "schedule",
                 "automationId": claim.automation_id,
+                "automationName": name,
                 "scheduleRev": claim.schedule_rev,
                 "utcSlotMs": claim.utc_slot_ms,
                 "terminalState": terminal,
@@ -1054,9 +1057,9 @@ pub fn settle_schedule_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
                     node_id: None,
                     conv_id: conv_opt,
                     doc_id: None,
-                    title: Some(title),
-                    body: Some(&body),
-                    target_summary: Some(&claim.automation_id),
+                    title: Some(&title),
+                    body: Some(body),
+                    target_summary: Some(label),
                     metadata_json: Some(&meta_json),
                     priority: "high",
                 },
@@ -1085,6 +1088,36 @@ pub fn resolve_webhook_outbox_project_id(
         return Ok(Some(pid));
     }
     Ok(pika_core::catalog::get_bot_webhook_by_id(r, &row.webhook_id)?.and_then(|h| h.project_id))
+}
+
+/// The conversation that a persistent schedule continues: its last one, else the live one of its key.
+/// An archived one is left alone, as in every lookup by key, and the next run opens a new one.
+pub fn find_persistent_schedule_conversation(
+    r: &dyn pika_core::traits::MetaRead,
+    auto: &pika_core::catalog::BotAutomationV2Row,
+) -> anyhow::Result<Option<String>> {
+    use pika_core::catalog;
+    if let Some(ref last_cid) = auto.last_conv_id
+        && let Some(c) = catalog::get_cloud_conversation(r, last_cid)?
+        && c.lifecycle_state == catalog::CloudLifecycleState::Active
+        && !c.archived
+    {
+        return Ok(Some(c.id));
+    }
+    let key = format!("auto:{}", auto.id);
+    let live = catalog::get_active_bot_conversation_by_logical_key(r, &auto.bot_id, &key)?;
+    Ok(live.map(|c| c.id))
+}
+
+/// What the owner calls the webhook behind a delivery, for the name of its run and for its failures.
+pub fn resolve_webhook_display_name(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &pika_core::catalog::BotWebhookOutboxRow,
+) -> anyhow::Result<String> {
+    Ok(pika_core::catalog::get_bot_webhook_by_id(r, &row.webhook_id)?
+        .map(|hook| hook.name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Webhook".to_owned()))
 }
 
 /// Resolves an optional logical `projectId` bound to a `#room` (`relay_rooms.project_key`),
@@ -1190,14 +1223,17 @@ pub fn settle_webhook_outbox_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
             pika_core::catalog::settle_webhook_outbox_tx(tx, &row.receipt_id, terminal, now_ms)?;
         let projected = if settled && matches!(terminal, "dead_letter" | "expired") {
             let conv_opt = (!row.conv_id.trim().is_empty()).then_some(row.conv_id.as_str());
-            let title = "Bot webhook delivery failed";
-            let body = format!(
-                "Webhook receipt {} failed with terminal state {terminal}.",
-                row.receipt_id
-            );
+            let label = resolve_webhook_display_name(tx, row)?;
+            let title = format!("{label} failed");
+            let body = if terminal == "expired" {
+                "The webhook delivery could not start a run in time and expired."
+            } else {
+                "The webhook delivery was rejected and did not start a run."
+            };
             let meta_json = serde_json::json!({
                 "sourceKind": "webhook",
                 "webhookId": row.webhook_id,
+                "webhookName": label,
                 "receiptId": row.receipt_id,
                 "terminalState": terminal,
             })
@@ -1211,9 +1247,9 @@ pub fn settle_webhook_outbox_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
                     node_id: None,
                     conv_id: conv_opt,
                     doc_id: None,
-                    title: Some(title),
-                    body: Some(&body),
-                    target_summary: Some(&row.receipt_id),
+                    title: Some(&title),
+                    body: Some(body),
+                    target_summary: Some(&label),
                     metadata_json: Some(&meta_json),
                     priority: "high",
                 },
@@ -1610,12 +1646,14 @@ mod wasm_do {
     use super::{
         CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep, SETTING_WORKER_UID,
         compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
-        do_doc_batch_admit_resolve, format_cloud_agent_res_for_rpc, format_owner_assign_response,
+        do_doc_batch_admit_resolve, find_persistent_schedule_conversation,
+        format_cloud_agent_res_for_rpc, format_owner_assign_response,
         next_control_plane_retry_alarm_ms, plan_alarm_jobs, prepare_cloud_agent_wake_admit_body,
         prepare_room_delivery_admit_body,
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
-        resolve_webhook_outbox_project_id, retry_lagging_bot_epoch_syncs,
+        resolve_webhook_display_name, resolve_webhook_outbox_project_id,
+        retry_lagging_bot_epoch_syncs,
         settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
         settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
@@ -2066,6 +2104,7 @@ mod wasm_do {
                         "owner_assign_init",
                     )
                     .await
+                        // A create in another request may have activated the same conversation first.
                         && matches!(
                             do_cloud_conv_activate(
                                 meta,
@@ -2078,7 +2117,8 @@ mod wasm_do {
                                 },
                             )
                             .into_result(),
-                            Ok(CloudConvActivateRpcResp::Activated { .. })
+                            Ok(CloudConvActivateRpcResp::Activated { .. }
+                                | CloudConvActivateRpcResp::AlreadyActive { .. })
                         )
                     {
                         Some(conversation.id)
@@ -3827,20 +3867,7 @@ mod wasm_do {
                     let logical_key = format!("auto:{}", auto.id);
                     let mut target_conv_id = if auto.conversation_mode == "persistent" {
                         counted_meta
-                            .read(|r| -> anyhow::Result<Option<String>> {
-                                if let Some(ref last_cid) = auto.last_conv_id
-                                    && let Some(c) = catalog::get_cloud_conversation(r, last_cid)?
-                                    && c.lifecycle_state == catalog::CloudLifecycleState::Active
-                                {
-                                    return Ok(Some(c.id));
-                                }
-                                Ok(catalog::get_active_bot_conversation_by_logical_key(
-                                    r,
-                                    &auto.bot_id,
-                                    &logical_key,
-                                )?
-                                .map(|c| c.id))
-                            })
+                            .read(|r| find_persistent_schedule_conversation(r, &auto))
                             .ok()
                             .flatten()
                     } else {
@@ -4166,6 +4193,9 @@ mod wasm_do {
                         .read(|r| resolve_webhook_outbox_project_id(r, &dispatched_row))
                         .ok()
                         .flatten();
+                    let run_name = counted_meta
+                        .read(|r| resolve_webhook_display_name(r, &dispatched_row))
+                        .unwrap_or_else(|_| "Webhook".to_owned());
                     let conv_id = match self
                         .ensure_active_bot_conversation(
                             &counted_meta,
@@ -4178,7 +4208,7 @@ mod wasm_do {
                             catalog::CloudOwnerKind::BotAutomated,
                             catalog::CloudTrustClass::UntrustedExternal,
                             project_id,
-                            format!("Webhook {}", dispatched_row.receipt_id),
+                            run_name,
                             pika_core::policy::TriggerKind::ExternalWebhook,
                             None,
                             "alarm_webhook_init",

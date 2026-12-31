@@ -12,7 +12,7 @@ use pika_core::catalog::{
     CLOUD_INIT_DEADLINE_MS, CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS,
     CloudArchiveState, CloudConversationRow, CloudConversationStatus, CloudDataAccessMode,
     CloudDisabledDeferOutcome, CloudLifecycleState, CloudListCursor, CloudListOptions,
-    CloudListOrder, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome, CloudMemorySaveRow,
+    CloudListOrder, CloudListOwner, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome, CloudMemorySaveRow,
     CloudMetaCallback, CloudMetaUpdateOutcome, CloudNameSource, CloudOwnerKind, CloudPurgeResult,
     CloudRepairResult, CloudRepairState, CloudSealManifest, CloudTrustClass,
     CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
@@ -2530,6 +2530,15 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
             CloudDoRpcError::new(409, "idempotency_conflict")
                 .with_message("Idempotency-Key was previously used with different parameters"),
         ),
+        CreateCloudConversationOutcome::LogicalKeyConflict { conversation_id } => {
+            CloudDoRpcResult::err(
+                CloudDoRpcError::new(409, "immutable_context_mismatch")
+                    .with_message(
+                        "logicalKey already names a conversation with another project or trust class",
+                    )
+                    .with_details(json!({ "conversationId": conversation_id })),
+            )
+        }
         CreateCloudConversationOutcome::IdempotentExpired { .. } => CloudDoRpcResult::err(
             CloudDoRpcError::new(409, "idempotency_expired")
                 .with_message("prior creation attempt expired; retry with a new Idempotency-Key"),
@@ -2724,6 +2733,10 @@ pub fn do_cloud_conv_get<M: Meta>(
 pub struct CloudConvListRpcReq {
     #[serde(default)]
     pub order: CloudListOrder,
+    #[serde(default)]
+    pub owner: CloudListOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     #[serde(default = "default_list_limit")]
     pub limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2788,6 +2801,8 @@ pub fn do_cloud_conv_list<M: Meta>(
     };
     let opts = CloudListOptions {
         order: req.order,
+        owner: req.owner,
+        bot_id: req.bot_id.clone(),
         archived: req.archived,
         include_sealed: req.include_sealed,
         limit: req.limit.clamp(1, catalog::MAX_CLOUD_LIST_LIMIT),
@@ -4276,12 +4291,19 @@ pub fn do_cloud_conv_meta<M: Meta>(
                     .filter(|s| !s.is_empty())
             {
                 let summary: String = err_msg.chars().take(200).collect();
-                let metadata_json = json!({
+                let mut metadata = json!({
                     "conversationId": row.id,
                     "botId": row.bot_id,
                     "error": err_msg,
-                })
-                .to_string();
+                });
+                let mut title = "Bot conversation error".to_owned();
+                if let Some(auto) = catalog::get_automation_of_conversation(&t, row)? {
+                    title = format!("{} failed", auto.name);
+                    metadata["sourceKind"] = json!("schedule");
+                    metadata["automationId"] = json!(auto.id);
+                    metadata["automationName"] = json!(auto.name);
+                }
+                let metadata_json = metadata.to_string();
                 let res = catalog::open_or_coalesce_incident_attention_tx(
                     &mut t,
                     &IncidentAttentionParams {
@@ -4291,7 +4313,7 @@ pub fn do_cloud_conv_meta<M: Meta>(
                         node_id: None,
                         conv_id: Some(&row.id),
                         doc_id: None,
-                        title: Some("Bot conversation error"),
+                        title: Some(&title),
                         body: Some(err_msg),
                         target_summary: Some(&summary),
                         metadata_json: Some(&metadata_json),

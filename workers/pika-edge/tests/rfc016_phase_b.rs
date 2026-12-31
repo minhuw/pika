@@ -46,10 +46,11 @@ use pika_edge::{derive_cloud_conv_config, resolve_cloud_emergency_drain};
 use pika_edge::durable_object::{
     CLOUD_DISABLED_DEFER_MS, CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep,
     commit_late_or_pending_cloud_agent_res_tx, compute_alarm_next_ms,
+    find_persistent_schedule_conversation,
     next_control_plane_retry_alarm_ms, prepare_cloud_agent_dispatch,
     prepare_cloud_agent_wake_admit_body, prepare_room_delivery_admit_body,
     prepare_webhook_outbox_admit_body, resolve_room_logical_project_id,
-    resolve_webhook_outbox_project_id, settle_room_delivery_after_admit_tx,
+    resolve_webhook_display_name, resolve_webhook_outbox_project_id, settle_room_delivery_after_admit_tx,
     settle_webhook_outbox_after_admit_tx,
 };
 use serde_json::{Value, json};
@@ -954,6 +955,14 @@ async fn phase_b_webhook_ingest_filtering_bound_automation_immediate_alarm_and_a
         .read(|r| resolve_webhook_outbox_project_id(r, &row))
         .unwrap();
     assert_eq!(resolved_project.as_deref(), Some("proj_wh"));
+    let run_name = h.meta.read(|r| resolve_webhook_display_name(r, &row)).unwrap();
+    assert_eq!(run_name, "Deploys");
+    let mut orphan = row.clone();
+    orphan.webhook_id = "whk_gone".to_owned();
+    assert_eq!(
+        h.meta.read(|r| resolve_webhook_display_name(r, &orphan)).unwrap(),
+        "Webhook"
+    );
 
     // Create & activate isolated `BotAutomated` `untrusted_external` `hook:<receiptId>` Conversation
     // and verify the `POST /__internal/admit` payload!
@@ -961,7 +970,7 @@ async fn phase_b_webhook_ingest_filtering_bound_automation_immediate_alarm_and_a
         &h,
         CloudConvCreateRpcReq {
             uid: "default".to_owned(),
-            name: Some(format!("Webhook {receipt_id}")),
+            name: Some(run_name),
             project_id: resolved_project,
             owner_kind: Some(CloudOwnerKind::BotAutomated),
             bot_id: Some(bot_id.clone()),
@@ -974,6 +983,7 @@ async fn phase_b_webhook_ingest_filtering_bound_automation_immediate_alarm_and_a
         .meta
         .read(|r| {
             let conv = catalog::get_cloud_conversation(r, &hook_conv_id)?.unwrap();
+            assert_eq!(conv.name.as_deref(), Some("Deploys"));
             prepare_webhook_outbox_admit_body(r, &row, &conv, bot_epoch)
         })
         .unwrap()
@@ -2374,4 +2384,203 @@ async fn phase_b_p1_8_transient_room_delivery_retry_arms_followup_alarm_until_se
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn home_chat_create_is_idempotent_and_conversation_list_filters_by_owner() {
+    let mut h = WorkerHarness::rfc008();
+    configure_cloud(&mut h);
+    // The harness runs with `AuthMode::None`, which the public Cloud routes refuse otherwise.
+    h.worker_cfg.cloud_conv_insecure = true;
+    let mut bots = Vec::new();
+    for slug in ["home-a", "home-b"] {
+        let resp = h
+            .post_json(
+                "/api/v1/bots",
+                vec![],
+                json!({ "name": slug, "slug": slug, "preset": "proposer" }),
+            )
+            .await;
+        bots.push(json_body(&resp)["bot"]["id"].as_str().unwrap().to_owned());
+    }
+    let bot_req = |bot: &str, key: Option<String>| CloudConvCreateRpcReq {
+        uid: "default".to_owned(),
+        bot_id: Some(bot.to_owned()),
+        logical_key: key,
+        ..Default::default()
+    };
+    let create = |h: &WorkerHarness, req: &CloudConvCreateRpcReq| {
+        do_cloud_conv_create(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, req).into_result()
+    };
+
+    // Two overlapping creates get one conversation with one nonce, so both can finish its init.
+    let home_req = bot_req(&bots[0], Some(format!("direct:{}", bots[0])));
+    let CloudConvCreateRpcResp::NeedsInit { conversation: first, init_nonce: n1, .. } =
+        create(&h, &home_req).unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    let CloudConvCreateRpcResp::NeedsInit { conversation: second, init_nonce: n2, .. } =
+        create(&h, &home_req).unwrap()
+    else {
+        panic!("expected NeedsInit for the same conversation");
+    };
+    assert_eq!((&second.id, &n2), (&first.id, &n1));
+    let home = create_and_activate_conv(&h, home_req.clone());
+    assert_eq!(home, first.id);
+    let CloudConvCreateRpcResp::Existing { conversation } = create(&h, &home_req).unwrap() else {
+        panic!("expected Existing");
+    };
+    assert_eq!(conversation.id, home);
+    let conflict = create(
+        &h,
+        &CloudConvCreateRpcReq {
+            trust_class: Some(CloudTrustClass::UntrustedExternal),
+            ..home_req.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!((conflict.status, conflict.code.as_str()), (409, "immutable_context_mismatch"));
+
+    let mut bot_ids = vec![home.clone()];
+    bot_ids.push(create_and_activate_conv(&h, bot_req(&bots[0], None)));
+    bot_ids.push(create_and_activate_conv(&h, bot_req(&bots[0], None)));
+    let other_bot = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            owner_kind: Some(CloudOwnerKind::BotAutomated),
+            trust_class: Some(CloudTrustClass::UntrustedExternal),
+            ..bot_req(&bots[1], Some("hook:whr_list".to_owned()))
+        },
+    );
+    bot_ids.push(other_bot.clone());
+    let mut human_ids = Vec::new();
+    for _ in 0..2 {
+        human_ids.push(create_and_activate_conv(
+            &h,
+            CloudConvCreateRpcReq { uid: "default".to_owned(), ..Default::default() },
+        ));
+    }
+    bot_ids.sort();
+    human_ids.sort();
+    let mut all_ids = [bot_ids.clone(), human_ids.clone()].concat();
+    all_ids.sort();
+
+    let base = "/api/v1/cloud/conversations";
+    for (query, expected) in [
+        (String::new(), human_ids.clone()),
+        ("?owner=human".to_owned(), human_ids.clone()),
+        ("?owner=bot".to_owned(), bot_ids.clone()),
+        ("?owner=all".to_owned(), all_ids.clone()),
+        (format!("?botId={}", bots[1]), vec![other_bot.clone()]),
+        (format!("?owner=bot&botId={}", bots[1]), vec![other_bot.clone()]),
+        (format!("?owner=all&botId={}", bots[1]), vec![other_bot.clone()]),
+    ] {
+        let resp = h.get(&format!("{base}{query}")).await;
+        assert_eq!(resp.status, 200, "{query}: {}", body_str(&resp));
+        let mut ids: Vec<String> = json_body(&resp)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, expected, "{query}");
+    }
+
+    // Pages of one owner are full: the filter runs before the limit.
+    for (owner, expected) in [("human", &human_ids), ("bot", &bot_ids)] {
+        let mut seen = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let page = json_body(&h.get(&format!("{base}?owner={owner}&limit=1{cursor}")).await);
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1);
+            seen.push(items[0]["id"].as_str().unwrap().to_owned());
+            match page["nextCursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => break,
+            }
+        }
+        seen.sort();
+        assert_eq!(&seen, expected);
+    }
+
+    for bad in ["?owner=bots", "?owner=", "?botId=", "?owner=human&botId=bot_x"] {
+        assert_eq!(h.get(&format!("{base}{bad}")).await.status, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn persistent_schedule_leaves_an_archived_conversation_alone() {
+    let mut h = WorkerHarness::rfc008();
+    configure_cloud(&mut h);
+    let bot_id = json_body(
+        &h.post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Sched Bot", "slug": "sched-bot", "preset": "operator" }),
+        )
+        .await,
+    )["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auto_id = json_body(
+        &h.post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({
+                "name": "Nightly triage",
+                "prompt": "go",
+                "triggerKind": "interval",
+                "scheduleSpec": "1h",
+                "conversationMode": "persistent"
+            }),
+        )
+        .await,
+    )["automation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create_req = CloudConvCreateRpcReq {
+        uid: "default".to_owned(),
+        owner_kind: Some(CloudOwnerKind::BotPersistent),
+        bot_id: Some(bot_id.clone()),
+        trust_class: Some(CloudTrustClass::OwnerTrusted),
+        logical_key: Some(format!("auto:{auto_id}")),
+        ..Default::default()
+    };
+    let old = create_and_activate_conv(&h, create_req.clone());
+    let mut auto = h
+        .meta
+        .read(|r| catalog::get_bot_automation(r, &bot_id, &auto_id))
+        .unwrap()
+        .unwrap();
+    auto.last_conv_id = Some(old.clone());
+    let find = |h: &WorkerHarness| {
+        h.meta
+            .read(|r| find_persistent_schedule_conversation(r, &auto))
+            .unwrap()
+    };
+    assert_eq!(find(&h), Some(old.clone()));
+
+    h.meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                &old,
+                &catalog::PatchCloudConversation {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                h.clock.now_ms(),
+            )
+        })
+        .unwrap();
+    assert_eq!(find(&h), None);
+
+    let new = create_and_activate_conv(&h, create_req);
+    assert_ne!(new, old);
+    assert_eq!(find(&h), Some(new));
 }

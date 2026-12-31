@@ -931,7 +931,9 @@ pub fn list_active_bot_conversation_ids(r: &dyn MetaRead, bot_id: &str) -> Resul
     )
 }
 
-/// Looks up an active or initializing Bot Conversation by `(bot_id, logical_key)`.
+/// Looks up an active or initializing Bot Conversation by `(bot_id, logical_key)`. An archived one
+/// has given up its key, as in [`create_cloud_conversation`]. The index is not unique, so rows that
+/// share a key resolve in a fixed order: active, then oldest.
 pub fn get_active_bot_conversation_by_logical_key(
     r: &dyn MetaRead,
     bot_id: &str,
@@ -941,12 +943,38 @@ pub fn get_active_bot_conversation_by_logical_key(
         &format!(
             "SELECT {} FROM {} \
              WHERE bot_id = ?1 AND logical_key = ?2 \
-               AND lifecycle_state IN ('initializing', 'active') \
+               AND lifecycle_state IN ('initializing', 'active') AND archived = 0 \
+             ORDER BY (lifecycle_state = 'active') DESC, created_at ASC, id ASC \
              LIMIT 1",
             CloudConversationRow::COLS,
             CloudConversationRow::TABLE,
         ),
         sql_params!(bot_id, logical_key),
+        CloudConversationRow::from_row,
+    )
+}
+
+/// The conversation that a create with this `(bot_id, logical_key)` must return instead of a second
+/// one: persistent, unarchived, and `active` or still within its init deadline.
+fn find_reusable_bot_conversation(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    logical_key: &str,
+    now_ms: i64,
+) -> Result<Option<CloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND logical_key = ?2 \
+               AND lifecycle_state IN ('initializing', 'active') \
+               AND owner_kind = 'bot_persistent' AND archived = 0 \
+               AND (lifecycle_state = 'active' OR init_deadline_ms > ?3) \
+             ORDER BY (lifecycle_state = 'active') DESC, created_at ASC, id ASC \
+             LIMIT 1",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(bot_id, logical_key, now_ms),
         CloudConversationRow::from_row,
     )
 }
@@ -1146,12 +1174,16 @@ pub enum CreateCloudConversationOutcome {
     },
     /// Live idempotency key exists with a differing canonical `req_hash` (`409`).
     IdempotencyConflict,
+    /// The live conversation of this `(bot_id, logical_key)` has another immutable `trust_class`, or
+    /// another `project_id` than the one the request names (`409`).
+    LogicalKeyConflict { conversation_id: String },
     /// Tenant reached the per-`owner_kind` active quota (`500` human / `250` bot_persistent /
     /// `128` bot_automated, counting `'initializing' | 'active'` and excluding `'released'`).
     QuotaExceeded,
 }
 
 /// Evaluates `cloud_idempotency_keys` (before the 500 quota, replacing expired keys cleanly),
+/// returns the live conversation of a persistent Bot's `(bot_id, logical_key)` when there is one,
 /// checks `MAX_CLOUD_CONVERSATIONS`, and inserts an `'initializing'` row in `cloud_conversations`.
 pub fn create_cloud_conversation(
     tx: &mut dyn MetaTx,
@@ -1215,6 +1247,27 @@ pub fn create_cloud_conversation(
         // Expired key (`expires_at <= now_ms`) falls through and is replaced cleanly below.
     }
 
+    if params.owner_kind == CloudOwnerKind::BotPersistent
+        && let (Some(bot_id), Some(logical_key)) =
+            (params.bot_id.as_deref(), params.logical_key.as_deref())
+        && let Some(existing) = find_reusable_bot_conversation(tx, bot_id, logical_key, now_ms)?
+    {
+        let other_project = params.project_id.is_some() && params.project_id != existing.project_id;
+        if existing.trust_class != params.trust_class || other_project {
+            return Ok(CreateCloudConversationOutcome::LogicalKeyConflict {
+                conversation_id: existing.id,
+            });
+        }
+        // A retry with the same Idempotency-Key must find this conversation too.
+        record_create_idempotency_key(tx, params, &existing.id, now_ms)?;
+        return Ok(match existing.lifecycle_state {
+            CloudLifecycleState::Initializing => {
+                CreateCloudConversationOutcome::IdempotentInitializing(Box::new(existing))
+            }
+            _ => CreateCloudConversationOutcome::IdempotentActive(Box::new(existing)),
+        });
+    }
+
     if count_active_cloud_conversations_by_owner(tx, params.owner_kind)?
         >= params.owner_kind.quota_limit()
     {
@@ -1271,27 +1324,36 @@ pub fn create_cloud_conversation(
         archive_expires_at_ms: None,
     };
     row.insert(tx)?;
-
-    if let (Some(idem_key), Some(req_hash)) = (
-        params.idempotency_key.as_deref(),
-        params.req_hash.as_deref(),
-    ) {
-        tx.execute(
-            "INSERT OR REPLACE INTO cloud_idempotency_keys \
-                (scope, key, req_hash, resource_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            sql_params!(
-                CLOUD_IDEMPOTENCY_SCOPE_CREATE,
-                idem_key,
-                req_hash,
-                &row.id,
-                now_ms,
-                now_ms.saturating_add(CLOUD_IDEMPOTENCY_TTL_MS),
-            ),
-        )?;
-    }
+    record_create_idempotency_key(tx, params, &row.id, now_ms)?;
 
     Ok(CreateCloudConversationOutcome::Created(Box::new(row)))
+}
+
+fn record_create_idempotency_key(
+    tx: &mut dyn MetaTx,
+    params: &CreateCloudConversationParams,
+    conversation_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let (Some(idem_key), Some(req_hash)) =
+        (params.idempotency_key.as_deref(), params.req_hash.as_deref())
+    else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO cloud_idempotency_keys \
+            (scope, key, req_hash, resource_id, created_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        sql_params!(
+            CLOUD_IDEMPOTENCY_SCOPE_CREATE,
+            idem_key,
+            req_hash,
+            conversation_id,
+            now_ms,
+            now_ms.saturating_add(CLOUD_IDEMPOTENCY_TTL_MS),
+        ),
+    )?;
+    Ok(())
 }
 
 // ============================================================================
@@ -1497,9 +1559,22 @@ pub enum CloudListCursor {
     },
 }
 
+/// Whose conversations a listing returns. The default never shows a Bot's chats among the owner's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudListOwner {
+    #[default]
+    Human,
+    Bot,
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudListOptions {
     pub order: CloudListOrder,
+    pub owner: CloudListOwner,
+    /// Only the conversations of this Bot.
+    pub bot_id: Option<String>,
     pub archived: Option<bool>,
     pub include_sealed: bool,
     pub limit: usize,
@@ -1510,6 +1585,8 @@ impl Default for CloudListOptions {
     fn default() -> Self {
         Self {
             order: CloudListOrder::Updated,
+            owner: CloudListOwner::Human,
+            bot_id: None,
             archived: None,
             include_sealed: true,
             limit: 50,
@@ -1541,6 +1618,17 @@ pub fn list_cloud_conversations(
         where_parts.push("lifecycle_state IN ('active', 'sealed')".to_owned());
     } else {
         where_parts.push("lifecycle_state = 'active'".to_owned());
+    }
+
+    match opts.owner {
+        CloudListOwner::Human => where_parts.push("owner_kind = 'human'".to_owned()),
+        CloudListOwner::Bot => where_parts.push("owner_kind != 'human'".to_owned()),
+        CloudListOwner::All => {}
+    }
+
+    if let Some(bot_id) = &opts.bot_id {
+        params.push(bot_id.clone().into());
+        where_parts.push(format!("bot_id = ?{}", params.len()));
     }
 
     if let Some(archived) = opts.archived {

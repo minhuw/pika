@@ -1326,7 +1326,7 @@ export function createRecallSearchTool(host: CloudToolHost): ToolRegistration<an
 			const gate = await resolveBotConcreteToolPolicy({
 				host, toolName: "recall_search", replaySafety: "safe", args, normalizedArgs: normalized,
 				...(project ? { target: { projectId: project } } : {}),
-				targetSummary: `Search past sessions: ${query.slice(0, 80)}`, api, context,
+				targetSummary: "Search past sessions", api, context,
 			});
 			if (gate.kind === "park") return gate.value;
 			if (gate.kind === "return") return gate.value;
@@ -1854,11 +1854,9 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 					toolName: "mcp__magpie_web_search__web_search",
 					replaySafety: "safe",
 					normalizedArgs: args,
-					frozenPolicyTarget: {
-						toolName: "mcp__magpie_web_search__web_search",
-						query: typeof args.query === "string" ? args.query : "",
-					},
-					targetSummary: `Web search: ${typeof args.query === "string" ? args.query.slice(0, 80) : ""}`,
+					// Both reach PikaDO and every client, so the query stays in `normalizedArgs`.
+					frozenPolicyTarget: { toolName: "mcp__magpie_web_search__web_search" },
+					targetSummary: "Search the web",
 					api,
 					context,
 				});

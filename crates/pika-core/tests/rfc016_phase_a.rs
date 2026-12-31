@@ -2923,3 +2923,131 @@ fn conversation_delete_and_release_expiry_close_non_terminal_attention_items() {
     })
     .unwrap();
 }
+
+#[tokio::test]
+async fn persistent_bot_logical_key_create_reuses_the_live_conversation() {
+    let h = CoreHarness::new().with_uid_device("u1", "node-phys");
+    let keyed = |id: &str| CreateCloudConversationParams {
+        logical_key: Some("direct:bot_home".to_owned()),
+        ..make_conv_params(
+            id,
+            &format!("s_{id}"),
+            CloudOwnerKind::BotPersistent,
+            Some("bot_home"),
+            50_000,
+        )
+    };
+    let create = |p: &CreateCloudConversationParams, now: i64| {
+        h.meta
+            .tx(|tx| catalog::create_cloud_conversation(tx, p, now))
+            .unwrap()
+    };
+    let activate = |id: &str| {
+        h.meta
+            .tx(|tx| {
+                Ok(catalog::activate_cloud_conversation_tx(
+                    tx,
+                    &h.cfg,
+                    "u1",
+                    id,
+                    &format!("nonce_{id}"),
+                    1_100,
+                )?)
+            })
+            .unwrap();
+    };
+    h.meta
+        .tx(|tx| catalog::insert_bot(tx, &make_bot("bot_home", "home", 1_000)))
+        .unwrap();
+
+    let CreateCloudConversationOutcome::Created(first) = create(&keyed("cc_home_1"), 1_000) else {
+        panic!("expected Created");
+    };
+    // A second tab asks before the first create has finished its init.
+    let CreateCloudConversationOutcome::IdempotentInitializing(second) =
+        create(&keyed("cc_home_2"), 1_050)
+    else {
+        panic!("expected the initializing conversation");
+    };
+    assert_eq!(second.id, first.id);
+
+    activate("cc_home_1");
+    // Reuse also binds the caller's own Idempotency-Key, so its retry finds the same conversation.
+    let mut with_key = keyed("cc_home_3");
+    with_key.idempotency_key = Some("idem_home".to_owned());
+    with_key.req_hash = Some("hash_home".to_owned());
+    for now in [1_200, 1_300] {
+        let CreateCloudConversationOutcome::IdempotentActive(third) = create(&with_key, now) else {
+            panic!("expected the active conversation");
+        };
+        assert_eq!(third.id, first.id);
+    }
+
+    // No key: always a new conversation.
+    for id in ["cc_fresh_1", "cc_fresh_2"] {
+        let p = CreateCloudConversationParams { logical_key: None, ..keyed(id) };
+        assert!(matches!(create(&p, 1_400), CreateCloudConversationOutcome::Created(r) if r.id == id));
+    }
+    // Isolated runs never reuse, whatever key they carry.
+    for id in ["cc_run_1", "cc_run_2"] {
+        let p = CreateCloudConversationParams {
+            owner_kind: CloudOwnerKind::BotAutomated,
+            logical_key: Some("hook:whr_1".to_owned()),
+            ..keyed(id)
+        };
+        assert!(matches!(create(&p, 1_400), CreateCloudConversationOutcome::Created(_)));
+    }
+
+    // Immutable context is never swapped silently.
+    for p in [
+        CreateCloudConversationParams {
+            trust_class: CloudTrustClass::UntrustedExternal,
+            ..keyed("cc_other_trust")
+        },
+        CreateCloudConversationParams {
+            project_id: Some("proj_x".to_owned()),
+            ..keyed("cc_other_project")
+        },
+    ] {
+        assert_eq!(
+            create(&p, 1_450),
+            CreateCloudConversationOutcome::LogicalKeyConflict {
+                conversation_id: first.id.clone()
+            }
+        );
+    }
+
+    // An archived conversation gives its key free, and lookups follow the same rule.
+    h.meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_home_1",
+                &catalog::PatchCloudConversation {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                1_500,
+            )
+        })
+        .unwrap();
+    let lookup = || {
+        h.meta
+            .read(|r| {
+                catalog::get_active_bot_conversation_by_logical_key(r, "bot_home", "direct:bot_home")
+            })
+            .unwrap()
+    };
+    assert_eq!(lookup(), None, "an archived conversation must not be found by its key");
+    assert!(matches!(
+        create(&keyed("cc_home_4"), 1_600),
+        CreateCloudConversationOutcome::Created(_)
+    ));
+    assert_eq!(lookup().unwrap().id, "cc_home_4");
+
+    // An init that never finished does not block the key after its deadline.
+    assert!(matches!(
+        create(&keyed("cc_home_5"), 50_001),
+        CreateCloudConversationOutcome::Created(_)
+    ));
+}

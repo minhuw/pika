@@ -2204,6 +2204,8 @@ pub(crate) mod wasm {
                 };
                 let rpc_req = CloudConvListRpcReq {
                     order: parsed.order,
+                    owner: parsed.owner,
+                    bot_id: parsed.bot_id,
                     limit: parsed.limit,
                     archived: parsed.archived,
                     include_sealed: parsed.include_sealed,

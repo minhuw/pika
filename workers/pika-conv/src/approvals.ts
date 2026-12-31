@@ -1,4 +1,5 @@
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
+import { approvalTargetSummary, describeApproval, withoutSearchQuery } from "./approval-text.ts";
 import { buildEdgeInternalUrl, sha256Hex, signCloudConvHeaders } from "./auth.ts";
 import { type ServiceBindingBudget, sanitizeWellFormed } from "./limits.ts";
 import {
@@ -234,7 +235,7 @@ export async function openOrReuseApprovalTx(
 		const ttlMs = input.ttlMs ?? APPROVAL_DEFAULT_TTL_MS;
 		const expiresAt = input.nowMs + ttlMs;
 		const approvalId = input.approvalId ?? `apr_${crypto.randomUUID().replace(/-/g, "")}`;
-		const summary = sanitizeWellFormed(input.targetSummary).slice(0, 512);
+		const summary = approvalTargetSummary(input.toolName, input.targetSummary);
 
 		await tx.run(
 			`INSERT INTO host_approvals (
@@ -923,10 +924,6 @@ export interface AttentionProjectionResult {
 	error?: string;
 }
 
-export function buildApprovalProjectionTitle(toolName: string): string {
-	return sanitizeWellFormed(`Approve ${toolName}`).slice(0, 160);
-}
-
 /**
  * Posts a signed `Conv -> Edge` attention projection to `POST /__internal/cloud-conv/approval-projection`
  * (`bot_report_need`, `bot_propose_memory`, or explicit host approval projection).
@@ -1071,6 +1068,18 @@ export async function syncDirtyApprovalProjections(opts: {
 		} catch {
 			frozenPolicyTarget = null;
 		}
+		let args: unknown = null;
+		try {
+			args = JSON.parse(row.normalized_args_json);
+		} catch {
+			args = null;
+		}
+		const text = describeApproval({
+			toolName: row.tool_name,
+			args,
+			frozenPolicyTarget,
+			targetSummary: row.target_summary,
+		});
 
 		const payload = {
 			approvalId: row.approval_id,
@@ -1081,9 +1090,14 @@ export async function syncDirtyApprovalProjections(opts: {
 			source: "conv",
 			state: row.state,
 			toolName: row.tool_name,
-			title: buildApprovalProjectionTitle(row.tool_name),
-			frozenPolicyTarget,
-			targetSummary: row.target_summary,
+			title: text.title,
+			body: text.body,
+			metadata: text.metadata,
+			// Approve compares PikaDO's copy with the stored target, so an open approval needs the exact
+			// one; PikaDO's public views drop the query. A settled approval needs it no more.
+			frozenPolicyTarget: row.state === "open" ? frozenPolicyTarget : withoutSearchQuery(row.tool_name, frozenPolicyTarget),
+			// Rows from before this rule can hold a query or a credential.
+			targetSummary: approvalTargetSummary(row.tool_name, row.target_summary),
 			replaySafety: row.replay_safety,
 			expiresAt: row.expires_at,
 			projRev: row.proj_rev,

@@ -28,9 +28,10 @@ use pika_backend::query::{AttentionListQuery, QueryParams, parse_attention_list_
 use pika_backend::route_table::{RouteId, RouteMatch, match_route};
 use pika_backend::split_rpc::{
     AttentionLookupRpcReq, CloudConvActivateRpcReq, CloudConvApprovalProjectionRpcReq,
-    CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvMetaRpcReq,
+    CloudConvApprovalSnapshotRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
+    CloudConvDeleteRpcReq, CloudConvMetaRpcReq,
     NoObjects, do_attention_lookup, do_cloud_conv_activate, do_cloud_conv_approval_projection,
-    do_cloud_conv_create_with_ws, do_cloud_conv_delete_with_ws, do_cloud_conv_meta,
+    do_cloud_conv_approval_snapshot, do_cloud_conv_create_with_ws, do_cloud_conv_delete_with_ws, do_cloud_conv_meta,
 };
 use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
@@ -2093,4 +2094,337 @@ async fn terminal_projection_arms_attention_prune_and_cron_reconcile_sees_tombst
     let over = do_reconcile_alarm_inspect(&meta2, &clock2).into_result().unwrap();
     assert_eq!(over.next_alarm_ms, Some(now + 1_000));
     assert!(over.alarm_armed);
+}
+
+#[test]
+fn runtime_failure_of_an_automation_names_it_and_carries_its_id() {
+    let meta = new_meta();
+    let clock = TestClock::new(500_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    let now = clock.now_ms();
+    meta.tx(|tx| {
+        catalog::insert_bot(
+            tx,
+            &catalog::BotV2Row {
+                bot_id: "bot_auto".into(),
+                slug: "autobot".into(),
+                name: "Auto Bot".into(),
+                description: String::new(),
+                avatar: String::new(),
+                soul_md: String::new(),
+                preset: "operator".into(),
+                enabled: true,
+                paused: false,
+                bot_epoch: 1,
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: "monthly".into(),
+                block_unpriced_models: false,
+                created_at: now,
+                updated_at: now,
+            },
+        )?;
+        for (id, name, mode) in [
+            ("auto_keep", "Nightly triage", "persistent"),
+            ("auto_fresh", "Hourly digest", "fresh"),
+        ] {
+            catalog::insert_bot_automation(
+                tx,
+                &catalog::BotAutomationV2Row {
+                    id: id.into(),
+                    bot_id: "bot_auto".into(),
+                    name: name.into(),
+                    prompt: "go".into(),
+                    trigger_kind: "interval".into(),
+                    schedule_spec: "1h".into(),
+                    timezone: "UTC".into(),
+                    project_id: None,
+                    conversation_mode: mode.into(),
+                    overlap_policy: "skip".into(),
+                    max_turns: 8,
+                    enabled: true,
+                    revoked: false,
+                    missed_run_grace_min: 10,
+                    schedule_rev: 1,
+                    next_run_at: Some(now),
+                    last_conv_id: None,
+                    last_status: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let make = |kind: CloudOwnerKind, trust: CloudTrustClass, key: Option<&str>| -> String {
+        let CloudConvCreateRpcResp::NeedsInit { conversation, init_nonce, .. } =
+            do_cloud_conv_create_with_ws(
+                &meta,
+                &cfg,
+                &clock,
+                &ids,
+                None,
+                None,
+                &CloudConvCreateRpcReq {
+                    uid: "default".into(),
+                    owner_kind: Some(kind),
+                    bot_id: Some("bot_auto".into()),
+                    trust_class: Some(trust),
+                    logical_key: key.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .into_result()
+            .unwrap()
+        else {
+            panic!("expected NeedsInit");
+        };
+        do_cloud_conv_activate(
+            &meta,
+            &EngineConfig::edge_default(),
+            &clock,
+            &CloudConvActivateRpcReq {
+                uid: "default".into(),
+                id: conversation.id.clone(),
+                init_nonce,
+            },
+        )
+        .into_result()
+        .unwrap();
+        conversation.id
+    };
+    let trusted = CloudTrustClass::OwnerTrusted;
+    let persistent = make(CloudOwnerKind::BotPersistent, trusted, Some("auto:auto_keep"));
+    let fresh = make(CloudOwnerKind::BotAutomated, trusted, None);
+    let chat = make(CloudOwnerKind::BotPersistent, trusted, None);
+    let hook = make(
+        CloudOwnerKind::BotAutomated,
+        CloudTrustClass::UntrustedExternal,
+        Some("hook:whr_1"),
+    );
+    // A fresh run has no logical key; its claim says which schedule it runs for.
+    meta.tx(|tx| {
+        let claimed = catalog::claim_due_schedule_slot_tx(
+            tx,
+            &catalog::ClaimScheduleSlotParams {
+                automation_id: "auto_fresh".into(),
+                bot_id: "bot_auto".into(),
+                utc_slot_ms: now,
+                next_run_at: Some(now + 3_600_000),
+                conv_id: fresh.clone(),
+                occurrence_id: "sched:auto_fresh:1:1".into(),
+                admission_id: "adm_1".into(),
+                frozen_envelope_json: "{}".into(),
+                content_digest: "d".into(),
+                retry_until_ms: now + 60_000,
+            },
+            now,
+        )?;
+        assert!(matches!(claimed, catalog::ClaimScheduleSlotOutcome::Claimed(_)));
+        Ok(())
+    })
+    .unwrap();
+
+    let fail = |conv_id: &str, meta_seq: i64| {
+        do_cloud_conv_meta(
+            &meta,
+            &transport,
+            &clock,
+            &CloudConvMetaRpcReq {
+                id: conv_id.to_owned(),
+                archive_epoch: 1,
+                meta_seq,
+                status: Some(CloudConversationStatus::Error),
+                last_error: Some(Some("Upstream LLM 503".into())),
+                archive_state: None,
+                auto_name: None,
+                last_turn_at: None,
+            },
+        )
+        .into_result()
+        .unwrap();
+        list_attention(
+            &meta,
+            &AttentionListQuery {
+                state: Some("open".into()),
+                kind: Some("bot_failure".into()),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|i| i.conv_id.as_deref() == Some(conv_id))
+        .map(|i| serde_json::to_value(i).unwrap())
+        .unwrap()
+    };
+
+    for (conv_id, auto_id, name) in [
+        (&persistent, "auto_keep", "Nightly triage"),
+        (&fresh, "auto_fresh", "Hourly digest"),
+    ] {
+        let item = fail(conv_id, 1);
+        assert_eq!(item["title"], format!("{name} failed"));
+        assert_eq!(item["body"], "Upstream LLM 503");
+        assert_eq!(item["metadata"]["automationId"], auto_id);
+        assert_eq!(item["metadata"]["automationName"], name);
+        assert_eq!(item["metadata"]["conversationId"], **conv_id);
+        assert_eq!(item["metadata"]["error"], "Upstream LLM 503");
+    }
+    for conv_id in [&chat, &hook] {
+        let item = fail(conv_id, 1);
+        assert_eq!(item["title"], "Bot conversation error");
+        assert!(item["metadata"].get("automationId").is_none());
+    }
+
+    // A deleted schedule can neither be named nor run again.
+    meta.tx(|tx| catalog::delete_bot_automation(tx, "bot_auto", "auto_keep"))
+        .unwrap();
+    let item = fail(&persistent, 2);
+    assert_eq!(item["title"], "Bot conversation error");
+    assert!(item["metadata"].get("automationId").is_none());
+}
+
+#[test]
+fn stored_search_query_reaches_approve_but_no_public_view() {
+    let meta = new_meta();
+    let clock = TestClock::new(500_000);
+    let ids = SeqIds::new();
+    let cfg = test_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie(&meta, &cfg, &clock);
+    let bot_val = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &transport,
+        CreateBotRequest {
+            name: "Search Bot".into(),
+            slug: Some("searchbot".into()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("operator".into()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            enabled: Some(true),
+            project_ids: None,
+        },
+    )
+    .unwrap();
+    let bot_id = bot_val["bot"]["id"].as_str().unwrap().to_owned();
+    let conv_id = create_active_bot_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        &bot_id,
+        CloudOwnerKind::BotPersistent,
+        CloudTrustClass::OwnerTrusted,
+        "Search Conv",
+    );
+
+    // What `pika-conv` sent before it kept queries out of approvals.
+    let target = |tool: &str| json!({ "toolName": tool, "triggerKind": "owner_chat", "query": "tiger-lily layoffs" });
+    let cases = [
+        ("apr_web", "mcp__magpie_web_search__web_search", "Search the web"),
+        ("apr_recall", "recall_search", "Search past sessions"),
+    ];
+    for (id, tool, _) in cases {
+        do_cloud_conv_approval_projection(
+            &meta,
+            &clock,
+            None,
+            &CloudConvApprovalProjectionRpcReq {
+                item_id: id.into(),
+                kind: "host_approval".into(),
+                conv_id: Some(conv_id.clone()),
+                bot_id: Some(bot_id.clone()),
+                state: "open".into(),
+                tool_name: Some(tool.into()),
+                title: Some(format!("Approve {tool}")),
+                target_summary: Some("Web search: tiger-lily layoffs".into()),
+                frozen_policy_target: Some(target(tool)),
+                proj_rev: 1,
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    }
+
+    let list = serde_json::to_value(
+        list_attention(&meta, &AttentionListQuery { limit: 20, ..Default::default() }).unwrap(),
+    )
+    .unwrap();
+    let needs = list_bot_needs(&meta, &bot_id, None).unwrap();
+    for (view, items) in [("attention", &list["items"]), ("bot needs", &needs["needs"])] {
+        assert!(!items.to_string().contains("tiger-lily"), "{view}: {items}");
+        for (id, tool, label) in cases {
+            let item = items.as_array().unwrap().iter().find(|i| i["itemId"] == id).unwrap();
+            assert_eq!(item["targetSummary"], label, "{view}");
+            assert_eq!(
+                item["frozenPolicyTarget"],
+                json!({ "toolName": tool, "triggerKind": "owner_chat" }),
+                "{view}"
+            );
+        }
+    }
+
+    // Approve still gets the exact target that `ConversationDO` compares with its own.
+    for (id, tool, _) in cases {
+        let snap = do_cloud_conv_approval_snapshot(
+            &meta,
+            &CloudConvApprovalSnapshotRpcReq {
+                approval_id: id.into(),
+                conversation_id: Some(conv_id.clone()),
+                trigger_kind: None,
+                target_doc_id: None,
+                target_room: None,
+                node_ceiling: None,
+            },
+        )
+        .into_result()
+        .unwrap();
+        assert_eq!(snap.frozen_policy_target, Some(target(tool)));
+        assert!(!snap.snap_paused);
+        assert_ne!(snap.snap_policy_effect, pika_core::policy::PolicyEffect::Deny);
+    }
+
+    // Other tools keep their target and summary.
+    do_cloud_conv_approval_projection(
+        &meta,
+        &clock,
+        None,
+        &CloudConvApprovalProjectionRpcReq {
+            item_id: "apr_spawn".into(),
+            kind: "host_approval".into(),
+            conv_id: Some(conv_id),
+            bot_id: Some(bot_id.clone()),
+            state: "open".into(),
+            tool_name: Some("agent_spawn".into()),
+            target_summary: Some("Spawn agent on node n1".into()),
+            frozen_policy_target: Some(json!({ "toolName": "agent_spawn", "nodeId": "n1" })),
+            proj_rev: 1,
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    let needs = list_bot_needs(&meta, &bot_id, None).unwrap();
+    let spawn = needs["needs"].as_array().unwrap().iter().find(|i| i["itemId"] == "apr_spawn").unwrap();
+    assert_eq!(spawn["targetSummary"], "Spawn agent on node n1");
+    assert_eq!(spawn["frozenPolicyTarget"]["nodeId"], "n1");
 }

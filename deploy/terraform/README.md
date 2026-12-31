@@ -231,12 +231,12 @@ Finish a rotation that was started with 0.9.1 (`scripts/rotate-cloud-conv-secret
 Before destroying `workers/pika-conv`, `PIKA_CLOUD_JOBS`, or the `ConversationDO` namespace:
 
 1. **Enter emergency drain mode:** Set `pika_cloud_emergency_drain = true` in Terraform and deploy via `./scripts/deploy-edge.sh`.
-2. **Enumerate all conversations (including sealed):** Follow `nextCursor` on `GET /api/v1/cloud/conversations?order=id&includeSealed=true&limit=100` until exhausted.
+2. **Enumerate all conversations (including sealed):** Follow `nextCursor` on `GET /api/v1/cloud/conversations?owner=all&order=id&includeSealed=true&limit=100` until exhausted. Without `owner=all` the list leaves out every Bot conversation.
 3. **Seal, export-verify, and conditionally delete each conversation:**
    - `POST /api/v1/cloud/conversations/:id/seal`
    - `GET /api/v1/cloud/conversations/:id/export` — verify `X-Pika-Export-Incomplete` is absent and the downloaded NDJSON SHA-256 matches `X-Pika-Export-Sha256` and `X-Pika-Export-Sealed-Entry-Id`
    - `DELETE /api/v1/cloud/conversations/:id?expectedSealedEntryId=<id>&expectedSealedSha256=<hex>`
-4. **Disable & tear down:** Confirm `GET /api/v1/cloud/conversations?order=id&includeSealed=true` returns an empty list, set `enable_cloud_conv = false`, apply Terraform (with `confirm_disable_cloud_conv=true` in CI), deploy `pika-edge`, and delete `workers/pika-conv` + its DO namespace.
+4. **Disable & tear down:** Confirm `GET /api/v1/cloud/conversations?owner=all&order=id&includeSealed=true` returns an empty list, set `enable_cloud_conv = false`, apply Terraform (with `confirm_disable_cloud_conv=true` in CI), deploy `pika-edge`, and delete `workers/pika-conv` + its DO namespace.
 
 ## Documents (`enable_documents`)
 

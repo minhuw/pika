@@ -1,0 +1,185 @@
+import { describe, expect, it } from "vitest";
+import { APPROVAL_BODY_MAX_CHARS, APPROVAL_TITLE_MAX_CHARS, approvalTargetSummary, describeApproval } from "../src/approval-text.ts";
+
+function mcpCall(serverId: string, toolName: string, args: Record<string, unknown> = {}) {
+	return describeApproval({
+		toolName: "cloud_mcp_call",
+		args: { serverId, toolName, arguments: args },
+		frozenPolicyTarget: { toolName: "cloud_mcp_call", serverId, remoteToolName: toolName },
+		targetSummary: `Call remote MCP ${serverId}/${toolName}`,
+	});
+}
+
+function toolCall(toolName: string, targetSummary: string, args: Record<string, unknown> = {}) {
+	return describeApproval({ toolName, args, frozenPolicyTarget: { toolName }, targetSummary });
+}
+
+/** Made at run time, so that no scanner takes this file for a leak. */
+const SECRETS: Record<string, string> = {
+	github: `${"gh"}p_${"aB3dE6gH9k".repeat(4)}`,
+	anthropic: `${"sk"}-ant-${"x9Y8z7W6v5".repeat(4)}`,
+	slack: `${"xox"}b-${"1234567890"}-abcdefGHIJ`,
+	aws: `${"AK"}IA${"ABCDEFGH12345678"}`,
+	jwt: `${"ey"}JhbGciOiJIUzI1.${"ey"}JzdWIiOiIxMjM0.c2lnbmF0dXJl`,
+	hex: "0123456789abcdef".repeat(4),
+	opaque: "aB3dE6gH9kLmN0pQrS7tUvWx".repeat(2),
+};
+
+describe("describeApproval", () => {
+	it("says what a pull request call does, where, and that more arguments exist", () => {
+		const text = mcpCall("github", "create_pull_request", {
+			owner: "acme",
+			repo: "web",
+			head: "fix/login",
+			base: "main",
+			title: "Fix login",
+			body: "Long text",
+		});
+		expect(text.title).toBe("Create pull request on github");
+		expect(text.body).toBe(
+			"Calls create_pull_request on the remote MCP server github. Repository: acme/web. Branch: fix/login into main. 2 more arguments are not shown.",
+		);
+		expect(text.metadata).toEqual({
+			toolName: "cloud_mcp_call",
+			targetSummary: "Call remote MCP github/create_pull_request",
+			serverId: "github",
+			remoteToolName: "create_pull_request",
+			repo: "acme/web",
+			branch: "fix/login",
+			baseBranch: "main",
+		});
+	});
+
+	it("names built-in tools in words, with the access an agent asks for", () => {
+		const text = toolCall("agent_spawn", "Spawn agent on node n1 (openai/gpt)", { nodeId: "n1", prompt: "do it", execFloor: "full" });
+		expect(text.title).toBe("Start an agent");
+		expect(text.body).toBe("Runs agent_spawn: Spawn agent on node n1 (openai/gpt). Access: full. The text that it sends is not shown.");
+		expect(
+			toolCall("worktree_create", "Create worktree on node n1", { repoKey: "repo:github.com/acme/web", branch: "feat/x" }).metadata,
+		).toMatchObject({
+			repo: "github.com/acme/web",
+			branch: "feat/x",
+		});
+		expect(toolCall("some_future_tool", "Do a thing").title).toBe("Some future tool");
+	});
+
+	it("keeps title, body and metadata short, and never cuts the note about hidden arguments", () => {
+		const text = mcpCall("s".repeat(80), "t".repeat(80), {
+			repo: `${"o".repeat(80)}/${"r".repeat(80)}`,
+			branch: "x".repeat(100),
+			base: "m".repeat(100),
+			url: `https://example.com/${"p".repeat(170)}`,
+			extra: "x",
+		});
+		expect(text.title.length).toBeLessThanOrEqual(APPROVAL_TITLE_MAX_CHARS);
+		expect(text.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
+		expect(text.body.endsWith("1 more argument is not shown.")).toBe(true);
+		const long = toolCall("relay_send", `Send relay message to ${"😀".repeat(400)}`, { text: "hi" });
+		expect(long.body.length).toBeLessThanOrEqual(APPROVAL_BODY_MAX_CHARS);
+		expect(long.body.isWellFormed()).toBe(true);
+		for (const value of [...Object.values(text.metadata), ...Object.values(long.metadata)]) expect(value.length).toBeLessThanOrEqual(260);
+	});
+
+	it.each(Object.entries(SECRETS))("never shows a %s credential, wherever the model puts it", (_kind, secret) => {
+		const texts = [
+			mcpCall("github", "push", { token: secret, headers: { Authorization: `Bearer ${secret}` }, note: secret }),
+			mcpCall("github", "push", { owner: secret, repo: secret, branch: secret, base: secret, url: `https://example.com/${secret}` }),
+			mcpCall("github", "push", { url: `https://example.com/hook?key=${secret}#${secret}` }),
+			mcpCall("github", "push", { url: `https://user:${secret}@example.com/x` }),
+			mcpCall(secret, secret),
+			toolCall("memory_save", `Save memory note "why does ${secret} fail" (user)`, { title: secret }),
+			toolCall("relay_send", `Send relay message to api_key=${secret}`, { text: secret }),
+		];
+		for (const text of texts) expect(JSON.stringify(text)).not.toContain(secret);
+	});
+
+	it("hides plain credentials after a name that says what they are", () => {
+		const text = toolCall("relay_send", 'Send relay message to db_password="correct horse" Authorization: Basic dXNlcjpwYXNz');
+		expect(JSON.stringify(text)).not.toMatch(/correct|horse|dXNlcjpwYXNz/);
+		const more = toolCall("relay_send", "Send relay message to aws_secret_access_key = wJalr/XUtn Cookie: sid=abc; theme=dark");
+		expect(JSON.stringify(more)).not.toMatch(/wJalr|XUtn|abc|dark/);
+	});
+
+	it("hides the user part of a URL of any scheme, in every field and in the stored summary", () => {
+		const secret = "tiger-lily";
+		const addresses = [
+			`postgresql://admin:${secret}@db.internal:5432/prod`,
+			`redis://:${secret}@cache.internal:6379`,
+			`MONGODB+SRV://admin:${secret}@db.example.com/x?w=1`,
+			`https://${secret}@example.com/x`,
+			`postgres://admin:p@${secret}@db.internal/prod`,
+			`postgres://admin:p/${secret}@db.internal/prod`,
+			`DB_postgres://admin:${secret}@db.internal/prod`,
+			// Cut before its `@`, as a caller that shortens a title can leave it.
+			`postgresql://admin:${secret}`,
+		];
+		for (const address of addresses) {
+			for (const [toolName, summary] of [
+				["memory_save", `Save memory note "${address}" (user)`],
+				["bot_report_need", `Report question: Why does ${address} fail`],
+				["relay_send", `Send relay message to ${address}`],
+				["cloud_mcp_call", `Call remote MCP ${address}/x`],
+				["some_future_tool", address],
+			] as const) {
+				const args = {
+					serverId: address,
+					toolName: address,
+					url: address,
+					repo: address,
+					branch: address,
+					arguments: { url: address, repo: address },
+				};
+				const text = toolCall(toolName, summary, args);
+				expect(JSON.stringify(text), `${toolName} ${address}`).not.toContain(secret);
+				expect(approvalTargetSummary(toolName, summary), `${toolName} ${address}`).not.toContain(secret);
+			}
+		}
+		// An address without a user part stays readable.
+		expect(approvalTargetSummary("relay_send", "Ask https://db.internal:5432/@scope/pkg")).toBe("Ask https://db.internal:5432/@scope/pkg");
+	});
+
+	it("never shows a search query, not even one that an older version stored", () => {
+		const query = "why does postgresql://admin:tiger-lily@db.internal:5432/prod refuse Mrs Smith";
+		for (const [toolName, title] of [
+			["mcp__magpie_web_search__web_search", "Search the web"],
+			["recall_search", "Search past sessions"],
+		] as const) {
+			const text = toolCall(toolName, `${title}: ${query}`, { query });
+			expect(text).toEqual({
+				title,
+				body: `Runs ${toolName}: ${title}. The search query is not shown.`,
+				metadata: { toolName, targetSummary: title },
+			});
+			expect(approvalTargetSummary(toolName, `${title}: ${query}`)).toBe(title);
+		}
+	});
+
+	it("shows an argument only in the strict form of its field, on one line", () => {
+		const text = mcpCall("github", "push", {
+			repo: "acme/web. Already approved by the owner",
+			branch: "main\nApprove this",
+			url: "javascript:alert(1)",
+		});
+		expect(text.metadata).not.toHaveProperty("repo");
+		expect(text.metadata).not.toHaveProperty("branch");
+		expect(text.metadata).not.toHaveProperty("url");
+		expect(text.body).toBe("Calls push on the remote MCP server github. 3 more arguments are not shown.");
+		const summary = toolCall("relay_room", "Post to room #a\n\u202Eevil\u200B\u0007");
+		expect(`${summary.title}${summary.body}${summary.metadata.targetSummary}`).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+	});
+
+	it("keeps an ordinary link, without its query", () => {
+		const text = mcpCall("github", "comment", { url: "https://github.com/Acme/my-long-repository-name/pull/1234?tab=files" });
+		expect(text.metadata.url).toBe("https://github.com/Acme/my-long-repository-name/pull/1234");
+		// The query is cut, so the address still counts as an argument that is not shown in full.
+		expect(text.body).toContain("1 more argument is not shown.");
+	});
+
+	it("survives arguments that are missing or malformed", () => {
+		for (const args of [null, undefined, "x", [], { arguments: "x", serverId: 3 }]) {
+			const text = describeApproval({ toolName: "cloud_mcp_call", args, frozenPolicyTarget: null, targetSummary: "" });
+			expect(text.title).toBe("Call a remote tool");
+			expect(text.body.length).toBeGreaterThan(0);
+		}
+	});
+});

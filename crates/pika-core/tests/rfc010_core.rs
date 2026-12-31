@@ -28,7 +28,7 @@ use pika_core::catalog::{
     CLOUD_MAINT_MAX_EXPIRED_INIT, CLOUD_MAINT_MAX_PURGES, CLOUD_MAINT_MAX_REPAIRS, CLOUD_NODE_ID,
     CLOUD_PURGE_ALERT_ATTEMPTS, CLOUD_PURGE_MAX_BACKOFF_MS, CloudArchiveState,
     CloudConversationStatus, CloudDataAccessMode, CloudLifecycleState, CloudListCursor,
-    CloudListOptions, CloudListOrder, CloudMemorySaveRow, CloudMetaCallback,
+    CloudListOptions, CloudListOrder, CloudListOwner, CloudMemorySaveRow, CloudMetaCallback,
     CloudMetaUpdateOutcome, CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState,
     CloudSealManifest, CloudToolsConfig, CreateCloudConversationOutcome,
     CreateCloudConversationParams, DEFAULT_EXPIRE_INTENTS_LIMIT,
@@ -424,6 +424,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                 r,
                 &CloudListOptions {
                     order: CloudListOrder::Updated,
+                    owner: CloudListOwner::Human,
+                    bot_id: None,
                     archived: Some(false),
                     include_sealed: true,
                     limit: 2,
@@ -445,6 +447,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                 r,
                 &CloudListOptions {
                     order: CloudListOrder::Updated,
+                    owner: CloudListOwner::Human,
+                    bot_id: None,
                     archived: Some(false),
                     include_sealed: true,
                     limit: 2,
@@ -466,6 +470,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                 r,
                 &CloudListOptions {
                     order: CloudListOrder::Id,
+                    owner: CloudListOwner::Human,
+                    bot_id: None,
                     archived: None,
                     include_sealed: true,
                     limit: 2,
@@ -484,6 +490,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                 r,
                 &CloudListOptions {
                     order: CloudListOrder::Id,
+                    owner: CloudListOwner::Human,
+                    bot_id: None,
                     archived: None,
                     include_sealed: true,
                     limit: 2,

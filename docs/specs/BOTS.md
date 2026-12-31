@@ -123,12 +123,17 @@ Every Bot execution is a Cloud `Conversation` on `ConversationDO` with **one imm
 
 | Surface | Logical key | `trustClass` | `owner_kind` | Lifecycle |
 | --- | --- | --- | --- | --- |
-| Direct Chat | `direct:<convUlid>` | `owner_trusted` | `bot_persistent` | Reusable. |
+| Direct Chat (Home Chat) | `direct:<botId>`, or `direct:<botId>:<projectId>` for work assigned in a project | `owner_trusted` | `bot_persistent` | Reusable. |
+| Direct Chat (`New chat` on the web) | none | `owner_trusted` | `bot_persistent` | Always a new Conversation. |
 | Chatroom (`#room`) | `room:<roomName>:<trustClass>` | `owner_trusted` or `untrusted_external` | `bot_persistent` | Reusable per `(botId, roomName, trustClass)`. |
 | Cloud Document | `doc:<docId>` | `owner_trusted` | `bot_persistent` | Reusable. |
-| Scheduled (`persistent`, default) | `sched:<autoId>` | `owner_trusted` | `bot_persistent` | Reusable; never released on turn completion. |
-| Scheduled (`fresh`) | `sched:<slotId>` | `owner_trusted` | `bot_automated` | Isolated; settles via `release`. |
+| Scheduled (`persistent`, default) | `auto:<autoId>` | `owner_trusted` | `bot_persistent` | Reusable; never released on turn completion. |
+| Scheduled (`fresh`) | none | `owner_trusted` | `bot_automated` | Isolated; settles via `release`. |
 | Webhook | `hook:<receiptId>` | `untrusted_external` | `bot_automated` | Isolated; settles via `release`. |
+
+**Create by logical key.** Creating a `bot_persistent` Conversation with a `logicalKey` returns the live, unarchived Conversation of the same `(botId, logicalKey)` when there is one, in the same `PikaDO` transaction, so two tabs never open two Home Chats. A different `trustClass`, or a named `projectId` that differs, answers `409 immutable_context_mismatch`. Without a key, and for `bot_automated` runs, create always makes a new Conversation.
+
+**Listing.** `GET /api/v1/cloud/conversations` takes `owner=human|bot|all` (default `human`) and `botId=<id>`. `botId` alone implies `owner=bot`, and `botId` with `owner=human` answers `400`. Enumerating every Conversation needs `owner=all`.
 
 1. **Direct chat (`owner_chat`)** — owner conversation in the Cloud Conversation UI; carries `bot_epoch` and the Bot's preset.
 2. **Schedules (`owner_schedule`, `look_around`)** — driven by `PikaDO.alarm()` from `bot_automations`:

@@ -644,6 +644,33 @@ async fn alarm_terminal_failures_project_bot_failure_and_broadcast_ws() {
     let items = body_json(&resp)["items"].as_array().unwrap().clone();
     assert_eq!(items.len(), 3);
     assert!(items.iter().all(|i| i["priority"] == "high"));
+
+    // The owner reads names; ids stay in the metadata.
+    let by_source = |kind: &str| {
+        items
+            .iter()
+            .find(|i| i["metadata"]["sourceKind"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} failure"))
+    };
+    let sched = by_source("schedule");
+    assert_eq!(sched["title"], "Hourly check failed");
+    assert_eq!(sched["targetSummary"], "Hourly check");
+    assert_eq!(sched["metadata"]["automationId"], "auto_fail_1");
+    assert_eq!(sched["metadata"]["automationName"], "Hourly check");
+    // This delivery's webhook no longer exists.
+    let hook = by_source("webhook");
+    assert_eq!(hook["title"], "Webhook failed");
+    assert_eq!(hook["metadata"]["webhookId"], "whk_1");
+    assert_eq!(hook["metadata"]["receiptId"], "whr_dead_1");
+    for item in [sched, hook] {
+        for field in ["title", "body", "targetSummary"] {
+            let text = item[field].as_str().unwrap();
+            assert!(
+                !text.contains("auto_fail_1") && !text.contains("whr_dead_1") && !text.contains("whk_1"),
+                "{field} shows a raw id: {text}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

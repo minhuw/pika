@@ -1,6 +1,8 @@
 //! Unified tenant-wide Needs-you (`AttentionItem`) HTTP handlers & shared `PikaDO` resolve logic
 //! (`GET /api/v1/attention`, `POST /api/v1/attention/:id/resolve`, `POST /api/v1/attention/ack`).
 
+use std::borrow::Cow;
+
 use pika_core::catalog::{
     self, AttentionClosedRow, AttentionItemRow, AttentionListFilter, LocalAttentionResolveError,
 };
@@ -24,6 +26,25 @@ use super::http::{HttpRequest, HttpResponse, parse_json_body_no_store};
 const MAX_ATTENTION_RESOLUTION_BYTES: usize = 16 * 1024;
 const MAX_ATTENTION_ANSWER_BYTES: usize = 64 * 1024;
 const MAX_ATTENTION_ITEM_ID_BYTES: usize = 256;
+
+/// The row as a client may see it. A search approval from an older `pika-conv` holds the query in its
+/// summary and its policy target. The stored row keeps both, because Approve compares the exact target.
+pub(crate) fn without_search_query(row: &AttentionItemRow) -> Cow<'_, AttentionItemRow> {
+    // The labels are those of `approvalTargetSummary` in `workers/pika-conv/src/approval-text.ts`.
+    let label = match (row.kind.as_str(), row.tool_name.as_deref()) {
+        ("host_approval", Some("mcp__magpie_web_search__web_search")) => "Search the web",
+        ("host_approval", Some("recall_search")) => "Search past sessions",
+        _ => return Cow::Borrowed(row),
+    };
+    let mut row = row.clone();
+    row.target_summary = row.target_summary.map(|_| label.to_owned());
+    row.frozen_policy_target_json = row.frozen_policy_target_json.and_then(|raw| {
+        let mut target = serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok()?;
+        target.remove("query");
+        Some(Value::Object(target).to_string())
+    });
+    Cow::Owned(row)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +89,7 @@ pub struct AttentionItemView {
 
 impl From<&AttentionItemRow> for AttentionItemView {
     fn from(row: &AttentionItemRow) -> Self {
+        let row = without_search_query(row);
         Self {
             id: row.item_id.clone(),
             item_id: row.item_id.clone(),

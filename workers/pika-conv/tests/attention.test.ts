@@ -3,7 +3,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/e
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildApprovalProjectionTitle, getToolReplaySafety } from "../src/approvals.ts";
+import { getToolReplaySafety } from "../src/approvals.ts";
 import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
 import { ServiceBindingBudget } from "../src/limits.ts";
@@ -125,6 +125,7 @@ interface MockProjectionPayload {
 	title?: string;
 	body?: string;
 	targetSummary?: string;
+	frozenPolicyTarget?: unknown;
 	metadata?: Record<string, unknown>;
 	projRev: number;
 }
@@ -247,6 +248,8 @@ async function seedOpenApproval(
 		nowMs: number;
 		expiresAt?: number;
 		projDirty?: 0 | 1;
+		frozenPolicyTarget?: Record<string, unknown>;
+		normalizedArgs?: Record<string, unknown>;
 	},
 ): Promise<void> {
 	await runInDurableObject(stub, (_instance, state) => {
@@ -256,11 +259,12 @@ async function seedOpenApproval(
 				target_summary, replay_safety, bot_epoch, state, expires_at,
 				external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
 				last_result_json, created_at, updated_at
-			) VALUES (?, ?, ?, '{}', ?, ?, 'safe', ?, 'open', ?, 0, 0, 1, ?, 0, NULL, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, 'safe', ?, 'open', ?, 0, 0, 1, ?, 0, NULL, ?, ?)`,
 			opts.approvalId,
 			`intent_${opts.approvalId}`,
 			opts.toolName,
-			JSON.stringify({ toolName: opts.toolName, nodeId: "node_1" }),
+			JSON.stringify(opts.normalizedArgs ?? {}),
+			JSON.stringify(opts.frozenPolicyTarget ?? { toolName: opts.toolName, nodeId: "node_1" }),
 			opts.targetSummary,
 			opts.botEpoch ?? 1,
 			opts.expiresAt ?? opts.nowMs + APPROVAL_DEFAULT_TTL_MS,
@@ -285,7 +289,6 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 		const uid = "alice";
 		const baseNow = 1_750_000_000_000;
 
-		expect(buildApprovalProjectionTitle("agent_spawn")).toBe("Approve agent_spawn");
 		expect(getToolReplaySafety("bot_report_need")).toBe("safe");
 		expect(getToolReplaySafety("bot_propose_memory")).toBe("safe");
 
@@ -355,7 +358,13 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_approve_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve agent_spawn",
+					title: "Start an agent",
+					body: "Runs agent_spawn: Spawn worker on node_1.",
+					toolName: "agent_spawn",
+					targetSummary: "Spawn worker on node_1",
+					frozenPolicyTarget: { toolName: "agent_spawn", nodeId: "node_1" },
+					expiresAt: baseNow + APPROVAL_DEFAULT_TTL_MS,
+					metadata: { toolName: "agent_spawn", targetSummary: "Spawn worker on node_1" },
 					state: "completed",
 					projRev: 2,
 				}),
@@ -365,7 +374,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_deny_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve worktree_create",
+					title: "Create a worktree",
 					state: "denied",
 					projRev: 2,
 				}),
@@ -401,7 +410,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_abort_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve agent_send",
+					title: "Send a message to an agent",
 					state: "cancelled",
 					projRev: 2,
 				}),
@@ -440,7 +449,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_pause_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve document_edit",
+					title: "Edit a document",
 					state: "cancelled",
 					projRev: 2,
 				}),
@@ -480,7 +489,7 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_seal_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve cloud_mcp_call",
+					title: "Call a remote tool",
 					state: "cancelled",
 					projRev: 2,
 				}),
@@ -522,12 +531,146 @@ describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal
 					approvalId: "apr_expire_1",
 					kind: "host_approval",
 					source: "conv",
-					title: "Approve memory_save",
+					title: "Save a memory note",
 					state: "expired",
 					projRev: 2,
 				}),
 			);
 		}
+	});
+
+	it.each([
+		["mcp__magpie_web_search__web_search", "Search the web"],
+		["recall_search", "Search past sessions"],
+	])("keeps the query of %s out of the stored approval and its projection", async (toolName, title) => {
+		const secret = "tiger-lily";
+		const query = `why does postgresql://admin:${secret}@db.internal:5432/prod refuse`;
+		const uid = "alice";
+		const convId = `cc_att_query_${title.length}`;
+		const stub = await initConv(uid, convId, { toolEffects: { [toolName]: "ask" } });
+		await configureMockEdge({ policyDecisionResponse: { status: 200, body: { effect: "ask" } } });
+		let turn = 0;
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				turn++;
+				const msg =
+					turn === 1
+						? makeAssistant(model, [toolCall("q1", toolName, { query })], "toolUse")
+						: makeAssistant(model, [{ type: "text", text: "Waiting." }]);
+				s.push({ type: "done", reason: turn === 1 ? "toolUse" : "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+		const admitted = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: `occ-${convId}`,
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Look into the database",
+			},
+		});
+		expect(admitted.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		await waitUntil(async () => (await getProjectionRequests()).length > 0, "approval projection");
+
+		const [row] = await runInDurableObject(stub, (_i, state) => [
+			...state.storage.sql.exec(`SELECT target_summary, frozen_policy_target_json, normalized_args_json FROM host_approvals`),
+		]);
+		expect(row?.target_summary).toBe(title);
+		expect(row?.frozen_policy_target_json).not.toContain(secret);
+		// Approve must still run the exact call.
+		expect(JSON.parse(String(row?.normalized_args_json))).toMatchObject({ query });
+
+		const projs = await getProjectionRequests();
+		expect(projs[0]).toMatchObject({ kind: "host_approval", state: "open", toolName, title, targetSummary: title });
+		expect(projs[0]?.body).toBe(`Runs ${toolName}: ${title}. The search query is not shown.`);
+		expect(JSON.stringify(projs)).not.toMatch(/tiger-lily|db\.internal/);
+	});
+
+	it("still approves a web search that an older version stored with its query, and never shows the query", async () => {
+		const uid = "alice";
+		const convId = "cc_att_old_search";
+		const toolName = "mcp__magpie_web_search__web_search";
+		const query = "tiger-lily layoffs";
+		const stub = await initConv(uid, convId, { toolEffects: { [toolName]: "ask" } });
+		const now = Date.now();
+		const executed: unknown[] = [];
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({
+				now: () => now,
+				onExecuteApprovedToolForTest: async (row) => {
+					executed.push(JSON.parse(row.normalized_args_json));
+					return { externalReceipt: true, result: { ok: true } };
+				},
+			});
+		});
+		const oldTarget = { toolName, triggerKind: "owner_schedule", query };
+		for (const approvalId of ["apr_old_ok", "apr_old_mismatch"]) {
+			await seedOpenApproval(stub, {
+				approvalId,
+				toolName,
+				targetSummary: `Web search: ${query}`,
+				normalizedArgs: { query },
+				frozenPolicyTarget: oldTarget,
+				nowMs: now,
+				projDirty: 1,
+			});
+		}
+		const approve = (approvalId: string, frozenPolicyTarget: unknown) =>
+			signedFetch(uid, convId, "POST", "/commands", {
+				body: {
+					type: "approval_approve",
+					approvalId,
+					snapshot: { approvalId, frozenPolicyTarget, snapPaused: false, snapEpoch: 1, snapPolicyEffect: "ask" },
+				},
+			});
+
+		// While it is open, only the target that PikaDO needs for Approve is exact.
+		await runInDurableObject(stub, (_i, state) => state.storage.setAlarm(Date.now() + 1_000));
+		await runDurableObjectAlarm(stub);
+		const open = (await getProjectionRequests()).filter((p) => p.state === "open");
+		expect(open.map((p) => p.approvalId).sort()).toEqual(["apr_old_mismatch", "apr_old_ok"]);
+		for (const { frozenPolicyTarget, ...shown } of open) {
+			expect(frozenPolicyTarget).toEqual(oldTarget);
+			expect(shown).toMatchObject({ title: "Search the web", targetSummary: "Search the web" });
+			expect(JSON.stringify(shown)).not.toContain("tiger-lily");
+		}
+
+		await resetMockEdge();
+		expect((await approve("apr_old_ok", oldTarget)).status).toBe(200);
+		expect(executed).toEqual([{ query }]);
+		// The comparison stays exact: a target without the query is another target.
+		await approve("apr_old_mismatch", { toolName, triggerKind: "owner_schedule" });
+		expect(executed).toHaveLength(1);
+
+		const settled = await getProjectionRequests();
+		expect(settled).toContainEqual(expect.objectContaining({ approvalId: "apr_old_ok", state: "completed" }));
+		expect(settled).toContainEqual(expect.objectContaining({ approvalId: "apr_old_mismatch", state: "cancelled" }));
+		expect(settled[0]?.frozenPolicyTarget).toEqual({ toolName, triggerKind: "owner_schedule" });
+		expect(JSON.stringify(settled)).not.toContain("tiger-lily");
+	});
+
+	it("removes a credential from the summary of an approval that an older version stored", async () => {
+		const uid = "alice";
+		const convId = "cc_att_old_row";
+		const stub = await initConv(uid, convId);
+		await seedOpenApproval(stub, {
+			approvalId: "apr_old_1",
+			toolName: "memory_save",
+			targetSummary: 'Save memory note "postgresql://admin:tiger-lily@db.internal:5432/prod" (user)',
+			nowMs: Date.now(),
+			projDirty: 0,
+		});
+		const denied = await signedFetch(uid, convId, "POST", "/commands", { body: { type: "approval_deny", approvalId: "apr_old_1" } });
+		expect(denied.status).toBe(200);
+		const proj = (await getProjectionRequests()).find((p) => p.approvalId === "apr_old_1");
+		expect(proj?.targetSummary).toBe('Save memory note "postgresql://[redacted]@db.internal:5432/prod" (user)');
+		expect(JSON.stringify(proj)).not.toContain("tiger-lily");
 	});
 
 	it("registers bot_report_need and bot_propose_memory for Bots (including untrusted_external), excludes Human, and deduplicates retries deterministically", async () => {

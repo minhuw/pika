@@ -977,6 +977,8 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
         &h.meta,
         &CloudConvListRpcReq {
             order: CloudListOrder::Id,
+            owner: Default::default(),
+            bot_id: None,
             limit: 10,
             archived: None,
             include_sealed: true,
