@@ -91,19 +91,6 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 					<div className="flex items-start justify-between gap-4">
 						<div className="min-w-0 flex-1">
 							<div className="text-ui font-medium text-ink">Default language</div>
-							<div className="text-meta text-muted">
-								{activeLanguage ? (
-									<>
-										Pinned at the start of new agents and conversations without breaking prompt cache. Switch per agent or conversation with{" "}
-										<code className="code-chip">/language</code>.
-									</>
-								) : (
-									<>
-										Follows your prompt language (or the node&apos;s <code className="code-chip">language.json</code> if set). Switch per
-										agent or conversation with <code className="code-chip">/language</code>.
-									</>
-								)}
-							</div>
 						</div>
 						<span className="shrink-0" data-default-language-value="">
 							<Badge variant={activeLanguage ? "accent" : "neutral"}>{activeLanguage ?? "Auto"}</Badge>

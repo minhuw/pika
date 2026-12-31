@@ -13,7 +13,7 @@ export function Outline({ session, shell }: ModeProps) {
 	const headings = useHeadings(session);
 	const reading = useView(session, (state) => state.reading);
 	const goTo = useView(session, (state) => state.goTo);
-	if (headings.length === 0) return <p className="px-4 py-2 text-meta text-subtle">Headings appear here.</p>;
+	if (headings.length === 0) return null;
 	const [first, ...rest] = headings;
 	/** The title of the document stands in the top bar and over the text. */
 	const titled = rest.length > 0 && rest.every((heading) => heading.level > first!.level);

@@ -153,7 +153,7 @@ export function HistoryPanel({
 					</p>
 				)}
 				{versions?.length === 0 && (
-					<p className="px-3 py-4 text-center text-meta text-muted">No versions yet. They are saved while the document is edited.</p>
+					<p className="px-3 py-4 text-center text-meta text-muted">No versions yet</p>
 				)}
 				<ul className="flex flex-col gap-px p-1.5">
 					{versions?.map((version, i) => (

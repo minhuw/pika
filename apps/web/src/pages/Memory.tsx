@@ -452,9 +452,7 @@ function ScopeDreams({ scope }: { scope: MemoryScopeSummary }) {
 				<ErrorState error={batches.error} onRetry={() => void batches.refetch()} />
 			) : batches.data.batches.length === 0 ? (
 				<EmptyState title="No dreams">
-					{scope.kind === "user"
-						? "Dreams run for projects; one that changes user notes is listed under its project."
-						: "No dream has consolidated this project’s sessions yet."}
+					{scope.kind === "user" ? "Dreams run for projects; one that changes user notes is listed under its project." : null}
 				</EmptyState>
 			) : (
 				<ol aria-label="Dream batches">
@@ -488,7 +486,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 	const notes = useQuery({ queryKey: ["memory-notes", key], queryFn: () => api.memoryNotes(key), enabled: scope !== undefined });
 	const [tierFilter, setTierFilter] = useState<TierFilter>("all");
 	if (!scope || (notes.error instanceof ApiError && notes.error.status === 404)) {
-		return <EmptyState title="No such scope">It may have been deleted with its project or chatroom.</EmptyState>;
+		return <EmptyState title="No such scope" />;
 	}
 	const budget = scopeBudget(scope);
 	const allNotes = notes.data?.notes ?? [];
@@ -538,7 +536,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 			) : notes.isError ? (
 				<ErrorState error={notes.error} onRetry={() => void notes.refetch()} />
 			) : allNotes.length === 0 ? (
-				<EmptyState title="No notes">Agents haven’t saved notes to this scope, or have forgotten them all.</EmptyState>
+				<EmptyState title="No notes" />
 			) : visibleNotes.length === 0 ? (
 				<EmptyState title={activeTier === "pinned" ? "No pinned notes" : "No archival notes"}>
 					Switch the tier filter to view the other notes in this scope.
@@ -567,10 +565,6 @@ export function MemoryPage() {
 		<Page className="pb-24">
 			<div data-memory-page="">
 				<PageTitle>Memory</PageTitle>
-				<p className="mt-2 max-w-[70ch] text-talk text-muted">
-					Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours
-					and the projects’ from recent sessions; this page shows them and can undo a dream.
-				</p>
 				{scopes.isPending ? (
 					<div className="mt-6" aria-busy="true" aria-label="Loading memory">
 						{[0, 1, 2].map((i) => (
@@ -583,9 +577,7 @@ export function MemoryPage() {
 				) : scopes.isError ? (
 					<ErrorState error={scopes.error} onRetry={() => void scopes.refetch()} />
 				) : items.length === 0 ? (
-					<EmptyState title="No memory yet" visual={<PikaLogo size={40} />}>
-						Scopes appear here once an agent saves its first note.
-					</EmptyState>
+					<EmptyState title="No memory yet" visual={<PikaLogo size={40} />} />
 				) : (
 					<div className="mt-6 gap-8 lg:grid lg:grid-cols-[276px_minmax(0,1fr)]">
 						<nav aria-label="Memory scopes" className="self-start rounded-md border border-line bg-sidebar p-2 max-lg:mb-8">

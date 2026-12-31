@@ -96,7 +96,7 @@ export function NeedsUpgradeBanner({
 		>
 			<span className="min-w-0">
 				{nodeName} needs upgrade — Cloud Bot control (Assign, Take over) needs pika-node 0.11.0
-				{version ? ` (current ${version})` : ""}. Human sessions keep working.
+				{version ? ` (current ${version})` : ""}.
 			</span>
 			{onUpgrade && (
 				<Button type="button" variant="outline" size="sm" className="h-7 shrink-0" onClick={onUpgrade} data-needs-upgrade-action="">
@@ -112,7 +112,7 @@ export function ComposerOwnerHintCue({ actor, className }: { actor: AgentActor; 
 	if (actor.kind !== "bot") return null;
 	return (
 		<p role="note" data-owner-hint-cue="" className={cn("text-meta text-subtle", className)}>
-			Owner Hint — {actor.label} stays in control. Take over to drive this Agent yourself.
+			Owner Hint — {actor.label} stays in control.
 		</p>
 	);
 }
@@ -174,7 +174,7 @@ export function BotCollaborationBar({
 		<div className="space-y-1.5" data-bot-collaboration-bar="bot">
 			<div className="flex flex-wrap items-center gap-2">
 				<p role="note" data-owner-hint-line="" className={cn("min-w-0 text-meta text-subtle", !hint.enabled && "text-muted")}>
-					Controlled by {actor.label}. Typing sends an Owner Hint — {actor.label} stays in control.
+					Controlled by {actor.label}. Typing sends an Owner Hint.
 				</p>
 				{onTakeOver && (
 					<Button

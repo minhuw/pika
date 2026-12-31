@@ -61,7 +61,7 @@ describe("login", () => {
 		expect([
 			form.querySelector("svg[data-pika-logo]")?.getAttribute("aria-hidden"),
 			Boolean(f.getByRole("heading", { name: "Sign in to pika" })),
-			Boolean(f.getByText("This server is password protected.")),
+			f.queryByText("This server is password protected.") === null,
 			document.activeElement,
 			(f.getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled,
 		]).toEqual(["true", true, true, f.getByLabelText("Password"), true]);

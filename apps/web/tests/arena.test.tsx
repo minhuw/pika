@@ -473,9 +473,7 @@ describe("Arena page", () => {
 			const voted = await screen.findByRole("region", { name: "Fix the relay reconnect test that times out on wake" });
 			expect(within(voted).getByText("The judge called a tie.")).toBeTruthy();
 			expect(within(voted).getByText("Both passed the same checks; neither was faster by more than one run's noise.")).toBeTruthy();
-			expect(
-				within(voted).getByText("Not reported yet. The coordinator records what it integrated after reviewing the revealed candidates."),
-			).toBeTruthy();
+			expect(within(voted).getByText("Not reported yet.")).toBeTruthy();
 			expect(voted.textContent).not.toContain("Judge’s pick");
 			expect(voted.querySelector("[data-arena-disagreement]")).toBeNull();
 
@@ -597,7 +595,7 @@ describe("Arena page", () => {
 			// Pending matches say only that the sides are hidden; a failed one says nothing was compared.
 			fireEvent.click(document.querySelector<HTMLElement>('[data-arena-match="m-running"]')!);
 			expect(await screen.findAllByText("Hidden until the verdict")).toHaveLength(2);
-			expect(screen.getByText("No verdict yet. The judge votes once, blind, after testing both candidates itself.")).toBeTruthy();
+			expect(screen.getByText("No verdict yet.")).toBeTruthy();
 			expect(screen.getByText("Nothing can be adopted before the verdict.")).toBeTruthy();
 			fireEvent.click(document.querySelector<HTMLElement>('[data-arena-match="m-failed"]')!);
 			expect(await screen.findByText("The match timed out. No verdict was recorded, and there is no winner.")).toBeTruthy();

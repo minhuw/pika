@@ -112,7 +112,6 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 					<h2 id="desktop-pairing-title" className="text-ui font-semibold text-ink">
 						Desktop client pairing
 					</h2>
-					<p className="mt-0.5 text-meta text-muted">Connection and pairing details for this native desktop client.</p>
 
 					{desktop.config?.storageWarning && (
 						<div className="mt-3">
@@ -126,7 +125,6 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 							<div className="min-w-0 flex-1">
 								<div className="text-ui font-medium text-ink">Paired server</div>
-								<div className="text-meta text-muted">Origin and base path this client syncs with.</div>
 							</div>
 							<span className="shrink-0 font-mono text-meta text-ink" data-desktop-server-origin="">
 								{desktop.config?.origin
@@ -138,7 +136,6 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 							<div className="min-w-0 flex-1">
 								<div className="text-ui font-medium text-ink">Client name</div>
-								<div className="text-meta text-muted">Label shown in your paired devices allowlist.</div>
 							</div>
 							<span className="shrink-0 text-meta text-ink" data-desktop-client-name="">
 								{desktop.config?.clientName || "pika Desktop"}
@@ -168,7 +165,6 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 							<h2 id="browser-sessions-title" className="text-ui font-semibold text-ink">
 								Browser sessions
 							</h2>
-							<p className="mt-0.5 text-meta text-muted">Active web logins signed in to your Pika server.</p>
 						</div>
 						{items.length > 0 && !restricted && !confirmAll && (
 							<Button

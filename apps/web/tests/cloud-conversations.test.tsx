@@ -558,7 +558,7 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='mcp']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBeNull();
-		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("Private Memory locked · Web & MCP off");
+		expect(document.querySelector("[data-cloud-tools-caption]")).toBeNull();
 		expect(document.querySelector("[data-cloud-attach-image]")).not.toBeNull();
 
 		fireEvent.click(document.querySelector("[data-cloud-archive-repair]")!);
@@ -579,7 +579,7 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		if (!document.querySelector("[data-cloud-tool='memory']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
 		expect(document.querySelector<HTMLElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
-		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("External tools active · Memory off");
+		expect(document.querySelector("[data-cloud-tools-caption]")).toBeNull();
 		expect(document.querySelector("[data-cloud-attach-image]")).toBeNull();
 
 		const externalLockedIdleCtrl = makeController({
@@ -591,8 +591,8 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 			messages,
 		});
 		rerender(<CloudConversationCanvas ctrl={externalLockedIdleCtrl} />);
-		if (!document.querySelector("[data-cloud-tools-caption]")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
-		expect(document.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("External tools locked · Memory off");
+		if (!document.querySelector("[data-cloud-tool='memory']")) fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		expect(document.querySelector("[data-cloud-tools-caption]")).toBeNull();
 
 		// 3) Sealed read-only state with Export NDJSON action
 		const sealedCtrl = makeController({
@@ -4406,7 +4406,7 @@ describe("Wave B3 unified Cloud composer", () => {
 		expect(toolsPopover.querySelector("[data-cloud-service-tier]")).toBeNull();
 		expect(toolsPopover.querySelector("[data-cloud-tier-option]")).toBeNull();
 		expect(toolsPopover.querySelector("[data-language-picker]")).toBeNull();
-		expect(toolsPopover.querySelector("[data-cloud-tools-caption]")?.textContent).toBe("Memory and Web/MCP are mutually exclusive.");
+		expect(toolsPopover.querySelector("[data-cloud-tools-caption]")).toBeNull();
 
 		// Project scope sits on the quiet exterior rail below the composer; Manage lives
 		// inside the selector popover footer — never as bare floating text beside it.
@@ -4419,6 +4419,43 @@ describe("Wave B3 unified Cloud composer", () => {
 		expect(manage.textContent).toBe("Manage projects…");
 		fireEvent.click(manage);
 		expect(onOpenProjectManager).toHaveBeenCalledTimes(1);
+	});
+
+	it("skips the padded composer dock when a read-only draft has no actions or errors", () => {
+		const ctrl = makeController({
+			cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+			drainMode: false,
+			pauseExec: false,
+			acceptNew: false,
+			canSeal: false,
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			activeSummary: undefined,
+			actionError: null,
+		});
+		render(<CloudConversationCanvas ctrl={ctrl} />);
+		expect(document.querySelector("[data-cloud-draft-empty]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-composer]")).toBeNull();
+		expect(document.querySelector("[data-cloud-composer-dock]")).toBeNull();
+	});
+
+	it("renders Cloud Tools locks and toggles without a permanent explanatory footer caption", () => {
+		const ctrl = makeController({
+			activeDetail: makeConversation({
+				dataAccessMode: "private_memory",
+				tools: { memory: true, web: false, mcp: false },
+			}),
+		});
+		render(<CloudConversationCanvas ctrl={ctrl} />);
+		fireEvent.click(document.querySelector("[data-cloud-tools-trigger]")!);
+		const popover = document.querySelector("[data-cloud-tools-popover]")!;
+		expect(popover.querySelectorAll("[data-cloud-tool]")).toHaveLength(3);
+		expect(popover.querySelector("[data-cloud-tool='web']")?.getAttribute("data-locked")).toBe("true");
+		expect(popover.querySelector("[data-cloud-tool='mcp']")?.getAttribute("data-locked")).toBe("true");
+		expect(popover.querySelector("[data-cloud-tool='memory']")?.getAttribute("data-locked")).toBeNull();
+		expect(popover.querySelector("[data-cloud-tools-caption]")).toBeNull();
+		expect(popover.textContent).not.toContain("Private Memory locked");
 	});
 
 	it("switches service tier and response language through their own inline controls with intact PATCH payloads", async () => {

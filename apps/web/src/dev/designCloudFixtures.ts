@@ -182,7 +182,7 @@ export const DESIGN_CLOUD_MESSAGES_BY_ID: Readonly<Record<string, readonly Cloud
 			type: "message",
 			message: {
 				role: "user",
-				content: "Looks great. Confirm whether Web or MCP can be toggled back on in this thread.",
+				content: "Looks great. Confirm whether Web or MCP can be toggled back on.",
 			},
 		},
 		{
@@ -193,7 +193,7 @@ export const DESIGN_CLOUD_MESSAGES_BY_ID: Readonly<Record<string, readonly Cloud
 				content: [
 					{
 						type: "text",
-						text: "Because `memory_read` already ran in this conversation, `dataAccessMode` is irreversibly latched to **`private_memory`**. Both **Web** and **MCP** stay locked out for the lifetime of this thread to prevent cross-boundary exfiltration of private memory notes.",
+						text: "Because `memory_read` already ran in this conversation, `dataAccessMode` is irreversibly latched to **`private_memory`**. Both **Web** and **MCP** stay locked out for the lifetime of this conversation to prevent cross-boundary exfiltration of private memory notes.",
 					},
 				],
 			},

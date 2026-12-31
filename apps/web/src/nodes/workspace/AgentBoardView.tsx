@@ -318,7 +318,7 @@ export function AgentBoardView({
 			<div className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 py-4" data-agent-board-body="">
 				{goal && <GoalBanner goal={goal} />}
 				{view.cards.length === 0 ? (
-					<EmptyState title="No cards on this board yet">Cards the agent creates appear here.</EmptyState>
+					<EmptyState title="No cards on this board yet" />
 				) : (
 					<div data-board-columns="" className={narrow ? "flex flex-col gap-4" : "grid grid-cols-4 items-start gap-3"}>
 						{COLUMNS.map((column) => {

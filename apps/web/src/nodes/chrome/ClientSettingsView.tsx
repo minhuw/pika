@@ -230,11 +230,11 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 ];
 
 const NOTIFICATION_COPY: Readonly<
-	Record<NotificationPermission | "unsupported", { desc: string; pill?: { tone: "green" | "neutral"; label: string } }>
+	Record<NotificationPermission | "unsupported", { desc?: string; pill?: { tone: "green" | "neutral"; label: string } }>
 > = {
-	granted: { desc: "Desktop alerts are enabled when an agent needs approval or finishes.", pill: { tone: "green", label: "Enabled" } },
+	granted: { pill: { tone: "green", label: "Enabled" } },
 	denied: { desc: "Notifications are blocked in your OS or browser settings.", pill: { tone: "neutral", label: "Blocked" } },
-	unsupported: { desc: "Desktop notifications are not available in this environment.", pill: { tone: "neutral", label: "Unavailable" } },
+	unsupported: { pill: { tone: "neutral", label: "Unavailable" } },
 	default: { desc: "Notify when an agent waits for approval or finishes a long run." },
 };
 
@@ -251,19 +251,16 @@ const SERVICE_SUCCESS_MSG: Readonly<Record<"start" | "stop" | "install" | "reloa
 	reload: "Local node reloaded.",
 };
 
-const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; subtitle: string }>> = {
-	general: { title: "General", subtitle: "Response language and desktop notification preferences for this client." },
-	appearance: { title: "Appearance", subtitle: "Color theme and display preferences for this client." },
-	shortcuts: { title: "Keyboard Shortcuts", subtitle: "Click any keybinding to record a new shortcut, or toggle raw JSON." },
-	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
-	models: {
-		title: "Models & Providers",
-		subtitle: "New agent and conversation defaults and unified tenant-level model providers synced across Cloud and paired nodes.",
-	},
-	nodes: { title: "Nodes", subtitle: "Machines paired to your account, permissions, authorized clients, and node tools." },
-	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, project deletion, and adopting local repositories." },
-	sessions: { title: "Account & Sessions", subtitle: "Desktop server pairing and active browser sessions." },
-	about: { title: "About", subtitle: "Client runtime, server build metadata, and live transport diagnostics." },
+const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string }>> = {
+	general: { title: "General" },
+	appearance: { title: "Appearance" },
+	shortcuts: { title: "Keyboard Shortcuts" },
+	desktop: { title: "Desktop & Local Node" },
+	models: { title: "Models & Providers" },
+	nodes: { title: "Nodes" },
+	publishing: { title: "Publishing & Data" },
+	sessions: { title: "Account & Sessions" },
+	about: { title: "About" },
 };
 
 const NAV_ROW_CLS =
@@ -932,7 +929,6 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						{localNode.setStopOnQuit && (
 							<Row
 								title="Stop local node when quitting app"
-								description="Leave off to keep background agents and terminals alive after quitting Pika Desktop."
 								right={
 									<Switch
 										checked={Boolean(status.stopLocalNodeOnQuit)}
@@ -1490,7 +1486,6 @@ export function ClientSettingsView({
 											className="flex w-full flex-col items-start justify-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 										>
 											<span className="text-meta font-medium text-ink">{entry.title}</span>
-											<span className="w-full truncate text-meta text-muted">{entry.description}</span>
 										</Pressable>
 									))}
 								</>
@@ -1610,7 +1605,6 @@ export function ClientSettingsView({
 									{!hideSectionHeader && (
 										<header className="border-b border-line pb-4">
 											<h1 className="text-heading font-semibold text-ink">{heading.title}</h1>
-											<p className="mt-1 text-talk text-muted">{heading.subtitle}</p>
 										</header>
 									)}
 

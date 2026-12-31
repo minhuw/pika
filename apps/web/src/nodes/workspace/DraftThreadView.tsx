@@ -933,7 +933,7 @@ export function DraftTargetRail({
 							)}
 
 							{c.groupedByCheckout.length === 0 && !c.showHomeOption && c.filteredRecentFolders.length === 0 && (
-								<p className="px-2 py-4 text-center text-meta text-subtle">No folders yet — browse or enter a path.</p>
+								<p className="px-2 py-4 text-center text-meta text-subtle">No folders yet</p>
 							)}
 						</div>
 
@@ -1328,7 +1328,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					autoFocus={!compact}
 					error={controller.error}
 					onDismissError={() => controller.setError(undefined)}
-					placeholder={submitting ? "Starting agent…" : compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…"}
+					placeholder={submitting ? "Starting agent…" : "Ask anything…"}
 					onSubmit={handleSubmit}
 					modelPreferences={controller.prefs}
 					onModelPreferencesChange={controller.setPrefs}

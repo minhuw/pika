@@ -1556,7 +1556,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 				type: "message",
 				message: {
 					role: "user",
-					content: "Great — check whether Web or MCP can be toggled back on in this thread, and what the Tools popover should show.",
+					content: "Great — check whether Web or MCP can be toggled back on.",
 				},
 			},
 			{
@@ -1567,7 +1567,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 					content: [
 						{
 							type: "text",
-							text: "Because `memory_read` has already run in this conversation, `dataAccessMode` is irreversibly latched to **`private_memory`**. The **Web** and **MCP** switches stay locked out with an explanation in the Tools popover, while **Memory** remains on. Restart with a fresh conversation to use External Tools.",
+							text: "Because `memory_read` has already run in this conversation, `dataAccessMode` is irreversibly latched to **`private_memory`**. The **Web** and **MCP** switches stay locked out, while **Memory** remains on. Restart with a fresh conversation to use External Tools.",
 						},
 					],
 				},

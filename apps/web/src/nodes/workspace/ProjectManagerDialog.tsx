@@ -10,7 +10,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { Icon, uiIcon } from "../../components/icons";
 import { ActionRow, Field, Pressable, RowList, Section } from "../../components/ui";
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { apiErrorCode } from "../../lib/api";
@@ -273,10 +273,6 @@ export function ProjectManagerDialog({
 		>
 			<DialogContent className="flex max-h-[85vh] w-[min(92vw,680px)] max-w-[680px] flex-col" data-dialog="project-manager">
 				<DialogTitle>Projects</DialogTitle>
-				<DialogDescription>
-					Organize logical Projects across repositories, or create zero-repo Projects for documents and knowledge. A repository can belong
-					to multiple Projects.
-				</DialogDescription>
 
 				<div className="mt-4 min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
 					{error && (
@@ -308,7 +304,7 @@ export function ProjectManagerDialog({
 							/>
 						</Field>
 
-						<Field label="Initial repositories" htmlFor={createRepoId} hint="Optional — leave empty for a docs or knowledge project.">
+						<Field label="Initial repositories" htmlFor={createRepoId} hint="Optional">
 							<div className="flex flex-col gap-1.5">
 								{availableForCreate.length > 0 && (
 									<Select
@@ -394,7 +390,7 @@ export function ProjectManagerDialog({
 					<Section divider title="Projects">
 						{sortedProjects.length === 0 ? (
 							<p className="py-4 text-center text-ui text-muted" data-project-empty="">
-								No projects yet. Create one above to group repositories, documents, and memory.
+								No projects yet
 							</p>
 						) : (
 							<RowList as="ul" data-project-list="">

@@ -334,7 +334,7 @@ function VerdictBlock({ match }: { match: ArenaView }) {
 					)}
 				</>
 			) : (
-				<p className="mt-1 text-talk text-muted">No verdict yet. The judge votes once, blind, after testing both candidates itself.</p>
+				<p className="mt-1 text-talk text-muted">No verdict yet.</p>
 			)}
 		</section>
 	);
@@ -372,9 +372,7 @@ function AdoptionBlock({ match }: { match: ArenaView }) {
 				</>
 			) : (
 				<p className="mt-1 text-talk text-muted">
-					{match.phase === "verdict"
-						? "Not reported yet. The coordinator records what it integrated after reviewing the revealed candidates."
-						: "Nothing can be adopted before the verdict."}
+					{match.phase === "verdict" ? "Not reported yet." : "Nothing can be adopted before the verdict."}
 				</p>
 			)}
 		</section>
@@ -565,7 +563,6 @@ export function ArenaPage() {
 				<div className="flex items-center justify-between gap-3">
 					<div className="min-w-0">
 						<PageTitle>Arena</PageTitle>
-						<p className="mt-1.5 hidden text-talk text-muted sm:block">Compare Foreman’s blind verdicts with the changes it integrated.</p>
 					</div>
 					<Button
 						type="button"
@@ -611,8 +608,7 @@ export function ArenaPage() {
 				) : loaded.items.length === 0 ? (
 					<EmptyState title="No Arena matches yet" visual={<Icon name="arena" size={28} className="text-subtle" />}>
 						<p className="mx-auto max-w-[54ch]">
-							Use <code className="code-chip">/foreman</code> with two or more workers. Matches appear here when your device syncs the
-							session.
+							Use <code className="code-chip">/foreman</code> with two or more workers.
 						</p>
 					</EmptyState>
 				) : (

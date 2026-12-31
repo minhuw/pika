@@ -1,6 +1,6 @@
 import { type FormEvent, useId, useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogFooter, DialogTitle } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
 import { Switch } from "../../components/ui/switch";
 import { FolderPathField, type FolderQuickRoot } from "../chrome/FolderPathField";
@@ -133,7 +133,6 @@ export function AgentSpawnDialog({
 		<Dialog open onOpenChange={(open) => !open && !busy && onCancel()}>
 			<DialogContent className="max-w-[460px]" data-agent-spawn-dialog="">
 				<DialogTitle>New Agent on {nodeName}</DialogTitle>
-				<DialogDescription>Start a managed pi session on {nodeName} with a custom directory or name.</DialogDescription>
 				<form onSubmit={(e) => void submit(e)} className="mt-3 space-y-3">
 					<div>
 						<label htmlFor={cwdId} className="block text-ui font-medium text-muted">
@@ -274,9 +273,9 @@ export function AgentSpawnDialog({
 											? "On for this session (explicit)."
 											: "Off for this session (explicit)."
 										: sandboxDefault === true
-											? "On by node default. Turning it off applies only to this session."
+											? "On by node default."
 											: sandboxDefault === false
-												? "Off by node default. Turning it on applies only to this session."
+												? "Off by node default."
 												: "Uses the node default for this session."}
 								</div>
 							</div>

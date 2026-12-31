@@ -267,10 +267,6 @@ export function RoomMembersRail({
 							<h3 className="text-meta font-medium text-subtle">Cloud Bots</h3>
 							<span className="tnum text-meta text-subtle">{sortedBots.length}</span>
 						</div>
-						<p className="mb-2 px-1 text-meta leading-[1.45] text-subtle">
-							Mention with <code className="code-chip">@slug</code> to wake. <code className="code-chip">@all</code> never wakes Bots;
-							logical room coordination is separate from physical checkouts.
-						</p>
 						<ul className="space-y-0.5">
 							{sortedBots.map((bot) => {
 								const paused = isBotPaused(bot);
@@ -325,9 +321,7 @@ export function RoomMembersRail({
 
 				{managed ? (
 					<div className="border-t border-line pt-3 text-meta leading-[1.5] text-subtle" data-imessage-managed-room-note="">
-						{room.kind === "workspace"
-							? "Members join and leave automatically when coding Agents are moved into or out of this Workspace."
-							: "Active coding Agents working on this Project join and leave automatically."}
+						{room.kind === "workspace" ? "Workspace" : "Project"}
 					</div>
 				) : (
 					<>

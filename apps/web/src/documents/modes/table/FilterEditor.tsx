@@ -138,7 +138,7 @@ export function FilterEditor({
 			onBlur={changes.finish}
 			onKeyDown={(event) => event.key === "Enter" && !isComposing(event) && changes.finish()}
 		>
-			{root.filters.length === 0 && <p className="text-muted">No conditions. Every row is shown.</p>}
+			{root.filters.length === 0 && <p className="text-muted">No conditions.</p>}
 			<Conditions group={root} path={[]} {...shared} />
 			<AddButtons group={root} path={[]} {...shared} />
 		</div>

@@ -136,16 +136,12 @@ describe("active sessions page", () => {
 		expect(rowIds().map((id) => row(id).getAttribute("aria-label"))).toEqual([null, null, null]);
 	});
 
-	it("explains how sessions appear when none are online", async () => {
+	it("keeps the enrollment action when no sessions are online", async () => {
 		mountActive();
 		const text = (await screen.findByText("No sessions online")).parentElement?.textContent ?? "";
-		for (const part of ["pi sessions connected to pika appear here while they run", "relay", "pika-node join"])
-			expect(text).toContain(part);
-		expect(
-			await screen.findByText(
-				"No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.",
-			),
-		).toBeTruthy();
+		expect(text).toContain("Enroll a machine with pika-node join (Settings → Nodes).");
+		expect(text).not.toContain("appear here");
+		expect(await screen.findByText("No messages yet.")).toBeTruthy();
 	});
 
 	it("polls sessions and messages every 3 seconds, and pauses while the tab is hidden", async () => {

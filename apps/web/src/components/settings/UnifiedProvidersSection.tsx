@@ -707,6 +707,13 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 			dirty={dirty}
 			saving={saveMutation.isPending}
 			disabled={busy}
+			leading={
+				dirty ? (
+					<span className="text-meta text-subtle" data-providers-sharing-scope="">
+						Saving sends API keys to Cloud Vault and every paired node.
+					</span>
+				) : undefined
+			}
 			onDiscard={handleDiscard}
 			discardLabel="Discard"
 			saveLabel="Save & Sync"
@@ -763,10 +770,6 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 				</div>
 			</div>
 
-			<p className="mt-1 text-meta text-muted">
-				Shared by Cloud and every paired node. Keys are encrypted on the server and sync to nodes automatically.
-			</p>
-
 			{!data.vaultConfigured && (
 				<div className="mt-3" data-providers-vault-warning="">
 					<Callout tone="yellow" title="PIKA_VAULT_KEY is not configured on the server">
@@ -800,7 +803,7 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 				<div className="min-h-0 flex-1 overflow-y-auto scroll-stable py-3" data-providers-list="">
 					{rows.length === 0 ? (
 						<p className="py-2 text-meta text-muted" data-providers-empty="">
-							No model providers configured yet. Add Magpie Gateway or a direct provider to enable models across Cloud and paired nodes.
+							No model providers configured yet.
 						</p>
 					) : (
 						<div className="space-y-3">
@@ -964,13 +967,6 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 												label="Base URL"
 												htmlFor={`${formId}-${idx}-url`}
 												className="min-w-0 sm:col-span-2"
-												hint={
-													<span data-provider-url-hint={idx}>
-														{row.kind === "magpie"
-															? "Gateway address, e.g. https://magpie.example.com or http://127.0.0.1:3425"
-															: "Endpoint address, e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1"}
-													</span>
-												}
 											>
 												<Input
 													id={`${formId}-${idx}-url`}
@@ -1157,7 +1153,6 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 										<Disclosure
 											variant="row"
 											title="Limits for Cloud"
-											subtitle="Context window and output caps for Cloud conversations"
 											open={row.limitsOpen}
 											onOpenChange={(open) => setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, limitsOpen: open } : r)))}
 											triggerAttrs={{ "data-provider-limits-toggle": String(idx) }}
@@ -1211,7 +1206,6 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 											<Disclosure
 												variant="row"
 												title={`Models (${row.models.length})`}
-												subtitle="Pinned model list, or auto-discovered when empty"
 												open={row.modelsOpen}
 												onOpenChange={(open) => setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, modelsOpen: open } : r)))}
 												triggerAttrs={{ "data-provider-models-toggle": String(idx) }}
@@ -1252,7 +1246,7 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 														</div>
 													) : (
 														<p className="text-meta text-subtle">
-															Leave empty to discover models automatically, or pin the models you use.
+															Leave empty to discover models automatically.
 														</p>
 													)}
 
@@ -1313,6 +1307,12 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 						</div>
 					)}
 				</div>
+
+				{!dirty && (
+					<p className="pb-2 text-meta text-subtle" data-providers-sharing-scope="">
+						Saving sends API keys to Cloud Vault and every paired node.
+					</p>
+				)}
 
 				{/* Add / Save / Clear actions row */}
 				<div className="flex flex-wrap items-center justify-between gap-2 border-y border-line py-2.5">
@@ -1414,11 +1414,10 @@ export function UnifiedProvidersSection({ onSynced, onFeedback, cloudEnabled = t
 						</span>
 					</span>
 				</div>
-				<p className="mt-0.5 text-meta text-subtle">Read-only. Paired nodes get these providers automatically when they connect.</p>
 
 				{nodes.length === 0 ? (
 					<p className="mt-2 border-y border-line py-2.5 text-meta text-muted" data-providers-nodes-empty="">
-						No nodes paired yet. Newly paired machines get these providers automatically when they connect.
+						No nodes paired yet.
 					</p>
 				) : (
 					<ul className="mt-2 divide-y divide-line border-t border-line" data-providers-nodes-table="">

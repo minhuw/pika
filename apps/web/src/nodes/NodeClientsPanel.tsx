@@ -706,7 +706,7 @@ export function NodeClientsPanel({ nodeId, nodeName, client, clientRole, support
 					<p className="mt-0.5 text-meta text-muted">
 						{hasPairV2
 							? `Browsers connected end-to-end to ${nodeName}.`
-							: "Approved devices connect end-to-end to this node. Approve new devices below or revoke access at any time."}
+							: "Approved devices connect end-to-end to this node."}
 					</p>
 				</div>
 				<div className="flex items-center gap-2">

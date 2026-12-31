@@ -260,9 +260,7 @@ export function SearchPage() {
 			</div>
 			<hr className="mt-5 mb-1 border-0 border-t border-line-strong" />
 			{!hasQuery ? (
-				<EmptyState title={api.publicView ? "Search published trajectories" : "Search every session"}>
-					Type to search prompts, answers, tool calls, results, and titles.
-				</EmptyState>
+				<EmptyState title={api.publicView ? "Search published trajectories" : "Search every session"} />
 			) : active.isPending ? (
 				<div className="py-3">
 					<SkeletonLines lines={4} />

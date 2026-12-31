@@ -164,7 +164,7 @@ function SortEditor({ schema, sorts, onChange }: { schema: TableSchema; sorts: r
 	const swap = (i: number) => onChange(sorts.map((item, at) => (at === i - 1 ? sorts[i]! : at === i ? sorts[i - 1]! : item)));
 	return (
 		<div className="flex w-[440px] max-w-full flex-col gap-2" data-sort-editor="">
-			{sorts.length === 0 && <p className="text-muted">Not sorted. The rows have the order you give them.</p>}
+			{sorts.length === 0 && <p className="text-muted">Not sorted.</p>}
 			{sorts.map((sort, i) => {
 				const column = schema.columns.find((item) => item.id === sort.columnId);
 				return (

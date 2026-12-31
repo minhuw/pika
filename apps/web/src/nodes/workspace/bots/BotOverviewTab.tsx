@@ -296,7 +296,7 @@ export function BotOverviewTab({
 				>
 					{visibleNeeds.length === 0 ? (
 						<p className="py-4 text-talk text-subtle" data-bot-needs-empty="">
-							All clear — nothing needs your attention.
+							All clear
 						</p>
 					) : (
 						<RowList as="ul">
@@ -545,7 +545,7 @@ export function BotOverviewTab({
 					>
 						{cloudConversations.length === 0 ? (
 							<p className="py-4 text-talk text-subtle" data-bot-conversations-empty="">
-								No Cloud conversations yet. Start a direct chat or trigger a schedule to see conversations here.
+								No Cloud conversations yet
 							</p>
 						) : (
 							<RowList>

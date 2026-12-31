@@ -147,7 +147,9 @@ describe("SandboxStatusPill popover", () => {
 		const onSetEnabled = vi.fn(async () => {});
 		render(<SandboxStatusPill sandbox={LOCKED} supported onSetEnabled={onSetEnabled} />);
 		fireEvent.click(screen.getByRole("button", { name: /Sandbox locked/i }));
-		expect(await screen.findByText(/Locked on by the exec floor/)).not.toBeNull();
+		const lockedNote = document.querySelector("[data-sandbox-locked-note]");
+		expect(lockedNote?.textContent).toContain("Locked on");
+		expect(lockedNote?.textContent).not.toContain("exec floor");
 		expect(screen.getByText("Exec floor (locked)")).not.toBeNull();
 		const toggle = screen.getByRole("switch", { name: /Command sandbox for this session/i });
 		expect(toggle.getAttribute("data-disabled")).toBe("");
@@ -314,7 +316,7 @@ describe("NodeSandboxSettingsPanel mutations", () => {
 		// toggling it writes that node's own default, and the button below pins the same value.
 		expect(sandboxSwitch.getAttribute("aria-checked")).toBe("true");
 		expect(sandboxSwitch.getAttribute("data-disabled")).toBeNull();
-		expect(screen.getByText(/follow the platform default/)).not.toBeNull();
+		expect(document.querySelector("[data-sandbox-action='set-node-default']")).not.toBeNull();
 		// "Set this node's own default" writes the displayed value (true), never a silent OFF.
 		fireEvent.click(screen.getByRole("button", { name: /Set this node's own default/i }));
 		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { enabled: true }));

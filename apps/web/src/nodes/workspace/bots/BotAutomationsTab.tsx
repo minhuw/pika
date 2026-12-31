@@ -1182,7 +1182,7 @@ export function BotAutomationsTab({
 
 					{webhooks.length === 0 ? (
 						<p className="py-4 text-talk text-subtle" data-bot-webhooks-empty="">
-							No signed webhooks configured. Matching signed deliveries enqueue directly into Cloud outbox with ingest-time event filtering.
+							No signed webhooks configured
 						</p>
 					) : (
 						<RowList as="ul">

@@ -169,7 +169,7 @@ export function BrowserModeSidebar({
 				<ModeSidebarSectionCard title="Pinned elements" sectionAttr="data-browser-pins-section" count={pinnedElements.length}>
 					{pinnedElements.length === 0 ? (
 						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pins-empty="">
-							No pinned elements yet. Use Pin Element to inspect the page.
+							No pinned elements yet.
 						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">

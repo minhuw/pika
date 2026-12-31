@@ -4,7 +4,7 @@ import * as v from "valibot";
 import { cn } from "../../../components/ui";
 import { Button } from "../../../components/ui/button";
 import { Checkbox } from "../../../components/ui/checkbox";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from "../../../components/ui/dialog";
 import { Field, firstFieldError, firstFormError } from "../../../components/ui/form-field";
 import { Input } from "../../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
@@ -172,9 +172,6 @@ export function NewBotDialog({
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent className="max-w-[500px] overflow-x-hidden rounded-md" data-new-bot-dialog="">
 				<DialogTitle>New bot</DialogTitle>
-				<DialogDescription>
-					Create a Cloud Bot with a bounded <code className="code-chip">SOUL.md</code> persona, an IAM preset, and optional project access.
-				</DialogDescription>
 
 				{cloudUnavailable && (
 					<p

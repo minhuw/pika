@@ -3040,24 +3040,24 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 							}
 						>
 							<div className={cn("flex flex-wrap items-center justify-between gap-2", "text-ui")}>
-								<span>
-									{restart ? (
-										<>
-											Stopped {formatDateTime(restart.at)}.
-											{restart.doing ? ` Last step: ${restart.doing}${/[.?!…]$/.test(restart.doing) ? "" : "."}` : ""} A tool call that was
-											open is not run again by itself.
-										</>
-									) : isConversation ? (
-										"Send a message or click Continue to resume."
-									) : (
-										<>
-											{liveThread?.hostExit
-												? `Worker exited${liveThread.hostExit.code !== null ? ` with code ${liveThread.hostExit.code}` : ""}${liveThread.hostExit.signal ? ` (${liveThread.hostExit.signal})` : ""}. `
-												: ""}
-											Pending tool calls were not auto-replayed to protect against duplicate side effects.
-										</>
-									)}
-								</span>
+								{!isConversation || restart ? (
+									<span>
+										{restart ? (
+											<>
+												Stopped {formatDateTime(restart.at)}.
+												{restart.doing ? ` Last step: ${restart.doing}${/[.?!…]$/.test(restart.doing) ? "" : "."}` : ""} A tool call that was
+												open is not run again by itself.
+											</>
+										) : (
+											<>
+												{liveThread?.hostExit
+													? `Worker exited${liveThread.hostExit.code !== null ? ` with code ${liveThread.hostExit.code}` : ""}${liveThread.hostExit.signal ? ` (${liveThread.hostExit.signal})` : ""}. `
+													: ""}
+												Pending tool calls were not auto-replayed to protect against duplicate side effects.
+											</>
+										)}
+									</span>
+								) : null}
 								<span className="flex items-center gap-2">
 									<Button
 										type="button"
@@ -3149,13 +3149,11 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 								agentName={agentLabel(agent, home)}
 								attaching={attaching}
 								emptyMessage={
-									isConversation
-										? runState === "hibernated"
-											? "This conversation is hibernated. Send a message below to wake it."
-											: "Send a message below to begin."
-										: runState === "hibernated"
-											? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
-											: "Send a prompt below to start working with this agent."
+									runState === "hibernated"
+										? isConversation
+											? "This conversation is hibernated."
+											: "This session is hibernated."
+										: "No messages yet."
 								}
 								pendingWakingLabel={isConversation ? "Waking conversation…" : "Waking agent…"}
 								pendingThinkingLabel="Thinking…"

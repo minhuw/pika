@@ -370,7 +370,7 @@ export function Sidebar({
 						{isSearching
 							? `Nothing matches “${search.trim()}”.`
 							: restingCount === 0
-								? "No rooms or relay messages yet. Create a room or pick a session above to send a direct relay message."
+								? "No rooms or relay messages yet."
 								: "No matching conversations."}
 					</div>
 				) : (

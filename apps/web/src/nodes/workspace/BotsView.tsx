@@ -619,10 +619,6 @@ export function BotsCanvas({
 							) : (
 								<>
 									<h2 className="text-heading font-semibold text-ink">{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}</h2>
-									<p className="text-talk text-muted">
-										Cloud Bots with a bounded <code className="code-chip">SOUL.md</code> persona, IAM presets, schedules, ingest-filtered
-										webhooks, and direct Cloud conversations.
-									</p>
 									<div className="pt-1">
 										<Button type="button" size="md" onClick={() => setCreateOpen(true)} data-empty-new-bot="">
 											<Plus {...uiIcon(14)} />
@@ -723,6 +719,7 @@ export function BotsCanvas({
 					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, undefined) : undefined}
 					onConnectProvider={onConnectProvider ? (providerId) => onConnectProvider(hostNode?.info.id ?? "cloud", providerId) : undefined}
 					onSpawnChat={onSpawnBotChat ? (input) => onSpawnBotChat(hostNode?.info.id ?? "cloud", bot.id, input) : undefined}
+					onOpenIdentity={() => onSelectTab("identity")}
 				/>
 			)}
 

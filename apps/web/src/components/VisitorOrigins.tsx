@@ -103,7 +103,7 @@ function VisitorData({ data }: { data: import("../lib/api").VisitorOrigins }) {
 				</div>
 			</dl>
 			{data.views === 0 && (
-				<EmptyState title="No views yet">Public gallery and trajectory views will appear here after they are recorded.</EmptyState>
+				<EmptyState title="No views yet" />
 			)}
 			<div className="mt-6 grid gap-8 lg:grid-cols-2">
 				<Breakdown title="Countries" rows={data.countries.map((row) => ({ ...row, name: countryName(row.country) }))} />

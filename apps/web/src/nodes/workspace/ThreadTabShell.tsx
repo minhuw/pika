@@ -807,7 +807,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									autoFocus={isDraft && !compact}
 									error={isDraft ? draftController.error : undefined}
 									{...(isDraft ? { onDismissError: () => draftController.setError(undefined) } : {})}
-									placeholder={isDraft ? (compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…") : undefined}
+									placeholder={isDraft ? "Ask anything…" : undefined}
 									onSubmit={handleSubmit}
 									modelPreferences={isDraft ? draftController.prefs : ctrl.modelPrefs}
 									onModelPreferencesChange={isDraft ? draftController.setPrefs : ctrl.setModelPrefs}

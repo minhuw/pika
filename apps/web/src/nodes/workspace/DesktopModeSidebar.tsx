@@ -214,7 +214,7 @@ export function DesktopModeSidebar({
 				<ModeSidebarSectionCard title="Snapshots" sectionAttr="data-desktop-snapshots-section" count={snapshots.length}>
 					{snapshots.length === 0 ? (
 						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-snapshots-empty="">
-							No snapshots yet. Use Attach Frame or Crop Region.
+							No snapshots yet.
 						</p>
 					) : (
 						<ul className="space-y-0.5 py-1">

@@ -182,7 +182,6 @@ const VIEWS = [
 			});
 			await click(page, "[data-cloud-tools-trigger]");
 			await ready(page, "[data-cloud-tools-popover]", 10_000);
-			await ready(page, "[data-cloud-tools-caption]", 5_000);
 			await ready(page, "[data-cloud-service-tier]", 8_000);
 			await ready(page, "[data-cloud-language-picker]", 8_000);
 			await page.waitForTimeout(600);

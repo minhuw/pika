@@ -321,7 +321,8 @@ describe("session list", () => {
 		renderList(list, path);
 		const empty = (await screen.findByText(heading, {}, firstRender)).closest<HTMLElement>("[data-state=empty]")!;
 		if (firstRun) {
-			expect(empty.textContent).toContain("Enroll a machine with pika-node join (Settings → Nodes). Sessions appear here as they run.");
+			expect(empty.textContent).toContain("Enroll a machine with pika-node join (Settings → Nodes).");
+			expect(empty.textContent).not.toContain("Sessions appear here");
 			expect(empty.querySelector("code")?.textContent).toBe("pika-node join");
 			expect(empty.querySelector("svg[data-pika-logo]")).not.toBeNull();
 		} else {

@@ -1016,6 +1016,11 @@ export function ModelPickerPopover({
 		sections.recentRows.length > 0 ||
 		sections.configuredGroups.length > 0 ||
 		sections.unconfiguredGroups.length > 0;
+	const showUnconfiguredCta =
+		!isSearching &&
+		sections.configuredGroups.length === 0 &&
+		sections.favoriteRows.length === 0 &&
+		sections.recentRows.length === 0;
 
 	const headerClean = previewRow
 		? cleanModelLabel(
@@ -1134,25 +1139,22 @@ export function ModelPickerPopover({
 						className={cn("no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5", !lockSplitGeometry && "max-h-[340px]")}
 						data-model-picker-list=""
 					>
-						{!hasAnyCatalogMatches && (
+						{!hasAnyCatalogMatches && !(providers.length === 0 && showUnconfiguredCta) && (
 							<div className="px-3 py-5 text-center text-meta text-subtle" data-model-picker-empty="">
 								{providers.length === 0 ? "No provider models loaded." : "No matching models."}
 							</div>
 						)}
 
-						{!isSearching &&
-							sections.configuredGroups.length === 0 &&
-							sections.favoriteRows.length === 0 &&
-							sections.recentRows.length === 0 && (
+						{showUnconfiguredCta && (
 								<div className="mb-1.5 rounded-sm bg-soft px-3 py-2.5" data-model-picker-unconfigured-cta="">
 									<div className="text-meta font-medium text-ink">
 										{modelsError ? "Could not load models" : "No model providers configured"}
 									</div>
-									<p className="mt-0.5 text-meta text-muted" data-model-picker-error={modelsError ? "" : undefined}>
-										{modelsError
-											? modelsError
-											: "Configure model providers once in Settings to sync models across Cloud and all paired nodes."}
-									</p>
+									{modelsError && (
+										<p className="mt-0.5 text-meta text-muted" data-model-picker-error="">
+											{modelsError}
+										</p>
+									)}
 									<div className="mt-2 flex flex-wrap items-center gap-1.5">
 										{modelsError && onRetryModels && (
 											<Button

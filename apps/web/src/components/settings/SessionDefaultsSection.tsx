@@ -139,9 +139,6 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 			<h2 id="client-defaults-title" className="text-ui font-semibold text-ink">
 				New session defaults
 			</h2>
-			<p className="mt-0.5 text-meta text-muted">
-				Preselected model, reasoning effort, and service tier when starting a new Agent or Conversation.
-			</p>
 
 			<div className="mt-3 border-t border-line">
 				{/* Default Model & Favorites */}
@@ -149,11 +146,9 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 					<div className="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
 						<div className="min-w-0 flex-1">
 							<div className="text-ui font-medium text-ink">Default model</div>
-							<div className="text-meta text-muted">
-								{choices.length > 0
-									? "Choose a default model or star quick-pick favorites."
-									: "Connect a node or configure Magpie below to browse available models."}
-							</div>
+							{choices.length === 0 && (
+								<div className="text-meta text-muted">Connect a node or configure Magpie below to browse available models.</div>
+							)}
 						</div>
 						<Button
 							type="button"
@@ -212,7 +207,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 								type="search"
 								value={filter}
 								onChange={(event) => setFilter(event.target.value)}
-								placeholder="Filter models or star favorites…"
+								placeholder="Filter models…"
 								aria-label="Filter models"
 								data-default-model-filter=""
 								className="font-sans"
@@ -272,7 +267,6 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
 					<div className="min-w-0 flex-1">
 						<div className="text-ui font-medium text-ink">Thinking effort</div>
-						<div className="text-meta text-muted">Adjustable per agent or conversation in the bottom composer.</div>
 					</div>
 					<ToggleGroup
 						size="sm"
@@ -295,7 +289,6 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
 					<div className="min-w-0 flex-1">
 						<div className="text-ui font-medium text-ink">Service tier</div>
-						<div className="text-meta text-muted">Speed vs. cost preference when supported by the provider.</div>
 					</div>
 					<ToggleGroup
 						size="sm"

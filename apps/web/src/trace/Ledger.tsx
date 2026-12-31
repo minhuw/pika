@@ -715,8 +715,8 @@ function KindMenu({
 					);
 				})}
 			</div>
-			<div className="flex items-end pt-2 border-t border-line">
-				{filter.families.length > 0 ? (
+			{filter.families.length > 0 && (
+				<div className="flex items-end pt-2 border-t border-line">
 					<Button
 						variant="ghost"
 						size="sm"
@@ -730,10 +730,8 @@ function KindMenu({
 					>
 						Show every kind
 					</Button>
-				) : (
-					<p className="flex h-7 items-center px-2 text-meta text-muted">Tick kinds to show only their records.</p>
-				)}
-			</div>
+				</div>
+			)}
 		</div>
 	);
 }

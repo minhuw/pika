@@ -238,11 +238,9 @@ export function NodeSandboxSettingsPanel({
 					description={
 						invalidSetting
 							? "This node's setting is invalid, so changes are blocked and new sessions follow the platform default. Fix the setting on the node to change it here."
-							: followsPlatform
-								? "New sessions on this node follow the platform default, which is on for macOS and Linux. Set this node's own default to change it."
-								: overrideFilePresent
-									? "An operator override file is pinning this node's default. Clear it below to change the default here."
-									: "New sessions on this node start with the command sandbox on or off, as set here. Each session can still change it."
+							: overrideFilePresent
+								? "An operator override file is pinning this node's default. Clear it below to change the default here."
+								: undefined
 					}
 					right={
 						<span className="flex shrink-0 items-center gap-2">
@@ -314,7 +312,6 @@ export function NodeSandboxSettingsPanel({
 				panelAttrs={{ "data-sandbox-ladder": "" }}
 			>
 				<div className="space-y-1" data-sandbox-precedence="">
-					<p className="text-meta text-subtle">The first that applies wins.</p>
 					{ladderLevels.map((level) => {
 						const isWinning = level === winning;
 						const meta = LADDER_META[level];
@@ -344,7 +341,6 @@ export function NodeSandboxSettingsPanel({
 						<div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-2">
 							<span className="min-w-0">
 								<span className="block text-ui font-medium text-ink">Operator override file</span>
-								<span className="block text-meta text-muted">Pins the default for new sessions until cleared.</span>
 								{overrideFilePath && <span className="mt-0.5 block font-mono text-meta break-all text-subtle">{overrideFilePath}</span>}
 							</span>
 							<Button

@@ -48,7 +48,6 @@ export function LicensesSection() {
 			<RowList>
 				<Row
 					title="Third-party licenses"
-					description="Licenses of the fonts and components included in pika."
 					right={
 						<Button
 							type="button"

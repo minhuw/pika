@@ -3,7 +3,7 @@ import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react"
 import { Icons, uiIcon } from "../../components/icons";
 import { Button, IconButton } from "../../components/ui/button";
 import { Combobox, ComboboxInput, ComboboxItem, ComboboxList } from "../../components/ui/combobox";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogTitle } from "../../components/ui/dialog";
 import { Pressable } from "../../components/ui/pressable";
 import { cn } from "../../components/ui/utils";
 import { homePath } from "../client";
@@ -348,9 +348,6 @@ function FolderPickerDialogBody({
 			<div className="flex items-start justify-between gap-2 border-b border-line px-4 pt-3.5 pb-2.5">
 				<div className="min-w-0">
 					<DialogTitle>{title ?? `Browse folders on ${nodeName}`}</DialogTitle>
-					<DialogDescription className="mt-0.5 text-talk">
-						Click a folder to highlight, double-click or press Enter to open.
-					</DialogDescription>
 				</div>
 				<DialogClose
 					render={<Button type="button" variant="ghost" size="sm" className="h-6 w-6 px-0 text-muted hover:text-ink" aria-label="Close" />}
@@ -602,11 +599,11 @@ function FolderPickerDialogBody({
 							) : (
 								<>
 									<p className="mt-1.5 text-talk font-medium text-ink">No subfolders</p>
-									<p className="mt-0.5 text-talk text-muted">
-										{hiddenCount > 0 && !effectiveShowHidden
-											? `${hiddenCount} hidden ${hiddenCount === 1 ? "folder is" : "folders are"} hidden.`
-											: "You can select this directory directly."}
-									</p>
+									{hiddenCount > 0 && !effectiveShowHidden && (
+										<p className="mt-0.5 text-talk text-muted">
+											{`${hiddenCount} hidden ${hiddenCount === 1 ? "folder is" : "folders are"} hidden.`}
+										</p>
+									)}
 									{hiddenCount > 0 && !effectiveShowHidden && (
 										<Button type="button" variant="outline" size="sm" className="mt-2.5" onClick={() => setShowHidden(true)}>
 											Show hidden folders

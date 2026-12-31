@@ -342,7 +342,7 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state 
 			/>,
 		);
 		const draftInput = draftView.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
-		expect(draftInput.placeholder).toContain("/ for commands");
+		expect(draftInput.placeholder).toBe("Ask anything…");
 		fireEvent.change(draftInput, { target: { value: "/herd", selectionStart: 5 } });
 		const draftPopup = document.querySelector("[data-composer-autocomplete='slash']")!;
 		expect(draftPopup).not.toBeNull();

@@ -476,7 +476,7 @@ export function NodesSettingsSection({
 							{!restricted && (
 								<Row
 									title="Agents can read trajectories"
-									description="Off by default. Allows agents on this node to search and read prior sessions (credentials scrubbed)."
+									description="Allows agents on this node to search and read prior sessions (credentials scrubbed)."
 									right={
 										<div data-read-access={readChecked ? "on" : "off"}>
 											<Switch
@@ -492,7 +492,7 @@ export function NodesSettingsSection({
 							{!restricted && documentsEnabled && activeNode.documentAccess !== undefined && (
 								<Row
 									title="Agents can use documents"
-									description="Off by default. Allows agents on this node to read, create, and edit all your documents and to answer comments."
+									description="Allows agents on this node to read, create, and edit all your documents and to answer comments."
 									right={
 										<div data-document-access={documentsChecked ? "on" : "off"}>
 											<Switch
@@ -530,9 +530,6 @@ export function NodesSettingsSection({
 
 					<div>
 						<h3 className="text-ui font-semibold text-ink">Management</h3>
-						<p className="mt-1 text-meta text-muted" data-node-providers-sync-note="">
-							Model providers sync automatically from Settings › Models &amp; Providers.
-						</p>
 						<RowList topBorder className="mt-3">
 							<div>
 								<Disclosure
@@ -659,7 +656,6 @@ export function NodesSettingsSection({
 								<Row
 									stackOnMobile
 									title="Tools"
-									description="Channel diagnostics or clone a repository onto this node."
 									right={
 										<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 											<Button
@@ -766,11 +762,11 @@ export function NodesSettingsSection({
 					<h2 id="nodes-fleet-title" className="text-ui font-semibold text-ink">
 						Paired fleet
 					</h2>
-					<p className="mt-0.5 text-meta text-muted tnum">
-						{items.length > 0
-							? `${onlineCount} of ${items.length} ${items.length === 1 ? "node" : "nodes"} online · click a node to manage permissions, clients, or tools.`
-							: "Machines paired to your Pika account automatically pull synced tenant model providers on connect."}
-					</p>
+					{items.length > 0 && (
+						<p className="mt-0.5 text-meta text-muted tnum">
+							{onlineCount} of {items.length} {items.length === 1 ? "node" : "nodes"} online
+						</p>
+					)}
 				</div>
 				{restricted && desktopBridge && manageInBrowserUrl ? (
 					<Button
@@ -834,10 +830,7 @@ export function NodesSettingsSection({
 					<ErrorState error={nodesQuery.error} onRetry={() => void nodesQuery.refetch()} />
 				</div>
 			) : items.length === 0 ? (
-				<EmptyState title="No nodes paired yet">
-					Click <strong className="text-ink">Add Node</strong> to generate a one-time join ticket and enroll a Mac or Linux machine with{" "}
-					<code className="code-chip">pika-node join</code>.
-				</EmptyState>
+				<EmptyState title="No nodes paired yet" />
 			) : (
 				<ul className="mt-3 divide-y divide-line border-t border-line" data-node-list="">
 					{items.map((node) => {

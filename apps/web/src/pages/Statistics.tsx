@@ -707,8 +707,7 @@ function StatisticsData({
 				<div className="min-w-0">
 					{empty ? (
 						<EmptyState title="No activity in this range">
-							Try a longer range{data.excludeUnpublished ? " or include unpublished trajectories" : ""}. Usage will appear as trajectories
-							are uploaded.
+							Try a longer range{data.excludeUnpublished ? " or include unpublished trajectories" : ""}.
 						</EmptyState>
 					) : (
 						<UsageChart daily={daily} split={split} onSplit={onSplit} report={current} series={series} />
@@ -796,16 +795,10 @@ export function StatisticsPage() {
 				<div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
 					<div className="min-w-0">
 						<PageTitle>Statistics</PageTitle>
-						{view === "usage" ? (
+						{view === "usage" && (
 							<p className="tnum mt-1.5 text-talk text-muted" data-usage-range="">
 								{data ? `${formatDateRange(data.from, data.to)} · ${plural(data.daily.length, "UTC day")}` : "Dates are UTC days"}
 							</p>
-						) : view === "system" ? (
-							<p className="mt-1.5 text-talk text-muted">
-								Owner-only DO SQLite runway, R2 efficiency, QueryTag hot paths, WebSocket &amp; WebRTC accounting, and gross USD estimates.
-							</p>
-						) : (
-							<p className="mt-1.5 text-talk text-muted">Owner-only public gallery and trajectory traffic over the last 30 UTC days.</p>
 						)}
 					</div>
 					<div className="flex flex-wrap items-center gap-2">

@@ -8,7 +8,6 @@ import { MAX_TEXT_BYTES, RELAY_EVENTS_KEY, reasonMessage, sessionLabel, targetLa
 import { sendRelayIdempotent } from "../lib/relaySend";
 import type { OnlineSession } from "../lib/types";
 import { Icon } from "./icons";
-import { KeycapGroup } from "./Keycap";
 import { Button, Callout, Checkbox, cn, Dialog, DialogContent, DialogTitle, Textarea } from "./ui";
 
 type Result = { status: "delivered" | "queued" | "rejected"; text: string };
@@ -163,7 +162,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 							void send();
 						}}
 						rows={5}
-						placeholder="Write a message. The session gets it as a new turn, marked as coming from you in the web UI."
+						placeholder="Write a message…"
 						aria-invalid={tooLong}
 						className="mt-3 block w-full resize-y rounded-sm border border-line-strong bg-page px-3 py-2 text-talk outline-none placeholder:text-subtle focus-visible:border-blue-glyph"
 					/>
@@ -174,11 +173,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 							Urgent
 							<span className="text-meta text-muted">(interrupts a busy session)</span>
 						</label>
-						<span className="ml-auto inline-flex items-center gap-1.5 text-meta text-muted">
-							<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
-							<span>to send</span>
-						</span>
-						<span className="inline-flex gap-2">
+						<span className="ml-auto inline-flex gap-2">
 							<Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
 								Close
 							</Button>

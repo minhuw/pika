@@ -221,7 +221,6 @@ export function NewWorktreeDialog({
 		<Dialog open onOpenChange={(open) => !open && !busy && onCancel()}>
 			<DialogContent data-dialog="new-worktree">
 				<DialogTitle>New worktree of {projectName}</DialogTitle>
-				<DialogDescription>A new branch, checked out in a folder of its own.</DialogDescription>
 				<label className={LABEL} htmlFor={`${id}-name`}>
 					Branch
 				</label>

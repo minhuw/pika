@@ -194,9 +194,6 @@ export function NewRoomDialog({
 								))}
 							</SelectContent>
 						</Select>
-						<p className="mt-1 text-meta leading-[1.45] text-subtle">
-							Multiple rooms can belong to the same Project. Room membership is strictly logical and never auto-pruned.
-						</p>
 					</div>
 
 					<fieldset className="min-w-0">

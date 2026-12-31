@@ -66,7 +66,6 @@ function stubComposer(): ComposerController {
 		canSend: false,
 		sendFeedback: null,
 		selectedMentions: new Set(),
-		mentionHint: "History only unless @mentioned",
 		activeMentionMatch: null,
 		mentionCandidates: [],
 		activeMentionIndex: 0,
@@ -82,7 +81,7 @@ function stubComposer(): ComposerController {
 }
 
 describe("Chatrooms phone (<640px) layout invariants", () => {
-	it("puts the Composer Notify popover on a single sideways-scrolling line below 640px with the hint kept quietly at rest while keeping 44px chips", () => {
+	it("puts the Composer Notify popover on a single sideways-scrolling line below 640px without a permanent footer while keeping 44px chips", () => {
 		const { container } = render(
 			<Composer
 				selection={{ kind: "room", room: "ws-graphite" }}
@@ -116,8 +115,7 @@ describe("Chatrooms phone (<640px) layout invariants", () => {
 			expect(chip.className).toContain("max-sm:shrink-0");
 		}
 
-		const hint = document.querySelector<HTMLElement>("[data-imessage-mention-hint]");
-		expect(hint).not.toBeNull();
+		expect(document.querySelector("[data-imessage-mention-hint]")).toBeNull();
 	});
 
 	it("puts the Inspector room Notify bar on a single sideways-scrolling line below 640px with 44px chips", async () => {

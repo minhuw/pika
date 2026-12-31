@@ -752,6 +752,10 @@ describe("BotsCanvas 4-tab workspace", () => {
 		render(<BotsCanvas {...pausedProps} />);
 		const pausedBanner = q("[data-bot-chat-paused]")!;
 		expect(pausedBanner.textContent).toContain("is paused");
+		const resumeIdentity = pausedBanner.querySelector<HTMLButtonElement>("[data-bot-chat-resume-identity]")!;
+		expect(resumeIdentity.textContent).toBe("Resume in Identity");
+		fireEvent.click(resumeIdentity);
+		expect(pausedProps.onSelectTab).toHaveBeenCalledWith("identity");
 	});
 
 	it("prevents stale open live needs from overwriting server-resolved needs", () => {

@@ -113,6 +113,7 @@ export interface BotChatTabProps {
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
 	onRequestMoveMachine?: () => void;
 	hasOtherOnlineNodes?: boolean;
+	onOpenIdentity?: () => void;
 }
 
 /** Finds the best matching provider ID for a bare model ID (preferring configured providers). */
@@ -349,6 +350,7 @@ export function BotChatTab({
 	availableCommands,
 	onConnectProvider,
 	onSpawnChat,
+	onOpenIdentity,
 }: BotChatTabProps) {
 	const api = useContext(ApiContext);
 	const cloudApi = useMemo(() => cloudClient ?? (api ? new CloudApiClient(api) : null), [api, cloudClient]);
@@ -836,7 +838,7 @@ export function BotChatTab({
 		disabled: paused,
 		error: chatError,
 		onDismissError: () => setChatError(undefined),
-		placeholder: paused ? `${bot.name} is paused — resume to send messages` : `Message ${bot.name}…`,
+		placeholder: paused ? "Paused" : `Message ${bot.name}…`,
 		modelPreferences: prefs,
 		onModelPreferencesChange: setPrefs,
 	};
@@ -927,7 +929,16 @@ export function BotChatTab({
 
 			{paused && (
 				<div role="status" className="shrink-0 border-b border-line bg-yellow-soft px-4 py-2 text-meta text-yellow" data-bot-chat-paused="">
-					<div className="mx-auto max-w-chat">{sanitize(bot.name)} is paused. Resume the bot in Identity to start new turns.</div>
+					<div className="mx-auto flex max-w-chat flex-wrap items-center gap-2">
+						<span>{sanitize(bot.name)} is paused.</span>
+						{onOpenIdentity ? (
+							<Button type="button" variant="ghost" size="xs" onClick={onOpenIdentity} data-bot-chat-resume-identity="">
+								Resume in Identity
+							</Button>
+						) : (
+							<span>Resume in Identity.</span>
+						)}
+					</div>
 				</div>
 			)}
 

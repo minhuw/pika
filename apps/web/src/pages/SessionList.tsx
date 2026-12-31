@@ -660,7 +660,7 @@ export function SessionListPage() {
 				"No projects have been published yet."
 			) : (
 				<>
-					Enroll a machine with <code className="code-chip">pika-node join</code> (Settings → Nodes). Sessions appear here as they run.
+					Enroll a machine with <code className="code-chip">pika-node join</code> (Settings → Nodes).
 				</>
 			)}
 		</EmptyState>

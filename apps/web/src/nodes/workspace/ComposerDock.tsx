@@ -134,9 +134,9 @@ export const HUD_SIDE_LEAVE_CLOSE_DELAY_MS = 260;
 export const HUD_POPOVER_LEAVE_CLOSE_DELAY_MS = 240;
 export const HUD_CLICK_AFTER_HOVER_GUARD_MS = 450;
 
-const DELIVERY_OPTIONS: readonly { mode: ComposerDeliveryMode; label: string; hint: string }[] = [
-	{ mode: "steer", label: "Steer", hint: "Redirect current turn" },
-	{ mode: "follow_up", label: "Follow up", hint: "Queue after turn" },
+const DELIVERY_OPTIONS: readonly { mode: ComposerDeliveryMode; label: string }[] = [
+	{ mode: "steer", label: "Steer" },
+	{ mode: "follow_up", label: "Follow up" },
 ];
 
 const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> = {
@@ -1214,17 +1214,7 @@ export const ComposerDock = memo(function ComposerDock({
 
 	const computedPlaceholder =
 		placeholder ??
-		(running
-			? delivery === "steer"
-				? compact
-					? "Steer agent…"
-					: "Steer the agent, or type @file…"
-				: compact
-					? "Queue follow-up…"
-					: "Queue a follow-up message…"
-			: compact
-				? "Ask anything…"
-				: "Ask anything, @ to mention files, / for commands…");
+		(running ? (delivery === "steer" ? "Steer agent…" : "Queue follow-up…") : "Ask anything…");
 
 	const tierTriggerCommon =
 		!compact && effectiveTierForModel !== "standard"
@@ -1604,12 +1594,11 @@ export const ComposerDock = memo(function ComposerDock({
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
 									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 								</DropdownMenuTrigger>
-								<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[215px]">
+								<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[140px]">
 									{DELIVERY_OPTIONS.map((opt) => (
 										<DropdownMenuItem key={opt.mode} onClick={() => setDelivery(opt.mode)} data-delivery-option={opt.mode}>
 											<MenuCheckIcon active={delivery === opt.mode} />
 											<span className={cn("shrink-0", delivery === opt.mode && "font-medium")}>{opt.label}</span>
-											<DropdownMenuHint className="ml-auto">{opt.hint}</DropdownMenuHint>
 										</DropdownMenuItem>
 									))}
 								</DropdownMenuContent>
@@ -1812,7 +1801,7 @@ export const ComposerDock = memo(function ComposerDock({
 
 					{offlineDraft && (
 						<div className="px-3 pt-2 text-meta text-muted" role="status" data-composer-offline="">
-							Offline. You can send this draft when the machine reconnects.
+							Offline.
 						</div>
 					)}
 					{placeUnkept && images.length === 0 && (

@@ -341,9 +341,6 @@ export function AppearanceSection({
 					Appearance
 				</h2>
 			)}
-			<p className={hideHeading ? "text-meta text-muted" : "mt-0.5 text-meta text-muted"}>
-				Applies immediately. System follows your operating system setting.
-			</p>
 			<RadioGroup
 				value={pref}
 				onValueChange={(next) => choose(next as ThemePreference)}
@@ -477,7 +474,7 @@ export function PublishingDataSection({
 						<ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
 					</div>
 				) : settings.data.projects.length === 0 ? (
-					<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
+					<EmptyState title="No projects yet" />
 				) : (
 					<ul className="mt-3 border-t border-line">
 						{filteredProjects.map((entry) => {
@@ -581,7 +578,6 @@ export function PublishingDataSection({
 			<AdoptLocalProjectsSection candidates={adoptCandidates.data?.candidates ?? []} onAdopted={setNotice} />
 
 			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-meta text-muted">
-				<span>Public traffic &amp; visitor origins live in Statistics.</span>
 				{onOpenStatisticsVisitors ? (
 					<Button
 						type="button"

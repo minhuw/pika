@@ -2053,7 +2053,6 @@ function WorkspaceGroupView(props: ViewProps) {
 			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0 && ungrouped.length === 0} />
 			{!filter && workspaces.length === 0 && (
 				<div className="rounded-sm border border-line p-3 text-meta text-subtle" data-no-workspaces="">
-					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
 						<Pressable
 							type="button"

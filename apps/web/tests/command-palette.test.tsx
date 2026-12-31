@@ -151,7 +151,7 @@ describe("CommandPalette shortcut and navigation", () => {
 		fireEvent.click(q<HTMLButtonElement>("[data-palette-toggle]")!);
 		await waitFor(() => expect(paletteOpen()).toBe(true));
 		await waitFor(() => expect(document.activeElement).toBe(input()));
-		expect(screen.getByText("↑↓ Navigate · ↵ Open · Esc Close")).toBeTruthy();
+		expect(screen.queryByText("↑↓ Navigate · ↵ Open · Esc Close")).toBeNull();
 
 		pressCmndK({ meta: false, ctrl: true });
 		await waitFor(() => expect(paletteOpen()).toBe(true));

@@ -129,7 +129,6 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 					<RowList>
 						<Row
 							title="Auto-install policy"
-							description="Controls how Pika installs bundled language servers when opening supported files."
 							right={
 								<SegmentedControl
 									label="Auto-install policy"
@@ -149,7 +148,6 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 
 						<Row
 							title="Idle shutdown"
-							description="Stop inactive language servers after this many minutes without edits or queries."
 							right={
 								<SegmentedControl
 									label="Idle shutdown"
@@ -169,7 +167,6 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 
 						<Row
 							title="Concurrent server limit"
-							description="Maximum active language server instances on this node (agents always take memory priority)."
 							right={
 								<SegmentedControl
 									label="Concurrent server limit"

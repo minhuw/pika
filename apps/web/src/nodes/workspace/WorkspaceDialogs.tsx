@@ -43,7 +43,7 @@ function WorkspaceDialogShell(props: {
 	dialogKey: string;
 	maxWidth?: string;
 	title: string;
-	description: ReactNode;
+	description?: ReactNode;
 	busy: boolean;
 	error: string | null;
 	submitLabel: string;
@@ -81,7 +81,7 @@ function WorkspaceDialogShell(props: {
 		<Dialog open onOpenChange={(open) => !open && !props.busy && props.onCancel()}>
 			<DialogContent className={props.maxWidth ?? "max-w-[420px]"} data-dialog={props.dialogKey}>
 				<DialogTitle>{props.title}</DialogTitle>
-				<DialogDescription>{props.description}</DialogDescription>
+				{props.description && <DialogDescription>{props.description}</DialogDescription>}
 				{props.isForm ? (
 					<form
 						className="mt-4 space-y-3"
@@ -123,7 +123,6 @@ export function CreateWorkspaceDialog({
 		<WorkspaceDialogShell
 			dialogKey="create-workspace"
 			title="New Workspace"
-			description="Group coding Agents across projects and machines with an automatic shared Chatroom."
 			busy={busy}
 			error={error}
 			submitLabel={busy ? "Creating…" : "Create Workspace"}

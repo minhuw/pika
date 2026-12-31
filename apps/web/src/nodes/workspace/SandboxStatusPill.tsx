@@ -266,7 +266,7 @@ export function SandboxStatusPill({
 						data-sandbox-locked-note=""
 					>
 						<Lock {...uiIcon(14)} className="mt-0.5 shrink-0" />
-						<span>Locked on by the exec floor — read-only and propose-only sessions always run sandboxed.</span>
+						<span>Locked on</span>
 					</p>
 				)}
 
@@ -307,12 +307,6 @@ export function SandboxStatusPill({
 				{actionError && (
 					<p className="mb-2 rounded-xs bg-red-soft px-2 py-1 text-meta text-red" role="alert" data-sandbox-action-error="">
 						{actionError}
-					</p>
-				)}
-
-				{!blocked && effective.enabled && (
-					<p className="border-t border-line pt-1.5 pb-1 text-meta text-subtle" data-sandbox-running-note="">
-						Commands already running keep the sandbox state they started with.
 					</p>
 				)}
 

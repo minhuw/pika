@@ -295,8 +295,8 @@ describe("Cloud Bot v2 — Identity, Slugs history, M:N Projects, Pause/Resume &
 		const props = makeCanvasProps({ activeTab: "identity" });
 		render(<BotsCanvas {...props} />);
 
-		// Confirms memory_notes guidance and absence of legacy MEMORY.md editor/undo
-		expect(q("[data-bot-soul-section]")?.textContent).toContain("memory_notes");
+		// Confirms the memory_notes lesson is gone and there is no legacy MEMORY.md editor/undo
+		expect(q("[data-bot-soul-section]")?.textContent).not.toContain("memory_notes");
 		expect(q("[data-bot-memory-editor]")).toBeNull();
 		expect(q("[data-undo-memory]")).toBeNull();
 

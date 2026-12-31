@@ -143,7 +143,6 @@ export function CommandPalette({
 					)}
 				</div>
 
-				<div className="shrink-0 border-t border-line px-3 py-1.5 text-meta text-subtle select-none">↑↓ Navigate · ↵ Open · Esc Close</div>
 			</DialogContent>
 		</Dialog>
 	);

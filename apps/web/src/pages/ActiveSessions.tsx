@@ -428,8 +428,7 @@ export function ActiveSessionsPage({
 					<ErrorState error={sessions.error} onRetry={() => void sessions.refetch()} />
 				) : items.length === 0 ? (
 					<EmptyState title="No sessions online">
-						pi sessions connected to pika appear here while they run, through relay. Start an agent on a machine enrolled with{" "}
-						<Code>pika-node join</Code> (Settings → Nodes), and it shows up within seconds.
+						Enroll a machine with <Code>pika-node join</Code> (Settings → Nodes).
 					</EmptyState>
 				) : (
 					<div data-online-sessions="">
@@ -448,9 +447,7 @@ export function ActiveSessionsPage({
 				) : events.isError && !events.data ? (
 					<ErrorState error={events.error} onRetry={() => void events.refetch()} />
 				) : eventItems.length === 0 ? (
-					<p className="text-talk text-muted">
-						No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.
-					</p>
+					<p className="text-talk text-muted">No messages yet.</p>
 				) : eventItems.length > EVENT_VIRTUALIZE_THRESHOLD ? (
 					<VirtualizedRelayEvents
 						events={eventItems}
@@ -490,9 +487,6 @@ export function ActiveSessionsPage({
 					</Link>
 				)}
 			</div>
-			<p className="mt-2 max-w-[72ch] text-talk text-pretty text-muted">
-				pi sessions running right now on machines logged into pika. Send one a message, or follow what sessions send each other.
-			</p>
 			{body}
 			{messaging && <MessageDialog session={messaging} onClose={() => setMessaging(null)} />}
 		</>

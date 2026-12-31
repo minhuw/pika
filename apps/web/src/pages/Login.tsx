@@ -119,7 +119,6 @@ export function LoginPage() {
 						</span>
 					</div>
 					<h1 className="mt-4 text-heading font-semibold">Sign in to pika</h1>
-					<p className="mt-1 text-talk text-muted">This server is password protected.</p>
 				</div>
 				<label className="mt-5 block text-ui font-medium text-ink" htmlFor="pika-password">
 					Password

@@ -518,7 +518,6 @@ export function DocumentsList({
 							</Button>
 						) : (
 							<>
-								<p className="mt-1 text-talk text-muted">Write alone or with your agents. They edit the same live document.</p>
 								<div className="mt-4 flex flex-wrap justify-center gap-2" role="group" aria-label="Create the first document">
 									{available.map((info) => (
 										<Button

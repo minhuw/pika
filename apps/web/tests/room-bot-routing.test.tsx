@@ -221,12 +221,13 @@ describe("Decoupled #room Cloud Bot mention & routing UI", () => {
 		fireEvent.click($('[data-imessage-mention-option="triage"]')!);
 		expect(input.value).toBe("Ask @triage ");
 
-		// Clicking @all in the Notify popover keeps the anti-loop hint visible.
+		// Clicking @all in the Notify popover keeps the anti-loop hint on the option and updates the recipient count.
 		fireEvent.click($("[data-imessage-notify-trigger]")!);
 		const allChip = $('[data-imessage-notify-chip="all"]')!;
 		expect(allChip.title).toContain("Humans & agents only — never wakes Bots");
 		fireEvent.click(allChip);
-		expect($("[data-imessage-mention-hint]")?.textContent).toBe("Humans & agents only — never wakes Bots");
+		expect($("[data-imessage-mention-hint]")).toBeNull();
+		expect($("[data-imessage-notify-count]")?.textContent).toBe("1");
 
 		// RoomMembersRail displays the calm Cloud Bots section decoupled from checkouts.
 		fireEvent.click($("[data-imessage-manage-members]")!);
@@ -464,8 +465,8 @@ describe("Decoupled #room Cloud Bot mention & routing UI", () => {
 		fireEvent.click($("[data-imessage-new-room]")!);
 		const dialog = screen.getByRole("dialog", { name: "New room" });
 		const form = $("[data-imessage-room-form]", dialog)!;
-		expect(form.textContent).toContain("Multiple rooms can belong to the same Project");
-		expect(form.textContent).toContain("never auto-pruned");
+		expect(form.textContent).not.toContain("Multiple rooms can belong");
+		expect(form.textContent).not.toContain("never auto-pruned");
 
 		fireEvent.change(within(form).getByLabelText("Room name"), { target: { value: "release-train" } });
 		const projectTrigger = $("[data-imessage-room-project-select]", form)!;

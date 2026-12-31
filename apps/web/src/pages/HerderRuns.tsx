@@ -98,9 +98,7 @@ export function HerderRunsPage() {
 			) : runs.isError && items.length === 0 ? (
 				<ErrorState error={runs.error} onRetry={() => void runs.refetch()} />
 			) : items.length === 0 ? (
-				<EmptyState title="No Herder runs" visual={<PikaLogo size={40} />}>
-					Runs appear here once a device uploads a Herder journal.
-				</EmptyState>
+				<EmptyState title="No Herder runs" visual={<PikaLogo size={40} />} />
 			) : (
 				<div data-run-list="">
 					{items.map((run) => (

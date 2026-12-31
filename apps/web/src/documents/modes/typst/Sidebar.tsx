@@ -265,7 +265,6 @@ export function SourceSidebar({ session, shell, controller }: ModeProps & { cont
 			{active?.text && (
 				<nav aria-label="Outline">
 					<h3 className="flex h-7 items-center px-2 text-meta text-subtle">Outline</h3>
-					{outline.length === 0 && <p className="px-2 text-meta text-subtle">Headings appear here.</p>}
 					<ol className="flex flex-col gap-px">
 						{outline.map((heading) => (
 							<li key={heading.start}>

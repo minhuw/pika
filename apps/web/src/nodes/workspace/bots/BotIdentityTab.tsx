@@ -769,12 +769,6 @@ export function BotIdentityTab({
 				{/* SOUL.md persona editor — one explicit Save model */}
 				<Section
 					title="Persona"
-					description={
-						<>
-							SOUL.md holds this bot&apos;s persona and standing instructions. Curated long-term memory lives in{" "}
-							<code className="code-chip">memory_notes</code>.
-						</>
-					}
 					actions={
 						<span className={cn("text-meta tnum", soulOverLimit ? "font-medium text-red" : "text-subtle")} data-bot-soul-bytes="">
 							{formatSoulByteMeter(soulBytes)}
@@ -895,7 +889,6 @@ export function BotIdentityTab({
 				{/* M:N Bot <-> Project access grants */}
 				<Section
 					title="Project access"
-					description="Projects this bot may access in Cloud conversations, schedules, and webhooks."
 					actions={
 						<span className="text-meta text-subtle tnum" data-bot-projects-count="">
 							{effectiveProjectIds.length} granted
@@ -999,7 +992,7 @@ export function BotIdentityTab({
 								}
 							/>
 
-							<Row layout="form" title="Name & handle" description="Display name and room mention handle.">
+							<Row layout="form" title="Name & handle">
 								<div className="space-y-2">
 									<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
 										<settingsForm.Field name="name">
@@ -1046,8 +1039,7 @@ export function BotIdentityTab({
 										</settingsForm.Field>
 									</div>
 									<p className="text-meta text-subtle">
-										Mention <code className="code-chip">@{bot.slug}</code> in rooms to route messages to this bot. Handles{" "}
-										<code className="code-chip">all</code> and <code className="code-chip">everyone</code> are reserved.
+										Handles <code className="code-chip">all</code> and <code className="code-chip">everyone</code> are reserved.
 									</p>
 									{slugs && slugs.length > 0 && (
 										<div className="space-y-1 pt-0.5" data-bot-slugs-list="">
@@ -1153,7 +1145,7 @@ export function BotIdentityTab({
 								</div>
 							</Row>
 
-							<Row layout="form" title="Budget limits" description="Optional spend and token ceilings." data-bot-budget-section="">
+							<Row layout="form" title="Budget limits" data-bot-budget-section="">
 								<div className="space-y-3">
 									<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
 										<settingsForm.Field name="budgetUsd">

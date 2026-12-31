@@ -27,7 +27,6 @@ export interface ComposerController {
 	bytes: number;
 	tooLong: boolean;
 	canSend: boolean;
-	mentionHint: string;
 	onTextChange: (value: string, cursor: number) => void;
 	onCursorChange: (cursor: number) => void;
 	onToggleUrgent: () => void;
@@ -206,12 +205,6 @@ export function useComposer({
 	const tooLong = bytes > MAX_TEXT_BYTES;
 	const canSend = Boolean(resolvedSelection && (activeRoom || activeDm)) && text.trim() !== "" && !tooLong && !sending;
 
-	const mentionHint = selectedMentions.has("all")
-		? "Humans & agents only — never wakes Bots"
-		: selectedMentions.size > 0
-			? `Wakes ${plural(selectedMentions.size, "agent")}`
-			: "History only unless @mentioned";
-
 	const handleSend = async () => {
 		if (!canSend || !resolvedSelection || composingRef.current) return;
 		const targetKey = resolvedKey;
@@ -360,7 +353,6 @@ export function useComposer({
 		bytes,
 		tooLong,
 		canSend,
-		mentionHint,
 		onTextChange: (value, cursor) => {
 			onWrite();
 			setText(value);

@@ -16,7 +16,6 @@ import {
 	Callout,
 	Checkbox,
 	ConfirmDialog,
-	Disclosure,
 	MetaLine,
 	RowList,
 	Section,
@@ -348,7 +347,7 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 					)}
 
 					{!scan && !loading && !error && (
-						<p className="text-ui text-muted">Scan this node to see reclaimable space. Scanning changes nothing.</p>
+						<p className="text-ui text-muted">Scan this node to see reclaimable space.</p>
 					)}
 
 					{scan && (
@@ -491,13 +490,6 @@ export function NodeStoragePanel({ nodeId, nodeName, capability, online, client,
 								</RowList>
 							)}
 
-							{protectedItems.length > 0 && filter !== "protected" && (
-								<Disclosure label={`Protected / In use (${protectedItems.length})`} badge={<StatusLabel tone="neutral">Kept</StatusLabel>}>
-									<p className="text-meta text-muted">
-										These items stay on disk while an agent, a Bot, or a recent activity window still uses them.
-									</p>
-								</Disclosure>
-							)}
 						</>
 					)}
 				</div>

@@ -730,11 +730,7 @@ function GroupPanel({
 						attr="data-group-empty"
 						hero={<KubaiWorkspaceEmptyHero size={48} />}
 						maxWidth="max-w-[340px]"
-						message={
-							listsFiles
-								? "Nothing open here. Open a file from the sidebar, or start a terminal."
-								: "Nothing open here. Files are listed in Code and Write."
-						}
+						message="Nothing open here."
 						action={
 							<div className="flex flex-wrap justify-center gap-2">
 								{!listsFiles && view.onShowFiles && (

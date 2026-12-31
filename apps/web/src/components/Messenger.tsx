@@ -89,15 +89,10 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 				<p className="text-talk font-medium text-ink">
 					Nothing posted in <span className="mono">#{activeRoom.name}</span> yet
 				</p>
-				<p className="mt-1">
-					Choose who to notify below to wake those agents, or type <code className="code-chip">@</code> in your message. Posts that notify
-					no one stay in the room’s history for <code className="code-chip">relay_room</code>.
-				</p>
 			</div>
 		) : resolvedSelection?.kind === "dm" && activeDm ? (
 			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted">
 				<p className="text-talk font-medium text-ink">No messages with {activeDm.label} yet</p>
-				<p className="mt-1">What you send starts a turn in this session. Messages it exchanges with other sessions show up here too.</p>
 			</div>
 		) : null;
 
@@ -121,7 +116,6 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 							<p className="mt-3 text-talk font-medium text-ink">
 								Room <span className="mono">#{data.missingRoomName}</span> does not exist
 							</p>
-							<p className="mt-1 max-w-[46ch] text-ui text-muted">It may have been deleted, or hasn’t been created yet.</p>
 							{ROOM_NAME_RE.test(data.missingRoomName) && (
 								<Button type="button" onClick={() => ctrl.setNewRoomPrefill(data.missingRoomName)} className="mt-4">
 									<Plus {...uiIcon(14)} />
@@ -162,9 +156,6 @@ export function MessengerCanvasView({ ctrl, embeddedInShell = false }: { ctrl: M
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center" data-imessage-empty-canvas="">
 							<MessagesSquare {...uiIcon(16)} className="text-subtle" />
 							<p className="mt-3 text-talk font-semibold text-ink">No active chatrooms</p>
-							<p className="mt-1 max-w-[44ch] text-ui leading-[1.5] text-muted">
-								Create a room to coordinate agents across repositories, or message a running session directly over relay.
-							</p>
 							<div className="mt-4 flex flex-wrap items-center justify-center gap-2">
 								<Button type="button" onClick={() => ctrl.setNewRoomPrefill("")}>
 									<Plus {...uiIcon(14)} />

@@ -1221,13 +1221,16 @@ export function CloudConversationCanvas({
 							<div data-cloud-sealed-banner="">
 								<Callout tone="neutral" title="Conversation sealed (read-only)">
 									<p className="text-talk text-muted">
-										This Cloud Conversation is irreversibly sealed for export.
-										{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
-										{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
-										{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
-										{hasVerifiedExport
-											? " · Export checksum verified (confirm backup saved when deleting)."
-											: " Export and verify NDJSON checksum before deleting."}
+										{[
+											detail?.sealedEntryCount != null ? `${detail.sealedEntryCount} entries` : null,
+											detail?.sealedInboxCount ? `${detail.sealedInboxCount} queued` : null,
+											detail?.sealedSha256 ? `sha256 ${detail.sealedSha256.slice(0, 12)}…` : null,
+											hasVerifiedExport
+												? "Export checksum verified (confirm backup saved when deleting)."
+												: "Export and verify NDJSON checksum before deleting.",
+										]
+											.filter(Boolean)
+											.join(" · ")}
 									</p>
 								</Callout>
 							</div>
@@ -1236,8 +1239,7 @@ export function CloudConversationCanvas({
 							<div data-cloud-seal-pending-banner="">
 								<Callout tone="yellow" title="Sealing confirmation in progress (read-only)">
 									<p className="text-talk text-muted">
-										This Cloud Conversation is finalizing its seal manifest. New messages, edits, and deletion are paused until sealing
-										completes or reconciles.
+										New messages, edits, and deletion are paused until sealing completes or reconciles.
 									</p>
 								</Callout>
 							</div>
@@ -1247,8 +1249,7 @@ export function CloudConversationCanvas({
 								<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
 									<p className="text-talk text-muted">
 										New messages are paused while this server drains Cloud Conversations.
-										{isPausedExec ? " Execution is paused." : ""} You can inspect transcripts, seal, and export verified NDJSON before
-										deleting.
+										{isPausedExec ? " Execution is paused." : ""}
 									</p>
 								</Callout>
 							</div>
@@ -1256,9 +1257,7 @@ export function CloudConversationCanvas({
 						{!isSealed && !isSealPending && !isDrainMode && isPausedExec && (
 							<div data-cloud-paused-banner="">
 								<Callout tone="yellow" title="Cloud execution paused">
-									<p className="text-talk text-muted">
-										Cloud execution is temporarily paused by the server administrator. You can inspect transcripts and export NDJSON.
-									</p>
+									<p className="text-talk text-muted">Cloud execution is temporarily paused by the server administrator.</p>
 								</Callout>
 							</div>
 						)}
@@ -1266,8 +1265,7 @@ export function CloudConversationCanvas({
 							<div data-cloud-frozen-banner="">
 								<Callout tone="yellow" title="New cloud messages paused">
 									<p className="text-talk text-muted">
-										This server is not accepting new Cloud Conversations or messages right now. You can inspect transcripts and export
-										NDJSON.
+										This server is not accepting new Cloud Conversations or messages right now.
 									</p>
 								</Callout>
 							</div>
@@ -1348,11 +1346,11 @@ export function CloudConversationCanvas({
 											: "New cloud messages paused"
 									: "Start a conversation"}
 							</h2>
-							<p className="mt-1.5 max-w-[440px] text-talk text-muted">
-								{isReadOnly
-									? "Select an existing conversation in the sidebar to inspect transcripts or export NDJSON."
-									: "Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below."}
-							</p>
+							{isReadOnly && (
+								<p className="mt-1.5 max-w-[440px] text-talk text-muted">
+									Select an existing conversation in the sidebar to inspect transcripts or export NDJSON.
+								</p>
+							)}
 							{!isDrainMode && !ctrl.loadingModels && providers.length === 0 && (
 								<div className="mt-4 flex flex-col items-center gap-2.5">
 									{ctrl.modelsError && ctrl.modelsErrorCode !== "magpie_cloud_unconfigured" && (
@@ -1417,7 +1415,7 @@ export function CloudConversationCanvas({
 									<span>Loading conversation…</span>
 								</div>
 							) : ctrl.messages.length === 0 && !running && !isQueuedWithoutActiveRun ? (
-								<p className="py-8 text-center text-talk text-subtle">No messages yet. Send a message below to begin.</p>
+								<p className="py-8 text-center text-talk text-subtle">No messages yet.</p>
 							) : (
 								ctrl.messages.map((entry) => <CloudTranscriptEntry key={entry.id} entry={entry} />)
 							)}
@@ -1468,7 +1466,8 @@ export function CloudConversationCanvas({
 			</div>
 
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}
-			<div className="shrink-0 px-5 pt-2 pb-4">
+			{(!isReadOnly || Boolean(detail) || Boolean(ctrl.actionError || imageError)) && (
+				<div className="shrink-0 px-5 pt-2 pb-4" data-cloud-composer-dock="">
 				<div className="@container mx-auto w-full max-w-chat space-y-2">
 					{(ctrl.actionError || imageError) && (
 						<div className="space-y-1.5">
@@ -1492,23 +1491,11 @@ export function CloudConversationCanvas({
 					)}
 
 					{isReadOnly ? (
-						<div
-							className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-soft px-4 py-3 text-ui text-muted"
-							data-cloud-readonly-composer=""
-						>
-							<span className="flex items-center gap-2">
-								<Lock {...uiIcon(14)} className="shrink-0 text-subtle" />
-								<span>
-									{isSealed
-										? "This conversation is sealed and read-only."
-										: isDrainMode
-											? "Cloud Conversations are in drain mode — sending new messages is disabled."
-											: isPausedExec
-												? "Cloud execution is paused — sending new messages is temporarily disabled."
-												: "This server is not accepting new Cloud messages right now."}
-								</span>
-							</span>
-							{detail && (
+						detail ? (
+							<div
+								className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-soft px-4 py-3 text-ui text-muted"
+								data-cloud-readonly-composer=""
+							>
 								<div className="flex items-center gap-2">
 									{!isSealed && canSeal && (
 										<Button
@@ -1554,8 +1541,8 @@ export function CloudConversationCanvas({
 										</Button>
 									)}
 								</div>
-							)}
-						</div>
+							</div>
+						) : null
 					) : (
 						<>
 							<ComposerFrame
@@ -1785,7 +1772,7 @@ export function CloudConversationCanvas({
 											</DropdownMenu>
 										)}
 
-										{/* Ultra-compact Tools popover: only the three tool switches, plus one quiet lock-state caption. */}
+										{/* Ultra-compact Tools popover: only the three tool switches. */}
 										<Popover modal={false}>
 											<PopoverTrigger
 												render={
@@ -1863,19 +1850,6 @@ export function CloudConversationCanvas({
 														);
 													})}
 												</div>
-												<p
-													className="mt-1 border-t border-line px-2 pt-1.5 pb-1 text-meta text-subtle"
-													data-cloud-tools-caption=""
-													data-cloud-tools-caption-mode={dataAccessMode}
-												>
-													{dataAccessMode === "private_memory"
-														? "Private Memory locked · Web & MCP off"
-														: dataAccessMode === "external_tools"
-															? activeTools.web || activeTools.mcp
-																? "External tools active · Memory off"
-																: "External tools locked · Memory off"
-															: "Memory and Web/MCP are mutually exclusive."}
-												</p>
 											</PopoverContent>
 										</Popover>
 									</>
@@ -1997,7 +1971,7 @@ export function CloudConversationCanvas({
 									onKeyDown={handleKeyDown}
 									onPaste={handlePaste}
 									disabled={ctrl.sending || detailLoading || detailFailed}
-									placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
+									placeholder={running ? "Send a message…" : "Ask anything in the cloud…"}
 									aria-label="Cloud conversation message"
 									data-cloud-composer-input=""
 									className="max-h-[192px] min-h-11 resize-none border-0 bg-transparent px-0 py-0 text-read shadow-none focus:border-transparent focus:shadow-none"
@@ -2006,7 +1980,8 @@ export function CloudConversationCanvas({
 						</>
 					)}
 				</div>
-			</div>
+				</div>
+			)}
 
 			{confirmDelete && detail && (
 				<CloudDeleteConfirmDialog

@@ -3,7 +3,6 @@ import { useId, useLayoutEffect, useState } from "react";
 import { formatBytes, MAX_TEXT_BYTES, relayName, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
 import { uiIcon } from "../icons";
-import { KeycapGroup } from "../Keycap";
 import { cn } from "../ui";
 import { Button, IconButton } from "../ui/button";
 import { ComposerFrame, ComposerSubmitButton } from "../ui/composer-frame";
@@ -198,9 +197,6 @@ export function Composer({
 						})}
 					</div>
 				</div>
-				<p data-imessage-mention-hint="" className="px-2 pt-1.5 text-meta text-subtle">
-					{composer.mentionHint}
-				</p>
 			</PopoverContent>
 		</Popover>
 	);
@@ -287,10 +283,6 @@ export function Composer({
 								<AlertCircle {...uiIcon(14)} />
 								Urgent
 							</Button>
-							<span className="inline-flex items-center gap-1.5 text-meta text-subtle max-sm:hidden">
-								<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
-								<span>to send</span>
-							</span>
 						</>
 					}
 					controlsRight={
@@ -350,9 +342,7 @@ export function Composer({
 						}}
 						onSelect={(e) => composer.onCursorChange(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
 						onKeyDown={composer.onKeyDown}
-						placeholder={
-							selection.kind === "room" ? `Message #${selection.room} (type @ to mention)` : `Message ${activeDm?.label ?? "this session"}`
-						}
+						placeholder={selection.kind === "room" ? `Message #${selection.room}` : `Message ${activeDm?.label ?? "this session"}`}
 						data-imessage-input=""
 						className="font-reading block max-h-60 w-full resize-none bg-transparent text-talk leading-[1.55] text-ink outline-none placeholder:text-subtle"
 					/>

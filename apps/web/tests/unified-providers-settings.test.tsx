@@ -110,6 +110,25 @@ describe("UnifiedProvidersSection — GET /api/v1/settings/providers render", ()
 		expect(q("[data-providers-clear]")).toBeNull();
 	});
 
+	it("shows the credential-sharing scope before Save & Sync in the form and dirty save bar", async () => {
+		const initial = makeResponse({
+			vaultConfigured: true,
+			revision: 1,
+			snapshotRev: 1,
+			providers: [makeProvider()],
+		});
+		renderSection(async () => jsonResponse(initial));
+		await waitFor(() => expect(q("[data-provider-row='magpie']")).not.toBeNull());
+		expect(q("[data-providers-save]")?.textContent).toContain("Save & Sync");
+		expect(q("[data-providers-sharing-scope]")?.textContent).toContain("Cloud Vault");
+		expect(q("[data-providers-sharing-scope]")?.textContent).toContain("every paired node");
+
+		fireEvent.change(q<HTMLInputElement>("[data-provider-name='0']")!, { target: { value: "Magpie Renamed" } });
+		await waitFor(() => expect(q("[data-providers-save-bar] [data-providers-sharing-scope]")).not.toBeNull());
+		expect(q("[data-providers-save-bar] [data-providers-sharing-scope]")?.textContent).toContain("Cloud Vault");
+		expect(q("[data-providers-save-bar] [data-providers-sharing-scope]")?.textContent).toContain("every paired node");
+	});
+
 	it("renders populated Magpie + Direct providers, cloudReady vs cloudIssue, and read-only node sync status including < 0.11.0 cloudAgentV1=false", async () => {
 		const payload = makeResponse({
 			vaultConfigured: true,
@@ -590,7 +609,7 @@ describe("Zero per-node provider overrides & zero legacy cloud/bot feature toggl
 		expect(q("[data-toggle-node-providers]")).toBeNull();
 		expect(q("[data-node-providers-container]")).toBeNull();
 		expect(q("[data-models-panel]")).toBeNull();
-		expect(q("[data-node-providers-sync-note]")?.textContent).toContain("Model providers sync automatically");
+		expect(q("[data-node-providers-sync-note]")).toBeNull();
 
 		// Commit 1's NeedsUpgradeBanner and NodeCloudControlPanel disclosure remain intact!
 		expect(q("[data-needs-upgrade-banner]")).not.toBeNull();
@@ -628,7 +647,7 @@ describe("QA regression (#11) — non-clipping provider hints & clean Magpie quo
 		expect(savedUrlInput.closest(".sm\\:col-span-2")).not.toBeNull();
 		expect(savedKeyInput.closest(".sm\\:col-span-2")).not.toBeNull();
 		expect(savedUrlInput.placeholder).toBe("https://api.openai.com/v1");
-		expect(q("[data-provider-url-hint='0']")?.textContent).toContain("127.0.0.1:11434");
+		expect(q("[data-provider-url-hint='0']")).toBeNull();
 		expect(savedKeyInput.placeholder).toBe("Leave blank to keep saved key");
 		expect(q("[data-provider-key-hint='0']")?.textContent).toContain("••••only");
 
@@ -644,7 +663,7 @@ describe("QA regression (#11) — non-clipping provider hints & clean Magpie quo
 		const newKeyInput = q<HTMLInputElement>("[data-provider-key='1']")!;
 		expect(newUrlInput.placeholder).toBe("https://api.openai.com/v1");
 		expect(newKeyInput.placeholder).toBe("sk-...");
-		expect(q("[data-provider-url-hint='1']")?.textContent).toContain("https://api.openai.com/v1");
+		expect(q("[data-provider-url-hint='1']")).toBeNull();
 		expect(q("[data-provider-key-hint='1']")?.textContent).toMatch(/local/i);
 	});
 

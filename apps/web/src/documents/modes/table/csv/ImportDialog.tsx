@@ -599,7 +599,6 @@ function Running({ job, bytes, onCancel }: { job: ImportJob; bytes: number; onCa
 			) : (
 				<Progress label="Writing the rows…" />
 			)}
-			<p className="text-meta text-muted">Nobody sees a row before all of them are stored.</p>
 			<DialogFooter className="mt-0">
 				<Button
 					variant="outline"

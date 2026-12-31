@@ -31,7 +31,7 @@ export function FileChangesList({
 	return (
 		<>
 			<div className="min-h-0 flex-1 overflow-y-auto" data-document-changes="">
-				{pending.length === 0 && <PanelEmpty>Changes on the disk appear here. You can keep or revert each one.</PanelEmpty>}
+				{pending.length === 0 && <PanelEmpty>No changes</PanelEmpty>}
 				<ul className="flex flex-col gap-2 p-2">
 					{pending.map((change) => (
 						<li key={change.id}>

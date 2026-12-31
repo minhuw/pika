@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plug, Plus, ShieldAlert, Trash2, X } from "lucide-react";
+import { Plug, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApi } from "../../lib/api";
@@ -335,7 +335,6 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 					</h2>
 				}
 				titleClassName=""
-				subtitle={`Owner-allowlisted remote HTTPS Streamable HTTP MCP servers (up to ${CLOUD_MCP_MAX_SERVERS}, stored in vault:cloud_mcp).`}
 				badge={<Badge variant="neutral">{rows.length}</Badge>}
 				triggerClassName="gap-3"
 				triggerAttrs={{ "data-cloud-mcp-toggle": "" }}
@@ -346,14 +345,6 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 				) : (
 					<>
 						<form id="cloud-mcp-form" onSubmit={handleSave} noValidate className="space-y-3" data-cloud-mcp-form="">
-							<p className="flex items-center gap-1.5 text-meta text-muted">
-								<ShieldAlert size={14} {...LUCIDE} className="shrink-0 text-subtle" />
-								<span>
-									Enabling Cloud MCP on a conversation immediately and irreversibly locks that conversation to{" "}
-									<strong className="font-medium text-ink">external_tools</strong> (disabling Private Memory).
-								</span>
-							</p>
-
 							{notice && (
 								<div role="status">
 									<Callout title={notice} />

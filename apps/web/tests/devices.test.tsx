@@ -325,7 +325,7 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		await waitEl("[data-node-detail='node-alpha']");
 		expect(q("[data-toggle-node-providers]")).toBeNull();
 		expect(q("[data-node-providers-container]")).toBeNull();
-		expect(q("[data-node-providers-sync-note]")?.textContent).toContain("Model providers sync automatically");
+		expect(q("[data-node-providers-sync-note]")).toBeNull();
 		expect(q("[data-toggle-node-cloud-control]")).not.toBeNull();
 	});
 	it("validates clone URLs in CloneCheckoutDialog and rejects unsafe protocols/flag-injection", async () => {

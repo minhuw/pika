@@ -574,7 +574,6 @@ export function AvatarPackSettingsSection({
 	return (
 		<Section
 			title="Agent avatars"
-			description="Choose the picture shown beside each agent, or create a custom pack with Magpie image generation."
 			divider
 			className={className}
 			data-avatar-pack-settings=""
@@ -694,9 +693,7 @@ export function AvatarPackSettingsSection({
 				<div className="flex flex-wrap items-start justify-between gap-2">
 					<div className="min-w-0">
 						<h3 className="text-ui font-semibold text-ink">Custom pack generator</h3>
-						<p className="mt-0.5 text-meta text-muted">
-							Generates 25 tiles into one sheet stored in this browser. The active pack stays untouched until Save.
-						</p>
+						<p className="mt-0.5 text-meta text-muted">Stored in this browser. The active pack stays untouched until Save.</p>
 					</div>
 					{generatorVisible && imageNode && <Badge variant="neutral">{imageNode.info.name}</Badge>}
 				</div>

@@ -331,7 +331,7 @@ describe("Tri-state cloud_agent_v1 capability resolution & NeedsUpgradeBanner", 
 		expect(hasCloudCapability(supportedSummary)).toBe(true);
 	});
 
-	it("unsupported presence shows upgrade banner while Human sessions keep working", () => {
+	it("unsupported presence shows upgrade banner with upgrade action", () => {
 		const unsupportedView: NodeView = {
 			...makeNodeView("n1", [], { ready: true, capabilities: ["terminal", "agent"] }),
 			cloudPresence: { cloudAgentCapability: "unsupported", cloudAgentV1: false, capabilities: ["terminal", "agent"] },
@@ -358,7 +358,7 @@ describe("Tri-state cloud_agent_v1 capability resolution & NeedsUpgradeBanner", 
 		expect(banner?.getAttribute("role")).toBe("status");
 		expect(banner?.textContent).toContain("Studio Mac needs upgrade");
 		expect(banner?.textContent).toContain("0.11.0");
-		expect(banner?.textContent).toContain("Human sessions keep working");
+		expect(banner?.textContent).not.toContain("Human sessions keep working");
 		fireEvent.click(q("[data-needs-upgrade-action]")!);
 		expect(onUpgrade).toHaveBeenCalledTimes(1);
 

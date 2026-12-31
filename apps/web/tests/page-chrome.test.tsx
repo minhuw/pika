@@ -196,9 +196,9 @@ describe("empty states", () => {
 		renderApp("/runs", createFakeServer({}).fetch);
 		const empty = await emptyBox("No Herder runs");
 		expect([
-			empty.textContent?.includes("Runs appear here once a device uploads a Herder journal."),
+			empty.textContent?.trim(),
 			empty.querySelector("svg[data-pika-logo]")?.getAttribute("width"),
-		]).toEqual([true, "40"]);
+		]).toEqual(["No Herder runs", "40"]);
 	});
 	it("keeps an empty search plain", async () => {
 		renderApp("/search?q=nothing", createFakeServer({}).fetch);
