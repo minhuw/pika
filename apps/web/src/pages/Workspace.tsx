@@ -1828,6 +1828,9 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							onOpenProjectManager={() => setProjectManagerOpen(true)}
 							onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
 							changedFileItems={changedFileItems}
+							changedFilesTruncated={changesView.status === "ready" && changesView.truncated}
+							worktreeDiffStat={worktreeDiffStat}
+							localNodeIdentity={localNodeIdentity}
 							projectTerminals={projectTerminals}
 							onNewProjectTerminal={ready && place ? () => newTerminal(ready.info.id, place) : undefined}
 							onSelectChangedFile={onSelectChangedFile}

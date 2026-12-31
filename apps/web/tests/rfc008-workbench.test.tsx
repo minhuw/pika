@@ -720,36 +720,30 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "worker", workerId: "sub-grandchild" } }));
 		closeDescendant(subInspector);
 
-		const stepRow = q("[data-highlights-herder-step='step-2']", container)!;
-		expect(q("[data-stop-task]", stepRow)).toBeNull();
-		fireEvent.click(within(stepRow).getByRole("button"));
-		const stepInspector = expectInspector("herder_step");
-		expect(stepInspector.getAttribute("data-descendant-readonly")).toBe("true");
-		expect(q("[data-stop-task]", stepInspector)).toBeNull();
-		expect(q("[data-herder-step-readonly-note]", stepInspector)).not.toBeNull();
-		closeDescendant(stepInspector);
-
+		// Herder steps are read-only inside the parent Herder run detail (no nested overview rows).
 		fireEvent.click(within(q("[data-highlights-herder='run-42']", container)!).getByRole("button", { name: /^Migrate OAuth/ }));
 		const runInspector = expectInspector("herder_run");
+		expect(runInspector.textContent).toContain("Implement routes");
+		expect(q("[data-highlights-herder-step]", container)).toBeNull();
 		for (const kind of ["herder_launch", "herder_run"] as const) {
 			fireEvent.click(q(`[data-stop-task='${kind}']`, runInspector)!);
 			await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind, runId: "run-42" } }));
 		}
 		closeDescendant(runInspector);
 
-		const advisorRow = q("[data-highlights-council-advisor='adv-1']", container)!;
-		expect(q("[data-stop-task]", advisorRow)).toBeNull();
-		fireEvent.click(within(advisorRow).getByRole("button"));
-		const advisorInspector = expectInspector("council_advisor");
-		expect(q("[data-stop-task]", advisorInspector)).toBeNull();
+		// Council advisors are read-only inside the Council detail; Stop lives on the Council itself.
+		fireEvent.click(within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }));
+		const councilInspector = expectInspector("council");
+		expect(councilInspector.textContent).toContain("Systems Advisor");
+		expect(q("[data-highlights-council-advisor]", container)).toBeNull();
 		expect(FORBIDDEN_SLOP_RE.test(screen.getByRole("region", { name: /Read-only inspector/ }).textContent ?? "")).toBe(false);
-		closeDescendant(advisorInspector);
+		closeDescendant(councilInspector);
 
 		fireEvent.click(q("[data-highlights-stop-council='council-7']", container)!);
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "council", councilId: "council-7" } }));
 
 		// Toggling the overview while a descendant is open closes the descendant and reopens the overview cleanly.
-		fireEvent.click(within(q("[data-highlights-council-advisor='adv-1']", container)!).getByRole("button"));
+		fireEvent.click(within(q("[data-highlights-council='council-7']", container)!).getByRole("button", { name: /Storage Engine Tradeoffs/ }));
 		expect(q("[data-descendant-inspector]", container)).not.toBeNull();
 		expect(q("[data-floating-highlights]", container)).toBeNull();
 		expect(q(".inspector-safe-stream", container)).toBeNull();

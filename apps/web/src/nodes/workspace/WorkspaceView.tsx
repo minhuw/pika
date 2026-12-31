@@ -35,6 +35,7 @@ import type { Theme } from "../../lib/theme";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
 import type { CodeEditorSelection } from "../CodeEditor";
 import type { NodeChannel } from "../channel";
+import type { LocalDesktopNodeIdentity } from "../chrome/folderPickerWiring";
 import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, type MenuEntry, type MenuGlyph, MenuIcon, useMenu } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
@@ -74,7 +75,12 @@ import type { CollaborationPeer } from "./collaboration";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { DraftNodeOption, DraftThreadSubmitParams, OpenSpawnDialogContext } from "./DraftThreadView";
 import { type Box, type DropZone, dropZone, TAB_STRIP_HEIGHT, zonePreview } from "./drop-zone";
-import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
+import {
+	FloatingHighlightsCard,
+	type FloatingHighlightsChangedFile,
+	type FloatingHighlightsDiffStat,
+	type FloatingHighlightsTerminalItem,
+} from "./FloatingHighlightsCard";
 import type { FileAgents } from "./fileAgents";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
 import { type AgentChatroomSummary, isServiceTier, type ServiceTier } from "./hud/types";
@@ -168,6 +174,10 @@ export interface WorkspaceViewProps {
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	modelProviders?: readonly HarnessModelProvider[];
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
+	onOpenCodeChanges?: () => void;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onSelectTerminal?: (terminalId: string) => void;
 	onNewProjectTerminal?: () => void;
@@ -452,7 +462,15 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 								projectKey: props.projectKey,
 								projectName: props.projectName,
 								changedFiles: props.changedFileItems,
+								changedFilesTruncated: props.changedFilesTruncated,
+								worktreeDiffStat: props.worktreeDiffStat,
 								onSelectChangedFile: props.onSelectChangedFile,
+								onOpenCodeChanges: props.onOpenCodeChanges,
+								nodeId: props.node,
+								nodeName: props.nodeName,
+								nodeView: props.nodeView,
+								localNodeIdentity: props.localNodeIdentity,
+								nodesClient: props.client,
 							})}
 							connected={Boolean(props.agentConnected ?? true)}
 							forceSheet={groupCount > 1}
@@ -835,6 +853,12 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		files,
 		onOpenSpawnDialog,
 		changedFileItems,
+		changedFilesTruncated: view.changedFilesTruncated,
+		worktreeDiffStat: view.worktreeDiffStat,
+		onOpenCodeChanges: view.onOpenCodeChanges,
+		localNodeIdentity: view.localNodeIdentity,
+		nodeView: view.nodeView,
+		nodesClient: view.client,
 		onSelectChangedFile,
 		highlightsOpen: isDraft ? floatingInspectorOpen : highlightsOpen,
 		onOpenHighlights,

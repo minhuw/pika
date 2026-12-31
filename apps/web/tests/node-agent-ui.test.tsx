@@ -343,8 +343,11 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(document.querySelector("[data-agent-live-panels]")).toBeNull();
 		const card = document.querySelector("[data-floating-highlights]")!;
 		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
-		for (const text of ["Orchestration", "Running tests", "running", "Processes", "run-7", "2/5", "pnpm test"])
+		for (const text of ["Subagents", "Running tests", "Processes", "run-7", "pnpm test"])
 			expect(card.textContent).toContain(text);
+		// Changes stays collapsed on the overview and opens its file list in-card.
+		expect(card.querySelector('[data-highlights-file="src/app.ts"]')).toBeNull();
+		fireEvent.click(card.querySelector<HTMLButtonElement>('[data-highlights-summary="changes"]')!);
 		expect(card.querySelector('[data-highlights-file="src/app.ts"]')).not.toBeNull();
 		expect(document.querySelector("[data-composer-review-changes]")).toBeNull();
 		expect(document.querySelector("[data-composer-diff-bar]")).toBeNull();

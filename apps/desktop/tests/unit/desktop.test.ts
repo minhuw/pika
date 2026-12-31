@@ -362,6 +362,31 @@ describe("Update origin guard & URL/navigation security filters", () => {
 		expect(readFileSync(logFile, "utf8")).toBe("https://good.example/docs\n");
 	});
 
+	it("allows loopback HTTP preview URLs externally while rejecting non-loopback http and javascript URLs", async () => {
+		for (const [url, expected] of [
+			["http://localhost:5173", true],
+			["http://127.0.0.1:5173/workspace", true],
+			["http://[::1]:5173/preview", true],
+			["http://localhost", false],
+			["http://evil.example", false],
+			["http://evil.example:5173", false],
+			["javascript:alert(1)", false],
+			["file:///etc/passwd", false],
+			["https://docs.example.com/guide", true],
+		] as const) {
+			expect(isAllowedExternalUrl(url), url).toBe(expected);
+		}
+		const logFile = join(makeTempDir("loopback-ext-log-"), "ext.log");
+		for (const [url, expected] of [
+			["http://localhost:5173", true],
+			["http://evil.example", false],
+			["javascript:alert(1)", false],
+		] as const) {
+			expect(await safeOpenExternal(url, { logPath: logFile }), url).toBe(expected);
+		}
+		expect(readFileSync(logFile, "utf8")).toBe("http://localhost:5173\n");
+	});
+
 	it("normalizes server URLs and rejects embedded credentials or non-http schemes", () => {
 		for (const [raw, norm] of [
 			["/u/alice/", "/u/alice"],

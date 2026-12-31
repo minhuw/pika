@@ -222,6 +222,8 @@ export interface InspectorMemoryData {
 	notesByScope: ReadonlyMap<string, readonly InspectorMemoryItem[]>;
 	totalScopeNotes: number;
 	totalAllNotes: number;
+	/** Notes this session explicitly read or saved (`memory_read` / `memory_save`), never account-wide fallback. */
+	sessionCount: number;
 	hasSessionSave: boolean;
 	/** Lazily loads a scope's notes on demand when the user selects an unloaded scope tab in drill-down. */
 	loadScope?: (scopeKey: string) => void;
@@ -359,6 +361,7 @@ export function useInspectorMemory(opts: {
 				notesByScope: byScope,
 				totalScopeNotes: opts.injectedMemories.length,
 				totalAllNotes: opts.injectedMemories.length,
+				sessionCount: recent.filter((m) => Boolean(m.sessionAction)).length,
 				hasSessionSave: recent.some((m) => m.sessionAction === "saved"),
 			};
 		}
@@ -451,6 +454,7 @@ export function useInspectorMemory(opts: {
 			notesByScope,
 			totalScopeNotes,
 			totalAllNotes,
+			sessionCount: recentList.filter((m) => Boolean(m.sessionAction)).length,
 			hasSessionSave: recentList.some((m) => m.sessionAction === "saved"),
 			loadScope,
 		};

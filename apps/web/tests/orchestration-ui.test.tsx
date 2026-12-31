@@ -419,47 +419,73 @@ describe("NodesClient + AgentStreamStore orchestration_state & hibernated replay
 });
 
 describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTopBar", () => {
-	it("renders exactly 4 sections (Orchestration, Chatrooms, Processes, Changes) with worktree badges and Clear button", () => {
-		const onClearSwarm = vi.fn();
+	it("renders the Live-Resources Inspector with Subagents rows, Processes, and collapsed Board / Chatrooms / Changes rows", () => {
 		const onSelect = vi.fn();
+		const onOpenBoard = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
 				open
 				onClose={noop}
 				orchestrationState={sampleSnapshot()}
 				chatrooms={[{ room: "ws-auth", unread: 1, peerCount: 2 }]}
-				processes={[{ id: "proc-1", name: "pnpm dev", status: "running" }]}
+				processes={[{ id: "proc-1", name: "pnpm dev", status: "running", startedAt: Date.now() - 60_000 }]}
 				changedFiles={[{ path: "src/app.ts", insertions: 12, deletions: 3 }]}
-				onClearSwarmSettled={onClearSwarm}
+				worktreeDiffStat={{ added: 12, removed: 3, files: 1 }}
+				onOpenBoard={onOpenBoard}
 				onSelectDescendant={onSelect}
 			/>,
 		);
 
 		const card = q("[data-floating-highlights]", container)!;
 		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
-		expect(headings).toEqual(["Orchestration", "Chatrooms", "Processes", "Changes"]);
+		expect(headings).toEqual(["Subagents", "Processes"]);
 
-		const orchSection = q('[data-highlights-section="orchestration"]', card)!;
-		expect(q("[data-highlights-orchestration-summary]", orchSection)?.textContent).toContain("1 blocked");
-		expect(q("[data-highlights-orchestration-summary]", orchSection)?.textContent).toContain("1 conflict");
-		expect(q('[data-highlights-swarm-card="c-blocked"] [data-worker-worktree-status="conflict"]', orchSection)?.textContent).toBe(
-			"conflict",
-		);
-		expect(q('[data-highlights-swarm-card="c-doing"] [data-worker-worktree-status="active"]', orchSection)?.textContent).toBe("worktree");
-		expect(q('[data-highlights-swarm-card="c-done"] [data-worker-worktree-status="merged"]', orchSection)?.textContent).toBe("merged");
+		const subagents = q('[data-highlights-section="subagents"]', card)!;
+		// Heading counts only live/visible rows (7 live + 1 done).
+		expect(q("h3", subagents)?.textContent).toBe("Subagents");
+		expect(q('[data-highlights-toggle="subagents"] .tnum', subagents)?.textContent).toBe("7");
+		expect(q("[data-highlights-subagents-done]", subagents)?.textContent).toContain("1 done");
+		// Problems first: the blocked linked Swarm card renders once in AgentFace style with ring-only state.
+		const blockedRow = q('[data-highlights-swarm-card="c-blocked"]', subagents)!;
+		expect(blockedRow).not.toBeNull();
+		expect(blockedRow.textContent).toContain("Rebase auth middleware");
+		expect(blockedRow.textContent).not.toContain("blocked");
+		expect(q("[data-agent-face]", blockedRow)?.getAttribute("data-ring")).toBe("stalled");
+		expect(q('[data-highlights-worker="w-conflict"]', subagents)).toBe(blockedRow);
+		// Active workers follow, then the quiet fold line counts ONLY hidden live rows.
+		expect(q('[data-highlights-swarm-card="c-doing"]', subagents)).not.toBeNull();
+		expect(q('[data-highlights-herder="run-9"]', subagents)).not.toBeNull();
+		const more = q<HTMLButtonElement>("[data-highlights-subagents-more]", subagents)!;
+		expect(more.textContent).toContain("3 more");
+		expect(more.textContent).not.toContain("done");
+		fireEvent.click(more);
+		expect(q('[data-highlights-council="cn-1"]', subagents)).not.toBeNull();
+		fireEvent.click(more);
+		// Done rows toggle from the heading, not the live fold.
+		expect(q('[data-highlights-swarm-card="c-done"]', subagents)).toBeNull();
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-subagents-done]", subagents)!);
+		expect(q('[data-highlights-swarm-card="c-done"]', subagents)).not.toBeNull();
 
-		// Clicking blocked card emits swarm_card selection with linked live worker
-		fireEvent.click(
-			within(q('[data-highlights-swarm-card="c-blocked"]', orchSection)!).getByRole("button", { name: /Rebase auth middleware/ }),
-		);
+		// Clicking blocked card emits swarm_card selection with linked live worker.
+		fireEvent.click(within(blockedRow).getByRole("button", { name: /Rebase auth middleware/ }));
 		expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "swarm_card" }));
+		// Clear lives on the Board only, never in the floating Inspector.
+		expect(q("[data-highlights-clear-swarm]", card)).toBeNull();
 
-		// Clicking Clear calls onClearSwarmSettled
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-clear-swarm]", orchSection)!);
-		expect(onClearSwarm).toHaveBeenCalledTimes(1);
+		// Processes, Board, Chatrooms, and Changes sit below in exact order.
+		expect(q('[data-highlights-process="proc-1"]', card)?.textContent).toContain("pnpm dev");
+		const order = [...card.querySelectorAll("[data-highlights-section], [data-highlights-summary]")].map(
+			(el) => el.getAttribute("data-highlights-section") ?? el.getAttribute("data-highlights-summary"),
+		);
+		expect(order).toEqual(["subagents", "processes", "board", "changes", "chatrooms"]);
+		expect(q('[data-highlights-summary="board"]', card)?.textContent).toContain("1/4");
+		expect(q('[data-highlights-summary="changes"]', card)?.textContent).toContain("+12 −3");
+		expect(q('[data-highlights-summary="chatrooms"]', card)?.textContent).toContain("1 new");
+		fireEvent.click(q("[data-highlights-summary='board']", card)!);
+		expect(onOpenBoard).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders calm Swarm active empty note when swarmActive is true and no tasks or workers exist", () => {
+	it("renders zero empty Subagents section when swarmActive is true and no tasks or workers exist", () => {
 		const { container } = render(
 			<FloatingHighlightsCard
 				open
@@ -476,7 +502,8 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 				}}
 			/>,
 		);
-		expect(q("[data-highlights-swarm-empty]", container)?.textContent).toContain("Swarm mode active — no tasks or workers yet.");
+		expect(q("[data-highlights-swarm-empty]", container)).toBeNull();
+		expect(q('[data-highlights-section="subagents"]', container)).toBeNull();
 	});
 
 	it("renders Board done/total chip with conflict/blocked counters (zero middle dots) and dispatches typed set_swarm toggle", () => {
@@ -720,10 +747,6 @@ describe("Interactive OrchestrationInspector (Worktree, Steer, Stop & Read-only 
 				onStop={asyncNoop}
 			/>,
 		);
-
-		// Clear settled Swarm cards -> typed board_clear RPC
-		fireEvent.click(q<HTMLButtonElement>("[data-highlights-clear-swarm]", container)!);
-		await waitFor(() => expect(commands).toContainEqual({ type: "orchestration", action: "board_clear" }));
 
 		// Open blocked Swarm card -> interactive OrchestrationInspector -> Steer linked worker
 		const cardRow = q('[data-highlights-swarm-card="c-blocked"]', container)!;

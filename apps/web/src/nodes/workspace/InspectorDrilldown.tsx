@@ -1,12 +1,25 @@
 import { QueryClientContext } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUp, ArrowUpRight, Check, Copy, ExternalLink, X } from "lucide-react";
+import { ArrowLeft, ArrowUp, ArrowUpRight, Check, Copy, ExternalLink, Hash, RefreshCw, RotateCw, Square, X } from "lucide-react";
 import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { formatError, names, senderName, threadSelectionKey } from "../../components/messenger/helpers";
 import { RepBadge } from "../../components/messenger/primitives";
 import { useThreadDraft } from "../../components/messenger/useThreadDraft";
-import { Button, ComposerSubmitButton, cn, IconButton, Input, Pressable, Textarea } from "../../components/ui";
+import {
+	Button,
+	ComposerSubmitButton,
+	cn,
+	IconButton,
+	Input,
+	MetaLine,
+	Pressable,
+	StatusDot,
+	StatusLabel,
+	type StatusTone,
+	Textarea,
+} from "../../components/ui";
 import { Tabs, TabsList, TabsTab } from "../../components/ui/tabs";
 import { ApiContext } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -17,8 +30,11 @@ import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { MemoryScopeSummary, RelayRoom, RelayRoomMessage } from "../../lib/types";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
+import type { AgentChatroomSummary } from "./hud/types";
 import { shortAgo } from "./inbox";
 import type { InspectorMemoryData, InspectorMemoryItem } from "./inspectorMemory";
+import { ThreadDraft } from "./sidebarShared";
+import { WorkingRing } from "./status";
 
 const MINI_ROOM_LIMIT = 30;
 const DEFAULT_LIMIT_LINES = 200;
@@ -32,7 +48,7 @@ interface DrilldownOpenFull {
 	onClick: () => void;
 }
 
-function DrilldownHeader({
+export function DrilldownHeader({
 	sheet,
 	title,
 	meta,
@@ -111,17 +127,19 @@ function DrilldownHeader({
 				{meta}
 			</div>
 			{openFull && (
-				<IconButton
-					label={openFull.label}
+				<Button
+					variant="ghost"
+					size="xs"
 					type="button"
 					onClick={openFull.onClick}
-					size="icon-xs"
+					aria-label={openFull.label}
 					{...{ [openFull.dataAttrName]: openFull.dataAttrValue }}
 					{...tip(openFull.tipText)}
-					className="-mr-1"
+					className="-mr-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 				>
+					<span>{openFull.shortLabel}</span>
 					<ArrowUpRight {...uiIcon(14)} />
-				</IconButton>
+				</Button>
 			)}
 		</div>
 	);
@@ -246,7 +264,7 @@ export function InspectorRoomDrilldown({
 				title={`#${sanitize(cleanRoom)}`}
 				meta={
 					room ? (
-						<span className="shrink-0 font-sans text-meta text-subtle tnum">
+						<span className="shrink-0 font-sans text-meta text-muted tnum">
 							{onlineCount}/{room.members.length}
 						</span>
 					) : undefined
@@ -269,13 +287,13 @@ export function InspectorRoomDrilldown({
 
 			<div ref={feedRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5 select-text" data-inspector-room-feed="">
 				{loading && messages.length === 0 ? (
-					<p className="py-6 text-center text-meta text-subtle">Loading messages…</p>
+					<p className="py-6 text-center text-meta text-muted">Loading messages…</p>
 				) : loadError && messages.length === 0 ? (
 					<div role="alert" className="rounded-sm bg-red-soft px-2.5 py-2 text-meta text-red">
 						{loadError}
 					</div>
 				) : messages.length === 0 ? (
-					<p className="py-6 text-center text-meta text-subtle">No messages in #{sanitize(cleanRoom)} yet.</p>
+					<p className="py-6 text-center text-meta text-muted">No messages in #{sanitize(cleanRoom)} yet.</p>
 				) : (
 					messages.map((msg) => {
 						const parent = msg.replyTo ? messageById.get(msg.replyTo) : undefined;
@@ -284,7 +302,7 @@ export function InspectorRoomDrilldown({
 							<div key={msg.id} className="space-y-1" data-inspector-room-msg={msg.id}>
 								<div className="flex items-baseline justify-between gap-2 text-meta">
 									<span className="truncate font-semibold text-ink">{senderName(msg.from)}</span>
-									<time className="shrink-0 text-meta text-subtle tnum" title={formatDateTime(msg.at)}>
+									<time className="shrink-0 text-meta text-muted tnum" title={formatDateTime(msg.at)}>
 										{shortAgo(atMs, now)}
 									</time>
 								</div>
@@ -296,7 +314,7 @@ export function InspectorRoomDrilldown({
 								<div className="font-reading text-ui leading-[1.5] text-ink">
 									<Markdown text={msg.text} highlightMentions />
 								</div>
-								{msg.notified && msg.notified.length > 0 && <div className="text-meta text-subtle">Notified {names(msg.notified)}</div>}
+								{msg.notified && msg.notified.length > 0 && <div className="text-meta text-muted">Notified {names(msg.notified)}</div>}
 							</div>
 						);
 					})
@@ -316,7 +334,7 @@ export function InspectorRoomDrilldown({
 							data-inspector-notify-bar=""
 							className="flex flex-wrap items-center gap-1 text-meta max-sm:flex-nowrap max-sm:overflow-x-auto"
 						>
-							<span className="text-subtle max-sm:shrink-0">Notify</span>
+							<span className="text-muted max-sm:shrink-0">Notify</span>
 							<Pressable
 								variant="chip"
 								type="button"
@@ -414,7 +432,7 @@ function MemoryNoteDrillCard({
 				type="button"
 				onClick={onToggle}
 				aria-expanded={expanded}
-				className="flex w-full flex-col items-stretch gap-1 rounded-sm px-2 py-2 text-left transition-colors duration-[120ms] hover:bg-menu-hi max-sm:min-h-11"
+				className="flex w-full flex-col items-stretch gap-1 rounded-sm px-2 py-2 text-left transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11"
 			>
 				<div className="flex items-start justify-between gap-2">
 					<span className="font-reading text-ui leading-[1.35] font-medium text-ink">{note.title}</span>
@@ -427,7 +445,7 @@ function MemoryNoteDrillCard({
 					) : null}
 				</div>
 				{note.hook && <p className={cn("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>}
-				<div className="flex items-center justify-between gap-2 font-sans text-meta text-subtle tnum">
+				<div className="flex items-center justify-between gap-2 font-sans text-meta text-muted tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
 						<span className="truncate">{scopeTag}</span>
 						{note.provenance && <span className="shrink-0 opacity-75">{note.provenance}</span>}
@@ -443,9 +461,9 @@ function MemoryNoteDrillCard({
 							<Markdown text={note.body} />
 						</div>
 					) : (
-						<p className="text-meta text-subtle">No additional note body.</p>
+						<p className="text-meta text-muted">No additional note body.</p>
 					)}
-					<div className="mt-2 flex items-center justify-between gap-2 font-sans text-meta text-subtle">
+					<div className="mt-2 flex items-center justify-between gap-2 font-sans text-meta text-muted">
 						<span className="mono truncate">{note.id}</span>
 						<Button
 							variant="ghost"
@@ -552,7 +570,7 @@ export function InspectorMemoryDrilldown({
 				<TabsList variant="pill" aria-label="Memory scopes" className="gap-1">
 					<TabsTab value="__recent__" data-memory-scope-tab="recent" className="h-6 shrink-0 px-2 text-meta max-sm:h-11">
 						<span>Recent</span>
-						<span className="text-meta text-subtle tnum">{memory.recentlyReferred.length}</span>
+						<span className="text-meta text-muted tnum">{memory.recentlyReferred.length}</span>
 					</TabsTab>
 					{visibleScopes.map((scope) => {
 						const count = memory.notesByScope.get(scope.key)?.length ?? scope.noteCount;
@@ -567,7 +585,7 @@ export function InspectorMemoryDrilldown({
 								className="h-6 max-w-[140px] shrink-0 px-2 text-meta max-sm:h-11"
 							>
 								<span className="truncate">{scopeTabLabel(scope)}</span>
-								<span className="text-meta text-subtle tnum">{count}</span>
+								<span className="text-meta text-muted tnum">{count}</span>
 							</TabsTab>
 						);
 					})}
@@ -588,7 +606,7 @@ export function InspectorMemoryDrilldown({
 
 				{budgetLine && (
 					<div className="space-y-1">
-						<div className="flex items-center justify-between font-sans text-meta text-subtle tnum">
+						<div className="flex items-center justify-between font-sans text-meta text-muted tnum">
 							<span>Pinned index budget</span>
 							<span className={budgetLine.over ? "text-red" : undefined}>{budgetLine.label}</span>
 						</div>
@@ -602,9 +620,9 @@ export function InspectorMemoryDrilldown({
 				)}
 
 				{memory.loading && filtered.length === 0 ? (
-					<p className="py-6 text-center text-meta text-subtle">Loading memory…</p>
+					<p className="py-6 text-center text-meta text-muted">Loading memory…</p>
 				) : filtered.length === 0 ? (
-					<p className="py-6 text-center text-meta text-subtle">
+					<p className="py-6 text-center text-meta text-muted">
 						{needle
 							? `No notes match “${query.trim()}”.`
 							: activeTab === "__recent__"
@@ -621,6 +639,483 @@ export function InspectorMemoryDrilldown({
 							now={now}
 						/>
 					))
+				)}
+			</div>
+		</div>
+	);
+}
+
+
+function basenameOf(path: string): string {
+	const clean = sanitize(path.trim());
+	return clean.split(/[\\/]/).filter(Boolean).at(-1) ?? clean;
+}
+
+/** Strictly validates a process URL as http(s); rejects javascript:, file:, data:, credentials, and malformed URLs. */
+export function safeProcessUrl(raw: string | undefined): string | undefined {
+	const trimmed = (raw ?? "").trim();
+	if (!trimmed) return undefined;
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		if (parsed.username || parsed.password) return undefined;
+		return parsed.href;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Mirrors `apps/desktop/src/main/security.ts` external-open policy for process URLs. */
+export function canOpenProcessUrlExternally(raw: string | undefined): boolean {
+	const safe = safeProcessUrl(raw);
+	if (!safe) return false;
+	const parsed = new URL(safe);
+	if (parsed.protocol === "https:") return true;
+	if (parsed.protocol !== "http:") return false;
+	const host = parsed.hostname.trim().toLowerCase();
+	const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+	return loopback && Boolean(parsed.port);
+}
+
+function posNum(v: number | undefined): number {
+	return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function QuietDiffStat({ insertions, deletions }: { insertions: number | undefined; deletions: number | undefined }) {
+	const ins = posNum(insertions);
+	const del = posNum(deletions);
+	if (!ins && !del) return null;
+	return (
+		<span className="shrink-0 font-sans text-meta text-muted tnum">
+			{ins > 0 ? `+${ins}` : ""}
+			{ins > 0 && del > 0 ? " " : ""}
+			{del > 0 ? `−${del}` : ""}
+		</span>
+	);
+}
+
+function HeaderDiffStat({ added, removed }: { added: number | undefined; removed: number | undefined }) {
+	if (typeof added !== "number" || typeof removed !== "number") return null;
+	if (added <= 0 && removed <= 0) return null;
+	return (
+		<span className="shrink-0 font-sans text-meta tnum" data-inspector-changes-stat="">
+			{added > 0 && <span className="text-green">+{added}</span>}
+			{added > 0 && removed > 0 ? " " : null}
+			{removed > 0 && <span className="text-red">−{removed}</span>}
+		</span>
+	);
+}
+
+export interface InspectorChangesDrilldownFile {
+	path: string;
+	insertions?: number | undefined;
+	deletions?: number | undefined;
+}
+
+/** In-card Changes file list (`360px`) opened from the collapsed overview row. */
+export function InspectorChangesDrilldown({
+	files,
+	diffStat,
+	truncated = false,
+	sheet = false,
+	onSelectFile,
+	onOpenCode,
+	onBack,
+	onClose,
+}: {
+	files: readonly InspectorChangesDrilldownFile[];
+	diffStat?: { added?: number | undefined; removed?: number | undefined; files?: number | undefined } | undefined;
+	truncated?: boolean;
+	sheet?: boolean;
+	onSelectFile?: ((path: string) => void) | undefined;
+	onOpenCode?: (() => void) | undefined;
+	onBack: () => void;
+	onClose: () => void;
+}) {
+	return (
+		<div className="flex min-h-0 flex-1 flex-col" data-inspector-changes-view="">
+			<DrilldownHeader
+				sheet={sheet}
+				title="Changes"
+				meta={
+					<span className="flex shrink-0 items-center gap-1.5">
+						<span className="font-sans text-meta text-muted tnum">
+							{files.length}
+							{truncated ? "+" : ""}
+						</span>
+						{!truncated && <HeaderDiffStat added={diffStat?.added} removed={diffStat?.removed} />}
+					</span>
+				}
+				onBack={onBack}
+				onClose={onClose}
+				{...(onOpenCode
+					? {
+							openFull: {
+								label: "Open Changes in Code",
+								shortLabel: "Code",
+								tipText: "Open Changes in Code",
+								dataAttrName: "data-inspector-open-changes",
+								dataAttrValue: "",
+								onClick: onOpenCode,
+							},
+						}
+					: {})}
+			/>
+			<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+				<ul className="m-0 flex list-none flex-col gap-0.5 p-0" data-inspector-changes-files="">
+					{files.map((file) => (
+						<li key={file.path}>
+							<Pressable
+								variant="row"
+								type="button"
+								onClick={() => onSelectFile?.(file.path)}
+								data-highlights-file={file.path}
+								{...tip(sanitize(file.path))}
+								className="h-7 w-full gap-2 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-hover outline-none focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
+							>
+								<span className="inline-flex size-6 shrink-0 items-center justify-center">
+									<FileTypeIcon path={file.path} size={14} />
+								</span>
+								<span className="min-w-0 flex-1 truncate">{basenameOf(file.path)}</span>
+								<QuietDiffStat insertions={file.insertions} deletions={file.deletions} />
+							</Pressable>
+						</li>
+					))}
+				</ul>
+			</div>
+		</div>
+	);
+}
+
+/** In-card joined Chatrooms list (`360px`) opened from the collapsed overview row. */
+export function InspectorChatroomsDrilldown({
+	chatrooms,
+	loading = false,
+	sheet = false,
+	onSelectRoom,
+	onOpenFull,
+	onBack,
+	onClose,
+}: {
+	chatrooms: readonly AgentChatroomSummary[];
+	loading?: boolean;
+	sheet?: boolean;
+	onSelectRoom: (room: string) => void;
+	onOpenFull?: (() => void) | undefined;
+	onBack: () => void;
+	onClose: () => void;
+}) {
+	const now = Date.now();
+	return (
+		<div className="flex min-h-0 flex-1 flex-col" data-inspector-chatrooms-view="">
+			<DrilldownHeader
+				sheet={sheet}
+				title="Chatrooms"
+				meta={<span className="shrink-0 font-sans text-meta text-muted tnum">{chatrooms.length}</span>}
+				onBack={onBack}
+				onClose={onClose}
+				{...(onOpenFull
+					? {
+							openFull: {
+								label: "Open Chatrooms",
+								shortLabel: "Open",
+								tipText: "Open Chatrooms",
+								dataAttrName: "data-highlights-chatrooms-open",
+								dataAttrValue: "",
+								onClick: onOpenFull,
+							},
+						}
+					: {})}
+			/>
+			<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+				{chatrooms.length === 0 ? (
+					<p className="px-2 py-3 font-sans text-meta text-muted" data-highlights-chatrooms-empty="">
+						{loading ? "Loading…" : "No rooms yet"}
+					</p>
+				) : (
+					<ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+						{chatrooms.map((room) => {
+							const cleanRoom = sanitize(room.room.replace(/^#/, ""));
+							const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
+							const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
+							const unread = room.unread > 0;
+							const relTime = typeof room.lastAt === "number" && Number.isFinite(room.lastAt) ? shortAgo(room.lastAt, now) : "";
+							const roomKey = threadSelectionKey({ kind: "room", room: room.room.trim().replace(/^#/, "") });
+							const hasPreview = unread && Boolean(cleanPreview || relTime);
+							const tipText = `#${cleanRoom} — ${room.peerCount} ${room.peerCount === 1 ? "agent" : "agents"}${room.isRep ? ", rep: you" : ""}`;
+							return (
+								<li key={room.room}>
+									<Pressable
+										variant="stack"
+										type="button"
+										onClick={() => onSelectRoom(room.room)}
+										data-highlights-chatroom={room.room}
+										{...tip(tipText)}
+										className={cn(
+											"w-full min-w-0 gap-0 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-hover outline-none focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph",
+											hasPreview ? "gap-0" : "h-7 gap-2",
+										)}
+									>
+										<span className="flex h-7 items-center gap-2">
+											<span className="inline-flex size-6 shrink-0 items-center justify-center">
+												{unread ? (
+													<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
+												) : (
+													<Hash {...uiIcon(14)} className="shrink-0 text-muted" />
+												)}
+											</span>
+											<span className={cn("min-w-0 flex-1 truncate", unread && "font-medium")}>{cleanRoom}</span>
+											<span className="flex shrink-0 items-center gap-1.5 font-sans text-meta text-muted tnum">
+												<ThreadDraft threadKey={roomKey} />
+												{unread ? (
+													<span data-chatroom-unread={room.unread} className="font-medium text-blue">
+														{room.unread} new
+													</span>
+												) : relTime ? (
+													<span>{relTime}</span>
+												) : null}
+											</span>
+										</span>
+										{hasPreview && (
+											<span className="flex items-center gap-1.5 pb-1 pl-8">
+												{cleanPreview && (
+													<span className="min-w-0 flex-1 truncate font-reading text-meta text-muted" data-chatroom-preview="">
+														{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
+														{cleanSender ? ": " : ""}
+														{cleanPreview}
+													</span>
+												)}
+												{relTime && <span className="shrink-0 font-sans text-meta text-muted tnum">{relTime}</span>}
+											</span>
+										)}
+									</Pressable>
+								</li>
+							);
+						})}
+					</ul>
+				)}
+			</div>
+		</div>
+	);
+}
+
+export interface InspectorProcessItem {
+	id: string;
+	name: string;
+	command?: string;
+	cwd?: string;
+	status: string;
+	kind?: "service" | "task";
+	urls: readonly string[];
+	startedAt?: number;
+	endedAt?: number;
+	exitCode?: number | null;
+	signal?: string | null;
+	pid?: number;
+	restarts?: number;
+	logBytes?: number;
+}
+
+export interface InspectorProcessLogsState {
+	text?: string;
+	truncated?: boolean;
+	loading?: boolean;
+	error?: string;
+}
+
+const LIVE_PROCESS_STATUSES: ReadonlySet<string> = new Set(["starting", "running", "ready", "stopping"]);
+const FAILED_PROCESS_STATUSES: ReadonlySet<string> = new Set(["failed", "error"]);
+
+export function processStatusTone(status: string, exitCode?: number | null, signal?: string | null): StatusTone {
+	const lower = status.trim().toLowerCase();
+	if (LIVE_PROCESS_STATUSES.has(lower)) return "blue";
+	if (FAILED_PROCESS_STATUSES.has(lower)) return "red";
+	if (lower === "exited" && ((typeof exitCode === "number" && exitCode !== 0) || (exitCode == null && Boolean(signal)))) return "red";
+	return "neutral";
+}
+
+function processStatusText(process: InspectorProcessItem): string {
+	const lower = process.status.trim().toLowerCase();
+	if (lower === "exited") {
+		if (process.signal) return `exit ${process.signal}`;
+		if (typeof process.exitCode === "number") return `exit ${process.exitCode}`;
+		return "exited";
+	}
+	return lower;
+}
+
+function processUptime(process: InspectorProcessItem, now: number): string | undefined {
+	if (typeof process.startedAt !== "number" || !Number.isFinite(process.startedAt) || process.startedAt <= 0) return undefined;
+	const end = typeof process.endedAt === "number" && Number.isFinite(process.endedAt) && process.endedAt > 0 ? process.endedAt : now;
+	const elapsedMs = Math.max(0, end - process.startedAt);
+	if (elapsedMs < 60_000) return `${Math.max(0, Math.floor(elapsedMs / 1000))}s`;
+	return shortAgo(now - elapsedMs, now);
+}
+
+/** In-card Process log tail drilldown (`360px`) backed by capability-gated `agent.process`. */
+export function InspectorProcessDrilldown({
+	process: proc,
+	processId,
+	sheet = false,
+	logs,
+	pending,
+	canControl,
+	connected,
+	botControlled,
+	onRefresh,
+	onRestart,
+	onStop,
+	onOpenUrl,
+	canOpenUrl,
+	onBack,
+	onClose,
+}: {
+	process: InspectorProcessItem | undefined;
+	processId: string;
+	sheet?: boolean;
+	logs?: InspectorProcessLogsState | undefined;
+	pending?: { stop?: boolean; restart?: boolean; logs?: boolean } | undefined;
+	canControl: boolean;
+	connected: boolean;
+	botControlled: boolean;
+	onRefresh: () => void;
+	onRestart: () => void;
+	onStop: () => void;
+	onOpenUrl: (url: string) => void;
+	canOpenUrl?: ((url: string) => boolean) | undefined;
+	onBack: () => void;
+	onClose: () => void;
+}) {
+	const now = Date.now();
+	const live = proc ? LIVE_PROCESS_STATUSES.has(proc.status.trim().toLowerCase()) : false;
+	const tone = proc ? processStatusTone(proc.status, proc.exitCode, proc.signal) : "neutral";
+	const statusLabel = proc ? processStatusText(proc) : "unavailable";
+	const uptime = proc ? processUptime(proc, now) : undefined;
+	const controlReason = botControlled ? "Take over the agent to control processes" : !connected ? "Reconnect to control processes" : undefined;
+	const controlDisabled = !connected || botControlled || Boolean(pending?.stop || pending?.restart || pending?.logs);
+	const refreshDisabled = !connected || Boolean(pending?.logs);
+	return (
+		<div className="flex min-h-0 flex-1 flex-col" data-inspector-process-view={processId}>
+			<DrilldownHeader
+				sheet={sheet}
+				title={proc?.name ?? "Process"}
+				meta={proc ? <StatusDot tone={tone} size="sm" pulse={false} label={statusLabel} /> : undefined}
+				onBack={onBack}
+				onClose={onClose}
+			/>
+			<div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+				{proc ? (
+					<>
+						<div className="space-y-1.5 px-0.5">
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<StatusLabel tone={tone} data-inspector-process-status={proc.status}>
+									{statusLabel}
+								</StatusLabel>
+								{canControl && (
+									<div className="flex items-center gap-1">
+										<Button
+											variant="secondary"
+											size="xs"
+											type="button"
+											disabled={controlDisabled}
+											onClick={onRestart}
+											data-inspector-process-restart=""
+											{...tip(controlReason)}
+										>
+											{pending?.restart ? <WorkingRing size={14} /> : <RotateCw {...uiIcon(14)} className="shrink-0" />}
+											<span>Restart</span>
+										</Button>
+										<Button
+											variant="secondary"
+											size="xs"
+											type="button"
+											disabled={controlDisabled || !live}
+											onClick={onStop}
+											data-inspector-process-stop=""
+											{...tip(controlReason)}
+											className="hover:bg-red/10 hover:text-red"
+										>
+											{pending?.stop ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} className="shrink-0" />}
+											<span>Stop</span>
+										</Button>
+									</div>
+								)}
+							</div>
+							<MetaLine
+								items={[
+									typeof proc.pid === "number" ? `PID ${proc.pid}` : undefined,
+									uptime ? `up ${uptime}` : undefined,
+									proc.command,
+								]}
+							/>
+							{controlReason && canControl && <p className="font-sans text-meta text-muted">{controlReason}</p>}
+							{(() => {
+								const safeUrls = proc.urls.map(safeProcessUrl).filter((url): url is string => Boolean(url));
+								if (safeUrls.length === 0) return null;
+								return (
+									<div className="flex flex-wrap items-center gap-1" data-inspector-process-urls="">
+										{safeUrls.map((url) => {
+											const canOpen = canOpenUrl ? canOpenUrl(url) : canOpenProcessUrlExternally(url);
+											return (
+												<Pressable
+													key={url}
+													variant="chip"
+													type="button"
+													onClick={() => onOpenUrl(url)}
+													data-inspector-process-url={url}
+													data-inspector-process-url-action={canOpen ? "open" : "copy"}
+													{...tip(canOpen ? `Open ${url}` : `Copy ${url}`)}
+													className="inline-flex h-6 max-w-full items-center gap-1 rounded-xs bg-soft px-1.5 font-mono text-meta text-ink hover:bg-soft-hover"
+												>
+													<span className="min-w-0 truncate">{sanitize(url)}</span>
+													{canOpen ? (
+														<ArrowUpRight {...uiIcon(14)} className="shrink-0" />
+													) : (
+														<Copy {...uiIcon(14)} className="shrink-0" />
+													)}
+												</Pressable>
+											);
+										})}
+									</div>
+								);
+							})()}
+						</div>
+						<div className="flex items-center justify-between gap-2 px-0.5">
+							<span className="font-sans text-meta font-medium text-muted">Log tail</span>
+							<Button
+								variant="ghost"
+								size="xs"
+								type="button"
+								disabled={refreshDisabled}
+								onClick={onRefresh}
+								data-inspector-process-refresh=""
+							>
+								{pending?.logs ? <WorkingRing size={14} /> : <RefreshCw {...uiIcon(14)} className="shrink-0" />}
+								<span>Refresh</span>
+							</Button>
+						</div>
+						<div className="rounded-sm bg-soft p-2 select-text" data-inspector-process-log-box="">
+							{logs?.loading ? (
+								<p className="font-sans text-meta text-muted">Loading logs…</p>
+							) : logs?.error ? (
+								<p role="alert" className="font-sans text-meta text-red">
+									{logs.error}
+								</p>
+							) : logs?.text ? (
+								<pre
+									data-inspector-process-logs=""
+									className="max-h-64 overflow-auto font-mono text-meta leading-[1.5] break-words whitespace-pre-wrap text-ink"
+								>
+									{sanitize(logs.text)}
+								</pre>
+							) : (
+								<p className="font-sans text-meta text-muted">No log output yet.</p>
+							)}
+							{logs?.truncated && <p className="mt-1 font-sans text-meta text-muted">Showing the tail of the log.</p>}
+						</div>
+					</>
+				) : (
+					<p className="px-1 py-3 font-sans text-meta text-muted">This process is no longer available.</p>
 				)}
 			</div>
 		</div>

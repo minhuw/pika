@@ -279,6 +279,7 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 				"web-page-read",
 				"cloud_agent_v1",
 				"node-gc",
+				"process-control",
 				"documents",
 				...(spec.id === "macbook" ? ["latex"] : []),
 			],
@@ -350,6 +351,24 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 					pendingRequests: agent.pendingRequests,
 					agent,
 				});
+				if (thread?.orchestrationState) {
+					void node.send({
+						type: "agent.event",
+						agentId,
+						generation: agent.generation,
+						seq: 900_010,
+						event: { type: "orchestration_state", agentId, snapshot: thread.orchestrationState },
+					} as never);
+				}
+				if (thread?.processes) {
+					void node.send({
+						type: "agent.event",
+						agentId,
+						generation: agent.generation,
+						seq: 900_020,
+						event: { type: "processes_state", agentId, processes: thread.processes },
+					} as never);
+				}
 				if (agent.runState === "running" && !conn.attachedOnce.has(agentId)) {
 					conn.attachedOnce.add(agentId);
 					setTimeout(() => {
@@ -380,6 +399,46 @@ export async function createShowcaseBackend(): Promise<ShowcaseBackend> {
 			case "agent.command":
 				reply({ response: { command: "prompt" } });
 				return true;
+			case "agent.process": {
+				const agentId = String((message as { agentId?: unknown }).agentId ?? "");
+				const processId = String((message as { processId?: unknown }).processId ?? "");
+				const action = String((message as { action?: unknown }).action ?? "logs");
+				const agent = spec.agents.find((item) => item.agentId === agentId);
+				const thread = spec.threads[agentId];
+				const processes = thread?.processes ?? [];
+				const proc = processes.find((item) => String(item.id ?? "") === processId);
+				if (!agent || !proc) {
+					void node.send({ type: "reply", id, error: { code: "not_found", message: "Unknown process" } } as never);
+					return true;
+				}
+				if (action === "stop") {
+					proc.status = "stopped";
+					proc.endedAt = Date.now();
+					proc.exitCode = null;
+					proc.signal = null;
+					reply({ ok: true, process: proc });
+				} else if (action === "restart") {
+					proc.status = "running";
+					proc.startedAt = Date.now();
+					proc.pid = Number(proc.pid ?? 0) + 1;
+					proc.restarts = Number(proc.restarts ?? 0) + 1;
+					delete proc.endedAt;
+					delete proc.exitCode;
+					delete proc.signal;
+					reply({ ok: true, process: proc });
+				} else {
+					const logs = thread?.processLogs?.[processId] ?? "";
+					reply({ ok: true, process: proc, logs, truncated: false, nextCursor: 0 });
+				}
+				void node.send({
+					type: "agent.event",
+					agentId,
+					generation: agent.generation,
+					seq: 900_030,
+					event: { type: "processes_state", agentId, processes },
+				} as never);
+				return true;
+			}
 			case "agent.stop":
 				reply({});
 				return true;

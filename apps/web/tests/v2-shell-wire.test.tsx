@@ -379,6 +379,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 	it("opens a changed file's diff and switches to code-mode when clicked inside FloatingHighlightsCard", async () => {
 		await mountWiredWorkspace([{ path: "src/auth.ts", x: ".", y: "M" }]);
 		fireEvent.click(q("[data-toggle-highlights]")!);
+		const changesRow = await waitForEl<HTMLButtonElement>("[data-floating-highlights] [data-highlights-summary='changes']");
+		fireEvent.click(changesRow);
 		const fileButton = await waitForEl<HTMLButtonElement>(`[data-floating-highlights] [data-highlights-file="${REPO}/src/auth.ts"]`);
 		expect(fileButton.textContent).toContain("auth.ts");
 		fireEvent.click(fileButton);

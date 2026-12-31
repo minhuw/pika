@@ -383,8 +383,9 @@ function assertCardShell(card: HTMLElement) {
 }
 
 describe("FloatingHighlightsCard", () => {
-	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
+	it("returns null when closed and renders only a quiet + Terminal row when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
+		const onNewTerminal = vi.fn();
 		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} />);
 		expect(q("[data-floating-highlights]", container)).toBeNull();
 
@@ -392,6 +393,7 @@ describe("FloatingHighlightsCard", () => {
 			<FloatingHighlightsCard
 				open
 				onClose={onClose}
+				onNewTerminal={onNewTerminal}
 				orchestrationState={{
 					version: 1,
 					sessionId: "s-1",
@@ -408,12 +410,15 @@ describe("FloatingHighlightsCard", () => {
 		);
 		const card = q("[data-floating-highlights]", container)!;
 		assertCardShell(card);
-		expect(q("[data-highlights-empty]", card)).not.toBeNull();
+		expect(q("[data-highlights-empty]", card)).toBeNull();
+		expect(card.textContent).not.toContain("Nothing active");
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-terminal-add]", card)!);
+		expect(onNewTerminal).toHaveBeenCalledTimes(1);
 		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders only non-empty operational sections inside the compact floating window with quiet headings, no Overview duplication, and clickable changed files", () => {
+	it("renders Subagents, Processes, and collapsed Changes inside the compact floating window with quiet headings, no Overview duplication, and a Changes drilldown", () => {
 		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -426,8 +431,8 @@ describe("FloatingHighlightsCard", () => {
 					swarmActive: false,
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
 					workers: [
-						{ id: "sub-1", kind: "agent", role: "verifier", status: "running" },
-						{ id: "sub-2", kind: "agent", role: "parser", status: "done" },
+						{ id: "sub-1", kind: "agent", role: "verifier", status: "running", model: "claude-sonnet-5-5", updatedAt: Date.now() - 60_000 },
+						{ id: "sub-2", kind: "agent", role: "parser", status: "done", updatedAt: Date.now() - 120_000 },
 					],
 					herderRuns: [
 						{
@@ -443,11 +448,20 @@ describe("FloatingHighlightsCard", () => {
 					],
 					councils: [],
 				}}
-				processes={[{ id: "p-1", name: "vitest", status: "passed" }]}
+				processes={[
+					{
+						id: "p-1",
+						name: "vitest",
+						status: "running",
+						urls: ["http://localhost:5173"],
+						startedAt: Date.now() - 120_000,
+					},
+				]}
 				changedFiles={[
 					{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 },
 					{ path: "apps/web/src/lib/auth.ts", insertions: 8 },
 				]}
+				worktreeDiffStat={{ added: 32, removed: 6, files: 2 }}
 				onSelectChangedFile={onSelectChangedFile}
 			/>,
 		);
@@ -457,23 +471,26 @@ describe("FloatingHighlightsCard", () => {
 		expect(q("[data-highlights-empty]", card)).toBeNull();
 
 		const headings = [...card.querySelectorAll("h3")];
-		expect(headings.map((h) => h.textContent)).toEqual(["Orchestration", "Processes", "Changes"]);
+		expect(headings.map((h) => h.textContent)).toEqual(["Subagents", "Processes"]);
 		for (const h of headings) expect(h.className).not.toContain("uppercase");
-		const changesCount = q('[data-highlights-toggle="changes"] .tnum', card)!;
-		expect(changesCount.textContent).toBe("2");
-		expect(changesCount.className).not.toContain("rounded-full");
-		expect(changesCount.className).not.toContain("bg-hover");
-		const changesToggle = q<HTMLButtonElement>('[data-highlights-toggle="changes"]', card)!;
-		expect(changesToggle.className).toContain("h-11");
-		expect(changesToggle.className).toContain("sm:h-6");
-		const changesHeader = changesToggle.parentElement!;
-		for (const cls of ["min-h-11", "sm:min-h-0", "sm:h-6"]) expect(changesHeader.className).toContain(cls);
-		expect(changesHeader.className).not.toContain("max-sm:min-h-11");
+		const changesRow = q<HTMLButtonElement>('[data-highlights-summary="changes"]', card)!;
+		expect(changesRow.textContent).toContain("Changes");
+		expect(changesRow.textContent).toContain("2");
+		expect(changesRow.textContent).toContain("+32 −6");
+		expect(changesRow.querySelector(".tnum")?.className).not.toContain("rounded-full");
+		// Collapsed overview never expands filenames inline.
+		expect(card.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
 
 		expect(q('[data-highlights-subagent="sub-1"]', card)?.textContent).toContain("verifier");
-		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).toContain("2/4");
+		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).toContain("Release audit");
+		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).not.toContain("2/4");
+		expect(q('[data-highlights-subagents-done]', card)?.textContent).toContain("1 done");
 		expect(q('[data-highlights-process="p-1"]', card)?.textContent).toContain("vitest");
+		expect(q('[data-highlights-process-port=":5173"]', card)?.textContent).toBe(":5173");
 
+		// Clicking Changes opens the in-card file list drilldown.
+		fireEvent.click(changesRow);
+		expect(card.getAttribute("data-inspector-mode")).toBe("changes");
 		const apiFileBtn = q<HTMLButtonElement>('[data-highlights-file="apps/web/src/lib/api.ts"]', card)!;
 		expect(apiFileBtn.textContent).toContain("api.ts");
 		expect(apiFileBtn.textContent).toContain("+24 −6");
@@ -481,12 +498,16 @@ describe("FloatingHighlightsCard", () => {
 		fireEvent.click(apiFileBtn);
 		expect(onSelectChangedFile).toHaveBeenCalledWith("apps/web/src/lib/api.ts");
 
+		// Escape backs out to overview first, then closes on the next Escape.
+		fireEvent.keyDown(card, { key: "Escape" });
+		expect(card.getAttribute("data-inspector-mode")).toBe("overview");
+		expect(onClose).not.toHaveBeenCalled();
 		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 		expect(card.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 	});
 
-	it("closes the floating overview on Escape and renders worker summaries and deletions-only diffs", () => {
+	it("closes the floating overview on Escape, folds settled workers, and shows deletions-only diff totals", () => {
 		const onClose = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -499,26 +520,26 @@ describe("FloatingHighlightsCard", () => {
 					swarmActive: false,
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
 					workers: [
-						{ id: "w-1", kind: "agent", role: "worker-1", description: "One", status: "running" },
-						{ id: "w-2", kind: "agent", role: "worker-2", description: "Two", status: "running" },
+						{ id: "w-1", kind: "agent", role: "worker-1", description: "One", status: "done", updatedAt: Date.now() - 60_000 },
+						{ id: "w-2", kind: "agent", role: "worker-2", description: "Two", status: "done", updatedAt: Date.now() - 120_000 },
 					],
 					herderRuns: [],
 					councils: [],
 				}}
 				changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]}
+				worktreeDiffStat={{ added: 0, removed: 11, files: 1 }}
 			/>,
 		);
 		expect(q('[data-highlights-section="overview"]', container)).toBeNull();
-		expect(q('[data-highlights-section="orchestration"]', container)?.textContent).toContain("2");
-		const fileText = q('[data-highlights-file="src/removed.ts"]', container)?.textContent;
-		expect(fileText).toContain("−11");
-		expect(fileText).not.toContain("+0");
+		expect(q('[data-highlights-section="subagents"]', container)?.textContent).toContain("2 done");
+		expect(q('[data-highlights-summary="changes"]', container)?.textContent).toContain("−11");
+		expect(q('[data-highlights-summary="changes"]', container)?.textContent).not.toContain("+0");
 		const card = q("[data-floating-highlights]", container)!;
 		fireEvent.keyDown(card, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders current-project Terminals with running/exited states, worktree badge, and select/new/restart/kill actions", () => {
+	it("renders current-worktree Terminals with blue running dots, folds other worktrees, and keeps select/new/restart/kill actions", () => {
 		const onSelectTerminal = vi.fn();
 		const onNewTerminal = vi.fn();
 		const onKillTerminal = vi.fn();
@@ -564,33 +585,42 @@ describe("FloatingHighlightsCard", () => {
 
 		const section = q('[data-highlights-section="terminals"]', container)!;
 		expect(section).not.toBeNull();
-		expect(section.textContent).toContain("1/2");
+		expect(q('[data-highlights-toggle="terminals"] .tnum', section)?.textContent).toBe("1");
 		expect(q('[data-highlights-terminal="t-live"]', section)?.getAttribute("aria-current")).toBe("true");
 		const liveRow = q('[data-highlights-terminal="t-live"]', section)!;
 		expect(liveRow.textContent).toContain("Dev Server");
 		expect(liveRow.textContent).toContain("1m");
 		expect(liveRow.textContent).not.toContain("ago");
 		expect(liveRow.getAttribute("data-tip")).toContain("~/Code/pika");
-		expect(q('[data-highlights-terminal="t-live"] [data-terminal-worktree]', section)).toBeNull();
-		const exitedRow = q('[data-highlights-terminal="t-exited"]', section)!;
-		expect(q('[data-highlights-terminal="t-exited"] [data-terminal-worktree]', section)?.textContent).toContain("feat/terms");
-		expect(exitedRow.textContent).toContain("exit 1");
-		const exitBadge = exitedRow.querySelector("span.tnum");
-		expect(exitBadge?.textContent).toBe("exit 1");
-		expect(exitBadge?.className).toContain("text-red");
-
-		// Running terminal has kill, not restart; exited has both restart and remove.
-		expect(q('[data-highlights-restart-terminal="t-live"]', section)).toBeNull();
-		expect(q('[data-highlights-restart-terminal="t-exited"]', section)).not.toBeNull();
+		expect(q(".bg-blue-glyph", liveRow)).not.toBeNull();
+		expect(q(".bg-green-glyph", liveRow)).toBeNull();
+		// Other-worktree terminals fold behind one quiet disclosure row.
+		expect(q('[data-highlights-terminal="t-exited"]', section)).toBeNull();
+		const otherRow = q<HTMLButtonElement>("[data-highlights-other-worktrees]", section)!;
+		expect(otherRow.textContent).toContain("1 in other worktrees");
 
 		fireEvent.click(q<HTMLButtonElement>('[data-highlights-terminal="t-live"]', section)!);
 		expect(onSelectTerminal).toHaveBeenCalledWith("t-live");
 		fireEvent.click(q<HTMLButtonElement>("[data-highlights-new-terminal]", section)!);
 		expect(onNewTerminal).toHaveBeenCalledTimes(1);
-		fireEvent.click(q<HTMLButtonElement>('[data-highlights-restart-terminal="t-exited"]', section)!);
-		expect(onRestartTerminal).toHaveBeenCalledWith(exitedTerm);
+		expect(q('[data-highlights-restart-terminal="t-live"]', section)).toBeNull();
 		fireEvent.click(q<HTMLButtonElement>('[data-highlights-kill-terminal="t-live"]', section)!);
 		expect(onKillTerminal).toHaveBeenCalledWith(runningTerm);
+
+		// Opening other worktrees shows the exited terminal with its worktree label and actions.
+		fireEvent.click(otherRow);
+		const card = q("[data-floating-highlights]", container)!;
+		expect(card.getAttribute("data-inspector-mode")).toBe("other-terminals");
+		const otherView = q("[data-inspector-other-terminals-view]", card)!;
+		const exitedRow = q('[data-highlights-terminal="t-exited"]', otherView)!;
+		expect(q("[data-terminal-worktree]", otherView)?.textContent).toContain("feat/terms");
+		expect(exitedRow.textContent).toContain("exit 1");
+		const exitBadge = exitedRow.querySelector("span.tnum");
+		expect(exitBadge?.textContent).toBe("exit 1");
+		expect(exitBadge?.className).toContain("text-red");
+		expect(q('[data-highlights-restart-terminal="t-exited"]', otherView)).not.toBeNull();
+		fireEvent.click(q<HTMLButtonElement>('[data-highlights-restart-terminal="t-exited"]', otherView)!);
+		expect(onRestartTerminal).toHaveBeenCalledWith(exitedTerm);
 	});
 
 	it("keeps terminal exit status visible alongside touch action buttons with hover:none right padding", () => {
@@ -632,14 +662,14 @@ describe("FloatingHighlightsCard", () => {
 		expect(exitBadge.textContent).toBe("exit 1");
 		expect(exitBadge.className).toContain("text-red");
 		expect(exitBadge.className).not.toContain("[@media(hover:none)]:hidden");
-		expect(exitedRow.className).toContain("[@media(hover:none)]:pr-14");
+		expect(exitedRow.closest("li")?.className).toContain("[@media(hover:none)]:pr-14");
 		expect(q('[data-highlights-restart-terminal="t-touch-exit"]', container)).not.toBeNull();
 
 		const runningRow = q<HTMLButtonElement>('[data-highlights-terminal="t-touch-run"]', container)!;
 		const runningStatus = runningRow.querySelector("span.tnum")!;
 		expect(runningStatus.textContent).toBe("2m");
 		expect(runningStatus.className).not.toContain("[@media(hover:none)]:hidden");
-		expect(runningRow.className).toContain("[@media(hover:none)]:pr-8");
+		expect(runningRow.closest("li")?.className).toContain("[@media(hover:none)]:pr-8");
 	});
 });
 

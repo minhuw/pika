@@ -2,7 +2,10 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, posix } from "node:path";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
+const isLoopbackHost = (hostname: string): boolean => {
+	const host = hostname.trim().toLowerCase();
+	return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+};
 const EXCLUDED_REL_PREFIXES = [
 	"/auth",
 	"/api/node",
@@ -64,7 +67,10 @@ export function parseServerUrl(raw: string | undefined | null): ParsedServerUrl 
 
 export function isAllowedExternalUrl(raw: string): boolean {
 	const parsed = parseCleanUrl(raw);
-	return Boolean(parsed && parsed.protocol === "https:" && !hasUserInfo(parsed));
+	if (!parsed || hasUserInfo(parsed)) return false;
+	if (parsed.protocol === "https:") return true;
+	// Allow loopback HTTP preview servers (e.g. http://localhost:5173) to open in the user's browser.
+	return parsed.protocol === "http:" && isLoopbackHost(parsed.hostname) && Boolean(parsed.port);
 }
 
 export function isWithinAppOrigin(raw: string): boolean {
@@ -76,7 +82,7 @@ export function isWithinAppOrigin(raw: string): boolean {
 export function resolveDevRendererUrl(raw: string | undefined | null, isPackaged: boolean): string | null {
 	if (isPackaged) return null;
 	const parsed = parseCleanUrl(raw);
-	if (!parsed || parsed.protocol !== "http:" || !LOOPBACK_HOSTS.has(parsed.hostname) || !parsed.port || hasUserInfo(parsed)) {
+	if (!parsed || parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname) || !parsed.port || hasUserInfo(parsed)) {
 		return null;
 	}
 	return parsed.origin;
@@ -212,7 +218,7 @@ export async function safeOpenExternal(rawUrl: string, deps: OpenExternalDeps = 
 				parsed.protocol === "http:" &&
 				!hasUserInfo(parsed) &&
 				parsed.origin === deps.allowConfiguredHttpOrigin &&
-				LOOPBACK_HOSTS.has(parsed.hostname),
+				isLoopbackHost(parsed.hostname),
 		);
 	}
 	if (!allowed) return false;

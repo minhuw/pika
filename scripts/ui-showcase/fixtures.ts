@@ -2,7 +2,14 @@
  * Rich, realistic bilingual fixture data for the Real-App 11-View Pika Lookbook (Pika LB).
  * Everything here is served ONLY by the local showcase harness; none of it ships in production bundles.
  */
-import type { AttentionItem, Checkout, NodeDiagnosticsResult, NodeWorkerDiagnostic, TerminalInfo } from "../../apps/web/src/nodes/contract";
+import type {
+	AttentionItem,
+	Checkout,
+	NodeDiagnosticsResult,
+	NodeWorkerDiagnostic,
+	OrchestrationStateSnapshot,
+	TerminalInfo,
+} from "../../apps/web/src/nodes/contract";
 import type { AgentAttachEntry, AgentInfo } from "../../apps/web/src/nodes/contract";
 import type { WorkspaceKeyItem, WorkspaceProjectRow } from "../../apps/web/src/lib/api";
 import type { RelayEvent, RelayRoomMessage, RelayRoom, OnlineSession, WorkspaceSummary, LogicalProject } from "../../apps/web/src/lib/types";
@@ -52,6 +59,9 @@ function checkout(
 export interface ShowcaseAgentThread {
 	entries: AgentAttachEntry[];
 	streaming?: { messageId: string; thinking?: string; text?: string };
+	orchestrationState?: OrchestrationStateSnapshot;
+	processes?: Record<string, unknown>[];
+	processLogs?: Record<string, string>;
 }
 
 export interface ShowcaseNodeSpec {
@@ -575,7 +585,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 	const macTerminals: TerminalInfo[] = [
 		{
 			terminalId: "term-mac-1",
-			title: "pnpm test",
+			title: "zsh",
 			cwd: pikaWorktree,
 			cols: 120,
 			rows: 32,
@@ -599,8 +609,151 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		},
 	];
 
+	const agUiOrchestration: OrchestrationStateSnapshot = {
+		version: 1,
+		sessionId: "sess-ag-ui",
+		updatedAt: now,
+		swarmActive: true,
+		board: {
+			version: 1,
+			sessionId: "sess-ag-ui",
+			updatedAt: now,
+			cards: [
+				{ id: "c-inspector", title: "Verify floating inspector layout", status: "doing", workerId: "w-verifier", updatedAt: now - 12_000 },
+				{ id: "c-rings", title: "Audit subagent face rings", status: "blocked", workerId: "w-parser", note: "Waiting on parent review", updatedAt: now - 45_000 },
+				{ id: "c-lookbook", title: "Capture 22 lookbook portraits", status: "done", updatedAt: now - 4 * MIN },
+				{ id: "c-logs", title: "Polish process log tail", status: "todo", updatedAt: now - 2 * MIN },
+			],
+		},
+		workers: [
+			{
+				id: "w-parser",
+				kind: "agent",
+				role: "parser",
+				description: "Audit subagent face rings",
+				status: "blocked",
+				model: "gpt-6.2-astra",
+				cardId: "c-rings",
+				startedAt: now - 5 * MIN,
+				updatedAt: now - 45_000,
+			},
+			{
+				id: "w-verifier",
+				kind: "agent",
+				role: "verifier",
+				description: "Verify floating inspector layout",
+				status: "running",
+				model: "claude-sonnet-5-5",
+				activeTool: "edit",
+				cardId: "c-inspector",
+				worktree: { path: `${pikaWorktree}-verify`, branch: "minhuw/v012-inspector-verify", status: "active" },
+				startedAt: now - 6 * MIN,
+				updatedAt: now - 12_000,
+			},
+			{
+				id: "w-docs",
+				kind: "agent",
+				role: "docs",
+				description: "Draft DESIGN_SYSTEM inspector section",
+				status: "running",
+				model: "claude-opus-5-5",
+				activeTool: "run",
+				worktree: { path: `${pikaWorktree}-docs`, branch: "minhuw/v012-inspector-docs", status: "active" },
+				startedAt: now - 3 * MIN,
+				updatedAt: now - 20_000,
+			},
+			{
+				id: "w-css",
+				kind: "agent",
+				role: "stylist",
+				description: "Align inspector text axis",
+				status: "running",
+				model: "claude-sonnet-5-5",
+				activeTool: "read",
+				startedAt: now - 2 * MIN,
+				updatedAt: now - 8_000,
+			},
+			{
+				id: "w-done",
+				kind: "agent",
+				role: "reviewer",
+				description: "Capture dark theme contrast",
+				status: "done",
+				model: "gpt-6.2-astra",
+				startedAt: now - 12 * MIN,
+				finishedAt: now - 4 * MIN,
+				updatedAt: now - 4 * MIN,
+			},
+		],
+		herderRuns: [],
+		councils: [],
+	};
+
+	const agUiProcesses: Record<string, unknown>[] = [
+		{
+			id: "proc-web",
+			name: "web",
+			command: "pnpm --filter @pika/web dev",
+			cwd: pikaWorktree,
+			owner: "sess-ag-ui",
+			status: "ready",
+			kind: "service",
+			urls: ["http://localhost:5173"],
+			startedAt: now - 8 * MIN,
+			readyAt: now - 8 * MIN + 1_500,
+			pid: 50123,
+			restarts: 0,
+			logBytes: 2_048,
+		},
+		{
+			id: "proc-typecheck",
+			name: "typecheck",
+			command: "pnpm --filter @pika/web exec tsc --noEmit",
+			cwd: pikaWorktree,
+			owner: "sess-ag-ui",
+			status: "running",
+			kind: "task",
+			urls: [],
+			startedAt: now - 42_000,
+			pid: 50201,
+			restarts: 0,
+			logBytes: 512,
+		},
+		{
+			id: "proc-lint",
+			name: "lint",
+			command: "pnpm run lint",
+			cwd: pikaWorktree,
+			owner: "sess-ag-ui",
+			status: "exited",
+			kind: "task",
+			urls: [],
+			startedAt: now - 2 * MIN,
+			endedAt: now - 20_000,
+			exitCode: 0,
+			signal: null,
+			pid: 50190,
+			restarts: 0,
+			logBytes: 300,
+		},
+	];
+
+	const agUiProcessLogs: Record<string, string> = {
+		"proc-web":
+			"VITE v8.0.0  ready in 412 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n  ➜  press h + enter to show help\nhmr update apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx\n",
+		"proc-typecheck":
+			"$ pnpm --filter @pika/web exec tsc --noEmit\n> @pika/web@0.11.0 typecheck\n> tsc -p tsconfig.json\n\nchecking 412 files…\n",
+		"proc-lint": "> @pika/web@0.11.0 lint\nChecked 412 files in 38ms. No fixes applied.\n",
+	};
+
 	const macThreads: Record<string, ShowcaseAgentThread> = {
-		"ag-ui": { entries: richEntries, streaming: { messageId: "stream-1" } },
+		"ag-ui": {
+			entries: richEntries,
+			streaming: { messageId: "stream-1" },
+			orchestrationState: agUiOrchestration,
+			processes: agUiProcesses,
+			processLogs: agUiProcessLogs,
+		},
 		"ag-review": {
 			entries: [
 				entry("rv1", null, iso(40 * MIN), {
@@ -1557,7 +1710,19 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 		roomDef(
 			"pika-012-release",
 			"Release coordination for Pika 0.12.0 · rc1 cut, rc2 on hold",
-			[roomPeople.minhu, roomPeople.pikaDev, roomPeople.ci, roomPeople.claude],
+			[
+				roomPeople.minhu,
+				roomPeople.pikaDev,
+				roomPeople.ci,
+				roomPeople.claude,
+				{
+					...roomPeople.minhu,
+					sessionId: "sess-ag-ui",
+					handle: "pika-ui",
+					name: "pika-ui",
+					title: "重构 Workspace 侧栏与 Composer 布局",
+				},
+			],
 			releaseMessages,
 			{ workspaceId: "ws_release" },
 		),

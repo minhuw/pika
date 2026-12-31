@@ -745,7 +745,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		// Unread chatroom telemetry lights the Inspector button activity dot while closed.
 		expect(toggleHighlightsBtn.querySelector(".bg-blue-glyph")).not.toBeNull();
 		fireEvent.click(toggleHighlightsBtn);
-		fireEvent.click(await waitForEl<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]'));
+		fireEvent.click(await waitForEl<HTMLButtonElement>('[data-highlights-summary="chatrooms"]'));
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']"));
 		await waitForEl("[data-inspector-room-view='ws-auth']");
 		expect(q("[data-location-path]")?.getAttribute("data-location-path")).toBe("/workspace/n1");

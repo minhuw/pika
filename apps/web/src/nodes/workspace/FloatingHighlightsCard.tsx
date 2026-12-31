@@ -1,57 +1,89 @@
 /** Floating top-right Session Inspector window for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
-import { ArrowUpRight, ChevronRight, GitBranch, Hash, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FileTypeIcon } from "../../components/FileTypeIcon";
+import { Brain, ChevronRight, Cpu, GitCompareArrows, Hash, Layers, Plus, RotateCw, Square, Terminal, Users, X } from "lucide-react";
+import { type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AgentFace } from "../../components/AgentFace";
 import { uiIcon } from "../../components/icons";
-import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
-import { threadSelectionKey } from "../../components/messenger/helpers";
-import { Button, cn, IconButton, Pressable, Sheet, SheetContent } from "../../components/ui";
+import {
+	cn,
+	IconButton,
+	Pressable,
+	PreviewCard,
+	PreviewCardContent,
+	Sheet,
+	SheetContent,
+	StatusDot,
+	useToast,
+} from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui/collapsible";
 import { ApiContext } from "../../lib/api";
+import type { LocalDesktopNodeIdentity } from "../chrome/folderPickerWiring";
+import { copyText } from "../../lib/clipboard";
 import { useMediaQuery } from "../../lib/hooks";
 import { tip } from "../chrome/Tooltips";
-import { homePath, paneLabel } from "../client/normalize";
+import { homePath, nodeHasCapability, paneLabel } from "../client/normalize";
+import type { NodeView } from "../client";
 import {
 	type AgentAttachEntry,
+	type AgentInfo,
 	type AgentOrchestrationCommand,
+	type AgentProcessControlResult,
 	type AgentStopTaskResult,
+	type AgentTelemetrySnapshot,
 	type OrchestrationStateSnapshot,
-	type OrchestrationWorktreeStatus,
+	type OrchestrationWorker,
+	type OrchestrationWorkerWorktree,
+	PROCESS_CONTROL_DEFAULT_TAIL_BYTES,
 	SETUP_ROLE,
 	type StopTaskTarget,
-	sanitize,
 	type TerminalInfo,
+	sanitize,
 } from "../contract";
 import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger";
+import { AgentHoverCardBody, HOVER_CLOSE_MS, HOVER_KEYBOARD_OPEN_MS, HOVER_OPEN_MS, HOVER_SWITCH_MS, type HoverTone } from "./AgentHoverCard";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
-import { type AgentChatroomSummary, fmtRelativeTime } from "./hud/types";
-import { InspectorMemoryDrilldown, InspectorRoomDrilldown } from "./InspectorDrilldown";
-import { shortAgo } from "./inbox";
-import { useInspectorChatrooms } from "./inspectorChatrooms";
-import { type InspectorMemoryItem, MAX_MEMORY_OVERVIEW_ROWS, useInspectorMemory } from "./inspectorMemory";
+import type { AgentChatroomSummary } from "./hud/types";
 import {
+	DrilldownHeader,
+	InspectorChangesDrilldown,
+	InspectorChatroomsDrilldown,
+	InspectorMemoryDrilldown,
+	InspectorProcessDrilldown,
+	InspectorRoomDrilldown,
+	type InspectorProcessItem,
+	type InspectorProcessLogsState,
+	canOpenProcessUrlExternally,
+	processStatusTone,
+	safeProcessUrl,
+} from "./InspectorDrilldown";
+import { shortAgo, type Placement } from "./inbox";
+import { useInspectorChatrooms } from "./inspectorChatrooms";
+import { useInspectorMemory } from "./inspectorMemory";
+import {
+	isFailedOrchestrationStatus,
 	isWorkerActiveStatus,
 	type OrchestrationSelection,
 	parseOrchestrationView,
 	type UnifiedCouncil,
 	type UnifiedHerderRun,
+	type UnifiedOrchestrationView,
 	type UnifiedSwarmCard,
-	type UnifiedWorkerNode,
-	worktreeBadgeLabel,
 } from "./orchestration";
-import { ThreadDraft } from "./sidebarShared";
 import { WorkingRing } from "./status";
-import type { WorkspaceSwarmCardStatus } from "./swarm-board";
 
-const MAX_PREVIEW_ROWS = 4;
-const MAX_ORCHESTRATION_PREVIEW = 8;
+const MAX_SUBAGENT_ROWS = 4;
 const NARROW_INSPECTOR_QUERY = "(max-width: 639px)";
 const NARROW_INSPECTOR_PANE_PX = 640;
 const NARROW_INSPECTOR_DRILLDOWN_PANE_PX = 680;
-type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "memory" | "processes" | "changes";
-type InspectorDrilldownState = null | { kind: "room"; room: string } | { kind: "memory"; noteId?: string; scopeKey?: string };
+type CollapsibleSectionKey = "subagents" | "terminals" | "processes";
+type InspectorDrilldownState =
+	| { kind: "room"; room: string }
+	| { kind: "memory"; noteId?: string; scopeKey?: string }
+	| { kind: "chatrooms" }
+	| { kind: "changes" }
+	| { kind: "process"; processId: string; initial?: InspectorProcessItem }
+	| { kind: "other-terminals" };
 
 export interface FloatingHighlightsChangedFile {
 	path: string;
@@ -64,6 +96,20 @@ export interface FloatingHighlightsTerminalItem {
 	worktreeLabel?: string;
 	inCurrentWorktree?: boolean;
 	active?: boolean;
+}
+
+export interface FloatingHighlightsDiffStat {
+	added?: number;
+	removed?: number;
+	files?: number;
+}
+
+export interface FloatingHighlightsProcessControlClient {
+	hasCapability(node: string, capability: string): boolean;
+	controlAgentProcess(
+		node: string,
+		params: { agentId: string; processId: string; action: "stop" | "restart" | "logs"; tailBytes?: number },
+	): Promise<AgentProcessControlResult>;
 }
 
 export interface FloatingHighlightsCardProps {
@@ -85,86 +131,51 @@ export interface FloatingHighlightsCardProps {
 	projectKey?: string;
 	projectName?: string;
 	/** Optional deterministic memory fixtures (for design playground and isolated tests). */
-	memories?: readonly InspectorMemoryItem[];
+	memories?: readonly import("./inspectorMemory").InspectorMemoryItem[];
 	onOpenMemory?: (scopeKey?: string) => void;
 	swarmActive?: boolean;
-	onClearSwarmSettled?: () => void;
 	processes?: readonly Record<string, unknown>[];
 	changedFiles?: readonly FloatingHighlightsChangedFile[];
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
 	onSelectChangedFile?: (path: string) => void;
+	onOpenCodeChanges?: () => void;
+	onOpenBoard?: () => void;
 	onSelectDescendant?: (selection: OrchestrationSelection) => void;
 	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
 	mutationMeta?: AgentMutationMeta;
 	streamTarget?: AgentStreamTarget | null;
 	connected?: boolean;
+	botControlled?: boolean;
+	/** Node + agent identity for capability-gated process control. */
+	nodeId?: string;
+	agentId?: string;
+	nodeName?: string;
+	nodeView?: Pick<NodeView, "info" | "link" | "pin">;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
+	localNode?: boolean;
+	nodesClient?: FloatingHighlightsProcessControlClient | null;
 	/** Split workspaces mount the card on the outer workspace, so always use the Sheet there instead of measuring one pane. */
 	forceSheet?: boolean;
 	className?: string;
 }
 
-const RED_SET = new Set(["failed", "error"]);
-const GREEN_SET = new Set(["done", "completed", "ok", "passed"]);
-const YELLOW_SET = new Set(["waiting", "waiting_input", "waiting_approval", "blocked", "conflict"]);
-const BLUE_SET = new Set(["running", "working", "active", "doing", "queued", "launching", "deliberating"]);
+const BLUE_SET = new Set(["running", "working", "active", "doing", "queued", "launching", "deliberating", "in_progress", "starting"]);
 
-const statusDotTone = (s: string) => {
-	const l = s.toLowerCase();
-	return RED_SET.has(l)
-		? "bg-red-glyph"
-		: GREEN_SET.has(l)
-			? "bg-green-glyph"
-			: YELLOW_SET.has(l)
-				? "bg-yellow-glyph"
-				: BLUE_SET.has(l)
-					? "bg-blue-glyph"
-					: "bg-subtle";
-};
-const statusTextTone = (s: string) => {
-	const l = s.toLowerCase();
-	return RED_SET.has(l) ? "text-red" : GREEN_SET.has(l) ? "text-green" : YELLOW_SET.has(l) ? "text-yellow" : "text-subtle";
-};
+const BLOCKED_STATUSES = new Set(["blocked", "waiting", "waiting_input", "waiting_approval"]);
+const FAILED_STATUSES = new Set(["failed", "error"]);
+const DONE_STATUSES = new Set(["done", "completed", "ok", "passed", "stopped", "dropped", "merged", "cancelled", "canceled"]);
+const LIVE_PROCESS_STATUSES = new Set(["starting", "running", "ready", "stopping"]);
+const FAILED_PROCESS_STATUSES = new Set(["failed", "error"]);
 
-const SWARM_DOT_TONES: Record<WorkspaceSwarmCardStatus, string> = {
-	blocked: "bg-yellow-glyph",
-	doing: "bg-blue-glyph",
-	failed: "bg-red-glyph",
-	done: "bg-green-glyph",
-	dropped: "bg-subtle/60",
-	todo: "bg-subtle",
-};
-const SWARM_TEXT_TONES: Record<WorkspaceSwarmCardStatus, string> = {
-	blocked: "text-yellow",
-	doing: "text-blue",
-	failed: "text-red",
-	done: "text-green",
-	dropped: "text-subtle",
-	todo: "text-subtle",
-};
-
-function worktreeBadgeTone(status: OrchestrationWorktreeStatus): string {
-	switch (status) {
-		case "conflict":
-			return "bg-yellow-soft text-yellow";
-		case "merged":
-			return "bg-green-soft text-green";
-		case "active":
-			return "bg-blue-soft text-blue";
-		case "kept":
-			return "bg-hover text-muted";
-		case "cleaned":
-			return "bg-soft text-subtle";
-	}
-}
-
-const HIGHLIGHT_ROW_CLS = "h-7 w-full gap-1.5 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
-const HIGHLIGHT_ROW_STACK_BASE = "w-full min-w-0 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-menu-hi";
-const HIGHLIGHT_ICON_SLOT = "inline-flex w-3.5 shrink-0 items-center justify-center";
-const HIGHLIGHT_REVEAL =
-	"[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/sec:opacity-100 [@media(hover:hover)]:group-focus-within/sec:opacity-100";
+const ROW_FOCUS_CLS =
+	"outline-none focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
+const HIGHLIGHT_ROW_STACK_BASE = `w-full min-w-0 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-hover ${ROW_FOCUS_CLS}`;
+const LEADING_SLOT = "inline-flex size-4 shrink-0 items-center justify-center text-muted";
 const HIDE_ON_ROW_HOVER = "[@media(hover:hover)]:group-hover/row:opacity-0 [@media(hover:hover)]:group-focus-within/row:opacity-0";
 const ROW_ACTIONS_CLS =
-	"absolute top-0 right-1 flex h-7 items-center gap-0.5 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within/row:pointer-events-auto [@media(hover:hover)]:group-focus-within/row:opacity-100 [@media(hover:hover)]:group-hover/row:pointer-events-auto [@media(hover:hover)]:group-hover/row:opacity-100";
+	"absolute inset-y-0 right-1 flex items-center gap-0.5 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within/row:pointer-events-auto [@media(hover:hover)]:group-focus-within/row:opacity-100 [@media(hover:hover)]:group-hover/row:pointer-events-auto [@media(hover:hover)]:group-hover/row:opacity-100";
 
 function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 	for (const k of keys) {
@@ -174,9 +185,12 @@ function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 	return "";
 }
 
-function basenameOf(path: string): string {
-	const clean = sanitize(path.trim());
-	return clean.split(/[\\/]/).filter(Boolean).at(-1) ?? clean;
+function numOf(obj: Record<string, unknown>, ...keys: string[]): number | undefined {
+	for (const k of keys) {
+		const v = obj[k];
+		if (typeof v === "number" && Number.isFinite(v)) return v;
+	}
+	return undefined;
 }
 
 const posNum = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
@@ -194,38 +208,40 @@ function DiffStatBadges({ insertions, deletions }: { insertions: number | undefi
 	);
 }
 
-function QuietDiffStat({ insertions, deletions }: { insertions: number | undefined; deletions: number | undefined }) {
-	const ins = posNum(insertions);
-	const del = posNum(deletions);
-	if (!ins && !del) return null;
-	return (
-		<span className="shrink-0 font-sans text-meta text-muted tnum">
-			{ins > 0 ? `+${ins}` : ""}
-			{ins > 0 && del > 0 ? " " : ""}
-			{del > 0 ? `−${del}` : ""}
-		</span>
-	);
+function HairlineDivider() {
+	return <div className="mx-1.5 my-0.5 h-px shrink-0 bg-menu-line" aria-hidden="true" data-highlights-divider="" />;
 }
 
-function WorktreeMiniBadge({ status, branch }: { status: OrchestrationWorktreeStatus; branch?: string }) {
+function SettledToggle(props: {
+	label: string;
+	expanded: boolean;
+	onClick: () => void;
+	dataAttrName: string;
+	ariaLabel: string;
+}) {
 	return (
-		<span
-			data-worker-worktree-status={status}
-			{...(branch ? tip(`${branch} (${status})`) : {})}
+		<Pressable
+			variant="unstyled"
+			type="button"
+			aria-expanded={props.expanded}
+			aria-label={props.ariaLabel}
+			onClick={props.onClick}
+			{...{ [props.dataAttrName]: "" }}
 			className={cn(
-				"inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-sans text-meta font-medium",
-				worktreeBadgeTone(status),
+				"inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1 font-sans text-meta text-muted transition-colors duration-[120ms] select-none hover:bg-hover hover:text-ink",
+				ROW_FOCUS_CLS,
 			)}
 		>
-			<GitBranch {...uiIcon(14)} className="shrink-0" />
-			<span>{worktreeBadgeLabel(status)}</span>
-		</span>
+			<span>{props.label}</span>
+			<ChevronRight {...uiIcon(14)} className={cn("shrink-0 transition-transform duration-[120ms]", props.expanded && "rotate-90")} />
+		</Pressable>
 	);
 }
 
 function HighlightsSection(props: {
 	sectionKey: CollapsibleSectionKey;
 	title: string;
+	icon: ReactNode;
 	count?: string | number;
 	open: boolean;
 	onOpenChange: (isOpen: boolean) => void;
@@ -235,100 +251,457 @@ function HighlightsSection(props: {
 	return (
 		<section className="group/sec" data-highlights-section={props.sectionKey}>
 			<Collapsible open={props.open} onOpenChange={props.onOpenChange}>
-				<div className="flex min-h-11 items-center justify-between gap-1 px-2 sm:min-h-0 sm:h-6">
+				<div className="group/head flex h-11 items-center gap-2 px-2 sm:h-6">
 					<CollapsibleTrigger
 						type="button"
 						data-highlights-toggle={props.sectionKey}
-						className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-sm text-left transition-colors duration-[120ms] outline-none hover:bg-menu-hi focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph sm:h-6"
+						className={cn(
+							"flex h-11 min-w-0 flex-1 items-center gap-2 rounded-sm text-left transition-colors duration-[120ms] hover:bg-hover sm:h-6",
+							ROW_FOCUS_CLS,
+						)}
 					>
-						<h3 className="min-w-0 truncate font-sans text-meta font-medium text-subtle">{props.title}</h3>
-						{props.count !== undefined && <span className="shrink-0 font-sans text-meta text-subtle tnum">{props.count}</span>}
+						<span className={LEADING_SLOT}>{props.icon}</span>
+						<h3 className="min-w-0 truncate font-sans text-meta font-medium text-ink">{props.title}</h3>
+						{" "}
+						{props.count !== undefined && <span className="shrink-0 font-sans text-meta font-normal text-muted tnum">{props.count}</span>}
 						<ChevronRight
 							{...uiIcon(14)}
 							className={cn(
-								"shrink-0 text-subtle transition-transform duration-[120ms]",
-								props.open && "rotate-90",
-								props.open && HIGHLIGHT_REVEAL,
+								"shrink-0 text-muted transition-transform duration-[120ms]",
+								props.open && "rotate-90 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/head:opacity-100 [@media(hover:hover)]:group-focus-within/head:opacity-100",
 							)}
 						/>
 					</CollapsibleTrigger>
 					{props.right && <div className="flex shrink-0 items-center gap-1.5">{props.right}</div>}
 				</div>
 				<CollapsiblePanel className="my-0 py-0">
-					<div className="mt-0.5 flex flex-col gap-0.5">{props.children}</div>
+					<div className="mt-0.5 flex flex-col gap-0.5 pl-4">{props.children}</div>
 				</CollapsiblePanel>
 			</Collapsible>
 		</section>
 	);
 }
 
-function StopTaskMiniButton(props: {
-	disabled: boolean;
-	stopping: boolean;
-	ariaLabel: string;
-	tipLabel: string;
-	stopTaskKind: StopTaskTarget["kind"];
-	dataAttrName: string;
-	dataAttrValue: string;
-	onClick: () => void;
+function SummaryRow(props: {
+	summary: string;
+	icon: ReactNode;
+	label: string;
+	count?: ReactNode;
+	extra?: ReactNode;
+	onClick?: () => void;
+	disabled?: boolean;
+	tipText?: string;
+	ariaExpanded?: boolean;
+	dataAttrs?: Record<string, string | undefined>;
 }) {
 	return (
-		<IconButton
-			label={props.ariaLabel}
+		<Pressable
+			variant="row"
 			type="button"
-			disabled={props.disabled || props.stopping}
-			aria-busy={props.stopping || undefined}
 			onClick={props.onClick}
-			{...{ [props.dataAttrName]: props.dataAttrValue }}
-			data-stop-task={props.stopTaskKind}
-			data-stop-task-pending={props.stopping ? "true" : undefined}
-			{...tip(props.tipLabel)}
-			className="hover:bg-red/10 hover:text-red"
-			size="icon-xs"
+			disabled={props.disabled}
+			aria-expanded={props.ariaExpanded}
+			data-highlights-summary={props.summary}
+			{...(props.dataAttrs ?? {})}
+			{...(props.tipText ? tip(props.tipText) : {})}
+			className={cn(
+				"group/row relative h-7 w-full gap-2 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-hover",
+				ROW_FOCUS_CLS,
+			)}
 		>
-			{props.stopping ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} className="shrink-0" />}
-		</IconButton>
+			<span className={LEADING_SLOT}>{props.icon}</span>
+			<span className="min-w-0 flex-1 truncate">{props.label}</span>
+			{" "}
+			{props.count !== undefined && (
+				<span className="shrink-0 font-sans text-meta text-muted group-hover/row:text-ink tnum">{props.count}</span>
+			)}
+			{" "}
+			{props.extra}
+			<ChevronRight {...uiIcon(14)} className="shrink-0 text-muted" />
+		</Pressable>
 	);
 }
 
-function DescendantSubRows<T extends { label: string; status: string; worktreeBranch?: string }>(props: {
-	items: readonly T[];
-	getKey: (item: T) => string;
-	itemAttrName: string;
-	onSelect: (item: T) => void;
-}) {
-	if (props.items.length === 0) return null;
-	return (
-		<ul className="flex flex-col gap-0.5 pl-4">
-			{props.items.map((item) => {
-				const id = props.getKey(item);
-				return (
-					<li key={id} {...{ [props.itemAttrName]: id }}>
-						<Pressable
-							variant="row"
-							type="button"
-							onClick={() => props.onSelect(item)}
-							{...(item.worktreeBranch ? tip(`${item.label} (${item.worktreeBranch})`) : {})}
-							className={HIGHLIGHT_ROW_CLS}
-						>
-							<span className={HIGHLIGHT_ICON_SLOT}>
-								<span className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(item.status))} aria-hidden="true" />
-							</span>
-							<span className="min-w-0 flex-1 truncate">{item.label}</span>
-							<span className={cn("shrink-0 font-sans text-meta", statusTextTone(item.status))}>{item.status}</span>
-						</Pressable>
-					</li>
-				);
-			})}
-		</ul>
-	);
+type SubagentKind = "card" | "worker" | "herder" | "council";
+
+interface SubagentRow {
+	key: string;
+	kind: SubagentKind;
+	id: string;
+	title: string;
+	status: string;
+	active: boolean;
+	blocked: boolean;
+	failed: boolean;
+	done: boolean;
+	model?: string;
+	activeTool?: string;
+	worktree?: OrchestrationWorkerWorktree;
+	error?: string;
+	ageAt?: number;
+	stopTarget?: StopTaskTarget;
+	stoppable: boolean;
+	selection: OrchestrationSelection;
+	worker?: OrchestrationWorker;
+	card?: UnifiedSwarmCard;
+	run?: UnifiedHerderRun;
+	council?: UnifiedCouncil;
 }
 
-type OrchestrationFeedItem =
-	| { kind: "card"; key: string; card: UnifiedSwarmCard }
-	| { kind: "herder"; key: string; run: UnifiedHerderRun }
-	| { kind: "worker"; key: string; worker: UnifiedWorkerNode }
-	| { kind: "council"; key: string; council: UnifiedCouncil };
+function subagentRank(row: SubagentRow): number {
+	if (row.blocked) return 0;
+	if (row.failed) return 1;
+	if (row.active) return 2;
+	if (row.done) return 4;
+	return 3;
+}
+
+function buildSubagentRows(orchView: UnifiedOrchestrationView): SubagentRow[] {
+	const rows: SubagentRow[] = [];
+	const seenWorkers = new Set<string>();
+	const seenKeys = new Set<string>();
+
+	for (const card of orchView.cards) {
+		const worker = card.worker;
+		const dedupeWorkerId = worker?.id ?? card.workerId;
+		if (!worker && !card.workerId) continue;
+		if (dedupeWorkerId) {
+			if (seenWorkers.has(dedupeWorkerId)) continue;
+			seenWorkers.add(dedupeWorkerId);
+		}
+		const key = dedupeWorkerId ? `worker:${dedupeWorkerId}` : `card:${card.id}`;
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const status = card.status === "blocked" ? "blocked" : card.status === "failed" ? "failed" : (worker?.status ?? card.status);
+		const blocked = card.status === "blocked" || BLOCKED_STATUSES.has(status.toLowerCase());
+		const failed = card.status === "failed" || FAILED_STATUSES.has(status.toLowerCase());
+		const done =
+			!blocked && !failed && (card.status === "done" || card.status === "dropped" || DONE_STATUSES.has(status.toLowerCase()));
+		const workerActive = Boolean(worker && isWorkerActiveStatus(worker.status));
+		const active =
+			!done &&
+			!failed &&
+			!blocked &&
+			(card.status === "todo" || card.status === "doing" || workerActive || BLUE_SET.has(status.toLowerCase()));
+		const ageAt = worker?.updatedAt ?? worker?.finishedAt ?? worker?.startedAt ?? card.updatedAt;
+		const stopTarget: StopTaskTarget | undefined = worker && workerActive ? { kind: "worker", workerId: worker.id } : undefined;
+		rows.push({
+			key,
+			kind: "card",
+			id: card.id,
+			title: card.title,
+			status,
+			active: active || workerActive,
+			blocked,
+			failed,
+			done,
+			...(worker?.model ? { model: worker.model } : {}),
+			...(worker?.activeTool ? { activeTool: worker.activeTool } : {}),
+			...(worker?.worktree ? { worktree: worker.worktree } : {}),
+			...(worker?.error ? { error: worker.error } : {}),
+			...(ageAt ? { ageAt } : {}),
+			...(stopTarget ? { stopTarget, stoppable: true } : { stoppable: false }),
+			selection: { kind: "swarm_card", card, ...(worker ? { worker } : {}) },
+			...(worker ? { worker } : {}),
+			card,
+		});
+	}
+
+	for (const run of orchView.herderRuns) {
+		const key = `herder:${run.runId}`;
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const linked = run.steps.map((s) => s.worker).find(Boolean) ?? orchView.allWorkers.find((w) => w.runId === run.runId);
+		const status = run.status;
+		const blocked = BLOCKED_STATUSES.has(status.toLowerCase());
+		const failed = isFailedOrchestrationStatus(status);
+		const active = run.running || BLUE_SET.has(status.toLowerCase());
+		const done = !active && !blocked && !failed && DONE_STATUSES.has(status.toLowerCase());
+		const ageAt = linked?.updatedAt ?? linked?.finishedAt ?? linked?.startedAt;
+		const stopTarget: StopTaskTarget | undefined = run.running
+			? run.launchActive
+				? { kind: "herder_launch", runId: run.runId }
+				: { kind: "herder_run", runId: run.runId }
+			: undefined;
+		rows.push({
+			key,
+			kind: "herder",
+			id: run.runId,
+			title: run.title,
+			status,
+			active,
+			blocked,
+			failed,
+			done,
+			...(linked?.model ? { model: linked.model } : {}),
+			...(linked?.activeTool ? { activeTool: linked.activeTool } : {}),
+			...(linked?.worktree ? { worktree: linked.worktree } : {}),
+			...(linked?.error ? { error: linked.error } : {}),
+			...(ageAt ? { ageAt } : {}),
+			...(stopTarget ? { stopTarget, stoppable: true } : { stoppable: false }),
+			selection: { kind: "herder_run", run },
+			run,
+		});
+	}
+
+	for (const worker of orchView.standaloneWorkers) {
+		if (seenWorkers.has(worker.id)) continue;
+		seenWorkers.add(worker.id);
+		const key = `worker:${worker.id}`;
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const status = worker.status;
+		const blocked = BLOCKED_STATUSES.has(status.toLowerCase());
+		const failed = FAILED_STATUSES.has(status.toLowerCase());
+		const done = !blocked && !failed && DONE_STATUSES.has(status.toLowerCase());
+		const active = worker.active || BLUE_SET.has(status.toLowerCase());
+		const ageAt = worker.updatedAt ?? worker.finishedAt ?? worker.startedAt;
+		const stopTarget: StopTaskTarget | undefined = worker.active ? { kind: "worker", workerId: worker.id } : undefined;
+		rows.push({
+			key,
+			kind: "worker",
+			id: worker.id,
+			title: worker.label,
+			status,
+			active,
+			blocked,
+			failed,
+			done,
+			...(worker.model ? { model: worker.model } : {}),
+			...(worker.activeTool ? { activeTool: worker.activeTool } : {}),
+			...(worker.worktree ? { worktree: worker.worktree } : {}),
+			...(worker.error ? { error: worker.error } : {}),
+			...(ageAt ? { ageAt } : {}),
+			...(stopTarget ? { stopTarget, stoppable: true } : { stoppable: false }),
+			selection: { kind: "worker", worker },
+			worker,
+		});
+	}
+
+	for (const council of orchView.councils) {
+		const key = `council:${council.councilId}`;
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const linked =
+			council.advisors.map((a) => a.worker).find(Boolean) ?? orchView.allWorkers.find((w) => w.councilId === council.councilId);
+		const status = council.status;
+		const blocked = BLOCKED_STATUSES.has(status.toLowerCase());
+		const failed = isFailedOrchestrationStatus(status);
+		const active = council.running || BLUE_SET.has(status.toLowerCase());
+		const done = !active && !blocked && !failed && DONE_STATUSES.has(status.toLowerCase());
+		const ageAt = linked?.updatedAt ?? linked?.finishedAt ?? linked?.startedAt;
+		const stopTarget: StopTaskTarget | undefined = council.running
+			? { kind: "council", councilId: council.councilId }
+			: undefined;
+		const model = council.advisors.find((a) => a.model)?.model ?? linked?.model;
+		rows.push({
+			key,
+			kind: "council",
+			id: council.councilId,
+			title: council.title,
+			status,
+			active,
+			blocked,
+			failed,
+			done,
+			...(model ? { model } : {}),
+			...(linked?.activeTool ? { activeTool: linked.activeTool } : {}),
+			...(linked?.worktree ? { worktree: linked.worktree } : {}),
+			...(linked?.error ? { error: linked.error } : {}),
+			...(ageAt ? { ageAt } : {}),
+			...(stopTarget ? { stopTarget, stoppable: true } : { stoppable: false }),
+			selection: { kind: "council", council },
+			council,
+		});
+	}
+
+	return rows.sort((a, b) => subagentRank(a) - subagentRank(b));
+}
+
+function syntheticSubagent(
+	row: SubagentRow,
+	now: number,
+): { agent: AgentInfo; placement: Placement; stateLabel: string; stateTone: HoverTone } {
+	const ageAt = row.ageAt ?? now;
+	const basePlacement: Placement = { section: "working", since: ageAt, changedAt: ageAt, held: false, stale: false };
+	const statusLower = row.status.toLowerCase();
+	const activeTool = row.activeTool ?? "";
+	const editTool = /(?:^|[^a-z])(edit|write|patch|apply|replace|create)(?:$|[^a-z])/i.test(activeTool);
+	const recentKind = editTool ? "edit" : "run";
+
+	let placement: Placement = basePlacement;
+	let runState: AgentInfo["runState"] = "running";
+	let stateLabel = "Working";
+	let stateTone: HoverTone = "blue";
+	let telemetry: AgentTelemetrySnapshot | undefined;
+
+	if (row.failed) {
+		placement = { ...basePlacement, section: "failed" };
+		runState = "interrupted";
+		stateLabel = "Failed";
+		stateTone = "red";
+	} else if (row.done) {
+		placement = { ...basePlacement, section: "done" };
+		runState = "idle";
+		stateLabel = "Done";
+		stateTone = "green";
+	} else if (row.blocked) {
+		placement = { ...basePlacement, section: "working", stale: true };
+		runState = "running";
+		stateLabel = "Blocked";
+		stateTone = "muted";
+	} else if (statusLower === "queued" || statusLower === "todo") {
+		runState = "queued";
+		stateLabel = "Queued";
+		stateTone = "muted";
+	} else if (activeTool) {
+		const genericTool = /^(?:edit|write|patch|run|bash|shell|exec|read|grep|glob|tool|command|test)$/i.test(activeTool);
+		telemetry = { recent: [{ kind: recentKind, ...(genericTool ? {} : { what: activeTool }), at: now, live: true }] };
+		stateLabel = editTool ? "Editing" : "Running";
+		stateTone = "blue";
+	} else if (row.active) {
+		stateLabel = "Working";
+		stateTone = "blue";
+	} else {
+		placement = { ...basePlacement, section: "done" };
+		runState = "idle";
+		stateLabel = "Done";
+		stateTone = "green";
+	}
+
+	const agent: AgentInfo = {
+		agentId: row.worker?.id ?? row.id,
+		sessionId: row.worker?.sessionId ?? row.id,
+		rootSessionId: row.worker?.sessionId ?? row.id,
+		name: row.title,
+		cwd: "",
+		runState,
+		archived: false,
+		pinned: false,
+		generation: 1,
+		leafId: null,
+		pendingRequests: [],
+		...(row.model ? { model: row.model } : {}),
+		...(row.worktree?.path ? { worktreePath: row.worktree.path } : {}),
+		...(row.failed ? { failedTurn: { turn: 1, reason: row.error ?? "Subagent failed" } } : {}),
+		...(telemetry ? { telemetry } : {}),
+	};
+	return { agent, placement, stateLabel, stateTone };
+}
+
+function parseProcessRow(raw: Record<string, unknown>, index: number): InspectorProcessItem {
+	const id = strOf(raw, "id", "name") || `proc-${index}`;
+	const name = strOf(raw, "name", "command", "label") || id;
+	const status = (strOf(raw, "status", "state") || "running").toLowerCase();
+	const urls = Array.isArray(raw.urls)
+		? raw.urls
+				.map((u) => (typeof u === "string" ? safeProcessUrl(u) : undefined))
+				.filter((u): u is string => Boolean(u))
+		: [];
+	const startedAt = numOf(raw, "startedAt");
+	const endedAt = numOf(raw, "endedAt");
+	const pid = numOf(raw, "pid");
+	const exitCode = raw.exitCode === null ? null : numOf(raw, "exitCode");
+	const signalRaw = raw.signal;
+	const signal = typeof signalRaw === "string" ? sanitize(signalRaw) : signalRaw === null ? null : undefined;
+	const restarts = numOf(raw, "restarts");
+	const logBytes = numOf(raw, "logBytes");
+	const command = strOf(raw, "command");
+	const cwd = strOf(raw, "cwd");
+	const kind = raw.kind === "task" ? "task" : raw.kind === "service" ? "service" : undefined;
+	return {
+		id,
+		name,
+		status,
+		urls,
+		...(command ? { command } : {}),
+		...(cwd ? { cwd } : {}),
+		...(kind ? { kind } : {}),
+		...(startedAt !== undefined ? { startedAt } : {}),
+		...(endedAt !== undefined ? { endedAt } : {}),
+		...(exitCode !== undefined ? { exitCode } : {}),
+		...(signal !== undefined ? { signal } : {}),
+		...(pid !== undefined ? { pid } : {}),
+		...(restarts !== undefined ? { restarts } : {}),
+		...(logBytes !== undefined ? { logBytes } : {}),
+	};
+}
+
+function processRawSig(raw: Record<string, unknown>): string {
+	return [
+		strOf(raw, "status", "state"),
+		String(numOf(raw, "pid") ?? ""),
+		String(numOf(raw, "restarts") ?? ""),
+		String(numOf(raw, "startedAt") ?? ""),
+	].join("|");
+}
+
+function isLiveProcess(proc: InspectorProcessItem): boolean {
+	return LIVE_PROCESS_STATUSES.has(proc.status.trim().toLowerCase());
+}
+
+function isUnexpectedProcessExit(proc: InspectorProcessItem): boolean {
+	const lower = proc.status.trim().toLowerCase();
+	if (FAILED_PROCESS_STATUSES.has(lower)) return true;
+	if (lower !== "exited") return false;
+	if (typeof proc.exitCode === "number") return proc.exitCode !== 0;
+	return Boolean(proc.signal);
+}
+
+function processRightMeta(proc: InspectorProcessItem, now: number): { text: string; tone: "red" | "muted" } {
+	const lower = proc.status.trim().toLowerCase();
+	if (FAILED_PROCESS_STATUSES.has(lower)) return { text: "failed", tone: "red" };
+	if (lower === "exited") {
+		if (typeof proc.exitCode === "number" && proc.exitCode !== 0) return { text: `exit ${proc.exitCode}`, tone: "red" };
+		if (proc.exitCode == null && proc.signal) return { text: "failed", tone: "red" };
+	}
+	if (lower === "starting" || lower === "stopping") return { text: lower, tone: "muted" };
+	if (typeof proc.startedAt === "number" && Number.isFinite(proc.startedAt) && proc.startedAt > 0) {
+		return { text: shortAgo(proc.startedAt, now), tone: "muted" };
+	}
+	return { text: lower, tone: "muted" };
+}
+
+function processPortOf(url: string | undefined): string | undefined {
+	const safe = safeProcessUrl(url);
+	if (!safe) return undefined;
+	try {
+		const parsed = new URL(safe);
+		const port = parsed.port || (parsed.protocol === "https:" ? "443" : parsed.protocol === "http:" ? "80" : "");
+		return port ? `:${port}` : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function isLocalNodeTarget(
+	nodeView: Pick<NodeView, "info" | "link" | "pin"> | undefined,
+	identity: LocalDesktopNodeIdentity | undefined,
+): boolean {
+	if (!identity) return false;
+	const linkFp = nodeView?.link.kind === "ready" ? nodeView.link.nodeFingerprint : undefined;
+	const targetFp = (linkFp ?? nodeView?.pin?.fingerprint)?.trim().toLowerCase();
+	const idFp = identity.fingerprint?.trim().toLowerCase();
+	if (idFp && targetFp) return idFp === targetFp;
+	const targetKey = nodeView?.info.publicKey?.trim();
+	const idKey = identity.publicKey?.trim();
+	if (idKey && targetKey) return idKey === targetKey;
+	return false;
+}
+
+function stopTargetAttrs(target: StopTaskTarget): Record<string, string | undefined> {
+	switch (target.kind) {
+		case "worker":
+			return { "data-highlights-stop-worker": target.workerId };
+		case "herder_launch":
+		case "herder_run":
+			return { "data-highlights-stop-herder": target.runId };
+		case "council":
+			return { "data-highlights-stop-council": target.councilId };
+		default:
+			return {};
+	}
+}
 
 function stopTargetToCommand(target: StopTaskTarget): AgentOrchestrationCommand {
 	switch (target.kind) {
@@ -364,36 +737,61 @@ export function FloatingHighlightsCard({
 	memories: injectedMemories,
 	onOpenMemory: propOnOpenMemory,
 	swarmActive = false,
-	onClearSwarmSettled,
 	processes: propProcesses,
 	changedFiles,
+	changedFilesTruncated = false,
+	worktreeDiffStat,
 	onSelectChangedFile,
+	onOpenCodeChanges,
+	onOpenBoard,
 	onSelectDescendant,
 	onStopTask,
 	onOrchestrationCommand,
 	mutationMeta,
 	streamTarget,
 	connected = true,
+	botControlled = false,
+	nodeId,
+	agentId,
+	nodeName,
+	nodeView,
+	localNodeIdentity,
+	localNode,
+	nodesClient,
 	forceSheet = false,
 	className,
 }: FloatingHighlightsCardProps) {
 	const api = useContext(ApiContext);
+	const toast = useToast();
 	const hudCtx = useHudTelemetry();
 	const narrowViewport = useMediaQuery(NARROW_INSPECTOR_QUERY);
 	const paneAnchorRef = useRef<HTMLSpanElement>(null);
 	const asideRef = useRef<HTMLElement | null>(null);
 	const restoreFocusRef = useRef<HTMLElement | null>(null);
 	const floatingOpenRef = useRef(false);
-	const drilldownRef = useRef<InspectorDrilldownState>(null);
+	const drilldownRef = useRef<InspectorDrilldownState | null>(null);
 	const [paneWidth, setPaneWidth] = useState(() => (typeof window === "undefined" ? 1024 : window.innerWidth));
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
-	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({
-		chatrooms: true,
-		memory: true,
-	});
-	const [expandedLists, setExpandedLists] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
-	const [drilldown, setDrilldown] = useState<InspectorDrilldownState>(null);
+	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
+	const [doneSubagentsExpanded, setDoneSubagentsExpanded] = useState(false);
+	const [subagentsExpanded, setSubagentsExpanded] = useState(false);
+	const [finishedProcessesOpen, setFinishedProcessesOpen] = useState(false);
+	const [drilldownStack, setDrilldownStack] = useState<InspectorDrilldownState[]>([]);
 	const [localStopping, setLocalStopping] = useState<ReadonlySet<string>>(() => new Set());
+	const [processPending, setProcessPending] = useState<
+		Readonly<Record<string, { stop?: boolean; restart?: boolean; logs?: boolean } | undefined>>
+	>({});
+	const [processLogs, setProcessLogs] = useState<Readonly<Record<string, InspectorProcessLogsState | undefined>>>({});
+	const [processOverrides, setProcessOverrides] = useState<
+		Readonly<Record<string, { item: InspectorProcessItem; rawSig: string } | undefined>>
+	>({});
+	const latestProcessScopeRef = useRef({ agentId, nodeId });
+	latestProcessScopeRef.current = { agentId, nodeId };
+	const processFetchSeqRef = useRef<Record<string, number>>({});
+
+	const drilldown = drilldownStack.at(-1) ?? null;
+	const pushDrilldown = (next: InspectorDrilldownState) => setDrilldownStack((cur) => [...cur, next]);
+	const popDrilldown = () => setDrilldownStack((cur) => cur.slice(0, -1));
 
 	const liveChatrooms = propChatrooms ?? stream?.telemetry?.chatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
 	const inspectorChatrooms = useInspectorChatrooms({
@@ -414,7 +812,12 @@ export function FloatingHighlightsCard({
 	});
 
 	useEffect(() => {
-		if (!open) setDrilldown(null);
+		if (!open) {
+			setDrilldownStack([]);
+			setDoneSubagentsExpanded(false);
+			setSubagentsExpanded(false);
+			setFinishedProcessesOpen(false);
+		}
 	}, [open]);
 
 	// The floating card yields to the Sheet when its pane is too narrow for the card plus readable prose.
@@ -438,8 +841,11 @@ export function FloatingHighlightsCard({
 
 	const targetAgentId = streamTarget?.agentId;
 	useEffect(() => {
-		setDrilldown(null);
-	}, [targetAgentId]);
+		setDrilldownStack([]);
+		setProcessPending({});
+		setProcessLogs({});
+		setProcessOverrides({});
+	}, [targetAgentId, agentId, nodeId]);
 
 	const narrow = forceSheet || narrowViewport || paneWidth < (drilldown ? NARROW_INSPECTOR_DRILLDOWN_PANE_PX : NARROW_INSPECTOR_PANE_PX);
 	const floatingOpen = open && !narrow;
@@ -494,12 +900,13 @@ export function FloatingHighlightsCard({
 		});
 
 	const canStop = Boolean(onStopTask || onOrchestrationCommand);
+	const canNewTerminal = Boolean(onNewTerminal) && connected;
 
 	/** Selecting a descendant swaps the single right slot to the detail view; parents unmount this overview window and any mobile Sheet. */
 	const selectDescendant = (selection: OrchestrationSelection) => onSelectDescendant?.(selection);
 
 	const handleStopTaskClick = (target: StopTaskTarget) => {
-		if (!canStop) return;
+		if (!canStop || botControlled || !connected) return;
 		const key = stopTaskTargetKey(target);
 		if (mutationMeta?.stoppingTasks.has(key) || localStopping.has(key)) return;
 		setStopping(key, true);
@@ -507,131 +914,955 @@ export function FloatingHighlightsCard({
 		void Promise.resolve(promise).finally(() => setStopping(key, false));
 	};
 
-	if (!open) return null;
-
-	const setSectionOpen = (key: CollapsibleSectionKey, isOpen: boolean) => setCollapsedSections((cur) => ({ ...cur, [key]: !isOpen }));
-	const cap = <T,>(sec: CollapsibleSectionKey, list: readonly T[], limit = MAX_PREVIEW_ROWS) =>
-		expandedLists[sec] || list.length <= limit + 1 ? list : list.slice(0, limit);
-	const renderSeeAll = (section: CollapsibleSectionKey, total: number, limit = MAX_PREVIEW_ROWS) =>
-		total > limit + 1 ? (
-			<Pressable
-				variant="row"
-				type="button"
-				aria-expanded={Boolean(expandedLists[section])}
-				onClick={() => setExpandedLists((cur) => ({ ...cur, [section]: !cur[section] }))}
-				data-highlights-see-all={section}
-				className="h-7 w-full gap-1.5 rounded-sm px-2 text-meta text-subtle duration-[120ms] select-none hover:bg-menu-hi hover:text-ink"
-			>
-				<span className={HIGHLIGHT_ICON_SLOT}>
-					<ChevronRight
-						{...uiIcon(14)}
-						className={cn("shrink-0 text-subtle transition-transform duration-[120ms]", expandedLists[section] && "rotate-90")}
-					/>
-				</span>
-				<span>{expandedLists[section] ? "Fewer" : `${total - limit} more`}</span>
-			</Pressable>
-		) : null;
-
 	const resolvedOrchState = stream?.orchestrationState ?? propOrchestrationState;
-	const orchView = parseOrchestrationView(resolvedOrchState, { swarmActive });
+	const orchView = useMemo(() => parseOrchestrationView(resolvedOrchState, { swarmActive }), [resolvedOrchState, swarmActive]);
+	const now = Date.now();
+	const subagentRows = useMemo(() => buildSubagentRows(orchView), [orchView]);
+	const liveSubagentRows = subagentRows.filter((row) => !row.done);
+	const doneSubagentRows = subagentRows.filter((row) => row.done);
+	const hasSubagentItems = subagentRows.length > 0;
+	const settledOnlySubagents = liveSubagentRows.length === 0 && doneSubagentRows.length > 0;
 
-	const orchFeed: OrchestrationFeedItem[] = [
-		...orchView.cards.map((card): OrchestrationFeedItem => ({ kind: "card", key: `card:${card.id}`, card })),
-		...orchView.herderRuns.map((run): OrchestrationFeedItem => ({ kind: "herder", key: `herder:${run.runId}`, run })),
-		...orchView.standaloneWorkers.map((worker): OrchestrationFeedItem => ({ kind: "worker", key: `worker:${worker.id}`, worker })),
-		...orchView.councils.map((council): OrchestrationFeedItem => ({ kind: "council", key: `council:${council.councilId}`, council })),
-	];
-
-	const activeStandaloneCount = orchView.standaloneWorkers.filter((w) => w.active).length;
-	const failedStandaloneCount = orchView.standaloneWorkers.filter((w) => w.status === "failed").length;
-	const summaryBadges: Array<{ key: string; label: string; tone: string }> = [];
-	if (orchView.summary.blockedCards > 0)
-		summaryBadges.push({ key: "blocked", label: `${orchView.summary.blockedCards} blocked`, tone: "text-yellow" });
-	if (orchView.summary.conflictWorkers > 0)
-		summaryBadges.push({ key: "conflict", label: `${orchView.summary.conflictWorkers} conflict`, tone: "text-yellow" });
-	if (orchView.summary.doingCards > 0)
-		summaryBadges.push({ key: "doing", label: `${orchView.summary.doingCards} doing`, tone: "text-blue" });
-	if (activeStandaloneCount > 0) summaryBadges.push({ key: "running", label: `${activeStandaloneCount} running`, tone: "text-blue" });
-	if (orchView.summary.todoCards > 0) summaryBadges.push({ key: "todo", label: `${orchView.summary.todoCards} todo`, tone: "text-muted" });
-	if (orchView.summary.failedCards + failedStandaloneCount > 0) {
-		summaryBadges.push({ key: "failed", label: `${orchView.summary.failedCards + failedStandaloneCount} failed`, tone: "text-red" });
+	const rawProcessRows = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
+	const parsedProcesses = rawProcessRows.map((raw, index) => parseProcessRow(raw, index));
+	const rawSigById = new Map<string, string>();
+	for (let index = 0; index < rawProcessRows.length; index += 1) {
+		const raw = rawProcessRows[index]!;
+		const id = strOf(raw, "id", "name") || `proc-${index}`;
+		rawSigById.set(id, processRawSig(raw));
 	}
-	if (orchView.summary.doneCards > 0) summaryBadges.push({ key: "done", label: `${orchView.summary.doneCards} done`, tone: "text-green" });
-	if (orchView.summary.droppedCards > 0)
-		summaryBadges.push({ key: "dropped", label: `${orchView.summary.droppedCards} dropped`, tone: "text-subtle" });
+	const processList: InspectorProcessItem[] = parsedProcesses.map((proc) => {
+		const override = processOverrides[proc.id];
+		const rawSig = rawSigById.get(proc.id) ?? "";
+		return override && override.rawSig === rawSig ? override.item : proc;
+	});
+	const visibleProcesses = processList
+		.filter((proc) => isLiveProcess(proc) || isUnexpectedProcessExit(proc))
+		.sort((a, b) => Number(!isLiveProcess(a)) - Number(!isLiveProcess(b)));
+	const finishedProcesses = processList.filter((proc) => !isLiveProcess(proc) && !isUnexpectedProcessExit(proc));
 
-	const orchCountLabel =
-		orchView.summary.totalItems > 0
-			? orchView.summary.activeItems !== orchView.summary.totalItems
-				? `${orchView.summary.activeItems}/${orchView.summary.totalItems}`
-				: orchView.summary.totalItems
-			: undefined;
+	const processControlSupported =
+		Boolean(nodeId) &&
+		(nodeHasCapability(nodeView, "process-control") ||
+			Boolean(nodesClient && typeof nodesClient.hasCapability === "function" && nodesClient.hasCapability(nodeId!, "process-control")));
+	const canControlProcesses = processControlSupported && Boolean(nodesClient && nodeId && agentId);
+	const localIsCurrentNode = localNode ?? isLocalNodeTarget(nodeView, localNodeIdentity);
+
+	const handleOpenUrl = (url: string) => {
+		const safe = safeProcessUrl(url);
+		if (!safe) return;
+		if (localIsCurrentNode && canOpenProcessUrlExternally(safe)) {
+			window.open(safe, "_blank", "noopener,noreferrer");
+			return;
+		}
+		void copyText(safe).then((ok) => {
+			toast.show(ok ? `Copied ${safe}` : `Could not copy ${safe}`);
+		});
+	};
+
+	const runProcessAction = async (processId: string, action: "stop" | "restart" | "logs"): Promise<void> => {
+		if (!canControlProcesses || !nodesClient || !nodeId || !agentId || !connected) return;
+		if (botControlled && action !== "logs") return;
+		const pendingNow = processPending[processId];
+		if (action === "logs") {
+			if (pendingNow?.logs) return;
+		} else if (pendingNow?.stop || pendingNow?.restart || pendingNow?.logs) {
+			return;
+		}
+		const scopeKey = `${agentId}\u0000${processId}\u0000${action}`;
+		const fetchSeq = (processFetchSeqRef.current[scopeKey] ?? 0) + 1;
+		processFetchSeqRef.current[scopeKey] = fetchSeq;
+		const capturedAgentId = agentId;
+		const capturedNodeId = nodeId;
+		const isCurrent = () =>
+			latestProcessScopeRef.current.agentId === capturedAgentId &&
+			latestProcessScopeRef.current.nodeId === capturedNodeId &&
+			processFetchSeqRef.current[scopeKey] === fetchSeq;
+		setProcessPending((prev) => ({
+			...prev,
+			[processId]: { ...(prev[processId] ?? {}), [action]: true },
+		}));
+		if (action === "logs") {
+			setProcessLogs((prev) => ({
+				...prev,
+				[processId]: { ...(prev[processId] ?? {}), loading: true, error: undefined },
+			}));
+		}
+		try {
+			const result = await nodesClient.controlAgentProcess(capturedNodeId, {
+				agentId: capturedAgentId,
+				processId,
+				action,
+				...(action === "logs" ? { tailBytes: PROCESS_CONTROL_DEFAULT_TAIL_BYTES } : {}),
+			});
+			if (!isCurrent()) return;
+			if (result.process) {
+				const item = parseProcessRow(result.process as unknown as Record<string, unknown>, 0);
+				const rawSig = rawSigById.get(processId) ?? "";
+				setProcessOverrides((prev) => ({ ...prev, [processId]: { item, rawSig } }));
+			}
+			if (action === "logs") {
+				setProcessLogs((prev) => ({
+					...prev,
+					[processId]: {
+						text: result.logs ?? "",
+						truncated: Boolean(result.truncated),
+						loading: false,
+					},
+				}));
+			}
+		} catch (cause) {
+			if (!isCurrent()) return;
+			const message = cause instanceof Error ? cause.message : String(cause);
+			if (action === "logs") {
+				setProcessLogs((prev) => ({
+					...prev,
+					[processId]: { ...(prev[processId] ?? {}), loading: false, error: message },
+				}));
+			} else {
+				toast.show(message);
+			}
+		} finally {
+			if (isCurrent()) {
+				setProcessPending((prev) => {
+					const cur = prev[processId];
+					if (!cur?.[action]) return prev;
+					const next = { ...cur };
+					delete next[action];
+					const out = { ...prev };
+					if (next.stop || next.restart || next.logs) out[processId] = next;
+					else delete out[processId];
+					return out;
+				});
+			}
+		}
+	};
+
+	const openProcessDrilldown = (proc: InspectorProcessItem) => {
+		if (!canControlProcesses || !connected) return;
+		hideSubagentHover(0);
+		setDrilldownStack([{ kind: "process", processId: proc.id, initial: proc }]);
+		if (!processPending[proc.id]?.logs) void runProcessAction(proc.id, "logs");
+	};
 
 	const terminalsList = terminals ?? [];
-	const liveTerminalsCount = terminalsList.filter((item) => item.terminal.exited === undefined).length;
-	const terminalsCountLabel =
-		terminalsList.length > 0
-			? liveTerminalsCount !== terminalsList.length
-				? `${liveTerminalsCount}/${terminalsList.length}`
-				: terminalsList.length
-			: undefined;
+	const currentWorktreeTerminals = terminalsList
+		.filter((item) => item.inCurrentWorktree !== false)
+		.slice()
+		.sort((a, b) => Number(a.terminal.exited !== undefined) - Number(b.terminal.exited !== undefined));
+	const otherWorktreeTerminals = terminalsList.filter((item) => item.inCurrentWorktree === false);
 
 	const onSelectChatroom = propOnSelectChatroom ?? hudCtx?.onSelectChatroom;
 	const onOpenMemory = propOnOpenMemory ?? hudCtx?.onOpenMemory;
 	const totalChatroomUnread = chatroomsList.reduce((acc, r) => acc + (r.unread > 0 ? r.unread : 0), 0);
-	const hasChatroomsSection = chatroomsList.length > 0 || Boolean(onSelectChatroom);
-	const totalMemoryNotes = memory.totalScopeNotes > 0 ? memory.totalScopeNotes : memory.totalAllNotes;
-	const memoryBadgeCount = memory.recentlyReferred.length > 0 ? memory.recentlyReferred.length : totalMemoryNotes;
-	const hasMemorySection = memoryBadgeCount > 0;
-	const processList = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
+	const memorySessionCount = memory.sessionCount;
 	const filesList = changedFiles ?? [];
-	const hasAnySection =
-		orchView.hasOrchestration ||
-		terminalsList.length > 0 ||
-		hasChatroomsSection ||
-		hasMemorySection ||
-		processList.length > 0 ||
-		filesList.length > 0;
+	const boardCards = orchView.cards;
+	const boardDone = boardCards.filter((card) => card.status === "done").length;
 
-	const totalInsertions = filesList.reduce((acc, f) => acc + posNum(f.insertions), 0);
-	const totalDeletions = filesList.reduce((acc, f) => acc + posNum(f.deletions), 0);
+	const setSectionOpen = (key: CollapsibleSectionKey, isOpen: boolean) => setCollapsedSections((cur) => ({ ...cur, [key]: !isOpen }));
+
+	const visibleSubagentRows = subagentsExpanded ? liveSubagentRows : liveSubagentRows.slice(0, MAX_SUBAGENT_ROWS);
+	const hiddenLiveSubagentCount = Math.max(0, liveSubagentRows.length - MAX_SUBAGENT_ROWS);
+
+	// --- Subagent passive K2 hover card (zero RPCs on hover) ---------------------------------------------------
+	const [subagentHover, setSubagentHover] = useState<{ key: string; anchor: { x: number; y: number }; instant: boolean } | undefined>(
+		undefined,
+	);
+	const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const hoverWarmUntilRef = useRef(0);
+	const hoverOpenKeyRef = useRef<string | undefined>(undefined);
+	const hoveredRowRef = useRef<SubagentRow | undefined>(undefined);
+	const hoveredRow = subagentHover ? (subagentRows.find((row) => row.key === subagentHover.key) ?? hoveredRowRef.current) : undefined;
+
+	const clearHoverTimer = () => {
+		if (hoverTimerRef.current !== undefined) {
+			clearTimeout(hoverTimerRef.current);
+			hoverTimerRef.current = undefined;
+		}
+	};
+	const hideSubagentHover = (delay = HOVER_CLOSE_MS) => {
+		clearHoverTimer();
+		if (hoverOpenKeyRef.current !== undefined) hoverWarmUntilRef.current = Date.now() + 300;
+		hoverOpenKeyRef.current = undefined;
+		if (delay <= 0) {
+			hoveredRowRef.current = undefined;
+			setSubagentHover(undefined);
+			return;
+		}
+		hoverTimerRef.current = setTimeout(() => {
+			hoverTimerRef.current = undefined;
+			hoveredRowRef.current = undefined;
+			setSubagentHover(undefined);
+		}, delay);
+	};
+	const showSubagentHover = (row: SubagentRow, element: HTMLElement, instant: boolean) => {
+		const rect = element.getBoundingClientRect();
+		hoverOpenKeyRef.current = row.key;
+		hoveredRowRef.current = row;
+		setSubagentHover({
+			key: row.key,
+			anchor: { x: rect.left, y: Math.max(0, rect.top + rect.height / 2 - 29) },
+			instant,
+		});
+	};
+	const scheduleSubagentHover = (row: SubagentRow, element: HTMLElement) => {
+		clearHoverTimer();
+		if (hoverOpenKeyRef.current === row.key) return;
+		const wasShown = hoverOpenKeyRef.current !== undefined;
+		const warm = Date.now() < hoverWarmUntilRef.current;
+		const delay = wasShown || warm ? HOVER_SWITCH_MS : HOVER_OPEN_MS;
+		hoverTimerRef.current = setTimeout(() => {
+			hoverTimerRef.current = undefined;
+			showSubagentHover(row, element, wasShown || warm);
+		}, delay);
+	};
+	const scheduleSubagentFocusHover = (row: SubagentRow, element: HTMLElement) => {
+		clearHoverTimer();
+		if (hoverOpenKeyRef.current === row.key) return;
+		hoverTimerRef.current = setTimeout(() => {
+			hoverTimerRef.current = undefined;
+			showSubagentHover(row, element, false);
+		}, HOVER_KEYBOARD_OPEN_MS);
+	};
+	useEffect(
+		() => () => {
+			clearHoverTimer();
+		},
+		[],
+	);
+	useEffect(() => {
+		if (drilldown || !open) hideSubagentHover(0);
+	}, [drilldown, open]);
+
+	const virtualHoverAnchor = useMemo(
+		() =>
+			subagentHover
+				? {
+						getBoundingClientRect: () => DOMRect.fromRect({ x: subagentHover.anchor.x, y: subagentHover.anchor.y, width: 0, height: 0 }),
+					}
+				: undefined,
+		[subagentHover],
+	);
+
+	const renderSubagentRow = (row: SubagentRow) => {
+		const synth = syntheticSubagent(row, now);
+		const stopTarget = row.stopTarget;
+		const showStop = Boolean(stopTarget && canStop && row.stoppable);
+		const stopping = stopTarget ? isStoppingTarget(stopTarget) : false;
+		const stopDisabled = !connected || botControlled || stopping;
+		const stopLabel = stopping
+			? "Stopping…"
+			: stopTarget?.kind === "council"
+				? "Stop council"
+				: stopTarget?.kind === "herder_launch"
+					? "Stop Herder launch"
+					: stopTarget?.kind === "herder_run"
+						? "Stop Herder run"
+						: "Stop subagent";
+		const stopTip = stopping
+			? "Stopping…"
+			: botControlled
+				? "Take over the agent to stop subagents"
+				: !connected
+					? "Reconnect to stop subagents"
+					: stopTarget?.kind === "herder_run"
+						? "Abort Herder run"
+						: stopLabel;
+		return (
+			<li
+				key={row.key}
+				data-highlights-subagent={row.worker?.id ?? (row.kind === "worker" ? row.id : undefined)}
+				data-highlights-worker={row.worker?.id}
+				data-highlights-swarm-card={row.kind === "card" ? row.id : undefined}
+				data-highlights-herder={row.kind === "herder" ? row.id : undefined}
+				data-highlights-council={row.kind === "council" ? row.id : undefined}
+				data-subagent-depth={row.worker && "depth" in row.worker ? (row.worker as { depth?: number }).depth : undefined}
+				data-inspector-subagent-row={row.key}
+				className={cn(
+					"group/row relative rounded-sm transition-colors duration-[120ms]",
+					showStop && "[@media(hover:none)]:pr-8",
+				)}
+				onPointerEnter={(event) => {
+					if (event.pointerType === "touch" || event.buttons !== 0) return;
+					scheduleSubagentHover(row, event.currentTarget);
+				}}
+				onPointerLeave={() => {
+					hideSubagentHover();
+				}}
+				onFocus={(event) => {
+					if (event.target instanceof HTMLElement && event.target.matches("button")) scheduleSubagentFocusHover(row, event.currentTarget);
+				}}
+				onBlur={(event) => {
+					if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+					hideSubagentHover();
+				}}
+			>
+				<Pressable
+					variant="row"
+					type="button"
+					onClick={() => selectDescendant(row.selection)}
+					aria-label={`${row.title} — ${synth.stateLabel}`}
+					data-highlights-subagent-button={row.key}
+					className={cn(
+						"flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui text-ink duration-[120ms] select-none hover:bg-hover",
+						ROW_FOCUS_CLS,
+					)}
+				>
+					<AgentFace
+						agent={synth.agent}
+						placement={synth.placement}
+						node={nodeId}
+						size={24}
+						packOverride="model"
+						identityKey={row.key}
+					/>
+					<span
+						className={cn(
+							"min-w-0 flex-1 truncate text-ui",
+							row.done ? "text-muted group-hover/row:text-ink" : "text-ink",
+						)}
+					>
+						{row.title}
+					</span>
+					{showStop && <span aria-hidden="true" className="inline-flex size-6 shrink-0" />}
+				</Pressable>
+				{showStop && stopTarget && (
+					<div className={ROW_ACTIONS_CLS}>
+						<IconButton
+							label={stopLabel}
+							type="button"
+							disabled={stopDisabled}
+							aria-busy={stopping || undefined}
+							onClick={() => handleStopTaskClick(stopTarget)}
+							data-stop-task={stopTarget.kind}
+							data-stop-task-pending={stopping ? "true" : undefined}
+							{...stopTargetAttrs(stopTarget)}
+							{...tip(stopTip)}
+							size="icon-xs"
+							className="hover:bg-red/10 hover:text-red"
+						>
+							{stopping ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} className="shrink-0" />}
+						</IconButton>
+					</div>
+				)}
+			</li>
+		);
+	};
+
+	const renderTerminalRow = (item: FloatingHighlightsTerminalItem, showWorktree = false) => {
+		const { terminal, worktreeLabel, active } = item;
+		const running = terminal.exited === undefined;
+		const exitCode = terminal.exited?.code;
+		const exitSignal = terminal.exited?.signal;
+		const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
+		const label = paneLabel(terminal);
+		const shortCwd = homePath(sanitize(terminal.cwd), home);
+		const statusLabel = running ? shortAgo(terminal.createdAt, now) : exitSignal ? exitSignal : `exit ${exitCode ?? 0}`;
+		const actionCount = Number(!running && Boolean(onRestartTerminal)) + Number(Boolean(onKillTerminal));
+		const hasActions = actionCount > 0;
+		const tipParts = [
+			label,
+			running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
+			terminal.role === SETUP_ROLE ? "setup" : "",
+			shortCwd,
+			worktreeLabel ? `worktree: ${worktreeLabel}` : "",
+		]
+			.filter(Boolean)
+			.join(" — ");
+		return (
+			<li
+				key={terminal.terminalId}
+				data-highlights-terminal-item={terminal.terminalId}
+				data-terminal-state={running ? "running" : "exited"}
+				className={cn(
+					"group/row relative rounded-sm transition-colors duration-[120ms]",
+					active && "bg-soft",
+					hasActions && (actionCount > 1 ? "[@media(hover:none)]:pr-14" : "[@media(hover:none)]:pr-8"),
+				)}
+			>
+				<Pressable
+					variant="stack"
+					type="button"
+					onClick={() => onSelectTerminal?.(terminal.terminalId)}
+					aria-current={active ? "true" : undefined}
+					data-highlights-terminal={terminal.terminalId}
+					{...tip(tipParts)}
+					className={cn(HIGHLIGHT_ROW_STACK_BASE, showWorktree && worktreeLabel ? "gap-0" : "h-7 gap-2")}
+				>
+					<span className="flex h-7 items-center gap-2">
+						<StatusDot tone={running ? "blue" : exitFailed ? "red" : "neutral"} size="sm" />
+						<span className={cn("min-w-0 flex-1 truncate", !running && "text-muted group-hover/row:text-ink")}>{label}</span>
+						<span
+							className={cn(
+								"ml-auto shrink-0 pl-2 font-sans text-meta tnum group-hover/row:text-ink",
+								exitFailed ? "text-red" : "text-muted",
+								hasActions && HIDE_ON_ROW_HOVER,
+							)}
+						>
+							{statusLabel}
+						</span>
+					</span>
+					{showWorktree && worktreeLabel && (
+						<span className="truncate pb-1 pl-3.5 font-sans text-meta text-muted" data-terminal-worktree="">
+							{worktreeLabel}
+						</span>
+					)}
+				</Pressable>
+				{hasActions && (
+					<div className={ROW_ACTIONS_CLS}>
+						{!running && onRestartTerminal && (
+							<IconButton
+								label={`Restart terminal ${label}`}
+								type="button"
+								disabled={!connected}
+								onClick={() => onRestartTerminal(terminal)}
+								data-highlights-restart-terminal={terminal.terminalId}
+								{...tip("Restart terminal")}
+								size="icon-xs"
+							>
+								<RotateCw {...uiIcon(14)} />
+							</IconButton>
+						)}
+						{onKillTerminal && (
+							<IconButton
+								label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
+								type="button"
+								disabled={!connected}
+								onClick={() => onKillTerminal(terminal)}
+								data-highlights-kill-terminal={terminal.terminalId}
+								{...tip(running ? "Kill terminal" : "Remove terminal")}
+								className="hover:bg-red/10 hover:text-red"
+								size="icon-xs"
+							>
+								{running ? <Square {...uiIcon(14)} className="shrink-0" /> : <X {...uiIcon(14)} />}
+							</IconButton>
+						)}
+					</div>
+				)}
+			</li>
+		);
+	};
+
+	const renderProcessRow = (proc: InspectorProcessItem, isFinished = false) => {
+		const live = isLiveProcess(proc);
+		const tone = processStatusTone(proc.status, proc.exitCode, proc.signal);
+		const meta = processRightMeta(proc, now);
+		const firstUrl = proc.urls[0];
+		const port = processPortOf(firstUrl);
+		const pending = processPending[proc.id];
+		const pendingAny = Boolean(pending?.stop || pending?.restart || pending?.logs);
+		const canOpenProcess = canControlProcesses && connected;
+		const restartDisabled = !connected || botControlled || pendingAny;
+		const stopDisabled = !connected || botControlled || pendingAny || !live;
+		const controlReason = botControlled
+			? "Take over the agent to control processes"
+			: !connected
+				? "Reconnect to control processes"
+				: pending
+					? "Working…"
+					: undefined;
+		const rowTip = !canControlProcesses ? undefined : !connected ? "Reconnect to view process logs" : undefined;
+		return (
+			<li
+				key={proc.id}
+				data-highlights-process={proc.id}
+				data-process-status={proc.status}
+				onClick={(event) => {
+					if (!canOpenProcess) return;
+					if (
+						event.target instanceof Element &&
+						event.target.closest("[data-highlights-process-port], [data-highlights-restart-process], [data-highlights-stop-process]")
+					)
+						return;
+					openProcessDrilldown(proc);
+				}}
+				className={cn(
+					"group/row relative flex h-7 items-center rounded-sm px-2 text-ui text-ink transition-colors duration-[120ms] hover:bg-hover",
+					canControlProcesses && "[@media(hover:none)]:pr-14",
+					isFinished && "text-muted",
+				)}
+			>
+				<Pressable
+					variant="unstyled"
+					type="button"
+					onClick={(event) => {
+						event.stopPropagation();
+						openProcessDrilldown(proc);
+					}}
+					disabled={!canOpenProcess}
+					aria-label={`${proc.name} — ${meta.text}`}
+					{...tip(rowTip)}
+					className={cn(
+						"flex h-7 w-auto min-w-0 shrink grow-0 items-center gap-2 rounded-sm text-left text-ui text-ink disabled:opacity-100",
+						ROW_FOCUS_CLS,
+					)}
+				>
+					<StatusDot tone={tone} size="sm" pulse={false} />
+					<span className={cn("min-w-0 truncate", isFinished && "text-muted")}>{proc.name}</span>
+				</Pressable>
+				{port && firstUrl && (
+					<Pressable
+						variant="unstyled"
+						type="button"
+						onClick={(event) => {
+							event.stopPropagation();
+							handleOpenUrl(firstUrl);
+						}}
+						data-highlights-process-port={port}
+						{...tip(localIsCurrentNode && canOpenProcessUrlExternally(firstUrl) ? `Open ${firstUrl}` : `Copy ${firstUrl}`)}
+						className={cn(
+							"relative ml-1.5 h-6 shrink-0 rounded-xs px-1 font-mono text-meta text-muted hover:text-ink hover:underline",
+							ROW_FOCUS_CLS,
+						)}
+					>
+						{port}
+					</Pressable>
+				)}
+				<span
+					className={cn(
+						"ml-auto shrink-0 pl-2 text-right font-sans text-meta tnum group-hover/row:text-ink",
+						meta.tone === "red" ? "text-red" : "text-muted",
+						canControlProcesses && HIDE_ON_ROW_HOVER,
+					)}
+				>
+					{meta.text}
+				</span>
+				{canControlProcesses && (
+					<div className={ROW_ACTIONS_CLS}>
+						<IconButton
+							label={`Restart process ${proc.name}`}
+							type="button"
+							disabled={restartDisabled}
+							aria-busy={pending?.restart || undefined}
+							onClick={() => void runProcessAction(proc.id, "restart")}
+							data-highlights-restart-process={proc.id}
+							{...tip(controlReason ?? "Restart process")}
+							size="icon-xs"
+						>
+							{pending?.restart ? <WorkingRing size={14} /> : <RotateCw {...uiIcon(14)} />}
+						</IconButton>
+						<IconButton
+							label={`Stop process ${proc.name}`}
+							type="button"
+							disabled={stopDisabled}
+							aria-busy={pending?.stop || undefined}
+							onClick={() => void runProcessAction(proc.id, "stop")}
+							data-highlights-stop-process={proc.id}
+							{...tip(controlReason ?? "Stop process")}
+							className="hover:bg-red/10 hover:text-red"
+							size="icon-xs"
+						>
+							{pending?.stop ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} className="shrink-0" />}
+						</IconButton>
+					</div>
+				)}
+			</li>
+		);
+	};
+
 	const isDrilledDown = drilldown !== null;
-	const now = Date.now();
-
 	const inspectorMode = drilldown ? drilldown.kind : "overview";
 	const paneAnchor = <span ref={paneAnchorRef} hidden aria-hidden="true" data-inspector-anchor="" />;
 	const handleInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
 		if (event.key !== "Escape") return;
-		if (drilldown) {
+		if (subagentHover) {
+			(event as KeyboardEvent<HTMLElement> & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
 			event.stopPropagation();
-			setDrilldown(null);
+			hideSubagentHover(0);
 			return;
 		}
-		if (!narrow) {
-			event.stopPropagation();
-			onClose();
-		}
+		if (narrow) return;
+		event.stopPropagation();
+		if (drilldown) popDrilldown();
+		else onClose();
 	};
+
+	const drilldownContent = drilldown ? (
+		drilldown.kind === "room" ? (
+			<InspectorRoomDrilldown
+				roomName={drilldown.room}
+				sheet={narrow}
+				onBack={popDrilldown}
+				onClose={onClose}
+				{...(onSelectChatroom ? { onOpenFullRoom: (room) => onSelectChatroom(room) } : {})}
+			/>
+		) : drilldown.kind === "memory" ? (
+			<InspectorMemoryDrilldown
+				memory={memory}
+				sheet={narrow}
+				{...(drilldown.noteId ? { initialNoteId: drilldown.noteId } : {})}
+				{...(drilldown.scopeKey ? { initialScopeKey: drilldown.scopeKey } : {})}
+				onBack={popDrilldown}
+				onClose={onClose}
+				{...(onOpenMemory ? { onOpenFullMemory: onOpenMemory } : {})}
+			/>
+		) : drilldown.kind === "chatrooms" ? (
+			<InspectorChatroomsDrilldown
+				chatrooms={chatroomsList}
+				loading={inspectorChatrooms.loading}
+				sheet={narrow}
+				onSelectRoom={(room) => {
+					if (api) pushDrilldown({ kind: "room", room });
+					else onSelectChatroom?.(room);
+				}}
+				onBack={popDrilldown}
+				onClose={onClose}
+				{...(onSelectChatroom ? { onOpenFull: () => onSelectChatroom("") } : {})}
+			/>
+		) : drilldown.kind === "changes" ? (
+			<InspectorChangesDrilldown
+				files={filesList}
+				diffStat={worktreeDiffStat}
+				truncated={changedFilesTruncated}
+				sheet={narrow}
+				onSelectFile={onSelectChangedFile}
+				onOpenCode={onOpenCodeChanges}
+				onBack={popDrilldown}
+				onClose={onClose}
+			/>
+		) : drilldown.kind === "process" ? (
+			<InspectorProcessDrilldown
+				process={processList.find((proc) => proc.id === drilldown.processId) ?? drilldown.initial}
+				processId={drilldown.processId}
+				sheet={narrow}
+				logs={processLogs[drilldown.processId]}
+				pending={processPending[drilldown.processId]}
+				canControl={canControlProcesses}
+				connected={connected}
+				botControlled={botControlled}
+				onRefresh={() => void runProcessAction(drilldown.processId, "logs")}
+				onRestart={() => void runProcessAction(drilldown.processId, "restart")}
+				onStop={() => void runProcessAction(drilldown.processId, "stop")}
+				onOpenUrl={handleOpenUrl}
+				canOpenUrl={(url) => localIsCurrentNode && canOpenProcessUrlExternally(url)}
+				onBack={popDrilldown}
+				onClose={onClose}
+			/>
+		) : (
+			<div className="flex min-h-0 flex-1 flex-col" data-inspector-other-terminals-view="">
+				<DrilldownHeader
+					sheet={narrow}
+					title="Other worktrees"
+					meta={<span className="shrink-0 font-sans text-meta text-muted tnum">{otherWorktreeTerminals.length}</span>}
+					onBack={popDrilldown}
+					onClose={onClose}
+				/>
+				<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+					<ul className="m-0 flex list-none flex-col gap-0.5 p-0">{otherWorktreeTerminals.map((item) => renderTerminalRow(item, true))}</ul>
+				</div>
+			</div>
+		)
+	) : null;
+
+	const overviewContent = (() => {
+		const subagentBlock = hasSubagentItems ? (
+			settledOnlySubagents ? (
+				<section data-highlights-section="subagents" data-highlights-subagents-collapsed="">
+					<Pressable
+						variant="row"
+						type="button"
+						aria-expanded={doneSubagentsExpanded}
+						onClick={() => setDoneSubagentsExpanded((cur) => !cur)}
+						data-highlights-subagents-summary=""
+						data-highlights-subagents-done=""
+						className={cn(
+							"group/row relative h-7 w-full gap-2 rounded-sm px-2 text-ui text-ink duration-[120ms] select-none hover:bg-hover",
+							ROW_FOCUS_CLS,
+						)}
+					>
+						<span className={LEADING_SLOT}>
+							<Users {...uiIcon(14)} className="shrink-0" />
+						</span>
+						<span className="min-w-0 flex-1 truncate">Subagents</span>
+						{" "}
+						<span className="shrink-0 font-sans text-meta text-muted group-hover/row:text-ink tnum">
+							{doneSubagentRows.length} done
+						</span>
+						<ChevronRight
+							{...uiIcon(14)}
+							className={cn("shrink-0 text-muted transition-transform duration-[120ms]", doneSubagentsExpanded && "rotate-90")}
+						/>
+					</Pressable>
+					{doneSubagentsExpanded && (
+						<div className="mt-0.5 pl-4">
+							<ul className="m-0 flex list-none flex-col gap-0.5 p-0">{doneSubagentRows.map(renderSubagentRow)}</ul>
+						</div>
+					)}
+				</section>
+			) : (
+				<HighlightsSection
+					sectionKey="subagents"
+					title="Subagents"
+					icon={<Users {...uiIcon(14)} className="shrink-0" />}
+					count={liveSubagentRows.length}
+					open={!collapsedSections.subagents}
+					onOpenChange={(o) => setSectionOpen("subagents", o)}
+					right={
+						doneSubagentRows.length > 0 && !collapsedSections.subagents ? (
+							<SettledToggle
+								label={`${doneSubagentRows.length} done`}
+								expanded={doneSubagentsExpanded}
+								onClick={() => setDoneSubagentsExpanded((cur) => !cur)}
+								dataAttrName="data-highlights-subagents-done"
+								ariaLabel={`${doneSubagentsExpanded ? "Hide" : "Show"} ${doneSubagentRows.length} done subagents`}
+							/>
+						) : undefined
+					}
+				>
+					<ul className="m-0 flex list-none flex-col gap-0.5 p-0">{visibleSubagentRows.map(renderSubagentRow)}</ul>
+					{liveSubagentRows.length > MAX_SUBAGENT_ROWS && (
+						<Pressable
+							variant="row"
+							type="button"
+							aria-expanded={subagentsExpanded}
+							onClick={() => setSubagentsExpanded((cur) => !cur)}
+							data-highlights-subagents-more=""
+							className={cn(
+								"h-7 w-full gap-2 rounded-sm px-2 text-meta text-muted duration-[120ms] select-none hover:bg-hover hover:text-ink",
+								ROW_FOCUS_CLS,
+							)}
+						>
+							<span className="inline-flex size-6 shrink-0 items-center justify-center">
+								<ChevronRight
+									{...uiIcon(14)}
+									className={cn("shrink-0 text-muted transition-transform duration-[120ms]", subagentsExpanded && "rotate-90")}
+								/>
+							</span>
+							<span>{subagentsExpanded ? "Fewer" : `${hiddenLiveSubagentCount} more`}</span>
+						</Pressable>
+					)}
+					{doneSubagentsExpanded && (
+						<ul className="m-0 flex list-none flex-col gap-0.5 p-0">{doneSubagentRows.map(renderSubagentRow)}</ul>
+					)}
+				</HighlightsSection>
+			)
+		) : null;
+
+		const processBlock =
+			visibleProcesses.length > 0 ? (
+				<HighlightsSection
+					sectionKey="processes"
+					title="Processes"
+					icon={<Cpu {...uiIcon(14)} className="shrink-0" />}
+					count={visibleProcesses.length}
+					open={!collapsedSections.processes}
+					onOpenChange={(o) => setSectionOpen("processes", o)}
+					right={
+						finishedProcesses.length > 0 && !collapsedSections.processes ? (
+							<SettledToggle
+								label={`${finishedProcesses.length} finished`}
+								expanded={finishedProcessesOpen}
+								onClick={() => setFinishedProcessesOpen((cur) => !cur)}
+								dataAttrName="data-highlights-process-finished-toggle"
+								ariaLabel={`${finishedProcessesOpen ? "Hide" : "Show"} ${finishedProcesses.length} finished processes`}
+							/>
+						) : undefined
+					}
+				>
+					<ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+						{visibleProcesses.map((proc) => renderProcessRow(proc))}
+						{finishedProcessesOpen && finishedProcesses.map((proc) => renderProcessRow(proc, true))}
+					</ul>
+				</HighlightsSection>
+			) : null;
+
+		const terminalsBlock =
+			terminalsList.length > 0 ? (
+				<HighlightsSection
+					sectionKey="terminals"
+					title="Terminals"
+					icon={<Terminal {...uiIcon(14)} className="shrink-0" />}
+					count={currentWorktreeTerminals.length}
+					open={!collapsedSections.terminals}
+					onOpenChange={(o) => setSectionOpen("terminals", o)}
+					right={
+						onNewTerminal ? (
+							<IconButton
+								label="New terminal"
+								type="button"
+								disabled={!connected}
+								onClick={onNewTerminal}
+								data-highlights-new-terminal=""
+								{...tip("New terminal in current worktree")}
+								size="icon-xs"
+								className="mr-0"
+							>
+								<Plus {...uiIcon(14)} />
+							</IconButton>
+						) : undefined
+					}
+				>
+					{currentWorktreeTerminals.length > 0 && (
+						<ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+							{currentWorktreeTerminals.map((item) => renderTerminalRow(item))}
+						</ul>
+					)}
+					{otherWorktreeTerminals.length > 0 && (
+						<Pressable
+							variant="row"
+							type="button"
+							onClick={() => {
+								hideSubagentHover(0);
+								pushDrilldown({ kind: "other-terminals" });
+							}}
+							data-highlights-other-worktrees=""
+							className={cn(
+								"h-7 w-full gap-2 rounded-sm px-2 text-meta text-muted duration-[120ms] select-none hover:bg-hover hover:text-ink",
+								ROW_FOCUS_CLS,
+							)}
+						>
+							<span className="min-w-0 flex-1 truncate">{otherWorktreeTerminals.length} in other worktrees</span>
+							<ChevronRight {...uiIcon(14)} className="shrink-0 text-muted" />
+						</Pressable>
+					)}
+				</HighlightsSection>
+			) : null;
+
+		const summaryRows: ReactNode[] = [];
+		if (boardCards.length > 0) {
+			summaryRows.push(
+				<SummaryRow
+					key="board"
+					summary="board"
+					icon={<Layers {...uiIcon(14)} className="shrink-0" />}
+					label="Board"
+					count={`${boardDone}/${boardCards.length}`}
+					onClick={() => onOpenBoard?.()}
+					tipText="Open Board"
+				/>,
+			);
+		}
+		if (filesList.length > 0) {
+			summaryRows.push(
+				<SummaryRow
+					key="changes"
+					summary="changes"
+					icon={<GitCompareArrows {...uiIcon(14)} className="shrink-0" />}
+					label="Changes"
+					count={`${filesList.length}${changedFilesTruncated ? "+" : ""}`}
+					extra={
+						!changedFilesTruncated &&
+						typeof worktreeDiffStat?.added === "number" &&
+						typeof worktreeDiffStat?.removed === "number" ? (
+							<DiffStatBadges insertions={worktreeDiffStat.added} deletions={worktreeDiffStat.removed} />
+						) : undefined
+					}
+					onClick={() => {
+						hideSubagentHover(0);
+						pushDrilldown({ kind: "changes" });
+					}}
+					tipText="Open Changes"
+				/>,
+			);
+		}
+		if (chatroomsList.length > 0) {
+			summaryRows.push(
+				<SummaryRow
+					key="chatrooms"
+					summary="chatrooms"
+					icon={<Hash {...uiIcon(14)} className="shrink-0" />}
+					label="Chatrooms"
+					count={chatroomsList.length}
+					extra={
+						totalChatroomUnread > 0 ? (
+							<span data-chatrooms-header-unread={totalChatroomUnread} className="shrink-0 font-sans text-meta font-medium text-blue tnum">
+								{totalChatroomUnread} new
+							</span>
+						) : undefined
+					}
+					onClick={() => {
+						hideSubagentHover(0);
+						pushDrilldown({ kind: "chatrooms" });
+					}}
+					tipText="Open Chatrooms"
+				/>,
+			);
+		}
+		if (memorySessionCount > 0) {
+			summaryRows.push(
+				<SummaryRow
+					key="memory"
+					summary="memory"
+					icon={<Brain {...uiIcon(14)} className="shrink-0" />}
+					label="Memory"
+					count={memorySessionCount}
+					onClick={() => {
+						hideSubagentHover(0);
+						pushDrilldown({ kind: "memory" });
+					}}
+					tipText="Open Memory"
+				/>,
+			);
+		}
+		if (terminalsList.length === 0) {
+			summaryRows.push(
+				<Pressable
+					key="terminal-add"
+					variant="row"
+					type="button"
+					onClick={onNewTerminal}
+					disabled={!canNewTerminal}
+					data-highlights-new-terminal=""
+					data-highlights-terminal-add=""
+					{...tip(canNewTerminal ? "New terminal in current worktree" : !connected ? "Reconnect to open a terminal" : "Terminals are unavailable")}
+					className={cn(
+						"group/row relative h-7 w-full gap-2 rounded-sm px-2 text-ui text-muted duration-[120ms] select-none hover:bg-hover hover:text-ink",
+						ROW_FOCUS_CLS,
+					)}
+				>
+					<span className={LEADING_SLOT}>
+						<Plus {...uiIcon(14)} className="shrink-0" />
+					</span>
+					<span className="min-w-0 flex-1 truncate">Terminal</span>
+				</Pressable>,
+			);
+		}
+		const summaryBlock =
+			summaryRows.length > 0 ? <div className="flex flex-col gap-0.5">{summaryRows}</div> : null;
+
+		const blocks: ReactNode[] = [];
+		if (subagentBlock) {
+			blocks.push(
+				<div key="subagents" data-highlights-block="subagents">
+					{subagentBlock}
+				</div>,
+			);
+		}
+		if (processBlock) {
+			blocks.push(
+				<div key="processes" data-highlights-block="processes">
+					{processBlock}
+				</div>,
+			);
+		}
+		if (terminalsBlock) {
+			blocks.push(
+				<div key="terminals" data-highlights-block="terminals">
+					{terminalsBlock}
+				</div>,
+			);
+		}
+		if (summaryBlock) {
+			blocks.push(
+				<div key="summary" data-highlights-block="summary">
+					{summaryBlock}
+				</div>,
+			);
+		}
+		return (
+			<div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-1.5">
+				{blocks.flatMap((block, index) =>
+					index === 0 ? [block] : [<HairlineDivider key={`divider-${index}`} />, block],
+				)}
+			</div>
+		);
+	})();
+
 	const inspectorContent = (
 		<>
-			{drilldown?.kind === "room" ? (
-				<InspectorRoomDrilldown
-					roomName={drilldown.room}
-					sheet={narrow}
-					onBack={() => setDrilldown(null)}
-					onClose={onClose}
-					{...(onSelectChatroom ? { onOpenFullRoom: (room) => onSelectChatroom(room) } : {})}
-				/>
-			) : drilldown?.kind === "memory" ? (
-				<InspectorMemoryDrilldown
-					memory={memory}
-					sheet={narrow}
-					{...(drilldown.noteId ? { initialNoteId: drilldown.noteId } : {})}
-					{...(drilldown.scopeKey ? { initialScopeKey: drilldown.scopeKey } : {})}
-					onBack={() => setDrilldown(null)}
-					onClose={onClose}
-					{...(onOpenMemory ? { onOpenFullMemory: onOpenMemory } : {})}
-				/>
+			{drilldown ? (
+				drilldownContent
 			) : (
 				<>
 					{narrow ? (
@@ -651,809 +1882,46 @@ export function FloatingHighlightsCard({
 					) : (
 						<h2 className="sr-only">Inspector</h2>
 					)}
-
-					<div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-1.5">
-						{!hasAnySection && (
-							<div className="flex flex-col items-start px-3 py-4" data-highlights-empty="">
-								<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
-								<p className="font-sans text-talk font-medium text-muted">Nothing active</p>
-								<p className="mt-1 font-sans text-meta text-subtle">
-									Orchestration, terminals, chatrooms, memory, processes, and changed files appear here while this session works.
-								</p>
-								{onNewTerminal && (
-									<Button
-										variant="secondary"
-										size="xs"
-										type="button"
-										disabled={!connected}
-										onClick={onNewTerminal}
-										data-highlights-new-terminal=""
-										className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-sm px-2 font-sans text-meta font-medium text-ink"
-									>
-										<Plus {...uiIcon(14)} />
-										<span>New shell</span>
-									</Button>
-								)}
-							</div>
-						)}
-
-						{orchView.hasOrchestration && (
-							<HighlightsSection
-								sectionKey="orchestration"
-								title="Orchestration"
-								count={orchCountLabel}
-								open={!collapsedSections.orchestration}
-								onOpenChange={(o) => setSectionOpen("orchestration", o)}
-								right={
-									orchView.summary.settledCards > 0 && onClearSwarmSettled ? (
-										<Button
-											variant="ghost"
-											size="xs"
-											type="button"
-											disabled={!connected}
-											onClick={onClearSwarmSettled}
-											data-highlights-clear-swarm=""
-											{...tip("Clear settled Swarm cards")}
-											className="rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
-										>
-											Clear
-										</Button>
-									) : undefined
-								}
-							>
-								{orchFeed.length > 0 ? (
-									<>
-										{summaryBadges.length > 0 && (
-											<div
-												className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-2 font-sans text-meta font-medium tnum"
-												data-highlights-orchestration-summary=""
-												data-highlights-swarm-summary=""
-											>
-												{summaryBadges.map((badge) => (
-													<span key={badge.key} className={badge.tone}>
-														{badge.label}
-													</span>
-												))}
-											</div>
-										)}
-										<ul className="flex flex-col gap-0.5">
-											{cap("orchestration", orchFeed, MAX_ORCHESTRATION_PREVIEW).map((entry) => {
-												if (entry.kind === "card") {
-													const { card } = entry;
-													const worker = card.worker;
-													const relTime = fmtRelativeTime(card.updatedAt);
-													const isConflict = worker?.worktree?.status === "conflict";
-													const tipText = [
-														card.title,
-														`[${card.status}]`,
-														card.agent && `@${card.agent}`,
-														worker?.activeTool && `tool: ${worker.activeTool}`,
-														worker?.worktree && `${worker.worktree.branch} (${worker.worktree.status})`,
-														card.note,
-													]
-														.filter(Boolean)
-														.join(" — ");
-													const workerRunning = Boolean(worker && isWorkerActiveStatus(worker.status));
-													const stopTarget: StopTaskTarget | null =
-														worker && workerRunning ? { kind: "worker", workerId: worker.id } : null;
-													const stopping = stopTarget ? isStoppingTarget(stopTarget) : false;
-													return (
-														<li
-															key={entry.key}
-															data-highlights-swarm-card={card.id}
-															data-swarm-card-status={card.status}
-															className={cn(
-																"rounded-sm transition-colors duration-[120ms]",
-																(card.status === "blocked" || isConflict) && "bg-yellow-soft/45",
-															)}
-														>
-															<div className="flex items-start gap-1">
-																<Pressable
-																	variant="stack"
-																	type="button"
-																	onClick={() => selectDescendant({ kind: "swarm_card", card, ...(worker ? { worker } : {}) })}
-																	{...tip(tipText)}
-																	className="min-w-0 flex-1 gap-0 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-menu-hi"
-																>
-																	<div className="flex h-7 items-center gap-1.5">
-																		<span className={HIGHLIGHT_ICON_SLOT}>
-																			<span
-																				className={cn("size-1.5 shrink-0 rounded-full", SWARM_DOT_TONES[card.status])}
-																				aria-hidden="true"
-																			/>
-																		</span>
-																		<span
-																			className={cn(
-																				"min-w-0 flex-1 truncate",
-																				(card.status === "done" || card.status === "dropped") && "text-muted",
-																				card.status === "dropped" && "line-through",
-																			)}
-																		>
-																			{card.title}
-																		</span>
-																		<span className={cn("shrink-0 font-sans text-meta font-medium", SWARM_TEXT_TONES[card.status])}>
-																			{card.status}
-																		</span>
-																	</div>
-																	{(card.agent || worker || card.note) && (
-																		<div className="space-y-0.5 pb-1 pl-5">
-																			{(card.agent || worker?.activeTool || worker?.worktree) && (
-																				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-meta text-subtle">
-																					{(card.agent || worker?.role) && (
-																						<span className="max-w-[120px] truncate font-mono text-meta text-muted">
-																							{card.agent ? `@${card.agent}` : worker?.role}
-																						</span>
-																					)}
-																					{worker?.activeTool && (
-																						<span
-																							className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-mono text-meta text-subtle"
-																							data-worker-active-tool=""
-																						>
-																							<Wrench {...uiIcon(14)} className="shrink-0" />
-																							<span className="truncate">{worker.activeTool}</span>
-																						</span>
-																					)}
-																					{worker?.worktree ? (
-																						<span className="ml-auto shrink-0">
-																							<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
-																						</span>
-																					) : (
-																						relTime && <span className="ml-auto shrink-0 tnum">{relTime}</span>
-																					)}
-																				</div>
-																			)}
-																			{card.note && (
-																				<p className="line-clamp-2 font-reading text-talk text-muted" data-swarm-card-note="">
-																					{card.note}
-																				</p>
-																			)}
-																		</div>
-																	)}
-																</Pressable>
-																{stopTarget && canStop && (
-																	<div className="flex h-7 shrink-0 items-center pr-1">
-																		<StopTaskMiniButton
-																			disabled={!connected}
-																			stopping={stopping}
-																			ariaLabel={stopping ? `Stopping worker ${worker!.role}` : `Stop worker ${worker!.role}`}
-																			tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
-																			stopTaskKind="worker"
-																			dataAttrName="data-highlights-stop-worker"
-																			dataAttrValue={worker!.id}
-																			onClick={() => handleStopTaskClick(stopTarget)}
-																		/>
-																	</div>
-																)}
-															</div>
-														</li>
-													);
-												}
-
-												if (entry.kind === "herder") {
-													const { run } = entry;
-													const trailing =
-														run.completedSteps !== undefined && run.totalSteps !== undefined
-															? `${run.completedSteps}/${run.totalSteps}`
-															: run.status;
-													const target: StopTaskTarget = run.launchActive
-														? { kind: "herder_launch", runId: run.runId }
-														: { kind: "herder_run", runId: run.runId };
-													const stopping = isStoppingTarget(target);
-													return (
-														<li key={entry.key} className="space-y-0.5" data-highlights-herder={run.runId}>
-															<div className="flex items-center gap-1">
-																<Pressable
-																	variant="row"
-																	type="button"
-																	onClick={() => selectDescendant({ kind: "herder_run", run })}
-																	className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_CLS)}
-																>
-																	<span className={HIGHLIGHT_ICON_SLOT}>
-																		<span className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
-																	</span>
-																	<span className="min-w-0 flex-1 truncate">{run.title}</span>
-																	<span className={cn("shrink-0 font-sans text-meta tnum", statusTextTone(run.status))}>{trailing}</span>
-																</Pressable>
-																{run.running && canStop && (
-																	<StopTaskMiniButton
-																		disabled={!connected}
-																		stopping={stopping}
-																		ariaLabel={
-																			stopping
-																				? `Stopping ${run.title}`
-																				: run.launchActive
-																					? `Stop Herder launch ${run.title}`
-																					: `Abort Herder run ${run.title}`
-																		}
-																		tipLabel={stopping ? "Stopping…" : run.launchActive ? "Stop Herder Launch" : "Abort Herder Run"}
-																		stopTaskKind={target.kind}
-																		dataAttrName="data-highlights-stop-herder"
-																		dataAttrValue={run.runId}
-																		onClick={() => handleStopTaskClick(target)}
-																	/>
-																)}
-															</div>
-															<DescendantSubRows
-																items={run.steps}
-																getKey={(s) => s.stepId}
-																itemAttrName="data-highlights-herder-step"
-																onSelect={(step) =>
-																	selectDescendant({
-																		kind: "herder_step",
-																		run,
-																		step,
-																		...(step.worker ? { worker: step.worker } : {}),
-																	})
-																}
-															/>
-														</li>
-													);
-												}
-
-												if (entry.kind === "worker") {
-													const { worker } = entry;
-													const isConflict = worker.worktree?.status === "conflict";
-													const showRowStop = worker.active && canStop;
-													const stopTarget: StopTaskTarget = { kind: "worker", workerId: worker.id };
-													const stopping = isStoppingTarget(stopTarget);
-													return (
-														<li
-															key={entry.key}
-															data-highlights-worker={worker.id}
-															data-highlights-subagent={worker.id}
-															data-subagent-depth={worker.depth}
-															className={cn("rounded-sm", isConflict && "bg-yellow-soft/45")}
-														>
-															<div className="flex items-start gap-1">
-																<Pressable
-																	variant="stack"
-																	type="button"
-																	onClick={() => selectDescendant({ kind: "worker", worker })}
-																	style={worker.depth > 0 ? { paddingLeft: 8 + Math.min(worker.depth, 4) * 10 } : undefined}
-																	className="min-w-0 flex-1 gap-0 rounded-sm px-2 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-menu-hi"
-																>
-																	<div className="flex h-7 items-center gap-1.5">
-																		<span className={HIGHLIGHT_ICON_SLOT}>
-																			<span
-																				className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(worker.status))}
-																				aria-hidden="true"
-																			/>
-																		</span>
-																		<span className="min-w-0 flex-1 truncate">{worker.label}</span>
-																		<span className={cn("shrink-0 font-sans text-meta", statusTextTone(worker.status))}>
-																			{worker.status}
-																		</span>
-																	</div>
-																	{(worker.activeTool || worker.worktree) && (
-																		<div className="flex items-center justify-between gap-1.5 pb-1 pl-5 font-sans text-meta text-subtle">
-																			<span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-meta">
-																				{worker.activeTool && (
-																					<>
-																						<Wrench {...uiIcon(14)} className="shrink-0" />
-																						<span className="truncate">{worker.activeTool}</span>
-																					</>
-																				)}
-																			</span>
-																			{worker.worktree && (
-																				<WorktreeMiniBadge status={worker.worktree.status} branch={worker.worktree.branch} />
-																			)}
-																		</div>
-																	)}
-																</Pressable>
-																{showRowStop && (
-																	<div className="flex h-7 shrink-0 items-center pr-1">
-																		<StopTaskMiniButton
-																			disabled={!connected}
-																			stopping={stopping}
-																			ariaLabel={stopping ? `Stopping worker ${worker.label}` : `Stop worker ${worker.label}`}
-																			tipLabel={stopping ? "Stopping worker…" : "Stop worker"}
-																			stopTaskKind="worker"
-																			dataAttrName="data-highlights-stop-worker"
-																			dataAttrValue={worker.id}
-																			onClick={() => handleStopTaskClick(stopTarget)}
-																		/>
-																	</div>
-																)}
-															</div>
-														</li>
-													);
-												}
-
-												const { council } = entry;
-												const target: StopTaskTarget = { kind: "council", councilId: council.councilId };
-												const stopping = isStoppingTarget(target);
-												return (
-													<li key={entry.key} className="space-y-0.5" data-highlights-council={council.councilId}>
-														<div className="flex items-center gap-1">
-															<Pressable
-																variant="row"
-																type="button"
-																onClick={() => selectDescendant({ kind: "council", council })}
-																className={cn("min-w-0 flex-1", HIGHLIGHT_ROW_CLS)}
-															>
-																<span className={HIGHLIGHT_ICON_SLOT}>
-																	<span
-																		className={cn("size-1.5 shrink-0 rounded-full", statusDotTone(council.status))}
-																		aria-hidden="true"
-																	/>
-																</span>
-																<span className="min-w-0 flex-1 truncate">{council.title}</span>
-																<span className={cn("shrink-0 font-sans text-meta", statusTextTone(council.status))}>{council.status}</span>
-															</Pressable>
-															{council.running && canStop && (
-																<StopTaskMiniButton
-																	disabled={!connected}
-																	stopping={stopping}
-																	ariaLabel={stopping ? `Stopping council ${council.title}` : `Stop council ${council.title}`}
-																	tipLabel={stopping ? "Stopping Council deliberation…" : "Stop Council deliberation"}
-																	stopTaskKind="council"
-																	dataAttrName="data-highlights-stop-council"
-																	dataAttrValue={council.councilId}
-																	onClick={() => handleStopTaskClick(target)}
-																/>
-															)}
-														</div>
-														<DescendantSubRows
-															items={council.advisors}
-															getKey={(a) => a.advisorId}
-															itemAttrName="data-highlights-council-advisor"
-															onSelect={(advisor) =>
-																selectDescendant({
-																	kind: "council_advisor",
-																	council,
-																	advisor,
-																	...(advisor.worker ? { worker: advisor.worker } : {}),
-																})
-															}
-														/>
-													</li>
-												);
-											})}
-										</ul>
-										{renderSeeAll("orchestration", orchFeed.length, MAX_ORCHESTRATION_PREVIEW)}
-									</>
-								) : (
-									<p className="px-2 py-1 font-sans text-talk text-subtle" data-highlights-swarm-empty="">
-										Swarm mode active — no tasks or workers yet.
-									</p>
-								)}
-							</HighlightsSection>
-						)}
-
-						{terminalsList.length > 0 && (
-							<HighlightsSection
-								sectionKey="terminals"
-								title="Terminals"
-								count={terminalsCountLabel}
-								open={!collapsedSections.terminals}
-								onOpenChange={(o) => setSectionOpen("terminals", o)}
-								right={
-									onNewTerminal ? (
-										<IconButton
-											label="New shell"
-											type="button"
-											disabled={!connected}
-											onClick={onNewTerminal}
-											data-highlights-new-terminal=""
-											{...tip("New shell in current worktree")}
-											size="icon-xs"
-											className="-mr-1"
-										>
-											<Plus {...uiIcon(14)} />
-										</IconButton>
-									) : undefined
-								}
-							>
-								<ul className="flex flex-col gap-0.5">
-									{cap("terminals", terminalsList).map((item) => {
-										const { terminal, worktreeLabel, active, inCurrentWorktree } = item;
-										const running = terminal.exited === undefined;
-										const exitCode = terminal.exited?.code;
-										const exitSignal = terminal.exited?.signal;
-										const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
-										const label = paneLabel(terminal);
-										const shortCwd = homePath(sanitize(terminal.cwd), home);
-										const statusLabel = running ? shortAgo(terminal.createdAt, now) : exitSignal ? exitSignal : `exit ${exitCode ?? 0}`;
-										const actionCount = Number(!running && Boolean(onRestartTerminal)) + Number(Boolean(onKillTerminal));
-										const hasActions = actionCount > 0;
-										const hasDetail = !inCurrentWorktree && Boolean(worktreeLabel);
-										const tipParts = [
-											label,
-											running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
-											terminal.role === SETUP_ROLE ? "setup" : "",
-											shortCwd,
-											worktreeLabel ? `worktree: ${worktreeLabel}` : "",
-										]
-											.filter(Boolean)
-											.join(" — ");
-										return (
-											<li
-												key={terminal.terminalId}
-												data-highlights-terminal-item={terminal.terminalId}
-												data-terminal-state={running ? "running" : "exited"}
-												className={cn("group/row relative rounded-sm transition-colors duration-[120ms]", active && "bg-soft")}
-											>
-												<Pressable
-													variant="stack"
-													type="button"
-													onClick={() => onSelectTerminal?.(terminal.terminalId)}
-													aria-current={active ? "true" : undefined}
-													data-highlights-terminal={terminal.terminalId}
-													{...tip(tipParts)}
-													className={cn(
-														HIGHLIGHT_ROW_STACK_BASE,
-														hasDetail ? "gap-0" : "h-7 gap-1.5",
-														hasActions && (actionCount > 1 ? "[@media(hover:none)]:pr-14" : "[@media(hover:none)]:pr-8"),
-													)}
-												>
-													<span className="flex h-7 items-center gap-1.5">
-														<span className={HIGHLIGHT_ICON_SLOT}>
-															<span
-																className={cn(
-																	"size-1.5 shrink-0 rounded-full",
-																	running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
-																)}
-																aria-hidden="true"
-															/>
-														</span>
-														<span className={cn("min-w-0 flex-1 truncate", !running && "text-muted")}>{label}</span>
-														<span className="grid shrink-0 items-center">
-															<span
-																className={cn(
-																	"col-start-1 row-start-1 justify-self-end font-sans text-meta tnum",
-																	exitFailed ? "text-red" : "text-subtle",
-																	hasActions && HIDE_ON_ROW_HOVER,
-																)}
-															>
-																{statusLabel}
-															</span>
-															{hasActions && (
-																<span aria-hidden="true" className={cn("col-start-1 row-start-1", actionCount > 1 ? "w-12" : "w-6")} />
-															)}
-														</span>
-													</span>
-													{!inCurrentWorktree && worktreeLabel && (
-														<span className="truncate pb-1 pl-5 font-sans text-meta text-subtle" data-terminal-worktree="">
-															{worktreeLabel}
-														</span>
-													)}
-												</Pressable>
-												{hasActions && (
-													<div className={ROW_ACTIONS_CLS}>
-														{!running && onRestartTerminal && (
-															<IconButton
-																label={`Restart terminal ${label}`}
-																type="button"
-																disabled={!connected}
-																onClick={() => onRestartTerminal(terminal)}
-																data-highlights-restart-terminal={terminal.terminalId}
-																{...tip("Restart terminal")}
-																size="icon-xs"
-															>
-																<RotateCw {...uiIcon(14)} />
-															</IconButton>
-														)}
-														{onKillTerminal && (
-															<IconButton
-																label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
-																type="button"
-																disabled={!connected}
-																onClick={() => onKillTerminal(terminal)}
-																data-highlights-kill-terminal={terminal.terminalId}
-																{...tip(running ? "Kill terminal" : "Remove terminal")}
-																className="hover:bg-red/10 hover:text-red"
-																size="icon-xs"
-															>
-																{running ? <Square {...uiIcon(14)} className="shrink-0" /> : <X {...uiIcon(14)} />}
-															</IconButton>
-														)}
-													</div>
-												)}
-											</li>
-										);
-									})}
-								</ul>
-								{renderSeeAll("terminals", terminalsList.length)}
-							</HighlightsSection>
-						)}
-
-						{hasChatroomsSection && (
-							<HighlightsSection
-								sectionKey="chatrooms"
-								title="Chatrooms"
-								{...(chatroomsList.length > 0 ? { count: chatroomsList.length } : {})}
-								open={!collapsedSections.chatrooms}
-								onOpenChange={(o) => setSectionOpen("chatrooms", o)}
-								right={
-									<>
-										{totalChatroomUnread > 0 && (
-											<span
-												data-chatrooms-header-unread={totalChatroomUnread}
-												className="shrink-0 font-sans text-meta font-medium text-blue tnum"
-											>
-												{totalChatroomUnread} new
-											</span>
-										)}
-										{chatroomsList.length > 0 && onSelectChatroom && (
-											<IconButton
-												label="Open Chatrooms"
-												type="button"
-												onClick={() => onSelectChatroom("")}
-												data-highlights-chatrooms-open=""
-												{...tip("Open Chatrooms")}
-												size="icon-xs"
-												className={cn("-mr-1", HIGHLIGHT_REVEAL)}
-											>
-												<ArrowUpRight {...uiIcon(14)} />
-											</IconButton>
-										)}
-									</>
-								}
-							>
-								{chatroomsList.length === 0 ? (
-									<div className="flex h-7 items-center justify-between gap-2 px-2" data-highlights-chatrooms-empty="">
-										<span className="truncate font-sans text-meta text-subtle">
-											{inspectorChatrooms.loading ? "Loading…" : "No rooms yet"}
-										</span>
-										{onSelectChatroom && (
-											<Button
-												variant="ghost"
-												size="xs"
-												type="button"
-												onClick={() => onSelectChatroom("")}
-												data-highlights-chatrooms-open=""
-												className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-menu-hi hover:text-ink max-sm:h-11"
-											>
-												<span>Open</span>
-												<ArrowUpRight {...uiIcon(14)} />
-											</Button>
-										)}
-									</div>
-								) : (
-									<ul className="flex flex-col gap-0.5">
-										{cap("chatrooms", chatroomsList).map((room) => {
-											const cleanRoom = sanitize(room.room.replace(/^#/, ""));
-											const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
-											const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
-											const unread = room.unread > 0;
-											const relTime = typeof room.lastAt === "number" && Number.isFinite(room.lastAt) ? shortAgo(room.lastAt, now) : "";
-											const roomKey = threadSelectionKey({ kind: "room", room: room.room.trim().replace(/^#/, "") });
-											const hasPreview = unread && Boolean(cleanPreview || relTime);
-											const tipText = `#${cleanRoom} — ${room.peerCount} ${room.peerCount === 1 ? "agent" : "agents"}${room.isRep ? ", rep: you" : ""}`;
-											return (
-												<li key={room.room}>
-													<Pressable
-														variant="stack"
-														type="button"
-														onClick={() => {
-															if (api) setDrilldown({ kind: "room", room: room.room });
-															else onSelectChatroom?.(room.room);
-														}}
-														data-highlights-chatroom={room.room}
-														{...tip(tipText)}
-														className={cn(HIGHLIGHT_ROW_STACK_BASE, hasPreview ? "gap-0" : "h-7 gap-1.5")}
-													>
-														<span className="flex h-7 items-center gap-1.5">
-															<span className={HIGHLIGHT_ICON_SLOT}>
-																{unread ? (
-																	<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
-																) : (
-																	<Hash {...uiIcon(14)} className="shrink-0 text-subtle" />
-																)}
-															</span>
-															<span className={cn("min-w-0 flex-1 truncate", unread && "font-medium")}>{cleanRoom}</span>
-															<span className="flex shrink-0 items-center gap-1.5 font-sans text-meta text-subtle tnum">
-																<ThreadDraft threadKey={roomKey} />
-																{unread ? (
-																	<span data-chatroom-unread={room.unread} className="font-medium text-blue">
-																		{room.unread} new
-																	</span>
-																) : relTime ? (
-																	<span>{relTime}</span>
-																) : null}
-															</span>
-														</span>
-														{hasPreview && (
-															<span className="flex items-center gap-1.5 pb-1 pl-5">
-																{cleanPreview && (
-																	<span className="min-w-0 flex-1 truncate font-reading text-meta text-muted" data-chatroom-preview="">
-																		{cleanSender && <span className="font-mono text-meta text-ink">@{cleanSender}</span>}
-																		{cleanSender ? ": " : ""}
-																		{cleanPreview}
-																	</span>
-																)}
-																{relTime && <span className="shrink-0 font-sans text-meta text-subtle tnum">{relTime}</span>}
-															</span>
-														)}
-													</Pressable>
-												</li>
-											);
-										})}
-									</ul>
-								)}
-								{renderSeeAll("chatrooms", chatroomsList.length)}
-							</HighlightsSection>
-						)}
-
-						{hasMemorySection && (
-							<HighlightsSection
-								sectionKey="memory"
-								title="Memory"
-								{...(memoryBadgeCount > 0 ? { count: memoryBadgeCount } : {})}
-								open={!collapsedSections.memory}
-								onOpenChange={(o) => setSectionOpen("memory", o)}
-								right={
-									<IconButton
-										label="Browse memory"
-										type="button"
-										onClick={() => setDrilldown({ kind: "memory" })}
-										data-highlights-memory-browse=""
-										{...tip("Browse all memory")}
-										size="icon-xs"
-										className={cn("-mr-1", HIGHLIGHT_REVEAL)}
-									>
-										<ArrowUpRight {...uiIcon(14)} />
-									</IconButton>
-								}
-							>
-								{memory.recentlyReferred.length === 0 ? (
-									<div className="flex h-7 items-center justify-between gap-2 px-2" data-highlights-memory-empty="">
-										<span className="truncate font-sans text-meta text-subtle">
-											{memory.loading ? "Loading…" : "None referred recently"}
-										</span>
-										{totalMemoryNotes > 0 && (
-											<Pressable
-												variant="row"
-												type="button"
-												onClick={() => setDrilldown({ kind: "memory" })}
-												data-highlights-memory-all=""
-												className="h-6 w-auto shrink-0 gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted hover:bg-menu-hi hover:text-ink"
-											>
-												<span>Browse ({totalMemoryNotes})</span>
-												<ArrowUpRight {...uiIcon(14)} />
-											</Pressable>
-										)}
-									</div>
-								) : (
-									<>
-										<ul className="flex flex-col gap-0.5">
-											{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
-												const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
-												const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
-												const tipText = [
-													scopeTag,
-													item.hook,
-													item.tier === "archival" ? "archival" : "",
-													item.provenance ? `by ${item.provenance}` : "",
-												]
-													.filter(Boolean)
-													.join(" — ");
-												return (
-													<li key={item.id}>
-														<Pressable
-															variant="row"
-															type="button"
-															onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
-															data-highlights-memory={item.id}
-															{...tip(tipText)}
-															className={HIGHLIGHT_ROW_CLS}
-														>
-															<span className={HIGHLIGHT_ICON_SLOT}>
-																<span
-																	aria-hidden="true"
-																	className={cn(
-																		"size-1.5 shrink-0 rounded-full",
-																		item.sessionAction === "saved"
-																			? "bg-green-glyph"
-																			: item.sessionAction === "read"
-																				? "bg-blue-glyph"
-																				: "bg-subtle",
-																	)}
-																/>
-															</span>
-															<span className="min-w-0 flex-1 truncate">{item.title}</span>
-															{item.sessionAction === "saved" ? (
-																<span className="shrink-0 font-sans text-meta text-green">saved</span>
-															) : item.sessionAction === "read" ? (
-																<span className="shrink-0 font-sans text-meta text-subtle">read</span>
-															) : when ? (
-																<span className="shrink-0 font-sans text-meta text-subtle tnum">{when}</span>
-															) : null}
-														</Pressable>
-													</li>
-												);
-											})}
-										</ul>
-										{totalMemoryNotes > Math.min(MAX_MEMORY_OVERVIEW_ROWS, memory.recentlyReferred.length) && (
-											<Pressable
-												variant="row"
-												type="button"
-												onClick={() => setDrilldown({ kind: "memory" })}
-												data-highlights-memory-all=""
-												className="h-7 w-full gap-1.5 rounded-sm px-2 text-meta text-subtle duration-[120ms] select-none hover:bg-menu-hi hover:text-ink"
-											>
-												<span className={HIGHLIGHT_ICON_SLOT}>
-													<ArrowUpRight {...uiIcon(14)} className="shrink-0 text-subtle" />
-												</span>
-												<span>Browse all ({totalMemoryNotes})</span>
-											</Pressable>
-										)}
-									</>
-								)}
-							</HighlightsSection>
-						)}
-
-						{processList.length > 0 && (
-							<HighlightsSection
-								sectionKey="processes"
-								title="Processes"
-								count={processList.length}
-								open={!collapsedSections.processes}
-								onOpenChange={(o) => setSectionOpen("processes", o)}
-							>
-								<ul className="flex flex-col gap-0.5">
-									{cap("processes", processList).map((proc, index) => {
-										const id = strOf(proc, "id", "name") || `proc-${index}`;
-										const label = strOf(proc, "name", "command", "label") || id;
-										const status = strOf(proc, "status", "state") || "running";
-										return (
-											<li
-												key={id}
-												data-highlights-process={id}
-												className="flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui text-ink hover:bg-menu-hi"
-											>
-												<span className={HIGHLIGHT_ICON_SLOT}>
-													<Terminal {...uiIcon(14)} className="shrink-0 text-subtle" />
-												</span>
-												<span className="min-w-0 flex-1 truncate">{label}</span>
-												<span className={cn("shrink-0 font-sans text-meta", statusTextTone(status))}>{status}</span>
-											</li>
-										);
-									})}
-								</ul>
-								{renderSeeAll("processes", processList.length)}
-							</HighlightsSection>
-						)}
-
-						{filesList.length > 0 && (
-							<HighlightsSection
-								sectionKey="changes"
-								title="Changes"
-								count={filesList.length}
-								open={!collapsedSections.changes}
-								onOpenChange={(o) => setSectionOpen("changes", o)}
-								right={
-									(totalInsertions > 0 || totalDeletions > 0) && <DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />
-								}
-							>
-								<ul className="flex flex-col gap-0.5">
-									{cap("changes", filesList).map((file) => (
-										<li key={file.path}>
-											<Pressable
-												variant="row"
-												type="button"
-												onClick={() => onSelectChangedFile?.(file.path)}
-												data-highlights-file={file.path}
-												{...tip(sanitize(file.path))}
-												className={HIGHLIGHT_ROW_CLS}
-											>
-												<span className={HIGHLIGHT_ICON_SLOT}>
-													<FileTypeIcon path={file.path} size={14} />
-												</span>
-												<span className="min-w-0 flex-1 truncate">{basenameOf(file.path)}</span>
-												<QuietDiffStat insertions={file.insertions} deletions={file.deletions} />
-											</Pressable>
-										</li>
-									))}
-								</ul>
-								{renderSeeAll("changes", filesList.length)}
-							</HighlightsSection>
-						)}
-					</div>
+					{overviewContent}
 				</>
+			)}
+			{subagentHover && hoveredRow && virtualHoverAnchor && (
+				<PreviewCard open onOpenChange={() => {}}>
+					<PreviewCardContent
+						anchor={virtualHoverAnchor}
+						side="left"
+						align="start"
+						sideOffset={8}
+						collisionPadding={8}
+						collisionAvoidance={{ side: "none", align: "shift", fallbackAxisSide: "none" }}
+						passive
+						className="flex w-[308px] max-w-[calc(100vw-24px)] flex-col gap-2 p-3"
+						data-agent-hover-card={subagentHover.key}
+						data-inspector-subagent-hover-card={subagentHover.key}
+						{...({ "data-instant": subagentHover.instant ? "" : undefined } as Record<string, string | undefined>)}
+					>
+						<AgentHoverCardBody
+							key={subagentHover.key}
+							agent={syntheticSubagent(hoveredRow, now).agent}
+							placement={syntheticSubagent(hoveredRow, now).placement}
+							nodeId={nodeId ?? ""}
+							nodeName={nodeName ?? nodeId ?? ""}
+							host={nodeName ?? nodeId ?? ""}
+							branch={hoveredRow.worktree?.branch}
+							now={now}
+							stateOverride={{
+								label: syntheticSubagent(hoveredRow, now).stateLabel,
+								tone: syntheticSubagent(hoveredRow, now).stateTone,
+							}}
+							facePackOverride="model"
+						/>
+					</PreviewCardContent>
+				</PreviewCard>
 			)}
 		</>
 	);
+
+	if (!open) return null;
 
 	if (narrow) {
 		return (
@@ -1463,7 +1931,7 @@ export function FloatingHighlightsCard({
 					open
 					onOpenChange={(next) => {
 						if (next) return;
-						if (drilldown) setDrilldown(null);
+						if (drilldown) popDrilldown();
 						else onClose();
 					}}
 				>
@@ -1474,6 +1942,7 @@ export function FloatingHighlightsCard({
 						data-inspector-floating=""
 						data-inspector-mode={inspectorMode}
 						onKeyDown={handleInspectorKeyDown}
+						onPointerDown={() => hideSubagentHover(0)}
 						className="inset-0 h-full w-full max-w-full border-0 p-0 shadow-none"
 					>
 						{inspectorContent}
@@ -1494,6 +1963,7 @@ export function FloatingHighlightsCard({
 				data-inspector-floating=""
 				data-inspector-mode={inspectorMode}
 				onKeyDown={handleInspectorKeyDown}
+				onPointerDown={() => hideSubagentHover(0)}
 				className={cn(
 					"surface-popover pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden text-ui text-ink outline-none select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
 					isDrilledDown ? "w-[min(360px,calc(100%-24px))]" : "w-[288px]",

@@ -41,7 +41,7 @@ export interface AgentHoverCardProps {
 	telemetrySource?: AgentTelemetrySource | undefined;
 }
 
-type HoverTone = "amber" | "red" | "blue" | "green" | "muted";
+export type HoverTone = "amber" | "red" | "blue" | "green" | "muted";
 const TONE_CLASS: Record<HoverTone, string> = {
 	amber: "text-yellow",
 	red: "text-red",
@@ -217,6 +217,10 @@ export interface AgentHoverCardBodyProps {
 	botNameOf?: (botId: string) => string | undefined;
 	telemetrySource?: AgentTelemetrySource | undefined;
 	summaryId?: string | undefined;
+	/** Explicit state line for synthetic rows (e.g. subagents in the Inspector) whose status is not an agent section. */
+	stateOverride?: { label: string; tone: HoverTone } | undefined;
+	/** Force the official model-logo disc regardless of the active avatar pack. */
+	facePackOverride?: "model" | undefined;
 }
 
 /** The K2 card body: identity, optional callout, recently doing, and the locked two-row footer. */
@@ -232,10 +236,12 @@ export function AgentHoverCardBody({
 	botNameOf,
 	telemetrySource,
 	summaryId,
+	stateOverride,
+	facePackOverride,
 }: AgentHoverCardBodyProps) {
 	const telemetry = useThrottledTelemetry(agent, nodeId, telemetrySource);
 	const effectiveAgent = telemetry === agent.telemetry ? agent : { ...agent, telemetry };
-	const state = hoverState(effectiveAgent, placement, now);
+	const state = stateOverride ?? hoverState(effectiveAgent, placement, now);
 	const callout = hoverCallout(effectiveAgent, placement);
 	const actor = deriveAgentActor(effectiveAgent, botNameOf);
 	const ageAt =
@@ -306,6 +312,7 @@ export function AgentHoverCardBody({
 					offline={offline}
 					telemetrySnapshot={telemetry}
 					disableTelemetrySubscription
+					packOverride={facePackOverride}
 				/>
 				<div className="min-w-0 flex-1">
 					<div className="line-clamp-3 text-ui leading-[18px] font-medium text-ink [overflow-wrap:anywhere]" data-hover-title="">

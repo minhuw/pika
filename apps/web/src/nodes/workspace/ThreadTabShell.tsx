@@ -3,7 +3,7 @@ import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cn } from "../../components/ui";
 import { ApiContext, ApiError, apiErrorCode, type PikaApi } from "../../lib/api";
 import type { LogicalProject, WorkspaceSummary } from "../../lib/types";
-import { type AgentThreadState, agentLabel } from "../client";
+import { type AgentThreadState, agentLabel, type NodesClient, type NodeView } from "../client";
 import type {
 	AgentCommand,
 	AgentContextCategory,
@@ -20,6 +20,7 @@ import type {
 } from "../contract";
 import { isAgentSandboxState } from "../contract";
 import type { NodeFiles } from "../files";
+import type { LocalDesktopNodeIdentity } from "../chrome/folderPickerWiring";
 import { projectPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { useOptionalWorkspaceRuntime } from "../runtime";
@@ -47,7 +48,11 @@ import {
 	type OpenSpawnDialogContext,
 	useDraftTargetController,
 } from "./DraftThreadView";
-import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
+import type {
+	FloatingHighlightsChangedFile,
+	FloatingHighlightsDiffStat,
+	FloatingHighlightsTerminalItem,
+} from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import { type HarnessModelProvider, isThinkingLevel } from "./modelPreferences";
 import { resolveAgentMemoryScope } from "./projectContext";
@@ -90,6 +95,12 @@ export interface ThreadTabShellProps {
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
+	onOpenCodeChanges?: () => void;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
+	nodeView?: NodeView;
+	nodesClient?: NodesClient | null;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onSelectTerminal?: (terminalId: string) => void;
 	onNewProjectTerminal?: () => void;
@@ -174,6 +185,12 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		agent,
 		thread,
 		changedFileItems,
+		changedFilesTruncated,
+		worktreeDiffStat,
+		onOpenCodeChanges,
+		localNodeIdentity,
+		nodeView,
+		nodesClient,
 		projectTerminals,
 		onSelectTerminal,
 		onNewProjectTerminal,
@@ -275,14 +292,15 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	}, [boardOpen, ctrl.setInspectedDescendant]);
 
 	const runtime = useOptionalWorkspaceRuntime();
-	const nodesClient = runtime?.client ?? null;
+	const runtimeNodesClient = runtime?.client ?? null;
+	const sandboxPillClient = nodesClient ?? runtimeNodesClient;
 	const api = useContext(ApiContext);
 	const sandboxPill = useMemo(() => {
-		if (isDraft || !agent || !nodesClient || !isAgentSandboxState(agent.sandbox)) return undefined;
+		if (isDraft || !agent || !sandboxPillClient || !isAgentSandboxState(agent.sandbox)) return undefined;
 		const sandbox = agent.sandbox;
-		const supported = nodesClient.hasCapability(node, "sandbox");
+		const supported = sandboxPillClient.hasCapability(node, "sandbox");
 		if (!supported) return undefined;
-		const command = (payload: AgentCommand) => nodesClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
+		const command = (payload: AgentCommand) => sandboxPillClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
 		const loadStatus = async (): Promise<SandboxStatusData | null> => {
 			const res = await command({ type: "sandbox_status" });
 			const data = (res?.data ?? null) as SandboxStatusData | null;
@@ -303,23 +321,23 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					await command({ type: "sandbox_deny", path });
 				}}
 				onRefreshProbe={async () => {
-					await nodesClient.nodeSandboxStatus(node, true);
+					await sandboxPillClient.nodeSandboxStatus(node, true);
 				}}
 				onLoadStatus={loadStatus}
 			/>
 		);
-	}, [agent, connected, isDraft, node, nodesClient]);
+	}, [agent, connected, isDraft, node, sandboxPillClient]);
 
 	const agentId = agent?.agentId;
 	const hasAgentController = Boolean(agent?.controller);
 
 	const subscribeNodes = useCallback(
-		(listener: () => void) => (nodesClient ? nodesClient.subscribe(listener) : NOOP_SUBSCRIBE()),
-		[nodesClient],
+		(listener: () => void) => (sandboxPillClient ? sandboxPillClient.subscribe(listener) : NOOP_SUBSCRIBE()),
+		[sandboxPillClient],
 	);
 	const getCollabNodeView = useCallback(
-		() => (nodesClient && !isDraft && agentId ? nodesClient.getSnapshot().nodes.find((view) => view.info.id === node) : undefined),
-		[agentId, isDraft, node, nodesClient],
+		() => (sandboxPillClient && !isDraft && agentId ? sandboxPillClient.getSnapshot().nodes.find((view) => view.info.id === node) : undefined),
+		[agentId, isDraft, node, sandboxPillClient],
 	);
 	const collabNodeView = useSyncExternalStore(subscribeNodes, getCollabNodeView, () => undefined);
 	const collabNodeVersion = collabNodeView
@@ -377,7 +395,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 
 	const [collabBusy, setCollabBusy] = useState(false);
 	const collaboration = useMemo(() => {
-		if (isDraft || !agent || (!nodesClient && !api)) return undefined;
+		if (isDraft || !agent || (!sandboxPillClient && !api)) return undefined;
 		const actor = deriveAgentActor(agent, botNameOf);
 		const showBar = actor.kind === "bot";
 		const showUpgradeBanner = collabNeedsUpgrade && !(compact && actor.kind === "human");
@@ -391,7 +409,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				setCollabBusy(false);
 			}
 		};
-		const onTakeOver = nodesClient ? () => run(() => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId)) : undefined;
+		const onTakeOver = sandboxPillClient ? () => run(() => sandboxPillClient.agentTakeOver(node, agent.agentId, agent.sessionId)) : undefined;
 		return (
 			<div className={cn("mx-auto mb-2 w-full space-y-1.5", !compact && "max-w-chat")} data-agent-collaboration="">
 				<NeedsUpgradeBanner
@@ -429,7 +447,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		isDraft,
 		node,
 		nodeName,
-		nodesClient,
+		sandboxPillClient,
 	]);
 
 	const assignment = useMemo<AgentBotAssignmentProps | undefined>(() => {
@@ -437,7 +455,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		const actor = deriveAgentActor(agent, botNameOf);
 		const isOwner = clientRole === "admin";
 		const humanReady = actor.kind === "human" && isOwner && connected && cloudBots.length > 0;
-		const botReady = actor.kind === "bot" && isOwner && Boolean(nodesClient);
+		const botReady = actor.kind === "bot" && isOwner && Boolean(sandboxPillClient);
 		if (!humanReady && !botReady) return undefined;
 		return {
 			node,
@@ -448,14 +466,14 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			isOwner,
 			cloudCapable: collabCloudCapable,
 			bots: cloudBots,
-			...(nodesClient ? { nodeClient: nodesClient } : {}),
+			...(sandboxPillClient ? { nodeClient: sandboxPillClient } : {}),
 			...(agent.controller?.scratchRestricted !== undefined ? { scratchRestricted: agent.controller.scratchRestricted } : {}),
 			...(projectId !== undefined ? { projectId } : {}),
 			...(logicalProjects !== undefined ? { logicalProjects } : {}),
 			...(activeProjectId !== undefined ? { activeProjectId } : {}),
 			...(rememberedProjectId !== undefined ? { rememberedProjectId } : {}),
 			checkouts,
-			...(nodesClient ? { onTakeOver: () => nodesClient.agentTakeOver(node, agent.agentId, agent.sessionId) } : {}),
+			...(sandboxPillClient ? { onTakeOver: () => sandboxPillClient.agentTakeOver(node, agent.agentId, agent.sessionId) } : {}),
 			onError: (message: string) => ctrl.setCommandError(message),
 			api,
 		};
@@ -474,7 +492,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		isDraft,
 		logicalProjects,
 		node,
-		nodesClient,
+		sandboxPillClient,
 		projectId,
 		rememberedProjectId,
 	]);
@@ -638,6 +656,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 											compact={compact}
 											hideHeader={hideHeader}
 											renderInspector={false}
+											onOpenBoard={openBoard}
 											onCommandError={ctrl.setCommandError}
 											bots={cloudBots}
 											{...(assignment ? { assignment } : {})}
@@ -651,14 +670,22 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 											agent={agent}
 											thread={liveThread}
 											swarmActive={ctrl.swarmActive}
-											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-											home={home}
+															home={home}
 											projectTerminals={projectTerminals}
 											onSelectTerminal={onSelectTerminal}
 											onNewProjectTerminal={onNewProjectTerminal}
 											onKillTerminal={onKillTerminal}
 											onRestartTerminal={onRestartTerminal}
 											changedFileItems={changedFileItems}
+											changedFilesTruncated={changedFilesTruncated}
+											worktreeDiffStat={worktreeDiffStat}
+											onOpenCodeChanges={onOpenCodeChanges}
+											onOpenBoard={openBoard}
+											localNodeIdentity={localNodeIdentity}
+											nodeView={nodeView}
+											nodeId={node}
+											nodeName={nodeName}
+											nodesClient={sandboxPillClient}
 											onSelectChangedFile={onSelectChangedFile}
 											onSelectDescendant={ctrl.setInspectedDescendant}
 											onStopTask={onStopTask}

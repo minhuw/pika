@@ -226,7 +226,7 @@ describe("a reply typed in the inspector", () => {
 			</ApiContext.Provider>
 		);
 		const { rerender } = render(card("a1"));
-		fireEvent.click($('[data-highlights-toggle="chatrooms"]')!);
+		fireEvent.click($('[data-highlights-summary="chatrooms"]')!);
 		fireEvent.click(row());
 		return { ...gate, drafts, show: (agentId: string) => rerender(card(agentId)) };
 	};
@@ -235,6 +235,7 @@ describe("a reply typed in the inspector", () => {
 		const { show } = open();
 		type("half a reply");
 		show("a2");
+		fireEvent.click($('[data-highlights-summary="chatrooms"]')!);
 		expect(row().textContent).toContain("Draft");
 		fireEvent.click(row());
 		expect(field().value).toBe("half a reply");
@@ -255,12 +256,14 @@ describe("a reply typed in the inspector", () => {
 		fireEvent.click($("[data-inspector-room-send]")!);
 		show("a2");
 		await answer();
+		fireEvent.click($('[data-highlights-summary="chatrooms"]')!);
 		fireEvent.click(row());
 		expect(field().value).toBe("");
 		type("two");
 		fireEvent.click($("[data-inspector-room-send]")!);
 		show("a1");
 		await answer(reply({ error: "no" }, 500));
+		fireEvent.click($('[data-highlights-summary="chatrooms"]')!);
 		fireEvent.click(row());
 		expect(field().value).toBe("two");
 	});
@@ -269,6 +272,7 @@ describe("a reply typed in the inspector", () => {
 		const { drafts, show } = open();
 		show("a2");
 		act(() => drafts.field({ node: "__relay__", conversation: "room:alpha" }).write("one\ntwo", []));
+		fireEvent.click($('[data-highlights-summary="chatrooms"]')!);
 		fireEvent.click(row());
 		expect(field().value).toBe("one\ntwo");
 	});

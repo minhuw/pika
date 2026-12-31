@@ -42,6 +42,8 @@ import {
 	agentLabel,
 	homePath,
 	isSpawningPhase,
+	type NodesClient,
+	type NodeView,
 	type OptimisticUserPrompt,
 	reconcileOptimisticPromptsWithEntries,
 	type SpawnPhase,
@@ -77,6 +79,7 @@ import type { NodeFiles } from "../files";
 import { useMessageDrafts } from "../message-drafts";
 import { useShownThread } from "../onScreen";
 import { type AgentMutationMeta, EMPTY_AGENT_MUTATION_META, type ResolvedApprovalRecord } from "../optimistic-ledger";
+import type { LocalDesktopNodeIdentity } from "../chrome/folderPickerWiring";
 import { useOptionalWorkspaceRuntime } from "../runtime";
 import { AgentBoardView } from "./AgentBoardView";
 import { AgentBotAssignmentItems, type AgentBotAssignmentProps, AgentOwnerMenu } from "./AgentBotMenu";
@@ -98,13 +101,14 @@ import {
 	type ComposerSubmitPayload,
 	type HarnessSlashCommand,
 } from "./ComposerDock";
-import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor } from "./cloudCollaboration";
+import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, isBotControlledAgent } from "./cloudCollaboration";
 import type { CollaborationPeer } from "./collaboration";
 import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedWorklog } from "./DockedWorklog";
 import {
 	FloatingHighlightsCard,
 	type FloatingHighlightsCardProps,
 	type FloatingHighlightsChangedFile,
+	type FloatingHighlightsDiffStat,
 	type FloatingHighlightsTerminalItem,
 } from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
@@ -182,6 +186,12 @@ export interface AgentThreadViewProps {
 	filePaths?: readonly string[];
 	files?: NodeFiles;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
+	onOpenCodeChanges?: () => void;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
+	nodeView?: NodeView;
+	nodesClient?: NodesClient | null;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onSelectTerminal?: (terminalId: string) => void;
 	onNewProjectTerminal?: () => void;
@@ -2580,6 +2590,12 @@ export interface AgentThreadTranscriptBodyProps
 		| "thread"
 		| "connected"
 		| "changedFileItems"
+		| "changedFilesTruncated"
+		| "worktreeDiffStat"
+		| "onOpenCodeChanges"
+		| "localNodeIdentity"
+		| "nodeView"
+		| "nodesClient"
 		| "projectTerminals"
 		| "onSelectTerminal"
 		| "onNewProjectTerminal"
@@ -2618,6 +2634,7 @@ export interface AgentThreadTranscriptBodyProps
 	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
 	scrollPinTrigger?: number;
 	renderInspector?: boolean;
+	onOpenBoard?: () => void;
 	onCommandError?: (message: string | undefined) => void;
 }
 
@@ -2637,7 +2654,6 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	agent: AgentInfo;
 	thread?: AgentThreadState;
 	swarmActive: boolean;
-	onClearSwarmSettled: () => void;
 	home?: string;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onSelectTerminal?: (terminalId: string) => void;
@@ -2645,6 +2661,15 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	onKillTerminal?: (terminal: TerminalInfo) => void;
 	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
+	onOpenCodeChanges?: () => void;
+	onOpenBoard?: () => void;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
+	nodeView?: NodeView;
+	nodeId?: string;
+	nodeName?: string;
+	nodesClient?: NodesClient | null;
 	onSelectChangedFile?: (path: string) => void;
 	onSelectDescendant: (selection: OrchestrationSelection) => void;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
@@ -2656,6 +2681,7 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	resolvedProjectKey?: string | null;
 	resolvedProjectName?: string | null;
 }) {
+	const runtime = useOptionalWorkspaceRuntime();
 	const hasExplicitScope = opts.resolvedProjectKey !== undefined;
 	const memoryProjectKey = hasExplicitScope ? (opts.resolvedProjectKey ?? undefined) : opts.agent.projectKey;
 	const memoryProjectName = hasExplicitScope
@@ -2667,7 +2693,6 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 			onClose={opts.onClose}
 			orchestrationState={opts.thread?.orchestrationState}
 			swarmActive={opts.swarmActive}
-			onClearSwarmSettled={opts.onClearSwarmSettled}
 			{...(opts.projectTerminals ? { terminals: opts.projectTerminals } : {})}
 			{...(opts.home ? { home: opts.home } : {})}
 			{...(opts.onSelectTerminal ? { onSelectTerminal: opts.onSelectTerminal } : {})}
@@ -2680,6 +2705,17 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 			{...(memoryProjectKey ? { projectKey: memoryProjectKey } : {})}
 			{...(memoryProjectName ? { projectName: memoryProjectName } : {})}
 			changedFiles={opts.changedFileItems}
+			changedFilesTruncated={opts.changedFilesTruncated}
+			worktreeDiffStat={opts.worktreeDiffStat}
+			onOpenCodeChanges={opts.onOpenCodeChanges}
+			onOpenBoard={opts.onOpenBoard}
+			nodeId={opts.nodeId}
+			agentId={opts.agent.agentId}
+			nodeName={opts.nodeName}
+			nodeView={opts.nodeView}
+			localNodeIdentity={opts.localNodeIdentity}
+			nodesClient={opts.nodesClient ?? runtime?.client ?? null}
+			botControlled={isBotControlledAgent(opts.agent)}
 			onSelectChangedFile={opts.onSelectChangedFile}
 			onSelectDescendant={opts.onSelectDescendant}
 			{...(opts.onStopTask ? { onStopTask: (target) => opts.onStopTask!(opts.agent.agentId, target) } : {})}
@@ -2751,11 +2787,18 @@ export function buildAgentLiveComposerProps(opts: {
 
 export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody({
 	node,
+	nodeName,
 	home,
 	agent,
 	thread,
 	connected,
 	changedFileItems,
+	changedFilesTruncated,
+	worktreeDiffStat,
+	onOpenCodeChanges,
+	localNodeIdentity,
+	nodeView,
+	nodesClient,
 	projectTerminals,
 	onSelectTerminal,
 	onNewProjectTerminal,
@@ -2789,6 +2832,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 	compact = false,
 	hideHeader = false,
 	renderInspector = true,
+	onOpenBoard,
 	onCommandError,
 	bots,
 	assignment,
@@ -3149,7 +3193,6 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						agent={agent}
 						thread={liveThread}
 						swarmActive={swarmActive}
-						onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
 						home={home}
 						projectTerminals={projectTerminals}
 						onSelectTerminal={onSelectTerminal}
@@ -3157,6 +3200,15 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						onKillTerminal={onKillTerminal}
 						onRestartTerminal={onRestartTerminal}
 						changedFileItems={changedFileItems}
+						changedFilesTruncated={changedFilesTruncated}
+						worktreeDiffStat={worktreeDiffStat}
+						onOpenCodeChanges={onOpenCodeChanges}
+						onOpenBoard={onOpenBoard}
+						localNodeIdentity={localNodeIdentity}
+						nodeView={nodeView}
+						nodeId={node}
+						nodeName={nodeName}
+						nodesClient={nodesClient}
 						onSelectChangedFile={onSelectChangedFile}
 						onSelectDescendant={setInspectedDescendant}
 						onStopTask={onStopTask}
@@ -3196,6 +3248,12 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 		clientRole,
 		providers = [],
 		changedFileItems,
+		changedFilesTruncated,
+		worktreeDiffStat,
+		onOpenCodeChanges,
+		localNodeIdentity,
+		nodeView,
+		nodesClient,
 		projectTerminals,
 		onSelectTerminal,
 		onNewProjectTerminal,
@@ -3295,13 +3353,14 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	}, [boardOpen, ctrl.setInspectedDescendant]);
 
 	const runtime = useOptionalWorkspaceRuntime();
-	const nodesClient = runtime?.client ?? null;
+	const runtimeNodesClient = runtime?.client ?? null;
+	const sandboxPillClient = nodesClient ?? runtimeNodesClient;
 	const sandboxPill = useMemo(() => {
-		if (isConversation || !agent || !nodesClient || !isAgentSandboxState(agent.sandbox)) return undefined;
+		if (isConversation || !agent || !sandboxPillClient || !isAgentSandboxState(agent.sandbox)) return undefined;
 		const sandbox = agent.sandbox;
-		const supported = nodesClient.hasCapability(node, "sandbox");
+		const supported = sandboxPillClient.hasCapability(node, "sandbox");
 		if (!supported) return undefined;
-		const command = (payload: AgentCommand) => nodesClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
+		const command = (payload: AgentCommand) => sandboxPillClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
 		const loadStatus = async (): Promise<SandboxStatusData | null> => {
 			const res = await command({ type: "sandbox_status" });
 			const data = (res?.data ?? null) as SandboxStatusData | null;
@@ -3322,12 +3381,12 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 					await command({ type: "sandbox_deny", path });
 				}}
 				onRefreshProbe={async () => {
-					await nodesClient.nodeSandboxStatus(node, true);
+					await sandboxPillClient.nodeSandboxStatus(node, true);
 				}}
 				onLoadStatus={loadStatus}
 			/>
 		);
-	}, [agent, connected, isConversation, node, nodesClient]);
+	}, [agent, connected, isConversation, node, sandboxPillClient]);
 
 	const draftOptimisticPrompt = draft?.optimisticPrompt;
 	const onConsumeDraftOptimisticPrompt = draft?.onConsumeOptimisticPrompt;
@@ -3438,6 +3497,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 			compact={compact}
 			hideHeader={hideHeader || Boolean(header)}
 			renderInspector={false}
+			onOpenBoard={openBoard}
 			onCommandError={ctrl.setCommandError}
 		/>
 	) : null;
@@ -3474,14 +3534,22 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 											agent={agent}
 											thread={liveThread}
 											swarmActive={ctrl.swarmActive}
-											onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-											home={home}
+															home={home}
 											projectTerminals={projectTerminals}
 											onSelectTerminal={onSelectTerminal}
 											onNewProjectTerminal={onNewProjectTerminal}
 											onKillTerminal={onKillTerminal}
 											onRestartTerminal={onRestartTerminal}
 											changedFileItems={changedFileItems}
+											changedFilesTruncated={changedFilesTruncated}
+											worktreeDiffStat={worktreeDiffStat}
+											onOpenCodeChanges={onOpenCodeChanges}
+											onOpenBoard={openBoard}
+											localNodeIdentity={localNodeIdentity}
+											nodeView={nodeView}
+											nodeId={node}
+											nodeName={nodeName}
+											nodesClient={sandboxPillClient}
 											onSelectChangedFile={onSelectChangedFile}
 											onSelectDescendant={ctrl.setInspectedDescendant}
 											onStopTask={onStopTask}

@@ -630,7 +630,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 });
 
 describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pass-through", () => {
-	it("renders Orchestration, Chatrooms, and Changes sections with unread badge, last sender/preview, and click handler", () => {
+	it("renders Subagents, collapsed Chatrooms, and collapsed Changes rows with unread badge, last sender/preview, and click handler", () => {
 		const onSelectChatroom = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -644,25 +644,29 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 					updatedAt: 1,
 					swarmActive: false,
 					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
-					workers: [{ id: "sub-1", kind: "agent", role: "token-auditor", description: "Audit tokens", status: "done" }],
+					workers: [
+						{ id: "sub-1", kind: "agent", role: "token-auditor", description: "Audit tokens", status: "running", updatedAt: Date.now() - 60_000 },
+					],
 					herderRuns: [],
 					councils: [],
 				}}
 				changedFiles={[{ path: "src/auth.ts", insertions: 28, deletions: 9 }]}
+				worktreeDiffStat={{ added: 28, removed: 9, files: 1 }}
 			/>,
 		);
 		const card = q(container, "[data-floating-highlights]");
 		const h3s = [...card.querySelectorAll("h3")];
-		expect(h3s.map((h) => h.textContent)).toEqual(["Orchestration", "Chatrooms", "Changes"]);
+		expect(h3s.map((h) => h.textContent)).toEqual(["Subagents"]);
 		for (const heading of h3s) expect(heading.className).not.toContain("uppercase");
 		expect(card.textContent).not.toContain("·");
 
-		const chatroomsToggle = q<HTMLButtonElement>(card, '[data-highlights-toggle="chatrooms"]');
-		expect(chatroomsToggle.getAttribute("aria-expanded")).toBe("false");
+		const chatroomsRow = q<HTMLButtonElement>(card, '[data-highlights-summary="chatrooms"]');
+		expect(chatroomsRow.textContent).toContain("Chatrooms");
+		expect(chatroomsRow.textContent).toContain("2");
 		expect(txt(card, "[data-chatrooms-header-unread='2']")).toBe("2 new");
 		expect(card.querySelector("[data-highlights-chatroom]")).toBeNull();
-		fireEvent.click(chatroomsToggle);
-		expect(chatroomsToggle.getAttribute("aria-expanded")).toBe("true");
+		fireEvent.click(chatroomsRow);
+		expect(card.getAttribute("data-inspector-mode")).toBe("chatrooms");
 
 		const activeRoom = q<HTMLButtonElement>(card, "[data-highlights-chatroom='ws-auth']");
 		expectContains(activeRoom.textContent, ["ws-auth", "2 new"]);
@@ -681,44 +685,44 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
 	});
 
-	it("separates UI-sans section headings from reading-font content rows, supports collapsing sections, and caps >4 items behind See all", () => {
+	it("keeps Changes collapsed on overview and lists every file with sans-serif rows and per-file stats in the in-card drilldown", () => {
 		const manyFiles = Array.from({ length: 6 }, (_, i) => ({ path: `src/file-${i + 1}.ts`, insertions: 10 + i, deletions: 2 + i }));
-		const { container } = render(<FloatingHighlightsCard open onClose={noop} changedFiles={manyFiles} />);
-		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
-		expect(q(changesSection, "h3").className).toContain("font-sans");
-		expect(changesSection.textContent).toContain("+75 −27");
-
-		const initialRows = changesSection.querySelectorAll<HTMLButtonElement>("[data-highlights-file]");
-		expect(initialRows).toHaveLength(4);
-		expect(initialRows[0]?.innerHTML).not.toContain("font-reading");
-		expect(initialRows[0]?.innerHTML).toContain("data-file-icon");
-		expect(initialRows[0]?.textContent).toContain("+10 −2");
-		const perFileStat = initialRows[0]?.querySelector("span:last-child");
+		const { container } = render(
+			<FloatingHighlightsCard
+				open
+				onClose={noop}
+				changedFiles={manyFiles}
+				worktreeDiffStat={{ added: 75, removed: 27, files: 6 }}
+			/>,
+		);
+		const card = q(container, "[data-floating-highlights]");
+		const summaryRow = q<HTMLButtonElement>(card, '[data-highlights-summary="changes"]');
+		expect(summaryRow.textContent).toContain("+75 −27");
+		expect(card.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
+		fireEvent.click(summaryRow);
+		const view = q(card, "[data-inspector-changes-view]");
+		expect(view).not.toBeNull();
+		const rows = view.querySelectorAll<HTMLButtonElement>("[data-highlights-file]");
+		expect(rows).toHaveLength(6);
+		expect(rows[0]?.innerHTML).not.toContain("font-reading");
+		expect(rows[0]?.innerHTML).toContain("data-file-icon");
+		expect(rows[0]?.textContent).toContain("+10 −2");
+		const perFileStat = rows[0]?.querySelector("span:last-child");
 		expect(perFileStat?.className).toContain("text-muted");
 		expect(perFileStat?.className).not.toContain("text-subtle");
 		expect(perFileStat?.className).not.toContain("text-green");
-
-		const seeAllBtn = q<HTMLButtonElement>(changesSection, '[data-highlights-see-all="changes"]');
-		expect(seeAllBtn.textContent).toContain("2 more");
-		fireEvent.click(seeAllBtn);
-		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(6);
-		expect(seeAllBtn.textContent).toBe("Fewer");
-		fireEvent.click(seeAllBtn);
-		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(4);
-
-		const toggleBtn = q<HTMLButtonElement>(changesSection, '[data-highlights-toggle="changes"]');
-		expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
-		fireEvent.click(toggleBtn);
-		expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
-		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
 	});
 
-	it("shows all 5 changed files without folding and only folds when at least 2 rows would hide", () => {
+	it("shows all 5 changed files in the drilldown without folding", () => {
 		const fiveFiles = Array.from({ length: 5 }, (_, i) => ({ path: `src/file-${i + 1}.ts`, insertions: 4, deletions: 1 }));
 		const { container } = render(<FloatingHighlightsCard open onClose={noop} changedFiles={fiveFiles} />);
-		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
-		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(5);
-		expect(q(changesSection, '[data-highlights-see-all="changes"]')).toBeNull();
+		const card = q(container, "[data-floating-highlights]");
+		const summaryRow = q<HTMLButtonElement>(card, '[data-highlights-summary="changes"]');
+		expect(summaryRow.textContent).toContain("5");
+		expect(card.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
+		fireEvent.click(summaryRow);
+		expect(card.querySelectorAll("[data-highlights-file]")).toHaveLength(5);
+		expect(q(card, '[data-highlights-see-all="changes"]')).toBeNull();
 	});
 
 	it("uses the Sheet for the Inspector in a split workspace with a draft pane", () => {
@@ -750,7 +754,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		);
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("39%");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
-		click(container, '[data-highlights-toggle="chatrooms"]');
+		click(container, '[data-highlights-summary="chatrooms"]');
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='ws-auth']");
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
@@ -815,7 +819,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("39%");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Flex");
-		click(container, '[data-highlights-toggle="chatrooms"]');
+		click(container, '[data-highlights-summary="chatrooms"]');
 		expect(container.querySelector("[data-highlights-chatroom='stale-room']")).toBeNull();
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ctx-room']");
 		expect(roomBtn).not.toBeNull();
@@ -853,7 +857,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		);
 
 		expect(txt(container, "[data-hud-ctx-pct]")).toBe("39%");
-		click(container, '[data-highlights-toggle="chatrooms"]');
+		click(container, '[data-highlights-summary="chatrooms"]');
 		expect(container.querySelector("[data-highlights-chatroom='stale-agent-room']")).toBeNull();
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ws-room']");
 		expect(roomBtn).not.toBeNull();

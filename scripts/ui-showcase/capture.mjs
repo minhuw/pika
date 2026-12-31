@@ -87,7 +87,7 @@ const VIEWS = [
 	{
 		id: "01-agent-workspace",
 		title:
-			"Local Agent Workspace — compact C1/C2 Projects sidebar with overlapping project-header faces, 14 state rings, Needs bell + Quiet fold, Inbound/Outbound collaboration strips, and flush docked Inspector",
+			"Local Agent Workspace — compact Projects sidebar, 14 state rings, Inbound/Outbound collaboration strips, and the Live-Resources Floating Inspector (AgentFace Subagents, live Processes with :5173 port, blue running Terminal, collapsed Board / Changes +36 −10 / Chatrooms)",
 		async run({ page, webUrl }) {
 			await openAgentWorkspace(page, webUrl);
 			await ready(page, "[data-agent-assistant]", 45_000);
@@ -114,10 +114,27 @@ const VIEWS = [
 			await ready(page, "[data-agent-assistant]", 20_000);
 			await ready(page, "[data-composer-frame]", 20_000);
 			await page.waitForSelector("[data-agent-row='agent:ag-ui'][data-agent-has-changes]", { state: "visible", timeout: 20_000 });
-			// Open the real flush right-docked Session Inspector (Terminals, Chatrooms, Memory, Changes).
+			// Open the real Live-Resources Floating Inspector (Subagents, Processes, Terminals, collapsed Board / Changes / Chatrooms / Memory).
 			await click(page, "[data-toggle-highlights]");
 			await ready(page, "[data-floating-highlights]", 15_000);
-			await ready(page, "[data-highlights-section='changes']", 15_000);
+			await ready(page, "[data-highlights-section='subagents']", 15_000);
+			await ready(page, "[data-highlights-section='processes']", 15_000);
+			await ready(page, "[data-highlights-section='terminals']", 15_000);
+			await ready(page, "[data-highlights-summary='board']", 15_000);
+			await ready(page, "[data-highlights-summary='changes']", 15_000);
+			await ready(page, "[data-highlights-summary='chatrooms']", 15_000);
+			await ready(page, "[data-highlights-section='subagents'] [data-agent-face] .agent-face-art[data-avatar-pack='model']", 10_000);
+			await ready(page, "[data-highlights-process='proc-web']", 15_000);
+			await ready(page, "[data-highlights-process='proc-typecheck']", 15_000);
+			await ready(page, "[data-highlights-process-port=':5173']", 10_000);
+			await page
+				.locator("[data-highlights-summary='changes']")
+				.filter({ hasText: "+36 −10" })
+				.waitFor({ state: "visible", timeout: 20_000 });
+			const inspectorText = await page.locator("[data-floating-highlights]").innerText();
+			for (const needle of ["Subagents", "web", ":5173", "typecheck", "zsh", "Board", "Changes", "+36 −10", "Chatrooms"]) {
+				if (!inspectorText.includes(needle)) throw new Error(`01-agent-workspace: floating Inspector is missing ${JSON.stringify(needle)}`);
+			}
 			// Keep the new Inbound & Outbound CollaborationStrips visible in the main transcript viewport.
 			await ready(page, "[data-collaboration-strip='inbound']", 10_000);
 			await ready(page, "[data-collaboration-strip='outbound']", 10_000);

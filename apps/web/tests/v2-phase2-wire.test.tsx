@@ -309,6 +309,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		const ctx = await mountPhase2Workspace();
 		const changedPath = `${REPO}/src/auth.ts`;
 		fireEvent.click(q("[data-toggle-highlights]")!);
+		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-floating-highlights] [data-highlights-summary='changes']"));
 		fireEvent.click(await waitForEl<HTMLButtonElement>(`[data-floating-highlights] [data-highlights-file="${changedPath}"]`));
 
 		await waitForEl("[data-workspace-bar] [data-tab-kind='diff']");

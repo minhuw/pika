@@ -95,9 +95,8 @@ export function useInspectorChatrooms(opts: {
 		const serverByKey = new Map<string, RelayRoom>();
 		for (const r of serverRooms) serverByKey.set(normalizeRoomKey(r.name), r);
 
-		const merged: Array<{ summary: AgentChatroomSummary; rank: number; lastAt: number }> = [];
+		const merged: Array<{ summary: AgentChatroomSummary; lastAt: number }> = [];
 		const seen = new Set<string>();
-		const normProject = normalizeProjectMatchKey(opts.projectKey);
 
 		for (const item of live) {
 			const key = normalizeRoomKey(item.room);
@@ -114,30 +113,25 @@ export function useInspectorChatrooms(opts: {
 				...(item.lastPreview || srvSummary?.lastPreview ? { lastPreview: item.lastPreview ?? srvSummary?.lastPreview } : {}),
 				...(item.lastAt !== undefined || srvSummary?.lastAt !== undefined ? { lastAt: item.lastAt ?? srvSummary?.lastAt } : {}),
 			};
-			merged.push({
-				summary,
-				rank: item.unread > 0 ? 4 : 3,
-				lastAt: summary.lastAt ?? 0,
-			});
+			merged.push({ summary, lastAt: summary.lastAt ?? 0 });
 		}
 
+		// Only rooms this session is actually a member of; never browse-all or project-matched rooms.
 		for (const room of serverRooms) {
 			const key = normalizeRoomKey(room.name);
 			if (!key || seen.has(key)) continue;
+			const isMember = Boolean(
+				opts.sessionId && (room.representative === opts.sessionId || room.members.some((m) => m.sessionId === opts.sessionId)),
+			);
+			if (!isMember) continue;
 			seen.add(key);
-			const isMember = Boolean(opts.sessionId && room.members.some((m) => m.sessionId === opts.sessionId));
-			const isProjectMatch = Boolean(normProject && room.projectKey && normalizeProjectMatchKey(room.projectKey) === normProject);
 			const summary = roomToSummary(room, opts.sessionId);
-			merged.push({
-				summary,
-				rank: isMember ? 3 : isProjectMatch ? 2 : 1,
-				lastAt: summary.lastAt ?? 0,
-			});
+			merged.push({ summary, lastAt: summary.lastAt ?? 0 });
 		}
 
-		merged.sort((a, b) => b.rank - a.rank || b.lastAt - a.lastAt || a.summary.room.localeCompare(b.summary.room));
+		merged.sort((a, b) => b.summary.unread - a.summary.unread || b.lastAt - a.lastAt || a.summary.room.localeCompare(b.summary.room));
 		return merged.map((m) => m.summary);
-	}, [opts.telemetryChatrooms, opts.disableFetch, serverRooms, opts.sessionId, opts.projectKey]);
+	}, [opts.telemetryChatrooms, opts.disableFetch, serverRooms, opts.sessionId]);
 
 	return { loading, chatrooms };
 }

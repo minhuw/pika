@@ -25,6 +25,9 @@
 .surface-popover .agent-face {
 	--face-ground: var(--color-float);
 }
+[data-inspector-subagent-row] .agent-face {
+	--face-ground: transparent;
+}
 [data-face-ground="page"] .agent-face {
 	--face-ground: var(--color-page);
 }

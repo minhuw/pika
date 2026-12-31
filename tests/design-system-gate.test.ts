@@ -11,6 +11,10 @@ const workspaceCssPath = path.join(repoRoot, "apps", "web", "src", "nodes", "chr
 const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx",
 	"apps/web/src/nodes/workspace/InspectorDrilldown.tsx",
+	"apps/web/src/nodes/workspace/AgentBoardView.tsx",
+	"apps/web/src/nodes/workspace/AgentHoverCard.tsx",
+	"apps/web/src/components/AgentFace.tsx",
+	"apps/web/src/nodes/settings/AvatarPackSettingsSection.tsx",
 	"apps/web/src/nodes/workspace/inspectorChatrooms.ts",
 	"apps/web/src/nodes/workspace/inspectorMemory.ts",
 	"apps/web/src/nodes/chrome/Chrome.tsx",

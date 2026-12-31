@@ -101,6 +101,7 @@ import {
 	type AgentInfo,
 	type AgentKind,
 	type AgentPrewarmStatus,
+	type AgentProcessControlResult,
 	type AgentSignal,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
@@ -129,6 +130,8 @@ import {
 	type NodeUpgradeResult,
 	type NodeUpgradeStatusResult,
 	type ParsedPairLink,
+	type ProcessControlAction,
+	PROCESS_CONTROL_CAPABILITY,
 	type Requests,
 	type RequestType,
 	type Results,
@@ -1365,6 +1368,23 @@ export class NodesClient {
 
 	stopAgentTask(node: string, agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
 		return executeStopAgentTask(this.#commandCtx, node, agentId, target);
+	}
+
+	/**
+	 * Capability-gated process control (`agent.process`): stop, restart, or read a bounded redacted log tail for a
+	 * managed process owned by the agent's session. Never sent to older nodes without `"process-control"`.
+	 */
+	async controlAgentProcess(
+		node: string,
+		params: { agentId: string; processId: string; action: ProcessControlAction; tailBytes?: number },
+	): Promise<AgentProcessControlResult> {
+		if (!this.hasCapability(node, PROCESS_CONTROL_CAPABILITY)) {
+			throw new NodeRequestError({
+				code: "unsupported",
+				message: "This node does not support process control.",
+			});
+		}
+		return this.#ask(node, "agent.process", params);
 	}
 
 	setAgentWorkspaceLocal(node: string, agentId: string, workspaceId: string | null): void {

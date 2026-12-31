@@ -29,7 +29,12 @@ import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { type BotCatalogEntry, createBotNameLookup, deriveAgentActor, hasCloudCapability } from "../../nodes/workspace/cloudCollaboration";
 import type { CollaborationPeer } from "../../nodes/workspace/collaboration";
-import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
+import type { LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
+import type {
+	FloatingHighlightsChangedFile,
+	FloatingHighlightsDiffStat,
+	FloatingHighlightsTerminalItem,
+} from "../../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents } from "../../nodes/workspace/fileAgents";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { MachineCanvas } from "../../nodes/workspace/MachineCanvas";
@@ -174,6 +179,9 @@ export interface WorkspaceMainCanvasProps {
 	onOpenProjectManager?: () => void;
 	onCreateWorkspace?: () => void;
 	changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined;
+	changedFilesTruncated?: boolean;
+	worktreeDiffStat?: FloatingHighlightsDiffStat;
+	localNodeIdentity?: LocalDesktopNodeIdentity;
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onNewProjectTerminal?: (() => void) | undefined;
 	onSelectChangedFile: (path: string) => void;
@@ -544,6 +552,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		onOpenProjectManager,
 		onCreateWorkspace,
 		changedFileItems,
+		changedFilesTruncated,
+		worktreeDiffStat,
+		localNodeIdentity,
 		projectTerminals,
 		onNewProjectTerminal,
 		onSelectChangedFile,
@@ -884,6 +895,10 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 									modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 									{...(changedFileItems ? { changedFileItems } : {})}
+									{...(changedFilesTruncated !== undefined ? { changedFilesTruncated } : {})}
+									{...(worktreeDiffStat ? { worktreeDiffStat } : {})}
+									{...(localNodeIdentity ? { localNodeIdentity } : {})}
+									onOpenCodeChanges={onOpenChangesSidebar}
 									{...(projectTerminals ? { projectTerminals } : {})}
 									onSelectTerminal={(terminalId) => terminalCtrl.showPane(ready.info.id, terminalId)}
 									{...(onNewProjectTerminal ? { onNewProjectTerminal } : {})}
