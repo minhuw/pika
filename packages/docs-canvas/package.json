@@ -8,6 +8,7 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./editor": "./src/editor/index.ts",
+		"./graph": "./src/graph/index.ts",
 		"./pdf": "./src/pdf/index.ts",
 		"./raster": "./src/raster/index.ts"
 	},

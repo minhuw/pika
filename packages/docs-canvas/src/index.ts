@@ -1,4 +1,5 @@
 export * from "./agent.ts";
+export * from "./camera.ts";
 export * from "./geometry.ts";
 export * from "./freeSpot.ts";
 export * from "./order.ts";
