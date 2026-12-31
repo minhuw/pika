@@ -2,7 +2,7 @@
 
 import { fileAnchor, lineOf, resolveFileAnchor, type SourceFile } from "@pika/docs-source";
 import { createStore, type DocAnchor } from "@pika/documents";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable } from "../../../components/ui/pressable";
 import { usePhoneViewport } from "../../../lib/phone";
 import { sanitize } from "../../../nodes/contract";
@@ -110,6 +110,7 @@ export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, 
 		isFolderSession(session) && !session.readOnly && session.compile.waitingPaths ? session.compile.waitingPaths : NO_WAITING,
 	);
 	const editor = useRef<SourceHandle>(null);
+	const editorBox = useRef<HTMLDivElement>(null);
 	const overlay = useRef<HTMLDivElement>(null);
 	const follow = useRef<ReturnType<typeof setTimeout>>(undefined);
 	const [places, setPlaces] = useState(NO_PLACES);
@@ -187,11 +188,17 @@ export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, 
 		},
 		[controller, doc],
 	);
-	// The shell learns only here of the strip and of the file in it, so another view or file binds again.
+	// The shell learns only here of the editor and of the file in it, so another view or file binds again.
 	const { activeId, view } = state;
+	const activeIdRef = useRef(activeId);
+	const shellRef = useRef(shell);
+	useLayoutEffect(() => {
+		shellRef.current = shell;
+	});
 	useEffect(() => {
 		// The preview has no source lines, so it uses the shared margin.
-		const notesHost = view === "preview" ? null : editor.current?.notesHost;
+		const preview = view === "preview";
+		const area = editorBox.current ?? undefined;
 		return bind({
 			reveal(anchor, focus = true) {
 				const place = resolveFileAnchor(doc, anchor);
@@ -200,17 +207,40 @@ export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, 
 			},
 			rectOf,
 			focus: () => editor.current?.focus(),
-			...(notesHost && {
-				notesHost,
+			...(!preview && {
+				anchoredNotes: true as const,
 				notePlace(anchor: DocAnchor) {
 					const place = resolveFileAnchor(doc, anchor);
 					if (!place) return null;
 					return place.file.id === activeId ? (editor.current?.lineAt(place.from) ?? null) : "elsewhere";
 				},
+				noteOffset(anchor: DocAnchor) {
+					const place = resolveFileAnchor(doc, anchor);
+					if (!place || place.file.id !== activeId) return null;
+					return editor.current?.contentTop?.(place.from) ?? null;
+				},
+				scrollTo(anchor: DocAnchor) {
+					const place = resolveFileAnchor(doc, anchor);
+					if (!place || place.file.id !== activeId) return;
+					editor.current?.scrollTo?.(place.from, place.to);
+				},
+				watchViewport(listener: () => void) {
+					return editor.current?.watchViewport?.(listener) ?? (() => {});
+				},
+				...(area && { noteArea: area }),
 			}),
-			...(view === "split" && { canvasMinPx: SPLIT_MIN_PX, noteSide: "right" as const }),
+			...(view === "split" && { canvasMinPx: SPLIT_MIN_PX }),
 		});
 	}, [activeId, bind, controller, doc, rectOf, view]);
+
+	// Switching files without a reveal in flight dismisses the anchored note of the file that was left.
+	useEffect(() => {
+		if (activeIdRef.current === activeId) return;
+		activeIdRef.current = activeId;
+		if (controller.state.get().target) return;
+		shellRef.current.activateChange?.(null);
+		shellRef.current.activateThread?.(null);
+	}, [activeId, controller]);
 
 	// A place asked for by the preview, the outline, or a comment. The editor of another file mounts first.
 	const { target } = state;
@@ -303,7 +333,7 @@ export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, 
 				<>
 					{active && !active.text && Asset && <Asset key={active.id} session={session} file={active} />}
 					{active?.text && (
-						<div className="min-h-0 flex-1 overflow-hidden">
+						<div ref={editorBox} className="min-h-0 flex-1 overflow-hidden">
 							<SourceEditor
 								key={active.id}
 								ref={editor}
@@ -323,7 +353,7 @@ export function SourceCanvas({ session, shell, controller, emptyPreviewMessage, 
 									setTimeout(() => (kind === "change" ? shell.activateChange(id) : shell.activateThread(id)));
 								}}
 								onScroll={layoutChanged}
-								notes={(shell.notesVisible ?? shell.threads.length > 0) ? (shell.notesOverlay ? "overlay" : "shown") : "hidden"}
+								notes="none"
 							/>
 						</div>
 					)}

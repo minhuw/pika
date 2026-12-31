@@ -16,7 +16,7 @@ import { decisionNotice } from "../decisionNotice";
 import { errorText, useStore } from "../hooks";
 import type { DocumentAgents } from "../host";
 import type { DocumentMode, ModeHandle, ModeShell } from "../mode";
-import { Notes, type NotesProps } from "../Notes";
+import { Notes } from "../Notes";
 import { AgentWritesMenu, CompareViews, DecisionList } from "../ReviewControls";
 import { useFileHistory } from "./decisionHistory";
 import { snapshotLocalDraft } from "./localHistory";
@@ -497,10 +497,12 @@ export function useFolderReview({
 		</>
 	);
 
+	const anchored = view?.anchoredNotes === true;
 	const cards =
-		!preview && view?.notesHost && count > 0 ? (
+		!preview && view && (anchored || view.notesHost) && count > 0 ? (
 			<Notes
-				handle={view as NotesProps["handle"]}
+				handle={view}
+				anchored={anchored}
 				threads={[]}
 				changes={items.filter((i) => !i.awaitingLayout)}
 				session={session}

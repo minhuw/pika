@@ -109,6 +109,8 @@ beforeEach(() => {
 	localStorage.removeItem("pika:folder-sidebar");
 	HTMLElement.prototype.getBoundingClientRect = function () {
 		if (this.hasAttribute("data-open-file")) return new DOMRect(0, 0, 1280, 800);
+		// A card opens only beside words that can be measured.
+		if (this.hasAttribute("data-source-editor")) return new DOMRect(0, 0, 640, 700);
 		return originalRect.call(this);
 	};
 	Range.prototype.getBoundingClientRect ??= () => new DOMRect(0, 0, 10, 10);

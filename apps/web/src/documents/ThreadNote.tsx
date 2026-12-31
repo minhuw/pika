@@ -477,7 +477,17 @@ export interface BatchBarProps {
 }
 
 /** The batch in the bar of the document, for a view that shows no comment whole: it says the number, and opens what sends them. `brief`: a sign in place of the words. */
-export function UnsentComments({ onFocusLost, brief = false, ...batch }: BatchBarProps & { onFocusLost: () => void; brief?: boolean }) {
+export function UnsentComments({
+	onFocusLost,
+	brief = false,
+	list,
+	...batch
+}: BatchBarProps & {
+	onFocusLost: () => void;
+	brief?: boolean;
+	/** The list of all comments, where there is one: it says which they are, and sends them. */
+	list?: { open: boolean; toggle: () => void } | undefined;
+}) {
 	const [open, setOpen] = useState(false);
 	const button = useRef<HTMLButtonElement>(null);
 	return (
@@ -488,8 +498,8 @@ export function UnsentComments({ onFocusLost, brief = false, ...batch }: BatchBa
 				size="sm"
 				variant="ghost"
 				aria-haspopup="dialog"
-				aria-expanded={open}
-				onClick={() => setOpen(!open)}
+				aria-expanded={list ? list.open : open}
+				onClick={() => (list ? list.toggle() : setOpen(!open))}
 				aria-label={`${batch.threads.length} not sent`}
 				{...tip("No agent has these comments yet")}
 				className="shrink-0 rounded-sm border border-dashed border-line-strong font-medium whitespace-nowrap tnum"
@@ -498,25 +508,27 @@ export function UnsentComments({ onFocusLost, brief = false, ...batch }: BatchBa
 				{brief && <UnsentGlyph {...uiIcon(14)} />}
 				{brief ? batch.threads.length : `${batch.threads.length} not sent`}
 			</Button>
-			<Popover
-				open={open}
-				onOpenChange={(next, { event }) => {
-					// The button itself closes it.
-					if (!next && event.target instanceof Node && button.current?.contains(event.target)) return;
-					setOpen(next);
-				}}
-			>
-				<PopoverContent
-					anchor={button}
-					align="end"
-					className="w-auto max-w-[288px] p-2"
-					aria-label="Comments not sent"
-					finalFocus={button}
-					data-unsent-popover=""
+			{!list && (
+				<Popover
+					open={open}
+					onOpenChange={(next, { event }) => {
+						// The button itself closes it.
+						if (!next && event.target instanceof Node && button.current?.contains(event.target)) return;
+						setOpen(next);
+					}}
 				>
-					<BatchOnItsOwn {...batch} onFocusLost={onFocusLost} />
-				</PopoverContent>
-			</Popover>
+					<PopoverContent
+						anchor={button}
+						align="end"
+						className="w-auto max-w-[288px] p-2"
+						aria-label="Comments not sent"
+						finalFocus={button}
+						data-unsent-popover=""
+					>
+						<BatchOnItsOwn {...batch} onFocusLost={onFocusLost} />
+					</PopoverContent>
+				</Popover>
+			)}
 		</>
 	);
 }

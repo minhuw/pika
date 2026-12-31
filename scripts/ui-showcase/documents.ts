@@ -8,7 +8,7 @@
  * Created only in `entry.tsx` (DEV build of the showcase entry); never part of any production bundle.
  */
 import { createTextAnchor, sourceOf, textModule } from "../../packages/docs-text/src/index.ts";
-import { addSourceFile, latexModule, renameSourceFile } from "../../packages/docs-source/src/index.ts";
+import { addSourceFile, fileAnchor, latexModule, renameSourceFile, sourceFiles } from "../../packages/docs-source/src/index.ts";
 import { createMemoryDocuments, type MemoryDocuments } from "../../packages/documents/src/memory.ts";
 import type { AgentRef, DocumentSession } from "../../packages/documents/src/index.ts";
 
@@ -144,7 +144,23 @@ export async function seedShowcaseDocuments(): Promise<{ memory: MemoryDocuments
 	const latexSession = memory.client.open(LATEX_DOC_ID);
 	await whenLive(latexSession);
 	await latexSession.createVersion("ICML camera-ready · 46f1b6e");
+	if (latexSession.review) await latexSession.review.setMode("review");
+	const methodFile = sourceFiles(latexSession.doc).find((file) => file.path === "sections/method.tex");
+	const methodText = methodFile?.text?.toString() ?? "";
+	const labelAt = methodText.indexOf("\\label{sec:method}");
+	if (methodFile?.text && labelAt >= 0) {
+		const thread = latexSession.createThread(
+			fileAnchor(methodFile, labelAt, labelAt + "\\label{sec:method}".length),
+			"Keep this label stable for the rebuttal cross-references.",
+		);
+		await latexSession.flush();
+		memory
+			.agent(ATLAS)
+			.reply(LATEX_DOC_ID, thread.id, "Will do — every \\ref{sec:method} in the rebuttal already points here.");
+	}
+	if (latexSession.review) await latexSession.review.setMode("direct");
 	latexSession.close();
+	// A direct edit (applied) so the saved version and the live source differ in History.
 	memory.agent(ATLAS).edit(LATEX_DOC_ID, [
 		{
 			op: "replace",
@@ -153,6 +169,11 @@ export async function seedShowcaseDocuments(): Promise<{ memory: MemoryDocuments
 			content: "steady-state storage at 31\\% of the uncompressed baseline while adding less than 1.4\\% latency to normal writes, and under 2\\% when a sweep runs concurrently with a live agent turn.",
 		},
 	]);
+	// Review mode: an open proposal in sections/method.tex for the source editor view.
+	const reviewSession = memory.client.open(LATEX_DOC_ID);
+	await whenLive(reviewSession);
+	if (reviewSession.review) await reviewSession.review.setMode("review");
+	reviewSession.close();
 	memory.agent(ATLAS).edit(LATEX_DOC_ID, [
 		{
 			op: "replace",

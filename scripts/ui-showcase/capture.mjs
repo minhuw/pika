@@ -320,7 +320,8 @@ const VIEWS = [
 	},
 	{
 		id: "11-documents-latex-editor",
-		title: "Documents — LaTeX Split editor with multi-file tree, rendered preview pages, icon-only Code / Columns2 / File top bar and unified 24px status line",
+		title:
+			"Documents — LaTeX Split editor with inline highlighted Agent change + anchored Proposal popover, multi-file tree, rendered preview pages and unified status line",
 		async run({ page, webUrl }) {
 			await page.goto(`${webUrl}/workspace/documents/doc_icml_latex`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
@@ -342,7 +343,39 @@ const VIEWS = [
 			if (!status.includes("Up to date") || !status.includes("Fit width") || !status.includes("method.tex")) {
 				throw new Error(`11-documents-latex-editor: unexpected status line: ${JSON.stringify(status)}`);
 			}
-			await page.waitForTimeout(1200);
+			// The source editor has inline highlights only: no strip and no margin rail by default.
+			await ready(page, "[data-source-editor] .doc-mark-change", 20_000);
+			await ready(page, "[data-source-editor] .doc-mark-thread", 20_000);
+			if (await page.locator("[data-source-notes]").count()) {
+				throw new Error("11-documents-latex-editor: unexpected permanent source notes strip");
+			}
+			if (await page.locator("[data-document-margin]").count()) {
+				throw new Error("11-documents-latex-editor: unexpected permanent document margin rail");
+			}
+			if (await page.locator("[data-source-note-popover]").count()) {
+				throw new Error("11-documents-latex-editor: a source note popover is open before any click");
+			}
+			// Click the highlighted Agent change: the anchored Proposal card opens beside the highlighted source span.
+			await page.locator("[data-source-editor] .doc-mark-change").first().click();
+			await ready(page, "[data-change-popover] [data-proposal]", 15_000);
+			await ready(page, "[data-change-popover] [data-proposal-action='accept']", 10_000);
+			await ready(page, "[data-change-popover] [data-proposal-action='reject']", 10_000);
+			await ready(page, "[data-change-popover] [data-ask-proposal]", 10_000);
+			await ready(page, "[data-change-popover] [data-stack-count]", 10_000);
+			const popover = await boxInsideViewport(page, "[data-change-popover]", "11-documents-latex-editor");
+			const mark = await page.locator("[data-source-editor] .doc-mark-change").first().boundingBox();
+			if (mark && boxesOverlap(popover, mark)) {
+				throw new Error(`11-documents-latex-editor: popover covers the highlighted change (${JSON.stringify({ popover, mark })})`);
+			}
+			const editorBox = await page.locator("[data-source-editor]").first().boundingBox();
+			const previewBox = await page.locator("[data-typst-page='1']").first().boundingBox();
+			if (!editorBox || !previewBox || previewBox.width < 120 || previewBox.height < 120) {
+				throw new Error(`11-documents-latex-editor: PDF preview is not clearly visible (${JSON.stringify({ editorBox, previewBox })})`);
+			}
+			if (previewBox.x < editorBox.x + editorBox.width - 2) {
+				throw new Error(`11-documents-latex-editor: PDF preview is not on the right of the source editor (${JSON.stringify({ editorBox, previewBox })})`);
+			}
+			await page.waitForTimeout(1000);
 		},
 	},
 ];

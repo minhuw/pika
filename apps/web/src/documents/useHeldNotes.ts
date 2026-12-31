@@ -3,7 +3,7 @@ import type { NoteStack } from "./noteStacks";
 
 interface Hold {
 	node: HTMLElement;
-	host: HTMLElement;
+	host: HTMLElement | undefined;
 	wide: boolean;
 	groups: NoteStack[];
 	heights: Map<string, number>;
@@ -17,7 +17,7 @@ interface Hold {
  */
 export function useHeldNotes(
 	list: RefObject<HTMLUListElement | null>,
-	host: HTMLElement,
+	host: HTMLElement | undefined,
 	wide: boolean,
 	next: NoteStack[],
 	selected: string | undefined,

@@ -114,7 +114,7 @@ export interface ModeShell {
 	/** Width in px of folded marks floating on the right edge, so scrollable content can end to their left. */
 	notesEdge?: number;
 	/** The owner clicked a mark. */
-	activateThread(id: string): void;
+	activateThread(id: string | null): void;
 	activateChange(id: string | null): void;
 	showHistory(): void;
 	/** Called once per mounted view; the last one bound is the live one. Returns the unbind function. */
@@ -203,6 +203,17 @@ export interface ModeHandle {
 	notePlace?(anchor: DocAnchor): DOMRect | "elsewhere" | null;
 	/** In a split view, open the card over the preview and keep the source lines accessible. */
 	noteSide?: "right";
+	/**
+	 * A source editor with no margin rail: marks are drawn inline in the text, and a chosen note opens as a popover
+	 * beside its words (`rectOf`). The shell draws no strip or column for such a view.
+	 */
+	anchoredNotes?: true;
+	/** The place of an anchor along the view's content, stable while scrolling, for stacking notes without a rail. */
+	noteOffset?(anchor: DocAnchor): number | null;
+	/** Scrolls a place in the shown source into view without taking focus, for an anchored note popover. */
+	scrollTo?(anchor: DocAnchor): void;
+	/** Calls `listener` when what is visible of the text moves (scroll, layout, content size), for an anchored note popover. */
+	watchViewport?(listener: () => void): () => void;
 	/** A live area for compact cards, excluding e.g. the open page beside the rows. */
 	noteArea?: HTMLElement;
 	/** The least width of the canvas beside a side panel, where the view needs more than usual: with less, the docked agent gives way. */

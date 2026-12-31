@@ -1,17 +1,28 @@
 .doc-mark-thread {
 	background: color-mix(in srgb, var(--color-yellow-glyph) 20%, transparent);
 	border-bottom: 1px solid color-mix(in srgb, var(--color-yellow-glyph) 70%, transparent);
+	border-radius: var(--radius-xs);
 	cursor: pointer;
+}
+.doc-mark-thread:hover {
+	background: color-mix(in srgb, var(--color-yellow-glyph) 30%, transparent);
 }
 .doc-mark-change {
 	background: color-mix(in srgb, var(--color-green-glyph) 16%, transparent);
+	border-bottom: 1px solid color-mix(in srgb, var(--color-green-glyph) 70%, transparent);
+	border-radius: var(--radius-xs);
 	cursor: pointer;
+}
+.doc-mark-change:hover {
+	background: color-mix(in srgb, var(--color-green-glyph) 26%, transparent);
 }
 .doc-mark-active.doc-mark-thread {
 	background: color-mix(in srgb, var(--color-yellow-glyph) 38%, transparent);
+	border-bottom-color: var(--color-yellow-glyph);
 }
 .doc-mark-active.doc-mark-change {
 	background: color-mix(in srgb, var(--color-green-glyph) 32%, transparent);
+	border-bottom-color: var(--color-green-glyph);
 }
 .doc-problem-error {
 	text-decoration: underline wavy var(--color-red-glyph) 1px;

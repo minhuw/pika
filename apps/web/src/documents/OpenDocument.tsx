@@ -75,7 +75,7 @@ import type { DocumentAgents, DocumentKeys, DocumentMachines } from "./host";
 import type { DocumentMode, ModeExport, ModeHandle, ModeSelection, ModeShell } from "./mode";
 import { dropCellDraft, useCellDrafts } from "./modes/table/cells";
 import { useComposing } from "./modes/table/composing";
-import { Notes, type NotesProps, useWide } from "./Notes";
+import { Notes, useWide } from "./Notes";
 import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } from "./OnlyHere";
 import { AuthorNamesContext, authorName, useFocusLost } from "./parts";
 import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions, VersionStepper } from "./ReviewControls";
@@ -448,10 +448,14 @@ function DocumentView({
 	const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
 	const historyPanelRef = useRef<HTMLDivElement>(null);
 	const menuButton = useRef<HTMLButtonElement>(null);
+	const commentsButtonRef = useRef<HTMLButtonElement>(null);
 	// Only the opening snapshot and explicit actions choose the column.
 	// Direct-mode pending changes never open the right margin; only open threads and Review proposals do.
 	// A later remote change (even on reconnect) can add a mark, never width.
 	const [notesHidden, setNotesHidden] = useState<boolean>();
+	/** A source view has no margin: what has no mark in its text is found in this list, opened from the bar. */
+	const [commentsListOpen, setCommentsListOpen] = useState(false);
+	const [commentsListHost, setCommentsListHost] = useState<HTMLDivElement | null>(null);
 	const [openedWithCards, setOpenedWithCards] = useState<boolean | undefined>(() => {
 		if (session.openedWithCards === undefined) return undefined;
 		if (!session.openedWithCards) return false;
@@ -534,6 +538,10 @@ function DocumentView({
 	const [liveView, setLiveView] = useState<ModeHandle>();
 	const liveViewRef = useRef(liveView);
 	liveViewRef.current = liveView;
+	const commentsListHandle = useMemo(
+		() => (liveView && commentsListHost ? { ...liveView, notesHost: commentsListHost } : undefined),
+		[liveView, commentsListHost],
+	);
 	const rootRef = useRef<HTMLDivElement>(null);
 	const stripRef = useRef<HTMLDivElement>(null);
 	const titleRef = useRef<HTMLButtonElement>(null);
@@ -650,10 +658,10 @@ function DocumentView({
 	const agentOpen = useWorkspaceShellSelector((state) => state.layout.companionOpen) && hasDock && !phone;
 	const compactMargin = useCompactMargin(rootRef, liveView?.canvasMinPx ?? CANVAS_MIN_PX);
 	const narrowViewport = useSyncExternalStore(onResize, () => window.innerWidth <= 1280);
-	// In LaTeX/source Split view, keep comments and proposals anchored to SourceEditor's built-in 48px line strip
-	// opening over the preview (`noteSide: "right"`), using the wide 260px outer margin only in `source` or `preview`.
-	const splitStrip = !!liveView?.notesHost && liveView.noteSide === "right";
-	const folded = splitStrip || narrowViewport || compactMargin;
+	// Source editors (LaTeX / Typst) draw marks inline and open their note as an anchored popover: no strip or margin.
+	const anchored = !!liveView?.anchoredNotes;
+	const splitStrip = !anchored && !!liveView?.notesHost && liveView.noteSide === "right";
+	const folded = anchored ? false : splitStrip || narrowViewport || compactMargin;
 	const rich = !!liveView?.notesHost && !liveView.notePlace;
 	/** The place an anchor is at now, or its own data once it is gone: two anchors on the same text agree. */
 	const placeKey = (anchor: DocAnchor): string => {
@@ -671,15 +679,27 @@ function DocumentView({
 	const hasCards = draftCards.length > 0 || openThreads.length > 0 || cards.length > 0;
 	const commentsShown = available && (!notesHidden || (!rich && !folded)) && (hasCards || (column && threads.length > 0));
 	const pressed = rich || folded ? commentsShown : expanded;
+	const hasNotes = threads.length > 0 || cards.length > 0 || draftCards.length > 0;
+	const commentsPressed = anchored ? commentsListOpen : pressed;
+	const listAvailable = anchored && hasNotes && !comparing && !presenting;
+	useEffect(() => {
+		if (!listAvailable) setCommentsListOpen(false);
+	}, [listAvailable]);
+	// While it is open the list alone shows the active note, and closing it must not leave one open at its words.
+	const showCommentsList = (next: boolean, thread: string | null = null) => {
+		setCommentsListOpen(next);
+		setActiveThread(thread);
+		setActiveChange(null);
+	};
 	// Keep an existing narrow strip. On an empty canvas new marks float
 	// over the edge, even when the window is too narrow to expand them.
 	const overlay = !rich && (folded ? !openedWithAny : !column);
 	// A source editor has a narrow margin that travels with its lines. Full
 	// cards and views without a margin get a scrollable column beside the canvas.
-	const separate = !liveView?.notesHost || (!!liveView.notePlace && !folded);
+	const separate = anchored ? false : !liveView?.notesHost || (!!liveView.notePlace && !folded);
 	const notesView = useMemo(() => {
 		if (!commentsShown || !liveView) return;
-		if (!separate) return liveView as NotesProps["handle"];
+		if (!separate) return liveView;
 		return margin ? { ...liveView, notesHost: margin } : undefined;
 	}, [commentsShown, liveView, separate, margin]);
 	const measuredWide = useWide(notesView?.notesHost);
@@ -938,7 +958,7 @@ function DocumentView({
 				else if (revealing.current) setCommented(JSON.stringify(next.anchor.data));
 				setSelection(next);
 			},
-			activateThread: (id: string) => {
+			activateThread: (id: string | null) => {
 				setNotesHidden(false);
 				setActiveChange(null);
 				setActiveThread(id);
@@ -1560,26 +1580,89 @@ function DocumentView({
 					/>
 				)}
 				<Button
+					ref={commentsButtonRef}
 					type="button"
 					size="sm"
 					variant="ghost"
-					className={cn(BAR_PILL, "max-sm:h-11 max-sm:min-w-11", pressed && PRESSED)}
+					className={cn(BAR_PILL, "max-sm:h-11 max-sm:min-w-11", commentsPressed && PRESSED)}
 					aria-label={openThreads.length > 0 ? `Comments (${openThreads.length})` : "Comments"}
-					aria-pressed={pressed}
+					aria-pressed={commentsPressed}
 					disabled={comparing}
 					onClick={() => {
-						if (!pressed && !threads.length && !cards.length && !draftCards.length)
-							notify("Select a place in the document to add a comment.", "info");
+						if (!commentsPressed && !hasNotes) notify("Select a place in the document to add a comment.", "info");
+						if (anchored) return showCommentsList(!commentsListOpen && hasNotes);
 						setNotesHidden(pressed);
 						setActiveThread(null);
 						setActiveChange(null);
 					}}
-					{...tip(pressed ? "Hide comments and change cards" : "Show comments and change cards")}
+					{...tip(commentsPressed ? "Hide comments and change cards" : "Show comments and change cards")}
 					data-document-panel-toggle="comments"
 				>
 					<MessageSquare {...uiIcon(14)} />
 					{openThreads.length > 0 && openThreads.length}
 				</Button>
+				{anchored && (
+					<Popover
+						open={commentsListOpen}
+						onOpenChange={(next, { event }) => {
+							// The buttons that open it close it themselves.
+							const at = event.target instanceof Element ? event.target : null;
+							if (!next && at?.closest("[data-document-panel-toggle='comments'],[data-unsent-comments]")) return;
+							showCommentsList(next);
+						}}
+					>
+						<PopoverContent
+							anchor={commentsButtonRef}
+							align="end"
+							className="max-h-[min(560px,var(--available-height))] w-[320px] max-w-(--available-width) p-2"
+							aria-label="Comments and changes"
+							initialFocus={false}
+							finalFocus={returnFocusTo(() => liveHandle()?.focus())}
+							data-document-comments-list=""
+						>
+							<div ref={setCommentsListHost} />
+							{commentsListHandle && (
+								<Notes
+									handle={commentsListHandle}
+									flow
+									wide
+									showResolved
+									threads={placedThreads}
+									changes={cards}
+									allChanges={changes}
+									{...(!isGone && { drafts })}
+									draftCards={draftCards}
+									summaries={summaries}
+									activeChange={activeChange}
+									activeThread={activeThread}
+									readOnly={rejected}
+									revision={layoutRevision}
+									session={session}
+									agents={agents}
+									lastAgent={lastAgent}
+									navigation={navigation}
+									proposalActions={proposalActions}
+									onThread={(id) => {
+										// A comment with a mark in the text goes on there. The others have only this list.
+										const found = placedThreads.find(({ item }) => item.id === id);
+										if (found?.item.status === "open" && found.place?.state === "attached") setCommentsListOpen(false);
+										if (id) actions.activateThread(id);
+										else setActiveThread(null);
+									}}
+									onChange={actions.activateChange}
+									onShowChange={(item) => {
+										setCommentsListOpen(false);
+										goToChange(item);
+									}}
+									onReveal={(anchor) => void reveal(anchor, false)}
+									onHistory={actions.showHistory}
+									onChangeFocusLost={() => liveHandle()?.focus()}
+									notify={notify}
+								/>
+							)}
+						</PopoverContent>
+					</Popover>
+				)}
 				{!phone &&
 					(unsentInBar ? (
 						<UnsentComments
@@ -1590,6 +1673,14 @@ function DocumentView({
 							lastAgent={lastAgent}
 							notify={notify}
 							onFocusLost={() => liveHandle()?.focus()}
+							list={
+								anchored
+									? {
+											open: commentsListOpen,
+											toggle: () => showCommentsList(!commentsListOpen, commentsListOpen ? null : (unsentThreads.at(-1)?.id ?? null)),
+										}
+									: undefined
+							}
 						/>
 					) : (
 						BAR_LINE
@@ -1619,9 +1710,7 @@ function DocumentView({
 						aria-label="More"
 						{...tip("More")}
 						data-document-menu=""
-						render={
-							<Button type="button" variant="ghost" size="icon-sm" className="max-sm:size-11" />
-						}
+						render={<Button type="button" variant="ghost" size="icon-sm" className="max-sm:size-11" />}
 					>
 						<MoreHorizontal {...uiIcon()} />
 					</DropdownMenuTrigger>
@@ -1910,10 +1999,11 @@ function DocumentView({
 								notify={notify}
 							/>
 						)}
-						{notesView && (
+						{notesView && !commentsListOpen && (
 							<Notes
 								key={notesHidden === true ? "closed" : "shown"}
 								handle={notesView}
+								anchored={anchored}
 								threads={comparingPlaces ? [] : placedThreads}
 								changes={comparingPlaces ? cards.filter((c) => "edit" in c) : cards}
 								allChanges={changes}

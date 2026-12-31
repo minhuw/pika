@@ -6,7 +6,7 @@
 import type { AgentChange, AgentRef, AnchorResolution, DocAnchor, DocumentSession, Thread } from "@pika/documents";
 import { rangeIdsOfAnchor, rangeOfAnchor } from "@pika/documents/table";
 import { ChevronDown, ChevronLeft, ChevronRight, MessageSquare, PenLine, X } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { uiIcon } from "../components/icons";
 import { Button, cn, IconButton, Pressable, Sheet, SheetContent, SheetTitle } from "../components/ui";
@@ -40,7 +40,9 @@ const AWAY_WITH_MARK =
 	"in-data-anchor-hidden:pointer-events-none in-data-anchor-hidden:opacity-0 in-data-anchor-hidden:not-focus-within:invisible";
 
 export interface NotesProps {
-	handle: ModeHandle & { notesHost: HTMLElement };
+	handle: ModeHandle;
+	/** A source editor with no rail: marks live in the text, and the chosen note opens as a popover beside its words. */
+	anchored?: boolean;
 	threads: readonly { item: Thread; place: AnchorResolution | undefined; order?: number }[];
 	changes?: readonly ChangePlace[];
 	/** What was not posted, and which of it needs a card of its own. */
@@ -52,6 +54,8 @@ export interface NotesProps {
 	overlay?: boolean;
 	summaries?: ReadonlyMap<string, string>;
 	activeChange?: string | null;
+	/** Start with resolved comments shown, as in the explicit all-comments list. */
+	showResolved?: boolean;
 	/** Only explicit navigation takes focus from the editor. */
 	navigation?: { id: string } | undefined;
 	proposalActions?: ProposalActions;
@@ -115,7 +119,14 @@ function changeMarkLabel(item: ChangePlace) {
 function canMove() {
 	return !document.activeElement?.closest("[data-note-card] textarea,[data-note-card] input,[data-note-card] [contenteditable=true]");
 }
-function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, revision: number, session: DocumentSession) {
+function useStacks(
+	handle: NotesProps["handle"],
+	notes: Note[],
+	flow: boolean,
+	revision: number,
+	session: DocumentSession,
+	anchored: boolean,
+) {
 	// The canvas has its own margin scroller. Stack the items on the
 	// visible page by their screen positions, keeping the others in order.
 	const type = session.summary.get()?.type;
@@ -132,6 +143,38 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 	const inputs = useRef(notes);
 	inputs.current = notes;
 	const measure = useCallback(() => {
+		const commit = (positions: { id: string; height: number; top: number | undefined }[]) => {
+			let bottom = positions.reduce((lowest, { top, height }) => (top === undefined ? lowest : Math.max(lowest, top + height + 20)), 0);
+			const next = stackNotes(
+				positions
+					.map(({ id, height, top }) => {
+						const y = top ?? bottom;
+						bottom = Math.max(bottom, y + height + 20);
+						return { id, height, top: y };
+					})
+					.sort((a, b) => a.top - b.top),
+			);
+			setStacks((was) =>
+				was.length === next.length &&
+				was.every(
+					(group, i) => group.top === next[i]!.top && group.height === next[i]!.height && group.ids.join(" ") === next[i]!.ids.join(" "),
+				)
+					? was
+					: next,
+			);
+		};
+		if (anchored) {
+			commit(
+				inputs.current.map((note) => {
+					const { id, height, anchor } = note;
+					if ("thread" in note && note.thread.place?.state === "detached") return { id, height, top: undefined };
+					const y = anchor ? handle.noteOffset?.(anchor) : undefined;
+					return { id, height, top: typeof y === "number" && Number.isFinite(y) ? Math.max(0, Math.round(y)) : undefined };
+				}),
+			);
+			return;
+		}
+		if (!host) return;
 		// Do not reuse the positions of items from a previous page.
 		if (canvas) last.current.clear();
 		const base = host.getBoundingClientRect().top;
@@ -165,25 +208,8 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 			const top = last.current.get(id);
 			return { id, height, top };
 		});
-		let bottom = positions.reduce((lowest, { top, height }) => (top === undefined ? lowest : Math.max(lowest, top + height + 20)), 0);
-		const next = stackNotes(
-			positions
-				.map(({ id, height, top }) => {
-					const y = top ?? bottom;
-					bottom = Math.max(bottom, y + height + 20);
-					return { id, height, top: y };
-				})
-				.sort((a, b) => a.top - b.top),
-		);
-		setStacks((was) =>
-			was.length === next.length &&
-			was.every(
-				(group, i) => group.top === next[i]!.top && group.height === next[i]!.height && group.ids.join(" ") === next[i]!.ids.join(" "),
-			)
-				? was
-				: next,
-		);
-	}, [host, handle, canvas]);
+		commit(positions);
+	}, [anchored, host, handle, canvas]);
 	const key = notes.map((note) => note.id + ":" + note.order + ":" + note.height).join(" ");
 	useLayoutEffect(() => {
 		void key;
@@ -191,7 +217,7 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 		if (!ordered) measure();
 	}, [ordered, key, revision, measure]);
 	useEffect(() => {
-		if (ordered) return;
+		if (ordered || anchored || !host) return;
 		let frame = 0;
 		const later = () => {
 			cancelAnimationFrame(frame);
@@ -214,17 +240,117 @@ function useStacks(handle: NotesProps["handle"], notes: Note[], flow: boolean, r
 			clearTimeout(timer);
 			session.doc.off("update", edited);
 		};
-	}, [host, session, measure, ordered]);
+	}, [anchored, host, session, measure, ordered]);
 	return ordered ? notes.map(({ id, height }) => ({ ids: [id], height, top: 0 })) : stacks;
+}
+
+const NOTE_POPOVER = "w-[288px] rounded-sm border-0 bg-page p-0 motion-reduce:transition-none";
+
+/** The note of a source editor, beneath its words: the same card, anchored to the place and following it on scroll. */
+function AnchoredNotePopover({
+	handle,
+	anchor,
+	popoverId,
+	label,
+	data,
+	onDismiss,
+	children,
+}: {
+	handle: ModeHandle;
+	anchor: DocAnchor | undefined;
+	popoverId: string;
+	label: string;
+	data: { thread: boolean; change: boolean };
+	onDismiss: () => void;
+	children: ReactNode;
+}) {
+	const latest = useRef({ handle, anchor, onDismiss });
+	useLayoutEffectLatest(latest, { handle, anchor, onDismiss });
+	/** Null until the words are measured: the card has no place of its own to fall back to. */
+	const [box, setBox] = useState<DOMRect | null>(null);
+	const seen = useRef(false);
+	const frame = useRef(0);
+	const refresh = useCallback(() => {
+		const now = latest.current;
+		if (!now.anchor) return setBox(null);
+		let at = now.handle.rectOf(now.anchor);
+		if (!at && !seen.current) {
+			// Opened from a stack or the list, its words can be out of view. An editor not laid out yet tells `watchViewport` when it is.
+			now.handle.scrollTo?.(now.anchor);
+			at = now.handle.rectOf(now.anchor);
+		}
+		if (at) seen.current = true;
+		else if (seen.current) {
+			const place = now.handle.notePlace?.(now.anchor);
+			if (place && place !== "elsewhere") return now.onDismiss();
+		}
+		setBox(at);
+	}, []);
+	useLayoutEffect(() => {
+		refresh();
+	}, [anchor, handle, refresh]);
+	useEffect(() => {
+		const schedule = () => {
+			if (typeof requestAnimationFrame === "undefined") {
+				refresh();
+				return;
+			}
+			if (frame.current) return;
+			frame.current = requestAnimationFrame(() => {
+				frame.current = 0;
+				refresh();
+			});
+		};
+		const stop = handle.watchViewport?.(schedule);
+		window.addEventListener("scroll", schedule, true);
+		window.addEventListener("resize", schedule);
+		return () => {
+			stop?.();
+			window.removeEventListener("scroll", schedule, true);
+			window.removeEventListener("resize", schedule);
+			if (typeof cancelAnimationFrame !== "undefined") cancelAnimationFrame(frame.current);
+		};
+	}, [handle, refresh]);
+	if (!box) return null;
+	const virtual = { getBoundingClientRect: () => box };
+	return (
+		<PopoverContent
+			id={popoverId}
+			anchor={virtual}
+			collisionBoundary={handle.noteArea ?? handle.wordsHost?.closest("[data-document-canvas-area]") ?? undefined}
+			collisionPadding={8}
+			// Below the words or above them, never beside: in a split view the preview is there.
+			side="bottom"
+			align="start"
+			collisionAvoidance={{ side: "flip", align: "shift", fallbackAxisSide: "none" }}
+			className={cn(NOTE_POPOVER, "max-w-(--available-width)")}
+			aria-label={label}
+			initialFocus={false}
+			finalFocus={false}
+			data-source-note-popover=""
+			data-thread-popover={data.thread ? "" : undefined}
+			data-change-popover={data.change ? "" : undefined}
+		>
+			{children}
+		</PopoverContent>
+	);
+}
+
+/** Keeps a ref in step with the newest props before the next effect reads it. */
+function useLayoutEffectLatest<T>(ref: { current: T }, value: T): void {
+	useLayoutEffect(() => {
+		ref.current = value;
+	});
 }
 
 export function Notes(props: NotesProps) {
 	const { handle, session, agents, lastAgent, activeThread, readOnly, flow = false, onThread, onReveal, notify } = props;
+	const anchored = props.anchored === true;
 	const host = handle.notesHost;
-	const measured = useWide(props.wide === undefined ? host : undefined);
-	const wide = props.wide ?? measured;
+	const measured = useWide(props.wide === undefined ? (anchored ? undefined : host) : undefined);
+	const wide = anchored ? false : (props.wide ?? measured);
 	const batches = useLastBatches(session.batches);
-	const [showResolved, setShowResolved] = useState(false);
+	const [showResolved, setShowResolved] = useState(props.showResolved === true);
 	const root = useRef<HTMLUListElement>(null);
 	const activeCard = useRef<HTMLDivElement>(null);
 	const [byMark, setByMark] = useState<string>();
@@ -307,7 +433,7 @@ export function Notes(props: NotesProps) {
 	// A text that was not posted lies on top of its stack, a card of its own first, until the owner turns to another card.
 	for (const { id } of notes)
 		if (drafts.current.has(id) && !prefer.current.has(id)) prefer.current.set(id, id.startsWith("draft:") ? 0.6 : 0.5);
-	const nextGroups = useStacks(handle, notes, flow, props.revision, session);
+	const nextGroups = useStacks(handle, notes, flow, props.revision, session, anchored);
 	const selected = activeThread ? ofThread(activeThread) : props.activeChange ? ofChange(props.activeChange) : undefined;
 	// The card of a text that was just closed ends a hold as a selected one does: it has to be seen.
 	const { groups, lock, hold, press, release, unlock } = useHeldNotes(
@@ -317,12 +443,15 @@ export function Notes(props: NotesProps) {
 		nextGroups,
 		pointed?.startsWith("draft:") ? pointed : selected,
 	);
-	const current = pointed ?? selected;
+	// Beside its words only the selected card is open, or a text that was not posted: that one has no mark to select.
+	const current = anchored ? (selected ?? pointed) : (pointed ?? selected);
 	const fromWords = useRef<string | undefined>(undefined);
 	const front = (id: string | undefined) => {
 		if (id) prefer.current.set(id, ++sequence.current);
-		setPointed(id);
+		setPointed(anchored && !id?.startsWith("draft:") ? undefined : id);
 	};
+	// It closed with its file, and must not open again when the owner comes back to that file.
+	if (anchored && pointed && !byId.has(pointed)) setPointed(undefined);
 	// A marker may refer to a card outside the visible part of an
 	// independent column. Bring it into view without taking editor focus.
 	const revealCard = useCallback((id: string) => {
@@ -335,7 +464,7 @@ export function Notes(props: NotesProps) {
 		// Passing a different line on the way to the selection bar must
 		// not put its card over the actions. Clicking still opens that card.
 		if (hover && !wide && handle.wordsHost) {
-			const bar = host.closest("[data-document-canvas-area]")?.querySelector<HTMLElement>("[data-document-floating]");
+			const bar = host?.closest("[data-document-canvas-area]")?.querySelector<HTMLElement>("[data-document-floating]");
 			if (bar && !bar.inert && getComputedStyle(bar).visibility === "visible") return;
 		}
 		if (
@@ -363,7 +492,7 @@ export function Notes(props: NotesProps) {
 		setByMark(undefined);
 	};
 	useEffect(() => {
-		const editor = handle.wordsHost ?? host.closest("[data-document-canvas-area]")?.querySelector<HTMLElement>("[data-document-canvas]");
+		const editor = handle.wordsHost ?? host?.closest("[data-document-canvas-area]")?.querySelector<HTMLElement>("[data-document-canvas]");
 		if (!editor) return;
 
 		const clearHover = () => {
@@ -434,6 +563,10 @@ export function Notes(props: NotesProps) {
 		}
 		if ("thread" in item) onThread(item.thread.item.id);
 		else if ("change" in item) props.onChange?.(item.change.id);
+		else if (anchored) {
+			onThread(null);
+			props.onChange?.(null);
+		}
 	};
 	const draftCards = props.draftCards;
 	const seenDrafts = useRef(draftCards);
@@ -453,7 +586,8 @@ export function Notes(props: NotesProps) {
 		return [{ ...group, ids, id, item: byId.get(id)! }];
 	});
 	const mark = useCallback(
-		(id: string) => [...host.querySelectorAll<HTMLElement>("[data-note-mark]")].find((el) => el.dataset.noteMark === id) ?? null,
+		(id: string) =>
+			(host ? [...host.querySelectorAll<HTMLElement>("[data-note-mark]")].find((el) => el.dataset.noteMark === id) : undefined) ?? null,
 		[host],
 	);
 	const lastUnsent = unsent.at(-1);
@@ -826,7 +960,7 @@ export function Notes(props: NotesProps) {
 		}
 	}, [selected, navigation, cancel]);
 	useLayoutEffect(() => {
-		if (!selected || current !== selected || selected === fromWords.current) return;
+		if (!selected || current !== selected || selected === fromWords.current || !host) return;
 		const target = [...host.querySelectorAll<HTMLElement>("[data-note]")].find((el) => el.dataset.note === selected);
 		if (!target) return;
 		if (selected.startsWith("thread:")) {
@@ -845,8 +979,19 @@ export function Notes(props: NotesProps) {
 		}
 	}, [selected, host, wide, current, navigation, groups]);
 	useEffect(() => {
-		if (activeThread && !notes.some((note) => note.id === ofThread(activeThread))) onThread(null);
-	}, [activeThread, notes, onThread]);
+		if (!activeThread || notes.some((note) => note.id === ofThread(activeThread))) return;
+		// Its file is being opened: the note has a place once the editor shows it.
+		const thread = anchored && props.threads.find(({ item }) => item.id === activeThread && item.status === "open");
+		if (thread && handle.notePlace?.(thread.item.anchor) === "elsewhere") return;
+		onThread(null);
+	}, [activeThread, anchored, handle, notes, onThread, props.threads]);
+	const anchorOf = (group: (typeof visible)[number]): DocAnchor | undefined => {
+		const item = group.item;
+		if ("thread" in item) return item.thread.item.anchor;
+		if ("change" in item) return item.change.anchor;
+		if ("draft" in item) return item.draft.item.anchor;
+		return undefined;
+	};
 	const highlight =
 		active &&
 		("thread" in active.item
@@ -869,135 +1014,139 @@ export function Notes(props: NotesProps) {
 							: "{background-color:var(--active-words);color:var(--active-ink)}")}
 				</style>
 			)}
-			{createPortal(
-				<ul
-					ref={root}
-					tabIndex={-1}
-					aria-label="Comments and changes"
-					className={cn("text-ui outline-none", flow ? "flex flex-col gap-3" : "absolute inset-0")}
-					data-document-notes={wide ? "beside" : "marks"}
-					onKeyDown={(event) => {
-						if (
-							event.key !== "Escape" ||
-							event.defaultPrevented ||
-							isComposing(event) ||
-							!event.currentTarget.contains(event.target as Node)
-						)
-							return;
-						event.preventDefault();
-						dismiss();
-						handle.focus();
-					}}
-				>
-					{visible.map((group) => {
-						const { id, ids, item } = group;
-						const count = ids.reduce((n, entry) => {
-							const note = byId.get(entry)!;
-							return n + ("change" in note && "edit" in note.change ? (note.change.edit.parts?.length ?? 1) : 1);
-						}, 0);
-						const wait = ids.some((entry) => {
-							const n = byId.get(entry)!;
-							if ("change" in n) return "edit" in n.change || !replacedByOwner(n.change.change);
-							return "thread" in n && waitsForOwner(n.thread.item);
-						});
-						const unsent = ids.some((entry) => {
-							const n = byId.get(entry)!;
-							return "thread" in n && hasUnsent(n.thread.item);
-						});
-						const unposted = ids.some((entry) => drafts.current.has(entry));
-						const Glyph = unposted ? DraftGlyph : "change" in item ? PenLine : unsent ? UnsentGlyph : MessageSquare;
-						const label =
-							"draft" in item
-								? draftName(item.draft.item.draft) + " on “" + item.draft.item.anchor.quote + "”"
-								: "change" in item
-									? changeMarkLabel(item.change)
-									: "thread" in item
-										? "Comment by " +
-											nameOf(item.thread.item.messages.at(-1)?.author ?? { kind: "owner" }) +
-											" on " +
-											(item.thread.item.anchor.kind === "slide" || !item.thread.item.anchor.quote
-												? (rangeOfAnchor(item.thread.item.anchor) ??
-													(item.thread.place?.state === "attached" ? item.thread.place.label : item.thread.item.anchor.label))
-												: [rangeOfAnchor(item.thread.item.anchor), "“"].filter(Boolean).join(": ") + item.thread.item.anchor.quote + "”") +
-											", " +
-											item.thread.item.messages.length +
-											(item.thread.item.messages.length === 1 ? " message" : " messages") +
-											(item.thread.item.status === "resolved"
-												? ", Resolved"
-												: waitsForOwner(item.thread.item)
-													? ", Waits for you"
-													: hasUnsent(item.thread.item)
-														? ""
-														: ", Waits for an answer")
-										: "Resolved comments";
-						return (
-							<li
-								key={ids[0]}
-								className={cn(!flow && "absolute inset-x-0")}
-								data-top={group.top}
-								data-note={id}
-								style={flow && lock ? { height: lock.heights.get(id) } : undefined}
-							>
-								{wide || "resolved" in item ? (
-									card(group)
-								) : (
-									<Pressable
-										type="button"
-										className={cn(
-											"relative inline-flex h-6 items-center justify-center gap-0.5 rounded-sm border px-0.5 text-meta tnum max-sm:h-11 max-sm:px-1.5",
-											wait ? "border-transparent bg-yellow-soft text-yellow" : "border-line bg-page text-muted",
-											(unsent || unposted) && "border-dashed",
-											open === group && "border-line-strong",
-										)}
-										data-note-mark={id}
-										data-thread-mark={"thread" in item ? item.thread.item.id : undefined}
-										data-change-mark={"change" in item ? item.change.id : undefined}
-										aria-label={
-											sanitize(label) +
-											(ids.length > 1 ? ", " + ids.length + " cards" : "") +
-											(unposted ? ", Not posted" : "") +
-											(unsent ? ", Not sent" : "")
-										}
-										{...tip(sanitize(label) + (unposted ? " · Not posted" : ""))}
-										data-unposted={unposted ? "" : undefined}
-										aria-expanded={open === group}
-										aria-controls={open === group ? popoverId : undefined}
-										data-unsent={unsent ? "" : undefined}
-										data-waiting={wait ? "true" : undefined}
-										onPointerEnter={() => {
-											if (!props.overlay && handle.noteSide !== "right") return;
-											cancel();
-											delay.current = setTimeout(() => onWord.current?.(id, true), 120);
-										}}
-										onPointerLeave={cancel}
-										onClick={() =>
-											open === group && (fromMark || (!props.overlay && handle.noteSide !== "right")) ? dismiss() : choose(id, true)
-										}
-									>
-										{/* The selection bar can extend this anchor downwards without enlarging the button. */}
-										{open === group && (handle.wordsHost || handle.noteArea) && (
-											<span
-												aria-hidden="true"
-												className="pointer-events-none absolute -inset-x-px -top-px bottom-[var(--note-clearance,-1px)]"
-												style={inset ? { transform: `translateX(-${inset}px)` } : undefined}
-												data-note-anchor=""
-											/>
-										)}
-										{count < 100 && <Glyph {...uiIcon(14)} />}
-										{count}
-									</Pressable>
-								)}
-								{wide && lastUnsent && ids.includes(ofThread(lastUnsent.id)) && (
-									<div className="pt-2" data-batch-below="">
-										{bar}
-									</div>
-								)}
-							</li>
-						);
-					})}
-				</ul>,
-				host,
-			)}
+			{!anchored &&
+				host &&
+				createPortal(
+					<ul
+						ref={root}
+						tabIndex={-1}
+						aria-label="Comments and changes"
+						className={cn("text-ui outline-none", flow ? "flex flex-col gap-3" : "absolute inset-0")}
+						data-document-notes={wide ? "beside" : "marks"}
+						onKeyDown={(event) => {
+							if (
+								event.key !== "Escape" ||
+								event.defaultPrevented ||
+								isComposing(event) ||
+								!event.currentTarget.contains(event.target as Node)
+							)
+								return;
+							event.preventDefault();
+							dismiss();
+							handle.focus();
+						}}
+					>
+						{visible.map((group) => {
+							const { id, ids, item } = group;
+							const count = ids.reduce((n, entry) => {
+								const note = byId.get(entry)!;
+								return n + ("change" in note && "edit" in note.change ? (note.change.edit.parts?.length ?? 1) : 1);
+							}, 0);
+							const wait = ids.some((entry) => {
+								const n = byId.get(entry)!;
+								if ("change" in n) return "edit" in n.change || !replacedByOwner(n.change.change);
+								return "thread" in n && waitsForOwner(n.thread.item);
+							});
+							const unsent = ids.some((entry) => {
+								const n = byId.get(entry)!;
+								return "thread" in n && hasUnsent(n.thread.item);
+							});
+							const unposted = ids.some((entry) => drafts.current.has(entry));
+							const Glyph = unposted ? DraftGlyph : "change" in item ? PenLine : unsent ? UnsentGlyph : MessageSquare;
+							const label =
+								"draft" in item
+									? draftName(item.draft.item.draft) + " on “" + item.draft.item.anchor.quote + "”"
+									: "change" in item
+										? changeMarkLabel(item.change)
+										: "thread" in item
+											? "Comment by " +
+												nameOf(item.thread.item.messages.at(-1)?.author ?? { kind: "owner" }) +
+												" on " +
+												(item.thread.item.anchor.kind === "slide" || !item.thread.item.anchor.quote
+													? (rangeOfAnchor(item.thread.item.anchor) ??
+														(item.thread.place?.state === "attached" ? item.thread.place.label : item.thread.item.anchor.label))
+													: [rangeOfAnchor(item.thread.item.anchor), "“"].filter(Boolean).join(": ") +
+														item.thread.item.anchor.quote +
+														"”") +
+												", " +
+												item.thread.item.messages.length +
+												(item.thread.item.messages.length === 1 ? " message" : " messages") +
+												(item.thread.item.status === "resolved"
+													? ", Resolved"
+													: waitsForOwner(item.thread.item)
+														? ", Waits for you"
+														: hasUnsent(item.thread.item)
+															? ""
+															: ", Waits for an answer")
+											: "Resolved comments";
+							return (
+								<li
+									key={ids[0]}
+									className={cn(!flow && "absolute inset-x-0")}
+									data-top={group.top}
+									data-note={id}
+									style={flow && lock ? { height: lock.heights.get(id) } : undefined}
+								>
+									{wide || "resolved" in item ? (
+										card(group)
+									) : (
+										<Pressable
+											type="button"
+											className={cn(
+												"relative inline-flex h-6 items-center justify-center gap-0.5 rounded-sm border px-0.5 text-meta tnum max-sm:h-11 max-sm:px-1.5",
+												wait ? "border-transparent bg-yellow-soft text-yellow" : "border-line bg-page text-muted",
+												(unsent || unposted) && "border-dashed",
+												open === group && "border-line-strong",
+											)}
+											data-note-mark={id}
+											data-thread-mark={"thread" in item ? item.thread.item.id : undefined}
+											data-change-mark={"change" in item ? item.change.id : undefined}
+											aria-label={
+												sanitize(label) +
+												(ids.length > 1 ? ", " + ids.length + " cards" : "") +
+												(unposted ? ", Not posted" : "") +
+												(unsent ? ", Not sent" : "")
+											}
+											{...tip(sanitize(label) + (unposted ? " · Not posted" : ""))}
+											data-unposted={unposted ? "" : undefined}
+											aria-expanded={open === group}
+											aria-controls={open === group ? popoverId : undefined}
+											data-unsent={unsent ? "" : undefined}
+											data-waiting={wait ? "true" : undefined}
+											onPointerEnter={() => {
+												if (!props.overlay && handle.noteSide !== "right") return;
+												cancel();
+												delay.current = setTimeout(() => onWord.current?.(id, true), 120);
+											}}
+											onPointerLeave={cancel}
+											onClick={() =>
+												open === group && (fromMark || (!props.overlay && handle.noteSide !== "right")) ? dismiss() : choose(id, true)
+											}
+										>
+											{/* The selection bar can extend this anchor downwards without enlarging the button. */}
+											{open === group && (handle.wordsHost || handle.noteArea) && (
+												<span
+													aria-hidden="true"
+													className="pointer-events-none absolute -inset-x-px -top-px bottom-[var(--note-clearance,-1px)]"
+													style={inset ? { transform: `translateX(-${inset}px)` } : undefined}
+													data-note-anchor=""
+												/>
+											)}
+											{count < 100 && <Glyph {...uiIcon(14)} />}
+											{count}
+										</Pressable>
+									)}
+									{wide && lastUnsent && ids.includes(ofThread(lastUnsent.id)) && (
+										<div className="pt-2" data-batch-below="">
+											{bar}
+										</div>
+									)}
+								</li>
+							);
+						})}
+					</ul>,
+					host,
+				)}
 			{phone && open ? (
 				<Sheet
 					open
@@ -1042,11 +1191,17 @@ export function Notes(props: NotesProps) {
 							const el = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
 							return Boolean(el?.closest("[data-next-change]"));
 						};
+						const sourceMark = (node: EventTarget | null | undefined) => {
+							const el = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
+							return Boolean(anchored && el?.closest(".doc-mark-change, .doc-mark-thread"));
+						};
 						if (
 							next ||
 							!open ||
 							insideNext(event.target) ||
 							("relatedTarget" in event && insideNext(event.relatedTarget)) ||
+							sourceMark(event.target) ||
+							("relatedTarget" in event && sourceMark(event.relatedTarget)) ||
 							(event.target instanceof Node &&
 								(markOf(event.target) || mark(open.id)?.contains(event.target) || handle.wordsHost?.contains(event.target)))
 						)
@@ -1054,29 +1209,43 @@ export function Notes(props: NotesProps) {
 						dismiss();
 					}}
 				>
-					{open && (
-						<PopoverContent
-							id={popoverId}
-							anchor={() => {
-								const button = mark(open.id);
-								return button?.querySelector<HTMLElement>("[data-note-anchor]") ?? button;
-							}}
-							collisionBoundary={handle.wordsHost?.closest("[data-document-canvas-area]") ?? undefined}
-							side={handle.noteSide ?? (handle.wordsHost ? "top" : "bottom")}
-							align={handle.noteSide === "right" ? "start" : "end"}
-							className={cn("w-[288px] rounded-sm border-0 bg-page p-0 motion-reduce:transition-none", handle.notePlace && AWAY_WITH_MARK)}
-							aria-label={"change" in open.item ? "Change" : "Comment"}
-							initialFocus={
-								fromMark || (!!navigation && selected === open.id && selected === ofChange(navigation.id) && !fromWords.current)
-							}
-							finalFocus={fromMark ? returnFocusTo(() => mark(open.id)?.focus({ preventScroll: true })) : false}
-							data-thread-popover={"thread" in open.item ? "" : undefined}
-							data-change-popover={"change" in open.item ? "" : undefined}
-						>
-							{card(open)}
-							{"thread" in open.item && hasUnsent(open.item.thread.item) && bar && <div className="px-2 py-2">{bar}</div>}
-						</PopoverContent>
-					)}
+					{open &&
+						(anchored ? (
+							<AnchoredNotePopover
+								key={open.id}
+								handle={handle}
+								anchor={anchorOf(open)}
+								popoverId={popoverId}
+								label={"change" in open.item ? "Change" : "Comment"}
+								data={{ thread: "thread" in open.item, change: "change" in open.item }}
+								onDismiss={dismiss}
+							>
+								{card(open)}
+								{"thread" in open.item && hasUnsent(open.item.thread.item) && bar && <div className="px-2 py-2">{bar}</div>}
+							</AnchoredNotePopover>
+						) : (
+							<PopoverContent
+								id={popoverId}
+								anchor={() => {
+									const button = mark(open.id);
+									return button?.querySelector<HTMLElement>("[data-note-anchor]") ?? button;
+								}}
+								collisionBoundary={handle.wordsHost?.closest("[data-document-canvas-area]") ?? undefined}
+								side={handle.noteSide ?? (handle.wordsHost ? "top" : "bottom")}
+								align={handle.noteSide === "right" ? "start" : "end"}
+								className={cn(NOTE_POPOVER, handle.notePlace && AWAY_WITH_MARK)}
+								aria-label={"change" in open.item ? "Change" : "Comment"}
+								initialFocus={
+									fromMark || (!!navigation && selected === open.id && selected === ofChange(navigation.id) && !fromWords.current)
+								}
+								finalFocus={fromMark ? returnFocusTo(() => mark(open.id)?.focus({ preventScroll: true })) : false}
+								data-thread-popover={"thread" in open.item ? "" : undefined}
+								data-change-popover={"change" in open.item ? "" : undefined}
+							>
+								{card(open)}
+								{"thread" in open.item && hasUnsent(open.item.thread.item) && bar && <div className="px-2 py-2">{bar}</div>}
+							</PopoverContent>
+						))}
 				</Popover>
 			)}
 		</>

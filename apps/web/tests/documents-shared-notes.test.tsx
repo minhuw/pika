@@ -12,7 +12,7 @@ import type { DocumentMode, ModeHandle, ModeShell } from "../src/documents/mode"
 import type { SourceController, SourceState } from "../src/documents/modes/source/controller";
 import { SourceEditor, type SourceHandle } from "../src/documents/modes/source/SourceEditor";
 import { SourceCanvas } from "../src/documents/modes/typst/Canvas";
-import { Notes } from "../src/documents/Notes";
+import { Notes, type NotesProps } from "../src/documents/Notes";
 import { monaco } from "../src/nodes/monaco/setup";
 import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
@@ -90,6 +90,8 @@ async function canvas(state: Partial<SourceState> = {}) {
 		setSelection() {},
 		notify() {},
 		layoutChanged,
+		activateChange() {},
+		activateThread() {},
 		bind: (handle: ModeHandle) => {
 			bound.push(handle);
 			return () => void bound.splice(bound.indexOf(handle), 1);
@@ -163,25 +165,29 @@ describe("the place of a comment in the source", () => {
 	});
 });
 
-describe("the strip beside the source", () => {
-	it("moves with the lines and tells of it with a scroll event, not with a new layout", async () => {
+describe("the source editor without a strip", () => {
+	it("keeps no rail beside the lines: scrolling tells viewport watchers without a new layout", async () => {
 		const { handle, layoutChanged, atLine, remote } = await canvas();
-		const host = handle().notesHost!;
-		expect(host.style.height).toBe(`${editorNow().getContentHeight()}px`);
+		expect(handle().notesHost).toBeUndefined();
+		expect(handle().anchoredNotes).toBe(true);
+		const moved = vi.fn();
+		const stop = handle().watchViewport!(moved);
 		layoutChanged.mockClear();
-		const scrolled = vi.fn();
-		window.addEventListener("scroll", scrolled, true);
 		await act(async () => editorNow().setScrollTop(300));
-		window.removeEventListener("scroll", scrolled, true);
-		expect(host.style.transform).toBe("translateY(-300px)");
-		expect(scrolled).toHaveBeenCalled();
+		expect(moved).toHaveBeenCalled();
 		expect(layoutChanged).not.toHaveBeenCalled();
-		const [anchor, before] = [atLine(50), host.style.height];
-		const top = topOf(handle(), anchor);
+		// The stacking position of a note stays in the text's coordinates while scrolling.
+		const anchor = atLine(50);
+		const top = handle().noteOffset!(anchor);
+		await act(async () => editorNow().setScrollTop(0));
+		expect(handle().noteOffset!(anchor)).toBe(top);
+		stop();
+		// Content changes still move the lines and tell the shell.
+		layoutChanged.mockClear();
+		const before = handle().noteOffset!(anchor);
 		await remote(0, "one\ntwo\n");
 		expect(layoutChanged).toHaveBeenCalled();
-		expect(Number.parseInt(host.style.height)).toBe(Number.parseInt(before) + 2 * LINE);
-		expect(topOf(handle(), anchor) + editorNow().getScrollTop()).toBe(top + 300 + 2 * LINE);
+		expect(handle().noteOffset!(anchor)).toBe(before! + 2 * LINE);
 	});
 
 	it("is not there for a mode that does not ask for it", async () => {
@@ -213,19 +219,25 @@ describe("the strip beside the source", () => {
 	});
 });
 
-it("binds again when the view changes: no strip beside the pages, and more room for two panes", async () => {
+it("binds again when the view changes: no strip, inline notes only while the source is shown, and more room for two panes", async () => {
 	const { bound, handle, patch } = await canvas();
-	const told = () => [bound.length, handle().notesHost !== undefined, handle().notePlace !== undefined, handle().canvasMinPx];
+	const told = () => [
+		bound.length,
+		handle().notesHost !== undefined,
+		handle().notePlace !== undefined,
+		handle().anchoredNotes === true,
+		handle().canvasMinPx,
+	];
 	const split = handle();
-	expect(told()).toEqual([1, true, true, 720]);
+	expect(told()).toEqual([1, false, true, true, 720]);
 	await patch({ view: "preview" });
-	expect(told()).toEqual([1, false, false, undefined]);
+	expect(told()).toEqual([1, false, false, false, undefined]);
 	await patch({ view: "source" });
-	expect(told()).toEqual([1, true, true, undefined]);
+	expect(told()).toEqual([1, false, true, true, undefined]);
 	await patch({ view: "split" });
-	expect(told()).toEqual([1, true, true, 720]);
+	expect(told()).toEqual([1, false, true, true, 720]);
 	expect(handle()).not.toBe(split);
-	expect(handle().notesHost).toBe(split.notesHost);
+	expect(handle().noteOffset).toBeDefined();
 });
 
 describe("Notes with comments in another file", () => {
@@ -377,8 +389,8 @@ describe("Notes with comments in another file", () => {
 	});
 });
 
-describe("LaTeX / source Split view margin placement in OpenDocument", () => {
-	it("anchors comments and Review proposals to SourceEditor's built-in 48px line strip in Split view, using the wide 260px margin only in source or preview", async () => {
+describe("LaTeX / source notes in OpenDocument", () => {
+	it("draws source marks inline with no rail in Split and Source views, and keeps the wide margin for Preview", async () => {
 		vi.stubGlobal("innerWidth", 1_512);
 		vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
 			if (this.closest("[data-source-notes]")) return 48;
@@ -462,33 +474,104 @@ describe("LaTeX / source Split view margin placement in OpenDocument", () => {
 
 		renderWithApi(<Harness />, (async () => new Response("{}")) as typeof fetch);
 
-		// 1. In Split view on a wide 1512px window: NO outer 260px margin beside the PDF preview!
-		// Comments and proposals stay anchored inside SourceEditor's built-in 48px right-edge strip.
-		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-thread-mark]")).not.toBeNull());
-		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-change-mark]")).not.toBeNull());
+		// 1. Split view: inline marks, no 48px strip, no outer 260px margin, no popover until clicked.
+		await waitFor(() => {
+			const decorations = monaco.editor.getEditors().at(-1)!.getModel()!.getAllDecorations();
+			expect(decorations.some((d) => d.options.inlineClassName?.includes("doc-mark-thread"))).toBe(true);
+			expect(decorations.some((d) => d.options.inlineClassName?.includes("doc-mark-change"))).toBe(true);
+		});
+		expect(document.querySelector("[data-source-notes]")).toBeNull();
 		expect(document.querySelector("[data-document-margin]")).toBeNull();
-		const strip = document.querySelector<HTMLElement>("[data-source-notes]")!;
-		expect(strip.className).not.toContain("hidden");
-		expect(strip.closest("[data-split='split']")).not.toBeNull();
-		// Clicking a mark in the 48px strip opens the card popover cleanly.
-		fireEvent.click(document.querySelector("[data-source-notes] [data-change-mark]")!);
-		await waitFor(() => expect(document.querySelector("[data-change-popover] [data-proposal]")).not.toBeNull());
+		expect(document.querySelector("[data-source-note-popover]")).toBeNull();
 
-		// 2. Switching to Source view uses the wide 260px outer margin column and hides SourceEditor's 48px strip.
+		// 2. Source view keeps the same inline-only presentation.
 		await act(async () => patchView?.("source"));
+		await waitFor(() => expect(document.querySelector("[data-split='source']")).not.toBeNull());
+		expect(document.querySelector("[data-document-margin]")).toBeNull();
+		expect(document.querySelector("[data-source-notes]")).toBeNull();
+
+		// 3. Preview view has no source lines, so it keeps the wide 260px outer margin column with cards.
+		await act(async () => patchView?.("preview"));
 		await waitFor(() => expect(document.querySelector<HTMLElement>("[data-document-margin]")?.style.width).toBe("260px"));
 		expect(document.querySelector("[data-document-margin] [data-document-thread]")).not.toBeNull();
 		expect(document.querySelector("[data-document-margin] [data-proposal]")).not.toBeNull();
-		expect(document.querySelector<HTMLElement>("[data-source-notes]")!.className).toContain("hidden");
 
-		// 3. Switching to Preview view also uses the wide 260px outer margin column.
-		await act(async () => patchView?.("preview"));
-		await waitFor(() => expect(document.querySelector<HTMLElement>("[data-document-margin]")?.style.width).toBe("260px"));
-		expect(document.querySelector("[data-document-margin] [data-proposal]")).not.toBeNull();
-
-		// 4. Switching back to Split returns notes to SourceEditor's 48px strip with zero outer margin.
+		// 4. Switching back to Split returns to inline marks with zero margin.
 		await act(async () => patchView?.("split"));
-		await waitFor(() => expect(document.querySelector("[data-source-notes] [data-change-mark]")).not.toBeNull());
+		await waitFor(() => expect(document.querySelector("[data-split='split']")).not.toBeNull());
 		expect(document.querySelector("[data-document-margin]")).toBeNull();
+		expect(document.querySelector("[data-source-notes]")).toBeNull();
+	});
+});
+
+describe("Rich Text stacked cards keep hover selection", () => {
+	it("brings a hovered stacked card forward and keeps it there without snapping back to the selected one", async () => {
+		const session = createMemoryDocuments({
+			modules: [typstModule],
+			seed: [{ id: "doc", type: "typst", title: "T", source: "first line\nsecond line" }],
+		}).client.open("doc");
+		const host = document.body.appendChild(document.createElement("div"));
+		const words = document.body.appendChild(document.createElement("div"));
+		try {
+			await waitFor(() => expect(session.connection.get().state).toBe("live"));
+			const main = sourceFiles(session.doc)[0]!;
+			const a = session.createThread(fileAnchor(main, 0, 5), "Thread A");
+			const b = session.createThread(fileAnchor(main, 11, 17), "Thread B");
+			await session.flush();
+			const threads = [a, b].map((item) => ({ item, place: typstModule.resolveAnchor(session.doc, item.anchor) }));
+			const markA = words.appendChild(document.createElement("span"));
+			markA.dataset.docThread = a.id;
+			markA.textContent = "first line";
+			const markB = words.appendChild(document.createElement("span"));
+			markB.dataset.docThread = b.id;
+			markB.textContent = "second line";
+			const agents = {
+				targets: [],
+				missingAccess: () => undefined,
+				activeId: undefined,
+				select() {},
+				track() {},
+				ask() {},
+			} as unknown as DocumentAgents;
+			const handle = {
+				notesHost: host,
+				wordsHost: words,
+				notePlace: (anchor: DocAnchor) => new DOMRect(0, anchor === a.anchor ? 40 : 60, 100, 20),
+				rectOf: () => null,
+				reveal: () => true,
+				focus() {},
+			} as unknown as NotesProps["handle"];
+			render(
+				<Notes
+					handle={handle}
+					threads={threads}
+					wide
+					revision={0}
+					session={session}
+					agents={agents}
+					lastAgent={undefined}
+					activeThread={a.id}
+					readOnly={false}
+					onThread={() => {}}
+					onReveal={() => {}}
+					notify={() => {}}
+				/>,
+			);
+			expect(document.querySelector("[data-note-card]")?.getAttribute("data-note-card")).toBe(`thread:${a.id}`);
+			await act(async () => {
+				fireEvent.pointerMove(markB, { buttons: 0 });
+				await new Promise((resolve) => setTimeout(resolve, 160));
+			});
+			await waitFor(() => expect(document.querySelector("[data-note-card]")?.getAttribute("data-note-card")).toBe(`thread:${b.id}`));
+			expect(document.body.textContent).toContain("Thread B");
+			await act(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 60));
+			});
+			expect(document.querySelector("[data-note-card]")?.getAttribute("data-note-card")).toBe(`thread:${b.id}`);
+		} finally {
+			session.close();
+			host.remove();
+			words.remove();
+		}
 	});
 });

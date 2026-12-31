@@ -37,8 +37,14 @@ export interface SourceHandle {
 	rectOf(from: number, to: number): DOMRect | null;
 	/** Viewport coordinates of the line of a place, also while it is out of view; null while an input method composes. */
 	lineAt(offset: number): DOMRect | null;
+	/** The height of a place in the text's own coordinates, stable while scrolling; null while an input method composes. */
+	contentTop?(offset: number): number | null;
+	/** Scrolls a range into view at once, without taking focus or changing the selection. */
+	scrollTo?(from: number, to: number): void;
 	/** As tall as the text and scrolled with it, in a strip beside the lines. Only with `notes`. */
 	readonly notesHost: HTMLElement | null;
+	/** Calls `listener` when the visible place of the text moves (scroll, layout, content size). Returns the unsubscribe. */
+	watchViewport?(listener: () => void): () => void;
 	focus(): void;
 }
 
@@ -62,8 +68,8 @@ interface Props {
 	onMark(kind: SourceMark["kind"], id: string): void;
 	/** The lines moved. With `notes` it does not tell of scrolling: the strip sends a scroll event instead. */
 	onScroll?(): void;
-	/** Gives a strip for comments beside the lines, which takes room only while it is "shown". */
-	notes?: "shown" | "hidden" | "overlay";
+	/** Gives a strip for comments beside the lines, which takes room only while it is "shown". `"none"`: no strip at all, and scrolling tells `watchViewport` subscribers instead of `onScroll`. */
+	notes?: "shown" | "hidden" | "overlay" | "none";
 }
 
 const OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
@@ -133,6 +139,7 @@ export function SourceEditor(props: Props) {
 	const editorRef = useRef<monaco.editor.IStandaloneCodeEditor>(null);
 	const decorations = useRef<monaco.editor.IEditorDecorationsCollection>(null);
 	const bindingRef = useRef<TextBinding>(null);
+	const viewportListeners = useRef(new Set<() => void>());
 	/** Counts the compositions that ended, to draw the marks that waited for it. */
 	const [settled, setSettled] = useState(0);
 	const latest = useRef(props);
@@ -194,6 +201,9 @@ export function SourceEditor(props: Props) {
 			const hits = latest.current.marks.filter((mark) => mark.from <= at && at <= mark.to);
 			return hits.sort((a, b) => a.to - a.from - (b.to - b.from))[0];
 		};
+		const moved = () => {
+			for (const listener of viewportListeners.current) listener();
+		};
 		const subscriptions = [
 			editor.onKeyDown((event) => {
 				if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
@@ -252,10 +262,23 @@ export function SourceEditor(props: Props) {
 				const hit = markAt(target.position);
 				if (hit) latest.current.onMark(hit.kind, hit.id);
 			}),
-			...(notesHost.current ? [moveWithLines(editor, notesHost.current)] : [editor.onDidScrollChange(() => latest.current.onScroll?.())]),
-			editor.onDidLayoutChange(() => latest.current.onScroll?.()),
+			...(notesHost.current
+				? [moveWithLines(editor, notesHost.current), editor.onDidScrollChange(moved)]
+				: [
+						editor.onDidScrollChange(() => {
+							moved();
+							if (latest.current.notes !== "none") latest.current.onScroll?.();
+						}),
+					]),
+			editor.onDidLayoutChange(() => {
+				moved();
+				latest.current.onScroll?.();
+			}),
 			// Lines that wrap or fold differently move the ones below them.
-			...(notesHost.current ? [editor.onDidContentSizeChange(() => latest.current.onScroll?.())] : []),
+			editor.onDidContentSizeChange(() => {
+				moved();
+				if (notesHost.current || latest.current.notes === "none") latest.current.onScroll?.();
+			}),
 			...(suggests ? [registerKeys(monaco, model, () => latest.current.complete?.() ?? { labels: [], citations: [] })] : []),
 		];
 		const onFocus = ({ target }: FocusEvent) => {
@@ -306,7 +329,9 @@ export function SourceEditor(props: Props) {
 
 	// What others wrote during a composition moves the lines only now, and may leave the text as tall as before.
 	useEffect(() => {
-		if (settled > 0 && notesHost.current) latest.current.onScroll?.();
+		if (settled <= 0) return;
+		for (const listener of viewportListeners.current) listener();
+		if (notesHost.current) latest.current.onScroll?.();
 	}, [settled]);
 
 	useImperativeHandle(ref, () => {
@@ -349,15 +374,31 @@ export function SourceEditor(props: Props) {
 				const top = now.editor.getTopForPosition(at.lineNumber, at.column) - now.editor.getScrollTop();
 				return new DOMRect(box.left + contentLeft, box.top + top, contentWidth, now.editor.getLineHeightForPosition(at));
 			},
+			contentTop(offset) {
+				const now = ready();
+				if (!now || bindingRef.current?.composition !== "none") return null;
+				const at = now.model.getPositionAt(offset);
+				return now.editor.getTopForPosition(at.lineNumber, at.column);
+			},
+			scrollTo(from, to) {
+				const now = ready();
+				if (!now) return;
+				const range = monaco.Range.fromPositions(now.model.getPositionAt(from), now.model.getPositionAt(to));
+				now.editor.revealRangeInCenterIfOutsideViewport(range, monaco.editor.ScrollType.Immediate);
+			},
 			get notesHost() {
 				return notesHost.current;
+			},
+			watchViewport(listener) {
+				viewportListeners.current.add(listener);
+				return () => void viewportListeners.current.delete(listener);
 			},
 			focus: () => editorRef.current?.focus(),
 		};
 	}, []);
 
 	const lines = <div ref={host} className="h-full min-h-0 w-full min-w-0 overflow-hidden" data-source-editor="" />;
-	if (!notes) return lines;
+	if (!notes || notes === "none") return lines;
 	return (
 		<div className="relative flex h-full min-h-0 w-full min-w-0">
 			<div className="min-h-0 min-w-0 flex-1 overflow-hidden">{lines}</div>
