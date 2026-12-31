@@ -145,14 +145,15 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			expect(chip.className).toContain("rounded-xs");
 			expect(chip.textContent).toContain("Untitled");
 
-			// 3. Quiet bottom target rail sits directly BELOW the composer dock.
+			// 3. Quiet target rail sits directly ABOVE the composer dock (popovers open upward into open space).
 			const composer = q("[data-composer-dock]")!;
 			const rail = q("[data-draft-target-rail]")!;
 			expect(rail).not.toBeNull();
-			expect(composer.compareDocumentPosition(rail) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+			expect(rail.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
+			expect(q("[data-draft-node='minhu-homelab']", rail)?.textContent).toContain("minhu-homelab");
 			const trigger = q<HTMLButtonElement>("[data-draft-target-trigger]", rail)!;
-			expect(trigger.textContent).toContain("minhu-homelab / ~");
+			expect(trigger.textContent).toContain("~");
 			expect(trigger.className).not.toContain("border ");
 
 			const moreBtn = q<HTMLButtonElement>("[data-draft-open-spawn-dialog]", rail)!;
@@ -194,10 +195,11 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 		);
 
 		const trigger = q<HTMLButtonElement>("[data-draft-target-trigger]")!;
-		expect(trigger.textContent).toContain("minhu-homelab / pika");
+		expect(document.querySelector("[data-draft-node='minhu-homelab']")?.textContent).toContain("minhu-homelab");
+		expect(trigger.textContent).toContain("pika · main");
 		expect(q("[data-draft-target-popover]")).toBeNull();
 
-		// Open popover -> verify .surface-popover with nodes, checkouts, ~ (Home), custom input, and Browse…
+		// Open the Folder picker -> bounded .surface-popover with checkouts, ~ (Home), Browse…, and zero machine/custom-path clutter.
 		fireEvent.click(trigger);
 		const popover = await waitFor(() => {
 			const el = q("[data-draft-target-popover]");
@@ -205,12 +207,15 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			return el;
 		});
 		expect(popover.className).toContain("surface-popover");
-		expect(q("[data-draft-node-option='n-homelab']", popover)).not.toBeNull();
-		expect(q("[data-draft-node-option='n-air']", popover)).not.toBeNull();
+		expect(popover.className).toContain("max-h-[min(340px,var(--available-height,340px))]");
+		expect(popover.getAttribute("data-side")).toBe("top");
+		expect(popover.getAttribute("data-align")).toBe("start");
+		expect(q("[data-draft-machine-popover]")).toBeNull();
+		expect(q("[data-draft-node-option='n-homelab']", popover)).toBeNull();
 		expect(q(`[data-draft-worktree-option="${HOME}/pika"]`, popover)).not.toBeNull();
 		expect(q(`[data-draft-worktree-option="${HOME}/notes"]`, popover)).not.toBeNull();
 		expect(q("[data-draft-home-option]", popover)).not.toBeNull();
-		expect(q("[data-draft-custom-path-input]", popover)).not.toBeNull();
+		expect(q("[data-draft-custom-path-input]", popover)).toBeNull();
 		expect(q("[data-draft-browse-folder-option]", popover)).not.toBeNull();
 
 		// Escape closes popover cleanly.
@@ -225,8 +230,19 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 		fireEvent.click(document.body);
 		await waitFor(() => expect(q("[data-draft-target-popover]")).toBeNull());
 
-		// Re-open, switch node -> invokes onSelectNode and closes.
-		fireEvent.click(trigger);
+		// Machine picker is its own short popover listing only machines with online status.
+		fireEvent.click(q<HTMLButtonElement>("[data-draft-machine-trigger]")!);
+		const machinePopover = await waitFor(() => {
+			const el = q("[data-draft-machine-popover]");
+			if (!el) throw new Error("machine popover missing");
+			return el;
+		});
+		expect(machinePopover.className).toContain("max-h-[min(320px,var(--available-height,320px))]");
+		expect(machinePopover.getAttribute("data-side")).toBe("top");
+		expect(q("[data-draft-node-option='n-homelab']", machinePopover)).not.toBeNull();
+		expect(q("[data-draft-node-option='n-air']", machinePopover)).not.toBeNull();
+		expect(q(`[data-draft-worktree-option="${HOME}/pika"]`, machinePopover)).toBeNull();
+		expect(q("[data-draft-node-option='n-homelab'] [role='img'][aria-label='Online']", machinePopover)).not.toBeNull();
 		fireEvent.click(
 			await waitFor(() => {
 				const el = q("[data-draft-node-option='n-air']");
@@ -235,10 +251,18 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			}),
 		);
 		expect(onSelectNode).toHaveBeenCalledWith("n-air", undefined);
-		await waitFor(() => expect(q("[data-draft-target-popover]")).toBeNull());
+		await waitFor(() => expect(q("[data-draft-machine-popover]")).toBeNull());
 
-		// Re-open, enter invalid relative path + Enter -> inline error, stays open.
+		// Re-open Folder picker, request a custom path, enter invalid relative path + Enter -> inline error, stays open.
 		fireEvent.click(trigger);
+		await waitFor(() => expect(q("[data-draft-target-popover]")).not.toBeNull());
+		fireEvent.click(
+			await waitFor(() => {
+				const el = q("[data-draft-custom-path-toggle]");
+				if (!el) throw new Error("missing custom path toggle");
+				return el;
+			}),
+		);
 		const pathInput = await waitFor(() => {
 			const el = q<HTMLInputElement>("[data-draft-custom-path-input]");
 			if (!el) throw new Error("missing path input");
@@ -253,7 +277,7 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 		fireEvent.change(pathInput, { target: { value: "~/work/sandbox-app" } });
 		fireEvent.keyDown(pathInput, { key: "Enter" });
 		await waitFor(() => expect(q("[data-draft-target-popover]")).toBeNull());
-		expect(trigger.textContent).toContain("minhu-homelab / ~/work/sandbox-app");
+		expect(trigger.textContent).toContain("~/work/sandbox-app");
 
 		// Browse… inside popover closes popover and applies picked folder.
 		fireEvent.click(trigger);
@@ -265,7 +289,7 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			}),
 		);
 		await waitFor(() => expect(onPickNative).toHaveBeenCalledTimes(1));
-		await waitFor(() => expect(trigger.textContent).toContain("minhu-homelab / ~/picked-via-browse"));
+		await waitFor(() => expect(trigger.textContent).toContain("~/picked-via-browse"));
 		expect(q("[data-draft-target-popover]")).toBeNull();
 
 		// Direct submit sends the confirmed directory.
@@ -631,6 +655,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			fireEvent.change(branchInput, { target: { value: "feat/keep-me" } });
 
 			// 2. Type a provisional custom path (without confirming) -> worktree toggle & Beta stay intact, then press Escape.
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-custom-path-toggle]", portalRoot);
+					if (!el) throw new Error("missing custom path toggle");
+					return el;
+				}),
+			);
 			const pathInput1 = q<HTMLInputElement>("[data-draft-custom-path-input]", portalRoot)!;
 			fireEvent.change(pathInput1, { target: { value: "~/scratch/abandoned" } });
 			expect(q("[data-draft-worktree-toggle]", portalRoot)).not.toBeNull();
@@ -649,6 +680,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 
 			// 3. Re-open -> input reset to ~/shared-core; type provisional edit then dismiss via outside click!
 			fireEvent.click(targetTrigger);
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-custom-path-toggle]", portalRoot);
+					if (!el) throw new Error("missing custom path toggle 2");
+					return el;
+				}),
+			);
 			const pathInput2 = await waitFor(() => {
 				const el = q<HTMLInputElement>("[data-draft-custom-path-input]", portalRoot);
 				if (!el) throw new Error("missing path input 2");
@@ -692,6 +730,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Unscoped"));
 
 			fireEvent.click(targetTrigger);
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-custom-path-toggle]", portalRoot);
+					if (!el) throw new Error("missing custom path toggle 3");
+					return el;
+				}),
+			);
 			const pathInput3 = await waitFor(() => {
 				const el = q<HTMLInputElement>("[data-draft-custom-path-input]", portalRoot);
 				if (!el) throw new Error("missing path input 3");
@@ -766,6 +811,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			fireEvent.change(q<HTMLInputElement>("[data-draft-branch-input]", portalRoot)!, { target: { value: "feat/slash-safe" } });
 
 			// Append trailing slash to checkout path and confirm via Enter.
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-custom-path-toggle]", portalRoot);
+					if (!el) throw new Error("missing custom path toggle slash 1");
+					return el;
+				}),
+			);
 			const pathInput1 = q<HTMLInputElement>("[data-draft-custom-path-input]", portalRoot)!;
 			fireEvent.change(pathInput1, { target: { value: "~/shared-core/" } });
 			fireEvent.keyDown(pathInput1, { key: "Enter" });
@@ -798,6 +850,13 @@ describe("New Thread empty state redesign (Option A: serene whitespace + single-
 			await waitFor(() => expect(selectTrigger.textContent).toContain("Unscoped"));
 
 			fireEvent.click(targetTrigger);
+			fireEvent.click(
+				await waitFor(() => {
+					const el = q("[data-draft-custom-path-toggle]", portalRoot);
+					if (!el) throw new Error("missing custom path toggle slash 2");
+					return el;
+				}),
+			);
 			const pathInput2 = await waitFor(() => {
 				const el = q<HTMLInputElement>("[data-draft-custom-path-input]", portalRoot);
 				if (!el) throw new Error("missing path input 2");

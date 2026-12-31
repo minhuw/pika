@@ -26,12 +26,13 @@ function PopoverContent({
 	sideOffset = 4,
 	collisionBoundary,
 	collisionPadding = 8,
+	collisionAvoidance,
 	className,
 	...props
 }: PopoverPrimitive.Popup.Props &
 	Pick<
 		PopoverPrimitive.Positioner.Props,
-		"anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionBoundary" | "collisionPadding"
+		"anchor" | "align" | "alignOffset" | "side" | "sideOffset" | "collisionBoundary" | "collisionPadding" | "collisionAvoidance"
 	>) {
 	const container = usePortalContainer();
 	return (
@@ -46,6 +47,7 @@ function PopoverContent({
 				sideOffset={sideOffset}
 				collisionBoundary={collisionBoundary}
 				collisionPadding={collisionPadding}
+				collisionAvoidance={collisionAvoidance}
 			>
 				<PopoverPrimitive.Popup data-slot="popover-content" className={cn(POPOVER_POPUP, className)} {...props} />
 			</PopoverPrimitive.Positioner>

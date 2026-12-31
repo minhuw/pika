@@ -216,8 +216,8 @@ describe("DraftThreadView", () => {
 		);
 
 		expect(screen.queryByRole("heading", { name: "New Agent" })).toBeNull();
-		expect(document.querySelector("[data-draft-node='macbook']")).not.toBeNull();
-		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("macbook / pika · fix/ui");
+		expect(document.querySelector("[data-draft-node='macbook']")?.textContent).toContain("macbook");
+		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("pika · fix/ui");
 		expect(document.querySelector("[data-draft-custom-path-row]")).toBeNull();
 		expect(document.querySelector("[data-model-picker-trigger]")!.textContent).toContain("Claude Sonnet 4.5");
 		expect(document.querySelector("[data-thinking-picker]")!.textContent).toContain("High");
@@ -297,8 +297,8 @@ describe("DraftThreadView", () => {
 			/>,
 		);
 
-		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("v0.4 Launch");
-		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		expect(document.querySelector("[data-draft-workspace-trigger]")?.textContent).toContain("#ws-launch");
+		fireEvent.click(document.querySelector("[data-draft-machine-trigger]")!);
 		fireEvent.click(
 			await waitFor(() => {
 				const el = document.querySelector("[data-draft-node-option='linux']");
@@ -308,7 +308,7 @@ describe("DraftThreadView", () => {
 		);
 		expect(onSelectNode).toHaveBeenCalledWith("linux", { workspaceId: "ws-launch" });
 
-		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(document.querySelector("[data-draft-workspace-trigger]")!);
 		fireEvent.click(
 			await waitFor(() => {
 				const el = document.querySelector("[data-draft-workspace-option='ws-docs']");
@@ -316,7 +316,7 @@ describe("DraftThreadView", () => {
 				return el;
 			}),
 		);
-		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("Docs Sprint");
+		expect(document.querySelector("[data-draft-workspace-trigger]")?.textContent).toContain("#ws-docs");
 
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Kick off launch checklist" } });
@@ -349,11 +349,22 @@ describe("DraftThreadView", () => {
 		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).not.toBeNull());
 		expect(document.querySelector("[data-draft-worktree-toggle]")).toBeNull();
 
-		const pathInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
+		fireEvent.click(
+			await waitFor(() => {
+				const el = document.querySelector("[data-draft-custom-path-toggle]");
+				if (!el) throw new Error("missing custom path toggle");
+				return el;
+			}),
+		);
+		const pathInput = await waitFor(() => {
+			const el = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]");
+			if (!el) throw new Error("missing custom path input");
+			return el;
+		});
 		fireEvent.change(pathInput, { target: { value: "~/scratch/demo" } });
 		fireEvent.keyDown(pathInput, { key: "Enter" });
 		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).toBeNull());
-		expect(document.querySelector("[data-draft-target-trigger]")?.textContent).toContain("linux-box / ~/scratch/demo");
+		expect(document.querySelector("[data-draft-worktree-picker]")?.textContent).toContain("~/scratch/demo");
 
 		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Hello from custom dir" } });
@@ -415,6 +426,13 @@ describe("DraftThreadView", () => {
 
 		await waitFor(() => expect(request).toHaveBeenCalledWith("fs.list", { root: `${HOME}/pika` }));
 		fireEvent.click(document.querySelector("[data-draft-target-trigger]")!);
+		fireEvent.click(
+			await waitFor(() => {
+				const el = document.querySelector("[data-draft-custom-path-toggle]");
+				if (!el) throw new Error("missing custom path toggle");
+				return el;
+			}),
+		);
 		const pathInput = await waitFor(() => {
 			const el = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]");
 			if (!el) throw new Error("missing custom path input");

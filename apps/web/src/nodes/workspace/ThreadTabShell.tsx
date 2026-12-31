@@ -655,6 +655,25 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									</div>
 								)}
 								{!isDraft && collaboration}
+								{isDraft && (
+									<DraftTargetRail
+										nodeId={node}
+										nodeName={nodeName}
+										availableNodes={props.availableNodes}
+										onSelectNode={props.onSelectNode}
+										workspaces={props.workspaces}
+										onCreateWorkspace={props.onCreateWorkspace}
+										logicalProjects={logicalProjects}
+										repoKey={repoKey}
+										activeProjectId={activeProjectId}
+										onOpenProjectManager={onOpenProjectManager}
+										home={home}
+										controller={draftController}
+										connected={connected}
+										compact={compact}
+										onOpenSpawnDialog={onOpenSpawnDialog}
+									/>
+								)}
 								<ComposerDock
 									composerRef={composerRef}
 									{...(isDraft ? { draftPlace: project } : agent ? { draftPlace: { node, conversation: agent.agentId } } : {})}
@@ -697,25 +716,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									{...composerHudProps}
 									{...(compact ? { className: "max-w-none" } : {})}
 								/>
-								{isDraft && (
-									<DraftTargetRail
-										nodeId={node}
-										nodeName={nodeName}
-										availableNodes={props.availableNodes}
-										onSelectNode={props.onSelectNode}
-										workspaces={props.workspaces}
-										onCreateWorkspace={props.onCreateWorkspace}
-										logicalProjects={logicalProjects}
-										repoKey={repoKey}
-										activeProjectId={activeProjectId}
-										onOpenProjectManager={onOpenProjectManager}
-										home={home}
-										controller={draftController}
-										connected={connected}
-										compact={compact}
-										onOpenSpawnDialog={onOpenSpawnDialog}
-									/>
-								)}
 							</div>
 						)}
 					</div>

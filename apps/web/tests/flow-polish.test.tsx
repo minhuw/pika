@@ -402,6 +402,8 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 
 		click("[data-draft-worktree-picker]");
 		await waitFor(() => expect(document.querySelector(`[data-draft-recent-folder-option="${HOME}/scratch/demo"]`)).not.toBeNull());
+		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
+		click("[data-draft-custom-path-toggle]");
 		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~/scratch/demo");
 		fireEvent.keyDown(q("[data-draft-worktree-menu]"), { key: "Escape" });
 
@@ -409,12 +411,15 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		unmount();
 		renderDraft({ checkouts: [repo], onPickNative: vi.fn(async () => `${HOME}/pika`) });
 		click("[data-draft-worktree-picker]");
+		await waitForEl("[data-draft-target-popover]");
+		click("[data-draft-custom-path-toggle]");
 		const pathInput = await waitForEl<HTMLInputElement>("[data-draft-custom-path-input]");
 		typeIn(pathInput, "~/scratch/other");
 		fireEvent.keyDown(pathInput, { key: "Enter" });
 		await waitFor(() => expect(q("[data-draft-worktree-picker]").textContent).toContain("~/scratch/other"));
 		click("[data-draft-worktree-picker]");
-		await waitFor(() => expect(document.querySelector("[data-draft-custom-path-input]")).not.toBeNull());
+		await waitForEl("[data-draft-target-popover]");
+		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
 		expect(document.querySelector("[data-draft-worktree-toggle]")).toBeNull();
 		click("[data-folder-browse]");
 		await waitFor(() => expect(q("[data-draft-worktree-picker]").textContent).toContain("pika"));
@@ -466,9 +471,13 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 	it("DraftThreadView keeps custom directory hidden at rest and initializes popover input with ~ shorthand matching the target trigger", async () => {
 		const onSubmitDraft = vi.fn(asyncNoop);
 		renderDraft({ nodeId: "node-empty", onSubmitDraft });
-		expect(q("[data-draft-worktree-picker]").textContent).toContain("macbook / ~");
+		expect(document.querySelector("[data-draft-node='macbook']")?.textContent).toContain("macbook");
+		expect(q("[data-draft-worktree-picker]").textContent).toContain("~");
 		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
 		click("[data-draft-worktree-picker]");
+		await waitForEl("[data-draft-target-popover]");
+		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
+		click("[data-draft-custom-path-toggle]");
 		expect((await waitForEl<HTMLInputElement>("[data-draft-custom-path-input]")).value).toBe("~");
 		fireEvent.keyDown(q("[data-draft-target-popover]"), { key: "Escape" });
 		await waitFor(() => expect(document.querySelector("[data-draft-target-popover]")).toBeNull());
