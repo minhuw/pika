@@ -185,26 +185,38 @@ describe("The states of the fixed rows", () => {
 	const rail = (props: Partial<ActivityRailProps> = {}) => (
 		<ActivityRail domain="agents" onSelectDomain={() => {}} socket="open" online={2} nodes={2} {...props} />
 	);
-	const fleet = () => [q("[data-fleet-trigger]")!.dataset.healthTone, q("[data-fleet-state]")!.textContent];
-
-	it("says the state of the machines in words and never carries agent attention", () => {
-		const { rerender } = render(rail());
-		expect(fleet()).toEqual(["connected", "2 online"]);
-		rerender(rail({ online: 0 }));
-		expect(fleet()).toEqual(["connected", "0 of 2 online"]);
-		expect(q("[data-health-dot]")!.className).toContain("bg-muted");
-		rerender(rail({ online: 1, attentionCount: 3, botNeeds: 2 }));
-		expect(fleet()).toEqual(["connected", "1 of 2 online"]);
+	it("keeps the Fleet row quiet when healthy and names only offline machines, never agent attention", () => {
+		const { rerender } = render(rail({ online: 4, nodes: 4 }));
 		const trigger = q("[data-fleet-trigger]")!;
-		expect(trigger.getAttribute("aria-label")).toBe("Active fleet: Connected · 1 of 2 nodes online");
-		expect([trigger.getAttribute("aria-label"), trigger.dataset.tip, trigger.textContent].join(" ")).not.toMatch(/needs? you/i);
+		expect(trigger.textContent).toBe("Fleet");
+		expect(q("[data-fleet-state]")).toBeNull();
+		expect(q("[data-health-dot]")).toBeNull();
+		expect(trigger.getAttribute("aria-label")).toBe("Active fleet: Connected · 4 nodes online");
+		expect(trigger.dataset.tip).toBe("Active fleet · Connected · 4 nodes online");
+
+		rerender(rail({ online: 3, nodes: 4 }));
+		expect([q("[data-fleet-trigger]")!.dataset.healthTone, q("[data-fleet-state]")?.textContent]).toEqual(["connected", "1 offline"]);
+		expect(q("[data-health-dot]")!.className).toContain("bg-subtle");
+		expect(q("[data-fleet-trigger]")!.textContent).toBe("Fleet1 offline");
+
+		rerender(rail({ online: 0, nodes: 4 }));
+		expect(q("[data-fleet-state]")?.textContent).toBe("All offline");
+		rerender(rail({ online: 0, nodes: 1 }));
+		expect(q("[data-fleet-state]")?.textContent).toBe("Offline");
+
+		rerender(rail({ online: 1, nodes: 2, attentionCount: 3, botNeeds: 2 }));
+		const partial = q("[data-fleet-trigger]")!;
+		expect(partial.getAttribute("aria-label")).toBe("Active fleet: Connected · 1 of 2 nodes online");
+		expect([partial.getAttribute("aria-label"), partial.dataset.tip, partial.textContent].join(" ")).not.toMatch(/needs? you/i);
+
 		for (const [socket, words] of [
 			["closed", "Reconnecting…"],
 			["loading", "Connecting…"],
 			["insecure", "Disconnected"],
 		] as const) {
 			rerender(rail({ socket }));
-			expect(fleet()).toEqual(["reconnecting", words]);
+			expect([q("[data-fleet-trigger]")!.dataset.healthTone, q("[data-fleet-state]")?.textContent]).toEqual(["reconnecting", words]);
+			expect(q("[data-health-dot]")!.className).toContain("border-dashed");
 		}
 	});
 

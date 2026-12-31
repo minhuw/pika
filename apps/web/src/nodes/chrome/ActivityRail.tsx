@@ -7,10 +7,10 @@
 import { Activity, Archive, Bot, FileText, type LucideIcon, MessageSquare, Settings, Sparkles } from "lucide-react";
 import type { ReactNode } from "react";
 import { uiIcon } from "../../components/icons";
-import { cn, Pressable, type PressableProps } from "../../components/ui";
+import { cn, Pressable, type PressableProps, StatusDot } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { ShellDomain } from "../workspace/majorMode";
-import { connectionLabel, type FleetHealthTone, resolveFleetHealthTone } from "./FleetView";
+import { connectionLabel, resolveFleetHealthTone } from "./FleetView";
 import { SidebarContent } from "./SidebarColumn";
 import { tip } from "./Tooltips";
 
@@ -72,11 +72,6 @@ function RailRow({
 
 const DOT = "size-1.5 shrink-0 rounded-full";
 
-const FLEET_DOT: Record<FleetHealthTone, string> = {
-	reconnecting: "border border-dashed border-subtle",
-	connected: "bg-green-glyph",
-};
-
 export function ActivityRail({
 	domain,
 	activeDomain,
@@ -97,6 +92,7 @@ export function ActivityRail({
 	const healthTone = resolveFleetHealthTone(socket);
 	const statusText = connectionLabel(socket);
 	const settingsShortcut = actionShortcut("settings");
+	const offlineCount = Math.max(0, nodes - online);
 
 	const nodesText =
 		nodes === 0
@@ -106,8 +102,17 @@ export function ActivityRail({
 				: `${online} of ${nodes} nodes online`;
 
 	// The fleet row speaks only of machines and transport; agent attention lives on Agents and Bots.
-	const fleetSummary = [statusText, connected && nodes > 0 ? nodesText : undefined].filter(Boolean).join(" · ");
-	const fleetState = connected && nodes > 0 ? `${online === nodes ? online : `${online} of ${nodes}`} online` : statusText;
+	// Healthy is silent: only transport trouble or offline machines earn a trailing signal.
+	const fleetSummary = [statusText, connected ? nodesText : undefined].filter(Boolean).join(" · ");
+	const fleetAlert = connected
+		? nodes === 0 || offlineCount === 0
+			? undefined
+			: online === 0
+				? nodes === 1
+					? "Offline"
+					: "All offline"
+				: `${offlineCount} offline`
+		: undefined;
 
 	const botCount = botNeeds + botFailed + botUnread;
 	// Amber keeps its place before red; without it, red says its word.
@@ -182,15 +187,21 @@ export function ActivityRail({
 					data-health-tone={healthTone}
 					{...tip(`Active fleet · ${fleetSummary}`)}
 				>
-					<span className="flex min-w-0 items-center gap-1.5 text-meta font-normal text-subtle tnum" aria-hidden="true">
-						<span
-							className={cn(DOT, connected && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
-							data-health-dot={healthTone}
-						/>
-						<span className="truncate" data-fleet-state="">
-							{fleetState}
+					{!connected ? (
+						<span className="flex min-w-0 items-center gap-1.5 text-meta font-normal text-subtle tnum" aria-hidden="true">
+							<span className={cn(DOT, "border border-dashed border-subtle")} data-health-dot={healthTone} />
+							<span className="truncate" data-fleet-state="">
+								{statusText}
+							</span>
 						</span>
-					</span>
+					) : fleetAlert ? (
+						<span className="flex min-w-0 items-center gap-1.5 text-meta text-muted tnum" aria-hidden="true">
+							<StatusDot tone="neutral" size="sm" data-health-dot="offline" />
+							<span className="truncate" data-fleet-state="">
+								{fleetAlert}
+							</span>
+						</span>
+					) : null}
 				</RailRow>
 				<RailRow
 					icon={Settings}

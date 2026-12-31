@@ -892,7 +892,7 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		expect(container.querySelector('[data-rail-dot="attention"]')).not.toBeNull();
 		expect(container.querySelector("[data-rail-attention-count]")?.textContent).toBe("2");
 		const fleet = container.querySelector("[data-fleet-trigger]")!;
-		expect(fleet.textContent).toBe("Fleet1 online");
+		expect(fleet.textContent).toBe("Fleet");
 		expect([fleet.getAttribute("aria-label"), fleet.getAttribute("data-tip"), fleet.textContent].join(" ")).not.toMatch(/needs? you/i);
 	});
 });
