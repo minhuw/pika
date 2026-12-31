@@ -187,23 +187,23 @@ describe("The states of the fixed rows", () => {
 	);
 	const fleet = () => [q("[data-fleet-trigger]")!.dataset.healthTone, q("[data-fleet-state]")!.textContent];
 
-	it("says the state of the fleet in words, the one that decides its colour, and the rest in its name", () => {
+	it("says the state of the machines in words and never carries agent attention", () => {
 		const { rerender } = render(rail());
 		expect(fleet()).toEqual(["connected", "2 online"]);
 		rerender(rail({ online: 0 }));
 		expect(fleet()).toEqual(["connected", "0 of 2 online"]);
 		expect(q("[data-health-dot]")!.className).toContain("bg-muted");
-		rerender(rail({ online: 1, needs: 1, working: 3 }));
-		expect(fleet()).toEqual(["needs", "needs you"]);
-		rerender(rail({ needs: 2, failed: 1 }));
-		expect(fleet()).toEqual(["failed", "1 failed"]);
-		expect(q("[data-fleet-trigger]")!.getAttribute("aria-label")).toBe("Active fleet: Connected · 2 nodes online · need you · 1 failed");
+		rerender(rail({ online: 1, attentionCount: 3, botNeeds: 2 }));
+		expect(fleet()).toEqual(["connected", "1 of 2 online"]);
+		const trigger = q("[data-fleet-trigger]")!;
+		expect(trigger.getAttribute("aria-label")).toBe("Active fleet: Connected · 1 of 2 nodes online");
+		expect([trigger.getAttribute("aria-label"), trigger.dataset.tip, trigger.textContent].join(" ")).not.toMatch(/needs? you/i);
 		for (const [socket, words] of [
 			["closed", "Reconnecting…"],
 			["loading", "Connecting…"],
 			["insecure", "Disconnected"],
 		] as const) {
-			rerender(rail({ socket, failed: 1 }));
+			rerender(rail({ socket }));
 			expect(fleet()).toEqual(["reconnecting", words]);
 		}
 	});

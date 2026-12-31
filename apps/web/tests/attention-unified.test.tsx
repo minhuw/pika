@@ -885,13 +885,15 @@ describe("Unified AgentRail Needs you & ActivityRail attention badge", () => {
 		expect(section.querySelector('[data-pinned-attention-row="att_recents"]')?.textContent).toContain("Release bot paused");
 	});
 
-	it("renders ActivityRail unified attentionCount on Agents row and Fleet status", () => {
+	it("renders ActivityRail unified attentionCount on Agents row, never on Fleet", () => {
 		const { container } = render(
-			<ActivityRail domain="bots" onSelectDomain={vi.fn()} socket="open" online={1} nodes={1} needs={1} attentionCount={2} />,
+			<ActivityRail domain="bots" onSelectDomain={vi.fn()} socket="open" online={1} nodes={1} attentionCount={2} />,
 		);
 		expect(container.querySelector('[data-rail-dot="attention"]')).not.toBeNull();
 		expect(container.querySelector("[data-rail-attention-count]")?.textContent).toBe("2");
-		expect(container.querySelector("[data-fleet-state]")?.textContent).toBe("need you");
+		const fleet = container.querySelector("[data-fleet-trigger]")!;
+		expect(fleet.textContent).toBe("Fleet1 online");
+		expect([fleet.getAttribute("aria-label"), fleet.getAttribute("data-tip"), fleet.textContent].join(" ")).not.toMatch(/needs? you/i);
 	});
 });
 

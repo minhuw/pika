@@ -1587,10 +1587,7 @@ export function DesignPlayground() {
 							socket="open"
 							online={1}
 							nodes={2}
-							working={preset === "dense" ? 1 : 0}
-							needs={pendingRequests.length}
 							botNeeds={totalDemoBotNeeds}
-							onlineSessions={2}
 							settingsOpen={Boolean(settingsSection)}
 							onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
 						/>
@@ -1697,8 +1694,6 @@ export function DesignPlayground() {
 										socket="open"
 										online={1}
 										nodes={2}
-										working={preset === "dense" ? 2 : 1}
-										needs={pendingRequests.length}
 										version="0.2.0"
 										revision="b1f66f5"
 										relayOn={false}

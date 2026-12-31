@@ -114,7 +114,7 @@ const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
 describe("ActivityRail", () => {
 	it("lists the places in words with 16px icons, marks the current one softly, and has no Chatrooms, theme toggle, or Archive dot", () => {
 		const onSelectDomain = vi.fn();
-		const { container, rerender } = render(railEl({ onSelectDomain, onlineSessions: 3, botNeeds: 2 }));
+		const { container, rerender } = render(railEl({ onSelectDomain, botNeeds: 2 }));
 
 		const rail = container;
 		expect(q("[data-theme-toggle]", rail)).toBeNull();
@@ -149,23 +149,24 @@ describe("ActivityRail", () => {
 		}
 		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		rerender(railEl({ domain: "fleet", onlineSessions: 0, botNeeds: 0 }));
+		rerender(railEl({ domain: "fleet", botNeeds: 0 }));
 		expect(q('[data-rail-domain="fleet"]', container)?.dataset.active).toBe("true");
 		for (const sel of ['[data-rail-dot="bots"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
-	it("reflects socket, needs, and failed health tones on the Fleet icon status dot", () => {
-		const { rerender } = render(railEl({ online: 1, needs: 1, failed: 0, working: 3, onlineSessions: 2 }));
+	it("reflects socket and node presence on the Fleet status dot, never agent attention", () => {
+		const { rerender } = render(railEl({ online: 1, attentionCount: 3, botNeeds: 2 }));
 
 		const trigger = q<HTMLButtonElement>("[data-fleet-trigger]")!;
-		expect([trigger.dataset.socketStatus, trigger.dataset.healthTone]).toEqual(["open", "needs"]);
-		expect(trigger.getAttribute("aria-label")).toContain("1 of 2 nodes online");
-		expect(trigger.getAttribute("aria-label")).toContain("2 active");
+		expect([trigger.dataset.socketStatus, trigger.dataset.healthTone]).toEqual(["open", "connected"]);
+		expect(trigger.getAttribute("aria-label")).toBe("Active fleet: Connected · 1 of 2 nodes online");
+		expect(trigger.textContent).toBe("Fleet1 of 2 online");
 
-		rerender(railEl({ needs: 2, failed: 1 }));
-		expect(q("[data-fleet-trigger]")?.dataset.healthTone).toBe("failed");
+		rerender(railEl({ online: 0 }));
+		expect([trigger.dataset.healthTone, q("[data-fleet-state]")?.textContent]).toEqual(["connected", "0 of 2 online"]);
+		expect(q("[data-health-dot]")?.className).toContain("bg-muted");
 
-		rerender(railEl({ socket: "closed", online: 0, needs: 1, failed: 1 }));
+		rerender(railEl({ socket: "closed", online: 0 }));
 		const reconnecting = q("[data-fleet-trigger]")!;
 		expect([reconnecting.dataset.socketStatus, reconnecting.dataset.healthTone]).toEqual(["closed", "reconnecting"]);
 		expect(q('[data-health-dot="reconnecting"]', reconnecting)?.className).toContain("border-dashed");
@@ -195,9 +196,6 @@ describe("FleetCanvas", () => {
 				socket="open"
 				online={1}
 				nodes={2}
-				needs={1}
-				failed={0}
-				working={3}
 				renderer="no-webgl"
 				version="0.4.2"
 				revision="abc1234"
@@ -221,8 +219,10 @@ describe("FleetCanvas", () => {
 		expect(canvas.textContent).toContain("gpu-box");
 		expect(canvas.textContent).not.toMatch(FORBIDDEN_GLYPHS);
 		expect(q("[data-status-nodes]", canvas)?.textContent).toBe("1 of 2 nodes online");
-		expect(q("[data-status-needs]", canvas)?.textContent).toBe("1 needs you");
-		expect(q("[data-status-working]", canvas)?.textContent).toBe("3 working");
+		expect(canvas.textContent).not.toMatch(/needs? you/i);
+		expect(q("[data-status-needs]", canvas)).toBeNull();
+		expect(q("[data-status-working]", canvas)).toBeNull();
+		expect(q("[data-status-failed]", canvas)).toBeNull();
 		expect(q('[data-renderer="no-webgl"]', canvas)?.textContent).toContain("DOM renderer");
 		expect(q("[data-server-version]", canvas)?.textContent).toBe("pika 0.4.2");
 

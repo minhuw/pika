@@ -41,14 +41,10 @@ export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
 	cloudEnabled?: boolean;
 	documentsEnabled?: boolean;
-	onlineSessions: number;
 	botNeeds?: number;
 	botFailed?: number;
 	botUnread?: number;
 	attentionCount?: number;
-	needs: number;
-	failed: number;
-	working: number;
 	onSelectDomain: (next: ShellDomain) => void;
 }
 
@@ -56,14 +52,10 @@ export function WorkspaceActivityRail({
 	snapshot,
 	cloudEnabled = true,
 	documentsEnabled = false,
-	onlineSessions,
 	botNeeds = 0,
 	botFailed = 0,
 	botUnread = 0,
 	attentionCount = 0,
-	needs,
-	failed,
-	working,
 	onSelectDomain,
 }: WorkspaceActivityRailProps) {
 	const shell = useWorkspaceShell();
@@ -78,7 +70,6 @@ export function WorkspaceActivityRail({
 			}}
 			showConversations={cloudEnabled}
 			showDocuments={documentsEnabled}
-			onlineSessions={onlineSessions}
 			botNeeds={botNeeds}
 			botFailed={botFailed}
 			botUnread={botUnread}
@@ -86,9 +77,6 @@ export function WorkspaceActivityRail({
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}
-			needs={needs}
-			failed={failed}
-			working={working}
 			settingsOpen={Boolean(clientSettingsSection)}
 			onSettings={() => shell.toggleClientSettings("general")}
 		/>

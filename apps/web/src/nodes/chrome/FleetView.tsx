@@ -2,8 +2,8 @@
  * Dedicated full-canvas Live Fleet view (`domain === "fleet"`).
  *
  * Unifies real-time operational telemetry — WebSocket transport status, paired nodes presence,
- * live attention/error/working counters, terminal renderer diagnostics, and live relay sessions —
- * into one owner-private surface completely separate from historical `Pika Archive`.
+ * terminal renderer diagnostics, and live relay sessions — into one owner-private surface
+ * completely separate from historical `Pika Archive` and agent attention.
  */
 
 import { useState } from "react";
@@ -30,12 +30,6 @@ export interface FleetCanvasProps {
 	online: number;
 	/** Total configured paired nodes. */
 	nodes: number;
-	/** Agents waiting for user input or approval. */
-	needs?: number;
-	/** Failed agents or panes. */
-	failed?: number;
-	/** Currently working agents or panes. */
-	working?: number;
 	/** Individual paired nodes to display in the fleet presence list. */
 	nodeItems?: readonly FleetNodeItem[];
 	/** Shown while desktop notifications have not been enabled. */
@@ -63,7 +57,7 @@ const DOM_RENDERER: Partial<Record<Renderer, string>> = {
 	"context-lost": "The WebGL context was lost, so this terminal draws with the DOM renderer until it shows again.",
 };
 
-export type FleetHealthTone = "connected" | "reconnecting" | "needs" | "failed";
+export type FleetHealthTone = "connected" | "reconnecting";
 
 export function connectionLabel(socket: string): string {
 	if (socket === "open") return "Connected";
@@ -72,11 +66,8 @@ export function connectionLabel(socket: string): string {
 	return "Connecting…";
 }
 
-export function resolveFleetHealthTone(socket: string, needs: number, failed: number): FleetHealthTone {
-	if (socket !== "open") return "reconnecting";
-	if (failed > 0) return "failed";
-	if (needs > 0) return "needs";
-	return "connected";
+export function resolveFleetHealthTone(socket: string): FleetHealthTone {
+	return socket === "open" ? "connected" : "reconnecting";
 }
 
 function StatusDot({ tone, allNodesOffline }: { tone: FleetHealthTone; allNodesOffline: boolean }) {
@@ -86,13 +77,9 @@ function StatusDot({ tone, allNodesOffline }: { tone: FleetHealthTone; allNodesO
 				"block size-[8px] shrink-0 rounded-full transition-colors duration-[140ms]",
 				tone === "reconnecting"
 					? "border-[1.5px] border-dashed border-subtle"
-					: tone === "failed"
-						? "bg-red-glyph ring-[3px] ring-red-soft"
-						: tone === "needs"
-							? "bg-yellow-glyph ring-[3px] ring-yellow-soft"
-							: allNodesOffline
-								? "bg-muted"
-								: "bg-green-glyph ring-[3px] ring-green-soft",
+					: allNodesOffline
+						? "bg-muted"
+						: "bg-green-glyph ring-[3px] ring-green-soft",
 			)}
 			data-fleet-health-dot={tone}
 			aria-hidden="true"
@@ -104,9 +91,6 @@ export function FleetCanvas({
 	socket,
 	online,
 	nodes,
-	needs = 0,
-	failed = 0,
-	working = 0,
 	nodeItems,
 	onNotify,
 	renderer,
@@ -120,7 +104,7 @@ export function FleetCanvas({
 }: FleetCanvasProps) {
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
 	const connected = socket === "open";
-	const healthTone = resolveFleetHealthTone(socket, needs, failed);
+	const healthTone = resolveFleetHealthTone(socket);
 	const statusText = connectionLabel(socket);
 	const allNodesOffline = connected && nodes > 0 && online === 0;
 	const rendererNote = renderer ? DOM_RENDERER[renderer] : undefined;
@@ -188,33 +172,6 @@ export function FleetCanvas({
 									{connected ? nodesText : "Waiting for connection"}
 								</span>
 							</span>
-
-							{working > 0 && (
-								<span className="inline-flex items-center gap-1.5">
-									<span className="text-muted">Working</span>
-									<span className="font-medium text-ink" data-status-working="">
-										{working} working
-									</span>
-								</span>
-							)}
-
-							{needs > 0 && (
-								<span className="inline-flex items-center gap-1.5">
-									<span className="text-muted">Attention</span>
-									<span className="font-medium text-yellow" data-status-needs="">
-										{needs === 1 ? "1 needs you" : `${needs} need you`}
-									</span>
-								</span>
-							)}
-
-							{failed > 0 && (
-								<span className="inline-flex items-center gap-1.5">
-									<span className="text-muted">Errors</span>
-									<span className="font-medium text-red" data-status-failed="">
-										{failed} failed
-									</span>
-								</span>
-							)}
 						</div>
 
 						{renderer && rendererNote && (

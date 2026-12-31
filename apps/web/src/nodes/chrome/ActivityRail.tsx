@@ -23,8 +23,6 @@ export interface ActivityRailProps {
 	showConversations?: boolean;
 	/** Cloud documents; only where the server has the document backend. */
 	showDocuments?: boolean;
-	/** Count of currently online relay sessions, in the fleet's summary. */
-	onlineSessions?: number;
 	/** Open `Needs you` items across all bots. */
 	botNeeds?: number;
 	/** Unread chats of all bots whose turn failed, and the other unread ones. */
@@ -36,14 +34,8 @@ export interface ActivityRailProps {
 	online: number;
 	/** Total configured nodes. */
 	nodes: number;
-	/** Agents waiting for user input or approval. */
-	needs?: number;
 	/** Unified Cloud `AttentionItem` count waiting for the owner. */
 	attentionCount?: number;
-	/** Failed agents or panes. */
-	failed?: number;
-	/** Currently working agents or panes. */
-	working?: number;
 	onSettings?: () => void;
 	/** Marks Settings while Client Settings is open. */
 	settingsOpen?: boolean;
@@ -82,15 +74,7 @@ const DOT = "size-1.5 shrink-0 rounded-full";
 
 const FLEET_DOT: Record<FleetHealthTone, string> = {
 	reconnecting: "border border-dashed border-subtle",
-	failed: "bg-red-glyph",
-	needs: "bg-yellow-glyph",
 	connected: "bg-green-glyph",
-};
-const FLEET_INK: Record<FleetHealthTone, string> = {
-	reconnecting: "text-subtle",
-	failed: "text-red",
-	needs: "text-yellow",
-	connected: "text-subtle",
 };
 
 export function ActivityRail({
@@ -99,23 +83,18 @@ export function ActivityRail({
 	onSelectDomain,
 	showConversations = true,
 	showDocuments = false,
-	onlineSessions = 0,
 	botNeeds = 0,
 	botFailed = 0,
 	botUnread = 0,
 	socket,
 	online,
 	nodes,
-	needs = 0,
 	attentionCount = 0,
-	failed = 0,
-	working = 0,
 	onSettings,
 	settingsOpen = false,
 }: ActivityRailProps) {
 	const connected = socket === "open";
-	const totalNeeds = needs + attentionCount;
-	const healthTone = resolveFleetHealthTone(socket, totalNeeds, failed);
+	const healthTone = resolveFleetHealthTone(socket);
 	const statusText = connectionLabel(socket);
 	const settingsShortcut = actionShortcut("settings");
 
@@ -126,29 +105,12 @@ export function ActivityRail({
 				? `${nodes} ${nodes === 1 ? "node" : "nodes"} online`
 				: `${online} of ${nodes} nodes online`;
 
-	const needsWords = totalNeeds === 1 ? "needs you" : "need you";
-	const fleetSummary = [
-		statusText,
-		connected && nodes > 0 ? nodesText : undefined,
-		onlineSessions > 0 ? `${onlineSessions} active` : working > 0 ? `${working} working` : undefined,
-		totalNeeds > 0 ? needsWords : undefined,
-		failed > 0 ? `${failed} failed` : undefined,
-	]
-		.filter(Boolean)
-		.join(" · ");
-
-	// The row has room for one fact, the one that decides the colour; the count has its one home on the rail's Needs you bell.
-	const fleetState =
-		healthTone === "failed"
-			? `${failed} failed`
-			: healthTone === "needs"
-				? needsWords
-				: connected && nodes > 0
-					? `${online === nodes ? online : `${online} of ${nodes}`} online`
-					: statusText;
+	// The fleet row speaks only of machines and transport; agent attention lives on Agents and Bots.
+	const fleetSummary = [statusText, connected && nodes > 0 ? nodesText : undefined].filter(Boolean).join(" · ");
+	const fleetState = connected && nodes > 0 ? `${online === nodes ? online : `${online} of ${nodes}`} online` : statusText;
 
 	const botCount = botNeeds + botFailed + botUnread;
-	// Amber keeps its place before red; without it, red says its word, as in the row of the fleet.
+	// Amber keeps its place before red; without it, red says its word.
 	const botsFailed = botNeeds === 0 && botFailed > 0;
 	const botSummary = [botNeeds && needYou(botNeeds), botFailed && `${botFailed} failed`, botUnread && `${botUnread} unread`]
 		.filter(Boolean)
@@ -220,9 +182,9 @@ export function ActivityRail({
 					data-health-tone={healthTone}
 					{...tip(`Active fleet · ${fleetSummary}`)}
 				>
-					<span className={cn("flex min-w-0 items-center gap-1.5 text-meta font-normal tnum", FLEET_INK[healthTone])} aria-hidden="true">
+					<span className="flex min-w-0 items-center gap-1.5 text-meta font-normal text-subtle tnum" aria-hidden="true">
 						<span
-							className={cn(DOT, connected && healthTone === "connected" && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
+							className={cn(DOT, connected && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
 							data-health-dot={healthTone}
 						/>
 						<span className="truncate" data-fleet-state="">

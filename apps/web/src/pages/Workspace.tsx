@@ -22,11 +22,9 @@ import {
 	hasCloudConversationsFeature,
 	hasNodesFeature,
 	hasWorkspaceFeature,
-	RELAY_BADGE_POLL_MS,
 	RELAY_ROOMS_KEY,
 	useDocumentsReachable,
 	useHealth,
-	useOnlineSessions,
 } from "../lib/relay";
 import { applyThemePreference, readThemePreference, useAppliedTheme, useTheme } from "../lib/theme";
 import { AgentReadContext, useAgentReads } from "../nodes/agentReads";
@@ -298,8 +296,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	}, [resumeSessionId, shell]);
 
 	const placeMenu = useMenu();
-	const onlineRelaySessions = useOnlineSessions(relayOn && domain !== "chatrooms" ? RELAY_BADGE_POLL_MS : false);
-	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const { editorFor, peekEditor } = useEditors(editorStores, client);
 	const kept = useSyncExternalStore(editorStores.subscribeKept, editorStores.getKept);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
@@ -1376,10 +1372,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 			snapshot={snapshot}
 			cloudEnabled={cloudEnabled}
 			documentsEnabled={documentsEnabled}
-			onlineSessions={onlineSessions}
-			needs={inbox.layout.needs.length}
-			failed={inbox.layout.failed.length}
-			working={inbox.layout.working.length}
 			botNeeds={botsCtrl.totalBotNeeds}
 			botFailed={reads.botFailed}
 			botUnread={reads.botUnread}
@@ -1878,9 +1870,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 							surfaces={surfaces}
 							terminalCtrl={terminalCtrl}
 							relayOn={relayOn}
-							needs={inbox.layout.needs.length}
-							failed={inbox.layout.failed.length}
-							working={inbox.layout.working.length}
 							{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
 							rendererFallback={rendererFallback}
 							healthVersion={health.data?.version}

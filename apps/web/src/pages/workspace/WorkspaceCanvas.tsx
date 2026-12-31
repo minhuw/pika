@@ -209,9 +209,6 @@ export interface WorkspaceMainCanvasProps {
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	relayOn: boolean;
-	needs: number;
-	failed: number;
-	working: number;
 	onNotify?: () => void;
 	rendererFallback: Renderer | undefined;
 	healthVersion: string | undefined;
@@ -572,9 +569,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		surfaces,
 		terminalCtrl,
 		relayOn,
-		needs,
-		failed,
-		working,
 		onNotify,
 		rendererFallback,
 		healthVersion,
@@ -612,9 +606,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 			socket: snapshot.status,
 			online: snapshot.nodes.filter((view) => view.info.online).length,
 			nodes: snapshot.nodes.length,
-			needs,
-			failed,
-			working,
 			nodeItems: fleetNodes,
 			relayOn,
 			...(onNotify ? { onNotify } : {}),
