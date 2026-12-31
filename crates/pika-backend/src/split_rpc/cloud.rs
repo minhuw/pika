@@ -107,12 +107,30 @@ pub const CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS: i64 = 30_000;
 /// context-window switches (`RFC-010` §4.1.4, P1-02; matches `workers/pika-conv/src/admission.ts`).
 pub const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS: u64 = 4_096;
 
+/// Maximum estimated token budget for a Bot's selected first-turn tool schemas
+/// (`workers/pika-conv/src/types.ts` `BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS`).
+pub const BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS: u64 = 12_288;
+
+/// Available-input context window after reserving output `max_tokens` plus an explicit
+/// system-prompt reserve (Human `4,096`; Bot actual fixed persona + selected tool schemas).
+pub const fn available_input_context_window_with_reserve(
+    context_window: u64,
+    max_tokens: u64,
+    system_reserve_tokens: u64,
+) -> u64 {
+    context_window
+        .saturating_sub(max_tokens)
+        .saturating_sub(system_reserve_tokens)
+}
+
 /// Unified available-input context window formula shared between `PikaDO` `PATCH` and
 /// `workers/pika-conv` (`availableInputContextWindow(contextWindow, maxTokens)`).
 pub const fn available_input_context_window(context_window: u64, max_tokens: u64) -> u64 {
-    context_window
-        .saturating_sub(max_tokens)
-        .saturating_sub(CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)
+    available_input_context_window_with_reserve(
+        context_window,
+        max_tokens,
+        CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS,
+    )
 }
 
 /// Evaluates the upstream `POST /__internal/config-sync` response from `ConversationDO` so
@@ -238,16 +256,30 @@ struct ConvStatusContextSnapshot {
     active_context_bytes: Option<u64>,
     #[serde(default)]
     context_usage: Option<ConvStatusContextUsage>,
+    #[serde(default)]
+    context_reserve_tokens: Option<u64>,
+    #[serde(default)]
+    pending_inbox_tokens: Option<u64>,
 }
 
-/// Extracts active context tokens from `ConversationDO GET /status` on model/provider/hint `PATCH`,
-/// preferring `activeContextTokens` (`Opus P1-2`, image-aware `ceil(textBytes / 3) + images * 1600`),
-/// falling back to `contextUsage.tokens` or `activeContextBytes.div_ceil(3)` for `N/N-1`
-/// compatibility, and strictly failing closed with `503 cloud_conv_status_unavailable` if `/status`
-/// errors, returns non-2xx, or omits all token/byte metrics (`P1-02` Bug 1a).
-pub fn parse_conv_status_active_context_tokens(
+/// Parsed `ConversationDO GET /status` (or prospective patch-preflight) context fields used by
+/// `PikaDO` `PATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvStatusContextWindow {
+    pub active_tokens: u64,
+    pub context_reserve_tokens: Option<u64>,
+    pub pending_inbox_tokens: u64,
+}
+
+/// Extracts active context tokens and optional model-aware system-prompt reserve tokens from
+/// `ConversationDO GET /status` on model/provider/hint `PATCH`, preferring `activeContextTokens`
+/// (`Opus P1-2`, image-aware `ceil(textBytes / 3) + images * 1600`), falling back to
+/// `contextUsage.tokens` or `activeContextBytes.div_ceil(3)` for `N/N-1` compatibility, and
+/// strictly failing closed with `503 cloud_conv_status_unavailable` if `/status` errors, returns
+/// non-2xx, or omits all token/byte metrics (`P1-02` Bug 1a).
+pub fn parse_conv_status_context_window(
     res: Result<(u16, &[u8]), ApiError>,
-) -> Result<u64, ApiError> {
+) -> Result<ConvStatusContextWindow, ApiError> {
     let unavailable = |msg: String| {
         ApiError::new(503, "cloud_conv_status_unavailable")
             .with_message(msg)
@@ -273,7 +305,8 @@ pub fn parse_conv_status_active_context_tokens(
     }
     let snap: ConvStatusContextSnapshot = serde_json::from_slice(bytes)
         .map_err(|_| unavailable("ConversationDO /status returned invalid JSON".to_owned()))?;
-    snap.active_context_tokens
+    let active_tokens = snap
+        .active_context_tokens
         .or_else(|| snap.context_usage.and_then(|cu| cu.tokens))
         .or_else(|| snap.active_context_bytes.map(|b| b.div_ceil(3)))
         .ok_or_else(|| {
@@ -281,7 +314,19 @@ pub fn parse_conv_status_active_context_tokens(
                 "ConversationDO /status omitted activeContextTokens, contextUsage.tokens, and activeContextBytes; refusing model switch"
                     .to_owned(),
             )
-        })
+        })?;
+    Ok(ConvStatusContextWindow {
+        active_tokens,
+        context_reserve_tokens: snap.context_reserve_tokens,
+        pending_inbox_tokens: snap.pending_inbox_tokens.unwrap_or(0),
+    })
+}
+
+/// Backwards-compatible helper returning only the active context tokens from `/status`.
+pub fn parse_conv_status_active_context_tokens(
+    res: Result<(u16, &[u8]), ApiError>,
+) -> Result<u64, ApiError> {
+    parse_conv_status_context_window(res).map(|snapshot| snapshot.active_tokens)
 }
 
 // ============================================================================
@@ -2855,6 +2900,14 @@ pub struct CloudConvPatchRpcReq {
     /// Optional live active context tokens reported by `ConversationDO /status` before switching models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_context_tokens: Option<u64>,
+    /// Optional model-aware system-prompt reserve tokens reported by `ConversationDO /status`
+    /// (Bot fixed persona + selected tool schema tokens). Defaults to `4,096` for Human/legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reserve_tokens: Option<u64>,
+    /// Optional estimated tokens of pending queued inbox inputs reported by `ConversationDO`
+    /// preflight; summed alongside active history for Bot context-window validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_inbox_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3125,7 +3178,10 @@ pub fn do_cloud_conv_patch<M: Meta>(
                     api: h.api.as_deref(),
                 }),
         );
-        if req.requires_context_window_check()
+        let is_bot_conversation =
+            cur.bot_id.is_some() || cur.owner_kind != CloudOwnerKind::Human;
+        let requires_bot_language_check = is_bot_conversation && req.language.is_some();
+        if (req.requires_context_window_check() || requires_bot_language_check)
             && let Some(active_tokens) = req.active_context_tokens
             && let Some(target_window) = model_meta
                 .as_ref()
@@ -3137,22 +3193,67 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 .and_then(|m| m.get("maxTokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| (target_window / 4).clamp(1_024, 64_000));
-            let available_tokens =
-                available_input_context_window(target_window, target_max_tokens);
-            if active_tokens > available_tokens {
-                return Ok(Err(CloudDoRpcError::new(
-                    409,
-                    "context_exceeds_target_model_window",
-                )
-                .with_message(format!(
-                    "active context ({active_tokens} tokens) exceeds target model available input window ({available_tokens} tokens)"
-                ))
-                .with_details(json!({
-                    "activeContextTokens": active_tokens,
-                    "targetContextWindow": target_window,
-                    "targetMaxTokens": target_max_tokens,
-                    "availableContextTokens": available_tokens,
-                }))));
+            if is_bot_conversation {
+                let context_reserve_tokens = req
+                    .context_reserve_tokens
+                    .unwrap_or(CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS);
+                let pending_inbox_tokens = req.pending_inbox_tokens.unwrap_or(0);
+                let effective_active_tokens = active_tokens.saturating_add(pending_inbox_tokens);
+                let reserved_output_and_system =
+                    target_max_tokens.saturating_add(context_reserve_tokens);
+                if target_window <= reserved_output_and_system {
+                    return Ok(Err(CloudDoRpcError::new(400, "prompt_budget_exceeded")
+                        .with_message(format!(
+                            "target model context window ({target_window} tokens) cannot fit max output ({target_max_tokens}) plus system reserve ({context_reserve_tokens}: Bot persona + selected tool schemas)"
+                        ))
+                        .with_details(json!({
+                            "contextWindow": target_window,
+                            "maxTokens": target_max_tokens,
+                            "reserveTokens": context_reserve_tokens,
+                            "availableContextTokens": 0,
+                        }))));
+                }
+                let available_tokens = available_input_context_window_with_reserve(
+                    target_window,
+                    target_max_tokens,
+                    context_reserve_tokens,
+                );
+                if effective_active_tokens > available_tokens {
+                    return Ok(Err(CloudDoRpcError::new(
+                        409,
+                        "context_exceeds_target_model_window",
+                    )
+                    .with_message(format!(
+                        "active context ({effective_active_tokens} tokens) exceeds target model available input window ({available_tokens} tokens)"
+                    ))
+                    .with_details(json!({
+                        "activeContextTokens": effective_active_tokens,
+                        "pendingInboxTokens": pending_inbox_tokens,
+                        "targetContextWindow": target_window,
+                        "targetMaxTokens": target_max_tokens,
+                        "reserveTokens": context_reserve_tokens,
+                        "availableContextTokens": available_tokens,
+                    }))));
+                }
+            } else {
+                // Human conversations keep the original fixed 4,096 reserve validation untouched.
+                let available_tokens =
+                    available_input_context_window(target_window, target_max_tokens);
+                if active_tokens > available_tokens {
+                    return Ok(Err(CloudDoRpcError::new(
+                        409,
+                        "context_exceeds_target_model_window",
+                    )
+                    .with_message(format!(
+                        "active context ({active_tokens} tokens) exceeds target model available input window ({available_tokens} tokens)"
+                    ))
+                    .with_details(json!({
+                        "activeContextTokens": active_tokens,
+                        "targetContextWindow": target_window,
+                        "targetMaxTokens": target_max_tokens,
+                        "availableContextTokens": available_tokens,
+                    }))));
+                }
             }
         }
 

@@ -37,8 +37,10 @@ use pika_backend::split_rpc::{
     CloudConvPatchRpcReq, CloudConvPauseCutoffAckRpcReq, CloudConvPolicyDecisionRpcReq,
     CloudConvReleaseRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudConvWaitAction,
     CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq,
-    CloudLatchSource, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, NoObjects,
-    PolicyTargetInput, do_cloud_conv_activate, do_cloud_conv_approval_projection,
+    BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS, CloudLatchSource, CloudMemoryCreateRpcReq,
+    CloudMemoryReadRpcReq, CloudToolsPatch, NoObjects,
+    PolicyTargetInput, available_input_context_window_with_reserve,
+    parse_conv_status_context_window, do_cloud_conv_activate, do_cloud_conv_approval_projection,
     do_cloud_conv_approval_snapshot, do_cloud_conv_begin_release, do_cloud_conv_begin_seal,
     do_cloud_conv_bot_budget_check, do_cloud_conv_bot_budget_record,
     do_cloud_conv_clear_seal_barrier, do_cloud_conv_config, do_cloud_conv_create,
@@ -4939,5 +4941,297 @@ fn archive_repair_and_release_never_deadlock_or_violate_lifecycle_check() {
         meta.read(|r| catalog::get_cloud_conv_sealing_barrier(r, &conv_id))
             .unwrap()
             .is_none()
+    );
+}
+
+
+#[test]
+fn bot_model_aware_context_reserve_checked_in_patch_and_status_parser() {
+    assert_eq!(BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS, 12_288);
+    assert_eq!(
+        available_input_context_window_with_reserve(200_000, 50_000, 4_096),
+        145_904
+    );
+    assert_eq!(
+        available_input_context_window_with_reserve(16_384, 4_096, 12_288),
+        0
+    );
+    let parsed = parse_conv_status_context_window(Ok((
+        200,
+        br#"{"activeContextTokens":123,"contextReserveTokens":10288,"pendingInboxTokens":45}"#,
+    )))
+    .unwrap();
+    assert_eq!(parsed.active_tokens, 123);
+    assert_eq!(parsed.context_reserve_tokens, Some(10_288));
+    assert_eq!(parsed.pending_inbox_tokens, 45);
+    let legacy = parse_conv_status_context_window(Ok((200, br#"{"contextUsage":{"tokens":77}}"#))).unwrap();
+    assert_eq!(legacy.active_tokens, 77);
+    assert_eq!(legacy.context_reserve_tokens, None);
+    assert_eq!(legacy.pending_inbox_tokens, 0);
+
+    let meta = new_meta();
+    let clock = TestClock::new(100_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+
+    // 1. Human conversation PATCH validation stays completely untouched: no Bot zero-room
+    // reserve rejection and no Bot pending-inbox summation; original fixed 4,096 formula applies.
+    let human_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            ..Default::default()
+        },
+    );
+    let human_zero_room = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: human_id.clone(),
+            model: Some("human-zero-room".to_owned()),
+            context_window: Some(4_096),
+            max_tokens: Some(1_000),
+            active_context_tokens: Some(0),
+            pending_inbox_tokens: Some(100),
+            context_reserve_tokens: Some(999_999),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(human_zero_room.conversation.model.as_deref(), Some("human-zero-room"));
+    let human_over = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: human_id.clone(),
+            model: Some("human-over".to_owned()),
+            context_window: Some(4_096),
+            max_tokens: Some(1_000),
+            active_context_tokens: Some(1),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(human_over.status, 409);
+    assert_eq!(human_over.code, "context_exceeds_target_model_window");
+
+    // 2. Bot conversation enforces actual reserve, pending queued inputs, and prospective
+    // combined model + language reserve (33 tools, no SOUL, 16,384/8,192 + zh language).
+    let bot_id = create_bot(
+        &meta,
+        &clock,
+        &ids,
+        &RecordingTransport::default(),
+        CreateBotRequest {
+            name: "Reserve Bot".to_owned(),
+            slug: Some("reserve-bot".to_owned()),
+            description: None,
+            avatar: None,
+            soul_md: None,
+            preset: Some("proposer".to_owned()),
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: None,
+            block_unpriced_models: None,
+            project_ids: None,
+            enabled: Some(true),
+        },
+    )
+    .unwrap();
+    let bot_id = bot_id["bot"]["id"].as_str().unwrap().to_owned();
+    let bot_conv_id = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id),
+            ..Default::default()
+        },
+    );
+
+    // 200K context / 50K maxTokens with a Bot reserve of 12,288 tokens => 137,712 available input.
+    let exact = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("reserve-200k-exact".to_owned()),
+            active_context_tokens: Some(137_712),
+            context_reserve_tokens: Some(12_288),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        exact.conversation.model.as_deref(),
+        Some("reserve-200k-exact")
+    );
+    let over = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("reserve-200k-over".to_owned()),
+            active_context_tokens: Some(137_713),
+            context_reserve_tokens: Some(12_288),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(over.status, 409);
+    assert_eq!(over.code, "context_exceeds_target_model_window");
+
+    // Pending queued inputs are summed with active history for Bot PATCH validation.
+    let pending_exact = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("reserve-200k-pending-exact".to_owned()),
+            active_context_tokens: Some(137_700),
+            pending_inbox_tokens: Some(12),
+            context_reserve_tokens: Some(12_288),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        pending_exact.conversation.model.as_deref(),
+        Some("reserve-200k-pending-exact")
+    );
+    let pending_over = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("reserve-200k-pending-over".to_owned()),
+            active_context_tokens: Some(137_700),
+            pending_inbox_tokens: Some(13),
+            context_reserve_tokens: Some(12_288),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(pending_over.status, 409);
+    assert_eq!(pending_over.code, "context_exceeds_target_model_window");
+
+    // 16,384 context / 4,096 output with a 12,288 reserve leaves zero input room -> 400 budget error.
+    let tiny_err = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("tiny-16k-bot".to_owned()),
+            context_window: Some(16_384),
+            max_tokens: Some(4_096),
+            active_context_tokens: Some(0),
+            context_reserve_tokens: Some(12_288),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(tiny_err.status, 400);
+    assert_eq!(tiny_err.code, "prompt_budget_exceeded");
+
+    // Combined model + language PATCH prospective reserve: 33 tools + no SOUL + zh language =>
+    // reserve 8,230 tokens overflows 16,384 - 8,192 = 8,192 and is rejected before commit.
+    let combined_overflow = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("edge-16k-8k-overflow".to_owned()),
+            context_window: Some(16_384),
+            max_tokens: Some(8_192),
+            language: Some(Some("简体中文".to_owned())),
+            active_context_tokens: Some(0),
+            pending_inbox_tokens: Some(0),
+            context_reserve_tokens: Some(8_230),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(combined_overflow.status, 400);
+    assert_eq!(combined_overflow.code, "prompt_budget_exceeded");
+    assert_eq!(
+        do_cloud_conv_get(
+            &meta,
+            &CloudConvAccessRpcReq {
+                id: bot_conv_id.clone(),
+                ..Default::default()
+            }
+        )
+        .into_result()
+        .unwrap()
+        .conversation
+        .model
+        .as_deref(),
+        Some("reserve-200k-pending-exact"),
+        "rejected combined PATCH must not mutate persisted model"
+    );
+    // With the old 8,175 reserve the same model fits (16,367 <= 16,384).
+    let combined_fits = do_cloud_conv_patch(
+        &meta,
+        &cfg,
+        &clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: "u_test".to_owned(),
+            id: bot_conv_id.clone(),
+            model: Some("edge-16k-8k-fits".to_owned()),
+            context_window: Some(16_384),
+            max_tokens: Some(8_192),
+            active_context_tokens: Some(0),
+            pending_inbox_tokens: Some(0),
+            context_reserve_tokens: Some(8_175),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        combined_fits.conversation.model.as_deref(),
+        Some("edge-16k-8k-fits")
     );
 }

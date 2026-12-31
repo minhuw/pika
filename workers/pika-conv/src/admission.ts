@@ -19,6 +19,7 @@ import { sha256Hex, utf8ByteLength } from "./auth.ts";
 import { sanitizeWellFormed, validateRequestId } from "./limits.ts";
 import {
 	type AdmissionKind,
+	BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
 	BOT_PROMPT_BUDGET_TOKENS,
 	BYTE_COMPACTION_TRIGGER_BYTES,
 	type CloudModelDescriptor,
@@ -51,6 +52,7 @@ import {
 } from "./types.ts";
 
 export { IMAGE_TOKEN_COST_ESTIMATE };
+export { BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS };
 
 export const HOST_INTERNAL_RECEIPTS_SCHEMA = `CREATE TABLE IF NOT EXISTS host_internal_receipts (
 	producer TEXT NOT NULL,
@@ -309,39 +311,196 @@ export function estimatePendingInboxContextBytes(items: readonly InboxItem[]): n
 export const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS = 4_096;
 
 /**
+ * Computes available input tokens for a model after reserving output `maxTokens` and an explicit
+ * system-prompt reserve (Human default `4096`; Bot persona + selected tool schema cost).
+ */
+export function availableInputContextWindowWithReserve(
+	contextWindow: number,
+	maxTokens: number,
+	systemReserveTokens: number,
+): number {
+	const ctxWin = Number.isFinite(contextWindow) ? Math.max(0, Math.trunc(contextWindow)) : 0;
+	const maxOut = Number.isFinite(maxTokens) ? Math.max(0, Math.trunc(maxTokens)) : 0;
+	const reserve = Number.isFinite(systemReserveTokens)
+		? Math.max(0, Math.trunc(systemReserveTokens))
+		: CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS;
+	return Math.max(0, ctxWin - maxOut - reserve);
+}
+
+/**
  * Computes available input tokens for a model after reserving output `maxTokens` and
  * fixed `4096`-token system prompt headroom — matching Rust
  * `available_input_context_window(context_window, max_tokens)` exactly (RFC-010 P1-02).
  */
 export function availableInputContextWindow(contextWindow: number, maxTokens: number): number {
-	const ctxWin = Number.isFinite(contextWindow) ? Math.max(0, Math.trunc(contextWindow)) : 0;
-	const maxOut = Number.isFinite(maxTokens) ? Math.max(0, Math.trunc(maxTokens)) : 0;
-	return Math.max(0, ctxWin - maxOut - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS);
+	return availableInputContextWindowWithReserve(
+		contextWindow,
+		maxTokens,
+		CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS,
+	);
 }
 
 /**
- * Computes available input tokens for a model descriptor.
+ * Computes available input tokens for a model descriptor (Human fixed `4096` reserve).
  */
 export function availableContextTokens(modelMeta: CloudModelDescriptor): number {
 	return availableInputContextWindow(modelMeta.contextWindow, modelMeta.maxTokens);
+}
+
+export function availableContextTokensWithReserve(
+	modelMeta: CloudModelDescriptor,
+	systemReserveTokens: number,
+): number {
+	return availableInputContextWindowWithReserve(
+		modelMeta.contextWindow,
+		modelMeta.maxTokens,
+		systemReserveTokens,
+	);
+}
+
+export interface BotContextWindowBudget {
+	hasWindow: boolean;
+	ok: boolean;
+	contextWindow: number;
+	maxTokens: number;
+	reserveTokens: number;
+	headroomTokens: number;
+	availableInputTokens: number;
+}
+
+/**
+ * Model-aware Bot context-window admission check: reserves `maxTokens` plus the actual fixed
+ * persona tokens + actual selected tool schema tokens, and requires positive remaining headroom
+ * for active history, queued inputs, and the next message. Human conversations keep the fixed
+ * `4096` reserve untouched.
+ */
+export function evaluateBotContextWindowBudget(
+	modelMeta: CloudModelDescriptor | null,
+	reserveTokens: number,
+): BotContextWindowBudget {
+	const reserve = Number.isFinite(reserveTokens) ? Math.max(0, Math.trunc(reserveTokens)) : 0;
+	if (!modelMeta || !Number.isFinite(modelMeta.contextWindow) || modelMeta.contextWindow <= 0) {
+		return {
+			hasWindow: false,
+			ok: true,
+			contextWindow: 0,
+			maxTokens: 0,
+			reserveTokens: reserve,
+			headroomTokens: 0,
+			availableInputTokens: 0,
+		};
+	}
+	const contextWindow = Math.max(0, Math.trunc(modelMeta.contextWindow));
+	const maxTokens = Number.isFinite(modelMeta.maxTokens) ? Math.max(0, Math.trunc(modelMeta.maxTokens)) : 0;
+	const headroomTokens = contextWindow - maxTokens - reserve;
+	return {
+		hasWindow: true,
+		ok: headroomTokens > 0,
+		contextWindow,
+		maxTokens,
+		reserveTokens: reserve,
+		headroomTokens,
+		availableInputTokens: Math.max(0, headroomTokens),
+	};
+}
+
+export interface BotCompactionPolicyBudget {
+	reserveTokens: number;
+	keepRecentTokens: number;
+	backgroundTokens: number;
+	effectiveInputTokens: number;
+	triggerBudgetTokens: number;
+	blockingThresholdTokens: number;
+}
+
+/**
+ * Derives Pi Durable compaction settings for a Bot conversation from the effective available input
+ * budget `contextWindow - outputReserve - contextReserveTokens` instead of blind `16,384`/`20,000`
+ * defaults. Pi Durable compares its own `estimateContext` tokens (which include the persisted
+ * `pi.system` baseline) against `contextWindow - reserveTokens`, so `piSystemBaselineTokens` is
+ * added to the trigger budget to keep the blocking threshold aligned with the conservative Bot
+ * input budget.
+ */
+export function deriveBotCompactionPolicy(params: {
+	contextWindow: number;
+	maxTokens: number;
+	effectiveInputTokens: number;
+	piSystemBaselineTokens: number;
+}): BotCompactionPolicyBudget {
+	const nonNeg = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0);
+	const contextWindow = nonNeg(params.contextWindow);
+	const effectiveInputTokens = nonNeg(params.effectiveInputTokens);
+	const piSystemBaselineTokens = nonNeg(params.piSystemBaselineTokens);
+	const triggerBudgetTokens = Math.min(
+		Math.floor(effectiveInputTokens * 0.75),
+		Math.max(Math.floor(effectiveInputTokens * 0.25), effectiveInputTokens - 32_000),
+	);
+	const blockingThresholdTokens = piSystemBaselineTokens + triggerBudgetTokens;
+	const reserveTokens = Math.max(0, contextWindow - blockingThresholdTokens);
+	const keepRecentTokens = Math.min(
+		DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
+		Math.max(0, Math.floor(effectiveInputTokens * 0.25)),
+	);
+	const backgroundTokens = Math.min(32_768, Math.max(0, Math.floor(effectiveInputTokens * 0.125)));
+	return {
+		reserveTokens,
+		keepRecentTokens,
+		backgroundTokens,
+		effectiveInputTokens,
+		triggerBudgetTokens,
+		blockingThresholdTokens,
+	};
+}
+
+export function assertBotContextWindowInputRoom(
+	modelMeta: CloudModelDescriptor | null,
+	reserveTokens: number,
+): BotContextWindowBudget {
+	const budget = evaluateBotContextWindowBudget(modelMeta, reserveTokens);
+	if (budget.hasWindow && !budget.ok) {
+		throw new AdmissionError(
+			400,
+			"prompt_budget_exceeded",
+			`Model context window (${budget.contextWindow} est. tokens) cannot fit max output (${budget.maxTokens}) plus Bot system reserve (${budget.reserveTokens}: persona + selected tool schemas)`,
+			{
+				reason: "context_window_insufficient",
+				contextWindow: budget.contextWindow,
+				maxTokens: budget.maxTokens,
+				reserveTokens: budget.reserveTokens,
+				availableInputTokens: budget.availableInputTokens,
+				headroomTokens: budget.headroomTokens,
+			},
+		);
+	}
+	return budget;
 }
 
 export function assertFitsContextWindowTokens(
 	estimatedTokens: number,
 	modelMeta: CloudModelDescriptor | null,
 	existingTokens = 0,
+	systemReserveTokens = CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS,
 ): void {
 	if (!modelMeta || !Number.isFinite(modelMeta.contextWindow) || modelMeta.contextWindow <= 0) {
 		return;
 	}
 	const estTokens = Math.max(0, Math.trunc(estimatedTokens)) + Math.max(0, Math.trunc(existingTokens));
-	const available = availableContextTokens(modelMeta);
+	const available = availableInputContextWindowWithReserve(
+		modelMeta.contextWindow,
+		modelMeta.maxTokens,
+		systemReserveTokens,
+	);
 	if (estTokens > available) {
 		throw new AdmissionError(
 			413,
 			"message_exceeds_context_window",
 			`Estimated prompt tokens (${estTokens}) exceed model context window budget (${available})`,
-			{ estimatedTokens: estTokens, availableTokens: available, contextWindow: modelMeta.contextWindow },
+			{
+				estimatedTokens: estTokens,
+				availableTokens: available,
+				contextWindow: modelMeta.contextWindow,
+				systemReserveTokens,
+			},
 		);
 	}
 }
@@ -351,19 +510,29 @@ export function assertFitsContextWindow(
 	modelMeta: CloudModelDescriptor | null,
 	existingTokens = 0,
 	imageCount = 0,
+	systemReserveTokens = CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS,
 ): void {
-	assertFitsContextWindowTokens(estimatePromptTokens(utf8Bytes, imageCount), modelMeta, existingTokens);
+	assertFitsContextWindowTokens(
+		estimatePromptTokens(utf8Bytes, imageCount),
+		modelMeta,
+		existingTokens,
+		systemReserveTokens,
+	);
 }
 
 export function estimateActiveContextBytes(messages: readonly Message[]): number {
 	return utf8ByteLength(JSON.stringify(messages));
 }
 
-export function estimateActiveContextTokens(messages: readonly Message[]): number {
+export function estimateActiveContextTokens(
+	messages: readonly Message[],
+	opts?: { excludeSystemBaseline?: boolean },
+): number {
 	if (messages.length === 0) return 0;
 	let nonImageTextBytes = 0;
 	let imageCount = 0;
 	for (const msg of messages) {
+		if (opts?.excludeSystemBaseline === true && msg.role === "system") continue;
 		if (msg.role === "user") {
 			const m = measureContentForTokenEstimate(msg.content);
 			nonImageTextBytes += m.nonImageTextBytes;
@@ -675,6 +844,10 @@ export async function admitMessageAtomically(
 	msg: NormalizedPostMessage,
 	modelMeta: CloudModelDescriptor | null,
 	chordCtx: Context,
+	opts?: {
+		contextReserveTokens?: number;
+		activeContextTokens?: number;
+	},
 ): Promise<AdmitMessageResult> {
 	return conversation.commit(async (tx) => {
 		const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
@@ -717,7 +890,15 @@ export async function admitMessageAtomically(
 				`Canonical message wire size (${msg.canonicalWireBytes} B) exceeds ${MAX_USER_WIRE_BYTES} B limit`,
 			);
 		}
-		assertFitsContextWindowTokens(msg.estimatedTokens, modelMeta);
+		const contextReserveTokens = opts?.contextReserveTokens;
+		const activeContextTokens =
+			contextReserveTokens !== undefined ? Math.max(0, Math.trunc(opts?.activeContextTokens ?? 0)) : 0;
+		if (contextReserveTokens !== undefined) {
+			assertBotContextWindowInputRoom(modelMeta, contextReserveTokens);
+			assertFitsContextWindowTokens(msg.estimatedTokens, modelMeta, activeContextTokens, contextReserveTokens);
+		} else {
+			assertFitsContextWindowTokens(msg.estimatedTokens, modelMeta);
+		}
 
 		const inbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
 		const live = await tx.doc(LiveDoc, ROOT_CONVERSATION_ID);
@@ -735,7 +916,16 @@ export async function admitMessageAtomically(
 					"Combined pending inbox + new message exceeds 1.5 MiB placement ceiling",
 				);
 			}
-			assertFitsContextWindowTokens(estimateInboxItemsTokens(keptUserItems) + msg.estimatedTokens, modelMeta);
+			if (contextReserveTokens !== undefined) {
+				assertFitsContextWindowTokens(
+					estimateInboxItemsTokens(keptUserItems) + msg.estimatedTokens,
+					modelMeta,
+					activeContextTokens,
+					contextReserveTokens,
+				);
+			} else {
+				assertFitsContextWindowTokens(estimateInboxItemsTokens(keptUserItems) + msg.estimatedTokens, modelMeta);
+			}
 		} else {
 			// Will queue into `pi.inbox`: single queued item must fit <= 512 KiB encoded!
 			const estItem = {
@@ -750,6 +940,15 @@ export async function admitMessageAtomically(
 					413,
 					"queued_message_too_large",
 					`Queued message (${itemBytes} B) exceeds ${MAX_QUEUED_ITEM_BYTES} B limit`,
+				);
+			}
+			if (contextReserveTokens !== undefined) {
+				const queuedUserItems = inbox.items.filter((i) => i.mode !== "write");
+				assertFitsContextWindowTokens(
+					estimateInboxItemsTokens(queuedUserItems) + msg.estimatedTokens,
+					modelMeta,
+					activeContextTokens,
+					contextReserveTokens,
 				);
 			}
 		}
@@ -890,18 +1089,26 @@ const VALID_TRIGGER_KINDS = new Set<TriggerKind>([
 
 const VALID_TRUST_CLASSES = new Set<TrustClass>(["owner_trusted", "untrusted_external"]);
 
+export type BotPromptBudgetFailureReason = "persona_budget_exceeded" | "schema_budget_exceeded";
+
 export type BotPromptBudgetOutcome =
 	| {
 			ok: true;
 			fixedTokens: number;
+			limitTokens: number;
+			schemaTokens: number;
+			schemaLimitTokens: number;
 			remainingBytes: number;
 			pinnedMemory: string | undefined;
 			wasTruncated: boolean;
 	  }
 	| {
 			ok: false;
+			reason: BotPromptBudgetFailureReason;
 			fixedTokens: number;
 			limitTokens: number;
+			schemaTokens: number;
+			schemaLimitTokens: number;
 	  };
 
 function truncateUtf8Safe(text: string, maxBytes: number): string {
@@ -952,10 +1159,43 @@ function truncateUtf8Safe(text: string, maxBytes: number): string {
 	return `${cut}${marker}`;
 }
 
+export const PINNED_MEMORY_OPEN_TAG = "<pinned_memory>\n";
+export const PINNED_MEMORY_CLOSE_TAG = "\n</pinned_memory>\n\n";
+
+/** Shared exact pinned-memory message prefix used by both truncation math and content injection. */
+export function formatPinnedMemoryBlock(pinnedMemory: string): string {
+	return `${PINNED_MEMORY_OPEN_TAG}${pinnedMemory}${PINNED_MEMORY_CLOSE_TAG}`;
+}
+
+export const PINNED_MEMORY_WRAPPER_BYTES = utf8ByteLength(formatPinnedMemoryBlock(""));
+
 /**
- * Enforces the fixed `4,096`-token first-turn Bot prompt budget (RFC-014 §4.1):
- * - If `baseSystemPrompt + registeredToolSchemas + soulMd > 4,096` estimated tokens -> fail fast (`400 prompt_budget_exceeded`).
- * - Otherwise, pinned memory truncates first to fit the remaining token/byte allowance.
+ * Validates the selected tool schema declarations against their own `12,288` estimated-token
+ * ceiling (`BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS`), independent of the `4,096` persona/memory cap.
+ */
+export function checkBotFirstTurnSchemaBudget(toolSchemasBytes: number): {
+	ok: boolean;
+	schemaTokens: number;
+	limitTokens: number;
+} {
+	const schemaBytes = Number.isFinite(toolSchemasBytes) ? Math.max(0, Math.trunc(toolSchemasBytes)) : 0;
+	const schemaTokens = Math.ceil(schemaBytes / 3);
+	return {
+		ok: schemaTokens <= BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+		schemaTokens,
+		limitTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+	};
+}
+
+/**
+ * Enforces the separated first-turn Bot prompt budgets (RFC-014 §4.1):
+ * - Persona & memory allowance: `baseSystemPrompt + pinned language + SOUL.md + pinnedMemory`
+ *   must fit within `4,096` estimated tokens (exact section tags/delimiters included in the byte
+ *   inputs). Pinned memory truncates first to fit the remaining bytes (including the
+ *   `<pinned_memory>` wrapper); if base + language + SOUL alone exceed `4,096`, fails with
+ *   `persona_budget_exceeded`.
+ * - Tool schema ceiling: selected registered tool schemas must fit within `12,288` estimated
+ *   tokens (`BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS`), failing with `schema_budget_exceeded`.
  */
 export function checkBotFirstTurnPromptBudget(params: {
 	baseSystemBytes: number;
@@ -963,33 +1203,65 @@ export function checkBotFirstTurnPromptBudget(params: {
 	soulMdBytes: number;
 	pinnedMemory?: string;
 }): BotPromptBudgetOutcome {
-	const fixedBytes =
-		Math.max(0, Math.trunc(params.baseSystemBytes)) +
-		Math.max(0, Math.trunc(params.toolSchemasBytes)) +
-		Math.max(0, Math.trunc(params.soulMdBytes));
-	const fixedTokens = Math.ceil(fixedBytes / 3);
+	const baseBytes = Number.isFinite(params.baseSystemBytes) ? Math.max(0, Math.trunc(params.baseSystemBytes)) : 0;
+	const soulBytes = Number.isFinite(params.soulMdBytes) ? Math.max(0, Math.trunc(params.soulMdBytes)) : 0;
+	const personaFixedBytes = baseBytes + soulBytes;
+	const fixedTokens = Math.ceil(personaFixedBytes / 3);
+	const schemaBudget = checkBotFirstTurnSchemaBudget(params.toolSchemasBytes);
 	if (fixedTokens > BOT_PROMPT_BUDGET_TOKENS) {
 		return {
 			ok: false,
+			reason: "persona_budget_exceeded",
 			fixedTokens,
 			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+			schemaTokens: schemaBudget.schemaTokens,
+			schemaLimitTokens: schemaBudget.limitTokens,
 		};
 	}
-	const remainingBytes = Math.max(0, BOT_PROMPT_BUDGET_TOKENS * 3 - fixedBytes);
+	if (!schemaBudget.ok) {
+		return {
+			ok: false,
+			reason: "schema_budget_exceeded",
+			fixedTokens,
+			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+			schemaTokens: schemaBudget.schemaTokens,
+			schemaLimitTokens: schemaBudget.limitTokens,
+		};
+	}
+	const remainingBytes = Math.max(0, BOT_PROMPT_BUDGET_TOKENS * 3 - personaFixedBytes);
+	const availablePinnedContentBytes = Math.max(0, remainingBytes - PINNED_MEMORY_WRAPPER_BYTES);
 	if (params.pinnedMemory === undefined || params.pinnedMemory.length === 0) {
 		return {
 			ok: true,
 			fixedTokens,
+			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+			schemaTokens: schemaBudget.schemaTokens,
+			schemaLimitTokens: schemaBudget.limitTokens,
 			remainingBytes,
 			pinnedMemory: params.pinnedMemory,
 			wasTruncated: false,
 		};
 	}
 	const cleanPinned = sanitizeWellFormed(params.pinnedMemory);
-	if (utf8ByteLength(cleanPinned) <= remainingBytes) {
+	if (availablePinnedContentBytes <= 0) {
 		return {
 			ok: true,
 			fixedTokens,
+			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+			schemaTokens: schemaBudget.schemaTokens,
+			schemaLimitTokens: schemaBudget.limitTokens,
+			remainingBytes,
+			pinnedMemory: "",
+			wasTruncated: true,
+		};
+	}
+	if (utf8ByteLength(cleanPinned) <= availablePinnedContentBytes) {
+		return {
+			ok: true,
+			fixedTokens,
+			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+			schemaTokens: schemaBudget.schemaTokens,
+			schemaLimitTokens: schemaBudget.limitTokens,
 			remainingBytes,
 			pinnedMemory: cleanPinned,
 			wasTruncated: false,
@@ -998,8 +1270,11 @@ export function checkBotFirstTurnPromptBudget(params: {
 	return {
 		ok: true,
 		fixedTokens,
+		limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+		schemaTokens: schemaBudget.schemaTokens,
+		schemaLimitTokens: schemaBudget.limitTokens,
 		remainingBytes,
-		pinnedMemory: truncateUtf8Safe(cleanPinned, remainingBytes),
+		pinnedMemory: truncateUtf8Safe(cleanPinned, availablePinnedContentBytes),
 		wasTruncated: true,
 	};
 }
@@ -1247,6 +1522,8 @@ export async function admitInternalAtomically(
 		hostConvMinEpoch?: number;
 		nowMs: number;
 		contentOverride?: UserInput;
+		contextReserveTokens?: number;
+		activeContextTokens?: number;
 	},
 	chordCtx: Context,
 ): Promise<AdmitInternalResult> {
@@ -1333,7 +1610,15 @@ export async function admitInternalAtomically(
 				`Canonical message wire size (${canonicalWireBytes} B) exceeds ${MAX_USER_WIRE_BYTES} B limit`,
 			);
 		}
-		assertFitsContextWindowTokens(estimatedTokens, opts.modelMeta);
+		const contextReserveTokens = opts.contextReserveTokens;
+		const activeContextTokens =
+			contextReserveTokens !== undefined ? Math.max(0, Math.trunc(opts.activeContextTokens ?? 0)) : 0;
+		if (contextReserveTokens !== undefined) {
+			assertBotContextWindowInputRoom(opts.modelMeta, contextReserveTokens);
+			assertFitsContextWindowTokens(estimatedTokens, opts.modelMeta, activeContextTokens, contextReserveTokens);
+		} else {
+			assertFitsContextWindowTokens(estimatedTokens, opts.modelMeta);
+		}
 
 		const inbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
 		const live = await tx.doc(LiveDoc, ROOT_CONVERSATION_ID);
@@ -1349,7 +1634,24 @@ export async function admitInternalAtomically(
 					"Combined pending inbox + new internal admission exceeds 1.5 MiB placement ceiling",
 				);
 			}
-			assertFitsContextWindowTokens(estimateInboxItemsTokens(keptUserItems) + estimatedTokens, opts.modelMeta);
+			if (contextReserveTokens !== undefined) {
+				assertFitsContextWindowTokens(
+					estimateInboxItemsTokens(keptUserItems) + estimatedTokens,
+					opts.modelMeta,
+					activeContextTokens,
+					contextReserveTokens,
+				);
+			} else {
+				assertFitsContextWindowTokens(estimateInboxItemsTokens(keptUserItems) + estimatedTokens, opts.modelMeta);
+			}
+		} else if (contextReserveTokens !== undefined) {
+			const queuedUserItems = inbox.items.filter((i) => i.mode !== "write");
+			assertFitsContextWindowTokens(
+				estimateInboxItemsTokens(queuedUserItems) + estimatedTokens,
+				opts.modelMeta,
+				activeContextTokens,
+				contextReserveTokens,
+			);
 		}
 
 		// 4. Admit with explicit `onAbort: "keep"` before any table writes

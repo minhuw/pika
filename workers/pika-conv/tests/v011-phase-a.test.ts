@@ -26,6 +26,7 @@ import { setTestProviderStreamFactory } from "../src/provider.ts";
 import { type CloudToolHost, parseBotMemoryScopeKey } from "../src/tools.ts";
 import {
 	APPROVAL_DEFAULT_TTL_MS,
+	BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
 	BOT_PROMPT_BUDGET_TOKENS,
 	type CloudDataAccessMode,
 	type CloudModelDescriptor,
@@ -180,6 +181,7 @@ async function initConv(
 		paused?: boolean;
 		snapshotRev?: number;
 		docsService?: Fetcher;
+		modelMeta?: CloudModelDescriptor;
 	},
 ): Promise<DurableObjectStub> {
 	const nonce = opts?.nonce ?? `nonce-${convId}`;
@@ -188,6 +190,7 @@ async function initConv(
 	const trustClass = opts?.trustClass ?? "owner_trusted";
 	const projectId = opts?.projectId ?? null;
 	const botEpoch = opts?.botEpoch ?? 1;
+	const modelMeta = opts?.modelMeta ?? MODEL_META;
 	const tools = {
 		memory: true,
 		web: false,
@@ -216,13 +219,13 @@ async function initConv(
 				projectId,
 				soulMd: opts?.soulMd ?? null,
 				toolEffects: opts?.toolEffects ?? null,
-				provider: MODEL_META.provider,
-				model: MODEL_META.id,
+				provider: modelMeta.provider,
+				model: modelMeta.id,
 				snapshotRev: opts?.snapshotRev ?? 7,
 				thinking: "off",
 				serviceTier: "standard",
 				tools,
-				modelMeta: MODEL_META,
+				modelMeta,
 				magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
 			},
 		},
@@ -253,7 +256,7 @@ async function initConv(
 			allowedMemoryScopes: opts?.allowedMemoryScopes ?? undefined,
 			tools,
 			dataAccessMode,
-			modelMeta: MODEL_META,
+			modelMeta,
 		},
 	});
 	expect(resp.status).toBe(200);
@@ -1171,31 +1174,51 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 	});
 
 	it("InternalAdmissionInbox: enforces exact serialized 512 KiB cap (413) vs 429 inbox_full rollback leaving ZERO orphan receipt, plus 4,096-token Bot prompt budget", async () => {
-		// Unit boundary check for 4,096-token prompt budget & pinned memory truncation
+		// Unit boundary check for separated Bot first-turn budgets (4,096 persona/memory +
+		// 12,288 tool schema ceiling) & pinned memory truncation including wrapper delimiters.
 		expect(
 			checkBotFirstTurnPromptBudget({
 				baseSystemBytes: 288,
 				toolSchemasBytes: 4_000,
-				soulMdBytes: 8_000, // total = 12,288 B => exact 4,096 tokens
+				soulMdBytes: 12_000, // persona = 12,288 B => exact 4,096 tokens
 			}),
 		).toMatchObject({ ok: true, fixedTokens: BOT_PROMPT_BUDGET_TOKENS, remainingBytes: 0 });
 		expect(
 			checkBotFirstTurnPromptBudget({
 				baseSystemBytes: 289,
 				toolSchemasBytes: 4_000,
-				soulMdBytes: 8_000, // total = 12,289 B => 4,097 tokens -> exceed!
+				soulMdBytes: 12_000, // persona = 12,289 B => 4,097 tokens -> exceed!
 			}),
-		).toMatchObject({ ok: false, fixedTokens: 4_097, limitTokens: BOT_PROMPT_BUDGET_TOKENS });
+		).toMatchObject({
+			ok: false,
+			reason: "persona_budget_exceeded",
+			fixedTokens: 4_097,
+			limitTokens: BOT_PROMPT_BUDGET_TOKENS,
+		});
+		// Tool schemas have their own 12,288-token ceiling independent of the persona budget.
+		expect(
+			checkBotFirstTurnPromptBudget({
+				baseSystemBytes: 288,
+				toolSchemasBytes: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS * 3 + 1,
+				soulMdBytes: 8_000,
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "schema_budget_exceeded",
+			schemaTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS + 1,
+			schemaLimitTokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+		});
 		const trunc = checkBotFirstTurnPromptBudget({
 			baseSystemBytes: 1_000,
 			toolSchemasBytes: 1_000,
-			soulMdBytes: 10_000, // 12,000 B => 288 B remaining for pinned memory
+			soulMdBytes: 10_000, // persona = 11,000 B => 1,288 B remaining incl. <pinned_memory> wrapper (35 B)
 			pinnedMemory: "P".repeat(2_000),
 		});
 		expect(trunc.ok).toBe(true);
 		if (trunc.ok) {
 			expect(trunc.wasTruncated).toBe(true);
-			expect(utf8ByteLength(trunc.pinnedMemory!)).toBeLessThanOrEqual(288);
+			expect(trunc.remainingBytes).toBe(1_288);
+			expect(utf8ByteLength(trunc.pinnedMemory!)).toBeLessThanOrEqual(1_288 - 35);
 		}
 
 		// Oversized SOUL.md > 8,192 bytes rejected at init
@@ -1215,9 +1238,11 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(badSoulResp.status).toBe(400);
 		expect(await badSoulResp.json()).toMatchObject({ error: "soul_too_large" });
 
-		// Bot first-turn 400 prompt_budget_exceeded with 8 KiB SOUL + all tools enabled
+		// Separated budgets: 8 KiB SOUL + 13 tools fits persona (<= 4,096 tokens) and schema
+		// (<= 12,288 tokens), while a stored SOUL.md > 4,096 estimated tokens on its own still
+		// fails cleanly with 400 prompt_budget_exceeded (bypassing the save-time 8 KiB cap).
 		const budgetConvId = "cc_prompt_budg1";
-		await initConv(uid, budgetConvId, {
+		const budgetStub = await initConv(uid, budgetConvId, {
 			ownerKind: "bot_persistent",
 			botId: "bot_big_prompt",
 			botEpoch: 1,
@@ -1238,6 +1263,12 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 				agent_stop: "allow",
 			},
 		});
+		await runInDurableObject(budgetStub, (_i, state) => {
+			state.storage.sql.exec(
+				`UPDATE host_meta SET soul_md = ? WHERE singleton = 1`,
+				"S".repeat(12_289),
+			);
+		});
 		const overBudget = await signedFetch(uid, budgetConvId, "POST", "/__internal/admit", {
 			body: {
 				producer: "pika_schedule",
@@ -1250,7 +1281,10 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			},
 		});
 		expect(overBudget.status).toBe(400);
-		expect(await overBudget.json()).toMatchObject({ error: "prompt_budget_exceeded" });
+		expect(await overBudget.json()).toMatchObject({
+			error: "prompt_budget_exceeded",
+			reason: "persona_budget_exceeded",
+		});
 
 		// Exact 512 KiB serialized queued item cap (N = 524,288 passes; N+1 = 524,289 & JSON quote escaping -> 413!)
 		// + 429 inbox_full rollback leaving ZERO orphan receipt!
@@ -1460,6 +1494,9 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			ownerKind: "bot_persistent",
 			botId: "bot_896k",
 			botEpoch: 1,
+			// Large context window so the 2 x 460 KiB queued-input inbox byte cap (429) is
+			// exercised rather than the Bot model-aware context-window token limit (413).
+			modelMeta: { ...MODEL_META, id: "gpt-896k", contextWindow: 1_000_000 },
 		});
 		expect(
 			(
@@ -3978,7 +4015,7 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		await waitForStatus(uid, convPersist, "idle");
 	});
 
-	it("P1-1: first-turn owner_doc_batch narrows unfiltered 22-tool Proposer set to fit 4,096-token budget (Stage 1 & Stage 2) while oversized 8 KiB SOUL.md still fails 400 prompt_budget_exceeded", async () => {
+	it("P1-1: first-turn owner_doc_batch selects the full 22-tool Proposer set under separated 4,096 persona / 12,288 schema budgets while oversized stored SOUL >4,096 tokens still fails 400 prompt_budget_exceeded", async () => {
 		const uid = "alice";
 		const fakeDocs = {
 			fetch: async () => Response.json({ items: [] }),
@@ -4036,7 +4073,12 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			return s;
 		});
 
-		// Case 1 (Stage 1 narrowing): all 22 Proposer tools + compact SOUL.md + pinnedMemory -> narrows to 9 doc + 2 memory tools
+		const all22ToolNames = Object.keys(DEFAULT_PROPOSER_22_TOOL_EFFECTS).sort();
+		expect(all22ToolNames.length).toBe(22);
+
+		// Case 1: all 22 Proposer tools + compact SOUL.md + pinnedMemory -> separated schema ceiling
+		// (22 tools ≈ 17 KB ≈ 5.7K est. tokens <= 12,288) and persona budget both fit, so the full
+		// explicit 22-tool set is selected (no obsolete 4,096-token tool-schema narrowing).
 		const convStage1 = "cc_p1_doc_stg1";
 		await initConv(uid, convStage1, {
 			ownerKind: "bot_persistent",
@@ -4063,26 +4105,12 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitStage1.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
 		await waitForStatus(uid, convStage1, "idle");
 
-		expect(seenToolNamesByRun[0]).toEqual(
-			[
-				"document_comments",
-				"document_create",
-				"document_edit",
-				"document_list",
-				"document_output",
-				"document_picture",
-				"document_read",
-				"document_reply",
-				"document_script",
-				"memory_read",
-				"memory_save",
-			].sort(),
-		);
+		expect(seenToolNamesByRun[0]).toEqual(all22ToolNames);
 		expect(seenUserPrompts[0]).toContain("<pinned_memory>");
 		expect(seenUserPrompts[0]).toContain("Prefer concise bullet summaries.");
 
-		// Case 2 (Stage 2 narrowing): all 22 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
-		// Stage 1 (9 doc + 2 mem = ~10,426 B + 2,500 B SOUL > 12,288 B) still exceeds budget -> narrows to core 8 single-doc tools!
+		// Case 2: all 22 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
+		// fits the 4,096 persona allowance and 12,288 schema ceiling, selecting the full 22-tool set.
 		const convStage2 = "cc_p1_doc_stg2";
 		const realisticSoul = `${"Review specs carefully, preserve author voice, and verify every claim against source notes. ".repeat(28)}End.`;
 		expect(utf8ByteLength(realisticSoul)).toBeGreaterThan(2_200);
@@ -4112,30 +4140,26 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitStage2.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
 		await waitForStatus(uid, convStage2, "idle");
 
-		expect(seenToolNamesByRun[1]).toEqual(
-			[
-				"document_comments",
-				"document_edit",
-				"document_output",
-				"document_picture",
-				"document_read",
-				"document_reply",
-				"document_script",
-				"memory_read",
-			].sort(),
-		);
+		expect(seenToolNamesByRun[1]).toEqual(all22ToolNames);
 		expect(seenUserPrompts[1]).toContain("<pinned_memory>");
 		expect(seenUserPrompts[1]).toContain("keep section 3 terminology intact.");
 
-		// Case 3 (Oversized 8 KiB SOUL.md): EVEN after Stage 2 narrowing, 8 KiB SOUL + core doc tools exceeds 4,096 tokens -> 400 prompt_budget_exceeded!
+		// Case 3: an oversized stored SOUL.md (> 4,096 estimated tokens on its own) still fails
+		// cleanly with 400 prompt_budget_exceeded regardless of the separate schema ceiling.
 		const convOversize = "cc_p1_doc_over";
-		await initConv(uid, convOversize, {
+		const oversizeStub = await initConv(uid, convOversize, {
 			ownerKind: "bot_persistent",
 			botId: "bot_proposer_3",
 			botEpoch: 1,
 			soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
 			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
 			docsService: fakeDocs,
+		});
+		await runInDurableObject(oversizeStub, (_i, state) => {
+			state.storage.sql.exec(
+				`UPDATE host_meta SET soul_md = ? WHERE singleton = 1`,
+				"S".repeat(12_289),
+			);
 		});
 		const admitOversize = await signedFetch(uid, convOversize, "POST", "/__internal/admit", {
 			body: {
@@ -4150,7 +4174,10 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 			},
 		});
 		expect(admitOversize.status).toBe(400);
-		expect(await admitOversize.json()).toMatchObject({ error: "prompt_budget_exceeded" });
+		expect(await admitOversize.json()).toMatchObject({
+			error: "prompt_budget_exceeded",
+			reason: "persona_budget_exceeded",
+		});
 	});
 
 	it("P1-7: admits quote/backslash-heavy webhook envelopes whose doubly-escaped queued item fits <= 524,288 B and rejects > 524,288 B with 413 queued_message_too_large", async () => {

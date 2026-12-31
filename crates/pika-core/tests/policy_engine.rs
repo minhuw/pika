@@ -3,8 +3,9 @@
 
 use pika_core::policy::{
     ALL_BOT_PRESETS, ALL_CAPABILITIES, ALL_DECLARED_TOOLS, ALL_TRIGGER_KINDS,
-    CONVERSATION_RUNTIME_TOOLS, LOCAL_NODE_PROPOSE_TOOLS, LOCAL_NODE_READ_TOOLS,
-    PROMPT_BUDGET_RESERVE_TOKENS, SOUL_MD_MAX_BYTES, Actor, AdmissionKind, AgentControllerBinding,
+    BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS, CONVERSATION_RUNTIME_TOOLS, LOCAL_NODE_PROPOSE_TOOLS,
+    LOCAL_NODE_READ_TOOLS, PROMPT_BUDGET_RESERVE_TOKENS, SOUL_MD_MAX_BYTES, Actor, AdmissionKind,
+    AgentControllerBinding,
     AgentExecFloor, BotPreset, Capability, DocumentWriteMode, ExecutionOrigin, MemoryScopeKind,
     NodeCloudControlMode, PolicyContext, PolicyDomain, PolicyEffect, PolicyError, PolicyTarget,
     PrincipalUrn, PromptBudgetOutcome, RelayRoomAction, RelaySendTarget, ReplaySafety,
@@ -1297,8 +1298,9 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
     assert_eq!(estimate_tokens_conservative(12_288), 4_096);
     assert_eq!(estimate_tokens_conservative(12_289), 4_097);
 
-    // Exact 4,096 mandatory tokens (12,288 bytes) -> WithinBudget with 0 remaining pinned allowance.
-    let exact = check_prompt_budget(2_000, 2_096, 8_192, 500);
+    // Separated budgets: persona = base + SOUL (exact 4,096 tokens = 12,288 bytes) with 33 real
+    // Proposer tool schemas (24,309 bytes = 8,103 est. tokens <= 12,288 schema ceiling).
+    let exact = check_prompt_budget(2_000, 24_309, 10_288, 500);
     assert_eq!(
         exact,
         PromptBudgetOutcome::WithinBudget {
@@ -1314,8 +1316,8 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
     assert!(exact.is_within_budget());
     assert!(exact.into_result().is_ok());
 
-    // 4,097 mandatory tokens (12,289 bytes) -> PromptBudgetExceeded!
-    let exceeded = check_prompt_budget(2_001, 2_096, 8_192, 0);
+    // 4,097 persona tokens (12,289 bytes) -> PromptBudgetExceeded even with normal tool schemas!
+    let exceeded = check_prompt_budget(2_001, 24_309, 10_288, 0);
     assert_eq!(
         exceeded,
         PromptBudgetOutcome::PromptBudgetExceeded {
@@ -1328,38 +1330,127 @@ fn soul_md_8192_byte_boundary_and_4096_token_prompt_budget_boundary() {
     let err = exceeded.into_result().unwrap_err();
     assert_eq!(err.code(), "prompt_budget_exceeded");
 
-    // Partial mandatory usage: pinned fits cleanly without truncation.
+    // Tool schemas have their own 12,288-token ceiling: 36,864 B fits; +1 B fails cleanly.
+    assert!(check_prompt_budget(216, BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS * 3, 0, 0).is_within_budget());
+    let schema_exceeded = check_prompt_budget(216, BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS * 3 + 1, 0, 0);
+    assert_eq!(
+        schema_exceeded,
+        PromptBudgetOutcome::PromptBudgetExceeded {
+            mandatory_tokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS + 1,
+            budget_tokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+            mandatory_bytes: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS * 3 + 1,
+        }
+    );
+    assert_eq!(
+        schema_exceeded.into_result().unwrap_err().code(),
+        "prompt_budget_exceeded"
+    );
+    // 8 KiB SOUL (8,192 B) + base 216 B = 8,408 B -> 2,803 persona tokens (fits 4,096).
+    let soul8k = check_prompt_budget(216, 24_309, 8_192, 0);
+    assert_eq!(
+        soul8k,
+        PromptBudgetOutcome::WithinBudget {
+            mandatory_tokens: 2_803,
+            pinned_tokens: 0,
+            total_tokens: 2_803,
+            remaining_pinned_tokens: 1_293,
+            max_pinned_memory_bytes: 3_879,
+            allowed_pinned_memory_bytes: 0,
+            pinned_memory_truncated: false,
+        }
+    );
+
+    // Partial mandatory usage: persona = 6,000 B (2,000 tokens); pinned fits cleanly without truncation.
     let fits = check_prompt_budget(3_000, 3_000, 3_000, 3_000);
     assert_eq!(
         fits,
         PromptBudgetOutcome::WithinBudget {
-            mandatory_tokens: 3_000,
+            mandatory_tokens: 2_000,
             pinned_tokens: 1_000,
-            total_tokens: 4_000,
-            remaining_pinned_tokens: 1_096,
-            max_pinned_memory_bytes: 3_288,
+            total_tokens: 3_000,
+            remaining_pinned_tokens: 2_096,
+            max_pinned_memory_bytes: 6_288,
             allowed_pinned_memory_bytes: 3_000,
             pinned_memory_truncated: false,
         }
     );
 
     // Partial mandatory usage: oversized pinned memory is truncated to remaining allowance.
-    let truncated = check_prompt_budget(3_000, 3_000, 3_000, 5_000);
+    let truncated = check_prompt_budget(3_000, 3_000, 3_000, 7_000);
     assert_eq!(
         truncated,
         PromptBudgetOutcome::WithinBudget {
-            mandatory_tokens: 3_000,
-            pinned_tokens: 1_096,
+            mandatory_tokens: 2_000,
+            pinned_tokens: 2_096,
             total_tokens: 4_096,
-            remaining_pinned_tokens: 1_096,
-            max_pinned_memory_bytes: 3_288,
-            allowed_pinned_memory_bytes: 3_288,
+            remaining_pinned_tokens: 2_096,
+            max_pinned_memory_bytes: 6_288,
+            allowed_pinned_memory_bytes: 6_288,
             pinned_memory_truncated: true,
         }
     );
 
     // Overflow safety: usize::MAX never panics or wraps around.
     assert!(check_prompt_budget(usize::MAX, 100, 100, 100).is_exceeded());
+}
+
+#[test]
+fn proposer_owner_schedule_allow_ask_contract_matches_33_docs_24_nodocs() {
+    use PolicyEffect::{Allow, Ask, Deny};
+
+    let ctx = bot_ctx(
+        BotPreset::Proposer,
+        TriggerKind::OwnerSchedule,
+        Some("proj_A"),
+        &["proj_A"],
+    );
+    let map = resolve_conversation_tool_effects(&ctx, None);
+    assert_eq!(map.len(), CONVERSATION_RUNTIME_TOOLS.len());
+    assert_eq!(map.len(), 35);
+    assert_eq!(map["memory_forget"], Deny);
+    assert_eq!(map["document_edit"], Ask);
+    assert_eq!(map["document_script"], Ask);
+    assert_eq!(map["document_upload"], Allow);
+    assert_eq!(map["memory_save"], Ask);
+    assert_eq!(map["cloud_mcp_call"], Ask);
+    assert_eq!(map["agent_spawn"], Allow);
+    assert_eq!(map["agent_send"], Allow);
+    assert_eq!(map["agent_status"], Allow);
+    assert_eq!(map["agent_stop"], Allow);
+    let allow_or_ask: Vec<&str> = CONVERSATION_RUNTIME_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| matches!(map[*tool], Allow | Ask))
+        .collect();
+    assert_eq!(allow_or_ask.len(), 34);
+    assert!(!allow_or_ask.contains(&"memory_forget"));
+    // 9 registered `DOCUMENT_TOOLS` + 24 non-document tools = 33 with docs; 24 without docs
+    // (`document_upload` is allowed in the Rust map but not registered in `pika-conv`).
+    let doc_tools = [
+        "document_list",
+        "document_create",
+        "document_read",
+        "document_picture",
+        "document_script",
+        "document_edit",
+        "document_output",
+        "document_comments",
+        "document_reply",
+    ];
+    assert_eq!(
+        allow_or_ask
+            .iter()
+            .filter(|tool| doc_tools.contains(tool))
+            .count(),
+        9
+    );
+    assert_eq!(
+        allow_or_ask
+            .iter()
+            .filter(|tool| !doc_tools.contains(tool) && **tool != "document_upload")
+            .count(),
+        24
+    );
 }
 
 // ---------------------------------------------------------------------------

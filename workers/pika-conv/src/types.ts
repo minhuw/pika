@@ -64,6 +64,7 @@ export const APPROVAL_DEFAULT_TTL_MS = 24 * 60 * 60 * 1_000;
 export const WAIT_DEFAULT_TTL_MS = 60 * 60 * 1_000;
 export const WAIT_MAX_TTL_MS = 24 * 60 * 60 * 1_000;
 export const BOT_PROMPT_BUDGET_TOKENS = 4_096;
+export const BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS = 12_288;
 export const SOUL_MD_MAX_BYTES = 8_192;
 export const NODE_LIST_MAX_OUTPUT_BYTES = MAX_TOOL_OUTPUT_BYTES;
 export const NODE_LIST_RPC_TIMEOUT_MS = 10_000;

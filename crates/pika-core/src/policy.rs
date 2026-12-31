@@ -34,8 +34,13 @@ pub const USER_MEMORY_SCOPE: &str = "user";
 /// Save-time UTF-8 byte ceiling for `SOUL.md` (`RFC-014` §4.1, `400 soul_too_large`).
 pub const SOUL_MD_MAX_BYTES: usize = 8_192;
 
-/// Fixed conservative system-prompt token budget reserve (`RFC-014` §4.1, `RFC-010` P1-02).
+/// Fixed conservative persona & memory system-prompt token budget reserve (`RFC-014` §4.1,
+/// `RFC-010` P1-02).
 pub const PROMPT_BUDGET_RESERVE_TOKENS: usize = 4_096;
+
+/// Separate estimated-token ceiling for selected Bot first-turn tool schemas
+/// (`workers/pika-conv/src/types.ts` `BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS`).
+pub const BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS: usize = 12_288;
 
 /// Conservative bytes-per-token divisor (`ceil(utf8_bytes / 3)`), matching
 /// `workers/pika-conv/src/admission.ts`.
@@ -2965,21 +2970,21 @@ impl PromptBudgetOutcome {
     }
 }
 
-/// Checks `baseSystemPrompt + registeredToolSchemas + SOUL.md + pinned memory_notes` against the
-/// fixed `4,096`-token reserve using conservative `ceil(bytes / 3)` estimation (`RFC-014` §4.1).
+/// Checks the separated Bot first-turn prompt budgets using conservative `ceil(bytes / 3)`
+/// estimation (`RFC-014` §4.1, mirroring `workers/pika-conv/src/admission.ts`):
 ///
-/// - If `base + schemas + soul > 4,096` estimated tokens, fails fast with
-///   `PromptBudgetOutcome::PromptBudgetExceeded`.
-/// - Otherwise returns remaining token & byte allowance for pinned memory truncation.
+/// - Persona & memory allowance (`4,096` tokens): `baseSystemPrompt + pinned language + SOUL.md +
+///   pinned memory_notes`. Pinned memory truncates first; if `base + soul > 4,096` estimated
+///   tokens, fails fast with `PromptBudgetOutcome::PromptBudgetExceeded`.
+/// - Tool schema ceiling (`12,288` tokens): selected tool schema bytes must fit on their own,
+///   failing fast with `PromptBudgetOutcome::PromptBudgetExceeded` when exceeded.
 pub const fn check_prompt_budget(
     base_system_bytes: usize,
     tool_schemas_bytes: usize,
     soul_md_bytes: usize,
     pinned_memory_bytes: usize,
 ) -> PromptBudgetOutcome {
-    let mandatory_bytes = base_system_bytes
-        .saturating_add(tool_schemas_bytes)
-        .saturating_add(soul_md_bytes);
+    let mandatory_bytes = base_system_bytes.saturating_add(soul_md_bytes);
     let mandatory_tokens = estimate_tokens_conservative(mandatory_bytes);
 
     if mandatory_tokens > PROMPT_BUDGET_RESERVE_TOKENS {
@@ -2987,6 +2992,15 @@ pub const fn check_prompt_budget(
             mandatory_tokens,
             budget_tokens: PROMPT_BUDGET_RESERVE_TOKENS,
             mandatory_bytes,
+        };
+    }
+
+    let schema_tokens = estimate_tokens_conservative(tool_schemas_bytes);
+    if schema_tokens > BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS {
+        return PromptBudgetOutcome::PromptBudgetExceeded {
+            mandatory_tokens: schema_tokens,
+            budget_tokens: BOT_FIRST_TURN_SCHEMA_BUDGET_TOKENS,
+            mandatory_bytes: tool_schemas_bytes,
         };
     }
 

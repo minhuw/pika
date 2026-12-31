@@ -20,7 +20,7 @@ use pika_backend::routing::normalize_path;
 use pika_backend::split_rpc::{
     AttentionLookupRpcResp, CloudConvApprovalProjectionRpcReq, CloudConvApprovalSnapshotRpcReq,
     CloudConvApprovalSnapshotRpcResp, CloudConvLatchRpcReq, CloudLatchSource,
-    parse_conv_do_upstream_error,
+    ConvStatusContextWindow, parse_conv_do_upstream_error, parse_conv_status_context_window,
 };
 use pika_core::catalog::{
     BotAutomationV2Row, BotV2Row, BotWebhookOutboxRow, CloudAgentInboxRow,
@@ -210,6 +210,50 @@ pub fn check_cloud_conv_lifecycle_for_action(
 /// Parses and normalizes `POST /__internal/cloud-conv/latch` payloads from `workers/pika-conv`
 /// into [`CloudConvLatchRpcReq`], validating `conversationId` against the HMAC-authenticated
 /// `expected_conv_id` and mapping generic `"tool"` reasons to the mode's default latch source.
+/// Boxed local future used by [`fetch_conv_patch_context_window`] so the same preflight/status
+/// fallback logic runs on native tests and `wasm32` Edge Worker builds.
+pub type ConvPatchContextFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u16, Vec<u8>), ApiError>> + 'a>>;
+
+/// Fetches the `ConversationDO` context snapshot required by an owner `PATCH` with mixed-version
+/// compatibility:
+/// - Human conversations (no Bot reserve/language preflight needed) always use legacy
+///   `GET /status` directly and never call `/__internal/patch-preflight`.
+/// - Bot conversations call `POST /__internal/patch-preflight` with the prospective body; if an
+///   older Conv DO returns `404` for that route (Edge-only rollout or Conv rollback), fall back
+///   cleanly to legacy `GET /status`, parsing optional `contextReserveTokens`/`pendingInboxTokens`
+///   when present and defaulting cleanly when absent.
+pub async fn fetch_conv_patch_context_window<'a, F>(
+    is_bot_conversation: bool,
+    preflight_body: Value,
+    call_conv: F,
+) -> Result<ConvStatusContextWindow, ApiError>
+where
+    F: Fn(&'static str, &'static str, Option<Value>) -> ConvPatchContextFuture<'a>,
+{
+    let parse = |res: Result<(u16, Vec<u8>), ApiError>| match res {
+        Ok((st, bytes)) => parse_conv_status_context_window(Ok((st, bytes.as_slice()))),
+        Err(api) => parse_conv_status_context_window(Err(api)),
+    };
+    if !is_bot_conversation {
+        let res = call_conv("GET", "/status", None).await;
+        return parse(res);
+    }
+    let res = call_conv(
+        "POST",
+        "/__internal/patch-preflight",
+        Some(preflight_body),
+    )
+    .await;
+    match res {
+        Ok((404, _)) => {
+            let legacy = call_conv("GET", "/status", None).await;
+            parse(legacy)
+        }
+        other => parse(other),
+    }
+}
+
 pub fn parse_cloud_conv_latch_body(
     body: &[u8],
     expected_conv_id: &str,
@@ -1390,7 +1434,7 @@ pub(crate) mod wasm {
         build_cloud_models_response, check_config_sync_upstream_result, is_cloud_purge_confirmed,
         merge_cloud_conv_status, normalize_direct_provider_models_list,
         normalize_magpie_models_list, parse_cloud_memory_create_body,
-        parse_conv_do_upstream_error, parse_conv_status_active_context_tokens,
+        parse_conv_do_upstream_error,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
@@ -1414,6 +1458,7 @@ pub(crate) mod wasm {
         CloudAgentNodesRpcReq, CloudConvEdgeAction, DOCS_TO_EDGE_SCOPE_PREFIX,
         DocBatchAdmitResolveResp, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
         MAX_DOC_BATCH_ADMIT_BODY_BYTES, build_approval_approve_command,
+        fetch_conv_patch_context_window,
         build_approval_deny_command, build_attention_answer_admit_body,
         check_cloud_conv_lifecycle_for_action, classify_internal_admit_response,
         format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
@@ -2426,60 +2471,101 @@ pub(crate) mod wasm {
                 // P1-02 Bug 1a / P2 #4: When changing model, provider, contextWindow, or
                 // maxTokens, first verify lifecycle in PikaDO (so 400/404/410/409
                 // sealed/initializing never wake a phantom ConversationDO or masquerade as 503),
-                // then fetch live context tokens from ConversationDO `/status` and FAIL CLOSED
-                // (`503 cloud_conv_status_unavailable`) if `/status` errors or omits
-                // `contextUsage.tokens` — NEVER bypass the PikaDO available-window check!
-                let active_context_tokens = if patch_req.requires_context_window_check() {
-                    let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
-                        stub,
-                        uid,
-                        req_id,
-                        "/__internal/cloud-conv-get",
-                        &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
-                        64 * 1024,
-                    )
-                    .await
-                    {
-                        Ok(a) => a,
-                        Err(api) => return api_err_resp(api, req_id),
-                    };
-                    if let Err(api) = check_cloud_conv_lifecycle_for_action(
-                        access.conversation.lifecycle_state,
-                        CloudConvEdgeAction::Patch,
-                    ) {
-                        return api_err_resp(api, req_id);
-                    }
-                    let status_res = call_pika_conv_json(
-                        env,
-                        cfg,
-                        uid,
-                        conv_id,
-                        "GET",
-                        "/status",
-                        "",
-                        req_id,
-                        None,
-                        Some(Duration::from_secs(5)),
-                        64 * 1024,
-                    )
-                    .await;
-                    let parsed_tokens = match status_res {
-                        Ok((st, ref bytes)) => {
-                            parse_conv_status_active_context_tokens(Ok((st, bytes.as_slice())))
+                // then fetch prospective context tokens/reserve from ConversationDO
+                // `/__internal/patch-preflight` and FAIL CLOSED (`503 cloud_conv_status_unavailable`)
+                // if preflight errors or omits `activeContextTokens` — NEVER bypass the PikaDO
+                // available-window check!
+                let needs_context_check =
+                    patch_req.requires_context_window_check() || patch_req.language.is_some();
+                let (active_context_tokens, pending_inbox_tokens, context_reserve_tokens) =
+                    if needs_context_check {
+                        let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/cloud-conv-get",
+                            &CloudConvAccessRpcReq { id: conv_id.to_owned(), ..Default::default() },
+                            64 * 1024,
+                        )
+                        .await
+                        {
+                            Ok(a) => a,
+                            Err(api) => return api_err_resp(api, req_id),
+                        };
+                        if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                            access.conversation.lifecycle_state,
+                            CloudConvEdgeAction::Patch,
+                        ) {
+                            return api_err_resp(api, req_id);
                         }
-                        Err(api) => parse_conv_status_active_context_tokens(Err(api)),
+                        let is_bot_conversation = access.conversation.bot_id.is_some();
+                        let should_fetch = patch_req.requires_context_window_check()
+                            || (is_bot_conversation && patch_req.language.is_some());
+                        if !should_fetch {
+                            // Human language-only PATCH keeps its original validation path untouched.
+                            (None, None, None)
+                        } else {
+                            // Prospective preflight for Bot conversations (with legacy `/status`
+                            // fallback on 404); Human model PATCH uses legacy `GET /status` directly.
+                            let mut preflight_obj = serde_json::Map::new();
+                            if let Some(ref language) = patch_req.language {
+                                preflight_obj.insert("language".to_owned(), json!(language));
+                            }
+                            if let Some(ref tools) = patch_req.tools {
+                                preflight_obj.insert(
+                                    "tools".to_owned(),
+                                    serde_json::to_value(tools).unwrap_or(Value::Null),
+                                );
+                            }
+                            if let Some(data_access_mode) = patch_req.data_access_mode {
+                                preflight_obj.insert(
+                                    "dataAccessMode".to_owned(),
+                                    json!(data_access_mode),
+                                );
+                            }
+                            let preflight_body = Value::Object(preflight_obj);
+                            let snapshot = match fetch_conv_patch_context_window(
+                                is_bot_conversation,
+                                preflight_body,
+                                |method, path, body| {
+                                    Box::pin(async move {
+                                        call_pika_conv_json(
+                                            env,
+                                            cfg,
+                                            uid,
+                                            conv_id,
+                                            method,
+                                            path,
+                                            "",
+                                            req_id,
+                                            body.as_ref(),
+                                            Some(Duration::from_secs(5)),
+                                            64 * 1024,
+                                        )
+                                        .await
+                                    })
+                                },
+                            )
+                            .await
+                            {
+                                Ok(snapshot) => snapshot,
+                                Err(api) => return api_err_resp(api, req_id),
+                            };
+                            (
+                                Some(snapshot.active_tokens),
+                                Some(snapshot.pending_inbox_tokens),
+                                snapshot.context_reserve_tokens,
+                            )
+                        }
+                    } else {
+                        (None, None, None)
                     };
-                    match parsed_tokens {
-                        Ok(tokens) => Some(tokens),
-                        Err(api) => return api_err_resp(api, req_id),
-                    }
-                } else {
-                    None
-                };
 
                 patch_req.uid = uid.to_owned();
                 patch_req.id = conv_id.to_owned();
                 patch_req.active_context_tokens = active_context_tokens;
+                patch_req.pending_inbox_tokens = pending_inbox_tokens;
+                patch_req.context_reserve_tokens = context_reserve_tokens;
                 let patched: CloudConvPatchRpcResp = match call_do_cloud_rpc(
                     stub,
                     uid,

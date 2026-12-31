@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::WorkerHarness;
+use common::{WorkerHarness, body_str, json_body};
 use pika_backend::auth::{AuthMode, WorkerConfig};
 use pika_backend::cloud_auth::{
     CloudConvSecrets, HEADER_PROTO_WIRE, HmacDirection, build_hmac_signing_input,
@@ -45,7 +45,7 @@ use pika_backend::vault::{
 use pika_backend::ws_hub::{WsKind, on_ws_message};
 use pika_core::catalog::{
     self, CLOUD_NODE_ID, CloudConversationStatus, CloudDataAccessMode, CloudLifecycleState,
-    CloudListOrder, CloudNameSource, CloudPurgeResult, CloudSealManifest,
+    CloudListOrder, CloudNameSource, CloudOwnerKind, CloudPurgeResult, CloudSealManifest,
 };
 use pika_core::ingest::{Batch, CloudIngestCaller, IngestCaller, StreamBatch};
 use pika_core::mem_cap::MemOpClass;
@@ -4166,4 +4166,218 @@ fn cloud_magpie_quota_route_and_sanitized_builder() {
     let bad = build_cloud_magpie_quota_response(&json!({ "error": "nope" }), None, None, now_ms)
         .unwrap_err();
     assert_eq!(bad.status, 502);
+}
+
+
+#[tokio::test]
+async fn mixed_version_conv_do_404_preflight_falls_back_to_status_for_human_and_bot_patch() {
+    use pika_edge::cloud_edge::{ConvPatchContextFuture, fetch_conv_patch_context_window};
+
+    let mut h = WorkerHarness::new(cloud_cfg());
+    put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-mixed-version".to_owned()),
+            clear_api_key: false,
+        },
+    )
+    .unwrap();
+    let bot_resp = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({
+                "name": "Mixed Version Bot",
+                "slug": "mixed-version-bot",
+                "preset": "proposer",
+            }),
+        )
+        .await;
+    assert_eq!(bot_resp.status, 201, "create bot failed: {}", body_str(&bot_resp));
+    let bot_id = json_body(&bot_resp)["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cat = default_model_catalog();
+
+    let create_active = |req: CloudConvCreateRpcReq| {
+        let CloudConvCreateRpcResp::NeedsInit {
+            conversation,
+            init_nonce,
+            ..
+        } = do_cloud_conv_create(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &h.id_gen,
+            Some(&cat),
+            &req,
+        )
+        .into_result()
+        .unwrap()
+        else {
+            panic!("expected NeedsInit");
+        };
+        assert!(
+            do_cloud_conv_activate(
+                &h.meta,
+                &h.engine_cfg,
+                &h.clock,
+                &CloudConvActivateRpcReq {
+                    uid: req.uid,
+                    id: conversation.id.clone(),
+                    init_nonce,
+                },
+            )
+            .ok
+        );
+        conversation
+    };
+
+    let human_conv = create_active(CloudConvCreateRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        model: Some("gpt-4o".to_owned()),
+        ..Default::default()
+    });
+    let bot_conv = create_active(CloudConvCreateRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        model: Some("gpt-4o".to_owned()),
+        owner_kind: Some(CloudOwnerKind::BotPersistent),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    });
+
+    // Simulate an older Conv DO: `POST /__internal/patch-preflight` returns 404 while legacy
+    // `GET /status` returns 200 with only `activeContextTokens`.
+    let calls = std::cell::RefCell::new(Vec::<(String, String)>::new());
+    let legacy_call = |method: &'static str, path: &'static str, _body: Option<Value>| -> ConvPatchContextFuture<'static> {
+        calls.borrow_mut().push((method.to_owned(), path.to_owned()));
+        let response = match (method, path) {
+            ("POST", "/__internal/patch-preflight") => {
+                (404u16, br#"{"error":"not_found"}"#.to_vec())
+            }
+            ("GET", "/status") => (200u16, br#"{"activeContextTokens":0}"#.to_vec()),
+            _ => (500u16, br#"{"error":"unexpected_route"}"#.to_vec()),
+        };
+        Box::pin(async move { Ok(response) })
+    };
+
+    // 1. Human model PATCH uses legacy `GET /status` directly — NEVER calls preflight.
+    let human_snapshot = fetch_conv_patch_context_window(false, Value::Null, &legacy_call)
+        .await
+        .unwrap();
+    assert_eq!(human_snapshot.active_tokens, 0);
+    assert_eq!(human_snapshot.context_reserve_tokens, None);
+    assert_eq!(human_snapshot.pending_inbox_tokens, 0);
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[("GET".to_owned(), "/status".to_owned())],
+        "Human model PATCH must not call /__internal/patch-preflight"
+    );
+    let human_patch = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: human_conv.id.clone(),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            active_context_tokens: Some(human_snapshot.active_tokens),
+            pending_inbox_tokens: Some(human_snapshot.pending_inbox_tokens),
+            context_reserve_tokens: human_snapshot.context_reserve_tokens,
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        human_patch.conversation.model.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+
+    // 2. Bot model + language PATCH tries preflight, sees 404, falls back to legacy `/status`
+    //    and completes cleanly without 503.
+    calls.borrow_mut().clear();
+    let bot_snapshot = fetch_conv_patch_context_window(
+        true,
+        json!({ "language": "简体中文" }),
+        &legacy_call,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bot_snapshot.active_tokens, 0);
+    assert_eq!(bot_snapshot.context_reserve_tokens, None);
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            ("POST".to_owned(), "/__internal/patch-preflight".to_owned()),
+            ("GET".to_owned(), "/status".to_owned()),
+        ]
+    );
+    let bot_patch = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: bot_conv.id.clone(),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            language: Some(Some("简体中文".to_owned())),
+            active_context_tokens: Some(bot_snapshot.active_tokens),
+            pending_inbox_tokens: Some(bot_snapshot.pending_inbox_tokens),
+            context_reserve_tokens: bot_snapshot.context_reserve_tokens,
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        bot_patch.conversation.model.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(bot_patch.conversation.language.as_deref(), Some("简体中文"));
+
+    // 3. Fallback legacy status that DOES include optional reserve/pending fields parses them.
+    let legacy_with_fields = |method: &'static str, path: &'static str, _body: Option<Value>| -> ConvPatchContextFuture<'static> {
+        let response = if method == "POST" && path == "/__internal/patch-preflight" {
+            (404u16, br#"{"error":"not_found"}"#.to_vec())
+        } else if method == "GET" && path == "/status" {
+            (
+                200u16,
+                br#"{"activeContextTokens":5,"contextReserveTokens":8175,"pendingInboxTokens":3}"#.to_vec(),
+            )
+        } else {
+            (500u16, b"{}".to_vec())
+        };
+        Box::pin(async move { Ok(response) })
+    };
+    let parsed_fallback =
+        fetch_conv_patch_context_window(true, json!({}), &legacy_with_fields)
+            .await
+            .unwrap();
+    assert_eq!(parsed_fallback.active_tokens, 5);
+    assert_eq!(parsed_fallback.context_reserve_tokens, Some(8_175));
+    assert_eq!(parsed_fallback.pending_inbox_tokens, 3);
+
+    // 4. Non-404 preflight failures still fail closed with 503 (never silently bypassed).
+    let failing_preflight = |method: &'static str, path: &'static str, _body: Option<Value>| -> ConvPatchContextFuture<'static> {
+        let response = if method == "POST" && path == "/__internal/patch-preflight" {
+            (500u16, br#"{"error":"internal_error"}"#.to_vec())
+        } else {
+            (200u16, br#"{"activeContextTokens":0}"#.to_vec())
+        };
+        Box::pin(async move { Ok(response) })
+    };
+    let err = fetch_conv_patch_context_window(true, json!({}), &failing_preflight)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 503);
+    assert_eq!(err.code, "cloud_conv_status_unavailable");
 }
