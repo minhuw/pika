@@ -66,6 +66,8 @@ export interface Paths {
 	agentSessions: string;
 	spoolDir: string;
 	uploads: string;
+	/** Ephemeral post-HEAD draft snapshots for local file history (`$PIKA_NODE_HOME/draft-history`). */
+	draftHistoryDir: string;
 	leasesDir: string;
 	pendingUpgrade: string;
 	upgradeResult: string;
@@ -99,6 +101,7 @@ export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(
 		agentSessions: join(agentDir, "sessions"),
 		spoolDir: join(home, "pika"),
 		uploads: join(home, "uploads"),
+		draftHistoryDir: join(home, "draft-history"),
 		leasesDir: join(run, "leases"),
 		pendingUpgrade: join(run, "pending-upgrade.json"),
 		upgradeResult: join(run, "upgrade-result.json"),

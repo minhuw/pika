@@ -38,7 +38,7 @@ const GIT_CONCURRENCY = 8;
 // git
 
 interface GitResult { code: number | null; stdout: string; stderr: string }
-export interface GitBytesResult { code: number | null; errorCode?: string; message?: string; stdout: Buffer; stderr: Buffer }
+export interface GitBytesResult { code: number | null; errorCode?: string; timedOut?: boolean; message?: string; stdout: Buffer; stderr: Buffer }
 
 /** Host-Git hardening flags applied to every git invocation (RFC-013 §6.2): no hooks, no fsmonitor, no LFS smudge. */
 export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
@@ -50,10 +50,20 @@ export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
     "-c", "filter.lfs.required=false",
 ];
 
-/** The environment for git: no prompts, and nothing that points it at another repository than the cwd's. */
+/**
+ * The environment for git: no prompts, nothing that points it at another repository than the cwd's, and C-locale
+ * diagnostics (inherited LC_ALL is dropped) so stderr classification is locale-independent while UTF-8 path/content
+ * bytes stay intact (callers pair this with `-c core.quotepath=false`).
+ */
 export function gitEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {};
-    for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
+    for (const [name, value] of Object.entries(process.env)) {
+        if (name.startsWith("GIT_") || name === "LANG" || name === "LANGUAGE" || name.startsWith("LC_")) continue;
+        env[name] = value;
+    }
+    env.LANG = "C";
+    env.LC_MESSAGES = "C";
+    env.LANGUAGE = "C";
     env.GIT_TERMINAL_PROMPT = "0";
     env.GIT_LFS_SKIP_SMUDGE = "1";
     return env;
@@ -75,13 +85,14 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
     return hasHardening ? [...args] : [...HARDENED_GIT_CONFIG_ARGS, ...args];
 }
 
-/** Runs git with `gitEnv()`, returning raw stdout/stderr without rejecting. `code` is null when git could not run, timed out, or exceeded `maxBuffer`. */
+/** Runs git with `gitEnv()`, returning raw stdout/stderr without rejecting. `code` is null when git could not run, timed out, or exceeded `maxBuffer`; `timedOut` distinguishes a timeout kill from an ordinary failure. */
 export function execGit(args: string[], options: { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<GitBytesResult> {
     return new Promise(resolvePromise => {
         execFile("git", hardenedGitArgs(args), { env: options.env ?? gitEnv(), timeout: options.timeout ?? 10_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
             const code = error ? typeof error.code === "number" ? error.code : null : 0;
             const errorCode = error && typeof error.code === "string" ? error.code : undefined;
-            resolvePromise({ code, ...(errorCode ? { errorCode } : {}), ...(error ? { message: error.message } : {}), stdout, stderr });
+            const timedOut = Boolean(error && (error as { killed?: boolean }).killed === true && errorCode === undefined);
+            resolvePromise({ code, ...(errorCode ? { errorCode } : {}), ...(timedOut ? { timedOut } : {}), ...(error ? { message: error.message } : {}), stdout, stderr });
         });
     });
 }

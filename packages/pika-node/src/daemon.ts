@@ -410,6 +410,7 @@ export class Daemon {
 
 		this.files = new Files({
 			uploads: this.paths.uploads,
+			draftHistoryDir: this.paths.draftHistoryDir,
 			nodeHome: this.paths.home,
 			userHome: this.account.home,
 			maxJsonBytes: (peer) => this.effectiveProducerBudget(peer),

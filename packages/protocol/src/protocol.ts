@@ -38,6 +38,14 @@ export const LIMITS = {
 	maxReplacePaths: 1_000,
 	/** `git.status`: at most this many entries, tracked changes before untracked files. */
 	maxStatusEntries: 5_000,
+	/** `git.log`: at most this many commits per page (default 50). */
+	maxGitLogLimit: 200,
+	/** Local post-HEAD draft snapshots: per-file ring size, wire-safe single snapshot bytes, node-wide store bytes, and tracked-file cap. */
+	maxDraftSnapshotsPerFile: 100,
+	/** Raw snapshot cap matching `maxReadBytes`; the node also enforces the serialized `fs.draftRead` reply fits `producerJsonBudgetForFrame()`. */
+	maxDraftSnapshotBytes: 512 * KiB,
+	maxDraftStoreBytes: 32 * MiB,
+	maxDraftTrackedFiles: 500,
 	/** `checkouts.list` and `checkouts.changed`: at most this many checkouts, each with at most `maxWorktrees`. */
 	maxCheckouts: 512,
 	maxWorktrees: 256,
@@ -80,6 +88,11 @@ export const LIMITS = {
 	/** Shortest client fingerprint prefix `pika-node clients add` accepts, in hex characters. */
 	minFingerprintPrefix: 20,
 } as const;
+
+/** Default and maximum `git.log` page sizes, and the largest accepted cursor offset. */
+export const GIT_LOG_DEFAULT_LIMIT = 50;
+export const GIT_LOG_MAX_LIMIT = LIMITS.maxGitLogLimit;
+export const GIT_LOG_MAX_OFFSET = 1_000_000;
 
 /**
  * Maximum inner UTF-8 JSON byte length that can be sealed as an AES-256-GCM `rec` body (16-byte tag,
@@ -141,7 +154,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
  * (`browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`, `safe-write`, `dismiss-interruption`,
- * `file-review`, `fs-read-bytes`, `review-folder`, `magpie-images`) capability flags.
+ * `file-review`, `fs-read-bytes`, `review-folder`, `magpie-images`, `file-history`) capability flags.
  *
  * `safe-write`: `fs.write` keeps a symbolic link, and of two writes from the same content it accepts one. A client saves
  * a file by itself, without a key press of the owner, only where this is offered.
@@ -169,6 +182,9 @@ export type ErrorCode = typeof ERROR_CODES[number];
  *
  * `process-control`: the node answers `agent.process` (`stop`, `restart`, and a bounded, redacted `logs` tail) for a
  * managed process owned by the target agent's current session or one of its active child sessions.
+ *
+ * `file-history`: the node answers read-only `git.log`, accepts commit refs in `fs.gitShow`, and keeps ephemeral
+ * post-HEAD draft snapshots (`fs.draftList`, `fs.draftSnapshot`, `fs.draftRead`).
  */
 export const DOCUMENTS_CAPABILITY = "documents";
 export const MESSAGE_ID_CAPABILITY = "message-id";
@@ -180,10 +196,12 @@ export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
 export const MAGPIE_IMAGES_CAPABILITY = "magpie-images";
 /** Offered by nodes that answer capability-gated `agent.process` (`stop` / `restart` / bounded `logs`). */
 export const PROCESS_CONTROL_CAPABILITY = "process-control";
+/** Offered by nodes that answer `git.log`, commit-ref `fs.gitShow`, and post-HEAD draft snapshots. */
+export const FILE_HISTORY_CAPABILITY = "file-history";
 /** Advertised ONLY in owner E2E `welcome.capabilities` (never over `/api/node/ws` or Cloud control). */
 export const NODE_GC_CAPABILITY = "node-gc";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY, NODE_GC_CAPABILITY, PROCESS_CONTROL_CAPABILITY,
+	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY, NODE_GC_CAPABILITY, PROCESS_CONTROL_CAPABILITY, FILE_HISTORY_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -745,12 +763,81 @@ const encodingSchema = s.lit("utf8", "base64");
 export type Encoding = Infer<typeof encodingSchema>;
 const gitRefSchema = s.lit("HEAD", "index");
 export type GitRef = Infer<typeof gitRefSchema>;
+const COMMIT_FULL = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const gitCommitSchema = regexStr(/^[0-9a-fA-F]{7,40}$/);
+export const isGitCommit: Check = gitCommitSchema.check;
+const gitLogCursorSchema = s.str(v => typeof v === "string" && parseGitLogCursor(v) !== undefined);
+export const isGitLogCursor: Check = gitLogCursorSchema.check;
+/** Repository-relative path with `/` separators: never absolute, empty, `.` or `..`. */
+const gitRelPathSchema = s.str(v =>
+	typeof v === "string" && v.length > 0 && str(LIMITS.maxPathBytes).check(v) && !v.includes("\0") && !v.startsWith("/") &&
+	v.split("/").every(part => part !== "" && part !== "." && part !== ".."),
+);
+/** `fs.gitShow.pathAtCommit`: additionally rejects leading `-` options and `:` object-spec injection. */
+const gitShowPathAtCommitSchema = s.str(v =>
+	gitRelPathSchema.check(v) && !(v as string).startsWith("-") && !(v as string).includes(":"),
+);
+const draftIdSchema = regexStr(/^[0-9a-f]{16}$/);
+
+/** Formats a `git.log` cursor pinned to `headCommit` and `offset`. */
+export function formatGitLogCursor(headCommit: string, offset: number): string {
+	if (!COMMIT_FULL.test(headCommit) || !Number.isSafeInteger(offset) || offset < 0 || offset > GIT_LOG_MAX_OFFSET) {
+		throw new RangeError("invalid git.log cursor");
+	}
+	return `${headCommit}:${offset}`;
+}
+
+/** Parses a `git.log` cursor strictly; undefined when malformed or out of bounds. */
+export function parseGitLogCursor(cursor: string): { headCommit: string; offset: number } | undefined {
+	if (typeof cursor !== "string") return undefined;
+	const match = /^((?:[0-9a-f]{40}|[0-9a-f]{64})):(0|[1-9][0-9]*)$/.exec(cursor);
+	if (!match) return undefined;
+	const offset = Number(match[2]);
+	if (!Number.isSafeInteger(offset) || offset > GIT_LOG_MAX_OFFSET) return undefined;
+	return { headCommit: match[1]!, offset };
+}
 const signalSchema = s.lit("SIGTERM", "SIGHUP", "SIGINT", "SIGKILL");
 export type Signal = Infer<typeof signalSchema>;
 
 export interface GitStatusEntry { path: string; x: string; y: string; from?: string; conflict?: true; submodule?: true; indexHash?: string }
 /** `head` is the commit that is checked out without a branch. */
 export interface GitStatus { top: string; branch?: string; head?: string; entries: GitStatusEntry[]; truncated: boolean }
+
+/** One read-only Git history row; `timestamp` is Unix milliseconds and `path` is the path at that commit. */
+export interface GitLogEntry { commit: string; timestamp: number; author: string; subject: string; path: string }
+/** `ok` is always `true`: a path outside a Git work tree answers `inRepo: false` with no entries. */
+export interface GitLogResult { ok: true; inRepo: boolean; headCommit: string | null; entries: GitLogEntry[]; nextCursor?: string }
+/** One ephemeral post-HEAD draft snapshot. */
+export interface DraftEntry { id: string; timestamp: number; size: number; sha256: string; summary?: string; actor?: string }
+export interface DraftListResult { headCommit: string | null; drafts: DraftEntry[] }
+export interface DraftSnapshotResult { recorded: boolean; headCommit: string | null; draft?: DraftEntry }
+export interface DraftReadResult { content: string; timestamp: number; sha256: string; summary?: string; actor?: string }
+
+const gitLogEntrySchema = s.obj({
+	commit: regexStr(COMMIT_FULL), timestamp: time, author: singleLineStr(256), subject: singleLineStr(2048), path: gitRelPathSchema,
+});
+export const gitLogResultSchema = s.obj({
+	ok: s.lit(true), inRepo: s.bool, headCommit: s.nullable(regexStr(COMMIT_FULL)),
+	entries: s.arr(gitLogEntrySchema, LIMITS.maxGitLogLimit), nextCursor: s.opt(gitLogCursorSchema),
+});
+export const isGitLogResult: Check = gitLogResultSchema.check;
+export const draftEntrySchema = s.obj({
+	id: draftIdSchema, timestamp: time, size: int(0, LIMITS.maxDraftSnapshotBytes), sha256: hex64,
+	summary: s.opt(singleLineStr(200)), actor: s.opt(singleLineStr(120)),
+});
+export const draftListResultSchema = s.obj({
+	headCommit: s.nullable(regexStr(COMMIT_FULL)), drafts: s.arr(draftEntrySchema, LIMITS.maxDraftSnapshotsPerFile),
+});
+export const draftSnapshotResultSchema = s.obj({
+	recorded: s.bool, headCommit: s.nullable(regexStr(COMMIT_FULL)), draft: s.opt(draftEntrySchema),
+});
+export const draftReadResultSchema = s.obj({
+	content: str(LIMITS.maxDraftSnapshotBytes), timestamp: time, sha256: hex64,
+	summary: s.opt(singleLineStr(200)), actor: s.opt(singleLineStr(120)),
+});
+export const isDraftListResult: Check = draftListResultSchema.check;
+export const isDraftSnapshotResult: Check = draftSnapshotResultSchema.check;
+export const isDraftReadResult: Check = draftReadResultSchema.check;
 
 // Agent & conversation domain schemas
 const agentRunState = s.lit("idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued");
@@ -2866,7 +2953,19 @@ const requestSchemas = {
 	),
 	"fs.watch": byPath,
 	"fs.unwatch": s.obj({ watch: id }),
-	"fs.gitShow": s.obj({ path: absPath, ref: gitRefSchema }),
+	"fs.gitShow": s.obj(
+		{ path: absPath, ref: s.opt(gitRefSchema), commit: s.opt(gitCommitSchema), pathAtCommit: s.opt(gitShowPathAtCommitSchema) },
+		{ refine: m => !(m.commit !== undefined && m.ref !== undefined) && (m.pathAtCommit === undefined || m.commit !== undefined) },
+	),
+	"git.log": s.obj({ path: absPath, cursor: s.opt(gitLogCursorSchema), limit: s.opt(int(1, LIMITS.maxGitLogLimit)) }),
+	"fs.draftList": s.obj({ path: absPath }),
+	"fs.draftSnapshot": s.obj({
+		path: absPath,
+		content: s.opt(str(LIMITS.maxDraftSnapshotBytes)),
+		summary: s.opt(singleLineStr(200)),
+		actor: s.opt(singleLineStr(120)),
+	}),
+	"fs.draftRead": s.obj({ path: absPath, draftId: draftIdSchema }),
 	"fs.list": s.obj({ root: absPath, limit: s.opt(int(1, LIMITS.maxListEntries)) }),
 	"fs.search": s.obj({
 		root: absPath,
@@ -3180,6 +3279,10 @@ export interface Results {
 	"fs.watch": { watch: string };
 	"fs.unwatch": Empty;
 	"fs.gitShow": { encoding: Encoding; data: string };
+	"git.log": GitLogResult;
+	"fs.draftList": DraftListResult;
+	"fs.draftSnapshot": DraftSnapshotResult;
+	"fs.draftRead": DraftReadResult;
 	"fs.list": { paths: string[]; truncated: boolean; source: "git" | "walk"; realRoot?: string };
 	"fs.search": FsSearchResult;
 	"fs.replace": FsReplaceResult;

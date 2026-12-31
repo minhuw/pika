@@ -14,6 +14,8 @@ import {
 	isCheckout, isCloneUrl, isConversationTools, isGcKind, isGcReason, isGcRunStatus, isGcState, isImagesGenerateResult, isImagesListModelsResult, isImagesReadResult, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
 	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, MAGPIE_IMAGES_CAPABILITY, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, NODE_GC_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
+	FILE_HISTORY_CAPABILITY, formatGitLogCursor, parseGitLogCursor, GIT_LOG_DEFAULT_LIMIT, GIT_LOG_MAX_LIMIT, GIT_LOG_MAX_OFFSET,
+	isGitCommit, isGitLogCursor, isGitLogResult, isDraftListResult, isDraftSnapshotResult, isDraftReadResult,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	PROCESS_CONTROL_ACTIONS, PROCESS_CONTROL_CAPABILITY, PROCESS_CONTROL_DEFAULT_TAIL_BYTES, PROCESS_CONTROL_MAX_TAIL_BYTES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
@@ -466,7 +468,7 @@ describe("checkouts", () => {
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
 			"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1", "node-gc", "process-control",
+			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1", "node-gc", "process-control", "file-history",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -2954,6 +2956,149 @@ describe("unified AttentionItem projection & attention_updated frames", () => {
 		], [
 			{ action: "invalid" },
 			{},
+		]);
+	});
+});
+
+describe("file history (git.log, commit fs.gitShow, draft snapshots)", () => {
+	it("advertises file-history and validates git.log requests and cursors", () => {
+		expect(FILE_HISTORY_CAPABILITY).toBe("file-history");
+		expect(CAPABILITIES).toContain(FILE_HISTORY_CAPABILITY);
+		expect(GIT_LOG_DEFAULT_LIMIT).toBe(50);
+		expect(GIT_LOG_MAX_LIMIT).toBe(200);
+		expect(LIMITS.maxDraftSnapshotBytes).toBe(512 * 1024);
+		expect(LIMITS.maxDraftStoreBytes).toBe(32 * 1024 * 1024);
+		expect(LIMITS.maxDraftTrackedFiles).toBe(500);
+		const head = "a".repeat(40);
+		const head256 = "b".repeat(64);
+		expect(formatGitLogCursor(head, 50)).toBe(`${head}:50`);
+		expect(parseGitLogCursor(`${head}:50`)).toEqual({ headCommit: head, offset: 50 });
+		expect(parseGitLogCursor(`${head256}:0`)).toEqual({ headCommit: head256, offset: 0 });
+		for (const bad of [
+			"", `${head}`, `${head}:`, `${head}:-1`, `${head}:01`, `${head}:1.5`, `${head.toUpperCase()}:0`,
+			`${"a".repeat(39)}:0`, `${head}:${GIT_LOG_MAX_OFFSET + 1}`,
+		]) {
+			expect(isGitLogCursor(bad), bad).toBe(false);
+			expect(parseGitLogCursor(bad), bad).toBeUndefined();
+		}
+		expect(isGitLogCursor(`${head}:${GIT_LOG_MAX_OFFSET}`)).toBe(true);
+		expect(() => formatGitLogCursor("abc", 0)).toThrow();
+		expect(() => formatGitLogCursor(head, -1)).toThrow();
+		expectParsed(parseClientMessage, [
+			{ type: "git.log", id: "gl1", path: "/repo/a.txt" },
+			{ type: "git.log", id: "gl2", path: "/repo/a.txt", limit: 1 },
+			{ type: "git.log", id: "gl3", path: "/repo/a.txt", limit: GIT_LOG_MAX_LIMIT, cursor: `${head}:50` },
+			{ type: "git.log", id: "gl4", path: "/repo/a.txt", cursor: `${head256}:0` },
+		], [
+			{ type: "git.log", id: "gl5", path: "/repo/a.txt", limit: 0 },
+			{ type: "git.log", id: "gl5", path: "/repo/a.txt", limit: GIT_LOG_MAX_LIMIT + 1 },
+			{ type: "git.log", id: "gl5", path: "/repo/a.txt", cursor: "main:0" },
+			{ type: "git.log", id: "gl5", path: "/repo/a.txt", cursor: `${head}:01` },
+			{ type: "git.log", id: "gl5", path: "/repo/a.txt", cursor: `${head}:${GIT_LOG_MAX_OFFSET + 1}` },
+			{ type: "git.log", id: "gl5", path: "relative/a.txt" },
+			{ type: "git.log", id: "gl5" },
+		]);
+	});
+
+	it("validates fs.gitShow commit refs, strict commit SHAs, and safe pathAtCommit", () => {
+		expect(isGitCommit("abc1234")).toBe(true);
+		expect(isGitCommit("A".repeat(40))).toBe(true);
+		expectPred(isGitCommit, ["abc1234", "0123456789abcdef0123456789abcdef01234567"], [
+			"abc123", "a".repeat(41), "main", "-n1", "--exec=touch /tmp/x", "abc123g", "", "a".repeat(40) + "\n",
+		]);
+		expectParsed(parseClientMessage, [
+			{ type: "fs.gitShow", id: "gs1", path: "/repo/a.txt" },
+			{ type: "fs.gitShow", id: "gs2", path: "/repo/a.txt", ref: "HEAD" },
+			{ type: "fs.gitShow", id: "gs3", path: "/repo/a.txt", ref: "index" },
+			{ type: "fs.gitShow", id: "gs4", path: "/repo/a.txt", commit: "abc1234" },
+			{ type: "fs.gitShow", id: "gs5", path: "/repo/a.txt", commit: "A".repeat(40), pathAtCommit: "old/dir name.txt" },
+		], [
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", ref: "main" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "main" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "-n1" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "--exec=touch /tmp/x" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc123" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "a".repeat(41) },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", ref: "HEAD" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", pathAtCommit: "a.txt" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "../secret" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "/etc/passwd" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "a//b" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "a/./b" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "-leading.txt" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "a:b" },
+			{ type: "fs.gitShow", id: "gs6", path: "/repo/a.txt", commit: "abc1234", pathAtCommit: "a\0b" },
+		]);
+	});
+
+	it("validates fs.draftList, fs.draftSnapshot, and fs.draftRead requests", () => {
+		const draftId = "0123456789abcdef";
+		expectParsed(parseClientMessage, [
+			{ type: "fs.draftList", id: "dl1", path: "/repo/a.txt" },
+			{ type: "fs.draftSnapshot", id: "ds1", path: "/repo/a.txt" },
+			{ type: "fs.draftSnapshot", id: "ds2", path: "/repo/a.txt", content: "hello\n", summary: "Edited intro", actor: "You" },
+			{ type: "fs.draftSnapshot", id: "ds3", path: "/repo/a.txt", content: "x".repeat(LIMITS.maxDraftSnapshotBytes) },
+			{ type: "fs.draftRead", id: "dr1", path: "/repo/a.txt", draftId },
+		], [
+			{ type: "fs.draftList", id: "dl2", path: "relative/a.txt" },
+			{ type: "fs.draftSnapshot", id: "ds4", path: "/repo/a.txt", content: "x".repeat(LIMITS.maxDraftSnapshotBytes + 1) },
+			{ type: "fs.draftSnapshot", id: "ds4", path: "/repo/a.txt", content: "x".repeat(1024 * 1024) },
+			{ type: "fs.draftSnapshot", id: "ds4", path: "/repo/a.txt", summary: "two\nlines" },
+			{ type: "fs.draftSnapshot", id: "ds4", path: "/repo/a.txt", summary: "x".repeat(201) },
+			{ type: "fs.draftSnapshot", id: "ds4", path: "/repo/a.txt", actor: "x".repeat(121) },
+			{ type: "fs.draftRead", id: "dr2", path: "/repo/a.txt", draftId: "xyz" },
+			{ type: "fs.draftRead", id: "dr2", path: "/repo/a.txt", draftId: "0123456789abcde" },
+			{ type: "fs.draftRead", id: "dr2", path: "/repo/a.txt", draftId: "0123456789ABCDEF" },
+			{ type: "fs.draftRead", id: "dr2", path: "/repo/a.txt" },
+		]);
+		// The request envelope id stays the request id while `draftId` names the snapshot.
+		const parsed = parseClientMessage({ type: "fs.draftRead", id: "dr3", path: "/repo/a.txt", draftId });
+		expect(parsed).toMatchObject({ ok: true, message: { id: "dr3", draftId } });
+	});
+
+	it("validates git.log and draft result schemas", () => {
+		const commit = "a".repeat(40);
+		const entry = { id: "0123456789abcdef", timestamp: now, size: 12, sha256: "b".repeat(64), summary: "Edit", actor: "You" };
+		expectPred(isGitLogResult, [
+			{ ok: true, inRepo: false, headCommit: null, entries: [] },
+			{ ok: true, inRepo: true, headCommit: commit, entries: [{ commit, timestamp: now, author: "A U Thor", subject: "Initial", path: "src/a.txt" }], nextCursor: `${commit}:1` },
+			{ ok: true, inRepo: true, headCommit: commit, entries: [{ commit, timestamp: now, author: "A", subject: "Colon", path: "src/a:b.txt" }] },
+		], [
+			{ ok: false, inRepo: false, headCommit: null, entries: [] },
+			{ inRepo: false, headCommit: null, entries: [] },
+			{ ok: true, inRepo: true, headCommit: "abc", entries: [] },
+			{ ok: true, inRepo: true, headCommit: commit, entries: [{ commit, timestamp: now, author: "A", subject: "S", path: "../escape" }] },
+			{ ok: true, inRepo: true, headCommit: commit, entries: [], nextCursor: "main:0" },
+			{ ok: true, inRepo: true, headCommit: commit, entries: [{ commit: "abc", timestamp: now, author: "A", subject: "S", path: "a" }] },
+		]);
+		expectPred(isDraftListResult, [
+			{ headCommit: null, drafts: [] },
+			{ headCommit: commit, drafts: [entry] },
+		], [
+			{ headCommit: "main", drafts: [] },
+			{ headCommit: null, drafts: [{ ...entry, id: "bad" }] },
+			{ headCommit: null, drafts: [{ ...entry, sha256: "xyz" }] },
+			{ headCommit: null, drafts: [{ ...entry, size: LIMITS.maxDraftSnapshotBytes + 1 }] },
+			{ headCommit: null, drafts: [{ ...entry, summary: "x".repeat(201) }] },
+		]);
+		expectPred(isDraftSnapshotResult, [
+			{ recorded: false, headCommit: null },
+			{ recorded: false, headCommit: commit, draft: entry },
+			{ recorded: true, headCommit: commit, draft: entry },
+		], [
+			{ recorded: "yes", headCommit: null },
+			{ headCommit: null },
+			{ recorded: true, headCommit: commit, draft: { ...entry, timestamp: -1 } },
+		]);
+		expectPred(isDraftReadResult, [
+			{ content: "hello\n", timestamp: now, sha256: "c".repeat(64) },
+			{ content: "hello\n", timestamp: now, sha256: "c".repeat(64), summary: "Edit", actor: "You" },
+		], [
+			{ content: "hello\n", timestamp: now },
+			{ content: "hello\n", timestamp: -1, sha256: "c".repeat(64) },
+			{ content: "hello\n", timestamp: now, sha256: "bad" },
+			{ content: "hello\n", timestamp: now, sha256: "c".repeat(64), actor: "x".repeat(121) },
 		]);
 	});
 });

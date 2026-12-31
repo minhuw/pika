@@ -7,15 +7,18 @@ import { createHash, randomBytes, type Hash } from "node:crypto";
 import { constants, existsSync, renameSync, statSync, watch as watchPath, type BigIntStats, type FSWatcher } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
-import { configuredFilterArgs, execGit, gitEnv, hardenedGitArgs } from "./checkouts.ts";
+import { configuredFilterArgs, execGit, gitEnv, hardenedGitArgs, type GitBytesResult } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
+import { DraftHistory, type DraftHead } from "./draft-history.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import type { FffHost } from "./fff-host.ts";
 import { replaceInFiles, searchFiles } from "./search.ts";
 import { assertAllowedNodePath, resolveRealPathForPolicy, type PathPolicyOptions } from "./store.ts";
 import {
-    fromBase64Url, LATEX_LIMITS, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
-    type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
+    formatGitLogCursor, fromBase64Url, GIT_LOG_DEFAULT_LIMIT, GIT_LOG_MAX_OFFSET, LATEX_LIMITS, LIMITS, parseGitLogCursor,
+    producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
+    type DirEntry, type DraftListResult, type DraftReadResult, type DraftSnapshotResult, type Encoding, type Expected,
+    type GitLogEntry, type GitLogResult, type GitRef, type GitStatus, type GitStatusEntry, type Request, type Stat,
 } from "@pika/protocol/protocol";
 
 interface Watch {
@@ -45,6 +48,8 @@ export interface FilesOptions {
     fffHost?: FffHost;
     /** Optional override for ripgrep binary path (`null` skips `rg`, useful in tests). */
     rgPath?: string | null;
+    /** Ephemeral post-HEAD draft snapshot store (`$PIKA_NODE_HOME/draft-history`); defaults beside `uploads`. */
+    draftHistoryDir?: string;
     /** Optional test overrides for deterministic watch concurrency & rename-rearm testing. */
     statFn?: typeof stat;
     watchFn?: typeof watchPath;
@@ -131,7 +136,7 @@ function encodeContent(
 }
 
 async function gitTopLevel(dir: string, subject = dir): Promise<string> {
-    const result = await execGit(["-C", dir, "rev-parse", "--show-toplevel"], { timeout: 5_000 });
+    const result = await execGit(["-c", "core.quotepath=false", "--no-optional-locks", "-C", dir, "rev-parse", "--show-toplevel"], { timeout: 5_000 });
     if (result.code !== 0) throw new NodeError("not_found", `${subject} is not in a git work tree`);
     try { return await realpath(result.stdout.toString("utf8").trim()); }
     catch { throw new NodeError("not_found", `${subject} is not in a git work tree`); }
@@ -374,8 +379,143 @@ async function streamGitNul(
 
 const day = (now: Date): string => `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 
+const GIT_COMMIT_RE = /^[0-9a-fA-F]{7,40}$/;
+const GIT_FULL_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MAX_STREAM_GIT_LOG_BYTES = 16 * 1024 * 1024;
+const MAX_GIT_LOG_AUTHOR_CHARS = 256;
+const MAX_GIT_LOG_SUBJECT_CHARS = 2048;
+const DRAFT_ID_RE = /^[0-9a-f]{16}$/;
+
+type GitTopProbe =
+    | { kind: "repo"; top: string }
+    | { kind: "none" }
+    | { kind: "error"; message: string };
+type GitRepoProbe =
+    | { kind: "repo"; top: string; rel: string }
+    | { kind: "none" }
+    | { kind: "error"; message: string };
+type GitHeadProbe =
+    | { kind: "commit"; sha: string }
+    | { kind: "none" }
+    | { kind: "error"; message: string };
+
+function gitFailureMessage(label: string, result: GitBytesResult): string {
+    if (result.timedOut) return `${label} timed out`;
+    if (result.errorCode) return `${label} failed: ${result.message ?? result.errorCode}`;
+    const stderr = result.stderr.toString("utf8").trim();
+    return `${label} failed: ${stderr || result.message || (result.code === null ? "git did not run" : `git exited with ${result.code}`)}`;
+}
+
+/** Repository-relative path (`/` separated): never absolute, empty, `.` or `..`, leading `-`, or `:` object-spec injection. */
+function checkRepoRelPath(value: string): string {
+    if (
+        typeof value !== "string" || value.length === 0 || value.length > LIMITS.maxPathBytes ||
+        value.includes("\0") || value.startsWith("/") || value.startsWith("-") || value.includes(":") ||
+        value.split("/").some(part => part === "" || part === "." || part === "..")
+    ) {
+        throw new NodeError("invalid", "invalid repository path");
+    }
+    return value;
+}
+
+const cleanGitLogText = (value: string, max: number): string => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, max);
+
+/**
+ * Parses `git log --follow --format=%x1e%H%x00%ct%x00%an%x00%s --name-status -z` records incrementally so the child
+ * can be stopped as soon as the requested page (plus one look-ahead row) is complete. Each commit's `path` is its
+ * path at that commit (the rename destination for `R`/`C` records).
+ */
+function createGitLogParser(options: { offset: number; limit: number; fallbackPath: string }) {
+    const entries: GitLogEntry[] = [];
+    let seen = 0;
+    let done = false;
+    let stage: "idle" | "ct" | "author" | "subject" | "entries" | "oldPath" | "newPath" = "idle";
+    let commit: string | undefined;
+    let timestamp: number | undefined;
+    let author: string | undefined;
+    let subject: string | undefined;
+    let pathAtCommit: string | undefined;
+    let lastPath: string | undefined;
+
+    const finalize = (): void => {
+        if (commit === undefined) return;
+        const sha = commit;
+        const ct = timestamp ?? 0;
+        const who = cleanGitLogText(author ?? "", MAX_GIT_LOG_AUTHOR_CHARS);
+        const what = cleanGitLogText(subject ?? "", MAX_GIT_LOG_SUBJECT_CHARS);
+        const path = pathAtCommit ?? lastPath ?? options.fallbackPath;
+        commit = undefined;
+        timestamp = undefined;
+        author = undefined;
+        subject = undefined;
+        pathAtCommit = undefined;
+        stage = "idle";
+        if (!GIT_FULL_RE.test(sha)) throw new NodeError("io", "unexpected git log commit id");
+        lastPath = path;
+        seen++;
+        if (seen <= options.offset) return;
+        entries.push({ commit: sha, timestamp: ct, author: who, subject: what, path });
+        if (entries.length > options.limit) done = true;
+    };
+
+    const feed = (record: string): boolean => {
+        if (done) return false;
+        if (record.startsWith("\x1e")) {
+            if (stage === "entries") finalize();
+            else if (stage !== "idle") throw new NodeError("io", "unexpected git log record");
+            if (done) return false;
+            commit = record.slice(1);
+            stage = "ct";
+            return true;
+        }
+        switch (stage) {
+            case "idle":
+                throw new NodeError("io", "unexpected git log record");
+            case "ct": {
+                if (!/^[0-9]+$/.test(record)) throw new NodeError("io", "unexpected git log timestamp");
+                const seconds = Number(record);
+                if (!Number.isSafeInteger(seconds)) throw new NodeError("io", "unexpected git log timestamp");
+                timestamp = seconds * 1000;
+                stage = "author";
+                return true;
+            }
+            case "author":
+                author = record;
+                stage = "subject";
+                return true;
+            case "subject":
+                subject = record;
+                stage = "entries";
+                return true;
+            case "entries": {
+                const status = record.startsWith("\n") ? record.slice(1) : record;
+                if (!status || !/^[A-Z][0-9]*$/.test(status)) throw new NodeError("io", "unexpected git log status");
+                stage = status.startsWith("R") || status.startsWith("C") ? "oldPath" : "newPath";
+                return true;
+            }
+            case "oldPath":
+                stage = "newPath";
+                return true;
+            case "newPath":
+                if (pathAtCommit === undefined) pathAtCommit = record;
+                stage = "entries";
+                return true;
+        }
+    };
+
+    const finish = (): { entries: GitLogEntry[]; hasMore: boolean } => {
+        if (stage !== "idle" && stage !== "entries") throw new NodeError("io", "unexpected end of git log output");
+        if (stage === "entries") finalize();
+        const hasMore = entries.length > options.limit;
+        return { entries: entries.slice(0, options.limit), hasMore };
+    };
+
+    return { feed, finish };
+}
+
 export class Files {
     #options: FilesOptions;
+    #drafts: DraftHistory;
     #watches = new Map<string, Watch>();
     #pendingWatchCounts = new Map<Peer, number>();
     #closedPeers = new WeakSet<Peer>();
@@ -385,7 +525,14 @@ export class Files {
     /** The last write queued for each real path. */
     #writes = new Map<string, Promise<unknown>>();
 
-    constructor(options: FilesOptions) { this.#options = options; }
+    constructor(options: FilesOptions) {
+        this.#options = options;
+        this.#drafts = new DraftHistory({
+            dir: options.draftHistoryDir ?? join(dirname(options.uploads), "draft-history"),
+            headOf: (real, withBlob) => this.#draftHead(real, withBlob),
+            log: options.log,
+        });
+    }
 
     /** Active registered watches across all peers (useful for tests & diagnostics). */
     get activeWatchCount(): number { return this.#watches.size; }
@@ -424,7 +571,16 @@ export class Files {
             case "fs.readBytes": return this.readBytes(request.path, request.offset, request.length, request.root, budget, request.webPage);
             case "fs.write": return { stat: await this.write(request.path, decode(request.encoding, request.data), request.expected, request.mode) };
             case "fs.watch": return { watch: await this.watch(peer, request.path) };
-            case "fs.gitShow": return this.gitShow(request.path, request.ref, budget);
+            case "fs.gitShow": return request.commit !== undefined
+                ? this.gitShow(request.path, undefined, budget, {
+                    commit: request.commit,
+                    ...(request.pathAtCommit !== undefined ? { pathAtCommit: request.pathAtCommit } : {}),
+                })
+                : this.gitShow(request.path, request.ref ?? "HEAD", budget);
+            case "git.log": return this.gitLog(request.path, request.cursor, request.limit);
+            case "fs.draftList": return this.draftList(request.path);
+            case "fs.draftSnapshot": return this.draftSnapshot(request.path, request.content, request.summary, request.actor, budget);
+            case "fs.draftRead": return this.draftRead(request.path, request.draftId, budget);
             case "fs.list": return this.list(request.root, request.limit ?? LIST_DEFAULT, budget);
             case "fs.search": return this.#runPeerSearch(peer, (signal) =>
                 searchFiles(request, {
@@ -813,11 +969,102 @@ export class Files {
     // -----------------------------------------------------------------------------------------------------------
     // Git
 
+    /** Real path of `path`, or of its parent joined with its basename when a deleted file is absent. */
+    async #resolveReal(path: string): Promise<string> {
+        try { return await realpath(path); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            try { return join(await realpath(dirname(path)), basename(path)); }
+            catch (inner) {
+                if ((inner as NodeJS.ErrnoException).code === "ENOENT") throw new NodeError("not_found", `${path} does not exist`);
+                throw inner;
+            }
+        }
+    }
+
     /**
-     * A file's content at `HEAD` or in the index, for diffs. The path's real path must lie inside its repository's real
-     * top level, so a symlink cannot name another repository's file; a deleted file resolves through its parent.
+     * Real repository top level holding `dir`. `none` is reserved for git's definitive not-a-repository /
+     * not-a-work-tree answers; timeouts, spawn failures, and unrecognized failures return `error` so callers never
+     * mistake them for a non-Git path.
      */
-    async gitShow(path: string, ref: "HEAD" | "index", maxJsonBytes?: number): Promise<{ encoding: Encoding; data: string }> {
+    async #gitTop(dir: string): Promise<GitTopProbe> {
+        const result = await execGit(["-c", "core.quotepath=false", "--no-optional-locks", "-C", dir, "rev-parse", "--show-toplevel"], { timeout: 5_000, maxBuffer: 64 * 1024 });
+        if (result.timedOut || result.errorCode) {
+            return { kind: "error", message: gitFailureMessage("git rev-parse --show-toplevel", result) };
+        }
+        if (result.code === 0) {
+            const top = result.stdout.toString("utf8").trim();
+            if (!top) return { kind: "error", message: "git rev-parse --show-toplevel returned no path" };
+            try { return { kind: "repo", top: await realpath(top) }; }
+            catch (error) { return { kind: "error", message: `git rev-parse --show-toplevel returned an unusable path: ${(error as Error).message}` }; }
+        }
+        const lower = result.stderr.toString("utf8").trim().toLowerCase();
+        if (lower.includes("not a git repository") || lower.includes("this operation must be run in a work tree")) return { kind: "none" };
+        return { kind: "error", message: gitFailureMessage("git rev-parse --show-toplevel", result) };
+    }
+
+    /**
+     * Current `HEAD` commit of `top`. `none` is reserved for git's definitive unborn / unknown-revision answers; a
+     * timeout, spawn failure, or unrecognized git failure returns `error` so drafts are never purged by accident.
+     */
+    async #gitHead(top: string): Promise<GitHeadProbe> {
+        const result = await execGit(["-c", "core.quotepath=false", "--no-optional-locks", "-C", top, "rev-parse", "--verify", "HEAD"], { timeout: 5_000, maxBuffer: 4 * 1024 });
+        if (result.timedOut || result.errorCode) {
+            return { kind: "error", message: gitFailureMessage("git rev-parse HEAD", result) };
+        }
+        if (result.code === 0) {
+            const sha = result.stdout.toString("utf8").trim().toLowerCase();
+            if (!GIT_FULL_RE.test(sha)) return { kind: "error", message: "git rev-parse HEAD returned an invalid commit id" };
+            return { kind: "commit", sha };
+        }
+        const lower = result.stderr.toString("utf8").trim().toLowerCase();
+        if (
+            lower.includes("ambiguous argument 'head'") || lower.includes("ambiguous argument \"head\"") ||
+            lower.includes("needed a single revision") || lower.includes("unknown revision") || lower.includes("bad revision")
+        ) return { kind: "none" };
+        return { kind: "error", message: gitFailureMessage("git rev-parse HEAD", result) };
+    }
+
+    /** Repository top level and repo-relative path for a canonical file path. */
+    async #gitRepoFor(real: string): Promise<GitRepoProbe> {
+        const probe = await this.#gitTop(dirname(real));
+        if (probe.kind !== "repo") return probe;
+        const inside = relative(probe.top, real);
+        if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) throw new NodeError("outside_roots", `${real} is not inside ${probe.top}`);
+        return { kind: "repo", top: probe.top, rel: inside.split(sep).join("/") };
+    }
+
+    /** Current `HEAD` plus, when asked, the SHA-256 of the file's blob at `HEAD` (for draft dedup). */
+    async #draftHead(real: string, withBlob: boolean): Promise<DraftHead> {
+        const probe = await this.#gitTop(dirname(real));
+        if (probe.kind === "none") return { kind: "none" };
+        if (probe.kind === "error") return { kind: "error", message: probe.message };
+        const inside = relative(probe.top, real);
+        if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) {
+            return { kind: "error", message: `${real} is not inside ${probe.top}` };
+        }
+        const head = await this.#gitHead(probe.top);
+        if (head.kind !== "commit") return head;
+        if (!withBlob) return { kind: "commit", sha: head.sha };
+        const rel = inside.split(sep).join("/");
+        const blob = await execGit(["-c", "core.quotepath=false", "--no-optional-locks", "-C", probe.top, "cat-file", "blob", `${head.sha}:${rel}`], {
+            maxBuffer: LIMITS.maxDraftSnapshotBytes, timeout: 10_000,
+        });
+        if (blob.code === 0) return { kind: "commit", sha: head.sha, blobSha256: sha256(blob.stdout) };
+        return { kind: "commit", sha: head.sha };
+    }
+
+    /**
+     * A file's content at `HEAD` or in the index, for diffs, or at a historical commit (`commit`, with optional
+     * `pathAtCommit` for a pre-rename path). The path's real path must lie inside its repository's real top level, so
+     * a symlink cannot name another repository's file; a deleted file resolves through its parent.
+     */
+    async gitShow(
+        path: string,
+        ref: GitRef | undefined,
+        maxJsonBytes?: number,
+        commit?: { commit: string; pathAtCommit?: string },
+    ): Promise<{ encoding: Encoding; data: string }> {
         this.#assertAllowed(path);
         let real: string;
         try { real = await realpath(path); }
@@ -825,18 +1072,153 @@ export class Files {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             real = join(await realpath(dirname(path)), basename(path));
         }
-        const top = await gitTopLevel(dirname(real), path);
-        const inside = relative(top, real);
-        if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) throw new NodeError("outside_roots", `${path} is not inside ${top}`);
-        const object = `${ref === "HEAD" ? "HEAD" : ""}:${inside.split(sep).join("/")}`;
-        const result = await execGit(["-C", top, "cat-file", "blob", object], { maxBuffer: LIMITS.maxReadBytes, timeout: 10_000 });
-        if (result.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new NodeError("too_large", `${path} at ${ref} is over ${LIMITS.maxReadBytes} bytes`);
-        if (result.code !== 0) throw new NodeError("not_found", `${path} is not in ${ref}`);
+        this.#assertAllowed(real);
+        const probe = await this.#gitTop(dirname(real));
+        if (probe.kind === "none") throw new NodeError("not_found", `${path} is not in a git work tree`);
+        if (probe.kind === "error") throw new NodeError("io", probe.message);
+        const top = probe.top;
+        let object: string;
+        let labelRef: string;
+        if (commit !== undefined) {
+            if (!GIT_COMMIT_RE.test(commit.commit)) throw new NodeError("invalid", "invalid commit hash");
+            const sha = commit.commit.toLowerCase();
+            let rel: string;
+            if (commit.pathAtCommit !== undefined) {
+                rel = checkRepoRelPath(commit.pathAtCommit);
+            } else {
+                const inside = relative(top, real);
+                if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) throw new NodeError("outside_roots", `${path} is not inside ${top}`);
+                rel = inside.split(sep).join("/");
+            }
+            object = `${sha}:${rel}`;
+            labelRef = sha;
+        } else {
+            const resolvedRef = ref ?? "HEAD";
+            const inside = relative(top, real);
+            if (!inside || inside === ".." || inside.startsWith(`..${sep}`)) throw new NodeError("outside_roots", `${path} is not inside ${top}`);
+            object = `${resolvedRef === "HEAD" ? "HEAD" : ""}:${inside.split(sep).join("/")}`;
+            labelRef = resolvedRef;
+        }
+        const result = await execGit(["-c", "core.quotepath=false", "--no-optional-locks", "-C", top, "cat-file", "blob", object], { maxBuffer: LIMITS.maxReadBytes, timeout: 10_000 });
+        if (result.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new NodeError("too_large", `${path} at ${labelRef} is over ${LIMITS.maxReadBytes} bytes`);
+        if (result.code !== 0) throw new NodeError("not_found", `${path} is not in ${labelRef}`);
         const budget = maxJsonBytes ?? this.#budget();
-        const encoded = encodeContent(result.stdout, `${path} at ${ref}`, budget);
+        const encoded = encodeContent(result.stdout, `${path} at ${labelRef}`, budget);
         const replyBytes = utf8Length(JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: encoded }));
-        if (replyBytes > budget) throw new NodeError("too_large", `${path} at ${ref} does not fit one frame`);
+        if (replyBytes > budget) throw new NodeError("too_large", `${path} at ${labelRef} does not fit one frame`);
         return encoded;
+    }
+
+    /**
+     * Read-only Git history for a file: `git log --follow` with NUL-delimited output, pinned to the cursor's starting
+     * `HEAD` and read without optional locks so it never touches the user's index, refs, or branches. A path outside a
+     * work tree, an unborn repository, or an untracked file answers a clean empty result.
+     */
+    async gitLog(path: string, cursor?: string, limit?: number): Promise<GitLogResult> {
+        this.#assertAllowed(path);
+        const requested = typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : GIT_LOG_DEFAULT_LIMIT;
+        const cap = Math.min(Math.max(requested, 1), LIMITS.maxGitLogLimit);
+        let pinnedHead: string | undefined;
+        let offset = 0;
+        if (cursor !== undefined) {
+            const parsed = parseGitLogCursor(cursor);
+            if (!parsed) throw new NodeError("invalid", "invalid history cursor");
+            if (parsed.offset > GIT_LOG_MAX_OFFSET) throw new NodeError("invalid", "invalid history cursor");
+            pinnedHead = parsed.headCommit;
+            offset = parsed.offset;
+        }
+        const real = await this.#resolveReal(path);
+        this.#assertAllowed(real);
+        let info;
+        try { info = await stat(real); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (info?.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
+        const repo = await this.#gitRepoFor(real);
+        if (repo.kind === "error") throw new NodeError("io", repo.message);
+        if (repo.kind === "none") {
+            if (!info) throw new NodeError("not_found", `${path} does not exist`);
+            return { ok: true, inRepo: false, headCommit: null, entries: [] };
+        }
+        const rel = repo.rel;
+        const head = await this.#gitHead(repo.top);
+        if (head.kind === "error") throw new NodeError("io", head.message);
+        const headCommit = head.kind === "commit" ? head.sha : null;
+        const startCommit = pinnedHead ?? headCommit;
+        if (!startCommit) return { ok: true, inRepo: true, headCommit, entries: [] };
+        const parser = createGitLogParser({ offset, limit: cap, fallbackPath: rel });
+        const result = await streamGitNul(
+            [
+                "-c", "core.quotepath=false", "--no-optional-locks", "--literal-pathspecs", "-C", repo.top, "log", "--follow",
+                "--format=%x1e%H%x00%ct%x00%an%x00%s", "--name-status", "-z",
+                startCommit, "--", rel,
+            ],
+            { timeoutMs: 10_000, maxBytes: MAX_STREAM_GIT_LOG_BYTES, onRecord: record => parser.feed(record) },
+        );
+        if (result.error && !result.stoppedEarly) throw result.error;
+        if (result.exceededMaxBytes) throw new NodeError("too_large", `git log in ${repo.top} printed over ${Math.round(MAX_STREAM_GIT_LOG_BYTES / (1024 * 1024))} MiB`);
+        if (result.timedOut) throw new NodeError("io", `git log in ${repo.top} timed out`);
+        if (!result.stoppedEarly && result.code !== 0) {
+            if (cursor !== undefined) throw new NodeError("invalid", "history cursor is not valid in this repository");
+            throw new NodeError("io", `git log in ${repo.top} failed: ${result.stderr.trim() || result.error?.message || (result.code === null ? "git did not run" : `git exited with ${result.code}`)}`);
+        }
+        const parsed = parser.finish();
+        const nextOffset = offset + cap;
+        return {
+            ok: true,
+            inRepo: true,
+            headCommit,
+            entries: parsed.entries,
+            ...(parsed.hasMore && nextOffset <= GIT_LOG_MAX_OFFSET ? { nextCursor: formatGitLogCursor(startCommit, nextOffset) } : {}),
+        };
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Ephemeral post-HEAD draft snapshots
+
+    async draftList(path: string): Promise<DraftListResult> {
+        this.#assertAllowed(path);
+        const real = await this.#resolveReal(path);
+        this.#assertAllowed(real);
+        let info;
+        try { info = await stat(real); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (info?.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
+        return this.#drafts.list(real);
+    }
+
+    async draftSnapshot(path: string, content?: string, summary?: string, actor?: string, maxReplyBytes?: number): Promise<DraftSnapshotResult> {
+        this.#assertAllowed(path);
+        const real = await this.#resolveReal(path);
+        this.#assertAllowed(real);
+        let info;
+        try { info = await stat(real); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (info?.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
+        let bytes: Buffer;
+        if (content !== undefined) {
+            bytes = Buffer.from(content, "utf8");
+        } else {
+            if (!info) throw new NodeError("not_found", `${path} does not exist`);
+            if (info.size > LIMITS.maxDraftSnapshotBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxDraftSnapshotBytes} bytes`);
+            bytes = await readFile(real);
+        }
+        if (bytes.length > LIMITS.maxDraftSnapshotBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxDraftSnapshotBytes} bytes`);
+        if (!isText(bytes)) throw new NodeError("invalid", `${path} is not a UTF-8 text file`);
+        return this.#drafts.snapshot(real, bytes, summary, actor, maxReplyBytes ?? this.#budget());
+    }
+
+    async draftRead(path: string, draftId: string, maxReplyBytes?: number): Promise<DraftReadResult> {
+        this.#assertAllowed(path);
+        if (!DRAFT_ID_RE.test(draftId)) throw new NodeError("invalid", "invalid draft id");
+        const real = await this.#resolveReal(path);
+        this.#assertAllowed(real);
+        return this.#drafts.read(real, draftId, maxReplyBytes ?? this.#budget());
     }
 
     /**
