@@ -133,6 +133,11 @@ interface ReviewHarnessOptions {
 	reviewMode?: "direct" | "review";
 	proposals?: FileProposal[];
 	folderReview?: boolean;
+	fileHistory?: boolean;
+	gitLog?: (request: Requests["git.log"]) => Promise<Results["git.log"]> | Results["git.log"];
+	gitShow?: (
+		request: Requests["fs.gitShow"],
+	) => Promise<Results["fs.gitShow"]> | Results["fs.gitShow"] | undefined;
 	agents?: FileAgents;
 }
 
@@ -141,6 +146,7 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 	const binaryFiles = new Map<string, Uint8Array>(Object.entries(options.binaries ?? {}));
 	const listeners = new Set<(event: never) => void>();
 	const reviewSets: Requests["review.set"][] = [];
+	const draftSnapshots: Requests["fs.draftSnapshot"][] = [];
 	const readBytesCalls: Requests["fs.readBytes"][] = [];
 	let reviewLists = 0;
 	let currentReviewMode: "direct" | "review" = options.reviewMode ?? "direct";
@@ -218,11 +224,40 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 					return {} as Results[K];
 				}
 				if (type === "git.status") return { top: "/repo", branch: gitBranch, entries: [], truncated: false } as unknown as Results[K];
+				if (type === "git.log") {
+					const request = params as Requests["git.log"];
+					if (options.gitLog) return (await options.gitLog(request)) as Results[K];
+					return { ok: true, inRepo: false, headCommit: null, entries: [] } as unknown as Results[K];
+				}
+				if (type === "fs.draftList") {
+					return { headCommit: null, drafts: [] } as unknown as Results[K];
+				}
+				if (type === "fs.draftRead") {
+					throw new NodeRequestError({ code: "not_found", message: "no draft" });
+				}
 				if (type === "fs.gitShow") {
-					const { path } = params as Requests["fs.gitShow"];
+					const request = params as Requests["fs.gitShow"];
+					const custom = options.gitShow?.(request);
+					if (custom !== undefined) return (await custom) as Results[K];
+					const { path } = request;
 					const text = textFiles.get(path);
 					if (text === undefined) throw new NodeRequestError({ code: "not_found", message: "not found" });
 					return { encoding: "utf8", data: text } as Results[K];
+				}
+				if (type === "fs.draftSnapshot") {
+					const req = params as Requests["fs.draftSnapshot"];
+					draftSnapshots.push(req);
+					return {
+						recorded: true,
+						headCommit: "e".repeat(40),
+						draft: {
+							id: "0123456789abcdef",
+							timestamp: Date.now(),
+							size: req.content?.length ?? 0,
+							sha256: "a".repeat(64),
+							...(req.summary ? { summary: req.summary } : {}),
+						},
+					} as Results[K];
 				}
 				if (type === "review.list") {
 					reviewLists++;
@@ -278,7 +313,13 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 				return () => listeners.delete(listener as (event: never) => void);
 			},
 		},
-		{ safeWrite: true, canReadBytes: true, fileReview: true, folderReview: options.folderReview ?? true },
+		{
+			safeWrite: true,
+			canReadBytes: true,
+			fileReview: true,
+			folderReview: options.folderReview ?? true,
+			fileHistory: options.fileHistory ?? false,
+		},
 	);
 
 	const compileCalls: ProtoRequests["latex.compileFolder"][] = [];
@@ -352,6 +393,7 @@ async function mountFolderReview(options: ReviewHarnessOptions) {
 		textFiles,
 		compileCalls,
 		reviewSets,
+		draftSnapshots,
 		readBytesCalls,
 		reviewLists: () => reviewLists,
 		emitReviewChanged,
@@ -1247,4 +1289,133 @@ describe("Folder Review UI in OpenFile", () => {
 		});
 		expect(acceptAll.textContent?.match(/Includes picture · report\/fig\/route\.png/g) ?? []).toHaveLength(1);
 	}, 20_000);
+
+	it("LaTeX: accepting a change to a non-active file snapshots that exact file, not the active tab", async () => {
+		const methodPath = `${LATEX_ROOT}/sections/method.tex`;
+		const resultsPath = `${LATEX_ROOT}/sections/results.tex`;
+		const methodOwner = "\\section{Method}\nMethod line.\n";
+		const resultsOwner = "\\section{Results}\nOwner result.\n";
+		const resultsProposed = "\\section{Results}\nAgent result.\n";
+		const baseDir = "/repo/.git/pika/review/rev_results/bases";
+		const copyRoot = "/repo/.git/pika/review/rev_results/tree/paper";
+		const proposal: FileProposal = {
+			id: "rev_results",
+			kind: "folder",
+			agentId: "a1",
+			name: "Atlas",
+			sessionId: "s1",
+			tree: "/repo/.git/pika/review/rev_results/tree",
+			basePath: baseDir,
+			copyPath: copyRoot,
+			createdAt: 1,
+			updatedAt: 2,
+			state: "open",
+			files: [
+				{
+					path: "sections/results.tex",
+					basePath: `${baseDir}/sections/results.tex`,
+					copyPath: `${copyRoot}/sections/results.tex`,
+					ownerPath: resultsPath,
+					kind: "modified",
+				},
+			],
+		};
+		const { draftSnapshots } = await mountFolderReview({
+			mode: "latex",
+			openPath: methodPath,
+			folderRoot: LATEX_ROOT,
+			reviewMode: "review",
+			proposals: [proposal],
+			fileHistory: true,
+			texts: {
+				[LATEX_MAIN]: MAIN_TEX,
+				[LATEX_INTRO]: INTRO_OWNER,
+				[methodPath]: methodOwner,
+				[resultsPath]: resultsOwner,
+				[`${baseDir}/sections/results.tex`]: resultsOwner,
+				[`${copyRoot}/main.tex`]: MAIN_TEX,
+				[`${copyRoot}/sections/results.tex`]: resultsProposed,
+			},
+		});
+		fireEvent.click(await screen.findByRole("button", { name: "Decide changes" }));
+		fireEvent.click(await screen.findByRole("menuitem", { name: /Accept all/i }));
+		await waitFor(
+			() =>
+				expect(
+					draftSnapshots.some(
+						(snapshot) =>
+							snapshot.path === resultsPath && snapshot.content === resultsOwner && snapshot.summary === "Before agent edit",
+					),
+				).toBe(true),
+			{ timeout: 10_000 },
+		);
+		expect(draftSnapshots.some((snapshot) => snapshot.path === methodPath)).toBe(false);
+	}, 20_000);
+
+
+	it("LaTeX: switching from subfile A to B while A's Older read is pending never shows A on B or writes A into B", async () => {
+		const methodPath = `${LATEX_ROOT}/sections/method.tex`;
+		const resultsPath = `${LATEX_ROOT}/sections/results.tex`;
+		const methodOwner = "\\section{Method}\nMethod line.\n";
+		const resultsOwner = "\\section{Results}\nOwner result.\n";
+		const newCommit = `a1b2c3d${"0".repeat(33)}`;
+		const oldCommit = `d4e5f6a${"0".repeat(33)}`;
+		let releaseRead: (() => void) | undefined;
+		const { textFiles } = await mountFolderReview({
+			mode: "latex",
+			openPath: methodPath,
+			folderRoot: LATEX_ROOT,
+			reviewMode: "direct",
+			fileHistory: true,
+			texts: {
+				[LATEX_MAIN]: MAIN_TEX,
+				[LATEX_INTRO]: INTRO_OWNER,
+				[methodPath]: methodOwner,
+				[resultsPath]: resultsOwner,
+			},
+			gitLog: () => ({
+				ok: true,
+				inRepo: true,
+				headCommit: "e".repeat(40),
+				entries: [
+					{ commit: newCommit, timestamp: Date.now(), author: "Ada", subject: "Fix method", path: "sections/method.tex" },
+					{ commit: oldCommit, timestamp: Date.now() - 60_000, author: "You", subject: "Initial method", path: "sections/method.tex" },
+				],
+			}),
+			gitShow: (request) => {
+				if (request.commit === oldCommit) {
+					return new Promise((resolve) => {
+						releaseRead = () => resolve({ encoding: "utf8", data: "\\section{Method}\nOld method.\n" });
+					});
+				}
+				if (request.commit === newCommit) return { encoding: "utf8", data: "\\section{Method}\nNew method.\n" };
+				return undefined;
+			},
+		});
+		fireEvent.click(await screen.findByRole("button", { name: "History" }));
+		await waitFor(() => expect(document.querySelector("[data-local-history-popover]")).toBeTruthy());
+		const newRow = await waitFor(() => {
+			const row = document.querySelector<HTMLElement>(`[data-history-commit='${newCommit}']`);
+			if (!row) throw new Error("commit row missing");
+			return row;
+		});
+		fireEvent.click(newRow.querySelector("[data-show-version]")!);
+		await waitFor(() => expect(document.querySelector("[data-local-version-preview]")).toBeTruthy());
+		fireEvent.click(document.querySelector("[data-version-older]")!);
+		await waitFor(() => expect(releaseRead).toBeDefined());
+		// Switch active subfile from method.tex to results.tex while the read is pending.
+		const resultsRow = await waitFor(() => {
+			const row = document.querySelector<HTMLElement>(`[data-typst-file="sections/results.tex"]`);
+			if (!row) throw new Error("results file row missing");
+			return row;
+		});
+		fireEvent.click(resultsRow.querySelector("button")!);
+		await waitFor(() => expect(document.querySelector("[data-file-path]")?.textContent).toContain("results.tex"));
+		releaseRead!();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(document.querySelector("[data-local-version-preview]")).toBeNull();
+		expect(document.querySelector("[data-version-preview]")).toBeNull();
+		expect(textFiles.get(resultsPath)).toBe(resultsOwner);
+	}, 20_000);
+
 });

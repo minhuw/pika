@@ -14,10 +14,11 @@ import {
 	webSource,
 } from "@pika/docs-source";
 import { resolveAnchorRange, sourceOf } from "@pika/docs-text";
-import type { AgentChange, DocAnchor } from "@pika/documents";
+import type { AgentChange, DocAnchor, DocumentSession } from "@pika/documents";
 import {
 	Check,
 	ChevronDown,
+	Clock,
 	Code,
 	Copy,
 	GitCompare,
@@ -42,11 +43,14 @@ import {
 	useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
+import { Awareness } from "y-protocols/awareness";
+import * as Y from "yjs";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { uiIcon } from "../components/icons";
 import { LateFailure } from "../components/LateFailure";
-import { Callout, cn, IconButton } from "../components/ui";
+import { Callout, cn, IconButton, Popover, PopoverContent, PopoverTrigger } from "../components/ui";
 import { Button } from "../components/ui/button";
+import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -59,10 +63,11 @@ import {
 import { copyText } from "../lib/clipboard";
 import { readLocal, writeLocal } from "../lib/storage";
 import { tip } from "../nodes/chrome/Tooltips";
+import { NodeRequestError } from "../nodes/channel";
 import { sanitize } from "../nodes/contract";
 import { DocumentDiskBar } from "../nodes/DocumentDiskBar";
 import { documentModeOf, type LocalDocumentMode } from "../nodes/document-text";
-import { type EditorStore, type FileTab, isDirty } from "../nodes/editor";
+import { type EditorStore, type FileTab, isDirty, splitLeadingBom } from "../nodes/editor";
 import { claimCodeDocument, getCodeDocumentSlots, releaseCodeDocument, subscribeCodeDocumentSlots } from "../nodes/editor-status";
 import { baseName, dirName, joinPath } from "../nodes/files";
 import type { FileAgents } from "../nodes/workspace/fileAgents";
@@ -73,10 +78,19 @@ import { FileChangesList } from "./FileChanges";
 import { FileRemark } from "./FileRemark";
 import { fileHolderOf, followPlaces, remarksOn } from "./fileRemarks";
 import { createFolderSession, type FolderSession, isFolderSession, resolveFolderRoot } from "./files/folder";
+import { BINARY_VERSION_NOTE, LocalHistoryDiff, LocalHistoryPanel } from "./files/LocalHistoryPanel";
+import { draftSnapshotManager, LocalHistoryController } from "./files/localHistory";
 import { createFileSession, type FileSession } from "./files/session";
 import { UndoKeys } from "./files/UndoKeys";
 import { useFileReview } from "./files/useFileReview";
 import { useFolderReview } from "./files/useFolderReview";
+import {
+	filterLocalEntries,
+	formatHistoryTime,
+	type LocalHistoryEntry,
+	localEntriesOf,
+	shortCommit,
+} from "./historyModel";
 import { errorText, useMode, useStore } from "./hooks";
 import type { DocumentMachines } from "./host";
 import type { DocumentMode, ModeHandle, ModeSelection, ModeShell } from "./mode";
@@ -87,6 +101,7 @@ import { openWebFile, webMainPath } from "./modes/web/controller";
 import { OnlyHere } from "./OnlyHere";
 import { SidePanel } from "./parts";
 import { MODE_LOADERS, typeInfo } from "./registry";
+import { VersionStepper } from "./ReviewControls";
 import { SelectionActions } from "./SelectionActions";
 import { bindSessionHolder } from "./sessionHolder";
 
@@ -359,6 +374,16 @@ interface Notice {
 	undo?: (() => void) | undefined;
 	keyboard?: boolean | undefined;
 }
+
+interface LocalPreview {
+	entry: LocalHistoryEntry;
+	content: string;
+	title: string;
+	timestamp: number;
+	binary: boolean;
+	/** Explicit only for Git commit blobs; drafts preserve the file's current BOM. */
+	bom?: boolean;
+}
 const NOTICE_MS = 6_000;
 const NO_AGENT = "No agent can take this now. The remark stays here.";
 /** ProseMirror and the binding settle within 60 ms after the end of a composition. */
@@ -377,7 +402,6 @@ const QUOTE_CHARS = 2_000;
 interface LocalReview {
 	bar: ReactNode;
 	cards: ReactNode;
-	panel: ReactNode;
 	preview: FileSession | undefined;
 	shellReview: ModeShell["review"];
 	authorAt: (anchor?: DocAnchor) => string | undefined;
@@ -385,6 +409,9 @@ interface LocalReview {
 	onKeyDownCapture: (event: KeyboardEvent) => void;
 	has: (id: string) => boolean;
 	remarkPath?: (relPath: string) => string | undefined;
+	historyOpen: boolean;
+	setHistoryOpen: (open: boolean) => void;
+	recentDecisions: ReactNode;
 }
 
 function isFileAnchor(anchor: DocAnchor): boolean {
@@ -782,6 +809,245 @@ function FileViewBody({
 		activeFileTab.disk?.kind === "deleted" ||
 		activeFileTab.body.kind === "missing";
 
+	// --- Local file history ---------------------------------------------------------------------------------------
+
+	const files = connected ? store.files : undefined;
+	const historyPath = activeFileTab.path;
+	const historyControllers = useRef(new Map<string, LocalHistoryController>());
+	let historyController = historyControllers.current.get(historyPath);
+	if (!historyController) {
+		historyController = new LocalHistoryController(files, historyPath, session, store);
+		historyControllers.current.set(historyPath, historyController);
+	}
+	const controller = historyController;
+	const historyState = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+	const historyCapable = files?.fileHistory === true;
+	const historyTriggerRef = useRef<HTMLButtonElement>(null);
+	const [historyPreview, setHistoryPreview] = useState<LocalPreview | null>(null);
+	const [historyPreviewWanted, setHistoryPreviewWanted] = useState<string | undefined>(undefined);
+	const [historyView, setHistoryView] = useState<"diff" | "preview">("diff");
+	const [historyRestoring, setHistoryRestoring] = useState(false);
+	const historyRequest = useRef(0);
+	const historyPathRef = useRef(historyPath);
+	historyPathRef.current = historyPath;
+	const historySessionRef = useRef(session);
+	historySessionRef.current = session;
+	const historyFilesRef = useRef(files);
+	historyFilesRef.current = files;
+	const shownEntryId = historyPreview?.entry.id ?? historyPreviewWanted;
+	const shownEntryRef = useRef(shownEntryId);
+	shownEntryRef.current = shownEntryId;
+
+	useEffect(() => {
+		controller.update(files, session, store);
+	}, [controller, files, session, store]);
+	useEffect(() => {
+		if (!local.historyOpen) return;
+		controller.activate(shownEntryRef.current);
+		return () => controller.deactivate();
+	}, [local.historyOpen, controller]);
+	useEffect(() => {
+		controller.setShownId(shownEntryId);
+	}, [controller, shownEntryId]);
+	useEffect(() => {
+		historyRequest.current += 1;
+		setHistoryPreview(null);
+		setHistoryPreviewWanted(undefined);
+	}, [historyPath, session]);
+	useEffect(
+		() => () => {
+			historyRequest.current += 1;
+		},
+		[],
+	);
+	useEffect(() => {
+		const manager = draftSnapshotManager(store);
+		manager.setFiles(files);
+		manager.setObserver((path) => {
+			if (path === historyPathRef.current) void controller.refreshDrafts();
+		});
+		return () => {
+			manager.setObserver(undefined);
+			void manager.flush();
+		};
+	}, [store, files, controller]);
+
+	const closeHistoryPreview = () => {
+		historyRequest.current += 1;
+		setHistoryPreview(null);
+		setHistoryPreviewWanted(undefined);
+	};
+	const loadLocalEntry = async (
+		entry: LocalHistoryEntry,
+		mine: number,
+		pathAtStart: string,
+		sessionAtStart: DocumentSession,
+		filesAtStart: typeof files,
+	) => {
+		if (!filesAtStart?.fileHistory) return;
+		const stillCurrent = () =>
+			mine === historyRequest.current &&
+			pathAtStart === historyPathRef.current &&
+			sessionAtStart === historySessionRef.current &&
+			filesAtStart === historyFilesRef.current;
+		setHistoryPreviewWanted(entry.id);
+		try {
+			let content = "";
+			let title = "";
+			let binary = false;
+			let bom: boolean | undefined;
+			if (entry.kind === "draft") {
+				const result = await filesAtStart.draftRead(pathAtStart, entry.entry.id);
+				if (!stillCurrent()) return;
+				title = sanitize(entry.entry.summary ?? "") || `Draft · ${formatHistoryTime(entry.timestamp)}`;
+				if (result.content.includes("\0")) binary = true;
+				else content = splitLeadingBom(result.content).bodyText;
+			} else {
+				const result = await filesAtStart.gitShow({
+					path: pathAtStart,
+					commit: entry.entry.commit,
+					pathAtCommit: entry.entry.path,
+				});
+				if (!stillCurrent()) return;
+				title = sanitize(entry.entry.subject) || shortCommit(entry.entry.commit);
+				if (result.encoding === "base64" || (result as { binary?: unknown }).binary === true) binary = true;
+				else {
+					const split = splitLeadingBom(result.data);
+					if (split.bodyText.includes("\0")) binary = true;
+					else {
+						content = split.bodyText;
+						bom = split.hasLeadingBom;
+					}
+				}
+			}
+			if (!stillCurrent()) return;
+			setHistoryPreview({
+				entry,
+				content,
+				title,
+				timestamp: entry.timestamp,
+				binary,
+				...(bom === undefined ? {} : { bom }),
+			});
+			setHistoryView("diff");
+			local.setHistoryOpen(false);
+		} catch (error) {
+			if (!stillCurrent()) return;
+			setHistoryPreviewWanted(undefined);
+			if (entry.kind === "draft" && error instanceof NodeRequestError && error.code === "not_found") {
+				void controller.refresh();
+				notify("That draft is gone. History was refreshed.", "info");
+			} else {
+				notify(`The version could not be opened: ${errorText(error)}`, "error");
+			}
+		}
+	};
+	const showLocalEntry = (entry: LocalHistoryEntry) => {
+		if (!files?.fileHistory) return;
+		const mine = ++historyRequest.current;
+		return loadLocalEntry(entry, mine, historyPath, session, files);
+	};
+	const currentLocalText = isFolder
+		? activeFileTab.body.kind === "text"
+			? activeFileTab.body.text
+			: ""
+		: sourceOf(session.doc).toString();
+	const folderRelPath = isFolder
+		? activeFileTab.path.startsWith(`${session.root}/`)
+			? activeFileTab.path.slice(session.root.length + 1)
+			: activeFileTab.name
+		: undefined;
+	const restoreLocalPreview = async () => {
+		const preview = historyPreview;
+		if (!preview || preview.binary) return;
+		const mine = historyRequest.current;
+		const pathAtStart = historyPath;
+		const sessionAtStart = session;
+		setHistoryRestoring(true);
+		try {
+			const result = await sessionAtStart.restoreLocalText(preview.content, folderRelPath, preview.bom);
+			if (mine !== historyRequest.current || pathAtStart !== historyPathRef.current || sessionAtStart !== historySessionRef.current) return;
+			if (result === "failed" || result === "conflict") {
+				const tabNow = store.tab(activeFileTab.key);
+				const why =
+					result === "conflict"
+						? "The file changed on disk."
+						: tabNow?.kind === "file" && tabNow.saveError
+							? tabNow.saveError
+							: "The file could not be saved.";
+				notify(`The version was not restored: ${why}`, "error");
+				return;
+			}
+			closeHistoryPreview();
+			notify(`Restored ${preview.title}`, "info");
+		} catch (error) {
+			if (mine !== historyRequest.current || pathAtStart !== historyPathRef.current || sessionAtStart !== historySessionRef.current) return;
+			notify(`The version was not restored: ${errorText(error)}`, "error");
+		} finally {
+			setHistoryRestoring(false);
+		}
+	};
+	const localFiltered = filterLocalEntries(localEntriesOf(historyState), historyState.searchQuery);
+	const previewEntryId = historyPreview?.entry.id;
+	const localPreviewIndex = previewEntryId ? localFiltered.findIndex((entry) => entry.id === previewEntryId) : -1;
+	const olderLocal = localPreviewIndex >= 0 ? localFiltered[localPreviewIndex + 1] : undefined;
+	const newerLocal = localPreviewIndex >= 0 ? localFiltered[localPreviewIndex - 1] : undefined;
+	const localOlderDisabled =
+		!historyPreview || localPreviewIndex < 0 || (!olderLocal && (!historyState.nextCursor || historyState.loadingMore));
+	const localNewerDisabled = !historyPreview || localPreviewIndex < 0 || !newerLocal;
+	const stepLocalHistory = async (direction: 1 | -1) => {
+		if (!historyPreview || !files?.fileHistory) return;
+		const mine = ++historyRequest.current;
+		const pathAtStart = historyPath;
+		const sessionAtStart = session;
+		const filesAtStart = files;
+		const stillCurrent = () =>
+			mine === historyRequest.current &&
+			pathAtStart === historyPathRef.current &&
+			sessionAtStart === historySessionRef.current &&
+			filesAtStart === historyFilesRef.current;
+		const listNow = () => {
+			const now = controller.getSnapshot();
+			return filterLocalEntries(localEntriesOf(now), now.searchQuery);
+		};
+		const list = listNow();
+		const at = list.findIndex((entry) => entry.id === historyPreview.entry.id);
+		if (at < 0) return;
+		let target: LocalHistoryEntry | undefined = list[at + direction];
+		if (!target && direction === 1) {
+			const now = controller.getSnapshot();
+			if (now.nextCursor && !now.loadingMore) {
+				const loaded = await controller.loadMore();
+				if (!stillCurrent()) return;
+				if (loaded) {
+					const after = listNow();
+					const nextAt = after.findIndex((entry) => entry.id === historyPreview.entry.id);
+					target = nextAt >= 0 ? after[nextAt + 1] : undefined;
+				}
+			}
+		}
+		if (!stillCurrent() || !target) return;
+		await loadLocalEntry(target, mine, pathAtStart, sessionAtStart, filesAtStart);
+	};
+	const historyPreviewSession = useMemo(() => {
+		if (!historyPreview || historyPreview.binary || historyView !== "preview" || isFolder) return undefined;
+		const doc = new Y.Doc();
+		sourceOf(doc).insert(0, historyPreview.content);
+		const awareness = new Awareness(doc);
+		const next: DocumentSession = {
+			...session,
+			doc,
+			readOnly: true,
+			awareness,
+			close: () => {
+				awareness.destroy();
+				doc.destroy();
+			},
+		};
+		return next;
+	}, [session, historyPreview, historyView, isFolder]);
+	useEffect(() => () => historyPreviewSession?.close(), [historyPreviewSession]);
+
 	const reviewRef = useRef(local);
 	reviewRef.current = local;
 	const undoButton = useRef<HTMLButtonElement>(null);
@@ -1073,6 +1339,21 @@ function FileViewBody({
 				activePane,
 			}
 		: { session, shell, activePane };
+	const historyPreviewShown = historyPreviewSession
+		? {
+				session: historyPreviewSession,
+				shell: {
+					...actions,
+					readOnly: true,
+					...(machines && { machines }),
+					threads: [],
+					changes: [],
+					pending: [],
+					activeChange: null,
+				},
+				activePane,
+			}
+		: undefined;
 	const shownPath = activeFilePath ?? activeFileTab.path;
 	const shownBranch = liveBranch !== undefined ? liveBranch : branch;
 	const relative = root && shownPath.startsWith(`${root}/`) ? shownPath.slice(root.length + 1) : shownPath;
@@ -1151,7 +1432,8 @@ function FileViewBody({
 			<StatusLine key={local.preview ? "proposed" : "current"} {...shown} statusSlots={{ left: codeSlots.left, right: codeSlots.right }} />
 		) : null;
 	return (
-		<div ref={containerRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-page" data-open-file={tab.path}>
+		<Popover open={local.historyOpen} onOpenChange={local.setHistoryOpen} modal={false}>
+			<div ref={containerRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-page" data-open-file={tab.path}>
 			<div
 				ref={barRef}
 				className="@container/file flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 @max-[720px]/file:gap-1.5 @max-[720px]/file:px-3"
@@ -1240,6 +1522,24 @@ function FileViewBody({
 						<span ref={toolbarWrapRef} className="inline-flex shrink-0 items-center">
 							{toolbar}
 						</span>
+					)}
+					{hasHistory && (
+						<PopoverTrigger
+							render={
+								<IconButton
+									ref={historyTriggerRef}
+									type="button"
+									label="History"
+									size="icon-sm"
+									variant="ghost"
+									{...tip("History")}
+									className="data-popup-open:bg-active data-popup-open:text-ink"
+									data-file-history-trigger=""
+								/>
+							}
+						>
+							<Clock {...uiIcon()} />
+						</PopoverTrigger>
 					)}
 					<DropdownMenu>
 						<DropdownMenuTrigger
@@ -1366,20 +1666,106 @@ function FileViewBody({
 						data-document-canvas-area=""
 						onKeyDownCapture={local.onKeyDownCapture}
 					>
-						<OnlyHere session={session} readOnly={false} onEmpty={() => liveHandle()?.focus()} />
-						<div
-							ref={canvas}
-							className="relative flex min-h-0 min-w-0 flex-1 flex-col"
-							onCompositionStart={onCompositionStart}
-							// It can go on after the window was left and entered again, without a new start.
-							onCompositionUpdate={onCompositionStart}
-							onCompositionEnd={onCompositionEnd}
-							onBlur={onCompositionEnd}
-							data-document-canvas={modeType}
-						>
-							{part("the document", <Canvas key={local.preview ? "proposed" : "current"} {...shown} />)}
-						</div>
-						{writing && (
+						{historyPreview && (
+							<div
+								className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-soft px-4 py-1.5"
+								data-version-preview={historyPreview.entry.id}
+								data-local-version-preview=""
+							>
+								<VersionStepper
+									olderDisabled={localOlderDisabled}
+									newerDisabled={localNewerDisabled}
+									onOlder={() => void stepLocalHistory(1)}
+									onNewer={() => void stepLocalHistory(-1)}
+								>
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										className="min-w-0 flex-1 justify-start gap-1 px-1.5 text-muted"
+										data-version-picker=""
+										onClick={() => local.showHistory()}
+									>
+										<span className="min-w-0 truncate">
+											Version: <span className="font-medium text-ink">{historyPreview.title}</span>
+										</span>
+										<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+									</Button>
+								</VersionStepper>
+								<SegmentedControl
+									label="Version view"
+									value={historyView}
+									onChange={setHistoryView}
+									size="sm"
+									variant="quiet"
+									data-history-view-toggle=""
+								>
+									<SegmentedControlItem value="diff" size="sm" data-history-view="diff">
+										Changes from this version
+									</SegmentedControlItem>
+									<SegmentedControlItem value="preview" size="sm" data-history-view="preview">
+										Preview snapshot
+									</SegmentedControlItem>
+								</SegmentedControl>
+								<Button type="button" size="sm" variant="ghost" onClick={closeHistoryPreview} data-close-version="">
+									Back to current
+								</Button>
+								{historyView === "preview" && (
+									<Button
+										type="button"
+										size="sm"
+										variant="primary"
+										disabled={historyRestoring || readOnly || historyPreview.binary}
+										onClick={() => void restoreLocalPreview()}
+										data-restore-version=""
+									>
+										{historyRestoring ? "Restoring…" : "Restore this version"}
+									</Button>
+								)}
+							</div>
+						)}
+						{!historyPreview && <OnlyHere session={session} readOnly={false} onEmpty={() => liveHandle()?.focus()} />}
+						{historyPreview && historyView === "diff" ? (
+							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-local-history-diff-area="">
+								<LocalHistoryDiff
+									oldText={historyPreview.content}
+									currentText={currentLocalText}
+									title={historyPreview.title}
+									readOnly={readOnly}
+									restoring={historyRestoring}
+									onRestore={() => void restoreLocalPreview()}
+									binary={historyPreview.binary}
+								/>
+							</div>
+						) : (
+							<div
+								ref={canvas}
+								className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+								onCompositionStart={onCompositionStart}
+								// It can go on after the window was left and entered again, without a new start.
+								onCompositionUpdate={onCompositionStart}
+								onCompositionEnd={onCompositionEnd}
+								onBlur={onCompositionEnd}
+								data-document-canvas={modeType}
+							>
+								{historyPreview ? (
+									historyPreview.binary ? (
+										<div className="min-h-0 flex-1 overflow-auto p-4" data-local-history-text="" data-history-binary="">
+											<p className="px-4 py-6 text-center text-talk text-muted">{BINARY_VERSION_NOTE}</p>
+										</div>
+									) : historyPreviewShown ? (
+										part("the document", <Canvas key={`history-${historyPreview.entry.id}`} {...historyPreviewShown} />)
+									) : (
+										<div className="min-h-0 flex-1 overflow-auto p-4" data-local-history-text="">
+											<pre className="whitespace-pre-wrap font-mono text-ui text-ink">{historyPreview.content}</pre>
+										</div>
+									)
+								) : (
+									part("the document", <Canvas key={local.preview ? "proposed" : "current"} {...shown} />)
+								)}
+							</div>
+						)}
+						{!historyPreview && writing && (
 							<FileRemark
 								key={writing.key}
 								remarks={remarks}
@@ -1402,7 +1788,7 @@ function FileViewBody({
 								}}
 							/>
 						)}
-						{!local.preview && !writing && selection && (
+						{!historyPreview && !local.preview && !writing && selection && (
 							<SelectionActions
 								selection={selection}
 								revision={layoutRevision}
@@ -1414,7 +1800,7 @@ function FileViewBody({
 									: {})}
 							/>
 						)}
-						{local.cards}
+						{!historyPreview && local.cards}
 						{notice && (
 							<div
 								role={notice.tone === "error" ? "alert" : "status"}
@@ -1442,10 +1828,9 @@ function FileViewBody({
 								</IconButton>
 							</div>
 						)}
-						{inlineStatus}
+						{!historyPreview && inlineStatus}
 					</div>
-					{local.panel}
-					{listOpen && !local.panel && (
+					{listOpen && (
 						<UndoKeys session={session} disabled={readOnly}>
 							<SidePanel label="Changes on disk" name="changes" onClose={() => setListOpen(false)}>
 								<FileChangesList
@@ -1463,7 +1848,29 @@ function FileViewBody({
 				</div>
 			)}
 			{portedStatus}
-		</div>
+			</div>
+			{local.historyOpen && (
+				<PopoverContent
+					anchor={historyTriggerRef}
+					side="bottom"
+					align="end"
+					sideOffset={6}
+					finalFocus={() => true}
+					className="surface-popover flex max-h-[min(440px,var(--available-height,440px))] w-[min(320px,calc(100vw-24px))] flex-col p-0"
+					data-history-popover=""
+					data-local-history-popover=""
+				>
+					<LocalHistoryPanel
+						controller={controller}
+						state={historyState}
+						capability={historyCapable}
+						recent={local.recentDecisions}
+						shownId={historyPreview?.entry.id ?? historyPreviewWanted}
+						onShow={(entry) => void showLocalEntry(entry)}
+					/>
+				</PopoverContent>
+			)}
+		</Popover>
 	);
 }
 

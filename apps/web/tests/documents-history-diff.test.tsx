@@ -590,7 +590,11 @@ describe("version history in the shell", () => {
 		expect(popover.className).toContain("max-h-[min(440px,var(--available-height,440px))]");
 		expect(panel.className).toContain("min-h-0");
 		expect(panel.className).toContain("flex-1");
-		expect(panel.className).toContain("overflow-y-auto");
+		expect(panel.className).toContain("flex-col");
+		const scroll = q("[data-history-scroll]")!;
+		expect(scroll.className).toContain("min-h-0");
+		expect(scroll.className).toContain("flex-1");
+		expect(scroll.className).toContain("overflow-y-auto");
 		expect(q("[data-document-panel]")).toBeNull();
 		expect(q("[data-recent-decisions]")).toBeNull();
 		await act(async () => void fireEvent.keyDown(panel, { key: "Escape" }));

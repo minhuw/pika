@@ -32,6 +32,8 @@ export class NodeFiles {
 	readonly fileReview: boolean;
 	/** The node supports Review on LaTeX/Typst folders (`review-folder` capability). */
 	readonly folderReview: boolean;
+	/** The node supports read-only Git history and post-HEAD draft snapshots (`file-history` capability). */
+	readonly fileHistory: boolean;
 	/** The node supports ranged binary reads (`fs.readBytes`) for Typst folder images and assets. */
 	readonly canReadBytes: boolean;
 	/** The node enforces the strict web-page allowlist (`fs.readBytes(..., webPage: true)`) and returns `realRoot` on `fs.list`. */
@@ -46,14 +48,23 @@ export class NodeFiles {
 			safeWrite = true,
 			fileReview = false,
 			folderReview = false,
+			fileHistory = false,
 			canReadBytes = true,
 			canReadWebPage = false,
-		}: { safeWrite?: boolean; fileReview?: boolean; folderReview?: boolean; canReadBytes?: boolean; canReadWebPage?: boolean } = {},
+		}: {
+			safeWrite?: boolean;
+			fileReview?: boolean;
+			folderReview?: boolean;
+			fileHistory?: boolean;
+			canReadBytes?: boolean;
+			canReadWebPage?: boolean;
+		} = {},
 	) {
 		this.channel = channel;
 		this.safeWrite = safeWrite;
 		this.fileReview = fileReview;
 		this.folderReview = folderReview;
+		this.fileHistory = fileHistory;
 		this.canReadBytes = canReadBytes;
 		this.canReadWebPage = canReadWebPage;
 		this.#stop = channel.onEvent((event) => this.#event(event));
@@ -61,6 +72,37 @@ export class NodeFiles {
 
 	request<K extends RequestType>(type: K, params: Requests[K]): Promise<Results[K]> {
 		return this.channel.request(type, params);
+	}
+
+	#unsupportedHistory<T>(): Promise<T> {
+		return Promise.reject(new NodeRequestError({ code: "unsupported", message: "This node does not support file history." }));
+	}
+
+	/** Read-only Git history (`git.log`), capability-gated by `file-history`. */
+	gitLog(params: Requests["git.log"]): Promise<Results["git.log"]> {
+		if (!this.fileHistory) return this.#unsupportedHistory();
+		return this.request("git.log", params);
+	}
+
+	/** `fs.gitShow` for `HEAD`/`index` or, with `file-history`, a historical commit and its path then. */
+	gitShow(params: Requests["fs.gitShow"]): Promise<Results["fs.gitShow"]> {
+		if ((params.commit !== undefined || params.pathAtCommit !== undefined) && !this.fileHistory) return this.#unsupportedHistory();
+		return this.request("fs.gitShow", params);
+	}
+
+	draftList(path: string): Promise<Results["fs.draftList"]> {
+		if (!this.fileHistory) return this.#unsupportedHistory();
+		return this.request("fs.draftList", { path });
+	}
+
+	draftSnapshot(params: Requests["fs.draftSnapshot"]): Promise<Results["fs.draftSnapshot"]> {
+		if (!this.fileHistory) return this.#unsupportedHistory();
+		return this.request("fs.draftSnapshot", params);
+	}
+
+	draftRead(path: string, draftId: string): Promise<Results["fs.draftRead"]> {
+		if (!this.fileHistory) return this.#unsupportedHistory();
+		return this.request("fs.draftRead", { path, draftId });
 	}
 
 	readDir(path: string) {

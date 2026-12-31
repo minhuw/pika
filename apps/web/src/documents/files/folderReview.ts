@@ -99,6 +99,8 @@ export interface FolderReviewTarget {
 	files: NodeFiles;
 	store: EditorStore;
 	session: FolderSession;
+	/** Records the pre-apply text of an accepted file as a post-HEAD draft snapshot. */
+	snapshotDraft?: (path: string, content: string, summary?: string) => void;
 }
 
 const changedMessage = "The file changed. Check the proposal again.";
@@ -899,6 +901,7 @@ export async function decideFolderFiles(
 						result.left.push({ id: editId, why: "The file has changed since the proposal." });
 						continue;
 					}
+					if (ownerText !== undefined) target.snapshotDraft?.(fc.file.ownerPath, ownerText, "Before agent edit");
 					const answer = await sendFolderReviewChange(files, session.root, {
 						kind: "accept",
 						proposalId: copy.info.id,
@@ -1009,6 +1012,7 @@ export async function decideFolderFiles(
 					const nextRaw = encodePreservingFormat(diskOwner.raw, text);
 					let savedHash = diskOwner.hash;
 					if (nextRaw !== diskOwner.raw) {
+						target.snapshotDraft?.(fc.file.ownerPath, diskOwner.text, "Before agent edit");
 						await record({
 							...entry,
 							label: label.replace(/^Accepted /, "Applied locally · "),
@@ -1091,6 +1095,7 @@ export async function decideFolderFiles(
 			};
 
 			const encodedData = toBase64Url(encoder.encode(data));
+			if (owner && owner.text !== text) target.snapshotDraft?.(fc.file.ownerPath, owner.text, "Before agent edit");
 			const answer = owner
 				? await sendFolderReviewChange(files, session.root, {
 						kind: "accept",
@@ -1489,6 +1494,9 @@ export function createProposedFolderSession(
 		keepChange() {},
 		async revertChange() {
 			return { ok: false, reason: "conflict", detail: "Proposed preview is read-only." };
+		},
+		async restoreLocalText() {
+			throw new Error("Proposed preview is read-only.");
 		},
 		listVersions: never("versions"),
 		createVersion: never("versions"),

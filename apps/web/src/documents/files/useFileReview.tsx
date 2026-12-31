@@ -16,9 +16,9 @@ import type { DocumentAgents } from "../host";
 import type { DocumentMode, ModeHandle, ModeShell } from "../mode";
 import { bindLocalImages, createFileImageResolver, repoConfineRoot } from "../modes/text/localImages";
 import { Notes, type NotesProps } from "../Notes";
-import { SidePanel } from "../parts";
 import { AgentWritesMenu, CompareViews, DecisionList } from "../ReviewControls";
 import { useFileHistory } from "./decisionHistory";
+import { snapshotLocalDraft } from "./localHistory";
 import { AlreadyInFile, type Decision, decideFiles, undoFileDecision } from "./decisions";
 import { describeCopy, detailsOf, type FileSnapshot, picturesForFileEdits, plan, readProposals } from "./proposals";
 
@@ -226,6 +226,9 @@ export function useFileReview({
 		await run(async () => {
 			const staged = new Map<string, Decision>();
 			try {
+				if (action === "accept" && files?.fileHistory) {
+					void snapshotLocalDraft(files, tab.path, sourceOf(session.doc).toString(), "Before agent edit");
+				}
 				const { result, pictures } = await decideFiles(
 					target,
 					snapshot,
@@ -437,25 +440,24 @@ export function useFileReview({
 				onChangeFocusLost={() => nextRef.current?.focus()}
 			/>
 		) : null;
-	const panel = historyOpen && (
-		<SidePanel name="history" label="History" onClose={() => setHistoryOpen(false)}>
-			<div className="overflow-auto">
-				<p className="px-4 py-2 text-meta text-subtle">Decisions on this device. The history of the file is in git.</p>
-				{failed && <p className="px-4 text-meta text-red">Decision history could not be saved on this device.</p>}
-				<DecisionList items={history.map((e) => ({ ...e, undo: e.inverse ? () => undo([e]) : undefined }))} disabled={busy} />
-				<ReviewCopies files={files} current={tab.path} />
-			</div>
-		</SidePanel>
+	const recentDecisions = (
+		<>
+			{failed && <p className="px-3 pt-2 text-meta text-red">Decision history could not be saved on this device.</p>}
+			<DecisionList items={history.map((e) => ({ ...e, undo: e.inverse ? () => undo([e]) : undefined }))} disabled={busy} />
+			<ReviewCopies files={files} current={tab.path} />
+		</>
 	);
 	return {
 		bar,
 		cards,
-		panel,
 		preview,
 		shellReview,
 		authorAt,
 		showHistory,
 		onKeyDownCapture,
 		has: (id: string) => items.some((item) => item.id === id),
+		historyOpen,
+		setHistoryOpen,
+		recentDecisions,
 	};
 }

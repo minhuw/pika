@@ -800,19 +800,24 @@ export class EditorStore {
 	 * The buffer's content after a local editor edit (already single-BOM-stripped). Monaco gives every line the same end;
 	 * a file that saves by itself keeps the ends it has, as the owner asked for no such change.
 	 */
-	edit(key: string, edited: string, undo?: UndoStep, step?: number): void {
+	edit(key: string, edited: string, undo?: UndoStep, step?: number, hasLeadingBom?: boolean): void {
 		const tab = this.tab(key);
 		if (tab?.kind !== "file" || tab.body.kind !== "text") return;
 		const text = tab.document ? spliceRaw(tab.body.text, edited) : edited;
-		if (tab.body.text === text) return;
+		const nextBom = hasLeadingBom ?? tab.body.hasLeadingBom;
+		if (tab.body.text === text && tab.body.hasLeadingBom === nextBom) return;
 		this.#touch(key);
 		this.#replace(key, {
-			body: { ...tab.body, text },
+			body: { ...tab.body, text, ...(hasLeadingBom === undefined ? {} : { hasLeadingBom }) },
 			// Where it saves by itself, a failed write is not over with the next letter.
 			...(tab.document ? {} : { saveError: undefined }),
 			mutationEpoch: tab.mutationEpoch + 1,
 			localRevision: tab.localRevision + 1,
-			...this.#documents.edited(tab, text, { ...(undo ? { undo } : {}), ...(step === undefined ? {} : { step }) }),
+			...this.#documents.edited(tab, text, {
+				...(undo ? { undo } : {}),
+				...(step === undefined ? {} : { step }),
+				...(hasLeadingBom === undefined ? {} : { hasLeadingBom }),
+			}),
 		});
 	}
 
@@ -906,9 +911,9 @@ export class EditorStore {
 	}
 
 	/** The text in the document editor, which ends every line with "\n"; the file keeps the line ends it has. */
-	editDocument(key: string, text: string, undo?: UndoStep, step?: number): void {
+	editDocument(key: string, text: string, undo?: UndoStep, step?: number, hasLeadingBom?: boolean): void {
 		const tab = this.tab(key);
-		if (tab?.kind === "file" && tab.body.kind === "text") this.edit(key, spliceRaw(tab.body.text, text), undo, step);
+		if (tab?.kind === "file" && tab.body.kind === "text") this.edit(key, spliceRaw(tab.body.text, text), undo, step, hasLeadingBom);
 	}
 
 	/** An input method composes in the tab: saving and merging wait. */

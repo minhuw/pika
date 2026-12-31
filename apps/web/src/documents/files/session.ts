@@ -17,7 +17,7 @@ import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { choiceAfter } from "../../nodes/document-sync";
 import { toLf } from "../../nodes/document-text";
-import type { EditorStore, FileTab } from "../../nodes/editor";
+import { type EditorStore, type FileTab, splitLeadingBom, type SaveResult } from "../../nodes/editor";
 import { undoOf } from "../modes/text/state";
 import { type FileChange, FileChanges } from "./changes";
 import { dropOverwritten } from "./undo";
@@ -34,6 +34,8 @@ export interface FileSession extends DocumentSession {
 	keepMarks(ids?: readonly string[]): void;
 	/** Performs undo or redo on the session's own undo manager when it does not use the Markdown text manager. */
 	undoStep?(which: "undo" | "redo"): void;
+	/** Writes historical text as one ordinary, undoable edit and saves it; `bom` is explicit only for Git blobs. */
+	restoreLocalText(text: string, relPath?: string, bom?: boolean): Promise<SaveResult>;
 }
 
 export function createFileSession(editors: EditorStore, tab: FileTab): FileSession {
@@ -49,6 +51,7 @@ export function createFileSession(editors: EditorStore, tab: FileTab): FileSessi
 	let generation = tab.document?.generation ?? 0;
 	let step = tab.document?.step ?? 0;
 	let seen: { marks: unknown; text: string } | undefined;
+	let pendingBom: boolean | undefined;
 
 	const current = (): FileTab | undefined => {
 		const now = editors.tab(key);
@@ -138,6 +141,29 @@ export function createFileSession(editors: EditorStore, tab: FileTab): FileSessi
 			editors.undoMarks(key, marks);
 			return { ok: true };
 		},
+		async restoreLocalText(next, _relPath, bom) {
+			const { bodyText } = splitLeadingBom(next);
+			const current = text.toString();
+			const currentTab = editors.tab(key);
+			const currentBom = currentTab?.kind === "file" && currentTab.body.kind === "text" ? currentTab.body.hasLeadingBom : false;
+			const targetBom = bom ?? currentBom;
+			if (current !== bodyText) {
+				pendingBom = bom;
+				const undo = undoOf(session);
+				undo.stopCapturing();
+				doc.transact(() => {
+					for (const change of hunks(current, bodyText).reverse()) {
+						if (change.to > change.from) text.delete(change.from, change.to - change.from);
+						if (change.insert) text.insert(change.from, change.insert);
+					}
+				}, localOrigin);
+				undo.stopCapturing();
+				pendingBom = undefined;
+			} else if (currentBom !== targetBom) {
+				editors.editDocument(key, bodyText, undefined, undefined, targetBom);
+			}
+			return editors.save(key);
+		},
 		listVersions: never("versions"),
 		createVersion: never("versions"),
 		nameVersion: never("versions"),
@@ -156,9 +182,11 @@ export function createFileSession(editors: EditorStore, tab: FileTab): FileSessi
 		const { origin } = event.transaction;
 		if (origin === diskOrigin) return;
 		const undo = undoOf(session);
+		const bom = pendingBom;
+		pendingBom = undefined;
 		if (origin === undo) {
 			editors.editDocument(key, text.toString(), undo.undoing ? "undo" : "redo", undo.currStackItem?.meta.get(CHOICE));
-		} else editors.editDocument(key, text.toString());
+		} else editors.editDocument(key, text.toString(), undefined, undefined, bom);
 	};
 	// Undo makes a new step for redo, and redo one for undo: it is still the same choice.
 	undoOf(session).on("stack-item-added", ({ stackItem, origin }) => {

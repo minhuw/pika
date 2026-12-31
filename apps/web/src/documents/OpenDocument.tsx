@@ -56,7 +56,8 @@ import { pendingDecision } from "./changeDescription";
 import { postDraft } from "./DraftNote";
 import { draftsOfSession } from "./drafts";
 import { HistoryDiffView, isLineDiffType } from "./HistoryDiffView";
-import { HistoryPanel, versionTitle } from "./HistoryPanel";
+import { CloudHistoryController, HistoryPanel, versionTitle } from "./HistoryPanel";
+import { filterVersionList } from "./historyModel";
 import { discardEdits, edits, losesEdits } from "./held";
 import {
 	addressOf,
@@ -77,7 +78,7 @@ import { useComposing } from "./modes/table/composing";
 import { Notes, type NotesProps, useWide } from "./Notes";
 import { isDeleted, LeftAlone, LeftCount, OnlyHere, UnpostedContext, useLeft } from "./OnlyHere";
 import { AuthorNamesContext, authorName, useFocusLost } from "./parts";
-import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions } from "./ReviewControls";
+import { AgentWritesMenu, CloudAsk, CompareViews, RecentDecisions, VersionStepper } from "./ReviewControls";
 import { type ModeLoaders, typeInfo } from "./registry";
 import { focusAfterChoice, returnFocusTo } from "./returnFocus";
 import { CHANGED_STAYS, keptNothing, placesText, revertedText } from "./revertedText";
@@ -523,6 +524,7 @@ function DocumentView({
 	/** Set while the shell itself selects a place, which then is not covered with the actions of a selection. */
 	const revealing = useRef(false);
 	const [historyRevision, setHistoryRevision] = useState(0);
+	const [history] = useState(() => new CloudHistoryController(session));
 	const [restoring, setRestoring] = useState(false);
 	const [confirmRestore, setConfirmRestore] = useState(false);
 	const [historyView, setHistoryView] = useState<"diff" | "preview">("diff");
@@ -539,6 +541,24 @@ function DocumentView({
 	const title = sanitize(summary.title) || "Untitled";
 	const info = typeInfo(summary.type);
 
+	useEffect(() => {
+		history.setSession(session);
+	}, [history, session]);
+	useEffect(
+		() => () => {
+			history.cancel();
+		},
+		[history],
+	);
+	const historyFallen = changes.reduce((sum, c) => sum + (c.fallen?.length ?? 0), 0);
+	const historyListRevision = historyRevision + historyFallen;
+	const lastHistoryRevision = useRef(historyListRevision);
+	useEffect(() => {
+		if (lastHistoryRevision.current === historyListRevision) return;
+		lastHistoryRevision.current = historyListRevision;
+		void history.revalidate();
+	}, [history, historyListRevision]);
+	const historyState = useSyncExternalStore(history.subscribe, history.getSnapshot);
 	const notify = useCallback((message: string, tone: Notice["tone"], undo?: () => void, focusUndo = false) => {
 		const next: Notice = { message, tone, ...(undo && { undo, focusUndo }) };
 		setNotice(next);
@@ -1060,6 +1080,8 @@ function DocumentView({
 	// --- History -----------------------------------------------------------------------------------------------
 
 	const previewRequest = useRef(0);
+	const sessionRef = useRef(session);
+	sessionRef.current = session;
 	const closePreview = useCallback(() => {
 		previewRequest.current += 1;
 		setPreview(null);
@@ -1088,24 +1110,29 @@ function DocumentView({
 	useEffect(() => {
 		if (isEmptied) closePreview();
 	}, [isEmptied, closePreview]);
-	const showVersion = async (version: DocumentVersion | null) => {
-		if (!version) return closePreview();
+	const openVersionFor = async (version: DocumentVersion, mine: number, sessionAtStart: DocumentSession) => {
 		proposals.setShow(false);
-		const mine = ++previewRequest.current;
 		setWanted(version.id);
 		try {
-			const old = await session.openVersion(version.id);
-			if (mine !== previewRequest.current) return old.close();
+			const old = await sessionAtStart.openVersion(version.id);
+			if (mine !== previewRequest.current || sessionRef.current !== sessionAtStart || sessionRef.current.id !== sessionAtStart.id) {
+				return old.close();
+			}
 			setSelection(null);
 			setDraft(null);
 			setPreview({ version, session: old });
 			setHistoryView(isLineDiffType(summary.type) ? "diff" : "preview");
 			setConfirmRestore(false);
 		} catch (error) {
-			if (mine !== previewRequest.current) return;
+			if (mine !== previewRequest.current || sessionRef.current !== sessionAtStart) return;
 			setWanted(preview?.version.id);
 			notify(`The version could not be opened: ${errorText(error)}`, "error");
 		}
+	};
+	const showVersion = async (version: DocumentVersion | null) => {
+		if (!version) return closePreview();
+		const mine = ++previewRequest.current;
+		await openVersionFor(version, mine, session);
 	};
 	const restore = async (version: DocumentVersion) => {
 		setRestoring(true);
@@ -1120,6 +1147,54 @@ function DocumentView({
 			setRestoring(false);
 			setConfirmRestore(false);
 		}
+	};
+	const historyNameOf = (author: Parameters<typeof authorName>[0]) => authorName(author, agents.targets);
+	const historyFiltered = filterVersionList(historyState.versions ?? [], {
+		namedOnly: historyState.namedOnly,
+		query: historyState.searchQuery,
+		nameOf: historyNameOf,
+		changes,
+	});
+	const previewAt = preview ? historyFiltered.findIndex((version) => version.id === preview.version.id) : -1;
+	const olderVersion = previewAt >= 0 ? historyFiltered[previewAt + 1] : undefined;
+	const newerVersion = previewAt >= 0 ? historyFiltered[previewAt - 1] : undefined;
+	const olderDisabled = !preview || previewAt < 0 || (!olderVersion && (!historyState.next || historyState.loadingMore));
+	const newerDisabled = !preview || previewAt < 0 || !newerVersion;
+	const stepHistory = async (direction: 1 | -1) => {
+		if (!preview) return;
+		const mine = ++previewRequest.current;
+		const sessionAtStart = session;
+		const docIdAtStart = session.id;
+		const stillCurrent = () =>
+			mine === previewRequest.current && sessionRef.current === sessionAtStart && sessionRef.current.id === docIdAtStart;
+		const listNow = () => {
+			const now = history.getSnapshot();
+			return filterVersionList(now.versions ?? [], {
+				namedOnly: now.namedOnly,
+				query: now.searchQuery,
+				nameOf: historyNameOf,
+				changes,
+			});
+		};
+		const list = listNow();
+		const at = list.findIndex((version) => version.id === preview.version.id);
+		if (at < 0) return;
+		let target: DocumentVersion | undefined = list[at + direction];
+		if (!target && direction === 1) {
+			const now = history.getSnapshot();
+			if (now.next && !now.loadingMore) {
+				const loaded = await history.loadMore();
+				if (!stillCurrent()) return;
+				if (loaded) {
+					const after = listNow();
+					const nextAt = after.findIndex((version) => version.id === preview.version.id);
+					target = nextAt >= 0 ? after[nextAt + 1] : undefined;
+				}
+			}
+		}
+		if (!stillCurrent() || !target) return;
+		closeHistory();
+		await openVersionFor(target, mine, sessionAtStart);
 	};
 
 	const proposalCount = preview
@@ -1640,12 +1715,13 @@ function DocumentView({
 						ref={historyPanelRef}
 						tabIndex={-1}
 						aria-label="History"
-						className="min-h-0 flex-1 overflow-y-auto outline-none"
+						className="flex min-h-0 flex-1 flex-col outline-none"
 						data-history-panel=""
 					>
 						<HistoryPanel
 							session={session}
-							revision={historyRevision + changes.reduce((sum, c) => sum + (c.fallen?.length ?? 0), 0)}
+							controller={history}
+							revision={historyListRevision}
 							shownId={wanted}
 							readOnly={rejected}
 							onShow={(version) => {
@@ -1653,6 +1729,7 @@ function DocumentView({
 								void showVersion(version);
 							}}
 							notify={notify}
+							changes={changes}
 						>
 							<RecentDecisions review={proposals} changes={changes} disabled={rejected || comparing} />
 						</HistoryPanel>
@@ -1723,23 +1800,30 @@ function DocumentView({
 								className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-soft px-4 py-1.5"
 								data-version-preview={preview.version.id}
 							>
-								<PopoverTrigger
-									render={
-										<Button
-											type="button"
-											size="sm"
-											variant="ghost"
-											className="min-w-0 flex-1 justify-start gap-1 px-1.5 text-muted"
-											data-version-picker=""
-										/>
-									}
-									onClick={() => setHistoryAnchor(null)}
+								<VersionStepper
+									olderDisabled={olderDisabled}
+									newerDisabled={newerDisabled}
+									onOlder={() => void stepHistory(1)}
+									onNewer={() => void stepHistory(-1)}
 								>
-									<span className="min-w-0 truncate">
-										Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
-									</span>
-									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
-								</PopoverTrigger>
+									<PopoverTrigger
+										render={
+											<Button
+												type="button"
+												size="sm"
+												variant="ghost"
+												className="min-w-0 flex-1 justify-start gap-1 px-1.5 text-muted"
+												data-version-picker=""
+											/>
+										}
+										onClick={() => setHistoryAnchor(null)}
+									>
+										<span className="min-w-0 truncate">
+											Version: <span className="font-medium text-ink">{versionTitle(preview.version)}</span>
+										</span>
+										<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+									</PopoverTrigger>
+								</VersionStepper>
 								{isLineDiffType(summary.type) && (
 									<SegmentedControl
 										label="Version view"

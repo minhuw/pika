@@ -115,6 +115,7 @@ import {
 	type ClientPairHandshake,
 	type ClientRole,
 	type CloudConvStatus,
+	FILE_HISTORY_CAPABILITY,
 	type Identity,
 	type ImagesGenerateResult,
 	type ImagesListModelsResult,
@@ -556,6 +557,7 @@ export class NodesClient {
 				safeWrite: caps.has("safe-write"),
 				fileReview: caps.has("file-review"),
 				folderReview: caps.has("review-folder"),
+				fileHistory: caps.has(FILE_HISTORY_CAPABILITY),
 				canReadBytes: caps.has("fs-read-bytes"),
 				canReadWebPage: caps.has("web-page-read"),
 			});
@@ -1368,6 +1370,46 @@ export class NodesClient {
 
 	stopAgentTask(node: string, agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
 		return executeStopAgentTask(this.#commandCtx, node, agentId, target);
+	}
+
+	/** Capability-gated read-only Git history (`git.log`). Never sent to older nodes without `"file-history"`. */
+	async gitLog(node: string, params: Requests["git.log"]): Promise<Results["git.log"]> {
+		if (!this.hasCapability(node, FILE_HISTORY_CAPABILITY)) {
+			throw new NodeRequestError({ code: "unsupported", message: "This node does not support file history." });
+		}
+		return this.#ask(node, "git.log", params);
+	}
+
+	/** `fs.gitShow`; commit refs and `pathAtCommit` require `"file-history"`, while `HEAD`/`index` stay backward-compatible. */
+	async gitShow(node: string, params: Requests["fs.gitShow"]): Promise<Results["fs.gitShow"]> {
+		if ((params.commit !== undefined || params.pathAtCommit !== undefined) && !this.hasCapability(node, FILE_HISTORY_CAPABILITY)) {
+			throw new NodeRequestError({ code: "unsupported", message: "This node does not support file history." });
+		}
+		return this.#ask(node, "fs.gitShow", params);
+	}
+
+	/** Capability-gated post-HEAD draft list (`fs.draftList`). */
+	async draftList(node: string, params: Requests["fs.draftList"]): Promise<Results["fs.draftList"]> {
+		if (!this.hasCapability(node, FILE_HISTORY_CAPABILITY)) {
+			throw new NodeRequestError({ code: "unsupported", message: "This node does not support file history." });
+		}
+		return this.#ask(node, "fs.draftList", params);
+	}
+
+	/** Capability-gated post-HEAD draft snapshot (`fs.draftSnapshot`). */
+	async draftSnapshot(node: string, params: Requests["fs.draftSnapshot"]): Promise<Results["fs.draftSnapshot"]> {
+		if (!this.hasCapability(node, FILE_HISTORY_CAPABILITY)) {
+			throw new NodeRequestError({ code: "unsupported", message: "This node does not support file history." });
+		}
+		return this.#ask(node, "fs.draftSnapshot", params);
+	}
+
+	/** Capability-gated post-HEAD draft content (`fs.draftRead`). */
+	async draftRead(node: string, params: Requests["fs.draftRead"]): Promise<Results["fs.draftRead"]> {
+		if (!this.hasCapability(node, FILE_HISTORY_CAPABILITY)) {
+			throw new NodeRequestError({ code: "unsupported", message: "This node does not support file history." });
+		}
+		return this.#ask(node, "fs.draftRead", params);
 	}
 
 	/**

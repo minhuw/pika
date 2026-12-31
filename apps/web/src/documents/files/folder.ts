@@ -653,6 +653,7 @@ export function createFolderSession(
 	const assetStats = new Map<string, string>();
 	const dirtyAssetDirs = new Set<string>();
 	const textToKey = new WeakMap<Y.Text, string>();
+	const pendingBomByKey = new Map<string, boolean>();
 	/** Incremental UI/change trackers so per-file `follow()` stays O(1) for unchanged tabs. */
 	let dirtyCount = 0;
 	let savingCount = 0;
@@ -1805,6 +1806,33 @@ export function createFolderSession(
 			editors.undoMarks(found.fileKey, found.marks);
 			return { ok: true };
 		},
+		async restoreLocalText(next, relPath, bom) {
+			const rel = relPath ?? openedRelPath;
+			const state = trackedByPath.get(rel);
+			if (!state) throw new Error("This file is no longer part of the folder.");
+			const yText = textOfFile(state.entry.id);
+			if (!yText) throw new Error("This file cannot be edited here.");
+			const { bodyText } = splitLeadingBom(next);
+			const current = yText.toString();
+			const currentTab = currentTextTab(state.entry.key);
+			const currentBom = currentTab?.body.kind === "text" ? currentTab.body.hasLeadingBom : false;
+			const targetBom = bom ?? currentBom;
+			if (current !== bodyText) {
+				if (bom !== undefined) pendingBomByKey.set(state.entry.key, bom);
+				undo.stopCapturing();
+				doc.transact(() => {
+					for (const change of hunks(current, bodyText).reverse()) {
+						if (change.to > change.from) yText.delete(change.from, change.to - change.from);
+						if (change.insert) yText.insert(change.from, change.insert);
+					}
+				}, localOrigin);
+				undo.stopCapturing();
+				pendingBomByKey.delete(state.entry.key);
+			} else if (currentBom !== targetBom) {
+				editors.editDocument(state.entry.key, bodyText, undefined, undefined, targetBom);
+			}
+			return editors.save(state.entry.key);
+		},
 		listVersions: never("versions"),
 		createVersion: never("versions"),
 		nameVersion: never("versions"),
@@ -1857,6 +1885,8 @@ export function createFolderSession(
 			if (transaction.origin === undo) refused = true;
 			return;
 		}
+		const bom = pendingBomByKey.get(key);
+		pendingBomByKey.delete(key);
 		if (transaction.origin === undo) {
 			const want = yText.toString();
 			const choice = undo.currStackItem?.meta.get(CHOICE) as ChoiceMeta | undefined;
@@ -1864,7 +1894,7 @@ export function createFolderSession(
 			const now = currentTextTab(key);
 			if (now?.body.kind === "text" && toLf(now.body.text) !== want) refused = true;
 		} else {
-			editors.editDocument(key, yText.toString());
+			editors.editDocument(key, yText.toString(), undefined, undefined, bom);
 		}
 	};
 

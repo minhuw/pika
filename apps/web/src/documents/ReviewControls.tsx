@@ -1,8 +1,8 @@
 import { type AgentChange, type AgentWrites, type DocumentSession, decisionExcerpt, type ProposalEdit } from "@pika/documents";
-import { Check, ChevronDown } from "lucide-react";
-import { useRef, useState } from "react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
+import { type ReactNode, useRef, useState } from "react";
 import { uiIcon } from "../components/icons";
-import { Button } from "../components/ui/button";
+import { Button, IconButton } from "../components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
 import { Popover, PopoverContent } from "../components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "../components/ui/segmented-control";
@@ -182,11 +182,56 @@ interface DecisionItem {
 	undo: (() => void) | undefined;
 	rejected?: { before: string; after: string }[];
 }
-export function DecisionList({ items, disabled }: { items: readonly DecisionItem[]; disabled: boolean }) {
-	const [limit, setLimit] = useState(10);
-	if (!items.length) return null;
+export function VersionStepper({
+	olderDisabled,
+	newerDisabled,
+	onOlder,
+	onNewer,
+	children,
+}: {
+	olderDisabled: boolean;
+	newerDisabled: boolean;
+	onOlder: () => void;
+	onNewer: () => void;
+	children: ReactNode;
+}) {
 	return (
-		<section className="px-4 pt-2 pb-3" data-recent-decisions="">
+		<span className="flex min-w-0 flex-1 items-center gap-0.5" data-version-stepper="">
+			<IconButton
+				type="button"
+				size="icon-sm"
+				variant="ghost"
+				label="Older version"
+				{...tip("Older version")}
+				disabled={olderDisabled}
+				onClick={onOlder}
+				data-version-older=""
+			>
+				<ChevronLeft {...uiIcon()} />
+			</IconButton>
+			{children}
+			<IconButton
+				type="button"
+				size="icon-sm"
+				variant="ghost"
+				label="Newer version"
+				{...tip("Newer version")}
+				disabled={newerDisabled}
+				onClick={onNewer}
+				data-version-newer=""
+			>
+				<ChevronRight {...uiIcon()} />
+			</IconButton>
+		</span>
+	);
+}
+
+export function DecisionList({ items, disabled }: { items: readonly DecisionItem[]; disabled: boolean }) {
+	const [limit, setLimit] = useState(3);
+	if (!items.length) return null;
+	const remaining = items.length - limit;
+	return (
+		<section className="px-3 pt-2 pb-2" data-recent-decisions="">
 			<h3 className="mb-1 text-meta font-medium text-subtle">Recent decisions</h3>
 			{items.slice(0, limit).map((item) => (
 				<div key={item.id} className="flex flex-wrap items-center gap-2 py-1 text-meta">
@@ -219,9 +264,9 @@ export function DecisionList({ items, disabled }: { items: readonly DecisionItem
 					)}
 				</div>
 			))}
-			{items.length > limit && (
-				<Button type="button" size="sm" variant="ghost" onClick={() => setLimit(limit + 20)}>
-					Show earlier decisions
+			{remaining > 0 && (
+				<Button type="button" size="sm" variant="ghost" className="px-1.5 text-meta" onClick={() => setLimit(items.length)} data-show-more-decisions="">
+					Show {remaining} more
 				</Button>
 			)}
 		</section>

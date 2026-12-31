@@ -17,9 +17,9 @@ import { errorText, useStore } from "../hooks";
 import type { DocumentAgents } from "../host";
 import type { DocumentMode, ModeHandle, ModeShell } from "../mode";
 import { Notes, type NotesProps } from "../Notes";
-import { SidePanel } from "../parts";
 import { AgentWritesMenu, CompareViews, DecisionList } from "../ReviewControls";
 import { useFileHistory } from "./decisionHistory";
+import { snapshotLocalDraft } from "./localHistory";
 import { AlreadyInFile } from "./decisions";
 import type { FolderSession } from "./folder";
 import {
@@ -208,7 +208,16 @@ export function useFolderReview({
 		if (!count) setShow(false);
 	}, [count]);
 
-	const target = files?.folderReview ? { files, store, session } : undefined;
+	const target = files?.folderReview
+		? {
+				files,
+				store,
+				session,
+				...(files.fileHistory
+					? { snapshotDraft: (path: string, content: string, summary?: string) => void snapshotLocalDraft(files, path, content, summary) }
+					: {}),
+			}
+		: undefined;
 	const unavailable = !files
 		? "Reconnect to the node to use Review."
 		: !files.folderReview
@@ -513,21 +522,17 @@ export function useFolderReview({
 			/>
 		) : null;
 
-	const panel = historyOpen && (
-		<SidePanel name="history" label="History" onClose={() => setHistoryOpen(false)}>
-			<div className="overflow-auto">
-				<p className="px-4 py-2 text-meta text-subtle">Decisions on this device. The history of the folder is in git.</p>
-				{failed && <p className="px-4 text-meta text-red">Decision history could not be saved on this device.</p>}
-				<DecisionList items={history.map((e) => ({ ...e, undo: e.inverse ? () => undo([e]) : undefined }))} disabled={busy} />
-				<ReviewCopies files={files} current={session.root} />
-			</div>
-		</SidePanel>
+	const recentDecisions = (
+		<>
+			{failed && <p className="px-3 pt-2 text-meta text-red">Decision history could not be saved on this device.</p>}
+			<DecisionList items={history.map((e) => ({ ...e, undo: e.inverse ? () => undo([e]) : undefined }))} disabled={busy} />
+			<ReviewCopies files={files} current={session.root} />
+		</>
 	);
 
 	return {
 		bar,
 		cards,
-		panel,
 		preview,
 		shellReview,
 		authorAt,
@@ -535,5 +540,8 @@ export function useFolderReview({
 		onKeyDownCapture,
 		remarkPath,
 		has: (id: string) => items.some((item) => item.id === id),
+		historyOpen,
+		setHistoryOpen,
+		recentDecisions,
 	};
 }
