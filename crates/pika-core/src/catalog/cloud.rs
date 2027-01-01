@@ -964,6 +964,31 @@ pub fn get_active_bot_conversation_by_logical_key(
     )
 }
 
+/// Active owner-trusted persistent Bot Conversations matching `(bot_id, logical_key)` that existed
+/// no later than `before_ms`, archived included, for recovering a pre-recipient document delivery.
+/// Returns at most two rows so callers can tell "exactly one" from "several".
+pub fn find_doc_batch_legacy_conversations(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    logical_key: &str,
+    before_ms: i64,
+) -> Result<Vec<CloudConversationRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND logical_key = ?2 \
+               AND lifecycle_state = 'active' \
+               AND owner_kind = 'bot_persistent' AND trust_class = 'owner_trusted' \
+               AND created_at <= ?3 \
+             ORDER BY created_at ASC, id ASC LIMIT 2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(bot_id, logical_key, before_ms),
+        CloudConversationRow::from_row,
+    )
+}
+
 /// The conversation that a create with this `(bot_id, logical_key)` must return instead of a second
 /// one: persistent, unarchived, and `active` or still within its init deadline.
 fn find_reusable_bot_conversation(

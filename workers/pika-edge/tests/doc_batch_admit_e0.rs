@@ -1,7 +1,8 @@
 //! Unit & integration tests for Commit 3:
 //! - `Docs -> Edge` HMAC-verified `POST /u/<uid>/__internal/doc-batch-admit` admission handler
 //!   (`verify_docs_to_edge_hmac`, `parse_doc_batch_admit_request`, `do_doc_batch_admit_resolve`,
-//!   `parse_doc_batch_conv_admit_response`, and `EdgeCloudInternalRoute::DocBatchAdmit`)
+//!   `do_doc_batch_recipient_resolve`, `parse_doc_batch_conv_admit_response`, and
+//!   `EdgeCloudInternalRoute::DocBatchAdmit` / `DocBatchRecipient`)
 //! - `PIKA_E0_BOOTSTRAP=true` health-only traffic gate (`is_e0_bootstrap_health_path`,
 //!   `check_e0_bootstrap_gate`, `e0_bootstrap_health_body`)
 
@@ -28,7 +29,7 @@ use pika_edge::cloud_edge::{
     is_edge_cloud_internal_route, match_edge_cloud_internal_route,
     parse_doc_batch_admit_request, parse_doc_batch_conv_admit_response, verify_docs_to_edge_hmac,
 };
-use pika_edge::durable_object::do_doc_batch_admit_resolve;
+use pika_edge::durable_object::{do_doc_batch_admit_resolve, do_doc_batch_recipient_resolve};
 use pika_edge::{check_e0_bootstrap_gate, e0_bootstrap_health_body, is_e0_bootstrap_health_path};
 use serde_json::{Value, json};
 
@@ -742,7 +743,7 @@ async fn doc_batch_admit_resolves_existing_human_and_bot_conversations_and_rejec
 }
 
 #[tokio::test]
-async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempotent_on_repeat() {
+async fn doc_batch_recipient_creates_deterministic_bot_conversation_and_is_idempotent_on_repeat() {
     let mut h = setup_cloud_harness();
     let bot_id = create_bot(&mut h, "Spec Gardener", "spec-gardener", "operator").await;
 
@@ -780,7 +781,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
     let req1 = parse_doc_batch_admit_request(&raw_body).unwrap();
 
     // 1. First call creates deterministic `doc:doc_rfc_016` BotPersistent conversation with hydrated needs_init
-    let res1 = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req1)
+    let res1 = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req1)
         .into_result()
         .unwrap();
     let conv_id = res1.conversation_id.clone();
@@ -869,7 +870,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
 
     // 2. Retry BEFORE activation reuses the same Initializing conversation (zero duplicate rows!)
     let retry_before_act =
-        do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req1)
+        do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req1)
             .into_result()
             .unwrap();
     assert_eq!(retry_before_act.conversation_id, conv_id);
@@ -910,7 +911,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
     }))
     .unwrap();
     let req2 = parse_doc_batch_admit_request(&raw_body2).unwrap();
-    let res2 = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
+    let res2 = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
         .into_result()
         .unwrap();
     assert_eq!(res2.conversation_id, conv_id);
@@ -943,7 +944,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
     let mut req_other_doc: DocBatchAdmitReq = req2.clone();
     req_other_doc.doc_id = "doc_other_099".to_owned();
     req_other_doc.occurrence_id = "occ_other_999".to_owned();
-    let res_other = do_doc_batch_admit_resolve(
+    let res_other = do_doc_batch_recipient_resolve(
         &h.meta,
         &h.worker_cfg,
         &h.clock,
@@ -959,7 +960,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
 
     let saved_now = h.clock.now_ms();
     h.clock.set(other_init.init_deadline_ms + 1);
-    let expired_err = do_doc_batch_admit_resolve(
+    let expired_err = do_doc_batch_recipient_resolve(
         &h.meta,
         &h.worker_cfg,
         &h.clock,
@@ -980,7 +981,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
     assert_eq!(pause_resp.status, 200);
     let abort_epoch = json_body(&pause_resp)["botEpoch"].as_i64().unwrap();
     let paused_err =
-        do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
+        do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
             .into_result()
             .unwrap_err();
     assert_eq!(paused_err.status, 409);
@@ -1002,7 +1003,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
         .await;
     assert_eq!(resume_resp.status, 200, "resume: {}", body_str(&resume_resp));
     let resumed_res =
-        do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
+        do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
             .into_result()
             .unwrap();
     assert_eq!(resumed_res.conversation_id, conv_id);
@@ -1018,7 +1019,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
         .await;
     assert_eq!(disable_resp.status, 200);
     let disabled_err =
-        do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
+        do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req2)
             .into_result()
             .unwrap_err();
     assert_eq!(disabled_err.status, 409);
@@ -1026,7 +1027,7 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
 
     let mut missing_bot_req = req2.clone();
     missing_bot_req.to.bot_id = Some("bot_nonexistent".to_owned());
-    let missing_bot_err = do_doc_batch_admit_resolve(
+    let missing_bot_err = do_doc_batch_recipient_resolve(
         &h.meta,
         &h.worker_cfg,
         &h.clock,
@@ -1042,11 +1043,254 @@ async fn doc_batch_admit_creates_deterministic_bot_conversation_and_is_idempoten
     let mut paused_exec_cfg = h.worker_cfg.clone();
     paused_exec_cfg.cloud_emergency_drain = true;
     let exec_paused_err =
-        do_doc_batch_admit_resolve(&h.meta, &paused_exec_cfg, &h.clock, &h.id_gen, None, &req2)
+        do_doc_batch_recipient_resolve(&h.meta, &paused_exec_cfg, &h.clock, &h.id_gen, None, &req2)
             .into_result()
             .unwrap_err();
     assert_eq!(exec_paused_err.status, 503);
     assert_eq!(exec_paused_err.code, "cloud_conv_paused");
+}
+
+#[test]
+fn doc_batch_recipient_route_matches_and_enforces_post_only() {
+    assert!(is_edge_cloud_internal_route("/__internal/doc-batch-recipient"));
+    assert!(is_edge_cloud_internal_route("/__internal/doc-batch-recipient/"));
+    let matched = match_edge_cloud_internal_route("/__internal/doc-batch-recipient").unwrap();
+    assert_eq!(matched, EdgeCloudInternalRoute::DocBatchRecipient);
+    assert!(matched.allows_method("POST"));
+    assert!(!matched.allows_method("GET"));
+    assert_eq!(matched.allow_header(), "POST");
+}
+
+#[tokio::test]
+async fn doc_batch_recipient_resolves_explicit_and_legacy_without_creating() {
+    let mut h = setup_cloud_harness();
+    let bot_id = create_bot(&mut h, "Legacy Gardener", "legacy-gardener", "operator").await;
+    let t1 = h.clock.now_ms();
+    let conv_a = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some("doc:doc_legacy_01".to_owned()),
+            ..Default::default()
+        },
+    );
+    let t_batch = t1 + 1_000;
+    h.clock.set(t_batch);
+    let legacy_body = serde_json::to_vec(&json!({
+        "docId": "doc_legacy_01",
+        "batchId": "batch_legacy_01",
+        "occurrenceId": "occ_legacy_01",
+        "to": { "sessionId": format!("bot:{bot_id}"), "name": "Legacy Gardener", "botId": bot_id },
+        "message": "Check the legacy batch.",
+        "existingBeforeMs": t_batch,
+    }))
+    .unwrap();
+    let legacy_req = parse_doc_batch_admit_request(&legacy_body).unwrap();
+    let found = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &legacy_req)
+        .into_result()
+        .unwrap();
+    assert_eq!(found.conversation_id, conv_a);
+    assert!(found.needs_init.is_none());
+
+    // Archived ones still fit; sending to the explicit id keeps working archived.
+    let patch = catalog::PatchCloudConversation { archived: Some(true), ..Default::default() };
+    h.meta
+        .tx(|tx| catalog::patch_cloud_conversation(tx, &conv_a, &patch, t_batch + 1))
+        .unwrap();
+    let archived_found = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &legacy_req)
+        .into_result()
+        .unwrap();
+    assert_eq!(archived_found.conversation_id, conv_a);
+    let explicit_body = serde_json::to_vec(&json!({
+        "docId": "doc_legacy_01",
+        "batchId": "batch_legacy_01",
+        "occurrenceId": "occ_legacy_01",
+        "to": { "sessionId": conv_a, "name": "Legacy Gardener", "conversationId": conv_a, "botId": bot_id },
+        "message": "Check the legacy batch.",
+    }))
+    .unwrap();
+    let explicit_req = parse_doc_batch_admit_request(&explicit_body).unwrap();
+    let admitted = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &explicit_req)
+        .into_result()
+        .unwrap();
+    assert_eq!(admitted.conversation_id, conv_a);
+    assert_eq!(admitted.admit_body["recipient"], conv_a);
+
+    // A second active conversation older than the batch makes the legacy lookup ambiguous.
+    h.clock.set(t1 + 500);
+    let conv_b = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some("doc:doc_legacy_01".to_owned()),
+            ..Default::default()
+        },
+    );
+    assert_ne!(conv_b, conv_a);
+    let t_b = t_batch + 1_000;
+    h.clock.set(t_b);
+    let ambiguous = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &legacy_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(ambiguous.status, 409);
+    assert_eq!(ambiguous.code, "doc_batch_recipient_ambiguous");
+
+    // Newer than the batch, or none at all: fail visibly and never create one.
+    let mut newer_body = legacy_body.clone();
+    let newer: serde_json::Value = serde_json::from_slice(&newer_body).unwrap();
+    let mut newer_val = newer.clone();
+    newer_val["docId"] = json!("doc_legacy_newer");
+    newer_val["batchId"] = json!("batch_legacy_newer");
+    newer_val["occurrenceId"] = json!("occ_legacy_newer");
+    newer_val["existingBeforeMs"] = json!(t_b - 1);
+    newer_body = serde_json::to_vec(&newer_val).unwrap();
+    let newer_req = parse_doc_batch_admit_request(&newer_body).unwrap();
+    let created = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some("doc:doc_legacy_newer".to_owned()),
+            ..Default::default()
+        },
+    );
+    assert!(!created.is_empty());
+    let newer_err = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &newer_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(newer_err.status, 404);
+    assert_eq!(newer_err.code, "doc_batch_recipient_not_found");
+    let newer_count: usize = h
+        .meta
+        .read(|r| Ok(catalog::list_bot_conversations(r, &bot_id, true, 50)?.len()))
+        .unwrap();
+    assert_eq!(newer_count, 3);
+
+    let mut none_val = newer.clone();
+    none_val["docId"] = json!("doc_legacy_none");
+    none_val["batchId"] = json!("batch_legacy_none");
+    none_val["occurrenceId"] = json!("occ_legacy_none");
+    none_val["existingBeforeMs"] = json!(t_b + 10_000);
+    let none_req = parse_doc_batch_admit_request(&serde_json::to_vec(&none_val).unwrap()).unwrap();
+    let none_err = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &none_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(none_err.status, 404);
+    assert_eq!(none_err.code, "doc_batch_recipient_not_found");
+    let none_count: usize = h
+        .meta
+        .read(|r| Ok(catalog::list_bot_conversations(r, &bot_id, true, 50)?.len()))
+        .unwrap();
+    assert_eq!(none_count, 3);
+
+    // Explicit missing conversation uses its own code, distinct from an old Edge's missing route.
+    let mut missing_val = newer.clone();
+    missing_val["to"] = json!({ "sessionId": "cc_missing_9999", "name": "Missing", "conversationId": "cc_missing_9999" });
+    missing_val.as_object_mut().unwrap().remove("existingBeforeMs");
+    let missing_req = parse_doc_batch_admit_request(&serde_json::to_vec(&missing_val).unwrap()).unwrap();
+    let missing_err = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &missing_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(missing_err.status, 404);
+    assert_eq!(missing_err.code, "conversation_not_found");
+}
+
+#[tokio::test]
+async fn doc_batch_recipient_keeps_one_recipient_after_archive_and_delete() {
+    let mut h = setup_cloud_harness();
+    let bot_id = create_bot(&mut h, "Once Gardener", "once-gardener", "operator").await;
+    let body = serde_json::to_vec(&json!({
+        "docId": "doc_once_01",
+        "batchId": "batch_once_01",
+        "occurrenceId": "occ_once_01",
+        "to": { "sessionId": format!("bot:{bot_id}"), "name": "Once Gardener", "botId": bot_id },
+        "message": "Please run this batch once.",
+    }))
+    .unwrap();
+    let req = parse_doc_batch_admit_request(&body).unwrap();
+    let first = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req)
+        .into_result()
+        .unwrap();
+    let conv_id = first.conversation_id.clone();
+    let init = first.needs_init.as_ref().expect("new conversation needs init");
+    let _ = do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: "default".to_owned(),
+            id: conv_id.clone(),
+            init_nonce: init.init_nonce.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    // Repeating the recipient route after a lost reply returns the same conversation.
+    let repeat = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req)
+        .into_result()
+        .unwrap();
+    assert_eq!(repeat.conversation_id, conv_id);
+    assert!(repeat.needs_init.is_none());
+
+    // Archive the conversation: the stored recipient still receives the retry, archived or not.
+    let patch = catalog::PatchCloudConversation { archived: Some(true), ..Default::default() };
+    h.meta
+        .tx(|tx| catalog::patch_cloud_conversation(tx, &conv_id, &patch, h.clock.now_ms()))
+        .unwrap();
+    let mut addressed_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    addressed_body["to"]["conversationId"] = json!(conv_id);
+    let addressed_req = parse_doc_batch_admit_request(&serde_json::to_vec(&addressed_body).unwrap()).unwrap();
+    let archived_admit = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &addressed_req)
+        .into_result()
+        .unwrap();
+    assert_eq!(archived_admit.conversation_id, conv_id);
+    assert_eq!(archived_admit.admit_body["recipient"], conv_id);
+
+    // An old docs Worker admit without a chosen recipient is rejected, never re-choosing a recipient.
+    let old_style_err = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(old_style_err.status, 400);
+    assert_eq!(old_style_err.code, "bad_request");
+    let count_after_archive: usize = h
+        .meta
+        .read(|r| Ok(catalog::list_bot_conversations(r, &bot_id, true, 50)?.len()))
+        .unwrap();
+    assert_eq!(count_after_archive, 1);
+
+    // Deleted conversation: the same stored recipient ends as 410 conversation_deleted.
+    let _ = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: "default".to_owned(),
+            id: conv_id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    let deleted_err = do_doc_batch_admit_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &addressed_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(deleted_err.status, 410);
+    assert_eq!(deleted_err.code, "conversation_deleted");
+    let deleted_recipient_err = do_doc_batch_recipient_resolve(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, None, &addressed_req)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(deleted_recipient_err.status, 410);
+    assert_eq!(deleted_recipient_err.code, "conversation_deleted");
 }
 
 #[test]
@@ -1124,6 +1368,20 @@ fn parse_doc_batch_conv_admit_response_matches_document_do_contract() {
     .unwrap_err();
     assert_eq!(upstream_429.status, 429);
     assert_eq!(upstream_429.code, "inbox_full");
+
+    // Changed envelope against an existing receipt: ConversationDO answers 409 digest_mismatch,
+    // which proves this occurrence was received before.
+    let digest = parse_doc_batch_conv_admit_response(
+        409,
+        br#"{"error":"digest_mismatch","message":"Internal admission key was already recorded with a different contentDigest"}"#,
+        "cc_1234abcd",
+        "doc_1",
+        "batch_1",
+        "occ_1",
+    )
+    .unwrap_err();
+    assert_eq!(digest.status, 409);
+    assert_eq!(digest.code, "digest_mismatch");
 }
 
 // ============================================================================

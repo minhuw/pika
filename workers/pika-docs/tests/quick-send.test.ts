@@ -14,7 +14,7 @@ import {
 	reconstructPrivateServiceHeaders,
 	verifyDocsToEdgeHeaders,
 } from "../src/outbound.ts";
-import { ada, create, evict, newTenant, objectOf, open, ownerOf, SECRET, until, worker } from "./people.ts";
+import { ada, bindings, create, evict, newTenant, objectOf, open, ownerOf, SECRET, until, worker } from "./people.ts";
 import { executeBatchSend, executeQuickSend, initialCloudDeliveryStatus } from "../src/quick-send.ts";
 import { createMemoryStorage } from "@pika/documents/storage";
 
@@ -467,6 +467,257 @@ describe("batch.quickSend exact messages", () => {
 		await until(() => session.batches.get().find((batch) => batch.id === "bat_legacy_cloud")?.delivery === "announced", "legacy cloud delivery announced");
 		const object = await objectOf(uid, id);
 		await runDurableObjectAlarm(object);
+	});
+});
+
+type DeliveryRecord = {
+	status: string;
+	attempts: number;
+	recipient?: string;
+	recipientPending?: boolean;
+	lastError?: string;
+	submissionId?: string;
+	frozenPayload?: string;
+	nextAttemptAt: number;
+};
+
+async function deliveryRecord(uid: string, docId: string, batchId: string): Promise<DeliveryRecord | undefined> {
+	const object = await objectOf(uid, docId);
+	return runInDurableObject(object, (_o, state) => {
+		const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'batch_delivery' AND id = ?", batchId).toArray()[0];
+		return row ? (JSON.parse(row.value) as DeliveryRecord) : undefined;
+	});
+}
+
+async function resetFakeEdge(): Promise<void> {
+	await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/doc-batch", { method: "DELETE" });
+	await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/attention-projections", { method: "DELETE" });
+}
+
+async function clearFakeEdgeCalls(): Promise<void> {
+	await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/doc-batch-calls", { method: "DELETE" });
+}
+
+async function fakeDocBatchState(): Promise<{
+	calls: { pathname: string; body: Record<string, unknown> }[];
+	conversations: { id: string; archived: boolean; deleted: boolean }[];
+}> {
+	const response = await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/doc-batch");
+	return (await response.json()) as { calls: { pathname: string; body: Record<string, unknown> }[]; conversations: { id: string; archived: boolean; deleted: boolean }[] };
+}
+
+async function fakeAttentionProjections(): Promise<{ body: Record<string, unknown> }[]> {
+	const response = await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/attention-projections");
+	return ((await response.json()) as { projections: { body: Record<string, unknown> }[] }).projections;
+}
+
+async function retryDeliveryNow(uid: string, docId: string, batchId: string): Promise<void> {
+	const object = await objectOf(uid, docId);
+	await runInDurableObject(object, (_o, state) => {
+		const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'batch_delivery' AND id = ?", batchId).toArray()[0];
+		if (!row) return;
+		const record = JSON.parse(row.value) as Record<string, unknown>;
+		record.nextAttemptAt = Date.now() - 1;
+		state.storage.sql.exec("UPDATE records SET value = ? WHERE kind = 'batch_delivery' AND id = ?", JSON.stringify(record), batchId);
+	});
+	await runDurableObjectAlarm(object);
+}
+
+async function sendCloudBatch(uid: string, batchId: string, to: Record<string, unknown>): Promise<{ docId: string; session: Awaited<ReturnType<typeof open>> }> {
+	const client = ownerOf(uid);
+	const { id } = await create(client, "hello");
+	const session = await open(client, id);
+	const thread = session.createThread(testAnchor(session.doc, "hello"), "to bot");
+	await until(() => session.threads.get().length === 1, "thread");
+	const message = await firstMessage(session);
+	const response = await callAs(uid, "owner", `/documents/${id}/quick-send`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({
+			batchId,
+			to,
+			items: [{ threadId: thread.id, messageId: message.id, messageUid: message.messageUid!, revision: message.revision! }],
+		}),
+	});
+	expect(response.status).toBe(200);
+	return { docId: id, session };
+}
+
+const CLOUD_BOT = { sessionId: "bot:bot_1", name: "Cloud Bot", botId: "bot_1" };
+
+describe("one chosen recipient per document batch", () => {
+	it("keeps one recipient after a lost reply and archive, so the batch is admitted once", async () => {
+		await resetFakeEdge();
+		const uid = newTenant();
+		const batchId = "lost_reply_archive_1";
+		const { docId, session } = await sendCloudBatch(uid, batchId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.attempts === 1, "first attempt");
+		const first = await deliveryRecord(uid, docId, batchId);
+		expect(first).toMatchObject({ status: "pending", attempts: 1, recipient: "cc_A_1" });
+		expect(first?.lastError).toContain("503");
+		const afterFirst = await fakeDocBatchState();
+		expect(afterFirst.conversations).toMatchObject([{ id: "cc_A_1", archived: true, deleted: false }]);
+		expect(afterFirst.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))).toHaveLength(1);
+
+		await retryDeliveryNow(uid, docId, batchId);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.status === "announced", "announced on retry");
+		await until(() => session.batches.get().find((batch) => batch.id === batchId)?.delivery === "announced", "batch announced");
+		const final = await deliveryRecord(uid, docId, batchId);
+		expect(final).toMatchObject({ status: "announced", attempts: 2, recipient: "cc_A_1" });
+		const state = await fakeDocBatchState();
+		expect(state.conversations).toHaveLength(1);
+		expect(state.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))).toHaveLength(1);
+		const admitCalls = state.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-admit"));
+		expect(admitCalls.map((call) => (call.body.to as { conversationId?: string }).conversationId)).toEqual(["cc_A_1", "cc_A_1"]);
+	});
+
+	it("ends visibly when the stored recipient was deleted, without choosing a second one", async () => {
+		await resetFakeEdge();
+		const uid = newTenant();
+		const batchId = "lost_reply_delete_1";
+		const { docId, session } = await sendCloudBatch(uid, batchId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.attempts === 1, "first attempt");
+		expect(await deliveryRecord(uid, docId, batchId)).toMatchObject({ status: "pending", recipient: "cc_A_1" });
+		await retryDeliveryNow(uid, docId, batchId);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.status === "failed", "failed");
+		const failed = await deliveryRecord(uid, docId, batchId);
+		expect(failed).toMatchObject({ status: "failed", attempts: 2, recipient: "cc_A_1" });
+		expect(failed?.lastError).toContain("conversation_deleted");
+		expect(session.batches.get().find((batch) => batch.id === batchId)?.delivery).toBe("stored");
+		const state = await fakeDocBatchState();
+		expect(state.conversations).toHaveLength(1);
+		expect(state.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))).toHaveLength(1);
+		expect(state.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-admit"))).toHaveLength(2);
+
+		const noticeId = `doc_batch_failed:${docId}:${batchId}`;
+		await until(async () => (await fakeAttentionProjections()).some((item) => item.body.itemId === noticeId), "failure notice");
+		const notices = (await fakeAttentionProjections()).filter((item) => item.body.itemId === noticeId);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]!.body).toMatchObject({ kind: "doc_mention", docId, state: "open", projRev: 1, metadata: { docId, batchId } });
+		expect(String(notices[0]!.body.body)).toContain("conversation_deleted");
+
+		await runDurableObjectAlarm(await objectOf(uid, docId));
+		expect((await fakeDocBatchState()).calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-admit"))).toHaveLength(2);
+		expect((await fakeAttentionProjections()).filter((item) => item.body.itemId === noticeId)).toHaveLength(1);
+	});
+
+	it("waits without sending the old way when Edge lacks the recipient route", async () => {
+		await resetFakeEdge();
+		const uid = newTenant();
+		const batchId = "old_edge_1";
+		const { docId } = await sendCloudBatch(uid, batchId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.attempts === 1, "first attempt");
+		const first = await deliveryRecord(uid, docId, batchId);
+		expect(first).toMatchObject({ status: "pending", attempts: 1 });
+		expect(first?.recipient).toBeUndefined();
+		expect(first?.lastError).toContain("recipient route unavailable");
+		const afterFirst = await fakeDocBatchState();
+		expect(afterFirst.calls.every((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))).toBe(true);
+		expect(afterFirst.calls.some((call) => call.pathname.endsWith("/__internal/doc-batch-admit"))).toBe(false);
+
+		await retryDeliveryNow(uid, docId, batchId);
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.attempts === 2, "second attempt");
+		expect((await deliveryRecord(uid, docId, batchId))?.status).toBe("pending");
+		expect((await fakeDocBatchState()).calls.some((call) => call.pathname.endsWith("/__internal/doc-batch-admit"))).toBe(false);
+	});
+
+	it("handles pre-upgrade tried deliveries without creating a conversation", async () => {
+		await resetFakeEdge();
+		const uid = newTenant();
+		const noneId = "legacy_none_1";
+		const none = await sendCloudBatch(uid, noneId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, none.docId, noneId))?.attempts === 1, "legacy none first attempt");
+		const object = await objectOf(uid, none.docId);
+		await runInDurableObject(object, (_o, state) => {
+			const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'batch_delivery' AND id = ?", noneId).toArray()[0]!;
+			const record = JSON.parse(row.value) as Record<string, unknown>;
+			delete record.recipientPending;
+			record.nextAttemptAt = Date.now() - 1;
+			state.storage.sql.exec("UPDATE records SET value = ? WHERE kind = 'batch_delivery' AND id = ?", JSON.stringify(record), noneId);
+		});
+		await clearFakeEdgeCalls();
+		await runDurableObjectAlarm(object);
+		await until(async () => (await deliveryRecord(uid, none.docId, noneId))?.status === "failed", "legacy none failed");
+		const noneFailed = await deliveryRecord(uid, none.docId, noneId);
+		expect(noneFailed?.lastError).toContain("doc_batch_recipient_not_found");
+		const noneState = await fakeDocBatchState();
+		expect(noneState.conversations).toHaveLength(0);
+		expect(noneState.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-admit"))).toHaveLength(0);
+		expect(noneState.calls.find((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))?.body.existingBeforeMs).toBeTypeOf("number");
+
+		const oneId = "legacy_one_1";
+		const one = await sendCloudBatch(uid, oneId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, one.docId, oneId))?.attempts === 1, "legacy one first attempt");
+		const oneObject = await objectOf(uid, one.docId);
+		await runInDurableObject(oneObject, (_o, state) => {
+			const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'batch_delivery' AND id = ?", oneId).toArray()[0]!;
+			const record = JSON.parse(row.value) as Record<string, unknown>;
+			delete record.recipientPending;
+			record.nextAttemptAt = Date.now() - 1;
+			state.storage.sql.exec("UPDATE records SET value = ? WHERE kind = 'batch_delivery' AND id = ?", JSON.stringify(record), oneId);
+		});
+		await clearFakeEdgeCalls();
+		await runDurableObjectAlarm(oneObject);
+		await until(async () => (await deliveryRecord(uid, one.docId, oneId))?.status === "announced", "legacy one announced");
+		expect(await deliveryRecord(uid, one.docId, oneId)).toMatchObject({ recipient: "cc_legacy_old" });
+		const oneState = await fakeDocBatchState();
+		expect(oneState.conversations.map((conversation) => conversation.id)).toContain("cc_legacy_old");
+		expect(oneState.calls.find((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))?.body.existingBeforeMs).toBeTypeOf("number");
+
+		const newId = "legacy_new_1";
+		const fresh = await sendCloudBatch(uid, newId, CLOUD_BOT);
+		await until(async () => (await deliveryRecord(uid, fresh.docId, newId))?.attempts === 1, "legacy new first attempt");
+		const newObject = await objectOf(uid, fresh.docId);
+		await runInDurableObject(newObject, (_o, state) => {
+			const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM records WHERE kind = 'batch_delivery' AND id = ?", newId).toArray()[0]!;
+			const record = JSON.parse(row.value) as Record<string, unknown>;
+			delete record.recipientPending;
+			record.attempts = 0;
+			record.nextAttemptAt = Date.now() - 1;
+			state.storage.sql.exec("UPDATE records SET value = ? WHERE kind = 'batch_delivery' AND id = ?", JSON.stringify(record), newId);
+		});
+		await clearFakeEdgeCalls();
+		await runDurableObjectAlarm(newObject);
+		await until(async () => (await deliveryRecord(uid, fresh.docId, newId))?.status === "announced", "legacy new announced");
+		expect(await deliveryRecord(uid, fresh.docId, newId)).toMatchObject({ recipient: "cc_A_1" });
+		const newState = await fakeDocBatchState();
+		expect(newState.calls.find((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"))?.body.existingBeforeMs).toBeUndefined();
+	});
+
+	it("counts a changed-envelope digest mismatch as delivered and ends stale epochs visibly", async () => {
+		await resetFakeEdge();
+		const digestUid = newTenant();
+		const digest = await sendCloudBatch(digestUid, "digest_mismatch_1", CLOUD_BOT);
+		await until(async () => (await deliveryRecord(digestUid, digest.docId, "digest_mismatch_1"))?.status === "announced", "digest mismatch delivered");
+		expect(digest.session.batches.get().find((batch) => batch.id === "digest_mismatch_1")?.delivery).toBe("announced");
+
+		const staleUid = newTenant();
+		const stale = await sendCloudBatch(staleUid, "stale_epoch_1", CLOUD_BOT);
+		await until(async () => (await deliveryRecord(staleUid, stale.docId, "stale_epoch_1"))?.status === "failed", "stale epoch failed");
+		expect((await deliveryRecord(staleUid, stale.docId, "stale_epoch_1"))?.lastError).toContain("stale_bot_epoch");
+		expect(stale.session.batches.get().find((batch) => batch.id === "stale_epoch_1")?.delivery).toBe("stored");
+
+		const discardedUid = newTenant();
+		const discarded = await sendCloudBatch(discardedUid, "discarded_200_1", CLOUD_BOT);
+		await until(async () => (await deliveryRecord(discardedUid, discarded.docId, "discarded_200_1"))?.status === "failed", "discarded 200 failed");
+		expect(discarded.session.batches.get().find((batch) => batch.id === "discarded_200_1")?.delivery).toBe("stored");
+		await until(async () => (await fakeAttentionProjections()).filter((item) => String(item.body.itemId).startsWith("doc_batch_failed:")).length === 2, "failure notices");
+		const notices = (await fakeAttentionProjections()).filter((item) => String(item.body.itemId).startsWith("doc_batch_failed:"));
+		expect(notices.map((item) => item.body.itemId).sort()).toEqual([`doc_batch_failed:${stale.docId}:stale_epoch_1`, `doc_batch_failed:${discarded.docId}:discarded_200_1`].sort());
+	});
+
+	it("stores the explicit recipient without choosing anything", async () => {
+		await resetFakeEdge();
+		const uid = newTenant();
+		const batchId = "explicit_batch_1";
+		const { docId, session } = await sendCloudBatch(uid, batchId, { sessionId: "cc_explicit1", name: "Cloud Bot", conversationId: "cc_explicit1" });
+		await until(async () => (await deliveryRecord(uid, docId, batchId))?.status === "announced", "explicit delivered");
+		expect(await deliveryRecord(uid, docId, batchId)).toMatchObject({ recipient: "cc_explicit1" });
+		expect(session.batches.get().find((batch) => batch.id === batchId)?.delivery).toBe("announced");
+		const state = await fakeDocBatchState();
+		const recipientCalls = state.calls.filter((call) => call.pathname.endsWith("/__internal/doc-batch-recipient"));
+		expect(recipientCalls).toHaveLength(1);
+		expect(recipientCalls[0]!.body.to).toMatchObject({ conversationId: "cc_explicit1" });
 	});
 });
 

@@ -69,7 +69,7 @@ export interface StoredBatch extends CommentBatch {
  * 0.11.0 upgrade before secret sync) stays `pending` and retryable; `local_dev_disabled` is only for
  * an unbound local-dev deployment with no `PIKA_EDGE` binding at all.
  */
-export type BatchDeliveryStatus = "pending" | "announced" | "local_dev_disabled";
+export type BatchDeliveryStatus = "pending" | "announced" | "failed" | "local_dev_disabled";
 
 /** Initial status for a cloud batch: pending whenever the `PIKA_EDGE` return binding exists. */
 export function initialCloudDeliveryStatus(edgeBound: boolean): BatchDeliveryStatus {
@@ -87,6 +87,10 @@ export interface BatchDeliveryRecord {
 	nextAttemptAt: number;
 	/** Frozen request body committed atomically with the batch; retries never regenerate a mutable announcement. */
 	frozenPayload?: string;
+	/** Conversation chosen once for this delivery; every attempt goes to it, archived or not. */
+	recipient?: string;
+	/** Set on deliveries created by this build, so a failed choice is never mistaken for a 0.12.0 row. */
+	recipientPending?: boolean;
 	submissionId?: string;
 	lastError?: string;
 }
@@ -403,6 +407,7 @@ export async function executeBatchSend(
 				attempts: 0,
 				nextAttemptAt: options.now,
 				frozenPayload,
+				recipientPending: true,
 			};
 			if (!options.edgeAvailable) {
 				batch.localDevNotice = "PIKA_EDGE service binding is not configured; durable cloud quick-send is disabled in local development.";
@@ -501,6 +506,7 @@ export async function executeQuickSend(
 				attempts: 0,
 				nextAttemptAt: now,
 				frozenPayload,
+				recipientPending: true,
 			};
 			if (!options.edgeAvailable) {
 				batch.localDevNotice = "PIKA_EDGE service binding is not configured; durable cloud quick-send is disabled in local development.";
@@ -510,6 +516,34 @@ export async function executeQuickSend(
 		storage.putRecord("batch", command.batchId, batch as unknown as JsonValue);
 		return { batch, existing: false, changedThreads, ...(delivery && { delivery }) };
 	});
+}
+
+/** Adds the chosen recipient to a frozen admission payload without changing the stored freeze. */
+export function addressFrozenCloudPayload(frozenPayload: string, recipient: string): string {
+	const parsed = JSON.parse(frozenPayload) as Record<string, unknown>;
+	const to = isRecord(parsed.to) ? { ...parsed.to } : {};
+	to.conversationId = recipient;
+	parsed.to = to;
+	return JSON.stringify(parsed);
+}
+
+/** The explicitly addressed conversation of a frozen payload, if any. */
+export function frozenCloudConversationId(frozenPayload: string): string | undefined {
+	try {
+		const parsed = JSON.parse(frozenPayload) as { to?: unknown };
+		if (!isRecord(parsed.to)) return undefined;
+		const conversationId = parsed.to.conversationId;
+		return typeof conversationId === "string" && conversationId.trim() !== "" ? conversationId.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Legacy tried delivery: ask the recipient route to only reuse an existing conversation older than the batch. */
+export function legacyRecipientLookupPayload(frozenPayload: string, beforeMs: number): string {
+	const parsed = JSON.parse(frozenPayload) as Record<string, unknown>;
+	parsed.existingBeforeMs = beforeMs;
+	return JSON.stringify(parsed);
 }
 
 export function listPendingBatchDeliveries(storage: DocumentStorage, now: number): BatchDeliveryRecord[] {

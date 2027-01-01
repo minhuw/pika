@@ -52,6 +52,7 @@ pub enum EdgeCloudInternalRoute {
     Waits,
     CloudAgent,
     DocBatchAdmit,
+    DocBatchRecipient,
     ConvTools,
     BotBudgetCheck,
     BotBudgetRecord,
@@ -69,6 +70,7 @@ impl EdgeCloudInternalRoute {
             | Self::Waits
             | Self::CloudAgent
             | Self::DocBatchAdmit
+            | Self::DocBatchRecipient
             | Self::ConvTools
             | Self::BotBudgetCheck
             | Self::BotBudgetRecord => method == "POST",
@@ -86,6 +88,7 @@ impl EdgeCloudInternalRoute {
             | Self::Waits
             | Self::CloudAgent
             | Self::DocBatchAdmit
+            | Self::DocBatchRecipient
             | Self::ConvTools
             | Self::BotBudgetCheck
             | Self::BotBudgetRecord => "POST",
@@ -119,6 +122,7 @@ pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudIntern
         "__internal/cloud-conv/waits" => return Some(EdgeCloudInternalRoute::Waits),
         "__internal/cloud-agent" => return Some(EdgeCloudInternalRoute::CloudAgent),
         "__internal/doc-batch-admit" => return Some(EdgeCloudInternalRoute::DocBatchAdmit),
+        "__internal/doc-batch-recipient" => return Some(EdgeCloudInternalRoute::DocBatchRecipient),
         _ => {}
     }
     if pika_backend::routing::is_cloud_conv_internal_route(rel_path)
@@ -390,6 +394,10 @@ pub struct DocBatchAdmitReq {
     pub items: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<Value>,
+    /// Legacy deliveries already tried without a stored recipient only accept one existing active
+    /// conversation older than this timestamp (archived included), and never create a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_before_ms: Option<i64>,
 }
 
 /// Initialization payload returned by `PikaDO /__internal/doc-batch-admit` when a deterministic
@@ -4132,6 +4140,105 @@ pub(crate) mod wasm {
     // -> 401 unauthorized (ZERO PikaDO calls!) -> tenant allowlist & convId -> handler
     // ========================================================================
 
+    /// Initializes and activates a freshly resolved doc-batch conversation before its first admit
+    /// (shared by the recipient route and the legacy admit route).
+    async fn ensure_doc_batch_conversation_active(
+        env: &Env,
+        cfg: &WorkerConfig,
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        resolved_target: &DocBatchAdmitResolveResp,
+    ) -> std::result::Result<(), ApiError> {
+        let Some(init) = resolved_target.needs_init.as_ref() else {
+            return Ok(());
+        };
+        match call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            &resolved_target.conversation_id,
+            "POST",
+            "/__internal/init",
+            &init.init_nonce,
+            req_id,
+            Some(&init.init_body),
+            Some(Duration::from_secs(25)),
+            64 * 1024,
+        )
+        .await
+        {
+            Ok((st, _)) if (200..300).contains(&st) => {}
+            Ok((st, bytes)) => {
+                return Err(parse_conv_do_upstream_error(
+                    st,
+                    &bytes,
+                    "cloud_conv_init_failed",
+                ));
+            }
+            Err(api) => return Err(api),
+        }
+        let act: CloudConvActivateRpcResp = call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-activate",
+            &CloudConvActivateRpcReq {
+                uid: uid.to_owned(),
+                id: resolved_target.conversation_id.clone(),
+                init_nonce: init.init_nonce.clone(),
+            },
+            64 * 1024,
+        )
+        .await?;
+        match act {
+            CloudConvActivateRpcResp::Activated { .. }
+            | CloudConvActivateRpcResp::AlreadyActive { .. } => Ok(()),
+            CloudConvActivateRpcResp::RejectedAndPurgeQueued {
+                conversation_id,
+                init_nonce,
+                frozen,
+                ..
+            } => {
+                if let Ok((st, bytes)) = call_pika_conv_json(
+                    env,
+                    cfg,
+                    uid,
+                    &conversation_id,
+                    "POST",
+                    "/__internal/purge",
+                    "",
+                    req_id,
+                    Some(&json!({})),
+                    Some(CLOUD_SYNC_PURGE_TIMEOUT),
+                    16 * 1024,
+                )
+                .await
+                    && is_cloud_purge_confirmed(st, &bytes)
+                {
+                    let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/cloud-conv-sync-purge-done",
+                        &CloudConvSyncPurgeDoneRpcReq {
+                            id: conversation_id,
+                            init_nonce,
+                        },
+                        16 * 1024,
+                    )
+                    .await;
+                }
+                let code = if frozen {
+                    "cloud_conv_frozen"
+                } else {
+                    "cloud_conv_init_expired"
+                };
+                Err(ApiError::new(503, code))
+            }
+        }
+    }
+
     pub(crate) enum CloudInternalDispatchOutcome {
         Responded(Response),
         DelegateStageLine {
@@ -4295,9 +4402,12 @@ pub(crate) mod wasm {
             )?));
         }
 
-        // Dedicated `Docs -> Edge` admission route (`POST /u/<uid>/__internal/doc-batch-admit`):
+        // Dedicated `Docs -> Edge` admission & recipient routes (`POST /u/<uid>/__internal/doc-batch-*`):
         // signed with empty `convId = ""` (`0:`) and `scopeExtra = "docs_to_edge:" + sha256_hex(body)`.
-        if matches!(route, EdgeCloudInternalRoute::DocBatchAdmit) {
+        if matches!(
+            route,
+            EdgeCloudInternalRoute::DocBatchAdmit | EdgeCloudInternalRoute::DocBatchRecipient
+        ) {
             // Pre-verify protocol + HMAC + scope prefix BEFORE reading body or touching PikaDO!
             let pre_verified = match verify_cloud_conv_headers(
                 &headers_vec,
@@ -4396,11 +4506,16 @@ pub(crate) mod wasm {
             admit_req.uid = resolved.uid.clone();
 
             let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+            let do_route = if matches!(route, EdgeCloudInternalRoute::DocBatchRecipient) {
+                "/__internal/doc-batch-recipient"
+            } else {
+                "/__internal/doc-batch-admit"
+            };
             let resolved_target: DocBatchAdmitResolveResp = match call_do_cloud_rpc(
                 &stub,
                 &resolved.uid,
                 req_id,
-                "/__internal/doc-batch-admit",
+                do_route,
                 &admit_req,
                 256 * 1024,
             )
@@ -4414,106 +4529,28 @@ pub(crate) mod wasm {
                 }
             };
 
-            if let Some(init) = resolved_target.needs_init {
-                match call_pika_conv_json(
-                    env,
-                    cfg,
-                    &resolved.uid,
-                    &resolved_target.conversation_id,
-                    "POST",
-                    "/__internal/init",
-                    &init.init_nonce,
+            if let Err(api) = ensure_doc_batch_conversation_active(
+                env,
+                cfg,
+                &stub,
+                &resolved.uid,
+                req_id,
+                &resolved_target,
+            )
+            .await
+            {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    api, req_id,
+                )?));
+            }
+            if matches!(route, EdgeCloudInternalRoute::DocBatchRecipient) {
+                let resp_val = json!({ "conversationId": resolved_target.conversation_id });
+                return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
                     req_id,
-                    Some(&init.init_body),
-                    Some(Duration::from_secs(25)),
-                    64 * 1024,
-                )
-                .await
-                {
-                    Ok((st, _)) if (200..300).contains(&st) => {}
-                    Ok((st, bytes)) => {
-                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                            parse_conv_do_upstream_error(st, &bytes, "cloud_conv_init_failed"),
-                            req_id,
-                        )?));
-                    }
-                    Err(api) => {
-                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                            api, req_id,
-                        )?));
-                    }
-                }
-
-                let act: CloudConvActivateRpcResp = match call_do_cloud_rpc(
-                    &stub,
-                    &resolved.uid,
-                    req_id,
-                    "/__internal/cloud-conv-activate",
-                    &CloudConvActivateRpcReq {
-                        uid: resolved.uid.clone(),
-                        id: resolved_target.conversation_id.clone(),
-                        init_nonce: init.init_nonce.clone(),
-                    },
-                    64 * 1024,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(api) => {
-                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                            api, req_id,
-                        )?));
-                    }
-                };
-                match act {
-                    CloudConvActivateRpcResp::Activated { .. }
-                    | CloudConvActivateRpcResp::AlreadyActive { .. } => {}
-                    CloudConvActivateRpcResp::RejectedAndPurgeQueued {
-                        conversation_id,
-                        init_nonce,
-                        frozen,
-                        ..
-                    } => {
-                        if let Ok((st, bytes)) = call_pika_conv_json(
-                            env,
-                            cfg,
-                            &resolved.uid,
-                            &conversation_id,
-                            "POST",
-                            "/__internal/purge",
-                            "",
-                            req_id,
-                            Some(&json!({})),
-                            Some(CLOUD_SYNC_PURGE_TIMEOUT),
-                            16 * 1024,
-                        )
-                        .await
-                            && is_cloud_purge_confirmed(st, &bytes)
-                        {
-                            let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
-                                &stub,
-                                &resolved.uid,
-                                req_id,
-                                "/__internal/cloud-conv-sync-purge-done",
-                                &CloudConvSyncPurgeDoneRpcReq {
-                                    id: conversation_id,
-                                    init_nonce,
-                                },
-                                16 * 1024,
-                            )
-                            .await;
-                        }
-                        let code = if frozen {
-                            "cloud_conv_frozen"
-                        } else {
-                            "cloud_conv_init_expired"
-                        };
-                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                            ApiError::new(503, code),
-                            req_id,
-                        )?));
-                    }
-                }
+                    Vec::new(),
+                    &resp_val,
+                )?));
             }
 
             let (admit_status, admit_resp_bytes) = match call_pika_conv_json(
@@ -4622,7 +4659,9 @@ pub(crate) mod wasm {
                     .to_owned();
                 (cid, false)
             }
-            EdgeCloudInternalRoute::DocBatchAdmit | EdgeCloudInternalRoute::AttentionProjection => {
+            EdgeCloudInternalRoute::DocBatchAdmit
+            | EdgeCloudInternalRoute::DocBatchRecipient
+            | EdgeCloudInternalRoute::AttentionProjection => {
                 unreachable!()
             }
         };
@@ -5595,6 +5634,7 @@ pub(crate) mod wasm {
             }
             EdgeCloudInternalRoute::Backend(_)
             | EdgeCloudInternalRoute::DocBatchAdmit
+            | EdgeCloudInternalRoute::DocBatchRecipient
             | EdgeCloudInternalRoute::AttentionProjection => {
                 unreachable!()
             }

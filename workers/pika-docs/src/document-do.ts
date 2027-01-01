@@ -45,10 +45,13 @@ import { assetPrefix, libraryName } from "./names.ts";
 import { buildDocsToEdgeHeaders, buildEdgeInternalUrl, hasAttribution, type Attribution, type DocsActor, type ExpectedAgentWrites, type MaxEffect } from "./outbound.ts";
 import { type References, referencesOf } from "./references.ts";
 import {
+	addressFrozenCloudPayload,
 	assertBotMutationPolicy,
 	type BatchSendInput,
 	executeBatchSend,
 	executeQuickSend,
+	frozenCloudConversationId,
+	legacyRecipientLookupPayload,
 	listPendingBatchDeliveries,
 	markBatchAnnounced,
 	markBatchDeliveryAttempt,
@@ -428,48 +431,82 @@ export abstract class DocumentObject extends DurableObject<Env> {
 					});
 					continue;
 				}
+				const attempts = delivery.attempts + 1;
+				const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
 				let lastError = "";
 				let admitted = false;
+				let failed = false;
+				let recipient = delivery.recipient;
 				try {
-					const headers = await buildDocsToEdgeHeaders({
-						secret,
-						uid,
-						method: "POST",
-						relPath: "/__internal/doc-batch-admit",
-						body: frozenPayload,
-						...(batch.attribution && { attribution: batch.attribution }),
-					});
-					const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, uid, "/__internal/doc-batch-admit");
-					const response = await edge.fetch(url, { method: "POST", headers, body: frozenPayload });
-					const text = await response.text().catch(() => "");
-					let parsed: Record<string, unknown> | undefined;
-					try {
-						const value = JSON.parse(text) as unknown;
-						if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
-					} catch {
-						parsed = undefined;
-					}
-					if (response.ok && parsed?.admitted === true && (typeof parsed.submissionId === "string" || typeof parsed.submissionId === "number")) {
-						admitted = true;
-						const announcedAt = Date.now();
-						current.transaction(() => {
-							const updated = markBatchAnnounced(current, delivery.batchId, announcedAt);
-							markBatchDeliveryAttempt(current, delivery.batchId, {
-								status: "announced",
-								submissionId: String(parsed?.submissionId),
-								attempts: delivery.attempts + 1,
+					if (!recipient) {
+						const legacyTried =
+							delivery.recipientPending !== true && delivery.attempts > 0 && !frozenCloudConversationId(frozenPayload);
+						const chooseBody = legacyTried ? legacyRecipientLookupPayload(frozenPayload, delivery.createdAt) : frozenPayload;
+						const chosen = await this.#postDocBatchRoute(edge, secret, uid, "/__internal/doc-batch-recipient", chooseBody, batch.attribution);
+						const chosenCode = typeof chosen.parsed?.error === "string" ? chosen.parsed.error : "";
+						const chosenId = typeof chosen.parsed?.conversationId === "string" ? chosen.parsed.conversationId.trim() : "";
+						if (chosen.ok && chosenId) {
+							recipient = chosenId;
+							current.transaction(() => {
+								markBatchDeliveryAttempt(current, delivery.batchId, { recipient: chosenId });
 							});
-							if (updated) this.#publish({ type: "batch", batch: updated });
-						});
-					} else {
-						lastError = `HTTP ${response.status}${parsed && typeof parsed.error === "string" ? ` ${parsed.error}` : ""}`;
+						} else if (chosen.status === 404 && chosenCode === "not_found") {
+							// Older Edge without the recipient route: wait for the upgrade; never send the old way.
+							lastError = "recipient route unavailable on Edge (waiting for upgrade)";
+						} else if (this.#terminalDeliveryError(chosen.status, chosenCode)) {
+							failed = true;
+							lastError = `HTTP ${chosen.status}${chosenCode ? ` ${chosenCode}` : ""}${typeof chosen.parsed?.message === "string" ? `: ${chosen.parsed.message}` : ""}`;
+						} else {
+							lastError = `HTTP ${chosen.status}${chosenCode ? ` ${chosenCode}` : ""}`;
+						}
+					}
+					if (recipient && !failed) {
+						const admitBody = addressFrozenCloudPayload(frozenPayload, recipient);
+						const result = await this.#postDocBatchRoute(edge, secret, uid, "/__internal/doc-batch-admit", admitBody, batch.attribution);
+						const parsed = result.parsed;
+						const code = typeof parsed?.error === "string" ? parsed.error : "";
+						if (result.ok && parsed?.admitted === true && (typeof parsed.submissionId === "string" || typeof parsed.submissionId === "number")) {
+							admitted = true;
+							const announcedAt = Date.now();
+							current.transaction(() => {
+								const updated = markBatchAnnounced(current, delivery.batchId, announcedAt);
+								markBatchDeliveryAttempt(current, delivery.batchId, {
+									status: "announced",
+									submissionId: String(parsed?.submissionId),
+									attempts,
+								});
+								if (updated) this.#publish({ type: "batch", batch: updated });
+							});
+						} else if (result.status === 409 && code === "digest_mismatch") {
+							// The conversation already recorded this occurrence under a changed envelope
+							// (Bot epoch moved): a receipt exists, so the batch was received.
+							admitted = true;
+							const announcedAt = Date.now();
+							current.transaction(() => {
+								const updated = markBatchAnnounced(current, delivery.batchId, announcedAt);
+								markBatchDeliveryAttempt(current, delivery.batchId, { status: "announced", attempts });
+								if (updated) this.#publish({ type: "batch", batch: updated });
+							});
+						} else if (parsed?.discardedStaleEpoch === true) {
+							// A 200 with discardedStaleEpoch is not delivered; end visibly.
+							failed = true;
+							lastError = `HTTP ${result.status} stale_bot_epoch: the Bot's epoch moved before this batch was admitted`;
+						} else if (this.#terminalDeliveryError(result.status, code)) {
+							failed = true;
+							lastError = `HTTP ${result.status}${code ? ` ${code}` : ""}${typeof parsed?.message === "string" ? `: ${parsed.message}` : ""}`;
+						} else {
+							lastError = `HTTP ${result.status}${code ? ` ${code}` : ""}`;
+						}
 					}
 				} catch (error) {
 					lastError = error instanceof Error ? error.message : String(error);
 				}
-				if (!admitted) {
-					const attempts = delivery.attempts + 1;
-					const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
+				if (failed) {
+					current.transaction(() => {
+						markBatchDeliveryAttempt(current, delivery.batchId, { status: "failed", attempts, lastError });
+					});
+					this.#projectBatchDeliveryFailure(batch, lastError);
+				} else if (!admitted) {
 					current.transaction(() => {
 						markBatchDeliveryAttempt(current, delivery.batchId, {
 							status: "pending",
@@ -484,6 +521,98 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			this.#delivering = false;
 			this.#scheduleDeliveryWake();
 		}
+	}
+
+	async #postDocBatchRoute(
+		edge: Fetcher,
+		secret: string,
+		uid: string,
+		relPath: "/__internal/doc-batch-recipient" | "/__internal/doc-batch-admit",
+		body: string,
+		attribution: Attribution | undefined,
+	): Promise<{ ok: boolean; status: number; parsed?: Record<string, unknown> }> {
+		const headers = await buildDocsToEdgeHeaders({
+			secret,
+			uid,
+			method: "POST",
+			relPath,
+			body,
+			...(attribution && { attribution }),
+		});
+		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, uid, relPath);
+		const response = await edge.fetch(url, { method: "POST", headers, body });
+		const text = await response.text().catch(() => "");
+		let parsed: Record<string, unknown> | undefined;
+		try {
+			const value = JSON.parse(text) as unknown;
+			if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+		} catch {
+			parsed = undefined;
+		}
+		return { ok: response.ok, status: response.status, parsed };
+	}
+
+	#terminalDeliveryError(status: number, code: string): boolean {
+		if (
+			code === "conversation_deleted" ||
+			code === "conversation_released" ||
+			code === "conversation_sealed" ||
+			code === "conversation_not_found" ||
+			code === "conversation_deleting" ||
+			code === "doc_batch_recipient_not_found" ||
+			code === "doc_batch_recipient_ambiguous" ||
+			code === "bot_not_found" ||
+			code === "immutable_context_mismatch" ||
+			code === "stale_bot_epoch"
+		) {
+			return true;
+		}
+		return code === "not_found" && status === 404;
+	}
+
+	/** Best-effort one-shot Needs-you notice so the owner sees a failed delivery without endless retries. */
+	#projectBatchDeliveryFailure(batch: StoredBatch, reason: string): void {
+		const edge = this.env.PIKA_EDGE;
+		const secret = this.env.PIKA_CLOUD_CONV_SECRET?.trim();
+		if (!edge || !secret) return;
+		let uid: string;
+		let docId: string;
+		let docTitle = "";
+		try {
+			const ident = this.#identity();
+			uid = ident.uid;
+			docId = ident.id;
+			docTitle = this.#open().authority.summary().title?.trim() ?? "";
+		} catch {
+			return;
+		}
+		const relPath = "/__internal/attention-projection";
+		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, uid, relPath);
+		const botId = batch.to.botId ?? (batch.to.sessionId?.startsWith("bot:") ? batch.to.sessionId.slice(4) : undefined);
+		const payload: Record<string, unknown> = {
+			itemId: `doc_batch_failed:${docId}:${batch.id}`,
+			kind: "doc_mention",
+			docId,
+			...(botId && { botId }),
+			source: "docs",
+			state: "open",
+			title: `Comments not delivered to ${batch.to.name}`.slice(0, 256),
+			body: reason.slice(0, 4_096),
+			metadata: { docId, batchId: batch.id, ...(docTitle ? { docTitle } : {}) },
+			projRev: 1,
+		};
+		const body = JSON.stringify(payload);
+		this.ctx.waitUntil(
+			(async () => {
+				try {
+					const headers = await buildDocsToEdgeHeaders({ secret, uid, method: "POST", relPath, body });
+					const response = await edge.fetch(url, { method: "POST", headers, body });
+					await response.body?.cancel().catch(() => {});
+				} catch {
+					// Best-effort projection: the batch stays failed even if Needs-you is unavailable.
+				}
+			})(),
+		);
 	}
 
 	// ------------------------------------------------------------------ life

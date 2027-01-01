@@ -286,18 +286,10 @@ fn scope_doc_batch_turn_policy(
 )> {
     turn_policy.map(|(effects, scopes)| (scope_doc_batch_tool_effects(effects), scopes))
 }
-/// Resolves the target conversation, optional Bot policy metadata, optional `needs_init` info,
-/// and `ConversationDO POST /__internal/admit` payload for `POST /__internal/doc-batch-admit`.
-///
-/// 1. If `req.to.conversation_id` is present (`cc_*`): verifies the conversation exists, is
-///    `Active`, is `owner_trusted`, and (if owned by a Bot) verifies the Bot exists, is enabled,
-///    and is not paused; returns target `conv_id` + Bot policy metadata (`botEpoch`,
-///    `toolEffects`, `allowedMemoryScopes`).
-/// 2. Else resolves `bot_id` from `to.botId` or `to.sessionId.strip_prefix("bot:")`: verifies the
-///    Bot exists, is enabled, and is not paused; looks up an existing `doc:<docId>` Bot
-///    conversation via `get_active_bot_conversation_by_logical_key`, or creates a new
-///    `BotPersistent` `owner_trusted` conversation via `do_cloud_conv_create` returning
-///    hydrated `needs_init` info (`init_nonce`, `init_deadline_ms`, `init_body`).
+/// Resolves the already-chosen recipient conversation, optional Bot policy metadata, optional
+/// `needs_init` info, and `ConversationDO POST /__internal/admit` payload for
+/// `POST /__internal/doc-batch-admit`. Never chooses or creates a recipient: `to.conversationId`
+/// must already be present (chosen once by `do_doc_batch_recipient_resolve`).
 pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
     meta: &M,
     worker_cfg: &pika_backend::auth::WorkerConfig,
@@ -305,6 +297,150 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
     id_gen: &dyn pika_core::traits::IdGen,
     model_catalog: Option<&pika_core::model_catalog::ModelCatalogResponse>,
     req: &crate::cloud_edge::DocBatchAdmitReq,
+) -> pika_backend::split_rpc::CloudDoRpcResult<crate::cloud_edge::DocBatchAdmitResolveResp> {
+    do_doc_batch_target_resolve(meta, worker_cfg, clock, id_gen, model_catalog, req, false)
+}
+
+/// Resolves the single recipient conversation for a document batch
+/// (`POST /__internal/doc-batch-recipient`) without admitting anything, so a lost reply may be
+/// retried. Explicit targets keep their id; new Bot targets find or create the deterministic
+/// `doc:<docId>` conversation (Edge then initializes and activates it); legacy tried deliveries
+/// (`existingBeforeMs`) accept exactly one existing active conversation older than the batch,
+/// archived included, and never create a new one.
+pub fn do_doc_batch_recipient_resolve<M: pika_core::traits::Meta>(
+    meta: &M,
+    worker_cfg: &pika_backend::auth::WorkerConfig,
+    clock: &dyn pika_core::traits::Clock,
+    id_gen: &dyn pika_core::traits::IdGen,
+    model_catalog: Option<&pika_core::model_catalog::ModelCatalogResponse>,
+    req: &crate::cloud_edge::DocBatchAdmitReq,
+) -> pika_backend::split_rpc::CloudDoRpcResult<crate::cloud_edge::DocBatchAdmitResolveResp> {
+    let explicit = req
+        .to
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !explicit && let Some(before_ms) = req.existing_before_ms {
+        return do_doc_batch_legacy_recipient_resolve(meta, worker_cfg, req, before_ms);
+    }
+    let mut resp = do_doc_batch_target_resolve(
+        meta,
+        worker_cfg,
+        clock,
+        id_gen,
+        model_catalog,
+        req,
+        true,
+    );
+    if let Some(err) = resp.error.as_mut()
+        && err.status == 404
+        && err.code == "not_found"
+    {
+        err.code = "conversation_not_found".to_owned();
+    }
+    resp
+}
+
+/// Legacy tried delivery without a stored recipient: only an existing active conversation older
+/// than the batch fits (archived included); none or several fail visibly without creating one.
+fn do_doc_batch_legacy_recipient_resolve<M: pika_core::traits::Meta>(
+    meta: &M,
+    worker_cfg: &pika_backend::auth::WorkerConfig,
+    req: &crate::cloud_edge::DocBatchAdmitReq,
+    before_ms: i64,
+) -> pika_backend::split_rpc::CloudDoRpcResult<crate::cloud_edge::DocBatchAdmitResolveResp> {
+    use pika_backend::cloud_auth::validate_cloud_uid;
+    use pika_backend::split_rpc::{CloudDoRpcError, CloudDoRpcResult};
+    use pika_core::catalog;
+
+    if worker_cfg.cloud_emergency_drain {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(503, "cloud_conv_paused")
+                .with_message("cloud conversation execution is temporarily paused"),
+        );
+    }
+    let uid = if req.uid.trim().is_empty() {
+        pika_core::DEFAULT_UID
+    } else {
+        req.uid.trim()
+    };
+    if !validate_cloud_uid(uid) {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "unsupported_cloud_uid")
+                .with_message("Cloud conversations do not support tenant UIDs containing '%'"),
+        );
+    }
+    let doc_id = req.doc_id.trim();
+    if doc_id.is_empty()
+        || req.batch_id.trim().is_empty()
+        || req.occurrence_id.trim().is_empty()
+        || req.message.trim().is_empty()
+    {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request").with_message(
+                "docId, batchId, occurrenceId, and message must be non-empty",
+            ),
+        );
+    }
+    let Some(bot_id) = crate::cloud_edge::resolve_doc_batch_target_bot_id(&req.to) else {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request")
+                .with_message("to must specify a valid conversationId or botId"),
+        );
+    };
+    let logical_key = format!("doc:{doc_id}");
+    let found = meta.read(|r| {
+        catalog::find_doc_batch_legacy_conversations(r, &bot_id, &logical_key, before_ms)
+    });
+    let rows = match found {
+        Ok(rows) => rows,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+    match rows.as_slice() {
+        [only] => CloudDoRpcResult::ok(crate::cloud_edge::DocBatchAdmitResolveResp {
+            conversation_id: only.id.clone(),
+            bot_id: Some(bot_id),
+            bot_epoch: None,
+            tool_effects: None,
+            allowed_memory_scopes: None,
+            needs_init: None,
+            admit_body: serde_json::Value::Null,
+        }),
+        [] => CloudDoRpcResult::err(
+            CloudDoRpcError::new(404, "doc_batch_recipient_not_found")
+                .with_message("no existing conversation older than the batch fits this delivery"),
+        ),
+        _ => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "doc_batch_recipient_ambiguous")
+                .with_message("more than one existing conversation older than the batch fits this delivery"),
+        ),
+    }
+}
+
+/// Shared resolution behind the recipient route and the legacy admit route.
+///
+/// 1. If `req.to.conversation_id` is present (`cc_*`): verifies the conversation exists, is
+///    `Active`, is `owner_trusted`, and (if owned by a Bot) verifies the Bot exists, is enabled,
+///    and is not paused; returns target `conv_id` + Bot policy metadata (`botEpoch`,
+///    `toolEffects`, `allowedMemoryScopes`).
+/// 2. Else, when `allow_choose` is set: resolves `bot_id` from `to.botId` or
+///    `to.sessionId.strip_prefix("bot:")`: verifies the Bot exists, is enabled, and is not paused;
+///    looks up an existing `doc:<docId>` Bot conversation via
+///    `get_active_bot_conversation_by_logical_key`, or creates a new `BotPersistent`
+///    `owner_trusted` conversation via `do_cloud_conv_create` returning hydrated `needs_init` info.
+fn do_doc_batch_target_resolve<M: pika_core::traits::Meta>(
+    meta: &M,
+    worker_cfg: &pika_backend::auth::WorkerConfig,
+    clock: &dyn pika_core::traits::Clock,
+    id_gen: &dyn pika_core::traits::IdGen,
+    model_catalog: Option<&pika_core::model_catalog::ModelCatalogResponse>,
+    req: &crate::cloud_edge::DocBatchAdmitReq,
+    allow_choose: bool,
 ) -> pika_backend::split_rpc::CloudDoRpcResult<crate::cloud_edge::DocBatchAdmitResolveResp> {
     use pika_backend::cloud_auth::{validate_cloud_uid, validate_conversation_id};
     use pika_backend::split_rpc::{
@@ -494,6 +630,13 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
                 CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
             ),
         };
+    }
+
+    if !allow_choose {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request")
+                .with_message("to.conversationId is required; choose a recipient first"),
+        );
     }
 
     // Branch 2: Bot target -> look up or create deterministic `doc:<docId>` BotPersistent conversation.
@@ -1612,7 +1755,8 @@ mod wasm_do {
     use super::{
         CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep, SETTING_WORKER_UID,
         compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
-        do_doc_batch_admit_resolve, find_persistent_schedule_conversation,
+        do_doc_batch_admit_resolve, do_doc_batch_recipient_resolve,
+        find_persistent_schedule_conversation,
         format_cloud_agent_res_for_rpc, format_owner_assign_response,
         next_control_plane_retry_alarm_ms, plan_alarm_jobs, prepare_cloud_agent_wake_admit_body,
         prepare_room_delivery_admit_body,
@@ -2967,6 +3111,39 @@ mod wasm_do {
                             .await?;
                     }
                     let resp = do_doc_batch_admit_resolve(
+                        meta,
+                        &worker_cfg,
+                        &clock,
+                        &id_gen,
+                        Some(cached_default_model_catalog()),
+                        &parsed,
+                    );
+                    if let Some(ref data) = resp.data
+                        && let Some(ref init) = data.needs_init
+                    {
+                        self.schedule_alarm_at(init.init_deadline_ms).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/doc-batch-recipient" => {
+                    let mut parsed: crate::cloud_edge::DocBatchAdmitReq = parse_rpc!(&body);
+                    if parsed.uid.trim().is_empty() {
+                        parsed.uid = uid.to_owned();
+                    }
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let id_gen = WasmIdGen::default();
+                    if parsed
+                        .to
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        let now_ms = clock.now_ms();
+                        self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                            .await?;
+                    }
+                    let resp = do_doc_batch_recipient_resolve(
                         meta,
                         &worker_cfg,
                         &clock,
