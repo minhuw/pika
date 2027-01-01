@@ -1,0 +1,8 @@
+// Shared Pika iOS settings. Local.xcconfig is untracked and holds DEVELOPMENT_TEAM only.
+PRODUCT_BUNDLE_IDENTIFIER = dev.pika.ios
+IPHONEOS_DEPLOYMENT_TARGET = 27.0
+TARGETED_DEVICE_FAMILY = 1
+SWIFT_VERSION = 6.0
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"

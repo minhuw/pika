@@ -1,0 +1,184 @@
+import XCTest
+@testable import PikaKit
+
+final class FixtureTests: XCTestCase {
+    private var fixturesDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("docs/specs/phone", isDirectory: true)
+    }
+
+    private func fixtureURLs() throws -> [URL] {
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: fixturesDirectory,
+            includingPropertiesForKeys: nil
+        )
+        .filter { $0.pathExtension == "json" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        XCTAssertFalse(urls.isEmpty, "no phone fixtures under \(fixturesDirectory.path)")
+        return urls
+    }
+
+    func testEveryFixtureDecodes() throws {
+        let urls = try fixtureURLs()
+        var seen = Set<String>()
+        for url in urls {
+            let data = try Data(contentsOf: url)
+            let name = url.deletingPathExtension().lastPathComponent
+            if name.hasPrefix("attention-list") {
+                let decoded = try JSONDecoder().decode(AttentionListResponse.self, from: data)
+                XCTAssertFalse(decoded.items.isEmpty || decoded.attentionSeq == 0, "\(name)")
+                seen.insert(name)
+            } else if name.hasPrefix("item-") {
+                let decoded = try JSONDecoder().decode(ItemDetailEnvelope.self, from: data)
+                XCTAssertFalse(decoded.item.itemId.isEmpty, "\(name)")
+                XCTAssertFalse(decoded.item.kind.isEmpty, "\(name)")
+                seen.insert(name)
+            } else {
+                XCTFail("No type registered for fixture \(name)")
+            }
+        }
+        for expected in [
+            "attention-list",
+            "attention-list-page",
+            "item-question",
+            "item-approval-open",
+        ] {
+            XCTAssertTrue(seen.contains(expected), "missing fixture \(expected)")
+        }
+    }
+
+    func testEveryFixtureDecodesWithAnAddedUnknownField() throws {
+        let urls = try fixtureURLs()
+        for url in urls {
+            let name = url.deletingPathExtension().lastPathComponent
+            let original = try JSONDecoderFixtures.object(from: Data(contentsOf: url))
+            var root = try XCTUnwrap(original as? [String: Any])
+            root["futureTopLevelField"] = ["nested": true, "count": 2]
+            let rewritten: Data
+            if name.hasPrefix("attention-list") {
+                var items = try XCTUnwrap(root["items"] as? [[String: Any]])
+                if !items.isEmpty {
+                    items[0]["futureItemField"] = "ignored"
+                    root["items"] = items
+                }
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(AttentionListResponse.self, from: rewritten)
+                let plain = try JSONDecoder().decode(
+                    AttentionListResponse.self,
+                    from: Data(contentsOf: url)
+                )
+                XCTAssertEqual(decoded, plain, "\(name)")
+            } else if name.hasPrefix("item-") {
+                var item = try XCTUnwrap(root["item"] as? [String: Any])
+                item["futureItemField"] = "ignored"
+                root["item"] = item
+                rewritten = try JSONSerialization.data(withJSONObject: root)
+                let decoded = try JSONDecoder().decode(ItemDetailEnvelope.self, from: rewritten)
+                let plain = try JSONDecoder().decode(
+                    ItemDetailEnvelope.self,
+                    from: Data(contentsOf: url)
+                )
+                XCTAssertEqual(decoded.item, plain.item, "\(name)")
+            } else {
+                XCTFail("No type registered for fixture \(name)")
+            }
+        }
+    }
+
+    func testItemFixturesCarryTheQuestionBodyAndApproval() throws {
+        let question = try JSONDecoder().decode(
+            ItemDetailEnvelope.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-question.json"))
+        )
+        XCTAssertEqual(question.item.kind, "bot_question")
+        XCTAssertEqual(question.item.title, "Which inbox should I clean?")
+        XCTAssertEqual(question.item.body, "Two inboxes match your rule.")
+        XCTAssertEqual(question.item.options, ["Work", "Personal"])
+
+        let approval = try JSONDecoder().decode(
+            ItemDetailEnvelope.self,
+            from: Data(contentsOf: fixturesDirectory.appendingPathComponent("item-approval-open.json"))
+        )
+        XCTAssertEqual(approval.item.kind, "host_approval")
+        XCTAssertEqual(approval.item.title, "Call remote MCP github/create_issue")
+        XCTAssertEqual(approval.item.body, "Create an issue in acme/web.")
+    }
+
+    func testAttentionListMatchesTheDrawnList() throws {
+        let url = fixturesDirectory.appendingPathComponent("attention-list.json")
+        let list = try JSONDecoder().decode(
+            AttentionListResponse.self,
+            from: Data(contentsOf: url)
+        )
+        XCTAssertFalse(list.hasMore)
+        XCTAssertEqual(
+            list.items.map(\.kind),
+            ["host_approval", "bot_question", "bot_memory_proposal", "doc_proposal", "bot_failure"]
+        )
+        XCTAssertEqual(
+            list.items.map(\.displayTitle),
+            [
+                "Create pull request on github",
+                "发布说明先写中文还是英文？",
+                "Remember: 提交信息用英文，正文写原因",
+                "3 proposed changes to RoomDO 草稿",
+                "Scheduled run failed: 依赖检查",
+            ]
+        )
+        XCTAssertEqual(list.items[0].botName, "Release Bot")
+        XCTAssertEqual(list.items[0].body, "pika/pika, fix/relay-busy into main")
+        let question = list.items[1]
+        XCTAssertTrue(question.isBoardQuestion)
+        XCTAssertEqual(question.boardItemNo, "12")
+        XCTAssertEqual(question.options, ["中文", "English"])
+        XCTAssertEqual(list.items[4].botName, "Ops Bot")
+        XCTAssertEqual(list.items[4].body, "the provider refused twice (529)")
+    }
+
+    func testOptionsBelongOnlyToBoardQuestions() throws {
+        let plain = AttentionItem(
+            itemId: "att-question",
+            kind: "bot_question",
+            source: "conv",
+            attentionSeq: 1,
+            convId: "cc_1",
+            title: "A conversation question",
+            metadata: .object(["options": .array([.string("Yes"), .string("No")])]),
+            createdAt: 1
+        )
+        XCTAssertFalse(plain.isBoardQuestion)
+        XCTAssertEqual(plain.options, [])
+        XCTAssertNil(plain.boardItemNo)
+
+        let board = AttentionItem(
+            itemId: "bot_item_ask:bot_x:12:ask_1",
+            kind: "bot_question",
+            source: "pika",
+            attentionSeq: 2,
+            title: "Board question",
+            metadata: .object([
+                "itemNo": .number(12),
+                "options": .array([.string(" A "), .string(""), .string("B"), .string("C"), .string("D"), .string("E")]),
+            ]),
+            createdAt: 2
+        )
+        XCTAssertTrue(board.isBoardQuestion)
+        XCTAssertEqual(board.boardItemNo, "12")
+        XCTAssertEqual(board.options, ["A", "B", "C", "D"])
+    }
+}
+
+private struct ItemDetailEnvelope: Decodable {
+    let item: AttentionItem
+}
+
+private enum JSONDecoderFixtures {
+    static func object(from data: Data) throws -> Any {
+        try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+    }
+}

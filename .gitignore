@@ -11,6 +11,10 @@ apps/desktop/build/pika-node/
 apps/desktop/build/rtc-helper/
 apps/desktop/test-results/
 apps/desktop/playwright-report/
+apps/ios/Config/Local.xcconfig
+apps/ios/**/xcuserdata/
+apps/ios/**/.build/
+apps/ios/build/
 packages/pika-node/.node-path
 packages/pika-node/.node-path.tmp
 *.tsbuildinfo

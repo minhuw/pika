@@ -1,50 +1,108 @@
 {
-  "attentionSeq": 12,
+  "attentionSeq": 105,
   "items": [
     {
-      "id": "bot_item_ask:q_1",
-      "itemId": "bot_item_ask:q_1",
-      "kind": "bot_question",
-      "source": "pika",
-      "state": "open",
-      "priority": "normal",
-      "attentionSeq": 10,
-      "projRev": 0,
-      "botId": "bot_1",
-      "botName": "Mail Bot",
-      "title": "Which inbox should I clean?",
-      "body": "Two inboxes match your rule.",
-      "metadata": {
-        "options": ["Work", "Personal"]
-      },
-      "expiresAt": 1767003600000,
-      "createdAt": 1767000000000,
-      "updatedAt": 1767000000000
-    },
-    {
-      "id": "apr_1",
-      "itemId": "apr_1",
+      "id": "att-pull-request",
+      "itemId": "att-pull-request",
       "kind": "host_approval",
       "source": "conv",
       "state": "open",
       "priority": "high",
-      "attentionSeq": 12,
+      "attentionSeq": 101,
       "projRev": 1,
-      "convId": "cc_1",
-      "botId": "bot_1",
-      "botName": "Mail Bot",
+      "convId": "cc_release",
+      "botId": "bot_release",
+      "botName": "Release Bot",
       "toolName": "cloud_mcp_call",
-      "title": "Call remote MCP github/create_issue",
-      "body": "Create an issue in acme/web.",
-      "targetSummary": "Call remote MCP github/create_issue",
+      "title": "Create pull request on github",
+      "body": "pika/pika, fix/relay-busy into main",
+      "targetSummary": "Call remote MCP github/create_pull_request",
       "frozenPolicyTarget": {
         "toolName": "cloud_mcp_call",
         "serverId": "github",
-        "remoteToolName": "create_issue"
+        "remoteToolName": "create_pull_request"
       },
-      "expiresAt": 1767003600000,
-      "createdAt": 1767000001000,
-      "updatedAt": 1767000001000
+      "createdAt": 1767285120000,
+      "updatedAt": 1767285120000,
+      "expiresAt": 1767371520000
+    },
+    {
+      "id": "bot_item_ask:bot_wendang:12:ask_7f3a",
+      "itemId": "bot_item_ask:bot_wendang:12:ask_7f3a",
+      "kind": "bot_question",
+      "source": "pika",
+      "state": "open",
+      "priority": "high",
+      "attentionSeq": 102,
+      "projRev": 1,
+      "botId": "bot_wendang",
+      "botName": "文档助手",
+      "title": "发布说明先写中文还是英文？",
+      "metadata": {
+        "itemNo": 12,
+        "askId": "ask_7f3a",
+        "askedInConvId": "cc_docs",
+        "options": ["中文", "English"]
+      },
+      "createdAt": 1767357120000,
+      "updatedAt": 1767357120000
+    },
+    {
+      "id": "att-memory-commit-message",
+      "itemId": "att-memory-commit-message",
+      "kind": "bot_memory_proposal",
+      "source": "pika",
+      "state": "open",
+      "priority": "normal",
+      "attentionSeq": 103,
+      "projRev": 1,
+      "botId": "bot_release",
+      "botName": "Release Bot",
+      "title": "Remember: 提交信息用英文，正文写原因",
+      "metadata": {
+        "title": "提交信息用英文，正文写原因",
+        "hook": "When writing commit messages for Pika",
+        "body": "提交信息用英文，正文写原因。",
+        "category": "project"
+      },
+      "createdAt": 1767362760000,
+      "updatedAt": 1767362760000
+    },
+    {
+      "id": "att-roomdo-draft",
+      "itemId": "att-roomdo-draft",
+      "kind": "doc_proposal",
+      "source": "docs",
+      "state": "open",
+      "priority": "normal",
+      "attentionSeq": 104,
+      "projRev": 1,
+      "botId": "bot_reviewer",
+      "botName": "Reviewer",
+      "docId": "doc_roomdo",
+      "title": "3 proposed changes to RoomDO 草稿",
+      "createdAt": 1767363240000,
+      "updatedAt": 1767363240000
+    },
+    {
+      "id": "att-scheduled-run-failed",
+      "itemId": "att-scheduled-run-failed",
+      "kind": "bot_failure",
+      "source": "pika",
+      "state": "open",
+      "priority": "high",
+      "attentionSeq": 105,
+      "projRev": 1,
+      "botId": "bot_ops",
+      "botName": "Ops Bot",
+      "title": "Scheduled run failed: 依赖检查",
+      "body": "the provider refused twice (529)",
+      "metadata": {
+        "sourceKind": "schedule",
+        "automationId": "auto_dependency_check"
+      },
+      "createdAt": 1767363960000,
+      "updatedAt": 1767363960000
     }
   ],
   "closed": [],
