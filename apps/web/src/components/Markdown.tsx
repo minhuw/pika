@@ -6,6 +6,8 @@ import { useCopyFeedback } from "../lib/clipboard";
 import { addressedDocument } from "../lib/documentRefs";
 import { findMentions } from "../lib/mentions";
 import { classifyImageSrc } from "../lib/safe-image";
+import { LiveLinksEnabledContext, LiveReferenceLink, LiveStreamingContext } from "../rich/LiveLinks";
+import { referenceOf, remarkHideHalfReference } from "../rich/links";
 import { CodeBlock } from "./code";
 import { FileTypeIcon, formatFileLinkTitle, type ParsedFileLink, parseFileLinkHref, parseInlineFileRef } from "./FileTypeIcon";
 import { InteractiveMarkdownTable } from "./InteractiveMarkdownTable";
@@ -220,6 +222,7 @@ function rehypeHighlightMentions() {
 }
 
 export const REMARK_PLUGINS = [remarkGfm];
+export const LINK_REMARK_PLUGINS = [remarkGfm, remarkHideHalfReference];
 export const REHYPE_MENTIONS = [rehypeHighlightMentions];
 
 const STREAMING_FILE_SCHEME = "pika-streaming-file://";
@@ -256,7 +259,7 @@ export const markdownUrlTransform: UrlTransform = (url, key, node) => {
 		if (url.startsWith(STREAMING_FILE_SCHEME) || url.startsWith(STREAMING_LINK_SCHEME)) {
 			return url;
 		}
-		if (addressedDocument(url)) return url;
+		if (addressedDocument(url) || referenceOf(url)) return url;
 		const fileLink = parseFileLinkHref(url);
 		if (fileLink) return fileLink.href;
 	}
@@ -287,6 +290,8 @@ function createMarkdownComponents(streaming: boolean): Components {
 			}
 			// A refused address: an empty `href` would open this page again.
 			if (!href) return children;
+			const reference = referenceOf(href);
+			if (reference) return <LiveReferenceLink reference={reference}>{children}</LiveReferenceLink>;
 			const documentId = addressedDocument(href);
 			if (documentId) return <DocumentReference id={documentId}>{children}</DocumentReference>;
 			const fileLink = parseFileLinkHref(href);
@@ -353,24 +358,30 @@ export const Markdown = memo(function Markdown({
 	text,
 	className,
 	highlightMentions = false,
+	streaming = false,
 	streamingState,
 }: {
 	text: string;
 	className?: string;
 	highlightMentions?: boolean;
+	/** True while the text still grows: a half-written link is hidden and no link can be clicked. */
+	streaming?: boolean;
 	/** Optional `data-streaming-markdown` marker when `StreamingMarkdown` short-circuits directly to `Markdown`. */
 	streamingState?: "settled";
 }) {
+	const links = useContext(LiveLinksEnabledContext);
 	return (
 		<div className={cn("prose-pika", className)} data-streaming-markdown={streamingState}>
+			<LiveStreamingContext.Provider value={streaming}>
 			<ReactMarkdown
-				remarkPlugins={REMARK_PLUGINS}
+				remarkPlugins={links ? LINK_REMARK_PLUGINS : REMARK_PLUGINS}
 				rehypePlugins={highlightMentions ? REHYPE_MENTIONS : undefined}
 				urlTransform={markdownUrlTransform}
-				components={markdownComponents}
+				components={streaming ? streamingMarkdownComponents : markdownComponents}
 			>
 				{text}
 			</ReactMarkdown>
+			</LiveStreamingContext.Provider>
 		</div>
 	);
 });

@@ -30,6 +30,7 @@ import {
 	createCloudAgentTools,
 } from "./cloud-agents.ts";
 import { createDocumentTools, DOCUMENT_TOOL_NAMES } from "./documents.ts";
+import { LIVE_LINKS_PROMPT, LIVE_LINKS_SECTION_KEY } from "./live-links.ts";
 import {
 	ControlPlaneConfigUnavailableError,
 	type ServiceBindingBudget,
@@ -130,6 +131,7 @@ export const PIKA_CLOUD_SECTION_KEYS = {
 	base: "pika_cloud",
 	soul: "soul",
 	language: "language",
+	liveLinks: LIVE_LINKS_SECTION_KEY,
 } as const;
 
 export const PROMPT_SECTION_SEPARATOR = "\n\n";
@@ -148,18 +150,19 @@ export interface BotFirstTurnPersonaPrompt {
 	basePromptText: string;
 	soulText: string | undefined;
 	languageText: string | undefined;
+	liveLinksText: string;
 	baseTagged: string;
 	soulTagged: string | undefined;
 	languageTagged: string | undefined;
+	liveLinksTagged: string;
 	combinedSystemText: string;
 }
 
 /**
- * Single source of truth for the Bot first-turn persona system prompt (`pika_cloud` + optional
- * `soul` + optional `language` sections), rendered exactly as Pi Durable wraps and joins tagged
- * sections (`<key>\n...\n</key>`, joined by `\n\n`). Both `createPikaCloudExtension` and the
- * first-turn budget / context-window reserve math use these values so text, bytes, and delimiters
- * never drift.
+ * Single source of truth for the Bot first-turn persona system prompt (`pika_cloud` + optional `soul` + optional
+ * `language` + fixed `live_links` sections), rendered exactly as Pi Durable wraps and joins tagged sections
+ * (`<key>\n...\n</key>`, joined by `\n\n`). Both `createPikaCloudExtension` and the first-turn budget /
+ * context-window reserve math use these values so text, bytes, and delimiters never drift.
  */
 export function buildBotFirstTurnPersonaPrompt(params: {
 	pinnedLanguage: string | null | undefined;
@@ -168,30 +171,35 @@ export function buildBotFirstTurnPersonaPrompt(params: {
 	const basePromptText = PIKA_CLOUD_BASE_PROMPT;
 	const soulText = soulSectionText(params.soulMd);
 	const languageText = params.pinnedLanguage ? languageSectionText(params.pinnedLanguage) : undefined;
+	const liveLinksText = LIVE_LINKS_PROMPT;
 	const baseTagged = renderTaggedPromptSection(PIKA_CLOUD_SECTION_KEYS.base, basePromptText);
 	const soulTagged =
 		soulText !== undefined ? renderTaggedPromptSection(PIKA_CLOUD_SECTION_KEYS.soul, soulText) : undefined;
 	const languageTagged =
 		languageText !== undefined ? renderTaggedPromptSection(PIKA_CLOUD_SECTION_KEYS.language, languageText) : undefined;
+	const liveLinksTagged = renderTaggedPromptSection(PIKA_CLOUD_SECTION_KEYS.liveLinks, liveLinksText);
 	const parts = [
 		baseTagged,
 		...(soulTagged !== undefined ? [soulTagged] : []),
 		...(languageTagged !== undefined ? [languageTagged] : []),
+		liveLinksTagged,
 	];
 	return {
 		basePromptText,
 		soulText,
 		languageText,
+		liveLinksText,
 		baseTagged,
 		soulTagged,
 		languageTagged,
+		liveLinksTagged,
 		combinedSystemText: parts.join(PROMPT_SECTION_SEPARATOR),
 	};
 }
 
 /**
  * Exact additive UTF-8 byte counts for the Bot persona system prompt: `baseSystemBytes` holds
- * base + language sections (with tags and their separator), `soulMdBytes` holds the SOUL section
+ * base + language + live-links sections (with tags and their separator), `soulMdBytes` holds the SOUL section
  * plus its leading `\n\n` separator, so their sum equals the exact rendered persona bytes.
  */
 export function measureBotFirstTurnPersonaBytes(params: {
@@ -202,6 +210,7 @@ export function measureBotFirstTurnPersonaBytes(params: {
 	const nonSoulParts = [
 		persona.baseTagged,
 		...(persona.languageTagged !== undefined ? [persona.languageTagged] : []),
+		persona.liveLinksTagged,
 	];
 	const baseSystemBytes = utf8ByteLength(nonSoulParts.join(PROMPT_SECTION_SEPARATOR));
 	const soulMdBytes =
@@ -2730,6 +2739,7 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 				const pinned = host.getPinnedLanguage();
 				return pinned ? languageSectionText(pinned) : undefined;
 			}),
+			section(PIKA_CLOUD_SECTION_KEYS.liveLinks, () => LIVE_LINKS_PROMPT),
 		],
 		hooks: [
 			hook(GenerationTask, {

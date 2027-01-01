@@ -266,7 +266,7 @@ function SignAndWords({ icon: Glyph, words }: { icon: LucideIcon; words: ReactNo
 }
 
 /** Its title, or the words the author gave it. `a`, and not a button: a long title has to break over two lines. */
-function DocumentLink({ id, children }: { id: string; children: ReactNode }) {
+export function DocumentLink({ id, children }: { id: string; children: ReactNode }) {
 	const places = useContext(DocumentPlacesContext);
 	const facts = useDocumentFacts(id);
 	const own = children === DOCUMENT_WORD ? undefined : children;

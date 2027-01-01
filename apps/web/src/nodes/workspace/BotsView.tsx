@@ -48,6 +48,7 @@ import {
 	sanitize,
 } from "../contract";
 import type { PageCommands } from "../keys";
+import { liveAgentsFromNodes } from "../../rich/LiveLinks";
 import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
 import { BotConversationSwitcher } from "./bots/BotConversationSwitcher";
 import { BotHomePane } from "./bots/BotHomePane";
@@ -532,6 +533,7 @@ export function BotsCanvas({
 	);
 
 	const agents = useMemo(() => controlledAgents(nodes).filter((entry) => entry.botId === botId), [botId, nodes]);
+	const liveAgents = useMemo(() => liveAgentsFromNodes(nodes), [nodes]);
 	const slots = useMemo(() => botFaceSlots(bots), [bots]);
 	const activity = useMemo(() => bot && selectBotActivity(bot, conversations, agents), [agents, bot, conversations]);
 	// The row of the list has the count of the server that the sidebar shows.
@@ -798,6 +800,7 @@ export function BotsCanvas({
 						cloudClient={resolvedCloudClient}
 						conversations={conversations}
 						agents={agents}
+						liveAgents={liveAgents}
 						{...(openAgent ? { onOpenAgent: openAgent } : {})}
 						{...(homeId ? { homeConversationId: homeId } : {})}
 						draftIntent={draftIntent}

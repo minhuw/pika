@@ -10,6 +10,7 @@ import { QuestionSlip } from "../../../components/QuestionSlip";
 import { Disclosure } from "../../../components/ui/section";
 import { type CloudMessageEntry, normalizeCloudMessageEntry } from "../../../lib/cloud";
 import { formatDuration } from "../../../lib/format";
+import { type LiveAgentRef, LiveLinksContext, LiveLinksEnabledContext } from "../../../rich/LiveLinks";
 import { sanitize } from "../../contract";
 import { JumpToBottomChip } from "../JumpToBottomChip";
 import { WorkingRing } from "../status";
@@ -326,6 +327,9 @@ export interface BotTranscriptProps {
 	streamingText: string;
 	active: boolean;
 	lastError?: string | null | undefined;
+	/** The Agents this client knows, by agent id, for live links in an answer. */
+	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
+	onOpenAgent?: (nodeId: string, agentId: string) => void;
 	children?: ReactNode;
 }
 
@@ -339,9 +343,25 @@ export function BotTranscript({
 	streamingText,
 	active,
 	lastError,
+	liveAgents,
+	onOpenAgent,
 	children,
 }: BotTranscriptProps) {
 	const items = useMemo(() => buildTranscript(entries), [entries]);
+	const links = useMemo(
+		() => ({
+			...(liveAgents ? { agent: (id: string) => liveAgents.get(id) } : {}),
+			...(liveAgents && onOpenAgent
+				? {
+						openAgent: (id: string) => {
+							const found = liveAgents.get(id);
+							if (found?.node) onOpenAgent(found.node, found.agent.agentId);
+						},
+					}
+				: {}),
+		}),
+		[liveAgents, onOpenAgent],
+	);
 	const last = items[items.length - 1];
 	const scrollerRef = useRef<HTMLDivElement>(null);
 	const columnRef = useRef<HTMLDivElement>(null);
@@ -373,6 +393,8 @@ export function BotTranscript({
 	return (
 		<div className="@container relative flex min-h-0 flex-1 flex-col">
 			<div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto scroll-stable px-5 pt-5 pb-10" data-bot-chat-transcript="">
+				<LiveLinksEnabledContext.Provider value={true}>
+				<LiveLinksContext.Provider value={links}>
 				<div ref={columnRef} className="mx-auto flex w-full max-w-chat flex-col gap-5">
 					{loading && entries.length === 0 && !pendingText && (
 						<p className="text-talk text-subtle" role="status">
@@ -385,7 +407,7 @@ export function BotTranscript({
 					{pendingText && <OwnerBubble text={pendingText} data-bot-chat-optimistic="" />}
 					{streamingText && (
 						<div className="min-w-0 text-read text-ink" data-bot-chat-streaming="">
-							<Markdown text={streamingText} />
+							<Markdown text={streamingText} streaming />
 						</div>
 					)}
 					{active && !streamingText && (
@@ -401,6 +423,8 @@ export function BotTranscript({
 					)}
 					{children}
 				</div>
+				</LiveLinksContext.Provider>
+				</LiveLinksEnabledContext.Provider>
 			</div>
 			<JumpToBottomChip visible={loaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} beside />
 		</div>

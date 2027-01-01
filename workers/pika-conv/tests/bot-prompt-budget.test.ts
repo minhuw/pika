@@ -13,6 +13,7 @@ import {
 } from "../src/admission.ts";
 import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
 import type { ConversationDO } from "../src/conversation-do.ts";
+import { LIVE_LINKS_PROMPT } from "../src/live-links.ts";
 import { setTestProviderStreamFactory } from "../src/provider.ts";
 import {
 	buildBotFirstTurnPersonaPrompt,
@@ -548,7 +549,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		const soul = "Careful reviewer persona.";
 		const persona = buildBotFirstTurnPersonaPrompt({ pinnedLanguage, soulMd: soul });
 		expect(persona.combinedSystemText).toBe(
-			`<pika_cloud>\n${PIKA_CLOUD_BASE_PROMPT}\n</pika_cloud>\n\n<soul>\n${soul}\n</soul>\n\n<language>\n${languageSectionText(pinnedLanguage)}\n</language>`,
+			`<pika_cloud>\n${PIKA_CLOUD_BASE_PROMPT}\n</pika_cloud>\n\n<soul>\n${soul}\n</soul>\n\n<language>\n${languageSectionText(pinnedLanguage)}\n</language>\n\n<live_links>\n${LIVE_LINKS_PROMPT}\n</live_links>`,
 		);
 		expect(persona.languageText).toContain(LANGUAGE_KEEP_CODE);
 		expect(persona.languageText).toContain(pinnedLanguage);
@@ -557,7 +558,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(measured.baseSystemBytes + measured.soulMdBytes).toBe(measured.totalFixedBytes);
 		// Exact non-ASCII language section bytes include section tags + separator.
 		expect(measureBotFirstTurnPersonaBytes({ pinnedLanguage, soulMd: null }).baseSystemBytes).toBe(
-			utf8ByteLength(`<pika_cloud>\n${PIKA_CLOUD_BASE_PROMPT}\n</pika_cloud>\n\n<language>\n${languageSectionText(pinnedLanguage)}\n</language>`),
+			utf8ByteLength(`<pika_cloud>\n${PIKA_CLOUD_BASE_PROMPT}\n</pika_cloud>\n\n<language>\n${languageSectionText(pinnedLanguage)}\n</language>\n\n<live_links>\n${LIVE_LINKS_PROMPT}\n</live_links>`),
 		);
 
 		// Real 34-tool schema bytes = 24,833 B = 8,278 est. tokens (<= 12,288 schema ceiling).
@@ -805,7 +806,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 
 		// 1. Non-ASCII pinned language + LANGUAGE_KEEP_CODE + large pinned memory fills the persona
 		// allowance (~11.8 KiB) while the model context window (20K, 4,096 output, 34 tools = 8,278
-		// schema tokens, 127 persona tokens) leaves 7,674 input tokens: pinned memory is counted
+		// schema tokens, 204 persona tokens) leaves 7,422 input tokens: pinned memory is counted
 		// once as message content, NOT double-charged in the fixed reserve.
 		const langConv = "cc_item47_lang_nodouble";
 		await initConv(uid, langConv, {
@@ -818,7 +819,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			docsService: fakeDocs,
 			modelMeta: { ...MODEL_META, id: "small-20k", contextWindow: 20_000, maxTokens: 4_096 },
 		});
-		const pinnedContent = "记".repeat(3_933); // 11,799 UTF-8 bytes, fits under 12,288 - 380 - 35
+		const pinnedContent = "记".repeat(3_800); // 11,400 UTF-8 bytes, fits under 12,288 - 611 - 35
 		const admitLang = await signedFetch(uid, langConv, "POST", "/__internal/admit", {
 			body: {
 				producer: "schedule",
@@ -835,10 +836,10 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(await admitLang.json()).toMatchObject({ ok: true, admitted: true });
 		const langStatus = await waitForStatus(uid, langConv, "idle");
 		expect(langStatus).toMatchObject({
-			contextReserveTokens: 127 + 8_278,
-			fixedPersonaTokens: 127,
+			contextReserveTokens: 204 + 8_278,
+			fixedPersonaTokens: 204,
 			selectedSchemaTokens: 8_278,
-			availableInputContextTokens: 20_000 - 4_096 - 127 - 8_278,
+			availableInputContextTokens: 20_000 - 4_096 - 204 - 8_278,
 		});
 		const langRun = runs[runs.length - 1]!;
 		expect(langRun.toolNames).toEqual(EXPECTED_OWNER_SCHEDULE_34_TOOLS);
@@ -848,7 +849,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(langRun.userText).not.toContain("...[pinned memory truncated]");
 
 		// 2. Tiny 12,288-context / 4,096-output model with 34 tools + 8 KiB SOUL leaves negative
-		// input headroom (12,288 - 4,096 - 2,809 - 8,278 = -2,895) -> rejected 400 prompt_budget_exceeded.
+		// input headroom (12,288 - 4,096 - 2,886 - 8,278 = -2,972) -> rejected 400 prompt_budget_exceeded.
 		const tinyConv = "cc_item47_tiny_negative";
 		await initConv(uid, tinyConv, {
 			ownerKind: "bot_persistent",
@@ -876,11 +877,11 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			reason: "context_window_insufficient",
 			contextWindow: 12_288,
 			maxTokens: 4_096,
-			reserveTokens: 2_809 + 8_278,
+			reserveTokens: 2_886 + 8_278,
 			availableInputTokens: 0,
 		});
 
-		// 3. 16,384-context / 4,096-output with 34 tools + 8 KiB SOUL leaves 1,201 input tokens:
+		// 3. 16,384-context / 4,096-output with 34 tools + 8 KiB SOUL leaves 1,124 input tokens:
 		// short turn passes, oversized next message is rejected 413 with the model-aware budget.
 		const edgeConv = "cc_item47_edge_16k";
 		await initConv(uid, edgeConv, {
@@ -907,8 +908,8 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		await waitForStatus(uid, edgeConv, "idle");
 		const edgeStatus = await signedFetch(uid, edgeConv, "GET", "/status");
 		expect(await edgeStatus.json()).toMatchObject({
-			contextReserveTokens: 2_809 + 8_278,
-			availableInputContextTokens: 16_384 - 4_096 - 2_809 - 8_278,
+			contextReserveTokens: 2_886 + 8_278,
+			availableInputContextTokens: 16_384 - 4_096 - 2_886 - 8_278,
 		});
 		const admitEdgeTooBig = await signedFetch(uid, edgeConv, "POST", "/__internal/admit", {
 			body: {
@@ -1172,7 +1173,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			contextReserveTokens: number;
 			pendingInboxTokens: number;
 		};
-		expect(statusTurn1.contextReserveTokens).toBe(2_809 + 8_278);
+		expect(statusTurn1.contextReserveTokens).toBe(2_886 + 8_278);
 		expect(statusTurn1.activeContextTokens).toBeLessThan(50);
 		expect(statusTurn1.pendingInboxTokens).toBe(0);
 
@@ -1188,17 +1189,17 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(pubMsg.status).toBe(202);
 		await waitForStatus(uid, convId, "idle");
 
-		// Compaction policy derives from effective input headroom (1,201 tokens), not blind 16,384/20,000.
+		// Compaction policy derives from effective input headroom (1,124 tokens), not blind 16,384/20,000.
 		const policy = deriveBotCompactionPolicy({
 			contextWindow: 16_384,
 			maxTokens: 4_096,
-			effectiveInputTokens: 1_201,
+			effectiveInputTokens: 1_124,
 			piSystemBaselineTokens: 9_354,
 		});
 		expect(policy.reserveTokens).toBeLessThan(16_384);
-		expect(policy.keepRecentTokens).toBeLessThanOrEqual(Math.floor(1_201 / 4));
-		expect(policy.backgroundTokens).toBeLessThanOrEqual(Math.floor(1_201 / 8));
-		expect(policy.triggerBudgetTokens).toBeLessThan(1_201);
+		expect(policy.keepRecentTokens).toBeLessThanOrEqual(Math.floor(1_124 / 4));
+		expect(policy.backgroundTokens).toBeLessThanOrEqual(Math.floor(1_124 / 8));
+		expect(policy.triggerBudgetTokens).toBeLessThan(1_124);
 		expect(policy.blockingThresholdTokens).toBeGreaterThan(9_354);
 
 		// History approaching the effective input limit triggers automatic compaction headroom.
@@ -1391,7 +1392,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(preflight.status).toBe(200);
 		expect(await preflight.json()).toMatchObject({
 			pendingInboxTokens: expect.any(Number),
-			contextReserveTokens: 2_809 + 8_278,
+			contextReserveTokens: 2_886 + 8_278,
 		});
 		const preflightJson = (await (await signedFetch(uid, convB, "POST", "/__internal/patch-preflight", {
 			body: {},
@@ -1417,7 +1418,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		const uid = "alice";
 		const convId = "cc_item47_patch_lang";
 		// 17 tokens of input fit without the language section, and none with it.
-		const contextWindow = 16_559;
+		const contextWindow = 16_636;
 		await initConv(uid, convId, {
 			ownerKind: "bot_persistent",
 			botId: "bot_patch_lang",
@@ -1433,8 +1434,8 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 			configRevision: number;
 			language: string | null;
 		};
-		expect(before.contextReserveTokens).toBe(72 + 8_278);
-		expect(before.availableInputContextTokens).toBe(contextWindow - 8_192 - (72 + 8_278));
+		expect(before.contextReserveTokens).toBe(149 + 8_278);
+		expect(before.availableInputContextTokens).toBe(contextWindow - 8_192 - (149 + 8_278));
 		expect(before.language).toBeNull();
 
 		const preflight = await signedFetch(uid, convId, "POST", "/__internal/patch-preflight", {
@@ -1444,8 +1445,8 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		expect(await preflight.json()).toMatchObject({
 			activeContextTokens: 0,
 			pendingInboxTokens: 0,
-			contextReserveTokens: 127 + 8_278,
-			fixedPersonaTokens: 127,
+			contextReserveTokens: 204 + 8_278,
+			fixedPersonaTokens: 204,
 			selectedSchemaTokens: 8_278,
 		});
 
@@ -1470,7 +1471,7 @@ describe("Item 47 — Bot first-turn prompt budget & model-aware context admissi
 		};
 		expect(after.language).toBeNull();
 		expect(after.configRevision).toBe(before.configRevision);
-		expect(after.contextReserveTokens).toBe(72 + 8_278);
+		expect(after.contextReserveTokens).toBe(149 + 8_278);
 	});
 
 	it("enforces separated persona/schema caps and model-aware context on public Bot /messages", async () => {

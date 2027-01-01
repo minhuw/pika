@@ -1,6 +1,7 @@
-import { type MutableRefObject, type ReactNode, useContext, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
+import { liveAgentsFromNodes, openLiveAgent } from "../../rich/LiveLinks";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { type DocumentPlaces, DocumentPlacesContext } from "../../components/DocumentEmbed";
@@ -684,6 +685,13 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 				.map((v) => ({ id: v.info.id, name: v.info.name })),
 		[client, snapshot.nodes],
 	);
+	const liveAgents = useMemo(() => liveAgentsFromNodes(snapshot.nodes), [snapshot.nodes]);
+	const openCloudAgent = useCallback(
+		(agentId: string) => {
+			openLiveAgent(liveAgents, selectMajorMode, agentId);
+		},
+		[liveAgents, selectMajorMode],
+	);
 
 	const fleetNodes: readonly FleetNodeItem[] = useMemo(
 		() =>
@@ -827,6 +835,8 @@ function MainCanvas(props: WorkspaceMainCanvasProps) {
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
 					<CloudConversationCanvas
 						ctrl={cloudCtrl}
+						liveAgents={liveAgents}
+						onOpenAgent={openCloudAgent}
 						{...(logicalProjects !== undefined ? { logicalProjects } : {})}
 						{...(onOpenProjectManager ? { onOpenProjectManager } : {})}
 						onOpenCloudSettings={() => shell.openClientSettings("models")}

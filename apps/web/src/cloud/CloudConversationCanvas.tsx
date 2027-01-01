@@ -105,6 +105,7 @@ import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
 import { useDraftLanguage, useHoverTimers } from "../nodes/workspace/threadCanvasHooks";
 import { useLoadMoreScrollAnchor, useStickyScroll } from "../nodes/workspace/useStickyScroll";
+import { type LiveAgentRef, type LiveLinks, LiveLinksContext, LiveLinksEnabledContext } from "../rich/LiveLinks";
 import { cloudUsageTelemetry } from "./usage";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
@@ -467,6 +468,10 @@ export interface CloudConversationCanvasProps {
 	onQuickOpen?: () => void;
 	/** Optional image downscaler override (for deterministic tests). */
 	downscaleImage?: typeof downscaleCloudImage;
+	/** Every Agent this client knows, by id, for live links in an answer. */
+	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
+	/** Opens the thread of an Agent named in an answer. */
+	onOpenAgent?: (agentId: string) => void;
 }
 
 export function CloudConversationCanvas({
@@ -476,10 +481,26 @@ export function CloudConversationCanvas({
 	onOpenCloudSettings,
 	onQuickOpen,
 	downscaleImage = downscaleCloudImage,
+	liveAgents,
+	onOpenAgent,
 }: CloudConversationCanvasProps) {
 	const topBar = useTopBar();
 	const isDraft = ctrl.draftMode || !ctrl.selectedId;
 	const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+	const links = useMemo<LiveLinks>(
+		() => ({
+			...(liveAgents ? { agent: (id: string) => liveAgents.get(id) } : {}),
+			...(liveAgents && onOpenAgent
+				? {
+						openAgent: (id: string) => {
+							const found = liveAgents.get(id);
+							if (found) onOpenAgent(found.agent.agentId);
+						},
+					}
+				: {}),
+		}),
+		[liveAgents, onOpenAgent],
+	);
 	const activeConversationId = !isDraft ? ctrl.selectedId : undefined;
 	const activeComposerKey = isDraft ? CLOUD_DRAFT_COMPOSER_KEY : (ctrl.selectedId ?? CLOUD_DRAFT_COMPOSER_KEY);
 	const detail: CloudConversationDetail | undefined = !isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
@@ -1133,6 +1154,7 @@ export function CloudConversationCanvas({
 			aria-label="Cloud Conversation"
 			data-cloud-conversation-canvas=""
 			data-cloud-conversation-id={detail?.id ?? "draft"}
+			data-face-ground="page"
 		>
 			{/* Calm top header bar */}
 			<header
@@ -1417,6 +1439,8 @@ export function CloudConversationCanvas({
 			{/* Transcript / empty draft canvas */}
 			<div className="@container relative flex min-h-0 flex-1 flex-col">
 			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 pt-5 pb-10" data-cloud-transcript="">
+				<LiveLinksEnabledContext.Provider value={true}>
+				<LiveLinksContext.Provider value={links}>
 				<div ref={contentRef} className="mx-auto flex w-full max-w-chat flex-col gap-4">
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
@@ -1547,6 +1571,8 @@ export function CloudConversationCanvas({
 						</>
 					)}
 				</div>
+				</LiveLinksContext.Provider>
+				</LiveLinksEnabledContext.Provider>
 			</div>
 			<JumpToBottomChip visible={cloudLoaded && isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} beside />
 			</div>

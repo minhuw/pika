@@ -28,10 +28,10 @@ export interface AgentFaceProps {
 	agent: AgentInfo;
 	placement?: Placement | undefined;
 	node?: string | undefined;
-	/** 24 px in rows and project headers, 28 px beside a message, 32 px in the hover card, 42 px in Settings pack previews. */
-	dim?: 24 | 28 | 32 | 42;
+	/** 16 px inline in a sentence, 24 px in rows and project headers, 28 px beside a message, 32 px in the hover card, 42 px in Settings pack previews. */
+	dim?: 16 | 24 | 28 | 32 | 42;
 	/** Alias of `dim`. */
-	size?: 24 | 28 | 32 | 42;
+	size?: 16 | 24 | 28 | 32 | 42;
 	/** `off` says who and not how: the art fills the disc, without a ring, a cutout or a dimmed rest. */
 	ring?: "live" | "off";
 	offline?: boolean;
@@ -277,7 +277,7 @@ function useLiveTelemetry(
 }
 
 export interface FaceDiscProps {
-	dim: 24 | 28 | 32 | 42;
+	dim: 16 | 24 | 28 | 32 | 42;
 	/** `off`: the picture fills the disc, without a ring or a cut. */
 	ring?: AgentRing | "off" | undefined;
 	/** Dots of the `delegate` ring, 1 to 3. */

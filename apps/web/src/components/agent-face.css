@@ -1,5 +1,5 @@
 /*
- * Agent faces: 24 / 28 / 32 / 42 px circular discs with one of 14 GPU-only state rings (`AgentFace`).
+ * Agent faces: 16 / 24 / 28 / 32 / 42 px circular discs with one of 14 GPU-only state rings (`AgentFace`).
  * Only transform and opacity animate; whole SVG layers move, never inner paths. Geometry matches the verified
  * 14-ring compact reference. `--face-ground` lets the cutout halo match the surface behind the face.
  */
@@ -13,6 +13,10 @@
 	flex: none;
 	width: var(--face-size);
 	height: var(--face-size);
+}
+.agent-face[data-size="16"] {
+	--face-size: 16px;
+	--face-w: 1.5;
 }
 .agent-face[data-size="28"] {
 	--face-size: 28px;

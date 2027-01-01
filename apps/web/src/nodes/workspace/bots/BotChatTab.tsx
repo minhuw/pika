@@ -57,6 +57,7 @@ import {
 	saveLastSelection,
 } from "../modelPreferences";
 import { useDraftLanguage } from "../threadCanvasHooks";
+import { type LiveAgentRef } from "../../../rich/LiveLinks";
 import { BotTranscript, ownerTextOf, PendingOwnerMessage } from "./BotTranscript";
 import {
 	agentsOfConversation,
@@ -101,6 +102,8 @@ export interface BotChatTabProps {
 	onConversationUpdated?: (summary: BotConversationSummary) => void;
 	/** Agents that Bots control on the connected machines; those of the open conversation stand above the composer. */
 	agents?: readonly ControlledAgent[];
+	/** Every Agent this client knows, by id, for live links in Bot answers. */
+	liveAgents?: ReadonlyMap<string, LiveAgentRef>;
 	onOpenAgent?: (nodeId: string, agentId: string) => void;
 	/** The chat behind `Chat`, once it exists; found among `conversations` when left out. */
 	homeConversationId?: string;
@@ -378,6 +381,7 @@ interface ConversationPaneProps {
 	/** Takes the answer whether the owner wrote in the draft that this conversation replaces. */
 	takeFocus: () => boolean;
 	agents: readonly ControlledAgent[];
+	liveAgents: ReadonlyMap<string, LiveAgentRef> | undefined;
 	onOpenAgent: ((nodeId: string, agentId: string) => void) | undefined;
 	onConversationUpdated: ((summary: BotConversationSummary) => void) | undefined;
 	onContinueInNewChat: (source: CloudConversationDetail, carryOver: string) => Promise<void>;
@@ -397,6 +401,7 @@ function ConversationPane({
 	draftPlace,
 	takeFocus,
 	agents,
+	liveAgents,
 	onOpenAgent,
 	onConversationUpdated,
 	onContinueInNewChat,
@@ -727,6 +732,8 @@ function ConversationPane({
 				streamingText={streamingText}
 				active={active}
 				lastError={detail?.lastError}
+				{...(liveAgents ? { liveAgents } : {})}
+				{...(onOpenAgent ? { onOpenAgent } : {})}
 			>
 				{readError && (
 					<div role="alert" className="flex flex-wrap items-center gap-2 text-meta text-red" data-bot-chat-read-error="">
@@ -842,6 +849,7 @@ export function BotChatTab({
 	onConversationCreated,
 	onConversationUpdated,
 	agents = NO_AGENTS,
+	liveAgents,
 	onOpenAgent,
 	homeConversationId,
 	draftIntent = "new",
@@ -1095,6 +1103,7 @@ export function BotChatTab({
 					draftPlace={draftPlace}
 					takeFocus={takeFocus}
 					agents={agents}
+					liveAgents={liveAgents}
 					onOpenAgent={onOpenAgent}
 					onConversationUpdated={onConversationUpdated}
 					onContinueInNewChat={continueInNewChat}

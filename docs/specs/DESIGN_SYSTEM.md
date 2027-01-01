@@ -236,6 +236,11 @@ Web pages keep one row down to 800. They first leave out who is here, then cut t
 - Notes float over it and take no room, or the program inside would be resized.
 - A pane closes when its program ends. The pane of a setup script stays, so that a failure can be read, and offers what comes next.
 
+### Live links in Cloud Conversations and Bot chats
+
+- Only Cloud Conversations and Bot chats draw `[title](agent:ID)` and `[title](doc_ID)`: an Agent is its 16 px face with live state inside the sentence, a Cloud document reuses the chatroom `DocumentLink`, and an unknown id is plain words with its title. Everywhere else the link stays its words.
+- A link takes its sign's room from the start; while a message streams a half-written link is hidden and nothing in it is clickable until it settles. A middle click on an Agent link opens nothing.
+
 ## Keyboard, menus and dialogs
 
 - Everything works without a pointer. The focus ring shows for the keyboard only.

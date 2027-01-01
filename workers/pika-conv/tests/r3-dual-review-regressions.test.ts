@@ -1062,7 +1062,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		await waitForStatus(uid, convId, "idle");
 
 		// System prompt remains fixed (no dynamic MCP server IDs injected -> prefix cache preserved!)
-		expect(capturedSectionKeys).toEqual(["pika_cloud"]);
+		expect(capturedSectionKeys).toEqual(["pika_cloud", "live_links"]);
 		expect(capturedSystemPrompt).not.toContain("github-mcp");
 		expect(capturedSystemPrompt).not.toContain("linear-mcp");
 		expect(capturedToolNames).toContain("cloud_mcp_list_tools");

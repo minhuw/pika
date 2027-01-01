@@ -1,5 +1,5 @@
 import type { RootContent } from "mdast";
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
@@ -9,6 +9,7 @@ import { normalizeLanguage } from "../lib/highlight";
 import { parseInlineFileRef } from "./FileTypeIcon";
 import { Icon } from "./icons";
 import {
+	LINK_REMARK_PLUGINS,
 	Markdown,
 	markdownComponents,
 	markdownUrlTransform,
@@ -16,6 +17,7 @@ import {
 	REMARK_PLUGINS,
 	streamingMarkdownComponents,
 } from "./Markdown";
+import { LiveLinksEnabledContext, LiveStreamingContext } from "../rich/LiveLinks";
 import { cn, IconButton } from "./ui";
 
 export type MarkdownBlockKind = "fence" | "table" | "list" | "heading" | "blockquote" | "thematic_break" | "paragraph";
@@ -913,9 +915,10 @@ export const FrozenMarkdownBlock = memo(function FrozenMarkdownBlock({
 	highlightMentions = false,
 	streaming = false,
 }: FrozenMarkdownBlockProps) {
+	const links = useContext(LiveLinksEnabledContext);
 	return (
 		<ReactMarkdown
-			remarkPlugins={REMARK_PLUGINS}
+			remarkPlugins={links ? LINK_REMARK_PLUGINS : REMARK_PLUGINS}
 			rehypePlugins={highlightMentions ? REHYPE_MENTIONS : undefined}
 			urlTransform={markdownUrlTransform}
 			components={streaming ? streamingMarkdownComponents : markdownComponents}
@@ -1001,20 +1004,22 @@ const LiveStreamingMarkdown = memo(function LiveStreamingMarkdown({
 			data-streaming-markdown={streaming ? "live" : "settled"}
 			data-streaming-cursor={showInlineCursor ? "true" : undefined}
 		>
-			{blocks.map((block, idx) => {
-				const isTail = idx === lastIdx;
-				if (isTail && plainLargeOpenFence) {
-					return <StreamingPlainFenceBlock key={idx} raw={healedTailSource} />;
-				}
-				return (
-					<FrozenMarkdownBlock
-						key={idx}
-						source={isTail ? healedTailSource : block.raw}
-						highlightMentions={highlightMentions}
-						streaming={streaming && isTail}
-					/>
-				);
-			})}
+			<LiveStreamingContext.Provider value={streaming}>
+				{blocks.map((block, idx) => {
+					const isTail = idx === lastIdx;
+					if (isTail && plainLargeOpenFence) {
+						return <StreamingPlainFenceBlock key={idx} raw={healedTailSource} />;
+					}
+					return (
+						<FrozenMarkdownBlock
+							key={idx}
+							source={isTail ? healedTailSource : block.raw}
+							highlightMentions={highlightMentions}
+							streaming={streaming && isTail}
+						/>
+					);
+				})}
+			</LiveStreamingContext.Provider>
 		</div>
 	);
 });
