@@ -1164,6 +1164,7 @@ CREATE TABLE IF NOT EXISTS cloud_release_barriers (
     release_token TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('seal', 'release')),
     deadline_ms INTEGER,
+    expires_at_ms INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     CHECK ((mode = 'release') = (deadline_ms IS NOT NULL))

@@ -68,6 +68,8 @@ pub struct CloudConvSealingBarrier {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 pub fn get_cloud_conv_sealing_barrier(
@@ -75,7 +77,7 @@ pub fn get_cloud_conv_sealing_barrier(
     conv_id: &str,
 ) -> Result<Option<CloudConvSealingBarrier>> {
     r.query_opt_map(
-        "SELECT release_token, mode, deadline_ms FROM cloud_release_barriers \
+        "SELECT release_token, mode, deadline_ms, expires_at_ms FROM cloud_release_barriers \
          WHERE conversation_id = ?1",
         sql_params!(conv_id),
         |row| {
@@ -83,6 +85,7 @@ pub fn get_cloud_conv_sealing_barrier(
                 token: row.get_str(0)?.to_owned(),
                 mode: row.get_str(1)?.to_owned(),
                 deadline_ms: row.get_opt_i64(2)?,
+                expires_at_ms: row.get_opt_i64(3)?,
             })
         },
     )
@@ -258,6 +261,13 @@ pub const CLOUD_MAINT_MAX_REPAIRS: usize = 4;
 
 /// Maximum pending DO purges claimed per `CloudMaintenance` begin transaction.
 pub const CLOUD_MAINT_MAX_PURGES: usize = 8;
+
+/// Expiry carried by a seal attempt and enforced by an upgraded `ConversationDO`.
+pub const CLOUD_SEAL_ATTEMPT_TTL_MS: i64 = 30_000;
+/// Retry interval while a seal barrier stays unclear/in progress.
+pub const CLOUD_SEAL_RECONCILE_RETRY_MS: i64 = 60_000;
+/// Older `pika-conv` ignores the expiry; clear an idle old-conv barrier only after this bound.
+pub const CLOUD_OLD_CONV_SEAL_BOUND_MS: i64 = 300_000;
 
 /// Default bounded sweep limit for expired `cloud_idempotency_keys` (`SweepGc`).
 pub const CLOUD_IDEMPOTENCY_SWEEP_LIMIT: usize = 128;
@@ -2100,6 +2110,7 @@ pub enum BeginSealOrReleaseOutcome {
         row: Box<CloudConversationRow>,
         release_token: String,
         barrier_deadline_ms: Option<i64>,
+        barrier_expires_at_ms: Option<i64>,
     },
     /// Refused when a live tentative barrier is already held for this conversation (single-owner
     /// exclusivity: never overwrite an existing barrier token).
@@ -2211,16 +2222,19 @@ pub fn begin_cloud_conv_seal_or_release_tx(
     }
     let deadline_ms = (mode == "release")
         .then(|| now_ms.saturating_add(CLOUD_RELEASE_BARRIER_REPAIR_MS));
+    let expires_at_ms = (mode == "seal")
+        .then(|| now_ms.saturating_add(CLOUD_SEAL_ATTEMPT_TTL_MS));
     tx.execute(
         "INSERT INTO cloud_release_barriers \
-            (conversation_id, release_token, mode, deadline_ms, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        sql_params!(conv_id, &token, mode, deadline_ms, now_ms, now_ms),
+            (conversation_id, release_token, mode, deadline_ms, expires_at_ms, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        sql_params!(conv_id, &token, mode, deadline_ms, expires_at_ms, now_ms, now_ms),
     )?;
     Ok(BeginSealOrReleaseOutcome::Acquired {
         row: Box::new(row),
         release_token: token,
         barrier_deadline_ms: deadline_ms,
+        barrier_expires_at_ms: expires_at_ms,
     })
 }
 
@@ -2802,6 +2816,15 @@ pub struct ClaimedReleaseBarrier {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ClaimedSealBarrier {
+    pub conversation_id: String,
+    pub release_token: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudMaintenanceBegin {
     pub expired_init_folded: usize,
     pub repairs: Vec<ClaimedCloudRepair>,
@@ -2809,6 +2832,10 @@ pub struct CloudMaintenanceBegin {
     /// Expired tentative release barriers to reconcile against `ConversationDO` ground truth.
     #[serde(default)]
     pub release_barriers: Vec<ClaimedReleaseBarrier>,
+    /// Seal barriers whose attempt may have timed out or lost its answer; reconcile read-only
+    /// against `ConversationDO /status` (never re-send the seal).
+    #[serde(default)]
+    pub seal_barriers: Vec<ClaimedSealBarrier>,
     pub lease_alarm_ms: Option<i64>,
 }
 
@@ -2899,6 +2926,45 @@ pub fn cloud_maintenance_begin_tx(
         });
     }
 
+    // 2c. Claim up to 4 due seal barriers, only once their attempt expiry has passed.
+    let due_seal_at = |created_at: i64, expires_at_ms: Option<i64>| {
+        expires_at_ms.unwrap_or_else(|| created_at.saturating_add(CLOUD_OLD_CONV_SEAL_BOUND_MS))
+    };
+    let seal_candidates = tx.query(
+        "SELECT b.conversation_id, b.release_token, b.created_at, b.expires_at_ms \
+         FROM cloud_release_barriers b \
+         JOIN cloud_conversations c ON c.id = b.conversation_id \
+         WHERE b.mode = 'seal' AND c.lifecycle_state = 'active' \
+         ORDER BY COALESCE(b.expires_at_ms, b.created_at) ASC, b.conversation_id ASC",
+        &[],
+    )?;
+    let mut seal_barriers = Vec::new();
+    for row in seal_candidates {
+        if seal_barriers.len() >= CLOUD_MAINT_MAX_REPAIRS {
+            break;
+        }
+        let conversation_id = row.get_str(0)?.to_owned();
+        let release_token = row.get_str(1)?.to_owned();
+        let created_at = row.get_i64(2)?;
+        let expires_at_ms = row.get_opt_i64(3)?;
+        if due_seal_at(created_at, expires_at_ms) > now_ms {
+            continue;
+        }
+        let next_expiry = now_ms.saturating_add(CLOUD_SEAL_RECONCILE_RETRY_MS);
+        let changed = tx.execute(
+            "UPDATE cloud_release_barriers SET updated_at = ?2, expires_at_ms = ?3 \
+             WHERE conversation_id = ?1 AND release_token = ?4 AND mode = 'seal'",
+            sql_params!(&conversation_id, now_ms, next_expiry, &release_token),
+        )?;
+        if changed == 1 {
+            seal_barriers.push(ClaimedSealBarrier {
+                conversation_id,
+                release_token,
+                created_at,
+            });
+        }
+    }
+
     // 3. Claim up to 8 due purges.
     let purge_lease = now_ms.saturating_add(CLOUD_PURGE_LEASE_MS);
     let due_purges = tx.query(
@@ -2928,9 +2994,12 @@ pub fn cloud_maintenance_begin_tx(
         });
     }
 
+    let next_seal_ms = inspect_cloud_seal_barrier_deadlines(tx, now_ms)?.next_future_ms;
     let lease_candidates = [
-        (!repairs.is_empty() || !release_barriers.is_empty()).then_some(repair_lease),
+        (!repairs.is_empty() || !release_barriers.is_empty() || !seal_barriers.is_empty())
+            .then_some(repair_lease),
         (!purges.is_empty()).then_some(purge_lease),
+        next_seal_ms,
     ];
     let lease_alarm_ms = match lease_candidates.into_iter().flatten().min() {
         Some(ts) => Some(ts),
@@ -2942,6 +3011,7 @@ pub fn cloud_maintenance_begin_tx(
         repairs,
         purges,
         release_barriers,
+        seal_barriers,
         lease_alarm_ms,
     })
 }
@@ -3217,6 +3287,11 @@ pub fn defer_due_cloud_maintenance_disabled_tx(
          WHERE mode = 'release' AND deadline_ms IS NOT NULL AND deadline_ms <= ?1",
         sql_params!(now_ms, next_alarm_ms),
     )?;
+    let _ = tx.execute(
+        "UPDATE cloud_release_barriers SET expires_at_ms = ?2, updated_at = ?1 \
+         WHERE mode = 'seal' AND COALESCE(expires_at_ms, created_at + ?3) <= ?1",
+        sql_params!(now_ms, next_alarm_ms, CLOUD_OLD_CONV_SEAL_BOUND_MS),
+    )?;
     let deferred_purges = tx.execute(
         "UPDATE pending_cloud_purges \
          SET next_retry_at = ?2, claim_token = NULL \
@@ -3246,9 +3321,40 @@ fn min_future_i64(r: &dyn MetaRead, sql: &str, now_ms: i64) -> Result<Option<i64
         .map(Option::flatten)
 }
 
+/// Queries due/future reconciliation times for `mode = 'seal'` barriers, aged from
+/// `created_at`/`updated_at` (no `deadline_ms` is written for a seal).
+pub fn inspect_cloud_seal_barrier_deadlines(
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> Result<CloudAlarmDeadlines> {
+    let rows = r.query(
+        "SELECT b.created_at, b.expires_at_ms FROM cloud_release_barriers b \
+         JOIN cloud_conversations c ON c.id = b.conversation_id \
+         WHERE b.mode = 'seal' AND c.lifecycle_state = 'active'",
+        &[],
+    )?;
+    let mut has_due = false;
+    let mut next_future_ms: Option<i64> = None;
+    for row in rows {
+        let created_at = row.get_i64(0)?;
+        let expires_at_ms = row.get_opt_i64(1)?;
+        let due_at = expires_at_ms
+            .unwrap_or_else(|| created_at.saturating_add(CLOUD_OLD_CONV_SEAL_BOUND_MS));
+        if due_at <= now_ms {
+            has_due = true;
+        } else {
+            next_future_ms = Some(next_future_ms.map_or(due_at, |cur| cur.min(due_at)));
+        }
+    }
+    Ok(CloudAlarmDeadlines {
+        has_due,
+        next_future_ms,
+    })
+}
+
 /// Queries split due (`<= now_ms`) and future (`> now_ms`) deadlines across `CloudMaintenance`
 /// tables (`cloud_conversations.init_deadline_ms`, `cloud_conversations.repair_deadline_ms`,
-/// and `pending_cloud_purges.next_retry_at`).
+/// `cloud_release_barriers.deadline_ms` for release, and `pending_cloud_purges.next_retry_at`).
 pub fn inspect_cloud_maintenance_deadlines(
     r: &dyn MetaRead,
     now_ms: i64,
@@ -3297,12 +3403,13 @@ pub fn inspect_cloud_maintenance_deadlines(
         now_ms,
     )?;
 
-    let next_future_ms = [f_init, f_repair, f_barrier, f_purge]
+    let seal = inspect_cloud_seal_barrier_deadlines(r, now_ms)?;
+    let next_future_ms = [f_init, f_repair, f_barrier, f_purge, seal.next_future_ms]
         .into_iter()
         .flatten()
         .min();
     Ok(CloudAlarmDeadlines {
-        has_due,
+        has_due: has_due || seal.has_due,
         next_future_ms,
     })
 }

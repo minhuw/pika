@@ -305,3 +305,91 @@ describe("Lossless Seal, Export, SQLITE_FULL Base+Delta Rescue, and Bounded Purg
 		});
 	});
 });
+
+
+describe("Seal barrier reconciliation status", () => {
+	beforeEach(async () => {
+		await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/reset", { method: "POST" });
+		setTestProviderStreamFactory(null);
+	});
+
+	it("counts a seal that is queued behind another lifecycle operation as in progress on /status", async () => {
+		const uid = "alice";
+		const convId = "cc_seal_queued_status";
+		await initConv(uid, convId);
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+
+		let releaseRepair!: () => void;
+		const repairGate = new Promise<void>((resolve) => {
+			releaseRepair = resolve;
+		});
+		await runInDurableObject(stub, async (instance: ConversationDO) => {
+			instance._configureForTest({
+				onBeforeArchiveRepairForTest: async () => {
+					await repairGate;
+				},
+			});
+		});
+
+		const repairPromise = signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: `sess-${convId}-v2`, archiveEpoch: 2 },
+		});
+		// Give the repair request a moment to enter the lifecycle queue and block.
+		await new Promise((r) => setTimeout(r, 30));
+
+		const sealPromise = signedFetch(uid, convId, "POST", "/__internal/seal");
+		let sawQueued = false;
+		for (let i = 0; i < 60; i++) {
+			const mid = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
+				sealed: boolean;
+				sealInProgress: boolean;
+				sealQueued: boolean;
+			};
+			if (mid.sealInProgress === true && mid.sealQueued === true && mid.sealed === false) {
+				sawQueued = true;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		expect(sawQueued).toBe(true);
+
+		releaseRepair();
+		await repairPromise;
+		const sealRes = await sealPromise;
+		expect(sealRes.status).toBe(200);
+		const post = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
+			sealed: boolean;
+			sealInProgress: boolean;
+			sealQueued: boolean;
+		};
+		expect(post.sealed).toBe(true);
+		expect(post.sealInProgress).toBe(false);
+		expect(post.sealQueued).toBe(false);
+	});
+});
+
+
+describe("Seal attempt expiry", () => {
+	beforeEach(async () => {
+		await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/reset", { method: "POST" });
+	});
+
+	it("refuses a seal request whose attempt expiry has passed and still seals before it", async () => {
+		const uid = "alice";
+		const convId = "cc_seal_expired_attempt";
+		await initConv(uid, convId);
+		const expired = await signedFetch(uid, convId, "POST", "/__internal/seal", {
+			body: { sealAttemptId: "attempt_old", sealExpiresAtMs: Date.now() - 1_000 },
+		});
+		expect(expired.status).toBe(409);
+		expect(((await expired.json()) as { error: string }).error).toBe("seal_attempt_expired");
+		const status = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as { sealed: boolean };
+		expect(status.sealed).toBe(false);
+
+		const ok = await signedFetch(uid, convId, "POST", "/__internal/seal", {
+			body: { sealAttemptId: "attempt_new", sealExpiresAtMs: Date.now() + 30_000 },
+		});
+		expect(ok.status).toBe(200);
+	});
+});

@@ -85,6 +85,7 @@ pub use cloud::{
     do_cloud_conv_waits, do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
     do_cloud_maint_defer_disabled, do_cloud_model_sources, do_reconcile_alarm_inspect,
     encode_cloud_list_cursor, is_cloud_purge_confirmed, merge_cloud_conv_status,
+    classify_conv_status_for_seal_barrier_reconcile, SealBarrierReconcileProbe,
     normalize_agent_language, normalize_cloud_language, normalize_cloud_provider_id,
     normalize_direct_provider_models_list, normalize_magpie_models_list,
     parse_cloud_memory_create_body, parse_conv_do_upstream_error,

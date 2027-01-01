@@ -1443,9 +1443,10 @@ pub(crate) mod wasm {
         CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudModelSourcesResp,
         MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, build_cloud_magpie_quota_response,
         build_cloud_models_response, check_config_sync_upstream_result, is_cloud_purge_confirmed,
-        merge_cloud_conv_status, normalize_direct_provider_models_list,
-        normalize_magpie_models_list, parse_cloud_memory_create_body,
-        parse_conv_do_upstream_error,
+        classify_conv_status_for_seal_barrier_reconcile, merge_cloud_conv_status,
+        normalize_direct_provider_models_list, normalize_magpie_models_list,
+        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
+        SealBarrierReconcileProbe,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
@@ -2729,6 +2730,7 @@ pub(crate) mod wasm {
                     Err(api) => return api_err_resp(api, req_id),
                 };
                 let barrier_token = begin.release_token.clone();
+                let barrier_expires = begin.barrier_expires_at_ms;
                 if begin.already_in_target_state {
                     let already = CloudConvSealRpcResp {
                         id: begin.conversation.id,
@@ -2750,7 +2752,10 @@ pub(crate) mod wasm {
                     "/__internal/seal",
                     "",
                     req_id,
-                    Some(&json!({})),
+                    Some(&json!({
+                        "sealAttemptId": barrier_token,
+                        "sealExpiresAtMs": barrier_expires,
+                    })),
                     Some(Duration::from_secs(25)),
                     64 * 1024,
                 )
@@ -2758,34 +2763,18 @@ pub(crate) mod wasm {
                 {
                     Ok(v) => v,
                     Err(api) => {
-                        let _ = abort_barrier(
-                            stub,
-                            uid,
-                            req_id,
-                            conv_id,
-                            barrier_token.as_deref(),
-                        )
-                        .await;
+                        // Timeout or transport failure is ambiguous. Keep the barrier; PikaDO's
+                        // expiry alarm reconciles it from /status after the attempt expiry.
                         return api_err_resp(api, req_id);
                     }
                 };
                 if !(200..300).contains(&st) {
-                    let _ = abort_barrier(
-                        stub,
-                        uid,
-                        req_id,
-                        conv_id,
-                        barrier_token.as_deref(),
-                    )
-                    .await;
-                    return api_err_resp(
-                        parse_conv_do_upstream_error(st, &bytes, "cloud_conv_seal_failed"),
-                        req_id,
-                    );
-                }
-                let manifest: CloudSealManifest = match serde_json::from_slice(&bytes) {
-                    Ok(m) => m,
-                    Err(_) => {
+                    let upstream =
+                        parse_conv_do_upstream_error(st, &bytes, "cloud_conv_seal_failed");
+                    // `507 storage_full` and other 4xx are definite refusals: clear the barrier.
+                    let definite_refusal = (400..500).contains(&st)
+                        || (st == 507 && upstream.code == "storage_full");
+                    if definite_refusal {
                         let _ = abort_barrier(
                             stub,
                             uid,
@@ -2794,6 +2783,13 @@ pub(crate) mod wasm {
                             barrier_token.as_deref(),
                         )
                         .await;
+                        return api_err_resp(upstream, req_id);
+                    }
+                    return api_err_resp(upstream, req_id);
+                }
+                let manifest: CloudSealManifest = match serde_json::from_slice(&bytes) {
+                    Ok(m) => m,
+                    Err(_) => {
                         return api_err_resp(
                             ApiError::new(502, "cloud_conv_seal_invalid_manifest"),
                             req_id,
@@ -3570,6 +3566,87 @@ pub(crate) mod wasm {
         }
 
         json_resp(200, req_id, Vec::new(), &released)
+    }
+
+    /// Reads `ConversationDO /status` to reconcile a held `mode = 'seal'` barrier without ever
+    /// re-sending `POST /__internal/seal`. Sealed -> record the manifest; explicitly not sealed
+    /// (queue-aware DO, or an old DO after the fixed bound) -> token-fenced clear; in progress or
+    /// unclear -> keep the barrier for the next expiry.
+    async fn reconcile_seal_barrier(
+        env: &Env,
+        cfg: &WorkerConfig,
+        stub: &Stub,
+        uid: &str,
+        conv_id: &str,
+        release_token: Option<&str>,
+        barrier_created_at: i64,
+        req_id: &str,
+    ) {
+        let status_res = call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            conv_id,
+            "GET",
+            "/status",
+            "",
+            req_id,
+            None,
+            Some(CLOUD_MAINT_CALL_TIMEOUT),
+            64 * 1024,
+        )
+        .await;
+        let probe = match status_res {
+            Ok((st, bytes)) => classify_conv_status_for_seal_barrier_reconcile(
+                conv_id,
+                Ok((st, bytes.as_slice())),
+            ),
+            Err(api) => {
+                classify_conv_status_for_seal_barrier_reconcile(conv_id, Err(api))
+            }
+        };
+        match probe {
+            SealBarrierReconcileProbe::Sealed(manifest) => {
+                if let Err(api) = call_do_cloud_rpc::<_, CloudConvSealRpcResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-conv-seal",
+                    &CloudConvSealRpcReq {
+                        id: conv_id.to_owned(),
+                        manifest,
+                    },
+                    64 * 1024,
+                )
+                .await
+                {
+                    console_warn!(
+                        "seal barrier reconcile record manifest failed for {conv_id}: {}: {}",
+                        api.code,
+                        api.message
+                    );
+                }
+            }
+            SealBarrierReconcileProbe::InProgress => {
+                console_log!("seal barrier reconcile for {conv_id}: seal in progress; retry later");
+            }
+            SealBarrierReconcileProbe::NotSealed => {
+                let _ = abort_barrier(stub, uid, req_id, conv_id, release_token).await;
+            }
+            SealBarrierReconcileProbe::OldConvIdle => {
+                let now = crate::platform::WasmClock.now_ms();
+                if now.saturating_sub(barrier_created_at)
+                    >= pika_core::catalog::CLOUD_OLD_CONV_SEAL_BOUND_MS
+                {
+                    let _ = abort_barrier(stub, uid, req_id, conv_id, release_token).await;
+                }
+            }
+            SealBarrierReconcileProbe::Unclear(reason) => {
+                console_warn!(
+                    "seal barrier reconcile for {conv_id} unclear: {reason}; retry later"
+                );
+            }
+        }
     }
 
     /// Token-fenced abort of a tentative `cloud:sealing:<id>` barrier; logs failures instead of
@@ -5577,6 +5654,26 @@ pub(crate) mod wasm {
                         req_id,
                     )
                     .await
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+        }
+
+        if conv_available && !begin.seal_barriers.is_empty() {
+            let _: Vec<()> = stream::iter(begin.seal_barriers.iter())
+                .map(|b| async move {
+                    let _ = reconcile_seal_barrier(
+                        env,
+                        cfg_ref,
+                        stub,
+                        uid,
+                        &b.conversation_id,
+                        Some(&b.release_token),
+                        b.created_at,
+                        req_id,
+                    )
+                    .await;
                 })
                 .buffer_unordered(4)
                 .collect()

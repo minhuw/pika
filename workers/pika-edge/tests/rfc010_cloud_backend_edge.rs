@@ -34,6 +34,7 @@ use pika_backend::split_rpc::{
     normalize_direct_provider_models_list, normalize_magpie_models_list,
     parse_cloud_memory_create_body, parse_conv_do_upstream_error,
     parse_conv_status_active_context_tokens, worker_execute_sweep_gc,
+    classify_conv_status_for_seal_barrier_reconcile, SealBarrierReconcileProbe,
     worker_prepare_ingest_for_caller,
 };
 use pika_backend::vault::{
@@ -4382,4 +4383,80 @@ async fn mixed_version_conv_do_404_preflight_falls_back_to_status_for_human_and_
         .unwrap_err();
     assert_eq!(err.status, 503);
     assert_eq!(err.code, "cloud_conv_status_unavailable");
+}
+
+
+#[test]
+fn seal_barrier_reconcile_classifier_is_fail_closed() {
+    let conv = "cc_seal_probe";
+    let status = |v: serde_json::Value| -> Vec<u8> { v.to_string().into_bytes() };
+    let sealed_body = status(json!({
+        "conversationId": conv,
+        "sealed": true,
+        "sealedEntryId": 7,
+        "sealedEntryCount": 5,
+        "sealedInboxCount": 2,
+        "sealedSha256": "a".repeat(64),
+    }));
+    assert_eq!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &sealed_body))),
+        SealBarrierReconcileProbe::Sealed(CloudSealManifest {
+            sealed_entry_id: 7,
+            sealed_entry_count: 5,
+            sealed_inbox_count: 2,
+            sealed_sha256: "a".repeat(64),
+        })
+    );
+    let sealed_no_manifest = status(json!({"conversationId": conv, "sealed": true}));
+    assert!(matches!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &sealed_no_manifest))),
+        SealBarrierReconcileProbe::Unclear(_)
+    ));
+    let running = status(json!({
+        "conversationId": conv, "sealed": false, "sealInProgress": true, "sealQueued": false
+    }));
+    assert_eq!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &running))),
+        SealBarrierReconcileProbe::InProgress
+    );
+    let queued = status(json!({
+        "conversationId": conv, "sealed": false, "sealInProgress": false, "sealQueued": true
+    }));
+    assert_eq!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &queued))),
+        SealBarrierReconcileProbe::InProgress
+    );
+    let idle_new = status(json!({
+        "conversationId": conv, "sealed": false, "sealInProgress": false, "sealQueued": false
+    }));
+    assert_eq!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &idle_new))),
+        SealBarrierReconcileProbe::NotSealed
+    );
+    // Older ConversationDO omits `sealQueued`: never clear on an unproven idle answer.
+    let idle_old = status(json!({
+        "conversationId": conv, "sealed": false, "sealInProgress": false
+    }));
+    assert_eq!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &idle_old))),
+        SealBarrierReconcileProbe::OldConvIdle
+    );
+    // 404/410 are not proof of a seal; never copy release's rule that 404/410 means done.
+    for st in [404u16, 410, 500, 503] {
+        assert!(matches!(
+            classify_conv_status_for_seal_barrier_reconcile(conv, Ok((st, b"{}"))),
+            SealBarrierReconcileProbe::Unclear(_)
+        ));
+    }
+    assert!(matches!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, b"not-json"))),
+        SealBarrierReconcileProbe::Unclear(_)
+    ));
+    let mismatch = status(json!({
+        "conversationId": "cc_other", "sealed": false, "sealInProgress": false, "sealQueued": false
+    }));
+    assert!(matches!(
+        classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &mismatch))),
+        SealBarrierReconcileProbe::Unclear(_)
+    ));
 }

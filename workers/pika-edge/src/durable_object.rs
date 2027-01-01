@@ -2865,7 +2865,9 @@ mod wasm_do {
                     let parsed: CloudConvBeginSealRpcReq = parse_rpc!(&body);
                     let resp = do_cloud_conv_begin_seal(meta, &clock, &parsed);
                     if let Some(data) = &resp.data
-                        && let Some(ts) = data.barrier_deadline_ms
+                        && let Some(ts) = data
+                            .barrier_expires_at_ms
+                            .or(data.barrier_deadline_ms)
                     {
                         self.schedule_alarm_at(ts).await?;
                     }

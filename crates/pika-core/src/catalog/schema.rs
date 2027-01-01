@@ -57,6 +57,9 @@ const SETTING_SESSIONS_PROJECT_ID_ADDED: &str = "migration:sessions_project_id_c
 /// `Astra P1-6`) exists.
 pub const SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF: &str =
     "migration:cloud_conv_release_next_attempt_at";
+/// Set once `cloud_release_barriers.expires_at_ms` exists.
+pub const SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY: &str =
+    "migration:cloud_seal_barrier_expiry";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -318,6 +321,18 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             )?;
         }
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF, 1)?;
+    }
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY)?.is_none() {
+        let barrier_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_release_barriers'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !barrier_ddl.is_empty() && !ddl_has_column(&barrier_ddl, "expires_at_ms") {
+            tx.execute_batch("ALTER TABLE cloud_release_barriers ADD COLUMN expires_at_ms INTEGER;")?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
 

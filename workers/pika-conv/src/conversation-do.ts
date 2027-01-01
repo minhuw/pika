@@ -523,6 +523,7 @@ export class ConversationDO extends DurableObject<Env> {
 	#projectInFlight: Promise<void> | undefined;
 	#flushInFlight: Promise<void> | undefined;
 	#sealInFlight = false;
+	#sealPendingCount = 0;
 	#sseHub: CloudSseHub | undefined;
 	#sseIdleCloseMs = SSE_IDLE_CLOSE_MS;
 
@@ -542,6 +543,7 @@ export class ConversationDO extends DurableObject<Env> {
 	#testBaseFetch: typeof fetch | undefined;
 	#sealWaitTimeoutMs = 10_000;
 	#onBeforeConfigureForTest: (() => Promise<void> | void) | undefined;
+	#onBeforeArchiveRepairForTest: (() => Promise<void> | void) | undefined;
 	#onBeforeInternalAdmitCommitForTest: (() => Promise<void> | void) | undefined;
 	#onOpenAttemptForTest: (() => Promise<void> | void) | undefined;
 	#onAfterExportSnapshotForTest: (() => Promise<void> | void) | undefined;
@@ -569,6 +571,7 @@ export class ConversationDO extends DurableObject<Env> {
 		proactiveCompactionEnabled?: boolean;
 		maxDbBytes?: number | null;
 		onBeforeConfigureForTest?: (() => Promise<void> | void) | null;
+		onBeforeArchiveRepairForTest?: (() => Promise<void> | void) | null;
 		onBeforeInternalAdmitCommitForTest?: (() => Promise<void> | void) | null;
 		onOpenAttemptForTest?: (() => Promise<void> | void) | null;
 		onAfterExportSnapshotForTest?: (() => Promise<void> | void) | null;
@@ -609,6 +612,9 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		if (opts.onBeforeConfigureForTest !== undefined) {
 			this.#onBeforeConfigureForTest = opts.onBeforeConfigureForTest ?? undefined;
+		}
+		if (opts.onBeforeArchiveRepairForTest !== undefined) {
+			this.#onBeforeArchiveRepairForTest = opts.onBeforeArchiveRepairForTest ?? undefined;
 		}
 		if (opts.onBeforeInternalAdmitCommitForTest !== undefined) {
 			this.#onBeforeInternalAdmitCommitForTest = opts.onBeforeInternalAdmitCommitForTest ?? undefined;
@@ -4713,7 +4719,7 @@ export class ConversationDO extends DurableObject<Env> {
 				return await this.#handlePurge();
 			}
 			if (path === "/__internal/seal" && method === "POST") {
-				return await this.#handleSeal();
+				return await this.#handleSeal(request);
 			}
 			if (path === "/__internal/archive-repair" && method === "POST") {
 				return await this.#handleArchiveRepair(request);
@@ -5601,18 +5607,49 @@ export class ConversationDO extends DurableObject<Env> {
 	 * 4. Computes deterministic manifest in O(1) memory via `computeCanonicalExportManifest` and refuses
 	 *    to commit irreversible `sealed` if `incomplete === true` or `#storageFullDetected`.
 	 */
-	async #handleSeal(): Promise<Response> {
-		return this.#runLifecycle(async () => {
-			this.#sealInFlight = true;
-			try {
-				return await this.#handleSealLocked();
-			} finally {
-				this.#sealInFlight = false;
+	async #handleSeal(request?: Request): Promise<Response> {
+		let sealExpiresAtMs: number | null = null;
+		if (request) {
+			const bodyRes = await readBodyBounded(request, MAX_COMMAND_BODY_BYTES);
+			if (bodyRes.ok && bodyRes.text.trim()) {
+				try {
+					const body = JSON.parse(bodyRes.text) as { sealExpiresAtMs?: unknown };
+					if (typeof body.sealExpiresAtMs === "number" && Number.isSafeInteger(body.sealExpiresAtMs)) {
+						sealExpiresAtMs = body.sealExpiresAtMs;
+					}
+				} catch {
+					// old callers may send an empty or non-JSON body
+				}
 			}
-		});
+		}
+		const expired = () => sealExpiresAtMs !== null && this.#now() > sealExpiresAtMs;
+		if (expired()) {
+			return errorResponse(409, "seal_attempt_expired", "Seal attempt expired before admission");
+		}
+		// Count the seal as pending from arrival: a seal queued behind another lifecycle operation
+		// has not started yet but is still in progress for `/status` reconciliation.
+		this.#sealPendingCount += 1;
+		try {
+			return await this.#runLifecycle(async () => {
+				if (expired()) {
+					return errorResponse(409, "seal_attempt_expired", "Seal attempt expired while queued");
+				}
+				this.#sealInFlight = true;
+				try {
+					return await this.#handleSealLocked(sealExpiresAtMs);
+				} finally {
+					this.#sealInFlight = false;
+				}
+			});
+		} finally {
+			this.#sealPendingCount = Math.max(0, this.#sealPendingCount - 1);
+		}
 	}
 
-	async #handleSealLocked(): Promise<Response> {
+	async #handleSealLocked(sealExpiresAtMs: number | null = null): Promise<Response> {
+		if (sealExpiresAtMs !== null && this.#now() > sealExpiresAtMs) {
+			return errorResponse(409, "seal_attempt_expired", "Seal attempt expired before seal work started");
+		}
 		if (this.#purged) {
 			return errorResponse(410, "conversation_deleted", "Conversation has been purged");
 		}
@@ -5842,6 +5879,9 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		return this.#runLifecycle(async () => {
+			if (this.#onBeforeArchiveRepairForTest) {
+				await this.#onBeforeArchiveRepairForTest();
+			}
 			if (this.#purged) return errorResponse(410, "conversation_deleted", "Conversation purged");
 			const res = await this.#applyArchiveRepairLocal(body.sessionId, body.archiveEpoch);
 			if (!res.ok) return errorResponse(res.status, res.code, res.message);
@@ -6927,16 +6967,21 @@ export class ConversationDO extends DurableObject<Env> {
 		let pendingInboxTokens = 0;
 		let status: CloudStatus = meta.exec_paused === 1 ? "paused" : "idle";
 		let lastError = meta.last_error;
-		let sealInProgress = this.#sealInFlight;
+		let sealInProgress = false;
+		let sealQueued = false;
+		const captureSeal = (admSealed: boolean) => {
+			const pending = this.#sealPendingCount;
+			const inFlight = this.#sealInFlight;
+			sealInProgress = admSealed || pending > 0 || inFlight;
+			sealQueued = pending > 0 && !inFlight;
+		};
 
 		if (this.#permanentOpenError === undefined) {
 			try {
 				const { harness, conversation } = await this.#ensureOpen();
 				usage = (await harness.snapshot(UsageDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) ?? null;
 				const adm = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				if (adm?.sealed === true && meta.sealed !== 1) {
-					sealInProgress = true;
-				}
+				captureSeal(adm?.sealed === true);
 				const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				inboxCount = inbox?.items.length ?? 0;
 				const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
@@ -6980,7 +7025,10 @@ export class ConversationDO extends DurableObject<Env> {
 				contextUsage = { tokens: activeContextTokens, contextWindow, percent };
 			} catch {
 				// Return host_meta status even if Pi open degraded
+				captureSeal(false);
 			}
+		} else {
+			captureSeal(false);
 		}
 
 		if (isHead) {
@@ -6996,6 +7044,7 @@ export class ConversationDO extends DurableObject<Env> {
 			sealed: meta.sealed === 1,
 			released: meta.released === 1,
 			sealInProgress: meta.sealed !== 1 && sealInProgress,
+			sealQueued: meta.sealed !== 1 && sealQueued,
 			status,
 			ownerKind: meta.owner_kind,
 			botId: meta.bot_id,

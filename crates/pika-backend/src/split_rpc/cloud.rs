@@ -205,6 +205,105 @@ pub fn merge_cloud_conv_status(detail: &mut Value, status_val: &Value) {
     }
 }
 
+/// Result of reading `ConversationDO GET /status` to reconcile a `mode = 'seal'` barrier whose
+/// seal request timed out, returned 5xx, or lost its answer. Reconciliation is read-only: it
+/// never re-sends `POST /__internal/seal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SealBarrierReconcileProbe {
+    /// `ConversationDO` reports `sealed: true` with a complete valid manifest.
+    Sealed(CloudSealManifest),
+    /// A seal is queued, running, or its admission is sealed; wait and ask again later.
+    InProgress,
+    /// `ConversationDO` explicitly reports a queue-aware status with no seal queued/running and
+    /// `sealed: false`; the barrier can be cleared.
+    NotSealed,
+    /// An older `ConversationDO` omitted `sealQueued` and reports neither sealed nor in progress.
+    OldConvIdle,
+    /// Outcome cannot be proven (transport error, non-2xx, invalid JSON, or missing manifest);
+    /// wait and ask again later.
+    Unclear(String),
+}
+
+/// Classifies `ConversationDO GET /status` for seal-barrier reconciliation. Fail-closed: only an
+/// explicit 2xx object for the expected conversation with `sealed: false` and the queue-aware
+/// `sealQueued: false` marker (newer `ConversationDO`) proves that no seal is running or queued.
+pub fn classify_conv_status_for_seal_barrier_reconcile(
+    expected_conv_id: &str,
+    res: Result<(u16, &[u8]), ApiError>,
+) -> SealBarrierReconcileProbe {
+    let (st, bytes) = match res {
+        Ok(pair) => pair,
+        Err(api) => {
+            return SealBarrierReconcileProbe::Unclear(format!("{}: {}", api.code, api.message));
+        }
+    };
+    if !(200..300).contains(&st) {
+        return SealBarrierReconcileProbe::Unclear(format!(
+            "ConversationDO /status returned HTTP {st}"
+        ));
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return SealBarrierReconcileProbe::Unclear(
+            "ConversationDO /status returned invalid JSON".to_owned(),
+        );
+    };
+    let Some(obj) = val.as_object() else {
+        return SealBarrierReconcileProbe::Unclear(
+            "ConversationDO /status returned non-object JSON".to_owned(),
+        );
+    };
+    if obj.get("conversationId").and_then(Value::as_str) != Some(expected_conv_id) {
+        return SealBarrierReconcileProbe::Unclear(
+            "ConversationDO /status conversationId mismatch".to_owned(),
+        );
+    }
+    match obj.get("sealed").and_then(Value::as_bool) {
+        Some(true) => {
+            let entry_id = obj.get("sealedEntryId").and_then(Value::as_i64);
+            let entry_count = obj.get("sealedEntryCount").and_then(Value::as_i64);
+            let inbox_count = obj.get("sealedInboxCount").and_then(Value::as_i64);
+            let sha256 = obj
+                .get("sealedSha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (entry_id, entry_count, inbox_count, sha256) {
+                (Some(eid), Some(ec), Some(ic), Some(sha))
+                    if eid >= 0 && ec >= 0 && ic >= 0 =>
+                {
+                    SealBarrierReconcileProbe::Sealed(CloudSealManifest {
+                        sealed_entry_id: eid,
+                        sealed_entry_count: ec,
+                        sealed_inbox_count: ic,
+                        sealed_sha256: sha.to_owned(),
+                    })
+                }
+                _ => SealBarrierReconcileProbe::Unclear(
+                    "ConversationDO /status reported sealed without a complete manifest"
+                        .to_owned(),
+                ),
+            }
+        }
+        Some(false) => {
+            if obj.get("sealInProgress").and_then(Value::as_bool) == Some(true)
+                || obj.get("sealQueued").and_then(Value::as_bool) == Some(true)
+            {
+                return SealBarrierReconcileProbe::InProgress;
+            }
+            match obj.get("sealQueued").and_then(Value::as_bool) {
+                Some(false) => SealBarrierReconcileProbe::NotSealed,
+                None => SealBarrierReconcileProbe::OldConvIdle,
+                _ => SealBarrierReconcileProbe::Unclear(
+                    "ConversationDO /status has an invalid sealQueued marker".to_owned(),
+                ),
+            }
+        }
+        None => SealBarrierReconcileProbe::Unclear(
+            "ConversationDO /status omitted sealed boolean".to_owned(),
+        ),
+    }
+}
+
 /// Inspects a `do_cloud_maint_defer_disabled` RPC envelope inside `PikaDO::alarm()` (`Astra P1-11`):
 /// - On `ok && Some(data)`: returns `Ok(data.next_alarm_ms)` (`+300 s` disabled deferral).
 /// - On failure (`!ok` or `data.is_none()`): returns `Err((recovery_alarm_ms, detail))` where
@@ -7321,6 +7420,9 @@ pub struct CloudConvBeginSealRpcResp {
     /// Owning attempt barrier self-healing deadline (Unix ms) for PikaDO alarm arming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub barrier_deadline_ms: Option<i64>,
+    /// Seal-attempt expiry (Unix ms) enforced by `ConversationDO` and used for alarm arming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_expires_at_ms: Option<i64>,
     /// `true` when the conversation was already in the target terminal state (`sealed` or
     /// `released`), allowing an immediate idempotent response without invoking `ConversationDO`.
     pub already_in_target_state: bool,
@@ -7373,6 +7475,7 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
             row,
             release_token,
             barrier_deadline_ms,
+            barrier_expires_at_ms,
         } => CloudDoRpcResult::ok(CloudConvBeginSealRpcResp {
             id: row.id.clone(),
             lifecycle_state: row.lifecycle_state,
@@ -7380,6 +7483,7 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
             barrier_acquired: true,
             release_token: Some(release_token),
             barrier_deadline_ms,
+            barrier_expires_at_ms,
             already_in_target_state: false,
             conversation: CloudConversationSummary::from_row(&row),
         }),
@@ -7407,6 +7511,7 @@ fn do_cloud_conv_begin_seal_or_release<M: Meta>(
                 barrier_acquired: false,
                 release_token: None,
                 barrier_deadline_ms: None,
+                barrier_expires_at_ms: None,
                 already_in_target_state: true,
                 conversation: CloudConversationSummary::from_row(&row),
             })

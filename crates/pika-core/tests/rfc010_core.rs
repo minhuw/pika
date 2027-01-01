@@ -23,7 +23,8 @@ use common::{
     CoreHarness, RusqliteMeta, empty_prices, hdr_line, session_link_line, stream_batch,
 };
 use pika_core::catalog::{
-    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_DEFAULT_TOOLS_JSON,
+    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, BeginSealOrReleaseOutcome,
+    CLOUD_DEFAULT_TOOLS_JSON,
     CLOUD_DISABLED_DEFER_MS, CLOUD_IDEMPOTENCY_SCOPE_CREATE, CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
     CLOUD_MAINT_MAX_EXPIRED_INIT, CLOUD_MAINT_MAX_PURGES, CLOUD_MAINT_MAX_REPAIRS, CLOUD_NODE_ID,
     CLOUD_PURGE_ALERT_ATTEMPTS, CLOUD_PURGE_MAX_BACKOFF_MS, CloudArchiveState,
@@ -3010,4 +3011,144 @@ async fn astra_p1_05_memory_tool_result_search_consistency() {
         omit_memory(&mut dom, &pin.memory_calls);
         assert!(!dom.to_string().contains(marker));
     }
+}
+
+
+#[test]
+fn seal_barrier_reconciles_by_age_with_bounded_backoff_and_never_writes_deadline() {
+    let h = CoreHarness::new().with_uid_device("u1", "node-1");
+    let cfg = h.cfg.clone();
+    let t0 = 10_000i64;
+    h.meta
+        .tx(|tx| {
+            catalog::create_cloud_conversation(
+                tx,
+                &make_create_params("cc_seal_age", "s_seal_age", t0 + 60_000),
+                t0,
+            )?;
+            catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_seal_age",
+                "nonce_cc_seal_age",
+                t0 + 1,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let token = match h
+        .meta
+        .tx(|tx| {
+            catalog::begin_cloud_conv_seal_or_release_tx(tx, "cc_seal_age", "seal", t0)
+        })
+        .unwrap()
+    {
+        BeginSealOrReleaseOutcome::Acquired {
+            release_token,
+            barrier_deadline_ms,
+            barrier_expires_at_ms,
+            ..
+        } => {
+            assert_eq!(barrier_deadline_ms, None);
+            assert_eq!(
+                barrier_expires_at_ms,
+                Some(t0 + catalog::CLOUD_SEAL_ATTEMPT_TTL_MS)
+            );
+            release_token
+        }
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+    let barrier = h
+        .meta
+        .read(|r| catalog::get_cloud_conv_sealing_barrier(r, "cc_seal_age"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(barrier.mode, "seal");
+    assert_eq!(barrier.deadline_ms, None);
+
+    // Not due before the attempt expiry, then due at it.
+    let expiry = t0 + catalog::CLOUD_SEAL_ATTEMPT_TTL_MS;
+    let before = h
+        .meta
+        .read(|r| catalog::inspect_cloud_maintenance_deadlines(r, expiry - 1))
+        .unwrap();
+    assert!(!before.has_due);
+    assert_eq!(before.next_future_ms, Some(expiry));
+
+    let due_at = expiry;
+    let due = h
+        .meta
+        .read(|r| catalog::inspect_cloud_maintenance_deadlines(r, due_at))
+        .unwrap();
+    assert!(due.has_due);
+
+    let begin = h
+        .meta
+        .tx(|tx| {
+            Ok(catalog::cloud_maintenance_begin_tx(
+                tx,
+                &cfg,
+                "u1",
+                due_at,
+                || "tok_seal_age".into(),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(begin.seal_barriers.len(), 1);
+    assert_eq!(begin.seal_barriers[0].conversation_id, "cc_seal_age");
+    assert_eq!(begin.seal_barriers[0].release_token, token);
+    assert!(begin.release_barriers.is_empty());
+    assert!(begin.repairs.is_empty());
+
+    let claimed = h
+        .meta
+        .read(|r| catalog::get_cloud_conv_sealing_barrier(r, "cc_seal_age"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.deadline_ms, None, "a seal barrier never writes deadline_ms");
+    let claimed_updated_at = h
+        .meta
+        .read(|r| {
+            r.query_scalar::<i64>(
+                "SELECT updated_at FROM cloud_release_barriers WHERE conversation_id = ?1",
+                sql_params!("cc_seal_age"),
+            )
+        })
+        .unwrap();
+    assert_eq!(claimed_updated_at, Some(due_at));
+
+    // A claimed but unclear barrier is re-armed for the bounded retry interval, still without deadline_ms.
+    let later = due_at;
+    let not_yet = h
+        .meta
+        .read(|r| {
+            catalog::inspect_cloud_maintenance_deadlines(
+                r,
+                later + catalog::CLOUD_SEAL_RECONCILE_RETRY_MS - 1,
+            )
+        })
+        .unwrap();
+    assert!(!not_yet.has_due);
+    let at_retry = h
+        .meta
+        .read(|r| {
+            catalog::inspect_cloud_maintenance_deadlines(
+                r,
+                later + catalog::CLOUD_SEAL_RECONCILE_RETRY_MS,
+            )
+        })
+        .unwrap();
+    assert!(at_retry.has_due);
+    let final_barrier = h
+        .meta
+        .read(|r| catalog::get_cloud_conv_sealing_barrier(r, "cc_seal_age"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_barrier.deadline_ms, None);
+    assert_eq!(
+        final_barrier.expires_at_ms,
+        Some(later + catalog::CLOUD_SEAL_RECONCILE_RETRY_MS)
+    );
 }
