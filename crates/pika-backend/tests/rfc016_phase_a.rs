@@ -4123,7 +4123,7 @@ fn late_callback_after_begin_release_skips_wake_and_delete_allows_budget_record(
         "tentative barrier callback must roll back without recording inbox dedupe"
     );
     assert!(
-        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
             .unwrap()
             .is_empty()
     );
@@ -4158,7 +4158,7 @@ fn late_callback_after_begin_release_skips_wake_and_delete_allows_budget_record(
         .expect("replayed callback recorded");
     assert_eq!(replayed_row.wake_status, "pending");
     assert_eq!(
-        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
             .unwrap()
             .len(),
         1
@@ -4228,7 +4228,7 @@ fn late_callback_after_begin_release_skips_wake_and_delete_allows_budget_record(
         .expect("post-release callback recorded as skipped");
     assert_eq!(post_release_row.wake_status, "skipped");
     assert!(
-        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
             .unwrap()
             .is_empty()
     );
@@ -4647,7 +4647,7 @@ fn dropped_abort_release_barrier_self_heals_via_repair_alarm_and_resumes_callbac
     assert!(event.wake_enqueued);
     assert_eq!(event.row.wake_status, "pending");
     assert_eq!(
-        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+        meta.read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 10))
             .unwrap()
             .len(),
         1

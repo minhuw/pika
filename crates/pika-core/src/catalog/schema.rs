@@ -60,6 +60,9 @@ pub const SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF: &str =
 /// Set once `cloud_release_barriers.expires_at_ms` exists.
 pub const SETTING_MIGRATION_CLOUD_SEAL_BARRIER_EXPIRY: &str =
     "migration:cloud_seal_barrier_expiry";
+/// Set once `waits`, `cloud_agent_inbox`, and `bot_schedule_claims` have `last_attempt_at`.
+pub const SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT: &str =
+    "migration:delivery_last_attempt_at";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -171,6 +174,38 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             )?;
         }
         set_u64_setting(tx, SETTING_WAITS_CONTEXT_COLS_ADDED, 1)?;
+    }
+
+    // Ensure `last_attempt_at` exists on the three delivery queues for existing 0.12.0 DBs.
+    if get_u64_setting(tx, SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT)?.is_none() {
+        for (table, ddl) in [
+            ("waits", "ALTER TABLE waits ADD COLUMN last_attempt_at INTEGER;"),
+            (
+                "cloud_agent_inbox",
+                "ALTER TABLE cloud_agent_inbox ADD COLUMN last_attempt_at INTEGER;",
+            ),
+            (
+                "bot_schedule_claims",
+                "ALTER TABLE bot_schedule_claims ADD COLUMN last_attempt_at INTEGER;",
+            ),
+        ] {
+            let table_ddl: String = tx
+                .query_scalar(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    sql_params!(table),
+                )?
+                .unwrap_or_default();
+            if !table_ddl.is_empty() && !ddl_has_column(&table_ddl, "last_attempt_at") {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.execute_batch("DROP INDEX IF EXISTS idx_bot_schedule_claims_dispatched;")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_bot_schedule_claims_dispatched_last_attempt \
+             ON bot_schedule_claims(status, last_attempt_at, created_at) \
+             WHERE status = 'dispatched';",
+        )?;
+        set_u64_setting(tx, SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT, 1)?;
     }
 
     // Ensure `attention_items` v2 columns & monotonic `attention_seq` exist on both fresh and

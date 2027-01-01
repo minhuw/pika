@@ -967,11 +967,10 @@ CREATE TABLE IF NOT EXISTS bot_schedule_claims (
     status TEXT NOT NULL CHECK (status IN ('claimed', 'dispatched', 'settled', 'cancelled', 'once_completed')),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    last_attempt_at INTEGER,
     PRIMARY KEY (automation_id, schedule_rev, utc_slot_ms)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_schedule_claims_bot_status ON bot_schedule_claims(bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_bot_schedule_claims_dispatched
-    ON bot_schedule_claims(status, updated_at ASC) WHERE status = 'dispatched';
 
 CREATE TABLE IF NOT EXISTS bot_webhooks (
     id TEXT PRIMARY KEY,
@@ -1079,7 +1078,8 @@ CREATE TABLE IF NOT EXISTS waits (
     target_room TEXT,
     bot_epoch INTEGER,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    last_attempt_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_waits_state_deadline ON waits(state, deadline_ms);
 CREATE INDEX IF NOT EXISTS idx_waits_kind_node_state ON waits(kind, target_node_id, state);
@@ -1201,6 +1201,7 @@ CREATE TABLE IF NOT EXISTS cloud_agent_inbox (
     usage_recorded INTEGER NOT NULL DEFAULT 0 CHECK (usage_recorded IN (0, 1)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    last_attempt_at INTEGER,
     PRIMARY KEY (node_id, session_id, controller_gen, event_seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_wake_pending

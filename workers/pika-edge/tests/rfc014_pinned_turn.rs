@@ -285,6 +285,7 @@ async fn prepare_wait_and_webhook_attach_pinned_bot_only() {
         bot_epoch: Some(1),
         created_at: 1_700_000_000_000,
         updated_at: 1_700_000_000_000,
+        last_attempt_at: None,
     };
     let body = h
         .meta

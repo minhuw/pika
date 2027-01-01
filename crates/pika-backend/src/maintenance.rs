@@ -334,6 +334,7 @@ fn next_deadline(
         catalog::next_cloud_abort_retry_after(r, now_ms)?,
         catalog::next_bot_automation_run_after(r, now_ms)?,
         catalog::next_schedule_claim_expiry_ms(r, now_ms)?,
+        catalog::next_delivery_retry_after_ms(r, now_ms)?,
         catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
@@ -1084,11 +1085,11 @@ pub fn plan_alarm_jobs<M: Meta>(
 
                 // 7. Control-plane due work (`waits`, `cloud_abort_outbox`, `bot_automations`,
                 //    `bot_webhook_outbox`, `relay_cloud_deliveries`).
-                let waking_waits_due = !catalog::list_waking_waits(r, 1)?.is_empty();
+                let waking_waits_due = !catalog::list_waking_waits(r, now_ms, 1)?.is_empty();
                 let cloud_aborts_due = !catalog::list_due_cloud_aborts(r, now_ms, 1)?.is_empty();
                 let bot_automations_due =
                     !catalog::list_due_bot_automations(r, now_ms, 1)?.is_empty()
-                        || !catalog::list_pending_dispatched_schedule_claims(r, 1)?.is_empty();
+                        || !catalog::list_pending_dispatched_schedule_claims(r, now_ms, 1)?.is_empty();
                 let webhook_outbox_due =
                     !catalog::list_due_bot_webhook_outbox(r, now_ms, 1)?.is_empty();
                 let room_deliveries_due =

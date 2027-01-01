@@ -954,6 +954,7 @@ sql_table_row! {
         pub status: String,
         pub created_at: i64,
         pub updated_at: i64,
+        pub last_attempt_at: Option<i64>,
     }
 }
 
@@ -1185,23 +1186,92 @@ pub fn list_bot_schedule_claims(
     }
 }
 
-/// Lists pending `'dispatched'` schedule claims awaiting admission settlement/reconciliation
-/// across all bots, ordered oldest-updated first (`RFC-016` §3.1).
+fn retry_delay_sql(start_col: &str) -> String {
+    format!("MIN(3600000, MAX(5000, last_attempt_at - {start_col}))")
+}
+
+fn retry_due_sql(start_col: &str) -> String {
+    format!(
+        "(last_attempt_at IS NULL OR last_attempt_at + {} <= ?1)",
+        retry_delay_sql(start_col)
+    )
+}
+
+fn retry_at_sql(start_col: &str) -> String {
+    format!("last_attempt_at + {}", retry_delay_sql(start_col))
+}
+
+/// Lists pending `'dispatched'` schedule claims due for admission settlement/reconciliation,
+/// never tried first then oldest attempt (`RFC-016` §3.1).
 pub fn list_pending_dispatched_schedule_claims(
     r: &dyn MetaRead,
+    now_ms: i64,
     limit: usize,
 ) -> Result<Vec<BotScheduleClaimRow>> {
+    let due = retry_due_sql("created_at");
     r.query_map(
         &format!(
             "SELECT {} FROM {} \
-             WHERE status = 'dispatched' \
-             ORDER BY updated_at ASC LIMIT ?1",
+             WHERE status = 'dispatched' AND {due} \
+             ORDER BY last_attempt_at ASC, created_at ASC, \
+                      automation_id ASC, schedule_rev ASC, utc_slot_ms ASC LIMIT ?2",
             BotScheduleClaimRow::COLS,
             BotScheduleClaimRow::TABLE,
         ),
-        sql_params!(limit.clamp(1, 200) as i64),
+        sql_params!(now_ms, limit.clamp(1, 200) as i64),
         BotScheduleClaimRow::from_row,
     )
+}
+
+/// Records the start of a schedule-claim dispatch attempt before the request.
+pub fn record_schedule_claim_attempt_tx(
+    tx: &mut dyn MetaTx,
+    automation_id: &str,
+    schedule_rev: i64,
+    utc_slot_ms: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE bot_schedule_claims SET last_attempt_at = ?4 \
+         WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 \
+           AND status = 'dispatched'",
+        sql_params!(automation_id, schedule_rev, utc_slot_ms, now_ms),
+    )? > 0)
+}
+
+/// Earliest future retry among waking waits, pending agent wakes, and dispatched schedule claims.
+pub fn next_delivery_retry_after_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
+    let wait_retry = retry_at_sql("updated_at");
+    let wake_retry = retry_at_sql("created_at");
+    let claim_retry = retry_at_sql("created_at");
+    let queries = [
+        format!(
+            "SELECT MIN({wait_retry}) FROM waits \
+             WHERE state IN ('waking_event', 'waking_deadline') \
+               AND last_attempt_at IS NOT NULL AND {wait_retry} > ?1"
+        ),
+        format!(
+            "SELECT MIN({wake_retry}) FROM cloud_agent_inbox \
+             WHERE wake_status IN ('pending', 'wake_in_flight') \
+               AND last_attempt_at IS NOT NULL AND {wake_retry} > ?1"
+        ),
+        format!(
+            "SELECT MIN({claim_retry}) FROM bot_schedule_claims \
+             WHERE status = 'dispatched' \
+               AND last_attempt_at IS NOT NULL AND {claim_retry} > ?1"
+        ),
+    ];
+    let mut earliest: Option<i64> = None;
+    for sql in queries {
+        if let Some(ts) = r
+            .query_opt(&sql, sql_params!(now_ms))?
+            .and_then(|row| row.get_opt_i64(0).ok())
+            .flatten()
+        {
+            earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+        }
+    }
+    Ok(earliest)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1349,6 +1419,7 @@ pub fn claim_due_schedule_slot_tx(
         status: "claimed".to_owned(),
         created_at: now_ms,
         updated_at: now_ms,
+        last_attempt_at: None,
     };
     claim.insert(tx)?;
     Ok(ClaimScheduleSlotOutcome::Claimed(Box::new(claim)))
@@ -1406,7 +1477,8 @@ pub fn transition_schedule_claim_to_dispatched_tx(
     }
 
     let changed = tx.execute(
-        "UPDATE bot_schedule_claims SET status = 'dispatched', updated_at = ?4 \
+        "UPDATE bot_schedule_claims \
+         SET status = 'dispatched', updated_at = ?4, last_attempt_at = ?4 \
          WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 AND status = 'claimed'",
         sql_params!(automation_id, schedule_rev, utc_slot_ms, now_ms),
     )?;
@@ -1419,6 +1491,7 @@ pub fn transition_schedule_claim_to_dispatched_tx(
     )?;
     claim.status = "dispatched".to_owned();
     claim.updated_at = now_ms;
+    claim.last_attempt_at = Some(now_ms);
     Ok(DispatchScheduleClaimOutcome::Dispatched(Box::new(claim)))
 }
 
@@ -2003,6 +2076,7 @@ sql_table_row! {
         pub bot_epoch: Option<i64>,
         pub created_at: i64,
         pub updated_at: i64,
+        pub last_attempt_at: Option<i64>,
     }
 }
 
@@ -2044,18 +2118,28 @@ pub fn list_waits_for_conv(r: &dyn MetaRead, conv_id: &str) -> Result<Vec<WaitRo
     )
 }
 
-pub fn list_waking_waits(r: &dyn MetaRead, limit: usize) -> Result<Vec<WaitRow>> {
+pub fn list_waking_waits(r: &dyn MetaRead, now_ms: i64, limit: usize) -> Result<Vec<WaitRow>> {
+    let due = retry_due_sql("updated_at");
     r.query_map(
         &format!(
             "SELECT {} FROM {} \
-             WHERE state IN ('waking_event', 'waking_deadline') \
-             ORDER BY updated_at ASC, wait_id ASC LIMIT ?1",
+             WHERE state IN ('waking_event', 'waking_deadline') AND {due} \
+             ORDER BY last_attempt_at ASC, updated_at ASC, wait_id ASC LIMIT ?2",
             WaitRow::COLS,
             WaitRow::TABLE,
         ),
-        sql_params!(limit.clamp(1, 128) as i64),
+        sql_params!(now_ms, limit.clamp(1, 128) as i64),
         WaitRow::from_row,
     )
+}
+
+/// Records the start of a waking Wait dispatch attempt before the request.
+pub fn record_wait_attempt_tx(tx: &mut dyn MetaTx, wait_id: &str, now_ms: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE waits SET last_attempt_at = ?2 \
+         WHERE wait_id = ?1 AND state IN ('waking_event', 'waking_deadline')",
+        sql_params!(wait_id, now_ms),
+    )? > 0)
 }
 
 pub fn next_wait_deadline_ms(r: &dyn MetaRead) -> Result<Option<i64>> {
@@ -2197,6 +2281,7 @@ pub fn register_wait_tx(
             bot_epoch: frozen_bot_epoch,
             created_at: now_ms,
             updated_at: now_ms,
+            last_attempt_at: None,
         };
         row.insert(tx)?;
         return Ok(RegisterWaitOutcome::AlreadyOnline(Box::new(row)));
@@ -2229,6 +2314,7 @@ pub fn register_wait_tx(
         bot_epoch: frozen_bot_epoch,
         created_at: now_ms,
         updated_at: now_ms,
+        last_attempt_at: None,
     };
     row.insert(tx)?;
     Ok(RegisterWaitOutcome::Registered(Box::new(row)))
@@ -3702,6 +3788,7 @@ sql_table_row! {
         pub usage_recorded: bool,
         pub created_at: i64,
         pub updated_at: i64,
+        pub last_attempt_at: Option<i64>,
     }
 }
 
@@ -4228,6 +4315,7 @@ pub fn ingest_cloud_agent_event_tx(
         usage_recorded,
         created_at: now_ms,
         updated_at: now_ms,
+        last_attempt_at: None,
     };
     row.insert(tx)?;
 
@@ -4242,18 +4330,20 @@ pub fn ingest_cloud_agent_event_tx(
 
 pub fn list_pending_cloud_agent_wakes(
     r: &dyn MetaRead,
+    now_ms: i64,
     limit: usize,
 ) -> Result<Vec<CloudAgentInboxRow>> {
+    let due = retry_due_sql("created_at");
     r.query_map(
         &format!(
             "SELECT {} FROM {} \
-             WHERE wake_status IN ('pending', 'wake_in_flight') \
-             ORDER BY created_at ASC, node_id ASC, session_id ASC, controller_gen ASC, event_seq ASC \
-             LIMIT ?1",
+             WHERE wake_status IN ('pending', 'wake_in_flight') AND {due} \
+             ORDER BY last_attempt_at ASC, created_at ASC, \
+                      node_id ASC, session_id ASC, controller_gen ASC, event_seq ASC LIMIT ?2",
             CloudAgentInboxRow::COLS,
             CloudAgentInboxRow::TABLE,
         ),
-        sql_params!(limit.clamp(1, 128) as i64),
+        sql_params!(now_ms, limit.clamp(1, 128) as i64),
         CloudAgentInboxRow::from_row,
     )
 }
@@ -4268,7 +4358,7 @@ pub fn mark_cloud_agent_wake_in_flight_tx(
 ) -> Result<bool> {
     Ok(tx.execute(
         "UPDATE cloud_agent_inbox \
-         SET wake_status = 'wake_in_flight', updated_at = ?5 \
+         SET wake_status = 'wake_in_flight', updated_at = ?5, last_attempt_at = ?5 \
          WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 \
            AND wake_status IN ('pending', 'wake_in_flight')",
         sql_params!(node_id, session_id, controller_gen, event_seq, now_ms),

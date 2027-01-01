@@ -971,7 +971,7 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     // 4. Prepare wake admit body for fresh seq=2 & test settlement transitions.
     let pending = h
         .meta
-        .read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+        .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
         .unwrap();
     assert_eq!(pending.len(), 1);
     let prep = h
@@ -1008,7 +1008,7 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     );
     assert_eq!(
         h.meta
-            .read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
             .unwrap()
             .len(),
         1
@@ -1024,7 +1024,7 @@ async fn ws_cloud_agent_event_three_sinks_ack_watermark_stale_epoch_and_wake_adm
     );
     assert!(
         h.meta
-            .read(|r| catalog::list_pending_cloud_agent_wakes(r, 10))
+            .read(|r| catalog::list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
             .unwrap()
             .is_empty()
     );

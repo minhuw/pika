@@ -1583,6 +1583,22 @@ pub fn retry_lagging_bot_epoch_syncs<M: pika_core::traits::Meta>(
     Ok(lagging_entries.len())
 }
 
+/// Whether a WebSocket event that just arrived has control-plane work due now and should arm
+/// the alarm immediately (fresh Agent event, node hello waking a wait, or a due room delivery).
+pub fn should_arm_control_plane_alarm(
+    r: &dyn pika_core::traits::MetaRead,
+    now_ms: i64,
+    is_cloud_agent_event: bool,
+    is_node_hello: bool,
+    is_relay_send: bool,
+) -> anyhow::Result<bool> {
+    Ok((is_cloud_agent_event
+        && !pika_core::catalog::list_pending_cloud_agent_wakes(r, now_ms, 1)?.is_empty())
+        || (is_node_hello && !pika_core::catalog::list_waking_waits(r, now_ms, 1)?.is_empty())
+        || (is_relay_send
+            && !pika_core::catalog::list_due_relay_cloud_deliveries(r, now_ms, 1)?.is_empty()))
+}
+
 /// Reads the earliest future (`> now_ms`) retry or schedule wakeup across
 /// `relay_cloud_deliveries`, `cloud_abort_outbox`, and `bot_automations` after an alarm
 /// drain pass so transient backoff retries and newly advanced schedules are never stranded
@@ -1595,6 +1611,7 @@ pub fn next_control_plane_retry_alarm_ms(
     let next_abort_retry = pika_core::catalog::next_cloud_abort_retry_after(r, now_ms)?;
     let next_auto_run = pika_core::catalog::next_bot_automation_run_after(r, now_ms)?;
     let next_claim_expiry = pika_core::catalog::next_schedule_claim_expiry_ms(r, now_ms)?;
+    let next_delivery_retry = pika_core::catalog::next_delivery_retry_after_ms(r, now_ms)?;
     let next_scheduled_release =
         pika_core::catalog::earliest_pending_release_after_ms(r, now_ms)?;
     Ok([
@@ -1602,6 +1619,7 @@ pub fn next_control_plane_retry_alarm_ms(
         next_abort_retry,
         next_auto_run,
         next_claim_expiry,
+        next_delivery_retry,
         next_scheduled_release,
     ]
     .into_iter()
@@ -1763,7 +1781,7 @@ mod wasm_do {
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_display_name, resolve_webhook_outbox_project_id,
-        retry_lagging_bot_epoch_syncs,
+        retry_lagging_bot_epoch_syncs, should_arm_control_plane_alarm,
         settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
         settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
         settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
@@ -3903,7 +3921,7 @@ mod wasm_do {
             let mut remaining_waking_waits_due = plan.waking_waits_due;
             if plan.waking_waits_due && cloud_conv_dispatch_available {
                 let waking = counted_meta
-                    .read(|r| catalog::list_waking_waits(r, 16))
+                    .read(|r| catalog::list_waking_waits(r, now_ms, 16))
                     .unwrap_or_default();
                 for wait in waking {
                     let admit_body = counted_meta
@@ -3913,6 +3931,10 @@ mod wasm_do {
 
                     let outcome = match admit_body {
                         Some(body) => {
+                            let attempt_now = clock.now_ms();
+                            let _ = counted_meta.tx(|tx| {
+                                catalog::record_wait_attempt_tx(tx, &wait.wait_id, attempt_now)
+                            });
                             crate::cloud_edge::wasm::send_internal_admit_to_conv(
                                 &self.env,
                                 &worker_cfg,
@@ -3933,7 +3955,7 @@ mod wasm_do {
                     );
                 }
                 remaining_waking_waits_due = counted_meta
-                    .read(|r| Ok(!catalog::list_waking_waits(r, 1)?.is_empty()))
+                    .read(|r| Ok(!catalog::list_waking_waits(r, clock.now_ms(), 1)?.is_empty()))
                     .unwrap_or(true);
             }
 
@@ -3944,7 +3966,7 @@ mod wasm_do {
             let mut remaining_bot_automations_due = plan.bot_automations_due;
             if plan.bot_automations_due && cloud_conv_dispatch_available {
                 let pending_claims = counted_meta
-                    .read(|r| catalog::list_pending_dispatched_schedule_claims(r, 8))
+                    .read(|r| catalog::list_pending_dispatched_schedule_claims(r, now_ms, 8))
                     .unwrap_or_default();
                 for claim in pending_claims {
                     let retry_now = clock.now_ms();
@@ -3977,6 +3999,15 @@ mod wasm_do {
                         );
                         continue;
                     };
+                    let _ = counted_meta.tx(|tx| {
+                        catalog::record_schedule_claim_attempt_tx(
+                            tx,
+                            &claim.automation_id,
+                            claim.schedule_rev,
+                            claim.utc_slot_ms,
+                            retry_now,
+                        )
+                    });
                     let outcome = crate::cloud_edge::wasm::send_internal_admit_to_conv(
                         &self.env,
                         &worker_cfg,
@@ -4235,7 +4266,7 @@ mod wasm_do {
                 remaining_bot_automations_due = counted_meta
                     .read(|r| {
                         Ok(!catalog::list_due_bot_automations(r, clock.now_ms(), 1)?.is_empty()
-                            || !catalog::list_pending_dispatched_schedule_claims(r, 1)?.is_empty())
+                            || !catalog::list_pending_dispatched_schedule_claims(r, clock.now_ms(), 1)?.is_empty())
                     })
                     .unwrap_or(true);
             }
@@ -4243,11 +4274,11 @@ mod wasm_do {
             // Drain pending `cloud_agent_inbox` wakes (`kind: "agent_event"`, `producer: "cloud_agent"`)
             // into `ConversationDO POST /__internal/admit` (`RFC-015` §4.4, `InternalAdmissionInbox.tla`).
             let mut remaining_cloud_agent_wakes_due = counted_meta
-                .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
+                .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 1)?.is_empty()))
                 .unwrap_or(false);
             if remaining_cloud_agent_wakes_due && cloud_conv_dispatch_available {
                 let pending_wakes = counted_meta
-                    .read(|r| catalog::list_pending_cloud_agent_wakes(r, 16))
+                    .read(|r| catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 16))
                     .unwrap_or_default();
                 for wake_row in pending_wakes {
                     let prep = counted_meta
@@ -4310,7 +4341,7 @@ mod wasm_do {
                     }
                 }
                 remaining_cloud_agent_wakes_due = counted_meta
-                    .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
+                    .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, clock.now_ms(), 1)?.is_empty()))
                     .unwrap_or(true);
             }
 
@@ -4778,21 +4809,17 @@ mod wasm_do {
 
             // Arm immediate alarm when `cloud_agent.event` commits a pending wake, when `hello`
             // wakes a `node_online` Wait, or when a `#room` `send` enqueues a Bot delivery.
-            let should_arm_alarm = (is_cloud_agent_event
-                && counted_meta
-                    .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
-                    .unwrap_or(false))
-                || (is_node_hello
-                    && counted_meta
-                        .read(|r| Ok(!catalog::list_waking_waits(r, 1)?.is_empty()))
-                        .unwrap_or(false))
-                || (is_relay_send
-                    && counted_meta
-                        .read(|r| {
-                            Ok(!catalog::list_due_relay_cloud_deliveries(r, clock.now_ms(), 1)?
-                                .is_empty())
-                        })
-                        .unwrap_or(false));
+            let should_arm_alarm = counted_meta
+                .read(|r| {
+                    should_arm_control_plane_alarm(
+                        r,
+                        clock.now_ms(),
+                        is_cloud_agent_event,
+                        is_node_hello,
+                        is_relay_send,
+                    )
+                })
+                .unwrap_or(false);
             if should_arm_alarm {
                 let _ = self.schedule_alarm_at(clock.now_ms()).await;
             }

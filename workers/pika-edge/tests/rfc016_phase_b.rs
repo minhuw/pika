@@ -49,7 +49,8 @@ use pika_edge::durable_object::{
     find_persistent_schedule_conversation,
     next_control_plane_retry_alarm_ms, prepare_cloud_agent_dispatch,
     prepare_cloud_agent_wake_admit_body, prepare_room_delivery_admit_body,
-    prepare_webhook_outbox_admit_body, resolve_room_logical_project_id,
+    prepare_webhook_outbox_admit_body, resolve_room_logical_project_id, settle_cloud_agent_wake_after_admit_tx,
+    settle_wait_after_admit_tx, should_arm_control_plane_alarm,
     resolve_webhook_display_name, resolve_webhook_outbox_project_id, settle_room_delivery_after_admit_tx,
     settle_webhook_outbox_after_admit_tx,
 };
@@ -1513,7 +1514,7 @@ async fn phase_b_p1_6_chained_room_bot_agent_hops_propagate_and_hard_stop_at_4()
     );
     let wake_a1 = h
         .meta
-        .read(|r| list_pending_cloud_agent_wakes(r, 10))
+        .read(|r| list_pending_cloud_agent_wakes(r, h.clock.now_ms(), 10))
         .unwrap();
     assert_eq!(wake_a1.len(), 1);
     match h
@@ -2583,4 +2584,153 @@ async fn persistent_schedule_leaves_an_archived_conversation_alone() {
     let new = create_and_activate_conv(&h, create_req);
     assert_ne!(new, old);
     assert_eq!(find(&h), Some(new));
+}
+
+
+#[tokio::test]
+async fn wait_retry_rotates_backs_off_and_arms_an_idle_alarm() {
+    let mut h = WorkerHarness::rfc008();
+    configure_cloud(&mut h);
+    let bot_id = json_body(
+        &h.post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Retry Idle Bot", "slug": "retry-idle-bot" }),
+        )
+        .await,
+    )["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            ..Default::default()
+        },
+    );
+    let t0 = h.clock.now_ms();
+    h.meta
+        .tx(|tx| {
+            catalog::register_wait_tx(
+                tx,
+                &catalog::RegisterWaitParams {
+                    wait_id: "w_rot_a".into(),
+                    kind: catalog::WaitKind::Timer,
+                    conversation_id: conv_id.clone(),
+                    bot_id: Some(bot_id.clone()),
+                    target_node_id: None,
+                    occurrence_id: "occ_a".into(),
+                    ttl_ms: Some(7_200_000),
+                    target_node_already_online: false,
+                    trigger_kind: None,
+                    target_doc_id: None,
+                    target_room: None,
+                    bot_epoch: None,
+                },
+                t0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // A wait open for two hours wakes now and is due in the same millisecond (never tried).
+    let now = h.clock.advance(7_200_000);
+    h.meta
+        .tx(|tx| {
+            catalog::arbitrate_due_wait_deadlines_tx(tx, now, 10)?;
+            Ok(())
+        })
+        .unwrap();
+    let due = h.meta.read(|r| catalog::list_waking_waits(r, now, 10)).unwrap();
+    assert_eq!(due.iter().map(|w| w.wait_id.as_str()).collect::<Vec<_>>(), vec!["w_rot_a"]);
+    // The attempt starts before the request; after one transient failure it retries in 5 s, not an hour.
+    assert!(h.meta.tx(|tx| catalog::record_wait_attempt_tx(tx, "w_rot_a", now)).unwrap());
+    assert!(!settle_wait_after_admit_tx(&h.meta, "w_rot_a", InternalAdmitSendOutcome::TransientRetry, now).unwrap());
+    assert!(h.meta.read(|r| catalog::list_waking_waits(r, now + 4_999, 10)).unwrap().is_empty());
+    assert_eq!(h.meta.read(|r| catalog::list_waking_waits(r, now + 5_000, 10)).unwrap().len(), 1);
+    // A fresh agent wake is due and arms the alarm now; after one failure the idle alarm is at +5 s.
+    let wake_at = now + 10_000;
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO cloud_agent_inbox (\
+                    node_id, session_id, controller_gen, event_seq, conversation_id, bot_id, bot_epoch, \
+                    human_hinted, handed_off, summary, payload_json, catalog_status, wake_status, \
+                    occurrence_id, usage_recorded, created_at, updated_at, last_attempt_at\
+                 ) VALUES ('node_rot','sess_rot',1,1,?1,?2,1,0,0,'done','{}','applied','pending','agent_ev:node_rot:sess_rot:1:1',0,?3,?3,NULL)",
+                &[SqlVal::Text(conv_id.clone()), SqlVal::Text(bot_id.clone()), SqlVal::Int(wake_at)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        h.meta
+            .read(|r| should_arm_control_plane_alarm(r, wake_at, true, false, false))
+            .unwrap()
+    );
+    let wake = h
+        .meta
+        .read(|r| catalog::list_pending_cloud_agent_wakes(r, wake_at, 10))
+        .unwrap();
+    assert_eq!(wake.len(), 1);
+    h.meta
+        .tx(|tx| {
+            catalog::mark_cloud_agent_wake_in_flight_tx(tx, "node_rot", "sess_rot", 1, 1, wake_at)
+        })
+        .unwrap();
+    assert!(
+        !settle_cloud_agent_wake_after_admit_tx(
+            &h.meta,
+            &wake[0],
+            InternalAdmitSendOutcome::TransientRetry,
+            wake_at,
+        )
+        .unwrap()
+    );
+    assert!(
+        !h.meta
+            .read(|r| should_arm_control_plane_alarm(r, wake_at, true, false, false))
+            .unwrap()
+    );
+    let retry_at = wake_at + 5_000;
+    assert_eq!(
+        h.meta.read(|r| next_control_plane_retry_alarm_ms(r, wake_at)).unwrap(),
+        Some(retry_at)
+    );
+    let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, wake_at, "default").unwrap();
+    assert_eq!(plan.next_alarm_ms, Some(retry_at));
+    // A node hello that wakes a wait also arms now.
+    let hello_at = wake_at + 20_000;
+    h.meta
+        .tx(|tx| {
+            catalog::register_wait_tx(
+                tx,
+                &catalog::RegisterWaitParams {
+                    wait_id: "w_hello".into(),
+                    kind: catalog::WaitKind::Timer,
+                    conversation_id: conv_id.clone(),
+                    bot_id: Some(bot_id.clone()),
+                    target_node_id: None,
+                    occurrence_id: "occ_hello".into(),
+                    ttl_ms: Some(1_000),
+                    target_node_already_online: false,
+                    trigger_kind: None,
+                    target_doc_id: None,
+                    target_room: None,
+                    bot_epoch: None,
+                },
+                hello_at,
+            )?;
+            catalog::arbitrate_due_wait_deadlines_tx(tx, hello_at + 1_000, 10)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        h.meta
+            .read(|r| should_arm_control_plane_alarm(r, hello_at + 1_000, false, true, false))
+            .unwrap()
+    );
 }

@@ -1334,7 +1334,7 @@ fn audit_19_v011_control_plane_query_plans() {
         let _ = catalog::list_bot_slugs(r, "bot_1")?;
         let _ = catalog::list_due_bot_automations(r, NOW_MS, 16)?;
         let _ = catalog::list_due_cloud_aborts(r, NOW_MS, 16)?;
-        let _ = catalog::list_waking_waits(r, 16)?;
+        let _ = catalog::list_waking_waits(r, NOW_MS, 16)?;
         let _ = catalog::next_wait_deadline_ms(r)?;
         let _ = catalog::list_bot_conversations(r, "bot_1", true, 16)?;
         Ok(())

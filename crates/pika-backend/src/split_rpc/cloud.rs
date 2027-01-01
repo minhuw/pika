@@ -5248,7 +5248,7 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
         let rt = r.tagged(QueryTag::GcSweep);
         let maint_deadlines = catalog::inspect_cloud_maintenance_deadlines(&rt, now_ms)?;
         let gc_deadlines = catalog::inspect_cloud_gc_deadlines(&rt, now_ms)?;
-        let pending_agent_wakes = !catalog::list_pending_cloud_agent_wakes(&rt, 1)?.is_empty();
+        let pending_agent_wakes = !catalog::list_pending_cloud_agent_wakes(&rt, now_ms, 1)?.is_empty();
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&rt)?;
         // `attention_closed` tombstone pruning work (P1-3): age-expiry due,
         // over-cap due, or a future age-expiry deadline. Cron must see all

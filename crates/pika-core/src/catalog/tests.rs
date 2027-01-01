@@ -248,7 +248,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_bot_automations_due",
         "idx_bot_automations_next_run",
         "idx_bot_schedule_claims_bot_status",
-        "idx_bot_schedule_claims_dispatched",
+        "idx_bot_schedule_claims_dispatched_last_attempt",
         "idx_bot_webhooks_bot",
         "idx_bot_webhook_outbox_pending",
         "idx_bot_webhook_outbox_bot",
@@ -1517,12 +1517,12 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
         assert_eq!(ledger.tokens, 500);
 
         // 4. Wake lifecycle transitions: pending -> wake_in_flight -> delivered
-        let pending = list_pending_cloud_agent_wakes(tx, 10)?;
+        let pending = list_pending_cloud_agent_wakes(tx, 2_300, 10)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].event_seq, 2);
         assert!(mark_cloud_agent_wake_in_flight_tx(tx, "node_auth", "sess_1", 1, 2, 2_300)?);
         assert!(settle_cloud_agent_wake_tx(tx, "node_auth", "sess_1", 1, 2, "delivered", 2_400)?);
-        assert!(list_pending_cloud_agent_wakes(tx, 10)?.is_empty());
+        assert!(list_pending_cloud_agent_wakes(tx, 2_400, 10)?.is_empty());
 
         // 5. Pause drain status additively exposes acked_node_ids & known_node_ids
         tx.execute(
@@ -1972,6 +1972,96 @@ fn webhook_outbox_and_relay_cloud_deliveries_dispatch_lifecycle() {
         ));
         assert!(settle_relay_cloud_delivery_tx(tx, "rcd_1", "delivered", None, 2_200)?);
         assert!(list_due_relay_cloud_deliveries(tx, 2_200, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_adds_last_attempt_at_to_delivery_queues_on_012_schema() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        // Released 0.12.0 tables for the three delivery queues, before `last_attempt_at`.
+        tx.execute_batch(
+            "CREATE TABLE bot_schedule_claims (\n\
+                 automation_id TEXT NOT NULL,\n\
+                 schedule_rev INTEGER NOT NULL,\n\
+                 utc_slot_ms INTEGER NOT NULL,\n\
+                 bot_id TEXT NOT NULL,\n\
+                 conv_id TEXT NOT NULL,\n\
+                 occurrence_id TEXT NOT NULL,\n\
+                 admission_id TEXT NOT NULL,\n\
+                 frozen_envelope_json TEXT NOT NULL,\n\
+                 content_digest TEXT NOT NULL,\n\
+                 bot_epoch INTEGER NOT NULL,\n\
+                 retry_until_ms INTEGER NOT NULL,\n\
+                 status TEXT NOT NULL CHECK (status IN ('claimed', 'dispatched', 'settled', 'cancelled', 'once_completed')),\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL,\n\
+                 PRIMARY KEY (automation_id, schedule_rev, utc_slot_ms)\n\
+             ) WITHOUT ROWID;\n\
+             CREATE TABLE waits (\n\
+                 wait_id TEXT PRIMARY KEY,\n\
+                 kind TEXT NOT NULL CHECK (kind IN ('timer', 'node_online')),\n\
+                 conversation_id TEXT NOT NULL,\n\
+                 bot_id TEXT,\n\
+                 target_node_id TEXT,\n\
+                 producer TEXT NOT NULL DEFAULT 'pika_control' CHECK (producer = 'pika_control'),\n\
+                 occurrence_id TEXT NOT NULL UNIQUE,\n\
+                 state TEXT NOT NULL CHECK (state IN ('active', 'waking_event', 'waking_deadline', 'settled_event', 'settled_deadline', 'cancelled', 'dead_letter')),\n\
+                 winner TEXT CHECK (winner IS NULL OR winner IN ('wait_event', 'wait_deadline', 'cancelled')),\n\
+                 outbox_body TEXT,\n\
+                 deadline_ms INTEGER NOT NULL,\n\
+                 quota_held INTEGER NOT NULL DEFAULT 1 CHECK (quota_held IN (0, 1)),\n\
+                 trigger_kind TEXT,\n\
+                 target_doc_id TEXT,\n\
+                 target_room TEXT,\n\
+                 bot_epoch INTEGER,\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL\n\
+             ) WITHOUT ROWID;\n\
+             CREATE TABLE cloud_agent_inbox (\n\
+                 node_id TEXT NOT NULL,\n\
+                 session_id TEXT NOT NULL,\n\
+                 controller_gen INTEGER NOT NULL,\n\
+                 event_seq INTEGER NOT NULL,\n\
+                 conversation_id TEXT,\n\
+                 bot_id TEXT,\n\
+                 bot_epoch INTEGER,\n\
+                 human_hinted INTEGER NOT NULL DEFAULT 0 CHECK (human_hinted IN (0, 1)),\n\
+                 handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),\n\
+                 summary TEXT,\n\
+                 payload_json TEXT NOT NULL DEFAULT '{}',\n\
+                 catalog_status TEXT NOT NULL DEFAULT 'applied' CHECK (catalog_status IN ('applied', 'skipped')),\n\
+                 wake_status TEXT NOT NULL CHECK (wake_status IN ('pending', 'wake_in_flight', 'delivered', 'skipped', 'dead_letter')),\n\
+                 occurrence_id TEXT,\n\
+                 usage_recorded INTEGER NOT NULL DEFAULT 0 CHECK (usage_recorded IN (0, 1)),\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL,\n\
+                 PRIMARY KEY (node_id, session_id, controller_gen, event_seq)\n\
+             ) WITHOUT ROWID;\n",
+        )?;
+        init_schema(tx)?;
+        for table in ["waits", "cloud_agent_inbox", "bot_schedule_claims"] {
+            let ddl: String = tx
+                .query_scalar(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    sql_params!(table),
+                )?
+                .unwrap_or_default();
+            assert!(ddl.contains("last_attempt_at"), "{table} must gain last_attempt_at: {ddl}");
+        }
+        assert_eq!(
+            get_u64_setting(tx, crate::catalog::schema::SETTING_MIGRATION_DELIVERY_LAST_ATTEMPT_AT)?,
+            Some(1)
+        );
+        let indexes: Vec<String> = tx.query_col(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_schedule_claims' ORDER BY name",
+            &[],
+        )?;
+        assert!(indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched_last_attempt"));
+        assert!(!indexes.iter().any(|n| n == "idx_bot_schedule_claims_dispatched"));
+        init_schema(tx)?;
         Ok(())
     })
     .unwrap();
