@@ -309,6 +309,10 @@ macro_rules! decode_sql_row {
     }};
 }
 
+/// The largest integer that a statement may bind: a Durable Object takes parameters as JavaScript
+/// numbers and refuses one outside of `±(2^53 - 1)`. "No upper bound" is this, never `i64::MAX`.
+pub const MAX_SQL_INT: i64 = 9_007_199_254_740_991;
+
 pub fn assert_bind_limit(params: &[SqlVal]) -> Result<()> {
     if params.len() > MAX_BIND_PARAMS {
         bail!(

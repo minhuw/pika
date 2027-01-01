@@ -20,7 +20,7 @@ use pika_core::catalog;
 use pika_core::mem_cap::IsolateRole;
 use pika_core::pricing::PriceTable;
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx, MultipartUploadedPart,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, MAX_SQL_INT, Meta, MetaRead, MetaReadExt, MetaTx, MultipartUploadedPart,
     ObjectListPage, Objects, QueryTag, QueryTagCounters, SqlRow, SqlRowCounts, SqlVal, ZstdCodec,
     assert_bind_limit, validate_multipart_part_sizes,
 };
@@ -108,8 +108,17 @@ fn from_sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlRow> {
         .map(SqlRow)
 }
 
-fn sqlite_query(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+/// As `do_meta` binds them: a Durable Object refuses an integer that is no exact JavaScript number.
+fn assert_bindable(params: &[SqlVal]) -> Result<()> {
     assert_bind_limit(params)?;
+    match params.iter().find(|p| matches!(p, SqlVal::Int(i) if i.unsigned_abs() > MAX_SQL_INT.unsigned_abs())) {
+        Some(p) => Err(anyhow!("{p:?} precision error")),
+        None => Ok(()),
+    }
+}
+
+fn sqlite_query(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+    assert_bindable(params)?;
     let mut stmt = conn.prepare(sql)?;
     let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
     Ok(stmt
@@ -118,7 +127,7 @@ fn sqlite_query(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Vec<S
 }
 
 fn sqlite_query_opt(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-    assert_bind_limit(params)?;
+    assert_bindable(params)?;
     let mut stmt = conn.prepare(sql)?;
     let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
     let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
@@ -140,7 +149,7 @@ impl MetaRead for SqliteTx<'_> {
 
 impl MetaTx for SqliteTx<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-        assert_bind_limit(params)?;
+        assert_bindable(params)?;
         let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
         Ok(self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?)
     }

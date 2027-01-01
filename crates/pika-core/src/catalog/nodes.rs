@@ -415,6 +415,7 @@ pub fn sweep_expired_archived_project_rooms_bounded(
     let mut deleted = 0usize;
     for name in names {
         let p = sql_params!(&name);
+        tx.execute("DELETE FROM relay_cloud_deliveries WHERE room = ?1", p)?;
         tx.execute("DELETE FROM relay_room_messages WHERE room = ?1", p)?;
         tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
         deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
@@ -472,6 +473,25 @@ pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Opti
         sql_params!(token_hash),
         NodeRow::from_row,
     )
+}
+
+/// Deletes what the cloud side keeps for a node that is being deleted: its token is revoked, so no
+/// event of it can be replayed and no session of it can post. Inbox rows whose wake is still due stay
+/// until they are delivered. `agent_reads` stays too: its revisions are `MAX + 1`, and without the
+/// newest row a revision that clients have already passed would be given out again.
+pub fn delete_node_cloud_state_tx(tx: &mut dyn MetaTx, node_id: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM bot_node_epoch_acks WHERE node_id = ?1",
+        "DELETE FROM cloud_agent_turn_bindings WHERE node_id = ?1",
+        "DELETE FROM cloud_agent_session_watermarks WHERE node_id = ?1",
+        "DELETE FROM relay_boards WHERE node_id = ?1",
+        "DELETE FROM pending_node_deletes WHERE node_id = ?1",
+        "DELETE FROM cloud_agent_inbox \
+         WHERE node_id = ?1 AND wake_status NOT IN ('pending', 'wake_in_flight')",
+    ] {
+        tx.execute(sql, sql_params!(node_id))?;
+    }
+    Ok(())
 }
 
 /// Whether the agents of a node may read and edit documents. Independent of `nodes.read_access`; off without a row.

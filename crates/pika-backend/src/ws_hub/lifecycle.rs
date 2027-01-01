@@ -2,14 +2,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    BotUsagePricingStatus, CloudAgentEventUsageInput, IncidentAttentionParams,
+    AttentionItemRow, BotUsagePricingStatus, CloudAgentEventUsageInput, IncidentAttentionParams,
     IngestCloudAgentEventParams, arbitrate_node_online_waits_tx, auto_resolve_open_attention_tx,
     compute_bot_pause_drain_status, delete_node_channels_for_conn, get_blob_setting,
     ingest_cloud_agent_event_tx, list_all_bot_min_epochs, list_pending_node_deletes,
     mark_relay_conn_offline, open_or_coalesce_incident_attention_tx, record_node_bot_epoch_ack_tx,
 };
 use pika_core::sql_params;
-use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
+use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt, MetaTx};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -152,8 +152,9 @@ pub fn on_ws_close_at<M: Meta>(
             )?;
             let live_bot_binding: Option<(Option<String>, String)> = if active_wait.is_none() {
                 tx.query_opt_map(
+                    // The binding of a deleted Bot stays, but nothing of it depends on the node.
                     "SELECT bot_id, conversation_id FROM cloud_agent_turn_bindings \
-                     WHERE node_id = ?1 AND bot_id IS NOT NULL \
+                     WHERE node_id = ?1 AND bot_id IN (SELECT bot_id FROM bots) \
                      ORDER BY updated_at DESC LIMIT 1",
                     sql_params!(nid),
                     |r| Ok((r.get_opt_str(0)?.map(str::to_owned), r.get_str(1)?.to_owned())),
@@ -345,6 +346,56 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
+/// Resolves the open `bot_paused` item of a Bot once no offline node still has to acknowledge the pause.
+fn resolve_drained_bot_pause_tx(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    connected_node_ids: &[&str],
+    now: i64,
+) -> anyhow::Result<Vec<AttentionItemRow>> {
+    let drained = compute_bot_pause_drain_status(tx, bot_id, connected_node_ids)?
+        .is_some_and(|status| status.offline_nodes.is_empty());
+    if !drained {
+        return Ok(Vec::new());
+    }
+    auto_resolve_open_attention_tx(
+        tx,
+        "bot_paused",
+        Some(bot_id),
+        None,
+        None,
+        Some("all_nodes_acked"),
+        now,
+    )
+}
+
+/// Resolves and broadcasts every `bot_paused` item that waited only for a node that is now deleted:
+/// no acknowledgement will come that could do it.
+pub fn resolve_drained_bot_pauses<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    now: i64,
+) -> anyhow::Result<()> {
+    let connected = list_connected_control_node_ids(transport);
+    let connected: Vec<&str> = connected.iter().map(String::as_str).collect();
+    let resolved = meta.tx(|tx| {
+        let paused: Vec<String> = tx.query_col(
+            "SELECT DISTINCT bot_id FROM attention_items \
+             WHERE state = 'open' AND kind = 'bot_paused' AND bot_id IS NOT NULL",
+            &[],
+        )?;
+        let mut resolved = Vec::new();
+        for bot_id in &paused {
+            resolved.extend(resolve_drained_bot_pause_tx(tx, bot_id, &connected, now)?);
+        }
+        Ok(resolved)
+    })?;
+    for item in &resolved {
+        broadcast_attention_item(transport, item);
+    }
+    Ok(())
+}
+
 fn handle_cloud_control_ws_frame<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -377,21 +428,7 @@ fn handle_cloud_control_ws_frame<M: Meta>(
         let connected_refs: Vec<&str> = connected_nodes.iter().map(String::as_str).collect();
         let resolved_paused = meta.tx(|tx| {
             let _ = record_node_bot_epoch_ack_tx(tx, nid, bot_id, acked_epoch, now)?;
-            let drained_offline = compute_bot_pause_drain_status(tx, bot_id, &connected_refs)?
-                .is_some_and(|st| st.offline_nodes.is_empty());
-            if drained_offline {
-                auto_resolve_open_attention_tx(
-                    tx,
-                    "bot_paused",
-                    Some(bot_id),
-                    None,
-                    None,
-                    Some("all_nodes_acked"),
-                    now,
-                )
-            } else {
-                Ok(Vec::new())
-            }
+            resolve_drained_bot_pause_tx(tx, bot_id, &connected_refs, now)
         })?;
         for item in &resolved_paused {
             broadcast_attention_item(transport, item);
@@ -466,8 +503,6 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let usage = parse_cloud_agent_event_usage(val);
-        let raw_payload = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
-        let payload_json = truncate_utf8_bytes(&raw_payload, 256 * 1024);
 
         let params = IngestCloudAgentEventParams {
             authenticated_node_id: nid.clone(),
@@ -482,7 +517,6 @@ fn handle_cloud_control_ws_frame<M: Meta>(
             human_hinted,
             handed_off,
             summary,
-            payload_json,
             usage,
         };
         // 2PC: if the conversation is under a tentative release/seal barrier, `ingest_*` returns a

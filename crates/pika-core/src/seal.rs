@@ -17,8 +17,8 @@ use crate::pjl::{
 };
 use crate::pjl_cursor::PjlFrameCursor;
 use crate::traits::{
-    Clock, IdGen, IntentSink, IntentUploadSink, MaybeSend, MaybeSync, Meta, MetaIntentSink,
-    MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec,
+    Clock, IdGen, IntentSink, IntentUploadSink, MAX_SQL_INT, MaybeSend, MaybeSync, Meta,
+    MetaIntentSink, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec,
 };
 use crate::util::{serde_b64, sha256_128};
 use crate::{
@@ -302,7 +302,8 @@ pub fn plan_seal(
         (max_slice_bytes.max(1), max_slice_lines.max(1))
     };
     let eff_max_chunks = max_chunks.max(1);
-    let scan_limit = i64::try_from(eff_max_chunks.saturating_add(1)).unwrap_or(i64::MAX);
+    let scan_limit =
+        i64::try_from(eff_max_chunks.saturating_add(1)).unwrap_or(MAX_SQL_INT).min(MAX_SQL_INT);
 
     // Pass 1: zero-BLOB projection bounded to `eff_max_chunks + 1`.
     let proj_rows = r.query(

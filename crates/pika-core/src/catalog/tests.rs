@@ -1421,7 +1421,6 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: true,
                 handed_off: false,
                 summary: Some("seq 2 done".into()),
-                payload_json: r#"{"seq":2}"#.into(),
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1459,7 +1458,6 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: true,
                 handed_off: false,
                 summary: Some("seq 2 done".into()),
-                payload_json: r#"{"seq":2}"#.into(),
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_2".into(),
                     usd_micros: 1500,
@@ -1492,7 +1490,6 @@ fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("stale seq 1".into()),
-                payload_json: r#"{"seq":1}"#.into(),
                 usage: Some(CloudAgentEventUsageInput {
                     turn_uuid: "turn_1".into(),
                     usd_micros: 500,
@@ -1616,7 +1613,6 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("spoofed".into()),
-                payload_json: "{}".into(),
                 usage: None,
             },
             2_000,
@@ -1643,7 +1639,6 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("done via op fallback".into()),
-                payload_json: "{}".into(),
                 usage: None,
             },
             2_100,
@@ -1679,7 +1674,6 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
                 human_hinted: false,
                 handed_off: false,
                 summary: Some("done via admission fallback".into()),
-                payload_json: "{}".into(),
                 usage: None,
             },
             2_200,

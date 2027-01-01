@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal};
+use crate::traits::{MAX_SQL_INT, MetaRead, MetaReadExt, MetaTx, SqlVal};
 
 use super::assert_row_bound;
 use super::cloud::{
@@ -255,6 +255,10 @@ pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotV2Row>> {
 
 /// Deletes a Bot and its control-plane child rows cleanly, cancelling any active/waking `waits`
 /// (releasing quota once) and tombstoning active `bot_slugs`.
+///
+/// Keeps `cloud_agent_turn_bindings`: the Bot's sessions may still run on their nodes, and a session
+/// without a binding counts as `owner_trusted`. The bindings go with the node
+/// ([`super::delete_node_cloud_state_tx`]).
 pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<bool> {
     let p = sql_params!(bot_id);
     let _ = cancel_bot_waits_tx(tx, bot_id, now_ms)?;
@@ -304,13 +308,12 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         "DELETE FROM cloud_abort_outbox WHERE bot_id = ?1",
         "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
         "DELETE FROM attention_items WHERE bot_id = ?1",
-        "DELETE FROM cloud_agent_turn_bindings WHERE bot_id = ?1",
         "DELETE FROM relay_cloud_deliveries WHERE bot_id = ?1",
     ] {
         tx.execute(sql, p)?;
     }
     tx.execute(
-        "UPDATE cloud_agent_inbox SET wake_status = 'skipped', updated_at = ?2 \
+        "UPDATE cloud_agent_inbox SET wake_status = 'skipped', summary = NULL, updated_at = ?2 \
          WHERE bot_id = ?1 AND wake_status IN ('pending', 'wake_in_flight')",
         sql_params!(bot_id, now_ms),
     )?;
@@ -1046,7 +1049,8 @@ pub fn get_bot_automation(
 }
 
 /// The schedule that a Bot conversation runs for: a persistent one carries `auto:<id>`, a fresh one
-/// has no key and is found by its claim. `None` for any other conversation and for a deleted schedule.
+/// has no key and is found by its claim, or, once that is pruned, while it is still the last run of its
+/// schedule. `None` for any other conversation and for a deleted schedule.
 pub fn get_automation_of_conversation(
     r: &dyn MetaRead,
     conv: &super::CloudConversationRow,
@@ -1056,11 +1060,20 @@ pub fn get_automation_of_conversation(
     };
     let auto_id = match conv.logical_key.as_deref() {
         Some(key) => key.strip_prefix("auto:").map(str::to_owned),
-        None => r.query_scalar::<String>(
-            "SELECT automation_id FROM bot_schedule_claims \
-             WHERE bot_id = ?1 AND conv_id = ?2 ORDER BY utc_slot_ms DESC LIMIT 1",
-            sql_params!(bot_id, &conv.id),
-        )?,
+        None => {
+            let of_run = sql_params!(bot_id, &conv.id);
+            match r.query_scalar::<String>(
+                "SELECT automation_id FROM bot_schedule_claims \
+                 WHERE bot_id = ?1 AND conv_id = ?2 ORDER BY utc_slot_ms DESC LIMIT 1",
+                of_run,
+            )? {
+                Some(id) => Some(id),
+                None => r.query_scalar::<String>(
+                    "SELECT id FROM bot_automations WHERE bot_id = ?1 AND last_conv_id = ?2 LIMIT 1",
+                    of_run,
+                )?,
+            }
+        }
     };
     match auto_id {
         Some(id) => get_bot_automation(r, bot_id, &id),
@@ -1435,6 +1448,54 @@ pub fn settle_schedule_claim_tx(
         )?;
     }
     Ok(changed > 0)
+}
+
+/// Cancels up to `limit` `'claimed'` rows whose `retry_until_ms` has passed, and returns them. A claim
+/// stays `'claimed'` when its dispatch transaction failed; nothing retries it, and it would keep the
+/// overlap policies `skip` and `queue_one` from ever running the automation again.
+pub fn cancel_expired_schedule_claims_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<BotScheduleClaimRow>> {
+    // Through `bots`, because the index on the claims begins with the Bot.
+    let mut expired = tx.query_map(
+        &format!(
+            "SELECT {} FROM bots b CROSS JOIN {} c ON c.bot_id = b.bot_id AND c.status = 'claimed' \
+             WHERE c.retry_until_ms <= ?1 LIMIT ?2",
+            BotScheduleClaimRow::cols_as("c"),
+            BotScheduleClaimRow::TABLE,
+        ),
+        sql_params!(now_ms, i64::try_from(limit)?),
+        BotScheduleClaimRow::from_row,
+    )?;
+    for claim in &mut expired {
+        settle_schedule_claim_tx(
+            tx,
+            &claim.automation_id,
+            claim.schedule_rev,
+            claim.utc_slot_ms,
+            "cancelled",
+            now_ms,
+        )?;
+        claim.status = "cancelled".to_owned();
+        claim.updated_at = now_ms;
+    }
+    Ok(expired)
+}
+
+/// When [`cancel_expired_schedule_claims_tx`] has work again: once the next claim expires, or a second
+/// after `now_ms` while one is overdue, because a batch was full or the claim expired after it. Nothing
+/// holds an overdue claim back, so this does not repeat for ever.
+pub fn next_schedule_claim_expiry_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
+    let first = r
+        .query_scalar::<Option<i64>>(
+            "SELECT MIN(c.retry_until_ms) FROM bots b \
+             CROSS JOIN bot_schedule_claims c ON c.bot_id = b.bot_id AND c.status = 'claimed'",
+            &[],
+        )?
+        .flatten();
+    Ok(first.map(|ts| if ts > now_ms { ts } else { now_ms.saturating_add(1_000) }))
 }
 
 // ============================================================================
@@ -3863,7 +3924,6 @@ pub struct IngestCloudAgentEventParams {
     pub human_hinted: bool,
     pub handed_off: bool,
     pub summary: Option<String>,
-    pub payload_json: String,
     pub usage: Option<CloudAgentEventUsageInput>,
 }
 
@@ -3916,7 +3976,7 @@ pub fn ingest_cloud_agent_event_tx(
     }
     assert_row_bound(
         "cloud_agent_inbox",
-        params.payload_json.len() + params.summary.as_ref().map_or(0, String::len) + 512,
+        params.summary.as_ref().map_or(0, String::len) + 512,
     )?;
 
     if let Some(existing) =
@@ -4158,8 +4218,10 @@ pub fn ingest_cloud_agent_event_tx(
         bot_epoch: resolved_bot_epoch,
         human_hinted: params.human_hinted,
         handed_off: params.handed_off,
-        summary: params.summary.clone(),
-        payload_json: params.payload_json.clone(),
+        // Only a pending wake reads the summary, and nothing reads the payload: the row stays for
+        // good, because it is what a late replay of the event is recognized by.
+        summary: params.summary.clone().filter(|_| wake_status == "pending"),
+        payload_json: "{}".to_owned(),
         catalog_status: catalog_status.to_owned(),
         wake_status: wake_status.to_owned(),
         occurrence_id,
@@ -4213,6 +4275,7 @@ pub fn mark_cloud_agent_wake_in_flight_tx(
     )? > 0)
 }
 
+/// Puts a wake back to `'pending'`, or ends it and drops the summary that only its admission reads.
 pub fn settle_cloud_agent_wake_tx(
     tx: &mut dyn MetaTx,
     node_id: &str,
@@ -4230,7 +4293,8 @@ pub fn settle_cloud_agent_wake_tx(
     }
     Ok(tx.execute(
         "UPDATE cloud_agent_inbox \
-         SET wake_status = ?5, updated_at = ?6 \
+         SET wake_status = ?5, updated_at = ?6, \
+             summary = CASE WHEN ?5 = 'pending' THEN summary END \
          WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 \
            AND wake_status IN ('pending', 'wake_in_flight')",
         sql_params!(
@@ -4362,7 +4426,7 @@ pub fn next_relay_cloud_delivery_retry_at(r: &dyn MetaRead) -> Result<Option<i64
     r.query_opt(
         "SELECT MIN(next_retry_at) FROM relay_cloud_deliveries \
          WHERE status IN ('pending', 'dispatched') AND next_retry_at >= ?1",
-        sql_params!(i64::MIN),
+        sql_params!(-MAX_SQL_INT),
     )?
     .map(|row| row.get_opt_i64(0))
     .transpose()

@@ -1035,7 +1035,19 @@ const MAINTENANCE: &[Allowed] = &[
     allow("SELECT MIN(expires_at) FROM flush_leases WHERE expires_at", "SEARCH flush_leases USING PRIMARY KEY", "one row for each running job"),
     allow("SELECT MIN(at) FROM index_dead_upto", "SEARCH index_dead_upto USING PRIMARY KEY", "grows with the tombstones, which compaction purges"),
     allow("SELECT MIN(at) FROM index_dead_doc", "SEARCH index_dead_doc USING PRIMARY KEY", "grows with the tombstones, which compaction purges"),
+    allow("c.status = 'claimed' WHERE c.retry_until_ms <= ?1", "SCAN b", "one row for each Bot"),
+    allow("SELECT MIN(c.retry_until_ms) FROM bots b", "SEARCH b USING PRIMARY KEY", "one row for each Bot"),
     allow("SELECT MIN(day) FROM visitor_views", "SEARCH visitor_views USING PRIMARY KEY", "stops at the first row, because the key begins with the day"),
+];
+
+/// The daily pruning, which only the first run of a day has.
+const DAILY_PRUNING: &[Allowed] = &[
+    allow("DELETE FROM bot_schedule_claims", "SCAN b", "one row for each Bot"),
+    allow(
+        "DELETE FROM bot_node_epoch_acks",
+        "SCAN bot_node_epoch_acks USING INDEX idx_bot_node_epoch_acks_bot",
+        "one row for each Bot and node",
+    ),
 ];
 
 const PLAN_WAKING_WAITS: Allowed = allow(
@@ -1072,7 +1084,7 @@ fn plan_case(f: &Fixture, what: &str) -> Case {
         format!("plan of a {what} alarm"),
         rec.take(),
         uses,
-        &[MAINTENANCE, SPLITS, &[OLDEST_LEASE, PLAN_WAKING_WAITS], busy_rebind],
+        &[MAINTENANCE, SPLITS, &[OLDEST_LEASE, PLAN_WAKING_WAITS], DAILY_PRUNING, busy_rebind],
     )
 }
 
@@ -1114,6 +1126,8 @@ async fn audit_19_alarm_tick() {
 }
 
 const BUSY_TICK: &[Allowed] = &[
+    DAILY_PRUNING[0],
+    DAILY_PRUNING[1],
     OLDEST_LEASE,
     REBOUND_REPO,
     allow("INSERT OR REPLACE INTO object_intents", "SCAN 2-ROW VALUES CLAUSE", "the rows of the statement, no table"),

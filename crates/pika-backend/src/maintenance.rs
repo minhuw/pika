@@ -32,6 +32,7 @@ use ulid::Ulid;
 
 use crate::api_error::ApiError;
 use crate::handlers::DispatchEffects;
+use crate::bots::project_schedule_failure_tx;
 use crate::jobs::{
     CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobMessage, JobRunOutcome,
     SETTING_COMPACT_QUARANTINED_AT, SETTING_FLUSH_HOT_QUARANTINED_AT, downcast_core_err,
@@ -118,6 +119,12 @@ pub struct WsMaintenanceStats {
     pub expired_rate_limits: usize,
     #[serde(default)]
     pub pruned_attention_closed: usize,
+    /// [`catalog::run_retention_tx`] filled a batch and has more to do.
+    #[serde(default)]
+    pub retention_has_more: bool,
+    /// The `bot_failure` items of schedule claims that were never dispatched, to be broadcast.
+    #[serde(default)]
+    pub failed_schedule_items: Vec<catalog::AttentionItemRow>,
     pub dead_relay_conns: Vec<String>,
     pub dead_node_conns: Vec<String>,
     pub active_ws_count: usize,
@@ -326,6 +333,7 @@ fn next_deadline(
         catalog::next_wait_deadline_ms(r)?.filter(|&t| t > now_ms),
         catalog::next_cloud_abort_retry_after(r, now_ms)?,
         catalog::next_bot_automation_run_after(r, now_ms)?,
+        catalog::next_schedule_claim_expiry_ms(r, now_ms)?,
         catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
@@ -672,6 +680,13 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         catalog::ATTENTION_CLOSED_RETENTION_MS,
     )?;
     let _ = catalog::arbitrate_due_wait_deadlines_tx(tx, now_ms, 64)?;
+    // Before anything claims the next slot: a stuck claim would make an overlap policy skip it.
+    let failed_schedule_items =
+        catalog::cancel_expired_schedule_claims_tx(tx, now_ms, catalog::RETENTION_BATCH_ROWS)?
+            .iter()
+            .map(|claim| project_schedule_failure_tx(tx, claim, now_ms))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+    let retention_has_more = catalog::run_retention_tx(tx, now_ms)?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_conns: Vec<String> = tx.query_col(
@@ -703,6 +718,8 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         expired_remembered,
         expired_rate_limits,
         pruned_attention_closed,
+        retention_has_more,
+        failed_schedule_items,
         dead_relay_conns,
         dead_node_conns: dead_node_set.into_iter().collect(),
         active_ws_count,
@@ -1083,6 +1100,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                 let leftover = more_seals
                     || links.has_more
                     || expired_released.has_more
+                    || ws_pruned.retention_has_more
                     || ws_pruned.pruned_attention_closed
                         >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
                 let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
@@ -1189,8 +1207,9 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
     fn ws(&mut self) -> CoreResult<()> {
         let now_ms = self.now_ms;
         self.report.ws_pruned = self.tx(|tx| Ok(ws_maintenance_tick(tx, now_ms)?))?;
-        self.leftover |= self.report.ws_pruned.pruned_attention_closed
-            >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
+        self.leftover |= self.report.ws_pruned.retention_has_more
+            || self.report.ws_pruned.pruned_attention_closed
+                >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
         Ok(())
     }
 

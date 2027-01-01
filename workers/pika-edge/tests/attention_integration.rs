@@ -674,6 +674,41 @@ async fn alarm_terminal_failures_project_bot_failure_and_broadcast_ws() {
 }
 
 #[tokio::test]
+async fn the_last_run_of_a_schedule_keeps_its_name_after_its_claim_is_pruned() {
+    let mut h = setup_edge_harness();
+    let bot = h.post_json("/api/v1/bots", vec![], json!({ "name": "Runner", "slug": "runner" })).await;
+    let bot_id = body_json(&bot)["bot"]["id"].as_str().unwrap().to_owned();
+    let conv_id = create_active_bot_conv(
+        &h,
+        &bot_id,
+        CloudOwnerKind::BotAutomated,
+        CloudTrustClass::OwnerTrusted,
+        "Run",
+    );
+    let auto = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({ "name": "Monthly", "prompt": "Go", "triggerKind": "interval", "scheduleSpec": "30m" }),
+        )
+        .await;
+    assert_eq!(auto.status, 201, "{}", body_str(&auto));
+    let name_of_run = |h: &WorkerHarness| {
+        h.meta
+            .read(|r| {
+                let conv = catalog::get_cloud_conversation(r, &conv_id)?.unwrap();
+                assert_eq!(conv.logical_key, None);
+                catalog::get_automation_of_conversation(r, &conv)
+            })
+            .unwrap()
+            .map(|auto| auto.name)
+    };
+    assert_eq!(name_of_run(&h), None);
+    h.exec("UPDATE bot_automations SET last_conv_id = ?1", &[pika_core::traits::SqlVal::Text(conv_id.clone())]);
+    assert_eq!(name_of_run(&h).as_deref(), Some("Monthly"));
+}
+
+#[tokio::test]
 async fn conversation_delete_closes_open_attention_items_in_edge_harness() {
     let mut h = setup_edge_harness();
     register_browser(&h, "b_del_node", WsKind::NodeBrowser);

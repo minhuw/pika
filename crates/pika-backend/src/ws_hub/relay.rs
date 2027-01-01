@@ -5,7 +5,7 @@ use pika_core::catalog::{
     upsert_relay_presence,
 };
 use pika_core::sql_params;
-use pika_core::traits::{IdGen, Meta, MetaReadExt};
+use pika_core::traits::{IdGen, MAX_SQL_INT, Meta, MetaReadExt};
 use pika_core::ws_state::RelayPresenceRow;
 use serde_json::{Value, json};
 
@@ -603,7 +603,8 @@ fn handle_relay_v2_send<M: Meta>(
     // sender_bot_id)` strictly on the server from `cloud_agent_turn_bindings` (preferring an
     // explicit `issuingAdmissionId` owned by `(node_id, from_session_id)`, falling back to the
     // latest binding for `(node_id, from_session_id)`). Interactive human local sessions without
-    // a cloud turn binding stay `hops = 1`, `owner_trusted`.
+    // a cloud turn binding stay `hops = 1`, `owner_trusted`. The bindings of a deleted node are gone,
+    // so a socket of it that is not closed yet is not trusted.
     let issuing_admission_id = val_str(val, &["issuingAdmissionId"]);
     let (hops, sender_trust_class, sender_bot_id) = meta.read(|tx| {
         let by_adm = if let Some(adm_id) = issuing_admission_id {
@@ -616,7 +617,7 @@ fn handle_relay_v2_send<M: Meta>(
         let binding = match by_adm {
             Some(b) => Some(b),
             None => match from_session_id {
-                Some(sid) => get_latest_cloud_agent_turn_binding(tx, node_id, sid, i64::MAX)?,
+                Some(sid) => get_latest_cloud_agent_turn_binding(tx, node_id, sid, MAX_SQL_INT)?,
                 None => None,
             },
         };
@@ -624,8 +625,10 @@ fn handle_relay_v2_send<M: Meta>(
             let trust = CloudTrustClass::parse(&b.trust_class)
                 .unwrap_or(CloudTrustClass::UntrustedExternal);
             Ok((b.parent_hops.max(0).saturating_add(1), trust, b.bot_id))
-        } else {
+        } else if tx.exists("SELECT 1 FROM nodes WHERE id = ?1", sql_params!(node_id))? {
             Ok((1i64, CloudTrustClass::OwnerTrusted, None))
+        } else {
+            Ok((1i64, CloudTrustClass::UntrustedExternal, None))
         }
     })?;
     let payload_val = val.get("payload").cloned().unwrap_or_else(|| val.clone());

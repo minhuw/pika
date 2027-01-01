@@ -13,7 +13,7 @@ use pika::config::{AuthMode, ServerConfig};
 use pika::runtime::{SystemClock, UlidIdGen};
 use pika_backend::auth::mint_owner_token;
 use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, http_node_create, http_node_delete_at};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -152,6 +152,55 @@ async fn relay_ws_delivers_queued_message() {
 
     ws_send_json(&mut ws, &json!({ "type": "ack", "sessionId": "relay-sess-1", "messageId": message_id })).await;
 
+    task.abort();
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn room_history_is_paged_with_before() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
+    cfg.auth = AuthMode::None;
+    cfg.prices = None;
+    cfg.relay.enabled = true;
+    let (addr, rt, task) = spawn_test_server(cfg).await;
+
+    let pages = tokio::task::spawn_blocking(move || {
+        let api = format!("http://{addr}/api/v1/relay");
+        let post = |path: &str, body: Value| {
+            let sent = ureq::post(&format!("{api}/{path}"))
+                .header("content-type", "application/json")
+                .send(serde_json::to_vec(&body).unwrap())
+                .unwrap();
+            assert_eq!(sent.status().as_u16(), 200);
+        };
+        post("rooms", json!({ "name": "eng" }));
+        for n in 1..=5 {
+            post("messages", json!({ "room": "eng", "text": format!("m{n}") }));
+        }
+        ["?limit=2", "?limit=2&before=4", "?limit=2&before=2"].map(|query| {
+            let raw = ureq::get(&format!("{api}/rooms/eng{query}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap();
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            let seqs: Vec<i64> =
+                page["messages"].as_array().unwrap().iter().map(|m| m["seq"].as_i64().unwrap()).collect();
+            (seqs, page["hasMore"].clone(), page.get("nextBefore").cloned())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pages,
+        [
+            (vec![4, 5], json!(true), Some(json!(4))),
+            (vec![2, 3], json!(true), Some(json!(2))),
+            (vec![1], json!(false), None),
+        ]
+    );
     task.abort();
     rt.shutdown().await;
 }

@@ -717,7 +717,7 @@ async fn phase_b_room_anti_loop_hops_spoof_rate_limit_broadcast_and_trust_inheri
     assert_eq!(seventh.status, 200);
     assert_eq!(json_body(&seventh)["wokenBots"][0]["botId"], beta_id);
 
-    // 3g. Atomic `relay_cloud_deliveries` survive `relay_room_messages` history trim (> 200 messages)!
+    // 3g. Atomic `relay_cloud_deliveries` survive `relay_room_messages` history trim (> 2,000 messages)!
     assert_eq!(
         h.post_json("/api/v1/relay/rooms", vec![], json!({ "name": "trim-room" }))
             .await
@@ -734,17 +734,17 @@ async fn phase_b_room_anti_loop_hops_spoof_rate_limit_broadcast_and_trust_inheri
     assert_eq!(first_wake.status, 200);
     let first_msg_id = json_body(&first_wake)["id"].as_str().unwrap().to_owned();
 
-    // Flood 220 additional plain messages to trim message #1 out of `relay_room_messages`.
-    for i in 0..220 {
-        let r = h
-            .post_json(
-                "/api/v1/relay/messages",
-                vec![],
-                json!({ "room": "trim-room", "text": format!("chatter {i}") }),
-            )
-            .await;
-        assert_eq!(r.status, 200);
-    }
+    // Fill the room up to its 2,000 messages, so that one more trims message #1.
+    h.exec(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+         INSERT INTO relay_room_messages \
+         (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
+         SELECT 'trim-room', i, 'chatter-' || i, '{}', 'chatter', '[]', '[]', 0, 0, 1 FROM n",
+        &[],
+    );
+    h.exec("UPDATE relay_rooms SET next_seq = 2001 WHERE name = 'trim-room'", &[]);
+    let one_more = json!({ "room": "trim-room", "text": "one more" });
+    assert_eq!(h.post_json("/api/v1/relay/messages", vec![], one_more).await.status, 200);
     // Original message #1 is trimmed from `relay_room_messages`...
     let still_in_history = h
         .query_opt_str(

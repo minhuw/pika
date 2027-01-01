@@ -2245,7 +2245,6 @@ async fn scheduled_release_backoff_and_wake_guard() {
                     human_hinted: false,
                     handed_off: false,
                     summary: Some("finished in-flight turn".into()),
-                    payload_json: "{}".into(),
                     usage: None,
                 },
                 now_ms,

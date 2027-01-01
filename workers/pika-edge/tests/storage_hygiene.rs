@@ -1,0 +1,540 @@
+//! What the control plane deletes, what it must keep, and how a room's history is paged.
+
+mod common;
+
+use common::{Recorded, RecordingMeta, WorkerHarness, body_str, json_body};
+use pika_backend::maintenance::{plan_alarm_jobs, run_alarm_tick};
+use pika_backend::ws_hub::on_ws_close_at;
+use pika_core::catalog::{self, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams, CloudAgentTurnBindingRow};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, MAX_SQL_INT, Meta, MetaReadExt, SqlVal};
+use pika_edge::durable_object::next_control_plane_retry_alarm_ms;
+use serde_json::{Value, json};
+
+const UID: &str = "default";
+const MINUTE_MS: i64 = 60_000;
+const ROOM: &str = "eng";
+const SESSION: &str = "sess-bot";
+const MIB: i64 = 1024 * 1024;
+
+fn harness() -> WorkerHarness {
+    let mut h = WorkerHarness::rfc008();
+    h.worker_cfg.cloud_conv_bound = true;
+    h
+}
+
+async fn create_bot(h: &mut WorkerHarness, name: &str) -> String {
+    let resp = h.post_json("/api/v1/bots", vec![], json!({ "name": name, "slug": name })).await;
+    assert_eq!(resp.status, 201, "{}", body_str(&resp));
+    json_body(&resp)["bot"]["id"].as_str().unwrap().to_owned()
+}
+
+/// A node with `cloud_agent_v1` and [`SESSION`] online: `(node id, connection)`.
+async fn connect_agent_node(h: &mut WorkerHarness, name: &str, session: &str) -> (String, String) {
+    let (node_id, token) = h.create_node(name, false, None).await;
+    let cid = h.ws_connect("/api/node/ws", &format!("Bearer {token}")).await;
+    h.send_ws(&cid, json!({ "type": "hello", "host": name, "version": "0.11.0", "capabilities": ["cloud_agent_v1"] }));
+    h.send_ws(&cid, json!({ "type": "session.upsert", "sessions": [{ "sessionId": session, "name": name, "project": "p", "state": "idle" }] }));
+    (node_id, cid)
+}
+
+async fn create_room(h: &mut WorkerHarness, room: &str, members: Value) {
+    let resp = h.post_json("/api/v1/relay/rooms", vec![], json!({ "name": room, "members": members })).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+}
+
+fn bind(h: &WorkerHarness, node_id: &str, session_id: &str, bot_id: &str) {
+    let binding = CloudAgentTurnBindingRow {
+        node_id: node_id.to_owned(),
+        session_id: session_id.to_owned(),
+        controller_gen: 1,
+        issuing_admission_id: format!("adm_{session_id}"),
+        conversation_id: "cc_1".to_owned(),
+        bot_id: Some(bot_id.to_owned()),
+        bot_epoch: Some(1),
+        trigger_kind: "external_webhook".to_owned(),
+        trust_class: "untrusted_external".to_owned(),
+        project_id: None,
+        target_doc_id: None,
+        target_room: None,
+        parent_hops: 1,
+        allowed_memory_scopes_json: "[]".to_owned(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    h.meta.tx(|tx| catalog::record_cloud_agent_turn_binding_tx(tx, &binding)).unwrap();
+}
+
+/// Mentions the Bot `@helper` as [`SESSION`]; returns `(trust_class, hops)` of the delivery.
+fn mention_helper(h: &WorkerHarness, cid: &str) -> (String, i64) {
+    h.exec("DELETE FROM relay_cloud_deliveries", &[]);
+    let frames = h.send_ws(cid, json!({ "type": "send", "clientId": "c", "fromSessionId": SESSION, "room": ROOM, "text": "@helper go", "mentions": ["helper"] }));
+    assert!(frames.iter().any(|f| f["type"] == "sent" && f["status"] == "delivered"), "{frames:?}");
+    h.meta
+        .read(|r| r.query_opt_map("SELECT trust_class, hops FROM relay_cloud_deliveries", &[], |row| Ok((row.col(0)?, row.col(1)?))))
+        .unwrap()
+        .expect("the mention wakes the Bot")
+}
+
+// =========================================================================
+// Trust
+// =========================================================================
+
+#[tokio::test]
+async fn a_session_of_a_deleted_bot_stays_untrusted() {
+    let mut h = harness();
+    let worker = create_bot(&mut h, "worker").await;
+    create_bot(&mut h, "helper").await;
+    let (node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    create_room(&mut h, ROOM, json!([SESSION])).await;
+    assert_eq!(mention_helper(&h, &cid), ("owner_trusted".to_owned(), 1));
+
+    bind(&h, &node_id, SESSION, &worker);
+    assert_eq!(mention_helper(&h, &cid), ("untrusted_external".to_owned(), 2));
+    let deleted = h.delete(&format!("/api/v1/bots/{worker}")).await;
+    assert!((200..300).contains(&deleted.status), "{}", body_str(&deleted));
+    assert_eq!(mention_helper(&h, &cid), ("untrusted_external".to_owned(), 2));
+
+    // The binding that stays is no reason to report the node as missing for the deleted Bot.
+    on_ws_close_at(&h.meta, &h.ws, &cid, h.clock.now_ms()).unwrap();
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM attention_items WHERE kind = 'node_offline'", &[]), 0);
+}
+
+#[tokio::test]
+async fn a_socket_that_outlives_its_node_is_not_trusted() {
+    let mut h = harness();
+    create_bot(&mut h, "helper").await;
+    let (node_id, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    create_room(&mut h, ROOM, json!([SESSION])).await;
+    h.exec("DELETE FROM nodes WHERE id = ?1", sql_params!(&node_id));
+    assert_eq!(mention_helper(&h, &cid).0, "untrusted_external");
+}
+
+// =========================================================================
+// Node delete
+// =========================================================================
+
+#[tokio::test]
+async fn a_deleted_node_leaves_only_its_reads_and_due_wakes() {
+    let mut h = harness();
+    let bot = create_bot(&mut h, "worker").await;
+    let (gone, _) = h.create_node("gone", false, None).await;
+    let (kept, _) = h.create_node("kept", false, None).await;
+    for (node, session) in [(&gone, "s-gone"), (&kept, "s-kept")] {
+        bind(&h, node, session, &bot);
+        for sql in [
+            "INSERT INTO bot_node_epoch_acks (node_id, bot_id, acked_epoch, updated_at) VALUES (?1, 'other', 1, 1)",
+            "INSERT INTO cloud_agent_session_watermarks (node_id, session_id, updated_at) VALUES (?1, ?2, 1)",
+            "INSERT INTO relay_boards (session_id, node_id, updated_at, received_at, cards_json) VALUES (?2, ?1, 1, 1, '[]')",
+            "INSERT INTO pending_node_deletes (node_id, root_session_id, created_at) VALUES (?1, ?2, 1)",
+            "INSERT INTO agent_reads (node_id, agent_id, through_turn, revision) SELECT ?1, ?2, 1, COALESCE(MAX(revision), 0) + 1 FROM agent_reads",
+        ] {
+            let params = sql_params!(node, session);
+            h.exec(sql, if sql.contains("?2") { params } else { &params[..1] });
+        }
+        for (seq, status) in [(1, "delivered"), (2, "skipped"), (3, "dead_letter"), (4, "pending"), (5, "wake_in_flight")] {
+            h.exec(
+                "INSERT INTO cloud_agent_inbox (node_id, session_id, controller_gen, event_seq, wake_status, created_at, updated_at) \
+                 VALUES (?1, ?2, 1, ?3, ?4, 1, 1)",
+                sql_params!(node, session, seq, status),
+            );
+        }
+    }
+
+    let resp = h.delete(&format!("/api/v1/nodes/{gone}")).await;
+    assert_eq!(resp.status, 204, "{}", body_str(&resp));
+    let rows = |table: &str, node: &str| {
+        h.query_i64(&format!("SELECT COUNT(*) FROM {table} WHERE node_id = ?1"), sql_params!(node))
+    };
+    for table in ["bot_node_epoch_acks", "cloud_agent_turn_bindings", "cloud_agent_session_watermarks", "relay_boards", "pending_node_deletes"] {
+        assert_eq!((rows(table, &gone), rows(table, &kept)), (0, 1), "{table}");
+    }
+    assert_eq!((rows("agent_reads", &gone), rows("agent_reads", &kept)), (1, 1));
+    assert_eq!((rows("cloud_agent_inbox", &gone), rows("cloud_agent_inbox", &kept)), (2, 5));
+}
+
+#[tokio::test]
+async fn deleting_the_last_offline_node_clears_bot_paused() {
+    let mut h = harness();
+    let bot = create_bot(&mut h, "worker").await;
+    let (gone, _) = h.create_node("gone", false, None).await;
+    let (behind, _) = h.create_node("behind", false, None).await;
+    // The node has acknowledged an earlier epoch, so its row outlived it before.
+    h.meta.tx(|tx| catalog::record_node_bot_epoch_ack_tx(tx, &gone, &bot, 1, 1)).unwrap();
+    let stopped = h.post_json(&format!("/api/v1/bots/{bot}/stop"), vec![], json!({})).await;
+    assert_eq!(stopped.status, 200, "{}", body_str(&stopped));
+    let state = |h: &WorkerHarness| h.query_opt_str("SELECT state FROM attention_items WHERE kind = 'bot_paused'", &[]);
+    assert_eq!(state(&h).as_deref(), Some("open"));
+
+    assert_eq!(h.delete(&format!("/api/v1/nodes/{gone}")).await.status, 204);
+    assert_eq!(state(&h).as_deref(), Some("open"), "another node is still behind");
+    let offline = h
+        .meta
+        .read(|r| catalog::compute_bot_pause_drain_status(r, &bot, &[]))
+        .unwrap()
+        .unwrap()
+        .offline_nodes;
+    assert_eq!(offline.iter().map(|n| &n.node_id).collect::<Vec<_>>(), [&behind]);
+    assert_eq!(h.delete(&format!("/api/v1/nodes/{behind}")).await.status, 204);
+    assert_eq!(state(&h).as_deref(), Some("resolved"));
+}
+
+#[tokio::test]
+async fn acknowledgements_of_nodes_deleted_by_an_earlier_build_go_too() {
+    let mut h = harness();
+    let bot = create_bot(&mut h, "worker").await;
+    let (kept, _) = h.create_node("kept", false, None).await;
+    for node in ["long-gone", &kept] {
+        h.meta.tx(|tx| catalog::record_node_bot_epoch_ack_tx(tx, node, &bot, 1, 1)).unwrap();
+    }
+    h.run_alarm(UID).await;
+    let left = h.meta.read(|r| catalog::list_bot_node_epoch_acks(r, &bot)).unwrap();
+    assert_eq!(left.iter().map(|a| &a.node_id).collect::<Vec<_>>(), [&kept]);
+}
+
+// =========================================================================
+// Schedules
+// =========================================================================
+
+/// A claim of `automation` for a run at `slot`, which may be retried for a minute.
+fn claim(h: &WorkerHarness, bot: &str, automation: &str, slot: i64) -> ClaimScheduleSlotOutcome {
+    let params = ClaimScheduleSlotParams {
+        automation_id: automation.to_owned(),
+        bot_id: bot.to_owned(),
+        utc_slot_ms: slot,
+        next_run_at: Some(slot + 30 * MINUTE_MS),
+        conv_id: format!("cc_{slot}"),
+        occurrence_id: format!("occ_{slot}"),
+        admission_id: format!("adm_{slot}"),
+        frozen_envelope_json: "{}".to_owned(),
+        content_digest: "d".to_owned(),
+        retry_until_ms: slot + MINUTE_MS,
+    };
+    h.meta.tx(|tx| catalog::claim_due_schedule_slot_tx(tx, &params, h.clock.now_ms())).unwrap()
+}
+
+/// A Bot and its automation, one of whose claims was never dispatched.
+async fn stuck_schedule(h: &mut WorkerHarness) -> (String, String, i64) {
+    let bot = create_bot(h, "worker").await;
+    let slot = h.clock.now_ms();
+    let resp = h
+        .post_json(
+            &format!("/api/v1/bots/{bot}/automations"),
+            vec![],
+            json!({
+                "name": "Patrol", "prompt": "Look", "triggerKind": "interval", "scheduleSpec": "30m",
+                "overlapPolicy": "skip", "nextRunAt": slot,
+            }),
+        )
+        .await;
+    assert_eq!(resp.status, 201, "{}", body_str(&resp));
+    let automation = json_body(&resp)["automation"]["id"].as_str().unwrap().to_owned();
+    assert!(matches!(claim(h, &bot, &automation, slot), ClaimScheduleSlotOutcome::Claimed(_)));
+    (bot, automation, slot)
+}
+
+fn claim_status(h: &WorkerHarness, automation: &str, slot: i64) -> String {
+    h.meta.read(|r| catalog::get_bot_schedule_claim(r, automation, 1, slot)).unwrap().unwrap().status
+}
+
+#[tokio::test]
+async fn a_stuck_claim_is_cancelled_and_the_next_run_starts() {
+    let mut h = harness();
+    let (bot, automation, slot) = stuck_schedule(&mut h).await;
+    let deadline = slot + MINUTE_MS;
+
+    h.clock.set(deadline - 1);
+    let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), UID).unwrap();
+    assert_eq!(claim_status(&h, &automation, slot), "claimed");
+    assert!(plan.ws_pruned.failed_schedule_items.is_empty());
+    assert_eq!(plan.next_alarm_ms, Some(deadline), "the alarm comes back for it");
+    let after_drain = h.meta.read(|r| next_control_plane_retry_alarm_ms(r, deadline - 1)).unwrap();
+    assert_eq!(after_drain, Some(deadline));
+
+    h.clock.set(slot + 30 * MINUTE_MS);
+    let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), UID).unwrap();
+    assert_eq!(claim_status(&h, &automation, slot), "cancelled");
+    let [item] = &plan.ws_pruned.failed_schedule_items[..] else { panic!("{:?}", plan.ws_pruned) };
+    assert_eq!((item.kind.as_str(), item.title.as_deref()), ("bot_failure", Some("Patrol failed")));
+    let next = claim(&h, &bot, &automation, slot + 30 * MINUTE_MS);
+    assert!(matches!(next, ClaimScheduleSlotOutcome::Claimed(_)), "{next:?}");
+}
+
+#[tokio::test]
+async fn the_native_tick_cancels_a_stuck_claim_and_leaves_a_dispatched_one() {
+    let mut h = harness();
+    let (_, automation, slot) = stuck_schedule(&mut h).await;
+    h.exec(
+        "INSERT INTO bot_schedule_claims SELECT automation_id, schedule_rev, 1, bot_id, conv_id, occurrence_id, admission_id, \
+         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'dispatched', created_at, updated_at FROM bot_schedule_claims",
+        &[],
+    );
+    h.clock.advance(MINUTE_MS);
+    h.run_alarm(UID).await;
+    assert_eq!(claim_status(&h, &automation, slot), "cancelled");
+    assert_eq!(claim_status(&h, &automation, 1), "dispatched");
+}
+
+/// Adds `count` overdue claims, which a failed store could leave behind.
+fn add_overdue_claims(h: &WorkerHarness, count: i64) {
+    h.exec(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+         INSERT INTO bot_schedule_claims SELECT automation_id, schedule_rev, i, bot_id, conv_id, occurrence_id, admission_id, \
+         frozen_envelope_json, content_digest, bot_epoch, retry_until_ms, 'claimed', created_at, updated_at FROM bot_schedule_claims, n",
+        sql_params!(count),
+    );
+}
+
+#[tokio::test]
+async fn the_alarm_stays_armed_until_every_overdue_claim_is_cancelled() {
+    let mut h = harness();
+    let (_, _, slot) = stuck_schedule(&mut h).await;
+    h.exec("UPDATE bot_automations SET enabled = 0", &[]);
+    add_overdue_claims(&h, 449);
+    h.clock.set(slot + MINUTE_MS);
+    let mut left = Vec::new();
+    loop {
+        let now_ms = h.clock.now_ms();
+        let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, now_ms, UID).unwrap();
+        left.push(h.query_i64("SELECT COUNT(*) FROM bot_schedule_claims WHERE status = 'claimed'", &[]));
+        let after_drain = h.meta.read(|r| next_control_plane_retry_alarm_ms(r, now_ms)).unwrap();
+        if left.last() == Some(&0) {
+            assert_eq!(after_drain, None);
+            assert!(plan.next_alarm_ms.is_none_or(|ts| ts > now_ms + MINUTE_MS), "{plan:?}");
+            break;
+        }
+        // Nothing else is due on this database.
+        assert_eq!((plan.next_alarm_ms, after_drain), (Some(now_ms + 1_000), Some(now_ms + 1_000)));
+        h.clock.advance(1_000);
+    }
+    assert_eq!(left, [250, 50, 0]);
+}
+
+#[tokio::test]
+async fn the_native_tick_comes_back_for_every_overdue_claim() {
+    let mut h = harness();
+    stuck_schedule(&mut h).await;
+    add_overdue_claims(&h, 200);
+    let now_ms = h.clock.advance(MINUTE_MS);
+    let report = run_alarm_tick(
+        &h.engine_cfg, &h.meta, &h.objs, &h.codec, &h.clock, &h.id_gen, &h.sems, &h.prices, UID,
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM bot_schedule_claims WHERE status = 'claimed'", &[]), 1);
+    assert_eq!(report.next_alarm_ms, Some(now_ms + 1_000));
+}
+
+// =========================================================================
+// Room history
+// =========================================================================
+
+/// Adds messages `1..=count` of `bytes` bytes of text without the send path.
+fn fill_room(h: &WorkerHarness, room: &str, count: i64, bytes: i64) {
+    h.exec(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+         INSERT INTO relay_room_messages (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
+         SELECT ?2, i, ?2 || i, '{}', printf('%.*c', ?3, 'x'), '[]', '[]', 0, 0, 1 FROM n",
+        sql_params!(count, room, bytes),
+    );
+    h.exec("UPDATE relay_rooms SET next_seq = ?1 WHERE name = ?2", sql_params!(count + 1, room));
+}
+
+async fn post(h: &mut WorkerHarness, text: &str) {
+    let resp = h.post_json("/api/v1/relay/messages", vec![], json!({ "room": ROOM, "text": text })).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+}
+
+/// `(messages, first seq, last seq, bytes)` of [`ROOM`]. The bytes are those of every text column that
+/// the table has, so that a new one cannot be left out of the limit.
+fn kept(h: &WorkerHarness) -> (i64, i64, i64, i64) {
+    let texts: Vec<String> = h
+        .meta
+        .read(|r| r.query_col("SELECT name FROM pragma_table_info('relay_room_messages') WHERE type = 'TEXT'", &[]))
+        .unwrap();
+    assert!(texts.iter().any(|c| c == "reply_to"), "{texts:?}");
+    let bytes: Vec<String> = texts.iter().map(|c| format!("COALESCE(LENGTH(CAST({c} AS BLOB)), 0)")).collect();
+    let sql = format!(
+        "SELECT COUNT(*), MIN(seq), MAX(seq), SUM({}) FROM relay_room_messages WHERE room = ?1",
+        bytes.join(" + ")
+    );
+    h.meta
+        .read(|r| r.query_opt_map(&sql, sql_params!(ROOM), |row| Ok((row.col(0)?, row.col(1)?, row.col(2)?, row.col(3)?))))
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_room_keeps_at_most_4_mib() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    create_room(&mut h, "ops", json!([])).await;
+    fill_room(&h, "ops", 3, 2 * MIB);
+    // Short messages up to the limit; one of 32 KiB takes the place of many of them, at once.
+    fill_room(&h, ROOM, 1_990, 2_050);
+    let full = kept(&h);
+    assert!(full.3 < 4 * MIB && full.3 > 4 * MIB - 200_000, "{full:?}");
+    for n in 1..=8 {
+        // Two bytes for each character: the limit counts bytes.
+        post(&mut h, &"é".repeat(16_000)).await;
+        let (count, first, last, bytes) = kept(&h);
+        assert!(bytes <= 4 * MIB && bytes > 4 * MIB - 210_000, "{n}: {bytes}");
+        assert_eq!((last, count), (1_990 + n, last - first + 1), "only the oldest go");
+    }
+    assert!(kept(&h).1 > 1);
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_room_messages WHERE room = 'ops'", &[]), 3);
+}
+
+#[tokio::test]
+async fn a_long_reply_to_counts_against_the_4_mib() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    let reply_to = "r".repeat(24 * 1024);
+    for n in 1..=200 {
+        let body = json!({ "room": ROOM, "text": "ok", "replyTo": reply_to });
+        let resp = h.post_json("/api/v1/relay/messages", vec![], body).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+        let (count, first, last, bytes) = kept(&h);
+        assert!(bytes <= 4 * MIB, "{n}: {bytes}");
+        assert_eq!((last, count), (n, last - first + 1));
+    }
+    let (count, _, _, bytes) = kept(&h);
+    assert!((165..=170).contains(&count) && bytes > 4 * MIB - 25 * 1024, "{count} {bytes}");
+}
+
+/// The store of the harness refuses what a Durable Object refuses, so each call here also checks every
+/// integer that it binds.
+#[tokio::test]
+async fn rooms_bind_only_integers_that_a_durable_object_takes() {
+    let mut h = harness();
+    let refused = h.meta.read(|r| r.query("SELECT ?1", sql_params!(i64::MAX))).unwrap_err();
+    assert!(refused.to_string().contains("precision error"), "{refused}");
+    assert!(h.meta.read(|r| r.query("SELECT ?1, ?2", sql_params!(MAX_SQL_INT, -MAX_SQL_INT))).is_ok());
+
+    let (_, cid) = connect_agent_node(&mut h, "node-one", SESSION).await;
+    create_room(&mut h, ROOM, json!([])).await;
+    for action in ["add", "represent", "unrepresent", "remove", "add"] {
+        let body = json!({ "sessionId": SESSION, "action": action });
+        let resp = h.post_json(&format!("/api/v1/relay/rooms/{ROOM}/members"), vec![], body).await;
+        assert_eq!(resp.status, 200, "{action}: {}", body_str(&resp));
+    }
+    post(&mut h, "over HTTP").await;
+    let frames = h.send_ws(&cid, json!({ "type": "send", "clientId": "c", "fromSessionId": SESSION, "room": ROOM, "text": "over the WebSocket" }));
+    assert!(frames.iter().any(|f| f["type"] == "sent" && f["status"] == "delivered"), "{frames:?}");
+
+    assert_eq!(seqs(&page(&mut h, "").await), [1, 2]);
+    for huge in [MAX_SQL_INT as u64, MAX_SQL_INT as u64 + 1, i64::MAX as u64, u64::MAX] {
+        assert_eq!(seqs(&page(&mut h, &format!("?before={huge}")).await), [1, 2], "{huge}");
+        assert_eq!(seqs(&page(&mut h, &format!("?after={huge}")).await), [0i64; 0], "{huge}");
+    }
+    let listed = h.get("/api/v1/relay/rooms").await;
+    assert_eq!(json_body(&listed)["items"][0]["lastMessage"]["seq"], 2);
+}
+
+async fn page(h: &mut WorkerHarness, query: &str) -> Value {
+    let resp = h.get(&format!("/api/v1/relay/rooms/{ROOM}{query}")).await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    json_body(&resp)
+}
+
+fn seqs(page: &Value) -> Vec<i64> {
+    page["messages"].as_array().unwrap().iter().map(|m| m["seq"].as_i64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn before_pages_back_to_the_first_message() {
+    let mut h = harness();
+    create_room(&mut h, ROOM, json!([])).await;
+    let empty = page(&mut h, "").await;
+    assert_eq!((&empty["hasMore"], empty.get("nextBefore")), (&json!(false), None));
+    fill_room(&h, ROOM, 450, 10);
+
+    // As before: the newest 100, or up to 200, the oldest first.
+    assert_eq!(seqs(&page(&mut h, "").await), (351..=450).collect::<Vec<_>>());
+    let mut answer = page(&mut h, "?limit=5000").await;
+    assert_eq!(seqs(&answer), (251..=450).collect::<Vec<_>>());
+    let mut all = seqs(&answer);
+    while answer["hasMore"] == true {
+        // A message that arrives meanwhile moves no page.
+        post(&mut h, "new").await;
+        answer = page(&mut h, &format!("?limit=200&before={}", answer["nextBefore"])).await;
+        all.splice(0..0, seqs(&answer));
+    }
+    assert_eq!(all, (1..=450).collect::<Vec<_>>());
+    assert!(answer.get("nextBefore").is_none());
+
+    let between = page(&mut h, "?after=10&before=20&limit=5").await;
+    assert_eq!((seqs(&between), &between["nextBefore"]), ((15..=19).collect(), &json!(15)));
+    let rest = page(&mut h, "?after=10&before=15&limit=5").await;
+    assert_eq!((seqs(&rest), &rest["hasMore"]), ((11..=14).collect(), &json!(false)));
+    for none in ["?before=1", "?before=0", "?after=20&before=20"] {
+        assert_eq!(page(&mut h, none).await["messages"], json!([]), "{none}");
+    }
+    assert_eq!(seqs(&page(&mut h, "?limit=1&before=18446744073709551615").await).len(), 1);
+    for invalid in ["?before=x", "?before=-1"] {
+        let resp = h.get(&format!("/api/v1/relay/rooms/{ROOM}{invalid}")).await;
+        assert_eq!(resp.status, 400, "{invalid}: {}", body_str(&resp));
+    }
+}
+
+fn plan(h: &WorkerHarness, query: &Recorded) -> Vec<String> {
+    h.meta
+        .read(|r| r.query_map(&format!("EXPLAIN QUERY PLAN {}", query.sql), &query.params, |row| row.col(3)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_room_list_reads_one_message_of_each_room() {
+    let mut h = harness();
+    for room in [ROOM, "ops", "quiet"] {
+        create_room(&mut h, room, json!([])).await;
+    }
+    fill_room(&h, ROOM, 2_000, 10);
+    fill_room(&h, "ops", 7, 10);
+    let rec = RecordingMeta::new(&h.meta);
+    let list = pika_backend::ws_hub::http_relay_rooms_list(&rec).unwrap();
+    let last: Vec<(&str, Option<i64>)> = ["eng", "ops", "quiet"]
+        .into_iter()
+        .map(|name| {
+            let room = list["items"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap();
+            (name, room["lastMessage"]["seq"].as_i64())
+        })
+        .collect();
+    assert_eq!(last, [("eng", Some(2_000)), ("ops", Some(7)), ("quiet", None)]);
+
+    let queries = rec.take();
+    let of_messages: Vec<_> = queries.iter().filter(|q| q.sql.contains("relay_room_messages")).collect();
+    assert_eq!(of_messages.len(), 1);
+    let steps = plan(&h, of_messages[0]);
+    println!("{}", steps.join("\n"));
+    assert_eq!(
+        steps,
+        [
+            "SEARCH r USING PRIMARY KEY (name=?)",
+            "SEARCH msg USING PRIMARY KEY (room=? AND seq=?)",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH relay_room_messages USING PRIMARY KEY (room=?)",
+        ]
+    );
+}
+
+// =========================================================================
+// Telemetry
+// =========================================================================
+
+#[tokio::test]
+async fn telemetry_counts_the_tables_that_grow() {
+    let mut h = WorkerHarness::adv_none();
+    h.exec("INSERT INTO deleted_streams (key, deleted_at) VALUES ('k', 1)", &[] as &[SqlVal]);
+    let resp = h.get("/api/v1/telemetry").await;
+    assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    let body = json_body(&resp);
+    let rows = body.pointer("/storage/doSqlite/tableRows").unwrap_or_else(|| panic!("{body}"));
+    for table in [
+        "cloud_agent_inbox", "bot_schedule_claims", "relay_cloud_deliveries", "attention_items", "bot_usage_sources",
+        "waits", "memory_revisions", "settings", "deleted_streams", "sessions", "telemetry_anomalies",
+    ] {
+        assert!(rows[table].is_i64(), "{table}: {rows}");
+    }
+    assert_eq!(rows["deleted_streams"], 1);
+}

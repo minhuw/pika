@@ -29,6 +29,7 @@ use crate::ws_hub::{
     http_relay_rooms_list_with_options, http_relay_sessions, http_workspace_assign_agent,
     http_workspace_create, http_workspace_delete, http_workspace_patch,
     http_workspace_project_keys, http_workspaces_list, prepare_cloud_agent_dispatch,
+    resolve_drained_bot_pauses,
 };
 
 use super::DispatchEnv;
@@ -373,7 +374,11 @@ where
                         );
                     }
                     broadcast_nodes_to_browsers(env.meta, env.ws_transport);
-                    HttpResponse::empty(204).with_no_store()
+                    match resolve_drained_bot_pauses(env.meta, env.ws_transport, env.clock.now_ms())
+                    {
+                        Ok(()) => HttpResponse::empty(204).with_no_store(),
+                        Err(e) => map_hub_err(crate::ws_hub::HubHttpError::from_err(e)),
+                    }
                 }
                 Ok(None) => HttpResponse::err(404, "unknown_node"),
                 Err(e) => map_hub_err(e),
@@ -435,11 +440,11 @@ where
         if is_single_segment(rest) {
             let name = pct_decode(rest);
             if req.method == "GET" {
-                let (limit, after) = or_ret_some!(
+                let page = or_ret_some!(
                     parse_relay_room_detail_query(qp).map_err(|e| e.into_http_response())
                 );
                 return Some(resp_hub_opt(
-                    http_relay_room_detail(env.meta, &name, limit, after),
+                    http_relay_room_detail(env.meta, &name, page),
                     "unknown_room",
                 ));
             }

@@ -32,7 +32,7 @@ pub use crud::{
     delete_bot, delete_bot_automation, dispatch_schedule_claim, get_bot_detail,
     get_bot_pause_status, grant_bot_project_access, list_bot_automations, list_bot_needs,
     list_bot_projects, list_bot_runs, list_bots, move_bot, patch_bot, patch_bot_automation,
-    record_bot_usage, resolve_bot_need, resume_bot, resume_bot_with_transport,
+    project_schedule_failure_tx, record_bot_usage, resolve_bot_need, resume_bot, resume_bot_with_transport,
     revoke_bot_project_access, settle_schedule_claim, stop_bot, undo_bot_memory,
 };
 pub use webhooks::{

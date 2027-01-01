@@ -629,6 +629,15 @@ pub fn handle_get_telemetry<M: Meta>(
                 "nodes",
                 "telemetry_hourly",
                 "telemetry_anomalies",
+                "cloud_agent_inbox",
+                "bot_schedule_claims",
+                "relay_cloud_deliveries",
+                "attention_items",
+                "bot_usage_sources",
+                "waits",
+                "memory_revisions",
+                "settings",
+                "deleted_streams",
             ] {
                 let sql = format!("SELECT COUNT(*) FROM {tbl}");
                 let c = r

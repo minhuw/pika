@@ -55,6 +55,7 @@ use crate::memory::{
     handle_forget_note_in_scope, read_cloud_scoped_memory_bounded_tx,
     read_cloud_user_memory_bounded_tx, render_pinned_memory_in_scopes,
 };
+use crate::query::RoomMessagesPage;
 use crate::read::{
     HerderListQuery, ReadError as CloudReadError, SessionListQuery, handle_get_session,
     handle_herder_runs, handle_list_sessions,
@@ -7793,6 +7794,15 @@ fn arg_u64(args: &Value, keys: &[&str]) -> Option<u64> {
         .find_map(|k| args.get(*k).and_then(Value::as_u64))
 }
 
+/// The page that the `room_read` tool and the `history` action of `relay_room` ask for.
+fn room_page_of_args(args: &Value) -> RoomMessagesPage {
+    RoomMessagesPage {
+        limit: arg_u64(args, &["limit"]).unwrap_or(50).clamp(1, 500) as usize,
+        after: arg_u64(args, &["after", "fromSeq"]).unwrap_or(0),
+        before: arg_u64(args, &["before"]),
+    }
+}
+
 fn arg_bool(args: &Value, keys: &[&str]) -> Option<bool> {
     keys.iter()
         .find_map(|k| args.get(*k).and_then(Value::as_bool))
@@ -8159,9 +8169,7 @@ pub fn do_cloud_conv_tool<M: Meta>(
             let Some(room) = room_name else {
                 return CloudDoRpcResult::err(bad_tool_args("room is required"));
             };
-            let limit = arg_u64(args, &["limit"]).unwrap_or(50).clamp(1, 500) as usize;
-            let after = arg_u64(args, &["after", "fromSeq"]).unwrap_or(0);
-            http_relay_room_detail(meta, room, limit, after)
+            http_relay_room_detail(meta, room, room_page_of_args(args))
                 .map_err(hub_err_to_rpc)
                 .and_then(|v| {
                     v.ok_or_else(|| CloudDoRpcError::new(404, "room_not_found"))
@@ -8225,9 +8233,7 @@ pub fn do_cloud_conv_tool<M: Meta>(
                     let Some(room) = room_name else {
                         return CloudDoRpcResult::err(bad_tool_args("room is required"));
                     };
-                    let limit = arg_u64(args, &["limit"]).unwrap_or(50).clamp(1, 500) as usize;
-                    let after = arg_u64(args, &["after", "fromSeq"]).unwrap_or(0);
-                    http_relay_room_detail(meta, room, limit, after)
+                    http_relay_room_detail(meta, room, room_page_of_args(args))
                         .map_err(hub_err_to_rpc)
                         .and_then(|v| {
                             v.ok_or_else(|| CloudDoRpcError::new(404, "room_not_found"))

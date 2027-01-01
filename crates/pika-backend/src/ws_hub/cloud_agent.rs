@@ -1182,7 +1182,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
             ]))
             .as_bytes(),
         );
-        let setting_key = format!("cloud_op_exp:{logical_key}");
+        let setting_key = format!("{}{logical_key}", catalog::CLOUD_OP_EXPIRY_PREFIX);
         let frozen_expires_at = meta
             .tx(|tx| -> anyhow::Result<Result<i64, ApiError>> {
                 if let Some(bytes) = catalog::get_blob_setting(tx, &setting_key)?

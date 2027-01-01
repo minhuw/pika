@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
-    AttentionItemRow, delete_node_channel, delete_pending_node_delete, get_attention_seq,
-    get_blob_setting, get_node_channel, insert_revoked_node_token_tx, set_node_document_access,
+    AttentionItemRow, delete_node_channel, delete_node_cloud_state_tx, delete_pending_node_delete,
+    get_attention_seq, get_blob_setting, get_node_channel, insert_revoked_node_token_tx, set_node_document_access,
     upsert_node_channel,
 };
 use pika_core::sql_params;
@@ -813,6 +813,7 @@ fn http_node_delete_inner<M: Meta>(
             reconcile_project_room_tx(tx, &crate::platform::CryptoIdGen, pk, now_ms)?;
         }
         set_node_document_access(tx, node_id, false, now_ms)?;
+        delete_node_cloud_state_tx(tx, node_id)?;
         tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
         Ok(Some(hash))
     })

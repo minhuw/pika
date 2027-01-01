@@ -4,8 +4,8 @@
 
 use pika_core::catalog::{
     self, AttentionItemRow, AttentionListFilter, BotAutomationV2Row, BotBudgetCheck,
-    BotUsagePricingStatus, BotV2Row, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams,
-    DispatchScheduleClaimOutcome, IncidentAttentionParams, ResumeBotOutcome,
+    BotScheduleClaimRow, BotUsagePricingStatus, BotV2Row, ClaimScheduleSlotOutcome,
+    ClaimScheduleSlotParams, DispatchScheduleClaimOutcome, IncidentAttentionParams, ResumeBotOutcome,
     auto_resolve_open_attention_tx, check_bot_budget_allowed, claim_due_schedule_slot_tx,
     compute_bot_pause_drain_status, delete_bot_cascade, get_bot_automation, get_bot_by_id,
     get_bot_by_slug, grant_bot_project, insert_bot, insert_bot_automation,
@@ -17,7 +17,7 @@ use pika_core::catalog::{
     revoke_bot_project, settle_schedule_claim_tx, transition_schedule_claim_to_dispatched_tx,
     update_bot, update_bot_automation,
 };
-use pika_core::traits::{Clock, IdGen, Meta};
+use pika_core::traits::{Clock, IdGen, Meta, MetaTx};
 use pika_core::util::sha256_16;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1193,6 +1193,47 @@ pub fn dispatch_schedule_claim<M: Meta>(
         transition_schedule_claim_to_dispatched_tx(tx, automation_id, schedule_rev, utc_slot_ms, now_ms)
     })
     .map_err(BotError::internal)
+}
+
+/// Opens the `bot_failure` item of a scheduled run that was cancelled before it could start.
+pub fn project_schedule_failure_tx(
+    tx: &mut dyn MetaTx,
+    claim: &BotScheduleClaimRow,
+    now_ms: i64,
+) -> anyhow::Result<AttentionItemRow> {
+    let conv_id = Some(claim.conv_id.as_str())
+        .filter(|id| !id.is_empty() && !id.starts_with("uninitialized:"));
+    let name = get_bot_automation(tx, &claim.bot_id, &claim.automation_id)?
+        .map(|auto| auto.name)
+        .filter(|name| !name.trim().is_empty());
+    let label = name.as_deref().unwrap_or("Scheduled run");
+    let metadata_json = json!({
+        "sourceKind": "schedule",
+        "automationId": claim.automation_id,
+        "automationName": name,
+        "scheduleRev": claim.schedule_rev,
+        "utcSlotMs": claim.utc_slot_ms,
+        "terminalState": "cancelled",
+    })
+    .to_string();
+    let opened = open_or_coalesce_incident_attention_tx(
+        tx,
+        &IncidentAttentionParams {
+            kind: "bot_failure",
+            source: "pika",
+            bot_id: Some(&claim.bot_id),
+            node_id: None,
+            conv_id,
+            doc_id: None,
+            title: Some(&format!("{label} failed")),
+            body: Some("The scheduled run could not start and was cancelled."),
+            target_summary: Some(label),
+            metadata_json: Some(&metadata_json),
+            priority: "high",
+        },
+        now_ms,
+    )?;
+    Ok(opened.item)
 }
 
 /// Terminal settlement wrapper for a schedule claim (`settled | cancelled | once_completed`).

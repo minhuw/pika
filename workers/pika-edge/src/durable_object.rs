@@ -1029,43 +1029,7 @@ pub fn settle_schedule_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
             now_ms,
         )?;
         let projected = if settled && terminal == "cancelled" {
-            let conv_opt = (!claim.conv_id.is_empty()
-                && !claim.conv_id.starts_with("uninitialized:"))
-            .then_some(claim.conv_id.as_str());
-            let name =
-                pika_core::catalog::get_bot_automation(tx, &claim.bot_id, &claim.automation_id)?
-                    .map(|auto| auto.name)
-                    .filter(|name| !name.trim().is_empty());
-            let label = name.as_deref().unwrap_or("Scheduled run");
-            let title = format!("{label} failed");
-            let body = "The scheduled run could not start and was cancelled.";
-            let meta_json = serde_json::json!({
-                "sourceKind": "schedule",
-                "automationId": claim.automation_id,
-                "automationName": name,
-                "scheduleRev": claim.schedule_rev,
-                "utcSlotMs": claim.utc_slot_ms,
-                "terminalState": terminal,
-            })
-            .to_string();
-            let res = pika_core::catalog::open_or_coalesce_incident_attention_tx(
-                tx,
-                &pika_core::catalog::IncidentAttentionParams {
-                    kind: "bot_failure",
-                    source: "pika",
-                    bot_id: Some(&claim.bot_id),
-                    node_id: None,
-                    conv_id: conv_opt,
-                    doc_id: None,
-                    title: Some(&title),
-                    body: Some(body),
-                    target_summary: Some(label),
-                    metadata_json: Some(&meta_json),
-                    priority: "high",
-                },
-                now_ms,
-            )?;
-            Some(res.item)
+            Some(pika_backend::bots::project_schedule_failure_tx(tx, claim, now_ms)?)
         } else {
             None
         };
@@ -1487,12 +1451,14 @@ pub fn next_control_plane_retry_alarm_ms(
     let next_room_retry = pika_core::catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?;
     let next_abort_retry = pika_core::catalog::next_cloud_abort_retry_after(r, now_ms)?;
     let next_auto_run = pika_core::catalog::next_bot_automation_run_after(r, now_ms)?;
+    let next_claim_expiry = pika_core::catalog::next_schedule_claim_expiry_ms(r, now_ms)?;
     let next_scheduled_release =
         pika_core::catalog::earliest_pending_release_after_ms(r, now_ms)?;
     Ok([
         next_room_retry,
         next_abort_retry,
         next_auto_run,
+        next_claim_expiry,
         next_scheduled_release,
     ]
     .into_iter()
@@ -3599,6 +3565,9 @@ mod wasm_do {
                 .map_err(|e| worker::Error::RustError(format!("alarm plan failed: {e}")))?;
             if plan.alert_over_22h {
                 console_warn!("pika tombstone GC SLA alert (>22h) for uid={uid}");
+            }
+            for item in &plan.ws_pruned.failed_schedule_items {
+                pika_backend::ws_hub::broadcast_attention_item(&ws_transport, item);
             }
             for failure in &plan.link_failures {
                 console_warn!(

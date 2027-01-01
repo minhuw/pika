@@ -286,25 +286,25 @@ async fn audit_22_a_queued_event_stays_until_it_expires() {
 // =========================================================================
 
 #[tokio::test]
-async fn audit_22_a_room_keeps_its_newest_200_messages_and_its_count() {
+async fn audit_22_a_room_keeps_its_newest_2000_messages_and_its_count() {
     let mut relay = Relay::new().await;
-    relay.fill_room(ROOM, 199);
-    relay.fill_room(OTHER_ROOM, 200);
-    relay.post_to_room(ROOM, "the 200th").await;
-    assert_eq!(relay.room_seqs(ROOM), seqs(1..=200));
+    relay.fill_room(ROOM, 1_999);
+    relay.fill_room(OTHER_ROOM, 2_000);
+    relay.post_to_room(ROOM, "the 2000th").await;
+    assert_eq!(relay.room_seqs(ROOM), seqs(1..=2_000));
 
-    let sent = relay.send(json!({ "room": ROOM, "text": "the 201st" }));
+    let sent = relay.send(json!({ "room": ROOM, "text": "the 2001st" }));
     assert_eq!(sent["status"], "delivered");
-    assert_eq!(relay.room_seqs(ROOM), seqs(2..=201));
-    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=200));
+    assert_eq!(relay.room_seqs(ROOM), seqs(2..=2_001));
+    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=2_000));
 
     let detail = relay.room_detail(ROOM).await;
     assert_eq!(detail["messages"].as_array().unwrap().len(), 200);
     let listed = json_body(&relay.h.get("/api/v1/relay/rooms").await);
     let in_list = listed["items"].as_array().unwrap().iter().find(|r| r["name"] == ROOM).unwrap();
     for room in [&detail["room"], in_list] {
-        assert_eq!(room["messageCount"], 201);
-        assert_eq!(room["lastMessage"]["text"], "the 201st");
+        assert_eq!(room["messageCount"], 2_001);
+        assert_eq!(room["lastMessage"]["text"], "the 2001st");
         assert_eq!(room["lastMessage"]["id"], sent["id"]);
     }
 
@@ -320,7 +320,7 @@ async fn audit_22_a_room_keeps_its_newest_200_messages_and_its_count() {
     relay.post_to_room(ROOM, "first again").await;
     assert_eq!(relay.room_seqs(ROOM), [1]);
     assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 1);
-    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=200));
+    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=2_000));
 }
 
 // =========================================================================
@@ -331,7 +331,7 @@ async fn audit_22_a_room_keeps_its_newest_200_messages_and_its_count() {
 async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
     let mut relay = Relay::new().await;
     relay.fill_events(1_000, "delivered", Some(10));
-    relay.fill_room(ROOM, 1_000);
+    relay.fill_room(ROOM, 2_800);
 
     let (mut events, mut messages) = (relay.events(), relay.room_seqs(ROOM));
     let mut removed_by_insert = Vec::new();
@@ -339,7 +339,8 @@ async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
         relay.post_to_room(ROOM, &format!("new {n}")).await;
         let new_seq = 1_000 + n;
         events.push((new_seq, "delivered".to_owned()));
-        messages.push(new_seq);
+        let new_message = 2_800 + n;
+        messages.push(new_message);
 
         let old_events: Vec<i64> = events
             .iter()
@@ -348,7 +349,7 @@ async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
             .take(64)
             .collect();
         let old_messages: Vec<i64> =
-            messages.iter().copied().filter(|seq| *seq <= new_seq - 200).take(64).collect();
+            messages.iter().copied().filter(|seq| *seq <= new_message - 2_000).take(64).collect();
         events.retain(|(seq, _)| !old_events.contains(seq));
         messages.retain(|seq| !old_messages.contains(seq));
         assert_eq!(relay.events(), events, "insert {n}");
@@ -363,8 +364,8 @@ async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
     let queued_old = (1..=530).filter(|seq| seq % 10 == 0);
     let kept: Vec<i64> = queued_old.chain(531..=1_030).collect();
     assert_eq!(relay.event_seqs(), kept);
-    assert_eq!(relay.room_seqs(ROOM), seqs(831..=1_030));
-    assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 1_030);
+    assert_eq!(relay.room_seqs(ROOM), seqs(831..=2_830));
+    assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 2_830);
 }
 
 /// The harness's store, which records every statement that a transaction executes.
@@ -452,7 +453,7 @@ async fn audit_22_an_insert_that_fails_removes_nothing() {
     let relay = Relay::new().await;
     let h = &relay.h;
     relay.fill_events(1_000, "delivered", None);
-    relay.fill_room(ROOM, 1_000);
+    relay.fill_room(ROOM, 2_800);
     let id = SameId.next_ulid(h.clock.now_ms());
     let send = |id_gen: &dyn IdGen, fields: Value| {
         let mut frame = json!({ "type": "send", "fromSessionId": SENDER, "text": "hi" });
@@ -483,7 +484,7 @@ async fn audit_22_an_insert_that_fails_removes_nothing() {
     // The same message with an id of its own does remove old rows.
     send(&h.id_gen, json!({ "room": ROOM })).unwrap();
     assert_eq!(relay.event_seqs(), seqs(65..=1_001));
-    assert_eq!(relay.room_seqs(ROOM), seqs(65..=1_001));
+    assert_eq!(relay.room_seqs(ROOM), seqs(65..=2_801));
 }
 
 // =========================================================================

@@ -408,10 +408,21 @@ pub fn parse_attention_list_query(qp: &QueryParams) -> Result<AttentionListQuery
     })
 }
 
-pub fn parse_relay_room_detail_query(qp: &QueryParams) -> Result<(usize, u64), ApiError> {
-    let limit = qp.opt_usize_min("limit", 1)?.unwrap_or(100);
-    let after = qp.opt_int::<u64>("after")?.unwrap_or(0);
-    Ok((limit, after))
+/// Which messages of a room to read: the newest `limit` with `after < seq < before`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomMessagesPage {
+    pub limit: usize,
+    pub after: u64,
+    /// `None` starts at the newest message.
+    pub before: Option<u64>,
+}
+
+pub fn parse_relay_room_detail_query(qp: &QueryParams) -> Result<RoomMessagesPage, ApiError> {
+    Ok(RoomMessagesPage {
+        limit: qp.opt_usize_min("limit", 1)?.unwrap_or(100),
+        after: qp.opt_int::<u64>("after")?.unwrap_or(0),
+        before: qp.opt_int::<u64>("before")?,
+    })
 }
 
 pub fn parse_relay_events_limit(qp: &QueryParams) -> Result<usize, ApiError> {

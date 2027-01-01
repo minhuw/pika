@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
+use pika_core::traits::{Clock, IdGen, MAX_SQL_INT, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
 use pika_core::util::{self, format_iso_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +15,10 @@ use super::helpers::{
     valid_room_name, valid_session_id,
 };
 use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsTransport};
+use crate::query::RoomMessagesPage;
+
+/// Most messages that one answer holds.
+const MAX_ROOM_PAGE_MESSAGES: usize = 200;
 
 pub(super) struct RoomMemberUpsert<'a> {
     pub room: &'a str,
@@ -504,16 +508,16 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
                 members_by_room.entry(rname).or_default().push(val);
             }
 
+            // One step down the primary key `(room, seq)` for each room, however many messages it has.
             let msg_sql = format!(
                 "SELECT msg.id, msg.seq, msg.from_json, msg.text, msg.mentions_json, \
                  msg.notified_json, msg.urgent, msg.reply_to, msg.hops, msg.at, msg.room \
-                 FROM relay_room_messages msg \
-                 INNER JOIN ( \
-                     SELECT room, MAX(seq) AS max_seq \
-                     FROM relay_room_messages \
-                     WHERE room IN ({ph}) \
-                     GROUP BY room \
-                 ) latest ON latest.room = msg.room AND latest.max_seq = msg.seq"
+                 FROM relay_rooms r \
+                 CROSS JOIN relay_room_messages msg ON msg.room = r.name AND msg.seq = ( \
+                     SELECT seq FROM relay_room_messages \
+                     WHERE room = r.name ORDER BY seq DESC LIMIT 1 \
+                 ) \
+                 WHERE r.name IN ({ph})"
             );
             for mr in tx.query(&msg_sql, &params)? {
                 let rname = mr.get_str(10)?.to_owned();
@@ -547,11 +551,16 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
     .map_err(HubHttpError::from_err)
 }
 
+/// The newest page of a room, as large as a page can be.
+const NEWEST_ROOM_PAGE: RoomMessagesPage =
+    RoomMessagesPage { limit: MAX_ROOM_PAGE_MESSAGES, after: 0, before: None };
+
+/// The room and one page of its messages, the oldest first. `hasMore` says that older messages of the
+/// range `after < seq < before` are kept; then `nextBefore` is the `before` of the next page.
 fn read_room_detail_tx(
     tx: &dyn MetaRead,
     raw_name: &str,
-    limit: usize,
-    after: u64,
+    page: RoomMessagesPage,
 ) -> anyhow::Result<Option<Value>> {
     let name = normalize_room_name(raw_name);
     let Some(room_row) = tx.query_opt(
@@ -567,22 +576,41 @@ fn read_room_detail_tx(
     let handles = load_session_handles_tx(tx)?;
     let room_summary = build_room_summary_from_row_tx(tx, &room_row, &dev_names, &handles)?;
 
-    let clamped_limit = limit.clamp(1, 200) as i64;
-    let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
+    let limit = page.limit.clamp(1, MAX_ROOM_PAGE_MESSAGES);
+    // No `seq` reaches the largest integer that can be bound, so it stands for a missing `before`. The
+    // primary key then bounds every page on both sides.
+    let bindable = |seq: u64| i64::try_from(seq).unwrap_or(MAX_SQL_INT).min(MAX_SQL_INT);
+    let after = bindable(page.after);
+    let before = page.before.map_or(MAX_SQL_INT, bindable);
     let msg_rows = tx.query(
         "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
-         FROM relay_room_messages WHERE room = ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3",
-        sql_params!(&rname, after_i64, clamped_limit),
+         FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+        sql_params!(&rname, after, before, i64::try_from(limit)?),
     )?;
     let messages: Vec<Value> = msg_rows
         .iter()
         .rev()
         .map(|mr| parse_room_message_row(mr, &rname, &dev_names, &handles))
         .collect::<anyhow::Result<_>>()?;
+    let next_before = match msg_rows.last() {
+        Some(oldest) => {
+            let seq = oldest.get_i64(1)?;
+            tx.exists(
+                "SELECT 1 FROM relay_room_messages WHERE room = ?1 AND seq > ?2 AND seq < ?3 LIMIT 1",
+                sql_params!(&rname, after, seq),
+            )?
+            .then_some(seq)
+        }
+        None => None,
+    };
 
-    Ok(Some(
-        json!({ "room": room_summary, "messages": messages }),
-    ))
+    let mut detail = json!({
+        "room": room_summary,
+        "messages": messages,
+        "hasMore": next_before.is_some(),
+    });
+    set_opt(&mut detail, "nextBefore", next_before);
+    Ok(Some(detail))
 }
 
 fn deserialize_present_opt_str<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -746,7 +774,7 @@ pub fn http_relay_room_create<M: Meta>(
             assigned_sids.push(sid);
         }
         assign_handles_tx(tx, id_gen, assigned_sids.iter().map(String::as_str), now)?;
-        match read_room_detail_tx(tx, &clean, 200, 0)? {
+        match read_room_detail_tx(tx, &clean, NEWEST_ROOM_PAGE)? {
             Some(v) => Ok(Ok(v)),
             None => Ok(Err(HubHttpError::new(500, "internal_error"))),
         }
@@ -757,10 +785,9 @@ pub fn http_relay_room_create<M: Meta>(
 pub fn http_relay_room_detail<M: Meta>(
     meta: &M,
     name: &str,
-    limit: usize,
-    after: u64,
+    page: RoomMessagesPage,
 ) -> Result<Option<Value>, HubHttpError> {
-    meta.read(|tx| read_room_detail_tx(tx, name, limit, after))
+    meta.read(|tx| read_room_detail_tx(tx, name, page))
         .map_err(HubHttpError::from_err)
 }
 
@@ -1058,7 +1085,7 @@ pub fn http_relay_room_member_apply<M: Meta>(
                 (None, Vec::new())
             };
 
-            let Some(detail) = read_room_detail_tx(tx, &clean_room, 200, 0)? else {
+            let Some(detail) = read_room_detail_tx(tx, &clean_room, NEWEST_ROOM_PAGE)? else {
                 return Ok(Err(HubHttpError::new(500, "internal_error")));
             };
             Ok(Ok((detail, rep_changed, notify_conns)))

@@ -170,7 +170,9 @@ pub use cloud_agent::{
 };
 pub use handles::backfill_relay_handles;
 pub use helpers::is_reserved_room_prefix;
-pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_close_at, on_ws_message};
+pub use lifecycle::{
+    close_conns_by_tag, on_ws_close, on_ws_close_at, on_ws_message, resolve_drained_bot_pauses,
+};
 pub use nodes::{
     authenticate_node, broadcast_attention_item, broadcast_attention_updated,
     broadcast_cloud_conv_status, broadcast_nodes_to_browsers, broadcast_providers_sync_to_nodes,

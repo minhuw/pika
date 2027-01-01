@@ -16,6 +16,7 @@ mod bots;
 mod cloud;
 mod ddl;
 mod nodes;
+mod retention;
 mod schema;
 mod search;
 mod sessions;
@@ -53,7 +54,8 @@ pub use bots::{
     RevokedNodeTokenRow, WAIT_ONLINE_BODY, WAIT_PRODUCER, WAIT_TIMEOUT_BODY, WaitKind, WaitRow,
     WaitSettleOutcome, WaitState, WaitWinner, ack_cloud_abort_tx, arbitrate_due_wait_deadlines_tx,
     arbitrate_node_online_waits_tx, auto_resolve_open_attention_tx, bot_has_project,
-    cancel_bot_waits_tx, cancel_wait_tx, check_bot_budget_allowed, claim_due_schedule_slot_tx,
+    cancel_bot_waits_tx, cancel_expired_schedule_claims_tx, cancel_wait_tx,
+    check_bot_budget_allowed, claim_due_schedule_slot_tx,
     close_attention_items_for_conv_tx, compute_bot_pause_drain_status, count_held_wait_quota,
     count_recent_bot_room_deliveries,
     delete_bot_automation, delete_bot_cascade, delete_bot_webhook,
@@ -80,7 +82,7 @@ pub use bots::{
     is_attention_closed_over_cap, mark_cloud_agent_wake_in_flight_tx, next_attention_closed_prune_ms,
     next_bot_automation_run_after,
     next_cloud_abort_retry_after, next_relay_cloud_delivery_retry_after,
-    next_relay_cloud_delivery_retry_at, next_wait_deadline_ms,
+    next_relay_cloud_delivery_retry_at, next_schedule_claim_expiry_ms, next_wait_deadline_ms,
     open_or_coalesce_incident_attention_tx, pause_bot_tx, prune_attention_closed_tx,
     record_bot_usage_tx, record_cloud_abort_attempt_tx, record_cloud_agent_turn_binding_tx,
     record_node_bot_epoch_ack_tx, register_wait_tx, rename_bot_slug_tx, resolve_active_bot_by_slug,
@@ -158,7 +160,8 @@ pub use nodes::{
     DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, JOIN_IDEMPOTENCY_MS, JoinTicketRow, NodeRow, OwnerTokenRow,
     PendingNodeDeleteRow, PkceCodeRow, RateLimitRow, channels_for_owner_token, check_rate_limit,
     claim_join_ticket, clear_lapsed_join_responses, consume_rate_limit, delete_node_channel,
-    delete_node_channels_for_conn, delete_owner_token, delete_pending_node_delete,
+    delete_node_channels_for_conn, delete_node_cloud_state_tx, delete_owner_token,
+    delete_pending_node_delete,
     delete_rate_limit, delete_relay_presence, get_join_ticket, get_node_by_id,
     get_node_by_token_hash, get_node_channel, get_owner_token_by_hash, get_rate_limit,
     get_relay_presence, insert_join_ticket, insert_node, insert_owner_token,
@@ -170,6 +173,11 @@ pub use nodes::{
     set_node_document_access, sweep_expired_archived_project_rooms,
     sweep_expired_archived_project_rooms_bounded,
     take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
+};
+pub use retention::{
+    ATTENTION_ITEMS_RETENTION_MS, CLOUD_OP_EXPIRY_PREFIX, CONTROL_PLANE_RETENTION_MS,
+    RETENTION_BATCH_ROWS, SETTING_INBOX_BLANK_CURSOR, SETTING_LAST_RETENTION_PRUNE_MS,
+    run_retention_tx,
 };
 pub use schema::{
     PatchProject, ProjectRepoRow, ProjectRow, SCHEMA_USER_VERSION, SETTING_ATTENTION_ACKED_SEQ,
