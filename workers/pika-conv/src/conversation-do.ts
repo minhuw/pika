@@ -173,6 +173,11 @@ import {
 	type WatermarkRow,
 } from "./types.ts";
 
+/** Archive repair ends in a visible failed state after this many paused archive retries. */
+const CLOUD_REPAIR_MAX_ARCHIVE_RETRIES = 8;
+/** Archive repair ends in a visible failed state after this many projector failures. */
+const CLOUD_REPAIR_MAX_PROJECT_FAILURES = 8;
+
 const HOST_CLOUD_OP_DEADLINES_SCHEMA = `CREATE TABLE IF NOT EXISTS host_cloud_op_deadlines (
 	op_key TEXT PRIMARY KEY,
 	expires_at INTEGER NOT NULL,
@@ -269,7 +274,12 @@ const HOST_SCHEMA_STATEMENTS = [
 		bot_budget_reason TEXT,
 		bot_budget_recorded_turn INTEGER NOT NULL DEFAULT 0,
 		bot_budget_recorded_usd_micros INTEGER NOT NULL DEFAULT 0,
-		bot_usage_reconcile_pending INTEGER NOT NULL DEFAULT 0 CHECK (bot_usage_reconcile_pending IN (0, 1))
+		bot_usage_reconcile_pending INTEGER NOT NULL DEFAULT 0 CHECK (bot_usage_reconcile_pending IN (0, 1)),
+		repair_target_entry_id INTEGER,
+		repair_target_offset INTEGER,
+		repair_target_epoch INTEGER,
+		repair_target_flush_gen INTEGER,
+		repair_target_project_failures INTEGER NOT NULL DEFAULT 0
 	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS host_entry_times (
 		entry_id INTEGER PRIMARY KEY,
@@ -801,6 +811,11 @@ export class ConversationDO extends DurableObject<Env> {
 					? row.bot_budget_recorded_usd_micros
 					: 0,
 			bot_usage_reconcile_pending: row.bot_usage_reconcile_pending ?? 0,
+			repair_target_entry_id: row.repair_target_entry_id ?? null,
+			repair_target_offset: row.repair_target_offset ?? null,
+			repair_target_epoch: row.repair_target_epoch ?? null,
+			repair_target_flush_gen: row.repair_target_flush_gen ?? null,
+			repair_target_project_failures: row.repair_target_project_failures ?? 0,
 		};
 		return this.#metaCache;
 	}
@@ -962,6 +977,26 @@ export class ConversationDO extends DurableObject<Env> {
 			{
 				name: "bot_usage_reconcile_pending",
 				ddl: `ALTER TABLE host_meta ADD COLUMN bot_usage_reconcile_pending INTEGER NOT NULL DEFAULT 0 CHECK (bot_usage_reconcile_pending IN (0, 1))`,
+			},
+			{
+				name: "repair_target_entry_id",
+				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_entry_id INTEGER`,
+			},
+			{
+				name: "repair_target_offset",
+				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_offset INTEGER`,
+			},
+			{
+				name: "repair_target_epoch",
+				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_epoch INTEGER`,
+			},
+			{
+				name: "repair_target_flush_gen",
+				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_flush_gen INTEGER`,
+			},
+			{
+				name: "repair_target_project_failures",
+				ddl: `ALTER TABLE host_meta ADD COLUMN repair_target_project_failures INTEGER NOT NULL DEFAULT 0`,
 			},
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
@@ -4037,6 +4072,29 @@ export class ConversationDO extends DurableObject<Env> {
 	 * - Commits atomically verifying `(archive_epoch, projected_entry_id, flush_gen, sealed == 0)` and `outbox_bytes + delta <= 64 MiB`!
 	 */
 	async #projectCommittedEntries(gen: number): Promise<void> {
+		try {
+			await this.#projectCommittedEntriesInner(gen);
+		} catch (err) {
+			const message = (err instanceof Error ? err.message : String(err)).slice(0, 256);
+			console.warn(`archive repair projector failed: ${message}`);
+			await this.#ensureDb()
+				.transaction(async (tx) => {
+					await tx.run(
+						`UPDATE host_meta
+						 SET repair_target_project_failures = repair_target_project_failures + 1,
+						     last_error = ?
+						 WHERE singleton = 1
+						   AND repair_target_entry_id IS NOT NULL
+						   AND repair_target_offset IS NULL`,
+						message,
+					);
+				})
+				.catch(() => {});
+			throw err;
+		}
+	}
+
+	async #projectCommittedEntriesInner(gen: number): Promise<void> {
 		if (this.#purged || this.#lifecycleGen !== gen) return;
 		const meta = await this.#readHostMeta();
 		if (!meta || meta.sealed === 1 || meta.archive_state === "desynced") {
@@ -4246,7 +4304,17 @@ export class ConversationDO extends DurableObject<Env> {
 					     last_turn_at = CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_turn_at, 0), ?) ELSE last_turn_at END,
 					     meta_dirty = CASE WHEN ? IS NOT NULL THEN 1 ELSE meta_dirty END,
 					     meta_dirty_gen = CASE WHEN ? IS NOT NULL THEN meta_dirty_gen + 1 ELSE meta_dirty_gen END,
-					     archive_state = CASE WHEN archive_state = 'ok' AND ? > 0 THEN 'pending' ELSE archive_state END
+					     archive_state = CASE WHEN archive_state = 'ok' AND ? > 0 THEN 'pending' ELSE archive_state END,
+					     repair_target_offset = CASE
+					         WHEN repair_target_offset IS NULL
+					              AND repair_target_entry_id IS NOT NULL
+					              AND repair_target_epoch = archive_epoch
+					              AND repair_target_flush_gen = flush_gen
+					              AND ? >= repair_target_entry_id
+					         THEN ?
+					         ELSE repair_target_offset
+					     END,
+					     repair_target_project_failures = 0
 					 WHERE singleton = 1`,
 					highestProjectedId,
 					state.lastProjectedPikaId,
@@ -4259,6 +4327,8 @@ export class ConversationDO extends DurableObject<Env> {
 					latestTurnAt,
 					latestTurnAt,
 					newOutboxBytes,
+					highestProjectedId,
+					cursorOff,
 				);
 				return "projected";
 			});
@@ -4317,7 +4387,7 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		if (cfg.archiveEpoch > meta.archive_epoch && cfg.sessionId) {
-			const repRes = await this.#applyArchiveRepairLocal(cfg.sessionId, cfg.archiveEpoch);
+			const repRes = await this.#ensureArchiveRepairAppliedLocal(cfg.sessionId, cfg.archiveEpoch);
 			if (!repRes.ok) {
 				return repRes;
 			}
@@ -5883,16 +5953,111 @@ export class ConversationDO extends DurableObject<Env> {
 				await this.#onBeforeArchiveRepairForTest();
 			}
 			if (this.#purged) return errorResponse(410, "conversation_deleted", "Conversation purged");
-			const res = await this.#applyArchiveRepairLocal(body.sessionId, body.archiveEpoch);
+			const res = await this.#ensureArchiveRepairAppliedLocal(body.sessionId, body.archiveEpoch);
 			if (!res.ok) return errorResponse(res.status, res.code, res.message);
-			return jsonResponse({ ok: true, sessionId: body.sessionId, archiveEpoch: body.archiveEpoch });
+			const status = await this.#archiveRepairStatus();
+			if (status.kind === "caught_up") {
+				return jsonResponse({ ok: true, sessionId: body.sessionId, archiveEpoch: body.archiveEpoch, repairCaughtUp: true });
+			}
+			if (status.kind === "failed") {
+				return errorResponse(409, "archive_repair_failed", status.reason);
+			}
+			return errorResponse(
+				409,
+				"archive_repair_in_progress",
+				"Archive repair is still catching up to its frozen target",
+			);
 		});
 	}
 
-	async #applyArchiveRepairLocal(
+	async #maxCommittedEntryId(): Promise<number> {
+		const db = this.#ensureDb();
+		const tbl = await db.get<{ name: string }>(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
+		);
+		if (!tbl) return 0;
+		const row = await db.get<{ max_id: number | null }>(
+			`SELECT COALESCE(MAX(id), 0) AS max_id FROM pi_entries WHERE conversation_id = ?`,
+			Number(ROOT_CONVERSATION_ID),
+		);
+		return Number(row?.max_id ?? 0) || 0;
+	}
+
+	/** Freezes the repair target entry (again when the epoch changes) and records the outbox end
+	 * offset covering it, including when the projector already passed the target. */
+	async #freezeRepairTarget(
+		projectedEntryId: number,
+		currentEntryId: number | null,
+		refreezeEntry: boolean,
+	): Promise<{ entryId: number; offset: number | null }> {
+		const maxEntryId = await this.#maxCommittedEntryId();
+		const entryId = refreezeEntry || currentEntryId === null ? maxEntryId : currentEntryId;
+		if (entryId === 0) return { entryId, offset: 0 };
+		if (projectedEntryId >= entryId) {
+			const wm = await this.#ensureDb().get<WatermarkRow>(
+				`SELECT * FROM host_archive_watermarks WHERE singleton = 1`,
+			);
+			return { entryId, offset: wm?.next_byte_offset ?? 0 };
+		}
+		return { entryId, offset: null };
+	}
+
+	/** Completion is proven only by the outbox offset covering the frozen repair target being
+	 * acknowledged for the same archive epoch and flush generation. */
+	async #archiveRepairStatus(): Promise<
+		| { kind: "caught_up" }
+		| { kind: "in_progress" }
+		| { kind: "failed"; reason: string }
+	> {
+		const meta = await this.#readHostMeta();
+		if (!meta) return { kind: "failed", reason: "conversation_not_initialized" };
+		const wm = await this.#ensureDb().get<WatermarkRow>(
+			`SELECT * FROM host_archive_watermarks WHERE singleton = 1`,
+		);
+		const caughtUp =
+			meta.repair_target_entry_id !== null &&
+			meta.repair_target_epoch === meta.archive_epoch &&
+			meta.repair_target_flush_gen === meta.flush_gen &&
+			meta.repair_target_offset !== null &&
+			(wm?.acked_offset ?? 0) >= meta.repair_target_offset;
+		if (caughtUp) return { kind: "caught_up" };
+
+		let reason: string | null = null;
+		if (meta.archive_state === "desynced") {
+			reason = meta.last_error ?? "archive_desynced";
+		} else if (meta.repair_target_project_failures >= CLOUD_REPAIR_MAX_PROJECT_FAILURES) {
+			reason = `projector_failed:${meta.last_error ?? "projection_failed"}`;
+		} else if (
+			meta.archive_state === "paused" &&
+			meta.archive_retry_attempts >= CLOUD_REPAIR_MAX_ARCHIVE_RETRIES
+		) {
+			reason = `archive_paused:${meta.last_error ?? "retry_limit"}`;
+		}
+		if (reason !== null) {
+			const failure = `archive_repair_failed:${reason}`.slice(0, 256);
+			await this.#ensureDb().transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_meta
+					 SET archive_state = 'desynced',
+					     last_error = ?,
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1
+					 WHERE singleton = 1`,
+					failure,
+				);
+			});
+			await this.#readHostMeta();
+			await this.#reconcileAlarm().catch(() => {});
+			return { kind: "failed", reason: failure };
+		}
+		return { kind: "in_progress" };
+	}
+
+	async #ensureArchiveRepairAppliedLocal(
 		sessionId: string,
 		archiveEpoch: number,
 	): Promise<{ ok: true } | { ok: false; status: number; code: string; message: string }> {
+		await this.#ensureHostSchemaColumns();
 		const meta = await this.#readHostMeta();
 		if (!meta) return { ok: false, status: 404, code: "not_found", message: "Conversation not initialized" };
 		if (meta.sealed === 1) {
@@ -5903,8 +6068,42 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		if (archiveEpoch === meta.archive_epoch) {
 			if (meta.session_id === sessionId) {
+				// Missing or mismatched target (older ConversationDO, rollback projector, or stale
+				// epoch/generation): rebuild it from the present watermarks without restarting epoch.
+				const targetPassed =
+					meta.repair_target_entry_id !== null &&
+					meta.repair_target_offset === null &&
+					meta.projected_entry_id >= meta.repair_target_entry_id;
+				if (
+					meta.repair_target_entry_id === null ||
+					meta.repair_target_epoch !== meta.archive_epoch ||
+					meta.repair_target_flush_gen !== meta.flush_gen ||
+					targetPassed
+				) {
+					const refreezeEntry =
+						meta.repair_target_entry_id === null || meta.repair_target_epoch !== meta.archive_epoch;
+					const target = await this.#freezeRepairTarget(
+						meta.projected_entry_id,
+						meta.repair_target_entry_id,
+						refreezeEntry,
+					);
+					await this.#ensureDb().transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta
+							 SET repair_target_entry_id = ?,
+							     repair_target_offset = ?,
+							     repair_target_epoch = archive_epoch,
+							     repair_target_flush_gen = flush_gen,
+							     repair_target_project_failures = 0
+							 WHERE singleton = 1`,
+							target.entryId,
+							target.offset,
+						);
+					});
+					await this.#readHostMeta();
+				}
 				// Idempotent same-(session_id, archive_epoch) retry (Astra P1-01):
-				// verify unprojected entries / alarm state and reliably re-arm alarm BEFORE returning 200!
+				// verify unprojected entries / alarm state and reliably re-arm alarm BEFORE returning!
 				const gen = this.#lifecycleGen;
 				const hasUnprojected = await this.#hasUnprojectedEntries(meta.projected_entry_id);
 				if (hasUnprojected) {
@@ -5926,6 +6125,13 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			return { ok: false, status: 409, code: "archive_epoch_conflict", message: "Same archiveEpoch with differing sessionId" };
 		}
+
+		// Freeze the repair target at the shared reset: the newest committed entry ID at reset
+		// time, plus the new epoch/flush generation. Ongoing writes after this do not move it.
+		const nextFlushGen = meta.flush_gen + 1;
+		const repairTarget = await this.#freezeRepairTarget(0, null, true);
+		const repairTargetEntryId = repairTarget.entryId;
+		const repairTargetOffset = repairTarget.offset;
 
 		// Astra P1-01: arm recovery alarm (`now + 5_000`) BEFORE committing new `(session_id, archive_epoch)` in SQLite!
 		try {
@@ -5962,12 +6168,21 @@ export class ConversationDO extends DurableObject<Env> {
 						     meta_dirty_gen = meta_dirty_gen + 1,
 						     meta_retry_attempts = 0,
 						     next_meta_retry_at = NULL,
-						     last_error = NULL
+						     last_error = NULL,
+						     repair_target_entry_id = ?,
+						     repair_target_offset = ?,
+						     repair_target_epoch = ?,
+						     repair_target_flush_gen = ?,
+						     repair_target_project_failures = 0
 						 WHERE singleton = 1`,
 						sessionId,
 						archiveEpoch,
 						JSON.stringify(emptyFoldedSystem()),
 						DEFAULT_MAX_BATCH_LINES,
+						repairTargetEntryId,
+						repairTargetOffset,
+						archiveEpoch,
+						nextFlushGen,
 					);
 				});
 			});

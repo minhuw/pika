@@ -651,12 +651,14 @@ describe("R2 Dual-Review P1/P2 Regressions (Opus + Astra)", () => {
 		expect(afterPostFail.session_id).toBe("sess-repaired-2");
 		expect(afterPostFail.hadPreCommitAlarm).toBe(true);
 
-		// Case C: Idempotent same-(session_id, archive_epoch) retry MUST verify unprojected/outbox & re-arm alarm BEFORE returning 200!
+		// Case C: Idempotent same-(session_id, archive_epoch) retry MUST verify unprojected/outbox & re-arm alarm
+		// before answering (still pending until the frozen target offset is acknowledged).
 		const retryOk = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
 			scopeExtra: "2",
 			body: { sessionId: "sess-repaired-2", archiveEpoch: 2 },
 		});
-		expect(retryOk.status).toBe(200);
+		expect(retryOk.status).toBe(409);
+		expect(((await retryOk.json()) as { error: string }).error).toBe("archive_repair_in_progress");
 
 		const alarmAfterRetry = await runInDurableObject(stub, async (_i, state) => state.storage.getAlarm());
 		expect(alarmAfterRetry).not.toBeNull();

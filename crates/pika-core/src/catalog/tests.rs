@@ -2318,6 +2318,29 @@ fn migration_adds_relay_cloud_delivery_conv_id_column() {
 }
 
 #[test]
+fn migration_adds_cloud_conversation_repair_failures_column() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        tx.execute_batch("ALTER TABLE cloud_conversations DROP COLUMN repair_failures;")?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            sql_params!(crate::catalog::schema::SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES),
+        )?;
+        init_schema(tx)?;
+        let ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        assert!(ddl.contains("repair_failures"), "cloud_conversations must gain repair_failures: {ddl}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn attention_items_pragma_free_upgrade_backfills_seq_and_closed() {
     let meta = RusqliteMeta::in_memory().unwrap();
     // Simulate a pre-v2 `0.11.0` DB whose `attention_items` table has ONLY the legacy 12 columns

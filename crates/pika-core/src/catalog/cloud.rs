@@ -262,6 +262,11 @@ pub const CLOUD_MAINT_MAX_REPAIRS: usize = 4;
 /// Maximum pending DO purges claimed per `CloudMaintenance` begin transaction.
 pub const CLOUD_MAINT_MAX_PURGES: usize = 8;
 
+/// Retry delay while an archive repair is still catching up to its frozen target (`5 s`).
+pub const CLOUD_REPAIR_PENDING_RETRY_MS: i64 = 5_000;
+/// Maximum transient repair failures (including HTTP/transport errors) before a repair ends visibly.
+pub const CLOUD_REPAIR_MAX_FAILURES: usize = 8;
+
 /// Expiry carried by a seal attempt and enforced by an upgraded `ConversationDO`.
 pub const CLOUD_SEAL_ATTEMPT_TTL_MS: i64 = 30_000;
 /// Retry interval while a seal barrier stays unclear/in progress.
@@ -703,6 +708,7 @@ sql_table_row! {
             encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
         },
         pub repair_deadline_ms: Option<i64>,
+        pub repair_failures: i64,
         pub sealed_entry_id: Option<i64>,
         pub sealed_entry_count: Option<i64>,
         pub sealed_inbox_count: Option<i64>,
@@ -1327,6 +1333,7 @@ pub fn create_cloud_conversation(
         archive_epoch: 1,
         repair_state: CloudRepairState::None,
         repair_deadline_ms: None,
+        repair_failures: 0,
         sealed_entry_id: None,
         sealed_entry_count: None,
         sealed_inbox_count: None,
@@ -2021,7 +2028,10 @@ pub fn update_cloud_conversation_meta(
             .as_deref()
             .map(|e| cut_bytes(e, MAX_CLOUD_ERROR_BYTES).to_owned());
     }
-    if let Some(archive_state) = cb.archive_state {
+    if let Some(archive_state) = cb.archive_state
+        && !(row.lifecycle_state == CloudLifecycleState::Sealed
+            && archive_state == CloudArchiveState::Ok)
+    {
         row.archive_state = archive_state;
     }
     if row.name_source == CloudNameSource::Auto
@@ -2353,6 +2363,10 @@ pub fn seal_cloud_conversation(
          SET lifecycle_state = 'sealed', \
              repair_state = 'none', \
              repair_deadline_ms = NULL, \
+             archive_state = CASE \
+                 WHEN archive_state = 'ok' AND repair_state = 'pending' THEN 'pending' \
+                 ELSE archive_state \
+             END, \
              sealed_entry_id = ?2, \
              sealed_entry_count = ?3, \
              sealed_inbox_count = ?4, \
@@ -2604,6 +2618,11 @@ pub enum BeginArchiveRepairOutcome {
         row: Box<CloudConversationRow>,
         withdrawn_session_id: String,
     },
+    /// A repair is already pending for this conversation; return it without restarting
+    /// (no new epoch, no archive withdrawal).
+    InProgress {
+        row: Box<CloudConversationRow>,
+    },
     Sealed,
     InvalidLifecycle(CloudLifecycleState),
     Deleted {
@@ -2650,6 +2669,12 @@ pub fn begin_cloud_archive_repair_tx(
         CloudLifecycleState::Active => {}
     }
 
+    if row.repair_state == CloudRepairState::Pending {
+        return Ok(BeginArchiveRepairOutcome::InProgress {
+            row: Box::new(row),
+        });
+    }
+
     if is_cloud_conv_sealing_or_releasing(tx, id)? {
         return Ok(BeginArchiveRepairOutcome::ReleaseInProgress);
     }
@@ -2665,7 +2690,9 @@ pub fn begin_cloud_archive_repair_tx(
              meta_seq = 0, \
              repair_state = 'pending', \
              repair_deadline_ms = ?3, \
+             repair_failures = 0, \
              archive_state = 'pending', \
+             last_error = NULL, \
              updated_at = ?4 \
          WHERE id = ?1 AND lifecycle_state = 'active' \
            AND NOT EXISTS (SELECT 1 FROM cloud_release_barriers WHERE conversation_id = ?1)",
@@ -2694,12 +2721,42 @@ pub fn complete_cloud_archive_repair(
         "UPDATE cloud_conversations \
          SET repair_state = 'none', \
              repair_deadline_ms = NULL, \
+             repair_failures = 0, \
              updated_at = ?3 \
          WHERE id = ?1 \
            AND lifecycle_state = 'active' \
            AND archive_epoch = ?2 \
            AND repair_state = 'pending'",
         sql_params!(id, archive_epoch, now_ms),
+    )?;
+    Ok(changed == 1)
+}
+
+/// Terminal failure for an archive repair (`RFC-010` §4.2.5): ends `repair_state = 'pending'`
+/// without adding a new `repair_state` value (the table CHECK allows only `none | pending`) by
+/// returning to `'none'` and leaving the conversation visibly `archive_state = 'desynced'` with
+/// `last_error` set, so the owner can retry with a fresh epoch.
+pub fn fail_cloud_archive_repair(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    archive_epoch: i64,
+    error: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let err_cut = cut_bytes(error, MAX_CLOUD_ERROR_BYTES);
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET repair_state = 'none', \
+             repair_deadline_ms = NULL, \
+             repair_failures = 0, \
+             archive_state = 'desynced', \
+             last_error = ?3, \
+             updated_at = ?4 \
+         WHERE id = ?1 \
+           AND lifecycle_state = 'active' \
+           AND archive_epoch = ?2 \
+           AND repair_state = 'pending'",
+        sql_params!(id, archive_epoch, err_cut, now_ms),
     )?;
     Ok(changed == 1)
 }
@@ -3048,7 +3105,20 @@ pub enum CloudRepairResult {
         conversation_id: String,
         archive_epoch: i64,
     },
+    /// Still catching up to its frozen repair target; keep `repair_state = 'pending'` and check
+    /// again soon without recording an error.
+    Pending {
+        conversation_id: String,
+        archive_epoch: i64,
+    },
+    /// Transient failure: keep pending and retry after the repair lease.
     Failed {
+        conversation_id: String,
+        archive_epoch: i64,
+        error: String,
+    },
+    /// Terminal failure: end the repair visibly as `archive_state = 'desynced'` + `last_error`.
+    FailedTerminal {
         conversation_id: String,
         archive_epoch: i64,
         error: String,
@@ -3121,24 +3191,67 @@ pub fn cloud_maintenance_commit_tx(
                     repairs_completed += 1;
                 }
             }
-            CloudRepairResult::Failed {
+            CloudRepairResult::Pending {
                 conversation_id,
                 archive_epoch,
-                error,
             } => {
-                let err_cut = cut_bytes(error, MAX_CLOUD_ERROR_BYTES);
                 tx.execute(
                     "UPDATE cloud_conversations \
-                     SET repair_deadline_ms = ?3, last_error = ?4, updated_at = ?5 \
+                     SET repair_deadline_ms = ?3, repair_failures = 0 \
                      WHERE id = ?1 AND lifecycle_state = 'active' \
                        AND archive_epoch = ?2 AND repair_state = 'pending'",
                     sql_params!(
                         conversation_id,
                         *archive_epoch,
-                        now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS),
-                        err_cut,
-                        now_ms,
+                        now_ms.saturating_add(CLOUD_REPAIR_PENDING_RETRY_MS),
                     ),
+                )?;
+            }
+            CloudRepairResult::Failed {
+                conversation_id,
+                archive_epoch,
+                error,
+            } => {
+                let failures = get_cloud_conversation(tx, conversation_id)?
+                    .map_or(1, |row| row.repair_failures.saturating_add(1));
+                if failures as usize >= CLOUD_REPAIR_MAX_FAILURES {
+                    let _ = fail_cloud_archive_repair(
+                        tx,
+                        conversation_id,
+                        *archive_epoch,
+                        error,
+                        now_ms,
+                    )?;
+                } else {
+                    let err_cut = cut_bytes(error, MAX_CLOUD_ERROR_BYTES);
+                    tx.execute(
+                        "UPDATE cloud_conversations \
+                         SET repair_deadline_ms = ?3, repair_failures = ?6, \
+                             last_error = ?4, updated_at = ?5 \
+                         WHERE id = ?1 AND lifecycle_state = 'active' \
+                           AND archive_epoch = ?2 AND repair_state = 'pending'",
+                        sql_params!(
+                            conversation_id,
+                            *archive_epoch,
+                            now_ms.saturating_add(CLOUD_REPAIR_PENDING_RETRY_MS),
+                            err_cut,
+                            now_ms,
+                            failures,
+                        ),
+                    )?;
+                }
+            }
+            CloudRepairResult::FailedTerminal {
+                conversation_id,
+                archive_epoch,
+                error,
+            } => {
+                let _ = fail_cloud_archive_repair(
+                    tx,
+                    conversation_id,
+                    *archive_epoch,
+                    error,
+                    now_ms,
                 )?;
             }
             CloudRepairResult::SkippedDisabled {

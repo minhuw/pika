@@ -925,7 +925,11 @@ async function handleFlushFailure(
 						     archive_state = 'pending',
 						     meta_dirty = 1,
 						     meta_dirty_gen = meta_dirty_gen + 1,
-						     last_error = NULL
+						     last_error = NULL,
+						     repair_target_offset = NULL,
+						     repair_target_epoch = archive_epoch,
+						     repair_target_flush_gen = flush_gen + 1,
+						     repair_target_project_failures = 0
 						 WHERE singleton = 1`,
 					);
 				});

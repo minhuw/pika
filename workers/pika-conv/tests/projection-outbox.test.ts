@@ -494,19 +494,22 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 			expect(sel.hasMore).toBe(true);
 		});
 
-		// Epoch-fenced archive-repair: epoch 2 > 1 succeeds
+		// Epoch-fenced archive-repair: epoch 2 > 1 starts, but does not report success before the
+		// frozen target entry's outbox offset is acknowledged.
 		const rep2 = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
 			scopeExtra: "2",
 			body: { sessionId: "sess-new-2", archiveEpoch: 2 },
 		});
-		expect(rep2.status).toBe(200);
+		expect(rep2.status).toBe(409);
+		expect(((await rep2.json()) as { error: string }).error).toBe("archive_repair_in_progress");
 
-		// Same epoch + same sessionId -> idempotent 200
+		// Same epoch + same sessionId -> still running (idempotent, does not restart)
 		const rep2Same = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
 			scopeExtra: "2",
 			body: { sessionId: "sess-new-2", archiveEpoch: 2 },
 		});
-		expect(rep2Same.status).toBe(200);
+		expect(rep2Same.status).toBe(409);
+		expect(((await rep2Same.json()) as { error: string }).error).toBe("archive_repair_in_progress");
 
 		// Same epoch + different sessionId -> 409
 		const rep2Diff = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
@@ -537,6 +540,329 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 				},
 			},
 		});
-		await runDurableObjectAlarm(stub);
+		let caughtUp = false;
+		for (let i = 0; i < 30 && !caughtUp; i++) {
+			await runDurableObjectAlarm(stub);
+			const check = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+				scopeExtra: "2",
+				body: { sessionId: "sess-new-2", archiveEpoch: 2 },
+			});
+			if (check.status === 200) {
+				expect(((await check.json()) as { repairCaughtUp: boolean }).repairCaughtUp).toBe(true);
+				caughtUp = true;
+			} else {
+				expect(check.status).toBe(409);
+			}
+		}
+		expect(caughtUp).toBe(true);
+	});
+});
+
+
+describe("Archive repair target completion and terminal failure", () => {
+	beforeEach(async () => {
+		await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/reset", { method: "POST" });
+	});
+
+	it("reports success only after the target offset is acknowledged and ends in a retryable failed state", async () => {
+		const uid = "alice";
+		const convId = "cc_repair_target_01";
+		await initConv(uid, convId, "nonce-outbox-1");
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+
+		await runInDurableObject(stub, async (_i, state) => {
+			const db = new DurableObjectSqliteDatabase(
+				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
+			);
+			for (const id of [1, 2]) {
+				await db.run(
+					`INSERT INTO pi_entries (id, conversation_id, head, commit_seq, record) VALUES (?, 1, NULL, ?, ?)`,
+					id,
+					id,
+					JSON.stringify({
+						id,
+						conversationId: 1,
+						kind: "pi.user",
+						model: [{ role: "user", content: `entry ${id}`, timestamp: 1 }],
+					}),
+				);
+			}
+		});
+
+		const first = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-v2", archiveEpoch: 2 },
+		});
+		expect(first.status).toBe(409);
+		expect(((await first.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+
+		const readTarget = () =>
+			runInDurableObject(stub, async (_i, state) => {
+				const row = state.storage.sql
+					.exec(
+						`SELECT session_id, archive_epoch, flush_gen, repair_target_entry_id, repair_target_offset, repair_target_epoch, archive_state, last_error
+						 FROM host_meta WHERE singleton = 1`,
+					)
+					.toArray()[0] as Record<string, unknown>;
+				return row;
+			});
+		const before = await readTarget();
+		expect(before.session_id).toBe("sess-rep-v2");
+		expect(before.archive_epoch).toBe(2);
+		expect(before.repair_target_entry_id).toBe(2);
+
+		// Second click returns the running repair without restarting it (same epoch/session/target).
+		const second = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-v2", archiveEpoch: 2 },
+		});
+		expect(second.status).toBe(409);
+		expect(((await second.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		const afterSecond = await readTarget();
+		expect(afterSecond.session_id).toBe("sess-rep-v2");
+		expect(afterSecond.archive_epoch).toBe(2);
+		expect(afterSecond.repair_target_entry_id).toBe(2);
+
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: "nonce-outbox-1",
+					configRevision: 1,
+					archiveEpoch: 2,
+					sessionId: "sess-rep-v2",
+					dataAccessMode: "unrestricted",
+				},
+			},
+		});
+
+		let caughtUp = false;
+		for (let i = 0; i < 20 && !caughtUp; i++) {
+			await runDurableObjectAlarm(stub);
+			const check = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+				scopeExtra: "2",
+				body: { sessionId: "sess-rep-v2", archiveEpoch: 2 },
+			});
+			if (check.status === 200) {
+				expect(((await check.json()) as { repairCaughtUp: boolean }).repairCaughtUp).toBe(true);
+				caughtUp = true;
+			} else {
+				expect(check.status).toBe(409);
+			}
+		}
+		expect(caughtUp).toBe(true);
+
+		// Ongoing writes after the target do not change the frozen target or undo completion.
+		await runInDurableObject(stub, async (_i, state) => {
+			const db = new DurableObjectSqliteDatabase(
+				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
+			);
+			await db.run(
+				`INSERT INTO pi_entries (id, conversation_id, head, commit_seq, record) VALUES (3, 1, NULL, 3, ?)`,
+				JSON.stringify({
+					id: 3,
+					conversationId: 1,
+					kind: "pi.user",
+					model: [{ role: "user", content: "later", timestamp: 2 }],
+				}),
+			);
+		});
+		const stillCaughtUp = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-v2", archiveEpoch: 2 },
+		});
+		expect(stillCaughtUp.status).toBe(200);
+
+		// A missing offset whose projection already passed the frozen target is recovered from the
+		// watermark instead of stalling forever.
+		await runInDurableObject(stub, async (_i, state) => {
+			state.storage.sql
+				.exec(
+					`UPDATE host_archive_watermarks SET acked_offset = next_byte_offset WHERE singleton = 1;
+					 UPDATE host_meta
+					 SET repair_target_entry_id = 2, repair_target_offset = NULL,
+					     repair_target_epoch = 2, repair_target_flush_gen = flush_gen,
+					     projected_entry_id = 99, archive_state = 'ok', last_error = NULL
+					 WHERE singleton = 1`,
+				)
+				.toArray();
+		});
+		const recovered = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-v2", archiveEpoch: 2 },
+		});
+		expect(recovered.status).toBe(200);
+		expect(((await recovered.json()) as { repairCaughtUp: boolean }).repairCaughtUp).toBe(true);
+		expect((await readTarget()).repair_target_offset).not.toBeNull();
+
+		// An epoch change refreezes the target entry instead of keeping an old zero target.
+		await runInDurableObject(stub, async (_i, state) => {
+			state.storage.sql
+				.exec(
+					`UPDATE host_meta
+					 SET archive_epoch = 3, session_id = 'sess-rep-v3',
+					     repair_target_entry_id = 0, repair_target_offset = 0,
+					     repair_target_epoch = 2, repair_target_flush_gen = flush_gen,
+					     projected_entry_id = 0, archive_state = 'pending', last_error = NULL
+					 WHERE singleton = 1`,
+				)
+				.toArray();
+		});
+		const refrozen = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "3",
+			body: { sessionId: "sess-rep-v3", archiveEpoch: 3 },
+		});
+		expect(refrozen.status).toBe(409);
+		expect(((await refrozen.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		const refrozenRow = await readTarget();
+		expect(refrozenRow.repair_target_entry_id).toBe(3);
+		expect(refrozenRow.repair_target_epoch).toBe(3);
+
+		// A new repair epoch that cannot finish because the archive desynced ends visibly failed.
+		const epoch3 = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "3",
+			body: { sessionId: "sess-rep-v3", archiveEpoch: 3 },
+		});
+		expect(epoch3.status).toBe(409);
+		expect(((await epoch3.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		await runInDurableObject(stub, async (_i, state) => {
+			state.storage.sql
+				.exec(`UPDATE host_meta SET archive_state = 'desynced', last_error = 'stream_deleted_on_server' WHERE singleton = 1`)
+				.toArray();
+		});
+		const failed = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "3",
+			body: { sessionId: "sess-rep-v3", archiveEpoch: 3 },
+		});
+		expect(failed.status).toBe(409);
+		const failedBody = (await failed.json()) as { error: string; message?: string };
+		expect(failedBody.error).toBe("archive_repair_failed");
+		const failedRow = await readTarget();
+		expect(failedRow.archive_state).toBe("desynced");
+		expect(String(failedRow.last_error ?? "")).toContain("archive_repair_failed");
+
+		// Owner can retry with a fresh epoch.
+		const retry = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "4",
+			body: { sessionId: "sess-rep-v4", archiveEpoch: 4 },
+		});
+		expect(retry.status).toBe(409);
+		expect(((await retry.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		const retryRow = await readTarget();
+		expect(retryRow.archive_epoch).toBe(4);
+		expect(retryRow.session_id).toBe("sess-rep-v4");
+		expect(retryRow.archive_state).not.toBe("desynced");
+	});
+
+	it("ends a repair after eight ingest 503 alarms and completes a fresh epoch", async () => {
+		const uid = "alice";
+		const convId = "cc_repair_503_01";
+		await initConv(uid, convId, "nonce-repair-503");
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+		await runInDurableObject(stub, async (_i, state) => {
+			const db = new DurableObjectSqliteDatabase(
+				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
+			);
+			for (const id of [1, 2]) {
+				await db.run(
+					`INSERT INTO pi_entries (id, conversation_id, head, commit_seq, record) VALUES (?, 1, NULL, ?, ?)`,
+					id,
+					id,
+					JSON.stringify({
+						id,
+						conversationId: 1,
+						kind: "pi.user",
+						model: [{ role: "user", content: `entry ${id}`, timestamp: 1 }],
+					}),
+				);
+			}
+		});
+		const first = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-503-v2", archiveEpoch: 2 },
+		});
+		expect(first.status).toBe(409);
+		expect(((await first.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: "nonce-repair-503",
+					configRevision: 1,
+					archiveEpoch: 2,
+					sessionId: "sess-rep-503-v2",
+					dataAccessMode: "unrestricted",
+				},
+			},
+			ingestBatchDefault: { status: 503, body: { error: "mem_pool_busy" }, headers: { "retry-after": "0" } },
+		});
+		const clearRetry = () =>
+			runInDurableObject(stub, async (_i, state) => {
+				state.storage.sql
+					.exec(`UPDATE host_meta SET next_archive_retry_at = 0 WHERE singleton = 1`)
+					.toArray();
+			});
+		const readRetries = () =>
+			runInDurableObject(stub, async (_i, state) => {
+				const row = state.storage.sql
+					.exec(`SELECT archive_retry_attempts AS n FROM host_meta WHERE singleton = 1`)
+					.toArray()[0] as { n?: number } | undefined;
+				return Number(row?.n ?? 0);
+			});
+		let retries = 0;
+		for (let i = 0; i < 40 && retries < 8; i++) {
+			await clearRetry();
+			await runDurableObjectAlarm(stub);
+			retries = await readRetries();
+		}
+		expect(retries).toBeGreaterThanOrEqual(8);
+		const failed = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "2",
+			body: { sessionId: "sess-rep-503-v2", archiveEpoch: 2 },
+		});
+		expect(failed.status).toBe(409);
+		expect(((await failed.json()) as { error: string }).error).toBe("archive_repair_failed");
+
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: "nonce-repair-503",
+					configRevision: 1,
+					archiveEpoch: 3,
+					sessionId: "sess-rep-503-v3",
+					dataAccessMode: "unrestricted",
+				},
+			},
+			ingestBatchDefault: null,
+		});
+		const fresh = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+			scopeExtra: "3",
+			body: { sessionId: "sess-rep-503-v3", archiveEpoch: 3 },
+		});
+		expect(fresh.status).toBe(409);
+		expect(((await fresh.json()) as { error: string }).error).toBe("archive_repair_in_progress");
+		let caught = false;
+		for (let i = 0; i < 30 && !caught; i++) {
+			await clearRetry();
+			await runDurableObjectAlarm(stub);
+			const check = await signedFetch(uid, convId, "POST", "/__internal/archive-repair", {
+				scopeExtra: "3",
+				body: { sessionId: "sess-rep-503-v3", archiveEpoch: 3 },
+			});
+			if (check.status === 200) {
+				expect(((await check.json()) as { repairCaughtUp: boolean }).repairCaughtUp).toBe(true);
+				caught = true;
+			} else {
+				expect(check.status).toBe(409);
+			}
+		}
+		expect(caught).toBe(true);
 	});
 });

@@ -1451,23 +1451,24 @@ pub(crate) mod wasm {
         CloudConvPauseCutoffAckRpcResp, CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq,
         CloudConvToolRpcReq,
         CloudConvReleaseRpcResp, CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp,
-        CloudConvRepairCompleteRpcReq, CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq,
+        CloudConvRepairCompleteRpcReq, CloudConvRepairCompleteRpcResp,
+        CloudConvRepairFailedRpcReq, CloudConvRepairFailedRpcResp, CloudConvSealRpcReq,
         CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp,
         CloudConvWaitsRpcReq, CloudDoRpcResult, CloudMagpieCredsResp, CloudMaintBeginRpcReq,
         CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudModelSourcesResp,
         MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, build_cloud_magpie_quota_response,
         build_cloud_models_response, check_config_sync_upstream_result, is_cloud_purge_confirmed,
-        classify_conv_status_for_seal_barrier_reconcile, merge_cloud_conv_status,
-        normalize_direct_provider_models_list, normalize_magpie_models_list,
-        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-        SealBarrierReconcileProbe,
+        classify_conv_archive_repair_response, classify_conv_status_for_seal_barrier_reconcile,
+        merge_cloud_conv_status, normalize_direct_provider_models_list,
+        normalize_magpie_models_list, parse_cloud_memory_create_body,
+        parse_conv_do_upstream_error, ConvRepairResponseOutcome, SealBarrierReconcileProbe,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
-        CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
-        CloudPurgeResult, CloudRepairResult, CloudSealManifest, ReleaseBarrierDisposition,
-        release_barrier_disposition_after_conv_error,
+        CloudArchiveState, CloudLifecycleState, CloudMaintenanceBegin,
+        CloudMaintenanceCommitOutcome, CloudPurgeResult, CloudRepairResult, CloudSealManifest,
+        ReleaseBarrierDisposition, release_barrier_disposition_after_conv_error,
         release_barrier_disposition_after_finish_error,
     };
     use pika_core::policy::TriggerKind;
@@ -2753,6 +2754,7 @@ pub(crate) mod wasm {
                         sealed_entry_count: begin.conversation.sealed_entry_count.unwrap_or(0),
                         sealed_inbox_count: begin.conversation.sealed_inbox_count.unwrap_or(0),
                         sealed_sha256: begin.conversation.sealed_sha256.unwrap_or_default(),
+                        archive_incomplete: begin.conversation.archive_state != CloudArchiveState::Ok,
                     };
                     return json_resp(200, req_id, Vec::new(), &already);
                 }
@@ -2869,7 +2871,7 @@ pub(crate) mod wasm {
                     "archiveState": began.archive_state,
                 });
 
-                if let Ok((st, _)) = call_pika_conv_json(
+                let res = call_pika_conv_json(
                     env,
                     cfg,
                     uid,
@@ -2885,28 +2887,39 @@ pub(crate) mod wasm {
                     Some(CLOUD_MAINT_CALL_TIMEOUT),
                     32 * 1024,
                 )
+                .await;
+                match settle_conv_archive_repair(
+                    stub,
+                    uid,
+                    req_id,
+                    conv_id,
+                    began.archive_epoch,
+                    res,
+                )
                 .await
-                    && (200..300).contains(&st)
-                    && let Ok(done) = call_do_cloud_rpc::<_, CloudConvRepairCompleteRpcResp>(
-                        stub,
-                        uid,
-                        req_id,
-                        "/__internal/cloud-conv-repair-complete",
-                        &CloudConvRepairCompleteRpcReq {
-                            id: conv_id.to_owned(),
-                            archive_epoch: began.archive_epoch,
-                        },
-                        32 * 1024,
-                    )
-                    .await
                 {
-                    result_val = json!({
-                        "id": done.id,
-                        "sessionId": done.session_id,
-                        "archiveEpoch": done.archive_epoch,
-                        "repairState": done.repair_state,
-                        "archiveState": done.archive_state,
-                    });
+                    ConvRepairSettlement::Completed(done) => {
+                        result_val = json!({
+                            "id": done.id,
+                            "sessionId": done.session_id,
+                            "archiveEpoch": done.archive_epoch,
+                            "repairState": done.repair_state,
+                            "archiveState": done.archive_state,
+                        });
+                    }
+                    ConvRepairSettlement::Pending => {}
+                    ConvRepairSettlement::FailedTerminal(error) => {
+                        return api_err_resp(
+                            ApiError::new(409, "archive_repair_failed").with_message(error),
+                            req_id,
+                        );
+                    }
+                    ConvRepairSettlement::Error(error) => {
+                        return api_err_resp(
+                            ApiError::new(502, "cloud_archive_repair_failed").with_message(error),
+                            req_id,
+                        );
+                    }
                 }
 
                 json_resp(200, req_id, Vec::new(), &result_val)
@@ -3580,6 +3593,67 @@ pub(crate) mod wasm {
         }
 
         json_resp(200, req_id, Vec::new(), &released)
+    }
+
+    enum ConvRepairSettlement {
+        Completed(CloudConvRepairCompleteRpcResp),
+        Pending,
+        FailedTerminal(String),
+        Error(String),
+    }
+
+    /// Classifies a `ConversationDO POST /__internal/archive-repair` result and performs the
+    /// shared PikaDO settlement (complete on caught-up, terminal failure on failed).
+    async fn settle_conv_archive_repair(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        conv_id: &str,
+        archive_epoch: i64,
+        result: std::result::Result<(u16, Vec<u8>), ApiError>,
+    ) -> ConvRepairSettlement {
+        let probe = match result {
+            Ok((st, bytes)) => classify_conv_archive_repair_response(st, &bytes),
+            Err(api) => ConvRepairResponseOutcome::Error(format!("{}: {}", api.code, api.message)),
+        };
+        match probe {
+            ConvRepairResponseOutcome::CaughtUp => {
+                match call_do_cloud_rpc::<_, CloudConvRepairCompleteRpcResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-conv-repair-complete",
+                    &CloudConvRepairCompleteRpcReq {
+                        id: conv_id.to_owned(),
+                        archive_epoch,
+                    },
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(done) => ConvRepairSettlement::Completed(done),
+                    Err(api) => ConvRepairSettlement::Error(format!("{}: {}", api.code, api.message)),
+                }
+            }
+            ConvRepairResponseOutcome::InProgress => ConvRepairSettlement::Pending,
+            ConvRepairResponseOutcome::FailedTerminal(error) => {
+                let _ = call_do_cloud_rpc::<_, CloudConvRepairFailedRpcResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-conv-repair-failed",
+                    &CloudConvRepairFailedRpcReq {
+                        id: conv_id.to_owned(),
+                        archive_epoch,
+                        error: error.clone(),
+                    },
+                    32 * 1024,
+                )
+                .await;
+                ConvRepairSettlement::FailedTerminal(error)
+            }
+            ConvRepairResponseOutcome::Error(error) => ConvRepairSettlement::Error(error),
+        }
     }
 
     /// Reads `ConversationDO /status` to reconcile a held `mode = 'seal'` barrier without ever
@@ -5739,7 +5813,7 @@ pub(crate) mod wasm {
             stream::iter(begin.repairs)
                 .map(|r| async move {
                     let epoch_str = r.archive_epoch.to_string();
-                    match call_pika_conv_json(
+                    let res = call_pika_conv_json(
                         env,
                         cfg_ref,
                         uid,
@@ -5755,22 +5829,43 @@ pub(crate) mod wasm {
                         Some(CLOUD_MAINT_CALL_TIMEOUT),
                         32 * 1024,
                     )
+                    .await;
+                    match settle_conv_archive_repair(
+                        stub,
+                        uid,
+                        req_id,
+                        &r.conversation_id,
+                        r.archive_epoch,
+                        res,
+                    )
                     .await
                     {
-                        Ok((st, _)) if (200..300).contains(&st) => CloudRepairResult::Completed {
+                        ConvRepairSettlement::Completed(_) => CloudRepairResult::Completed {
                             conversation_id: r.conversation_id,
                             archive_epoch: r.archive_epoch,
                         },
-                        Ok((st, bytes)) => CloudRepairResult::Failed {
+                        ConvRepairSettlement::Pending => CloudRepairResult::Pending {
                             conversation_id: r.conversation_id,
                             archive_epoch: r.archive_epoch,
-                            error: format!("HTTP {st}: {}", String::from_utf8_lossy(&bytes)),
                         },
-                        Err(api) => CloudRepairResult::Failed {
-                            conversation_id: r.conversation_id,
-                            archive_epoch: r.archive_epoch,
-                            error: format!("{}: {}", api.code, api.message),
-                        },
+                        ConvRepairSettlement::FailedTerminal(error) => {
+                            CloudRepairResult::FailedTerminal {
+                                conversation_id: r.conversation_id,
+                                archive_epoch: r.archive_epoch,
+                                error,
+                            }
+                        }
+                        ConvRepairSettlement::Error(error) => {
+                            console_warn!(
+                                "archive repair for {} ended with HTTP error: {error}",
+                                r.conversation_id
+                            );
+                            CloudRepairResult::Failed {
+                                conversation_id: r.conversation_id,
+                                archive_epoch: r.archive_epoch,
+                                error,
+                            }
+                        }
                     }
                 })
                 .buffer_unordered(4)

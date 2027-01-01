@@ -187,7 +187,13 @@ pub fn merge_cloud_conv_status(detail: &mut Value, status_val: &Value) {
     {
         dst.insert("status".to_owned(), Value::String(st.to_owned()));
     }
-    if let Some(last_err) = src.get("lastError")
+    let preserve_repair_error = dst.get("archiveState").and_then(Value::as_str) == Some("desynced")
+        && dst
+            .get("lastError")
+            .and_then(Value::as_str)
+            .is_some_and(|e| !e.trim().is_empty());
+    if !preserve_repair_error
+        && let Some(last_err) = src.get("lastError")
         && (last_err.is_null() || last_err.is_string())
     {
         dst.insert("lastError".to_owned(), last_err.clone());
@@ -203,6 +209,68 @@ pub fn merge_cloud_conv_status(detail: &mut Value, status_val: &Value) {
             dst.insert(key.to_owned(), v.clone());
         }
     }
+}
+
+/// Outcome of `ConversationDO POST /__internal/archive-repair`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConvRepairResponseOutcome {
+    /// Archive caught up to the frozen repair target (new `ConversationDO` reports `repairCaughtUp`).
+    CaughtUp,
+    /// Still catching up.
+    InProgress,
+    /// Terminal failure; the owner can retry with a fresh epoch.
+    FailedTerminal(String),
+    /// Unexpected response/error.
+    Error(String),
+}
+
+/// Classifies `ConversationDO POST /__internal/archive-repair` fail-closed: only HTTP 200 with an
+/// explicit `repairCaughtUp: true` proves completion. HTTP 409 `archive_repair_in_progress` is
+/// pending; `archive_repair_failed` is terminal.
+pub fn classify_conv_archive_repair_response(status: u16, body: &[u8]) -> ConvRepairResponseOutcome {
+    let val = serde_json::from_slice::<Value>(body).ok();
+    let code = val
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let message = val
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if status == 200 {
+        let caught_up = val
+            .as_ref()
+            .and_then(|v| v.get("repairCaughtUp"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return if caught_up {
+            ConvRepairResponseOutcome::CaughtUp
+        } else {
+            ConvRepairResponseOutcome::Error("HTTP 200 without repairCaughtUp: true".to_owned())
+        };
+    }
+    if status == 409 && code == "archive_repair_in_progress" {
+        return ConvRepairResponseOutcome::InProgress;
+    }
+    if status == 409 && code == "archive_repair_failed" {
+        let detail = if message.is_empty() {
+            "archive_repair_failed".to_owned()
+        } else {
+            message
+        };
+        return ConvRepairResponseOutcome::FailedTerminal(detail);
+    }
+    let detail = match (code, message.is_empty()) {
+        ("", true) => format!("HTTP {status}"),
+        ("", false) => format!("HTTP {status}: {message}"),
+        (_, true) => format!("HTTP {status}: {code}"),
+        (_, false) => format!("HTTP {status}: {code}: {message}"),
+    };
+    ConvRepairResponseOutcome::Error(detail)
 }
 
 /// Result of reading `ConversationDO GET /status` to reconcile a `mode = 'seal'` barrier whose
@@ -3506,6 +3574,10 @@ pub struct CloudConvSealRpcResp {
     pub sealed_entry_count: i64,
     pub sealed_inbox_count: i64,
     pub sealed_sha256: String,
+    /// `true` when the archive mirror had not caught up (or was desynced/pending) at seal time;
+    /// seal still succeeds because the exact history is sealed and delete withdraws the archive.
+    #[serde(default)]
+    pub archive_incomplete: bool,
 }
 
 pub fn do_cloud_conv_seal<M: Meta>(
@@ -3532,6 +3604,7 @@ pub fn do_cloud_conv_seal<M: Meta>(
     match outcome {
         SealCloudConversationOutcome::Sealed(row)
         | SealCloudConversationOutcome::AlreadySealed(row) => {
+            let archive_incomplete = row.archive_state != CloudArchiveState::Ok;
             CloudDoRpcResult::ok(CloudConvSealRpcResp {
                 id: row.id,
                 lifecycle_state: CloudLifecycleState::Sealed,
@@ -3545,6 +3618,7 @@ pub fn do_cloud_conv_seal<M: Meta>(
                 sealed_sha256: row
                     .sealed_sha256
                     .unwrap_or_else(|| req.manifest.sealed_sha256.clone()),
+                archive_incomplete,
             })
         }
         SealCloudConversationOutcome::ManifestConflict(_) => CloudDoRpcResult::err(
@@ -3630,7 +3704,8 @@ pub fn do_cloud_conv_repair_begin<M: Meta>(
     };
 
     match outcome {
-        BeginArchiveRepairOutcome::Started { row, .. } => {
+        BeginArchiveRepairOutcome::Started { row, .. }
+        | BeginArchiveRepairOutcome::InProgress { row } => {
             CloudDoRpcResult::ok(CloudConvRepairBeginRpcResp {
                 id: row.id,
                 session_id: row.session_id,
@@ -3709,6 +3784,67 @@ pub fn do_cloud_conv_repair_complete<M: Meta>(
             archive_epoch: row.archive_epoch,
             repair_state: row.repair_state,
             archive_state: row.archive_state,
+        }),
+        Ok((_, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairFailedRpcReq {
+    pub id: String,
+    pub archive_epoch: i64,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairFailedRpcResp {
+    pub failed: bool,
+    pub id: String,
+    pub session_id: String,
+    pub archive_epoch: i64,
+    pub repair_state: CloudRepairState,
+    pub archive_state: CloudArchiveState,
+    pub last_error: Option<String>,
+}
+
+/// Ends an archive repair terminally (`repair_state = 'none'`, `archive_state = 'desynced'`,
+/// `last_error` set) so the owner sees the failure and can retry with a fresh epoch.
+pub fn do_cloud_conv_repair_failed<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudConvRepairFailedRpcReq,
+) -> CloudDoRpcResult<CloudConvRepairFailedRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let error = req.error.trim();
+    let error = if error.is_empty() {
+        "archive_repair_failed"
+    } else {
+        error
+    };
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let failed =
+            catalog::fail_cloud_archive_repair(&mut t, &req.id, req.archive_epoch, error, now_ms)?;
+        let row = catalog::get_cloud_conversation(&t, &req.id)?;
+        Ok((failed, row))
+    });
+    match res {
+        Ok((failed, Some(row))) => CloudDoRpcResult::ok(CloudConvRepairFailedRpcResp {
+            failed,
+            id: row.id,
+            session_id: row.session_id,
+            archive_epoch: row.archive_epoch,
+            repair_state: row.repair_state,
+            archive_state: row.archive_state,
+            last_error: row.last_error,
         }),
         Ok((_, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
         Err(e) => CloudDoRpcResult::err(

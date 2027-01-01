@@ -35,6 +35,7 @@ use pika_backend::split_rpc::{
     parse_cloud_memory_create_body, parse_conv_do_upstream_error,
     parse_conv_status_active_context_tokens, worker_execute_sweep_gc,
     classify_conv_status_for_seal_barrier_reconcile, SealBarrierReconcileProbe,
+    classify_conv_archive_repair_response, ConvRepairResponseOutcome,
     worker_prepare_ingest_for_caller,
 };
 use pika_backend::vault::{
@@ -4459,4 +4460,172 @@ fn seal_barrier_reconcile_classifier_is_fail_closed() {
         classify_conv_status_for_seal_barrier_reconcile(conv, Ok((200, &mismatch))),
         SealBarrierReconcileProbe::Unclear(_)
     ));
+}
+
+
+#[test]
+fn archive_repair_response_classifier_requires_explicit_caught_up() {
+    let body = |v: serde_json::Value| v.to_string().into_bytes();
+    let caught = body(json!({"ok": true, "repairCaughtUp": true}));
+    assert_eq!(
+        classify_conv_archive_repair_response(200, &caught),
+        ConvRepairResponseOutcome::CaughtUp
+    );
+    // A 200 without the explicit marker is not proof of completion.
+    let old_ok = body(json!({"ok": true, "sessionId": "s", "archiveEpoch": 2}));
+    assert!(matches!(
+        classify_conv_archive_repair_response(200, &old_ok),
+        ConvRepairResponseOutcome::Error(_)
+    ));
+    let in_progress = body(json!({"error": "archive_repair_in_progress", "message": "catching up"}));
+    assert_eq!(
+        classify_conv_archive_repair_response(409, &in_progress),
+        ConvRepairResponseOutcome::InProgress
+    );
+    let failed = body(json!({"error": "archive_repair_failed", "message": "archive_repair_failed:stream_deleted_on_server"}));
+    assert_eq!(
+        classify_conv_archive_repair_response(409, &failed),
+        ConvRepairResponseOutcome::FailedTerminal(
+            "archive_repair_failed:stream_deleted_on_server".to_owned()
+        )
+    );
+    assert!(matches!(
+        classify_conv_archive_repair_response(503, b"unavailable"),
+        ConvRepairResponseOutcome::Error(_)
+    ));
+}
+
+#[test]
+fn seal_keeps_archive_incomplete_through_meta_and_repeated_seal() {
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-repair-test-123".to_owned()),
+            clear_api_key: false,
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            name: Some("Repair Seal Test".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    let conv_id = init_conv.id.clone();
+    do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+    let repair = do_cloud_conv_repair_begin(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &h.id_gen,
+        &CloudConvRepairBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    let manifest = CloudSealManifest {
+        sealed_entry_id: 1,
+        sealed_entry_count: 1,
+        sealed_inbox_count: 0,
+        sealed_sha256: "c".repeat(64),
+    };
+    let first = do_cloud_conv_seal(
+        &h.meta,
+        &h.clock,
+        &CloudConvSealRpcReq {
+            id: conv_id.clone(),
+            manifest: manifest.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(first.archive_incomplete);
+    // A later meta callback reporting ok must not clear the sealed row's incomplete archive.
+    let meta = do_cloud_conv_meta(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &CloudConvMetaRpcReq {
+            id: conv_id.clone(),
+            archive_epoch: repair.archive_epoch,
+            meta_seq: 1,
+            status: None,
+            last_error: None,
+            archive_state: Some(catalog::CloudArchiveState::Ok),
+            auto_name: None,
+            last_turn_at: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(meta["ok"], true);
+    let repeated = do_cloud_conv_seal(
+        &h.meta,
+        &h.clock,
+        &CloudConvSealRpcReq {
+            id: conv_id,
+            manifest,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(repeated.archive_incomplete);
+}
+
+
+#[test]
+fn merge_cloud_conv_status_keeps_repair_failure_reason() {
+    let mut detail = json!({
+        "id": "cc_repair_err",
+        "archiveState": "desynced",
+        "lastError": "HTTP 503: mem_pool_busy"
+    });
+    let status = json!({
+        "status": "idle",
+        "lastError": "projector_failed:projection_failed",
+        "usage": {"totalTokens": 1}
+    });
+    pika_backend::split_rpc::merge_cloud_conv_status(&mut detail, &status);
+    assert_eq!(detail["lastError"], "HTTP 503: mem_pool_busy");
+    assert_eq!(detail["usage"]["totalTokens"], 1);
+
+    let mut healthy = json!({"id": "cc_ok", "archiveState": "ok", "lastError": null});
+    pika_backend::split_rpc::merge_cloud_conv_status(&mut healthy, &status);
+    assert_eq!(healthy["lastError"], "projector_failed:projection_failed");
 }

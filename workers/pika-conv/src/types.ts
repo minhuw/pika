@@ -462,6 +462,11 @@ export interface HostMetaRow {
 	bot_budget_recorded_turn: number;
 	bot_budget_recorded_usd_micros: number;
 	bot_usage_reconcile_pending: number;
+	repair_target_entry_id: number | null;
+	repair_target_offset: number | null;
+	repair_target_epoch: number | null;
+	repair_target_flush_gen: number | null;
+	repair_target_project_failures: number;
 }
 
 export interface HostApprovalRow {

@@ -1721,7 +1721,8 @@ mod wasm_do {
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvLatchRpcReq, CloudConvListRpcReq,
         CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPauseCutoffAckRpcReq,
         CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq, CloudConvRepairBeginRpcReq,
-        CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
+        CloudConvRepairCompleteRpcReq, CloudConvRepairFailedRpcReq, CloudConvSealRpcReq,
+        CloudConvSyncPurgeDoneRpcReq,
         CloudConvNodeTurnVerifyRpcReq, CloudConvToolRpcReq, CloudConvWaitAction,
         CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq, CloudDoRpcError,
         CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq,
@@ -1739,7 +1740,7 @@ mod wasm_do {
         do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
         do_cloud_conv_patch, do_cloud_conv_pause_cutoff_ack, do_cloud_conv_policy_decision,
         do_cloud_conv_node_turn_verify, do_cloud_conv_release, do_cloud_conv_repair_begin,
-        do_cloud_conv_repair_complete, do_cloud_conv_tool,
+        do_cloud_conv_repair_complete, do_cloud_conv_repair_failed, do_cloud_conv_tool,
         do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_conv_wait_settle,
         do_cloud_conv_waits, do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
         do_cloud_maint_defer_disabled, do_cloud_model_sources, do_commit_batch,
@@ -2839,6 +2840,11 @@ mod wasm_do {
                 "/__internal/cloud-conv-repair-complete" => {
                     let parsed: CloudConvRepairCompleteRpcReq = parse_rpc!(&body);
                     let resp = do_cloud_conv_repair_complete(meta, &clock, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-repair-failed" => {
+                    let parsed: CloudConvRepairFailedRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_repair_failed(meta, &clock, &parsed);
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-delete" => {

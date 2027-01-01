@@ -612,6 +612,17 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                 && withdrawn_session_id == "s_b"
     ));
     assert!(meta.read(|r| catalog::is_cloud_session_withdrawn(r, "s_b")).unwrap());
+    // A second click while repair is pending returns the running repair (same epoch/session)
+    // without withdrawing the new stream or bumping the epoch.
+    let rep_again = meta
+        .tx(|tx| Ok(catalog::begin_cloud_archive_repair_tx(tx, &cfg, uid, "cc_b", "s_b_ignored", 5_050)?))
+        .unwrap();
+    assert!(matches!(
+        rep_again,
+        BeginArchiveRepairOutcome::InProgress { ref row }
+            if row.session_id == "s_b_v2" && row.archive_epoch == 2
+    ));
+    assert!(!meta.read(|r| catalog::is_cloud_session_withdrawn(r, "s_b_v2")).unwrap());
     assert!(!meta.tx(|tx| catalog::complete_cloud_archive_repair(tx, "cc_b", 1, 5_100)).unwrap());
     assert!(meta.tx(|tx| catalog::complete_cloud_archive_repair(tx, "cc_b", 2, 5_100)).unwrap());
 
@@ -3151,4 +3162,295 @@ fn seal_barrier_reconciles_by_age_with_bounded_backoff_and_never_writes_deadline
         final_barrier.expires_at_ms,
         Some(later + catalog::CLOUD_SEAL_RECONCILE_RETRY_MS)
     );
+}
+
+
+#[test]
+fn cloud_repair_pending_keeps_pending_and_terminal_failure_ends_visibly_retryable() {
+    let h = CoreHarness::new().with_uid_device("u1", "node-1");
+    let cfg = h.cfg.clone();
+    let t0 = 20_000i64;
+    h.meta
+        .tx(|tx| {
+            catalog::create_cloud_conversation(
+                tx,
+                &make_create_params("cc_rep_fail", "s_rep_fail", t0 + 60_000),
+                t0,
+            )?;
+            catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_fail",
+                "nonce_cc_rep_fail",
+                t0 + 1,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let epoch = match h
+        .meta
+        .tx(|tx| {
+            Ok(catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_fail",
+                "s_rep_fail_v2",
+                t0 + 2,
+            )?)
+        })
+        .unwrap()
+    {
+        BeginArchiveRepairOutcome::Started { row, .. } => row.archive_epoch,
+        other => panic!("expected Started, got {other:?}"),
+    };
+
+    // Pending result keeps repair_state = 'pending' and shortens the retry deadline without error.
+    let outcome = h
+        .meta
+        .tx(|tx| {
+            catalog::cloud_maintenance_commit_tx(
+                tx,
+                &[CloudRepairResult::Pending {
+                    conversation_id: "cc_rep_fail".into(),
+                    archive_epoch: epoch,
+                }],
+                &[],
+                t0 + 10_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(outcome.repairs_completed, 0);
+    let pending = h
+        .meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_rep_fail"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.repair_state, CloudRepairState::Pending);
+    assert_eq!(
+        pending.repair_deadline_ms,
+        Some(t0 + 10_000 + catalog::CLOUD_REPAIR_PENDING_RETRY_MS)
+    );
+    assert!(pending.last_error.is_none());
+
+    // Terminal failure ends pending -> none with a visible desynced archive + last_error, and a
+    // fresh epoch can retry.
+    h.meta
+        .tx(|tx| {
+            catalog::cloud_maintenance_commit_tx(
+                tx,
+                &[CloudRepairResult::FailedTerminal {
+                    conversation_id: "cc_rep_fail".into(),
+                    archive_epoch: epoch,
+                    error: "archive_repair_failed:stream_deleted_on_server".into(),
+                }],
+                &[],
+                t0 + 20_000,
+            )
+        })
+        .unwrap();
+    let failed = h
+        .meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_rep_fail"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.repair_state, CloudRepairState::None);
+    assert_eq!(failed.repair_deadline_ms, None);
+    assert_eq!(failed.archive_state, CloudArchiveState::Desynced);
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("archive_repair_failed:stream_deleted_on_server")
+    );
+    let retry = h
+        .meta
+        .tx(|tx| {
+            Ok(catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_fail",
+                "s_rep_fail_v3",
+                t0 + 21_000,
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(
+        retry,
+        BeginArchiveRepairOutcome::Started { ref row, .. }
+            if row.archive_epoch == epoch + 1
+                && row.repair_state == CloudRepairState::Pending
+                && row.archive_state == CloudArchiveState::Pending
+                && row.last_error.is_none()
+    ));
+
+    // Persistent HTTP/transport failures renew the lease only seven times, then end visibly.
+    let retry_epoch = epoch + 1;
+    for i in 0..7 {
+        h.meta
+            .tx(|tx| {
+                catalog::cloud_maintenance_commit_tx(
+                    tx,
+                    &[CloudRepairResult::Failed {
+                        conversation_id: "cc_rep_fail".into(),
+                        archive_epoch: retry_epoch,
+                        error: format!("HTTP 503: attempt {i}"),
+                    }],
+                    &[],
+                    t0 + 30_000 + i * 1_000,
+                )
+            })
+            .unwrap();
+        let row = h
+            .meta
+            .read(|r| catalog::get_cloud_conversation(r, "cc_rep_fail"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.repair_state, CloudRepairState::Pending);
+        assert_eq!(row.repair_failures, i + 1);
+        assert_eq!(
+            row.repair_deadline_ms,
+            Some(t0 + 30_000 + i * 1_000 + catalog::CLOUD_REPAIR_PENDING_RETRY_MS)
+        );
+    }
+    h.meta
+        .tx(|tx| {
+            catalog::cloud_maintenance_commit_tx(
+                tx,
+                &[CloudRepairResult::Failed {
+                    conversation_id: "cc_rep_fail".into(),
+                    archive_epoch: retry_epoch,
+                    error: "HTTP 503: final".into(),
+                }],
+                &[],
+                t0 + 40_000,
+            )
+        })
+        .unwrap();
+    let bounded = h
+        .meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_rep_fail"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bounded.repair_state, CloudRepairState::None);
+    assert_eq!(bounded.repair_deadline_ms, None);
+    assert_eq!(bounded.archive_state, CloudArchiveState::Desynced);
+    assert_eq!(bounded.last_error.as_deref(), Some("HTTP 503: final"));
+
+    let manifest = CloudSealManifest {
+        sealed_entry_id: 1,
+        sealed_entry_count: 1,
+        sealed_inbox_count: 0,
+        sealed_sha256: "b".repeat(64),
+    };
+    // Sealing preserves a desynced archive state instead of rewriting it to pending.
+    h.meta
+        .tx(|tx| {
+            catalog::create_cloud_conversation(
+                tx,
+                &make_create_params("cc_rep_desync", "s_rep_desync", t0 + 60_000),
+                t0,
+            )?;
+            catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_desync",
+                "nonce_cc_rep_desync",
+                t0 + 1,
+            )?;
+            let epoch = match catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_desync",
+                "s_rep_desync_v2",
+                t0 + 2,
+            )? {
+                BeginArchiveRepairOutcome::Started { row, .. } => row.archive_epoch,
+                other => panic!("expected Started, got {other:?}"),
+            };
+            catalog::cloud_maintenance_commit_tx(
+                tx,
+                &[CloudRepairResult::FailedTerminal {
+                    conversation_id: "cc_rep_desync".into(),
+                    archive_epoch: epoch,
+                    error: "archive_repair_failed:stream_deleted_on_server".into(),
+                }],
+                &[],
+                t0 + 3,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let desync_seal = h
+        .meta
+        .tx(|tx| catalog::seal_cloud_conversation(tx, "cc_rep_desync", &manifest, t0 + 4_000))
+        .unwrap();
+    assert!(matches!(
+        desync_seal,
+        SealCloudConversationOutcome::Sealed(ref row)
+            if row.archive_state == CloudArchiveState::Desynced
+    ));
+
+    // Seal while a repair is pending keeps archive_incomplete through later meta updates and a
+    // repeated seal.
+    let seal_epoch = match h
+        .meta
+        .tx(|tx| {
+            Ok(catalog::begin_cloud_archive_repair_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_rep_fail",
+                "s_rep_fail_v4",
+                t0 + 41_000,
+            )?)
+        })
+        .unwrap()
+    {
+        BeginArchiveRepairOutcome::Started { row, .. } => row.archive_epoch,
+        other => panic!("expected Started, got {other:?}"),
+    };
+    let sealed = h
+        .meta
+        .tx(|tx| catalog::seal_cloud_conversation(tx, "cc_rep_fail", &manifest, t0 + 42_000))
+        .unwrap();
+    assert!(matches!(
+        sealed,
+        SealCloudConversationOutcome::Sealed(ref row)
+            if row.archive_state == CloudArchiveState::Pending
+    ));
+    let meta_ok = h
+        .meta
+        .tx(|tx| {
+            catalog::update_cloud_conversation_meta(
+                tx,
+                "cc_rep_fail",
+                &CloudMetaCallback {
+                    archive_epoch: seal_epoch,
+                    meta_seq: 1,
+                    status: None,
+                    last_error: None,
+                    archive_state: Some(CloudArchiveState::Ok),
+                    auto_name: None,
+                    last_turn_at: None,
+                },
+                t0 + 43_000,
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        meta_ok,
+        CloudMetaUpdateOutcome::Updated(ref row) if row.archive_state == CloudArchiveState::Pending
+    ));
+    let repeated = h
+        .meta
+        .tx(|tx| catalog::seal_cloud_conversation(tx, "cc_rep_fail", &manifest, t0 + 44_000))
+        .unwrap();
+    assert!(matches!(
+        repeated,
+        SealCloudConversationOutcome::AlreadySealed(ref row)
+            if row.archive_state == CloudArchiveState::Pending
+    ));
 }

@@ -217,6 +217,7 @@ export interface CloudSealResult {
 	sealedEntryCount: number;
 	sealedInboxCount: number;
 	sealedSha256: string;
+	archiveIncomplete?: boolean;
 }
 
 export interface CloudExportResult {

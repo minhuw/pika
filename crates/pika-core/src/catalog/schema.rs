@@ -68,6 +68,9 @@ pub const SETTING_OWNER_TOKENS_SCOPE_ADDED: &str = "migration:owner_tokens_scope
 /// Set once `relay_cloud_deliveries.conv_id` exists.
 pub const SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID: &str =
     "migration:relay_cloud_delivery_conv_id";
+/// Set once `cloud_conversations.repair_failures` exists.
+pub const SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES: &str =
+    "migration:cloud_conv_repair_failures";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -385,6 +388,20 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             tx.execute_batch("ALTER TABLE relay_cloud_deliveries ADD COLUMN conv_id TEXT;")?;
         }
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID, 1)?;
+    }
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES)?.is_none() {
+        let conv_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !conv_ddl.is_empty() && !ddl_has_column(&conv_ddl, "repair_failures") {
+            tx.execute_batch(
+                "ALTER TABLE cloud_conversations ADD COLUMN repair_failures INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
 

@@ -1289,6 +1289,7 @@ CREATE TABLE IF NOT EXISTS cloud_conversations (
     repair_state          TEXT NOT NULL DEFAULT 'none'
                           CHECK (repair_state IN ('none', 'pending')),
     repair_deadline_ms    INTEGER,
+    repair_failures       INTEGER NOT NULL DEFAULT 0,
     sealed_entry_id       INTEGER,
     sealed_entry_count    INTEGER,
     sealed_inbox_count    INTEGER,
