@@ -2,7 +2,7 @@ import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
-import { WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
+import { searchGround, selectionGround, WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
 import type { Renderer } from "../src/nodes/renderer";
 import { resetWebgl2AvailableCacheForTest, TerminalView, webgl2Available } from "../src/nodes/TerminalView";
 import { createCanvas2dStub } from "./setup";
@@ -154,10 +154,15 @@ describe("TerminalView WebGL2 probing", () => {
 			<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
 		);
 		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.light.ground);
+		expect(term.options.theme).toMatchObject({
+			searchBackground: searchGround("light"),
+			searchSelectedBackground: selectionGround("light"),
+		});
 		view.rerender(
 			<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />,
 		);
 		expect(term.options.theme.background).toBe(WORKSPACE_TOKENS.dark.ground);
+		expect(term.options.theme).toMatchObject({ searchBackground: searchGround("dark"), searchSelectedBackground: selectionGround("dark") });
 		expect(open).toHaveBeenCalledTimes(1);
 		expect(warn).not.toHaveBeenCalled();
 		view.unmount();

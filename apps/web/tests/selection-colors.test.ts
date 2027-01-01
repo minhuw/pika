@@ -4,7 +4,7 @@ import { StandaloneServices } from "monaco-editor/editor/standalone/browser/stan
 import { IStandaloneThemeService } from "monaco-editor/editor/standalone/common/standaloneTheme";
 import { vs, vs_dark } from "monaco-editor/editor/standalone/common/themes";
 import { describe, expect, it } from "vitest";
-import { blend, selectionGround, WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
+import { blend, searchGround, selectionGround, WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
 import { monaco, themeName } from "../src/nodes/monaco/setup";
 
 interface Color {
@@ -38,6 +38,15 @@ describe.each(["light", "dark"] as const)("selected text in %s", (theme) => {
 		const share = css.split(`\n\t${block} {\n\t\t--selection: color-mix(in srgb, var(--color-blue-glyph) `)[1]!.match(/^\d+/)![0];
 		expect(selectionGround(theme)).toBe(blend(focus, ground, Number(share) / 100));
 		expect(contrast(ink, selectionGround(theme))).toBeGreaterThanOrEqual(4.5);
+	});
+
+	it("leaves the other search hits a softer blue, as styles.css has it", () => {
+		const css = readFileSync("src/styles.css", "utf8");
+		const shares = [...css.matchAll(/--color-blue-soft: rgb\([\d ]+ \/ ([\d.]+)\)/g)].map((match) => Number(match[1]));
+		expect(shares).toHaveLength(2);
+		expect(searchGround(theme)).toBe(blend(focus, ground, shares[theme === "dark" ? 1 : 0]!));
+		expect(searchGround(theme)).not.toBe(selectionGround(theme));
+		expect(contrast(ink, searchGround(theme))).toBeGreaterThanOrEqual(4.5);
 	});
 
 	it("is blue in the code editor, grey without the focus, and legible in every colour of a word", () => {

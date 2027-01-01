@@ -22,6 +22,10 @@ export const WORKSPACE_TOKENS = {
 export const selectionGround = (theme: Theme): string =>
 	blend(WORKSPACE_TOKENS[theme].focus, WORKSPACE_TOKENS[theme].ground, theme === "dark" ? 0.22 : 0.14);
 
+/** The ground of the other search hits as a literal: `--color-blue-soft` of `styles.css` over the page. */
+export const searchGround = (theme: Theme): string =>
+	blend(WORKSPACE_TOKENS[theme].focus, WORKSPACE_TOKENS[theme].ground, theme === "dark" ? 0.14 : 0.09);
+
 /** `hex` over `base` at `alpha`, as `#rrggbb`: the terminal's search decorations accept no transparency. */
 export function blend(hex: string, base: string, alpha: number): string {
 	const channel = (value: string, at: number) => parseInt(value.slice(at, at + 2), 16);

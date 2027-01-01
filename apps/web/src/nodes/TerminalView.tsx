@@ -6,7 +6,7 @@ import type { Theme } from "../lib/theme";
 import { AttachStream, type ScreenOp } from "./attach";
 import { type NodeChannel, NodeRequestError } from "./channel";
 import { tip } from "./chrome/Tooltips";
-import { selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
+import { searchGround, selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
 import { homePath, paneCwd } from "./client";
 import { LIMITS, type TerminalInfo } from "./contract";
 import { documentFonts, MONO_FONT_FAMILY, waitForTerminalFonts } from "./fonts";
@@ -34,6 +34,10 @@ const THEMES: Record<Theme, ITheme> = {
 		cursorAccent: WORKSPACE_TOKENS.light.ground,
 		selectionBackground: selectionGround("light"),
 		selectionForeground: WORKSPACE_TOKENS.light.ink,
+		searchBackground: searchGround("light"),
+		searchForeground: WORKSPACE_TOKENS.light.ink,
+		searchSelectedBackground: selectionGround("light"),
+		searchSelectedForeground: WORKSPACE_TOKENS.light.ink,
 	},
 	dark: {
 		background: WORKSPACE_TOKENS.dark.ground,
@@ -42,6 +46,10 @@ const THEMES: Record<Theme, ITheme> = {
 		cursorAccent: WORKSPACE_TOKENS.dark.ground,
 		selectionBackground: selectionGround("dark"),
 		selectionForeground: WORKSPACE_TOKENS.dark.ink,
+		searchBackground: searchGround("dark"),
+		searchForeground: WORKSPACE_TOKENS.dark.ink,
+		searchSelectedBackground: selectionGround("dark"),
+		searchSelectedForeground: WORKSPACE_TOKENS.dark.ink,
 	},
 };
 
