@@ -80,7 +80,8 @@ export class PtyScreen {
 	}
 
 	dispose(): void {
-		this.#terminal?.dispose();
+		const terminal = this.#terminal;
 		this.#terminal = undefined;
+		terminal?.dispose();
 	}
 }

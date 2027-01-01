@@ -1684,6 +1684,22 @@ export class Daemon {
 	// -----------------------------------------------------------------------------------------------------------
 	// Terminals
 
+	#logTerminalError(id: string, step: string, error: unknown): void {
+		const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+		this.#log(`terminal ${id}: ${step}: ${detail}`);
+	}
+
+	/** Releases the lease and tells clients once that the terminal exited; every step runs though one may throw. */
+	#endTerminal(pty: Pty, code: number | null, signal: string | null): void {
+		const step = (name: string, run: () => void) => {
+			try { run(); } catch (error) { this.#logTerminalError(pty.id, name, error); }
+		};
+		step("release lease", () => { const release = pty.releaseDirectoryLease; pty.releaseDirectoryLease = undefined; release?.(); });
+		step("broadcast exit", () => this.#broadcast({ type: "term.exit", terminalId: pty.id, code, signal }, pty));
+		step("notify change", () => this.onTerminalsChanged());
+		step("poke checkouts", () => this.checkouts.poke());
+	}
+
 	create(
 		params: { cols: number; rows: number; cwd?: string; argv?: string[]; env?: Record<string, string>; role?: string },
 		owner?: Peer,
@@ -1729,13 +1745,9 @@ export class Daemon {
 						if (pty) this.#broadcast({ type: "term.title", terminalId: id, title }, pty);
 					},
 					exit: (code, signal) => {
-						if (!pty) return;
-						pty.releaseDirectoryLease?.();
-						pty.releaseDirectoryLease = undefined;
-						this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
-						this.onTerminalsChanged();
-						this.checkouts.poke();
+						if (pty) this.#endTerminal(pty, code, signal);
 					},
+					error: (step, error) => this.#logTerminalError(id, step, error),
 				},
 			});
 			let realCwd = cwd;
@@ -1763,7 +1775,11 @@ export class Daemon {
 			};
 			this.#terminals.set(id, pty);
 			this.#log(`terminal ${id} pid ${terminal.pid}: ${[file, ...args].join(" ")}`);
-			this.onTerminalsChanged();
+			try {
+				this.onTerminalsChanged();
+			} catch (error) {
+				this.#logTerminalError(id, "notify change", error);
+			}
 			this.checkouts.poke();
 			this.#nudgeCwdPoll();
 			return pty;

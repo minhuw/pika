@@ -64,6 +64,7 @@ export interface TerminalHooks {
 	output(seq: number, data: string): void;
 	title(title: string): void;
 	exit(code: number | null, signal: string | null): void;
+	error?(step: string, error: unknown): void;
 }
 
 export interface TerminalOptions {
@@ -107,14 +108,15 @@ export class Terminal {
 	title = "";
 	exited: { code: number | null; signal: string | null } | undefined;
 	seqIn = 0;
-	#pty: IPty;
-	readonly #screen: PtyScreen;
+	#pty!: IPty;
+	readonly #screen!: PtyScreen;
 	#frozenSnapshot: Snapshot | undefined;
 	#hooks: TerminalHooks;
 	#log: LogFile;
 	#pending = "";
 	#pendingBytes = 0;
 	#disposed = false;
+	#ended = false;
 	#flushing: NodeJS.Timeout | undefined;
 
 	constructor(options: TerminalOptions) {
@@ -122,24 +124,29 @@ export class Terminal {
 		this.rows = options.rows;
 		this.#hooks = options.hooks;
 		this.#log = new LogFile(options.logPath, LOG_BYTES);
-		// The daemon is the sole query responder. Forward the original bytes directly to its PTY.
-		this.#screen = new PtyScreen(options.cols, options.rows, {
-			reply: (bytes) => {
-				if (!this.exited) this.#pty.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-			},
-			title: (title) => {
-				this.title = title;
-				this.#hooks.title(title);
-			},
-		});
-		this.#pty = pty.spawn(options.file, options.args, {
-			name: "xterm-256color",
-			cols: options.cols,
-			rows: options.rows,
-			cwd: options.cwd,
-			env: options.env,
-			encoding: "utf8",
-		});
+		try {
+			// The daemon is the sole query responder. Forward the original bytes directly to its PTY.
+			this.#screen = new PtyScreen(options.cols, options.rows, {
+				reply: (bytes) => {
+					if (!this.exited) this.#pty.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+				},
+				title: (title) => {
+					this.title = title;
+					this.#hooks.title(title);
+				},
+			});
+			this.#pty = pty.spawn(options.file, options.args, {
+				name: "xterm-256color",
+				cols: options.cols,
+				rows: options.rows,
+				cwd: options.cwd,
+				env: options.env,
+				encoding: "utf8",
+			});
+		} catch (error) {
+			this.#teardown(true);
+			throw error;
+		}
 		this.pid = this.#pty.pid;
 		this.#pty.onData((data) => {
 			this.#pending += data;
@@ -154,20 +161,32 @@ export class Terminal {
 			}
 		});
 		this.#pty.onExit(({ exitCode, signal }) => {
-			this.#flush();
-			const name = signal ? (SIGNAL_NAMES.get(signal) ?? `SIG${signal}`) : null;
-			this.exited = { code: name ? null : exitCode, signal: name };
-			if (!this.#disposed && !this.#screen.disposed) {
-				try {
-					this.#frozenSnapshot = this.#screen.snapshot();
-				} catch {
-					// Keep undefined if serialization fails (e.g. snapshot too large); snapshot() will report error.
-				}
-				this.#screen.dispose();
-			}
-			this.#log.close();
-			this.#hooks.exit(this.exited.code, this.exited.signal);
+			this.#finish(exitCode, signal);
 		});
+	}
+
+	#finish(exitCode: number, signal: number | undefined): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		const name = signal ? (SIGNAL_NAMES.get(signal) ?? `SIG${signal}`) : null;
+		const exited = { code: name ? null : exitCode, signal: name };
+		this.exited = exited;
+		this.#step("flush output", () => this.#flush());
+		if (!this.#disposed && !this.#screen.disposed) this.#step("final snapshot", () => (this.#frozenSnapshot = this.#screen.snapshot()));
+		this.#teardown(false);
+		this.#step("notify exit", () => this.#hooks.exit(exited.code, exited.signal));
+	}
+
+	/** Ends the screen and log; every step runs even if an earlier one threw. */
+	#teardown(removeLog: boolean): void {
+		if (this.#flushing) clearTimeout(this.#flushing);
+		this.#flushing = undefined;
+		this.#step("dispose screen", () => this.#screen?.dispose());
+		this.#step(removeLog ? "remove log" : "close log", () => (removeLog ? this.#log.remove() : this.#log.close()));
+	}
+
+	#step(step: string, run: () => void): void {
+		try { run(); } catch (error) { this.#hooks.error?.(step, error); }
 	}
 
 	get seqApplied(): number {
@@ -222,12 +241,7 @@ export class Terminal {
 	dispose(): void {
 		this.#disposed = true;
 		this.#frozenSnapshot = undefined;
-		if (this.#flushing) {
-			clearTimeout(this.#flushing);
-			this.#flushing = undefined;
-		}
-		this.#screen.dispose();
-		this.#log.remove();
+		this.#teardown(true);
 	}
 }
 
