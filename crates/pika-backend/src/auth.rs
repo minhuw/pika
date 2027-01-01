@@ -2548,7 +2548,7 @@ mod tests {
         assert_eq!(row.scope.as_deref(), Some("phone"));
         assert_eq!(row.name, PHONE_CLIENT_NAME);
         let tickets: i64 = meta
-            .read(|r| Ok(r.query_opt("SELECT COUNT(*) FROM join_tickets", &[])?.unwrap().get_i64(0)?))
+            .read(|r| r.query_opt("SELECT COUNT(*) FROM join_tickets", &[])?.unwrap().get_i64(0))
             .unwrap();
         assert_eq!(tickets, 0, "a phone exchange never issues a join ticket");
 
