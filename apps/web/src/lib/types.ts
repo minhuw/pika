@@ -646,6 +646,16 @@ export interface BrowserSession {
 	current: boolean;
 }
 
+/** A connected owner client, from `GET auth/clients`. `scope` is `"phone"` for a phone token and absent for a full token. */
+export interface ConnectedApp {
+	id: string;
+	name: string;
+	createdAt: string;
+	lastSeenAt?: string;
+	lastIp?: string;
+	scope?: string;
+}
+
 /** RFC-010 granular sub-capabilities advertised by `/api/health` alongside `features: ["cloud_conversations"]`. */
 export type CloudCapability = "messages" | "sse" | "memory" | "web" | "images" | "drain" | (string & {});
 

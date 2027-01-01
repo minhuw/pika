@@ -38,6 +38,7 @@ import type {
 	BotResumeActionResult,
 	BotSlugEntry,
 	BrowserSession,
+	ConnectedApp,
 	CreateJoinTicketRequest,
 	CrossProjectChild,
 	Entry,
@@ -955,6 +956,16 @@ export class PikaApi {
 	/** Signs out every browser, this one included. */
 	revokeAllBrowserSessions(): Promise<unknown> {
 		return this.send(`${BROWSER_SESSIONS}/revoke-all`, "POST");
+	}
+
+	/** Connected owner clients, including phone tokens, from `GET auth/clients`. */
+	connectedApps(): Promise<{ items: ConnectedApp[] }> {
+		return this.request("auth/clients");
+	}
+
+	/** Revokes one connected owner client. */
+	revokeConnectedApp(id: string): Promise<void> {
+		return this.send(`auth/clients/${encodeURIComponent(id)}`, "DELETE");
 	}
 
 	relaySessions(): Promise<{ items: OnlineSession[] }> {

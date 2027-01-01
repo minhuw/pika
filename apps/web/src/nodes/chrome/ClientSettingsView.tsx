@@ -11,6 +11,7 @@ import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext, SettingsFooterContext } from "../../components/Layout";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
 import { CloudMcpSettingsSection } from "../../components/settings/CloudSettingsSections";
+import { ConnectedAppsSection } from "../../components/settings/ConnectedAppsSection";
 import { LicensesSection } from "../../components/settings/LicensesSection";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
@@ -1657,8 +1658,9 @@ export function ClientSettingsView({
 												<PublishingDataSection onFeedback={showFeedback} onOpenStatisticsVisitors={onOpenStatisticsVisitors} />
 											</div>
 										) : activeSection === "sessions" ? (
-											<div data-client-settings-panel="sessions">
+											<div className="space-y-8" data-client-settings-panel="sessions">
 												<AccountSessionsSection {...(onSignOut ? { onSignOut } : {})} onFeedback={showFeedback} />
+												<ConnectedAppsSection onFeedback={showFeedback} />
 											</div>
 										) : (
 											<ClientAboutSection
