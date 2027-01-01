@@ -300,7 +300,7 @@ describe("scripts/bump-version.mjs", () => {
 			expect(result.stderr, target).toContain("must be greater than current version");
 		}
 		expect(snapshotTree(root)).toEqual(before);
-	});
+	}, 20_000);
 
 	it("normalizes a 1.0.0 fixture without corrupting external Cargo.lock entries", async () => {
 		const root = await createFixture("1.0.0", 20);

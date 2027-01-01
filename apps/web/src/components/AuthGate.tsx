@@ -192,6 +192,8 @@ export function AuthGate() {
 				// The last known mode: pika's password form is useless when the proxy signs users in.
 				const mode = queryClient.getQueryData<Me>(ME_KEY)?.authMode;
 				if (mode === "proxy" || mode === "none") return reloadForProxy();
+				// Before navigating: /login unmounts this gate, so an effect after the state update may never run.
+				forgetDocuments();
 				queryClient.setQueryData<Me>(ME_KEY, SIGNED_OUT);
 				stashPairFragmentIfPresent(locationRef.current);
 				navigate(loginPath(locationRef.current), { replace: true });

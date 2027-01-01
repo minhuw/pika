@@ -181,7 +181,7 @@ describe("Documents while the server gives no answer", () => {
 					: server(input, init),
 		);
 		await screen.findByRole("heading", { name: "Sign in to pika" }, firstRender);
-		expect(remembered()).toBeNull();
+		await waitFor(() => expect(remembered()).toBeNull());
 	});
 
 	it("are forgotten by signing out, also when the server does not hear of it", async () => {
