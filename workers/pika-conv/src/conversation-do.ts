@@ -46,6 +46,7 @@ import {
 	PikaAdmissionDoc,
 	PikaInternalReceiptDoc,
 } from "./admission.ts";
+import { handleApprovalCall } from "./approval-call.ts";
 import {
 	ApprovalStateError,
 	cancelOpenApprovalsTx,
@@ -4838,6 +4839,9 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			if (path === "/commands" && method === "POST") {
 				return await this.#handleCommand(request);
+			}
+			if (path === "/__internal/approval-call" && method === "POST") {
+				return await handleApprovalCall(this.#ensureDb(), request);
 			}
 			if (path === "/export" && method === "GET") {
 				return await this.#handleExport();

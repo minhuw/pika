@@ -348,11 +348,17 @@ function extractErrorFromBody(body: Record<string, unknown> | null): {
 	return {};
 }
 
+/** A response body reports an error when `ok` is false, or an error code is set without `ok: true`. */
+export function isRpcErrorBody(body: Record<string, unknown> | null | undefined): boolean {
+	if (!body) return false;
+	if (body.ok === false) return true;
+	if (body.ok === true) return false;
+	return extractErrorFromBody(body).errorCode !== undefined;
+}
+
 function isCloudAgentRpcError(res: CloudAgentRpcResult): boolean {
 	if (!res.ok) return true;
-	if (res.body?.ok === false) return true;
-	if (res.errorCode !== undefined && res.body?.ok !== true) return true;
-	return false;
+	return isRpcErrorBody(res.body) || (res.errorCode !== undefined && res.body?.ok !== true);
 }
 
 function unwrapCloudAgentResultBody(body: Record<string, unknown> | null): Record<string, unknown> {

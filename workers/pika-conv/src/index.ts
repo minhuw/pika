@@ -38,6 +38,7 @@ const CONVERSATION_ACTION_TABLE: Readonly<
 	"/__internal/seal": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/seal": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/__internal/admit": { methods: ["POST"], maxBodyBytes: MAX_REQUEST_BODY_BYTES },
+	"/__internal/approval-call": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/admit": { methods: ["POST"], maxBodyBytes: MAX_REQUEST_BODY_BYTES },
 	"/__internal/pause-cutoff": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/pause-cutoff": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
