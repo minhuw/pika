@@ -27,7 +27,17 @@ function deleteHeaderCaseInsensitive(headers: Record<string, string>, name: stri
 	}
 }
 
-export function setupNetworkAuth(session: Session, tokenStore: TokenStore, devOrigin?: string | null): void {
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+	const lower = name.toLowerCase();
+	return Object.entries(headers).find(([key]) => key.toLowerCase() === lower)?.[1];
+}
+
+export function setupNetworkAuth(
+	session: Session,
+	tokenStore: TokenStore,
+	isAuthModeNone: () => boolean,
+	devOrigin?: string | null,
+): void {
 	const allowedCorsOrigin = devOrigin || "app://pika";
 	const defaultCorsHeaders: ReadonlyArray<[string, string[]]> = [
 		["Access-Control-Allow-Origin", [allowedCorsOrigin]],
@@ -44,6 +54,23 @@ export function setupNetworkAuth(session: Session, tokenStore: TokenStore, devOr
 			const headers = { ...details.requestHeaders };
 			deleteHeaderCaseInsensitive(headers, "authorization");
 			headers.Authorization = `Bearer ${token}`;
+			callback({ requestHeaders: headers });
+			return;
+		}
+		// Without a bearer the server's CSRF check compares the page's origin with its own, and the app's page is never on the
+		// server. The app vouches for it only while the server is confirmed as `--auth none`; this is asked for every request.
+		// Only the app's own page is vouched for: a sandboxed document frame says `null`, any other page its own.
+		if (
+			!token &&
+			isAuthModeNone() &&
+			target.origin &&
+			isAuthorizedPikaUrl(details.url, target) &&
+			headerValue(details.requestHeaders, "origin") === allowedCorsOrigin
+		) {
+			const headers = { ...details.requestHeaders };
+			for (const name of ["origin", "sec-fetch-site"]) deleteHeaderCaseInsensitive(headers, name);
+			headers.Origin = target.origin;
+			headers["Sec-Fetch-Site"] = "same-origin";
 			callback({ requestHeaders: headers });
 			return;
 		}

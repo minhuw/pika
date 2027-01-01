@@ -196,6 +196,8 @@ const MARK_STRIP_PX = 48;
 const ONE_BAR_MIN_PX = 900;
 /** A bar narrower than this keeps the title and the controls, and says the rest briefly or not at all. */
 const TIGHT_BAR_PX = 560;
+/** In a bar narrower than this, History, Links and how agents write are in the menu, as on a phone, or nothing is left of the title. */
+const FOLDED_BAR_PX = 800;
 
 /** A title longer than this may be cut before the controls of the mode leave the bar. */
 const TITLE_KEEPS_PX = 320;
@@ -224,6 +226,7 @@ function useNarrowBar(
 	const [compact, setCompact] = useState(false);
 	const [crowded, setCrowded] = useState(false);
 	const [tight, setTight] = useState(false);
+	const [folded, setFolded] = useState(false);
 	// A button that takes room only for a while: without it, or with it, the bar is measured anew.
 	const controls = JSON.stringify([unsentInBar, compare, name]);
 	const measuredWith = useRef(controls);
@@ -241,18 +244,22 @@ function useNarrowBar(
 		const measure = () => {
 			const { width } = canvas.getBoundingClientRect();
 			const nowTight = width > 0 && width < TIGHT_BAR_PX;
+			const nowFolded = width > 0 && width < FOLDED_BAR_PX;
 			// A toolbar that fits below the usual width takes the room of those who are here and of a long title.
 			if (!hasCount || width > crowdedAt.current) crowdedAt.current = 0;
 			const nowCrowded = (oneBarPx > 0 && width >= oneBarPx && width < ONE_BAR_MIN_PX) || (width > 0 && width <= crowdedAt.current);
 			setTight(nowTight);
+			setFolded(nowFolded);
 			setCrowded(nowCrowded);
 			// What is cut can be told only when the bar is drawn for its width; this runs again then.
-			if (nowTight !== tight || nowCrowded !== crowded) return;
+			if (nowTight !== tight || nowFolded !== folded || nowCrowded !== crowded) return;
 			const shown = identity?.parentElement?.querySelector("[data-compare-view]")?.parentElement;
 			if (shown) switchWidth.current = shown.getBoundingClientRect().width;
 			const cut =
 				(title && title.clientWidth < Math.min(title.scrollWidth, crowded ? TITLE_KEEPS_CROWDED_PX : TITLE_KEEPS_PX)) ||
 				(saved && !tight && saved.clientWidth < saved.scrollWidth);
+			// "Saved" that is only read aloud stands at the start of the bar, not behind the title.
+			const usedTo = Math.max(...[title, saved].map((part) => part?.getBoundingClientRect().right ?? 0));
 			// Give up the comparison switch before moving the mode controls to another row.
 			if (cut && compare && !compact) compactAt.current = Math.max(compactAt.current, width);
 			// A count can take space from the title and presence, never a new
@@ -271,7 +278,7 @@ function useNarrowBar(
 				identity &&
 				saved &&
 				switchWidth.current &&
-				identity.getBoundingClientRect().right - saved.getBoundingClientRect().right >= switchWidth.current + 8
+				identity.getBoundingClientRect().right - usedTo >= switchWidth.current + 8
 			)
 				compactAt.current = 0;
 			setCompact(compare && width > 0 && (width <= compactAt.current || width < oneBarPx));
@@ -281,8 +288,8 @@ function useNarrowBar(
 		const observer = new ResizeObserver(measure);
 		for (const element of [canvas, title, saved, identity]) if (element) observer.observe(element);
 		return () => observer.disconnect();
-	}, [renaming, rootRef, titleRef, oneBarPx, controls, hasCount, compare, compact, narrow, tight, crowded]);
-	return { narrowBar: narrow, compact, tight, crowded };
+	}, [renaming, rootRef, titleRef, oneBarPx, controls, hasCount, compare, compact, narrow, tight, folded, crowded]);
+	return { narrowBar: narrow, compact, tight, folded, crowded };
 }
 
 /** The canvas area already excludes the strip, History and the dock.
@@ -482,6 +489,7 @@ function DocumentView({
 	const [historyOpen, setHistoryOpen] = useState(false);
 	const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
 	const historyPanelRef = useRef<HTMLDivElement>(null);
+	const linksPanelRef = useRef<HTMLDivElement>(null);
 	const menuButton = useRef<HTMLButtonElement>(null);
 	const commentsButtonRef = useRef<HTMLButtonElement>(null);
 	// Only the opening snapshot and explicit actions choose the column.
@@ -1464,7 +1472,9 @@ function DocumentView({
 	// The owner's unsent-comments action still gets its own room when
 	// they close the column. Incoming review counts stay on the same row.
 	const hasCount = waiting.length > 0 || (openThreads.length > 0 && (!unsentInBar || notesHidden !== true));
-	const { narrowBar, compact, tight, crowded } = useNarrowBar(rootRef, titleRef, renaming, oneBarPx, unsentInBar, hasCount, compare, title);
+	const bar = useNarrowBar(rootRef, titleRef, renaming, oneBarPx, unsentInBar, hasCount, compare, title);
+	const { narrowBar, compact, tight, crowded } = bar;
+	const inMenu = phone || bar.folded;
 	const showDocument = (show: boolean) => {
 		closePreview();
 		setSelection(null);
@@ -1476,7 +1486,7 @@ function DocumentView({
 		if (skipped === undefined) return;
 		return notify("Read-only preview." + (skipped ? " " + skipped + " left out due to conflicting edits." : ""), "info");
 	}, [skipped, notify]);
-	const menuTo = useRef<"button" | "canvas" | "panel">("button");
+	const menuTo = useRef<"button" | "canvas" | "history" | "links">("button");
 	const toCanvas = () => {
 		menuTo.current = "canvas";
 		focusAfterChoice(() => liveHandle()?.focus());
@@ -1498,10 +1508,10 @@ function DocumentView({
 		menuTo.current = "button";
 		return returnFocusTo(() => {
 			if (to === "canvas") liveHandle()?.focus();
-			else
-				(to === "panel" ? historyPanelRef.current : menuButton.current)?.focus({
-					preventScroll: true,
-				});
+			else {
+				const target = { button: menuButton, history: historyPanelRef, links: linksPanelRef }[to];
+				target.current?.focus({ preventScroll: true });
+			}
 		})();
 	};
 	/** With the pointer one goes on writing beside the history; with the keyboard one goes into it. */
@@ -1509,7 +1519,12 @@ function DocumentView({
 		if (historyOpen) closeHistory();
 		else openHistory();
 		if (historyOpen || event.detail > 0) toCanvas();
-		else menuTo.current = "panel";
+		else menuTo.current = "history";
+	};
+	/** With the keyboard one goes into the links. With the pointer the text is left alone: on a phone its keyboard would cover them. */
+	const chooseLinks = (event: { detail: number }) => {
+		setLinksOpen(true);
+		if (event.detail === 0) menuTo.current = "links";
 	};
 	const part = (label: string, node: ReactNode) => (
 		<ErrorBoundary
@@ -1595,7 +1610,7 @@ function DocumentView({
 				{!phone && !tight && !crowded && (
 					<PresenceMarks session={session} agents={agents} onFollow={(entry) => entry.anchor && void reveal(entry.anchor)} />
 				)}
-				{!phone && proposals.enabled && summary.agentWrites && (
+				{!inMenu && proposals.enabled && summary.agentWrites && (
 					<AgentWritesMenu
 						onShow={compare && compact ? showDocument : undefined}
 						mode={summary.agentWrites}
@@ -1725,7 +1740,7 @@ function DocumentView({
 						BAR_LINE
 					))}
 				{!phone && !narrowBar && toolbar}
-				{!phone && (
+				{!inMenu && (
 					<PopoverTrigger
 						render={
 							<IconButton
@@ -1752,7 +1767,8 @@ function DocumentView({
 						onShowTag={onShowTag}
 						open={linksOpen}
 						onOpenChange={setLinksOpen}
-						anchor={phone ? menuButton : undefined}
+						anchor={inMenu ? menuButton : undefined}
+						panelRef={linksPanelRef}
 						finalFocus={returnFocusTo(() => liveHandle()?.focus())}
 					/>
 				)}
@@ -1767,7 +1783,7 @@ function DocumentView({
 						<MoreHorizontal {...uiIcon()} />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent align="end" className="min-w-[200px]" finalFocus={afterMenu}>
-						{phone && proposals.enabled && summary.agentWrites && (
+						{inMenu && proposals.enabled && summary.agentWrites && (
 							<>
 								<DropdownMenuGroup>
 									<DropdownMenuLabel>Agent edits</DropdownMenuLabel>
@@ -1786,6 +1802,7 @@ function DocumentView({
 										</DropdownMenuItem>
 									))}
 									{compare &&
+										(phone || compact) &&
 										(["Current", "Proposed"] as const).map((name) => {
 											const shownView = proposals.preview ? "Proposed" : "Current";
 											return (
@@ -1821,8 +1838,8 @@ function DocumentView({
 							</DropdownMenuIcon>
 							{historyOpen ? "Close history" : "History"}
 						</DropdownMenuItem>
-						{phone && documentLinking && (
-							<DropdownMenuItem onClick={() => setLinksOpen(true)} data-document-links-item="">
+						{inMenu && documentLinking && (
+							<DropdownMenuItem onClick={chooseLinks} data-document-links-item="">
 								<DropdownMenuIcon>
 									<Link2 {...uiIcon()} />
 								</DropdownMenuIcon>

@@ -11,7 +11,7 @@ import type { PageCommands } from "../src/nodes/keys";
 import type { BotAutomationsTabProps } from "../src/nodes/workspace/bots/BotAutomationsTab";
 import { BotSettingsDrawer } from "../src/nodes/workspace/bots/BotSettingsDrawer";
 import type { BotSettingsTarget } from "../src/nodes/workspace/bots/botActivity";
-import { useKeyDispatch } from "../src/pages/workspace/useNodeWorkspaceHooks";
+import { useKeyDispatch } from "../src/nodes/chrome/useKeyDispatch";
 
 const NOW = 1_780_000_000_000;
 const bot: CloudBotRecord = {

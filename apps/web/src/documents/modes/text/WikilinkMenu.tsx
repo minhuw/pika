@@ -2,6 +2,7 @@
 import { type DocumentSummary, normalizeTitle } from "@pika/documents";
 import { FilePlus2, FileQuestion } from "lucide-react";
 import { uiIcon } from "../../../components/icons";
+import { DOCUMENT_ID } from "../../../lib/documentRefs";
 import { sanitize } from "../../../nodes/contract";
 import { titleOf } from "../../library";
 import type { ModeProps } from "../../mode";
@@ -67,6 +68,9 @@ export function WikilinkMenu({ session, shell }: ModeProps) {
 				close();
 				if (!("document" in item)) return link && open.insertTitle(link);
 				const { id } = item.document;
+				// An address can hold only such an id; the brackets stay as they were typed.
+				if (!DOCUMENT_ID.test(id))
+					return shell.notify(`"${sanitize(titleOf(item.document))}" cannot be linked: its id is not valid.`, "error");
 				open.insert({ id, title: link?.alias ?? titleOf(item.document), ...(link?.heading && { heading: link.heading }) });
 			}}
 			onClose={close}

@@ -208,10 +208,11 @@ const agentEdit = (backend: MemoryDocuments, expected: string, text: string) =>
 	act(async () => {
 		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected, text }]);
 	});
-const enableReview = async () => {
-	await click("[data-agent-writes='direct']");
+const enableReview = async ({ inMenu = false } = {}) => {
+	// In a narrow bar the choice is in the menu of the document.
+	await click(inMenu ? "[data-document-menu]" : "[data-agent-writes='direct']");
 	await click("[data-set-writes='review']");
-	await el("[data-agent-writes='review']");
+	if (!inMenu) await el("[data-agent-writes='review']");
 };
 
 beforeEach(() => {
@@ -2929,6 +2930,51 @@ describe("Room for the canvas", () => {
 		}
 	});
 
+	it("leaves the room to the title in a narrow bar: History and how agents write are in the menu", async () => {
+		for (const [width, folded] of [
+			[1_140, false],
+			[1_139, true],
+		] as const) {
+			widths(() => width);
+			mount("doc");
+			await field();
+			await waitFor(() => expect(q("[data-history-trigger]") === null).toBe(folded));
+			expect(q("[data-agent-writes]") === null).toBe(folded);
+			await click("[data-document-menu]");
+			expect(q("[role=menu] [data-set-writes='review']") !== null).toBe(folded);
+			await click("[data-document-panel-toggle='history']");
+			await el("[data-history-panel]");
+			cleanup();
+		}
+	});
+
+	it("does not take a title for free room, or the switch of the comparison comes and goes without end", async () => {
+		const shown = () => q("[data-workspace-bar] [data-compare-view]") !== null;
+		vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+			if (this.matches("[data-workspace-identity]")) return new DOMRect(0, 0, shown() ? 50 : 331, 28);
+			if (this.matches("[data-document-title]")) return new DOMRect(0, 0, shown() ? 25 : 144, 28);
+			// Only for screen readers, it stands where the bar begins.
+			if (this.matches("[data-document-connection]")) return new DOMRect(0, 0, 1, 1);
+			if (this.querySelector(":scope > [data-compare-view]")) return new DOMRect(0, 0, 190, 28);
+			return new DOMRect(0, 0, 547, 600);
+		});
+		vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+			return this.matches("[data-document-title]") ? 144 : 0;
+		});
+		vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+			return this.matches("[data-document-title]") ? (shown() ? 25 : 144) : 1_200;
+		});
+		// As the modes of text and sources, which do not give the switch up by themselves.
+		const { backend } = mount("doc", { modes: { text: async () => ({ default: { ...sampleMode, smallToolbar: true } }) } });
+		await field();
+		await enableReview({ inMenu: true });
+		await agentEdit(backend, "third line is long", "third line is short");
+		await el("[data-next-change]");
+		expect(shown()).toBe(false);
+		await click("[data-document-menu]");
+		expect(q("[role=menu] [data-compare-view='Proposed']")).not.toBeNull();
+	});
+
 	it("says how many proposals wait with a sign and the number in a very narrow bar, and in words to who asks", async () => {
 		for (const [width, brief] of [
 			[900, false],
@@ -2937,7 +2983,7 @@ describe("Room for the canvas", () => {
 			widths(() => width);
 			const { backend } = mount("doc");
 			await field();
-			await enableReview();
+			await enableReview({ inMenu: true });
 			await agentEdit(backend, "third line is long", "third line is short");
 			const next = await el("[data-next-change]");
 			expect([next.textContent, next.querySelector("svg") !== null]).toEqual([brief ? "1" : "1 proposal", brief]);

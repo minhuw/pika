@@ -46,6 +46,14 @@ async function completeRedirectPairing(desktop: LaunchedDesktop): Promise<void> 
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 }
 
+async function chooseFolder(desktop: LaunchedDesktop, path: string): Promise<void> {
+	await desktop.page.click("[data-draft-target-trigger]");
+	await desktop.page.click("[data-draft-custom-path-toggle]");
+	await desktop.page.fill("[data-draft-custom-path-input]", path);
+	await desktop.page.press("[data-draft-custom-path-input]", "Enter");
+	await desktop.page.waitForSelector("[data-draft-target-popover]", { state: "hidden", timeout: 10_000 });
+}
+
 test.afterEach(async () => {
 	while (cleanups.length > 0) await Promise.resolve(cleanups.pop()!()).catch(() => {});
 });
@@ -136,6 +144,50 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 		evilFetchBlocked: true,
 		hasScriptViolation: true,
 	});
+
+	// Without sign-in the app has no bearer, and the server compares origins. The app's page may write; a website may not.
+	// The app vouches for its page only after the server has said that it has no sign-in.
+	await waitFor(
+		() => desktop.page.evaluate(async () => (await (window as unknown as { electronAPI: { getConfig(): Promise<{ paired: boolean }> } }).electronAPI.getConfig()).paired),
+		10_000,
+		"server confirmed as --auth none",
+	);
+	const agentReads = { uid: "default", after: 0, reads: [] };
+	srv.createNodeToken("origin-check");
+	const { items: nodes } = (await (await fetch(`${srv.url}/api/v1/nodes`)).json()) as { items: Array<{ id: string; name: string }> };
+	expect(nodes.map((node) => node.name)).toEqual(["origin-check"]);
+	const nodeId = nodes[0]!.id;
+	const fromApp = await desktop.page.evaluate(async ({ url, requests }) => {
+		const answers: Array<{ method: string; status: number; error: unknown }> = [];
+		for (const { method, path, body } of requests) {
+			const res = await fetch(`${url}/api/v1/${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+			const text = await res.text();
+			answers.push({ method, status: res.status, error: text ? (JSON.parse(text) as { error?: unknown }).error : undefined });
+		}
+		return answers;
+	}, {
+		url: srv.url,
+		requests: [
+			{ method: "POST", path: "agent-reads", body: agentReads },
+			{ method: "PUT", path: `workspaces/agents/${nodeId}/no-such-agent`, body: { workspaceId: null } },
+			{ method: "PATCH", path: `nodes/${nodeId}`, body: { name: "origin-check-renamed" } },
+			{ method: "DELETE", path: `nodes/${nodeId}`, body: {} },
+		],
+	});
+	// The origin is checked before the agent is looked up, so the 404 of the PUT also says that the origin was accepted.
+	expect(fromApp).toEqual([
+		{ method: "POST", status: 200, error: undefined },
+		{ method: "PUT", status: 404, error: "not_found" },
+		{ method: "PATCH", status: 200, error: undefined },
+		{ method: "DELETE", status: 204, error: undefined },
+	]);
+	const fromSite = await fetch(`${srv.url}/api/v1/agent-reads`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+		body: JSON.stringify(agentReads),
+	});
+	expect([fromSite.status, await fromSite.json()]).toEqual([403, { error: "forbidden_origin" }]);
+	expect(desktop.consoleErrors.filter((text) => text.includes("403"))).toEqual([]);
 
 	await desktop.page.goto("app://pika/s/nonexistent-route-e2e");
 	await desktop.page.waitForTimeout(200);
@@ -337,8 +389,8 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await pairDesktopWithServer(desktop, srv.url, srv.password);
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
-	await desktop.page.waitForSelector("[data-node]", { timeout: 15_000 });
-	await desktop.page.click("[data-node]");
+	// A new node has no project or agent, so nothing in the sidebar leads to it: the empty canvas lists it.
+	await desktop.page.click('[data-choose-node]:has-text("e2e-rpc-node")', { timeout: 15_000 });
 	await desktop.page.waitForSelector("[data-pair-node]", { timeout: 10_000 });
 	await desktop.page.click("[data-pair-node]");
 
@@ -356,11 +408,7 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
 	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
 	await desktop.page.waitForSelector("[data-draft-thread]", { timeout: 10_000 });
-	if (!(await desktop.page.locator("[data-draft-custom-path-input]").isVisible())) {
-		await desktop.page.click("[data-draft-worktree-picker]");
-		await desktop.page.click("[data-draft-custom-path-option]");
-	}
-	await desktop.page.fill("[data-draft-custom-path-input]", agentCwd);
+	await chooseFolder(desktop, agentCwd);
 
 	await desktop.page.waitForSelector("[data-agent-composer]", { timeout: 15_000 });
 	await desktop.page.fill("[data-agent-composer]", "TRIGGER_CONFIRM req-desktop-1");
@@ -368,11 +416,11 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 
 	await desktop.page.waitForSelector("[data-approval-approve]", { timeout: 15_000 });
 	expect(await desktop.page.locator("[data-workspace-status]").count()).toBe(0);
-	await desktop.page.waitForSelector('[data-fleet-trigger][data-health-tone="needs"]', { timeout: 10_000 });
-	expect(await desktop.page.locator("[data-fleet-trigger]").getAttribute("aria-label")).toContain("1 needs you");
+	await desktop.page.waitForSelector('[data-rail-needs-filter][aria-label="Needs you (1)"]', { timeout: 10_000 });
 
 	await desktop.page.click("[data-approval-approve]");
 	await desktop.page.waitForSelector('[data-agent-status="idle"]', { timeout: 15_000 });
+	await desktop.page.waitForSelector('[data-rail-needs-filter][aria-label="Needs you"]', { timeout: 10_000 });
 
 	await desktop.page.reload();
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
@@ -423,6 +471,8 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 			apiKeys: Object.keys(api).sort(),
 			frozen: Object.isFrozen(api),
 			localNodeFrozen: Object.isFrozen(api.localNode),
+			updaterFrozen: Object.isFrozen(api.updater),
+			updaterKeys: Object.keys(api.updater as object).sort(),
 			configurable: desc?.configurable,
 			writable: desc?.writable,
 		};
@@ -432,10 +482,12 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 		apiKeys: [
 			"cancelPairing", "closeNotification", "createWebSocket", "getConfig", "localNode", "notify",
 			"onConfigChange", "onNavigate", "onToggleWorkspace", "openExternal", "pickDirectory", "platform",
-			"setBadgeCount", "setServerUrl", "signOut", "startPairing",
+			"setBadgeCount", "setServerUrl", "signOut", "startPairing", "updater",
 		],
 		frozen: true,
 		localNodeFrozen: true,
+		updaterFrozen: true,
+		updaterKeys: ["check", "getState", "onStatus", "restart"],
 		configurable: false,
 		writable: false,
 	});
@@ -807,7 +859,7 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin node.sqlit
 	expect(desktop.pageErrors).toEqual([]);
 });
 
-test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel, headless agent + host_exit recovery, and BrowserTab", async () => {
+test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, unified providers, headless agent + host_exit recovery, and BrowserTab", async () => {
 	const spawnedAgent = {
 		agentId: "ag-mock-1",
 		sessionId: "sess-mock-1",
@@ -850,14 +902,6 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 					await emit({ type: "checkouts.changed", checkouts, truncated: false });
 					return true;
 				}
-				case "models.login_start":
-					await reply({ loginId: "login-e2e-1", providerId: msg.providerId, authType: msg.authType });
-					await emit({ type: "models.login_prompt", loginId: "login-e2e-1", promptId: "prompt-api-key", prompt: { type: "secret", message: "Enter Anthropic API key", placeholder: "sk-ant-..." } });
-					return true;
-				case "models.login_cancel":
-					await reply({});
-					await emit({ type: "models.login_event", loginId: msg.loginId, event: { type: "cancelled", reason: "user_cancelled" } });
-					return true;
 				case "agent.list":
 					return await reply({ agents: agentSpawned ? [spawnedAgent] : [] }), true;
 				case "agent.models":
@@ -923,7 +967,7 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 	await waitFor(() => hub.wsUrls.some((u) => u.includes("v=2")), 10_000, "?v=2 WS connect");
 
-	for (const sel of ["[data-node]", "[data-pair-node]", "[data-confirm-pin]"]) {
+	for (const sel of [`[data-choose-node="${hub.nodeId}"]`, "[data-pair-node]", "[data-confirm-pin]"]) {
 		await desktop.page.waitForSelector(sel, { timeout: 15_000 });
 		await desktop.page.click(sel);
 	}
@@ -933,7 +977,7 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
 	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
 	await desktop.page.waitForSelector("[data-draft-thread]", { timeout: 10_000 });
-	await desktop.page.fill("[data-draft-custom-path-input]", "/home/mock/repo");
+	await chooseFolder(desktop, "/home/mock/repo");
 	await desktop.page.fill("[data-agent-composer]", "Hello mock agent");
 	await desktop.page.click("[data-agent-send]");
 	await desktop.page.waitForSelector('[data-agent-thread="ag-mock-1"]', { timeout: 15_000 });
@@ -991,12 +1035,15 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector("[data-clone-checkout-dialog]", { state: "hidden", timeout: 10_000 });
 	expect(hub.receivedRpc.some((m) => m.type === "checkout.clone" && m.url === "https://github.com/example/demo.git")).toBe(true);
 
-	await desktop.page.click("[data-toggle-node-providers]");
-	await desktop.page.waitForSelector(`[data-models-panel="${hub.nodeId}"]`, { timeout: 10_000 });
-	await desktop.page.click('[data-provider-login="anthropic"]');
-	await desktop.page.waitForSelector('[data-models-login-prompt="prompt-api-key"]', { timeout: 10_000 });
-	await desktop.page.click("[data-models-login-cancel]");
-	await waitFor(() => hub.receivedRpc.some((m) => m.type === "models.login_cancel" && m.loginId === "login-e2e-1"), 10_000, "models.login_cancel RPC");
+	// A node has no providers of its own: one list serves all. Settings was opened by its address, and the palette leads there.
+	expect(await desktop.page.locator("[data-toggle-node-providers], [data-provider-login]").count()).toBe(0);
+	await desktop.page.keyboard.press("ControlOrMeta+k");
+	await desktop.page.fill("[data-command-palette-input]", "Models & Providers");
+	await desktop.page.keyboard.press("Enter");
+	await desktop.page.waitForSelector("[data-command-palette]", { state: "hidden", timeout: 10_000 });
+	await desktop.page.waitForSelector("[data-unified-providers-section] [data-providers-empty]", { timeout: 15_000 });
+	await desktop.page.click("[data-provider-add-magpie]");
+	await desktop.page.waitForSelector('[data-provider-url="0"]', { timeout: 10_000 });
 	expect(desktop.pageErrors).toEqual([]);
 });
 

@@ -1,6 +1,7 @@
 import { QueryClientContext } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUp, ArrowUpRight, Check, Copy, ExternalLink, Hash, RefreshCw, RotateCw, Square, X } from "lucide-react";
 import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { MessageText } from "../../components/DocumentEmbed";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
@@ -305,7 +306,7 @@ export function InspectorRoomDrilldown({
 									</div>
 								)}
 								<div className="font-reading text-ui leading-[1.5] text-ink">
-									<Markdown text={msg.text} highlightMentions />
+									<MessageText text={msg.text} />
 								</div>
 								{msg.notified && msg.notified.length > 0 && <div className="text-meta text-muted">Notified {names(msg.notified)}</div>}
 							</div>

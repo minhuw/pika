@@ -191,7 +191,7 @@ const VIEWS = [
 		id: "04-documents-latex-history",
 		title: "Documents — full-width LaTeX History diff (source toolbar/status hidden) with the compact History dropdown Popover open",
 		async run({ page, webUrl }) {
-			await page.goto(`${webUrl}/workspace/documents/doc_icml_latex`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await page.goto(`${webUrl}/workspace/documents/doc_Ic6mGw4TzP7vXf2RjB8nLq`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
 			await ready(page, "[data-document-canvas-area]", 60_000);
 			await ready(page, "[data-document-sidebar='latex']", 30_000);
@@ -219,7 +219,7 @@ const VIEWS = [
 		id: "05-documents-text-suggest",
 		title: "Documents — Rich text Release Spec in Review mode with inline suggestions, margin proposals and comments",
 		async run({ page, webUrl }) {
-			await page.goto(`${webUrl}/workspace/documents/doc_release_spec`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await page.goto(`${webUrl}/workspace/documents/doc_Rs8pLm2QxV5tYb9KdN3wHc`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
 			await ready(page, "[data-document-canvas-area]", 60_000);
 			await ready(page, '[data-text-view="rich"]', 30_000);
@@ -423,7 +423,7 @@ const VIEWS = [
 		title:
 			"Documents — LaTeX Split editor with inline highlighted Agent change + anchored Proposal popover, multi-file tree, rendered preview pages and unified status line",
 		async run({ page, webUrl }) {
-			await page.goto(`${webUrl}/workspace/documents/doc_icml_latex`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await page.goto(`${webUrl}/workspace/documents/doc_Ic6mGw4TzP7vXf2RjB8nLq`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 			await ready(page, "[data-workspace]", 60_000);
 			await ready(page, "[data-document-canvas-area]", 60_000);
 			await ready(page, "[data-document-sidebar='latex']", 30_000);

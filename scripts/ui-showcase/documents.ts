@@ -14,8 +14,8 @@ import { createMemoryTables, type MemoryTables } from "../../packages/docs-table
 import type { AgentRef, DocumentSession } from "../../packages/documents/src/index.ts";
 import { NOTES_EDIT, RELEASE_BLOCKERS_ID, RELEASE_NOTES, RELEASE_NOTES_ID } from "./release-documents";
 
-export const TEXT_DOC_ID = "doc_release_spec";
-export const LATEX_DOC_ID = "doc_icml_latex";
+export const TEXT_DOC_ID = "doc_Rs8pLm2QxV5tYb9KdN3wHc";
+export const LATEX_DOC_ID = "doc_Ic6mGw4TzP7vXf2RjB8nLq";
 
 const ATLAS: AgentRef = { sessionId: "sess-ag-review", name: "Atlas", nodeId: "macbook", agentId: "ag-review" };
 const NOVA: AgentRef = { sessionId: "sess-ag-translate", name: "Nova", nodeId: "macbook", agentId: "ag-translate" };

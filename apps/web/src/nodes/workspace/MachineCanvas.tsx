@@ -309,7 +309,7 @@ export function MachineCanvas({
 	const hostUsedMem = hasHostMem ? Math.max(0, diagnostics!.hostTotalMemBytes! - diagnostics!.hostFreeMemBytes!) : undefined;
 	const hostMemRatio = hasHostMem ? hostUsedMem! / diagnostics!.hostTotalMemBytes! : undefined;
 
-	const primaryDisk: NodeDiskUsage | undefined = diagnostics?.disks[0];
+	const primaryDisk: NodeDiskUsage | undefined = diagnostics?.disks?.[0];
 	const extraDisks = (diagnostics?.disks ?? []).slice(1);
 	const primaryDiskUsedRatio = primaryDisk ? Math.max(0, Math.min(1, 1 - primaryDisk.freePercent / 100)) : undefined;
 
@@ -489,7 +489,7 @@ export function MachineCanvas({
 									{diagnostics?.loadAvg
 										? diagnostics.loadAvg.map((v) => v.toFixed(2)).join(" · ")
 										: diagnostics
-											? `${diagnostics.workers.length} ${diagnostics.workers.length === 1 ? "worker" : "workers"}`
+											? `${diagnostics.workers?.length ?? 0} ${diagnostics.workers?.length === 1 ? "worker" : "workers"}`
 											: loading
 												? "Loading…"
 												: "—"}
@@ -501,7 +501,7 @@ export function MachineCanvas({
 												.filter(Boolean)
 												.join(" · ") || "1m · 5m · 15m avg"
 										: diagnostics
-											? `${diagnostics.activeProcessesCount} active processes`
+											? `${diagnostics.activeProcessesCount ?? 0} active processes`
 											: "Waiting for diagnostics"}
 								</div>
 							</div>

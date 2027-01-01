@@ -5,7 +5,13 @@ import type { SettingsWorkspaceContext } from "../components/settings/SettingsSe
 import { useDesktop } from "../lib/desktop";
 import { useHealth } from "../lib/relay";
 import { useWorkspaceMode } from "../lib/workspaceMode";
-import { type ClientSettingsSection, ClientSettingsView, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
+import {
+	CLIENT_SETTINGS_SECTIONS,
+	type ClientSettingsSection,
+	ClientSettingsView,
+	isClientSettingsSection,
+} from "../nodes/chrome/ClientSettingsView";
+import { SettingsCommandPalette } from "../nodes/chrome/SettingsCommandPalette";
 
 export { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../components/settings/SettingsSections";
 
@@ -47,15 +53,17 @@ export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) 
 	const activeSection: ClientSettingsSection = hasRouteParams ? derivedSection : localSection;
 	const activeNodeId: string | null = params.nodeId ?? localNodeId;
 
+	const selectSection = (next: ClientSettingsSection) => {
+		setLocalSection(next);
+		setLocalNodeId(null);
+		if (hasRouteParams || !initialTab) navigate(`/settings/${next}`, { replace: true });
+	};
+
 	return (
 		<div className="relative h-full w-full">
 			<ClientSettingsView
 				section={activeSection}
-				onSelectSection={(next) => {
-					setLocalSection(next);
-					setLocalNodeId(null);
-					if (hasRouteParams || !initialTab) navigate(`/settings/${next}`, { replace: true });
-				}}
+				onSelectSection={selectSection}
 				selectedNodeId={activeNodeId}
 				onSelectNodeId={(nodeId) => {
 					setLocalNodeId(nodeId);
@@ -80,6 +88,7 @@ export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) 
 				onOpenStatisticsVisitors={() => navigate("/statistics?view=visitors")}
 				{...(signOut ? { onSignOut: () => void signOut() } : {})}
 			/>
+			<SettingsCommandPalette sections={CLIENT_SETTINGS_SECTIONS} onSelectSection={selectSection} />
 		</div>
 	);
 }

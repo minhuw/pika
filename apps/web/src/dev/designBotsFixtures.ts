@@ -21,7 +21,7 @@ const PIN_BIOME_CHAT = "cc_dev_pin_biome";
 const MAIN_PUSH_HOOK = "wh_gh_main_push";
 const MODEL = "claude-sonnet-5-5";
 /** Below the server that shows it, so it is a link into the app. */
-const RELEASE_NOTES_URL = "/workspace/documents/doc_release_spec";
+const RELEASE_NOTES_URL = "/workspace/documents/doc_Rs8pLm2QxV5tYb9KdN3wHc";
 
 export interface DesignBotsFixture {
 	/** By Bot id, in the server's order (oldest first). */
@@ -244,7 +244,7 @@ function homeMessages(now: number): CloudMessageEntry[] {
 				to: 31,
 				thinking: "QA has not answered. The release notes should already name both open issues.",
 				name: "document_read",
-				args: { documentId: "doc_release_spec" },
+				args: { documentId: "doc_Rs8pLm2QxV5tYb9KdN3wHc" },
 				result: "Pika 0.12.0 Release Spec\nKnown issues: (empty)",
 			},
 			{
@@ -296,7 +296,7 @@ function homeMessages(now: number): CloudMessageEntry[] {
 				from: 26,
 				to: 33,
 				name: "document_read",
-				args: { documentId: "doc_release_spec" },
+				args: { documentId: "doc_Rs8pLm2QxV5tYb9KdN3wHc" },
 				result: "Pika 0.12.0 Release Spec\nKnown issues: (empty)",
 			},
 			{
@@ -304,7 +304,7 @@ function homeMessages(now: number): CloudMessageEntry[] {
 				to: 46,
 				thinking: "主人要先看再发，所以只提交提案，不改正文。",
 				name: "document_edit",
-				args: { documentId: "doc_release_spec", mode: "propose", summary: "补充已知问题：分屏时光标不同步，Windows 首次绘制较慢" },
+				args: { documentId: "doc_Rs8pLm2QxV5tYb9KdN3wHc", mode: "propose", summary: "补充已知问题：分屏时光标不同步，Windows 首次绘制较慢" },
 				result: "proposed · 1 proposal",
 			},
 			{
@@ -393,7 +393,7 @@ function pikaDevConversations(now: number): CloudConversationDetail[] {
 		}),
 		own({ ...push, id: "cc_dev_push_1", logicalKey: "hook:whr_902e5b8", ago: 6 * HOUR }),
 		own({ id: "cc_dev_room", name: "#design-review", logicalKey: "room:design-review:owner_trusted", ago: 8 * HOUR }),
-		own({ id: "cc_dev_doc", name: "Pika 0.12.0 Release Spec", logicalKey: "doc:doc_release_spec", ago: 10 * HOUR }),
+		own({ id: "cc_dev_doc", name: "Pika 0.12.0 Release Spec", logicalKey: "doc:doc_Rs8pLm2QxV5tYb9KdN3wHc", ago: 10 * HOUR }),
 		own({ ...push, id: "cc_dev_push_2", logicalKey: "hook:whr_a782d61", ago: 11 * HOUR }),
 		own({ id: "cc_dev_windows", name: "Trace the slow first paint on Windows", projectId: "proj_pika", ago: 26 * HOUR }),
 		own({ ...run, id: "cc_dev_digest", name: "Staging health digest", ago: 27 * HOUR }),
@@ -514,7 +514,7 @@ function openAttention(now: number): AttentionItem[] {
 			source: "docs",
 			botId: PIKA_DEV,
 			convId: HOME_CHAT,
-			docId: "doc_release_spec",
+			docId: "doc_Rs8pLm2QxV5tYb9KdN3wHc",
 			title: "v0.12 发布说明：补充已知问题",
 			body: "补充两条已知问题：分屏时光标不同步，Windows 首次绘制较慢。",
 		}),

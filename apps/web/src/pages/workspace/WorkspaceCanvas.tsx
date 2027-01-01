@@ -1,13 +1,15 @@
-import { type MutableRefObject, type ReactNode, useContext, useMemo, useState } from "react";
+import { type MutableRefObject, type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
+import { type DocumentPlaces, DocumentPlacesContext } from "../../components/DocumentEmbed";
 import { Icon } from "../../components/icons";
 import { Button, Callout, IconButton, Pressable } from "../../components/ui";
 import { PortalContainer } from "../../components/ui/portal";
 import type { DocumentAgents, DocumentKeys, DocumentMachines } from "../../documents/host";
 import { ApiContext } from "../../lib/api";
+import { serverAddress } from "../../lib/documentRefs";
 import { usePhoneViewport } from "../../lib/phone";
 import type { IceServersResponse, LogicalProject, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
@@ -17,7 +19,7 @@ import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "..
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import { type AgentThreadState, agentLabel, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
-import type { AgentInfo, AgentModelProviderCatalog, Checkout, TerminalInfo } from "../../nodes/contract";
+import { type AgentInfo, type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
@@ -25,6 +27,7 @@ import type { Renderer } from "../../nodes/renderer";
 import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { type AgentBotAssignmentProps, AgentOwnerMenu } from "../../nodes/workspace/AgentBotMenu";
+import { NodeGlyph } from "../../nodes/workspace/AgentRail";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import type { BotAttentionFeed } from "../../nodes/workspace/bots/botActivity";
 import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
@@ -37,6 +40,7 @@ import type {
 	FloatingHighlightsTerminalItem,
 } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents } from "../../nodes/workspace/fileAgents";
+import { NODE_STATE_LABELS, nodeLinkState } from "../../nodes/workspace/inbox";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { MachineCanvas } from "../../nodes/workspace/MachineCanvas";
 import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
@@ -102,6 +106,54 @@ export function WorkspaceEmpty({ title, children }: { title: string; children?: 
 			<div className="max-w-[420px] text-center">
 				<h2 className="text-ui font-semibold text-ink">{title}</h2>
 				{children && <p className="mt-1.5 text-talk text-muted">{children}</p>}
+			</div>
+		</div>
+	);
+}
+
+const LISTED_NODES = 6;
+
+/** No node is chosen: the nodes themselves, because the sidebar lists agents and projects, and a new node has neither. */
+function NodeChoice({
+	nodes,
+	onSelectNode,
+	onFleet,
+}: {
+	nodes: readonly NodeView[];
+	onSelectNode: (node: string) => void;
+	onFleet: () => void;
+}) {
+	const listed = [...nodes.filter((view) => view.info.online), ...nodes.filter((view) => !view.info.online)].slice(0, LISTED_NODES);
+	return (
+		<div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-8" data-empty-state="" data-node-choice="">
+			<div className="w-full max-w-[320px]">
+				<h2 className="text-center text-ui font-semibold text-ink">Open a node</h2>
+				<ul className="mt-3 space-y-0.5" aria-label="Nodes">
+					{listed.map((view) => {
+						const state = nodeLinkState(view);
+						return (
+							<li key={view.info.id}>
+								<Pressable
+									variant="row"
+									className="flex h-7 gap-2 rounded-sm px-2 text-ui text-ink hover:bg-hover max-sm:h-11"
+									onClick={() => onSelectNode(view.info.id)}
+									data-choose-node={view.info.id}
+								>
+									<NodeGlyph state={state} labelled />
+									<span className="min-w-0 flex-1 truncate">{sanitize(view.info.name)}</span>
+									<span className="shrink-0 text-meta text-muted">{NODE_STATE_LABELS[state]}</span>
+								</Pressable>
+							</li>
+						);
+					})}
+				</ul>
+				{nodes.length > listed.length && (
+					<div className="mt-2 text-center">
+						<Button type="button" variant="ghost" onClick={onFleet} data-choose-node-fleet="">
+							Show all {nodes.length} in Fleet
+						</Button>
+					</div>
+				)}
 			</div>
 		</div>
 	);
@@ -528,7 +580,25 @@ export function CompanionDock({
 }
 
 /** Active canvas surface across Pika Archive, Chatrooms, Conversations, and Agents studio modes. */
+/** Messages of rooms that stand outside of the chatrooms, as in the Inspector, name their documents by title, too. */
 export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
+	const api = useContext(ApiContext);
+	const openDocument = useRef(props.onOpenDocument);
+	openDocument.current = props.onOpenDocument;
+	const hasDocuments = props.onOpenDocument !== undefined;
+	const places = useMemo<DocumentPlaces | undefined>(() => {
+		if (!api || !hasDocuments) return undefined;
+		const open = (id: string) => openDocument.current?.(id);
+		return { server: serverAddress(api.url("")), open, openFull: open };
+	}, [api, hasDocuments]);
+	return (
+		<DocumentPlacesContext.Provider value={places}>
+			<MainCanvas {...props} />
+		</DocumentPlacesContext.Provider>
+	);
+}
+
+function MainCanvas(props: WorkspaceMainCanvasProps) {
 	const shell = useWorkspaceShell();
 	const { domain, layout, pikaSection, machineOverviewNodeId, codeTermOpen, actionError, actionErrorRequestId } = useWorkspaceShellSelector(
 		useShallow(selectWorkspaceCanvas),
@@ -1026,17 +1096,25 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 							<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
 						) : (
 							<div className="flex flex-1">
-								<WorkspaceEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
-									{snapshot.nodes.length > 0 && (
-										<>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>
-									)}
-									{snapshot.nodes.length === 0 && snapshot.status === "open" && (
-										<>
-											Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node
-											with it.
-										</>
-									)}
-								</WorkspaceEmpty>
+								{snapshot.nodes.length > 0 ? (
+									<NodeChoice
+										nodes={snapshot.nodes}
+										onSelectNode={(id) => onSelectNode?.(id)}
+										onFleet={() => {
+											shell.setDomain("fleet");
+											shell.setLayout({ domain: "fleet" });
+										}}
+									/>
+								) : (
+									<WorkspaceEmpty title={snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
+										{snapshot.status === "open" && (
+											<>
+												Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node
+												with it.
+											</>
+										)}
+									</WorkspaceEmpty>
+								)}
 							</div>
 						)}
 					</div>

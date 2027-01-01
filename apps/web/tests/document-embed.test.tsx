@@ -18,6 +18,7 @@ import {
 import { Markdown, MarkdownDocumentLinkContext } from "../src/components/Markdown";
 import { PikaApi } from "../src/lib/api";
 import { excerptOf } from "../src/lib/documentFacts";
+import { InspectorRoomDrilldown } from "../src/nodes/workspace/InspectorDrilldown";
 
 const local = vi.hoisted(() => ({ items: [] as LocalDocument[] }));
 vi.mock("../src/documents/client", async (original) => {
@@ -58,12 +59,14 @@ const server = {
 	trash: true,
 	reachable: true,
 	asked: [] as string[],
+	room: {},
 };
 const fetchImpl = (async (input: RequestInfo | URL) => {
 	const { pathname, search } = new URL(String(input), "http://localhost");
 	server.asked.push(pathname + search);
 	if (!server.reachable) throw new TypeError("Failed to fetch");
 	const path = pathname.replace("/api/v1/", "");
+	if (path === "relay/rooms/release") return json(server.room);
 	if (path === "documents/trash") return server.trash ? json({ items: [] }) : refused(404);
 	if (path === "documents") return json({ items: [...server.documents.values()].filter((item) => typeof item === "object") });
 	const [, id, what] = /^documents\/([^/]+)(\/export)?$/.exec(path) ?? [];
@@ -488,6 +491,33 @@ describe("the members rail and the composer", () => {
 		await waitFor(() => expect(q("[data-document-picker]")).toBeNull());
 		fireEvent.click(document.querySelector(`button[aria-label="Remove ${TITLE}"]`)!);
 		expect(onRemove).toHaveBeenCalled();
+	});
+});
+
+describe("the room in the Inspector of an agent", () => {
+	const message = (id: string, text: string, more = {}) => ({
+		id,
+		at: new Date(NOW).toISOString(),
+		from: { kind: "web" },
+		text,
+		hops: 0,
+		...more,
+	});
+
+	it("names the documents of its messages by title, as the room does, and opens them", async () => {
+		server.room = {
+			room: { name: "release", kind: "workspace", members: [], messageCount: 3 },
+			messages: [message("m1", A), message("m2", `See ${A} and doc:cloud:${A}#upgrade.`), message("m3", "Done", { replyTo: "m2" })],
+		};
+		const open = vi.fn();
+		render(tree(<InspectorRoomDrilldown roomName="release" onBack={vi.fn()} onClose={vi.fn()} />, { open }));
+		const feed = () => q("[data-inspector-room-feed]")!;
+		expect((await card("ready")).textContent).toContain(TITLE);
+		const links = () => [...feed().querySelectorAll(`a[data-document-link="${A}"]`)];
+		await waitFor(() => expect(links().map((link) => link.textContent?.replace("\u2060", ""))).toEqual([TITLE, TITLE]));
+		expect(feed().textContent).not.toContain("doc_");
+		fireEvent.click(links()[0]!);
+		expect(open).toHaveBeenCalledWith(A);
 	});
 });
 

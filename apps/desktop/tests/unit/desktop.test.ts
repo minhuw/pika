@@ -1272,6 +1272,86 @@ describe("DesktopStateController setServerUrl + concurrent startPairing race", (
 	});
 });
 
+describe("DesktopStateController isAuthModeNone", () => {
+	it("is true only after the current server answers `none`, and false after a reset or any other answer", async () => {
+		let answer: { status: number; body: string } | "drop" = { status: 200, body: "" };
+		const say = (authMode: string, authenticated = true) => {
+			answer = { status: 200, body: JSON.stringify({ authenticated, authMode }) };
+		};
+		const srv = await startTestHttpServer((req, res) => {
+			if (answer === "drop") return void req.socket.destroy();
+			res.writeHead(answer.status, { "content-type": "application/json" }).end(answer.body);
+		});
+		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-auth-none-"), initialServerUrl: srv.url });
+		const confirm = async () => {
+			say("none");
+			await h.stateCtrl.setServerUrl(srv.url);
+			expect(h.stateCtrl.isAuthModeNone()).toBe(true);
+		};
+		try {
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+			say("none");
+			await h.stateCtrl.initializeAuthState();
+			expect(h.stateCtrl.isAuthModeNone()).toBe(true);
+
+			h.stateCtrl.loadLocalAuthState();
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+
+			await confirm();
+			await h.stateCtrl.signOut();
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+
+			await confirm();
+			h.stateCtrl.handleAuthRevoked();
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+
+			const others: Array<[string, () => void]> = [
+				["password", () => say("password", false)],
+				["proxy", () => say("proxy")],
+				["an unknown mode", () => say("something-new")],
+				["an error", () => (answer = { status: 500, body: JSON.stringify({ authMode: "none" }) })],
+				["no JSON", () => (answer = { status: 200, body: "<html>" })],
+				["a dropped connection", () => (answer = "drop")],
+			];
+			for (const [label, set] of others) {
+				await confirm();
+				set();
+				await h.stateCtrl.setServerUrl(srv.url);
+				expect(h.stateCtrl.isAuthModeNone(), label).toBe(false);
+			}
+		} finally {
+			h.cleanup();
+			await srv.close();
+		}
+	});
+
+	it("is false as soon as the server changes, and a late answer of an earlier server does not set it", async () => {
+		const [none, slowNone, password] = await Promise.all([startMeServer("none"), startMeServer("none", 150), startMeServer("password")]);
+		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-auth-none-stale-") });
+		try {
+			await h.stateCtrl.setServerUrl(none.url);
+			expect(h.stateCtrl.isAuthModeNone()).toBe(true);
+
+			const late = h.stateCtrl.setServerUrl(slowNone.url);
+			expect(h.stateCtrl.getConfig().origin).toBe(slowNone.url);
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+			await h.stateCtrl.setServerUrl(password.url);
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+			await late;
+			expect(h.stateCtrl.getConfig().origin).toBe(password.url);
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+
+			const lateAfterSignOut = h.stateCtrl.setServerUrl(slowNone.url);
+			await h.stateCtrl.signOut();
+			await lateAfterSignOut;
+			expect(h.stateCtrl.isAuthModeNone()).toBe(false);
+		} finally {
+			h.cleanup();
+			await Promise.all([none.close(), slowNone.close(), password.close()]);
+		}
+	});
+});
+
 describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and unpackaged dev:hmr", () => {
 	function createFakeSession() {
 		let beforeSend: ((d: { url: string; requestHeaders: Record<string, string> }, cb: (r: { requestHeaders: Record<string, string> }) => void) => void) | null = null;
@@ -1308,11 +1388,11 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		} as unknown as TokenStore;
 
 		const packaged = createFakeSession();
-		setupNetworkAuth(packaged.session, fakeTokenStore);
+		setupNetworkAuth(packaged.session, fakeTokenStore, () => false);
 		expect(packaged.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/me", "GET").responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["app://pika"]);
 
 		const devHmr = createFakeSession();
-		setupNetworkAuth(devHmr.session, fakeTokenStore, "http://127.0.0.1:5173");
+		setupNetworkAuth(devHmr.session, fakeTokenStore, () => false, "http://127.0.0.1:5173");
 		expect(devHmr.runBeforeSend("https://pika-dev.minhuw.dev/api/v1/me").requestHeaders.Authorization).toBe("Bearer pko_secret_token");
 		expect(devHmr.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/me", "GET").responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["http://127.0.0.1:5173"]);
 		const hmrOpt = devHmr.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/sessions", "OPTIONS");
@@ -1323,6 +1403,86 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		expect(devHmr.runHeadersReceived("https://evil.example/api/v1/me", "GET").responseHeaders?.["Access-Control-Allow-Origin"]).toBeUndefined();
 	});
 
+	it("speaks for the app's own page to a server without sign-in, and for no other page or server", () => {
+		const SERVER = "http://127.0.0.1:7171";
+		const at = (token: string | null, devOrigin?: string) => {
+			const fake = createFakeSession();
+			setupNetworkAuth(fake.session, { getToken: () => token, getServerConfig: () => ({ origin: SERVER, basePath: "/u/alice" }) } as unknown as TokenStore, () => true, devOrigin);
+			return (url: string, headers: Record<string, string>) => fake.runBeforeSend(url, headers).requestHeaders;
+		};
+		const reads = `${SERVER}/u/alice/api/v1/agent-reads`;
+		const fromApp = { Origin: "app://pika", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json" };
+		const noAuth = at(null);
+		expect(noAuth(reads, fromApp)).toEqual({ Origin: SERVER, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" });
+		expect(noAuth(reads, { origin: "app://pika", "sec-fetch-site": "cross-site" })).toEqual({ Origin: SERVER, "Sec-Fetch-Site": "same-origin" });
+
+		// Another page, a sandboxed frame, and a request without an origin keep what the browser said about them.
+		for (const origin of ["https://evil.example", "null", "app://pika.evil", "http://127.0.0.1:5173"]) {
+			const headers = { Origin: origin, "Sec-Fetch-Site": "cross-site" };
+			expect(noAuth(reads, headers)).toEqual(headers);
+		}
+		expect(noAuth(reads, { "Sec-Fetch-Site": "cross-site" })).toEqual({ "Sec-Fetch-Site": "cross-site" });
+		// Another server, another user of this one, and paths the app has no business with.
+		for (const url of ["http://127.0.0.1:9999/u/alice/api/v1/agent-reads", `${SERVER}/u/bob/api/v1/agent-reads`, `${SERVER}/u/alice/api/node/ws`])
+			expect(noAuth(url, fromApp)).toEqual(fromApp);
+
+		// The development page counts only where the app was started with it; a bearer needs no origin.
+		const dev = { Origin: "http://127.0.0.1:5173", "Sec-Fetch-Site": "same-site" };
+		expect(at(null, "http://127.0.0.1:5173")(reads, dev)).toEqual({ Origin: SERVER, "Sec-Fetch-Site": "same-origin" });
+		expect(at("pko_secret_token")(reads, fromApp)).toEqual({ ...fromApp, Authorization: "Bearer pko_secret_token" });
+	});
+
+	it("asks for each request whether the server is confirmed to have no sign-in, and otherwise leaves the origin alone", () => {
+		const SERVER = "http://127.0.0.1:7171";
+		const reads = `${SERVER}/api/v1/agent-reads`;
+		const fromApp = { Origin: "app://pika", "Sec-Fetch-Site": "cross-site" };
+		const vouched = { Origin: SERVER, "Sec-Fetch-Site": "same-origin" };
+		let confirmedNone = false;
+		const fake = createFakeSession();
+		setupNetworkAuth(
+			fake.session,
+			{ getToken: () => null, getServerConfig: () => ({ origin: SERVER, basePath: "/" }) } as unknown as TokenStore,
+			() => confirmedNone,
+		);
+		const send = () => fake.runBeforeSend(reads, fromApp).requestHeaders;
+		expect(send()).toEqual(fromApp);
+		confirmedNone = true;
+		expect(send()).toEqual(vouched);
+		confirmedNone = false;
+		expect(send()).toEqual(fromApp);
+	});
+
+	it("passes tokenless requests through to an unconfirmed server, a password server, and a server after sign-out", async () => {
+		const [none, password] = await Promise.all([startMeServer("none"), startMeServer("password")]);
+		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-origin-gate-"), initialServerUrl: none.url });
+		const fake = createFakeSession();
+		setupNetworkAuth(fake.session, h.store, () => h.stateCtrl.isAuthModeNone());
+		const originAt = (server: string) =>
+			fake.runBeforeSend(`${server}/api/v1/agent-reads`, { Origin: "app://pika", "Sec-Fetch-Site": "cross-site" }).requestHeaders;
+		const unchanged = { Origin: "app://pika", "Sec-Fetch-Site": "cross-site" };
+		try {
+			h.stateCtrl.loadLocalAuthState();
+			expect(originAt(none.url)).toEqual(unchanged);
+			await h.stateCtrl.startBackgroundStartup();
+			expect(originAt(none.url)).toEqual({ Origin: none.url, "Sec-Fetch-Site": "same-origin" });
+
+			await h.stateCtrl.setServerUrl(password.url);
+			expect(originAt(password.url)).toEqual(unchanged);
+			h.store.setToken("pko_secret_token");
+			expect(originAt(password.url)).toEqual({ ...unchanged, Authorization: "Bearer pko_secret_token" });
+			h.stateCtrl.handleAuthRevoked();
+			expect(originAt(password.url)).toEqual(unchanged);
+
+			await h.stateCtrl.setServerUrl(none.url);
+			expect(originAt(none.url).Origin).toBe(none.url);
+			await h.stateCtrl.signOut();
+			expect(originAt(none.url)).toEqual(unchanged);
+		} finally {
+			h.cleanup();
+			await Promise.all([none.close(), password.close()]);
+		}
+	});
+
 	it("includes Idempotency-Key allow header and X-Pika-Export-* expose headers strictly on authorized origins", () => {
 		const fakeTokenStore = {
 			getToken: () => "pko_secret_token",
@@ -1330,7 +1490,7 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		} as unknown as TokenStore;
 
 		const sess = createFakeSession();
-		setupNetworkAuth(sess.session, fakeTokenStore);
+		setupNetworkAuth(sess.session, fakeTokenStore, () => false);
 
 		const exportResp = sess.runHeadersReceived("https://pika-dev.minhuw.dev/u/alice/api/v1/cloud/conversations/cc_1/export", "GET");
 		expect(exportResp.responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["app://pika"]);
@@ -1367,7 +1527,7 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		setupNetworkAuth(unconfigured.session, {
 			getToken: () => null,
 			getServerConfig: () => ({ origin: "", basePath: "/" }),
-		} as unknown as TokenStore);
+		} as unknown as TokenStore, () => false);
 		const unsetRes = unconfigured.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/cloud/conversations", "GET");
 		expect(unsetRes.responseHeaders?.["Access-Control-Allow-Headers"]).toBeUndefined();
 		expect(unsetRes.responseHeaders?.["Access-Control-Expose-Headers"]).toBeUndefined();

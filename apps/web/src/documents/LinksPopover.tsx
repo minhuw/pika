@@ -1,7 +1,7 @@
 /** What links here, what this document links to, its tags, and the graph around it. For documents of every type. */
 import type { Backlink, DocumentsClient, DocumentType, OutgoingLink } from "@pika/documents";
 import { CircleDashed, FileQuestion, Link2 } from "lucide-react";
-import { type ReactNode, type RefObject, useMemo, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useMemo, useState } from "react";
 import { uiIcon } from "../components/icons";
 import {
 	Button,
@@ -37,17 +37,19 @@ export function LinksPopover({
 	open,
 	onOpenChange,
 	anchor,
+	panelRef,
 	finalFocus,
 	...props
 }: LinksProps & {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
-	/** On a phone the button is an item of a menu. */
+	/** On a phone and in a narrow bar the button is an item of a menu. */
 	anchor?: RefObject<HTMLElement | null> | undefined;
+	/** Takes the focus when the links are opened with the keyboard. */
+	panelRef: RefObject<HTMLDivElement | null>;
 	finalFocus: () => false;
 }) {
 	const [view, setView] = useState<"links" | "graph">("links");
-	const panel = useRef<HTMLDivElement>(null);
 	const close = () => onOpenChange(false);
 	return (
 		<Popover open={open} onOpenChange={onOpenChange}>
@@ -72,7 +74,7 @@ export function LinksPopover({
 				anchor={anchor}
 				align="end"
 				sideOffset={6}
-				initialFocus={(openType) => (openType === "keyboard" ? panel.current : false)}
+				initialFocus={(openType) => (openType === "keyboard" ? panelRef.current : false)}
 				finalFocus={finalFocus}
 				aria-label="Links"
 				className={cn(
@@ -83,7 +85,7 @@ export function LinksPopover({
 				)}
 				data-links-popover=""
 			>
-				<div ref={panel} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
+				<div ref={panelRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
 					<div className="flex h-11 shrink-0 items-center border-b border-line px-3">
 						<SegmentedControl
 							label="View of the links"

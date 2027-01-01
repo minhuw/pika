@@ -216,6 +216,11 @@ export class DesktopStateController {
 		await this.startBackgroundStartup();
 	}
 
+	/** Whether the current server has answered that it runs with `--auth none`. False until it does. */
+	isAuthModeNone(): boolean {
+		return this.authModeNone;
+	}
+
 	getConfig(): DesktopConfig {
 		const server = this.tokenStore.getServerConfig();
 		const storage = this.tokenStore.getStorageStatus();

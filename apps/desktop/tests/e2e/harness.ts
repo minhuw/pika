@@ -488,6 +488,10 @@ const DEFAULT_RPC_REPLIES: Record<string, unknown> = {
 	"fs.unwatch": {},
 	"fs.list": { paths: [], truncated: false, source: "walk" },
 	"git.status": { top: "/home/mock", branch: "main", entries: [], truncated: false },
+	"node.diagnostics": {
+		os: "linux", arch: "x64", nodeVersion: "v24.16.0", daemonVersion: "0.9.0", uptimeMs: 60_000, daemonRssBytes: 64 * 1024 * 1024,
+		disks: [], workers: [], activeProcessesCount: 0,
+	},
 	"models.status": { providers: [{ providerId: "anthropic", name: "Anthropic", configured: false, authTypes: ["api_key", "oauth"] }] },
 };
 
@@ -535,6 +539,7 @@ export async function startMockNodeHub(opts: {
 		"/api/v1/relay/sessions": { items: [] },
 		"/api/v1/relay/events": { items: [] },
 		"/api/v1/auth/sessions": { items: [] },
+		"/api/v1/settings/providers": { vaultConfigured: true, revision: 0, snapshotRev: 0, updatedAt: null, providers: [], nodes: [] },
 	};
 
 	const server: HttpServer = createHttpServer((req, res) => {

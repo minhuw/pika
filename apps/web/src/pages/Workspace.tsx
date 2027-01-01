@@ -9,7 +9,6 @@ import { cloudConversationTitle, useCloudConversations } from "../cloud/useCloud
 import { LateFailure } from "../components/LateFailure";
 import { useSigningOut, useSignOut } from "../components/Layout";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
-import { isProjectRoomVisible } from "../components/messenger/helpers";
 import { Callout } from "../components/ui";
 import type { DocumentAgents, DocumentKeys } from "../documents/host";
 import { useApi } from "../lib/api";
@@ -30,28 +29,29 @@ import {
 	useDocumentsReachable,
 	useHealth,
 } from "../lib/relay";
-import { applyThemePreference, readThemePreference, useAppliedTheme, useTheme } from "../lib/theme";
+import { useAppliedTheme, useTheme } from "../lib/theme";
 import { AgentReadContext, useAgentReads } from "../nodes/agentReads";
 import { useAttentionAlerts, useBotAlerts } from "../nodes/bot-alerts";
 import { needYou } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import { CLIENT_SETTINGS_SECTIONS } from "../nodes/chrome/ClientSettingsView";
 import { CommandPalette, toggleCommandPalette } from "../nodes/chrome/CommandPalette";
-import {
-	type CommandPaletteItem,
-	GROUP_ACTIONS,
-	GROUP_AGENTS,
-	GROUP_BOTS,
-	GROUP_CONVERSATIONS,
-	GROUP_DOCUMENTS,
-	GROUP_NODES,
-	GROUP_ROOMS,
-	GROUP_SETTINGS,
-} from "../nodes/chrome/commandPaletteItems";
+import { type CommandPaletteItem, GROUP_ACTIONS } from "../nodes/chrome/commandPaletteItems";
 import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
 import { useMenu } from "../nodes/chrome/Menu";
 import type { SwitcherEntry } from "../nodes/chrome/ModeArcSwitcher";
-import { agentLabel, nodeHasCapability, paneSession } from "../nodes/client";
+import {
+	agentRows,
+	botRows,
+	conversationRows,
+	documentRows,
+	nodeRows,
+	roomRows,
+	settingsRows,
+	themeRows,
+} from "../nodes/chrome/paletteSources";
+import { useKeyDispatch } from "../nodes/chrome/useKeyDispatch";
+import { nodeHasCapability, paneSession } from "../nodes/client";
 import { comesBack } from "../nodes/client/trust";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../nodes/contract";
 import { KeptTextBar } from "../nodes/KeptTextBar";
@@ -66,7 +66,7 @@ import type { CollaborationPeer } from "../nodes/workspace/collaboration";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
 import type { FileAgents, FileAgentTarget } from "../nodes/workspace/fileAgents";
 import { fileChip } from "../nodes/workspace/fileReview";
-import { agentInboxKey, inboxKey, shortAgo } from "../nodes/workspace/inbox";
+import { agentInboxKey, inboxKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
 import {
 	type AgentTab,
@@ -92,7 +92,6 @@ import {
 } from "../nodes/workspace/places";
 import { loadAgentProjectBindings, saveAgentProjectBinding } from "../nodes/workspace/projectContext";
 import { SlotRegistry } from "../nodes/workspace/slots";
-import { agentMark, markLabel } from "../nodes/workspace/status";
 import { OTHER } from "../nodes/workspace/store";
 import { chatComposerShown, fillActiveChatComposer } from "../nodes/workspace/surfaceContext";
 import { selectWorkspaceContent } from "./workspace/shellSelectors";
@@ -124,7 +123,6 @@ import {
 	resolvePlaceHeaderLabel,
 	shownPlace,
 	useEditors,
-	useKeyDispatch,
 	useLocalNodeStatus,
 	useNodeModelCatalog,
 	useNotificationPermission,
@@ -1044,7 +1042,6 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 	});
 	const paletteItems = useMemo<CommandPaletteItem[]>(() => {
 		const items: CommandPaletteItem[] = [];
-		const themePref = readThemePreference();
 		const needsCount = inbox.layout.needs.length + Math.max(botsCtrl.totalBotNeeds, attentionCtrl.openItems.length);
 		const newThreadNode =
 			ready && client?.capabilities(ready.info.id).has("agent")
@@ -1125,141 +1122,37 @@ function NodesWorkspaceContent({ routeView, documentsEnabled }: { routeView: Wor
 					if (first) void cmd.goKey(first, agentMap.get(first)?.place);
 				},
 			},
-			{
-				id: "action:theme-light",
-				group: GROUP_ACTIONS,
-				title: "Switch theme: Light",
-				hint: themePref === "light" ? "Current" : undefined,
-				run: () => applyThemePreference("light"),
-			},
-			{
-				id: "action:theme-dark",
-				group: GROUP_ACTIONS,
-				title: "Switch theme: Dark",
-				hint: themePref === "dark" ? "Current" : undefined,
-				run: () => applyThemePreference("dark"),
-			},
-			{
-				id: "action:theme-system",
-				group: GROUP_ACTIONS,
-				title: "Switch theme: System",
-				hint: themePref === "system" ? "Current" : undefined,
-				run: () => applyThemePreference("system"),
-			},
+			...themeRows(),
+			...agentRows(agents, ({ node, agent }) => {
+				shell.closeClientSettings();
+				cmd.selectMajorMode("agent", { node: node.info.id, agentId: agent.agentId });
+			}),
+			...conversationRows(cloudCtrl.enabled ? cloudCtrl.conversations : [], cloudConversationTitle, (id) => {
+				shell.closeClientSettings();
+				cloudCtrl.selectConversation(id);
+				if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+				navigate(cloudConversationWorkspaceUrl(id));
+			}),
+			...botRows(botsCtrl.bots, (id) => {
+				shell.closeClientSettings();
+				shell.setDomain("bots");
+				shell.setLayout({ domain: "bots", railOpen: true });
+				botsCtrl.openBot(id);
+			}),
+			...documentRows(paletteDocumentsQuery.data?.items ?? [], (id) => {
+				shell.closeClientSettings();
+				navigate(documentWorkspaceUrl(id));
+			}),
+			...roomRows(relayOn ? (paletteRoomsQuery.data?.items ?? []) : [], (name) => {
+				shell.closeClientSettings();
+				cmd.handleSelectChatroom(name);
+			}),
+			...nodeRows(snapshot.nodes, (id) => {
+				shell.closeClientSettings();
+				openMachineOverview(id);
+			}),
+			...settingsRows(CLIENT_SETTINGS_SECTIONS, (section) => shell.openClientSettings(section)),
 		);
-		for (const agent of agents) {
-			const mark = agentMark(agent.agent);
-			items.push({
-				id: `agent:${agent.key}`,
-				group: GROUP_AGENTS,
-				title: agentLabel(agent.agent),
-				...(agent.where ? { subtitle: agent.where } : {}),
-				hint: agent.node.info.name,
-				tone:
-					mark === "waiting"
-						? "yellow"
-						: mark === "working" || mark === "stale"
-							? "blue"
-							: mark === "error"
-								? "red"
-								: mark === "done"
-									? "green"
-									: "neutral",
-				statusLabel: markLabel(mark),
-				run: () => {
-					shell.closeClientSettings();
-					cmd.selectMajorMode("agent", { node: agent.node.info.id, agentId: agent.agent.agentId });
-				},
-			});
-		}
-		if (cloudCtrl.enabled) {
-			for (const conv of cloudCtrl.conversations) {
-				items.push({
-					id: `conversation:${conv.id}`,
-					group: GROUP_CONVERSATIONS,
-					title: cloudConversationTitle(conv),
-					subtitle: shortAgo(conv.updatedAt ?? conv.createdAt, Date.now()),
-					hint: conv.pinned ? "Pinned" : undefined,
-					run: () => {
-						shell.closeClientSettings();
-						cloudCtrl.selectConversation(conv.id);
-						if (domain !== "conversations") cmd.handleSelectDomain("conversations");
-						navigate(cloudConversationWorkspaceUrl(conv.id));
-					},
-				});
-			}
-		}
-		for (const bot of botsCtrl.bots) {
-			items.push({
-				id: `bot:${bot.id}`,
-				group: GROUP_BOTS,
-				title: bot.name,
-				subtitle: `@${bot.slug}`,
-				hint: bot.preset,
-				run: () => {
-					shell.closeClientSettings();
-					shell.setDomain("bots");
-					shell.setLayout({ domain: "bots", railOpen: true });
-					botsCtrl.openBot(bot.id);
-				},
-			});
-		}
-		const docTypeLabel = (type: string): string =>
-			({ text: "Text", latex: "LaTeX", typst: "LaTeX", slides: "Slides", table: "Table", diagram: "Diagram", web: "Web page" })[type] ??
-			type;
-		for (const doc of paletteDocumentsQuery.data?.items ?? []) {
-			items.push({
-				id: `document:${doc.id}`,
-				group: GROUP_DOCUMENTS,
-				title: doc.title,
-				subtitle: shortAgo(doc.updatedAt, Date.now()),
-				hint: docTypeLabel(doc.type),
-				run: () => {
-					shell.closeClientSettings();
-					navigate(documentWorkspaceUrl(doc.id));
-				},
-			});
-		}
-		if (relayOn) {
-			for (const room of paletteRoomsQuery.data?.items ?? []) {
-				if (!isProjectRoomVisible(room)) continue;
-				items.push({
-					id: `room:${room.name}`,
-					group: GROUP_ROOMS,
-					title: `#${room.name}`,
-					...(room.topic ? { subtitle: room.topic } : {}),
-					hint: room.kind,
-					run: () => {
-						shell.closeClientSettings();
-						cmd.handleSelectChatroom(room.name);
-					},
-				});
-			}
-		}
-		for (const view of snapshot.nodes) {
-			const online = view.link.kind === "ready";
-			items.push({
-				id: `node:${view.info.id}`,
-				group: GROUP_NODES,
-				title: view.info.name,
-				hint: online ? "Online" : "Offline",
-				tone: online ? "green" : "neutral",
-				statusLabel: online ? "Online" : "Offline",
-				run: () => {
-					shell.closeClientSettings();
-					openMachineOverview(view.info.id);
-				},
-			});
-		}
-		for (const section of CLIENT_SETTINGS_SECTIONS) {
-			items.push({
-				id: `settings:${section.id}`,
-				group: GROUP_SETTINGS,
-				title: section.label,
-				hint: "Settings",
-				run: () => shell.openClientSettings(section.id),
-			});
-		}
 		return items;
 	}, [
 		agentCtrl,

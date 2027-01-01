@@ -196,7 +196,7 @@ const railItemExited = (item: RailAgent): boolean =>
 	item.agent.runState === "hibernated" || Boolean(item.agent.exited) || Boolean(cutOffByRestart(item.agent));
 const railItemId = (item: RailAgent): string => `agent:${item.agent.agentId}`;
 
-function createSharedClock(intervalMs: number) {
+export function createSharedClock(intervalMs: number) {
 	const listeners = new Set<() => void>();
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let currentNow = 0;
@@ -219,8 +219,10 @@ function createSharedClock(intervalMs: number) {
 				}
 			};
 		},
+		/** React reads this twice before anybody listens and wants the same answer, so the time moves only once it is an interval old. */
 		getSnapshot(): number {
-			return listeners.size > 0 ? currentNow : Date.now();
+			if (listeners.size === 0 && Math.abs(Date.now() - currentNow) >= intervalMs) currentNow = Date.now();
+			return currentNow;
 		},
 	};
 }

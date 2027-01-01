@@ -764,7 +764,7 @@ export function buildShowcaseData(now = Date.now()): ShowcaseData {
 					iso(34.9 * MIN),
 					"rv-tc-1",
 					"document_list",
-					"doc_icml_latex · latex · \"ICML 2026 — Pika GC\"\ndoc_release_spec · text · \"Pika 0.12.0 Release Spec — 资源回收与界面设计\"",
+					"doc_Ic6mGw4TzP7vXf2RjB8nLq · latex · \"ICML 2026 — Pika GC\"\ndoc_Rs8pLm2QxV5tYb9KdN3wHc · text · \"Pika 0.12.0 Release Spec — 资源回收与界面设计\"",
 					{ durationMs: 16 },
 				),
 				entry("rv4", "rv3", iso(34 * MIN), {

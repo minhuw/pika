@@ -1,7 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppProviders } from "../src/App";
 import { PikaApi } from "../src/lib/api";
@@ -9,12 +9,18 @@ import { applyThemePreference, readThemePreference } from "../src/lib/theme";
 import type { RelayRoom } from "../src/lib/types";
 import { CommandPalette } from "../src/nodes/chrome/CommandPalette";
 import { type CommandPaletteItem, filterCommandPaletteItems, GROUP_ACTIONS, GROUP_AGENTS } from "../src/nodes/chrome/commandPaletteItems";
+import { NodesClient } from "../src/nodes/client";
 import { IS_MAC } from "../src/nodes/keys";
-import { nodeCrypto, settle } from "./support/fakeNode";
-import { firstRender, preloadWorkspace, renderApp } from "./support/render";
+import { WorkspaceRuntimeProvider } from "../src/nodes/runtime";
+import { agentInboxKey } from "../src/nodes/workspace/inbox";
+import { loadSessionMajorMode, saveSessionMajorMode } from "../src/nodes/workspace/majorMode";
+import { SettingsPage } from "../src/pages/Settings";
+import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
+import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
+import { firstRender, preloadWorkspace, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
-import { jsonResponse, makeAgent } from "./support/workspace";
-import { mountWorkspacePage } from "./support/workspaceMount";
+import { jsonResponse, makeAgent, pinFakeNode, wireFakeNodeRpc } from "./support/workspace";
+import { defaultWorkspaceFetch, LocationProbe, mountWorkspacePage } from "./support/workspaceMount";
 
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
 const paletteOpen = () => q("[data-command-palette]") !== null;
@@ -499,4 +505,90 @@ describe("CommandPalette in the workspace", () => {
 			await act(() => settle(10));
 		}
 	});
+
+	it("shows the chat of an agent from Settings also when that chat was last used in Code", async () => {
+		saveSessionMajorMode("n1:t", "code");
+		const fake = await FakeNode.create("n1");
+		// The workspace starts with the first agent, so the one that is chosen brings its own mode.
+		wireFakeNodeRpc(fake, { agents: [makeAgent("here"), makeAgent("t", { name: "Coding Agent" })], capabilities: ["agent"] });
+		const { store } = await pinFakeNode(fake, "mac");
+		// As the app has it: one runtime around Settings and the workspace.
+		const view = renderWithApi(
+			<NodesClientFactory.Provider value={(options) => new NodesClient({ ...options, store, socket: { create: socketTo(fake, "mac") } })}>
+				<WorkspaceRuntimeProvider>
+					<LocationProbe />
+					<Routes>
+						<Route path="/settings/:section" element={<SettingsPage />} />
+						<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+					</Routes>
+				</WorkspaceRuntimeProvider>
+			</NodesClientFactory.Provider>,
+			defaultWorkspaceFetch(),
+			"/settings/nodes",
+		);
+		await waitFor(() => expect(q("[data-client-settings]")).not.toBeNull(), firstRender);
+		dispatchPaletteKey("k");
+		await waitFor(() => expect(itemIds()).toContain(`agent:${agentInboxKey("n1", "t")}`), { timeout: 5_000 });
+		fireEvent.change(input(), { target: { value: "Coding Agent" } });
+		await waitFor(() => expect(activeItem()).toBe(`agent:${agentInboxKey("n1", "t")}`));
+		fireEvent.keyDown(input(), { key: "Enter" });
+		await waitFor(() => expect(q("[data-workspace]")).not.toBeNull(), firstRender);
+		await act(() => settle(60));
+		await waitFor(() => expect(q("[data-agent-thread='t'] [data-agent-stream]")).not.toBeNull());
+		expect(q("[data-companion-agent]")).toBeNull();
+		expect(loadSessionMajorMode("n1:t")).toBe("agent");
+		// The mark of the alert is taken out of the address.
+		await waitFor(() => expect(q("[data-testid='loc']")?.textContent).toBe("/workspace/n1/agent:t"));
+		view.unmount();
+		await act(() => settle(10));
+	});
+
+	it.each(["/settings", "/settings/models", "/settings/nodes/node-1"])(
+		"opens over Settings that was opened at %s, and leads on from there",
+		async (path) => {
+			applyThemePreference("light");
+			renderApp(path, workspaceFetch());
+			await waitFor(() => expect(q("[data-client-settings]")).not.toBeNull(), firstRender);
+			expect(q("[data-agent-list]")).toBeNull();
+
+			// A composition, another dialog, and a shortcut that is being recorded keep the keys.
+			pressCmndK({ meta: IS_MAC, ctrl: !IS_MAC, composing: true });
+			pressCmndK({ meta: IS_MAC, ctrl: !IS_MAC, keyCode: 229 });
+			for (const [name, value] of [
+				["aria-modal", "true"],
+				["data-keys-recording", ""],
+			] as const) {
+				const other = document.createElement("div");
+				other.setAttribute(name, value);
+				document.body.append(other);
+				dispatchPaletteKey("k");
+				other.remove();
+			}
+			expect(paletteOpen()).toBe(false);
+
+			dispatchPaletteKey("k");
+			await waitFor(() => expect(paletteOpen()).toBe(true));
+			await waitFor(() => expect(document.activeElement).toBe(input()));
+			for (const id of ["action:theme-dark", "conversation:cc_1", "bot:bot-1", "document:doc-1", "room:ops", "settings:appearance"])
+				await waitFor(() => expect(itemIds()).toContain(id));
+
+			fireEvent.change(input(), { target: { value: "Appearance" } });
+			await waitFor(() => expect(activeItem()).toBe("settings:appearance"));
+			fireEvent.keyDown(input(), { key: "Enter" });
+			await waitFor(() => expect(paletteOpen()).toBe(false));
+			await waitFor(() => expect(q("[data-client-settings='appearance']")).not.toBeNull());
+
+			// From a field, too.
+			const search = q<HTMLInputElement>("[data-settings-search]")!;
+			search.focus();
+			fireEvent.keyDown(search, { key: "k", code: "KeyK", metaKey: IS_MAC, ctrlKey: !IS_MAC });
+			await waitFor(() => expect(paletteOpen()).toBe(true));
+			await waitFor(() => expect(itemIds()).toContain("document:doc-1"));
+			fireEvent.change(input(), { target: { value: "Quarterly Plan" } });
+			await waitFor(() => expect(activeItem()).toBe("document:doc-1"));
+			fireEvent.keyDown(input(), { key: "Enter" });
+			await waitFor(() => expect(q("[data-client-settings]")).toBeNull(), firstRender);
+			await waitFor(() => expect(q("[data-workspace]")).not.toBeNull(), firstRender);
+		},
+	);
 });

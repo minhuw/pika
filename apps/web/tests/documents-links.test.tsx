@@ -227,6 +227,30 @@ describe("writing a link", () => {
 		expect(q("[data-wikilink-menu]")).toBeNull();
 	});
 
+	it("says so when a document has an id that no link can hold, and leaves what was typed", async () => {
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		const { type, toEnd, view, text } = await open("See\n", {
+			wrap: (real) => ({
+				...real,
+				list: async (query) => {
+					const page = await real.list(query);
+					return { ...page, items: page.items.map((item) => (item.title === "Plan" ? { ...item, id: "doc_plan" } : item)) };
+				},
+			}),
+		});
+		await toEnd();
+		await type(" [[pla");
+		await waitFor(() => expect(menuItems()[0]).toBe("PlanWork"));
+		fireEvent.keyDown((await view()).dom, { key: "Enter" });
+		await waitFor(() => expect(document.body.textContent).toContain('"Plan" cannot be linked: its id is not valid.'));
+		expect(text()).toBe("See [[pla\n");
+		expect(q("[data-wikilink-menu]")).toBeNull();
+		await type("n");
+		await waitFor(() => expect(text()).toBe("See [[plan\n"));
+		expect(errors).not.toHaveBeenCalled();
+		errors.mockRestore();
+	});
+
 	it("keeps a title that no document has as [[…]], from the menu and from typed brackets", async () => {
 		const { type, toEnd, view, text } = await open("See\n");
 		await toEnd();
@@ -634,6 +658,38 @@ describe("the links of a document", () => {
 		await waitFor(() => expect(document.querySelectorAll("[data-graph-node]")).toHaveLength(2));
 		await click([...document.querySelectorAll("[data-graph-depth] button")].find((each) => each.textContent === "2 hops")!);
 		await waitFor(() => expect(document.querySelectorAll("[data-graph-node]")).toHaveLength(3));
+	});
+
+	describe("from the menu of a narrow bar", () => {
+		const openItem = async (detail: number) => {
+			vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 700, 600));
+			const opened = await open(`To [Plan](doc:cloud:${PLAN}).\n`);
+			await opened.view();
+			await waitFor(() => expect(q("[data-links-trigger]")).toBeNull());
+			await click("[data-document-menu]");
+			await click("[data-document-links-item]", { detail });
+			await el("[data-links-popover]");
+			await waitFor(() => expect(q("[role='menu']")).toBeNull());
+			return opened;
+		};
+		const closeWithEscape = async () => {
+			await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
+			await waitFor(() => expect(q("[data-links-popover]")).toBeNull());
+		};
+
+		it("takes the focus when it is opened with the keyboard, and gives it to the text with Escape", async () => {
+			const { view } = await openItem(0);
+			await waitFor(() => expect(document.activeElement?.closest("[data-links-popover]")).not.toBeNull());
+			await closeWithEscape();
+			const text = (await view()).dom;
+			await waitFor(() => expect(document.activeElement).toBe(text));
+		});
+
+		it("leaves the focus on the button of the menu when it is opened with the pointer", async () => {
+			await openItem(1);
+			await waitFor(() => expect(document.activeElement).toBe(q("[data-document-menu]")));
+			await closeWithEscape();
+		});
 	});
 
 	it("says so when the server keeps no links", async () => {

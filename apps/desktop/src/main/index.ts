@@ -222,7 +222,7 @@ if (hasSingleInstanceLock) {
 
 		const webDistDir = resolveWebDistDir();
 		protocol.handle("app", (request) => handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()));
-		setupNetworkAuth(session.defaultSession, tokenStore, devOrigin);
+		setupNetworkAuth(session.defaultSession, tokenStore, () => stateController.isAuthModeNone(), devOrigin);
 		session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
 			callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");
 		});

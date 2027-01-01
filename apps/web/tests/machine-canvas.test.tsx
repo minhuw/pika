@@ -261,4 +261,15 @@ describe("MachineCanvas", () => {
 		expect(second.container.querySelector("[data-machine-agent-rss='ag-idle']")?.textContent).toBe("—");
 		expect(second.container.querySelector("[data-metric='memory']")?.textContent).toContain("Workers 160 MiB");
 	});
+
+	it("stays up when a node answers without its disks and workers", async () => {
+		const client = {
+			nodeDiagnostics: vi.fn(async () => ({ diagnostics: { os: "linux", arch: "x64" } as NodeDiagnosticsResult, requestId: "req-bare" })),
+		} as unknown as NodesClient;
+		const { container } = render(
+			<MachineCanvas nodeView={makeNodeView()} client={client} home="/home/minhu" canAgent pollIntervalMs={0} onSelectAgent={vi.fn()} />,
+		);
+		await waitFor(() => expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("0 workers"));
+		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("0 active processes");
+	});
 });
