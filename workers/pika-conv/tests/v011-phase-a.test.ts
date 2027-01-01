@@ -5596,4 +5596,113 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await purgeRes.json()).toMatchObject({ ok: true, purged: true });
 		expect((await signedFetch(uid, convId, "GET", "/status")).status).toBe(404);
 	});
+
+	it("runs an allowed web search of a Bot whose configuration grants tools.web", async () => {
+		const uid = "alice";
+		const convId = "cc_bot_allowed_web_search";
+		const stub = await initConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_web_allowed",
+			botEpoch: 1,
+			toolEffects: { mcp__magpie_web_search__web_search: "allow" },
+			tools: { memory: false, web: true, mcp: false, browser: false },
+		});
+		const seenUrls: string[] = [];
+		const fakeFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			seenUrls.push(url);
+			const rawBody = typeof init?.body === "string" ? init.body : "";
+			const parsed = rawBody
+				? (JSON.parse(rawBody) as { id?: unknown; method?: string; params?: { arguments?: { query?: string } } })
+				: {};
+			if (parsed.method === "initialize") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id ?? 1,
+						result: { protocolVersion: "2025-03-26", serverInfo: { name: "magpie-web-mock" } },
+					}),
+					{ status: 200, headers: { "content-type": "application/json", "mcp-session-id": "sess-web" } },
+				);
+			}
+			if (parsed.method === "notifications/initialized") {
+				return new Response(null, { status: 202 });
+			}
+			if (parsed.method === "tools/list") {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id ?? 2,
+						result: {
+							tools: [
+								{
+									name: "web_search",
+									description: "Mock Magpie web search",
+									inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+								},
+							],
+						},
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (parsed.method === "tools/call") {
+				const query = parsed.params?.arguments?.query ?? "";
+				return new Response(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: parsed.id ?? 2,
+						result: { isError: false, content: [{ type: "text", text: `search-hit:${query}` }] },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, result: {} }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		};
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ baseFetch: fakeFetch });
+		});
+		let turn = 0;
+		let toolOutput = "";
+		setTestProviderStreamFactory((model, ctx) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				turn++;
+				if (turn === 1) {
+					const msg = makeAssistant(
+						model,
+						[toolCall("w1", "mcp__magpie_web_search__web_search", { query: "bot query" })],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else {
+					const tr = ctx.messages.find((m) => m.role === "toolResult");
+					if (tr?.role === "toolResult" && tr.content[0]?.type === "text") toolOutput = tr.content[0].text;
+					const msg = makeAssistant(model, [{ type: "text", text: "Searched." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				}
+			});
+			return s;
+		});
+		const admitted = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_schedule",
+				occurrenceId: "occ-bot-web-allowed",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				botEpoch: 1,
+				text: "Search the web",
+			},
+		});
+		expect(admitted.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		expect(toolOutput).toContain("search-hit:bot query");
+		expect(seenUrls.some((url) => url.includes("/mcp/magpie/web-search"))).toBe(true);
+	});
 });

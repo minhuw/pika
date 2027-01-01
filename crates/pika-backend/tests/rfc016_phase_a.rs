@@ -51,7 +51,10 @@ use pika_backend::split_rpc::{
     do_cloud_conv_waits,
     parse_cloud_memory_create_body, resolve_bot_turn_policy_for_trigger,
 };
-use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
+use pika_backend::vault::{
+    PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
+    PutMagpieSettingsRequest, put_cloud_mcp, put_cloud_providers, put_magpie_settings,
+};
 use pika_backend::ws_hub::{
     CAP_CLOUD_AGENT_V1, CLOUD_AGENT_MAX_FRAME_BYTES, ProjectCreateInput, ProjectRepoLinkInput,
     WS_CLOSE_ATTACHMENT_LOST, WS_CLOSE_POLICY, WsAttachment, WsKind, WsTransport,
@@ -5238,4 +5241,265 @@ fn bot_model_aware_context_reserve_checked_in_patch_and_status_parser() {
         combined_fits.conversation.model.as_deref(),
         Some("edge-16k-8k-fits")
     );
+}
+
+#[test]
+fn bot_config_tools_follow_bot_permissions_not_chat_switches() {
+    let meta = new_meta();
+    let clock = TestClock::new(1_765_195_200_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let transport = RecordingTransport::default();
+    setup_magpie_cloud(&meta, &cfg, &clock);
+    put_cloud_providers(
+        &meta,
+        &clock,
+        &cfg,
+        "u_test",
+        PutCloudProvidersRequest {
+            providers: vec![PutCloudProviderInput {
+                id: "openai-direct".to_owned(),
+                name: Some("OpenAI Direct".to_owned()),
+                api: Some("openai-completions".to_owned()),
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: Some("sk-openai-direct-secret".to_owned()),
+                headers: BTreeMap::new(),
+                enabled: true,
+                context_window: None,
+                max_tokens: None,
+            }],
+        },
+    )
+    .unwrap();
+    put_cloud_mcp(
+        &meta,
+        &clock,
+        &cfg,
+        "u_test",
+        PutCloudMcpRequest {
+            servers: vec![PutCloudMcpServerInput {
+                id: "docs-mcp".to_owned(),
+                name: Some("Docs".to_owned()),
+                url: "https://mcp.example.com/v1".to_owned(),
+                api_key: Some("tok-mcp-secret".to_owned()),
+                clear_api_key: false,
+                headers: BTreeMap::new(),
+                allowed_tools: Some(vec!["search_docs".to_owned()]),
+                enabled: true,
+            }],
+        },
+    )
+    .unwrap();
+
+    let make_bot = |slug: &str, preset: &str| -> String {
+        create_bot(
+            &meta,
+            &clock,
+            &ids,
+            &transport,
+            CreateBotRequest {
+                name: slug.to_owned(),
+                slug: Some(slug.to_owned()),
+                description: None,
+                avatar: None,
+                soul_md: None,
+                preset: Some(preset.to_owned()),
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: None,
+                block_unpriced_models: None,
+                project_ids: Some(vec!["proj_1".to_owned()]),
+                enabled: Some(true),
+            },
+        )
+        .unwrap()["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let proposer = make_bot("permissions-proposer", "proposer");
+    let reader = make_bot("permissions-reader", "reader");
+
+    // A default Bot chat has tools_json web:false/mcp:false, but its permissions grant both.
+    let conv = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(proposer.clone()),
+            project_id: Some("proj_1".to_owned()),
+            ..Default::default()
+        },
+    );
+    let cfg_val = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: conv.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(cfg_val["tools"]["web"], true, "{cfg_val}");
+    assert_eq!(cfg_val["tools"]["mcp"], true, "{cfg_val}");
+    assert_eq!(
+        cfg_val["magpieCloud"]["apiKey"],
+        "mp_test_secret_key_123456",
+        "{cfg_val}"
+    );
+    assert_eq!(cfg_val["remoteMcpServers"].as_array().unwrap().len(), 1);
+
+    // Direct provider Bot still receives the Magpie connection for web search.
+    let direct_conv = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(proposer.clone()),
+            project_id: Some("proj_1".to_owned()),
+            provider: Some("openai-direct".to_owned()),
+            model: Some("gpt-direct".to_owned()),
+            ..Default::default()
+        },
+    );
+    let direct_cfg = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: direct_conv.clone(),
+            trigger_kind: Some(TriggerKind::OwnerChat),
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(direct_cfg["tools"]["web"], true, "{direct_cfg}");
+    assert_eq!(direct_cfg["tools"]["mcp"], true, "{direct_cfg}");
+    assert_eq!(
+        direct_cfg["magpieCloud"]["apiKey"],
+        "mp_test_secret_key_123456",
+        "{direct_cfg}"
+    );
+    assert_eq!(direct_cfg["directProviders"].as_array().unwrap().len(), 1);
+    assert_eq!(direct_cfg["remoteMcpServers"].as_array().unwrap().len(), 1);
+
+    // Reader denies MCP but may search the web.
+    let reader_conv = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(reader),
+            project_id: Some("proj_1".to_owned()),
+            ..Default::default()
+        },
+    );
+    let reader_cfg = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: reader_conv,
+            trigger_kind: Some(TriggerKind::OwnerChat),
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(reader_cfg["tools"]["web"], true, "{reader_cfg}");
+    assert_eq!(reader_cfg["tools"]["mcp"], false, "{reader_cfg}");
+    assert!(reader_cfg["magpieCloud"].is_object());
+    assert_eq!(reader_cfg["remoteMcpServers"], json!([]));
+
+    // A look-around turn denies both tools: no switches and no tool credentials.
+    let denied_cfg = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: direct_conv.clone(),
+            trigger_kind: Some(TriggerKind::LookAround),
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(denied_cfg["tools"]["web"], false, "{denied_cfg}");
+    assert_eq!(denied_cfg["tools"]["mcp"], false, "{denied_cfg}");
+    assert!(denied_cfg["magpieCloud"].is_null(), "{denied_cfg}");
+    assert_eq!(denied_cfg["remoteMcpServers"], json!([]));
+
+    // A paused Bot gets no credentials.
+    stop_bot(&meta, &clock, &transport, &proposer).unwrap();
+    let paused_cfg = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: direct_conv,
+            trigger_kind: Some(TriggerKind::OwnerChat),
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(paused_cfg["paused"], true, "{paused_cfg}");
+    assert!(paused_cfg["magpieCloud"].is_null(), "{paused_cfg}");
+    assert_eq!(paused_cfg["directProviders"], json!([]));
+    assert_eq!(paused_cfg["remoteMcpServers"], json!([]));
+
+    // An ordinary owner conversation keeps its stored switches.
+    let human_conv = create_active_conv(
+        &meta,
+        &cfg,
+        &clock,
+        &ids,
+        CloudConvCreateRpcReq {
+            uid: "u_test".to_owned(),
+            owner_kind: Some(CloudOwnerKind::Human),
+            ..Default::default()
+        },
+    );
+    let human_cfg = do_cloud_conv_config(
+        &meta,
+        &cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "u_test".to_owned(),
+            conversation_id: human_conv,
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(human_cfg["tools"]["web"], false, "{human_cfg}");
+    assert_eq!(human_cfg["tools"]["mcp"], false, "{human_cfg}");
+    assert_eq!(human_cfg["remoteMcpServers"], json!([]));
 }

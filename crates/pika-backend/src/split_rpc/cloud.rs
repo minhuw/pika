@@ -4343,8 +4343,60 @@ pub fn do_cloud_conv_config<M: Meta>(
     let suppress_credentials =
         bot_paused_or_deleted || row.lifecycle_state == CloudLifecycleState::Released;
 
+    // Resolve a Bot conversation's tool effects once, before credentials and switches. The
+    // conversation's runtime config request carries no turn trigger and gets the trust class's
+    // widest trigger; a turn-specific request still reports that turn's effects for its payload.
+    let mut bot_policy: Option<PolicyContext> = None;
+    let mut bot_tool_effects: Option<BTreeMap<String, PolicyEffect>> = None;
+    if row.bot_id.is_some() {
+        let trust_class = to_policy_trust_class(row.trust_class);
+        let trigger_kind = match req.trigger_kind {
+            Some(tk) => {
+                if tk.expected_trust_class() != trust_class {
+                    return CloudDoRpcResult::err(
+                        CloudDoRpcError::new(403, "trigger_trust_mismatch").with_message(format!(
+                            "trigger {} is not permitted on {} conversation",
+                            tk.as_str(),
+                            trust_class.as_str()
+                        )),
+                    );
+                }
+                tk
+            }
+            None => default_trigger_for_trust(trust_class),
+        };
+        if let Some((Some(bot), bot_projects)) = &bot_info {
+            let preset = BotPreset::parse(&bot.preset).unwrap_or(BotPreset::Proposer);
+            let ctx = PolicyContext {
+                origin: ExecutionOrigin::CloudBot,
+                actor: Actor::bot(bot.bot_id.clone()),
+                preset,
+                trigger_kind,
+                trust_class,
+                conversation_id: row.id.clone(),
+                project_id: row.project_id.clone(),
+                bot_projects: bot_projects.clone(),
+                target_doc_id: req.target_doc_id.clone(),
+                target_room: req.target_room.clone(),
+                bot_epoch: Some(u64::try_from(bot.bot_epoch.max(1)).unwrap_or(1)),
+            };
+            bot_tool_effects = Some(resolve_conversation_tool_effects(&ctx, None));
+            bot_policy = Some(ctx);
+        }
+    }
+
     let effective_provider = normalize_cloud_provider_id(row.provider.as_deref());
     let mut tools = CloudToolsConfig::parse_json(&row.tools_json);
+    if row.bot_id.is_some() {
+        let effect_not_denied = |name: &str| {
+            bot_tool_effects
+                .as_ref()
+                .and_then(|effects| effects.get(name))
+                .is_some_and(|effect| *effect != PolicyEffect::Deny)
+        };
+        tools.web = effect_not_denied("mcp__magpie_web_search__web_search");
+        tools.mcp = effect_not_denied("cloud_mcp_list_tools") || effect_not_denied("cloud_mcp_call");
+    }
     tools.browser = false;
     let is_magpie = effective_provider == "magpie";
     let needs_magpie_for_web =
@@ -4431,40 +4483,15 @@ pub fn do_cloud_conv_config<M: Meta>(
     });
 
     if let Some(ref bid) = row.bot_id {
-        let trust_class = to_policy_trust_class(row.trust_class);
-        let trigger_kind = match req.trigger_kind {
-            Some(tk) => {
-                if tk.expected_trust_class() != trust_class {
-                    return CloudDoRpcResult::err(
-                        CloudDoRpcError::new(403, "trigger_trust_mismatch").with_message(format!(
-                            "trigger {} is not permitted on {} conversation",
-                            tk.as_str(),
-                            trust_class.as_str()
-                        )),
-                    );
-                }
-                tk
-            }
-            None => default_trigger_for_trust(trust_class),
-        };
         match bot_info {
             Some((Some(bot), bot_projects)) => {
-                let preset = BotPreset::parse(&bot.preset).unwrap_or(BotPreset::Proposer);
-                let ctx = PolicyContext {
-                    origin: ExecutionOrigin::CloudBot,
-                    actor: Actor::bot(bot.bot_id.clone()),
-                    preset,
-                    trigger_kind,
-                    trust_class,
-                    conversation_id: row.id.clone(),
-                    project_id: row.project_id.clone(),
-                    bot_projects: bot_projects.clone(),
-                    target_doc_id: req.target_doc_id.clone(),
-                    target_room: req.target_room.clone(),
-                    bot_epoch: Some(u64::try_from(bot.bot_epoch.max(1)).unwrap_or(1)),
+                let Some(ctx) = bot_policy.as_ref() else {
+                    return CloudDoRpcResult::err(
+                        CloudDoRpcError::new(500, "internal_error")
+                            .with_message("missing bot policy context"),
+                    );
                 };
-                let tool_effects = resolve_conversation_tool_effects(&ctx, None);
-                let memory_vis = resolve_bot_memory_visibility_for_context(&ctx);
+                let memory_vis = resolve_bot_memory_visibility_for_context(ctx);
                 // Pinned auto-inject (`RFC-014`): only `auto_inject_scopes`, only for an enabled,
                 // unpaused Bot; paused/disabled bots omit the key entirely.
                 if bot.enabled && !bot.paused {
@@ -4491,8 +4518,8 @@ pub fn do_cloud_conv_config<M: Meta>(
                 payload["botEpoch"] = Value::from(bot.bot_epoch);
                 payload["soulMd"] = Value::String(bot.soul_md);
                 payload["botProjects"] = json!(bot_projects);
-                payload["triggerKind"] = Value::String(trigger_kind.as_str().to_owned());
-                payload["toolEffects"] = json!(tool_effects);
+                payload["triggerKind"] = Value::String(ctx.trigger_kind.as_str().to_owned());
+                payload["toolEffects"] = json!(bot_tool_effects.clone().unwrap_or_default());
                 payload["allowedMemoryScopes"] = json!(memory_vis.allowed_read_scopes);
                 payload["memoryVisibility"] = json!(memory_vis);
             }
