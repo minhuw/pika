@@ -849,6 +849,8 @@ fn incident_attention_bot_paused_bot_failure_node_offline_and_quota_reopen() {
             archive_state: None,
             auto_name: None,
             last_turn_at: None,
+            storage_bytes: None,
+            storage_limit_bytes: None,
         },
     )
     .into_result()
@@ -888,6 +890,8 @@ fn incident_attention_bot_paused_bot_failure_node_offline_and_quota_reopen() {
             archive_state: None,
             auto_name: None,
             last_turn_at: None,
+            storage_bytes: None,
+            storage_limit_bytes: None,
         },
     )
     .into_result()
@@ -2247,6 +2251,8 @@ fn runtime_failure_of_an_automation_names_it_and_carries_its_id() {
                 archive_state: None,
                 auto_name: None,
                 last_turn_at: None,
+                storage_bytes: None,
+                storage_limit_bytes: None,
             },
         )
         .into_result()

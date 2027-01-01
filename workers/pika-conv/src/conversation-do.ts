@@ -735,6 +735,23 @@ export class ConversationDO extends DurableObject<Env> {
 		);
 	}
 
+	/** A refused send marks meta dirty so an already-full chat (even one full before upgrade) reports its capacity. */
+	async #markStorageFullReportPending(): Promise<void> {
+		try {
+			await this.#ensureDb().transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_meta
+					 SET meta_dirty = 1, meta_dirty_gen = meta_dirty_gen + 1
+					 WHERE singleton = 1 AND sealed = 0`,
+				);
+			});
+			await this.#readHostMeta();
+			await this.#reconcileAlarm();
+		} catch {
+			// The refusal still answers 507; the next alarm or request retries the report.
+		}
+	}
+
 	#ensureDb(): DurableObjectSqliteDatabase {
 		if (!this.#db) {
 			this.#db = new DurableObjectSqliteDatabase(
@@ -3716,6 +3733,7 @@ export class ConversationDO extends DurableObject<Env> {
 			status: liveStatus,
 			archiveState: meta.archive_state,
 			lastError: meta.last_error,
+			...this.#storageCapacity(),
 		};
 		if (meta.auto_name) {
 			payload.autoName = meta.auto_name;
@@ -6368,7 +6386,10 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		const quotaRefusal = this.#storageQuotaRefusal();
-		if (quotaRefusal) return quotaRefusal;
+		if (quotaRefusal) {
+			await this.#markStorageFullReportPending();
+			return quotaRefusal;
+		}
 
 		// RFC-016 §3.3 Bot budget pre-admission gate (`spent < cap`, no in-flight reservation):
 		// a denied Bot turn never opens the harness or commits an inbox row. Classification
@@ -7488,7 +7509,10 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		const quotaRefusal = this.#storageQuotaRefusal();
-		if (quotaRefusal) return quotaRefusal;
+		if (quotaRefusal) {
+			await this.#markStorageFullReportPending();
+			return quotaRefusal;
+		}
 
 		// Invalidate any stale /config cache on a fresh external user message so control-plane updates/outages are observed.
 		this.#invalidateConfigCache();

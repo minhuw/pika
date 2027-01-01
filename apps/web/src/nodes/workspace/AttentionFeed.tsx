@@ -84,15 +84,16 @@ export function humanizeAttentionCopy(raw: string): string {
 	return clean;
 }
 
-export function attentionKindLabel(kind: AttentionItemKind): string {
-	return KIND_LABELS[kind] ?? "Needs you";
-}
-
 function metaString(metadata: Record<string, unknown> | null | undefined, key: string): string | undefined {
 	const raw = metadata?.[key];
 	if (typeof raw !== "string") return undefined;
 	const clean = sanitize(raw).trim();
 	return clean || undefined;
+}
+
+export function attentionKindLabel(kind: AttentionItemKind, metadata?: Record<string, unknown> | null): string {
+	if (kind === "isolated_quota_full" && metaString(metadata, "sourceKind") === "conversation_storage") return "Storage full";
+	return KIND_LABELS[kind] ?? "Needs you";
 }
 
 /** Concise 1-line title for an `AttentionItem`. */
@@ -107,13 +108,13 @@ export function attentionItemLabel(item: AttentionItem): string {
 	if (summary) return summary;
 	const tool = sanitize(item.toolName).trim();
 	if (tool) return humanizeAttentionCopy(tool);
-	return attentionKindLabel(item.kind);
+	return attentionKindLabel(item.kind, item.metadata);
 }
 
 /** Multi-line tooltip text for compact sidebar attention rows. */
 export function attentionItemTip(item: AttentionItem): string {
 	const title = attentionItemLabel(item);
-	const kindLabel = attentionKindLabel(item.kind);
+	const kindLabel = attentionKindLabel(item.kind, item.metadata);
 	const tool = sanitize(item.toolName).trim();
 	const summary = sanitize(item.targetSummary).trim();
 	const body = sanitize(item.body).trim();
@@ -132,7 +133,7 @@ export function attentionMatchesFilter(item: AttentionItem, query: string): bool
 	if (!needle) return true;
 	const fields = [
 		attentionItemLabel(item),
-		attentionKindLabel(item.kind),
+		attentionKindLabel(item.kind, item.metadata),
 		item.kind,
 		sanitize(item.title),
 		sanitize(item.body),
@@ -168,13 +169,13 @@ function AttentionKindGlyph({ kind, className }: { kind: AttentionItemKind; clas
 	}
 }
 
-function AttentionDot({ kind }: { kind: AttentionItemKind }) {
+function AttentionDot({ kind, metadata }: { kind: AttentionItemKind; metadata?: Record<string, unknown> | null }) {
 	const tone = FAILURE_KINDS.has(kind) ? "bg-red-glyph" : "bg-yellow-glyph";
 	return (
 		<span
 			className="inline-flex size-3 shrink-0 items-center justify-center"
 			role="img"
-			aria-label={attentionKindLabel(kind)}
+			aria-label={attentionKindLabel(kind, metadata)}
 			data-attention-dot={kind}
 		>
 			<span className={cn("block size-[6px] rounded-full", tone)} />
@@ -583,7 +584,7 @@ export function AttentionSidebarRow({
 	onOpenConversation,
 }: AttentionSidebarRowProps) {
 	const title = attentionItemLabel(item);
-	const kindLabel = attentionKindLabel(item.kind);
+	const kindLabel = attentionKindLabel(item.kind, item.metadata);
 	const rowId = `needs:attention:${item.itemId}`;
 	const button = useRef<HTMLButtonElement>(null);
 	useLayoutEffect(() => {
@@ -607,7 +608,7 @@ export function AttentionSidebarRow({
 				data-pinned-attention-row={item.itemId}
 				variant="row"
 			>
-				<AttentionDot kind={item.kind} />
+				<AttentionDot kind={item.kind} metadata={item.metadata} />
 				<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{title}</span>
 				<span className="hidden max-w-[76px] shrink-0 truncate rounded-xs bg-soft px-1.5 py-px text-meta text-subtle @min-[280px]/sidebar:inline-block">
 					{kindLabel}
@@ -693,7 +694,7 @@ export function AttentionFeed({
 		<ul className={cn("divide-y divide-line", className)} aria-label="Needs you" data-attention-feed="cards">
 			{ordered.map((item) => {
 				const title = attentionItemLabel(item);
-				const kindLabel = attentionKindLabel(item.kind);
+				const kindLabel = attentionKindLabel(item.kind, item.metadata);
 				const isFailure = FAILURE_KINDS.has(item.kind);
 				return (
 					<li

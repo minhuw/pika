@@ -30,7 +30,7 @@ use pika_core::catalog::{
     CLOUD_PURGE_ALERT_ATTEMPTS, CLOUD_PURGE_MAX_BACKOFF_MS, CloudArchiveState,
     CloudConversationStatus, CloudDataAccessMode, CloudLifecycleState, CloudListCursor,
     CloudListOptions, CloudListOrder, CloudListOwner, CloudMemorySaveRow, CloudMetaCallback,
-    CloudMetaUpdateOutcome, CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState,
+    CloudMetaUpdateOutcome, CloudNameSource, CloudOwnerKind, CloudPurgeResult, CloudRepairResult, CloudRepairState,
     CloudSealManifest, CloudToolsConfig, CreateCloudConversationOutcome,
     CreateCloudConversationParams, DEFAULT_EXPIRE_INTENTS_LIMIT,
     DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, DeleteCloudConversationOutcome, ExpectedSealedCondition,
@@ -567,6 +567,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                     archive_state: Some(CloudArchiveState::Ok),
                     auto_name: Some("Auto Overwrite Attempt".into()),
                     last_turn_at: Some(4_500),
+                    storage_bytes: None,
+                    storage_limit_bytes: None,
                 },
                 4_500,
             )
@@ -590,6 +592,8 @@ fn cloud_list_patch_meta_seal_repair_and_conditional_delete() {
                     archive_state: None,
                     auto_name: None,
                     last_turn_at: None,
+                    storage_bytes: None,
+                    storage_limit_bytes: None,
                 },
                 4_600,
             )
@@ -3435,6 +3439,8 @@ fn cloud_repair_pending_keeps_pending_and_terminal_failure_ends_visibly_retryabl
                     archive_state: Some(CloudArchiveState::Ok),
                     auto_name: None,
                     last_turn_at: None,
+                    storage_bytes: None,
+                    storage_limit_bytes: None,
                 },
                 t0 + 43_000,
             )
@@ -3453,4 +3459,179 @@ fn cloud_repair_pending_keeps_pending_and_terminal_failure_ends_visibly_retryabl
         SealCloudConversationOutcome::AlreadySealed(ref row)
             if row.archive_state == CloudArchiveState::Pending
     ));
+}
+
+#[test]
+fn continue_from_moves_home_key_only_after_activation_and_failure_leaves_old_home() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+    let uid = "u1";
+    meta.tx(|tx| {
+        for bot_id in ["bot_cf", "bot_cf_fail"] {
+            catalog::insert_bot(
+                tx,
+                &pika_core::catalog::BotV2Row {
+                    bot_id: bot_id.into(),
+                    slug: format!("slug-{bot_id}"),
+                    name: bot_id.into(),
+                    description: String::new(),
+                    avatar: String::new(),
+                    soul_md: String::new(),
+                    preset: "proposer".into(),
+                    enabled: true,
+                    paused: false,
+                    bot_epoch: 1,
+                    default_model: None,
+                    default_thinking: None,
+                    budget_cap_usd_micros: None,
+                    budget_cap_tokens: None,
+                    budget_period: "monthly".into(),
+                    block_unpriced_models: false,
+                    created_at: 1_000,
+                    updated_at: 1_000,
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let old_params = CreateCloudConversationParams {
+        owner_kind: CloudOwnerKind::BotPersistent,
+        bot_id: Some("bot_cf".into()),
+        logical_key: Some("direct:bot_cf".into()),
+        ..make_create_params("cc_cf_old", "s_cf_old", 100_000)
+    };
+    meta.tx(|tx| catalog::create_cloud_conversation(tx, &old_params, 1_000))
+        .unwrap();
+    let old_act = meta
+        .tx(|tx| {
+            Ok(catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                uid,
+                "cc_cf_old",
+                "nonce_cc_cf_old",
+                2_000,
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(old_act, ActivateCloudConversationOutcome::Activated(_)));
+
+    let new_params = CreateCloudConversationParams {
+        owner_kind: CloudOwnerKind::BotPersistent,
+        bot_id: Some("bot_cf".into()),
+        continue_from: Some("cc_cf_old".into()),
+        // Must be ignored for a continuation: the home key moves only on activation.
+        logical_key: Some("direct:bot_cf".into()),
+        ..make_create_params("cc_cf_new", "s_cf_new", 100_000)
+    };
+    let created = meta
+        .tx(|tx| catalog::create_cloud_conversation(tx, &new_params, 3_000))
+        .unwrap();
+    let CreateCloudConversationOutcome::Created(new_row) = created else {
+        panic!("expected Created");
+    };
+    assert_eq!(new_row.continued_from.as_deref(), Some("cc_cf_old"));
+    assert_eq!(new_row.logical_key, None);
+    let old_before = meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_cf_old"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_before.logical_key.as_deref(), Some("direct:bot_cf"));
+
+    // A second create returns the same initializing successor instead of another chat.
+    let second_params = CreateCloudConversationParams {
+        id: "cc_cf_other".into(),
+        init_nonce: "nonce_other".into(),
+        session_id: "s_other".into(),
+        ..new_params.clone()
+    };
+    let second = meta
+        .tx(|tx| catalog::create_cloud_conversation(tx, &second_params, 3_100))
+        .unwrap();
+    assert!(matches!(
+        second,
+        CreateCloudConversationOutcome::IdempotentInitializing(ref row) if row.id == "cc_cf_new"
+    ));
+
+    let act = meta
+        .tx(|tx| {
+            Ok(catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                uid,
+                "cc_cf_new",
+                "nonce_cc_cf_new",
+                4_000,
+            )?)
+        })
+        .unwrap();
+    let ActivateCloudConversationOutcome::Activated(activated) = act else {
+        panic!("expected Activated");
+    };
+    assert_eq!(activated.logical_key.as_deref(), Some("direct:bot_cf"));
+    let old_after = meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_cf_old"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_after.logical_key, None);
+    assert_eq!(old_after.lifecycle_state, CloudLifecycleState::Active);
+    assert!(!old_after.archived);
+
+    // A failed activation leaves the old home key untouched.
+    let fail_old = CreateCloudConversationParams {
+        owner_kind: CloudOwnerKind::BotPersistent,
+        bot_id: Some("bot_cf_fail".into()),
+        logical_key: Some("direct:bot_cf_fail".into()),
+        ..make_create_params("cc_cf_fail_old", "s_cf_fail_old", 100_000)
+    };
+    meta.tx(|tx| catalog::create_cloud_conversation(tx, &fail_old, 1_000))
+        .unwrap();
+    meta.tx(|tx| {
+        Ok(catalog::activate_cloud_conversation_tx(
+            tx,
+            &cfg,
+            uid,
+            "cc_cf_fail_old",
+            "nonce_cc_cf_fail_old",
+            2_000,
+        )?)
+    })
+    .unwrap();
+    let fail_new = CreateCloudConversationParams {
+        owner_kind: CloudOwnerKind::BotPersistent,
+        bot_id: Some("bot_cf_fail".into()),
+        continue_from: Some("cc_cf_fail_old".into()),
+        ..make_create_params("cc_cf_fail_new", "s_cf_fail_new", 5_000)
+    };
+    meta.tx(|tx| catalog::create_cloud_conversation(tx, &fail_new, 3_000))
+        .unwrap();
+    let rejected = meta
+        .tx(|tx| {
+            Ok(catalog::activate_cloud_conversation_tx(
+                tx,
+                &cfg,
+                uid,
+                "cc_cf_fail_new",
+                "nonce_cc_cf_fail_new",
+                5_000,
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        ActivateCloudConversationOutcome::RejectedAndPurgeQueued { frozen: false, .. }
+    ));
+    let fail_old_after = meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_cf_fail_old"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_old_after.logical_key.as_deref(), Some("direct:bot_cf_fail"));
+    let fail_new_after = meta
+        .read(|r| catalog::get_cloud_conversation(r, "cc_cf_fail_new"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_new_after.logical_key, None);
+    assert_eq!(fail_new_after.lifecycle_state, CloudLifecycleState::Deleting);
 }

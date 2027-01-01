@@ -976,3 +976,24 @@ describe("Multi-tab AttentionAlerts deduplication", () => {
 		expect(open).toHaveBeenCalledWith("/workspace/documents/doc_spec");
 	});
 });
+
+describe("conversation storage attention label", () => {
+	it("distinguishes conversation storage full from the generic quota label", () => {
+		const storage = makeAttentionItem("inc_storage", "isolated_quota_full", {
+			title: "Conversation storage full",
+			convId: "conv_1",
+			metadata: { sourceKind: "conversation_storage", conversationId: "conv_1", storageBytes: 10, storageLimitBytes: 10 },
+		});
+		const generic = makeAttentionItem("inc_quota", "isolated_quota_full", {
+			title: "Isolated workspace quota reached",
+			metadata: {},
+		});
+		const { container } = render(<AttentionFeed items={[storage, generic]} />);
+		const storageCard = container.querySelector('[data-attention-card="inc_storage"]');
+		const genericCard = container.querySelector('[data-attention-card="inc_quota"]');
+		expect(storageCard?.textContent).toContain("Storage full");
+		expect(storageCard?.textContent).not.toContain("Quota reached");
+		expect(genericCard?.textContent).toContain("Quota reached");
+		expect(genericCard?.textContent).not.toContain("Storage full");
+	});
+});

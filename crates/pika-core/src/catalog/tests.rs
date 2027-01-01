@@ -2341,6 +2341,106 @@ fn migration_adds_cloud_conversation_repair_failures_column() {
 }
 
 #[test]
+fn migration_adds_capacity_and_continued_from_columns_on_012_schema() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        // Released 0.12.0 `cloud_conversations` table, before capacity and continuation columns.
+        tx.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE cloud_conversations (
+                 id                    TEXT PRIMARY KEY,
+                 lifecycle_state       TEXT NOT NULL DEFAULT 'initializing'
+                                       CHECK (lifecycle_state IN ('initializing', 'active', 'sealed', 'released', 'deleting')),
+                 init_deadline_ms      INTEGER,
+                 init_nonce            TEXT NOT NULL,
+                 config_revision       INTEGER NOT NULL DEFAULT 1,
+                 meta_seq              INTEGER NOT NULL DEFAULT 0,
+                 archive_epoch         INTEGER NOT NULL DEFAULT 1,
+                 repair_state          TEXT NOT NULL DEFAULT 'none'
+                                       CHECK (repair_state IN ('none', 'pending')),
+                 repair_deadline_ms    INTEGER,
+                 sealed_entry_id       INTEGER,
+                 sealed_entry_count    INTEGER,
+                 sealed_inbox_count    INTEGER,
+                 sealed_sha256         TEXT,
+                 data_access_mode      TEXT NOT NULL DEFAULT 'unrestricted'
+                                       CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
+                 name                  TEXT,
+                 name_source           TEXT NOT NULL DEFAULT 'auto' CHECK (name_source IN ('auto', 'owner')),
+                 provider              TEXT,
+                 model                 TEXT,
+                 thinking              TEXT CHECK (thinking IS NULL OR thinking IN ('off','minimal','low','medium','high','xhigh','max')),
+                 service_tier          TEXT CHECK (service_tier IS NULL OR service_tier IN ('standard','fast','flex')),
+                 language              TEXT,
+                 tools_json            TEXT NOT NULL DEFAULT '{\"memory\":true,\"web\":false,\"mcp\":false,\"browser\":false}',
+                 session_id            TEXT NOT NULL UNIQUE,
+                 pinned                INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                 archived              INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+                 status                TEXT NOT NULL DEFAULT 'idle'
+                                       CHECK (status IN ('idle','running','queued','paused','interrupted','error')),
+                 last_error            TEXT,
+                 archive_state         TEXT NOT NULL DEFAULT 'ok'
+                                       CHECK (archive_state IN ('ok','pending','paused','desynced')),
+                 created_at            INTEGER NOT NULL,
+                 updated_at            INTEGER NOT NULL,
+                 last_turn_at          INTEGER,
+                 project_id            TEXT,
+                 owner_kind            TEXT NOT NULL DEFAULT 'human'
+                                       CHECK (owner_kind IN ('human', 'bot_persistent', 'bot_automated')),
+                 bot_id                TEXT,
+                 trust_class           TEXT NOT NULL DEFAULT 'owner_trusted'
+                                       CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
+                 logical_key           TEXT,
+                 release_after_ms      INTEGER,
+                 release_next_attempt_at INTEGER,
+                 archive_expires_at_ms INTEGER,
+                 CHECK ((lifecycle_state = 'initializing') = (init_deadline_ms IS NOT NULL)),
+                 CHECK ((repair_state = 'pending') = (repair_deadline_ms IS NOT NULL)),
+                 CHECK (lifecycle_state = 'active' OR repair_state = 'none'),
+                 CHECK ((lifecycle_state = 'sealed') = (sealed_entry_id IS NOT NULL)),
+                 CHECK ((lifecycle_state = 'sealed') = (sealed_entry_count IS NOT NULL)),
+                 CHECK ((lifecycle_state = 'sealed') = (sealed_inbox_count IS NOT NULL)),
+                 CHECK ((lifecycle_state = 'sealed') = (sealed_sha256 IS NOT NULL)),
+                 CHECK ((lifecycle_state = 'released') = (archive_expires_at_ms IS NOT NULL))
+             ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            "INSERT INTO cloud_conversations \
+                (id, lifecycle_state, init_nonce, session_id, created_at, updated_at) \
+             VALUES ('cc_012', 'active', 'n_012', 's_012', 10, 20)",
+            &[],
+        )?;
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE, 1)?;
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASE_BACKOFF, 1)?;
+        init_schema(tx)?;
+        init_schema(tx)?;
+        let ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        for col in ["storage_bytes", "storage_limit_bytes", "continued_from"] {
+            assert!(ddl.contains(col), "cloud_conversations must gain {col}: {ddl}");
+        }
+        let row = get_cloud_conversation(tx, "cc_012")?.expect("legacy row preserved");
+        assert_eq!(row.storage_bytes, 0);
+        assert_eq!(row.storage_limit_bytes, 0);
+        assert_eq!(row.continued_from, None);
+        assert_eq!(
+            get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS)?,
+            Some(1)
+        );
+        assert_eq!(
+            get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM)?,
+            Some(1)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn attention_items_pragma_free_upgrade_backfills_seq_and_closed() {
     let meta = RusqliteMeta::in_memory().unwrap();
     // Simulate a pre-v2 `0.11.0` DB whose `attention_items` table has ONLY the legacy 12 columns

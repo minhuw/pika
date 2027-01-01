@@ -1,6 +1,9 @@
 import { type CloudMessageEntry, normalizeCloudMessageEntry, toWellFormedString } from "../lib/cloud";
 import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 
+/** How far back "Continue in a new conversation" looks for the last summary. What follows one is at most 4 MiB of context. */
+export const MAX_SUMMARY_LOOKBACK_PAGES = 10;
+
 const MAX_SUMMARY_BYTES = 24 * 1024;
 const MAX_RECENT_BYTES = 8 * 1024;
 const MAX_MESSAGE_BYTES = 2 * 1024;
@@ -70,4 +73,22 @@ export function buildCloudCarryOver(name: string | null | undefined, entries: re
 		...(summary ? [`Summary:\n${clip(summary, MAX_SUMMARY_BYTES)}`] : []),
 		...(recent.length > 0 ? [`Latest messages:\n\n${recent.join("\n\n")}`] : []),
 	].join("\n\n");
+}
+
+
+/** Looks back for the last summary, bounded by `MAX_SUMMARY_LOOKBACK_PAGES`, using the caller's page loader and merge. */
+export async function lookBackForCloudSummary(
+	entries: readonly CloudMessageEntry[],
+	hasMoreBefore: boolean,
+	loadBefore: (beforeEntry: number) => Promise<{ items: readonly CloudMessageEntry[]; hasMoreBefore?: boolean }>,
+	merge: (existing: readonly CloudMessageEntry[], incoming: readonly CloudMessageEntry[]) => readonly CloudMessageEntry[],
+): Promise<readonly CloudMessageEntry[]> {
+	let all = entries;
+	let more = hasMoreBefore;
+	for (let i = 0; more && all[0] && !hasCloudSummary(all) && i < MAX_SUMMARY_LOOKBACK_PAGES; i++) {
+		const page = await loadBefore(all[0].id);
+		all = merge(all, page.items);
+		more = Boolean(page.hasMoreBefore) && page.items.length > 0;
+	}
+	return all;
 }

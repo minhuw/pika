@@ -131,6 +131,7 @@ export interface CreateCloudConversationRequest {
 	ownerKind?: CloudOwnerKind;
 	botId?: string;
 	logicalKey?: string;
+	continueFrom?: string;
 }
 
 export interface PatchCloudConversationRequest {
@@ -424,6 +425,8 @@ export function isCloudIdempotencyConflict(cause: unknown): boolean {
 }
 
 export const CLOUD_STORAGE_FULL_MESSAGE = "This conversation reached its storage limit. Start a new conversation to continue.";
+/** From this share of its storage on, a conversation shows the storage notice. */
+export const CLOUD_STORAGE_WARNING_RATIO = 0.8;
 
 const CLOUD_STORAGE_FULL_CODES: ReadonlySet<string> = new Set(["storage_quota_exceeded", "storage_full"]);
 
@@ -1512,6 +1515,7 @@ export class CloudApiClient {
 			...(body.ownerKind ? { ownerKind: body.ownerKind } : {}),
 			...(body.botId ? { botId: body.botId } : {}),
 			...(body.logicalKey ? { logicalKey: body.logicalKey } : {}),
+			...(body.continueFrom ? { continueFrom: body.continueFrom } : {}),
 			...hints,
 		};
 		const raw = await this.sendJson<unknown>("cloud/conversations", "POST", payload, {}, { "Idempotency-Key": key });

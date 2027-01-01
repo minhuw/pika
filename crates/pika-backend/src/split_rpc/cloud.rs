@@ -872,6 +872,10 @@ pub struct CloudConversationSummary {
     pub release_after_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub storage_bytes: i64,
+    #[serde(default)]
+    pub storage_limit_bytes: i64,
 }
 
 impl CloudConversationSummary {
@@ -912,6 +916,8 @@ impl CloudConversationSummary {
             logical_key: row.logical_key.clone(),
             release_after_ms: row.release_after_ms,
             archive_expires_at_ms: row.archive_expires_at_ms,
+            storage_bytes: row.storage_bytes,
+            storage_limit_bytes: row.storage_limit_bytes,
         }
     }
 }
@@ -2295,6 +2301,8 @@ pub struct CloudConvCreateRpcReq {
     pub logical_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_from: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2480,6 +2488,22 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
+    let continue_from = match validate_opaque_id("continueFrom", req.continue_from.as_deref()) {
+        Ok(Some(id)) if validate_conversation_id(&id) => Some(id),
+        Ok(Some(_)) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(400, "bad_request").with_message("continueFrom is invalid"),
+            );
+        }
+        Ok(None) => None,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    if continue_from.is_some() && logical_key.is_some() {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request")
+                .with_message("logicalKey cannot be set with continueFrom"),
+        );
+    }
     let owner_kind = req.owner_kind.unwrap_or_else(|| {
         if bot_id.is_some() {
             CloudOwnerKind::BotPersistent
@@ -2497,6 +2521,12 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
         return CloudDoRpcResult::err(
             CloudDoRpcError::new(400, "bad_request")
                 .with_message("botId cannot be set on human conversations"),
+        );
+    }
+    if continue_from.is_some() && owner_kind != CloudOwnerKind::BotPersistent {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request")
+                .with_message("continueFrom requires a bot_persistent conversation"),
         );
     }
     if let Some(rel) = req.release_after_ms
@@ -2543,6 +2573,9 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
             canonical["logicalKey"] = json!(logical_key);
             canonical["releaseAfterMs"] = json!(req.release_after_ms);
         }
+        if continue_from.is_some() {
+            canonical["continueFrom"] = json!(continue_from);
+        }
         sha256_hex(canonical.to_string().as_bytes())
     });
 
@@ -2557,7 +2590,7 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
     let session_id = format!("cloud_{conv_id}");
     let init_deadline_ms = now_ms.saturating_add(CLOUD_INIT_DEADLINE_MS);
 
-    let params = CreateCloudConversationParams {
+    let mut params = CreateCloudConversationParams {
         id: conv_id,
         init_nonce,
         session_id,
@@ -2573,12 +2606,13 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
         tools_json,
         idempotency_key: idem_key,
         req_hash,
-        project_id,
+        project_id: project_id.clone(),
         owner_kind,
         bot_id: bot_id.clone(),
         trust_class,
         logical_key,
         release_after_ms: req.release_after_ms,
+        continue_from: continue_from.clone(),
     };
 
     let tx_outcome = match meta.tx(|tx| -> anyhow::Result<Result<_, CloudDoRpcError>> {
@@ -2596,6 +2630,31 @@ pub fn do_cloud_conv_create_with_ws<M: Meta>(
                 return Ok(Err(CloudDoRpcError::new(409, "bot_disabled")
                     .with_message(format!("bot {bid} is disabled"))));
             }
+        }
+        if let Some(old_id) = continue_from.as_deref() {
+            let Some(old) = catalog::get_cloud_conversation(&t, old_id)? else {
+                return Ok(Err(CloudDoRpcError::new(404, "continue_from_not_found")
+                    .with_message(format!("continueFrom conversation {old_id} not found"))));
+            };
+            if old.lifecycle_state == CloudLifecycleState::Deleting {
+                return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted").with_details(
+                    json!({
+                        "conversationId": old.id,
+                        "initNonce": old.init_nonce,
+                    }),
+                )));
+            }
+            if old.owner_kind != CloudOwnerKind::BotPersistent {
+                return Ok(Err(CloudDoRpcError::new(400, "continue_from_not_persistent")
+                    .with_message("continueFrom must name a persistent Bot conversation")));
+            }
+            if old.bot_id != bot_id || old.project_id != project_id {
+                return Ok(Err(CloudDoRpcError::new(409, "continue_from_mismatch").with_message(
+                    "continueFrom conversation does not match the requested botId or projectId",
+                )));
+            }
+            // The successor inherits the old conversation's trust class, never the request's.
+            params.trust_class = old.trust_class;
         }
         let outcome = catalog::create_cloud_conversation(&mut t, &params, now_ms)?;
         let mut quota_attention: Option<AttentionItemRow> = None;
@@ -4477,6 +4536,10 @@ pub struct CloudConvMetaRpcReq {
     pub auto_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_limit_bytes: Option<i64>,
 }
 
 pub fn do_cloud_conv_meta<M: Meta>(
@@ -4510,69 +4573,123 @@ pub fn do_cloud_conv_meta<M: Meta>(
         archive_state: req.archive_state,
         auto_name,
         last_turn_at: req.last_turn_at,
+        storage_bytes: req.storage_bytes,
+        storage_limit_bytes: req.storage_limit_bytes,
     };
 
     let (outcome, attention_updates) = match meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let previous = catalog::get_cloud_conversation(&t, &req.id)?;
         let outcome = catalog::update_cloud_conversation_meta(&mut t, &req.id, &cb, now_ms)?;
         let mut attention_updates: Vec<AttentionItemRow> = Vec::new();
-        if let CloudMetaUpdateOutcome::Updated(ref row) = outcome
-            && row.bot_id.is_some()
-        {
-            if row.status == CloudConversationStatus::Error
-                && let Some(err_msg) = row
-                    .last_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                let summary: String = err_msg.chars().take(200).collect();
-                let mut metadata = json!({
+        if let CloudMetaUpdateOutcome::Updated(ref row) = outcome {
+            let was_full = previous.as_ref().is_some_and(|prev| {
+                prev.storage_limit_bytes > 0 && prev.storage_bytes >= prev.storage_limit_bytes
+            });
+            let is_full =
+                row.storage_limit_bytes > 0 && row.storage_bytes >= row.storage_limit_bytes;
+            let storage_reported = cb.storage_bytes.is_some() || cb.storage_limit_bytes.is_some();
+            if is_full && !was_full {
+                let summary = "Conversation storage full";
+                let mib = |bytes: i64| format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
+                let body = format!(
+                    "Conversation storage is full ({} of {}). Continue in a new chat.",
+                    mib(row.storage_bytes),
+                    mib(row.storage_limit_bytes)
+                );
+                let metadata_json = json!({
+                    "sourceKind": "conversation_storage",
                     "conversationId": row.id,
-                    "botId": row.bot_id,
-                    "error": err_msg,
-                });
-                let mut title = "Bot conversation error".to_owned();
-                if let Some(auto) = catalog::get_automation_of_conversation(&t, row)? {
-                    title = format!("{} failed", auto.name);
-                    metadata["sourceKind"] = json!("schedule");
-                    metadata["automationId"] = json!(auto.id);
-                    metadata["automationName"] = json!(auto.name);
-                }
-                let metadata_json = metadata.to_string();
+                    "storageBytes": row.storage_bytes,
+                    "storageLimitBytes": row.storage_limit_bytes,
+                })
+                .to_string();
                 let res = catalog::open_or_coalesce_incident_attention_tx(
                     &mut t,
                     &IncidentAttentionParams {
-                        kind: "bot_failure",
+                        kind: "isolated_quota_full",
                         source: "conv",
                         bot_id: row.bot_id.as_deref(),
                         node_id: None,
                         conv_id: Some(&row.id),
                         doc_id: None,
-                        title: Some(&title),
-                        body: Some(err_msg),
-                        target_summary: Some(&summary),
+                        title: Some("Conversation storage full"),
+                        body: Some(&body),
+                        target_summary: Some(summary),
                         metadata_json: Some(&metadata_json),
                         priority: "high",
                     },
                     now_ms,
                 )?;
                 attention_updates.push(res.item);
-            } else if matches!(
-                row.status,
-                CloudConversationStatus::Idle | CloudConversationStatus::Running
-            ) && row.last_error.is_none()
-            {
+            } else if !is_full && (was_full || (storage_reported && row.storage_limit_bytes > 0)) {
                 let resolved = catalog::auto_resolve_open_attention_tx(
                     &mut t,
-                    "bot_failure",
-                    None,
+                    "isolated_quota_full",
+                    row.bot_id.as_deref(),
                     None,
                     Some(&row.id),
                     Some("recovered"),
                     now_ms,
                 )?;
                 attention_updates.extend(resolved);
+            }
+            if row.bot_id.is_some() {
+                if row.status == CloudConversationStatus::Error
+                    && let Some(err_msg) = row
+                        .last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let summary: String = err_msg.chars().take(200).collect();
+                    let mut metadata = json!({
+                        "conversationId": row.id,
+                        "botId": row.bot_id,
+                        "error": err_msg,
+                    });
+                    let mut title = "Bot conversation error".to_owned();
+                    if let Some(auto) = catalog::get_automation_of_conversation(&t, row)? {
+                        title = format!("{} failed", auto.name);
+                        metadata["sourceKind"] = json!("schedule");
+                        metadata["automationId"] = json!(auto.id);
+                        metadata["automationName"] = json!(auto.name);
+                    }
+                    let metadata_json = metadata.to_string();
+                    let res = catalog::open_or_coalesce_incident_attention_tx(
+                        &mut t,
+                        &IncidentAttentionParams {
+                            kind: "bot_failure",
+                            source: "conv",
+                            bot_id: row.bot_id.as_deref(),
+                            node_id: None,
+                            conv_id: Some(&row.id),
+                            doc_id: None,
+                            title: Some(&title),
+                            body: Some(err_msg),
+                            target_summary: Some(&summary),
+                            metadata_json: Some(&metadata_json),
+                            priority: "high",
+                        },
+                        now_ms,
+                    )?;
+                    attention_updates.push(res.item);
+                } else if matches!(
+                    row.status,
+                    CloudConversationStatus::Idle | CloudConversationStatus::Running
+                ) && row.last_error.is_none()
+                {
+                    let resolved = catalog::auto_resolve_open_attention_tx(
+                        &mut t,
+                        "bot_failure",
+                        None,
+                        None,
+                        Some(&row.id),
+                        Some("recovered"),
+                        now_ms,
+                    )?;
+                    attention_updates.extend(resolved);
+                }
             }
         }
         Ok((outcome, attention_updates))

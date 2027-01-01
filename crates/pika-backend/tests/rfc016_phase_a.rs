@@ -991,6 +991,8 @@ fn waits_sync_online_hello_wake_deadline_priority_and_seal_release_guards() {
             archive_state: None,
             auto_name: Some("Ignored".to_owned()),
             last_turn_at: None,
+            storage_bytes: None,
+            storage_limit_bytes: None,
         },
     )
     .into_result()

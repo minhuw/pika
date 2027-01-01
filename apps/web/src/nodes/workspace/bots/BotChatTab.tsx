@@ -19,10 +19,14 @@ import {
 	type CreateCloudConversationRequest,
 	extractLiveStreamFromSnapshot,
 	generateCloudRequestId,
+	cloudStorageCapacityOf,
 	isCloudConversationDeletedError,
+	isCloudStorageFullError,
 	normalizeCloudMessageEntry,
 	type PatchCloudConversationRequest,
 } from "../../../lib/cloud";
+import { buildCloudCarryOver, lookBackForCloudSummary } from "../../../cloud/carryOver";
+import { CloudStorageNotice, CLOUD_STORAGE_WARNING_RATIO } from "../../../cloud/CloudStorageNotice";
 import type { AgentThreadState, NodeView } from "../../client";
 import {
 	type AgentCommand,
@@ -326,7 +330,7 @@ interface PendingMessage {
 /** What a draft hands over to the conversation it opened. */
 interface OpenedConversation {
 	detail: CloudConversationDetail;
-	pending: PendingMessage;
+	pending?: PendingMessage;
 }
 
 type SharedComposerProps = Omit<ComposerDockProps, "onSubmit">;
@@ -341,14 +345,22 @@ function draftConversation(botId: string, chat: "home" | "new" | { id: string })
 }
 
 /** What was kept under the id of the conversation, by an earlier version or before it was known to be Home, goes to Home. */
-function useHomeDraftTakeover(node: string, botId: string, homeId: string | undefined): void {
+function useHomeDraftTakeover(
+	node: string,
+	botId: string,
+	homeId: string | undefined,
+	paused = false,
+	pausedRef?: { current: boolean },
+): void {
 	const drafts = useMessageDrafts();
 	const from = draftConversation(botId, homeId ? { id: homeId } : "home");
 	const to = draftConversation(botId, "home");
 	const left = useHasDraft(node, from) && from !== to;
 	useLayoutEffect(() => {
-		if (left) void drafts?.takeOver({ node, conversation: from }, { node, conversation: to });
-	}, [drafts, from, left, node, to]);
+		if (left && !paused && !pausedRef?.current) {
+			void drafts?.takeOver({ node, conversation: from }, { node, conversation: to });
+		}
+	}, [drafts, from, left, node, paused, pausedRef, to]);
 }
 
 interface ConversationPaneProps {
@@ -368,6 +380,7 @@ interface ConversationPaneProps {
 	agents: readonly ControlledAgent[];
 	onOpenAgent: ((nodeId: string, agentId: string) => void) | undefined;
 	onConversationUpdated: ((summary: BotConversationSummary) => void) | undefined;
+	onContinueInNewChat: (source: CloudConversationDetail, carryOver: string) => Promise<void>;
 }
 
 function ConversationPane({
@@ -386,6 +399,7 @@ function ConversationPane({
 	agents,
 	onOpenAgent,
 	onConversationUpdated,
+	onContinueInNewChat,
 }: ConversationPaneProps) {
 	const paneRef = useRef<HTMLDivElement>(null);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: once, when this conversation is shown.
@@ -404,6 +418,10 @@ function ConversationPane({
 	const [sending, setSending] = useState(false);
 	const [stopping, setStopping] = useState(false);
 	const [error, setError] = useState<string | undefined>();
+	const [continuing, setContinuing] = useState(false);
+	const continuingRef = useRef(false);
+	const [storageFullError, setStorageFullError] = useState(false);
+	const hasMoreBeforeRef = useRef(false);
 	const [patches, setPatches] = useState<readonly { id: number; patch: ConversationConfig }[]>([]);
 
 	const mountedRef = useRef(true);
@@ -440,8 +458,10 @@ function ConversationPane({
 			]);
 			if (!isCurrent()) return;
 			readsRef.current.applied = read;
-			setDetail((cur) => withNewerConfig(cur, conv));
+			const capacity = cloudStorageCapacityOf(page);
+			setDetail((cur) => withNewerConfig(cur, { ...conv, ...capacity }));
 			setEntries((cur) => mergeEntries(cur, page.items));
+			hasMoreBeforeRef.current = Boolean(page.hasMoreBefore);
 			setLoaded(true);
 			setReadError(undefined);
 		} catch (failure) {
@@ -618,6 +638,7 @@ function ConversationPane({
 				...(images.length > 0 ? { images } : {}),
 			});
 			if (!mountedRef.current) return;
+			setStorageFullError(false);
 			const next = res.status;
 			if (next) setDetail((cur) => cur && { ...cur, status: next });
 			await refresh();
@@ -625,6 +646,7 @@ function ConversationPane({
 			if (mountedRef.current) {
 				setPending(undefined);
 				setError(errorText(failure));
+				if (isCloudStorageFullError(failure)) setStorageFullError(true);
 			}
 			throw failure;
 		} finally {
@@ -664,6 +686,35 @@ function ConversationPane({
 		});
 	const pendingText = pending && !pendingArrived && (sending || active || !loaded) ? pending.text : undefined;
 
+	const storageBytes = detail?.storageBytes;
+	const storageLimitBytes = detail?.storageLimitBytes;
+	const hasCapacity = storageBytes !== undefined && storageLimitBytes !== undefined && storageLimitBytes > 0;
+	const storageRatio = hasCapacity ? storageBytes / storageLimitBytes : 0;
+	const storageFull = storageFullError || (hasCapacity && storageBytes >= storageLimitBytes);
+	const persistentBotChat = (detail?.ownerKind ?? "bot_persistent") === "bot_persistent" && Boolean(detail?.botId ?? bot.id);
+	const showStorageNotice = Boolean(detail) && persistentBotChat && !readOnly && (storageFull || storageRatio >= CLOUD_STORAGE_WARNING_RATIO);
+	const handleContinueInNewChat = async () => {
+		if (!cloudApi || !detail || continuingRef.current) return;
+		continuingRef.current = true;
+		setContinuing(true);
+		setError(undefined);
+		try {
+			const allEntries = await lookBackForCloudSummary(
+				entriesRef.current,
+				hasMoreBeforeRef.current,
+				(beforeEntry) => cloudApi.listMessages(conversationId, { beforeEntry, limit: 100 }),
+				mergeEntries,
+			);
+			const carryOver = buildCloudCarryOver(detail.name, allEntries);
+			await onContinueInNewChat(detail, carryOver);
+		} catch (failure) {
+			if (mountedRef.current) setError(errorText(failure));
+		} finally {
+			continuingRef.current = false;
+			if (mountedRef.current) setContinuing(false);
+		}
+	};
+
 	return (
 		<div ref={paneRef} className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={conversationId}>
 			<BotTranscript
@@ -689,6 +740,26 @@ function ConversationPane({
 
 			<div className="shrink-0 px-5 pb-4 pt-2">
 				<div className="mx-auto w-full max-w-chat">
+					{showStorageNotice && (
+						<div className="mb-2" data-bot-storage-notice={storageFull ? "full" : "warning"}>
+							<CloudStorageNotice
+								ratio={storageRatio}
+								full={storageFull}
+								action={
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={continuing || sending}
+										onClick={() => void handleContinueInNewChat()}
+										data-bot-continue-new-chat=""
+									>
+										{continuing ? "Continuing…" : "Continue in a new chat"}
+									</Button>
+								}
+							/>
+						</div>
+					)}
 					<WaitingForAgents agents={agentsOfConversation(agents, conversationId)} onOpenAgent={onOpenAgent} />
 					{readOnly ? (
 						<>
@@ -805,6 +876,8 @@ export function BotChatTab({
 	const [opened, setOpened] = useState<OpenedConversation | undefined>();
 
 	const [ownConvId, setOwnConvId] = useState<string | undefined>();
+	const [continuingHome, setContinuingHome] = useState(false);
+	const continuingHomeRef = useRef(false);
 	const activeConvId = onSelectConversation ? selectedConversationId : (selectedConversationId ?? ownConvId);
 	const activeConvIdRef = useRef(activeConvId);
 	activeConvIdRef.current = activeConvId;
@@ -836,7 +909,7 @@ export function BotChatTab({
 		node: draftNodeId,
 		conversation: draftConversation(bot.id, isHome ? "home" : activeConvId ? { id: activeConvId } : "new"),
 	};
-	useHomeDraftTakeover(draftNodeId, bot.id, isHome ? homeId : undefined);
+	useHomeDraftTakeover(draftNodeId, bot.id, isHome ? homeId : undefined, continuingHome, continuingHomeRef);
 
 	// A draft that becomes a conversation gets another composer. Its ref ends before the draft leaves the page.
 	const wroteInDraftRef = useRef(false);
@@ -921,6 +994,77 @@ export function BotChatTab({
 		}
 	};
 
+	const messageDrafts = useMessageDrafts();
+	const continueInNewChat = useCallback(
+		async (source: CloudConversationDetail, carryOver: string): Promise<void> => {
+			if (!cloudApi) throw new Error("Cloud conversation client is not available.");
+			continuingHomeRef.current = true;
+			setContinuingHome(true);
+			try {
+				const config: CreateCloudConversationRequest = {
+					ownerKind: "bot_persistent",
+					botId: bot.id,
+					continueFrom: source.id,
+					...(source.projectId ? { projectId: source.projectId } : {}),
+					...(source.provider ? { provider: source.provider } : {}),
+					...(source.model ? { model: source.model } : {}),
+					...(source.thinking ? { thinking: source.thinking } : {}),
+					...(source.serviceTier ? { serviceTier: source.serviceTier } : {}),
+					...(source.language ? { language: source.language } : {}),
+					...(source.tools ? { tools: source.tools } : {}),
+				};
+				const created = await cloudApi.createConversation(config);
+				if (messageDrafts) {
+					const oldPlace = draftPlace;
+					const oldDraft = messageDrafts.field(oldPlace).read();
+					const oldIdPlace: DraftPlace = {
+						node: draftNodeId,
+						conversation: draftConversation(bot.id, { id: source.id }),
+					};
+					if (oldPlace.conversation !== oldIdPlace.conversation && messageDrafts.has(oldPlace)) {
+						await messageDrafts.takeOver(oldPlace, oldIdPlace);
+					}
+					const newIdPlace: DraftPlace = {
+						node: draftNodeId,
+						conversation: draftConversation(bot.id, { id: created.id }),
+					};
+					const homePlace: DraftPlace = { node: draftNodeId, conversation: draftConversation(bot.id, "home") };
+					const createdIsHome =
+						created.id === homeId || created.logicalKey === homeLogicalKey(bot.id);
+					await messageDrafts.ready(newIdPlace);
+					if (createdIsHome) await messageDrafts.ready(homePlace);
+					if (!messageDrafts.has(newIdPlace) && !(createdIsHome && messageDrafts.has(homePlace))) {
+						const text = [carryOver, oldDraft.text].filter((part) => part.trim()).join("\n\n");
+						if (text || oldDraft.images.length > 0) {
+							messageDrafts.field(createdIsHome ? homePlace : newIdPlace).write(text, oldDraft.images);
+						}
+					}
+				}
+				onConversationCreated?.(created);
+				if (source.logicalKey && created.logicalKey === source.logicalKey) {
+					onConversationUpdated?.({ ...toSummary(source, bot.id), logicalKey: null });
+				}
+				setOpened({ detail: created });
+				setOwnConvId(created.id);
+				onSelectConversation?.(created.id);
+			} finally {
+				continuingHomeRef.current = false;
+				setContinuingHome(false);
+			}
+		},
+		[
+			bot.id,
+			cloudApi,
+			draftNodeId,
+			draftPlace,
+			homeId,
+			messageDrafts,
+			onConversationCreated,
+			onConversationUpdated,
+			onSelectConversation,
+		],
+	);
+
 	const composer: SharedComposerProps = {
 		nodeId: draftNodeId,
 		providers: providers as HarnessModelProvider[],
@@ -953,6 +1097,7 @@ export function BotChatTab({
 					agents={agents}
 					onOpenAgent={onOpenAgent}
 					onConversationUpdated={onConversationUpdated}
+					onContinueInNewChat={continueInNewChat}
 				/>
 			</div>
 		);

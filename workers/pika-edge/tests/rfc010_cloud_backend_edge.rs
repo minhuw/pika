@@ -961,6 +961,8 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
             archive_state: None,
             auto_name: Some("Auto Overwrite Attempt".to_owned()),
             last_turn_at: Some(h.clock.now_ms()),
+            storage_bytes: None,
+            storage_limit_bytes: None,
         },
     )
     .into_result()
@@ -4590,6 +4592,8 @@ fn seal_keeps_archive_incomplete_through_meta_and_repeated_seal() {
             archive_state: Some(catalog::CloudArchiveState::Ok),
             auto_name: None,
             last_turn_at: None,
+            storage_bytes: None,
+            storage_limit_bytes: None,
         },
     )
     .into_result()

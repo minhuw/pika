@@ -43,7 +43,7 @@ import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
 import type { MagpieQuotaReport } from "../nodes/contract";
 import { useMessageDrafts } from "../nodes/message-drafts";
-import { buildCloudCarryOver, hasCloudSummary } from "./carryOver";
+import { buildCloudCarryOver, lookBackForCloudSummary } from "./carryOver";
 import { estimateCloudMessageWireBytes } from "./imageDownscaler";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
@@ -53,8 +53,6 @@ export const CLOUD_QUOTA_KEY = ["cloud", "quota"] as const;
 const CLOUD_MESSAGES_PAGE_LIMIT = 100;
 const MAX_CLOUD_CATCHUP_PAGES = 50;
 const INITIAL_HYDRATE_MAX_RETRIES = 4;
-/** How far back "Continue in a new conversation" looks for the last summary. What follows one is at most 4 MiB of context. */
-const MAX_SUMMARY_LOOKBACK_PAGES = 10;
 
 type HydrateInitialOutcome =
 	| { status: "ok" }
@@ -1670,13 +1668,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
-				let entries: readonly CloudMessageEntry[] = messagesRef.current;
-				let more = hasMoreBefore;
-				for (let i = 0; more && entries[0] && !hasCloudSummary(entries) && i < MAX_SUMMARY_LOOKBACK_PAGES; i++) {
-					const page = await cloudApi.listMessages(id, { beforeEntry: entries[0].id, limit: CLOUD_MESSAGES_PAGE_LIMIT });
-					entries = mergeCloudMessages(page.items, entries);
-					more = Boolean(page.hasMoreBefore) && page.items.length > 0;
-				}
+				const entries = await lookBackForCloudSummary(
+					messagesRef.current,
+					hasMoreBefore,
+					(beforeEntry) => cloudApi.listMessages(id, { beforeEntry, limit: CLOUD_MESSAGES_PAGE_LIMIT }),
+					mergeCloudMessages,
+				);
 
 				// A run locks the conversation before it reads anything private, and no event tells us. Asked after the text is
 				// fixed, the server knows every lock that the text needs.

@@ -757,6 +757,9 @@ sql_table_row! {
         pub release_after_ms: Option<i64>,
         pub release_next_attempt_at: Option<i64>,
         pub archive_expires_at_ms: Option<i64>,
+        pub storage_bytes: i64,
+        pub storage_limit_bytes: i64,
+        pub continued_from: Option<String>,
     }
 }
 
@@ -1020,6 +1023,29 @@ fn find_reusable_bot_conversation(
     )
 }
 
+/// The unarchived successor of `old_id` that a `continueFrom` create must return instead of a
+/// second one: `active` first, then oldest.
+fn find_unarchived_successor_by_continued_from(
+    r: &dyn MetaRead,
+    old_id: &str,
+    now_ms: i64,
+) -> Result<Option<CloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE continued_from = ?1 AND archived = 0 \
+               AND lifecycle_state IN ('initializing', 'active') \
+               AND (lifecycle_state = 'active' OR init_deadline_ms > ?2) \
+             ORDER BY (lifecycle_state = 'active') DESC, created_at ASC, id ASC \
+             LIMIT 1",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(old_id, now_ms),
+        CloudConversationRow::from_row,
+    )
+}
+
 /// Lists conversations belonging to `bot_id` (optionally including `'released'` rows).
 pub fn list_bot_conversations(
     r: &dyn MetaRead,
@@ -1189,6 +1215,7 @@ pub struct CreateCloudConversationParams {
     pub trust_class: CloudTrustClass,
     pub logical_key: Option<String>,
     pub release_after_ms: Option<i64>,
+    pub continue_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1288,7 +1315,20 @@ pub fn create_cloud_conversation(
         // Expired key (`expires_at <= now_ms`) falls through and is replaced cleanly below.
     }
 
-    if params.owner_kind == CloudOwnerKind::BotPersistent
+    if let Some(old_id) = params.continue_from.as_deref()
+        && let Some(existing) = find_unarchived_successor_by_continued_from(tx, old_id, now_ms)?
+    {
+        record_create_idempotency_key(tx, params, &existing.id, now_ms)?;
+        return Ok(match existing.lifecycle_state {
+            CloudLifecycleState::Initializing => {
+                CreateCloudConversationOutcome::IdempotentInitializing(Box::new(existing))
+            }
+            _ => CreateCloudConversationOutcome::IdempotentActive(Box::new(existing)),
+        });
+    }
+
+    if params.continue_from.is_none()
+        && params.owner_kind == CloudOwnerKind::BotPersistent
         && let (Some(bot_id), Some(logical_key)) =
             (params.bot_id.as_deref(), params.logical_key.as_deref())
         && let Some(existing) = find_reusable_bot_conversation(tx, bot_id, logical_key, now_ms)?
@@ -1360,10 +1400,17 @@ pub fn create_cloud_conversation(
         owner_kind: params.owner_kind,
         bot_id: params.bot_id.clone(),
         trust_class: params.trust_class,
-        logical_key: params.logical_key.clone(),
+        logical_key: if params.continue_from.is_some() {
+            None
+        } else {
+            params.logical_key.clone()
+        },
         release_after_ms: params.release_after_ms,
         release_next_attempt_at: None,
         archive_expires_at_ms: None,
+        storage_bytes: 0,
+        storage_limit_bytes: 0,
+        continued_from: params.continue_from.clone(),
     };
     row.insert(tx)?;
     record_create_idempotency_key(tx, params, &row.id, now_ms)?;
@@ -1534,9 +1581,14 @@ pub fn activate_cloud_conversation_tx(
                     sql_params!(id, init_nonce, now_ms, now_ms),
                 )?;
                 if updated == 1 {
-                    let activated = get_cloud_conversation(tx, id)?.ok_or_else(|| {
+                    let mut activated = get_cloud_conversation(tx, id)?.ok_or_else(|| {
                         anyhow::anyhow!("activated cloud conversation {id} vanished")
                     })?;
+                    if move_continued_home_key_tx(tx, &activated, now_ms)? {
+                        activated = get_cloud_conversation(tx, id)?.ok_or_else(|| {
+                            anyhow::anyhow!("activated cloud conversation {id} vanished")
+                        })?;
+                    }
                     return Ok(ActivateCloudConversationOutcome::Activated(Box::new(
                         activated,
                     )));
@@ -1574,6 +1626,57 @@ pub fn activate_cloud_conversation_tx(
     }
 
     Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch)
+}
+
+/// Moves whatever key the old conversation still holds to its freshly activated `continueFrom`
+/// successor, clearing it from the old row in the same transaction. An archived old row keeps its
+/// key. For `auto:<automationId>` keys the automation's `last_conv_id` moves too.
+fn move_continued_home_key_tx(
+    tx: &mut dyn MetaTx,
+    successor: &CloudConversationRow,
+    now_ms: i64,
+) -> Result<bool> {
+    let Some(old_id) = successor.continued_from.as_deref() else {
+        return Ok(false);
+    };
+    if successor.logical_key.is_some() {
+        return Ok(false);
+    }
+    let Some(old) = get_cloud_conversation(tx, old_id)? else {
+        return Ok(false);
+    };
+    if old.archived {
+        return Ok(false);
+    }
+    let Some(bot_id) = old.bot_id.as_deref() else {
+        return Ok(false);
+    };
+    if old.project_id != successor.project_id || successor.bot_id.as_deref() != Some(bot_id) {
+        return Ok(false);
+    }
+    let Some(key) = old.logical_key.as_deref().filter(|k| !k.is_empty()) else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE cloud_conversations SET logical_key = NULL, updated_at = ?3 \
+         WHERE id = ?1 AND logical_key = ?2",
+        sql_params!(old_id, key, now_ms),
+    )?;
+    let moved = tx.execute(
+        "UPDATE cloud_conversations SET logical_key = ?2, updated_at = ?3 \
+         WHERE id = ?1 AND logical_key IS NULL",
+        sql_params!(&successor.id, key, now_ms),
+    )?;
+    if moved == 1
+        && let Some(automation_id) = key.strip_prefix("auto:")
+    {
+        tx.execute(
+            "UPDATE bot_automations SET last_conv_id = ?3, updated_at = ?4 \
+             WHERE id = ?1 AND bot_id = ?2",
+            sql_params!(automation_id, bot_id, &successor.id, now_ms),
+        )?;
+    }
+    Ok(moved == 1)
 }
 
 // ============================================================================
@@ -1962,6 +2065,8 @@ pub struct CloudMetaCallback {
     pub archive_state: Option<CloudArchiveState>,
     pub auto_name: Option<String>,
     pub last_turn_at: Option<i64>,
+    pub storage_bytes: Option<i64>,
+    pub storage_limit_bytes: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2042,6 +2147,12 @@ pub fn update_cloud_conversation_meta(
     if let Some(last_turn_at) = cb.last_turn_at {
         row.last_turn_at = Some(row.last_turn_at.map_or(last_turn_at, |cur| cur.max(last_turn_at)));
     }
+    if let Some(storage_bytes) = cb.storage_bytes {
+        row.storage_bytes = storage_bytes.max(0);
+    }
+    if let Some(storage_limit_bytes) = cb.storage_limit_bytes {
+        row.storage_limit_bytes = storage_limit_bytes.max(0);
+    }
     row.updated_at = row.updated_at.max(now_ms);
 
     tx.execute(
@@ -2052,7 +2163,9 @@ pub fn update_cloud_conversation_meta(
              archive_state = ?5, \
              name = ?6, \
              last_turn_at = ?7, \
-             updated_at = ?8 \
+             updated_at = ?8, \
+             storage_bytes = ?10, \
+             storage_limit_bytes = ?11 \
          WHERE id = ?1 AND archive_epoch = ?9 AND meta_seq < ?2 AND lifecycle_state != 'deleting'",
         sql_params!(
             &row.id,
@@ -2064,6 +2177,8 @@ pub fn update_cloud_conversation_meta(
             row.last_turn_at,
             row.updated_at,
             row.archive_epoch,
+            row.storage_bytes,
+            row.storage_limit_bytes,
         ),
     )?;
 

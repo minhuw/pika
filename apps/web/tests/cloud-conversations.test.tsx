@@ -247,6 +247,48 @@ describe("RFC-010 health negotiation and CloudApiClient", () => {
 		expect(degraded).toHaveBeenCalledTimes(1);
 	});
 
+	it("serializes continueFrom into the actual createConversation POST body", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url.endsWith("/cloud/conversations")) {
+				bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+				return jsonResponse(201, makeConversation({ id: "cc_new", botId: "bot_1", ownerKind: "bot_persistent" }));
+			}
+			return jsonResponse(200, {});
+		};
+		const client = new CloudApiClient(new PikaApi("/", mockFetch));
+		await client.createConversation(
+			{
+				ownerKind: "bot_persistent",
+				botId: "bot_1",
+				continueFrom: "cc_old",
+				provider: "openai",
+				model: "gpt-in-chat",
+				thinking: "high",
+				serviceTier: "fast",
+				language: "de",
+				projectId: "proj_1",
+				tools: { memory: true, web: false, mcp: false },
+			},
+			{ idempotencyKey: "idem_cf" },
+		);
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]).toEqual({
+			ownerKind: "bot_persistent",
+			botId: "bot_1",
+			continueFrom: "cc_old",
+			provider: "openai",
+			model: "gpt-in-chat",
+			thinking: "high",
+			serviceTier: "fast",
+			language: "de",
+			projectId: "proj_1",
+			tools: { memory: true, web: false, mcp: false },
+		});
+	});
+
 	it("handles SSE snapshotTruncated, resync_required, idle_close + wake, and bounded polling fallback when sse is absent", async () => {
 		const frames: Array<{ event: string; data: unknown }> = [];
 		const parser = createSseParser((frame) => frames.push({ event: frame.event, data: frame.data }));

@@ -71,6 +71,12 @@ pub const SETTING_MIGRATION_CLOUD_DELIVERY_CONV_ID: &str =
 /// Set once `cloud_conversations.repair_failures` exists.
 pub const SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES: &str =
     "migration:cloud_conv_repair_failures";
+/// Set once `cloud_conversations.storage_bytes` and `storage_limit_bytes` exist.
+pub const SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS: &str =
+    "migration:cloud_conv_capacity_columns";
+/// Set once `cloud_conversations.continued_from` exists.
+pub const SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM: &str =
+    "migration:cloud_conv_continued_from";
 
 /// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
 /// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
@@ -402,6 +408,37 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             )?;
         }
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_REPAIR_FAILURES, 1)?;
+    }
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS)?.is_none() {
+        let conv_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !conv_ddl.is_empty() && !ddl_has_column(&conv_ddl, "storage_bytes") {
+            tx.execute_batch(
+                "ALTER TABLE cloud_conversations ADD COLUMN storage_bytes INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !conv_ddl.is_empty() && !ddl_has_column(&conv_ddl, "storage_limit_bytes") {
+            tx.execute_batch(
+                "ALTER TABLE cloud_conversations ADD COLUMN storage_limit_bytes INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CAPACITY_COLUMNS, 1)?;
+    }
+    if get_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM)?.is_none() {
+        let conv_ddl: String = tx
+            .query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloud_conversations'",
+                &[],
+            )?
+            .unwrap_or_default();
+        if !conv_ddl.is_empty() && !ddl_has_column(&conv_ddl, "continued_from") {
+            tx.execute_batch("ALTER TABLE cloud_conversations ADD COLUMN continued_from TEXT;")?;
+        }
+        set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_CONTINUED_FROM, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
 

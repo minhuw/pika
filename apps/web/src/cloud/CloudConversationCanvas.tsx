@@ -64,7 +64,6 @@ import {
 	type CloudDataAccessMode,
 	type CloudDeliveryMode,
 	type CloudMessageEntry,
-	CLOUD_STORAGE_FULL_MESSAGE,
 	cloudApiSupportsServiceTier,
 	DEFAULT_CLOUD_TOOLS,
 	isCloudStorageFullCode,
@@ -108,6 +107,7 @@ import { useLoadMoreScrollAnchor, useStickyScroll } from "../nodes/workspace/use
 import { cloudUsageTelemetry } from "./usage";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
+import { CloudStorageNotice, CLOUD_STORAGE_WARNING_RATIO } from "./CloudStorageNotice";
 import {
 	CLOUD_MAX_IMAGES,
 	type DownscaledCloudImage,
@@ -124,9 +124,6 @@ import {
 } from "./useCloudConversations";
 
 const CLOUD_DRAFT_COMPOSER_KEY = "__draft__";
-
-/** From this share of its storage on, a conversation says that it is nearly full. */
-const STORAGE_WARNING_RATIO = 0.8;
 
 /** Text and pictures are in the draft (`useDraftField`). */
 interface CloudComposerBucket {
@@ -992,7 +989,7 @@ export function CloudConversationCanvas({
 	const storageRatio =
 		detail?.storageBytes !== undefined && detail.storageLimitBytes !== undefined ? detail.storageBytes / detail.storageLimitBytes : 0;
 	const storageFull = ctrl.storageFull === true || storageRatio >= 1;
-	const showStorageNotice = Boolean(detail) && !isReadOnly && (storageFull || storageRatio >= STORAGE_WARNING_RATIO);
+	const showStorageNotice = Boolean(detail) && !isReadOnly && (storageFull || storageRatio >= CLOUD_STORAGE_WARNING_RATIO);
 	const canContinueElsewhere = Boolean(ctrl.continueInNewConversation && detail && isOwnersCloudConversation(detail));
 	const [continuing, setContinuing] = useState(false);
 	const continuingRef = useRef(false);
@@ -1558,30 +1555,25 @@ export function CloudConversationCanvas({
 				<div className="shrink-0 px-5 pt-2 pb-4" data-cloud-composer-dock="">
 				<div ref={composerWrapRef} className="@container mx-auto w-full max-w-chat space-y-2">
 					{showStorageNotice && (
-						<div data-cloud-storage-notice={storageFull ? "full" : "warning"}>
-							<Callout tone={storageFull ? "red" : "yellow"}>
-								<div className="flex flex-wrap items-center justify-between gap-2 text-ui">
-									<span>
-										{storageFull
-											? CLOUD_STORAGE_FULL_MESSAGE
-											: `This conversation is at ${Math.floor(storageRatio * 100)}% of its storage limit.`}
-									</span>
-									{canContinueElsewhere && (
-										<Button
-											type="button"
-											size="sm"
-											variant="outline"
-											disabled={continuing || ctrl.sending}
-											onClick={() => void handleContinueElsewhere()}
-											data-cloud-continue-elsewhere=""
-										>
-											{continuing && <WorkingRing size={14} />}
-											<span>Continue in a new conversation</span>
-										</Button>
-									)}
-								</div>
-							</Callout>
-						</div>
+						<CloudStorageNotice
+							ratio={storageRatio}
+							full={storageFull}
+							action={
+								canContinueElsewhere ? (
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={continuing || ctrl.sending}
+										onClick={() => void handleContinueElsewhere()}
+										data-cloud-continue-elsewhere=""
+									>
+										{continuing && <WorkingRing size={14} />}
+										<span>Continue in a new conversation</span>
+									</Button>
+								) : undefined
+							}
+						/>
 					)}
 					{(imageError || (ctrl.actionError && !(showStorageNotice && isCloudStorageFullCode(ctrl.actionErrorCode)))) && (
 						<div className="space-y-1.5">

@@ -1,5 +1,6 @@
 import { createMemoryDevice, isValidEntry, Outbox } from "@pika/outbox";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiError, type BotConversationSummary, type CloudBotRecord } from "../src/lib/api";
@@ -832,5 +833,256 @@ describe("the open chat", () => {
 		await waitFor(() => expect(scroller().scrollTop).toBe(800));
 		view.rerender(tab(client, { selectedConversationId: "cc_s1" }));
 		await waitFor(() => expect(scroller().scrollTop).toBe(120));
+	});
+});
+
+describe("storage notice and continuing a persistent Bot chat", () => {
+	const LIMIT = 768 * 1024 * 1024;
+	const at = (rest = ""): DraftPlace => ({ node: "__cloud__", conversation: `bot:${BOT_ID}${rest}` });
+	const settled = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+	const openWindow = () => {
+		const device = createMemoryDevice("drafts");
+		const drafts = new MessageDrafts(new Outbox(device, { openThrottleMs: 0, beforeUnload: false }));
+		const stop = drafts.connect();
+		const wrap = (children: ReactNode) => <MessageDraftsContext.Provider value={drafts}>{children}</MessageDraftsContext.Provider>;
+		const read = async (place: DraftPlace) => {
+			drafts.field(place).read();
+			await drafts.ready(place);
+			await settled();
+			return drafts.field(place).read();
+		};
+		return { drafts, wrap, stop, read };
+	};
+
+	it("warns from 80%, shows the full notice for an already-full chat, and stays silent for non-persistent runs", async () => {
+		const warning = makeClient([
+			makeDetail({ storageBytes: Math.ceil(LIMIT * 0.85), storageLimitBytes: LIMIT }),
+		]);
+		const view = render(tab(warning, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")?.getAttribute("data-bot-storage-notice")).toBe("warning");
+		expect(q("[data-bot-storage-notice]")?.textContent).toContain("This conversation is at 85% of its storage limit.");
+		expect(q("[data-bot-continue-new-chat]")).not.toBeNull();
+		view.unmount();
+		cleanup();
+
+		const full = makeClient([makeDetail({ storageBytes: LIMIT, storageLimitBytes: LIMIT })]);
+		render(tab(full, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")?.getAttribute("data-bot-storage-notice")).toBe("full");
+		expect(q("[data-bot-storage-notice]")?.textContent).toContain("This conversation reached its storage limit.");
+
+		cleanup();
+		const below = makeClient([makeDetail({ storageBytes: Math.ceil(LIMIT * 0.79), storageLimitBytes: LIMIT })]);
+		const lowView = render(tab(below, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")).toBeNull();
+		lowView.unmount();
+		cleanup();
+
+		const automated = makeClient([
+			makeDetail({ ownerKind: "bot_automated", storageBytes: LIMIT, storageLimitBytes: LIMIT }),
+		]);
+		render(tab(automated, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")).toBeNull();
+	});
+
+	it("shows the full notice when sending is refused as storage full", async () => {
+		const client = makeClient([makeDetail({ storageBytes: 10, storageLimitBytes: LIMIT })]);
+		client.sendMessage.mockRejectedValueOnce(
+			new ApiError(507, "storage full", { error: "storage_quota_exceeded", storageBytes: 10, storageLimitBytes: 10 }),
+		);
+		render(tab(client, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")).toBeNull();
+		await send("One more");
+		await waitFor(() => expect(q("[data-bot-storage-notice]")?.getAttribute("data-bot-storage-notice")).toBe("full"));
+		expect(q("[data-bot-storage-notice]")?.textContent).toContain("This conversation reached its storage limit.");
+	});
+
+	it("continues in one server call, keeps the old draft, fills the new chat once, opens it, and never auto-sends or archives", async () => {
+		const { drafts, wrap, stop, read } = openWindow();
+		try {
+			const source = makeDetail({
+				id: "cc_full",
+				name: "Release check",
+				provider: "openai",
+				model: "gpt-in-chat",
+				thinking: "high",
+				serviceTier: "fast",
+				language: "de",
+				projectId: "proj_1",
+				storageBytes: LIMIT,
+				storageLimitBytes: LIMIT,
+			});
+			const created = makeDetail({
+				id: "cc_new",
+				storageBytes: 0,
+				storageLimitBytes: LIMIT,
+			});
+			const firstPage: CloudMessageEntry[] = [user(2, "Last question", NOW)];
+			const earlierPage: CloudMessageEntry[] = [
+				{ id: 1, type: "compaction", summary: "Earlier summary" },
+				user(0, "Earlier question", NOW - 1_000),
+			];
+			const client = makeClient([source, created], firstPage, {
+				createConversation: vi.fn(async () => created),
+				listMessages: vi.fn(async (_id: string, opts?: { beforeEntry?: number }) =>
+					opts?.beforeEntry ? { items: earlierPage, hasMoreBefore: false } : { items: firstPage, hasMoreBefore: true },
+				),
+			});
+			const conversations = [created] as unknown as BotConversationSummary[];
+			const Harness = () => {
+				const [selected, setSelected] = useState<string | undefined>("cc_full");
+				return (
+					<BotChatTab
+						bot={makeBot()}
+						cloudClient={client as unknown as CloudApiClient}
+						conversations={conversations}
+						selectedConversationId={selected}
+						onSelectConversation={setSelected}
+					/>
+				);
+			};
+			const view = render(wrap(<Harness />));
+			await opened();
+			fireEvent.change(textarea(), { target: { value: "Draft I typed" } });
+			await settled();
+
+			await act(async () => void fireEvent.click(q<HTMLButtonElement>("[data-bot-continue-new-chat]")!));
+			await waitFor(() => expect(q("[data-bot-chat-active='cc_new']")).not.toBeNull());
+
+			expect(client.createConversation).toHaveBeenCalledTimes(1);
+			const [createBody] = client.createConversation.mock.calls[0]! as [Record<string, unknown>];
+			expect(createBody).toMatchObject({
+				ownerKind: "bot_persistent",
+				botId: BOT_ID,
+				continueFrom: "cc_full",
+				provider: "openai",
+				model: "gpt-in-chat",
+				thinking: "high",
+				serviceTier: "fast",
+				language: "de",
+				projectId: "proj_1",
+			});
+			expect(createBody).not.toHaveProperty("logicalKey");
+			expect(createBody).not.toHaveProperty("replaceHomeConversationId");
+			expect(client.patchConversation).not.toHaveBeenCalled();
+			expect(client.sendMessage).not.toHaveBeenCalled();
+
+			// Old draft stays under the old conversation id.
+			expect((await read(at(":cc_full"))).text).toBe("Draft I typed");
+			// New chat got carry-over plus the old draft.
+			const newDraft = await read(at(":cc_new"));
+			expect(newDraft.text).toContain("This continues the conversation");
+			expect(newDraft.text).toContain("Earlier summary");
+			expect(newDraft.text).toContain("Earlier question");
+			expect(newDraft.text).toContain("Last question");
+			expect(newDraft.text).toContain("Draft I typed");
+			await waitFor(() => expect(textarea().value).toContain("This continues the conversation"));
+			expect(drafts.has(at(":cc_full"))).toBe(true);
+			view.unmount();
+		} finally {
+			stop();
+		}
+	});
+
+	it("does not overwrite a new chat that already has a draft", async () => {
+		const { drafts, wrap, stop, read } = openWindow();
+		try {
+			const source = makeDetail({ id: "cc_full", storageBytes: LIMIT, storageLimitBytes: LIMIT });
+			const created = makeDetail({ id: "cc_new", storageBytes: 0, storageLimitBytes: LIMIT });
+			const client = makeClient([source, created], [user(1, "Old words", NOW)], {
+				createConversation: vi.fn(async () => created),
+			});
+			drafts.field(at(":cc_new")).write("Already there", []);
+			await drafts.ready(at(":cc_new"));
+			await settled();
+			const Harness = () => {
+				const [selected, setSelected] = useState<string | undefined>("cc_full");
+				return (
+					<BotChatTab
+						bot={makeBot()}
+						cloudClient={client as unknown as CloudApiClient}
+						selectedConversationId={selected}
+						onSelectConversation={setSelected}
+					/>
+				);
+			};
+			const view = render(wrap(<Harness />));
+			await opened();
+			fireEvent.change(textarea(), { target: { value: "Old draft" } });
+			await settled();
+			await act(async () => void fireEvent.click(q<HTMLButtonElement>("[data-bot-continue-new-chat]")!));
+			await waitFor(() => expect(q("[data-bot-chat-active='cc_new']")).not.toBeNull());
+			expect((await read(at(":cc_new"))).text).toBe("Already there");
+			expect((await read(at(":cc_full"))).text).toBe("Old draft");
+			expect(client.sendMessage).not.toHaveBeenCalled();
+			view.unmount();
+		} finally {
+			stop();
+		}
+	});
+
+	it("shows the full notice from the live page capacity when the detail came from an older server", async () => {
+		const client = makeClient([makeDetail({ storageBytes: undefined, storageLimitBytes: undefined })], [], {
+			listMessages: vi.fn(async () => ({ items: [], storageBytes: LIMIT, storageLimitBytes: LIMIT })),
+		});
+		render(tab(client, { selectedConversationId: "cc_1" }));
+		await opened();
+		expect(q("[data-bot-storage-notice]")?.getAttribute("data-bot-storage-notice")).toBe("full");
+	});
+
+	it("moves an old Home draft under the old conversation id and gives the new Home only the new draft", async () => {
+		const { wrap, stop, read } = openWindow();
+		try {
+			const source = makeDetail({
+				id: "cc_home",
+				logicalKey: `direct:${BOT_ID}`,
+				storageBytes: LIMIT,
+				storageLimitBytes: LIMIT,
+			});
+			const created = makeDetail({ id: "cc_new", logicalKey: `direct:${BOT_ID}`, storageBytes: 0, storageLimitBytes: LIMIT });
+			const client = makeClient([source, created], [user(1, "Old words", NOW)], {
+				createConversation: vi.fn(async () => created),
+			});
+			const Harness = ({ initial }: { initial: BotConversationSummary[] }) => {
+				const [selected, setSelected] = useState<string | undefined>("cc_home");
+				const [conversations, setConversations] = useState(initial);
+				return (
+					<BotChatTab
+						bot={makeBot()}
+						cloudClient={client as unknown as CloudApiClient}
+						conversations={conversations}
+						selectedConversationId={selected}
+						onSelectConversation={setSelected}
+						onConversationCreated={(detail) =>
+							setConversations((cur) => [
+								...cur.filter((conv) => conv.id !== detail.id),
+								{ ...detail } as unknown as BotConversationSummary,
+							])
+						}
+						onConversationUpdated={(summary) =>
+							setConversations((cur) => cur.map((conv) => (conv.id === summary.id ? summary : conv)))
+						}
+					/>
+				);
+			};
+			const view = render(wrap(<Harness initial={[source as unknown as BotConversationSummary]} />));
+			await opened();
+			fireEvent.change(textarea(), { target: { value: "Home draft" } });
+			await settled();
+			await act(async () => void fireEvent.click(q<HTMLButtonElement>("[data-bot-continue-new-chat]")!));
+			await waitFor(() => expect(q("[data-bot-chat-active='cc_new']")).not.toBeNull());
+			await waitFor(() => expect(textarea().value).toContain("This continues the conversation"));
+			expect(textarea().value).toContain("Home draft");
+			expect((await read(at(":cc_home"))).text).toBe("Home draft");
+			expect((await read(at(":home"))).text).toContain("This continues the conversation");
+			expect(client.sendMessage).not.toHaveBeenCalled();
+			view.unmount();
+		} finally {
+			stop();
+		}
 	});
 });
